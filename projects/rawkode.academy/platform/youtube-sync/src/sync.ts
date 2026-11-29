@@ -74,6 +74,7 @@ const describe = (error: unknown) => error instanceof ServiceError ? `${error.co
 
 export type Outcome = { youtubeId: string; slug: string | null; result: "applied" | "stale" | "missing" | "error" | "quota"; detail?: string; retryable?: boolean };
 type Written = { result: "applied" | "error" | "quota"; retryable?: boolean };
+type Pushed = { result: Written["result"] | "refused"; retryable?: boolean };
 const THUMBNAIL_COST = 50;
 
 async function emit(deps: Deps, planId: string, youtubeId: string, kind: string, result: string, fields: string[]) {
@@ -108,7 +109,7 @@ async function write(deps: Deps, planId: string, youtubeId: string, kind: "apply
 
 // Converts first (no quota spent if that fails), keeps the image YouTube shows
 // now so rollback can restore it, then uploads. No before-image, no write.
-async function pushThumbnail(deps: Deps, planId: string, youtubeId: string, thumbnail: { url: string; tag: string }): Promise<Written> {
+async function pushThumbnail(deps: Deps, planId: string, youtubeId: string, thumbnail: { url: string; tag: string }): Promise<Pushed> {
   const day = pacificDay(deps.now());
   try {
     const jpeg = await deps.thumbnails!.prepare(thumbnail.url);
@@ -119,7 +120,11 @@ async function pushThumbnail(deps: Deps, planId: string, youtubeId: string, thum
   } catch (error) {
     const quota = isQuota(error);
     if (quota) await deps.store.exhaust(day, QUOTA_EXHAUSTED);
-    await deps.store.log({ planId, youtubeId, at: deps.now().toISOString(), kind: "apply-thumbnail", result: quota ? "quota" : "error", detail: describe(error), before: null, after: null });
+    // YouTube says no (403) to this video's custom thumbnail (unverified channel, or a video it won't take one for). Retrying never helps,
+    // so remember the tag (it is retried only when the site image changes) and let the text go ahead.
+    const refused = !quota && error instanceof ServiceError && error.upstreamStatus === 403;
+    await deps.store.log({ planId, youtubeId, at: deps.now().toISOString(), kind: "apply-thumbnail", result: quota ? "quota" : refused ? "refused" : "error", detail: describe(error), before: null, after: null });
+    if (refused) { await deps.store.setThumbTag(youtubeId, thumbnail.tag, deps.now().toISOString()); return { result: "refused" }; }
     return { result: quota ? "quota" : "error", retryable: !quota && isTransient(error) };
   }
   await deps.store.setThumbTag(youtubeId, thumbnail.tag, deps.now().toISOString());
@@ -193,14 +198,15 @@ export async function applyPlan(deps: Deps, planId: string, options: ApplyOption
       let detail: string | undefined;
       if (needThumbnail) {
         const thumbnail = await pushThumbnail(deps, planId, item.youtubeId, item.thumbnail!);
-        if (thumbnail.result !== "applied") { outcomes.push({ youtubeId: item.youtubeId, slug: item.slug, result: thumbnail.result, detail: "thumbnail not written", retryable: thumbnail.retryable }); if (thumbnail.result === "quota") { stopped = "YouTube refused the write (quota exhausted)"; break; } continue; }
+        if (thumbnail.result === "refused") detail = "thumbnail refused by YouTube";
+        else if (thumbnail.result !== "applied") { outcomes.push({ youtubeId: item.youtubeId, slug: item.slug, result: thumbnail.result, detail: "thumbnail not written", retryable: thumbnail.retryable }); if (thumbnail.result === "quota") { stopped = "YouTube refused the write (quota exhausted)"; break; } continue; }
       }
       let retryable: boolean | undefined;
       if (needText) {
         const written = await write(deps, planId, item.youtubeId, "apply", snippet, item.desired!);
         result = written.result;
         retryable = written.retryable;
-        if (result !== "applied") detail = needThumbnail ? "thumbnail written, text not" : undefined;
+        if (result !== "applied") detail = needThumbnail && !detail ? "thumbnail written, text not" : detail;
       }
       outcomes.push({ youtubeId: item.youtubeId, slug: item.slug, result, ...(detail ? { detail } : {}), ...(retryable === undefined ? {} : { retryable }) });
       if (result === "quota") { stopped = "YouTube refused the write (quota exhausted)"; break; }
