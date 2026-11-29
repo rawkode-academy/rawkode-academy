@@ -24,7 +24,7 @@ async function fixture(fields: Deps["fields"] = ["title", "description"]) {
   const writes: { id: string; snippet: Snippet }[] = [];
   const events: unknown[] = [];
   let failWith: Error | undefined;
-  const thumbs = { tags: new Map<string, string | null>(), pushed: [] as { id: string; bytes: number[] }[], current: new Map<string, Uint8Array>(), failPrepare: false };
+  const thumbs = { tags: new Map<string, string | null>(), pushed: [] as { id: string; bytes: number[] }[], current: new Map<string, Uint8Array>(), failPrepare: false, refuse: false };
   let clock = Date.parse("2026-11-26T20:00:00Z");
   const deps: Deps = {
     store: new Store(db), fields, now: () => new Date((clock += 1000)),
@@ -37,7 +37,7 @@ async function fixture(fields: Deps["fields"] = ["title", "description"]) {
       async tag(url) { return thumbs.tags.has(url) ? thumbs.tags.get(url)! : "etag-1"; },
       async prepare(url) { if (thumbs.failPrepare) throw new Error("convert failed"); return new TextEncoder().encode(`jpeg:${url}`); },
       async current(id) { return thumbs.current.get(id) ?? null; },
-      async set(id, jpeg) { if (failWith) throw failWith; thumbs.pushed.push({ id, bytes: Array.from(jpeg) }); },
+      async set(id, jpeg) { if (thumbs.refuse) throw new ServiceError("google_api_error", "thumbnails.set failed", 502, 403); if (failWith) throw failWith; thumbs.pushed.push({ id, bytes: Array.from(jpeg) }); },
     },
   };
   return { deps, live, writes, events, thumbs, fail: (error?: Error) => { failWith = error; } };
@@ -208,6 +208,18 @@ test("a thumbnail that cannot be converted spends no quota and writes nothing fo
   assert.equal(result.errors, 1);
   assert.equal(f.writes.length, 0);
   assert.equal(await f.deps.store.quotaUsed("2026-11-26"), 2, "only the two list calls");
+});
+
+test("a thumbnail YouTube refuses (403) is not retried and does not block the text", async () => {
+  const f = await fixture(["title", "description", "thumbnail"]); seed(f, 1);
+  const { plan } = await createPlan(f.deps, catalogue(1));
+  f.thumbs.refuse = true;
+  const result = await applyPlan(f.deps, plan.id, { limit: 10 });
+  assert.equal(result.applied, 1);
+  assert.equal(result.errors, 0);
+  assert.equal(result.outcomes[0]!.detail, "thumbnail refused by YouTube");
+  assert.equal(f.writes.length, 1, "text still written");
+  assert.equal(await f.deps.store.thumbTag(yt(0)), "etag-1", "tag remembered so it is not retried");
 });
 
 test("rollback restores the logged before values, but not over a later Studio edit", async () => {
