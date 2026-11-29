@@ -1,0 +1,6 @@
+dist/
+node_modules/
+.wrangler/
+.dev.vars
+# Fetched and checksum-verified by scripts/fetch-assets.ts
+public/vm/

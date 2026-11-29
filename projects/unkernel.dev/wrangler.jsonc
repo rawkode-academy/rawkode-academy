@@ -1,0 +1,19 @@
+{
+	"$schema": "./node_modules/wrangler/config-schema.json",
+	"name": "unkernel-dev",
+	"compatibility_date": "2026-03-12",
+	// Static assets only: the Linux VM runs in the visitor's browser, so there
+	// is no server-side compute to pay for or abuse.
+	"assets": {
+		"directory": "./dist",
+		"not_found_handling": "single-page-application"
+	},
+	"workers_dev": false,
+	"preview_urls": true,
+	"routes": [
+		{
+			"pattern": "unkernel.dev",
+			"custom_domain": true
+		}
+	]
+}
