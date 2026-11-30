@@ -1,7 +1,7 @@
 import { sva } from "../../styled-system/css";
 import { focusRing, focusRingInk, focusRingInset } from "../styles/focus";
 import { inputField } from "../styles/field";
-import { coverImage, coverImageZoom, videoFrame } from "../styles/media";
+import { coverImage, coverImageZoom, videoFrame, partnerMark } from "../styles/media";
 import { panelSurface } from "../styles/surface";
 import { systemGridBottom } from "../styles/systemGrid";
 import { ledeText, monoMeta } from "../styles/type";
@@ -72,6 +72,8 @@ export const academyWatch = sva({
 		"title",
 		"meta",
 		"metaKind",
+		"collab",
+		"collabLogo",
 		"upcoming",
 		"noticeTitle",
 		"noticeCopy",
@@ -646,6 +648,48 @@ export const academyWatch = sva({
 				letterSpacing: "normal",
 				lineHeight: "inherit",
 			},
+		},
+		// The collaboration credit: the last item of the meta line, "In collaboration with"
+		// and each partner's mark. It is always visible, so there is nothing to open. The
+		// words stay together and the credit wraps to its own row as one unit on a phone.
+		collab: {
+			display: "inline-flex",
+			flexWrap: "wrap",
+			alignItems: "center",
+			columnGap: "2.5",
+			rowGap: "1",
+			"& > span:first-child": { whiteSpace: "nowrap" },
+			// The meta line's dot is a flex item here, so the column gap follows it.
+			"&::before": { marginInlineEnd: "0.5!" },
+			// Below `lg` the credit takes its own row, where the dot would lead it.
+			"@media (max-width: 1023.98px)": {
+				flexBasis: "full",
+				"&::before": { content: "none!" },
+			},
+			// Several partners rarely fit beside the date, so they take the row at every width.
+			"&[data-own-row]": { flexBasis: "full", "&::before": { content: "none!" } },
+		},
+		// A partner's logo is printed in the ink text colour (`partnerMark`) and takes the
+		// accent with the link, like a technology chip.
+		collabLogo: {
+			position: "relative",
+			display: "inline-flex",
+			alignItems: "center",
+			gap: "1.5",
+			minHeight: "[18px]",
+			borderRadius: "academy-s",
+			color: "academy.inkText",
+			fontFamily: "academy-text",
+			fontSize: "sm",
+			fontWeight: "semibold",
+			lineHeight: "none",
+			textDecoration: "none",
+			...watchFeedback,
+			_focusVisible: focusRingInk,
+			"&:is(a):hover": { color: "academy.inkAccent" },
+			// The mark is drawn at the meta line's scale; the press target is 44px tall.
+			"&:is(a)::after": { content: '""', position: "absolute", insetBlock: "[-13px]", insetInline: "[-6px]" },
+			"& [data-part=mark]": partnerMark,
 		},
 		upcoming: {
 			display: "flex",

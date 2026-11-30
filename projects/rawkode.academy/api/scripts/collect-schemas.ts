@@ -16,7 +16,9 @@ const PLATFORM_SERVICES = [
 	// Content relationships
 	"video-guests",
 	"video-channels",
+	"casting-credits",
 	"video-collaborations",
+	"collaboration-reviews",
 	"video-technologies",
 	"show-hosts",
 	"episodes",

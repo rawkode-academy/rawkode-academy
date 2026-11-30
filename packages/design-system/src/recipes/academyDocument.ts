@@ -1,8 +1,8 @@
 import { sva } from "../../styled-system/css";
 import { focusRing } from "../styles/focus";
-import { coverImage, videoFrame } from "../styles/media";
+import { coverImage, partnerMark, videoFrame } from "../styles/media";
 import { linkedPanel, panelSurface, pill } from "../styles/surface";
-import { headingLg, headingMd, kicker } from "../styles/type";
+import { headingLg, headingMd, kicker, monoMeta } from "../styles/type";
 
 /** Shared Academy reading, course, show and contributor compositions.
  * Static document structure stays server rendered; interactive islands own behavior.
@@ -12,6 +12,8 @@ export const academyDocument = sva({
 		"root",
 		"progressRule",
 		"hero",
+		"heroStack",
+		"heroKicker",
 		"container",
 		"reading",
 		"body",
@@ -36,6 +38,8 @@ export const academyDocument = sva({
 		"copy",
 		"meta",
 		"kicker",
+		"credit",
+		"creditLogo",
 		"link",
 		"tag",
 		"tagList",
@@ -141,11 +145,32 @@ export const academyDocument = sva({
 			background: "academy.ground",
 			borderBottom: "hairline",
 			borderColor: "academy.border",
-			paddingBlock: "12",
+			// Phones keep the title and the first paragraph on the first screen.
+			paddingBlock: "6",
 			paddingInline: "academy-gutter",
+			_sm: {
+				paddingBlock: "10",
+			},
 			_lg: {
 				paddingBlock: "16",
 			},
+		},
+		heroStack: {
+			display: "flex",
+			flexDirection: "column",
+			gap: "3",
+			minWidth: "0",
+			_sm: { gap: "5" },
+			_lg: { gap: "6" },
+		},
+		// Breadcrumb and kicker share one line.
+		heroKicker: {
+			display: "flex",
+			flexWrap: "wrap",
+			alignItems: "center",
+			columnGap: "3",
+			rowGap: "1",
+			minWidth: "0",
 		},
 		container: {
 			width: "full",
@@ -283,12 +308,15 @@ export const academyDocument = sva({
 		title: {
 			margin: "0",
 			fontFamily: "academy-display",
-			fontSize: "4xl",
+			fontSize: "3xl",
 			fontWeight: "extrabold",
 			color: "academy.text",
 			lineHeight: "academy-title",
 			letterSpacing: "academy-display",
 			textWrap: "balance",
+			_sm: {
+				fontSize: "4xl",
+			},
 			_lg: {
 				fontSize: "academy-title",
 			},
@@ -305,9 +333,10 @@ export const academyDocument = sva({
 			margin: "0",
 			maxWidth: "academy-copy",
 			color: "academy.textSoft",
-			fontSize: "lg",
+			fontSize: "md",
 			lineHeight: "relaxed",
 			textWrap: "pretty",
+			_sm: { fontSize: "lg" },
 		},
 		copy: {
 			margin: "0",
@@ -409,8 +438,9 @@ export const academyDocument = sva({
 			flexShrink: "0",
 		},
 		avatar: {
-			width: "11",
-			height: "11",
+			width: "8",
+			height: "8",
+			_sm: { width: "11", height: "11" },
 			borderRadius: "academy-pill",
 			objectFit: "cover",
 			flexShrink: "0",
@@ -420,14 +450,17 @@ export const academyDocument = sva({
 		avatarInitials: {
 			display: "grid",
 			placeItems: "center",
-			width: "11",
-			height: "11",
+			width: "8",
+			height: "8",
+			fontSize: "xs",
 			borderRadius: "academy-pill",
 			background: "academy.accent",
 			color: "academy.accentForeground",
 			fontFamily: "academy-display",
 			fontWeight: "bold",
 			flexShrink: "0",
+			"&[hidden]": { display: "none" },
+			_sm: { width: "11", height: "11", fontSize: "sm" },
 		},
 		portrait: {
 			width: "40",
@@ -477,6 +510,38 @@ export const academyDocument = sva({
 			flex: "1",
 			minWidth: "0",
 		},
+		// "In collaboration with <logo>" under a lesson's lede: one mono line, each
+		// partner's mark in the text colour and linked to the company.
+		credit: {
+			...monoMeta,
+			display: "flex",
+			flexWrap: "wrap",
+			alignItems: "center",
+			columnGap: "2.5",
+			rowGap: "1",
+		},
+		creditLogo: {
+			position: "relative",
+			display: "inline-flex",
+			alignItems: "center",
+			gap: "1.5",
+			minHeight: "[18px]",
+			borderRadius: "academy-s",
+			color: "academy.text",
+			fontFamily: "academy-text",
+			fontSize: "sm",
+			fontWeight: "semibold",
+			lineHeight: "none",
+			textDecoration: "none",
+			transitionProperty: "[color]",
+			transitionDuration: "fast",
+			transitionTimingFunction: "academy-out",
+			_motionReduce: { transitionDuration: "none" },
+			_focusVisible: focusRing,
+			"&:is(a):hover": { color: "academy.accent" },
+			"&:is(a)::after": { content: '""', position: "absolute", insetBlock: "[-13px]", insetInline: "[-6px]" },
+			"& [data-part=mark]": partnerMark,
+		},
 		dot: {
 			width: "1.5",
 			height: "1.5",
@@ -511,10 +576,12 @@ export const academyDocument = sva({
 			display: "flex",
 			flexWrap: "wrap",
 			alignItems: "center",
-			gap: "5",
-			paddingTop: "6",
+			columnGap: "3",
+			rowGap: "2",
+			paddingTop: "3",
 			borderTop: "hairline",
 			borderColor: "academy.border",
+			_sm: { columnGap: "5", rowGap: "3", paddingTop: "6" },
 		},
 		author: {
 			display: "inline-flex",

@@ -121,3 +121,14 @@ describe("BroadcastEvent JSON-LD", () => {
 		expect(source).toMatch(/isLiveBroadcast && publishedAt/);
 	});
 });
+
+describe("VideoObject playable URL", () => {
+	it("is only emitted when contentUrl or embedUrl can be set", () => {
+		const source = readSource("components/html/video-metadata.astro");
+
+		expect(source).toContain(
+			"const hasPlayableUrl = Boolean(normalizedStreamUrl || computedEmbedUrl)",
+		);
+		expect(source).toMatch(/isVideoList \|\| !hasPlayableUrl/);
+	});
+});

@@ -26,6 +26,8 @@ import StreamNotifyButton from "@/components/video/StreamNotifyButton.vue";
 import NewsletterCTA from "@/components/newsletter/NewsletterCTA.astro";
 import SupporterCTA from "@/components/organizations/SupporterCTA.astro";
 import MLabel from "@/components/ui/MLabel.vue";
+import Collaboration from "@/components/watch/Collaboration.astro";
+import CollaborationAnnouncement from "@/components/watch/CollaborationAnnouncement.astro";
 import LiveDot from "@/components/ui/LiveDot.vue";
 import Page from "@/wrappers/page.astro";
 import { resolveTechnologyIconUrl } from "@/utils/resolve-technology-icon";
@@ -75,21 +77,26 @@ Astro.response.headers.set("X-Build-Time", new Date().toISOString());
 // these lookups one after another (about 1.2-2s on a long-tail video page).
 // The no-op catch only marks each promise handled in case the page returns
 // before awaiting it; awaiting it later still throws.
-const prefetch = <T,>(promise: Promise<T>): Promise<T> => {
+function prefetch<T>(promise: Promise<T>): Promise<T> {
 	promise.catch(() => {});
 	return promise;
-};
+}
 const renderedDescriptionPromise = prefetch(renderEntry(video));
 const showPromise = prefetch(
 	optionalContent(getEntry(video.data.show), undefined),
 );
-const hostsPromise = prefetch(
-	showPromise.then((show) =>
-		show ? optionalContent(getEntries(show.data.hosts), []) : [],
-	),
-);
-const guestsPromise = prefetch(
-	optionalContent(getEntries(video.data.guests), []),
+const credits = video.data.credits ?? [];
+const creditedEntries = (roles: string[]) =>
+	optionalContent(
+		getEntries(credits.filter((c) => roles.includes(c.role)).map((c) => c.person)),
+		[],
+	);
+const castPromise = prefetch(
+	Promise.all([
+		creditedEntries(["host", "author"]),
+		creditedEntries(["co_host"]),
+		creditedEntries(["guest"]),
+	]),
 );
 const technologiesPromise = prefetch(
 	optionalContent(getCollection("technologies"), []),
@@ -211,11 +218,10 @@ if (showRelatedVideos.length === 0) {
 }
 
 // The cast is optional: a people lookup failure renders no cast.
-const hostEntries = showEntry ? await hostsPromise : [];
-const guestEntries = await guestsPromise;
+// Casting credits decide who was on this video (looked up in parallel, above).
+const [hostEntries, coHostEntries, guestEntries] = await castPromise;
 
 const collaborators = video.data.collaborators ?? [];
-const collaboratorNames = collaborators.map((c) => c.name).join(", ");
 
 const isLive = video.data.type === "live";
 const isUpcomingLive = isLive && video.data.publishedAt > now;
@@ -323,7 +329,7 @@ if (shouldMountLiveGate) {
 	// recommendations (a scheduled video caps the cache lifetime). Signed-in
 	// renders (watch position) are skipped by setContentCache.
 	await setContentCache(Astro, {
-		entries: [video, showEntry, ...techEntries, ...hostEntries, ...guestEntries],
+		entries: [video, showEntry, ...techEntries, ...hostEntries, ...coHostEntries, ...guestEntries],
 		collections: ["videos", "articles", "courses", "learningPaths"],
 	});
 }
@@ -346,8 +352,8 @@ const metaDescription = (() => {
 })();
 
 const creatorRefs =
-	hostEntries.length > 0
-		? hostEntries.map((host) => ({
+	hostEntries.length + coHostEntries.length > 0
+		? [...hostEntries, ...coHostEntries].map((host) => ({
 				name: host.data.name,
 				url: `https://rawkode.academy/people/${host.id}`,
 			}))
@@ -589,12 +595,9 @@ const watchStatusLabel = isLiveNow
 										{isLiveNow ? "Live · " : ""}{categoryLabel}
 									</MLabel>
 								</span>
-								{collaborators.length > 0 && (
-									<span class={watch.metaKind} title={`In collaboration with ${collaboratorNames}`}>
-										<MLabel tone="muted">Collaborator<span class="sr-only">: {collaboratorNames}</span></MLabel>
-									</span>
-								)}
+								<Collaboration collaborators={collaborators} campaign={video.data.slug} />
 							</p>
+							<CollaborationAnnouncement collaborators={collaborators} campaign={video.data.slug} />
 
 							<div class={watch.tools}>
 								{techEntries.length > 0 && (
@@ -685,7 +688,7 @@ const watchStatusLabel = isLiveNow
 
 					<VideoResources resources={video.data.resources ?? []} />
 
-					<VideoCast hosts={hostEntries} guests={guestEntries} />
+					<VideoCast hosts={hostEntries} coHosts={coHostEntries} guests={guestEntries} />
 
 					{chapterSource.length > 0 && (
 						<section class={watch.section} aria-labelledby="watch-detail-chapters-heading">

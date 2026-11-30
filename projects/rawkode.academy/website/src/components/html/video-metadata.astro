@@ -157,7 +157,11 @@ const normalizedKeywords = keywords
 	.map((keyword) => keyword.trim())
 	.filter((keyword) => keyword.length > 0);
 
-const structuredData = isVideoList
+// Google rejects a VideoObject that has neither contentUrl nor embedUrl, so a
+// page with no playable URL (no transcoded VOD, no YouTube id) emits none.
+const hasPlayableUrl = Boolean(normalizedStreamUrl || computedEmbedUrl);
+
+const structuredData = isVideoList || !hasPlayableUrl
 	? undefined
 	: {
 			"@context": "https://schema.org",

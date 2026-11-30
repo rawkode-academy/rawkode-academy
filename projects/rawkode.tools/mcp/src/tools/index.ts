@@ -2,9 +2,11 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { roleOf, type Caller, type CallerRole } from "../identity.ts";
 import { analytics } from "./analytics.ts";
 import { guest } from "./guest.ts";
+import { handles } from "./handles.ts";
 import type { ToolModule } from "./module.ts";
+import { video } from "./video.ts";
 
-export const MODULES: readonly ToolModule[] = [analytics, guest];
+export const MODULES: readonly ToolModule[] = [analytics, guest, video, handles];
 export const MODULE_SCOPES = MODULES.map(module => module.scope);
 
 // The modules a grant's scopes unlock for a role. A scope never reaches a
@@ -22,7 +24,9 @@ export function grantedScopes(requested: readonly string[], role: CallerRole = "
 }
 
 export function createServer(env: CloudflareEnv, scopes: readonly string[], caller: Caller) {
-  const server = new McpServer({ name: "rawkode-tools", version: "0.1.0" });
-  for (const module of modulesFor(scopes, roleOf(caller))) module.register(server, env, caller);
+  const granted = modulesFor(scopes, roleOf(caller));
+  const instructions = granted.flatMap(module => module.instructions ?? []).join("\n\n") || undefined;
+  const server = new McpServer({ name: "rawkode-tools", version: "0.1.0" }, { instructions });
+  for (const module of granted) module.register(server, env, caller);
   return server;
 }

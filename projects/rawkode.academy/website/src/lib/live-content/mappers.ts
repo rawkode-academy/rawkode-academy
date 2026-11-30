@@ -183,14 +183,27 @@ const RESOURCE_CATEGORIES = new Set([
 	"other",
 ]);
 
-function collaborators(value: unknown): { id: string; name: string }[] {
+function collaborators(value: unknown): { id: string; name: string; websiteUrl?: string; announcement?: string; announcementUrl?: string }[] {
 	if (!Array.isArray(value)) return [];
 	return value
 		.filter((c): c is Raw => Boolean(c) && typeof c === "object")
 		.flatMap((c) => {
 			const id = str(c.id);
 			const name = str(c.name);
-			return id && name ? [{ id, name }] : [];
+			const websiteUrl = str(c.websiteUrl);
+			if (!id || !name) return [];
+			const announcement = str(c.announcement)?.trim();
+			const announcementUrl = str(c.announcementUrl);
+			return [
+				{
+					id,
+					name,
+					...(websiteUrl && /^https?:\/\//.test(websiteUrl) ? { websiteUrl } : {}),
+					// Nothing is shown without text; a link needs https.
+					...(announcement ? { announcement } : {}),
+					...(announcement && announcementUrl && /^https:\/\//.test(announcementUrl) ? { announcementUrl } : {}),
+				},
+			];
 		});
 }
 
@@ -276,12 +289,28 @@ export function mapVideo(raw: Raw): VideoData {
 					)
 			: [],
 		guests: refs("people", raw.guests),
+		credits: credits(raw.castingCredits),
 		collaborators: collaborators(raw.collaborators),
 		resources: resources(raw.resources),
 		streamUrl: str(raw.streamUrl),
 		thumbnailUrl: str(raw.thumbnailUrl),
 		recordUpdatedAt: toDate(raw.updatedAt),
 	});
+}
+
+const CREDIT_ROLES = new Set(["host", "co_host", "guest", "author"]);
+
+function credits(value: unknown): NonNullable<VideoData["credits"]> {
+	if (!Array.isArray(value)) return [];
+	const out: NonNullable<VideoData["credits"]> = [];
+	for (const item of value as Raw[]) {
+		const role = typeof item?.role === "string" ? item.role.toLowerCase() : "";
+		const person = ref("people", item?.person);
+		if (CREDIT_ROLES.has(role) && person) {
+			out.push({ role: role as NonNullable<VideoData["credits"]>[number]["role"], person });
+		}
+	}
+	return out;
 }
 
 const SHOW_ICONS = new Set([
@@ -546,6 +575,7 @@ export function mapCourseModule(raw: Raw, courseId?: string): CourseModuleData {
 						youtube: str(video.youtube),
 						rawkode: str(video.rawkode),
 						poster: str(video.poster),
+						collaborators: collaborators(video.collaborators),
 					})
 				: undefined,
 		duration: num(raw.duration),
@@ -633,6 +663,7 @@ export function relatedTags<C extends CollectionName>(
 	if (collection === "videos") {
 		const v = data as VideoData;
 		v.guests.forEach(add);
+		v.credits?.forEach((credit) => add(credit.person));
 		v.technologies.forEach(add);
 		add(v.show);
 	} else if (collection === "shows") {

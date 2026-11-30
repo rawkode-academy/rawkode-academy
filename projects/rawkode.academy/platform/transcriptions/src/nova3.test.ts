@@ -51,3 +51,35 @@ describe("buildNova3Input", () => {
 		);
 	});
 });
+
+describe("Datum Cloud corrections", () => {
+	test("normalises the datumctl CLI and product names", () => {
+		expect(correctTranscriptText("Datum Control and Datumctl on datum cloud")).toBe(
+			"datumctl and datumctl on Datum Cloud",
+		);
+		expect(correctTranscriptText("like kubectl control does")).toBe(
+			"like kubectl does",
+		);
+	});
+	test("recovers datumctl subcommands heard as data control", () => {
+		expect(
+			correctTranscriptText(
+				"run data control get, then DatumControlDef and data control diff",
+			),
+		).toBe("run datumctl get, then datumctl diff and datumctl diff");
+	});
+	test("keeps the Datum control plane and joins split subcommands", () => {
+		expect(
+			correctTranscriptText(
+				"the Datum control plane, the data control plan and Datum control plane",
+			),
+		).toBe(
+			"the Datum control plane, the Datum control plane and Datum control plane",
+		);
+		expect(
+			correctTranscriptText(
+				"do the data control\n\n00:05:12.150 --> 00:05:18.390\napply all",
+			),
+		).toBe("do the datumctl\n\n00:05:12.150 --> 00:05:18.390\napply all");
+	});
+});

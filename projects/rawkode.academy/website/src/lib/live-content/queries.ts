@@ -61,9 +61,18 @@ export const VIDEO_FIELDS = /* GraphQL */ `
 		guests {
 			id
 		}
+		castingCredits {
+			role
+			person {
+				id
+			}
+		}
 		collaborators {
 			id
 			name
+			websiteUrl
+			announcement
+			announcementUrl
 		}
 		technologies {
 			id
@@ -307,6 +316,13 @@ export const COURSE_MODULE_FIELDS = /* GraphQL */ `
 		video {
 			id
 			thumbnailUrl
+			collaborators {
+				id
+				name
+				websiteUrl
+				announcement
+				announcementUrl
+			}
 		}
 		duration
 		difficulty

@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { guestTotals } from "@/lib/analytics/guest";
 import {
 	loadSnapshot,
+	viewKey,
+	withPublicViews,
 	refreshSnapshot,
 	SNAPSHOT_KEY,
 	type Snapshot,
@@ -61,6 +63,8 @@ describe("analytics snapshot", () => {
 			videos: {
 				AAAAAAAAAAA: { views: { d90: 5, lifetime: 50 }, minutes: { d90: 10, lifetime: 100 } },
 			},
+			academy: [],
+			watch: {},
 		};
 		const gateway = {
 			fetch: async () =>
@@ -72,7 +76,7 @@ describe("analytics snapshot", () => {
 								title: "Guest episode",
 								slug: "guest-episode",
 								youtubeId: "AAAAAAAAAAA",
-								guests: [{ id: "icepuma", githubHandle: "icepuma" }],
+								castingCredits: [{ role: "GUEST", person: { id: "icepuma", githubHandle: "icepuma" } }],
 								episode: null,
 							},
 						],
@@ -84,5 +88,34 @@ describe("analytics snapshot", () => {
 		expect(totals?.views).toEqual({ d90: 5, lifetime: 50 });
 		expect(totals?.videos.map((video) => video.slug)).toEqual(["guest-episode"]);
 		expect(await guestTotals({ API: gateway }, snapshot, "nobody")).toBeUndefined();
+	});
+});
+
+describe("viewKey", () => {
+	it("keys a watch page by its slug and a lesson page by course and lesson", () => {
+		expect(viewKey("/watch/some-video")).toBe("some-video");
+		expect(viewKey("/watch/some-video/")).toBe("some-video");
+		expect(viewKey("/courses/edge/meet-datumctl?x=1")).toBe("courses/edge/meet-datumctl");
+	});
+
+	it("ignores other pages, including a course landing page", () => {
+		expect(viewKey("/courses/edge")).toBeNull();
+		expect(viewKey("/read/post")).toBeNull();
+		expect(viewKey("")).toBeNull();
+	});
+});
+
+describe("withPublicViews", () => {
+	const stats = {
+		views: { d90: 40, lifetime: 100 },
+		minutes: { d90: 10, lifetime: 30 },
+	};
+	it("raises a lifetime the Analytics API undercounts to YouTube's public count", () => {
+		expect(withPublicViews(stats, 961).views).toEqual({ d90: 40, lifetime: 961 });
+		expect(withPublicViews(stats, 961).minutes).toEqual(stats.minutes);
+	});
+	it("never lowers a lifetime and ignores a missing count", () => {
+		expect(withPublicViews(stats, 90)).toBe(stats);
+		expect(withPublicViews(stats, undefined)).toBe(stats);
 	});
 });
