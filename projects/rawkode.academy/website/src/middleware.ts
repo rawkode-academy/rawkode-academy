@@ -24,8 +24,8 @@ const pipeline = sequence(
 // own Server-Timing marks. The gap to the browser's TTFB is edge and startup.
 export const onRequest: MiddlewareHandler = async (context, next) => {
 	const start = performance.now();
-	const response = await pipeline(context, next);
-	if (!(response instanceof Response)) return response;
+	// sequence() always resolves to a Response; its handler type also allows void.
+	const response = (await pipeline(context, next)) as Response;
 	try {
 		response.headers.append("Server-Timing", `app;dur=${Math.round(performance.now() - start)}`);
 	} catch {
