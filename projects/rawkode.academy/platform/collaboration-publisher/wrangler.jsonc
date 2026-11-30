@@ -1,0 +1,45 @@
+{
+	"$schema": "./node_modules/wrangler/config-schema.json",
+	"name": "platform-collaboration-publisher",
+	"main": "src/main.ts",
+	"compatibility_date": "2026-06-06",
+	"compatibility_flags": ["nodejs_compat"],
+	// No public URL: a cron and a Workflow, nothing to call from outside.
+	"workers_dev": false,
+	"keep_vars": false,
+	"minify": true,
+	"observability": {
+		"traces": { "enabled": true, "destinations": ["grafana-traces"] },
+		"logs": { "enabled": true, "invocation_logs": true, "head_sampling_rate": 1, "destinations": ["grafana-logs"] }
+	},
+	"vars": {
+		"CONTENT_BUCKET": "rawkode-academy-content",
+		"CONTENT_ORIGIN": "https://content.rawkode.academy",
+		"PORTAL_ORIGIN": "https://collaborate.rawkode.academy",
+		// Who hears that a cut published or failed. Partners are never notified from here.
+		"NOTIFY_EMAIL": "david@rawkode.email",
+		// How long to wait for the HLS encode before calling it failed.
+		"HLS_WAIT_HOURS": "6"
+	},
+	// collaboration-reviews' database: the outbox (review_publications) and the reviews.
+	"d1_databases": [
+		{ "binding": "DB", "database_name": "platform-collaboration-reviews", "database_id": "81bad247-af25-4b7d-9564-a19a54cdace7" }
+	],
+	"r2_buckets": [
+		// The private drafts bucket: only the approved cut is read, to copy it out.
+		{ "binding": "DRAFTS", "bucket_name": "rawkode-academy-review-drafts" },
+		// Where studio-recording-ingest picks up ready.json and the encode lands.
+		{ "binding": "CONTENT", "bucket_name": "rawkode-academy-content" }
+	],
+	"services": [
+		{ "binding": "ANALYTICS", "service": "rawkode-tools-observability-collector" },
+		// The only YouTube writer.
+		{ "binding": "YOUTUBE", "service": "rawkode-academy-youtube-sync", "entrypoint": "Uploads" },
+		{ "binding": "EMAIL", "service": "platform-email-service-rpc" }
+	],
+	"workflows": [
+		{ "name": "collaboration-review-publish", "binding": "PUBLISH", "class_name": "PublishReviewWorkflow" }
+	],
+	// Starts a workflow for each approved cut queued in review_publications.
+	"triggers": { "crons": ["* * * * *"] }
+}
