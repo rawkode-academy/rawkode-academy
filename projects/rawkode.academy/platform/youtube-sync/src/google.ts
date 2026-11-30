@@ -3,12 +3,15 @@ import { type Snippet, writableSnippet } from "./render.ts";
 
 type Query = Record<string, string | number | boolean | undefined>;
 // Reasons YouTube gives for a 403 that means "wait for the quota to reset".
-const QUOTA_REASONS = new Set(["quotaExceeded", "dailyLimitExceeded", "rateLimitExceeded", "userRateLimitExceeded"]);
+const QUOTA_REASONS = new Set(["quotaExceeded", "dailyLimitExceeded", "rateLimitExceeded", "userRateLimitExceeded", "uploadLimitExceeded"]);
 const dataAPI = "https://www.googleapis.com/youtube/v3/";
 
 // Write access to one channel's video metadata (youtube.force-ssl) using a
 // stored offline refresh token. Separate from the read-only analytics grant.
 export type GoogleCredentials = { clientId?: string; clientSecret?: string; refreshToken?: string };
+
+// privacy is what YouTube actually set: an API project that hasn't passed YouTube's audit has its uploads locked to private.
+export type UploadProgress = { state: "done"; youtubeId: string; privacy?: string } | { state: "partial"; received: number } | { state: "expired" };
 
 export const CONSENT_TASK = "cuenv task consent (in projects/rawkode.academy/platform/youtube-sync)";
 
@@ -146,5 +149,63 @@ export class GoogleClient {
   // Binds a broadcast to a stream (50 quota units).
   async bindBroadcast(broadcastId: string, streamId: string): Promise<void> {
     await this.send("POST", dataAPI, "liveBroadcasts/bind", { id: broadcastId, part: "id", streamId }, "", {});
+  }
+
+  // Resumable uploads (videos.insert: 1 call from its own bucket of 100 a day). Starting a session sends the
+  // metadata; the bytes follow in one or more PUTs to the session URI, which lasts about a week.
+  async startUpload(input: { title: string; description: string; categoryId: string; privacy: "public" | "unlisted" | "private"; sizeBytes: number; contentType: string }): Promise<string> {
+    ensure(input.title && input.sizeBytes > 0, "invalid_input", "An upload needs a title and a size");
+    await this.authorize();
+    const url = new URL("videos", "https://www.googleapis.com/upload/youtube/v3/");
+    for (const [key, value] of Object.entries({ uploadType: "resumable", part: "snippet,status", notifySubscribers: "false" })) url.searchParams.set(key, value);
+    const body = { snippet: { title: input.title, description: input.description, categoryId: input.categoryId }, status: { privacyStatus: input.privacy, selfDeclaredMadeForKids: false, embeddable: true } };
+    const response = await this.fetcher(url, {
+      method: "POST", signal: AbortSignal.timeout(30000), redirect: "manual",
+      headers: { authorization: `Bearer ${this.token}`, "content-type": "application/json; charset=UTF-8", "x-upload-content-length": String(input.sizeBytes), "x-upload-content-type": input.contentType },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) await this.decode<unknown>(response, "videos.insert (start)");
+    await response.body?.cancel();
+    const location = response.headers.get("location");
+    ensure(location && new URL(location).protocol === "https:" && new URL(location).hostname.endsWith(".googleapis.com"), "invalid_google_response", "videos.insert returned no upload session", 502);
+    return location;
+  }
+  // How much of a resumable upload Google holds: done (with the video id), the next byte to send, or gone.
+  async uploadStatus(sessionUri: string, sizeBytes: number): Promise<UploadProgress> {
+    await this.authorize();
+    const response = await this.fetcher(sessionUri, { method: "PUT", signal: AbortSignal.timeout(30000), redirect: "manual", headers: { authorization: `Bearer ${this.token}`, "content-range": `bytes */${sizeBytes}`, "content-length": "0" } });
+    return this.progress(response, "videos.insert (status)");
+  }
+  // Sends the bytes from `offset` to the end. The body must be exactly sizeBytes - offset long.
+  async uploadBytes(sessionUri: string, body: ReadableStream, offset: number, sizeBytes: number, contentType: string): Promise<UploadProgress> {
+    ensure(offset >= 0 && offset < sizeBytes, "invalid_input", "Upload offset out of range");
+    await this.authorize();
+    const response = await this.fetcher(sessionUri, {
+      method: "PUT", signal: AbortSignal.timeout(30 * 60 * 1000), redirect: "manual",
+      headers: { authorization: `Bearer ${this.token}`, "content-type": contentType, "content-length": String(sizeBytes - offset), "content-range": `bytes ${offset}-${sizeBytes - 1}/${sizeBytes}` },
+      body,
+      // Node's fetch (tests) needs this to send a stream; Workers ignore it.
+      ...({ duplex: "half" } as object),
+    });
+    return this.progress(response, "videos.insert (upload)");
+  }
+  private async progress(response: Response, operation: string): Promise<UploadProgress> {
+    if (response.status === 308) {
+      await response.body?.cancel();
+      const range = response.headers.get("range")?.match(/^bytes=0-(\d+)$/);
+      return { state: "partial", received: range ? Number(range[1]) + 1 : 0 };
+    }
+    if (response.status === 404 || response.status === 410) { await response.body?.cancel(); return { state: "expired" }; }
+    const video = await this.decode<{ id?: string; status?: { privacyStatus?: string } }>(response, operation);
+    ensure(typeof video.id === "string" && /^[A-Za-z0-9_-]{11}$/.test(video.id), "invalid_google_response", "videos.insert returned no video id", 502);
+    const privacy = video.status?.privacyStatus;
+    return { state: "done", youtubeId: video.id, ...(typeof privacy === "string" && /^[a-z]{1,16}$/.test(privacy) ? { privacy } : {}) };
+  }
+  // Adds a video to the end of a playlist (50 quota units).
+  async insertPlaylistItem(playlistId: string, videoId: string): Promise<string> {
+    const body = { snippet: { playlistId, resourceId: { kind: "youtube#video", videoId } } };
+    const result = await this.send<{ id?: string }>("POST", dataAPI, "playlistItems", { part: "snippet" }, JSON.stringify(body), { "content-type": "application/json" });
+    ensure(typeof result.id === "string" && result.id.length > 0, "invalid_google_response", "playlistItems.insert returned no id", 502);
+    return result.id;
   }
 }

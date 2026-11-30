@@ -20,8 +20,15 @@
     "PUSH_ON_UPDATE": "true",
     // Empty: every scheduled broadcast gets a stream (and stream key) of its own, which the operator MCP tool reads through
     // the StreamKeys entrypoint. A stream id here binds every new broadcast to that one reusable stream instead.
-    "YOUTUBE_STREAM_ID": ""
+    "YOUTUBE_STREAM_ID": "",
+    // Uploads of approved review cuts (the Uploads entrypoint): videos.insert calls allowed per Pacific day,
+    // under the bucket's default of 100, and the category they are filed under (28: Science & Technology).
+    "UPLOAD_DAILY_LIMIT": "90",
+    "UPLOAD_CATEGORY_ID": "28"
   },
+  // The approved cut, which collaboration-publisher copies into the content bucket before asking for an upload.
+  // Only read, and only under studio/recordings/.
+  "r2_buckets": [{ "binding": "MEDIA", "bucket_name": "rawkode-academy-content" }],
   // Converts the site's WebP thumbnails to JPEG for YouTube.
   "images": { "binding": "IMAGES" },
   "d1_databases": [
