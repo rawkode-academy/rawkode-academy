@@ -91,6 +91,14 @@ export interface Source {
 	size: number;
 }
 
+// Academy video ids are cuid2: a letter, then lowercase letters and digits.
+export const isCuid2 = (id: string) => /^[a-z][a-z0-9]{23,31}$/.test(id);
+
+// What every Academy video has in videos/<id>/ once it is encoded: the remuxed
+// original, its audio and the HLS playlist, as the importer and the transcoding
+// job leave it. A cut isn't published until all three are there.
+export const ENCODED_FILES = ["original.mkv", "original.mp3", "stream.m3u8"] as const;
+
 const RETRY: StepConfig = { retries: { limit: 5, delay: "30 seconds", backoff: "exponential" }, timeout: "5 minutes" };
 const COPY: StepConfig = { retries: { limit: 5, delay: "1 minute", backoff: "exponential" }, timeout: "30 minutes" };
 const UPLOAD: StepConfig = { retries: { limit: 6, delay: "2 minutes", backoff: "exponential" }, timeout: "45 minutes" };
@@ -150,6 +158,7 @@ export async function loadPlan(env: Pick<PublishEnv, "DB">, params: Params, deps
 	const youtubeTitle = row.youtube_title;
 	if (!storageKey) throw deps.fail(`Cut ${row.version} of ${params.reviewId} isn't in the drafts bucket`);
 	if (!youtubeTitle) throw deps.fail(`Review ${params.reviewId} has no YouTube title`);
+	if (!isCuid2(row.video_id)) throw deps.fail(`${row.video_id} isn't an Academy video id (cuid2); videos/<id>/ is only for those`);
 	// One recording per review and cut, so a retry hands the ingest the same recording.
 	const recordingId = `${params.reviewId}-v${row.version}`;
 	return {
@@ -248,7 +257,11 @@ export async function checkHls(env: Pick<PublishEnv, "DB" | "CONTENT" | "CONTENT
 	let result: { state: "waiting" | "running" | "complete" | "failed"; detail: string | null };
 	if (!status) result = { state: "waiting", detail: null };
 	else if (status.recordingId !== plan.recordingId) result = { state: "failed", detail: `videos/${plan.videoId}/ belongs to recording ${status.recordingId}` };
-	else if (status.status === "complete") result = { state: "complete", detail: null };
+	else if (status.status === "complete") {
+		const missing = [];
+		for (const file of ENCODED_FILES) if (!(await env.CONTENT.head(`videos/${plan.videoId}/${file}`))) missing.push(file);
+		result = missing.length ? { state: "failed", detail: `the encode reported complete but videos/${plan.videoId}/ has no ${missing.join(", ")}` } : { state: "complete", detail: null };
+	}
 	else if (status.status === "failed") result = { state: "failed", detail: status.error ?? "the encode failed" };
 	else result = { state: status.status === "running" ? "running" : "waiting", detail: null };
 	const hls = result.state === "waiting" ? "queued" : result.state;

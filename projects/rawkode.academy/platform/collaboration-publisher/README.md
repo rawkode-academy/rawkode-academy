@@ -26,7 +26,12 @@ queued row. The workflow:
    only YouTube writer: Unlisted, not made for kids, with the review's YouTube
    title, description and playlist. A used-up quota sleeps until the reset.
 5. **Waits for the encode**: polls `videos/<videoId>/transcode-status.json` every
-   two minutes until `complete`, up to `HLS_WAIT_HOURS`.
+   two minutes until `complete`, up to `HLS_WAIT_HOURS`. The transcoding job
+   remuxes the cut to `original.mkv`, extracts `original.mp3` and writes the HLS
+   into `videos/<videoId>/` with `rclone copy` (it never deletes), the same
+   layout as every video the importer brought in. The publication isn't marked
+   published until `original.mkv`, `original.mp3` and `stream.m3u8` are there.
+   The video id must be a cuid2, like every Academy video id.
 6. **Marks it published** (the publication and the review) with the YouTube id
    and stream URL, and **emails David** (`NOTIFY_EMAIL`) through
    `platform-email-service-rpc`. Nobody else is told: telling the partner is

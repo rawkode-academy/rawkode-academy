@@ -98,7 +98,7 @@ function harness() {
 	};
 	const steps: string[] = [];
 	// The ingest's encode, advanced each time the workflow sleeps on it.
-	const encode = { progress: ["running", "complete"] as string[], recordingId: "" };
+	const encode = { progress: ["running", "complete"] as string[], recordingId: "", outputs: ["original.mkv", "original.mp3", "stream.m3u8"] };
 	const step: Step = {
 		async do(name, _config, run) {
 			steps.push(name);
@@ -108,6 +108,8 @@ function harness() {
 			steps.push(name);
 			const next = encode.progress.shift();
 			if (next) content.setJson(`videos/${VIDEO}/transcode-status.json`, { status: next, recordingId: encode.recordingId });
+			// The transcoding job leaves the same files as every other Academy video.
+			if (next === "complete") for (const file of encode.outputs) content.objects.set(`videos/${VIDEO}/${file}`, { bytes: new Uint8Array(1), etag: file });
 		},
 		async sleepUntil(name) {
 			steps.push(name);
@@ -234,6 +236,22 @@ describe("publishing an approved cut", () => {
 		h.youtube.push({ status: "uploaded", youtubeId: "abcdefghijk", playlistItemId: null, warning: "YouTube made it private, not unlisted" });
 		await publish(h.env, h.step, h.deps, { reviewId: REVIEW, attempt: 1 });
 		expect((await h.row())?.error).toBe("Warning: YouTube made it private, not unlisted");
+	});
+
+	it("publishes only into a cuid2 video's folder, and only once original.mkv, original.mp3 and stream.m3u8 are there", async () => {
+		await approved();
+		await exec(`UPDATE reviews SET video_id = 'ep06' WHERE id = '${REVIEW}'`);
+		const h = harness();
+		await expect(publish(h.env, h.step, h.deps, { reviewId: REVIEW, attempt: 1 })).rejects.toThrow("ep06 isn't an Academy video id (cuid2)");
+		expect(h.content.puts).toEqual([]);
+
+		await exec(`UPDATE reviews SET video_id = '${VIDEO}' WHERE id = '${REVIEW}'`);
+		await exec(`UPDATE review_publications SET status = 'running', attempt = 2 WHERE review_id = '${REVIEW}'`);
+		const g = harness();
+		g.encode.recordingId = `${REVIEW}-v2`;
+		g.encode.outputs = ["stream.m3u8"];
+		await expect(publish(g.env, g.step, g.deps, { reviewId: REVIEW, attempt: 2 })).rejects.toThrow(`videos/${VIDEO}/ has no original.mkv, original.mp3`);
+		expect(await g.state()).toBe("approved");
 	});
 
 	it("fails when the encode fails or never finishes", async () => {
