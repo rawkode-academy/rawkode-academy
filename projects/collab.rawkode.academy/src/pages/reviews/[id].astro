@@ -43,7 +43,7 @@ if (cut?.storageKey) {
 			<p class:list={[layout.breadcrumbs, "crumbs"]}><a href="/">Collaborations</a> / {review.collaborator.name}</p>
 			<h1 class={layout.title}>{review.title}</h1>
 			<p class="meta"><span class={layout.tag}>{STATE_LABEL[review.state] ?? review.state}</span> Cut {review.draftVersion} · due {localDate(review.dueAt)}</p>
-			{review.versions.length > 1 && (
+			{review.versions.length > 0 && (
 				<nav class="cuts" aria-label="Cuts">
 					{review.versions.map((v) => (
 						<a href={`/reviews/${review.id}?cut=${v.version}`} class:list={["cut", { selected: v.version === cut?.version, approved: v.approved }]} aria-current={v.version === cut?.version ? "page" : undefined}>{cutLabel(v)}</a>
