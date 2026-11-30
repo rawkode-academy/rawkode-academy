@@ -70,10 +70,42 @@ if (!video) {
 
 Astro.response.headers.set("X-Build-Time", new Date().toISOString());
 
+// Everything below that needs the network is independent of the rest, so start
+// it all now and await each result where it is used. A cold render used to run
+// these lookups one after another (about 1.2-2s on a long-tail video page).
+// The no-op catch only marks each promise handled in case the page returns
+// before awaiting it; awaiting it later still throws.
+const prefetch = <T,>(promise: Promise<T>): Promise<T> => {
+	promise.catch(() => {});
+	return promise;
+};
+const renderedDescriptionPromise = prefetch(renderEntry(video));
+const showPromise = prefetch(
+	optionalContent(getEntry(video.data.show), undefined),
+);
+const hostsPromise = prefetch(
+	showPromise.then((show) =>
+		show ? optionalContent(getEntries(show.data.hosts), []) : [],
+	),
+);
+const guestsPromise = prefetch(
+	optionalContent(getEntries(video.data.guests), []),
+);
+const technologiesPromise = prefetch(
+	optionalContent(getCollection("technologies"), []),
+);
+const relatedReadingPromise = prefetch(
+	Promise.all([
+		optionalContent(getCollection("articles"), []),
+		optionalContent(getCollection("courses"), []),
+		optionalContent(getCollection("learningPaths"), []),
+	]),
+);
+
 // Plain-text Markdown source for meta descriptions and SEO text; the page
 // body renders the description document (marked-equivalent profile).
 const processedDescription = video.data.description.replace(/\\n/g, "\n");
-const { html: renderedDescriptionHtml } = await renderEntry(video);
+const { html: renderedDescriptionHtml } = await renderedDescriptionPromise;
 
 type Chapter = { startTime: number; title: string };
 let clips: VideoClip[] = [];
@@ -108,8 +140,7 @@ const formatLabel = (value?: string | null) => {
 
 // Resolve referenced show and technologies
 // The show block is optional too.
-const showEntry =
-	(await optionalContent(getEntry(video.data.show), undefined)) ?? null;
+const showEntry = (await showPromise) ?? null;
 
 const RELATED_VIDEO_LIMIT = 6;
 const now = new Date();
@@ -147,7 +178,7 @@ const normalizedTechIds = normalizeTechnologyReferences(
 // (the page shows names and logos, not profile bodies). A failure renders no
 // technologies rather than failing the page.
 const technologiesById = new Map(
-	(await optionalContent(getCollection("technologies"), [])).map(
+	(await technologiesPromise).map(
 		(technology) => [technology.id, technology] as const,
 	),
 );
@@ -180,10 +211,8 @@ if (showRelatedVideos.length === 0) {
 }
 
 // The cast is optional: a people lookup failure renders no cast.
-const hostEntries = showEntry
-	? await optionalContent(getEntries(showEntry.data.hosts), [])
-	: [];
-const guestEntries = await optionalContent(getEntries(video.data.guests), []);
+const hostEntries = showEntry ? await hostsPromise : [];
+const guestEntries = await guestsPromise;
 
 const collaborators = video.data.collaborators ?? [];
 const collaboratorNames = collaborators.map((c) => c.name).join(", ");
@@ -210,11 +239,7 @@ const embedUrl =
 		? `https://www.youtube.com/embed/${video.data.youtubeId}`
 		: undefined;
 
-const [allArticles, allCourses, allLearningPaths] = await Promise.all([
-	optionalContent(getCollection("articles"), []),
-	optionalContent(getCollection("courses"), []),
-	optionalContent(getCollection("learningPaths"), []),
-]);
+const [allArticles, allCourses, allLearningPaths] = await relatedReadingPromise;
 const videoTechSet = new Set(normalizedTechIds);
 type RelatedReadingItem = {
 	kind: "Article" | "Course" | "Learning path";
