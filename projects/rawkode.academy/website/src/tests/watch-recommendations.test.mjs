@@ -20,7 +20,7 @@ const source = readFileSync(
 );
 const selection = source.slice(
 	source.indexOf("const RELATED_VIDEO_LIMIT"),
-	source.indexOf("const hostEntries"),
+	source.indexOf("const [hostEntries"),
 );
 assert(selection.includes("technologyRecommendation"));
 const transpile = (input) =>
@@ -78,17 +78,16 @@ async function select(videos, showEntry = show, video = current) {
 			getVideoThumbnailResizedUrl: (id, width) =>
 				`https://example.test/${id}-${width}.webp`,
 			// One technologies listing (ids carry no "/index"); "missing" has
-			// no profile.
-			getCollection: async (collection) => {
-				assert.equal(collection, "technologies");
-				lookups.push(collection);
+			// no profile. The page starts it before the selection block runs, so
+			// the page's `technologiesPromise` is the listing's result.
+			technologiesPromise: (async () => {
+				lookups.push("technologies");
 				return ["first", "second", "third", "fourth", "fifth"].map((id) => ({
 					id,
 					collection: "technologies",
 					data: { name: id },
 				}));
-			},
-			optionalContent: async (load) => load,
+			})(),
 		},
 	);
 	return { ...selected, lookups };
