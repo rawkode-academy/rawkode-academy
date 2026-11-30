@@ -2,6 +2,7 @@ package cuenv
 
 import (
 	"encoding/json"
+	"list"
 
 	"github.com/cuenv/cuenv/schema"
 	"registry.terraform.io/cloudflare/cloudflare:cloudflare_provider"
@@ -63,10 +64,15 @@ _projectSecretPaths: {
 	youtube:     "/projects/rawkode-academy/platform/youtube-control"
 	// Write credential for the YouTube metadata sync; separate from youtube-control's read-only one.
 	youtubeSync: "/projects/rawkode-academy/platform/youtube-sync"
+	// The partner portal's S3 credentials for its private drafts bucket.
+	collab: "/projects/collab-rawkode-academy"
 }
 // Every folder the collector's infrastructure writes BASIN_SQL_TOKEN into
 // (youtube-control's verify tasks query Basin too).
 _basinWritePaths: [_projectSecretPaths.collector, _projectSecretPaths.mcp, _projectSecretPaths.website, _projectSecretPaths.youtube]
+// Every folder a project's infrastructure writes secrets into: an apply writes
+// them, a plan reads them.
+_infrastructureWritePaths: list.Concat([_basinWritePaths, [_projectSecretPaths.collab]])
 
 _github: {
 	issuer:     "https://token.actions.githubusercontent.com"
@@ -243,7 +249,7 @@ infrastructure: {
 							secretPath: "$eq":  "/infrastructure"
 						})
 					},
-					for path in _basinWritePaths {
+					for path in _infrastructureWritePaths {
 						subject: "secrets"
 						action: ["describeSecret", "readValue", "create", "edit", "delete"]
 						conditions: json.Marshal({
@@ -302,7 +308,7 @@ infrastructure: {
 							secretPath: "$eq":  "/infrastructure/github-read-only"
 						})
 					},
-					for path in _basinWritePaths {
+					for path in _infrastructureWritePaths {
 						subject: "secrets"
 						action: ["describeSecret", "readValue"]
 						conditions: json.Marshal({
@@ -516,6 +522,14 @@ infrastructure: {
 				environment_slug: _infisical.environment
 				folder_path:      infrastructure.resources.projects_rawkode_academy_platform_folder.outputs.path
 				name:             "youtube-sync"
+			}
+		}
+		collab_folder: infisical_secret_folder.#Resource & {
+			configuration: {
+				project_id:       _infisical.projectId
+				environment_slug: _infisical.environment
+				folder_path:      "/projects"
+				name:             "collab-rawkode-academy"
 			}
 		}
 		website_folder: infisical_secret_folder.#Resource & {

@@ -70,12 +70,19 @@ describe("collaboration reviews", () => {
 		expect((await run(member, `mutation { addReviewComment(reviewId: "acme-v1", body: "  ") { id } }`)).errors?.[0]?.message).toBe("Write a comment first");
 	});
 
-	it("lets an owner sign off once; a new cut reopens it", async () => {
+	it("lets an owner sign off the current cut once; staff must approve too; a new cut clears it", async () => {
 		expect((await run(member, `mutation { signOffReview(id: "acme-v1") { id } }`)).errors?.[0]?.message).toBe("Not allowed");
-		const done = (await ok(owner, `mutation { signOffReview(id: "acme-v1") { state partnerApprovedBy } }`)).signOffReview;
-		expect(done).toEqual({ state: "approved", partnerApprovedBy: "acme-owner" });
+		const done = (await ok(owner, `mutation { signOffReview(id: "acme-v1") { state partnerApprovedBy canSignOff } }`)).signOffReview;
+		expect(done).toEqual({ state: "in_review", partnerApprovedBy: "acme-owner", canSignOff: false });
 		expect((await ok(staff, OPEN, { input: { ...input, title: "Cut 2" } })).openReview).toEqual({ id: "acme-v1", draftVersion: 2, state: "in_review" });
-		expect((await ok(owner, `{ review(id: "acme-v1") { partnerApprovedBy comments { id } } }`)).review.partnerApprovedBy).toBeNull();
+		const after = (await ok(owner, `{ review(id: "acme-v1") { partnerApprovedBy canSignOff approvals { side } versions { version videoUrl approvals { side } } } }`)).review;
+		expect(after.partnerApprovedBy).toBeNull();
+		expect(after.canSignOff).toBe(true);
+		expect(after.approvals).toEqual([]);
+		expect(after.versions).toEqual([
+			{ version: 1, videoUrl: input.videoUrl, approvals: [{ side: "partner" }] },
+			{ version: 2, videoUrl: input.videoUrl, approvals: [] },
+		]);
 	});
 
 	it("extends Collaborator with the reviews the caller may see", async () => {

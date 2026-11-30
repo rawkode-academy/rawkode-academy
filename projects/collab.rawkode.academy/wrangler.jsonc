@@ -19,7 +19,11 @@
   "vars": {
     "PUBLIC_ORIGIN": "https://collaborate.rawkode.academy",
     "OIDC_ISSUER": "https://id.rawkode.academy",
-    "OIDC_CLIENT_ID": "rawkode-collab"
+    "OIDC_CLIENT_ID": "rawkode-collab",
+    // Draft cuts: a private bucket the Worker reaches only through URLs it
+    // signs with the DRAFTS_* secrets (see infrastructure/review-drafts).
+    "R2_ACCOUNT_ID": "0aeb879de8e3cdde5fb3d413025222ce",
+    "DRAFTS_BUCKET": "rawkode-academy-review-drafts"
   },
   // Sign-in state and sessions. No ID: Wrangler creates the namespace on the
   // first deploy and reuses it afterwards.

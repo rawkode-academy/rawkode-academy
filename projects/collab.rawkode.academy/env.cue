@@ -11,15 +11,36 @@ schema.#Project
 name: "rawkode-academy-collab"
 
 // Tasks run in this directory's flake.nix dev shell (Node), pinned by
-// flake.lock. The Worker holds no secrets: sign-in is a public PKCE client of
-// id.rawkode.academy and sessions are opaque ids in KV. Data comes from the
-// federated API through the gateway service binding. Cloudflare access
-// comes from the repository-wide token.
+// flake.lock. Sign-in is a public PKCE client of id.rawkode.academy and
+// sessions are opaque ids in KV. Data comes from the federated API through the
+// gateway service binding. Cloudflare access comes from the repository-wide
+// token. The only secrets are the drafts bucket's S3 credentials, which
+// infrastructure/review-drafts creates and writes to Infisical; the deploy
+// reads them.
 
 let _t = tasks
 
+_ciInfisicalOidc: true
+
+let _infrastructure = [{allowInfrastructure: ["plan", "apply", "import", "destroy"]}]
+
+_draftsSecret: _infisicalSecret & {secretPath: "/projects/collab-rawkode-academy"}
+
+env: {
+	// cuenv withholds Infisical credentials from providers unless the project
+	// passes them explicitly. In CI the Infisical OIDC contributor sets them.
+	INFISICAL_AUTH_JWT: {
+		value: schema.#ExecSecret & {command: "printenv", args: ["INFISICAL_AUTH_JWT"]}
+		policies: _infrastructure
+	}
+	INFISICAL_MACHINE_IDENTITY_ID: {
+		value: schema.#ExecSecret & {command: "printenv", args: ["INFISICAL_MACHINE_IDENTITY_ID"]}
+		policies: _infrastructure
+	}
+}
+
 let _npm = "npm ci --workspaces=false --no-audit --no-fund >/dev/null && npm run design-system --workspaces=false >/dev/null && "
-let _sources = ["src/**", "package.json", "package-lock.json", "astro.config.mjs", "wrangler.jsonc", "tsconfig.json", "flake.nix", "flake.lock"]
+let _sources = ["src/**", "package.json", "package-lock.json", "astro.config.mjs", "wrangler.jsonc", "tsconfig.json", "flake.nix", "flake.lock", "secrets.env"]
 
 let _ds = [schema.#ModuleFiles & {paths: ["packages/design-system/**"]}]
 
@@ -56,10 +77,19 @@ tasks: {
 		inputs: list.Concat([_sources, ["test/**"], _ds])
 	}
 
+	// Uploads the drafts bucket credentials as Worker secrets with the deploy.
+	// Fails until infrastructure/review-drafts has written them to Infisical.
 	deploy: schema.#Task & {
 		command: "sh"
-		args: ["-c", _npm + "npm run check --workspaces=false && npm test --workspaces=false && npm run build --workspaces=false && npx --no-install wrangler deploy"]
+		args: ["-c", _npm + "npm run check --workspaces=false && npm test --workspaces=false && npm run build --workspaces=false && npx --no-install wrangler deploy --secrets-file secrets.env"]
 		inputs: list.Concat([_sources, ["env.cue", "test/**"], _ds])
+		labels: ["infisical"]
+		env: {
+			DRAFTS_READ_ACCESS_KEY_ID: _draftsSecret & {secretName: "DRAFTS_READ_ACCESS_KEY_ID"}
+			DRAFTS_READ_SECRET_ACCESS_KEY: _draftsSecret & {secretName: "DRAFTS_READ_SECRET_ACCESS_KEY"}
+			DRAFTS_WRITE_ACCESS_KEY_ID: _draftsSecret & {secretName: "DRAFTS_WRITE_ACCESS_KEY_ID"}
+			DRAFTS_WRITE_SECRET_ACCESS_KEY: _draftsSecret & {secretName: "DRAFTS_WRITE_SECRET_ACCESS_KEY"}
+		}
 	}
 
 }
