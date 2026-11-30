@@ -10,7 +10,7 @@ import { robotsMiddleware } from "./middleware/robots";
 // then attach cross-origin, auth, and robots headers to the remaining responses.
 // contentCacheMiddleware only marks when the page frontmatter has finished, so
 // late setContentCache() calls from child components warn.
-export const onRequest = sequence(
+const pipeline = sequence(
 	contentCacheMiddleware,
 	klusteredRedirectMiddleware,
 	legacyRoutesMiddleware,
@@ -18,3 +18,16 @@ export const onRequest = sequence(
 	authMiddleware,
 	robotsMiddleware,
 );
+
+// Wall time spent inside the app for the whole request, appended to the page's
+// own Server-Timing marks. The gap to the browser's TTFB is edge and startup.
+export const onRequest: typeof pipeline = async (context, next) => {
+	const start = performance.now();
+	const response = await pipeline(context, next);
+	try {
+		response.headers.append("Server-Timing", `app;dur=${Math.round(performance.now() - start)}`);
+	} catch {
+		// Immutable headers on redirects from fetch(); skip the mark.
+	}
+	return response;
+};
