@@ -1,4 +1,5 @@
-import { defineMiddleware, sequence } from "astro:middleware";
+import type { MiddlewareHandler } from "astro";
+import { sequence } from "astro:middleware";
 import { contentCacheMiddleware } from "./lib/live-content/cache-control";
 import { authMiddleware } from "./middleware/auth";
 import { corsMiddleware } from "./middleware/cors";
@@ -21,7 +22,7 @@ const pipeline = sequence(
 
 // Wall time spent inside the app for the whole request, appended to the page's
 // own Server-Timing marks. The gap to the browser's TTFB is edge and startup.
-export const onRequest = defineMiddleware(async (context, next) => {
+export const onRequest: MiddlewareHandler = async (context, next) => {
 	const start = performance.now();
 	const response = await pipeline(context, next);
 	if (!(response instanceof Response)) return response;
@@ -31,4 +32,4 @@ export const onRequest = defineMiddleware(async (context, next) => {
 		// Immutable headers on redirects from fetch(); skip the mark.
 	}
 	return response;
-});
+};
