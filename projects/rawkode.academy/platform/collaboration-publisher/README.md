@@ -11,9 +11,11 @@ queued row. The workflow:
    review is approved. Nothing else is ever published.
 2. **Copies it out of the private drafts bucket** (`rawkode-academy-review-drafts`)
    into `rawkode-academy-content` at
-   `studio/recordings/collaboration-reviews/<recordingId>/source.mp4`. The
-   recording id has a random suffix, because the content bucket is public.
-   Released media never depends on the drafts bucket after this.
+   `studio/recordings/collaboration-reviews/<reviewId>-v<cut>/source.mp4`.
+   Released media never depends on the drafts bucket after this. The content
+   bucket is public, so this copy (like the HLS in `videos/<videoId>/`) is
+   reachable by anyone who knows the video id; what keeps an unreleased cut
+   private is that its video id isn't published until release.
 3. **Hands it to `studio-recording-ingest`** by writing `ready.json` beside it,
    following `studio-recording-ingest/src/contracts.ts`: `videoId` is the
    review's video, `sourceEtag` the copy's ETag, `outputPrefix`

@@ -127,8 +127,8 @@ describe("publishing an approved cut", () => {
 		h.encode.recordingId = plan.recordingId;
 		await publish(h.env, h.step, h.deps, { reviewId: REVIEW, attempt: 1 });
 
-		// The approved cut (v2), not cut 1, under the ingest path, with an unguessable recording id.
-		expect(plan.recordingId).toMatch(new RegExp(`^${REVIEW}-v2-[0-9a-f]{12}$`));
+		// The approved cut (v2), not cut 1, under the ingest path, one recording per review and cut.
+		expect(plan.recordingId).toBe(`${REVIEW}-v2`);
 		const source = `studio/recordings/collaboration-reviews/${plan.recordingId}/source.mp4`;
 		expect([...h.content.objects.get(source)!.bytes.slice(0, 2)]).toEqual([7, 7]);
 		expect(h.content.objects.get(source)!.contentType).toBe("video/mp4");

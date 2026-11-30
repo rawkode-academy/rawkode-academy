@@ -97,7 +97,6 @@ const UPLOAD: StepConfig = { retries: { limit: 6, delay: "2 minutes", backoff: "
 const NOTIFY: StepConfig = { retries: { limit: 3, delay: "1 minute", backoff: "exponential" }, timeout: "1 minute" };
 
 const seconds = () => Math.floor(Date.now() / 1000);
-const randomSuffix = () => [...crypto.getRandomValues(new Uint8Array(6))].map((b) => b.toString(16).padStart(2, "0")).join("");
 export const youtubeRequestId = (plan: Pick<Plan, "reviewId" | "version">) => `review-${plan.reviewId}-v${plan.version}`;
 export const streamUrl = (env: Pick<PublishEnv, "CONTENT_ORIGIN">, videoId: string) => `${env.CONTENT_ORIGIN}/${createCanonicalStreamKey(`videos/${videoId}/`)}`;
 
@@ -141,7 +140,7 @@ export async function loadPlan(env: Pick<PublishEnv, "DB">, params: Params, deps
 		)
 			.bind(params.reviewId)
 			.first<PlanRow>();
-	let row = await read();
+	const row = await read();
 	if (!row) throw deps.fail(`No publication is queued for review ${params.reviewId}`);
 	if (row.status !== "running" || row.attempt !== params.attempt) throw deps.fail(`Attempt ${params.attempt} of ${params.reviewId} was superseded`);
 	if (row.state !== "approved" || row.approved_version !== row.version || row.sides !== 2) {
@@ -151,13 +150,8 @@ export async function loadPlan(env: Pick<PublishEnv, "DB">, params: Params, deps
 	const youtubeTitle = row.youtube_title;
 	if (!storageKey) throw deps.fail(`Cut ${row.version} of ${params.reviewId} isn't in the drafts bucket`);
 	if (!youtubeTitle) throw deps.fail(`Review ${params.reviewId} has no YouTube title`);
-	if (!row.recording_id) {
-		// Unguessable: the content bucket is public, and this path holds the source MP4.
-		const recordingId = `${params.reviewId}-v${row.version}-${randomSuffix()}`;
-		await env.DB.prepare("UPDATE review_publications SET recording_id = ?2 WHERE review_id = ?1 AND recording_id IS NULL").bind(params.reviewId, recordingId).run();
-		row = (await read())!;
-	}
-	const recordingId = row.recording_id!;
+	// One recording per review and cut, so a retry hands the ingest the same recording.
+	const recordingId = `${params.reviewId}-v${row.version}`;
 	return {
 		reviewId: params.reviewId,
 		attempt: params.attempt,
