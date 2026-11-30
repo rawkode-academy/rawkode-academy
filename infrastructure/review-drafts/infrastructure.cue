@@ -36,6 +36,13 @@ _secretsFolder: "/projects/collab-rawkode-academy"
 // open; an approved cut is copied out when it publishes.
 _draftRetentionDays: 180
 
+// Where each secret goes in Infisical.
+_draftsSecret: {
+	workspace_id: _infisicalSecret.projectId
+	env_slug:     _infisicalSecret.environment
+	folder_path:  _secretsFolder
+}
+
 _bucketResources: json.Marshal({
 	"com.cloudflare.edge.r2.bucket.\(_account)_default_\(_bucket)": "*"
 })
@@ -187,24 +194,28 @@ infrastructure: {
 
 		// R2's S3 credentials derive from an API token: the access key is its
 		// ID, and the secret key is the SHA-256 of its value.
-		for name, token in {READ: "drafts_read_token", WRITE: "drafts_write_token"} {
-			"drafts_\(name)_access_key_id": infisical_secret.#Resource & {
-				configuration: {
-					workspace_id: _infisicalSecret.projectId
-					env_slug:     _infisicalSecret.environment
-					folder_path:  _secretsFolder
-					name:         "DRAFTS_\(name)_ACCESS_KEY_ID"
-					value:        infrastructure.resources[token].outputs.id
-				}
+		drafts_read_access_key_id: infisical_secret.#Resource & {
+			configuration: _draftsSecret & {
+				name:  "DRAFTS_READ_ACCESS_KEY_ID"
+				value: infrastructure.resources.drafts_read_token.outputs.id
 			}
-			"drafts_\(name)_secret_access_key": infisical_secret.#Resource & {
-				configuration: {
-					workspace_id: _infisicalSecret.projectId
-					env_slug:     _infisicalSecret.environment
-					folder_path:  _secretsFolder
-					name:         "DRAFTS_\(name)_SECRET_ACCESS_KEY"
-					value:        schema.#Sha256 & {of: infrastructure.resources[token].outputs.value}
-				}
+		}
+		drafts_read_secret_access_key: infisical_secret.#Resource & {
+			configuration: _draftsSecret & {
+				name:  "DRAFTS_READ_SECRET_ACCESS_KEY"
+				value: schema.#Sha256 & {of: infrastructure.resources.drafts_read_token.outputs.value}
+			}
+		}
+		drafts_write_access_key_id: infisical_secret.#Resource & {
+			configuration: _draftsSecret & {
+				name:  "DRAFTS_WRITE_ACCESS_KEY_ID"
+				value: infrastructure.resources.drafts_write_token.outputs.id
+			}
+		}
+		drafts_write_secret_access_key: infisical_secret.#Resource & {
+			configuration: _draftsSecret & {
+				name:  "DRAFTS_WRITE_SECRET_ACCESS_KEY"
+				value: schema.#Sha256 & {of: infrastructure.resources.drafts_write_token.outputs.value}
 			}
 		}
 	}
