@@ -2,7 +2,12 @@
 import { env } from "cloudflare:workers";
 import { academyLayout } from "@rawkodeacademy/design-system";
 import Base from "../../layouts/Base.astro";
+import ApprovalPanel from "../../components/ApprovalPanel.vue";
+import DeliverCut from "../../components/DeliverCut.vue";
+import PublishPanel from "../../components/PublishPanel.vue";
 import ReviewPlayer from "../../components/ReviewPlayer.vue";
+import { cutLabel, selectCut } from "../../lib/cuts.ts";
+import { DraftsNotConfigured, playUrl } from "../../lib/drafts.ts";
 import { gql } from "../../lib/gateway.ts";
 import { REVIEW, type ReviewData } from "../../lib/queries.ts";
 import { scopeFor, sees } from "../../lib/scope.ts";
@@ -15,6 +20,21 @@ const layout = academyLayout({ width: "wide" });
 const { review } = await gql<ReviewData>(env, session.accessToken, REVIEW, { id: Astro.params.id }).catch(() => ({ review: null }));
 if (!review || !sees(scope, review.collaborator.organizationId)) return new Response(null, { status: 404 });
 const frozen = scope.readOnly;
+const cut = selectCut(review.versions, Astro.url.searchParams.get("cut"));
+const current = review.versions.find((v) => v.current);
+
+// A stored cut plays from a URL signed for minutes; a legacy cut from its URL.
+let source: { url: string; expiresAt: string | null } | null = null;
+let notice: string | undefined;
+if (cut?.storageKey) {
+	try {
+		source = await playUrl(env, cut.storageKey);
+	} catch (error) {
+		notice = error instanceof DraftsNotConfigured ? error.message : "This cut can't be played right now.";
+	}
+} else if (cut?.videoUrl ?? review.videoUrl) {
+	source = { url: (cut?.videoUrl ?? review.videoUrl)!, expiresAt: null };
+}
 ---
 
 <Base title={review.title} session={session}>
@@ -23,17 +43,64 @@ const frozen = scope.readOnly;
 			<p class:list={[layout.breadcrumbs, "crumbs"]}><a href="/">Collaborations</a> / {review.collaborator.name}</p>
 			<h1 class={layout.title}>{review.title}</h1>
 			<p class="meta"><span class={layout.tag}>{STATE_LABEL[review.state] ?? review.state}</span> Cut {review.draftVersion} · due {localDate(review.dueAt)}</p>
-			<ReviewPlayer
-				client:load
-				reviewId={review.id}
-				videoUrl={review.videoUrl}
-				comments={review.comments}
-				canComment={review.canComment && !frozen}
-				canSignOff={review.canSignOff && !frozen}
-				canTriage={scope.canTriage}
-				signedOffBy={review.partnerApprovedBy}
-				readOnly={frozen}
-			/>
+			{review.versions.length > 1 && (
+				<nav class="cuts" aria-label="Cuts">
+					{review.versions.map((v) => (
+						<a href={`/reviews/${review.id}?cut=${v.version}`} class:list={["cut", { selected: v.version === cut?.version, approved: v.approved }]} aria-current={v.version === cut?.version ? "page" : undefined}>{cutLabel(v)}</a>
+					))}
+				</nav>
+			)}
+			{cut && (
+				<p class="meta delivered">
+					Cut {cut.version} delivered {localDate(cut.deliveredAt)} by {cut.deliveredBy}{cut.notes && <>: {cut.notes}</>}
+				</p>
+			)}
+			{notice && <div class={layout.notice} role="alert">{notice}</div>}
+			{current && (review.approvedVersion !== null || review.state === "in_review" || review.state === "changes_requested") && (
+				<ApprovalPanel
+					client:load
+					reviewId={review.id}
+					version={review.approvedVersion ?? current.version}
+					state={review.state}
+					approvedVersion={review.approvedVersion}
+					approvals={(review.versions.find((v) => v.version === (review.approvedVersion ?? current.version)) ?? current).approvals}
+					approvalSide={review.approvalSide}
+					canApprove={review.canApprove && !frozen}
+					partnerName={review.collaborator.name}
+					readOnly={frozen}
+				/>
+			)}
+			{cut && (
+				<ReviewPlayer
+					client:load
+					reviewId={review.id}
+					version={cut.version}
+					source={source}
+					comments={cut.comments}
+					isCurrent={cut.current}
+					canComment={review.canComment && !frozen}
+					canTriage={scope.canTriage}
+					readOnly={frozen}
+				/>
+			)}
+			{(review.publication || review.approvedVersion !== null || scope.canTriage) && (
+				<PublishPanel
+					client:load
+					reviewId={review.id}
+					staff={scope.canTriage}
+					canEdit={review.canEditPublishing && !frozen}
+					youtubeTitle={review.youtubeTitle}
+					youtubeDescription={review.youtubeDescription}
+					youtubePlaylistId={review.youtubePlaylistId}
+					publication={review.publication}
+				/>
+			)}
+			{scope.canTriage && review.canDeliver && (
+				<details class="deliver">
+					<summary>Deliver cut {review.draftVersion + 1}</summary>
+					<DeliverCut client:visible reviewId={review.id} nextVersion={review.draftVersion + 1} />
+				</details>
+			)}
 		</div>
 	</div>
 </Base>
@@ -42,5 +109,13 @@ const frozen = scope.readOnly;
 	.crumbs { padding-top: 1.5rem; }
 	.crumbs a { color: var(--colors-academy-accent, #c2185b); text-decoration: none; }
 	.crumbs a:hover { text-decoration: underline; }
-	.meta { display: flex; gap: 0.75rem; align-items: center; margin: 0.5rem 0 1.5rem; font-family: var(--fonts-academy-mono); font-size: 0.8125rem; color: var(--colors-academy-text-muted); }
+	.meta { display: flex; gap: 0.75rem; align-items: center; margin: 0.5rem 0 1.5rem; font-family: var(--fonts-academy-mono); font-size: 0.8125rem; color: var(--colors-academy-text-muted); flex-wrap: wrap; }
+	.delivered { margin-top: -0.75rem; }
+	.cuts { display: flex; gap: 0.5rem; flex-wrap: wrap; margin: 0 0 1.25rem; }
+	.cut { font-family: var(--fonts-academy-mono); font-size: 0.8125rem; padding: 0.375rem 0.75rem; border: 1px solid var(--colors-academy-border); border-radius: var(--radii-academy-s); color: var(--colors-academy-text); text-decoration: none; background: var(--colors-academy-panel); }
+	.cut:hover { border-color: var(--colors-academy-accent); }
+	.cut.selected { border-color: var(--colors-academy-accent); color: var(--colors-academy-accent); font-weight: 700; }
+	.cut.approved { border-style: double; border-width: 3px; }
+	.deliver { margin: 2rem 0 3rem; font-family: var(--fonts-academy-text); }
+	.deliver summary { cursor: pointer; font-weight: 700; color: var(--colors-academy-accent); }
 </style>

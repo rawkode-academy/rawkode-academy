@@ -2,6 +2,7 @@
 import { env } from "cloudflare:workers";
 import { academyLayout, button } from "@rawkodeacademy/design-system";
 import Base from "../layouts/Base.astro";
+import DeliverCut from "../components/DeliverCut.vue";
 import { GatewayError, gql } from "../lib/gateway.ts";
 import { DASHBOARD, type DashboardData } from "../lib/queries.ts";
 import { scopeFor, sees } from "../lib/scope.ts";
@@ -55,7 +56,7 @@ const siteVideo = videoLinks(data?.allCourses);
 								<li class="row">
 									<div>
 										<a class="title" href={`/reviews/${r.id}`}>{r.title}</a>
-										<p class="meta">Cut {r.draftVersion} · due {localDate(r.dueAt)}</p>
+										<p class="meta">Cut {r.draftVersion} · due {localDate(r.dueAt)}{r.canApprove && " · waiting for your approval"}</p>
 									</div>
 									<span class={layout.tag}>{STATE_LABEL[r.state] ?? r.state}</span>
 									<a class={button({ variant: r.state === "in_review" ? "solid" : "outline", size: "sm" })} href={`/reviews/${r.id}`}>{r.state === "in_review" ? "Review draft" : "Open"}</a>
@@ -83,18 +84,10 @@ const siteVideo = videoLinks(data?.allCourses);
 							</ul>
 						</>
 					)}
-					{scope.canTriage && (
+					{scope.canTriage && !scope.readOnly && (
 						<details class="open">
 							<summary class={button({ variant: "outline", size: "sm" })}>Open a draft review</summary>
-							<form method="post" action="/api/open-review" class="form">
-								<input type="hidden" name="collaboratorId" value={c.id} />
-								<input type="hidden" name="organizationId" value={c.organizationId} />
-								<label>Video id<input name="videoId" required maxlength="64" list={`v-${c.id}`} /></label>
-								<datalist id={`v-${c.id}`}>{c.videos.map((v) => <option value={v.id}>{v.title}</option>)}</datalist>
-								<label>Title<input name="title" required maxlength="200" /></label>
-								<label>Video URL<input name="videoUrl" type="url" placeholder="https://content.rawkode.academy/videos/…/stream.m3u8" /></label>
-								<button class={button({ variant: "solid", size: "sm" })}>Open review</button>
-							</form>
+							<DeliverCut client:visible collaboratorId={c.id} organizationId={c.organizationId!} videos={c.videos.map((v) => ({ id: v.id, title: v.title }))} />
 						</details>
 					)}
 				</section>

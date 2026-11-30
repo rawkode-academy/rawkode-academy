@@ -67,3 +67,25 @@ test("a course-only video links to its lesson and any other video to its watch p
 	assert.equal(link({ id: "v2", slug: "relaunching" }), "https://rawkode.academy/watch/relaunching");
 	assert.equal(videoLinks(undefined)({ id: "v1", slug: "s" }), "https://rawkode.academy/watch/s");
 });
+
+test("a review page shows the cut asked for, else the current one", async () => {
+	const { cutLabel, selectCut } = await import("../src/lib/cuts.ts");
+	const cuts = [
+		{ version: 1, current: false, approved: false, openComments: 2 },
+		{ version: 2, current: true, approved: true, openComments: 0 },
+	];
+	assert.equal(selectCut(cuts, "1")?.version, 1);
+	assert.equal(selectCut(cuts, null)?.version, 2);
+	assert.equal(selectCut(cuts, "9")?.version, 2);
+	assert.equal(selectCut(cuts, "x")?.version, 2);
+	assert.equal(selectCut([], null), undefined);
+	assert.equal(cutLabel(cuts[0]), "Cut 1 · 2 open");
+	assert.equal(cutLabel(cuts[1]), "Cut 2 · current · approved · 0 open");
+});
+
+test("the player renews a signed URL a minute before it lapses, never in a tight loop", async () => {
+	const { refreshDelay } = await import("../src/lib/client.ts");
+	const now = Date.parse("2026-11-30T12:00:00Z");
+	assert.equal(refreshDelay("2026-11-30T12:05:00Z", now), 240_000);
+	assert.equal(refreshDelay("2026-11-30T12:00:30Z", now), 5_000);
+});
