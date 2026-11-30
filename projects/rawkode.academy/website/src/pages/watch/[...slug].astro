@@ -61,7 +61,15 @@ const watch = academyWatch();
 const { slug } = Astro.params;
 
 // Videos include scheduled (future-dated) entries: upcoming streams have pages.
+// Server-Timing marks (cumulative ms since the frontmatter started) show which
+// lookup a cold render waits on. Workers' clock only advances on I/O, which is
+// the cost being measured.
+const timingStart = Date.now();
+const timingMarks: string[] = [];
+const markTiming = (name: string) =>
+	timingMarks.push(`${name};dur=${Date.now() - timingStart}`);
 const videos = await getCollection("videos");
+markTiming("videos");
 let video: (typeof videos)[0] | undefined = videos.find(
 	(v) => v.data.slug === slug,
 );
@@ -113,6 +121,7 @@ const relatedReadingPromise = prefetch(
 // body renders the description document (marked-equivalent profile).
 const processedDescription = video.data.description.replace(/\\n/g, "\n");
 const { html: renderedDescriptionHtml } = await renderedDescriptionPromise;
+markTiming("description");
 
 type Chapter = { startTime: number; title: string };
 let clips: VideoClip[] = [];
@@ -148,6 +157,7 @@ const formatLabel = (value?: string | null) => {
 // Resolve referenced show and technologies
 // The show block is optional too.
 const showEntry = (await showPromise) ?? null;
+markTiming("show");
 
 const RELATED_VIDEO_LIMIT = 6;
 const now = new Date();
@@ -220,6 +230,7 @@ if (showRelatedVideos.length === 0) {
 // The cast is optional: a people lookup failure renders no cast.
 // Casting credits decide who was on this video (looked up in parallel, above).
 const [hostEntries, coHostEntries, guestEntries] = await castPromise;
+markTiming("cast");
 
 const collaborators = video.data.collaborators ?? [];
 
@@ -246,6 +257,7 @@ const embedUrl =
 		: undefined;
 
 const [allArticles, allCourses, allLearningPaths] = await relatedReadingPromise;
+markTiming("related");
 const videoTechSet = new Set(normalizedTechIds);
 type RelatedReadingItem = {
 	kind: "Article" | "Course" | "Learning path";
@@ -333,6 +345,9 @@ if (shouldMountLiveGate) {
 		collections: ["videos", "articles", "courses", "learningPaths"],
 	});
 }
+
+markTiming("cache");
+Astro.response.headers.set("Server-Timing", timingMarks.join(", "));
 
 const seoTitle = episodePageTitle(video.data.title, showEntry?.data.name);
 
