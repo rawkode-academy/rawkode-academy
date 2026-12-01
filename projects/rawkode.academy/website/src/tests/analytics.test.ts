@@ -151,15 +151,13 @@ describe("getAnonDistinctIdFromCookies", () => {
 
 	it("prefers the first-party id used by browser CloudEvents", () => {
 		expect(
-			getAnonDistinctIdFromCookies(
-				withCookie("rk_aid=first-party; posthog_distinct_id=ph-1"),
-			),
-		).toBe("first-party");
-	});
-
-	it("falls back to the first-party id when PostHog is blocked", () => {
-		expect(
 			getAnonDistinctIdFromCookies(withCookie("session_id=s1; rk_aid=aid-1")),
 		).toBe("aid-1");
+	});
+
+	it("ignores the retired PostHog cookie", () => {
+		expect(
+			getAnonDistinctIdFromCookies(withCookie("posthog_distinct_id=ph-1")),
+		).toBeUndefined();
 	});
 });

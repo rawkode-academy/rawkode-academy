@@ -1,6 +1,7 @@
 ---
 // First-party page views, Core Web Vitals, clicks, page leave and uncaught
-// exceptions, sent to Basin via /api/e.
+// exceptions, sent to Basin via /api/e. Also writes the campaign attribution
+// cookies the server reads.
 ---
 
 <script>
@@ -10,8 +11,10 @@
 		installExceptionTracking,
 		installPageLeaveTracking,
 	} from "@/lib/analytics/interactions";
+	import { persistAttributionCookies } from "@/lib/analytics/attribution-cookies";
 	import { track } from "@/lib/analytics/track";
 
+	persistAttributionCookies();
 	installExceptionTracking();
 
 	track("page_view", { title: document.title });

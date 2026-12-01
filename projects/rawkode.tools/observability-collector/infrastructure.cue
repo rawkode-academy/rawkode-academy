@@ -175,7 +175,7 @@ infrastructure: {
 			}
 		}
 
-		// Used by the website's /internal/analytics and by reconcile.
+		// Used by the website's /internal/analytics.
 		sql_read_token: account_token.#Resource & {
 			configuration: {
 				account_id: _account

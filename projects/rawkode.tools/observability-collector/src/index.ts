@@ -19,8 +19,6 @@ export interface EventsStream {
 
 export interface Env {
 	DATA_BUFFER: DurableObjectNamespace<DataBuffer>;
-	POSTHOG_PROJECT_TOKEN: SecretsStoreSecret;
-	POSTHOG_HOST: string;
 	/** Basin stream `analytics_events`; absent until the wrangler.jsonc binding is set. */
 	EVENTS?: EventsStream;
 }
@@ -31,7 +29,7 @@ export interface TrackEventResult {
 }
 
 export interface TrackEventOptions {
-	/** Fields from event.data to promote to PostHog properties */
+	/** Fields from event.data to promote to attributes */
 	attributes?: string[];
 }
 
@@ -44,7 +42,7 @@ export interface ExceptionData {
 	timestamp: string;
 }
 
-export class PostHogCollector extends WorkerEntrypoint<Env> {
+export class Collector extends WorkerEntrypoint<Env> {
 	async fetch(request: Request): Promise<Response> {
 		const url = new URL(request.url);
 
@@ -254,7 +252,7 @@ export class PostHogCollector extends WorkerEntrypoint<Env> {
 export type { CloudEvent } from "./cloudevents";
 export { DataBuffer } from "./durable-objects/data-buffer";
 
-export default class extends PostHogCollector {
+export default class extends Collector {
 	async tail(events: TraceItem[]): Promise<void> {
 		const id = this.env.DATA_BUFFER.idFromName("buffer-tail");
 		const buffer = this.env.DATA_BUFFER.get(id);

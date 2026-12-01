@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { Accordion } from "@ark-ui/vue/accordion";
 import { ref } from "vue";
-import { capture } from "@/lib/analytics/track";
+import { track } from "@/lib/analytics/track";
 
 interface AccordionItem {
 	id: string;
@@ -17,7 +17,7 @@ const handleValueChange = (details: { value: string[] }) => {
 	value.value = details.value;
 	for (const id of new Set([...previous, ...details.value])) {
 		if (previous.has(id) === details.value.includes(id)) continue;
-		capture("accordion_toggled", {
+		track("accordion_toggled", {
 			item_id: id,
 			action: details.value.includes(id) ? "expanded" : "collapsed",
 		});

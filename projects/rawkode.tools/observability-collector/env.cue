@@ -107,19 +107,6 @@ tasks: {
 		env: BASIN_CATALOG_TOKEN: _basinSecret & {secretName: "BASIN_CATALOG_TOKEN"}
 	}
 
-	reconcile: schema.#Task & {
-		hermetic: false
-		command:  "bun"
-		args: ["basin/reconcile.ts"]
-		env: {
-			BASIN_SQL_TOKEN: _basinSecret & {secretName: "BASIN_SQL_TOKEN"}
-			POSTHOG_PROJECT_ID: "12084"
-			POSTHOG_PERSONAL_API_KEY: schema.#OnePasswordRef & {
-				ref: "op://sa.rawkode.academy/posthog/personal-api-key"
-			}
-		}
-	}
-
 	typegen: schema.#Task & {
 		hermetic: false
 		command:  "bun"

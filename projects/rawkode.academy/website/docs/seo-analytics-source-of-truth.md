@@ -1,5 +1,7 @@
 # SEO Analytics Source of Truth
 
+> **Historical (December 2026):** PostHog is retired. The site no longer loads it and the collector no longer sends to it. Product analytics live in Cloudflare Basin; see `projects/rawkode.tools/observability-collector/basin/README.md`. This document describes the PostHog setup and is kept for its history.
+
 This document defines the canonical pageview event and property mapping for SEO reporting in Rawkode Academy PostHog project `12084`.
 
 ## Canonical Event

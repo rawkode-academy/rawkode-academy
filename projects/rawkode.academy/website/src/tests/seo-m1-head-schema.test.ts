@@ -184,7 +184,6 @@ async function getCompiledComponents() {
 		"@/lib/open-graph": openGraphLib,
 		"@/lib/site": siteLib,
 		"../analytics/index.astro": { default: emptyComponent },
-		"../posthog/index.astro": { default: emptyComponent },
 		"../grafana/index.astro": { default: emptyComponent },
 		"../theme/ThemeScript.astro": { default: emptyComponent },
 		"./opengraph.astro": { default: Opengraph },

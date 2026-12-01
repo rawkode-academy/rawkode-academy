@@ -1,5 +1,7 @@
 # SEO KPI Dashboard And Alert Guardrails Runbook
 
+> **Historical (December 2026):** PostHog is retired. The site no longer loads it and the collector no longer sends to it. Product analytics live in Cloudflare Basin; see `projects/rawkode.tools/observability-collector/basin/README.md`. This document describes the PostHog setup and is kept for its history.
+
 Last updated: 2026-03-26 (UTC)
 PostHog project: `12084` (Rawkode Academy)
 

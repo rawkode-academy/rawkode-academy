@@ -251,7 +251,6 @@ These remain within the original 143-entry review set but are **not active-route
 | `newsletter/NewsletterWidget.vue` | Covered |
 | `organizations/ContactFallback.astro` | Covered |
 | `organizations/PartnershipApplicationForm.vue` | Covered |
-| `posthog/index.astro` | Covered |
 | `read/ArticleByline.astro` | Covered |
 | `read/ArticleHeader.astro` | Covered |
 | `read/ArticleTOC.astro` | Covered |

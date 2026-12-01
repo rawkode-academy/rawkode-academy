@@ -1,5 +1,5 @@
 import { getSessionCampaignAttribution } from "@/lib/analytics/attribution";
-import { capture } from "@/lib/analytics/track";
+import { track } from "@/lib/analytics/track";
 
 export const GROWTH_EVENTS = {
 	ACTIVATED_USER: "activated_user",
@@ -26,7 +26,7 @@ export function captureGrowthClientEvent(
 	properties?: Record<string, unknown>,
 ): void {
 	try {
-		capture(event, {
+		track(event, {
 			...getSessionCampaignAttribution(),
 			...properties,
 		});

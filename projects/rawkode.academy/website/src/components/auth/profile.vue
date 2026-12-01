@@ -16,7 +16,6 @@ const signOut = async () => {
 	try {
 		await actions.auth.signOut();
 		resetIdentity();
-		if ((window as any).posthog?.reset) (window as any).posthog.reset();
 		window.location.href = "/";
 	} catch (error) {
 		logger.error("Failed to sign out", error);
