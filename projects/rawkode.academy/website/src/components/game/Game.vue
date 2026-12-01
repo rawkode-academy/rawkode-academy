@@ -95,7 +95,7 @@
 import { academyGame } from "@rawkodeacademy/design-system";
 const gameTheme = academyGame();
 import { ref, onMounted } from "vue";
-import { capture } from "@/lib/analytics/track";
+import { track } from "@/lib/analytics/track";
 import type { EnemyData, Insult, Comeback } from "@/game/data/types";
 import {
 	insults as allInsults,
@@ -120,7 +120,7 @@ import {
 } from "@/lib/game-api";
 
 // Track analytics events client-side
-const trackEvent = capture;
+const trackEvent = track;
 
 type GameState =
 	| "menu"

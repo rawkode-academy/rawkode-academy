@@ -9,7 +9,6 @@ import {
 import {
 	DeliveryQueue,
 	eventBufferName,
-	cloudEventInsertId,
 } from "../src/delivery-queue";
 
 class Storage {
@@ -74,12 +73,12 @@ afterEach(() => {
 
 describe("durable destination delivery", () => {
 	test("acceptance persists every destination and alarm", async () => {
-		await storage.queue().enqueue({ id: "one" }, ["basin", "posthog"]);
+		await storage.queue().enqueue({ id: "one" }, ["basin", "grafana"]);
 		expect((await storage.list({ prefix: "delivery/pending/" })).size).toBe(2);
 		expect(storage.alarm).toBe(now + 30_000);
 	});
-	test("failed Basin survives restart without replaying acknowledged PostHog", async () => {
-		await storage.queue().enqueue({ id: "one" }, ["basin", "posthog"]);
+	test("failed Basin survives restart without replaying acknowledged Grafana", async () => {
+		await storage.queue().enqueue({ id: "one" }, ["basin", "grafana"]);
 		await storage.queue().drain(async (destination) => {
 			if (destination === "basin") throw new Error("outage");
 		});
@@ -88,7 +87,7 @@ describe("durable destination delivery", () => {
 			delivered: 0,
 			retried: 1,
 		});
-		expect((await storage.queue().status()).posthog).toMatchObject({
+		expect((await storage.queue().status()).grafana).toMatchObject({
 			pending: 0,
 			delivered: 1,
 		});
@@ -175,17 +174,35 @@ describe("durable destination delivery", () => {
 		).rejects.toThrow("storage unavailable");
 		expect(storage.values.size).toBe(0);
 	});
-	test("PostHog outage cannot block Basin or Grafana", async () => {
-		await storage
-			.queue()
-			.enqueue({ id: "one" }, ["basin", "posthog", "grafana"]);
+	test("Grafana outage cannot block Basin", async () => {
+		await storage.queue().enqueue({ id: "one" }, ["basin", "grafana"]);
 		await storage.queue().drain(async (destination) => {
-			if (destination === "posthog") throw new Error("outage");
+			if (destination === "grafana") throw new Error("outage");
 		});
 		const status = await storage.queue().status();
 		expect(status.basin.delivered).toBe(1);
-		expect(status.grafana.delivered).toBe(1);
-		expect(status.posthog.pending).toBe(1);
+		expect(status.grafana.pending).toBe(1);
+	});
+	test("retiring a destination drops its backlog once and leaves others", async () => {
+		await storage.queue().enqueue({ id: "one" }, ["basin"]);
+		for (const [state, key] of [
+			["pending", "0000000000000001/a"],
+			["failed", "0000000000000002/b"],
+		])
+			await storage.put(`delivery/${state}/posthog/${key}`, { payload: {} });
+		await storage.put("delivery/stats/posthog", { pending: 1 });
+		await storage.queue().retire("posthog");
+		expect(await storage.list({ prefix: "delivery/pending/posthog/" })).toEqual(
+			new Map(),
+		);
+		expect(await storage.list({ prefix: "delivery/failed/posthog/" })).toEqual(
+			new Map(),
+		);
+		expect(storage.values.has("delivery/stats/posthog")).toBe(false);
+		expect((await storage.list({ prefix: "delivery/pending/basin/" })).size).toBe(1);
+		await storage.put("delivery/pending/posthog/0000000000000003/c", {});
+		await storage.queue().retire("posthog");
+		expect(storage.values.has("delivery/pending/posthog/0000000000000003/c")).toBe(true);
 	});
 	test("source and id select the same bounded shard", () => {
 		expect(eventBufferName("website", "id")).toBe(
@@ -199,13 +216,4 @@ describe("durable destination delivery", () => {
 			).size,
 		).toBe(16);
 	});
-});
-
-test("PostHog insert IDs preserve source/id boundaries", () => {
-	expect(cloudEventInsertId("a:b", "c")).not.toBe(
-		cloudEventInsertId("a", "b:c"),
-	);
-	expect(cloudEventInsertId("website", "event-1")).toBe(
-		cloudEventInsertId("website", "event-1"),
-	);
 });

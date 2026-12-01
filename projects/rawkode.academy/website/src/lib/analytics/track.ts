@@ -1,7 +1,5 @@
 // First-party analytics: batches browser events to /api/e, which forwards them
 // to the Basin `analytics_events` stream through the observability collector.
-//
-// During the PostHog dual-run, call `capture()` so each event reaches both.
 
 const ENDPOINT = "/api/e";
 const ANON_COOKIE = "rk_aid";
@@ -25,10 +23,6 @@ export interface TrackedEvent {
 	referrer?: string;
 	properties?: Record<string, unknown>;
 }
-
-type PostHogLike = {
-	capture?: (event: string, properties?: Record<string, unknown>) => void;
-};
 
 let queue: TrackedEvent[] = [];
 let timer: ReturnType<typeof setTimeout> | undefined;
@@ -217,23 +211,6 @@ export function track(
 	} catch {
 		// Ignore tracking errors on the client.
 	}
-}
-
-/** Send to PostHog and Basin. Drop the PostHog call at cutover. */
-export function capture(
-	event: string,
-	properties?: Record<string, unknown>,
-): void {
-	if (typeof window === "undefined" || trackingDisabled()) return;
-	try {
-		(window as Window & { posthog?: PostHogLike }).posthog?.capture?.(
-			event,
-			properties,
-		);
-	} catch {
-		// Ignore tracking errors on the client.
-	}
-	track(event, properties);
 }
 
 /** Start a fresh first-party identity after a successful sign-out. */

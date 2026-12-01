@@ -9,18 +9,14 @@ import {
 import { SITE_DESCRIPTION } from "@/lib/site";
 import type { OpenGraphProps } from "@/types/opengraph";
 import Analytics from "../analytics/index.astro";
-import PostHog from "../posthog/index.astro";
 import Grafana from "../grafana/index.astro";
 import Opengraph from "./opengraph.astro";
 import SearchActionJsonLd from "./search-action-jsonld.astro";
 import OrganizationJsonLd from "./organization-jsonld.astro";
 import ThemeScript from "../theme/ThemeScript.astro";
 
-interface Props extends OpenGraphProps {
-	userId?: string | undefined;
-}
+interface Props extends OpenGraphProps {}
 
-const { userId } = Astro.props;
 const normalizedTitle = formatPageTitle(Astro.props.title);
 const metaDescription = clampDescription(
 	Astro.props.description?.trim() ? Astro.props.description : SITE_DESCRIPTION,
@@ -127,8 +123,7 @@ const canonicalURL = resolveCanonicalUrl(
 		href="/opensearch.xml"
 	/>
 
-	<!-- PostHog analytics (loaded lazily, respects DNT) -->
-	<PostHog userId={userId} />
+	<!-- First-party analytics (respects DNT) -->
 	<Analytics />
 
 	<!-- Grafana Faro observability (loaded lazily, skips localhost) -->

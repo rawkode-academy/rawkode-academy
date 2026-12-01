@@ -1,5 +1,7 @@
 # Growth Funnel Dashboard Plan
 
+> **Historical (December 2026):** PostHog is retired. The site no longer loads it and the collector no longer sends to it. Product analytics live in Cloudflare Basin; see `projects/rawkode.tools/observability-collector/basin/README.md`. This document describes the PostHog setup and is kept for its history.
+
 This PR defines the first practical `activated_user` event for the website analytics layer and prepares the first PostHog dashboard around it.
 
 For visitor baselines, use `page_view` as the canonical website traffic event.

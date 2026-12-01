@@ -22,8 +22,8 @@ export type AnalyticsAttribution = {
 /**
  * Attempt to extract an anonymous distinct id from cookies.
  * Prefers the first-party `rk_aid` cookie, matching browser CloudEvents.
- * The PostHog cookie and generic session cookie are transitional fallbacks
- * for requests from browsers that have not created a first-party identity yet.
+ * The generic session cookie is a transitional fallback for requests from
+ * browsers that have not created a first-party identity yet.
  */
 export function getAnonDistinctIdFromCookies(req: Request): string | undefined {
 	const cookieHeader = req.headers.get("cookie");
@@ -35,15 +35,6 @@ export function getAnonDistinctIdFromCookies(req: Request): string | undefined {
 			return decodeURIComponent(aidMatch[1]);
 		} catch {
 			return aidMatch[1];
-		}
-	}
-
-	const phMatch = cookieHeader.match(/(?:^|;\s*)posthog_distinct_id=([^;]+)/);
-	if (phMatch?.[1]) {
-		try {
-			return decodeURIComponent(phMatch[1]);
-		} catch {
-			return phMatch[1];
 		}
 	}
 
@@ -109,7 +100,7 @@ function parseAttributionCookie(raw?: string): AttributionSnapshot | undefined {
 
 /**
  * Read the `rk_first_touch` and `rk_last_touch` cookies written by the
- * client-side PostHog component. Use these to attach campaign attribution to
+ * client-side analytics component. Use these to attach campaign attribution to
  * server-emitted funnel events without requiring every CTA call site to pass
  * it explicitly.
  */
@@ -294,7 +285,7 @@ export async function captureServerEvent(
 		},
 	);
 
-	// Determine which attributes to promote to PostHog properties
+	// Determine which attributes to promote to event attributes
 	const attributesToPromote = [
 		"distinct_id",
 		"video_id",

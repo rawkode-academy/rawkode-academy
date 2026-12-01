@@ -1,5 +1,7 @@
 # Wave 2 High-Intent Discovery Backlog (March 26, 2026)
 
+> **Historical (December 2026):** PostHog is retired. The site no longer loads it and the collector no longer sends to it. Product analytics live in Cloudflare Basin; see `projects/rawkode.tools/observability-collector/basin/README.md`. This document describes the PostHog setup and is kept for its history.
+
 > **Historical note:** content now lives in D1 platform services behind the API gateway and the website reads it through `src/lib/live-content` (see `docs/live-content.md`). References below to `content/**` files and `src/content.config.ts` describe the file-based sources at the time of this audit.
 
 ## Scope

@@ -1,7 +1,6 @@
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-	capture,
 	flush,
 	resetForTests,
 	resetIdentity,
@@ -54,7 +53,6 @@ describe("track()", () => {
 	afterEach(() => {
 		vi.useRealTimers();
 		vi.unstubAllGlobals();
-		delete (window as unknown as { posthog?: unknown }).posthog;
 	});
 
 	it("batches events and posts them to /api/e", () => {
@@ -159,7 +157,7 @@ describe("track()", () => {
 		}
 	});
 
-	it("respects Do Not Track, as posthog-js is configured to", () => {
+	it("respects Do Not Track", () => {
 		Object.defineProperty(navigator, "doNotTrack", {
 			value: "1",
 			configurable: true,
@@ -167,19 +165,6 @@ describe("track()", () => {
 		track("page_view");
 		flush();
 		expect(fetchMock).not.toHaveBeenCalled();
-	});
-
-	it("capture() sends to PostHog and Basin", () => {
-		const posthog = { capture: vi.fn() };
-		(window as unknown as { posthog?: unknown }).posthog = posthog;
-
-		capture("cta_clicked", { cta: "book" });
-		flush();
-
-		expect(posthog.capture).toHaveBeenCalledWith("cta_clicked", {
-			cta: "book",
-		});
-		expect(sentBatches(fetchMock)[0]?.events[0]?.event).toBe("cta_clicked");
 	});
 
 	it("retries retryable responses with the original event ID", async () => {
@@ -203,12 +188,6 @@ describe("track()", () => {
 		track("page_view");
 		flush();
 		expect(sentBatches(fetchMock)[1]?.events[0]?.anonymous_id).not.toBe(old);
-	});
-
-	it("capture() still reaches Basin when PostHog is blocked", () => {
-		capture("cta_clicked");
-		flush();
-		expect(fetchMock).toHaveBeenCalledTimes(1);
 	});
 });
 

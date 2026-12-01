@@ -280,7 +280,6 @@ All 143 components below remain outside the deletion scope. The right column giv
 | `newsletter/NewsletterWidget.vue` | `src/pages/learning-paths/[slug].astro` |
 | `organizations/ContactFallback.astro` | `src/pages/organizations/index.astro` |
 | `organizations/PartnershipApplicationForm.vue` | `src/pages/organizations/partnerships/index.astro` |
-| `posthog/index.astro` | `src/pages/shows/[showId]/[...slug].astro` |
 | `read/ArticleByline.astro` | `src/pages/learning-paths/[slug].astro` |
 | `read/ArticleHeader.astro` | `src/pages/adrs/[...slug].astro` |
 | `read/ArticleTOC.astro` | `src/pages/read/[...slug].astro` |
