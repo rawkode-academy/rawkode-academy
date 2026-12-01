@@ -40,8 +40,8 @@ test("cuts are keyed by review and version, and ids stay plain", () => {
 	assert.equal(draftKey("datum-iu28tk3y7hmtdt4qzomt4fy9", 1), "reviews/datum-iu28tk3y7hmtdt4qzomt4fy9/v1.mp4");
 	assert.throws(() => draftKey("../etc", 1));
 	assert.throws(() => draftKey("datum-x", 0));
-	assert.equal(reviewIdFor("datum", "iu28tk3y7hmtdt4qzomt4fy9"), "datum-iu28tk3y7hmtdt4qzomt4fy9");
-	assert.throws(() => reviewIdFor("datum", "a/b"));
+	assert.equal(reviewIdFor("iu28tk3y7hmtdt4qzomt4fy9"), "iu28tk3y7hmtdt4qzomt4fy9");
+	assert.throws(() => reviewIdFor("a/b"));
 });
 
 test("playback URLs are read-only, for one object in the private bucket, and lapse in five minutes", async () => {

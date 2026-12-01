@@ -33,7 +33,7 @@ const CUTS = `query ($id: ID!) { review(id: $id) { draftVersion state approvedVe
 		comments { open carried comment { body draftVersion resolvedInVersion } } }
 	publication { version status attempt youtubeId error } } }`;
 
-const ID = "datum-ep06";
+const ID = "ep06";
 const newReview = {
 	collaboratorId: "datum",
 	organizationId: "datum",
@@ -91,11 +91,25 @@ describe("cuts", () => {
 		expect(await fails(staff, DELIVER, { input: { ...cut(1), storageKey: "reviews/other/v1.mp4", newReview } })).toBe(`The cut must be stored at reviews/${ID}/v1.mp4`);
 		expect(await fails(staff, DELIVER, { input: cut(1) })).toBe("Review not found: give newReview to open it");
 		expect(await fails(staff, DELIVER, { input: { ...cut(2), newReview } })).toBe("A new review starts at cut 1");
-		expect(await fails(staff, DELIVER, { input: { ...cut(1), newReview: { ...newReview, videoId: "ep07" } } })).toBe("A review for that video is datum-ep07");
+		expect(await fails(staff, DELIVER, { input: { ...cut(1), newReview: { ...newReview, videoId: "ep07" } } })).toBe("A new review's id is its video id: ep07");
 		expect(await fails(staff, DELIVER, { input: { ...cut(1, { reviewId: "../x", storageKey: "reviews/../x/v1.mp4" }), newReview } })).toBe("reviewId may only contain letters, digits and dashes");
 		const opened = (await ok(staff, DELIVER, { input: { ...cut(1, { notes: "First cut" }), newReview } })).deliverReviewCut;
 		expect(opened).toEqual({ id: ID, draftVersion: 1, state: "in_review", videoUrl: null });
 		expect(await fails(staff, DELIVER, { input: { ...cut(1), newReview } })).toBe("This review is on cut 1; the next cut is 2");
+	});
+
+	it("keeps one review per video, including reviews keyed <collaborator>-<video>", async () => {
+		const legacy = "datum-ep08";
+		await exec(db.DB, `INSERT INTO reviews (id, collaborator_id, organization_id, video_id, title, video_url, state, draft_version, due_at, created_at)
+			VALUES ('${legacy}', 'datum', 'datum', 'ep08', 'Older review', 'https://content.rawkode.academy/videos/ep08/stream.m3u8', 'in_review', 1, 0, 0)`);
+		const fresh = { ...newReview, videoId: "ep08" };
+		expect(await fails(staff, DELIVER, { input: { ...cut(1, { reviewId: "ep08", storageKey: "reviews/ep08/v1.mp4" }), newReview: fresh } })).toBe(
+			`A review for that video already exists: ${legacy}`,
+		);
+		const byUrl = { collaboratorId: "datum", organizationId: "datum", videoId: "ep08", title: "Cut 2", videoUrl: "https://content.rawkode.academy/videos/ep08/stream.m3u8" };
+		const open = `mutation ($input: OpenReviewInput!) { openReview(input: $input) { id draftVersion } }`;
+		expect((await ok(staff, open, { input: byUrl })).openReview).toEqual({ id: legacy, draftVersion: 2 });
+		expect(await fails(staff, open, { input: { ...byUrl, collaboratorId: "acme" } })).toBe(`A review for that video already exists: ${legacy}`);
 	});
 
 	it("shows the partner's members their review and cut, with the YouTube text", async () => {
@@ -193,7 +207,7 @@ describe("approval", () => {
 	});
 
 	it("needs the YouTube text before staff approve a stored cut", async () => {
-		const id = "datum-ep07";
+		const id = "ep07";
 		const fresh = { ...newReview, videoId: "ep07", youtubeTitle: undefined, youtubeDescription: undefined };
 		await ok(staff, DELIVER, { input: { ...cut(1, { reviewId: id, storageKey: `reviews/${id}/v1.mp4` }), newReview: fresh } });
 		expect(await fails(staff, APPROVE, { id, v: 1 })).toMatch(/^Fill in the YouTube title/);
@@ -218,9 +232,9 @@ describe("approval", () => {
 	it("doesn't publish a cut opened by URL, or the same video twice", async () => {
 		const legacy = { collaboratorId: "datum", organizationId: "datum", videoId: "ep09", title: "Legacy", videoUrl: "https://content.rawkode.academy/videos/ep09/stream.m3u8" };
 		await ok(staff, `mutation ($input: OpenReviewInput!) { openReview(input: $input) { id } }`, { input: legacy });
-		await ok(staff, APPROVE, { id: "datum-ep09", v: 1 });
-		expect((await ok(owner, APPROVE, { id: "datum-ep09", v: 1 })).approveReviewCut.state).toBe("approved");
-		expect((await ok(staff, CUTS, { id: "datum-ep09" })).review.publication).toBeNull();
+		await ok(staff, APPROVE, { id: "ep09", v: 1 });
+		expect((await ok(owner, APPROVE, { id: "ep09", v: 1 })).approveReviewCut.state).toBe("approved");
+		expect((await ok(staff, CUTS, { id: "ep09" })).review.publication).toBeNull();
 
 		// Another collaborator's review of an already published video can't approve.
 		const other = "acme-ep06";

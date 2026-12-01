@@ -70,7 +70,7 @@ const deliver = async () => {
 	try {
 		const target = await postJson<{ reviewId: string; version: number; url: string; headers: Record<string, string> }>(
 			"/api/cuts/upload",
-			props.reviewId ? { reviewId: props.reviewId } : { collaboratorId: props.collaboratorId, videoId: videoId.value.trim() },
+			props.reviewId ? { reviewId: props.reviewId } : { videoId: videoId.value.trim() },
 		);
 		const durationMs = await duration(file.value);
 		await put(target.url, target.headers, file.value);

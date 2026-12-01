@@ -93,6 +93,10 @@ export const getSchema = (env: { DB: D1Database }): GraphQLSchema => {
 	};
 	const loadReview = async (id: string) =>
 		db.select().from(s.reviewsTable).where(eq(s.reviewsTable.id, id)).get();
+	// A video has one review. New reviews are keyed by the video id; reviews
+	// opened before that are keyed <collaborator>-<video>, so look up by video.
+	const reviewOfVideo = async (videoId: string) =>
+		db.select().from(s.reviewsTable).where(eq(s.reviewsTable.videoId, videoId)).get();
 	const visibleReview = async (context: Partial<Caller>, id: string) => {
 		const caller = requireCaller(context);
 		const review = await loadReview(id);
@@ -467,9 +471,13 @@ export const getSchema = (env: { DB: D1Database }): GraphQLSchema => {
 					} catch {
 						throw new GraphQLError("The video URL must be https");
 					}
-					const id = `${input.collaboratorId}-${input.videoId}`;
+					guard(() => assertSafeId("videoId", input.videoId));
 					const dueAt = parseDue(input.dueAt);
-					const existing = await loadReview(id);
+					const existing = await reviewOfVideo(input.videoId);
+					if (existing && existing.collaboratorId !== String(input.collaboratorId)) {
+						throw invalid(`A review for that video already exists: ${existing.id}`);
+					}
+					const id = existing?.id ?? input.videoId;
 					if (existing && !canDeliver(caller, existing)) throw invalid("This review is closed");
 					const version = existing ? existing.draftVersion + 1 : 1;
 					const now = new Date();
@@ -548,9 +556,9 @@ export const getSchema = (env: { DB: D1Database }): GraphQLSchema => {
 					if (input.version !== 1) throw invalid("A new review starts at cut 1");
 					guard(() => assertSafeId("videoId", fresh.videoId));
 					guard(() => assertSafeId("collaboratorId", String(fresh.collaboratorId)));
-					if (`${fresh.collaboratorId}-${fresh.videoId}` !== reviewId) {
-						throw invalid(`A review for that video is ${fresh.collaboratorId}-${fresh.videoId}`);
-					}
+					if (fresh.videoId !== reviewId) throw invalid(`A new review's id is its video id: ${fresh.videoId}`);
+					const other = await reviewOfVideo(fresh.videoId);
+					if (other) throw invalid(`A review for that video already exists: ${other.id}`);
 					const title = fresh.title.trim();
 					if (!title) throw invalid("Give the review a title");
 					const youtube = fresh.youtubeTitle
