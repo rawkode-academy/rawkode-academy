@@ -37,12 +37,10 @@ export const draftKey = (reviewId: string, version: number) => {
 	return `reviews/${reviewId}/v${version}.mp4`;
 };
 
-export const reviewIdFor = (collaboratorId: string, videoId: string) => {
-	const id = `${collaboratorId}-${videoId}`;
-	if (!SAFE_ID.test(collaboratorId) || !SAFE_ID.test(videoId) || !SAFE_ID.test(id)) {
-		throw new Error("Video ids may only contain letters, digits and dashes");
-	}
-	return id;
+/** A new review is keyed by its video id: a video has one review. */
+export const reviewIdFor = (videoId: string) => {
+	if (!SAFE_ID.test(videoId)) throw new Error("Video ids may only contain letters, digits and dashes");
+	return videoId;
 };
 
 const credentials = (env: DraftsEnv, access: "read" | "write") => {

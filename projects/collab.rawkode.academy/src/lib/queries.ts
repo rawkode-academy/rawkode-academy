@@ -85,6 +85,14 @@ export const REVIEW_CUTS = /* GraphQL */ `
 	}
 `;
 
+// Reviews opened before review ids were video ids are keyed
+// <collaborator>-<video>, so finding a video's review means asking by video.
+export const REVIEW_VIDEOS = /* GraphQL */ `
+	query ReviewVideos {
+		reviews { id videoId }
+	}
+`;
+
 export const ADD_COMMENT = /* GraphQL */ `
 	mutation AddComment($reviewId: ID!, $body: String!, $timestampMs: Int) {
 		addReviewComment(reviewId: $reviewId, body: $body, timestampMs: $timestampMs) { id }
@@ -239,6 +247,10 @@ export interface ReviewData {
 
 export interface ReviewCutsData {
 	review: { id: string; draftVersion: number; canDeliver: boolean; collaborator: { organizationId: string | null }; versions: { version: number; storageKey: string | null }[] } | null;
+}
+
+export interface ReviewVideosData {
+	reviews: { id: string; videoId: string }[];
 }
 
 export interface Period { d90: number; lifetime: number }
