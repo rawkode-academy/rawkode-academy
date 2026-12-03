@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>unkernel: a Linux terminal for every video</title>
+		<meta
+			name="description"
+			content="Open a real Linux machine in your browser and follow along with Rawkode Academy videos. No install, nothing leaves your tab."
+		/>
+		<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230b1020'/%3E%3Cpath d='M8 10l6 6-6 6M17 22h8' stroke='%2300e5a8' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+	</head>
+	<body>
+		<header class="bar" id="bar">
+			<a class="brand" href="/"><span class="prompt">&gt;_</span> unkernel</a>
+			<div class="context">
+				<span id="video-title"></span>
+				<a id="video-link" class="video-link" target="_blank" rel="noopener" hidden>Watch the video</a>
+			</div>
+			<div class="status"><span id="dot" class="dot"></span><span id="status">Idle</span></div>
+		</header>
+		<main class="layout">
+			<section class="terminal-pane" aria-label="Linux terminal">
+				<div id="terminal" class="terminal"></div>
+				<div id="start" class="start">
+					<button id="start-btn" class="primary" type="button">Boot Linux</button>
+					<p id="start-note" class="muted"></p>
+				</div>
+			</section>
+			<aside class="steps-pane" aria-label="Follow along">
+				<h2>Follow along</h2>
+				<ol id="steps" class="steps"></ol>
+				<div class="actions">
+					<button id="restart" class="ghost" type="button" hidden>Restart machine</button>
+				</div>
+				<details class="how">
+					<summary>How does this work?</summary>
+					<p>
+						This is a real Linux kernel running on an emulated x86 PC, compiled to WebAssembly,
+						inside your browser tab. There is no server session, so nothing you type is sent
+						anywhere and there is nothing to clean up. Close the tab and the machine is gone.
+					</p>
+				</details>
+			</aside>
+		</main>
+		<script type="module" src="/src/main.ts"></script>
+	</body>
+</html>
