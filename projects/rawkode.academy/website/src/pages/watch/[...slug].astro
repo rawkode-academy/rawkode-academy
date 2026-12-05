@@ -33,7 +33,7 @@ import Page from "@/wrappers/page.astro";
 import { resolveTechnologyIconUrl } from "@/utils/resolve-technology-icon";
 import { normalizeTechnologyReferences } from "@/utils/normalize-technology-refs";
 import { buildWatchVideoSeoText } from "@/utils/watch-video-seo";
-import { getVideoThumbnailResizedUrl, getVideoThumbnailUrl } from "@/lib/video-thumbnail";
+import { getVideoThumbnailJpegUrl, getVideoThumbnailResizedUrl, getVideoThumbnailUrl } from "@/lib/video-thumbnail";
 import { hasTranscodedVodAssets } from "@/lib/content";
 import { buildVideoClips, type VideoClip } from "@/lib/video-clips";
 import { formatRuntimeLabel } from "@/lib/video-runtime";
@@ -473,9 +473,15 @@ const watchStatusLabel = isLiveNow
 	ogType="video.other"
 	useImageDirectly={true}
 	image={{
-		image: new URL(thumbnailUrl),
+		// content.rawkode.academy serves robots.txt "Disallow: /", which X's
+		// crawler honours, so the card image must come from this host.
+		image: new URL(
+			isR2Thumbnail
+				? getVideoThumbnailJpegUrl(Astro.site ?? Astro.url, video.data.id)
+				: thumbnailUrl,
+		),
 		...(isR2Thumbnail
-			? { width: 1280, height: 720, mimeType: "image/webp" }
+			? { width: 1280, height: 720, mimeType: "image/jpeg" }
 			: {}),
 		alt: video.data.title,
 	}}
