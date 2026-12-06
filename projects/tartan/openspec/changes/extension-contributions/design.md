@@ -100,7 +100,7 @@ The host fills `git-ref`, `path` and `entity` only where the slot's catalogue en
 
 - at most 500 nodes, 64 KiB serialized, 16 levels of nodes;
 - only the schema's node types; `html`, `innerHTML` and `dangerouslySetInnerHTML` keys refused anywhere: there is no HTML;
-- `href` is an http(s) URL, a forge path (`/…`, not `//…`) or a relative path, without whitespace or backslashes — so no `javascript:`, `data:` or other scheme; `rowHref` is a relative template; an action result's `navigate` is a forge path;
+- `href` is an http(s) URL, a forge path (`/…`, not `//…`) or a relative path, without whitespace or backslashes — so no `javascript:`, `data:` or other scheme; `rowHref` is a relative template; an action result's `navigate` is a forge path or a relative path;
 - tones are `neutral | info | success | warning | danger | muted`;
 - `action`, `onMove`, `onChange` and `onSave` intents name declared actions; a `query` names one of the extension's own tools declared `access: "read"`;
 - `invalidate` in an action result names the extension's pages or slot entries;
@@ -120,6 +120,28 @@ Rich nodes and what the web does with them:
 | `filterBar` | a change renders the same contribution again with `props` merged |
 
 Relative links resolve against the extension's base page in the web (the page with route `""`), which keeps extensions free of the web's URL scheme and of the gateway's path layout.
+
+### D5a. Additions for parity with the bespoke views
+
+Rendering Issues and Kanban generically lost what their bespoke views showed. These additions to `tartan-ui@2` bring it back without anything extension-specific in the web; all are optional fields or one new node, so documents written before stay valid.
+
+| Where | Addition | Web behaviour |
+| --- | --- | --- |
+| `$defs/icon` | `[a-z0-9-]{1,32}`, as manifests name icons | the web's icon set, a generic icon for a name it does not draw |
+| `$defs/propertyDef` | the `propertyEditor` definition, shared, with `colors` and `default` | — |
+| `query` | `layout: "list"` | two-line rows: lead, title and id, aside; meta below |
+| `query` columns | kinds `id`, `icon`, `chips`; `place` (`lead`, `title`, `aside`, `meta`), `prefix`, `tones` and `icons` (by value), `defs` (the result field holding property definitions), `limit` | an id as `#n`; a state icon in its tone; property chips typed and coloured (label hues hashed from the option, or the property's `colors`); a person cell may be an actor `{id, kind?, onBehalfOf?}` |
+| `filterBar` | filter `placeholder`, `variant` (`segmented`, `dropdown`), option `count`; `refresh`; `end` nodes | counts in the segmented control; a drop-down's placeholder is its empty choice; text filters apply as typed (after 250 ms); a refresh button; e.g. a "New issue" link button at the end |
+| `board` | `defs`, `chipLimit`; card `ref`, `entity {kind, id}`, `properties`, badge `icon` | `#n` and state badges head the card; properties as chips; without `href` a card links to the page showing its entity |
+| `nav` (new node) | `{label?, items: [{text, href, icon?, note?, current?}]}` | pills linking between views (a board switcher), the current one marked |
+| `heading` | `subtitle` | muted text beside the heading |
+| `link` | `icon`, `variant` (`text`, `button`, `primary`) | a link shown as a button, or a quiet link with an icon |
+| `row` | `align: "baseline"` | — |
+| action result | `navigate` may be relative to the extension's base page | Issues' `create` goes to the new issue |
+
+An entity link resolves by the convention `pageEntity` already uses: the page, of whichever extension, whose id is the entity kind and whose route is one parameter. Kanban names `{kind: "issue", id}` and never Issues' URL. The host checks the new keys like the old: `nav` links are links, `tones` values are tones, and `icon` and `icons` values are icon names. A document that declares `refreshOn` shows a quiet "Live" state (last updated, pause, refresh) while the web polls it.
+
+Issues' `list` tool takes `q` (titles containing it, or the issue numbered `12`/`#12`), and Issues has a `new` page (route `new`, slot `repo.page`, right `write`) holding the form, which the list's filter bar links to. Kanban renders the first board when none is chosen, with a `nav` between the boards, the layout as the heading's subtitle, Issues' property definitions on the `board` node and `refreshOn` Issues' snapshots.
 
 ### D6. Action payloads: a structural check, not a validator
 

@@ -116,7 +116,7 @@ mod tests {
 			parsed[0]["text"].as_str().unwrap().len(),
 			ANNOTATION_TEXT_MAX_CHARS
 		);
-		assert_eq!(built.annotations.contains("\"line\":0"), true);
+		assert!(built.annotations.contains("\"line\":0"));
 	}
 
 	#[test]

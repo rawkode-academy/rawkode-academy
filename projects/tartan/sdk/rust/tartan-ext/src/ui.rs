@@ -98,6 +98,18 @@ pub fn heading(text: &str, level: u8) -> Node {
 	)
 }
 
+/// A heading with muted text beside it (`Triage` · `Lanes by priority`).
+pub fn heading_subtitled(text: &str, level: u8, subtitle: &str) -> Node {
+	node(
+		"heading",
+		vec![
+			("text", json!(text)),
+			("level", json!(level.clamp(2, 4))),
+			("subtitle", json!(subtitle)),
+		],
+	)
+}
+
 pub fn text(text: impl Into<String>) -> Node {
 	node("text", vec![("text", Value::String(text.into()))])
 }
@@ -164,6 +176,48 @@ pub fn link(text: impl Into<String>, href: impl Into<String>) -> Node {
 			("href", Value::String(href.into())),
 		],
 	)
+}
+
+/// A link shown as a button (`primary` for the view's main action), with an
+/// optional icon of the web's set (`plus`, `issue-opened`).
+pub fn link_button(text: impl Into<String>, href: impl Into<String>, icon: Option<&str>, primary: bool) -> Node {
+	node(
+		"link",
+		vec![
+			("text", Value::String(text.into())),
+			("href", Value::String(href.into())),
+			("icon", json!(icon)),
+			("variant", json!(if primary { "primary" } else { "button" })),
+		],
+	)
+}
+
+/// One link of a [`nav`].
+pub struct NavItem<'a> {
+	pub text: &'a str,
+	pub href: String,
+	pub icon: Option<&'a str>,
+	/// Muted text after the title (a board's project, say).
+	pub note: Option<&'a str>,
+	pub current: bool,
+}
+
+/// Links between the extension's views, shown as pills with the current one
+/// marked: a switcher between boards, say.
+pub fn nav(label: &str, items: &[NavItem]) -> Node {
+	let items: Vec<Value> = items
+		.iter()
+		.map(|i| {
+			node_fields(vec![
+				("text", json!(i.text)),
+				("href", json!(i.href)),
+				("icon", json!(i.icon)),
+				("note", json!(i.note)),
+				("current", if i.current { json!(true) } else { Value::Null }),
+			])
+		})
+		.collect();
+	node("nav", vec![("label", json!(label)), ("items", Value::Array(items))])
 }
 
 /// A person, by forge account id (`acct_…`) or by DID (`did:plc:…` or
@@ -316,22 +370,44 @@ pub struct Lane<'a> {
 	pub header: Option<Node>,
 }
 
+/// A badge of a [`Card`], with an optional icon of the web's set.
+pub struct CardBadge {
+	pub text: String,
+	pub tone: Tone,
+	pub icon: Option<String>,
+}
+
 /// A board card. `payload` is merged into the board's `onMove` payload when
-/// it is moved; cards of a cell are grouped by `group`, in order.
+/// it is moved; cards of a cell are grouped by `group`, in order. `reference`
+/// is shown above the title (`#12`); `properties` are values shown as chips,
+/// typed and coloured by the board's property definitions. `entity` (kind,
+/// id) is what the card stands for: without `href`, the web links it to the
+/// page that shows entities of that kind, whichever extension contributes it.
 pub struct Card<'a> {
 	pub id: String,
 	pub column: &'a str,
 	pub lane: Option<&'a str>,
 	pub group: Option<&'a str>,
 	pub title: String,
+	pub reference: Option<String>,
 	pub href: Option<String>,
+	pub entity: Option<(&'a str, String)>,
 	pub payload: Option<Value>,
-	pub badges: Vec<(String, Tone)>,
+	pub badges: Vec<CardBadge>,
+	pub properties: Option<Value>,
 }
 
 /// A board: columns × lanes of cards. Dropping a card in another column posts
-/// `on_move` with `{…on_move.payload, …card.payload, column}`.
-pub fn board(columns: &[Column], lanes: &[Lane], cards: Vec<Card>, on_move: Option<Value>) -> Node {
+/// `on_move` with `{…on_move.payload, …card.payload, column}`. `defs` are
+/// property definitions (as for [`property_editor`]) that type and colour the
+/// cards' `properties`.
+pub fn board(
+	columns: &[Column],
+	lanes: &[Lane],
+	cards: Vec<Card>,
+	on_move: Option<Value>,
+	defs: Vec<Value>,
+) -> Node {
 	let columns: Vec<Value> = columns
 		.iter()
 		.map(|c| {
@@ -358,7 +434,13 @@ pub fn board(columns: &[Column], lanes: &[Lane], cards: Vec<Card>, on_move: Opti
 			let badges: Vec<Value> = c
 				.badges
 				.iter()
-				.map(|(text, tone)| json!({ "text": text, "tone": tone.as_str() }))
+				.map(|b| {
+					node_fields(vec![
+						("text", json!(b.text)),
+						("tone", json!(b.tone.as_str())),
+						("icon", json!(b.icon)),
+					])
+				})
 				.collect();
 			node_fields(vec![
 				("id", json!(c.id)),
@@ -366,9 +448,12 @@ pub fn board(columns: &[Column], lanes: &[Lane], cards: Vec<Card>, on_move: Opti
 				("lane", json!(c.lane)),
 				("group", json!(c.group)),
 				("title", json!(c.title)),
+				("ref", json!(c.reference)),
 				("href", json!(c.href)),
+				("entity", c.entity.map_or(Value::Null, |(kind, id)| json!({ "kind": kind, "id": id }))),
 				("payload", c.payload.unwrap_or(Value::Null)),
 				("badges", if badges.is_empty() { Value::Null } else { Value::Array(badges) }),
+				("properties", c.properties.unwrap_or(Value::Null)),
 			])
 		})
 		.collect();
@@ -379,6 +464,7 @@ pub fn board(columns: &[Column], lanes: &[Lane], cards: Vec<Card>, on_move: Opti
 			("lanes", if lanes.is_empty() { Value::Null } else { Value::Array(lanes) }),
 			("cards", Value::Array(cards)),
 			("onMove", on_move.unwrap_or(Value::Null)),
+			("defs", if defs.is_empty() { Value::Null } else { Value::Array(defs) }),
 		],
 	)
 }
@@ -429,11 +515,32 @@ pub fn diff(git_ref: &str, path: Option<&str>, annotations: &[(&str, u32, &str)]
 }
 
 /// A query column: the row field `key`, its title and how it is shown
-/// (`text`, `number`, `date`, `person`, `link`, `badge`).
+/// (`text`, `number`, `date`, `person`, `link`, `badge`, `id`, `icon`,
+/// `chips`). The rest is optional (`..Default::default()`):
+///
+/// - `place`, in a list layout: `lead`, `title`, `aside` or `meta` (by default
+///   an icon leads, the first text column is the title, an id sits beside it,
+///   a date aside and the rest below);
+/// - `prefix`: text before the value (`by`; an id's default is `#`);
+/// - `tones` and `icons`: a badge's or icon's tone and an icon's name by value;
+/// - `defs`: for chips, the field of the tool's result holding the property
+///   definitions that type and colour them, and `limit` the most shown.
+#[derive(Default)]
 pub struct QueryColumn<'a> {
 	pub key: &'a str,
 	pub title: &'a str,
 	pub kind: Option<&'a str>,
+	pub place: Option<&'a str>,
+	pub prefix: Option<&'a str>,
+	pub tones: &'a [(&'a str, Tone)],
+	pub icons: &'a [(&'a str, &'a str)],
+	pub defs: Option<&'a str>,
+	pub limit: Option<u8>,
+}
+
+fn map_of(pairs: impl Iterator<Item = (String, Value)>) -> Value {
+	let map: Map<String, Value> = pairs.collect();
+	if map.is_empty() { Value::Null } else { Value::Object(map) }
 }
 
 /// Rows from one of the extension's read tools, which the web calls itself:
@@ -450,7 +557,19 @@ pub fn query(
 ) -> Node {
 	let columns: Vec<Value> = columns
 		.iter()
-		.map(|c| node_fields(vec![("key", json!(c.key)), ("title", json!(c.title)), ("kind", json!(c.kind))]))
+		.map(|c| {
+			node_fields(vec![
+				("key", json!(c.key)),
+				("title", json!(c.title)),
+				("kind", json!(c.kind)),
+				("place", json!(c.place)),
+				("prefix", json!(c.prefix)),
+				("tones", map_of(c.tones.iter().map(|(v, t)| ((*v).to_owned(), json!(t.as_str()))))),
+				("icons", map_of(c.icons.iter().map(|(v, i)| ((*v).to_owned(), json!(i))))),
+				("defs", json!(c.defs)),
+				("limit", json!(c.limit)),
+			])
+		})
 		.collect();
 	node(
 		"query",
@@ -463,6 +582,23 @@ pub fn query(
 			("paginate", paginate.map_or(Value::Null, |(param, next)| json!({ "param": param, "next": next }))),
 		],
 	)
+}
+
+/// A [`query`] shown as a list of two-line rows rather than a table: a
+/// column's `place` says where its cell goes.
+pub fn query_list(
+	tool: &str,
+	args: Value,
+	items: &str,
+	columns: &[QueryColumn],
+	row_href: Option<&str>,
+	paginate: Option<(&str, &str)>,
+) -> Node {
+	let mut node = query(tool, args, items, columns, row_href, paginate);
+	if let Some(map) = node.as_object_mut() {
+		map.insert("layout".to_owned(), json!("list"));
+	}
+	node
 }
 
 /// One entry of a [`timeline`]: when (Unix ms), who (an account id or DID),
@@ -498,24 +634,44 @@ pub fn timeline(items: Vec<Moment>) -> Node {
 }
 
 /// A filter of a [`filter_bar`]: `kind` is `select`, `text` or `toggle`.
+/// Optional (`..Default::default()`): `placeholder` (a text field's, or a
+/// select's empty choice, null, offered first), `variant` (`segmented` or
+/// `dropdown`) and `counts`, shown beside the options in their order.
+#[derive(Default)]
 pub struct Filter<'a> {
 	pub name: &'a str,
 	pub label: Option<&'a str>,
 	pub kind: &'a str,
 	pub options: &'a [(&'a str, &'a str)],
 	pub value: Option<Value>,
+	pub placeholder: Option<&'a str>,
+	pub variant: Option<&'a str>,
+	pub counts: &'a [i64],
 }
 
 /// Filters; changing one renders the contribution again with props
 /// `{<name>: <value>}` merged.
 pub fn filter_bar(filters: &[Filter]) -> Node {
+	filter_bar_with(filters, false, Vec::new())
+}
+
+/// A [`filter_bar`] with a button that renders the contribution again
+/// (`refresh`) and nodes at its end (a [`link_button`], say).
+pub fn filter_bar_with(filters: &[Filter], refresh: bool, end: Vec<Node>) -> Node {
 	let filters: Vec<Value> = filters
 		.iter()
 		.map(|f| {
 			let options: Vec<Value> = f
 				.options
 				.iter()
-				.map(|(value, label)| json!({ "value": value, "label": label }))
+				.enumerate()
+				.map(|(i, (value, label))| {
+					node_fields(vec![
+						("value", json!(value)),
+						("label", json!(label)),
+						("count", json!(f.counts.get(i))),
+					])
+				})
 				.collect();
 			node_fields(vec![
 				("name", json!(f.name)),
@@ -523,10 +679,19 @@ pub fn filter_bar(filters: &[Filter]) -> Node {
 				("kind", json!(f.kind)),
 				("options", if options.is_empty() { Value::Null } else { Value::Array(options) }),
 				("value", f.value.clone().unwrap_or(Value::Null)),
+				("placeholder", json!(f.placeholder)),
+				("variant", json!(f.variant)),
 			])
 		})
 		.collect();
-	node("filterBar", vec![("filters", Value::Array(filters))])
+	node(
+		"filterBar",
+		vec![
+			("filters", Value::Array(filters)),
+			("refresh", if refresh { json!(true) } else { Value::Null }),
+			("end", if end.is_empty() { Value::Null } else { Value::Array(end) }),
+		],
+	)
 }
 
 /// An object of the fields that are not null.
@@ -559,7 +724,8 @@ pub mod result {
 		json!({ "v": 2, "render": doc })
 	}
 
-	/// `path` must be a forge path (`/…`).
+	/// `path` is a forge path (`/…`) or a path relative to the extension's
+	/// base page (`42`, `boards/triage`), as links are.
 	pub fn navigate(path: &str) -> Value {
 		json!({ "v": 2, "navigate": path })
 	}
@@ -687,6 +853,15 @@ mod tests {
 		doc_refreshing(
 			stack(vec![
 				row(vec![heading("Board", 2), badge("3 open", Tone::Info)]),
+				heading_subtitled("Triage", 2, "Lanes by priority"),
+				nav(
+					"Boards",
+					&[
+						NavItem { text: "Triage", href: "triage".into(), icon: Some("project"), note: None, current: true },
+						NavItem { text: "Gateway", href: "gateway".into(), icon: Some("project"), note: Some("crates/gateway"), current: false },
+					],
+				),
+				link_button("New issue", "new", Some("plus"), true),
 				grid(vec![stat("Open", 3.0), stat("Closed", 1.0)], 2),
 				card(vec![text("plain"), text_toned("warn", Tone::Warning), mono("x = 1"), label("L")]),
 				section("S", vec![divider(), empty("Nothing", Some("why")), markdown("**md**"), code("fn x()", Some("rust"))]),
@@ -719,11 +894,15 @@ mod tests {
 						lane: Some("alice"),
 						group: Some("P1"),
 						title: "One".into(),
+						reference: Some("#1".into()),
 						href: Some("issues/1".into()),
+						entity: Some(("issue", "1".into())),
 						payload: Some(json!({ "number": 1 })),
-						badges: vec![("bug".into(), Tone::Danger)],
+						badges: vec![CardBadge { text: "closed".into(), tone: Tone::Muted, icon: Some("issue-closed".into()) }],
+						properties: Some(json!({ "status": "todo" })),
 					}],
 					Some(move_card),
+					vec![json!({ "name": "status", "kind": "select", "options": ["todo", "done"], "colors": { "todo": "moss" } })],
 				),
 				property_editor(
 					vec![json!({ "name": "status", "kind": "select", "options": ["todo", "done"] })],
@@ -736,12 +915,55 @@ mod tests {
 					"list",
 					json!({ "state": "open" }),
 					"issues",
-					&[QueryColumn { key: "number", title: "#", kind: Some("number") }, QueryColumn { key: "title", title: "Title", kind: None }],
+					&[
+						QueryColumn { key: "number", title: "#", kind: Some("number"), ..Default::default() },
+						QueryColumn { key: "title", title: "Title", ..Default::default() },
+					],
 					Some("issues/{number}"),
 					Some(("before", "nextBefore")),
 				),
+				query_list(
+					"list",
+					json!({ "state": "open" }),
+					"issues",
+					&[
+						QueryColumn {
+							key: "state",
+							title: "State",
+							kind: Some("icon"),
+							tones: &[("open", Tone::Success), ("closed", Tone::Muted)],
+							icons: &[("open", "issue-opened"), ("closed", "issue-closed")],
+							..Default::default()
+						},
+						QueryColumn { key: "title", title: "Title", ..Default::default() },
+						QueryColumn { key: "number", title: "Number", kind: Some("id"), ..Default::default() },
+						QueryColumn { key: "updatedAt", title: "Updated", kind: Some("date"), ..Default::default() },
+						QueryColumn { key: "author", title: "Author", kind: Some("person"), prefix: Some("by"), ..Default::default() },
+						QueryColumn { key: "project", title: "Project", kind: Some("badge"), place: Some("meta"), ..Default::default() },
+						QueryColumn { key: "properties", title: "Properties", kind: Some("chips"), defs: Some("properties"), limit: Some(6), ..Default::default() },
+					],
+					Some("issues/{number}"),
+					None,
+				),
 				timeline(vec![Moment { time: 1, actor: Some("acct_01jdzx3v6q8k9m2n4p5r7s8t9w".into()), text: "opened".into(), tone: Some(Tone::Muted) }]),
-				filter_bar(&[Filter { name: "state", label: Some("State"), kind: "select", options: &[("open", "Open")], value: Some(json!("open")) }]),
+				filter_bar(&[Filter { name: "state", label: Some("State"), kind: "select", options: &[("open", "Open")], value: Some(json!("open")), ..Default::default() }]),
+				filter_bar_with(
+					&[
+						Filter {
+							name: "state",
+							kind: "select",
+							options: &[("open", "Open"), ("closed", "Closed"), ("all", "All")],
+							counts: &[7, 1, 8],
+							value: Some(json!("open")),
+							variant: Some("segmented"),
+							..Default::default()
+						},
+						Filter { name: "q", kind: "text", placeholder: Some("Search titles or #number"), ..Default::default() },
+						Filter { name: "project", kind: "select", options: &[("web", "web")], placeholder: Some("All projects"), variant: Some("dropdown"), ..Default::default() },
+					],
+					true,
+					vec![link_button("New issue", "new", Some("plus"), true)],
+				),
 			]),
 			&["x.issues.*.issue.updated"],
 		)
@@ -771,6 +993,7 @@ mod tests {
 			result::toast(Tone::Success, "Moved"),
 			result::render(doc(text("x"))),
 			result::navigate("/acme/web/-/issues/3"),
+			result::navigate("3"),
 			result::invalidate(&["board"]),
 			result::and(result::toast(Tone::Info, "ok"), result::invalidate(&["board", "issue-board"])),
 		] {
@@ -790,6 +1013,11 @@ mod tests {
 			json!({ "v": 2, "root": { "t": "html", "html": "<b>" } }),
 			json!({ "v": 1, "root": text("x") }),
 			doc(json!({ "t": "badge", "text": "x", "tone": "red" })),
+			doc(nav("Boards", &[NavItem { text: "x", href: "javascript:alert(1)".into(), icon: None, note: None, current: false }])),
+			doc(link_button("x", "data:text/html,x", Some("plus"), true)),
+			doc(json!({ "t": "link", "text": "x", "href": "x", "icon": "Not An Icon" })),
+			doc(json!({ "t": "query", "tool": "list", "items": "issues",
+				"columns": [{ "key": "state", "title": "State", "kind": "icon", "tones": { "open": "red" } }] })),
 		] {
 			assert_invalid(&schema, &bad);
 		}

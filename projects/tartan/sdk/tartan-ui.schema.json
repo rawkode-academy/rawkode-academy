@@ -98,6 +98,73 @@
 				}
 			}
 		},
+		"icon": {
+			"type": "string",
+			"pattern": "^[a-z0-9-]{1,32}$",
+			"description": "An icon of the web's set, named as Octicons are (issue-opened, issue-closed, project); a name the web does not draw shows as a generic icon."
+		},
+		"propertyDef": {
+			"type": "object",
+			"required": [
+				"name",
+				"kind"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"name": {
+					"type": "string"
+				},
+				"kind": {
+					"enum": [
+						"shorttext",
+						"longtext",
+						"number",
+						"date",
+						"boolean",
+						"select",
+						"multiselect",
+						"person",
+						"url",
+						"money"
+					]
+				},
+				"label": {
+					"type": "string"
+				},
+				"options": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				},
+				"labels": {
+					"type": "object",
+					"additionalProperties": {
+						"type": "string"
+					}
+				},
+				"min": {
+					"type": "number"
+				},
+				"max": {
+					"type": "number"
+				},
+				"maxLength": {
+					"type": "integer"
+				},
+				"currency": {
+					"type": "string"
+				},
+				"colors": {
+					"type": "object",
+					"additionalProperties": {
+						"type": "string"
+					},
+					"description": "select and multiselect: a label hue for some options; the rest get one hashed from their value."
+				},
+				"default": {}
+			}
+		},
 		"document": {
 			"type": "object",
 			"required": [
@@ -153,8 +220,8 @@
 				"navigate": {
 					"type": "string",
 					"maxLength": 2048,
-					"pattern": "^/([^/\\s\\\\][^\\s\\\\]*)?$",
-					"description": "A forge path; the web goes there."
+					"pattern": "^(/([^/\\s\\\\][^\\s\\\\]*)?|[A-Za-z0-9._~-]+([/?#][^\\s\\\\]*)?)$",
+					"description": "A forge path, or a path relative to the extension's base page; the web goes there."
 				},
 				"render": {
 					"$ref": "#/$defs/document"
@@ -225,7 +292,8 @@
 						"start",
 						"center",
 						"end",
-						"between"
+						"between",
+						"baseline"
 					]
 				}
 			}
@@ -329,6 +397,10 @@
 					"type": "integer",
 					"minimum": 2,
 					"maximum": 4
+				},
+				"subtitle": {
+					"type": "string",
+					"description": "Muted text beside the heading."
 				}
 			}
 		},
@@ -463,6 +535,17 @@
 				},
 				"href": {
 					"$ref": "#/$defs/href"
+				},
+				"icon": {
+					"$ref": "#/$defs/icon"
+				},
+				"variant": {
+					"enum": [
+						"text",
+						"button",
+						"primary"
+					],
+					"description": "text (default), or a link shown as a button or the primary button."
 				}
 			}
 		},
@@ -907,6 +990,25 @@
 							"href": {
 								"$ref": "#/$defs/href"
 							},
+							"entity": {
+								"type": "object",
+								"required": [
+									"kind",
+									"id"
+								],
+								"additionalProperties": false,
+								"properties": {
+									"kind": {
+										"type": "string",
+										"pattern": "^[a-z][a-z0-9_-]{0,31}$"
+									},
+									"id": {
+										"type": "string",
+										"maxLength": 256
+									}
+								},
+								"description": "The entity the card stands for; without href, the web links the card to the page that shows entities of that kind (the page whose id is the kind and whose route has one parameter), whichever extension contributes it."
+							},
 							"payload": {
 								"type": "object"
 							},
@@ -930,9 +1032,21 @@
 										},
 										"tone": {
 											"$ref": "#/$defs/tone"
+										},
+										"icon": {
+											"$ref": "#/$defs/icon"
 										}
 									}
 								}
+							},
+							"ref": {
+								"type": "string",
+								"maxLength": 32,
+								"description": "A short reference shown above the title (#12)."
+							},
+							"properties": {
+								"type": "object",
+								"description": "Property values, shown as chips typed and coloured by the board's defs."
 							}
 						}
 					}
@@ -945,6 +1059,19 @@
 				},
 				"emptyText": {
 					"type": "string"
+				},
+				"defs": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/propertyDef"
+					},
+					"description": "Property definitions that type and colour the cards' properties."
+				},
+				"chipLimit": {
+					"type": "integer",
+					"minimum": 1,
+					"maximum": 32,
+					"description": "The most property chips a card shows (default 4)."
 				}
 			},
 			"description": "Columns \u00d7 lanes of cards; cards of a cell are grouped by group in order. Dropping a card in another column posts onMove with {\u2026onMove.payload, \u2026card.payload, column} (and lane when moveLanes)."
@@ -964,58 +1091,7 @@
 				"defs": {
 					"type": "array",
 					"items": {
-						"type": "object",
-						"required": [
-							"name",
-							"kind"
-						],
-						"additionalProperties": false,
-						"properties": {
-							"name": {
-								"type": "string"
-							},
-							"kind": {
-								"enum": [
-									"shorttext",
-									"longtext",
-									"number",
-									"date",
-									"boolean",
-									"select",
-									"multiselect",
-									"person",
-									"url",
-									"money"
-								]
-							},
-							"label": {
-								"type": "string"
-							},
-							"options": {
-								"type": "array",
-								"items": {
-									"type": "string"
-								}
-							},
-							"labels": {
-								"type": "object",
-								"additionalProperties": {
-									"type": "string"
-								}
-							},
-							"min": {
-								"type": "number"
-							},
-							"max": {
-								"type": "number"
-							},
-							"maxLength": {
-								"type": "integer"
-							},
-							"currency": {
-								"type": "string"
-							}
-						}
+						"$ref": "#/$defs/propertyDef"
 					}
 				},
 				"values": {
@@ -1166,8 +1242,49 @@
 									"date",
 									"person",
 									"link",
-									"badge"
+									"badge",
+									"id",
+									"icon",
+									"chips"
 								]
+							},
+							"place": {
+								"enum": [
+									"lead",
+									"title",
+									"aside",
+									"meta"
+								],
+								"description": "Where a list row shows the cell. By default: icon lead, the first text or link column title, id beside the title, date aside, the rest meta."
+							},
+							"prefix": {
+								"type": "string",
+								"maxLength": 32,
+								"description": "Text before the value: # before an id (its default), by before a person."
+							},
+							"tones": {
+								"type": "object",
+								"additionalProperties": {
+									"$ref": "#/$defs/tone"
+								},
+								"description": "badge and icon: a tone by value."
+							},
+							"icons": {
+								"type": "object",
+								"additionalProperties": {
+									"$ref": "#/$defs/icon"
+								},
+								"description": "icon: an icon by value."
+							},
+							"defs": {
+								"type": "string",
+								"description": "chips: the field of the tool's result holding the property definitions (propertyDef) that type and colour the values."
+							},
+							"limit": {
+								"type": "integer",
+								"minimum": 1,
+								"maximum": 32,
+								"description": "chips: the most chips shown."
 							}
 						}
 					}
@@ -1196,9 +1313,16 @@
 				},
 				"empty": {
 					"type": "string"
+				},
+				"layout": {
+					"enum": [
+						"table",
+						"list"
+					],
+					"description": "table (default): a header and one cell per column. list: two-line rows: lead, title and aside on the first line, meta below it (see columns' place)."
 				}
 			},
-			"description": "Rows from a read tool of the same extension, which the web calls (and pages through) itself."
+			"description": "Rows from a read tool of the same extension, which the web calls (and pages through) itself. A person cell is an account id or DID, or an actor {id, kind?, onBehalfOf?}; a chips cell is an object of property values."
 		},
 		"timeline": {
 			"type": "object",
@@ -1280,7 +1404,23 @@
 							"options": {
 								"type": "array",
 								"items": {
-									"$ref": "#/$defs/option"
+									"type": "object",
+									"required": [
+										"value"
+									],
+									"additionalProperties": false,
+									"properties": {
+										"value": {
+											"type": "string"
+										},
+										"label": {
+											"type": "string"
+										},
+										"count": {
+											"type": "integer",
+											"minimum": 0
+										}
+									}
 								}
 							},
 							"value": {
@@ -1289,12 +1429,85 @@
 									"boolean",
 									"null"
 								]
+							},
+							"placeholder": {
+								"type": "string",
+								"description": "text: the field's placeholder. select: the title of the empty choice (null), offered first."
+							},
+							"variant": {
+								"enum": [
+									"segmented",
+									"dropdown"
+								],
+								"description": "select: how it shows; by default segmented for up to five options."
+							}
+						}
+					}
+				},
+				"refresh": {
+					"type": "boolean",
+					"description": "Offer a button that renders the contribution again."
+				},
+				"end": {
+					"type": "array",
+					"maxItems": 4,
+					"items": {
+						"$ref": "#/$defs/node"
+					},
+					"description": "Nodes at the bar's end (a link button, say)."
+				}
+			},
+			"description": "Changing a filter renders the contribution again with props {<name>: <value>} merged; text filters apply as they are typed."
+		},
+		"nav": {
+			"type": "object",
+			"required": [
+				"t",
+				"items"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "nav"
+				},
+				"label": {
+					"type": "string",
+					"description": "What the links choose between, for assistive technology."
+				},
+				"items": {
+					"type": "array",
+					"minItems": 1,
+					"maxItems": 50,
+					"items": {
+						"type": "object",
+						"required": [
+							"text",
+							"href"
+						],
+						"additionalProperties": false,
+						"properties": {
+							"text": {
+								"type": "string"
+							},
+							"href": {
+								"$ref": "#/$defs/href"
+							},
+							"icon": {
+								"$ref": "#/$defs/icon"
+							},
+							"note": {
+								"type": "string",
+								"maxLength": 64,
+								"description": "Muted text after the title."
+							},
+							"current": {
+								"type": "boolean"
 							}
 						}
 					}
 				}
 			},
-			"description": "Changing a filter renders the contribution again with props {<name>: <value>} merged."
+			"description": "Links between views of the extension, shown as pills; the current one is marked."
 		},
 		"node": {
 			"oneOf": [
@@ -1396,6 +1609,9 @@
 				},
 				{
 					"$ref": "#/$defs/filterBar"
+				},
+				{
+					"$ref": "#/$defs/nav"
 				}
 			],
 			"description": "A tartan-ui@2 node, by its t."
