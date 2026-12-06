@@ -385,9 +385,10 @@ pub(crate) async fn resolve_repo(
     org: &str,
     repo: &str,
 ) -> Result<NodeInfo, ApiError> {
+    let (org, repo) = (parse_slug(org)?, parse_slug(repo)?);
     let path = NodePath::root()
-        .child(&parse_slug(org)?)
-        .and_then(|path| path.child(&parse_slug(repo)?))
+        .child(&org)
+        .and_then(|path| path.child(&repo))
         .map_err(bad_path)?;
     state.tree.repo(&state.client, &path).await
 }

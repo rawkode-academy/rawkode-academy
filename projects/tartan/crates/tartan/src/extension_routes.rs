@@ -9,7 +9,7 @@ use axum::routing::{get, post};
 use serde_json::Value;
 use tartan_forge::{
     Act, CallReply, CallTool, InstallationInfo, InstallationQuery, ListInstallations, ListPackages,
-    PackageInfo, Render, RepoInfo, extension_handle, forge_handle, repo_handle,
+    NodeInfo, PackageInfo, Render, extension_handle, forge_handle, repo_handle,
 };
 
 use crate::ApiError;
@@ -39,7 +39,7 @@ async fn list_on_repo(
     State(state): State<GatewayState>,
     Path((org, repo)): Path<(String, String)>,
 ) -> Result<Json<Vec<InstallationInfo>>, ApiError> {
-    let repo = resolve_repo(&state.client, &org, &repo).await?;
+    let repo = resolve_repo(&state, &org, &repo).await?;
     Ok(Json(
         repo_handle(&state.client, &repo.id, repo.pool.clone())?
             .send(ListInstallations {})
@@ -54,7 +54,7 @@ async fn call_on_repo(
     Json(input): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let principal = caller.0.ok_or(ApiError::Unauthorized)?;
-    let repo = resolve_repo(&state.client, &org, &repo).await?;
+    let repo = resolve_repo(&state, &org, &repo).await?;
     call_extension(&state, &repo, &extension, &call, name, input, &principal).await
 }
 
@@ -62,7 +62,7 @@ async fn call_on_repo(
 /// or action.
 async fn call_extension(
     state: &GatewayState,
-    repo: &RepoInfo,
+    repo: &NodeInfo,
     extension: &str,
     call: &str,
     name: String,
@@ -80,8 +80,8 @@ async fn call_extension(
         .await?
         .ok_or_else(|| {
             ApiError::NotFound(format!(
-                "extension {extension} on {}/{}",
-                repo.org_slug, repo.slug
+                "extension {extension} on {}",
+                repo.path
             ))
         })?;
     let handle = extension_handle(

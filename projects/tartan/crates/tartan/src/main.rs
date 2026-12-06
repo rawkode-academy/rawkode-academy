@@ -138,6 +138,7 @@ async fn main() -> Result<()> {
     install_services(Services {
         forge_id: env_or("TARTAN_FORGE_ID", "forge"),
         git_host: Arc::new(git_host),
+        public_url: settings.public_url.origin().to_owned(),
         extensions: extensions.clone(),
         clock: Arc::new(SystemClock),
         owners: deployment.owners.clone(),
@@ -182,6 +183,7 @@ async fn main() -> Result<()> {
         })),
         webhook_secret: Arc::from(webhook_secret.into_bytes()),
         registry: registry.clone(),
+        tree: Arc::default(),
     };
     // Jetstream turns identity, account and signature-record events into re-checks (design
     // D10); an empty TARTAN_JETSTREAM_URL disables it, leaving the 6-hourly sweep.
@@ -194,6 +196,12 @@ async fn main() -> Result<()> {
             );
         }
         None => tracing::info!("Jetstream is disabled (TARTAN_JETSTREAM_URL is empty)"),
+    }
+
+    // An org-based forge becomes a tree before the gateway serves anything (design D5).
+    let migrated = migrate(&client).await?;
+    if migrated.groups > 0 {
+        tracing::info!(groups = migrated.groups, repos = migrated.repos, "migrated orgs to groups");
     }
 
     let listener = tokio::net::TcpListener::bind(listen)
@@ -345,5 +353,27 @@ mod tests {
             "the lookup is still waiting on the directory"
         );
         logging.abort();
+    }
+}
+
+/// Runs the forge's migration, retrying while the actors are still starting.
+async fn migrate(client: &Client) -> Result<tartan_forge::MigrationReport> {
+    let mut delay = std::time::Duration::from_millis(250);
+    loop {
+        let attempt = async {
+            tartan_forge::forge_handle(client)?
+                .send(tartan_forge::Migrate::default())
+                .await
+        };
+        match attempt.await {
+            Ok(report) => return Ok(report),
+            Err(error) if delay < std::time::Duration::from_secs(30) => {
+                tracing::warn!(error = format!("{error:#}"), ?delay,
+                    "could not migrate the forge yet; trying again");
+                tokio::time::sleep(delay).await;
+                delay *= 2;
+            }
+            Err(error) => return Err(error.context("migrate the forge to groups")),
+        }
     }
 }

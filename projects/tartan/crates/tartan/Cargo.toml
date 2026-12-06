@@ -27,7 +27,7 @@ jacquard-identity.workspace = true
 jacquard-oauth.workspace = true
 jose-jwk.workspace = true
 p256.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
 openidconnect.workspace = true
 object_store.workspace = true
 oci-client.workspace = true

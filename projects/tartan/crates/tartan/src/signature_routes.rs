@@ -57,7 +57,7 @@ async fn signature(
     Path((org, repo, sha)): Path<(String, String, String)>,
 ) -> Result<Json<Value>, ApiError> {
     let oid = check_oid(&sha)?;
-    let info = resolve_repo(&state.client, &org, &repo).await?;
+    let info = resolve_repo(&state, &org, &repo).await?;
     let view = repo_handle(&state.client, &info.id, info.pool)?
         .send(SignatureQuery { oid: oid.clone() })
         .await?
@@ -110,7 +110,7 @@ async fn requeue(
     signer: Option<String>,
 ) -> Result<Json<Value>, ApiError> {
     let oid = check_oid(sha)?;
-    let info = resolve_repo(&state.client, org, repo).await?;
+    let info = resolve_repo(&state, org, repo).await?;
     let outcome = repo_handle(&state.client, &info.id, info.pool)?
         .send(RecheckSignature {
             oid: oid.clone(),
@@ -141,7 +141,7 @@ async fn proof(
         )));
     }
     let sha256 = sha256.to_ascii_lowercase();
-    let info = resolve_repo(&state.client, &org, &repo).await?;
+    let info = resolve_repo(&state, &org, &repo).await?;
     let referenced = repo_handle(&state.client, &info.id, info.pool)?
         .send(ProofReferenced {
             sha256: sha256.clone(),
@@ -176,7 +176,7 @@ async fn ref_signatures(
     Path((org, repo)): Path<(String, String)>,
     Query(query): Query<RefQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let info = resolve_repo(&state.client, &org, &repo).await?;
+    let info = resolve_repo(&state, &org, &repo).await?;
     let handle = repo_handle(&state.client, &info.id, info.pool)?;
     let Some(ref_name) = query.ref_name else {
         let branches = handle.send(BranchSignatures {}).await?;
@@ -205,7 +205,7 @@ async fn config_status(
     State(state): State<GatewayState>,
     Path((org, repo)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    let info = resolve_repo(&state.client, &org, &repo).await?;
+    let info = resolve_repo(&state, &org, &repo).await?;
     let status = repo_handle(&state.client, &info.id, info.pool)?
         .send(ConfigStatusQuery {})
         .await?;

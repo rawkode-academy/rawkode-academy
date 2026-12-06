@@ -159,6 +159,12 @@ pub fn install_services(services: Services) -> Result<()> {
         .map_err(|_| anyhow!("services are already installed"))
 }
 
+/// The URL of the Git host location `owner/name` itself, which the gateway's Git proxy forwards
+/// to: `<TARTAN_GIT_HOST_URL>/<owner>/<name>.git`.
+pub fn git_host_url(owner: &str, name: &str) -> Result<String> {
+    Ok(services()?.git_host.clone_url(owner, name))
+}
+
 /// The installed services.
 pub(crate) fn services() -> Result<&'static Services> {
     SERVICES
