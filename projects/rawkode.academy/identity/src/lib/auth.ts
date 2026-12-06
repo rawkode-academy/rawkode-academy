@@ -305,6 +305,22 @@ export const createAuth = async (env: AuthEnv) => {
 						metadata: null,
 					},
 					{
+						// Waddle tenant rawkode.academy: the server at xmpp.rawkode.academy
+						// owns sign-in; the web client is waddle.chat.
+						clientId: "waddle-rawkode-academy",
+						name: "Rawkode Academy Chat",
+						type: "public",
+						// Workaround for https://github.com/better-auth/better-auth/issues/6651
+						// Better Auth incorrectly requires a secret for ID token signing even for public clients
+						clientSecret: "pkce-public-client-placeholder",
+						redirectUrls: [
+							"https://xmpp.rawkode.academy/api/auth/callback",
+						],
+						disabled: false,
+						skipConsent: true,
+						metadata: null,
+					},
+					{
 						clientId: "rawkode-cloud",
 						name: "Rawkode Cloud",
 						type: "public",
