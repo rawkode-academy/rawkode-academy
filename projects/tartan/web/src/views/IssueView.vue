@@ -252,7 +252,6 @@ const styles = {
 					<time :datetime="new Date(issue.data.value.createdAt).toISOString()" :title="absoluteTime(issue.data.value.createdAt)">{{ relativeTime(issue.data.value.createdAt) }}</time>
 				</span>
 				<span v-if="issue.data.value.project" :class="badge()">{{ issue.data.value.project }}</span>
-				<span :class="badge()" title="Issues' version of this issue; saves are checked against it">v{{ issue.data.value.version }}</span>
 			</div>
 		</header>
 

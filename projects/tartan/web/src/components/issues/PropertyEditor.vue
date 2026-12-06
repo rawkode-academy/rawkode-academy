@@ -103,7 +103,6 @@ const describedBy = computed(() => (props.error || hint.value ? hintId : undefin
 const styles = {
 	root: css({ display: "grid", gap: "1.5" }),
 	label: css({ display: "flex", alignItems: "baseline", gap: "2", fontSize: "xs", fontWeight: "semibold", color: "fg.muted" }),
-	kind: css({ fontWeight: "normal", color: "fg.subtle", fontFamily: "mono", fontSize: "xs" }),
 	hint: css({ fontSize: "xs", color: "fg.subtle" }),
 	error: css({ fontSize: "xs", color: "danger.fg" }),
 	affix: css({ display: "flex", alignItems: "stretch" }),
@@ -173,10 +172,10 @@ const styles = {
 <template>
 	<div :class="styles.root">
 		<label v-if="props.def.kind !== 'boolean' && props.def.kind !== 'multiselect'" :for="id" :class="styles.label">
-			{{ propertyTitle(props.def) }} <span :class="styles.kind">{{ props.def.kind }}</span>
+			{{ propertyTitle(props.def) }}
 		</label>
 		<span v-else :id="`${id}-label`" :class="styles.label">
-			{{ propertyTitle(props.def) }} <span :class="styles.kind">{{ props.def.kind }}</span>
+			{{ propertyTitle(props.def) }}
 		</span>
 
 		<input
