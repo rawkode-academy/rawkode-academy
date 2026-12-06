@@ -30,7 +30,7 @@ resources:
 
 import Aside from "@/components/Aside.astro";
 
-You paste a few lines of config into your coding agent, and after that it can search your issues. It just works, which is awesome, and it's also why most people never look at what happens in between.
+You paste a few lines of config into your coding agent, and after that it can tell you which incidents are open. It just works, which is awesome, and it's also why most people never look at what happens in between.
 
 One thing up front, the model has never heard of MCP. It never talks to a server, the application around it does all of that.
 
@@ -49,11 +49,11 @@ A **server** is a program that provides data and actions. You tell the host abou
 ```json title=".mcp.json"
 {
   "mcpServers": {
-    "filesystem": {
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]
+    "oncall": {
+      "command": "deno",
+      "args": ["run", "oncall.ts"]
     },
-    "issues": {
+    "wiki": {
       "type": "http",
       "url": "https://mcp.example.com/mcp"
     }
@@ -63,13 +63,37 @@ A **server** is a program that provides data and actions. You tell the host abou
 
 The first entry has a command, so the host starts that program on your machine. People call that a local server. The second entry has a URL, so that server runs somewhere else, and that's a remote server. For the protocol both are just servers.
 
-The question I'll follow is "Which bugs are still open?", and it ends up at the issues server.
+The oncall server is a small example I wrote for this series. It keeps a list of incidents with made-up data, three services, a few incidents and who is on call. From the next part on you can run it yourself. The wiki entry is made up, I only need it to show a URL.
+
+The question I'll follow is "What's on fire right now?", and it ends up at the oncall server.
 
 ## Hop 1: the host asks the server what it has
 
-Before you type anything, the host has already sent a `tools/list` request to the issues server. This came back:
+Before you type anything, the host has already asked the oncall server what it has:
 
-```json title="tools/list response"
+```json title="tools/list request"
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "method": "tools/list",
+  "params": {
+    "_meta": {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientInfo": {
+        "name": "my-editor",
+        "version": "1.4.0"
+      },
+      "io.modelcontextprotocol/clientCapabilities": {
+        "elicitation": {}
+      }
+    }
+  }
+}
+```
+
+I'll get to the `_meta` block in hop 4. This came back, and I left out five more tools and a few fields of this one:
+
+```json title="tools/list response (trimmed)"
 {
   "jsonrpc": "2.0",
   "id": 3,
@@ -77,14 +101,17 @@ Before you type anything, the host has already sent a `tools/list` request to th
     "resultType": "complete",
     "tools": [
       {
-        "name": "issues_search",
-        "description": "Search issues, for example is:open label:bug.",
+        "name": "list_incidents",
+        "description": "List incidents with their severity and service. Open incidents by default. Use get_incident for the timeline of one incident.",
         "inputSchema": {
           "type": "object",
           "properties": {
-            "query": { "type": "string" }
-          },
-          "required": ["query"]
+            "status": {
+              "type": "string",
+              "enum": ["open", "resolved", "all"],
+              "default": "open"
+            }
+          }
         }
       }
     ],
@@ -108,26 +135,29 @@ Now you type the question, and the host sends it to the API of whoever runs the 
   "max_tokens": 1024,
   "tools": [
     {
-      "name": "issues_search",
-      "description": "Search issues, for example is:open label:bug.",
+      "name": "list_incidents",
+      "description": "List incidents with their severity and service. Open incidents by default. Use get_incident for the timeline of one incident.",
       "input_schema": {
         "type": "object",
         "properties": {
-          "query": { "type": "string" }
-        },
-        "required": ["query"]
+          "status": {
+            "type": "string",
+            "enum": ["open", "resolved", "all"],
+            "default": "open"
+          }
+        }
       }
     }
   ],
   "messages": [
-    { "role": "user", "content": "Which bugs are still open?" }
+    { "role": "user", "content": "What's on fire right now?" }
   ]
 }
 ```
 
-There is no MCP in this request. The `tools` entry is the definition from hop 1, copied over, and `inputSchema` is now called `input_schema`. Real hosts often rename the tool as well, for example by putting the server name in front, so two servers can both have a `search` tool. This is ordinary function calling, the same thing a host does with a function it ships itself.
+There is no MCP in this request. The `tools` entry is the definition from hop 1, copied over, and `inputSchema` is now called `input_schema`. Real hosts often rename the tool as well, for example by putting the server name in front, so two servers can both have a `list_incidents` tool. This is ordinary function calling, the same thing a host does with a function it ships itself.
 
-Apart from such a prefix, the model can't tell where a tool came from. The description is just text in its context, like your question, and that's how the model knows what to put into `query`.
+Apart from such a prefix, the model can't tell where a tool came from. The description is just text in its context, like your question, and that's how the model gets from "on fire" to a `status` of `open`.
 
 That text comes from the server, and the host normally doesn't put it in front of you unless you go looking. A server you add gets a say in what the model does that way, even before one of its tools is called.
 
@@ -143,8 +173,8 @@ The model doesn't answer your question yet, it comes back with a tool call:
     {
       "type": "tool_use",
       "id": "toolu_01A9",
-      "name": "issues_search",
-      "input": { "query": "is:open label:bug" }
+      "name": "list_incidents",
+      "input": { "status": "open" }
     }
   ]
 }
@@ -154,7 +184,7 @@ The model can't run anything, it can only say which tool it wants and with which
 
 ## Hop 4: the host calls the server
 
-Okay, now MCP comes back in. The host hands the call to the **client** for the issues server. A client is a component inside the host that holds the connection to exactly one server, so the config above gives you two clients. Depending on the host, you get asked for approval first.
+Okay, now MCP comes back in. The host hands the call to the **client** for the oncall server. A client is a component inside the host that holds the connection to exactly one server, so the config above gives you two clients. Depending on the host, you get asked for approval first.
 
 The client sends this:
 
@@ -164,9 +194,9 @@ The client sends this:
   "id": 7,
   "method": "tools/call",
   "params": {
-    "name": "issues_search",
+    "name": "list_incidents",
     "arguments": {
-      "query": "is:open label:bug"
+      "status": "open"
     },
     "_meta": {
       "io.modelcontextprotocol/protocolVersion": "2026-07-28",
@@ -184,9 +214,9 @@ The client sends this:
 
 `name` and `arguments` are what the model asked for. The `_meta` block looks like a lot for one call, and yes, it's sent with every request. It says which protocol version the client speaks, which optional features it supports and usually who the client is. Those are called capabilities, and `elicitation` is one of them, I'll get to that further down. You don't write this block by hand of course, that's what the SDKs are for.
 
-The server runs the search and answers:
+The real reply has the same list a second time as JSON, and I'll look at that next time. Here the server looks up its incidents and answers:
 
-```json title="tools/call response"
+```json title="tools/call response (trimmed)"
 {
   "jsonrpc": "2.0",
   "id": 7,
@@ -195,7 +225,7 @@ The server runs the search and answers:
     "content": [
       {
         "type": "text",
-        "text": "#212 Login fails with SSO, #215 Crash on empty config"
+        "text": "INC-101 sev2 checkout: p99 latency above 2s\nINC-102 sev1 api: 5xx rate at 4%"
       }
     ]
   }
@@ -204,7 +234,7 @@ The server runs the search and answers:
 
 Because every request carries its own `_meta`, the server doesn't have to remember anything about the client between two requests. That is why the spec calls MCP a stateless protocol. For a remote server this is quite nice, because any instance behind a load balancer can answer any request.
 
-The server only got a tool name, a query and some information about the client, your question isn't in there.
+The server only got a tool name, a status and some information about the client, your question isn't in there.
 
 ## Hop 5: the result goes back to the model
 
@@ -212,15 +242,15 @@ The host sends a second request to the model API. It has everything from the fir
 
 ```json title="Second request to the model API (messages only)"
 [
-  { "role": "user", "content": "Which bugs are still open?" },
+  { "role": "user", "content": "What's on fire right now?" },
   {
     "role": "assistant",
     "content": [
       {
         "type": "tool_use",
         "id": "toolu_01A9",
-        "name": "issues_search",
-        "input": { "query": "is:open label:bug" }
+        "name": "list_incidents",
+        "input": { "status": "open" }
       }
     ]
   },
@@ -230,25 +260,25 @@ The host sends a second request to the model API. It has everything from the fir
       {
         "type": "tool_result",
         "tool_use_id": "toolu_01A9",
-        "content": "#212 Login fails with SSO, #215 Crash on empty config"
+        "content": "INC-101 sev2 checkout: p99 latency above 2s\nINC-102 sev1 api: 5xx rate at 4%"
       }
     ]
   }
 ]
 ```
 
-For the model the result is more text to read. Now it can write what you see in the end, two open bugs, #212 and #215.
+For the model the result is more text to read. Now it can write what you see in the end, two open incidents, a sev1 on api and a sev2 on checkout.
 
-Tool results are where I'd be a bit careful. Other people write issues, and if one of them contains instructions, the model reads those like everything else in its context. Invariant Labs [showed in May 2025](https://invariantlabs.ai/blog/mcp-github-vulnerability) how a malicious issue in a public repository made an agent leak data from a private one. That went through the official GitHub server, and the server had no bug.
+Tool results are where I'd be a bit careful. Other people write incident titles and timelines, and if one of them contains instructions, the model reads those like everything else in its context. Invariant Labs [showed in May 2025](https://invariantlabs.ai/blog/mcp-github-vulnerability) how a malicious issue in a public repository made an agent leak data from a private one. That went through the official GitHub server, and the server had no bug.
 
 ## Who did what
 
 ```text
 You <--> Host <--- model API ---> Model
           |
-          +-- Client 1 <--- stdio ---> filesystem server (local)
+          +-- Client 1 <--- stdio ---> oncall server (local)
           |
-          +-- Client 2 <--- HTTP ----> issues server (remote)
+          +-- Client 2 <--- HTTP ----> wiki server (remote)
 ```
 
 MCP was only hops 1 and 4. The other three happened between the host and the model, and that's function calling, the way the model asks for a tool. MCP covers the rest, how the host finds out which tools exist and how the call gets to the program that runs it. Some model providers can also connect to a remote MCP server for you. Then their API does hops 1 and 4, and the model still only sees tool definitions.
@@ -263,11 +293,11 @@ The question above only needed a tool. The spec calls the things a server can of
 
 | Primitive | What it is | Who decides to use it | Methods |
 |---|---|---|---|
-| **Tools** | Functions that do something, like searching issues or sending a message | The model | `tools/list`, `tools/call` |
-| **Resources** | Data to read, like a file or a database schema | The host | `resources/list`, `resources/read` |
+| **Tools** | Functions that do something, like listing incidents or acknowledging one | The model | `tools/list`, `tools/call` |
+| **Resources** | Data to read, like a runbook or the on-call schedule | The host | `resources/list`, `resources/read` |
 | **Prompts** | Prepared templates for a task, often shown as slash commands | You | `prompts/list`, `prompts/get` |
 
-The third column is from the [server concepts](https://modelcontextprotocol.io/docs/2026-07-28/learn/server-concepts) page. A tool can change things and the model decides on its own when to call it, so this is where a host asks you for approval. Reading a resource doesn't change anything, and the host decides which ones end up in front of the model, for example because you picked a file. A prompt does nothing until you pick it yourself.
+The third column is from the [server concepts](https://modelcontextprotocol.io/docs/2026-07-28/learn/server-concepts) page. A tool can change things and the model decides on its own when to call it, so this is where a host should ask you for approval. Reading a resource isn't meant to change anything, and the host decides which ones end up in front of the model, for example because you picked a runbook. A prompt does nothing until you pick it yourself.
 
 Each one has a `list` method, so a host finds out at runtime what a server offers. If it wants to know up front what a server supports at all, it sends `server/discover`. Every server has to answer that, and nobody has to ask.
 
@@ -280,25 +310,25 @@ Each one has a `list` method, so a host finds out at runtime what a server offer
 | Model provider | What the host sends: the conversation, all tool definitions and all tool results. |
 | Server | The requests sent to it: a tool name, the arguments the model wrote and the `_meta` block. A remote server also gets your credentials for it. |
 
-A server doesn't see the conversation, the model or the other servers. That's also why there is one client per server, the spec wants each connection isolated and the host in control of what crosses over.
+A server isn't sent the conversation, and it can't look into the model or the other servers. It does see what the model writes into the arguments, and its own descriptions have a say in what that is. That's also why there is one client per server, the spec wants each connection isolated and the host in control of what crosses over.
 
-The last row has a catch though. The filesystem server from the config is a program the host started on your machine. It normally runs with your privileges and can read whatever you can read, so I'd look at the command in a config before pasting it. A remote server can't do that, but everything in the arguments leaves your machine.
+The last row has a catch though. The oncall server from the config is a program the host started on your machine. A program started with `npx` or `uvx` runs with your privileges and can do whatever you can do, so I'd look at the command in a config before pasting it, and pin the version. I start mine with Deno. Before a program reads a file or opens a connection, Deno refuses, or asks me if I'm at a terminal, unless the command allows it. Loading code is the exception, so that's no reason to skip reading the file. A remote server can't read your files, but everything in the arguments leaves your machine.
 
 <Aside variant="tip">
-Start with read-only servers. The [Kubernetes server](https://github.com/containers/kubernetes-mcp-server) has a `read_only` option and the [Grafana one](https://github.com/grafana/mcp-grafana) has `--disable-write`. The Kubernetes one calls its switch a best-effort guardrail, the real limit is the RBAC of the account you give it.
+Start with read-only servers. The [Kubernetes server](https://github.com/containers/kubernetes-mcp-server) has a `read_only` option and the [Grafana one](https://github.com/grafana/mcp-grafana) has `--disable-write`. The Kubernetes one calls its switch a best-effort guardrail, the real limit is the RBAC of the account you give it. Read-only also only limits what the model can change through that server. What it reads there can still end up in a call to another one.
 </Aside>
 
 ## What it costs
 
 The model API doesn't remember anything between two requests either, so by default the host sends the `tools` array again every time, with every tool of every server in it. Tool definitions are tokens, which means every server you add costs context, even if the model never calls it.
 
-Anthropic [wrote in November 2025](https://www.anthropic.com/engineering/advanced-tool-use) that five servers with 58 tools came to about 55,000 tokens before the conversation had even started. That's a bit much.
+Anthropic [wrote in November 2025](https://www.anthropic.com/research/advanced-tool-use) that five servers with 58 tools came to about 55,000 tokens before the conversation had even started. That's a bit much.
 
 Hosts have started to work around it. Claude Code by default [loads only the tool names](https://code.claude.com/docs/en/mcp) and each server's instructions at the start, and searches for a full definition when it needs one.
 
 ## When a server needs you
 
-A client can offer something to the server as well. In this version that's one thing, **elicitation**. The word sounds more complicated than it is, a server can ask you for a missing detail or a confirmation. The server answers the `tools/call` with "input required" and says what it needs, the host asks you, and then the client sends the same request again with your input in it.
+A client can offer something to the server as well. In this version the one thing that isn't deprecated is **elicitation**. The word sounds more complicated than it is, a server can ask you for a missing detail or a confirmation. The oncall server does that before it resolves a sev1 incident. The server answers the `tools/call` with "input required" and says what it needs, the host asks you, and then the client sends the request again with your input in it. That's a different question than the host's approval prompt, and the next part shows both.
 
 ## The two transports
 
@@ -315,14 +345,11 @@ Most of what you find about MCP still describes the 2025 versions, so here is wh
 - There used to be a handshake. The client sent `initialize` first and both sides agreed on a version and on capabilities. That's gone, and the `_meta` block replaced it. The [proposal that removed it](https://modelcontextprotocol.io/seps/2575-stateless-mcp) says why: the server had to remember the handshake to understand later requests, so a remote server couldn't sit behind a plain load balancer. A client only falls back to the handshake when it talks to a server that still speaks an older version.
 - Sessions with an `Mcp-Session-Id` header are gone too. According to [the proposal for that](https://modelcontextprotocol.io/seps/2567-sessionless-mcp), clients never agreed on what a session is, and some opened a new one for every tool call. If a server needs state across calls now, a tool returns an ID and a later call takes it as an argument.
 - A server can't send requests to the client on its own anymore. It asks inside its response and the client retries, like elicitation does above.
-- **Sampling**, where a server asks the host's model for a completion, is deprecated. A new server should call a model API itself.
-- **Roots**, where the host tells a server which directories to work in, are deprecated as well, a new server should get its paths through tool arguments, resource URIs or its configuration.
-- The same goes for logging through the protocol. A stdio server writes to stderr, and a remote one can use OpenTelemetry.
 
-The [proposal for the three deprecations](https://modelcontextprotocol.io/seps/2577-deprecate-roots-sampling-and-logging) gives the reasons, few clients ever implemented roots or sampling, logging duplicates what stderr and OpenTelemetry already do, and each of the three has an alternative outside the protocol. They still work, but I wouldn't start anything new with them.
+Three more things are deprecated. **Sampling** let a server ask the host's model for a completion, **roots** let the host tell a server which directories to work in, and a server could send its logs through the protocol. The [proposal for the three deprecations](https://modelcontextprotocol.io/seps/2577-deprecate-roots-sampling-and-logging) gives the reasons, few clients ever implemented roots or sampling, logging duplicates what stderr and OpenTelemetry already do, and each of the three has an alternative outside the protocol. They still work, but I wouldn't start anything new with them.
 
 ## What's next
 
 I left out change notifications, where a server tells the client that its list of tools is different now, and extensions like Tasks for long-running requests. Both come later in the series.
 
-Okay, that was a lot of JSON for one article. The next part is about tools and is more hands-on, I'll start a real server, send it the messages from this article by hand and look at what comes back.
+Okay, that was a lot of JSON for one article. The next part is about tools and is more hands-on, I'll start the oncall server myself, send it the messages from this article by hand and look at what comes back.
