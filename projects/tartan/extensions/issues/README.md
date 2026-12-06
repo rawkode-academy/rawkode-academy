@@ -1,6 +1,6 @@
 # issues.tartan.rawkode.academy
 
-Per-repository issues for Tartan, written in Rust and compiled to a WebAssembly component (`tartan:ext@0.1.0`). Each
+Per-repository issues for Tartan, written in Rust and compiled to a WebAssembly component (`tartan:ext@0.2.0`). Each
 repository's installation has its own SQLite database (`storage.scope: "repo"`) and its own issue numbers (`#1`, `#2`,
 …). An issue may belong to a project of the repository, and has the typed properties the repository's configuration
 defines.
@@ -51,19 +51,22 @@ Authors are the caller: a person's DID, or an agent with the DID it acts for, sh
 holds the values each kind accepts and refuses; `cue/types/test.sh` checks the same vectors as CUE defaults, so the
 module and the extension agree.
 
-## Tools and slots
+## Contributions and tools
 
-| Name                | Role      | What it does                                                                     |
-| ------------------- | --------- | -------------------------------------------------------------------------------- |
-| `repo.tab` `issues` | Reporter  | counts, the newest 100 issues and a "New issue" form (action `create`)           |
-| slot `issue`        | Reporter  | one issue (`props.number`): its body and long texts as Markdown, its properties |
-| tool `list`         | Reporter  | `state` (`open` by default, `closed`, `all`), `limit` 1–100 (30); no bodies      |
-| tool `get`          | Reporter  | one issue by `number`, with its body                                             |
-| tool `properties`   | Reporter  | the repository's properties, as configured                                       |
-| tool `create`       | Reporter  | `title`, `body` (Markdown), `project`, `properties`; the caller authors          |
-| tool `update`       | Developer | title, body, `properties` and `state` in one write; `expectedVersion`            |
-| tool `close`        | Developer | closes an issue; `changed: false` when it already was closed                     |
-| tool `reopen`       | Developer | reopens an issue; `changed: false` when it already was open                      |
+| Name                         | Right | What it does                                                                                   |
+| ---------------------------- | ----- | ---------------------------------------------------------------------------------------------- |
+| `repo.tab` `issues-tab`      | read  | opens page `issues` (route ``): counts, a state filter, a `query` over `list`, a "New issue" form |
+| `repo.page` `issue-page`     | read  | opens page `issue` (route `:number`): `propertyEditor` and `markdownEditor` bound to `update`   |
+| action `create`              | write | the form's `_title`, `_body` and one field per property; invalidates `issues`                    |
+| actions `update` `close` `reopen` | write | the tools of the same name; invalidate `issues` and `issue`                               |
+| badge `open`                 | read  | the open count, beside the tab                                                                 |
+| tool `list`                  | read  | `state` (`open` by default, `closed`, `all`), `limit` 1–100 (30), `before`; no bodies           |
+| tool `get`                   | read  | one issue by `number`, with its body                                                           |
+| tool `properties`            | read  | the repository's properties, as configured                                                     |
+| tool `create`                | write | `title`, `body` (Markdown), `project`, `properties`; the caller authors                         |
+| tool `update`                | write | title, body, `properties` and `state` in one write; `expectedVersion`                          |
+| tool `close`                 | write | closes an issue; `changed: false` when it already was closed                                   |
+| tool `reopen`                | write | reopens an issue; `changed: false` when it already was open                                    |
 
 Every write emits `x.issues.tartan.rawkode.academy.issue.created` or `.updated` with the issue's number, title, project, state,
 stored `properties`, version and update time (not its body), so another extension keeps a copy by keeping the highest

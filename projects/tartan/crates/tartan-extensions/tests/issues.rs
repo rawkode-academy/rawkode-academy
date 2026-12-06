@@ -94,7 +94,8 @@ impl SqlBackend for MemorySql {
 
 fn context() -> SlotContext {
     SlotContext {
-        slot: None,
+        slot: Some("repo.tab".to_owned()),
+        contribution: Some("issues".to_owned()),
         node: "node-1".to_owned(),
         repo: Some("repo-1".to_owned()),
         git_ref: None,
@@ -105,6 +106,8 @@ fn context() -> SlotContext {
             id: "alice".to_owned(),
             on_behalf_of: None,
         }),
+        rights: vec!["read".to_owned(), "write".to_owned()],
+        route: Vec::new(),
         mode: InstallMode::Enforce,
         extra: None,
     }
@@ -171,8 +174,22 @@ async fn issues_creates_lists_and_renders() {
         .render(env(&sql, limits), "issues", &context(), "{}")
         .await
         .expect("call render");
-    let page = page.result.expect("rendered");
-    assert!(page.contains("The first issue"), "{page}");
+    let page: Value = serde_json::from_str(&page.result.expect("rendered")).expect("json");
+    assert_eq!(page["v"], 2);
+    // The list is a query node: the web pages through the `list` tool itself.
+    assert!(page.to_string().contains(r#""tool":"list""#), "{page}");
+
+    let mut issue_context = context();
+    issue_context.slot = Some("repo.page".to_owned());
+    issue_context.contribution = Some("issue".to_owned());
+    issue_context.route = vec![("number".to_owned(), "1".to_owned())];
+    let issue = component
+        .render(env(&sql, limits), "issue", &issue_context, "{}")
+        .await
+        .expect("call render");
+    let issue = issue.result.expect("rendered");
+    assert!(issue.contains("The first issue"), "{issue}");
+    assert!(issue.contains("markdownEditor"), "{issue}");
 
     let unknown = component
         .call_tool(env(&sql, limits), "nope", "{}", &context())

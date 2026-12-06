@@ -262,6 +262,31 @@ mod tests {
     }
 
     #[test]
+    fn the_first_party_manifests_declare_valid_contributions() {
+        for (name, manifest) in [
+            (
+                "issues",
+                include_str!("../../../extensions/issues/tartan.json"),
+            ),
+            (
+                "kanban",
+                include_str!("../../../extensions/kanban/tartan.json"),
+            ),
+            (
+                "fixture",
+                include_str!("../../../extensions/fixture/tartan.json"),
+            ),
+        ] {
+            let parsed = Manifest::parse(manifest.as_bytes())
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert!(
+                !parsed.contributes.slots.is_empty(),
+                "{name} contributes UI"
+            );
+        }
+    }
+
+    #[test]
     fn refuses_other_apis_and_escaping_paths() {
         let other = br#"{"id":"a","name":"A","version":"1.0.0","api":"tartan:ext@0.1.0",
             "storage":{"scope":"repo"}}"#;

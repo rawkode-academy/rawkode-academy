@@ -4,7 +4,7 @@
 	"name": "Issues",
 	"description": "Per-repository issues with typed properties (tartan.rawkode.academy/types), optionally filed against a project; every write emits the issue as x.issues.tartan.rawkode.academy.issue.created or .updated, so other extensions can build on them",
 	"version": "0.7.0",
-	"api": "tartan:ext@0.1.0",
+	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"storage": {
 		"scope": "repo",
@@ -17,14 +17,107 @@
 	},
 	"permissions": {},
 	"contributes": {
+		"pages": [
+			{
+				"id": "issues",
+				"route": "",
+				"title": "Issues",
+				"render": "issues"
+			},
+			{
+				"id": "issue",
+				"route": ":number",
+				"title": "Issue",
+				"render": "issue"
+			}
+		],
 		"slots": [
 			{
 				"slot": "repo.tab",
-				"id": "issues",
-				"label": "Issues",
-				"route": "issues",
-				"when": "node.kind == 'repo'",
-				"role": 20
+				"id": "issues-tab",
+				"page": "issues",
+				"icon": "issue-opened",
+				"badge": "open",
+				"right": "read"
+			},
+			{
+				"slot": "repo.page",
+				"id": "issue-page",
+				"page": "issue",
+				"right": "read"
+			}
+		],
+		"actions": [
+			{
+				"id": "create",
+				"right": "write",
+				"description": "Open an issue from the list page's form: _title, _body and one field per property.",
+				"input": {
+					"type": "object",
+					"required": [
+						"_title"
+					],
+					"properties": {
+						"_title": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 200
+						},
+						"_body": {
+							"type": "string",
+							"maxLength": 20000
+						}
+					}
+				},
+				"invalidates": [
+					"issues"
+				],
+				"events": [
+					"x.issues.tartan.rawkode.academy.issue.created"
+				]
+			},
+			{
+				"id": "update",
+				"right": "write",
+				"description": "Change an issue's title, body, properties or state.",
+				"input": {
+					"$ref": "#/tools/update/input"
+				},
+				"invalidates": [
+					"issues",
+					"issue"
+				],
+				"events": [
+					"x.issues.tartan.rawkode.academy.issue.updated"
+				]
+			},
+			{
+				"id": "close",
+				"right": "write",
+				"input": {
+					"$ref": "#/tools/close/input"
+				},
+				"invalidates": [
+					"issues",
+					"issue"
+				],
+				"events": [
+					"x.issues.tartan.rawkode.academy.issue.updated"
+				]
+			},
+			{
+				"id": "reopen",
+				"right": "write",
+				"input": {
+					"$ref": "#/tools/reopen/input"
+				},
+				"invalidates": [
+					"issues",
+					"issue"
+				],
+				"events": [
+					"x.issues.tartan.rawkode.academy.issue.updated"
+				]
 			}
 		],
 		"tools": [
@@ -65,7 +158,6 @@
 						}
 					}
 				},
-				"role": 20,
 				"export": "issues@1",
 				"access": "read",
 				"output": {
@@ -280,7 +372,6 @@
 						}
 					}
 				},
-				"role": 20,
 				"export": "issues@1",
 				"access": "read",
 				"output": {
@@ -426,7 +517,6 @@
 						}
 					}
 				},
-				"role": 20,
 				"export": "issues@1",
 				"access": "write",
 				"output": {
@@ -551,7 +641,6 @@
 						}
 					}
 				},
-				"role": 30,
 				"export": "issues@1",
 				"access": "write",
 				"output": {
@@ -676,7 +765,6 @@
 						}
 					}
 				},
-				"role": 30,
 				"export": "issues@1",
 				"access": "write",
 				"output": {
@@ -835,7 +923,6 @@
 						}
 					}
 				},
-				"role": 30,
 				"access": "write",
 				"export": "issues@1",
 				"output": {
@@ -945,7 +1032,6 @@
 					"additionalProperties": false,
 					"properties": {}
 				},
-				"role": 20,
 				"access": "read",
 				"export": "issues@1",
 				"output": {

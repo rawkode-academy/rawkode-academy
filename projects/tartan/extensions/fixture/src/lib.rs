@@ -5,6 +5,10 @@
 //! - the `seen` tool returns what it has recorded, oldest first.
 //! - the `call` tool calls `{extension, repo, tool, args}` through the host, as its manifest's
 //!   `permissions.calls` allows, and returns `{result}` or the host's error.
+//! - UI with no web change (spec: extension-contributions): the page `home` (route `:tab?`,
+//!   opened by the `repo.tab` contribution `fixture`, badge `seen`), the `entity.panel:issue`
+//!   contribution `issue-panel`, the admin-only `settings.repo` contribution `settings`, and the
+//!   command `ping` running the action `ping`. Each render shows the context the host gave it.
 
 wit_bindgen::generate!({
     path: "../../wit",
@@ -60,12 +64,52 @@ impl Guest for Fixture {
         Ok(Vec::new())
     }
 
-    fn render(slot: String, _ctx: SlotContext, _props: String) -> Result<String, Error> {
-        Err(Error::NotFound(format!("slot {slot}")))
+    fn render(renderer: String, ctx: SlotContext, props: String) -> Result<String, Error> {
+        let props: Value =
+            serde_json::from_str(&props).map_err(|error| Error::Invalid(error.to_string()))?;
+        let title = match renderer.as_str() {
+            "home" => "Fixture",
+            "panel" => "Fixture panel",
+            "settings" => "Fixture settings",
+            _ => return Err(Error::NotFound(format!("renderer {renderer}"))),
+        };
+        let mut children = vec![
+            json!({ "t": "heading", "text": title, "level": 2 }),
+            json!({ "t": "kv", "items": context_items(&renderer, &ctx, &props) }),
+        ];
+        if renderer == "home" && ctx.rights.iter().any(|right| right == "write") {
+            children.push(json!({
+                "t": "button",
+                "text": "Ping",
+                "action": { "id": "ping", "payload": { "note": "from the page" } },
+            }));
+        }
+        Ok(json!({ "v": 2, "root": { "t": "stack", "children": children } }).to_string())
     }
 
-    fn on_action(action: String, _payload: String, _ctx: SlotContext) -> Result<String, Error> {
-        Err(Error::NotFound(format!("action {action}")))
+    fn badges(_ctx: SlotContext) -> Result<String, Error> {
+        let rows = sql::exec("SELECT count(*) FROM seen", &[])?;
+        let seen = match rows.values.first().and_then(|row| row.first()) {
+            Some(SqlValue::Integer(count)) => *count,
+            _ => 0,
+        };
+        Ok(json!({ "seen": seen }).to_string())
+    }
+
+    fn on_action(action: String, payload: String, ctx: SlotContext) -> Result<String, Error> {
+        if action != "ping" {
+            return Err(Error::NotFound(format!("action {action}")));
+        }
+        let payload: Value =
+            serde_json::from_str(&payload).map_err(|error| Error::Invalid(error.to_string()))?;
+        let note = payload["note"].as_str().unwrap_or("pong");
+        let from = ctx.contribution.unwrap_or_else(|| "a command".to_owned());
+        Ok(json!({
+            "v": 2,
+            "toast": { "tone": "info", "text": format!("{note} ({from})") },
+            "invalidate": ["home"],
+        })
+        .to_string())
     }
 
     fn call_tool(name: String, args: String, _ctx: SlotContext) -> Result<String, Error> {
@@ -102,6 +146,31 @@ impl Guest for Fixture {
     fn provide_context(_request: String) -> Result<String, Error> {
         Ok("{}".to_owned())
     }
+}
+
+/// The context a render got, as key/value items, for tests to read back.
+fn context_items(renderer: &str, ctx: &SlotContext, props: &Value) -> Vec<Value> {
+    let route: serde_json::Map<String, Value> = ctx
+        .route
+        .iter()
+        .map(|(key, value)| (key.clone(), json!(value)))
+        .collect();
+    let entity = ctx
+        .entity
+        .as_ref()
+        .map(|entity| format!("{}:{}", entity.kind, entity.id));
+    let item = |key: &str, value: Value| json!({ "k": key, "v": value });
+    vec![
+        item("renderer", json!(renderer)),
+        item("slot", json!(ctx.slot)),
+        item("contribution", json!(ctx.contribution)),
+        item("route", json!(Value::Object(route).to_string())),
+        item("ref", json!(ctx.git_ref)),
+        item("path", json!(ctx.path)),
+        item("entity", json!(entity)),
+        item("rights", json!(ctx.rights.join(","))),
+        item("props", json!(props.to_string())),
+    ]
 }
 
 export!(Fixture);

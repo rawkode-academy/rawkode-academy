@@ -100,8 +100,6 @@ pub const LONG_TEXT_MAX_CHARS: usize = 20_000;
 pub const MONEY_MAX: i64 = 9_007_199_254_740_991;
 /// A URL's limit, in characters (`types.#URLValue`).
 pub const URL_MAX_CHARS: usize = 2048;
-/// A table cell shows at most this many characters of a text.
-const CELL_MAX_CHARS: usize = 80;
 
 /// The kinds of property in `tartan.rawkode.academy/types`. Issues stores and shows each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -790,17 +788,6 @@ pub fn create_form(defs: &[PropertyDef]) -> ui::Node {
 	ui::form(inputs, "Open issue", ui::action(CREATE_ACTION, None, None))
 }
 
-/// At most `max` characters of `text`, on one line, with an ellipsis when cut.
-fn excerpt(text: &str, max: usize) -> String {
-	let line = text.lines().next().unwrap_or_default();
-	if line.chars().count() <= max && line.len() == text.trim_end().len() {
-		return line.to_string();
-	}
-	let mut cut: String = line.chars().take(max).collect();
-	cut.push('…');
-	cut
-}
-
 /// A property's value as text: options by their titles, money in its currency.
 pub fn property_text(def: &PropertyDef, value: Option<&Value>) -> String {
 	match (def.kind, value) {
@@ -823,22 +810,6 @@ pub fn property_text(def: &PropertyDef, value: Option<&Value>) -> String {
 	}
 }
 
-/// A property's value as a node: a person as a `person` node (or a legacy id
-/// as text), an `https` URL as a link,
-/// long text as Markdown when `full`, or else as an excerpt.
-fn property_node(def: &PropertyDef, value: Option<&Value>, full: bool) -> ui::Node {
-	let text = value.and_then(Value::as_str);
-	match (def.kind, text) {
-		(Some(Kind::Person), Some(id)) => person_node(id),
-		(Some(Kind::Url), Some(url)) if url.starts_with("https://") => {
-			ui::link(excerpt(url, CELL_MAX_CHARS), url)
-		}
-		(Some(Kind::LongText), Some(md)) if full => ui::markdown(md),
-		(Some(Kind::LongText), Some(md)) => json!(excerpt(md, CELL_MAX_CHARS)),
-		_ => json!(property_text(def, value)),
-	}
-}
-
 fn state_badge(state: State) -> ui::Node {
 	match state {
 		State::Open => ui::badge("open", Tone::Success),
@@ -846,62 +817,72 @@ fn state_badge(state: State) -> ui::Node {
 	}
 }
 
-/// `repo.tab` Issues: counts, the newest issues and the new-issue form. Long
-/// texts are left out of the table: the issue view shows them.
-pub fn tab_doc(issues: &[Issue], open: i64, closed: i64, defs: &[PropertyDef]) -> Value {
+/// The base page's filter of the issue list.
+pub const STATE_FILTER: &str = "state";
+
+/// The `issues` page (`repo.tab` Issues): counts, a state filter, the issues
+/// as a `query` over the `list` tool, which the web pages through itself, and
+/// the new-issue form for those who may write.
+pub fn list_doc(open: i64, closed: i64, state: Filter, defs: &[PropertyDef], can_write: bool) -> Value {
 	let stats = ui::row(vec![
 		ui::stat("Open", open as f64),
 		ui::stat("Closed", closed as f64),
 	]);
-	let list = if issues.is_empty() {
+	let filters = ui::filter_bar(&[ui::Filter {
+		name: STATE_FILTER,
+		label: Some("State"),
+		kind: "select",
+		options: &[("open", "Open"), ("closed", "Closed"), ("all", "All")],
+		value: Some(json!(state.as_str())),
+	}]);
+	let list = if open + closed == 0 {
 		ui::empty(
 			"No issues yet",
 			Some("Open the first one below, or with the issues_create tool over MCP."),
 		)
 	} else {
-		let shown_defs: Vec<&PropertyDef> = defs
-			.iter()
-			.filter(|d| d.kind.is_some() && d.kind != Some(Kind::LongText))
-			.take(PROPERTY_COLUMNS_MAX)
-			.collect();
-		let mut columns = vec!["#", "Title"];
-		columns.extend(shown_defs.iter().map(|d| d.title()));
-		columns.extend(["Project", "State", "Author", "Updated"]);
-		ui::table(
-			&columns,
-			issues
-				.iter()
-				.map(|i| {
-					let shown = shown_properties(&i.properties, defs);
-					let mut row = vec![json!(format!("#{}", i.number)), json!(i.title)];
-					row.extend(
-						shown_defs
-							.iter()
-							.map(|d| property_node(d, shown.get(&d.name), false)),
-					);
-					row.extend([
-						i.project.as_deref().map_or(json!("—"), ui::mono),
-						state_badge(i.state),
-						author_node(&i.author),
-						json!(date(i.updated_at)),
-					]);
-					row
-				})
-				.collect(),
+		ui::query(
+			"list",
+			json!({ "state": state.as_str(), "limit": LIST_DEFAULT_LIMIT }),
+			"issues",
+			&[
+				ui::QueryColumn {
+					key: "number",
+					title: "#",
+					kind: Some("number"),
+				},
+				ui::QueryColumn {
+					key: "title",
+					title: "Title",
+					kind: None,
+				},
+				ui::QueryColumn {
+					key: "state",
+					title: "State",
+					kind: Some("badge"),
+				},
+				ui::QueryColumn {
+					key: "updatedAt",
+					title: "Updated",
+					kind: Some("date"),
+				},
+			],
+			Some("{number}"),
+			Some(("before", "nextBefore")),
 		)
 	};
-	ui::doc(ui::stack(vec![
-		ui::heading("Issues", 2),
-		stats,
-		list,
-		ui::section("New issue", vec![create_form(defs)]),
-	]))
+	let mut children = vec![ui::heading("Issues", 2), stats, filters, list];
+	if can_write {
+		children.push(ui::section("New issue", vec![create_form(defs)]));
+	}
+	ui::doc(ui::stack(children))
 }
 
-/// The `issue` slot: one issue with its body and every property; the body and
-/// long texts render as Markdown.
-pub fn issue_doc(i: &Issue, defs: &[PropertyDef]) -> Value {
-	let shown = shown_properties(&i.properties, defs);
+/// The `issue` page: one issue, its properties in a `propertyEditor` and its
+/// body in a `markdownEditor`, both bound to the `update` action for those
+/// who may write, and a button to close or reopen it.
+pub fn issue_doc(i: &Issue, defs: &[PropertyDef], can_write: bool) -> Value {
+	let target = json!({ "number": i.number });
 	let mut facts = vec![
 		("State".to_string(), state_badge(i.state)),
 		("Author".to_string(), author_node(&i.author)),
@@ -911,36 +892,63 @@ pub fn issue_doc(i: &Issue, defs: &[PropertyDef]) -> Value {
 	if let Some(project) = &i.project {
 		facts.push(("Project".to_string(), ui::mono(project)));
 	}
-	let mut long_texts = Vec::new();
-	for def in defs.iter().filter(|d| d.kind.is_some()) {
-		let value = shown.get(&def.name);
-		if def.kind == Some(Kind::LongText) {
-			if let Some(Value::String(md)) = value {
-				long_texts.push(ui::section(def.title(), vec![ui::markdown(md)]));
-			}
-		} else {
-			facts.push((def.title().to_string(), property_node(def, value, true)));
-		}
+	let update = can_write.then(|| ui::action(UPDATE_ACTION, Some(target.clone()), None));
+	let mut properties = ui::property_editor(
+		defs_json(defs).as_array().cloned().unwrap_or_default(),
+		Value::Object(shown_properties(&i.properties, defs)),
+		update.clone(),
+	);
+	let mut body = ui::markdown_editor("body", &i.body, Some("Description"), update);
+	if !can_write {
+		properties["readOnly"] = json!(true);
+		body["readOnly"] = json!(true);
 	}
-	let body = if i.body.is_empty() {
-		ui::text_toned("No description.", Tone::Muted)
-	} else {
-		ui::markdown(&i.body)
-	};
 	let mut children = vec![
 		ui::heading(&format!("#{} {}", i.number, i.title), 2),
 		ui::kv(facts),
-		body,
 	];
-	children.extend(long_texts);
+	if !defs.is_empty() {
+		children.push(properties);
+	}
+	children.push(body);
+	if can_write {
+		let (text, action) = match i.state {
+			State::Open => ("Close issue", CLOSE_ACTION),
+			State::Closed => ("Reopen issue", REOPEN_ACTION),
+		};
+		children.push(ui::row(vec![ui::button(
+			text,
+			ui::action(action, Some(target), None),
+			None,
+		)]));
+	}
 	ui::doc(ui::stack(children))
 }
 
-/// The tab action's result: a toast and a re-render of the tab.
+/// The action that changes an issue from its page.
+pub const UPDATE_ACTION: &str = "update";
+/// The action that closes an issue.
+pub const CLOSE_ACTION: &str = "close";
+/// The action that reopens an issue.
+pub const REOPEN_ACTION: &str = "reopen";
+
+/// The create action's result: a toast, and the list rendered again.
 pub fn created_result(issue: &Issue) -> Value {
-	let mut r = ui::result::toast(Tone::Success, &format!("Opened #{}", issue.number));
-	r["refresh"] = json!(["issues"]);
-	r
+	ui::result::and(
+		ui::result::toast(Tone::Success, &format!("Opened #{}", issue.number)),
+		ui::result::invalidate(&["issues"]),
+	)
+}
+
+/// A change's result: a toast when something changed, and the issue and the
+/// list rendered again.
+pub fn changed_result(number: u32, changed: bool) -> Value {
+	let toast = if changed {
+		ui::result::toast(Tone::Success, &format!("Updated #{number}"))
+	} else {
+		ui::result::toast(Tone::Neutral, &format!("#{number} is unchanged"))
+	};
+	ui::result::and(toast, ui::result::invalidate(&["issues", "issue"]))
 }
 
 /// A refused form submit, shown as a toast instead of an error.
@@ -1076,15 +1084,6 @@ mod tests {
 				{ "t": "text", "text": "(agent)" },
 			] })
 		);
-		let defs = property_defs(&json!({ "properties": { "assignee": { "kind": "person" } } }));
-		assert_eq!(
-			property_node(&defs[0], Some(&json!(alice)), false),
-			json!({ "t": "person", "did": alice })
-		);
-		assert_eq!(
-			property_node(&defs[0], Some(&json!("usr_dev")), false)["t"],
-			"text"
-		);
 	}
 
 	#[test]
@@ -1163,30 +1162,45 @@ mod tests {
 	}
 
 	#[test]
-	fn the_tab_lists_issues_and_has_a_form() {
-		let doc = tab_doc(&[issue(2, State::Closed), issue(1, State::Open)], 1, 1, &[]);
+	fn the_list_is_a_query_with_a_filter_and_a_form() {
+		let doc = list_doc(1, 1, Filter::Only(State::Open), &[], true);
 		let children = &doc["root"]["children"];
+		assert_eq!(doc["v"], 2);
 		assert_eq!(children[0]["text"], "Issues");
 		assert_eq!(children[1]["children"][0]["value"], 1.0);
-		assert_eq!(children[2]["t"], "table");
-		assert_eq!(children[2]["rows"][0][0], "#2");
-		assert_eq!(children[2]["rows"][0][2], "—");
-		assert_eq!(children[2]["rows"][0][3]["text"], "closed");
-		assert_eq!(children[2]["rows"][1][3]["tone"], "success");
-		assert_eq!(children[2]["rows"][1][5], "2025-11-03");
-		let form = &children[3]["children"][0];
+		assert_eq!(children[2]["t"], "filterBar");
+		assert_eq!(children[2]["filters"][0]["value"], "open");
+		assert_eq!(children[3]["t"], "query");
+		assert_eq!(children[3]["tool"], "list");
+		assert_eq!(children[3]["args"]["state"], "open");
+		assert_eq!(children[3]["rowHref"], "{number}");
+		assert_eq!(
+			children[3]["paginate"],
+			json!({ "param": "before", "next": "nextBefore" })
+		);
+		let form = &children[4]["children"][0];
 		assert_eq!(form["t"], "form");
 		assert_eq!(form["submit"]["action"]["id"], CREATE_ACTION);
 		assert_eq!(form["fields"][0]["name"], FORM_TITLE);
-		let empty = tab_doc(&[], 0, 0, &[]);
-		assert_eq!(empty["root"]["children"][2]["t"], "empty");
+		let empty = list_doc(0, 0, Filter::All, &[], true);
+		assert_eq!(empty["root"]["children"][3]["t"], "empty");
+		let reader = list_doc(1, 0, Filter::All, &[], false);
+		assert_eq!(
+			reader["root"]["children"].as_array().map(Vec::len),
+			Some(4),
+			"no form"
+		);
 	}
 
 	#[test]
 	fn action_results() {
 		let r = created_result(&issue(4, State::Open));
+		assert_eq!(r["v"], 2);
 		assert_eq!(r["toast"]["text"], "Opened #4");
-		assert_eq!(r["refresh"], json!(["issues"]));
+		assert_eq!(r["invalidate"], json!(["issues"]));
+		let changed = changed_result(4, true);
+		assert_eq!(changed["invalidate"], json!(["issues", "issue"]));
+		assert_eq!(changed_result(4, false)["toast"]["tone"], "neutral");
 		assert_eq!(refused_result("title is required")["toast"]["tone"], "danger");
 	}
 
@@ -1423,57 +1437,42 @@ mod tests {
 	}
 
 	#[test]
-	fn the_issue_view_renders_long_text_as_markdown() {
+	fn the_issue_page_edits_properties_and_body() {
 		let defs = property_defs(&json!({ "properties": {
 			"notes": { "kind": "longtext", "label": "Notes" },
-			"link": { "kind": "url" },
 			"owner": { "kind": "person", "label": "Owner" },
 		}}));
 		let mut i = issue(5, State::Open);
 		i.body = "# Steps\n\n1. push".into();
-		i.properties = json!({
-			"notes": "- a\n- b",
-			"link": "https://example.com/x",
-			"owner": "did:plc:ewvi7nxzyoun6zhxrhs64oiz",
-		})
-		.as_object()
-		.unwrap()
-		.clone();
-		let doc = issue_doc(&i, &defs);
+		i.properties = json!({ "notes": "- a", "owner": "did:plc:ewvi7nxzyoun6zhxrhs64oiz" })
+			.as_object()
+			.unwrap()
+			.clone();
+		let doc = issue_doc(&i, &defs, true);
 		let children = doc["root"]["children"].as_array().unwrap();
 		assert_eq!(children[0]["text"], "#5 Issue 5");
+		let editor = &children[2];
+		assert_eq!(editor["t"], "propertyEditor");
+		assert_eq!(editor["values"]["notes"], "- a");
+		assert_eq!(editor["defs"][0]["name"], "notes");
 		assert_eq!(
-			children[2],
-			json!({ "t": "markdown", "md": "# Steps\n\n1. push" })
+			editor["onChange"],
+			json!({ "id": "update", "payload": { "number": 5 } })
 		);
-		let notes = children.iter().find(|c| c["title"] == "Notes").unwrap();
-		assert_eq!(notes["children"][0], json!({ "t": "markdown", "md": "- a\n- b" }));
+		let body = &children[3];
+		assert_eq!(body["t"], "markdownEditor");
+		assert_eq!(body["name"], "body");
+		assert_eq!(body["value"], "# Steps\n\n1. push");
+		assert_eq!(body["onSave"]["id"], "update");
+		assert_eq!(children[4]["children"][0]["action"]["id"], CLOSE_ACTION);
 		let facts = children[1]["items"].as_array().unwrap();
-		let fact = |k: &str| facts.iter().find(|f| f["k"] == k).unwrap()["v"].clone();
-		assert_eq!(fact("link")["t"], "link");
-		assert_eq!(
-			fact("Owner"),
-			json!({ "t": "person", "did": "did:plc:ewvi7nxzyoun6zhxrhs64oiz" })
-		);
-		assert!(facts.iter().all(|f| f["k"] != "Notes"));
-	}
+		assert!(facts.iter().any(|f| f["k"] == "Author"));
 
-	#[test]
-	fn long_text_is_an_excerpt_in_tables() {
-		let defs = property_defs(&json!({ "properties": {
-			"notes": { "kind": "longtext" },
-			"title2": { "kind": "shorttext" },
-		}}));
-		let mut i = issue(1, State::Open);
-		i.properties.insert("notes".into(), json!("a\nb"));
-		let doc = tab_doc(&[i], 1, 0, &defs);
-		let table = &doc["root"]["children"][2];
-		assert_eq!(
-			table["columns"],
-			json!(["#", "Title", "title2", "Project", "State", "Author", "Updated"])
-		);
-		assert_eq!(excerpt("a\nb", 10), "a…");
-		assert_eq!(excerpt("abc", 2), "ab…");
-		assert_eq!(excerpt("abc", 3), "abc");
+		let read = issue_doc(&i, &defs, false);
+		let children = read["root"]["children"].as_array().unwrap();
+		assert_eq!(children[2]["readOnly"], true);
+		assert!(children[2].get("onChange").is_none());
+		assert_eq!(children[3]["readOnly"], true);
+		assert_eq!(children.len(), 4, "no close button");
 	}
 }

@@ -507,5 +507,85 @@ extensions: "kanban.tartan.rawkode.academy": kanban.#Extension & {
         assert_eq!(status, 403, "{refusal}");
         assert!(refusal.to_string().contains("read-only"), "{refusal}");
     }
+
+    // Contributions (spec: extension-contributions): the owner sees both extensions' pages,
+    // actions and badges; a reader sees the pages but no action, and renders without intents.
+    let contributions = "/-/api/orgs/acme/repos/api/contributions";
+    let (status, owned) = forge.get(contributions).await;
+    assert_eq!(status, 200, "{owned}");
+    assert_eq!(owned["catalogue"], "tartan-slots@1");
+    let ids = |view: &Value, list: &str| -> Vec<String> {
+        view[list]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["id"].as_str().map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(
+        ids(&owned, "contributions"),
+        vec!["issues-tab", "issue-page", "boards"],
+        "{owned}"
+    );
+    let tab = &owned["contributions"][0];
+    assert_eq!(tab["render"], "issues");
+    assert_eq!(tab["page"]["route"], "");
+    assert!(tab["badge"].is_number(), "{tab}");
+    assert_eq!(
+        ids(&owned, "actions"),
+        vec!["create", "update", "close", "reopen", "move"]
+    );
+    let response = common::browser()
+        .get(format!("{open}{contributions}"))
+        .header("cookie", format!("tartan_session={bob}"))
+        .send()
+        .await
+        .expect("answers");
+    assert_eq!(response.status().as_u16(), 200);
+    let read: Value = response.json().await.expect("json");
+    assert_eq!(ids(&read, "contributions").len(), 3, "{read}");
+    assert!(ids(&read, "actions").is_empty(), "{read}");
+    assert_eq!(read["rights"], json!(["read"]));
+
+    let render = |extension: &str, name: &str| {
+        format!("/-/api/orgs/acme/repos/api/extensions/{extension}/render/{name}")
+    };
+    let kanban_id = "kanban.tartan.rawkode.academy";
+    let owned_board = forge
+        .ok(&render(kanban_id, "boards"), json!({"route": "open"}))
+        .await;
+    let board_node = &owned_board["root"]["children"][1];
+    assert_eq!(board_node["t"], "board", "{owned_board}");
+    assert_eq!(board_node["onMove"]["id"], "move");
+    let (status, read_board) = as_bob(render(kanban_id, "board"), json!({"route": "open"})).await;
+    assert_eq!(status, 200, "{read_board}");
+    assert!(
+        read_board["root"]["children"][1].get("onMove").is_none(),
+        "{read_board}"
+    );
+    let moved = forge
+        .ok(
+            "/-/api/orgs/acme/repos/api/extensions/kanban.tartan.rawkode.academy/actions/move",
+            json!({"payload": {"board": "open", "number": 1, "column": "closed"}, "contribution": "board"}),
+        )
+        .await;
+    assert_eq!(moved["invalidate"], json!(["board"]), "{moved}");
+    let (status, refused) = forge
+        .post(
+            "/-/api/orgs/acme/repos/api/extensions/kanban.tartan.rawkode.academy/actions/move",
+            json!({"payload": {"board": "open", "number": 1}}),
+        )
+        .await;
+    assert_eq!(status, 400, "the payload misses column: {refused}");
+    let issue_page = forge
+        .ok(
+            &render("issues.tartan.rawkode.academy", "issue"),
+            json!({"route": "1"}),
+        )
+        .await;
+    assert!(
+        issue_page.to_string().contains("markdownEditor"),
+        "{issue_page}"
+    );
     forge.stop().await;
 }
