@@ -78,6 +78,7 @@ export interface PushCommandsInput {
 	cloneUrl: string;
 	repo: string;
 	registry: string;
+	/** The development Git host's token; empty pushes with the person's own Git credentials. */
 	gitToken: string;
 }
 
@@ -92,5 +93,5 @@ cue export . -e extensions
 
 git add cue.mod tartan.cue
 git commit -m "Configure Tartan"
-git -c http.extraHeader="Authorization: Bearer ${gitToken}" push origin HEAD:main
+${gitToken ? `git -c http.extraHeader="Authorization: Bearer ${gitToken}" ` : "git "}push origin HEAD:main
 `;

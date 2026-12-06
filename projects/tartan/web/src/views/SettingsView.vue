@@ -2,7 +2,7 @@
 /**
  * Settings: the person's account and linked identities, their access tokens, how to sign
  * with `tt`, their sessions, and this
- * browser's own preferences (the `cue` address, the Git host token, theme, refresh and
+ * browser's own preferences (the `cue` address, the development Git host token, theme, refresh and
  * sandbox). The forge knows the browser by its session cookie; no forge credential is kept
  * here.
  */
@@ -19,6 +19,7 @@ import {
 	cueRegistry,
 	DEV_GIT_TOKEN,
 	gatewayOrigin,
+	gitTokenEnabled,
 	settings,
 	type ThemePreference,
 } from "../lib/settings.ts";
@@ -87,7 +88,7 @@ const styles = {
 						<code>CUE_REGISTRY={{ registry }}</code>.
 					</p>
 				</div>
-				<div :class="styles.row">
+				<div v-if="gitTokenEnabled()" :class="styles.row" data-git-token>
 					<label for="git-token" :class="styles.label">Git host token</label>
 					<div :class="styles.inline">
 						<input

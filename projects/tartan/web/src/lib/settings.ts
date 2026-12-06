@@ -11,7 +11,10 @@ import { reactive, watch } from "vue";
 export type ThemePreference = "system" | "light" | "dark";
 
 export interface Settings {
-	/** The Git host's token for pushes, shown in the onboarding commands. */
+	/**
+	 * The development Git host's token for pushes, shown in the onboarding commands. Only a
+	 * development build or the sandbox uses it; see [`gitHostToken`].
+	 */
 	gitToken: string;
 	theme: ThemePreference;
 	/**
@@ -77,6 +80,16 @@ watch(
 	},
 	{ deep: true },
 );
+
+/**
+ * Whether this page offers the Git host token: only a development build, whose Git host is
+ * the one `scripts/dev.sh` runs, or the sandbox. A production forge's Git host has its own
+ * credentials, and this page never asks for them.
+ */
+export const gitTokenEnabled = (): boolean => import.meta.env.DEV || settings.sandbox;
+
+/** The Git host token the setup steps push with, or empty when this page offers none. */
+export const gitHostToken = (): string => (gitTokenEnabled() ? settings.gitToken : "");
 
 /** The gateway's origin for the command line: the setting, else the dev proxy's target. */
 export const gatewayOrigin = (): string => {

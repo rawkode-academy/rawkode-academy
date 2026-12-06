@@ -31,6 +31,12 @@ test("the push uses the Git host token and the registry", () => {
 	expect(cueRegistry("https://forge.example.com")).toBe("forge.example.com");
 });
 
+test("without a Git host token the push uses the person's own Git credentials", () => {
+	const text = pushCommands({ cloneUrl: "https://git.example.com/acme/api.git", repo: "api", registry: "r", gitToken: "" });
+	expect(text).toContain("\ngit push origin HEAD:main\n");
+	expect(text).not.toContain("Authorization");
+});
+
 // With CUE_BIN and CUE_REGISTRY pointing at a registry serving the types, Issues and Kanban
 // modules, the example must evaluate natively, exactly as the forge evaluates it.
 test.runIf(process.env.CUE_BIN && process.env.CUE_REGISTRY)("the example evaluates with cue", () => {

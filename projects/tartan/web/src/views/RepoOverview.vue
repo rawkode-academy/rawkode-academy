@@ -17,7 +17,7 @@ import { hasRight } from "../lib/account.ts";
 import { ISSUES_ID, KANBAN_ID } from "../lib/api.ts";
 import { moduleCue, pushCommands, tartanCue } from "../lib/onboarding.ts";
 import { useRepo } from "../lib/repo-context.ts";
-import { cueRegistry, gatewayOrigin, settings } from "../lib/settings.ts";
+import { cueRegistry, gatewayOrigin, gitHostToken } from "../lib/settings.ts";
 
 const { org, repo, info, extensions, installed } = useRepo();
 
@@ -27,7 +27,7 @@ const commands = computed(() =>
 		cloneUrl: info.data.value?.clone_url ?? `<clone URL of ${org.value}/${repo.value}>`,
 		repo: repo.value,
 		registry: registry.value,
-		gitToken: settings.gitToken,
+		gitToken: gitHostToken(),
 	})
 );
 const configured = computed(() => (extensions.data.value?.length ?? 0) > 0);
@@ -151,7 +151,9 @@ const styles = {
 					<div :class="styles.stepHead"><span :class="styles.num">3</span> Check it and push to <code>main</code></div>
 					<CodeBlock language="shell" :code="commands" />
 					<p :class="styles.note">
-						The push uses the Git host token from <RouterLink :to="{ name: 'settings' }">Settings</RouterLink>.
+						<template v-if="gitHostToken()">
+							The push uses the Git host token from <RouterLink :to="{ name: 'settings' }">Settings</RouterLink>.
+						</template>
 						Extensions appear here a moment after the push, once the forge has applied the configuration.
 					</p>
 				</div>

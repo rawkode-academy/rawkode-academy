@@ -1,4 +1,4 @@
-import { expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { sampleOwner, sampleReader } from "../../lib/sandbox.ts";
 import { as, mountAt, settle } from "../../test-utils.ts";
 
@@ -87,4 +87,23 @@ test("a failed link comes back to settings with its message", async () => {
 	as(sampleOwner());
 	const { wrapper } = await mountAt("/-/settings?problem=already_linked");
 	expect(wrapper.find("[data-identities] [data-problem]").text()).toContain("linked to someone else");
+});
+
+test("a production build neither shows nor uses the Git host token", async () => {
+	vi.stubEnv("DEV", false);
+	as(sampleOwner());
+	const { wrapper } = await mountAt("/-/settings");
+	expect(wrapper.find("[data-git-token]").exists()).toBe(false);
+	const { gitHostToken } = await import("../../lib/settings.ts");
+	expect(gitHostToken()).toBe("");
+});
+
+test("a development build offers the Git host token", async () => {
+	as(sampleOwner());
+	const { wrapper } = await mountAt("/-/settings");
+	expect(wrapper.find("[data-git-token]").exists()).toBe(true);
+});
+
+afterEach(() => {
+	vi.unstubAllEnvs();
 });
