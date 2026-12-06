@@ -122,4 +122,6 @@ Column titles come from the property's labels, falling back to the values; lane 
 
 ## Moving cards
 
-`move` (and the `board` slot's `move` action) sets the board's column property, or the issue's state for a `"state"` board, by calling Issues' `update` on the repository, which Kanban's manifest permits with `"calls": {"issues.tartan.rawkode.academy": ["properties", "update"]}`. Moving to a value that is not a column is refused, and so is a card that is not on the board. The card is then kept as the issue `update` returns it, title and every property included, and Issues' snapshot of that version replaces it when it arrives.
+`move` (and the declared `move` action, which the `board` page's board node binds to dropping a card) sets the board's column property, or the issue's state for a `"state"` board, by calling Issues' `update` on the repository, which Kanban's manifest permits with `"calls": {"issues.tartan.rawkode.academy": ["properties", "update"]}`. Moving to a value that is not a column is refused, and so is a card that is not on the board. The card is then kept as the issue `update` returns it, title and every property included, and Issues' snapshot of that version replaces it when it arrives.
+
+Kanban contributes the page `board` (route `:board?`), opened by the `repo.tab` `boards`: without a board in the route it lists the boards (or shows the only one), and with one it renders a `board` node whose cards can be dragged to another column by those who may write. See [UI contributions](/extensions/#ui-contributions).

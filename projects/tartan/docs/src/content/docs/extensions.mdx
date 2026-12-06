@@ -5,7 +5,7 @@ sidebar:
   order: 7
 ---
 
-An extension is a WebAssembly component of the `tartan:ext@0.1.0` world (`wit/tartan.wit`), shipped as a CUE module and installed on a repository by its [configuration](/configuration/).
+An extension is a WebAssembly component of the `tartan:ext@0.2.0` world (`wit/tartan.wit`), shipped as a CUE module and installed on a repository by its [configuration](/configuration/).
 
 ## An extension is a CUE module
 
@@ -53,7 +53,7 @@ The module version is `v` followed by `tartan.json`'s version.
   "id": "issues.tartan.rawkode.academy",
   "name": "Issues",
   "version": "0.6.0",
-  "api": "tartan:ext@0.1.0",
+  "api": "tartan:ext@0.2.0",
   "storage": { "scope": "repo", "migrations": ["migrations/0001_init.sql"] },
   "subscribe": [{ "event": "ref.*" }]
 }
@@ -74,7 +74,8 @@ A configuration that installs a package without the extensions it `requires` is 
 
 When the forge syncs a module that holds `tartan.json`, it checks the package before making it installable:
 
-- the manifest targets `tartan:ext@0.1.0` and its id is valid;
+- the manifest targets `tartan:ext@0.2.0` and its id is valid;
+- its `contributes` fits the slot catalogue (see [UI contributions](#ui-contributions));
 - its version is the module's, without the `v`;
 - `storage.scope` is `repo`: every extension installs on repositories, with one database each;
 - `requires`, if present, lists other extension ids, each once;
@@ -94,11 +95,11 @@ When the forge syncs a module that holds `tartan.json`, it checks the package be
 | `effects` | emitting events and setting timers, applied only if the call succeeds |
 | `calls` | another installation's tools, when the manifest permits them |
 
-It exports `init`, `on-event`, `on-timer`, `render`, `on-action`, `call-tool` and the rest of the world; the Rust SDK (`sdk/rust/tartan-ext`) supplies defaults.
+It exports `init`, `on-event`, `on-timer`, `render`, `badges`, `on-action`, `call-tool` and the rest of the world; the Rust SDK (`sdk/rust/tartan-ext`) supplies defaults.
 
 ## Limits
 
-Each call runs in a fresh instance with its own fuel, 128 MiB of memory and 10 seconds. An extension's SQL cannot touch the host's `_tartan_*` tables or run `ATTACH`, `DETACH`, `PRAGMA` or `VACUUM`; during `render` it may only read. `notify` and why-notes answer `unavailable` for now.
+Each call runs in a fresh instance with its own fuel, 128 MiB of memory and 10 seconds. An extension's SQL cannot touch the host's `_tartan_*` tables or run `ATTACH`, `DETACH`, `PRAGMA` or `VACUUM`; during `render` and `badges` it may only read, and may call only other installations' read tools. `notify` and why-notes answer `unavailable` for now.
 
 ## Events
 
@@ -115,4 +116,65 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
   localhost:8080/-/api/tree/acme/api/-/extensions/issues.tartan.rawkode.academy/tools/list -d '{}'
 ```
 
-`GET /-/api/tree/<repository path>/-/extensions` lists a repository's installations. Besides `tools/<tool>` there are `render/<slot>` and `actions/<action>`. Extension errors map to statuses: `denied` 403, `not_found` 404, `invalid` 400, `conflict` 409, `unavailable` 503.
+`GET /-/api/orgs/<org>/repos/<repo>/extensions` lists a repository's installations. Besides `tools/<tool>` there are `render/<contribution>` and `actions/<action>` (see below). Extension errors map to statuses: `denied` 403, `not_found` 404, `invalid` 400, `conflict` 409, `unavailable` 503.
+
+## UI contributions
+
+Everything the web shows beyond file browsing comes from extensions, declared in the manifest's `contributes` and rendered by the extension as `tartan-ui@2` documents. The web needs no change for a new extension's UI: it reads what to show from the forge.
+
+```json
+"contributes": {
+  "pages":   [{ "id": "board", "route": ":board?", "title": "Boards", "render": "board" }],
+  "slots":   [{ "slot": "repo.tab", "id": "boards", "page": "board", "icon": "project", "badge": "open", "right": "read" },
+              { "slot": "entity.panel:issue", "id": "issue-board", "render": "issue_panel" }],
+  "actions": [{ "id": "move", "right": "write", "input": { "$ref": "#/tools/move/input" },
+                "invalidates": ["board", "issue-board"], "events": ["x.issues.*.issue.updated"] }],
+  "commands":[{ "id": "move-card", "title": "Move a card", "action": "move" }]
+}
+```
+
+### The slot catalogue
+
+The forge defines where contributions go (catalogue `tartan-slots@1`); a manifest naming any other slot is refused.
+
+| Slot | Shows | Render context |
+| --- | --- | --- |
+| `repo.tab` | a tab opening one of the extension's pages | route parameters |
+| `repo.page` | a page without a tab, reached by links | route parameters |
+| `repo.overview.widget` | a card on the repository overview | — |
+| `repo.sidebar` | a section of the repository sidebar | — |
+| `entity.panel:<kind>` | a panel on an entity's page (`entity.panel:issue`) | the entity, of that kind |
+| `file.renderer:<glob>` | a view of matching files (`file.renderer:*.md`) | ref and path |
+| `file.decorator` | a strip above every file | ref and path |
+| `change.panel` | a panel on a JJ change | ref and `{kind: change, id}` |
+| `settings.repo` | a section of the repository settings (right `admin`) | — |
+| `command` | command-palette entries, declared in `contributes.commands` | — |
+| `org.dashboard.widget`, `org.nav` | reserved for org pages; accepted, not served yet | — |
+
+When a package is registered the forge checks that every slot is in the catalogue, that ids are unique and well formed, that each page has a well-formed route (`boards/:board?`) and is opened by a slot, that `page`, `render`, `invalidates`, `$ref` inputs and command actions resolve, and that each `right` is `read`, `write` or `admin` (actions need `write` or `admin`; `settings.repo` needs `admin`).
+
+### What the web asks for
+
+`GET /-/api/orgs/<org>/repos/<repo>/contributions` merges the contributions of the repository's installations, leaving out those whose `right` the caller lacks:
+
+```json
+{
+  "catalogue": "tartan-slots@1",
+  "rights": ["read", "write"],
+  "contributions": [{ "extension": "kanban.tartan.rawkode.academy", "extensionName": "Kanban",
+                      "id": "boards", "slot": "repo.tab", "kind": "page", "title": "Boards",
+                      "icon": "project", "right": "read", "render": "board",
+                      "page": { "id": "board", "route": ":board?", "title": "Boards" }, "badge": 3 }],
+  "actions":  [{ "extension": "kanban.tartan.rawkode.academy", "id": "move", "right": "write",
+                 "invalidates": ["board"], "events": ["x.issues.tartan.rawkode.academy.issue.updated"], "input": {} }],
+  "commands": []
+}
+```
+
+`POST …/extensions/<extension>/render/<contribution>` renders a page or slot contribution with the body `{props?, route?, ref?, path?, entity?: {kind, id}}`; the forge keeps only what the slot provides, matches `route` against the page's route, and answers 403 to a caller without the contribution's right. `POST …/extensions/<extension>/actions/<action>` runs a declared action with `{payload, contribution?, route?, ref?, path?, entity?}`; an undeclared action is 404 and a payload that does not fit the declared input is 400.
+
+The extension's `render(renderer, ctx, props)` gets the slot, the contribution, the route parameters, the caller's rights and what the slot provides in `ctx`; `badges(ctx)` answers the counts the slots' `badge` keys name.
+
+### tartan-ui@2
+
+Documents are `{v: 2, root, refreshOn?}`, defined by the JSON Schema `sdk/tartan-ui.schema.json`. Besides layout and text nodes there are rich nodes bound to declared actions: `board` (columns, lanes, cards, `onMove`), `propertyEditor` (`onChange`), `markdownEditor` (`onSave`), `diff`, `query` (rows from one of the extension's read tools, paged by the web), `form`, `timeline` and `filterBar`. Tones are `neutral`, `info`, `success`, `warning`, `danger` and `muted`. The forge refuses a document over 500 nodes, 64 KiB or 16 levels of nodes, any node the schema does not define (there is no HTML), links that are not http(s) URLs or paths (no `javascript:` or `data:`), intents naming undeclared actions, and `query` nodes naming tools that are not the extension's read tools. An action answers `{v: 2, toast?, navigate?, render?, invalidate?: [contribution ids]}`.

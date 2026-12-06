@@ -82,7 +82,7 @@ An issue is `{number, title, project, state, author, createdAt, updatedAt, close
 
 ## Views
 
-The repository's Issues tab (slot `issues`) shows the counts, the newest issues with up to six properties as columns, and a form that opens an issue. The `issue` slot (`props: {number}`) shows one issue: its body and each long text property rendered as Markdown, and its other properties.
+Issues contributes the page `issues`, opened by a `repo.tab` with the open count as its badge: the counts, a state filter, the issues as a `query` over the `list` tool (the web pages through it), and a form that opens an issue (action `create`). The page `issue` (route `:number`) shows one issue with a property editor and a Markdown editor for its body, both bound to the `update` action, and a button to close or reopen it; readers see them read-only. See [UI contributions](/extensions/#ui-contributions).
 
 ## Events
 

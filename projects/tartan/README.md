@@ -28,7 +28,10 @@ browser ──► tartan gateway ──► actors on Rivet, each with its own SQ
 - **Extensions.** Packages arrive as CUE modules that the deployment configuration lists and the forge syncs into its
   own registry. Extensions are installed and configured only by the CUE package `tartan` committed at a repository's
   root, applied on each push to `main`; `…/extensions/<id>/tools/<tool>`,
-  `…/render/<slot>` and `…/actions/<action>` call an installation, as the signed-in person or token.
+  `…/render/<contribution>` and `…/actions/<action>` call an installation, as the signed-in person or token.
+  Extensions declare the UI they contribute (pages, slots of the forge's slot catalogue, actions, commands) in their
+  manifest; `GET …/repos/<repo>/contributions` lists it for the caller, and views are `tartan-ui@2` documents
+  (`sdk/tartan-ui.schema.json`).
 - **Identity.** People sign in with ATProto OAuth and are identified by DID; the deployment configuration's
   `owners` administer the forge and `readers` decides who else may read. Scripts use access tokens
   (`tt token create`, or `tt admin token create` for an owner). Commits are signed with `tt` as records in the
@@ -51,8 +54,7 @@ browser ──► tartan gateway ──► actors on Rivet, each with its own SQ
 
 ### Goal 2: WASM extensions
 
-Extensions are WebAssembly components of the `tartan:ext@0.1.0` world (`wit/tartan.wit`), so existing extensions
-such as Issues run unchanged.
+Extensions are WebAssembly components of the `tartan:ext@0.2.0` world (`wit/tartan.wit`).
 
 1. A wasmtime host for the world: guarded SQL against the installation's database, migrations, configuration,
    clock and randomness, buffered effects, and fuel, memory and time limits per call. **Done:** the Issues
