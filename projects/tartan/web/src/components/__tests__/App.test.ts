@@ -1,5 +1,6 @@
 import { expect, test, vi } from "vitest";
 import { READ_ONLY_MESSAGE } from "../../lib/api.ts";
+import { setAccount } from "../../lib/account.ts";
 import { sampleOwner, sampleReader, sampleState } from "../../lib/sandbox.ts";
 import { gateway, mountAt } from "../../test-utils.ts";
 import App from "../App.vue";
@@ -45,4 +46,32 @@ test("an owner sees no read-only notice and an owner badge", async () => {
 	expect(wrapper.find("[data-read-only-notice]").exists()).toBe(false);
 	expect(wrapper.find("[data-account-menu]").text()).toContain("@alice.test");
 	expect(wrapper.find("[data-owner-badge]").exists()).toBe(true);
+});
+
+test("an unreachable gateway is explained in plain words, never with the page it sent", async () => {
+	const { fetch } = gateway(sampleState());
+	fetch.mockImplementation(async () =>
+		new Response("<!DOCTYPE html><html><body><h1>502 Bad Gateway</h1></body></html>", {
+			status: 502,
+			headers: { "content-type": "text/html" },
+		})
+	);
+	setAccount(null, "unknown");
+	const { wrapper } = await mountAt("/", App);
+	const alert = wrapper.find("[role=alert]");
+	expect(alert.text()).toContain("Can't reach the forge.");
+	expect(alert.find("[data-unreachable-message]").text()).toMatch(/^The gateway at .+ didn't answer\.$/);
+	expect(alert.html()).not.toContain("Bad Gateway");
+	expect(alert.text()).toContain("Try again");
+	expect(alert.find("[data-explore-sandbox]").exists()).toBe(true);
+});
+
+test("a missing repository says so, with a way back, and no retry", async () => {
+	gateway(sampleState());
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt("/acme/nope", App);
+	const missing = wrapper.find("[data-missing]");
+	expect(missing.text()).toContain("There's no acme/nope, or you can't see it.");
+	expect(missing.find("a").attributes("href")).toBe("/acme");
+	expect(wrapper.find("[role=alert]").exists()).toBe(false);
 });

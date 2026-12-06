@@ -105,6 +105,24 @@ const isProblem = (value: unknown): value is ProblemBody =>
 
 const segment = (value: string): string => encodeURIComponent(value);
 
+const UNREACHABLE_MESSAGE =
+	"Could not reach the gateway. Is it running, and is the dev server's proxy pointing at it?";
+
+const looksLikeHtml = (response: Response, text: string): boolean =>
+	(response.headers.get("content-type") ?? "").includes("text/html") || /^\s*</.test(text);
+
+/**
+ * Whether a failure means the gateway did not answer at all: the network failed, a proxy
+ * in front of it answered for it (502, 503, 504 with no problem body), or a page came back
+ * instead of the API.
+ */
+export const isUnreachable = (error: unknown): boolean =>
+	error instanceof ApiError &&
+	(error.status === 0 || ([502, 503, 504].includes(error.status) && error.problem === null));
+
+/** Whether a failure is the gateway saying there is no such thing (or none the caller may see). */
+export const isNotFound = (error: unknown): boolean => error instanceof ApiError && error.status === 404;
+
 /** Creates a client for one gateway. */
 export const createClient = (options: ClientOptions) => {
 	const baseUrl = (options.baseUrl ?? "").replace(/\/+$/, "");
@@ -129,13 +147,7 @@ export const createClient = (options: ClientOptions) => {
 			response = await doFetch(`${baseUrl}${path}`, init);
 		} catch (cause) {
 			if (cause instanceof DOMException && cause.name === "AbortError") throw cause;
-			throw new ApiError(
-				0,
-				null,
-				"Could not reach the gateway. Is it running, and is the dev server's proxy pointing at it?",
-				method,
-				path,
-			);
+			throw new ApiError(0, null, UNREACHABLE_MESSAGE, method, path);
 		}
 		const text = await response.text();
 		let parsed: unknown = undefined;
@@ -146,16 +158,21 @@ export const createClient = (options: ClientOptions) => {
 				parsed = undefined;
 			}
 		}
+		// A page instead of JSON is not the gateway answering: a proxy's error page, or a static
+		// host's fallback when no gateway is behind it. Its markup is never shown.
+		const page = parsed === undefined && looksLikeHtml(response, text);
+		if (response.ok && page) throw new ApiError(0, null, UNREACHABLE_MESSAGE, method, path);
 		if (!response.ok) {
 			if (response.status === 401) options.onUnauthorized?.();
 			const problem = isProblem(parsed) ? parsed : null;
 			const rights = options.rights?.() ?? null;
 			const lacksRight = response.status === 403 && need !== undefined && rights !== null &&
 				!rights.includes(need);
+			const silent = text.trim().length === 0 || page;
 			const message = lacksRight ? READ_ONLY_MESSAGE : problem?.error ??
-				(response.status >= 500 && text.length === 0
+				(response.status >= 500 && silent
 					? "The gateway did not answer (is it running?)"
-					: text.trim() || response.statusText || `HTTP ${response.status}`);
+					: (!page && text.trim()) || response.statusText || `HTTP ${response.status}`);
 			throw new ApiError(response.status, problem, message, method, path);
 		}
 		return parsed as T;

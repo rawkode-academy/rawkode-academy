@@ -46,13 +46,19 @@ const readOutcome = async () => {
 	}
 };
 
-/** The providers; null until answered, and an empty list if the forge could not say. */
+/**
+ * The providers; null until answered. Only an answered empty list means the forge has none:
+ * a failed read says so and offers to try again.
+ */
 const providers = ref<AuthProviders | null>(null);
+const providersFailed = ref(false);
 const loadProviders = async () => {
+	providersFailed.value = false;
 	try {
 		providers.value = await client.providers();
 	} catch {
-		providers.value = { providers: [], atproto_link: false };
+		providers.value = null;
+		providersFailed.value = true;
 	}
 };
 
@@ -133,7 +139,15 @@ const styles = {
 								<Icon name="user" :size="14" /> Continue with {{ provider.name }}
 							</button>
 						</form>
-						<p v-if="providers && providers.providers.length === 0" :class="styles.help" data-no-providers>
+						<div v-if="providersFailed" :class="styles.problem" role="alert" data-providers-failed>
+							<div :class="styles.problemTitle">We couldn't load sign-in options.</div>
+							<div>
+								<button type="button" :class="button({ size: 'sm' })" @click="loadProviders">
+									<Icon name="refresh" :size="14" /> Try again
+								</button>
+							</div>
+						</div>
+						<p v-else-if="providers && providers.providers.length === 0" :class="styles.help" data-no-providers>
 							This forge has no sign-in provider configured. Ask its operator to add one under
 							<code>auth: oidc:</code> in the deployment configuration.
 						</p>

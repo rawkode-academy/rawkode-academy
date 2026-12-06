@@ -6,8 +6,9 @@ import { css } from "styled-system/css";
 import { badge } from "styled-system/recipes";
 import CopyButton from "../components/ui/CopyButton.vue";
 import Icon, { type IconName } from "../components/ui/Icon.vue";
+import MissingNotice from "../components/ui/MissingNotice.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
-import { ISSUES_ID, KANBAN_ID } from "../lib/api.ts";
+import { isNotFound, ISSUES_ID, KANBAN_ID } from "../lib/api.ts";
 import { client } from "../lib/client.ts";
 import { repoContextKey } from "../lib/repo-context.ts";
 import { useResource } from "../lib/resource.ts";
@@ -98,7 +99,13 @@ const styles = {
 </script>
 
 <template>
-	<ProblemAlert v-if="info.error.value" :error="info.error.value" @retry="info.reload()" />
+	<MissingNotice
+		v-if="isNotFound(info.error.value)"
+		:what="`${props.org}/${props.repo}`"
+		:back="{ name: 'org', params: { org: props.org } }"
+		:back-label="`Back to ${props.org}`"
+	/>
+	<ProblemAlert v-else-if="info.error.value" :error="info.error.value" @retry="info.reload()" />
 	<template v-else>
 		<div :class="styles.head">
 			<div :class="styles.titleRow">

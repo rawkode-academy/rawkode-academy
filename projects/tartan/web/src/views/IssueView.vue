@@ -15,10 +15,11 @@ import PropertyEditor from "../components/issues/PropertyEditor.vue";
 import PropertyValueView from "../components/issues/PropertyValueView.vue";
 import StateBadge from "../components/issues/StateBadge.vue";
 import Icon from "../components/ui/Icon.vue";
+import MissingNotice from "../components/ui/MissingNotice.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import Skeleton from "../components/ui/Skeleton.vue";
 import { hasRight, signedIn } from "../lib/account.ts";
-import { ApiError } from "../lib/api.ts";
+import { ApiError, isNotFound } from "../lib/api.ts";
 import { client } from "../lib/client.ts";
 import { changedProperties, propertyTitle, validateAll } from "../lib/properties.ts";
 import { useRepo } from "../lib/repo-context.ts";
@@ -197,7 +198,13 @@ const styles = {
 		<Icon name="arrow-left" :size="14" /> All issues
 	</RouterLink>
 
-	<ProblemAlert v-if="issue.error.value" :error="issue.error.value" @retry="issue.reload()" />
+	<MissingNotice
+		v-if="isNotFound(issue.error.value)"
+		:what="`${org}/${repo}#${number}`"
+		:back="{ name: 'issues', params: { org, repo } }"
+		back-label="All issues"
+	/>
+	<ProblemAlert v-else-if="issue.error.value" :error="issue.error.value" @retry="issue.reload()" />
 	<Skeleton v-else-if="!issue.data.value" :rows="4" />
 	<div v-else @keydown="onKeydown">
 		<header :class="styles.head">

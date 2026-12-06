@@ -120,3 +120,33 @@ test.each([
 	const { wrapper } = await mountAt(`/-/sign-in?problem=${problem}`);
 	expect(wrapper.find("[data-problem]").text()).toContain(title);
 });
+
+test("a failed read of the providers offers to try again, not that there are none", async () => {
+	const { fetch } = anonymous();
+	const inner = fetch.getMockImplementation()!;
+	let fail = true;
+	fetch.mockImplementation(async (input, init) => {
+		if (String(input) === "/-/auth/providers" && fail) throw new TypeError("fetch failed");
+		return inner(input, init);
+	});
+	const { wrapper } = await mountAt("/-/sign-in");
+	expect(wrapper.find("[data-no-providers]").exists()).toBe(false);
+	expect(wrapper.find("[data-providers-failed]").text()).toContain("We couldn't load sign-in options.");
+	fail = false;
+	await wrapper.find("[data-providers-failed] button").trigger("click");
+	await settle();
+	expect(wrapper.find("[data-providers-failed]").exists()).toBe(false);
+	expect(wrapper.find("[data-provider=devnet]").exists()).toBe(true);
+});
+
+test("an answered empty list says the forge has no provider", async () => {
+	const { fetch } = anonymous();
+	const inner = fetch.getMockImplementation()!;
+	fetch.mockImplementation(async (input, init) =>
+		String(input) === "/-/auth/providers"
+			? new Response(JSON.stringify({ providers: [], atproto_link: false }), { status: 200 })
+			: inner(input, init)
+	);
+	const { wrapper } = await mountAt("/-/sign-in");
+	expect(wrapper.find("[data-no-providers]").exists()).toBe(true);
+});

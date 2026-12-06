@@ -2,7 +2,7 @@
 import { css } from "styled-system/css";
 import Icon, { type IconName } from "./Icon.vue";
 
-const props = defineProps<{ icon: IconName; title: string; description?: string }>();
+const props = defineProps<{ icon: IconName; title?: string; description?: string }>();
 
 const styles = {
 	root: css({
@@ -38,8 +38,10 @@ const styles = {
 <template>
 	<div :class="styles.root">
 		<span :class="styles.icon"><Icon :name="props.icon" :size="20" /></span>
-		<div :class="styles.title">{{ props.title }}</div>
-		<p v-if="props.description" :class="styles.description">{{ props.description }}</p>
+		<div :class="styles.title"><slot name="title">{{ props.title }}</slot></div>
+		<p v-if="$slots.description || props.description" :class="styles.description">
+			<slot name="description">{{ props.description }}</slot>
+		</p>
 		<div v-if="$slots.default" :class="styles.actions"><slot /></div>
 	</div>
 </template>

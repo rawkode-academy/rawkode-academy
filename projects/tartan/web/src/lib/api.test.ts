@@ -1,5 +1,5 @@
 import { describe, expect, test, vi } from "vitest";
-import { ApiError, createClient, READ_ONLY_MESSAGE } from "./api.ts";
+import { ApiError, createClient, isNotFound, isUnreachable, READ_ONLY_MESSAGE } from "./api.ts";
 import { createSandboxFetch, SAMPLE_ACCOUNTS, SAMPLE_PEOPLE, sampleReader, sampleState } from "./sandbox.ts";
 
 /** A fetch stub that records requests and answers with the given response. */
@@ -185,6 +185,28 @@ describe("errors", () => {
 		expect(error.status).toBe(502);
 		expect(error.problem).toBeNull();
 		expect(error.message).toMatch(/did not answer/);
+	});
+
+	test("never pass a proxy's error page on as the message", async () => {
+		const { fetch } = stub(502, undefined, "<!DOCTYPE html><html><body><h1>Bad gateway</h1></body></html>");
+		const error = (await createClient({ fetch }).listOrgs().catch((e: unknown) => e)) as ApiError;
+		expect(error.message).not.toContain("<");
+		expect(error.message).toMatch(/did not answer/);
+		expect(isUnreachable(error)).toBe(true);
+	});
+
+	test("treat a page served in place of the API as an unreachable gateway", async () => {
+		const { fetch } = stub(200, undefined, "<!doctype html><title>Tartan</title>");
+		const error = (await createClient({ fetch }).me().catch((e: unknown) => e)) as ApiError;
+		expect(error.status).toBe(0);
+		expect(isUnreachable(error)).toBe(true);
+	});
+
+	test("tell a missing thing from an unreachable gateway", async () => {
+		const { fetch } = stub(404, { error: "no org nope" });
+		const error = await createClient({ fetch }).getOrg("nope").catch((e: unknown) => e);
+		expect(isNotFound(error)).toBe(true);
+		expect(isUnreachable(error)).toBe(false);
 	});
 
 	test("pass aborts through untouched", async () => {

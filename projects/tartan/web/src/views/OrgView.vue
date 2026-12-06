@@ -9,8 +9,10 @@ import CopyButton from "../components/ui/CopyButton.vue";
 import EmptyState from "../components/ui/EmptyState.vue";
 import Icon from "../components/ui/Icon.vue";
 import PageHeader from "../components/ui/PageHeader.vue";
+import MissingNotice from "../components/ui/MissingNotice.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import Skeleton from "../components/ui/Skeleton.vue";
+import { isNotFound } from "../lib/api.ts";
 import { client } from "../lib/client.ts";
 import { useResource } from "../lib/resource.ts";
 import { hasRight } from "../lib/account.ts";
@@ -93,7 +95,13 @@ const styles = {
 </script>
 
 <template>
-	<ProblemAlert v-if="status.error.value" :error="status.error.value" @retry="status.reload()" />
+	<MissingNotice
+		v-if="isNotFound(status.error.value)"
+		:what="props.org"
+		:back="{ name: 'orgs' }"
+		back-label="All organisations"
+	/>
+	<ProblemAlert v-else-if="status.error.value" :error="status.error.value" @retry="status.reload()" />
 	<template v-else>
 		<PageHeader :title="props.org" description="Repositories in this org.">
 			<template #eyebrow>
