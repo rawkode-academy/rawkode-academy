@@ -812,70 +812,219 @@ pub fn property_text(def: &PropertyDef, value: Option<&Value>) -> String {
 
 fn state_badge(state: State) -> ui::Node {
 	match state {
-		State::Open => ui::badge("open", Tone::Success),
-		State::Closed => ui::badge("closed", Tone::Muted),
+		State::Open => ui::badge("Open", Tone::Success),
+		State::Closed => ui::badge("Closed", Tone::Muted),
 	}
 }
 
-/// The base page's filter of the issue list.
+/// The base page's filter of the issue list by state.
 pub const STATE_FILTER: &str = "state";
+/// The base page's search of titles and numbers.
+pub const SEARCH_FILTER: &str = "q";
+/// The base page's filter by project.
+pub const PROJECT_FILTER: &str = "project";
+/// The most characters of a search.
+pub const SEARCH_MAX_CHARS: usize = 200;
+/// How many issues the list shows at first, and loads with each "Load more".
+pub const PAGE_SIZE: u32 = 50;
 
-/// The `issues` page (`repo.tab` Issues): counts, a state filter, the issues
-/// as a `query` over the `list` tool, which the web pages through itself, and
-/// the new-issue form for those who may write.
-pub fn list_doc(open: i64, closed: i64, state: Filter, defs: &[PropertyDef], can_write: bool) -> Value {
-	let stats = ui::row(vec![
-		ui::stat("Open", open as f64),
-		ui::stat("Closed", closed as f64),
-	]);
-	let filters = ui::filter_bar(&[ui::Filter {
-		name: STATE_FILTER,
-		label: Some("State"),
-		kind: "select",
-		options: &[("open", "Open"), ("closed", "Closed"), ("all", "All")],
-		value: Some(json!(state.as_str())),
-	}]);
-	let list = if open + closed == 0 {
-		ui::empty(
-			"No issues yet",
-			Some("Open the first one below, or with the issues_create tool over MCP."),
-		)
-	} else {
-		ui::query(
-			"list",
-			json!({ "state": state.as_str(), "limit": LIST_DEFAULT_LIMIT }),
-			"issues",
-			&[
-				ui::QueryColumn {
-					key: "number",
-					title: "#",
-					kind: Some("number"),
-				},
-				ui::QueryColumn {
-					key: "title",
-					title: "Title",
-					kind: None,
-				},
-				ui::QueryColumn {
-					key: "state",
-					title: "State",
-					kind: Some("badge"),
-				},
-				ui::QueryColumn {
-					key: "updatedAt",
-					title: "Updated",
-					kind: Some("date"),
-				},
-			],
-			Some("{number}"),
-			Some(("before", "nextBefore")),
-		)
-	};
-	let mut children = vec![ui::heading("Issues", 2), stats, filters, list];
-	if can_write {
-		children.push(ui::section("New issue", vec![create_form(defs)]));
+/// What the `issues` page shows: the filters' values.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListView {
+	pub state: Option<Filter>,
+	pub search: Option<String>,
+	pub project: Option<String>,
+}
+
+impl ListView {
+	/// The filters from the page's props; values that are not filters are ignored.
+	pub fn from_props(props: &Value) -> ListView {
+		let state = match props[STATE_FILTER].as_str() {
+			Some("all") => Some(Filter::All),
+			Some(state) => State::parse(state).map(Filter::Only),
+			None => None,
+		};
+		let search = props[SEARCH_FILTER]
+			.as_str()
+			.map(str::trim)
+			.filter(|s| !s.is_empty())
+			.map(|s| s.chars().take(SEARCH_MAX_CHARS).collect());
+		let project = project_arg(&json!({ "project": props[PROJECT_FILTER] }))
+			.ok()
+			.flatten();
+		ListView {
+			state,
+			search,
+			project,
+		}
 	}
-	ui::doc(ui::stack(children))
+
+	fn state(&self) -> Filter {
+		self.state.unwrap_or(Filter::Only(State::Open))
+	}
+}
+
+/// The `list` tool's `q`: a search of titles and numbers.
+pub fn search_arg(args: &Value) -> Result<Option<String>, Error> {
+	match &args[SEARCH_FILTER] {
+		Value::Null => Ok(None),
+		Value::String(s) if s.chars().count() <= SEARCH_MAX_CHARS => {
+			Ok(Some(s.trim().to_string()).filter(|s| !s.is_empty()))
+		}
+		_ => Err(Error::invalid(format!(
+			"q is a search of at most {SEARCH_MAX_CHARS} characters"
+		))),
+	}
+}
+
+/// The `issues` page (`repo.tab` Issues): a filter bar (state with counts, a search of titles
+/// and numbers, the project, and a link to the new-issue page for those who may write) and the
+/// issues as a list `query` over the `list` tool, which the web pages through itself: state,
+/// title and number, when updated, by whom, project and properties as chips the web colours
+/// from the property definitions `list` returns. `counts` are `(open, closed)` of the project
+/// shown; `projects` are those issues are filed against.
+pub fn list_doc(counts: (i64, i64), view: &ListView, projects: &[String], can_write: bool) -> Value {
+	let (open, closed) = counts;
+	let state = view.state();
+	let state_counts = [open, closed, open + closed];
+	let mut filters = vec![
+		ui::Filter {
+			name: STATE_FILTER,
+			label: Some("State"),
+			kind: "select",
+			options: &[("open", "Open"), ("closed", "Closed"), ("all", "All")],
+			counts: &state_counts,
+			value: Some(json!(state.as_str())),
+			variant: Some("segmented"),
+			..Default::default()
+		},
+		ui::Filter {
+			name: SEARCH_FILTER,
+			label: Some("Search titles or #number"),
+			kind: "text",
+			placeholder: Some("Search titles or #number"),
+			value: view.search.as_ref().map(|s| json!(s)),
+			..Default::default()
+		},
+	];
+	let project_options: Vec<(&str, &str)> = projects.iter().map(|p| (p.as_str(), p.as_str())).collect();
+	if !project_options.is_empty() {
+		filters.push(ui::Filter {
+			name: PROJECT_FILTER,
+			label: Some("Project"),
+			kind: "select",
+			options: &project_options,
+			placeholder: Some("All projects"),
+			variant: Some("dropdown"),
+			value: view.project.as_ref().map(|p| json!(p)),
+			..Default::default()
+		});
+	}
+	let new_issue = || ui::link_button("New issue", NEW_PAGE_ROUTE, Some("plus"), true);
+	let end = if can_write { vec![new_issue()] } else { Vec::new() };
+	let bar = ui::filter_bar_with(&filters, true, end);
+	if open + closed == 0 && view.project.is_none() {
+		let mut children = vec![ui::empty(
+			"No issues yet",
+			Some("Issues track work with the typed properties this repository configures."),
+		)];
+		if can_write {
+			children.push(ui::row(vec![new_issue()]));
+		}
+		return ui::doc(ui::stack(children));
+	}
+	let mut args = json!({ "state": state.as_str(), "limit": PAGE_SIZE });
+	if let Some(search) = &view.search {
+		args[SEARCH_FILTER] = json!(search);
+	}
+	if let Some(project) = &view.project {
+		args[PROJECT_FILTER] = json!(project);
+	}
+	let mut list = ui::query_list(
+		"list",
+		args,
+		"issues",
+		&[
+			ui::QueryColumn {
+				key: "state",
+				title: "State",
+				kind: Some("icon"),
+				tones: &[("open", Tone::Success), ("closed", Tone::Muted)],
+				icons: &[("open", "issue-opened"), ("closed", "issue-closed")],
+				..Default::default()
+			},
+			ui::QueryColumn {
+				key: "title",
+				title: "Title",
+				..Default::default()
+			},
+			ui::QueryColumn {
+				key: "number",
+				title: "Number",
+				kind: Some("id"),
+				..Default::default()
+			},
+			ui::QueryColumn {
+				key: "updatedAt",
+				title: "Updated",
+				kind: Some("date"),
+				..Default::default()
+			},
+			ui::QueryColumn {
+				key: "author",
+				title: "Author",
+				kind: Some("person"),
+				prefix: Some("by"),
+				..Default::default()
+			},
+			ui::QueryColumn {
+				key: "project",
+				title: "Project",
+				kind: Some("badge"),
+				..Default::default()
+			},
+			ui::QueryColumn {
+				key: "properties",
+				title: "Properties",
+				kind: Some("chips"),
+				defs: Some("properties"),
+				limit: Some(6),
+				..Default::default()
+			},
+		],
+		Some("{number}"),
+		Some(("before", "nextBefore")),
+	);
+	let empty = match (&view.search, state) {
+		(Some(search), _) => format!("No issue matches \u{201c}{search}\u{201d}."),
+		(None, Filter::Only(State::Open)) if closed > 0 => {
+			format!("No open issues; {closed} closed issue(s) are hidden by the filter.")
+		}
+		(None, Filter::Only(State::Open)) => "No open issues.".to_string(),
+		(None, Filter::Only(State::Closed)) => "No closed issues.".to_string(),
+		(None, Filter::All) => "No issues.".to_string(),
+	};
+	list["empty"] = json!(empty);
+	ui::doc(ui::stack(vec![bar, list]))
+}
+
+/// The link back to the list.
+fn back_link() -> ui::Node {
+	let mut link = ui::link("All issues", ".");
+	link["icon"] = json!("arrow-left");
+	link
+}
+
+/// The route of the new-issue page.
+pub const NEW_PAGE_ROUTE: &str = "new";
+
+/// The `new` page: the form that opens an issue.
+pub fn new_doc(defs: &[PropertyDef]) -> Value {
+	ui::doc(ui::stack(vec![
+		back_link(),
+		ui::heading("New issue", 2),
+		ui::card(vec![create_form(defs)]),
+	]))
 }
 
 /// The `issue` page: one issue, its properties in a `propertyEditor` and its
@@ -883,14 +1032,13 @@ pub fn list_doc(open: i64, closed: i64, state: Filter, defs: &[PropertyDef], can
 /// who may write, and a button to close or reopen it.
 pub fn issue_doc(i: &Issue, defs: &[PropertyDef], can_write: bool) -> Value {
 	let target = json!({ "number": i.number });
-	let mut facts = vec![
-		("State".to_string(), state_badge(i.state)),
-		("Author".to_string(), author_node(&i.author)),
-		("Opened".to_string(), json!(date(i.created_at))),
-		("Updated".to_string(), json!(date(i.updated_at))),
+	let mut meta = vec![
+		state_badge(i.state),
+		author_node(&i.author),
+		ui::text_toned(format!("opened {}", date(i.created_at)), Tone::Muted),
 	];
 	if let Some(project) = &i.project {
-		facts.push(("Project".to_string(), ui::mono(project)));
+		meta.push(ui::badge(project.clone(), Tone::Neutral));
 	}
 	let update = can_write.then(|| ui::action(UPDATE_ACTION, Some(target.clone()), None));
 	let mut properties = ui::property_editor(
@@ -903,24 +1051,24 @@ pub fn issue_doc(i: &Issue, defs: &[PropertyDef], can_write: bool) -> Value {
 		properties["readOnly"] = json!(true);
 		body["readOnly"] = json!(true);
 	}
-	let mut children = vec![
-		ui::heading(&format!("#{} {}", i.number, i.title), 2),
-		ui::kv(facts),
-	];
+	let title = ui::heading_subtitled(&i.title, 2, &format!("#{}", i.number));
+	let head = if can_write {
+		let (text, action, tone) = match i.state {
+			State::Open => ("Close issue", CLOSE_ACTION, Tone::Danger),
+			State::Closed => ("Reopen issue", REOPEN_ACTION, Tone::Success),
+		};
+		let mut head = ui::row(vec![
+			title,
+			ui::button(text, ui::action(action, Some(target), None), Some(tone)),
+		]);
+		head["align"] = json!("between");
+		head
+	} else {
+		title
+	};
+	let mut children = vec![back_link(), head, ui::row(meta), ui::divider(), body];
 	if !defs.is_empty() {
 		children.push(properties);
-	}
-	children.push(body);
-	if can_write {
-		let (text, action) = match i.state {
-			State::Open => ("Close issue", CLOSE_ACTION),
-			State::Closed => ("Reopen issue", REOPEN_ACTION),
-		};
-		children.push(ui::row(vec![ui::button(
-			text,
-			ui::action(action, Some(target), None),
-			None,
-		)]));
 	}
 	ui::doc(ui::stack(children))
 }
@@ -932,11 +1080,14 @@ pub const CLOSE_ACTION: &str = "close";
 /// The action that reopens an issue.
 pub const REOPEN_ACTION: &str = "reopen";
 
-/// The create action's result: a toast, and the list rendered again.
+/// The create action's result: a toast, the list rendered again, and the new issue's page.
 pub fn created_result(issue: &Issue) -> Value {
 	ui::result::and(
-		ui::result::toast(Tone::Success, &format!("Opened #{}", issue.number)),
-		ui::result::invalidate(&["issues"]),
+		ui::result::and(
+			ui::result::toast(Tone::Success, &format!("Opened #{}", issue.number)),
+			ui::result::invalidate(&["issues"]),
+		),
+		ui::result::navigate(&issue.number.to_string()),
 	)
 }
 
@@ -1162,34 +1313,64 @@ mod tests {
 	}
 
 	#[test]
-	fn the_list_is_a_query_with_a_filter_and_a_form() {
-		let doc = list_doc(1, 1, Filter::Only(State::Open), &[], true);
+	fn the_list_is_a_query_with_filters() {
+		let projects = vec!["crates/gateway".to_string()];
+		let view = ListView::from_props(&json!({ "q": " push ", "project": "crates/gateway" }));
+		assert_eq!(view.search.as_deref(), Some("push"));
+		assert_eq!(view.project.as_deref(), Some("crates/gateway"));
+		let doc = list_doc((2, 1), &view, &projects, true);
 		let children = &doc["root"]["children"];
 		assert_eq!(doc["v"], 2);
-		assert_eq!(children[0]["text"], "Issues");
-		assert_eq!(children[1]["children"][0]["value"], 1.0);
-		assert_eq!(children[2]["t"], "filterBar");
-		assert_eq!(children[2]["filters"][0]["value"], "open");
-		assert_eq!(children[3]["t"], "query");
-		assert_eq!(children[3]["tool"], "list");
-		assert_eq!(children[3]["args"]["state"], "open");
-		assert_eq!(children[3]["rowHref"], "{number}");
+		let bar = &children[0];
+		assert_eq!(bar["t"], "filterBar");
+		assert_eq!(bar["filters"][0]["value"], "open");
 		assert_eq!(
-			children[3]["paginate"],
+			bar["filters"][0]["options"][2],
+			json!({ "value": "all", "label": "All", "count": 3 })
+		);
+		assert_eq!(bar["filters"][1]["name"], SEARCH_FILTER);
+		assert_eq!(bar["filters"][2]["placeholder"], "All projects");
+		assert_eq!(bar["end"][0]["href"], NEW_PAGE_ROUTE);
+		let list = &children[1];
+		assert_eq!(list["t"], "query");
+		assert_eq!(list["layout"], "list");
+		assert_eq!(list["tool"], "list");
+		assert_eq!(
+			list["args"],
+			json!({ "state": "open", "limit": PAGE_SIZE, "q": "push", "project": "crates/gateway" })
+		);
+		assert_eq!(list["rowHref"], "{number}");
+		assert_eq!(
+			list["paginate"],
 			json!({ "param": "before", "next": "nextBefore" })
 		);
-		let form = &children[4]["children"][0];
+		assert_eq!(list["columns"][6]["kind"], "chips");
+		assert_eq!(list["columns"][6]["defs"], "properties");
+		let empty = list_doc((0, 0), &ListView::default(), &[], true);
+		assert_eq!(empty["root"]["children"][0]["t"], "empty");
+		let reader = list_doc((1, 0), &ListView::default(), &[], false);
+		assert!(
+			reader["root"]["children"][0].get("end").is_none(),
+			"no new-issue link"
+		);
+		assert_eq!(
+			reader["root"]["children"][0]["filters"].as_array().map(Vec::len),
+			Some(2),
+			"no projects"
+		);
+		let form = &new_doc(&[])["root"]["children"][2]["children"][0];
 		assert_eq!(form["t"], "form");
 		assert_eq!(form["submit"]["action"]["id"], CREATE_ACTION);
 		assert_eq!(form["fields"][0]["name"], FORM_TITLE);
-		let empty = list_doc(0, 0, Filter::All, &[], true);
-		assert_eq!(empty["root"]["children"][3]["t"], "empty");
-		let reader = list_doc(1, 0, Filter::All, &[], false);
-		assert_eq!(
-			reader["root"]["children"].as_array().map(Vec::len),
-			Some(4),
-			"no form"
-		);
+	}
+
+	#[test]
+	fn searches_are_bounded() {
+		assert_eq!(search_arg(&json!({})).unwrap(), None);
+		assert_eq!(search_arg(&json!({ "q": "  " })).unwrap(), None);
+		assert_eq!(search_arg(&json!({ "q": "#3" })).unwrap().as_deref(), Some("#3"));
+		assert!(search_arg(&json!({ "q": 3 })).is_err());
+		assert!(search_arg(&json!({ "q": "x".repeat(SEARCH_MAX_CHARS + 1) })).is_err());
 	}
 
 	#[test]
@@ -1198,6 +1379,7 @@ mod tests {
 		assert_eq!(r["v"], 2);
 		assert_eq!(r["toast"]["text"], "Opened #4");
 		assert_eq!(r["invalidate"], json!(["issues"]));
+		assert_eq!(r["navigate"], "4");
 		let changed = changed_result(4, true);
 		assert_eq!(changed["invalidate"], json!(["issues", "issue"]));
 		assert_eq!(changed_result(4, false)["toast"]["tone"], "neutral");
@@ -1450,8 +1632,20 @@ mod tests {
 			.clone();
 		let doc = issue_doc(&i, &defs, true);
 		let children = doc["root"]["children"].as_array().unwrap();
-		assert_eq!(children[0]["text"], "#5 Issue 5");
-		let editor = &children[2];
+		assert_eq!(children[0], back_link());
+		let head = &children[1];
+		assert_eq!(head["children"][0]["text"], "Issue 5");
+		assert_eq!(head["children"][0]["subtitle"], "#5");
+		assert_eq!(head["children"][1]["action"]["id"], CLOSE_ACTION);
+		let facts = &children[2]["children"];
+		assert_eq!(facts[0]["text"], "Open");
+		assert_eq!(facts[1]["t"], "text", "a legacy author id shows as text");
+		let body = &children[4];
+		assert_eq!(body["t"], "markdownEditor");
+		assert_eq!(body["name"], "body");
+		assert_eq!(body["value"], "# Steps\n\n1. push");
+		assert_eq!(body["onSave"]["id"], "update");
+		let editor = &children[5];
 		assert_eq!(editor["t"], "propertyEditor");
 		assert_eq!(editor["values"]["notes"], "- a");
 		assert_eq!(editor["defs"][0]["name"], "notes");
@@ -1459,20 +1653,12 @@ mod tests {
 			editor["onChange"],
 			json!({ "id": "update", "payload": { "number": 5 } })
 		);
-		let body = &children[3];
-		assert_eq!(body["t"], "markdownEditor");
-		assert_eq!(body["name"], "body");
-		assert_eq!(body["value"], "# Steps\n\n1. push");
-		assert_eq!(body["onSave"]["id"], "update");
-		assert_eq!(children[4]["children"][0]["action"]["id"], CLOSE_ACTION);
-		let facts = children[1]["items"].as_array().unwrap();
-		assert!(facts.iter().any(|f| f["k"] == "Author"));
 
 		let read = issue_doc(&i, &defs, false);
 		let children = read["root"]["children"].as_array().unwrap();
-		assert_eq!(children[2]["readOnly"], true);
-		assert!(children[2].get("onChange").is_none());
-		assert_eq!(children[3]["readOnly"], true);
-		assert_eq!(children.len(), 4, "no close button");
+		assert_eq!(children[1]["t"], "heading", "no close button");
+		assert_eq!(children[4]["readOnly"], true);
+		assert_eq!(children[5]["readOnly"], true);
+		assert!(children[5].get("onChange").is_none());
 	}
 }

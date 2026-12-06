@@ -212,14 +212,80 @@ fn value_id(value: &Value) -> String {
         .map_or_else(|| "~none".to_owned(), str::to_owned)
 }
 
-/// The `board` page for a board: a `board` node, cards movable with the `move` action when
+/// The event types after which a board is rendered again: Issues' snapshots.
+const REFRESH_ON: &str = "x.issues.tartan.rawkode.academy.issue.*";
+
+/// Issues' property definitions, which type and colour the cards' chips; none when Issues
+/// cannot list them, so a board still shows.
+fn property_defs(repo: Option<&str>) -> Vec<Value> {
+    let Some(repo) = repo else {
+        return Vec::new();
+    };
+    calls::call(ISSUES, Some(repo), "properties", &json!({}))
+        .ok()
+        .and_then(|listed| listed["properties"].as_array().cloned())
+        .unwrap_or_default()
+}
+
+/// The `board` page for a board: a switcher between the boards, the board's name with what
+/// its lanes and groups are by, a `board` node with cards movable with the `move` action when
 /// `can_move`, and the unplaced cards listed below it.
-fn board_doc(board: &Board, can_move: bool) -> Result<Value, Error> {
-    Ok(view_doc(board, &board.view(&cards()?), can_move))
+fn board_doc(
+    board: &Board,
+    boards: &[Board],
+    defs: Vec<Value>,
+    can_move: bool,
+) -> Result<Value, Error> {
+    Ok(view_doc(
+        board,
+        boards,
+        &board.view(&cards()?),
+        defs,
+        can_move,
+    ))
+}
+
+/// The boards as links, the current one marked; none for a single board.
+fn switcher(boards: &[Board], current: &str) -> Option<Value> {
+    if boards.len() < 2 {
+        return None;
+    }
+    let items: Vec<ui::NavItem> = boards
+        .iter()
+        .map(|b| ui::NavItem {
+            text: &b.name,
+            href: b.id.clone(),
+            icon: Some("project"),
+            note: b.project.as_deref(),
+            current: b.id == current,
+        })
+        .collect();
+    Some(ui::nav("Boards", &items))
+}
+
+/// What a board is laid out by: `Lanes by priority · grouped by project`.
+fn layout_text(board: &Board) -> String {
+    let mut parts = Vec::new();
+    if let Some(project) = &board.project {
+        parts.push(format!("Only {project}"));
+    }
+    if let Some(lanes) = &board.lanes {
+        parts.push(format!("Lanes by {}", lanes.name()));
+    }
+    if let Some(group) = &board.group {
+        parts.push(format!("grouped by {}", group.name()));
+    }
+    parts.join(" · ")
 }
 
 /// The `board` page's document for a board's view.
-fn view_doc(board: &Board, view: &Value, can_move: bool) -> Value {
+fn view_doc(
+    board: &Board,
+    boards: &[Board],
+    view: &Value,
+    defs: Vec<Value>,
+    can_move: bool,
+) -> Value {
     let columns: Vec<ui::Column> = board
         .columns
         .iter()
@@ -264,6 +330,7 @@ fn view_doc(board: &Board, view: &Value, can_move: bool) -> Value {
             for group in cell["groups"].as_array().into_iter().flatten() {
                 let group_title = group["title"].as_str().filter(|t| !t.is_empty());
                 for card in group["cards"].as_array().into_iter().flatten() {
+                    let closed = card["state"] == "closed";
                     cards.push(ui::Card {
                         id: card["number"].to_string(),
                         column: board
@@ -273,24 +340,38 @@ fn view_doc(board: &Board, view: &Value, can_move: bool) -> Value {
                             .map_or("", |c| c.value.as_str()),
                         lane: laned.then_some(lane_id.as_str()),
                         group: group_title,
-                        title: format!(
-                            "#{} {}",
-                            card["number"],
-                            card["title"].as_str().unwrap_or_default()
-                        ),
+                        title: card["title"].as_str().unwrap_or_default().to_owned(),
+                        reference: Some(format!("#{}", card["number"])),
                         href: None,
+                        entity: Some(("issue", card["number"].to_string())),
                         payload: Some(json!({ "number": card["number"] })),
-                        badges: Vec::new(),
+                        badges: if closed {
+                            vec![ui::CardBadge {
+                                text: "closed".to_owned(),
+                                tone: ui::Tone::Muted,
+                                icon: Some("issue-closed".to_owned()),
+                            }]
+                        } else {
+                            Vec::new()
+                        },
+                        properties: card
+                            .get("properties")
+                            .filter(|p| p.as_object().is_some_and(|p| !p.is_empty()))
+                            .cloned(),
                     });
                 }
             }
         }
     }
     let on_move = can_move.then(|| ui::action("move", Some(json!({ "board": board.id })), None));
-    let mut children = vec![
-        ui::heading(&board.name, 2),
-        ui::board(&columns, &lanes, cards, on_move),
-    ];
+    let mut children: Vec<Value> = switcher(boards, &board.id).into_iter().collect();
+    let layout = layout_text(board);
+    children.push(if layout.is_empty() {
+        ui::heading(&board.name, 2)
+    } else {
+        ui::heading_subtitled(&board.name, 2, &layout)
+    });
+    children.push(ui::board(&columns, &lanes, cards, on_move, defs));
     let unplaced = view["unplaced"].as_array().cloned().unwrap_or_default();
     if !unplaced.is_empty() {
         children.push(ui::section(
@@ -309,33 +390,35 @@ fn view_doc(board: &Board, view: &Value, can_move: bool) -> Value {
             )],
         ));
     }
+    ui::doc_refreshing(ui::stack(children), &[REFRESH_ON])
+}
+
+/// The `board` page when there is no board: how to define one, and why definitions are not
+/// boards.
+fn boards_doc(invalid: &[(String, String)]) -> Value {
+    let mut children = vec![
+        ui::heading("Boards", 2),
+        ui::empty(
+            "No boards",
+            Some("Define boards in the repository's tartan configuration (settings.boards)."),
+        ),
+    ];
+    children.extend(invalid_alerts(invalid));
     ui::doc(ui::stack(children))
 }
 
-/// The `board` page without a board chosen: the boards, as links to theirs.
-fn boards_doc(boards: &[Board], invalid: &[(String, String)]) -> Value {
-    let mut children = vec![ui::heading("Boards", 2)];
-    if boards.is_empty() {
-        children.push(ui::empty(
-            "No boards",
-            Some("Define boards in the repository's tartan configuration (settings.boards)."),
-        ));
-    } else {
-        children.push(ui::list(
-            boards
-                .iter()
-                .map(|board| ui::link(board.name.clone(), board.id.clone()))
-                .collect(),
-        ));
-    }
-    for (id, problem) in invalid {
-        children.push(ui::alert(
-            ui::Tone::Warning,
-            &format!("Board {id} is not valid"),
-            Some(ui::text(problem.clone())),
-        ));
-    }
-    ui::doc(ui::stack(children))
+/// A warning for each board definition that is not a board, with why.
+fn invalid_alerts(invalid: &[(String, String)]) -> Vec<Value> {
+    invalid
+        .iter()
+        .map(|(id, problem)| {
+            ui::alert(
+                ui::Tone::Warning,
+                &format!("Board {id} is not valid"),
+                Some(ui::text(problem.clone())),
+            )
+        })
+        .collect()
 }
 
 struct Kanban;
@@ -389,16 +472,27 @@ impl Extension for Kanban {
             .map(str::to_owned)
             .or_else(|| props["board"].as_str().map(str::to_owned));
         let repo = ctx.repo.as_deref();
+        let can_move = has_right(&ctx, "write");
         let doc = match chosen {
-            Some(id) => board_doc(
-                &board_arg(&json!({ "board": id }), repo)?,
-                has_right(&ctx, "write"),
-            )?,
+            Some(id) => {
+                let board = board_arg(&json!({ "board": id }), repo)?;
+                let (boards, _) = boards(repo)?;
+                board_doc(&board, &boards, property_defs(repo), can_move)?
+            }
             None => {
+                // The first board, with any invalid definitions named above it.
                 let (boards, invalid) = boards(repo)?;
-                match boards.as_slice() {
-                    [only] if invalid.is_empty() => board_doc(only, has_right(&ctx, "write"))?,
-                    _ => boards_doc(&boards, &invalid),
+                match boards.first() {
+                    Some(first) => {
+                        let mut doc = board_doc(first, &boards, property_defs(repo), can_move)?;
+                        if let Some(children) = doc["root"]["children"].as_array_mut() {
+                            for (at, alert) in invalid_alerts(&invalid).into_iter().enumerate() {
+                                children.insert(at, alert);
+                            }
+                        }
+                        doc
+                    }
+                    None => boards_doc(&invalid),
                 }
             }
         };
@@ -445,8 +539,28 @@ mod tests {
                 .unwrap_or_default(),
             version: 1,
         };
-        let doc = view_doc(&board, &board.view(&[card]), true);
+        let defs = vec![json!({"name": "assignee", "kind": "person"})];
+        let doc = view_doc(
+            &board,
+            std::slice::from_ref(&board),
+            &board.view(&[card]),
+            defs.clone(),
+            true,
+        );
+        assert_eq!(doc["refreshOn"], json!([REFRESH_ON]));
+        assert_eq!(
+            doc["root"]["children"][0]["subtitle"],
+            "Lanes by assignee · grouped by assignee"
+        );
         let node = &doc["root"]["children"][1];
+        assert_eq!(node["defs"], json!(defs));
+        assert_eq!(node["cards"][0]["title"], "One");
+        assert_eq!(node["cards"][0]["ref"], "#1");
+        assert_eq!(
+            node["cards"][0]["entity"],
+            json!({"kind": "issue", "id": "1"})
+        );
+        assert_eq!(node["cards"][0]["properties"], json!({"assignee": alice}));
         assert_eq!(node["t"], "board");
         assert_eq!(
             node["lanes"][0]["header"],
@@ -458,7 +572,8 @@ mod tests {
             node["onMove"],
             json!({"id": "move", "payload": {"board": "triage"}})
         );
-        let read_only = view_doc(&board, &board.view(&[]), false);
+        let read_only = view_doc(&board, &[], &board.view(&[]), Vec::new(), false);
         assert!(read_only["root"]["children"][1].get("onMove").is_none());
+        assert!(read_only["root"]["children"][1].get("defs").is_none());
     }
 }

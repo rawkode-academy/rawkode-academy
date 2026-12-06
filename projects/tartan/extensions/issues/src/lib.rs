@@ -13,8 +13,9 @@
 //!   rewritten when the configuration changes;
 //! - pages (`contributes.pages`): `issues`, opened by the `repo.tab`
 //!   contribution `issues` (with the open count as its badge), lists issues as
-//!   a `query` over `list` with a state filter and a form that opens one
-//!   (action `create`); `issue` (route `:number`, opened by the `repo.page`
+//!   a list `query` over `list` with filters of state (with counts), title or
+//!   number and project; `new` holds the form that opens one (action
+//!   `create`); `issue` (route `:number`, opened by the `repo.page`
 //!   contribution `issue-page`) shows one issue with a `propertyEditor` and a
 //!   `markdownEditor` bound to the action `update`, and a close or reopen
 //!   button (actions `close`, `reopen`).
@@ -30,7 +31,7 @@ use serde_json::{json, Value};
 use tartan_ext::serde_json;
 use tartan_ext::{export, has_right, parse_json, route_param, Actor, Error, Extension, Json, SlotContext};
 
-use issue::{Change, Filter, Issue, PropertyDef, State, CREATE_ACTION};
+use issue::{Change, Issue, PropertyDef, State, CREATE_ACTION};
 
 fn not_found(number: u32) -> Error {
 	Error::not_found(format!("issue #{number}"))
@@ -70,7 +71,8 @@ pub fn tool(name: &str, args: &Value, actor: Option<&Actor>) -> Result<Value, Er
 			let (filter, limit) = issue::list_args(args)?;
 			let project = issue::project_arg(args)?;
 			let before = issue::before_arg(args)?;
-			let issues = store::list(filter, project.as_deref(), before, limit)?;
+			let search = issue::search_arg(args)?;
+			let issues = store::list(filter, project.as_deref(), search.as_deref(), before, limit)?;
 			let (open, closed) = store::counts(project.as_deref())?;
 			let next_before = (issues.len() == limit as usize)
 				.then(|| issues.last().map(|i| i.number))
@@ -108,14 +110,12 @@ impl Extension for Issues {
 		let can_write = has_right(&ctx, "write");
 		match renderer.as_str() {
 			"issues" => {
-				let (open, closed) = store::counts(None)?;
-				let state = match props[issue::STATE_FILTER].as_str() {
-					Some("all") => Filter::All,
-					Some(state) => Filter::Only(State::parse(state).unwrap_or(State::Open)),
-					None => Filter::Only(State::Open),
-				};
-				Ok(issue::list_doc(open, closed, state, &defs(), can_write).to_string())
+				let view = issue::ListView::from_props(&props);
+				let counts = store::counts(view.project.as_deref())?;
+				let projects = store::projects()?;
+				Ok(issue::list_doc(counts, &view, &projects, can_write).to_string())
 			}
+			"new" => Ok(issue::new_doc(&defs()).to_string()),
 			"issue" => {
 				let number = route_param(&ctx, "number")
 					.and_then(|n| n.parse::<u32>().ok())

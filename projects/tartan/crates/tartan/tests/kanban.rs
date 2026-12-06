@@ -524,7 +524,7 @@ extensions: "kanban.tartan.rawkode.academy": kanban.#Extension & {
     };
     assert_eq!(
         ids(&owned, "contributions"),
-        vec!["issues-tab", "issue-page", "boards"],
+        vec!["issues-tab", "issue-page", "new-issue-page", "boards"],
         "{owned}"
     );
     let tab = &owned["contributions"][0];
@@ -554,13 +554,23 @@ extensions: "kanban.tartan.rawkode.academy": kanban.#Extension & {
     let owned_board = forge
         .ok(&render(kanban_id, "boards"), json!({"route": "open"}))
         .await;
-    let board_node = &owned_board["root"]["children"][1];
+    let board_of = |doc: &Value| -> Value {
+        doc["root"]["children"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|node| node["t"] == "board")
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let board_node = board_of(&owned_board);
     assert_eq!(board_node["t"], "board", "{owned_board}");
     assert_eq!(board_node["onMove"]["id"], "move");
     let (status, read_board) = as_bob(render(kanban_id, "board"), json!({"route": "open"})).await;
     assert_eq!(status, 200, "{read_board}");
+    assert_eq!(board_of(&read_board)["t"], "board", "{read_board}");
     assert!(
-        read_board["root"]["children"][1].get("onMove").is_none(),
+        board_of(&read_board).get("onMove").is_none(),
         "{read_board}"
     );
     let moved = forge

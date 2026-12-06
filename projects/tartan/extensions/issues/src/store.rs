@@ -106,15 +106,32 @@ pub fn get(number: u32) -> Result<Option<Issue>, Error> {
 	Ok(row.as_ref().and_then(issue))
 }
 
-/// The newest issues first, of one project when given.
+/// The newest issues first, of one project when given, and matching `search` when given: a
+/// number (`12` or `#12`) matches that issue, and any text the titles containing it, ignoring
+/// ASCII case.
 pub fn list(
 	filter: Filter,
 	project: Option<&str>,
+	search: Option<&str>,
 	before: Option<u32>,
 	limit: u32,
 ) -> Result<Vec<Issue>, Error> {
 	let mut conditions = Vec::new();
 	let mut bound = Vec::new();
+	if let Some(search) = search {
+		let escaped = search
+			.replace('\\', "\\\\")
+			.replace('%', "\\%")
+			.replace('_', "\\_");
+		match search.trim_start_matches('#').parse::<u32>() {
+			Ok(number) => {
+				conditions.push("(number = ? OR title LIKE ? ESCAPE '\\')");
+				bound.push(Value::from(number));
+			}
+			Err(_) => conditions.push("title LIKE ? ESCAPE '\\'"),
+		}
+		bound.push(Value::from(format!("%{escaped}%")));
+	}
 	if let Filter::Only(state) = filter {
 		conditions.push("state = ?");
 		bound.push(Value::from(state.as_str()));
@@ -138,6 +155,18 @@ pub fn list(
 		&bound,
 	)?;
 	Ok(rows.iter().filter_map(issue).collect())
+}
+
+/// The projects issues are filed against, in order.
+pub fn projects() -> Result<Vec<String>, Error> {
+	let rows = sql::query(
+		"SELECT DISTINCT project FROM issues WHERE project IS NOT NULL ORDER BY project",
+		&[],
+	)?;
+	Ok(rows
+		.iter()
+		.filter_map(|r| r.text("project").map(str::to_string))
+		.collect())
 }
 
 /// `(open, closed)`, of one project when given.
