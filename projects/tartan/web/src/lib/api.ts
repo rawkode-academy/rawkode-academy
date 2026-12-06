@@ -12,7 +12,9 @@
  * text.
  */
 
+import { isAccountId } from "./account-id.ts";
 import type {
+	AuthProviders,
 	BoardList,
 	BoardView,
 	CallKind,
@@ -218,17 +220,28 @@ export const createClient = (options: ClientOptions) => {
 	return {
 		/** Who the caller is; anonymous callers get `{anonymous: true}`, not a 401. */
 		me: (signal?: AbortSignal) => request<Me>("GET", "/-/api/me", undefined, signal),
-		/** Handles for up to [`PEOPLE_BATCH`] DIDs; a DID the forge never resolved maps to null. */
-		people: (dids: readonly string[], signal?: AbortSignal) =>
+		/**
+		 * What the forge knows of up to [`PEOPLE_BATCH`] accounts and DIDs; an unknown account,
+		 * or a DID the forge never resolved, maps to null.
+		 */
+		people: (ids: readonly string[], signal?: AbortSignal) =>
 			request<Record<string, PersonInfo | null>>(
 				"GET",
-				`/-/api/people?${dids.map((did) => `did=${encodeURIComponent(did)}`).join("&")}`,
+				`/-/api/people?${ids
+					.map((id) => `${isAccountId(id) ? "account" : "did"}=${encodeURIComponent(id)}`)
+					.join("&")}`,
 				undefined,
 				signal,
 			),
-		/** A handle's DID, verified both ways by the forge. */
+		/** A handle's DID, verified both ways by the forge, and the account it is linked to. */
 		resolveHandle: (handle: string) =>
-			request<{ did: string; handle: string }>("POST", "/-/api/people/resolve", { handle }),
+			request<{ did: string; handle: string; account: string | null }>("POST", "/-/api/people/resolve", {
+				handle,
+			}),
+		/** The sign-in providers, and whether ATProto accounts can be linked. */
+		providers: (signal?: AbortSignal) => request<AuthProviders>("GET", "/-/auth/providers", undefined, signal),
+		/** Unlinks the caller's ATProto identity. */
+		unlinkAtproto: () => request<void>("DELETE", "/-/api/me/identities/atproto"),
 		sessions: (signal?: AbortSignal) => request<SessionInfo[]>("GET", "/-/api/sessions", undefined, signal),
 		endSession: (id: string) => request<void>("DELETE", `/-/api/sessions/${segment(id)}`),
 		tokens: (signal?: AbortSignal) => request<TokenInfo[]>("GET", "/-/api/tokens", undefined, signal),

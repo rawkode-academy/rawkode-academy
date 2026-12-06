@@ -121,24 +121,24 @@ pub async fn login(ctx: &Ctx, args: LoginArgs) -> Result<i32> {
         .me()
         .await
         .map_err(|error| anyhow!("asking the forge who this is: {error}"))?;
-    let did = me
-        .did
-        .clone()
-        .ok_or_else(|| anyhow!("the forge does not recognise the new session"))?;
+    if me.account.is_none() {
+        bail!("the forge does not recognise the new session");
+    }
     let written = forge::store(ctx, &origin, &credential, &me, expires_at)?;
-    println!(
-        "Signed in to {origin} as {} ({did}).",
-        me.handle
-            .as_deref()
-            .map_or_else(|| did.clone(), |handle| format!("@{handle}"))
-    );
+    println!("Signed in to {origin} as {}.", me.describe());
     eprintln!("The forge session is stored {}.", Store::describe(&written));
     report_default_forge(&mut config, &origin, args.set_default)?;
 
-    // 3. First run: the signing login for the same DID.
+    // 3. First run: the signing login for the DID linked to the account.
     if args.no_signing {
         return Ok(0);
     }
+    let Some(did) = me.did.clone() else {
+        println!(
+            "No ATProto account is linked to this forge account, so signing is not set up. Link              one in the forge's settings ({origin}/#/-/settings), then run `tt sign --login`."
+        );
+        return Ok(0);
+    };
     if SigningSession::load(ctx, &did)?.is_some() {
         println!("A signing session for {did} is already stored.");
         return Ok(0);
@@ -205,13 +205,13 @@ async fn login_with_token(
         .me()
         .await
         .map_err(|error| anyhow!("checking the token: {error}"))?;
-    if me.did.is_none() {
+    if me.account.is_none() {
         bail!("the forge does not accept this token");
     }
     let written = forge::store(ctx, origin, &credential, &me, None)?;
     println!(
         "Signed in to {origin} with an access token for {}.",
-        me.did.as_deref().unwrap_or_default()
+        me.describe()
     );
     eprintln!("The token is stored {}.", Store::describe(&written));
     report_default_forge(config, origin, set_default)?;
@@ -391,21 +391,23 @@ pub async fn status(ctx: &Ctx, args: StatusArgs) -> Result<i32> {
                         "CLI session"
                     };
                     match client.me().await {
-                        Ok(Me {
-                            did: Some(did),
-                            handle,
-                            owner,
-                            rights,
-                            ..
-                        }) => {
+                        Ok(
+                            me @ Me {
+                                account: Some(_), ..
+                            },
+                        ) => {
                             lines.push(format!(
-                                "Forge: {origin}, signed in as {} ({did}) with a {kind}{}; rights: {}",
-                                handle.as_deref().map_or_else(|| did.clone(), |h| format!("@{h}")),
-                                if owner { ", an owner" } else { "" },
-                                if rights.is_empty() { "none".to_owned() } else { rights.join(", ") }
+                                "Forge: {origin}, signed in as {} with a {kind}{}; rights: {}",
+                                me.describe(),
+                                if me.owner { ", an owner" } else { "" },
+                                if me.rights.is_empty() {
+                                    "none".to_owned()
+                                } else {
+                                    me.rights.join(", ")
+                                }
                             ));
-                            forge_json = json!({"url": origin, "did": did, "handle": handle, "kind": kind, "owner": owner, "rights": rights});
-                            forge_did = Some(did);
+                            forge_json = json!({"url": origin, "account": me.account, "name": me.name, "did": me.did, "handle": me.handle, "kind": kind, "owner": me.owner, "rights": me.rights});
+                            forge_did = me.did.clone();
                         }
                         Ok(_) => lines.push(format!(
                             "Forge: {origin}, the stored {kind} is no longer accepted (`tt login`)"
@@ -414,9 +416,17 @@ pub async fn status(ctx: &Ctx, args: StatusArgs) -> Result<i32> {
                             let indexed = index.forges.get(origin);
                             lines.push(format!(
                                 "Forge: {origin}, {kind} for {} ({error})",
-                                indexed.map_or("unknown", |e| e.did.as_str())
+                                indexed.map_or("unknown", |e| {
+                                    if e.did.is_empty() {
+                                        e.account.as_str()
+                                    } else {
+                                        e.did.as_str()
+                                    }
+                                })
                             ));
-                            forge_did = indexed.map(|entry| entry.did.clone());
+                            forge_did = indexed
+                                .map(|entry| entry.did.clone())
+                                .filter(|did| !did.is_empty());
                         }
                     }
                 }
@@ -569,7 +579,7 @@ pub fn print_token(created: &Value) {
         "Created token {} ({}) for {}, scopes {}, expires {}.",
         token["id"].as_str().unwrap_or_default(),
         token["name"].as_str().unwrap_or_default(),
-        token["did"].as_str().unwrap_or_default(),
+        token["account"].as_str().unwrap_or_default(),
         token["scopes"],
         token["expires_at"]
             .as_i64()

@@ -28,6 +28,7 @@ jacquard-oauth.workspace = true
 jose-jwk.workspace = true
 p256.workspace = true
 reqwest.workspace = true
+openidconnect.workspace = true
 object_store.workspace = true
 oci-client.workspace = true
 oci-spec.workspace = true

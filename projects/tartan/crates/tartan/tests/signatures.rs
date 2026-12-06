@@ -19,11 +19,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tartan::jetstream::{
     JetstreamOptions, JetstreamStats, options_update, socket_config, spawn as spawn_jetstream,
     subscribe_url,
@@ -36,9 +33,8 @@ use tartan_devnet::RecordInfo;
 use tartan_forge::proof_cache::{CachedProof, proof_cache};
 use tartan_forge::{IdentityLimits, ReadEvents, identity_handle};
 use tartan_identity_api::{
-    GetJetstreamCursor, IssueCliCode, KnowDid, KnownAs, People, RecordKey, RecordSignature,
-    RedeemCliCode, ReproveSignature, Reproved, RevokedReason, SignatureRecordInfo,
-    SignatureRecordQuery, SignerStanding, Sweep,
+    GetJetstreamCursor, KnowDid, KnownAs, People, RecordKey, RecordSignature, ReproveSignature,
+    Reproved, RevokedReason, SignatureRecordInfo, SignatureRecordQuery, SignerStanding, Sweep,
 };
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
@@ -205,26 +201,8 @@ fn untracked() -> (String, String) {
     (rkey, cid)
 }
 
-async fn cli_session(forge: &Forge, did: &str) -> String {
-    let verifier = URL_SAFE_NO_PAD.encode([9_u8; 32]);
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let identity = identity_handle(&forge.client).expect("identity");
-    let code = identity
-        .send(IssueCliCode {
-            did: did.to_owned(),
-            challenge,
-            device: "laptop".to_owned(),
-            client_ip: "127.0.0.1".to_owned(),
-        })
-        .await
-        .expect("answers")
-        .expect("a code");
-    identity
-        .send(RedeemCliCode { code, verifier })
-        .await
-        .expect("answers")
-        .expect("a session")
-        .secret
+async fn cli_session(forge: &Forge, who: &str) -> String {
+    common::cli_session(forge, who).await
 }
 
 async fn eventually<F: AsyncFn() -> bool>(what: &str, check: F) {
@@ -250,7 +228,7 @@ async fn signature_records_and_jetstream() {
         .expect("bob");
     let forge = Forge::start_with(
         "signatures",
-        Readers::Dids(vec![bob.parse().expect("a DID")]),
+        Readers::Listed(vec![bob.parse().expect("a DID")]),
         IdentityLimits {
             pre_withdrawn_per_did: 1_000,
             pre_withdrawn: 6,
@@ -745,7 +723,7 @@ async fn refresh_route_rights(world: &World) {
     let listed = world
         .forge
         .gateway(
-            Readers::Dids(vec![world.bob.parse().expect("a DID")]),
+            Readers::Listed(vec![world.bob.parse().expect("a DID")]),
             Vec::new(),
         )
         .await;

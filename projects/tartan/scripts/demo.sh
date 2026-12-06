@@ -14,11 +14,12 @@
 #                                  that is free, chosen before the forge starts, because the
 #                                  forge's TARTAN_PUBLIC_URL names it)
 #
-# By default everything is offline: the forge is a `dev-identity` build with
-# TARTAN_DEV_IDENTITY=1, so people, sign-in and signature records come from tartan-devnet. Its
-# owner is @alice.test and `readers` is "signed_in", so any devnet person can sign in and read
-# (sign in as @bob.test to see read-only access). The devnet's authorization server approves at
-# once, so signing in needs no password.
+# People sign in with tartan-devnet's development OpenID provider (`auth: oidc: devnet`), which
+# approves at once, so signing in needs no password. By default everything is offline: the forge
+# is a `dev-identity` build with TARTAN_DEV_IDENTITY=1, so ATProto identities and signature
+# records come from tartan-devnet too. Its owner is the devnet's alice (`devnet:sub:alice`) and
+# `readers` is "signed_in", so any devnet person can sign in and read (sign in as bob to see
+# read-only access). Each person links their @<name>.test ATProto account in Settings.
 #
 # The demo creates org acme and repository acme/api and pushes a configuration with git through
 # walgit: a cue.mod/module.cue depending on the modules, and a tartan.cue installing Issues with
@@ -34,8 +35,9 @@
 #                            forge; alice and bob sign in to tt again, since tartan-devnet keeps
 #                            no state); seed only if seeding never finished
 #
-# With --owner, the forge runs against the real ATProto network instead, with that DID as its
-# only owner, so you can sign in to the web interface as yourself:
+# With --owner, the forge resolves ATProto identities on the real network instead. You sign in
+# with the devnet's OpenID provider as alice, the owner, and link your own ATProto account (that
+# DID) in Settings, so the forge shows you as yourself:
 #
 #   scripts/demo.sh --owner did:web:example.com
 #   scripts/demo.sh --owner did:web:example.com --client-metadata-url https://example.com/tartan-dev.json
@@ -113,7 +115,8 @@ port_in_use() {
 	(exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null || (exec 3<>"/dev/tcp/::1/$1") 2>/dev/null
 }
 ports=(9100 9200 9300 6420 8080)
-$devnet_mode && ports+=(9400)
+# tartan-devnet runs in both modes: its OpenID provider signs people in.
+ports+=(9400)
 for port in "${ports[@]}"; do
 	if port_in_use "$port"; then
 		echo "127.0.0.1:$port is already in use; stop what runs there (scripts/dev.sh, another demo, a devnet or a Rivet engine) first" >&2
@@ -231,18 +234,21 @@ kanban_dir="$("$root/scripts/build-extension.sh" "$root/extensions/kanban" "$sta
 issues_version="$(jq -r .version "$issues_dir/tartan.json")"
 kanban_version="$(jq -r .version "$kanban_dir/tartan.json")"
 
+# Sign-in: tartan-devnet's OpenID provider, in both modes. Its client secret is a development
+# constant (tartan_devnet::OIDC_CLIENT_SECRET).
+export TARTAN_OIDC_DEVNET_CLIENT_SECRET="devnet-oidc-secret"
+step "Starting tartan-devnet"
+"$devnet_bin" --listen 127.0.0.1:9400 --seed dev >"$state/logs/devnet.log" 2>&1 &
+pids+=($!)
+wait_for tartan-devnet "$state/logs/devnet.log" port_in_use 9400
+
 # The people the demo's issues are assigned to, by DID.
 declare -A people=()
 if $devnet_mode; then
-	step "Starting tartan-devnet"
-	"$devnet_bin" --listen 127.0.0.1:9400 --seed dev >"$state/logs/devnet.log" 2>&1 &
-	pids+=($!)
-	wait_for tartan-devnet "$state/logs/devnet.log" port_in_use 9400
 	for name in alice bob carol dave erin; do
 		people[$name]="$("$devnet_bin" did "$name.test")"
 	done
-	owner="${people[alice]}"
-	owner_handle="@alice.test"
+	owner_handle="alice (then link @alice.test in Settings)"
 	# The web client's signing key, kept with the demo's state and readable only by its owner.
 	if [[ ! -s "$TARTAN_OAUTH_KEYS_FILE" ]]; then
 		(umask 077 && "$tt" admin oauth keygen >"$TARTAN_OAUTH_KEYS_FILE")
@@ -251,7 +257,7 @@ if $devnet_mode; then
 else
 	# The real network has one person this demo knows: the owner.
 	for name in alice bob carol dave erin; do people[$name]="$owner"; done
-	owner_handle="$owner"
+	owner_handle="alice (then link $owner in Settings)"
 fi
 
 step "Starting RustFS"
@@ -338,7 +344,17 @@ modules+=("$(publish "$kanban_dir" "v$kanban_version")")
 {
 	echo "package forge"
 	echo
-	echo "owners: [\"$owner\"]"
+	echo "auth: oidc: devnet: {"
+	echo "	issuer:    \"http://127.0.0.1:9400/oidc\""
+	echo "	client_id: \"tartan-demo\""
+	echo "	name:      \"Devnet\""
+	echo "}"
+	if $devnet_mode; then
+		echo "owners: [\"devnet:sub:alice\"]"
+	else
+		echo "// alice signs in with the devnet and links $owner; either names the owner."
+		echo "owners: [\"devnet:sub:alice\", \"$owner\"]"
+	fi
 	if $devnet_mode; then
 		echo "// Any devnet person who signs in may read; only the owner writes."
 		echo "readers: \"signed_in\""
@@ -374,7 +390,7 @@ echo "Sign in to the web interface as $owner_handle (the owner)."
 # for the seeding calls below. The first attempts can find the identity actor still starting.
 mint_token() {
 	local printed
-	printed="$("$tt" admin token create --did "$owner" --name demo.sh --scopes read,write,admin \
+	printed="$("$tt" admin token create --owner devnet:sub:alice --name demo.sh --scopes read,write,admin \
 		--expires-in-days 1)" || return 1
 	token="$(grep '^tartan_pat_' <<<"$printed")"
 	[[ -n "$token" ]]
@@ -724,8 +740,9 @@ Tartan demo is running, with every person from tartan-devnet (nothing leaves thi
   Web interface   $web/#/acme/api
   Triage board    $web/#/acme/api/boards/triage
   Web app board   $web/#/acme/api/boards/web
-  Sign in as      @alice.test (the owner), or @bob.test, @carol.test, @dave.test or @erin.test
-                  to see read-only access; the devnet approves at once, with no password
+  Sign in as      alice (the owner), or bob, carol, dave or erin to see read-only access, with
+                  "Continue with Devnet"; the devnet approves at once, with no password. Link
+                  your @<name>.test ATProto account in Settings to be shown by handle
   Signatures      main is signed by @alice.test; release/1.0 has a commit signed by @bob.test,
                   whom the signing rule does not allow
   Gateway API     $gateway/-/api   (Authorization: Bearer <a token from Settings, Access tokens>)
@@ -748,16 +765,17 @@ else
 Tartan demo is running against the real ATProto network, owned by $owner.
 
   Web interface   $web/#/acme/api
-  Sign in as      $owner (or its handle)
+  Sign in as      alice, with "Continue with Devnet", then link $owner (or its handle) in
+                  Settings
 EOF
 	if [[ -n "$client_metadata_url" ]]; then
 		cat <<EOF
-  Sign-in client  a public native client whose id is $client_metadata_url:
+  Link client     a public native client whose id is $client_metadata_url:
                   that URL must serve exactly what $web/-/auth/client-metadata.json serves
 EOF
 	else
 		cat <<EOF
-  Sign-in client  ATProto's http://localhost development client. If your authorization server
+  Link client     ATProto's http://localhost development client. If your authorization server
                   refuses it ("client_id must be a safe https metadata URL"), host what
                   $web/-/auth/client-metadata.json serves once started with
                   --client-metadata-url <https URL> at that URL, and run the demo with it.

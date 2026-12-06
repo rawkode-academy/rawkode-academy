@@ -240,7 +240,7 @@ pub fn refuse_arguments(args: &[String]) -> Result<(), String> {
         return Ok(());
     };
     let replacement = match first.as_str() {
-        "token" | "tokens" => "tt admin token create --did <owner>",
+        "token" | "tokens" => "tt admin token create --owner <reference>",
         "oauth" | "keygen" => "tt admin oauth keygen",
         "identity" | "resolve" => "tt identity resolve <handle>",
         "login" => "tt login",
@@ -259,12 +259,12 @@ pub fn read_mode_line(readers: &tartan_config::deployment::Readers) -> String {
         Readers::Owners => "readers: owners (only owners can read; other people who sign in see \
                             a private-forge page)"
             .to_owned(),
-        Readers::SignedIn => "readers: signed_in (any ATProto account can sign in and read every \
-                              org and repository)"
+        Readers::SignedIn => "readers: signed_in (anyone who can sign in with a configured \
+                              provider can read every org and repository)"
             .to_owned(),
-        Readers::Dids(dids) => format!(
-            "readers: {} listed DIDs (owners and these DIDs can read)",
-            dids.len()
+        Readers::Listed(listed) => format!(
+            "readers: {} listed identities (owners and these people can read)",
+            listed.len()
         ),
     }
 }
@@ -278,8 +278,9 @@ pub struct Settings {
     pub dev_resolver: Option<(String, String)>,
     /// The browser-facing origin.
     pub public_url: PublicUrl,
-    /// The web sign-in's OAuth client.
-    pub client: WebClient,
+    /// The ATProto link's OAuth client; `None` without `TARTAN_OAUTH_KEYS_FILE` (and without a
+    /// development client): nobody can link an ATProto identity then.
+    pub client: Option<WebClient>,
     /// The Jetstream to subscribe to; `None` when disabled.
     pub jetstream_url: Option<String>,
     /// Reverse proxies whose `X-Forwarded-For` gives the client address.
@@ -296,9 +297,9 @@ pub fn from_env(
 ) -> Result<Settings, String> {
     if env("TARTAN_ADMIN_TOKEN").is_some() {
         return Err(
-            "TARTAN_ADMIN_TOKEN is no longer accepted: list the administrators' DIDs \
-                    in owners in the deployment configuration (TARTAN_CONFIG), sign in through \
-                    the web UI, and give scripts a token from tt admin token create"
+            "TARTAN_ADMIN_TOKEN is no longer accepted: list the administrators in owners \
+                    in the deployment configuration (TARTAN_CONFIG), sign in through the web UI, \
+                    and give scripts a token from tt admin token create"
                 .to_owned(),
         );
     }
@@ -386,13 +387,14 @@ pub fn from_env(
     };
     let public_url = PublicUrl::parse(&required("TARTAN_PUBLIC_URL")?, rules)?;
     let client = if localhost_client {
-        WebClient::Localhost
+        Some(WebClient::Localhost)
     } else if let Some(client_id) = native_client {
-        WebClient::Native { client_id }
+        Some(WebClient::Native { client_id })
     } else {
-        WebClient::Confidential(load_keyset(Path::new(&required(
-            "TARTAN_OAUTH_KEYS_FILE",
-        )?))?)
+        match env("TARTAN_OAUTH_KEYS_FILE").filter(|value| !value.is_empty()) {
+            Some(path) => Some(WebClient::Confidential(load_keyset(Path::new(&path))?)),
+            None => None,
+        }
     };
     let trusted_proxies =
         parse_trusted_proxies(&env("TARTAN_TRUSTED_PROXIES").unwrap_or_default())?;
@@ -574,9 +576,9 @@ mod tests {
     fn the_read_mode_is_named() {
         use tartan_config::deployment::Readers;
         assert!(read_mode_line(&Readers::Owners).contains("only owners can read"));
-        assert!(read_mode_line(&Readers::SignedIn).contains("any ATProto account"));
+        assert!(read_mode_line(&Readers::SignedIn).contains("configured provider"));
         let did = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb".parse().expect("a DID");
-        assert!(read_mode_line(&Readers::Dids(vec![did])).starts_with("readers: 1 listed"));
+        assert!(read_mode_line(&Readers::Listed(vec![did])).starts_with("readers: 1 listed"));
     }
 
     #[test]
@@ -635,7 +637,7 @@ mod tests {
             settings.jetstream_url.as_deref(),
             Some(DEFAULT_JETSTREAM_URL)
         );
-        assert!(matches!(settings.client, WebClient::Confidential(_)));
+        assert!(matches!(settings.client, Some(WebClient::Confidential(_))));
         assert!(dir.path().join("state").is_dir());
 
         let refused = |env: Env, dev: bool, needle: &str| {
@@ -669,11 +671,12 @@ mod tests {
             false,
             "https",
         );
-        refused(
-            base().without("TARTAN_OAUTH_KEYS_FILE"),
-            false,
-            "TARTAN_OAUTH_KEYS_FILE",
-        );
+        // Without a key file the forge starts, but ATProto accounts can't be linked.
+        let unlinked = base()
+            .without("TARTAN_OAUTH_KEYS_FILE")
+            .check(false)
+            .expect("starts without a key file");
+        assert!(unlinked.client.is_none());
         refused(
             base().with("TARTAN_TRUSTED_PROXIES", "nope"),
             false,
@@ -728,7 +731,7 @@ mod tests {
             .with("TARTAN_PUBLIC_URL", "http://127.0.0.1:4321")
             .without("TARTAN_OAUTH_KEYS_FILE");
         let settings = localhost.check(true).expect("the localhost client starts");
-        assert!(matches!(settings.client, WebClient::Localhost));
+        assert!(matches!(settings.client, Some(WebClient::Localhost)));
         assert!(!settings.dev_identity, "it works against the real network");
         refused(
             base().with("TARTAN_DEV_LOCALHOST_CLIENT", "1"),
@@ -747,7 +750,7 @@ mod tests {
                 .without("TARTAN_OAUTH_KEYS_FILE")
         };
         let settings = native().check(true).expect("the native client starts");
-        assert!(matches!(settings.client, WebClient::Native { .. }));
+        assert!(matches!(settings.client, Some(WebClient::Native { .. })));
         refused(native(), false, "without the dev-identity feature");
         refused(
             native().with(

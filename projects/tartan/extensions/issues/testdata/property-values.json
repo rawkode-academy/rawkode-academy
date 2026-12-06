@@ -226,6 +226,7 @@
 			"kind": "person"
 		},
 		"valid": [
+			"acct_01jdzx3v6q8k9m2n4p5r7s8t9w",
 			"did:plc:ewvi7nxzyoun6zhxrhs64oiz",
 			"did:web:rawkode.dev",
 			"did:web:localhost",
@@ -235,6 +236,8 @@
 			"",
 			"admin",
 			"usr_dev",
+			"acct_01JDZX3V6Q8K9M2N4P5R7S8T9W",
+			"acct_81jdzx3v6q8k9m2n4p5r7s8t9w",
 			"alice.bsky.social",
 			"@alice.bsky.social",
 			"did:plc:ewvi7nxzyoun6zhxrhs64oi",

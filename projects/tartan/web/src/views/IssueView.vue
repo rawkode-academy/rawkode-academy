@@ -41,7 +41,7 @@ const canWrite = computed(() => hasRight("write"));
 /** People the person fields offer: the viewer and the issue's author. */
 const suggested = computed(() => {
 	const author = issue.data.value?.author;
-	return [signedIn.value?.did, author?.onBehalfOf ?? author?.id].filter((d): d is string => !!d);
+	return [signedIn.value?.account, author?.onBehalfOf ?? author?.id].filter((d): d is string => !!d);
 });
 
 const longDefs = computed(() => (defs.data.value ?? []).filter((d) => d.kind === "longtext"));

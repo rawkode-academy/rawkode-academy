@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
  * How to sign commits with `tt` (design D15, *Settings*), with this forge's address and the
- * person's DID filled in. Signatures are records in the person's own ATProto repository, so
+ * DID of the person's linked ATProto account filled in. Signatures are records in the person's own ATProto repository, so
  * there is nothing to manage on the forge: no keys are stored or listed.
  */
 import { computed } from "vue";
@@ -12,6 +12,7 @@ import CodeBlock from "../ui/CodeBlock.vue";
 
 const forge = computed(() => globalThis.location?.origin ?? "https://forge.example");
 const did = computed(() => signedIn.value?.did ?? "<your DID>");
+const linked = computed(() => !!signedIn.value?.did);
 
 const login = computed(() => `tt login --forge ${forge.value}`);
 const setup = "tt sign --setup --global";
@@ -44,6 +45,9 @@ const styles = {
 				Sign commits and tags with <code>tt</code>: each signature is a record in your own ATProto
 				repository that the commit refers to. There is nothing to manage here: the forge stores and
 				lists no keys.
+			</p>
+			<p v-if="!linked" :class="styles.help" data-link-first>
+				Link your ATProto account under Account first: signatures are made as its DID.
 			</p>
 			<div :class="styles.step">
 				<div :class="styles.head">1. Install <code>tt</code> (a single binary) and sign in to this forge</div>

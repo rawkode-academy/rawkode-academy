@@ -1,8 +1,9 @@
 //! The host's check of the `person` nodes in an extension's `tartan-ui@1` document (design D14).
 //!
-//! A `person` node is `{"t": "person", "did": …}`. The web UI resolves its DID to a handle with
-//! `GET /-/api/people`, so the host refuses a document whose `person` node does not name a DID
-//! Tartan accepts, rather than pass an arbitrary string to the people lookup.
+//! A `person` node is `{"t": "person", "account": …}` or `{"t": "person", "did": …}`. The web UI
+//! resolves it to a handle or name with `GET /-/api/people`, so the host refuses a document whose
+//! `person` node does not name exactly one account id or DID Tartan accepts, rather than pass an
+//! arbitrary string to the people lookup.
 //!
 //! The SDK and `types.#DID` accept `did:web:localhost` DIDs (with a port) in every build, since
 //! development forges use them, while a production forge does not resolve them. Data stored
@@ -39,10 +40,25 @@ fn walk(value: &mut Value, mode: Mode, depth: usize) -> Result<(), String> {
     match value {
         Value::Object(map) => {
             if map.get("t").and_then(Value::as_str) == Some("person") {
+                match (map.get("account"), map.get("did")) {
+                    (Some(account), None) => {
+                        let account = account.as_str().unwrap_or_default();
+                        if !tartan_identity_api::is_account_id(account) {
+                            return Err(format!(
+                                "a person node's account {account:?} is not an account id"
+                            ));
+                        }
+                        return Ok(());
+                    }
+                    (Some(_), Some(_)) => {
+                        return Err("a person node names both an account and a did".to_owned());
+                    }
+                    _ => {}
+                }
                 let did = map
                     .get("did")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| "a person node has no did".to_owned())?
+                    .ok_or_else(|| "a person node has no account or did".to_owned())?
                     .to_owned();
                 if let Err(error) = Did::parse(&did, mode) {
                     if is_localhost_web(&did) {
@@ -116,6 +132,27 @@ mod tests {
                     {"t": "text", "text": did},
                     {"t": "person", "did": "did:web:rawkode.dev"},
                 ])
+            );
+        }
+    }
+
+    #[test]
+    fn an_account_passes_and_a_bad_one_is_refused() {
+        let doc =
+            json!({"v": 1, "root": {"t": "person", "account": "acct_01jdzx3v6q8k9m2n4p5r7s8t9w"}});
+        let mut checked = doc.clone();
+        assert_eq!(check_person_nodes(&mut checked, Mode::Production), Ok(()));
+        assert_eq!(checked, doc);
+        for node in [
+            json!({"t": "person", "account": "admin"}),
+            json!({"t": "person", "account": 7}),
+            json!({"t": "person", "account": "acct_01jdzx3v6q8k9m2n4p5r7s8t9w",
+                   "did": "did:web:rawkode.dev"}),
+        ] {
+            let mut doc = json!({"v": 1, "root": node});
+            assert!(
+                check_person_nodes(&mut doc, Mode::Production).is_err(),
+                "{node}"
             );
         }
     }

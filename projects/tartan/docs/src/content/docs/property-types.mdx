@@ -25,7 +25,7 @@ let status = types.#Select & {options: ["todo", "doing", "done"], labels: todo: 
 
 ## Versions
 
-`v0.2.0` identifies people by their [ATProto](https://atproto.com) DID: it adds `#DID` and `#Signing`, and `#Person` values are DIDs. A configuration written for `v0.1.0`, whose person values were free-form principal ids such as `usr_dev`, does not evaluate against `v0.2.0` until its person defaults are DIDs. `v0.1.0` stays published unchanged, so a repository that pins it keeps evaluating as before.
+`v0.2.0` identifies people by forge account id or [ATProto](https://atproto.com) DID: it adds `#AccountID`, `#DID` and `#Signing`, and `#Person` values are account ids or DIDs. A configuration written for `v0.1.0`, whose person values were free-form principal ids such as `usr_dev`, does not evaluate against `v0.2.0` until its person defaults are account ids or DIDs. `v0.1.0` stays published unchanged, so a repository that pins it keeps evaluating as before.
 
 ## The types
 
@@ -40,7 +40,7 @@ Every property has a `kind`, an optional `label` (the title people see, 1 to 100
 | `#Boolean` | `boolean` | | `true` or `false` |
 | `#Select` | `select` | `options`, `labels` | one of `options` |
 | `#MultiSelect` | `multiselect` | `options`, `labels` | distinct options, in any order |
-| `#Person` | `person` | | a person's DID (`#DID`), such as `did:plc:abcdefghijklmnopqrstuvwx` |
+| `#Person` | `person` | | a forge account id (`#AccountID`), such as `acct_01jf3k5m8n9p2q4r6s7t8v9w0x`, or a DID (`#DID`), such as `did:plc:abcdefghijklmnopqrstuvwx` |
 | `#URL` | `url` | | an `http` or `https` URL of at most 2048 characters |
 | `#Money` | `money` | `currency`, three capital letters (`GBP`) | an integer of minor units: `1250` is GBP 12.50 |
 
@@ -52,9 +52,17 @@ Every property has a `kind`, an optional `label` (the title people see, 1 to 100
 budget: types.#Property & {kind: "money", currency: "GBP"}
 ```
 
+## Accounts
+
+`#AccountID` is a forge account: `acct_` followed by a lowercase ULID, 26 Crockford base32 characters (`0-9` and `a-z` without `i`, `l`, `o` and `u`), the first at most `7`, such as `acct_01jf3k5m8n9p2q4r6s7t8v9w0x`. The forge creates an account the first time someone signs in with one of its OpenID Connect providers, and stores the account id wherever it names a person who signs in.
+
+```cue
+owner: types.#Person & {label: "Owner", default: "acct_01jf3k5m8n9p2q4r6s7t8v9w0x"}
+```
+
 ## DIDs
 
-`#DID` is a person's ATProto identity, the identifier Tartan stores wherever it names a person. The forge shows people by their verified handle, but a handle can change hands, so configuration never holds one. A DID is either:
+`#DID` is a person's ATProto identity. An account can link one for signing, and a `#Person` value may name a DID directly. The forge shows people by their verified handle, but a handle can change hands, so configuration never holds one. A DID is either:
 
 - `did:plc:` followed by 24 characters from `a-z` and `2-7`, such as `did:plc:abcdefghijklmnopqrstuvwx`;
 - `did:web:` followed by a lowercase hostname, such as `did:web:rawkode.dev`. Only hostname-level did:web DIDs are valid: `did:web:example.com:alice` names a path and is refused. Only `localhost` may carry a port, written `%3A` as did:web encodes it (`did:web:localhost%3A9400`); the type accepts it so development data evaluates, but the forge refuses it unless it runs with its development identity network.

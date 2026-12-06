@@ -90,8 +90,9 @@ test("the development shortcut shows only on a dev-identity forge", async () => 
 	setAccount(null, "unknown");
 	({ wrapper } = await mountAt("/-/sign-in"));
 	const dev = wrapper.find("[data-dev-sign-in]");
-	expect(dev.text()).toContain("Sign in as @alice.test");
-	expect(dev.find("input[name=handle]").element.getAttribute("value")).toBe("alice.test");
+	expect(dev.text()).toContain("Sign in as alice");
+	expect(dev.find("input[name=provider]").element.getAttribute("value")).toBe("devnet");
+	expect(dev.find("input[name=login_hint]").element.getAttribute("value")).toBe("alice");
 });
 
 test("an anonymous visit to a page goes to sign-in with return_to", async () => {
@@ -99,4 +100,23 @@ test("an anonymous visit to a page goes to sign-in with return_to", async () => 
 	const { router } = await mountAt("/acme/api/issues?x=1");
 	expect(router.currentRoute.value.name).toBe("sign-in");
 	expect(router.currentRoute.value.query.return_to).toBe("/#/acme/api/issues?x=1");
+});
+
+test("each provider is a form posting its id", async () => {
+	anonymous();
+	const { wrapper } = await mountAt("/-/sign-in");
+	await settle();
+	const form = wrapper.find("[data-provider=devnet]");
+	expect(form.text()).toContain("Continue with Devnet");
+	expect(form.attributes("action")).toBe("/-/auth/login");
+	expect(form.find("input[name=provider]").element.getAttribute("value")).toBe("devnet");
+});
+
+test.each([
+	["unknown_provider", "That sign-in option is not offered"],
+	["invalid_token", "Sign-in could not be confirmed"],
+])("%s has its message", async (problem, title) => {
+	anonymous();
+	const { wrapper } = await mountAt(`/-/sign-in?problem=${problem}`);
+	expect(wrapper.find("[data-problem]").text()).toContain(title);
 });

@@ -10,7 +10,7 @@
 //! hand-written configuration from producing a broken view.
 
 use tartan_ext::Error;
-use tartan_ext::did::is_did;
+use tartan_ext::account::is_person;
 use tartan_ext::serde_json::{Map, Value, json};
 
 /// The title of the lane or group of cards without a value.
@@ -174,7 +174,7 @@ impl By {
                     Self::Project => value.clone(),
                 },
                 person: match self {
-                    Self::Property(p) if p.kind == "person" && is_did(&value) => {
+                    Self::Property(p) if p.kind == "person" && is_person(&value) => {
                         Some(value.clone())
                     }
                     _ => None,

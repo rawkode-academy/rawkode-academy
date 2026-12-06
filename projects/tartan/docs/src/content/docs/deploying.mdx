@@ -20,7 +20,12 @@ modules: [
 	"tartan.rawkode.academy/issues@v0.6.0",
 	"tartan.rawkode.academy/kanban@v0.3.0",
 ]
-owners: ["did:plc:abcdefghijklmnopqrstuvwx"]
+auth: oidc: google: {
+	issuer:    "https://accounts.google.com"
+	client_id: "1234567890-abc.apps.googleusercontent.com"
+	name:      "Google"
+}
+owners: ["google:email:alice@example.com", "did:plc:abcdefghijklmnopqrstuvwx"]
 readers: "owners"
 ```
 
@@ -28,44 +33,68 @@ readers: "owners"
 | --- | --- |
 | `modules` | each module version the forge makes available, fully qualified as `path@vX.Y.Z` |
 | `sources` | module path prefixes and the OCI registry each is copied from, written as `CUE_REGISTRY` writes one: `host[:port][/repository-prefix]`, with `+insecure` for plain HTTP |
-| `owners` | the DIDs of the forge's administrators: at least one, each listed once |
-| `readers` | who else may read: `"owners"` (the default when left out), `"signed_in"` or a list of DIDs |
+| `auth: oidc:` | the OpenID Connect providers people sign in with, by id (see below) |
+| `owners` | identity references of the forge's administrators: at least one, each listed once |
+| `readers` | who else may read: `"owners"` (the default when left out), `"signed_in"` or a list of identity references |
+
+### Sign-in providers
+
+People sign in with any OpenID Connect provider listed under `auth: oidc:`. Each entry's id (lowercase letters, digits and `-`, starting with a letter) names it in identity references and in the client secret's variable:
+
+| Field | Meaning |
+| --- | --- |
+| `issuer` | the provider's issuer URL, `https` (plain `http` only for `localhost` or `127.0.0.1`); the forge reads `<issuer>/.well-known/openid-configuration` |
+| `client_id` | the forge's client id at the provider |
+| `name` | the button's label on the sign-in page (the id when left out) |
+| `scopes` | the scopes asked for, default `["openid", "email", "profile"]` |
+
+Register the forge at the provider as a confidential web client with the redirect URI `<TARTAN_PUBLIC_URL>/-/auth/oidc/callback`, and give the forge its client secret in `TARTAN_OIDC_<ID>_CLIENT_SECRET` (the id upper-cased, `-` as `_`: `TARTAN_OIDC_GOOGLE_CLIENT_SECRET`). The forge refuses to start when a listed provider has no secret. It uses the authorization code flow with PKCE, `state` and `nonce`, verifies the ID token, and keeps no provider tokens.
+
+Each person is a forge account (`acct_…`), created at their first sign-in. Once signed in, they can link one [ATProto](https://atproto.com) account in Settings: the forge then counts its DID as theirs, and they sign commits with `tt` as that DID. Linking needs `TARTAN_OAUTH_KEYS_FILE` (below); without it, people still sign in, but cannot link.
 
 ### Owners and readers
 
-People are identified by their [ATProto](https://atproto.com) DID, never by a handle, because a handle can change hands. `owners` and a `readers` list accept `did:plc` DIDs (`did:plc:` and 24 characters from `a-z` and `2-7`) and hostname-level `did:web` DIDs (`did:web:rawkode.dev`); a `did:web` with a path, such as `did:web:example.com:alice`, is refused. Find a person's DID from their handle with `tt identity resolve <handle>`, or any ATProto tool.
+`owners` and a `readers` list name people by identity reference, never by a handle or display name, because those can change hands:
+
+| Reference | Names |
+| --- | --- |
+| `<provider>:sub:<subject>` | the account that signs in with that provider's `sub` claim: the most precise reference |
+| `<provider>:email:<address>` | the account whose provider asserted that address as verified at its latest sign-in |
+| a DID | the account that linked that ATProto identity, while the DID's account status is active |
+
+A DID is a `did:plc` (`did:plc:` and 24 characters from `a-z` and `2-7`) or a hostname-level `did:web` (`did:web:rawkode.dev`); a `did:web` with a path, such as `did:web:example.com:alice`, is refused. Find a person's DID from their handle with `tt identity resolve <handle>`, or any ATProto tool. A reference must name a listed provider.
 
 `readers` decides who other than the owners may read:
 
 | Value | Who may read |
 | --- | --- |
 | `"owners"` (the default) | only the owners: the forge stays private, and other people who sign in are told so |
-| `"signed_in"` | anyone who signs in with an ATProto account, which anyone can create: they may read every org, repository and issue |
-| a list of DIDs | the owners and the DIDs listed |
+| `"signed_in"` | anyone who can sign in with a listed provider: they may read every org, repository and issue |
+| a list of references | the owners and the people listed |
 
 Until org and repository membership exist, only owners may make changes; readers who are not owners may only read. Both settings change only when the forge restarts with a new configuration.
 
 A module comes from the source whose prefix matches the most whole elements of its path, and its repository there is the source's prefix followed by the module path. A registry on `localhost` or `127.0.0.1` is reached over plain HTTP unless it says `+secure`.
 
-The file is evaluated as `cue export` evaluates it, without a registry, and may import only CUE's standard library. It is the operator's file, so unlike a repository's configuration it needs no `cue.mod/module.cue`: the forge evaluates a file or directory without one in an empty module of its own, which changes nothing it exports. Values must be concrete. The forge does not start when it does not evaluate, has a field other than `modules`, `sources`, `owners` and `readers`, lists a module without a full version (`@v0` is not one) or lists a module no source serves, lists no owner, lists a DID twice or lists anything that is not a DID (a handle such as `alice.bsky.social` is not one), or sets `readers` to anything else; the log names the problem and the entry. Without `TARTAN_CONFIG` the forge starts with no modules.
+The file is evaluated as `cue export` evaluates it, without a registry, and may import only CUE's standard library. It is the operator's file, so unlike a repository's configuration it needs no `cue.mod/module.cue`: the forge evaluates a file or directory without one in an empty module of its own, which changes nothing it exports. Values must be concrete. The forge does not start when it does not evaluate, has a field other than `modules`, `sources`, `auth`, `owners` and `readers`, lists a module without a full version (`@v0` is not one) or lists a module no source serves, lists no owner, lists a reference twice or lists anything that is not an identity reference (a handle such as `alice.bsky.social` is not one) or names a provider `auth: oidc:` does not list, lists a provider whose issuer is not `https`, or sets `readers` to anything else; the log names the problem and the entry. Without `TARTAN_CONFIG` the forge starts with no modules.
 
 ## Identity and sign-in
 
-People sign in with their ATProto account; there is no admin token (`TARTAN_ADMIN_TOKEN` is gone, and a forge started with it set refuses to start, naming it). A forge needs these besides `TARTAN_CONFIG`:
+People sign in with a listed OpenID provider and link their ATProto account; there is no admin token (`TARTAN_ADMIN_TOKEN` is gone, and a forge started with it set refuses to start, naming it). A forge needs these besides `TARTAN_CONFIG` and each provider's `TARTAN_OIDC_<ID>_CLIENT_SECRET`:
 
 | Variable | Meaning |
 | --- | --- |
-| `TARTAN_PUBLIC_URL` | the browser-facing origin, `https` with no port or path. In production it serves the web interface and proxies `/-/` and `/v2/` to the gateway from that one origin; it is not the gateway's own address. Authorization servers fetch the forge's client metadata from it, so it must be reachable over public HTTPS by the authorization server of everyone who signs in or signs with `tt` |
-| `TARTAN_OAUTH_KEYS_FILE` | the forge's private ES256 JWKS (mode 0600 or narrower), made with `tt admin oauth keygen > keys.json`; the first key signs |
+| `TARTAN_PUBLIC_URL` | the browser-facing origin, `https` with no port or path. In production it serves the web interface and proxies `/-/` and `/v2/` to the gateway from that one origin; it is not the gateway's own address. OpenID providers redirect to it, and ATProto authorization servers fetch the forge's client metadata from it, so it must be reachable over public HTTPS by the authorization server of everyone who links an account or signs with `tt` |
+| `TARTAN_OAUTH_KEYS_FILE` | the forge's private ES256 JWKS (mode 0600 or narrower) for linking ATProto accounts, made with `tt admin oauth keygen > keys.json`; the first key signs. Optional: without it, accounts cannot link ATProto identities |
 | `TARTAN_TRUSTED_PROXIES` | comma-separated CIDRs of your reverse proxies, whose `X-Forwarded-For` gives the client's address for rate limits; list exactly the proxy's addresses (empty by default) |
 | `TARTAN_JETSTREAM_URL` | the Jetstream the forge follows to learn of deleted signature records and account changes; default `wss://jetstream2.us-east.bsky.network/subscribe`, empty to disable |
 | `TARTAN_STATE_DIR` | where the Git object cache lives (default `$XDG_STATE_HOME/tartan`, else `~/.local/state/tartan`); disposable |
 
-**Owners** are the DIDs in the configuration's `owners`; find yours from your handle with `tt identity resolve <handle>`. **Readers** default to `"owners"`, which keeps the forge private: other people who sign in see a private-forge page. A list of DIDs admits those people to read, and `"signed_in"` lets any ATProto account, which anyone can create, read every org, repository, issue and proof bundle. The forge logs the mode in force when it starts, for example `readers: owners (only owners can read; other people who sign in see a private-forge page)`.
+**Owners** are the accounts the configuration's `owners` references name. **Readers** default to `"owners"`, which keeps the forge private: other people who sign in see a private-forge page. A list of references admits those people to read, and `"signed_in"` lets anyone who can sign in with a listed provider read every org, repository, issue and proof bundle; with a public provider, that is anyone. The forge logs the mode in force when it starts, for example `readers: owners (only owners can read; other people who sign in see a private-forge page)`.
 
-**The public URL is load-bearing for signing.** `tt`'s signing sessions use the forge's client metadata (`<TARTAN_PUBLIC_URL>/-/auth/tt/client-metadata.json`), and authorization servers fetch it again at each token refresh, caching it for only about 10 minutes. While the forge is down for longer, `tt` queues signatures and publishes them once it is back. A decommissioned forge, or a changed `TARTAN_PUBLIC_URL`, ends every signing session made through it: people run `tt sign --login --forge <new URL>`. A private forge that authorization servers cannot reach cannot offer ATProto sign-in at all; it is administered with operator tokens (below).
+**The public URL is load-bearing for signing.** `tt`'s signing sessions use the forge's client metadata (`<TARTAN_PUBLIC_URL>/-/auth/tt/client-metadata.json`), and authorization servers fetch it again at each token refresh, caching it for only about 10 minutes. While the forge is down for longer, `tt` queues signatures and publishes them once it is back. A decommissioned forge, or a changed `TARTAN_PUBLIC_URL`, ends every signing session made through it: people run `tt sign --login --forge <new URL>`. A private forge that ATProto authorization servers cannot reach cannot link ATProto accounts; people still sign in with an OpenID provider that can redirect to it, and it can be administered with operator tokens (below).
 
-**Operator tokens.** `tt admin token create --did <owner DID> --name <name> --scopes read,write,admin --expires-in-days <n>` creates an owner's access token without a browser, for scripts and seeding. It reaches the identity actor through Rivet with `RIVET_ENDPOINT`, `RIVET_TOKEN`, `RIVET_NAMESPACE` and `TARTAN_FORGE_ID`. The Rivet engine endpoint and `RIVET_TOKEN` are therefore admin credentials: anyone holding them can mint an owner's token, so keep them as private as the OAuth key file.
+**Operator tokens.** `tt admin token create --owner <reference> --name <name> --scopes read,write,admin --expires-in-days <n>` creates an owner's access token without a browser, for scripts and seeding. The reference is one listed in `owners`; a `sub` or DID reference that no account holds yet gets a new account, which that person's first sign-in (or link) then finds, while an `email` reference only finds an existing account. It reaches the identity actor through Rivet with `RIVET_ENDPOINT`, `RIVET_TOKEN`, `RIVET_NAMESPACE` and `TARTAN_FORGE_ID`. The Rivet engine endpoint and `RIVET_TOKEN` are therefore admin credentials: anyone holding them can mint an owner's token, so keep them as private as the OAuth key file.
 
 **Jetstream and privacy.** To follow the signature records it relies on, the forge asks Jetstream for the DIDs it watches, so the Jetstream operator learns which DIDs use this forge. The default, `jetstream2.us-east.bsky.network`, is a third party. To keep that private, run your own Jetstream, or set `TARTAN_JETSTREAM_URL` empty: the identity actor's scheduled sweep still re-checks people's account status every 6 hours, but the forge then learns that a signature record was deleted only through `tt sign revoke` (which calls the forge's refresh route) or a later proof of that record, not as it happens.
 
@@ -77,9 +106,9 @@ People sign in with their ATProto account; there is no admin token (`TARTAN_ADMI
 
 ### Upgrading a forge that used the admin token
 
-1. Deploy the new binary with `owners` in the configuration, `TARTAN_PUBLIC_URL`, and `TARTAN_OAUTH_KEYS_FILE` from `tt admin oauth keygen`, and remove `TARTAN_ADMIN_TOKEN`. The forge refuses to start until all of this is done, so a half-migrated forge never starts. Leaving `readers` out keeps the forge as private as the admin token kept it; check the startup log for the mode in force.
+1. Deploy the new binary with an `auth: oidc:` provider and its client secret, `owners` in the configuration, `TARTAN_PUBLIC_URL`, and `TARTAN_OAUTH_KEYS_FILE` from `tt admin oauth keygen`, and remove `TARTAN_ADMIN_TOKEN`. The forge refuses to start until all of this is done, so a half-migrated forge never starts. Leaving `readers` out keeps the forge as private as the admin token kept it; check the startup log for the mode in force.
 2. Replace scripts' admin token with an operator token from `tt admin token create`.
-3. List `tartan.rawkode.academy/types@v0.2.0` and the matching Issues and Kanban versions in `modules`, and bump repositories' dependencies when they want people stored as DIDs; repositories on `v0.1.0` keep working.
+3. List `tartan.rawkode.academy/types@v0.2.0` and the matching Issues and Kanban versions in `modules`, and bump repositories' dependencies when they want people stored as account ids or DIDs; repositories on `v0.1.0` keep working.
 
 ## The forge's registry
 

@@ -43,6 +43,7 @@ mod jetstream;
 mod jwt;
 mod keys;
 mod oauth;
+mod oidc;
 mod pds;
 mod plc;
 mod repo;
@@ -50,6 +51,7 @@ mod server;
 mod tarpit;
 mod util;
 
+pub use oidc::OIDC_CLIENT_SECRET;
 pub use tarpit::{TarpitCounts, TarpitInfo};
 
 /// The people every devnet has, whatever its seed: `alice.test` is the owner in `dev.sh` and
@@ -168,6 +170,10 @@ pub struct Switches {
     pub callback_without_iss: bool,
     /// Repository write rate limits; off when `None`.
     pub rate_limit: Option<RateLimit>,
+    /// The OpenID provider's token endpoint answers this OAuth error.
+    pub oidc_token_error: Option<String>,
+    /// The OpenID provider signs ID tokens for another audience.
+    pub oidc_wrong_audience: bool,
 }
 
 impl Default for Switches {
@@ -189,6 +195,8 @@ impl Default for Switches {
             omit_iss_parameter_supported: false,
             callback_without_iss: false,
             rate_limit: None,
+            oidc_token_error: None,
+            oidc_wrong_audience: false,
         }
     }
 }
@@ -268,6 +276,7 @@ pub(crate) struct State {
     pub repos: HashMap<(usize, String), repo::Repo>,
     pub switches: Switches,
     pub oauth: oauth::OAuthState,
+    pub oidc: oidc::OidcState,
     pub events: Vec<Arc<jetstream::Event>>,
     pub last_time_us: u64,
     pub seq: u64,
@@ -480,6 +489,7 @@ impl Devnet {
                 repos,
                 switches: Switches::default(),
                 oauth: oauth::OAuthState::new(),
+                oidc: Default::default(),
                 events: Vec::new(),
                 last_time_us: 0,
                 seq: 0,
@@ -507,6 +517,12 @@ impl Devnet {
     /// controls (`TARTAN_PLC_URL` and `TARTAN_DEV_HANDLE_RESOLVER`).
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// The development OpenID provider's issuer; its client secret is
+    /// [`OIDC_CLIENT_SECRET`] and any client id is accepted.
+    pub fn oidc_issuer(&self) -> String {
+        format!("{}{}", self.url, oidc::PREFIX)
     }
 
     /// Jetstream's v1 `/subscribe` (`TARTAN_JETSTREAM_URL`).

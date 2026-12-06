@@ -98,7 +98,10 @@ export const signatureLabel = (
  * Whether the viewer is offered "Check again": owners and the signer for `unverifiable`, and
  * owners for a `not_checked` result the check gave up on (not one with too many commits).
  */
-export const canRecheck = (result: CommitSignature, viewer: { did: string; owner: boolean } | null): boolean => {
+export const canRecheck = (
+	result: CommitSignature,
+	viewer: { did: string | null; owner: boolean } | null,
+): boolean => {
 	if (!viewer || result.status === "pending") return false;
 	if (result.status === "unverifiable") return viewer.owner || (result.did !== null && result.did === viewer.did);
 	if (result.status === "not_checked") return viewer.owner && !/too many commits/i.test(result.detail ?? "");

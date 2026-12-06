@@ -21,6 +21,7 @@ pub mod client_ip;
 mod extension_routes;
 mod gateway;
 pub mod jetstream;
+pub mod oidc;
 mod people_routes;
 pub mod registry;
 pub mod settings;

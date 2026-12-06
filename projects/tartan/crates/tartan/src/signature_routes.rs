@@ -78,10 +78,16 @@ async fn recheck(
     if owner {
         return requeue(&state, &org, &repo, &sha, None).await;
     }
+    let not_found =
+        || ApiError::NotFound(format!("no unverifiable result signed by you for {sha}"));
+    // Only a signer can have a result of their own: an account with no linked DID has none.
+    let Some(did) = principal.did.clone() else {
+        return Err(not_found());
+    };
     state
         .access
         .self_calls
-        .take(&principal.did)
+        .take(&principal.account)
         .map_err(|retry_after| ApiError::TooManyRequests {
             message: "too many signature re-checks for this account; try again later".to_owned(),
             retry_after,
@@ -90,9 +96,7 @@ async fn recheck(
     // every way of not finding their result (an unknown org or repository, a malformed slug or
     // object id, or no result of theirs) gets the same answer: it reveals nothing about which
     // orgs and repositories exist.
-    let not_found =
-        || ApiError::NotFound(format!("no unverifiable result signed by you for {sha}"));
-    match requeue(&state, &org, &repo, &sha, Some(principal.did.clone())).await {
+    match requeue(&state, &org, &repo, &sha, Some(did)).await {
         Err(ApiError::NotFound(_) | ApiError::BadRequest(_)) => Err(not_found()),
         other => other,
     }

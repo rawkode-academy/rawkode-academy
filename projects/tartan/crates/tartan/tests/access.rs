@@ -9,13 +9,8 @@
 
 mod common;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tartan_config::deployment::Readers;
-use tartan_forge::identity_handle;
-use tartan_identity_api::{IssueCliCode, RedeemCliCode};
 
 use common::{Forge, browser, sign_in};
 
@@ -81,27 +76,8 @@ async fn post(base: &str, who: As<'_>, path: &str, body: Value) -> u16 {
         .0
 }
 
-/// A CLI session for `did`, through the `tt login` hand-off's identity actions.
-async fn cli_session(forge: &Forge, did: &str) -> String {
-    let verifier = URL_SAFE_NO_PAD.encode([7_u8; 32]);
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let identity = identity_handle(&forge.client).expect("identity");
-    let code = identity
-        .send(IssueCliCode {
-            did: did.to_owned(),
-            challenge,
-            device: "laptop".to_owned(),
-            client_ip: "127.0.0.1".to_owned(),
-        })
-        .await
-        .expect("answers")
-        .expect("a code");
-    identity
-        .send(RedeemCliCode { code, verifier })
-        .await
-        .expect("answers")
-        .expect("a session")
-        .secret
+async fn cli_session(forge: &Forge, who: &str) -> String {
+    common::cli_session(forge, who).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -113,7 +89,7 @@ async fn rights_by_read_mode() {
     let open = forge.gateway(Readers::SignedIn, Vec::new()).await;
     let listed = forge
         .gateway(
-            Readers::Dids(vec![bob_did.parse().expect("a DID")]),
+            Readers::Listed(vec![bob_did.parse().expect("a DID")]),
             Vec::new(),
         )
         .await;

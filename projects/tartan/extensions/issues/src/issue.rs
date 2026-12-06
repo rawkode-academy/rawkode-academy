@@ -3,7 +3,7 @@
 //! target.
 
 use serde_json::{json, Map, Value};
-use tartan_ext::did::is_did;
+use tartan_ext::account::is_person;
 use tartan_ext::serde_json;
 use tartan_ext::ui::{self, Tone};
 use tartan_ext::{Actor, ActorKind, Error};
@@ -327,7 +327,7 @@ fn fits(def: &PropertyDef, value: &Value) -> bool {
 			.is_some_and(|n| (-MONEY_MAX..=MONEY_MAX).contains(&n)),
 		Kind::Date => value.as_str().is_some_and(is_date),
 		Kind::Boolean => value.is_boolean(),
-		Kind::Person => value.as_str().is_some_and(is_did),
+		Kind::Person => value.as_str().is_some_and(is_person),
 		Kind::Url => value.as_str().is_some_and(is_url),
 	}
 }
@@ -706,11 +706,11 @@ pub fn date(ms: u64) -> String {
 	format!("{year:04}-{month:02}-{day:02}")
 }
 
-/// A person by DID as a `person` node, which the web UI shows as `@handle`. A
-/// value stored before person values were DIDs (such as `admin`) is kept and
-/// shown as plain text.
+/// A person by account id or DID as a `person` node, which the web UI shows by
+/// handle or name. A value stored before person values named people (such as
+/// `admin`) is kept and shown as plain text.
 fn person_node(id: &str) -> ui::Node {
-	if is_did(id) {
+	if is_person(id) {
 		ui::person(id)
 	} else {
 		ui::mono(id)

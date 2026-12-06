@@ -30,6 +30,7 @@
 //! `render` or `provide-context`, which are read-only), and [`calls`] reaches
 //! the tools of other extensions the manifest names.
 
+pub mod account;
 pub mod calls;
 pub mod did;
 pub mod effects;

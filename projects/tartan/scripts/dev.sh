@@ -4,9 +4,10 @@
 # gateway, with its own CUE registry, on :8080.
 #
 # The forge is built with the `dev-identity` feature and runs with TARTAN_DEV_IDENTITY=1, so
-# identity (DIDs, handles, sign-in and signature records) comes from tartan-devnet and nothing
-# reaches the public network. Its only owner is the devnet's @alice.test, and `readers` keeps its
-# private default, so signing in as anyone else shows the private-forge page.
+# identity (sign-in through the devnet's OpenID provider, DIDs, handles, linking and signature
+# records) comes from tartan-devnet and nothing reaches the public network. Its only owner is
+# the devnet's alice (`devnet:sub:alice`), and `readers` keeps its private default, so signing
+# in as anyone else shows the private-forge page.
 #
 # This script does not start the web interface. TARTAN_PUBLIC_URL is http://127.0.0.1:4321, so
 # run the Astro dev server on exactly that port (`npm --prefix web run dev`); sign-in works only
@@ -63,6 +64,8 @@ export TARTAN_JETSTREAM_URL="ws://127.0.0.1:9400/subscribe"
 export TARTAN_PUBLIC_URL="http://127.0.0.1:$web_port"
 export TARTAN_TRUSTED_PROXIES="127.0.0.1/32"
 export TARTAN_OAUTH_KEYS_FILE="$state/oauth-keys.json"
+# Sign-in: tartan-devnet's development OpenID provider (tartan_devnet::OIDC_CLIENT_SECRET).
+export TARTAN_OIDC_DEVNET_CLIENT_SECRET="devnet-oidc-secret"
 
 pids=()
 trap 'kill "${pids[@]}" 2>/dev/null || true' EXIT
@@ -75,7 +78,7 @@ devnet_bin="$root/target/debug/tartan-devnet"
 "$devnet_bin" --listen 127.0.0.1:9400 --seed dev >"$state/logs/devnet.log" 2>&1 &
 pids+=($!)
 for _ in $(seq 50); do port_in_use 9400 && break; sleep 0.2; done
-owner="$("$devnet_bin" did alice.test)"
+owner="devnet:sub:alice"
 
 # The web client's signing key, kept with the development state and readable only by its owner.
 if [[ ! -s "$TARTAN_OAUTH_KEYS_FILE" ]]; then
@@ -133,7 +136,14 @@ done
 {
 	echo "package forge"
 	echo
-	echo "// The devnet's @alice.test. readers keeps its default: only owners read."
+	echo "// People sign in with the devnet's OpenID provider and link their @<name>.test there."
+	echo "auth: oidc: devnet: {"
+	echo "	issuer:    \"$devnet/oidc\""
+	echo "	client_id: \"tartan-dev\""
+	echo "	name:      \"Devnet\""
+	echo "}"
+	echo
+	echo "// The devnet's alice. readers keeps its default: only owners read."
 	echo "owners: [\"$owner\"]"
 	echo
 	echo "sources: {"
@@ -147,13 +157,13 @@ done
 "$root/target/debug/tartan" &
 pids+=($!)
 
-echo "Sign in as @alice.test (the owner) at $TARTAN_PUBLIC_URL once the web dev server runs there." >&2
+echo "Sign in as alice (the owner) with Devnet at $TARTAN_PUBLIC_URL once the web dev server runs there." >&2
 
 # An owner token for scripts and curl, minted through Rivet as an operator would. The first
 # attempts can find the engine or the identity actor still starting.
 token=""
 for _ in $(seq 120); do
-	if token="$("$tt" admin token create --did "$owner" --name dev.sh --scopes read,write,admin \
+	if token="$("$tt" admin token create --owner "$owner" --name dev.sh --scopes read,write,admin \
 		--expires-in-days 30 2>/dev/null | grep '^tartan_pat_')"; then
 		break
 	fi
@@ -172,7 +182,8 @@ Tartan is running, with development identity from tartan-devnet ($devnet).
 
   Web interface   run \`npm --prefix web run dev\` and open $TARTAN_PUBLIC_URL
                   (the dev server must get port $web_port: TARTAN_PUBLIC_URL names that origin)
-  Sign in as      @alice.test, the owner; other devnet people see a private forge
+  Sign in as      alice with Devnet, the owner (link @alice.test in Settings to sign);
+                  other devnet people see a private forge
   Gateway API     $gateway/-/api   (Authorization: Bearer \$(cat $state/token))
   Logs            $state/logs
 

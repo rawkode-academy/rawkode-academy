@@ -210,7 +210,7 @@ async fn forge_end_to_end() {
         forge_id: format!("test-{nanos}"),
         git_host: git_host.clone(),
         clock: Arc::new(SystemClock),
-        owners: vec![identity.owner.clone()],
+        owners: identity.owners(),
         readers: tartan_config::deployment::Readers::default(),
         resolver: identity.resolver.clone(),
         identity_limits: tartan_forge::IdentityLimits::default(),

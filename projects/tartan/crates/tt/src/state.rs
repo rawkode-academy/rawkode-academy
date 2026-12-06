@@ -26,7 +26,11 @@ pub const SIGNING_SESSION_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 pub struct ForgeEntry {
     /// `cli` (a `tt login` session) or `token` (`tt login --with-token`).
     pub kind: String,
-    /// The DID it acts as or for.
+    /// The forge account it acts as or for.
+    #[serde(default)]
+    pub account: String,
+    /// The ATProto DID linked to that account at login, or empty.
+    #[serde(default)]
     pub did: String,
     /// The handle the forge showed at login.
     #[serde(default)]

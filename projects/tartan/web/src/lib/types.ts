@@ -254,17 +254,26 @@ export interface BoardView {
 /** A right on the forge (design D4): what a caller may do. */
 export type Right = "read" | "write" | "admin";
 
+/** One identity of an account (`GET /-/api/me`'s `identities`). */
+export type AccountIdentity =
+	| { kind: "oidc"; provider: string; subject: string; email: string | null; linked_at: number }
+	| { kind: "atproto"; did: string; handle: string | null; status: string; linked_at: number };
+
 /**
- * `GET /-/api/me`: who the caller is. `rights` is empty for a signed-in person the forge's
- * `readers` setting does not admit; `dev_identity` says the forge runs its development
- * identity network, so the sign-in page offers the devnet shortcut.
+ * `GET /-/api/me`: who the caller is. Every signed-in caller is a forge account; `did` and
+ * `handle` are its linked ATProto identity, if any. `rights` is empty for a signed-in person
+ * the forge's `readers` setting does not admit; `dev_identity` says the forge runs its
+ * development identity network, so the sign-in page offers the devnet shortcut.
  */
 export type Me =
 	| { anonymous: true; dev_identity: boolean }
 	| {
 		anonymous?: false;
-		did: string;
+		account: string;
+		name: string | null;
+		did: string | null;
 		handle: string | null;
+		identities: AccountIdentity[];
 		owner: boolean;
 		/** `browser` or `cli` for a session, `token` for an access token. */
 		kind: string;
@@ -273,12 +282,26 @@ export type Me =
 	};
 
 /** A signed-in caller. */
-export type SignedInMe = Extract<Me, { did: string }>;
+export type SignedInMe = Extract<Me, { account: string }>;
 
-/** What `GET /-/api/people` knows of a DID: its verified handle (or `handle.invalid`). */
+/**
+ * What `GET /-/api/people` knows of a person. For a DID: its verified handle (or
+ * `handle.invalid`), status and the account it is linked to. For an account: its name and the
+ * DID and handle it linked.
+ */
 export interface PersonInfo {
 	handle: string | null;
-	status: string;
+	status?: string;
+	name?: string | null;
+	did?: string | null;
+	account?: string | null;
+}
+
+/** `GET /-/auth/providers`: how this forge signs people in. */
+export interface AuthProviders {
+	providers: { id: string; name: string }[];
+	/** Whether accounts can link an ATProto identity (the forge has its OAuth client). */
+	atproto_link: boolean;
 }
 
 /** A browser or CLI session of the caller (`GET /-/api/sessions`). */
@@ -296,7 +319,7 @@ export interface SessionInfo {
 /** An access token as listed: never its secret. */
 export interface TokenInfo {
 	id: string;
-	did: string;
+	account: string;
 	name: string;
 	scopes: Right[];
 	repos: string[] | null;

@@ -111,12 +111,18 @@ import (
 	default?: [...or(options)] & list.UniqueItems()
 }
 
-// A person, by their DID. The forge shows a person by their verified handle.
+// A person, by their forge account id or by the DID of the ATProto account
+// they linked. The forge shows a person by their verified handle or their name.
 #Person: {
 	#Common
 	kind:     "person"
-	default?: #DID
+	default?: #AccountID | #DID
 }
+
+// A forge account: `acct_` and a lowercase ULID, 26 Crockford base32
+// characters (`0-9` and `a-z` without `i`, `l`, `o` and `u`), the first at
+// most `7`.
+#AccountID: =~"^acct_[0-7][0-9a-hjkmnp-tv-z]{25}$"
 
 // A person's ATProto identity: `did:plc:` and 24 base32 characters (`a-z`,
 // `2-7`), or `did:web:` and a lowercase hostname of at most 253 characters,

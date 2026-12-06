@@ -5,7 +5,7 @@
  */
 
 import { computed, reactive } from "vue";
-import type { Me, Right } from "./types.ts";
+import type { Me, Right, SignedInMe } from "./types.ts";
 
 export interface AccountState {
 	/** `unknown` until the first load starts. */
@@ -21,6 +21,10 @@ export const signedIn = computed(() => {
 	const me = account.me;
 	return me && !me.anonymous ? me : null;
 });
+
+/** How the signed-in person reads: `@handle` of their linked ATProto account, else their name, else the account id. */
+export const describeMe = (me: SignedInMe): string =>
+	me.handle ? `@${me.handle}` : me.name?.trim() || me.did || me.account;
 
 /** The caller's rights; empty while unknown or anonymous. */
 export const rights = computed<readonly Right[]>(() => signedIn.value?.rights ?? []);

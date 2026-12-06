@@ -24,7 +24,7 @@ async fn tt_against_a_forge() {
     let forge = Forge::start("tt").await;
     let base = forge.base.clone();
     let devnet = forge.identity.devnet.clone();
-    let alice = forge.identity.owner.clone();
+    let alice = forge.identity.owner_did.clone();
     let session = sign_in(&base, "alice.test", "/", None).await.session();
 
     // Login with no forge: refused before any request.
@@ -363,15 +363,15 @@ async fn tt_against_a_forge() {
     );
 
     // Operator commands: an owner token through Rivet that the gateway accepts, and a refusal
-    // for a DID that is not an owner.
+    // for a reference that is not an owner's.
     let operator = Machine::new(&tt, &forge);
     let created = operator.run(
         &[
             "admin",
             "token",
             "create",
-            "--did",
-            &alice,
+            "--owner",
+            &forge.identity.owner,
             "--name",
             "seed",
             "--scopes",
@@ -403,7 +403,7 @@ async fn tt_against_a_forge() {
             "admin",
             "token",
             "create",
-            "--did",
+            "--owner",
             &bob,
             "--name",
             "x",

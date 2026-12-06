@@ -10,8 +10,6 @@ mod common;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tartan_atproto::did::Did;
@@ -20,7 +18,7 @@ use tartan_atproto::signature::block::SignatureBlock;
 use tartan_atproto::signature::record::{Salt, SignatureRecord};
 use tartan_atproto::signature::tid::Tid;
 use tartan_forge::{ReadEvents, Repo, Verify, VerifySchedules, identity_handle, repo_handle};
-use tartan_identity_api::{IssueCliCode, RedeemCliCode, ReproveSignature, Reproved};
+use tartan_identity_api::{ReproveSignature, Reproved};
 
 use common::{DEADLINE, Forge, PLAIN_MODULE, commit_bytes, commit_time};
 
@@ -264,27 +262,8 @@ impl World {
     }
 }
 
-/// A CLI session for `did`, as `tt login` makes one.
-async fn cli_session(forge: &Forge, did: &str) -> String {
-    let verifier = URL_SAFE_NO_PAD.encode([7_u8; 32]);
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let identity = identity_handle(&forge.client).expect("identity");
-    let code = identity
-        .send(IssueCliCode {
-            did: did.to_owned(),
-            challenge,
-            device: "laptop".to_owned(),
-            client_ip: "127.0.0.1".to_owned(),
-        })
-        .await
-        .expect("answers")
-        .expect("a code");
-    identity
-        .send(RedeemCliCode { code, verifier })
-        .await
-        .expect("answers")
-        .expect("a session")
-        .secret
+async fn cli_session(forge: &Forge, who: &str) -> String {
+    common::cli_session(forge, who).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -296,7 +275,9 @@ async fn signatures_are_verified_and_the_rule_gates_configuration() {
     forge
         .ok("/-/api/orgs/acme/repos", serde_json::json!({"slug": "api"}))
         .await;
-    let alice = forge.identity.owner.clone();
+    let alice = forge.identity.owner_did.clone();
+    // Alice's account links her DID, so she may re-check her own results.
+    common::sign_in(&forge.base, "alice.test", "/", None).await;
     let bob = forge.identity.devnet.did("bob.test").await.expect("bob");
     let (status, info) = forge.get("/-/api/orgs/acme/repos/api").await;
     assert_eq!(status, 200, "{info}");
@@ -1200,7 +1181,7 @@ async fn signatures_are_verified_and_the_rule_gates_configuration() {
     let limited = identity_handle(&world.forge.client)
         .expect("identity")
         .send(tartan_identity_api::AdminCreateToken {
-            did: alice.clone(),
+            owner: world.forge.identity.owner.clone(),
             request: tartan_identity_api::TokenRequest {
                 name: "repository".to_owned(),
                 scopes: common::all_scopes(),

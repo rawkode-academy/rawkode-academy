@@ -66,3 +66,25 @@ test("a non-owner is offered only the read scope", async () => {
 	expect(scopes).toEqual(["read"]);
 	expect(wrapper.text()).toContain("a token can only read too");
 });
+
+test("the account card shows the provider identity and the linked ATProto account", async () => {
+	as(sampleOwner());
+	const { wrapper } = await mountAt("/-/settings");
+	await settle();
+	const card = wrapper.find("[data-identities]");
+	expect(card.text()).toContain("acct_01jdzx3v6q8k9m2n4p5r7sa1ce");
+	expect(card.find("[data-oidc-identity]").text()).toContain("alice@devnet.test");
+	expect(card.find("[data-atproto-identity]").text()).toContain("@alice.test");
+	await card.find("[data-unlink]").trigger("click");
+	await settle();
+	const form = wrapper.find("[data-link-form]");
+	expect(form.attributes("action")).toBe("/-/auth/atproto/link");
+	expect(form.find("input[name=return_to]").element.getAttribute("value")).toBe("/#/-/settings");
+	expect(wrapper.find("[data-link-first]").exists()).toBe(true);
+});
+
+test("a failed link comes back to settings with its message", async () => {
+	as(sampleOwner());
+	const { wrapper } = await mountAt("/-/settings?problem=already_linked");
+	expect(wrapper.find("[data-identities] [data-problem]").text()).toContain("linked to someone else");
+});

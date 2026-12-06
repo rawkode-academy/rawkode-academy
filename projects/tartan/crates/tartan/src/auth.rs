@@ -1,14 +1,16 @@
-//! Web sign-in with ATProto OAuth (design D1, spec sign-in): the client documents, starting a
-//! sign-in, the callback, signing out and reading a failure's details.
+//! Linking an ATProto identity with ATProto OAuth (design D1, `oidc-accounts` D4): the client
+//! documents, starting a link from a signed-in browser, the callback, and what OpenID Connect
+//! sign-in ([`crate::oidc`]) shares with it: signing out, failure pages and reading a failure's
+//! details.
 //!
 //! The forge is a confidential backend-for-frontend client that asks only for `atproto`: the
-//! sign-in proves the DID, the tokens are revoked and dropped at once, and the browser gets the
-//! forge's own session cookie. Development forges can instead be ATProto's `http://localhost`
-//! public client ([`WebClient::Localhost`]).
+//! link proves the DID, the tokens are revoked and dropped at once, and the DID becomes the
+//! signed-in account's ATProto identity. Development forges can instead be ATProto's
+//! `http://localhost` public client ([`WebClient::Localhost`]).
 //!
-//! Every failure answers 303 to `/#/-/sign-in?problem=<code>` with only fixed-list values in
-//! the URL; hosts and server messages go to an outcome record only the browser that ran the
-//! flow can read once.
+//! Every failure answers 303 to the sign-in page (`/#/-/sign-in?problem=<code>`) or, for a
+//! link, the settings page, with only fixed-list values in the URL; hosts and server messages
+//! go to an outcome record only the browser that ran the flow can read once.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -45,8 +47,8 @@ use tartan_atproto::handle::Handle;
 use tartan_atproto::resolver::{ResolveError, VerifyingResolver};
 use tartan_forge::identity_handle;
 use tartan_identity_api::{
-    BeginAuth, CompleteAuth, CreateSession, Credential, CredentialKind, EndSession, PendingSignIn,
-    PutOutcome, RefreshIdentity, SessionKind, SignInCapacity, SignInRefusal, SignedIn, TakeOutcome,
+    AuthPurpose, BeginAuth, CompleteAuth, Credential, CredentialKind, EndSession, LinkAtproto,
+    Linked, PendingSignIn, PutOutcome, RefreshIdentity, SignInCapacity, SignInRefusal, TakeOutcome,
     status_is_inactive,
 };
 
@@ -58,9 +60,9 @@ use crate::settings::WebClient;
 /// The scope the web client declares and requests (design D1, *Scope*).
 const SCOPE: &str = "atproto";
 /// How long the pre-auth and outcome cookies last, in seconds.
-const FLOW_COOKIE_SECS: u64 = 600;
+pub(crate) const FLOW_COOKIE_SECS: u64 = 600;
 /// How long the session cookie lasts, in seconds: the session's absolute lifetime.
-const SESSION_COOKIE_SECS: u64 = 30 * 24 * 3600;
+pub(crate) const SESSION_COOKIE_SECS: u64 = 30 * 24 * 3600;
 /// The longest a sign-in step waits on another server.
 const STEP_TIMEOUT: Duration = Duration::from_secs(25);
 /// Account statuses the sign-in page has words for (design D10).
@@ -78,7 +80,7 @@ pub(crate) fn routes() -> axum::Router<GatewayState> {
     axum::Router::new()
         .route("/-/auth/client-metadata.json", get(client_metadata))
         .route("/-/auth/jwks.json", get(jwks))
-        .route("/-/auth/login", post(login))
+        .route("/-/auth/atproto/link", post(link))
         .route("/-/auth/callback", get(callback))
         .route("/-/auth/logout", post(logout))
         .route("/-/auth/outcome", post(outcome))
@@ -141,24 +143,31 @@ pub fn native_metadata(access: &Access, client_id: &str) -> Value {
     })
 }
 
-fn client_document(access: &Access) -> (Value, Option<jacquard_oauth::keyset::Keyset>) {
-    match &access.config.client {
+fn client_document(access: &Access) -> Option<(Value, Option<jacquard_oauth::keyset::Keyset>)> {
+    Some(match access.config.client.as_ref()? {
         WebClient::Confidential(keyset) => (confidential_metadata(access), Some(keyset.clone())),
         WebClient::Localhost => (localhost_metadata(access), None),
         WebClient::Native { client_id } => (native_metadata(access, client_id), None),
-    }
+    })
 }
 
 async fn client_metadata(State(state): State<GatewayState>) -> Response {
     match &state.access.config.client {
-        WebClient::Confidential(_) => Json(confidential_metadata(&state.access)).into_response(),
+        Some(WebClient::Confidential(_)) => {
+            Json(confidential_metadata(&state.access)).into_response()
+        }
         // The document to host at the client id.
-        WebClient::Native { client_id } => {
+        Some(WebClient::Native { client_id }) => {
             Json(native_metadata(&state.access, client_id)).into_response()
         }
-        WebClient::Localhost => (
+        Some(WebClient::Localhost) => (
             StatusCode::NOT_FOUND,
-            "this forge signs in as the http://localhost development client\n",
+            "this forge links ATProto accounts as the http://localhost development client\n",
+        )
+            .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            "this forge has no ATProto OAuth client (TARTAN_OAUTH_KEYS_FILE is unset)\n",
         )
             .into_response(),
     }
@@ -166,25 +175,42 @@ async fn client_metadata(State(state): State<GatewayState>) -> Response {
 
 async fn jwks(State(state): State<GatewayState>) -> Response {
     match &state.access.config.client {
-        WebClient::Confidential(keyset) => Json(keyset.public_jwks()).into_response(),
-        WebClient::Localhost | WebClient::Native { .. } => {
-            Json(json!({"keys": []})).into_response()
-        }
+        Some(WebClient::Confidential(keyset)) => Json(keyset.public_jwks()).into_response(),
+        _ => Json(json!({"keys": []})).into_response(),
     }
 }
 
 // Problems ----------------------------------------------------------------------------------
 
-/// A sign-in failure: a problem code from design D1's fixed list and what goes with it.
-struct Failure {
-    code: &'static str,
+/// A sign-in or link failure: a problem code from the fixed list and what goes with it.
+#[derive(Debug)]
+pub(crate) struct Failure {
+    pub(crate) code: &'static str,
     status: Option<String>,
     details: BTreeMap<String, String>,
-    retry_after: Option<u64>,
+    pub(crate) retry_after: Option<u64>,
+}
+
+/// The page a failure is shown on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Page {
+    /// The sign-in page, for an OpenID Connect sign-in.
+    SignIn,
+    /// The settings page, for an ATProto link.
+    Settings,
+}
+
+impl Page {
+    fn route(self) -> &'static str {
+        match self {
+            Self::SignIn => "/#/-/sign-in",
+            Self::Settings => "/#/-/settings",
+        }
+    }
 }
 
 impl Failure {
-    fn new(code: &'static str) -> Self {
+    pub(crate) fn new(code: &'static str) -> Self {
         Self {
             code,
             status: None,
@@ -193,12 +219,12 @@ impl Failure {
         }
     }
 
-    fn host(mut self, url_or_host: &str) -> Self {
+    pub(crate) fn host(mut self, url_or_host: &str) -> Self {
         self.details.insert("host".to_owned(), host_of(url_or_host));
         self
     }
 
-    fn detail(mut self, name: &str, value: Option<&str>) -> Self {
+    pub(crate) fn detail(mut self, name: &str, value: Option<&str>) -> Self {
         if let Some(value) = value.filter(|value| !value.is_empty()) {
             self.details.insert(name.to_owned(), value.to_owned());
         }
@@ -248,24 +274,25 @@ pub fn valid_return_to(text: &str) -> String {
     }
 }
 
-fn random_secret() -> Option<String> {
+pub(crate) fn random_secret() -> Option<String> {
     let mut bytes = [0_u8; 32];
     getrandom::fill(&mut bytes).ok()?;
     Some(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-fn sha256_hex(secret: &str) -> String {
+pub(crate) fn sha256_hex(secret: &str) -> String {
     hex::encode(Sha256::digest(secret.as_bytes()))
 }
 
-/// The 303 to the sign-in page for `failure`, keeping `return_to`, with the outcome cookie set
-/// when the failure has details and the pre-auth cookie cleared when `clear_oauth`.
-async fn problem(
+/// The 303 to `page` for `failure`, keeping `return_to`, with the outcome cookie set when the
+/// failure has details and the pre-auth cookie cleared when `clear_oauth`.
+pub(crate) async fn problem(
     state: &GatewayState,
     client_ip: &str,
     failure: Failure,
     return_to: &str,
     clear_oauth: bool,
+    page: Page,
 ) -> Response {
     let access = &state.access;
     let mut query = format!("problem={}", failure.code);
@@ -317,19 +344,19 @@ async fn problem(
         &access
             .config
             .public_url
-            .join(&format!("/#/-/sign-in?{query}")),
+            .join(&format!("{}?{query}", page.route())),
         headers,
     )
 }
 
-fn see_other(location: &str, mut headers: HeaderMap) -> Response {
+pub(crate) fn see_other(location: &str, mut headers: HeaderMap) -> Response {
     if let Ok(location) = HeaderValue::from_str(location) {
         headers.insert(header::LOCATION, location);
     }
     (StatusCode::SEE_OTHER, headers).into_response()
 }
 
-fn refusal_failure(refusal: SignInRefusal) -> Failure {
+pub(crate) fn refusal_failure(refusal: SignInRefusal) -> Failure {
     let mut failure = match refusal {
         SignInRefusal::RateLimited => Failure::new("rate_limited"),
         SignInRefusal::Busy => Failure::new("busy"),
@@ -355,7 +382,7 @@ fn oauth_error(error: &RequestError) -> Option<(String, Option<String>)> {
 
 /// Runs `future` in its own task with a deadline, so a panic or a hang in client code becomes
 /// an error rather than a dropped connection.
-async fn guarded<T: Send + 'static>(
+pub(crate) async fn guarded<T: Send + 'static>(
     future: impl std::future::Future<Output = T> + Send + 'static,
 ) -> Option<T> {
     match tokio::time::timeout(STEP_TIMEOUT, tokio::spawn(future)).await {
@@ -368,10 +395,10 @@ async fn guarded<T: Send + 'static>(
     }
 }
 
-// Starting a sign-in ------------------------------------------------------------------------
+// Starting a link ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
-struct LoginForm {
+struct LinkForm {
     handle: String,
     #[serde(default)]
     return_to: String,
@@ -411,23 +438,59 @@ fn check_server(metadata: &OAuthAuthorizationServerMetadata, development: bool) 
         && https(&metadata.token_endpoint)
 }
 
-async fn login(State(state): State<GatewayState>, request: Request) -> Response {
+/// `POST /-/auth/atproto/link`: starts linking an ATProto identity to the signed-in account.
+async fn link(State(state): State<GatewayState>, request: Request) -> Response {
     let access = state.access.clone();
     if let Some(response) = access.check_origin(request.headers()) {
         return response;
     }
     let client_ip = client_address(&request, &access.config.trusted_proxies);
-    let form = match axum::Form::<LoginForm>::from_request(request, &state).await {
+    let account = match access.session_secret(request.headers()) {
+        Some(secret) => match access
+            .lookup(&state.client, secret, CredentialKind::BrowserSession)
+            .await
+        {
+            Ok(Some(found)) => Some(found.account),
+            _ => None,
+        },
+        None => None,
+    };
+    let form = match axum::Form::<LinkForm>::from_request(request, &state).await {
         Ok(axum::Form(form)) => form,
-        Err(_) => LoginForm {
+        Err(_) => LinkForm {
             handle: String::new(),
             return_to: String::new(),
         },
     };
-    let return_to = valid_return_to(&form.return_to);
-    match start(&state, &client_ip, &form.handle, &return_to).await {
+    let return_to = match valid_return_to(&form.return_to).as_str() {
+        "/" => "/#/-/settings".to_owned(),
+        other => other.to_owned(),
+    };
+    let Some(account) = account else {
+        // Linking needs a signed-in browser; the sign-in page brings the person back here.
+        return problem(
+            &state,
+            &client_ip,
+            Failure::new("signed_out"),
+            &return_to,
+            false,
+            Page::SignIn,
+        )
+        .await;
+    };
+    match start(&state, &client_ip, &account, &form.handle, &return_to).await {
         Ok(response) => response,
-        Err(failure) => problem(&state, &client_ip, failure, &return_to, false).await,
+        Err(failure) => {
+            problem(
+                &state,
+                &client_ip,
+                failure,
+                &return_to,
+                false,
+                Page::Settings,
+            )
+            .await
+        }
     }
 }
 
@@ -436,10 +499,14 @@ use axum::extract::FromRequest as _;
 async fn start(
     state: &GatewayState,
     client_ip: &str,
+    account: &str,
     typed: &str,
     return_to: &str,
 ) -> Result<Response, Failure> {
     let access = &state.access;
+    if access.config.client.is_none() {
+        return Err(Failure::new("link_unavailable"));
+    }
     if let Err(seconds) = access.sign_ins.take(client_ip) {
         let mut failure = Failure::new("rate_limited");
         failure.retry_after = Some(seconds);
@@ -464,6 +531,9 @@ async fn start(
         .send(BeginAuth {
             pending: PendingSignIn {
                 state: pushed.request.state.to_string(),
+                purpose: AuthPurpose::LinkAtproto {
+                    account: account.to_owned(),
+                },
                 did: pushed.did,
                 handle: pushed.handle,
                 issuer: pushed.issuer,
@@ -560,7 +630,8 @@ async fn push(access: &Access, typed: Typed) -> Result<Pushed, Failure> {
     }
 
     // 3. PAR with scope `atproto`.
-    let (client, keyset) = client_document(access);
+    let (client, keyset) =
+        client_document(access).ok_or_else(|| Failure::new("link_unavailable"))?;
     let client_metadata: OAuthClientMetadata = serde_json::from_value(client)
         .map_err(|_| Failure::new("client_rejected").host(&issuer))?;
     let authorization_endpoint = server_metadata.authorization_endpoint.to_string();
@@ -715,14 +786,36 @@ async fn callback(
         None => None,
     };
     let Some(pending) = pending else {
-        return problem(&state, &client_ip, Failure::new("expired"), "/", true).await;
+        return problem(
+            &state,
+            &client_ip,
+            Failure::new("expired"),
+            "/#/-/settings",
+            true,
+            Page::Settings,
+        )
+        .await;
     };
     let return_to = pending.return_to.clone();
     let fail = |failure: Failure| {
         let state = state.clone();
         let client_ip = client_ip.clone();
         let return_to = return_to.clone();
-        async move { problem(&state, &client_ip, failure, &return_to, true).await }
+        async move {
+            problem(
+                &state,
+                &client_ip,
+                failure,
+                &return_to,
+                true,
+                Page::Settings,
+            )
+            .await
+        }
+    };
+    let AuthPurpose::LinkAtproto { account } = pending.purpose.clone() else {
+        // An OpenID Connect sign-in's state presented here is used up and goes nowhere.
+        return fail(Failure::new("expired")).await;
     };
     // 2. Only the browser that started it.
     let browser = cookie_value(&headers, access.oauth_cookie()).map(sha256_hex);
@@ -755,7 +848,9 @@ async fn callback(
     else {
         return fail(Failure::new("expired")).await;
     };
-    let (client, keyset) = client_document(&access);
+    let Some((client, keyset)) = client_document(&access) else {
+        return fail(Failure::new("link_unavailable")).await;
+    };
     let Ok(client_metadata) = serde_json::from_value::<OAuthClientMetadata>(client) else {
         return fail(Failure::new("client_rejected").host(&pending.issuer)).await;
     };
@@ -889,60 +984,41 @@ async fn callback(
         return fail(failure).await;
     }
 
-    // A fresh session; a session cookie the browser presented is never adopted, and is ended.
+    // The link: only for the account whose browser session started it, and still holds one.
+    let current = match access.session_secret(&headers) {
+        Some(secret) => access
+            .lookup(&state.client, secret, CredentialKind::BrowserSession)
+            .await
+            .ok()
+            .flatten()
+            .map(|found| found.account),
+        None => None,
+    };
+    if current.as_deref() != Some(account.as_str()) {
+        return fail(Failure::new("browser_mismatch")).await;
+    }
     let Ok(identity) = identity_handle(&state.client) else {
         return fail(Failure::new("busy")).await;
     };
-    if let Some(old) = access.session_secret(&headers)
-        && let Ok(Some(found)) = access
-            .lookup(&state.client, old, CredentialKind::BrowserSession)
-            .await
-        && let Credential::Session { id, .. } = &found.credential
-    {
-        let _ = identity
-            .send(EndSession {
-                did: found.did.clone(),
-                id: id.clone(),
-            })
-            .await;
-        access.forget(id);
-    }
-    let device = headers
-        .get(header::USER_AGENT)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    let session = match identity
-        .send(CreateSession {
-            did: pending.did.clone(),
-            kind: SessionKind::Browser,
-            device,
-        })
-        .await
-    {
-        Ok(session) => session,
-        Err(error) => {
-            tracing::warn!(%error, "could not create a session");
-            return fail(Failure::new("busy")).await;
-        }
-    };
-    if let Err(error) = identity
-        .send(SignedIn {
+    let linked = identity
+        .send(LinkAtproto {
+            account: account.clone(),
             did: pending.did.clone(),
             handle: pending.handle.clone(),
         })
-        .await
-    {
-        tracing::warn!(%error, "could not record a sign-in");
+        .await;
+    match linked {
+        Ok(Linked::Linked { .. } | Linked::Unchanged) => {}
+        Ok(Linked::AlreadyLinked) => return fail(Failure::new("already_linked")).await,
+        Ok(Linked::NoAccount) => return fail(Failure::new("signed_out")).await,
+        Err(error) => {
+            tracing::warn!(%error, "could not link an ATProto identity");
+            return fail(Failure::new("busy")).await;
+        }
     }
+    // Every credential of the account carries its DID now; cached answers must not lag.
+    access.forget_account(&account);
     let mut response_headers = HeaderMap::new();
-    response_headers.append(
-        header::SET_COOKIE,
-        access.cookie(
-            access.session_cookie(),
-            &session.secret,
-            Some(SESSION_COOKIE_SECS),
-        ),
-    );
     response_headers.append(
         header::SET_COOKIE,
         access.clear_cookie(access.oauth_cookie()),
@@ -950,7 +1026,7 @@ async fn callback(
     see_other(&access.config.public_url.join(&return_to), response_headers)
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0_u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -970,7 +1046,7 @@ async fn logout(State(state): State<GatewayState>, headers: HeaderMap) -> Respon
             let ended = async {
                 identity_handle(&state.client)?
                     .send(EndSession {
-                        did: found.did.clone(),
+                        account: found.account.clone(),
                         id: id.clone(),
                     })
                     .await
@@ -1106,7 +1182,8 @@ mod tests {
         let access = Access::new(AccessConfig {
             public_url: PublicUrl::parse("http://127.0.0.1:4321", PublicUrlRules::Loopback)
                 .expect("url"),
-            client: WebClient::Localhost,
+            client: Some(WebClient::Localhost),
+            oidc: Arc::new(crate::oidc::OidcProviders::none()),
             resolver,
             owners: Vec::new(),
             readers: Default::default(),

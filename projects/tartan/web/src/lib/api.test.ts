@@ -1,6 +1,6 @@
 import { describe, expect, test, vi } from "vitest";
 import { ApiError, createClient, READ_ONLY_MESSAGE } from "./api.ts";
-import { createSandboxFetch, SAMPLE_PEOPLE, sampleReader, sampleState } from "./sandbox.ts";
+import { createSandboxFetch, SAMPLE_ACCOUNTS, SAMPLE_PEOPLE, sampleReader, sampleState } from "./sandbox.ts";
 
 /** A fetch stub that records requests and answers with the given response. */
 const stub = (status: number, body?: unknown, raw?: string) => {
@@ -218,9 +218,9 @@ describe("against the sandbox gateway", () => {
 		});
 	});
 
-	test("records the caller's DID as an issue's author", async () => {
+	test("records the caller's account as an issue's author", async () => {
 		const issue = await client().issues("acme", "api").create({ title: "Mine" });
-		expect(issue.author).toEqual({ kind: "user", id: SAMPLE_PEOPLE.alice });
+		expect(issue.author).toEqual({ kind: "user", id: SAMPLE_ACCOUNTS.alice });
 	});
 
 	test("creates and lists orgs and repositories", async () => {

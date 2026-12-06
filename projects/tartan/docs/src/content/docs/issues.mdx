@@ -55,7 +55,7 @@ Run `cue export` with `CUE_REGISTRY` set to the forge to see exactly what the fo
 | `boolean` | `true` or `false` | Yes or No |
 | `select` | one of `options` | the option's label, or the option |
 | `multiselect` | distinct options | their labels |
-| `person` | a person's DID, such as `did:plc:ewvi7nxzyoun6zhxrhs64oiz` or `did:web:rawkode.dev` | their handle, `@alice.bsky.social` |
+| `person` | a forge account id, such as `acct_01jf3k5m8n9p2q4r6s7t8v9w0x`, or a DID, such as `did:plc:ewvi7nxzyoun6zhxrhs64oiz` | their name, or the handle of their linked ATProto account |
 | `url` | an `http` or `https` URL | a link, for `https` |
 | `money` | an integer of minor units in the property's currency | `GBP 12.50` |
 
@@ -63,9 +63,9 @@ A value is checked when it is written: one that does not fit its property is ref
 
 ## People
 
-A `person` value is a DID, never a handle: handles change, DIDs do not. The web interface lets you type a handle (`alice.bsky.social` or `@alice.bsky.social`) or a DID, asks the forge to resolve a handle to its DID (`POST /-/api/people/resolve`, checked both ways), and stores the DID; it shows the person as `@handle`, or a shortened DID until the forge knows the handle. Over the API or MCP, send the DID. Anything else, such as `admin`, is refused with `invalid`. Person values stored by Issues before 0.7.0 (bare ids such as `admin`) are kept and shown as plain text, and the next edit of that property must set a DID.
+A `person` value is a forge account id (`acct_` and a lowercase ULID) or a DID, never a handle or an email address: those change, account ids and DIDs do not. Account ids are what the forge stores for people who sign in; a DID names someone by their ATProto identity, whether or not they have an account. The web interface lets you type an account id, a handle (`alice.bsky.social` or `@alice.bsky.social`) or a DID. It asks the forge to resolve a handle (`POST /-/api/people/resolve`, checked both ways) and stores the account that linked that DID, or the DID itself when no account linked it. It shows the person by name or `@handle`, or a shortened id until the forge knows them. Over the API or MCP, send the account id or DID. Anything else, such as `admin`, is refused with `invalid`. Person values stored by Issues before 0.7.0 (bare ids such as `admin`) are kept and shown as plain text, and the next edit of that property must set an account id or DID.
 
-Every issue's `author` is whoever called `create`: a signed-in person is `{"kind": "user", "id": <their DID>}`, and an access token is an agent acting for its person, `{"kind": "agent", "id": "token:<id>", "onBehalfOf": <their DID>}`, shown as `@handle (agent)`. Issues' own views show people with `person` nodes (`ui::person`), which the interface resolves to handles.
+Every issue's `author` is whoever called `create`: a signed-in person is `{"kind": "user", "id": <their account id>}`, and an access token is an agent acting for its person, `{"kind": "agent", "id": "token:<id>", "onBehalfOf": <their account id>}`, shown with `(agent)`. Issues' own views show people with `person` nodes (`ui::person`), which the interface resolves to names and handles.
 
 ## Tools
 

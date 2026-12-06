@@ -1,4 +1,5 @@
-//! The caller's own account: `GET /-/api/me`, sessions and access tokens (design D15).
+//! The caller's own account: `GET /-/api/me`, its linked ATProto identity, sessions and access
+//! tokens (design D15, `oidc-accounts` D5).
 
 use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
@@ -7,8 +8,8 @@ use axum::{Json, Router};
 use serde_json::{Value, json};
 use tartan_forge::identity_handle;
 use tartan_identity_api::{
-    CreateToken, EndSession, ListSessions, ListTokens, NewToken, People, RevokeToken, TokenInfo,
-    TokenRefusal, TokenRequest,
+    Accounts, CreateToken, EndSession, ListSessions, ListTokens, NewToken, RevokeToken, TokenInfo,
+    TokenRefusal, TokenRequest, UnlinkAtproto,
 };
 
 use crate::ApiError;
@@ -19,6 +20,7 @@ use crate::gateway::GatewayState;
 pub(crate) fn routes() -> Router<GatewayState> {
     Router::new()
         .route("/me", get(me))
+        .route("/me/identities/atproto", delete(unlink_atproto))
         .route("/sessions", get(list_sessions))
         .route("/sessions/current", delete(end_current_session))
         .route("/sessions/{id}", delete(end_session))
@@ -40,18 +42,27 @@ async fn me(
             json!({"anonymous": true, "dev_identity": dev_identity}),
         ));
     };
-    let handle = identity_handle(&state.client)?
-        .send(People {
-            dids: vec![principal.did.clone()],
+    let account = identity_handle(&state.client)?
+        .send(Accounts {
+            ids: vec![principal.account.clone()],
         })
         .await?
         .into_iter()
         .flatten()
-        .next()
-        .and_then(|person| person.handle);
+        .next();
+    let (handle, identities) = match &account {
+        Some(account) => (
+            account.handle.clone(),
+            serde_json::to_value(&account.identities).unwrap_or_default(),
+        ),
+        None => (None, json!([])),
+    };
     Ok(Json(json!({
+        "account": principal.account,
+        "name": principal.name,
         "did": principal.did,
         "handle": handle,
+        "identities": identities,
         "owner": principal.owner,
         "kind": principal.kind_name(),
         "rights": principal.rights.names(),
@@ -67,7 +78,7 @@ async fn list_sessions(
     let current = principal.session_id().unwrap_or_default();
     let sessions = identity_handle(&state.client)?
         .send(ListSessions {
-            did: principal.did.clone(),
+            account: principal.account.clone(),
         })
         .await?;
     let sessions: Vec<Value> = sessions
@@ -88,7 +99,7 @@ async fn end(
 ) -> Result<StatusCode, ApiError> {
     let ended = identity_handle(&state.client)?
         .send(EndSession {
-            did: principal.did.clone(),
+            account: principal.account.clone(),
             id: id.to_owned(),
         })
         .await?;
@@ -127,7 +138,7 @@ async fn list_tokens(
     Ok(Json(
         identity_handle(&state.client)?
             .send(ListTokens {
-                did: principal.did.clone(),
+                account: principal.account.clone(),
             })
             .await?,
     ))
@@ -170,11 +181,35 @@ async fn revoke_token(
     let principal = principal(&caller)?;
     identity_handle(&state.client)?
         .send(RevokeToken {
-            by: principal.did.clone(),
+            by: principal.account.clone(),
             id: id.clone(),
         })
         .await?
         .map_err(refused)?;
     state.access.forget(&id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /-/api/me/identities/atproto`: unlinks the account's ATProto identity. Only a session
+/// may: an access token must not change who its account is.
+async fn unlink_atproto(
+    State(state): State<GatewayState>,
+    Extension(caller): Extension<RequestPrincipal>,
+) -> Result<StatusCode, ApiError> {
+    let principal = principal(&caller)?;
+    if principal.session_id().is_none() {
+        return Err(ApiError::Forbidden(
+            "only a browser or CLI session may unlink an identity".to_owned(),
+        ));
+    }
+    let unlinked = identity_handle(&state.client)?
+        .send(UnlinkAtproto {
+            account: principal.account.clone(),
+        })
+        .await?;
+    if unlinked.is_none() {
+        return Err(ApiError::NotFound("a linked ATProto identity".to_owned()));
+    }
+    state.access.forget_account(&principal.account);
     Ok(StatusCode::NO_CONTENT)
 }

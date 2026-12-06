@@ -288,7 +288,7 @@ async fn sign_in_sign_push_and_protect_main() {
     ));
     let identity = common::IdentityWorld::start().await;
     let devnet = identity.devnet.clone();
-    let alice = identity.owner.clone();
+    let alice = identity.owner_did.clone();
     let clock = Arc::new(common::TestClock::default());
     install_services(Services {
         extensions: extensions.clone(),
@@ -304,7 +304,7 @@ async fn sign_in_sign_push_and_protect_main() {
             )),
         ),
         clock: clock.clone(),
-        owners: vec![alice.clone()],
+        owners: identity.owners(),
         readers: Readers::default(),
         resolver: identity.resolver.clone(),
         identity_limits: IdentityLimits::default(),

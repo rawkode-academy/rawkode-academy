@@ -2,9 +2,11 @@
 //! in memory, and a Git host whose pushes are simulated: a pushed `tartan.cue` is stored per
 //! commit and announced with a signed ref event for `main`.
 //!
-//! Identity runs against an in-process `tartan-devnet` (PLC directory, PDS and authorization
-//! server). Its `alice.test` is the forge's owner, and the harness acts as her through an
-//! access token minted by the identity actor's operator path, as `tt admin token create` does.
+//! Identity runs against an in-process `tartan-devnet` (PLC directory, PDS, authorization
+//! server and a development OpenID provider). People sign in with the devnet's OpenID provider
+//! (`devnet`) and link their ATProto account from it. `devnet:sub:alice` is the forge's owner,
+//! and the harness acts as her through an access token minted by the identity actor's operator
+//! path, as `tt admin token create --owner devnet:sub:alice` does.
 //! The gateway's public URL is its own origin, since no web server runs.
 //!
 //! Extension packages reach the forge as they do in a deployment: each is published as a CUE
@@ -44,8 +46,9 @@ use tartan_atproto::Mode;
 use tartan_atproto::fetch::{FetchClient, FetchConfig};
 use tartan_atproto::resolver::{ResolverConfig, VerifyingResolver};
 use tartan_config::DirEntry;
-use tartan_config::deployment::{Deployment, ModuleVersion, Readers};
-use tartan_devnet::{Devnet, DevnetConfig};
+use tartan_config::deployment::{Deployment, ModuleVersion, OidcProvider, Readers};
+use tartan_config::identity_ref::IdentityRef;
+use tartan_devnet::{Devnet, DevnetConfig, OIDC_CLIENT_SECRET};
 use tartan_extensions::{COMPONENT_FILE, ExtensionPackage, ExtensionRuntime};
 use tartan_forge::{
     Clock, Extensions, GitHost, Services, identity_handle, install_services, register_actors,
@@ -163,13 +166,43 @@ pub fn offline_resolver() -> VerifyingResolver {
     VerifyingResolver::new(fetch, config)
 }
 
-/// The forge's identity side in tests: a devnet, a resolver over it, the web client's key and
-/// the owner's DID.
+/// The OpenID provider id the test forges list the devnet's provider under.
+pub const PROVIDER: &str = "devnet";
+
+/// The forge's identity side in tests: a devnet, a resolver over it, the web client's key, the
+/// OpenID providers, the owner's reference and her DID.
 pub struct IdentityWorld {
     pub devnet: Arc<Devnet>,
     pub resolver: VerifyingResolver,
     pub keyset: jacquard_oauth::keyset::Keyset,
+    pub oidc: Arc<tartan::oidc::OidcProviders>,
+    /// The owner's identity reference, `devnet:sub:alice`.
     pub owner: String,
+    /// The DID of `alice.test`, the ATProto account the owner links.
+    pub owner_did: String,
+}
+
+/// The deployment's `auth: oidc:` entry for the devnet's provider at `issuer`.
+pub fn devnet_provider(issuer: &str) -> BTreeMap<String, OidcProvider> {
+    BTreeMap::from([(
+        PROVIDER.to_owned(),
+        OidcProvider {
+            issuer: issuer.to_owned(),
+            client_id: "tartan-tests".to_owned(),
+            name: "Devnet".to_owned(),
+            scopes: tartan_config::deployment::DEFAULT_OIDC_SCOPES
+                .iter()
+                .map(|scope| (*scope).to_owned())
+                .collect(),
+        },
+    )])
+}
+
+/// The identity reference of devnet user `user` (`alice` for `alice.test`).
+pub fn subject_ref(user: &str) -> String {
+    let user = user.trim_start_matches('@');
+    let user = user.strip_suffix(".test").unwrap_or(user);
+    format!("{PROVIDER}:sub:{user}")
 }
 
 impl IdentityWorld {
@@ -185,13 +218,25 @@ impl IdentityWorld {
         );
         let keyset =
             tartan::settings::parse_keyset(&test_jwks()).expect("the test client key is valid");
-        let owner = devnet.did("alice.test").await.expect("alice");
+        let owner_did = devnet.did("alice.test").await.expect("alice");
+        let oidc =
+            tartan::oidc::OidcProviders::new(&devnet_provider(&devnet.oidc_issuer()), &|_| {
+                Some(OIDC_CLIENT_SECRET.to_owned())
+            })
+            .expect("the devnet provider");
         Self {
             devnet: Arc::new(devnet),
             resolver,
             keyset,
-            owner,
+            oidc: Arc::new(oidc),
+            owner: subject_ref("alice"),
+            owner_did,
         }
+    }
+
+    /// The owners the forge is configured with.
+    pub fn owners(&self) -> Vec<IdentityRef> {
+        vec![self.owner.parse().expect("the owner's reference")]
     }
 
     /// The gateway's access state for a gateway at `base`.
@@ -227,9 +272,10 @@ impl IdentityWorld {
     ) -> Arc<Access> {
         Arc::new(Access::new(AccessConfig {
             public_url: PublicUrl::parse(base, PublicUrlRules::Development).expect("public url"),
-            client,
+            client: Some(client),
+            oidc: self.oidc.clone(),
             resolver: self.resolver.clone(),
-            owners: vec![self.owner.clone()],
+            owners: self.owners(),
             readers,
             trusted_proxies: proxies,
             clock,
@@ -249,12 +295,13 @@ pub fn test_jwks() -> String {
     json!({ "keys": [jwk] }).to_string()
 }
 
-/// Mints an access token for `did` through the identity actor's operator path.
-pub async fn admin_token(client: &Client, did: &str, scopes: Vec<TokenScope>) -> String {
+/// Mints an access token for the account `owner` (an owner's identity reference) names,
+/// through the identity actor's operator path.
+pub async fn admin_token(client: &Client, owner: &str, scopes: Vec<TokenScope>) -> String {
     identity_handle(client)
         .expect("the identity actor")
         .send(AdminCreateToken {
-            did: did.to_owned(),
+            owner: owner.to_owned(),
             request: TokenRequest {
                 name: "tests".to_owned(),
                 scopes,
@@ -265,6 +312,67 @@ pub async fn admin_token(client: &Client, did: &str, scopes: Vec<TokenScope>) ->
         .await
         .expect("the identity actor answers")
         .expect("an owner's token")
+        .secret
+}
+
+/// The account `who` names: a DID, whose devnet person signs in and links it when no account
+/// has it yet, or an identity reference `devnet:sub:<user>`, which signs that user in.
+pub async fn account(base: &str, devnet: &Devnet, who: &str) -> String {
+    let session = if who.starts_with("did:") {
+        let handle = devnet
+            .people()
+            .await
+            .into_iter()
+            .find(|person| person.did == who)
+            .unwrap_or_else(|| panic!("{who} is a devnet person"))
+            .handle;
+        sign_in(base, &handle, "/", None).await.session()
+    } else {
+        let user = who
+            .strip_prefix(&format!("{PROVIDER}:sub:"))
+            .unwrap_or_else(|| panic!("{who} is a devnet subject reference"));
+        sign_in_oidc(base, user, "/", None).await.session()
+    };
+    let me: Value = browser()
+        .get(format!("{base}/-/api/me"))
+        .header("cookie", format!("tartan_session={session}"))
+        .send()
+        .await
+        .expect("/me answers")
+        .json()
+        .await
+        .expect("/me is JSON");
+    me["account"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no account: {me}"))
+        .to_owned()
+}
+
+/// A CLI session for the account `who` names (see [`account`]), through the `tt login`
+/// hand-off's identity actions.
+pub async fn cli_session(forge: &Forge, who: &str) -> String {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let account = account(&forge.base, &forge.identity.devnet, who).await;
+    let verifier = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7_u8; 32]);
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(Sha256::digest(verifier.as_bytes()));
+    let identity = identity_handle(&forge.client).expect("identity");
+    let code = identity
+        .send(tartan_identity_api::IssueCliCode {
+            account,
+            challenge,
+            device: "laptop".to_owned(),
+            client_ip: "127.0.0.1".to_owned(),
+        })
+        .await
+        .expect("answers")
+        .expect("a code");
+    identity
+        .send(tartan_identity_api::RedeemCliCode { code, verifier })
+        .await
+        .expect("answers")
+        .expect("a session")
         .secret
 }
 
@@ -315,21 +423,48 @@ pub struct Started {
     pub retry_after: Option<String>,
 }
 
-/// Posts the sign-in form for `handle` as a browser at `base` would.
+/// Posts the sign-in form for the devnet's OpenID provider as a browser at `base` would, with
+/// `user` (`alice` or `alice.test`) as the login hint the devnet signs in.
 pub async fn start_sign_in(
     base: &str,
-    handle: &str,
+    user: &str,
     return_to: &str,
     forwarded_for: Option<&str>,
 ) -> Started {
     let mut request = browser()
         .post(format!("{base}/-/auth/login"))
         .header("origin", base)
+        .form(&[
+            ("provider", PROVIDER),
+            ("login_hint", user),
+            ("return_to", return_to),
+        ]);
+    if let Some(forwarded) = forwarded_for {
+        request = request.header("x-forwarded-for", forwarded);
+    }
+    started(request.send().await.expect("login answers"))
+}
+
+/// Posts the link form for ATProto account `handle` from a browser signed in with `session`.
+pub async fn start_link(
+    base: &str,
+    session: &str,
+    handle: &str,
+    return_to: &str,
+    forwarded_for: Option<&str>,
+) -> Started {
+    let mut request = browser()
+        .post(format!("{base}/-/auth/atproto/link"))
+        .header("origin", base)
+        .header("cookie", format!("tartan_session={session}"))
         .form(&[("handle", handle), ("return_to", return_to)]);
     if let Some(forwarded) = forwarded_for {
         request = request.header("x-forwarded-for", forwarded);
     }
-    let response = request.send().await.expect("login answers");
+    started(request.send().await.expect("link answers"))
+}
+
+fn started(response: reqwest::Response) -> Started {
     Started {
         status: response.status().as_u16(),
         location: response
@@ -393,10 +528,11 @@ impl Finished {
     }
 }
 
-/// The decoded query of a `/#/-/sign-in?…` location.
+/// The decoded query of a `/#/-/sign-in?…` or `/#/-/settings?…` location.
 pub fn problem_query(location: &str) -> HashMap<String, String> {
     let query = location
         .split_once("/#/-/sign-in?")
+        .or_else(|| location.split_once("/#/-/settings?"))
         .map(|(_, q)| q)
         .unwrap_or_default();
     reqwest::Url::parse(&format!("http://x/?{query}"))
@@ -426,9 +562,52 @@ pub async fn finish(callback: &str, cookie: &str) -> Finished {
     }
 }
 
-/// Signs `handle` in through the whole OAuth flow; `cookie` is anything else the browser holds.
+/// Signs `handle`'s devnet user in with the OpenID provider and links the ATProto account
+/// `handle` to the account, so the session acts as that DID too. `cookie` is anything else the
+/// browser holds. Answers the sign-in callback.
 pub async fn sign_in(base: &str, handle: &str, return_to: &str, cookie: Option<&str>) -> Finished {
-    let started = start_sign_in(base, handle, return_to, None).await;
+    let finished = sign_in_oidc(base, handle, return_to, cookie).await;
+    if finished
+        .cookies
+        .get("tartan_session")
+        .is_some_and(|v| !v.is_empty())
+    {
+        let linked = link(base, &finished.session(), handle, return_to).await;
+        assert_eq!(linked.status, 303, "link: {linked:?}");
+        assert!(
+            !linked.location.contains("/-/sign-in?") && !linked.location.contains("problem="),
+            "link: {linked:?}"
+        );
+    }
+    finished
+}
+
+/// Links the ATProto account `handle` to the account signed in with `session` through the
+/// whole OAuth flow, and answers the link callback.
+pub async fn link(base: &str, session: &str, handle: &str, return_to: &str) -> Finished {
+    let started = start_link(base, session, handle, return_to, None).await;
+    assert_eq!(started.status, 303, "link: {started:?}");
+    let pre_auth = started
+        .cookies
+        .get("tartan_oauth")
+        .unwrap_or_else(|| panic!("no pre-auth cookie: {started:?}"))
+        .clone();
+    let callback = approve(&started.location).await;
+    finish(
+        &callback,
+        &format!("tartan_oauth={pre_auth}; tartan_session={session}"),
+    )
+    .await
+}
+
+/// Signs devnet user `user` in with the OpenID provider only, linking nothing.
+pub async fn sign_in_oidc(
+    base: &str,
+    user: &str,
+    return_to: &str,
+    cookie: Option<&str>,
+) -> Finished {
+    let started = start_sign_in(base, user, return_to, None).await;
     assert_eq!(started.status, 303, "login: {started:?}");
     let pre_auth = started
         .cookies
@@ -964,7 +1143,7 @@ impl Forge {
             git_host: git.clone(),
             extensions: extensions.clone(),
             clock: clock.clone(),
-            owners: vec![identity.owner.clone()],
+            owners: identity.owners(),
             readers: readers.clone(),
             resolver: identity.resolver.clone(),
             identity_limits,

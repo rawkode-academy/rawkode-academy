@@ -1,10 +1,11 @@
 //! Who is calling and what they may do (design D4, spec forge-access).
 //!
 //! [`authenticate`] runs on every `/-/api` route. It resolves the request to a principal: a
-//! bearer `tartan_pat_` access token (an agent acting for a DID) or `tartan_cli_` CLI session,
-//! else the session cookie, else anonymous. It then checks the route's class against the
-//! principal's rights, which are computed per request from the deployment configuration's
-//! `owners` and `readers`, and, for cookie-authenticated writes, the `Origin` header.
+//! bearer `tartan_pat_` access token (an agent acting for an account) or `tartan_cli_` CLI
+//! session, else the session cookie, else anonymous. It then checks the route's class against
+//! the principal's rights, which are computed per request by matching the account's identity
+//! references against the deployment configuration's `owners` and `readers`, and, for
+//! cookie-authenticated writes, the `Origin` header.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -17,7 +18,7 @@ use ipnet::IpNet;
 use rivetkit::client::Client;
 use sha2::{Digest, Sha256};
 use tartan_atproto::resolver::VerifyingResolver;
-use tartan_config::deployment::Readers;
+use tartan_config::deployment::{IdentityRef, Readers, matches_any};
 use tartan_forge::{Caller, Clock, identity_handle};
 use tartan_identity_api::{
     Authenticate, Authenticated, CLI_SESSION_PREFIX, Credential, CredentialKind, SessionKind,
@@ -27,6 +28,7 @@ use tartan_identity_api::{
 use crate::ApiError;
 use crate::client_ip::RateLimiter;
 use crate::gateway::GatewayState;
+use crate::oidc::OidcProviders;
 use crate::settings::{PublicUrl, WebClient};
 
 /// How long an answer about a credential is reused within one gateway process.
@@ -37,12 +39,14 @@ const CACHE_MS: i64 = 30_000;
 pub struct AccessConfig {
     /// The browser-facing origin (`TARTAN_PUBLIC_URL`).
     pub public_url: PublicUrl,
-    /// The web sign-in's OAuth client.
-    pub client: WebClient,
+    /// The ATProto link's OAuth client; `None` when the forge has no client keys.
+    pub client: Option<WebClient>,
+    /// The OpenID Connect providers people sign in with.
+    pub oidc: Arc<OidcProviders>,
     /// The identity resolver, over the fetch-safe client.
     pub resolver: VerifyingResolver,
     /// The deployment configuration's owners.
-    pub owners: Vec<String>,
+    pub owners: Vec<IdentityRef>,
     /// The deployment configuration's readers.
     pub readers: Readers,
     /// Reverse proxies whose `X-Forwarded-For` gives the client address.
@@ -63,8 +67,8 @@ pub struct Access {
     pub(crate) resolves: RateLimiter,
     /// `POST /-/auth/cli/token`, per client address.
     pub(crate) cli_tokens: RateLimiter,
-    /// `self` calls that insert a row or make the forge fetch, per principal DID (design D4,
-    /// *Route classes*): 600 an hour, bursts of 100.
+    /// `self` calls that insert a row or make the forge fetch, per principal account (design
+    /// D4, *Route classes*): 600 an hour, bursts of 100.
     pub(crate) self_calls: RateLimiter,
     /// DIDs whose background lookup is running, so each has at most one in flight.
     pub(crate) lookups: Mutex<std::collections::HashSet<String>>,
@@ -130,11 +134,12 @@ impl Access {
         self.cookie(name, "", Some(0))
     }
 
-    /// The rights `did` has now (design D4, *Rights*).
-    pub fn rights_of(&self, did: &str) -> Rights {
-        if self.is_owner(did) {
+    /// The rights an account with these canonical identity references has now (design D4,
+    /// *Rights*).
+    pub fn rights_of<S: AsRef<str>>(&self, references: &[S]) -> Rights {
+        if self.is_owner(references) {
             Rights::ALL
-        } else if self.config.readers.admits(did) {
+        } else if self.config.readers.admits(references) {
             Rights {
                 read: true,
                 write: false,
@@ -145,9 +150,9 @@ impl Access {
         }
     }
 
-    /// Whether `did` is one of the owners.
-    pub fn is_owner(&self, did: &str) -> bool {
-        self.config.owners.iter().any(|owner| owner == did)
+    /// Whether an account with these canonical identity references is one of the owners.
+    pub fn is_owner<S: AsRef<str>>(&self, references: &[S]) -> bool {
+        matches_any(&self.config.owners, references)
     }
 
     /// Looks up a presented secret, through the per-process cache.
@@ -188,6 +193,15 @@ impl Access {
                     Credential::Session { id: cached, .. }
                     | Credential::Token { id: cached, .. } => cached == id,
                 })
+        });
+    }
+
+    /// Forgets every cached answer for `account`'s credentials, after its identities changed.
+    pub(crate) fn forget_account(&self, account: &str) {
+        self.lock_cache().retain(|_, (answer, _)| {
+            !answer
+                .as_ref()
+                .is_some_and(|answer| answer.account == account)
         });
     }
 
@@ -317,13 +331,19 @@ pub enum PrincipalKind {
 /// The caller of a request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Principal {
-    /// The person's DID, or the DID a token acts for.
-    pub did: String,
+    /// The account, or the account a token acts for.
+    pub account: String,
+    /// The account's display name, if known.
+    pub name: Option<String>,
+    /// The ATProto DID linked to the account, if any.
+    pub did: Option<String>,
+    /// The account's identity references, canonical.
+    pub references: Vec<String>,
     /// How the principal authenticated.
     pub kind: PrincipalKind,
     /// What it may do now.
     pub rights: Rights,
-    /// Whether the DID is an owner.
+    /// Whether the account is an owner.
     pub owner: bool,
 }
 
@@ -331,8 +351,8 @@ impl Principal {
     /// The caller extensions see.
     pub fn caller(&self) -> Caller {
         match &self.kind {
-            PrincipalKind::Session { .. } => Caller::user(&self.did),
-            PrincipalKind::Token { id, .. } => Caller::agent(id, &self.did),
+            PrincipalKind::Session { .. } => Caller::user(&self.account),
+            PrincipalKind::Token { id, .. } => Caller::agent(id, &self.account),
         }
     }
 
@@ -386,7 +406,9 @@ pub fn classify(method: &Method, path: &str) -> RouteClass {
     let is_get = method == Method::GET || method == Method::HEAD;
     match path {
         "/me" => RouteClass::Me,
-        "/sessions" | "/sessions/current" | "/sessions/{id}" => RouteClass::Sessions,
+        "/sessions" | "/sessions/current" | "/sessions/{id}" | "/me/identities/atproto" => {
+            RouteClass::Sessions
+        }
         "/tokens" | "/tokens/{id}" => RouteClass::Tokens,
         "/people/{did}/signatures/{rkey}/refresh" => RouteClass::OwnDid,
         "/orgs/{org}/repos/{repo}/commits/{sha}/signature/recheck" => RouteClass::Recheck,
@@ -466,21 +488,25 @@ pub async fn authenticate(
         },
     };
     let principal = found.map(|authenticated| {
-        let did_rights = access.rights_of(&authenticated.did);
-        let owner = access.is_owner(&authenticated.did);
-        match authenticated.credential {
-            Credential::Session { id, kind } => Principal {
-                did: authenticated.did,
-                kind: PrincipalKind::Session { id, kind },
-                rights: did_rights,
-                owner,
-            },
-            Credential::Token { id, scopes, repos } => Principal {
-                did: authenticated.did,
-                kind: PrincipalKind::Token { id, repos },
-                rights: did_rights.within(&scopes),
-                owner,
-            },
+        let account_rights = access.rights_of(&authenticated.references);
+        let owner = access.is_owner(&authenticated.references);
+        let (kind, rights) = match authenticated.credential {
+            Credential::Session { id, kind } => {
+                (PrincipalKind::Session { id, kind }, account_rights)
+            }
+            Credential::Token { id, scopes, repos } => (
+                PrincipalKind::Token { id, repos },
+                account_rights.within(&scopes),
+            ),
+        };
+        Principal {
+            account: authenticated.account,
+            name: authenticated.name,
+            did: authenticated.did,
+            references: authenticated.references,
+            kind,
+            rights,
+            owner,
         }
     });
 
@@ -555,7 +581,7 @@ pub async fn authenticate(
             principal.session_id().is_some() && (rights.read || rights.write || rights.admin)
         }
         RouteClass::OwnDid => {
-            param("did").as_deref() == Some(principal.did.as_str()) || principal.owner
+            (principal.did.is_some() && param("did") == principal.did) || principal.owner
         }
         RouteClass::Recheck => true,
         RouteClass::Read => rights.read,

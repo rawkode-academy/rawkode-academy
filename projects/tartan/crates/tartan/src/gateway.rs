@@ -58,6 +58,7 @@ pub fn router(state: GatewayState) -> Router {
     Router::new()
         .nest("/-/api", api)
         .merge(crate::auth::routes())
+        .merge(crate::oidc::routes())
         .merge(crate::cli_auth::routes())
         .route("/-/hooks/git-host", post(git_host_events))
         .route("/-/health", get(|| async { "ok" }))

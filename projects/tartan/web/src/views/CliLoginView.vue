@@ -13,7 +13,7 @@ import { button, card } from "styled-system/recipes";
 import Icon from "../components/ui/Icon.vue";
 import PageHeader from "../components/ui/PageHeader.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
-import { signedIn } from "../lib/account.ts";
+import { describeMe, signedIn } from "../lib/account.ts";
 import { client } from "../lib/client.ts";
 import { navigation } from "../lib/navigate.ts";
 
@@ -32,7 +32,7 @@ const valid = computed(() =>
 	port.value !== null && /^[A-Za-z0-9_-]{43}$/.test(state.value) && /^[A-Za-z0-9_-]{43}$/.test(challenge.value)
 );
 const forge = computed(() => globalThis.location?.host ?? "this forge");
-const who = computed(() => (signedIn.value?.handle ? `@${signedIn.value.handle}` : signedIn.value?.did ?? ""));
+const who = computed(() => (signedIn.value ? describeMe(signedIn.value) : ""));
 
 const busy = ref(false);
 const error = ref<unknown>();

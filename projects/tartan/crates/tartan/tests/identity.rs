@@ -1,5 +1,6 @@
-//! The identity actor with the real Rivet engine: people and account status, sessions, access
-//! tokens and the `tt login` hand-off (design D3, D5, D6, D10, D16).
+//! The identity actor with the real Rivet engine: accounts and their linked identities, people
+//! and account status, sessions, access tokens and the `tt login` hand-off (design D3, D5, D6,
+//! D10, D16 and `oidc-accounts`).
 //!
 //! Each person is a `did:web:localhost%3A<port>` DID served by a small in-process host that
 //! answers its DID document and `com.atproto.sync.getRepoStatus`, so account status can be
@@ -29,17 +30,19 @@ use tartan_atproto::Mode;
 use tartan_atproto::fetch::{FetchClient, FetchConfig};
 use tartan_atproto::resolver::{ResolverConfig, VerifyingResolver};
 use tartan_config::deployment::Readers;
+use tartan_config::identity_ref::IdentityRef;
 use tartan_forge::{
     Envelope, EventPattern, Extensions, Identity, ReadEvents, Received, RegisterSubscriber,
     Services, SubscriberSpec, forge_handle, identity_handle, install_services, register_actors,
     subscriber_handle,
 };
 use tartan_identity_api::{
-    AdminCreateToken, Authenticate, CliRefusal, CreateSession, CreateToken, Credential,
-    CredentialKind, EndSession, IssueCliCode, KnowDid, KnownAs, ListSessions, ListTokens,
-    MAX_CLI_CODES_PER_DID, MAX_TOKENS_PER_DID, People, Person, RedeemCliCode, RefreshIdentity,
-    RevokeToken, SWEEP_SCHEDULE, Schedules, SessionKind, SignedIn, Sweep, TokenRefusal,
-    TokenRequest, TokenScope,
+    AccountIdentity, Accounts, AdminCreateToken, Authenticate, Authenticated, CliRefusal,
+    CreateSession, CreateToken, Credential, CredentialKind, EndSession, IssueCliCode, KnowDid,
+    KnownAs, LinkAtproto, Linked, ListSessions, ListTokens, MAX_CLI_CODES_PER_DID,
+    MAX_TOKENS_PER_DID, People, Person, RedeemCliCode, RefreshIdentity, RevokeToken,
+    SWEEP_SCHEDULE, Schedules, SessionKind, SignInOidc, Sweep, TokenRefusal, TokenRequest,
+    TokenScope, UnlinkAtproto, is_account_id,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -53,6 +56,14 @@ const DAY: Duration = Duration::from_secs(24 * 3600);
 
 // A valid secp256k1 Multikey; the hosts serve it as every person's #atproto key.
 const KEY: &str = "zQ3shpG8vFZ6MmTHNVv7PHmRrw97oArf4QnYJh88zFnNpuYzJ";
+
+/// The OpenID provider id people sign in with here; the actor takes the gateway's word for it.
+const PROVIDER: &str = "test";
+
+/// The identity reference of `subject` at [`PROVIDER`].
+fn subject_ref(subject: &str) -> String {
+    format!("{PROVIDER}:sub:{subject}")
+}
 
 /// What a host's PDS says about its account.
 #[derive(Clone, Debug)]
@@ -249,6 +260,11 @@ struct World {
     owner: Host,
     stranger: Host,
     signer: Host,
+    /// The accounts of `test:sub:owner`, `test:sub:stranger` and `test:sub:signer`, made by
+    /// their first sign-in.
+    owner_account: String,
+    stranger_account: String,
+    signer_account: String,
 }
 
 impl World {
@@ -267,7 +283,7 @@ impl World {
         people.pop().flatten()
     }
 
-    async fn authenticate(&self, secret: &str, kind: CredentialKind) -> Option<String> {
+    async fn authenticated(&self, secret: &str, kind: CredentialKind) -> Option<Authenticated> {
         self.identity()
             .send(Authenticate {
                 secret_sha256: sha256_hex(secret),
@@ -275,14 +291,52 @@ impl World {
             })
             .await
             .expect("authenticate")
-            .map(|authenticated| authenticated.did)
     }
 
-    async fn session(&self, did: &str, kind: SessionKind, device: &str) -> (String, String) {
+    /// The account a credential acts as.
+    async fn authenticate(&self, secret: &str, kind: CredentialKind) -> Option<String> {
+        self.authenticated(secret, kind)
+            .await
+            .map(|authenticated| authenticated.account)
+    }
+
+    /// Signs `subject` in at [`PROVIDER`]: answers its account, whether the sign-in created
+    /// it, and the browser session's secret.
+    async fn sign_in(&self, subject: &str, email: Option<&str>) -> (String, bool, String) {
+        let signed_in = self
+            .identity()
+            .send(SignInOidc {
+                provider: PROVIDER.to_owned(),
+                subject: subject.to_owned(),
+                name: Some(subject.to_uppercase()),
+                email: email.map(str::to_owned),
+                device: Some("Firefox".to_owned()),
+            })
+            .await
+            .expect("signed in");
+        (
+            signed_in.session.account,
+            signed_in.created,
+            signed_in.session.secret,
+        )
+    }
+
+    async fn link(&self, account: &str, did: &str, handle: &str) -> Linked {
+        self.identity()
+            .send(LinkAtproto {
+                account: account.to_owned(),
+                did: did.to_owned(),
+                handle: Some(handle.to_owned()),
+            })
+            .await
+            .expect("link")
+    }
+
+    async fn session(&self, account: &str, kind: SessionKind, device: &str) -> (String, String) {
         let session = self
             .identity()
             .send(CreateSession {
-                did: did.to_owned(),
+                account: account.to_owned(),
                 kind,
                 device: Some(device.to_owned()),
             })
@@ -340,7 +394,13 @@ async fn identity_actor() {
             store.clone(),
         )),
         clock: clock.clone(),
-        owners: vec![owner.did.clone()],
+        // The owner is listed by her OpenID identity and by her DID.
+        owners: vec![
+            subject_ref("owner")
+                .parse::<IdentityRef>()
+                .expect("a reference"),
+            owner.did.parse::<IdentityRef>().expect("a DID reference"),
+        ],
         readers: Readers::default(),
         resolver,
         identity_limits: tartan_forge::IdentityLimits::default(),
@@ -361,15 +421,19 @@ async fn identity_actor() {
             .namespace("default")
             .pool_name(&pool),
     );
-    let world = World {
+    let mut world = World {
         client,
         clock,
         owner,
         stranger,
         signer,
+        owner_account: String::new(),
+        stranger_account: String::new(),
+        signer_account: String::new(),
     };
 
     owners_are_known_and_strangers_are_not(&world).await;
+    accounts_and_linked_identities(&mut world).await;
     runner = the_sweep_is_scheduled_once(&world, runner).await;
     let secrets = sessions(&world).await;
     let token_secrets = tokens(&world).await;
@@ -431,39 +495,137 @@ async fn owners_are_known_and_strangers_are_not(world: &World) {
             .is_some_and(|key| key.starts_with("did:key:"))
     );
 
-    // A stranger who signs in to a private forge leaves nothing behind.
-    let recorded = world
-        .identity()
-        .send(SignedIn {
-            did: world.stranger.did.clone(),
-            handle: Some("stranger.test".into()),
-        })
-        .await
-        .expect("signed in");
-    assert!(!recorded);
+    // Nobody has linked the owner's DID yet.
     assert_eq!(world.person(&world.stranger.did).await, None);
+}
 
-    // An owner's sign-in is recorded.
-    let recorded = world
+async fn accounts_and_linked_identities(world: &mut World) {
+    // A first sign-in creates the account; later ones find it.
+    let (owner, created, owner_session) = world.sign_in("owner", Some("owner@example.com")).await;
+    assert!(created);
+    assert!(is_account_id(&owner), "{owner}");
+    let (again, created, _) = world.sign_in("owner", Some("owner@example.com")).await;
+    assert_eq!((again.as_str(), created), (owner.as_str(), false));
+    let (stranger, created, _) = world.sign_in("stranger", None).await;
+    assert!(created);
+    assert_ne!(stranger, owner);
+
+    // The owner's references: her subject and her verified email.
+    let authenticated = world
+        .authenticated(&owner_session, CredentialKind::BrowserSession)
+        .await
+        .expect("the session");
+    assert_eq!(authenticated.account, owner);
+    assert_eq!(authenticated.did, None);
+    assert_eq!(
+        authenticated.references,
+        vec![
+            subject_ref("owner"),
+            format!("{PROVIDER}:email:owner@example.com")
+        ]
+    );
+
+    // Linking her DID adds it to her references and makes the DID a known person.
+    assert_eq!(
+        world.link(&owner, &world.owner.did, "owner.test").await,
+        Linked::Linked { replaced: None }
+    );
+    assert_eq!(
+        world.link(&owner, &world.owner.did, "owner.test").await,
+        Linked::Unchanged
+    );
+    let authenticated = world
+        .authenticated(&owner_session, CredentialKind::BrowserSession)
+        .await
+        .expect("the session");
+    assert_eq!(authenticated.did.as_deref(), Some(world.owner.did.as_str()));
+    assert!(authenticated.references.contains(&world.owner.did));
+    let person = world.person(&world.owner.did).await.expect("the owner");
+    assert_eq!(person.known_as, vec![KnownAs::Owner, KnownAs::Linked]);
+    assert_eq!(person.account.as_deref(), Some(owner.as_str()));
+    assert_eq!(person.handle.as_deref(), Some("owner.test"));
+
+    // A DID belongs to one account at a time, and only existing accounts link.
+    assert_eq!(
+        world.link(&stranger, &world.owner.did, "owner.test").await,
+        Linked::AlreadyLinked
+    );
+    assert_eq!(
+        world
+            .link(
+                "acct_00000000000000000000000000",
+                &world.stranger.did,
+                "stranger.test"
+            )
+            .await,
+        Linked::NoAccount
+    );
+    assert_eq!(
+        world
+            .link(&stranger, &world.stranger.did, "stranger.test")
+            .await,
+        Linked::Linked { replaced: None }
+    );
+
+    let accounts = world
         .identity()
-        .send(SignedIn {
-            did: owner.clone(),
-            handle: Some("owner.test".into()),
+        .send(Accounts {
+            ids: vec![owner.clone(), "acct_00000000000000000000000000".into()],
         })
         .await
-        .expect("signed in");
-    assert!(recorded);
-    let signed_in: Vec<String> = world
-        .events()
+        .expect("accounts");
+    let account = accounts[0].clone().expect("the owner's account");
+    assert_eq!(accounts[1], None);
+    assert_eq!(account.name.as_deref(), Some("OWNER"));
+    assert_eq!(account.did.as_deref(), Some(world.owner.did.as_str()));
+    assert!(
+        matches!(
+            &account.identities[..],
+            [
+                AccountIdentity::Oidc { provider, subject, email, .. },
+                AccountIdentity::Atproto { did, .. },
+            ] if provider == PROVIDER
+                && subject == "owner"
+                && email.as_deref() == Some("owner@example.com")
+                && did == &world.owner.did
+        ),
+        "{account:?}"
+    );
+
+    // Unlinking forgets why the stranger's DID was known.
+    let unlinked = world
+        .identity()
+        .send(UnlinkAtproto {
+            account: stranger.clone(),
+        })
         .await
-        .into_iter()
-        .filter(|event| event.kind == "person.signed_in")
-        .map(|event| event.data["did"].as_str().unwrap_or_default().to_owned())
+        .expect("unlink");
+    assert_eq!(unlinked.as_deref(), Some(world.stranger.did.as_str()));
+    assert!(
+        world
+            .person(&world.stranger.did)
+            .await
+            .is_none_or(|person| person.known_as.is_empty())
+    );
+
+    let events = world.events().await;
+    let signed_in: Vec<&str> = events
+        .iter()
+        .filter(|event| event.kind == "account.signed_in")
+        .filter_map(|event| event.data["account"].as_str())
         .collect();
-    assert_eq!(signed_in, vec![owner.clone()]);
-    let person = world.person(owner).await.expect("the owner");
-    assert_eq!(person.known_as, vec![KnownAs::Owner, KnownAs::SignedIn]);
-    assert_eq!(person.handle.as_deref(), Some("owner.test"));
+    assert_eq!(
+        signed_in,
+        vec![owner.as_str(), owner.as_str(), stranger.as_str()]
+    );
+    assert!(events.iter().any(|event| event.kind == "identity.linked"
+        && event.data == json!({"account": owner, "kind": "atproto", "did": world.owner.did})));
+    assert!(events.iter().any(|event| event.kind == "identity.unlinked"));
+
+    let (signer, _, _) = world.sign_in("signer", None).await;
+    world.owner_account = owner;
+    world.stranger_account = stranger;
+    world.signer_account = signer;
 }
 
 async fn the_sweep_is_scheduled_once(world: &World, mut runner: Runner) -> Runner {
@@ -481,7 +643,7 @@ async fn the_sweep_is_scheduled_once(world: &World, mut runner: Runner) -> Runne
 
 /// Sessions of both kinds; answers every secret it saw.
 async fn sessions(world: &World) -> Vec<String> {
-    let owner = world.owner.did.as_str();
+    let owner = world.owner_account.as_str();
     let mut seen = Vec::new();
 
     let (browser_id, browser) = world.session(owner, SessionKind::Browser, "Firefox").await;
@@ -519,7 +681,7 @@ async fn sessions(world: &World) -> Vec<String> {
     let listed = world
         .identity()
         .send(ListSessions {
-            did: owner.to_owned(),
+            account: owner.to_owned(),
         })
         .await
         .expect("sessions");
@@ -536,7 +698,7 @@ async fn sessions(world: &World) -> Vec<String> {
     let ended = world
         .identity()
         .send(EndSession {
-            did: owner.to_owned(),
+            account: owner.to_owned(),
             id: browser_id.clone(),
         })
         .await
@@ -546,7 +708,7 @@ async fn sessions(world: &World) -> Vec<String> {
     let listed = world
         .identity()
         .send(ListSessions {
-            did: owner.to_owned(),
+            account: owner.to_owned(),
         })
         .await
         .expect("sessions");
@@ -594,7 +756,7 @@ async fn sessions(world: &World) -> Vec<String> {
 
 /// Access tokens; answers every secret it saw.
 async fn tokens(world: &World) -> Vec<String> {
-    let owner = world.owner.did.as_str();
+    let owner = world.owner_account.as_str();
     let mut seen = Vec::new();
     let (session_id, session) = world.session(owner, SessionKind::Browser, "Firefox").await;
     seen.push(session);
@@ -622,7 +784,7 @@ async fn tokens(world: &World) -> Vec<String> {
         .await
         .expect("authenticate")
         .expect("the token is accepted");
-    assert_eq!(authenticated.did, owner);
+    assert_eq!(authenticated.account, owner);
     assert_eq!(
         authenticated.credential,
         Credential::Token {
@@ -660,7 +822,38 @@ async fn tokens(world: &World) -> Vec<String> {
         "{too_long:?}"
     );
 
-    // At most 50 live tokens per DID.
+    // The operator path makes a token for the account an owner's reference names.
+    for reference in [subject_ref("owner"), world.owner.did.clone()] {
+        let break_glass = world
+            .identity()
+            .send(AdminCreateToken {
+                owner: reference.clone(),
+                request: read_token("break glass"),
+            })
+            .await
+            .expect("admin create")
+            .unwrap_or_else(|refusal| panic!("{reference}: {refusal:?}"));
+        seen.push(break_glass.secret.clone());
+        assert_eq!(
+            world
+                .authenticate(&break_glass.secret, CredentialKind::Token)
+                .await
+                .as_deref(),
+            Some(owner),
+            "{reference} names the owner's account"
+        );
+        world
+            .identity()
+            .send(RevokeToken {
+                by: owner.to_owned(),
+                id: break_glass.token.id,
+            })
+            .await
+            .expect("revoke")
+            .expect("revoked");
+    }
+
+    // At most 50 live tokens per account.
     for n in 1..MAX_TOKENS_PER_DID {
         let token = world
             .identity()
@@ -683,11 +876,11 @@ async fn tokens(world: &World) -> Vec<String> {
         .expect("create");
     assert_eq!(over, Err(TokenRefusal::TooMany));
 
-    // A stranger cannot revoke an owner's token, nor learn it exists; its DID can.
+    // A stranger cannot revoke an owner's token, nor learn it exists; its account can.
     let by_stranger = world
         .identity()
         .send(RevokeToken {
-            by: world.stranger.did.clone(),
+            by: world.stranger_account.clone(),
             id: created.token.id.clone(),
         })
         .await
@@ -701,7 +894,7 @@ async fn tokens(world: &World) -> Vec<String> {
         })
         .await
         .expect("revoke")
-        .expect("revoked by its DID");
+        .expect("revoked by its account");
     assert_eq!(
         world
             .authenticate(&created.secret, CredentialKind::Token)
@@ -722,7 +915,7 @@ async fn tokens(world: &World) -> Vec<String> {
 
     // An owner revokes another person's token.
     let (signer_session, signer_secret) = world
-        .session(&world.signer.did, SessionKind::Cli, "signer laptop")
+        .session(&world.signer_account, SessionKind::Cli, "signer laptop")
         .await;
     seen.push(signer_secret);
     let signer_token = world
@@ -747,7 +940,7 @@ async fn tokens(world: &World) -> Vec<String> {
     let listed = world
         .identity()
         .send(ListTokens {
-            did: world.signer.did.clone(),
+            account: world.signer_account.clone(),
         })
         .await
         .expect("tokens");
@@ -758,7 +951,7 @@ async fn tokens(world: &World) -> Vec<String> {
     let not_owner = world
         .identity()
         .send(AdminCreateToken {
-            did: world.stranger.did.clone(),
+            owner: subject_ref("stranger"),
             request: read_token("break glass"),
         })
         .await
@@ -766,28 +959,27 @@ async fn tokens(world: &World) -> Vec<String> {
     assert_eq!(
         not_owner,
         Err(TokenRefusal::NotOwner {
-            did: world.stranger.did.clone()
+            owner: subject_ref("stranger")
         })
     );
-
     // Events name tokens without their secrets.
     let events = world.events().await;
     let created_event = events
         .iter()
         .find(|event| event.kind == "token.created" && event.data["id"] == created.token.id)
         .expect("token.created");
-    assert_eq!(created_event.data["did"], owner);
+    assert_eq!(created_event.data["account"], owner);
     assert_eq!(created_event.data["scopes"], json!(["read"]));
     assert_eq!(created_event.data["repos"], json!(["acme/web", "tools/*"]));
     assert!(events.iter().any(|event| event.kind == "token.revoked"
         && event.data
-            == json!({"id": signer_token.token.id, "did": world.signer.did, "by": owner})));
+            == json!({"id": signer_token.token.id, "account": world.signer_account, "by": owner})));
     seen
 }
 
 /// The `tt login` hand-off; answers every secret it saw.
 async fn cli_hand_off(world: &World) -> Vec<String> {
-    let owner = world.owner.did.as_str();
+    let owner = world.owner_account.as_str();
     let mut seen = Vec::new();
     let verifier = URL_SAFE_NO_PAD.encode([7_u8; 32]);
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
@@ -795,7 +987,7 @@ async fn cli_hand_off(world: &World) -> Vec<String> {
         world
             .identity()
             .send(IssueCliCode {
-                did: owner.to_owned(),
+                account: owner.to_owned(),
                 challenge: challenge.clone(),
                 device: "laptop".into(),
                 client_ip: "127.0.0.1".into(),
@@ -829,7 +1021,7 @@ async fn cli_hand_off(world: &World) -> Vec<String> {
     let listed = world
         .identity()
         .send(ListSessions {
-            did: owner.to_owned(),
+            account: owner.to_owned(),
         })
         .await
         .expect("sessions");
@@ -864,14 +1056,14 @@ async fn cli_hand_off(world: &World) -> Vec<String> {
         Err(CliRefusal::Refused)
     );
 
-    // At most 20 live codes per DID.
+    // At most 20 live codes per account.
     for _ in 0..MAX_CLI_CODES_PER_DID {
         seen.push(issue().await);
     }
     let over = world
         .identity()
         .send(IssueCliCode {
-            did: owner.to_owned(),
+            account: owner.to_owned(),
             challenge: challenge.clone(),
             device: "laptop".into(),
             client_ip: "127.0.0.1".into(),
@@ -896,6 +1088,7 @@ async fn refresh(world: &World, did: &str) -> tartan_identity_api::Refreshed {
 async fn account_status(world: &World) {
     let signer = &world.signer;
     let did = signer.did.as_str();
+    let account = world.signer_account.as_str();
     // Known DIDs are the ones the sweep keeps refreshing.
     let known = world
         .identity()
@@ -906,8 +1099,13 @@ async fn account_status(world: &World) {
         .await
         .expect("know");
     assert!(known);
-    let (_, session) = world.session(did, SessionKind::Browser, "Safari").await;
-    let (cli_session, cli) = world.session(did, SessionKind::Cli, "desktop").await;
+    // The signer links the DID, so it counts among the account's references while active.
+    assert_eq!(
+        world.link(account, did, "signer.test").await,
+        Linked::Linked { replaced: None }
+    );
+    let (_, session) = world.session(account, SessionKind::Browser, "Safari").await;
+    let (cli_session, cli) = world.session(account, SessionKind::Cli, "desktop").await;
     let token = world
         .identity()
         .send(CreateToken {
@@ -918,31 +1116,35 @@ async fn account_status(world: &World) {
         .expect("create")
         .expect("created")
         .secret;
-    let accepted = || async {
-        [
-            world
-                .authenticate(&session, CredentialKind::BrowserSession)
-                .await,
-            world.authenticate(&cli, CredentialKind::CliSession).await,
-            world.authenticate(&token, CredentialKind::Token).await,
-        ]
-        .iter()
-        .all(|principal| principal.as_deref() == Some(did))
+    // Whether each credential is accepted and counts the DID among its references. An
+    // inactive DID never refuses a credential: the account still signs in with its provider.
+    let with_did = || async {
+        let mut answers = Vec::new();
+        for (secret, kind) in [
+            (&session, CredentialKind::BrowserSession),
+            (&cli, CredentialKind::CliSession),
+            (&token, CredentialKind::Token),
+        ] {
+            answers.push(
+                world
+                    .authenticated(secret, kind)
+                    .await
+                    .map(|authenticated| {
+                        assert_eq!(authenticated.account, account);
+                        authenticated
+                            .references
+                            .iter()
+                            .any(|reference| reference == did)
+                    }),
+            );
+        }
+        answers
     };
-    let refused = || async {
-        [
-            world
-                .authenticate(&session, CredentialKind::BrowserSession)
-                .await,
-            world.authenticate(&cli, CredentialKind::CliSession).await,
-            world.authenticate(&token, CredentialKind::Token).await,
-        ]
-        .iter()
-        .all(Option::is_none)
-    };
+    let accepted = || async { with_did().await.iter().all(|answer| *answer == Some(true)) };
+    let refused = || async { with_did().await.iter().all(|answer| *answer == Some(false)) };
     assert!(accepted().await);
 
-    // Takendown signer: every credential is refused.
+    // Takendown signer: the DID no longer counts, though the credentials still work.
     signer.set(Account::Inactive("takendown"));
     let refreshed = refresh(world, did).await;
     assert_eq!(refreshed.status, "takendown");
@@ -971,7 +1173,7 @@ async fn account_status(world: &World) {
     assert_eq!(refreshed.status, "active");
     assert!(accepted().await);
 
-    // Throttled and desynchronized accounts keep working.
+    // Throttled and desynchronized accounts keep counting.
     for status in ["throttled", "desynchronized"] {
         signer.set(Account::Inactive(status));
         assert_eq!(refresh(world, did).await.status, status);
@@ -1000,6 +1202,16 @@ async fn account_status(world: &World) {
     assert!(refused().await);
     signer.set(Account::Active);
     assert_eq!(refresh(world, did).await.status, "active");
+
+    // Unlinked, the DID is known only as a signer again.
+    let unlinked = world
+        .identity()
+        .send(UnlinkAtproto {
+            account: account.to_owned(),
+        })
+        .await
+        .expect("unlink");
+    assert_eq!(unlinked.as_deref(), Some(did));
 }
 
 async fn known_dids_are_swept(world: &World) {
@@ -1066,7 +1278,7 @@ async fn subscribers_get_identity_history(world: &World) {
             .filter(|received| received.event.source == "identity")
             .map(|received| received.event.kind.as_str())
             .collect();
-        if kinds.contains(&"person.signed_in") && kinds.contains(&"person.status.changed") {
+        if kinds.contains(&"person.status.changed") {
             break;
         }
         assert!(

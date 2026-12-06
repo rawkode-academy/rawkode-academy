@@ -165,7 +165,7 @@ const styles = {
 							v-model="values[def.name]"
 							:def="def"
 							:error="submitted ? errors[def.name] : null"
-							:people="signedIn ? [signedIn.did] : []"
+							:people="signedIn ? [signedIn.account] : []"
 						/>
 					</template>
 				</div>

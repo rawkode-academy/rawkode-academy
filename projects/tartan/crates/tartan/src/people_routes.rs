@@ -1,5 +1,5 @@
 //! People and their signature records (design D9 *Caching and display*, D7 *Watching
-//! records*, D15): `GET /-/api/people`, `POST /-/api/people/resolve` and
+//! records*, D15, `oidc-accounts` D6): `GET /-/api/people`, `POST /-/api/people/resolve` and
 //! `POST /-/api/people/{did}/signatures/{rkey}/refresh`.
 
 use std::net::SocketAddr;
@@ -17,8 +17,8 @@ use tartan_atproto::resolver::ResolveError;
 use tartan_atproto::signature::tid::Tid;
 use tartan_forge::identity_handle;
 use tartan_identity_api::{
-    People, RefreshIdentity, ReproveSignature, Reproved, SignatureRecordQuery, WithdrawSignature,
-    Withdrawn,
+    Accounts, People, RefreshIdentity, ReproveSignature, Reproved, SignatureRecordQuery,
+    WithdrawSignature, Withdrawn, is_account_id,
 };
 
 use crate::ApiError;
@@ -92,10 +92,12 @@ fn look_up_later(state: &GatewayState, did: String) {
     });
 }
 
-/// `GET /-/api/people?did=…&did=…`: what the forge has cached for up to 100 DIDs, answered at
-/// once (design D9, *Caching and display*). A known DID maps to `{handle, status}`, where
-/// `handle` is the verified handle, `handle.invalid` or `null`; a DID the forge has never
-/// resolved maps to `null`. Stale and unknown DIDs are looked up in the background.
+/// `GET /-/api/people?account=…&did=…`: what the forge knows about up to 100 accounts and DIDs,
+/// answered at once (design D9, *Caching and display*, `oidc-accounts` D6). An account maps to
+/// `{name, did, handle}`, and an unknown account to `null`. A known DID maps to
+/// `{handle, status, account}`, where `handle` is the verified handle, `handle.invalid` or
+/// `null` and `account` the account it is linked to; a DID the forge has never resolved maps to
+/// `null`. Stale and unknown DIDs are looked up in the background.
 async fn people(
     State(state): State<GatewayState>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -105,7 +107,19 @@ async fn people(
     let mode = state.access.config.resolver.mode();
     let query = query.unwrap_or_default();
     let mut dids: Vec<String> = Vec::new();
+    let mut accounts: Vec<String> = Vec::new();
     for (key, value) in form_pairs(&query) {
+        if key == "account" {
+            if !is_account_id(&value) {
+                return Err(ApiError::BadRequest(format!(
+                    "{value:?} is not an account id"
+                )));
+            }
+            if !accounts.contains(&value) {
+                accounts.push(value);
+            }
+            continue;
+        }
         if key != "did" {
             continue;
         }
@@ -116,17 +130,38 @@ async fn people(
             dids.push(did);
         }
     }
-    if dids.len() > MAX_PEOPLE {
+    if dids.len() + accounts.len() > MAX_PEOPLE {
         return Err(ApiError::BadRequest(format!(
-            "at most {MAX_PEOPLE} DIDs per request"
+            "at most {MAX_PEOPLE} accounts and DIDs per request"
         )));
     }
-    let found = identity_handle(&state.client)?
-        .send(People { dids: dids.clone() })
-        .await?;
+    let identity = identity_handle(&state.client)?;
+    let found = identity.send(People { dids: dids.clone() }).await?;
+    let found_accounts = if accounts.is_empty() {
+        Vec::new()
+    } else {
+        identity
+            .send(Accounts {
+                ids: accounts.clone(),
+            })
+            .await?
+    };
     let now = state.access.config.clock.now_ms();
     let client = address(&state, peer.as_ref().map(|peer| &peer.0), &headers);
     let mut answer = Map::new();
+    for (id, account) in accounts.into_iter().zip(found_accounts) {
+        answer.insert(
+            id,
+            match account {
+                Some(account) => json!({
+                    "name": account.name,
+                    "did": account.did,
+                    "handle": account.handle,
+                }),
+                None => Value::Null,
+            },
+        );
+    }
     for (did, person) in dids.into_iter().zip(found) {
         match person {
             Some(person) => {
@@ -135,7 +170,11 @@ async fn people(
                     .is_none_or(|checked| now - checked > HANDLE_STALE_MS);
                 answer.insert(
                     did.clone(),
-                    json!({ "handle": person.handle, "status": person.status }),
+                    json!({
+                        "handle": person.handle,
+                        "status": person.status,
+                        "account": person.account,
+                    }),
                 );
                 if stale {
                     look_up_later(&state, did);
@@ -203,7 +242,21 @@ async fn resolve(
         }
     };
     match resolved {
-        Ok(did) => Ok(Json(json!({ "did": did.as_str(), "handle": text }))),
+        Ok(did) => {
+            // A person value names an account: the one this DID is linked to, if any.
+            let account = identity_handle(&state.client)?
+                .send(People {
+                    dids: vec![did.as_str().to_owned()],
+                })
+                .await?
+                .into_iter()
+                .flatten()
+                .next()
+                .and_then(|person| person.account);
+            Ok(Json(
+                json!({ "did": did.as_str(), "handle": text, "account": account }),
+            ))
+        }
         Err(ResolveError::Unavailable(reason)) => Err(ApiError::Upstream(reason)),
         Err(ResolveError::NotFound(_) | ResolveError::Invalid(_)) => Err(ApiError::NotFound(
             format!("a DID for {text} (verified in both directions)"),
@@ -246,10 +299,10 @@ async fn refresh(
         serde_json::from_slice(&body)
             .map_err(|error| ApiError::BadRequest(format!("the body: {error}")))?
     };
-    let is_self = principal.did == did;
+    let is_self = principal.did.as_deref() == Some(did.as_str());
     if !is_self && !principal.owner {
         return Err(ApiError::Forbidden(
-            "only the record's own DID, or an owner, may refresh it".to_owned(),
+            "only the account linked to the record's DID, or an owner, may refresh it".to_owned(),
         ));
     }
     let identity = identity_handle(&state.client)?;

@@ -138,6 +138,25 @@ export const problemText = (
 			};
 		case "busy":
 			return { title: "The forge is busy", body: "Too many sign-ins are in progress. Try again shortly." };
+		case "unknown_provider":
+			return { title: "That sign-in option is not offered", body: "Choose one of this forge's sign-in options." };
+		case "invalid_token":
+			return {
+				title: "Sign-in could not be confirmed",
+				body: `The answer from ${yourServer(details)} could not be verified. Try again.`,
+			};
+		case "already_linked":
+			return {
+				title: "That ATProto account is linked to someone else",
+				body: "Another forge account has linked it. Unlink it there first, or link a different account.",
+			};
+		case "signed_out":
+			return { title: "Sign in first", body: "Linking an ATProto account needs you to be signed in to the forge." };
+		case "link_unavailable":
+			return {
+				title: "Linking is not set up",
+				body: "This forge has no ATProto client configured, so accounts cannot be linked. Tell the forge's operator.",
+			};
 		default:
 			return { title: "Sign-in did not finish", body: "Try again." };
 	}

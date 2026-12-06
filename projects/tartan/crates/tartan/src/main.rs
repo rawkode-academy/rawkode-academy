@@ -33,6 +33,7 @@ use object_store::aws::AmazonS3Builder;
 use object_store::prefix::PrefixStore;
 use rivetkit::client::{Client, ClientConfig};
 use rivetkit::{Registry, ServeConfig};
+use tartan::oidc::OidcProviders;
 use tartan::settings::{self, Settings};
 use tartan::{
     Access, AccessConfig, GatewayState, RegistryStore, SyncTargets, router, sync_modules,
@@ -40,7 +41,7 @@ use tartan::{
 use tartan_atproto::Mode;
 use tartan_atproto::fetch::{FetchClient, FetchConfig};
 use tartan_atproto::resolver::{ResolverConfig, VerifyingResolver};
-use tartan_config::deployment::{self, Deployment, Readers};
+use tartan_config::deployment::{self, Deployment, IdentityRef, Readers};
 use tartan_extensions::ExtensionRuntime;
 use tartan_forge::{
     Extensions, GIT_CACHE_MAX_BYTES, GitCache, Services, SystemClock, WalgitClient,
@@ -74,11 +75,26 @@ async fn main() -> Result<()> {
     })?;
     let resolver = identity_resolver(&settings)?;
     for owner in &deployment.owners {
-        if owner.is_localhost() && !resolver.mode().is_development() {
+        if let IdentityRef::Did(did) = owner
+            && did.is_localhost()
+            && !resolver.mode().is_development()
+        {
             return Err(refuse(format!(
                 "owner {owner} is a localhost DID, which only TARTAN_DEV_IDENTITY=1 accepts"
             )));
         }
+    }
+    let oidc = Arc::new(
+        OidcProviders::new(&deployment.oidc, &|name| std::env::var(name).ok()).map_err(refuse)?,
+    );
+    if oidc.is_empty() {
+        tracing::warn!(
+            "auth.oidc lists no OpenID providers: nobody can sign in, and only operator tokens \
+             (tt admin token create) reach the API"
+        );
+    }
+    if settings.client.is_none() {
+        tracing::info!("TARTAN_OAUTH_KEYS_FILE is unset: people cannot link ATProto identities");
     }
     tracing::info!(
         modules = deployment.modules.len(),
@@ -124,11 +140,7 @@ async fn main() -> Result<()> {
         git_host: Arc::new(git_host),
         extensions: extensions.clone(),
         clock: Arc::new(SystemClock),
-        owners: deployment
-            .owners
-            .iter()
-            .map(|owner| owner.as_str().to_owned())
-            .collect(),
+        owners: deployment.owners.clone(),
         readers: deployment.readers.clone(),
         resolver: resolver.clone(),
         identity_limits: tartan_forge::IdentityLimits::default(),
@@ -161,12 +173,9 @@ async fn main() -> Result<()> {
         access: Arc::new(Access::new(AccessConfig {
             public_url: settings.public_url.clone(),
             client: settings.client.clone(),
+            oidc,
             resolver,
-            owners: deployment
-                .owners
-                .iter()
-                .map(|owner| owner.as_str().to_owned())
-                .collect(),
+            owners: deployment.owners.clone(),
             readers: deployment.readers.clone(),
             trusted_proxies: settings.trusted_proxies.clone(),
             clock: Arc::new(SystemClock),
@@ -261,8 +270,8 @@ fn log_read_mode(readers: &Readers) {
     tracing::info!("{}", settings::read_mode_line(readers));
 }
 
-/// Logs each owner's DID with its handle, resolved in the background so a PLC directory or
-/// PDS that is down never delays startup (design D13).
+/// Logs each owner, and each owner DID with its handle, resolved in the background so a PLC
+/// directory or PDS that is down never delays startup (design D13).
 fn log_owners(
     resolver: &VerifyingResolver,
     deployment: &Deployment,
@@ -271,7 +280,13 @@ fn log_owners(
     let owners: Vec<String> = deployment
         .owners
         .iter()
-        .map(|owner| owner.as_str().to_owned())
+        .filter_map(|owner| match owner {
+            IdentityRef::Did(did) => Some(did.as_str().to_owned()),
+            other => {
+                tracing::info!(reference = %other, "owner");
+                None
+            }
+        })
         .collect();
     tokio::spawn(async move {
         for owner in owners {

@@ -6,7 +6,7 @@
 //! [`person`] names a valid DID) and shows an error chip instead of an
 //! invalid one.
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 /// A `tartan-ui@1` node.
 pub type Node = Value;
@@ -161,11 +161,18 @@ pub fn link(text: impl Into<String>, href: impl Into<String>) -> Node {
 	)
 }
 
-/// A person, by DID (`did:plc:…` or `did:web:…`). The web UI shows them as
-/// `@handle`, or a shortened DID until the handle is known, with the DID in a
-/// tooltip. The host refuses a document whose person node is not a valid DID.
-pub fn person(did: impl Into<String>) -> Node {
-	node("person", vec![("did", Value::String(did.into()))])
+/// A person, by forge account id (`acct_…`) or by DID (`did:plc:…` or
+/// `did:web:…`). The web UI shows them by their linked `@handle` or their name,
+/// or a shortened id until it is known, with the id in a tooltip. The host
+/// refuses a document whose person node names neither.
+pub fn person(id: impl Into<String>) -> Node {
+	let id = id.into();
+	let key = if id.starts_with(crate::account::PREFIX) {
+		"account"
+	} else {
+		"did"
+	};
+	node("person", vec![(key, Value::String(id))])
 }
 
 pub fn stat(label: &str, value: f64) -> Node {
@@ -266,7 +273,7 @@ pub fn textarea(name: &str, label: Option<&str>, required: bool) -> Node {
 /// `on-action` results.
 pub mod result {
 	use super::Tone;
-	use serde_json::{json, Value};
+	use serde_json::{Value, json};
 
 	pub fn ok() -> Value {
 		json!({ "v": 1 })
@@ -344,7 +351,11 @@ mod tests {
 	}
 
 	#[test]
-	fn a_person_is_a_did_node() {
+	fn a_person_is_an_account_or_did_node() {
+		assert_eq!(
+			person("acct_01jdzx3v6q8k9m2n4p5r7s8t9w"),
+			json!({ "t": "person", "account": "acct_01jdzx3v6q8k9m2n4p5r7s8t9w" })
+		);
 		assert_eq!(
 			person("did:plc:ewvi7nxzyoun6zhxrhs64oiz"),
 			json!({ "t": "person", "did": "did:plc:ewvi7nxzyoun6zhxrhs64oiz" })

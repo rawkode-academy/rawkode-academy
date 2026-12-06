@@ -6,7 +6,7 @@
 import { RouterLink, useRouter } from "vue-router";
 import { css } from "styled-system/css";
 import { badge, button } from "styled-system/recipes";
-import { signedIn } from "../lib/account.ts";
+import { describeMe, signedIn } from "../lib/account.ts";
 import { signOut } from "../lib/client.ts";
 import { notify } from "../lib/toast.ts";
 import Icon from "./ui/Icon.vue";
@@ -49,12 +49,12 @@ const styles = {
 	<details v-if="signedIn" :class="styles.root" data-account-menu>
 		<summary :class="[button({ variant: 'ghost', size: 'sm' }), styles.summary]" aria-label="Account">
 			<Icon name="user" :size="14" />
-			<span>{{ signedIn.handle ? `@${signedIn.handle}` : "Account" }}</span>
+			<span>{{ describeMe(signedIn) }}</span>
 			<span v-if="signedIn.owner" :class="badge({ tone: 'accent' })" data-owner-badge>owner</span>
 		</summary>
 		<div :class="styles.panel">
-			<div :class="styles.row"><strong>{{ signedIn.handle ? `@${signedIn.handle}` : "Signed in" }}</strong></div>
-			<div :class="styles.did">{{ signedIn.did }}</div>
+			<div :class="styles.row"><strong>{{ describeMe(signedIn) }}</strong></div>
+			<div :class="styles.did">{{ signedIn.did ?? signedIn.account }}</div>
 			<RouterLink :to="{ name: 'settings' }" :class="button({ size: 'sm', variant: 'ghost' })">
 				<Icon name="settings" :size="14" /> Settings, tokens and sessions
 			</RouterLink>

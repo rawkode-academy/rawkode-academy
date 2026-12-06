@@ -212,13 +212,19 @@ fn without_url(error: &reqwest::Error) -> String {
 /// `GET /-/api/me`'s answer.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Me {
-    /// The DID, unless anonymous.
+    /// The forge account, unless anonymous.
+    #[serde(default)]
+    pub account: Option<String>,
+    /// The account's display name, if known.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The ATProto DID linked to the account, if any.
     #[serde(default)]
     pub did: Option<String>,
     /// The handle.
     #[serde(default)]
     pub handle: Option<String>,
-    /// Whether the DID is an owner.
+    /// Whether the account is an owner's.
     #[serde(default)]
     pub owner: bool,
     /// The rights.
@@ -238,6 +244,7 @@ pub fn store(
     let written = ctx.store.set(forge, &text)?;
     let entry = state::ForgeEntry {
         kind: credential.kind.clone(),
+        account: me.account.clone().unwrap_or_default(),
         did: me.did.clone().unwrap_or_default(),
         handle: me.handle.clone(),
         expires_at,
@@ -246,6 +253,20 @@ pub fn store(
         index.forges.insert(forge.to_owned(), entry);
     })?;
     Ok(written)
+}
+
+impl Me {
+    /// How to name the account to its person: the linked handle or DID, else the name, else
+    /// the account id.
+    pub fn describe(&self) -> String {
+        let account = self.account.clone().unwrap_or_default();
+        match (&self.handle, &self.did, &self.name) {
+            (Some(handle), Some(did), _) => format!("@{handle} ({did})"),
+            (None, Some(did), _) => did.clone(),
+            (_, None, Some(name)) => format!("{name} ({account})"),
+            (_, None, None) => account,
+        }
+    }
 }
 
 /// Deletes the stored credential for `forge`.

@@ -86,7 +86,7 @@ At start, each provider's discovery document is fetched with the `openidconnect`
 1. consumes `state` (single use);
 2. requires the pre-auth cookie to match;
 3. stops with `denied` on `error`;
-4. if the provider's metadata sets `authorization_response_iss_parameter_supported`, requires `iss` to equal the issuer;
+4. does not check an `iss` query parameter: the ID token's `iss` and the stored `nonce` bind the response to the provider the flow started with;
 5. exchanges the code with the verifier and the client secret;
 6. verifies the ID token: signature by a key from the provider's JWKS with an algorithm the provider lists, `iss`, `aud` containing the client id (and `azp` when several audiences), `exp`, and `nonce`;
 7. finds the account for `(oidc, provider, sub)` or creates one; updates the account's `name` (`name`, else `preferred_username`, else none) and the identity's `email` (only when `email_verified` is true; else it is cleared);
@@ -118,7 +118,7 @@ The `self` signature routes (`/-/api/people/{did}/signatures/{rkey}/refresh`) al
 
 ### D6. People
 
-`#Person` values are account ids. `GET /-/api/people?account=a&account=b` answers `{account, name, did, handle}` for each; `?did=` keeps answering ATProto people (for signers), each with the `account` linked to it, if any. The `person` UI node becomes `{"t":"person","account":…}`; the SDK's `ui::person(account)`. Issues and Kanban validate person values with the `#AccountID` regex. Old values (`admin`, `usr_dev`, DIDs) render as plain text, as `atproto-identity` D14 did for its predecessors.
+`#Person` values are account ids, or DIDs for people named by their ATProto identity. `GET /-/api/people?account=a&account=b` answers `{account, name, did, handle}` for each; `?did=` keeps answering ATProto people (for signers), each with the `account` linked to it, if any. The `person` UI node is `{"t":"person","account":…}` or `{"t":"person","did":…}`; the SDK's `ui::person(id)` picks the key. Issues and Kanban accept an account id or a DID, and the person input stores the account a resolved handle's DID is linked to, else the DID. Old values (`admin`, `usr_dev`) render as plain text, as `atproto-identity` D14 did for its predecessors.
 
 ### D7. Operators
 
@@ -126,7 +126,7 @@ The `self` signature routes (`/-/api/people/{did}/signatures/{rkey}/refresh`) al
 
 ### D8. Development
 
-`tartan-devnet` adds an OpenID provider at `<devnet>/oidc`: discovery, JWKS (ES256), `/authorize` (no UI: the login hint, or the `dev_user` query parameter, names the user; unknown users are created as `<hint>` with email `<hint>@devnet.test`, `email_verified: true`), `/token` (checks the PKCE verifier, client secret and redirect URI, issues an ID token with `nonce`), and a control action to deny the next authorization. Under `TARTAN_DEV_IDENTITY=1` the forge adds provider `devnet` when the configuration lists none. The demo signs alice and bob in through it and links their devnet DIDs.
+`tartan-devnet` adds an OpenID provider at `<devnet>/oidc`: discovery, JWKS (ES256), `/authorize` (no UI: the `as` query parameter, or the login hint, names the user, `.test` stripped; the subject is that name, with email `<name>@devnet.test`, `email_verified: true`; `deny=1` refuses), `/token` (checks the PKCE verifier, client secret and redirect URI, issues an ID token with `nonce`), and switches that make the token endpoint fail (`oidc_token_error`) or name the wrong audience (`oidc_wrong_audience`). The forge never adds a provider by itself: development configuration lists `devnet` explicitly (`auth: oidc: devnet`, secret `devnet-oidc-secret`); its issuer is plain `http` on a loopback host, which the configuration accepts only for loopback, and the forge reaches it without a proxy. The demo signs alice and bob in through it and links their devnet DIDs.
 
 ## Risks / Trade-offs
 

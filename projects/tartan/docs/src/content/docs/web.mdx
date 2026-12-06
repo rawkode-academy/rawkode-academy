@@ -22,7 +22,7 @@ Open `http://127.0.0.1:4321`. The dev server forwards `/-/` and `/v2/` to the ga
 
 ## Signing in
 
-The interface knows you by the forge's session cookie, set when you [sign in](/identity/) with your Atmosphere account; it never sends an `Authorization` header and keeps no forge credential in the browser. Every route needs a session: there is no public view, so an anonymous visitor goes straight to the sign-in page (`/#/-/sign-in`), and comes back to the page they asked for afterwards (`return_to`). A 401 from any request, such as a session that ended, does the same.
+The interface knows you by the forge's session cookie, set when you [sign in](/identity/) with one of the forge's OpenID providers; it never sends an `Authorization` header and keeps no forge credential in the browser. Every route needs a session: there is no public view, so an anonymous visitor goes straight to the sign-in page (`/#/-/sign-in`), and comes back to the page they asked for afterwards (`return_to`). A 401 from any request, such as a session that ended, does the same.
 
 - **The sign-in page** takes your handle or DID and posts it to the forge, which sends the browser to your own server to approve. A failed sign-in comes back with a problem code, and the page explains it (the codes are listed under [Identity](/identity/)). Hosts and server messages come only from the forge's one-time outcome record, never from the link, so a crafted link cannot put its own words on the page. On a forge running its development identity network, the page also offers **Sign in as @alice.test**.
 - **The account menu** in the header shows your handle, an owner badge, and signs you out.

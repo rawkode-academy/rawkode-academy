@@ -1,6 +1,7 @@
 <script setup lang="ts">
 /**
- * Settings: the person's access tokens, how to sign with `tt`, their sessions, and this
+ * Settings: the person's account and linked identities, their access tokens, how to sign
+ * with `tt`, their sessions, and this
  * browser's own preferences (the `cue` address, the Git host token, theme, refresh and
  * sandbox). The forge knows the browser by its session cookie; no forge credential is kept
  * here.
@@ -8,6 +9,7 @@
 import { computed, ref } from "vue";
 import { css } from "styled-system/css";
 import { badge, button, card, field } from "styled-system/recipes";
+import IdentitySettings from "../components/settings/IdentitySettings.vue";
 import SessionSettings from "../components/settings/SessionSettings.vue";
 import SigningSettings from "../components/settings/SigningSettings.vue";
 import TokenSettings from "../components/settings/TokenSettings.vue";
@@ -61,8 +63,9 @@ const styles = {
 </script>
 
 <template>
-	<PageHeader title="Settings" description="Your tokens, signing and sessions, and this browser's preferences." />
+	<PageHeader title="Settings" description="Your account, tokens, signing and sessions, and this browser's preferences." />
 	<div :class="styles.stack">
+		<IdentitySettings />
 		<TokenSettings />
 		<SigningSettings />
 		<SessionSettings />

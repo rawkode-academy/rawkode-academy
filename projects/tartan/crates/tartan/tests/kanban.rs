@@ -174,6 +174,9 @@ async fn boards_from_a_repository_configuration_importing_the_modules() {
     .await;
     assert!(forge.installed("acme/web").await.is_empty());
 
+    // The owner's forge account, which her token and sessions act as.
+    let alice = common::account(&forge.base, &forge.identity.devnet, &forge.identity.owner).await;
+
     // Issues alone first: an issue filed before Kanban is installed still reaches its boards.
     push(&forge, "acme/api", &config(ISSUES)).await;
     forge
@@ -188,7 +191,7 @@ async fn boards_from_a_repository_configuration_importing_the_modules() {
             json!({
                 "title": "LSP crash",
                 "project": "crates/lsp",
-                "properties": {"priority": "p1", "labels": ["bug"], "owner": forge.identity.owner}
+                "properties": {"priority": "p1", "labels": ["bug"], "owner": alice}
             }),
         )
         .await;
@@ -196,7 +199,7 @@ async fn boards_from_a_repository_configuration_importing_the_modules() {
         created["issue"]["properties"]["status"], "todo",
         "{created}"
     );
-    // The owner's token is an agent acting for her DID (spec: extension-runtime).
+    // The owner's token is an agent acting for her account (spec: extension-runtime).
     let author = &created["issue"]["author"];
     assert_eq!(author["kind"], "agent", "{created}");
     assert!(
@@ -205,11 +208,7 @@ async fn boards_from_a_repository_configuration_importing_the_modules() {
             .is_some_and(|id| id.starts_with("token:")),
         "{created}"
     );
-    assert_eq!(
-        author["onBehalfOf"],
-        json!(forge.identity.owner),
-        "{created}"
-    );
+    assert_eq!(author["onBehalfOf"], json!(alice), "{created}");
 
     push(&forge, "acme/api", &config(&format!("{ISSUES}{KANBAN}"))).await;
     forge
@@ -306,8 +305,8 @@ async fn boards_from_a_repository_configuration_importing_the_modules() {
         lsp["board"]["columns"],
         json!([{"value": "todo", "title": "To do"}, {"value": "done", "title": "Done"}])
     );
-    // A person group is keyed by the DID and names it, so the web UI labels it by handle.
-    let alice = &forge.identity.owner;
+    // A person group is keyed by the account and names it, so the web UI labels it by handle
+    // or name.
     assert_eq!(layout(&lsp), vec![format!("bug / todo / {alice}: #1")]);
     assert_eq!(
         lsp["lanes"][0]["cells"][0]["groups"][0]["person"],
@@ -466,7 +465,7 @@ extensions: "kanban.tartan.rawkode.academy": kanban.#Extension & {
         .expect("json");
     assert_eq!(
         by_person["issue"]["author"],
-        json!({"kind": "user", "id": forge.identity.owner}),
+        json!({"kind": "user", "id": alice}),
         "{by_person}"
     );
 

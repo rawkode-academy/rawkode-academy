@@ -140,7 +140,7 @@ async fn approve(
         Ok(identity) => {
             identity
                 .send(IssueCliCode {
-                    did: authenticated.did.clone(),
+                    account: authenticated.account.clone(),
                     challenge: body.challenge,
                     device: body.device,
                     client_ip: client,
@@ -226,7 +226,7 @@ async fn token(
             Json(json!({
                 "session": session.secret,
                 "id": session.id,
-                "did": session.did,
+                "account": session.account,
                 "expires_at": session.expires_at,
             })),
         )

@@ -18,7 +18,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-use crate::{Shared, control, jetstream, oauth, pds};
+use crate::{Shared, control, jetstream, oauth, oidc, pds};
 
 /// The connection a request arrived on.
 #[derive(Clone)]
@@ -81,6 +81,13 @@ pub(crate) fn main_router(shared: Arc<Shared>) -> Router {
         .route("/oauth/token", post(oauth::token))
         .route("/oauth/revoke", post(oauth::revoke))
         .route("/subscribe", get(jetstream::subscribe))
+        .route(
+            "/oidc/.well-known/openid-configuration",
+            get(oidc::discovery),
+        )
+        .route("/oidc/jwks", get(oidc::jwks))
+        .route("/oidc/authorize", get(oidc::authorize))
+        .route("/oidc/token", post(oidc::token))
         .merge(control::router())
         .with_state(shared.clone())
         .merge(pds_router(shared, 0))

@@ -24,7 +24,7 @@ Put it on your `PATH`. Git runs it by name when `gpg.x509.program` is `tt`, so a
 | `tt login [--forge <url>] [--set-default] [--no-open] [--port <n>] [--client localhost] [--no-signing]` | Sign in to a forge from this terminal, then (first run) set up signing for the same account. |
 | `tt login --with-token [--forge <url>] [--set-default]` | Act with an access token read from standard input, for CI and remote machines. |
 | `tt logout [--forge <url>] [--did <DID>]` | End the forge session (when a forge is configured or named), revoke every stored signing session at its authorization server (only that DID's with `--did`), and delete local credentials, even when the forge is down. No forge is needed to end signing sessions. |
-| `tt status [--json]` | The forge you are signed in to (handle, DID, rights), each signing session with its client and when it ends, queued signature records and paused windows, records reported by a drain, and the last signing failure. |
+| `tt status [--json]` | The forge you are signed in to (account, linked handle and DID, rights), each signing session with its client and when it ends, queued signature records and paused windows, records reported by a drain, and the last signing failure. |
 | `tt token create --name <n> --scopes <list> [--repos <list>] --expires-in-days <d>` | Create an access token (see [Access tokens](/tokens/)); the secret is printed once. |
 | `tt token list`, `tt token revoke <id>` | List or revoke your access tokens. |
 | `tt identity resolve <handle-or-DID>` | Print the DID, the verified handle and the PDS, verified as the forge verifies them. Needs no forge. |
@@ -34,7 +34,7 @@ Put it on your `PATH`. Git runs it by name when `gpg.x509.program` is `tt`, so a
 | `tt sign --flush [--hook]` | Publish queued signature records. |
 | `tt sign revoke <commit-or-at-uri>` | Delete a signature record and withdraw it on the forge. |
 | `tt sign recheck <commit> --repo <org>/<repo>` | Ask the forge to re-check your commit's `unverifiable` signature after publishing its record late. |
-| `tt admin token create\|list\|revoke --did <owner>` | Operator tokens for an owner, through the Rivet engine. |
+| `tt admin token create\|list\|revoke --owner <reference>` | Operator tokens for an owner, through the Rivet engine. |
 | `tt admin oauth keygen` | Print a fresh ES256 private JWKS for `TARTAN_OAUTH_KEYS_FILE`. |
 
 Every error names the command that fixes it, such as "run `tt login`".
@@ -44,7 +44,7 @@ Every error names the command that fixes it, such as "run `tt login`".
 `tt login --forge https://forge.example` does two things the first time:
 
 1. **The forge sign-in.** `tt` listens on a loopback port and opens the forge's approval page in your browser. If you are not signed in to the forge there, it sends you to sign in first and brings you back. The page asks "Allow tt on *your machine* to act as @you?". Approve, and the forge hands `tt` a CLI session through the loopback port. `tt` shows who it is signed in as.
-2. **The signing consent.** Unless you pass `--no-signing`, or a signing session for that DID already exists, `tt` then runs `tt sign --login` for the same DID: your authorization server (your PDS, or its entryway) asks you to let `tt` create `academy.rawkode.tartan.signature` records in your repository. The consent screen names the forge whose `tt` client is asking, such as `tt (forge.example)`. The second step reuses `--port`, `--no-open` and `--client`.
+2. **The signing consent.** Unless you pass `--no-signing`, or a signing session for that DID already exists, `tt` then runs `tt sign --login` for the DID your forge account linked (when it linked none, `tt` says to link one in the forge's Settings first): your authorization server (your PDS, or its entryway) asks you to let `tt` create `academy.rawkode.tartan.signature` records in your repository. The consent screen names the forge whose `tt` client is asking, such as `tt (forge.example)`. The second step reuses `--port`, `--no-open` and `--client`.
 
 If you cancel the consent, or your server refuses it, the forge session is kept and `tt` exits non-zero with "signing is not set up: run `tt sign --login`" and the cause. Run `tt sign --login` when you are ready.
 
@@ -152,10 +152,10 @@ Access tokens are for the forge's API only and cannot sign. Signing by agents an
 
 ## Operator commands
 
-`tt admin` reads no deployment configuration. It reaches the forge's identity actor through the Rivet engine with `RIVET_ENDPOINT` (default `http://127.0.0.1:6420`), `RIVET_TOKEN`, `RIVET_NAMESPACE` and `RIVET_POOL`, keyed by `TARTAN_FORGE_ID` (default `forge`, as for the server). The running forge checks owners: `tt admin token create --did <DID>` for a DID that is not one of its `owners` fails, naming the DID, and creates nothing.
+`tt admin` reads no deployment configuration. It reaches the forge's identity actor through the Rivet engine with `RIVET_ENDPOINT` (default `http://127.0.0.1:6420`), `RIVET_TOKEN`, `RIVET_NAMESPACE` and `RIVET_POOL`, keyed by `TARTAN_FORGE_ID` (default `forge`, as for the server). The running forge checks owners: `tt admin token create --owner <reference>` for a reference that is not one of its `owners` fails, naming it, and creates nothing.
 
 ```sh
-tt admin token create --did did:plc:… --name seed --scopes read,write,admin --expires-in-days 1
+tt admin token create --owner corp:sub:248289761001 --name seed --scopes read,write,admin --expires-in-days 1
 tt admin oauth keygen > oauth-keys.json && chmod 600 oauth-keys.json
 ```
 

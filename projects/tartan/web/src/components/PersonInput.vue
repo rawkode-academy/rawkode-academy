@@ -1,21 +1,24 @@
 <script setup lang="ts">
 /**
- * Chooses a person: type a handle (`alice.bsky.social`, `@alice.bsky.social`) or a DID. A
- * handle is resolved to its DID by the forge, which verifies it both ways; the value is always
- * the DID, shown as a chip with the handle. Suggestions are offered as one-click chips.
+ * Chooses a person: type a handle (`alice.bsky.social`, `@alice.bsky.social`), a DID or an
+ * account id. A handle is resolved by the forge, which verifies it both ways; the value is the
+ * forge account the DID is linked to, or the DID when no account linked it, shown as a chip
+ * with the handle or name. Suggestions are offered as one-click chips.
  */
 import { computed, ref, useId } from "vue";
 import { css } from "styled-system/css";
 import { button, field } from "styled-system/recipes";
 import { ApiError } from "../lib/api.ts";
 import { client } from "../lib/client.ts";
+import { isAccountId } from "../lib/account-id.ts";
 import { isDid } from "../lib/did.ts";
+import { isPerson } from "../lib/people.ts";
 import Icon from "./ui/Icon.vue";
 import PersonDisplay from "./PersonDisplay.vue";
 
 const props = defineProps<{
 	modelValue: string | null | undefined;
-	/** DIDs offered with one click, such as the viewer and the issue's author. */
+	/** People offered with one click, such as the viewer and the issue's author. */
 	suggestions?: string[];
 	inputId?: string;
 	invalid?: boolean;
@@ -30,7 +33,7 @@ const busy = ref(false);
 const problem = ref<string | null>(null);
 
 const offered = computed(() =>
-	[...new Set(props.suggestions ?? [])].filter((did) => isDid(did) && did !== props.modelValue)
+	[...new Set(props.suggestions ?? [])].filter((id) => isPerson(id) && id !== props.modelValue)
 );
 
 const choose = (did: string | null) => {
@@ -43,6 +46,11 @@ const choose = (did: string | null) => {
 const resolve = async () => {
 	const typed = text.value.trim().replace(/^@/, "").replace(/^at:\/\//, "");
 	if (!typed || busy.value) return;
+	if (typed.startsWith("acct_")) {
+		if (isAccountId(typed)) choose(typed);
+		else problem.value = "That is not an account id.";
+		return;
+	}
 	if (typed.startsWith("did:")) {
 		if (isDid(typed)) choose(typed);
 		else problem.value = "That is not a DID Tartan accepts.";
@@ -52,7 +60,7 @@ const resolve = async () => {
 	problem.value = null;
 	try {
 		const found = await client.resolveHandle(typed.toLowerCase());
-		choose(found.did);
+		choose(found.account ?? found.did);
 	} catch (cause) {
 		problem.value = cause instanceof ApiError && cause.status === 404
 			? `No account has the handle ${typed}.`

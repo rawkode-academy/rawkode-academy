@@ -93,11 +93,12 @@ async fn people_and_the_cli() {
 
 async fn people(forge: &Forge) {
     let devnet = &forge.identity.devnet;
-    let alice = forge.identity.owner.clone();
+    let alice = forge.identity.owner_did.clone();
     let carol = devnet.did("carol.test").await.expect("carol");
     let identity = identity_handle(&forge.client).expect("identity");
 
-    // The owner's handle is verified at start and answered from the cache.
+    // Linking makes the owner's DID known: its handle is verified and answered from the cache.
+    sign_in(&forge.base, "alice.test", "/", None).await;
     let shown = people_until(forge, &alice, |person| person["handle"] == "alice.test").await;
     assert_eq!(shown["status"], "active");
 
@@ -183,7 +184,7 @@ async fn people(forge: &Forge) {
         .expect("people")
         .remove(0);
     assert!(
-        bob_row.is_none_or(|row| !row.known_as.contains(&KnownAs::SignedIn)),
+        bob_row.is_none_or(|row| !row.known_as.contains(&KnownAs::Linked)),
         "resolving does not make a DID known"
     );
 
@@ -339,7 +340,10 @@ async fn me(base: &str, bearer: &str) -> (u16, Value) {
 async fn cli_hand_off(forge: &Forge) {
     let base = &forge.base;
     let state = URL_SAFE_NO_PAD.encode([3_u8; 32]);
-    let alice = sign_in(base, "alice2.test", "/", None).await.session();
+    // Alice's account linked her DID before her handle changed.
+    let alice = common::sign_in_oidc(base, "alice", "/", None)
+        .await
+        .session();
 
     // Approve and exchange: the CLI session acts as the person, with no Origin needed.
     let (verifier, challenge) = pkce();
@@ -362,7 +366,12 @@ async fn cli_hand_off(forge: &Forge) {
     assert!(secret.starts_with("tartan_cli_"));
     let (status, who) = me(base, &secret).await;
     assert_eq!(status, 200);
-    assert_eq!(who["did"], forge.identity.owner);
+    assert_eq!(who["did"], forge.identity.owner_did);
+    assert!(
+        who["account"]
+            .as_str()
+            .is_some_and(|account| account.starts_with("acct_"))
+    );
     assert_eq!(who["kind"], "cli");
     assert_eq!(who["rights"], json!(["read", "write", "admin"]));
 

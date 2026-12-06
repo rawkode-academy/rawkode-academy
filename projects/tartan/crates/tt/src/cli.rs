@@ -310,24 +310,26 @@ pub struct AdminTokenArgs {
 pub enum AdminTokenCommand {
     /// Create a token for an owner; its secret is printed once.
     Create {
-        /// The owner's DID.
+        /// The owner, as listed in `owners`: `<provider>:sub:<subject>`,
+        /// `<provider>:email:<address>` or a DID. A `sub` or DID reference no account holds
+        /// yet gets a new account.
         #[arg(long)]
-        did: String,
+        owner: String,
         /// The token.
         #[command(flatten)]
         token: TokenCreateArgs,
     },
     /// List an owner's tokens.
     List {
-        /// The owner's DID.
+        /// The owner, as listed in `owners`.
         #[arg(long)]
-        did: String,
+        owner: String,
     },
     /// Revoke an owner's token.
     Revoke {
-        /// The owner's DID.
+        /// The owner, as listed in `owners`.
         #[arg(long)]
-        did: String,
+        owner: String,
         /// The token's id.
         id: String,
     },

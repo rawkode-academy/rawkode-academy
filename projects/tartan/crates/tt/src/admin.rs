@@ -86,9 +86,9 @@ pub async fn call<M: IdentityAction>(message: &M) -> Result<M::Output> {
 
 fn refusal(error: TokenRefusal) -> anyhow::Error {
     match error {
-        TokenRefusal::NotOwner { did } => anyhow!(
-            "{did} is not one of this forge's owners; the identity actor refused it and created \
-             nothing"
+        TokenRefusal::NotOwner { owner } => anyhow!(
+            "{owner} is not one of this forge's owners; the identity actor refused it and \
+             created nothing"
         ),
         other => anyhow!("{other}"),
     }
@@ -115,20 +115,20 @@ fn token_request(create: &TokenCreateArgs) -> Result<TokenRequest> {
 
 async fn token_command(command: AdminTokenCommand) -> Result<i32> {
     match command {
-        AdminTokenCommand::Create { did, token } => {
+        AdminTokenCommand::Create { owner, token } => {
             let request = token_request(&token)?;
-            let created = call(&AdminCreateToken { did, request })
+            let created = call(&AdminCreateToken { owner, request })
                 .await?
                 .map_err(refusal)?;
             print_token(&serde_json::to_value(created).context("encoding the token")?);
         }
-        AdminTokenCommand::List { did } => {
-            let tokens = call(&AdminListTokens { did }).await?.map_err(refusal)?;
+        AdminTokenCommand::List { owner } => {
+            let tokens = call(&AdminListTokens { owner }).await?.map_err(refusal)?;
             print_tokens(&serde_json::to_value(tokens).context("encoding the tokens")?);
         }
-        AdminTokenCommand::Revoke { did, id } => {
+        AdminTokenCommand::Revoke { owner, id } => {
             call(&AdminRevokeToken {
-                did,
+                owner,
                 id: id.clone(),
             })
             .await?

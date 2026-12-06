@@ -2,7 +2,7 @@ import { mount } from "@vue/test-utils";
 import { expect, test } from "vitest";
 import { defineComponent, h } from "vue";
 import { setAccount } from "../../lib/account.ts";
-import { SAMPLE_PEOPLE, sampleOwner, sampleState } from "../../lib/sandbox.ts";
+import { SAMPLE_ACCOUNTS, SAMPLE_PEOPLE, sampleOwner, sampleState } from "../../lib/sandbox.ts";
 import { gateway, settle } from "../../test-utils.ts";
 import AuthorDisplay from "../AuthorDisplay.vue";
 import PersonDisplay from "../PersonDisplay.vue";
@@ -58,14 +58,14 @@ test("an agent shows as the person it acts for", async () => {
 	expect(wrapper.text()).toBe("@alice.test (agent)");
 });
 
-test("a handle typed into a person input becomes its DID", async () => {
+test("a handle typed into a person input becomes the account that linked it", async () => {
 	gateway(sampleState());
 	setAccount(sampleOwner());
 	const wrapper = mount(PersonInput, { props: { modelValue: null, suggestions: [SAMPLE_PEOPLE.alice] } });
 	await wrapper.find("input").setValue("@Bob.test");
 	await wrapper.find("input").trigger("keydown", { key: "Enter" });
 	await settle();
-	expect(wrapper.emitted("update:modelValue")).toEqual([[SAMPLE_PEOPLE.bob]]);
+	expect(wrapper.emitted("update:modelValue")).toEqual([[SAMPLE_ACCOUNTS.bob]]);
 	await wrapper.find("input").setValue("nobody.test");
 	await wrapper.find("input").trigger("keydown", { key: "Enter" });
 	await settle();

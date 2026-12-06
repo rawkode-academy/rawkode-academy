@@ -41,10 +41,25 @@ export const SAMPLE_PEOPLE = {
 	carol: "did:plc:carolcarolcarolcarolcaro",
 } as const;
 
+/** The sample people's forge accounts, by handle. */
+export const SAMPLE_ACCOUNTS = {
+	alice: "acct_01jdzx3v6q8k9m2n4p5r7sa1ce",
+	bob: "acct_01jdzx3v6q8k9m2n4p5r7sb0bb",
+	carol: "acct_01jdzx3v6q8k9m2n4p5r7scar0",
+} as const;
+
+const sampleIdentities = (user: keyof typeof SAMPLE_PEOPLE): SignedInMe["identities"] => [
+	{ kind: "oidc", provider: "devnet", subject: user, email: `${user}@devnet.test`, linked_at: 0 },
+	{ kind: "atproto", did: SAMPLE_PEOPLE[user], handle: `${user}.test`, status: "active", linked_at: 0 },
+];
+
 /** The sandbox's owner, signed in with a browser session. */
 export const sampleOwner = (): SignedInMe => ({
+	account: SAMPLE_ACCOUNTS.alice,
+	name: "Alice",
 	did: SAMPLE_PEOPLE.alice,
 	handle: "alice.test",
+	identities: sampleIdentities("alice"),
 	owner: true,
 	kind: "browser",
 	rights: ["read", "write", "admin"],
@@ -53,8 +68,11 @@ export const sampleOwner = (): SignedInMe => ({
 
 /** A signed-in person the forge's `readers` admits: read only. */
 export const sampleReader = (): SignedInMe => ({
+	account: SAMPLE_ACCOUNTS.bob,
+	name: "Bob",
 	did: SAMPLE_PEOPLE.bob,
 	handle: "bob.test",
+	identities: sampleIdentities("bob"),
 	owner: false,
 	kind: "browser",
 	rights: ["read"],
@@ -440,6 +458,18 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 
 	const account = (method: string, path: string, url: URL, body: Input): Response | null => {
 		if (path === "/-/api/me") return json(200, state.me);
+		if (path === "/-/auth/providers") {
+			return json(200, { providers: [{ id: "devnet", name: "Devnet" }], atproto_link: true });
+		}
+		if (path === "/-/api/me/identities/atproto" && method === "DELETE") {
+			const me = signedIn();
+			if (!me) throw new Refusal(401, "unauthorized");
+			if (!me.did) throw notFound("a linked ATProto identity");
+			me.did = null;
+			me.handle = null;
+			me.identities = me.identities.filter((identity) => identity.kind !== "atproto");
+			return json(204, undefined);
+		}
 		if (path === "/-/auth/logout" && method === "POST") return json(204, undefined);
 		if (path === "/-/auth/outcome") return problem(404, "no such outcome");
 		if (path === "/-/auth/cli/approve" && method === "POST") {
@@ -462,12 +492,12 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 			const me = signedIn();
 			if (!me) throw new Refusal(401, "unauthorized");
 			if (me.rights.length === 0) throw new Refusal(403, "this forge is private");
-			if (method === "GET") return json(200, state.tokens.filter((t) => t.did === me.did));
+			if (method === "GET") return json(200, state.tokens.filter((t) => t.account === me.account));
 			const scopes = body.scopes as Right[];
 			const now = Date.now();
 			const token: TokenInfo = {
 				id: newId("tok"),
-				did: me.did,
+				account: me.account,
 				name: String(body.name ?? ""),
 				scopes,
 				repos: (body.repos as string[] | null) ?? null,
@@ -488,20 +518,33 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 			const found = state.tokens.find((t) => t.id === decodeURIComponent(token[1]!));
 			if (!found) throw notFound("token");
 			found.revoked_at = Date.now();
-			found.revoked_by = signedIn()?.did ?? null;
+			found.revoked_by = signedIn()?.account ?? null;
 			return json(204, undefined);
 		}
 		if (path === "/-/api/people" && method === "GET") {
 			needs("read");
 			const answer: Record<string, PersonInfo | null> = {};
 			for (const did of url.searchParams.getAll("did")) answer[did] = state.people.get(did) ?? null;
+			for (const id of url.searchParams.getAll("account")) {
+				const user = (Object.keys(SAMPLE_ACCOUNTS) as (keyof typeof SAMPLE_ACCOUNTS)[]).find(
+					(name) => SAMPLE_ACCOUNTS[name] === id,
+				);
+				answer[id] = user
+					? { name: user[0]!.toUpperCase() + user.slice(1), did: SAMPLE_PEOPLE[user], handle: `${user}.test` }
+					: null;
+			}
 			return json(200, answer);
 		}
 		if (path === "/-/api/people/resolve" && method === "POST") {
 			needs("read");
 			const handle = String(body.handle ?? "").trim().replace(/^@/, "").toLowerCase();
 			for (const [did, person] of state.people) {
-				if (person.handle === handle) return json(200, { did, handle });
+				if (person.handle === handle) {
+					const user = (Object.keys(SAMPLE_PEOPLE) as (keyof typeof SAMPLE_PEOPLE)[]).find(
+						(name) => SAMPLE_PEOPLE[name] === did,
+					);
+					return json(200, { did, handle, account: user ? SAMPLE_ACCOUNTS[user] : null });
+				}
 			}
 			throw notFound(`handle ${handle}`);
 		}
@@ -607,7 +650,7 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 		if (call !== "tools" || name === undefined) {
 			throw new Refusal(404, `${call ?? ""} of extension ${extension} not found`);
 		}
-		if (extension === "issues.tartan.rawkode.academy") return json(200, issuesTool(repoEntry, name, body, me.did));
+		if (extension === "issues.tartan.rawkode.academy") return json(200, issuesTool(repoEntry, name, body, me.account));
 		if (extension === "kanban.tartan.rawkode.academy") return json(200, kanbanTool(repoEntry, name, body));
 		throw notFound(`tool ${name} of extension ${extension}`);
 	};

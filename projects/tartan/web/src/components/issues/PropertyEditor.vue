@@ -24,7 +24,7 @@ const props = defineProps<{
 	def: PropertyDef;
 	modelValue: PropertyValue | undefined;
 	error?: string | null;
-	/** DIDs the person field suggests, such as the viewer and the issue's author. */
+	/** People the person field suggests, such as the viewer and the issue's author. */
 	people?: string[];
 }>();
 const emit = defineEmits<{ "update:modelValue": [value: PropertyValue] }>();
@@ -90,7 +90,7 @@ const hint = computed(() => {
 		case "money":
 			return `In ${currency.value}; stored in minor units`;
 		case "person":
-			return "A handle or DID; stored as the DID";
+			return "A handle, DID or account id; stored as their account when they have one";
 		case "shorttext":
 			return d.maxLength ? `Up to ${d.maxLength} characters` : undefined;
 		default:

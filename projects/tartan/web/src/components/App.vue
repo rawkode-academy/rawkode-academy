@@ -9,7 +9,7 @@ import { computed } from "vue";
 import { RouterLink, RouterView, useRoute, useRouter } from "vue-router";
 import { css } from "styled-system/css";
 import { badge, button, card } from "styled-system/recipes";
-import { account, isPrivate, isReadOnly, signedIn } from "../lib/account.ts";
+import { account, describeMe, isPrivate, isReadOnly, signedIn } from "../lib/account.ts";
 import { READ_ONLY_MESSAGE } from "../lib/api.ts";
 import { loadAccount, signOut } from "../lib/client.ts";
 import { settings, type ThemePreference } from "../lib/settings.ts";
@@ -193,7 +193,7 @@ const cardStyles = card();
 				<p :class="styles.privateTitle">This forge is private; ask an owner for access.</p>
 				<p>
 					You are signed in as
-					<strong>{{ signedIn?.handle ? `@${signedIn.handle}` : signedIn?.did }}</strong>.
+					<strong>{{ signedIn ? describeMe(signedIn) : "" }}</strong>.
 				</p>
 				<button type="button" :class="button()" @click="leave">
 					<Icon name="logout" :size="14" /> Sign out
