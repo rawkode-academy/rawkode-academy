@@ -5,9 +5,11 @@
 //! - at most [`MAX_NODES`] nodes, [`MAX_BYTES`] bytes and [`MAX_DEPTH`] levels of nodes;
 //! - only the schema's node types, so no HTML: there is no node for it, and keys that would
 //!   carry it (`html`, `innerHTML`, `dangerouslySetInnerHTML`) are refused anywhere;
-//! - links (`href`, `navigate`, `rowHref`) are http(s) URLs, forge paths or relative paths;
+//! - links (`href`, `rowHref`) are http(s) URLs, forge paths or relative paths, and an action
+//!   result's `navigate` a forge path or a relative path;
 //!   `javascript:`, `data:` and every other scheme are refused;
-//! - tones are the frozen six;
+//! - tones are the frozen six, also as the values of a `tones` map; icons (`icon`, the values
+//!   of an `icons` map) are names of the web's icon set, `[a-z0-9-]{1,32}`;
 //! - intents (`action`, `onMove`, `onChange`, `onSave`) name actions the manifest declares,
 //!   and `query` nodes name the extension's own read tools;
 //! - an action result's `invalidate` names the extension's pages and slot contributions.
@@ -71,6 +73,7 @@ pub const NODE_TYPES: &[&str] = &[
     "query",
     "timeline",
     "filterBar",
+    "nav",
 ];
 
 /// The tones, frozen.
@@ -139,8 +142,11 @@ pub fn check_action_result(
     }
     if let Some(navigate) = map.get("navigate") {
         let path = navigate.as_str().unwrap_or_default();
-        if !path.starts_with('/') || !safe_link(path) {
-            return Err(format!("navigate {navigate} is not a forge path"));
+        let lower = path.to_ascii_lowercase();
+        if !safe_link(path) || lower.starts_with("http://") || lower.starts_with("https://") {
+            return Err(format!(
+                "navigate {navigate} is not a forge path or a relative path"
+            ));
         }
     }
     if let Some(invalidate) = map.get("invalidate") {
@@ -322,6 +328,29 @@ impl Walker<'_> {
                     return Err(format!("tone {value} is not one of {TONES:?}"));
                 }
             }
+            "tones" => {
+                let ok = value.as_object().is_some_and(|tones| {
+                    tones
+                        .values()
+                        .all(|tone| tone.as_str().is_some_and(|tone| TONES.contains(&tone)))
+                });
+                if !ok {
+                    return Err(format!("tones {value} maps values to {TONES:?}"));
+                }
+            }
+            "icon" => {
+                if !value.as_str().is_some_and(icon_name) {
+                    return Err(format!("icon {value} is not an icon name"));
+                }
+            }
+            "icons" => {
+                let ok = value
+                    .as_object()
+                    .is_some_and(|icons| icons.values().all(|i| i.as_str().is_some_and(icon_name)));
+                if !ok {
+                    return Err(format!("icons {value} maps values to icon names"));
+                }
+            }
             _ if INTENT_KEYS.contains(&key) && value.is_object() => {
                 let id = value.get("id").and_then(Value::as_str).unwrap_or_default();
                 if let Some(contributes) = self.contributes
@@ -336,6 +365,15 @@ impl Walker<'_> {
         }
         Ok(())
     }
+}
+
+/// Whether `name` names an icon of the web's set, as manifests name them.
+fn icon_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// Whether `did` is a `did:web` DID of `localhost` or a name under it, with or without a port.
@@ -511,6 +549,17 @@ mod tests {
             "onMove": {"id": "move", "payload": {"board": "b"}}});
         let query = json!({"t": "query", "tool": "list", "items": "issues", "rowHref": "issues/{number}",
             "columns": [{"key": "title", "title": "Title"}]});
+        let list = json!({"t": "query", "tool": "list", "items": "issues", "layout": "list",
+            "columns": [{"key": "state", "title": "State", "kind": "icon",
+                         "tones": {"open": "success", "closed": "muted"},
+                         "icons": {"open": "issue-opened", "closed": "issue-closed"}},
+                        {"key": "properties", "title": "P", "kind": "chips", "defs": "properties"}]});
+        let nav = json!({"t": "nav", "label": "Boards", "items": [
+            {"text": "Triage", "href": "triage", "icon": "project", "current": true},
+            {"text": "Gateway", "href": "gateway", "note": "crates/gateway"}]});
+        let bar = json!({"t": "filterBar", "refresh": true,
+            "filters": [{"name": "state", "kind": "select", "options": [{"value": "open", "count": 3}]}],
+            "end": [{"t": "link", "text": "New", "href": "new", "icon": "plus", "variant": "primary"}]});
         let links = json!({"t": "row", "children": [
             {"t": "link", "text": "a", "href": "/acme/web"},
             {"t": "link", "text": "b", "href": "https://example.com/x?y#z"},
@@ -518,7 +567,7 @@ mod tests {
         ]});
         assert_eq!(
             check(doc(
-                json!({"t": "stack", "children": [board, query, links]})
+                json!({"t": "stack", "children": [board, query, list, nav, bar, links]})
             )),
             Ok(())
         );
@@ -571,6 +620,13 @@ mod tests {
             .is_err()
         );
         assert!(check(doc(json!({"t": "badge", "text": "x", "tone": "red"}))).is_err());
+        let bad_nav = json!({"t": "nav", "items": [{"text": "x", "href": "javascript:x"}]});
+        assert!(check(doc(bad_nav)).is_err(), "a nav link is a link");
+        let bad_tones = json!({"t": "query", "tool": "list", "items": "x",
+            "columns": [{"key": "a", "title": "A", "tones": {"open": "red"}}]});
+        assert!(check(doc(bad_tones)).is_err(), "tones are the six");
+        let bad_icon = json!({"t": "link", "text": "x", "href": "x", "icon": "<svg>"});
+        assert!(check(doc(bad_icon)).is_err(), "icons are names");
         assert!(
             check(json!({"v": 1, "root": {"t": "text", "text": "x"}})).is_err(),
             "v1"
@@ -592,6 +648,11 @@ mod tests {
             "invalidate": ["board", "boards"], "navigate": "/acme/web/-/x/boards"});
         assert_eq!(
             check_action_result(&mut ok, Mode::Production, &contributes()),
+            Ok(())
+        );
+        let mut relative = json!({"v": 2, "navigate": "42"});
+        assert_eq!(
+            check_action_result(&mut relative, Mode::Production, &contributes()),
             Ok(())
         );
         for bad in [
