@@ -25,6 +25,12 @@
 				"render": "issues"
 			},
 			{
+				"id": "new",
+				"route": "new",
+				"title": "New issue",
+				"render": "new"
+			},
+			{
 				"id": "issue",
 				"route": ":number",
 				"title": "Issue",
@@ -45,6 +51,12 @@
 				"id": "issue-page",
 				"page": "issue",
 				"right": "read"
+			},
+			{
+				"slot": "repo.page",
+				"id": "new-issue-page",
+				"page": "new",
+				"right": "write"
 			}
 		],
 		"actions": [
@@ -123,7 +135,7 @@
 		"tools": [
 			{
 				"name": "list",
-				"description": "List the repository's issues, newest first, without their bodies; with project, only that project's.",
+				"description": "List the repository's issues, newest first, without their bodies; with project, only that project's; with q, only those whose title contains it or whose number it is.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -149,6 +161,11 @@
 							"minLength": 1,
 							"maxLength": 512,
 							"description": "Only this project's issues: a root path (crates/lsp), as the kernel passes it"
+						},
+						"q": {
+							"type": "string",
+							"maxLength": 200,
+							"description": "Only issues whose title contains this (ignoring case), or the issue of this number (12 or #12)"
 						},
 						"before": {
 							"type": "integer",
