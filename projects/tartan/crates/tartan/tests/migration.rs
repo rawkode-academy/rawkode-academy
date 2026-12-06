@@ -18,9 +18,27 @@ use tartan_forge::{
     subscriber_handle,
 };
 
-const ORG_ID: &str = "01legacyorgacme0000000000a";
-const PENDING_ORG_ID: &str = "01legacyorgbeta0000000000b";
-const REPO_ID: &str = "01legacyrepoapi00000000000";
+/// The seeded actors' ids. Actor keys outlive a run on a shared engine, so each run seeds new
+/// ones, as an org-based forge would have generated.
+struct Ids {
+    org: String,
+    pending_org: String,
+    repo: String,
+}
+
+impl Ids {
+    fn new() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after 1970")
+            .as_nanos();
+        Self {
+            org: format!("legacy-org-{nanos}"),
+            pending_org: format!("legacy-pending-{nanos}"),
+            repo: format!("legacy-repo-{nanos}"),
+        }
+    }
+}
 
 fn seed(statements: &[&str]) -> LegacySeed {
     LegacySeed {
@@ -36,32 +54,37 @@ fn event_row(seq: u64, kind: &str, data: &Value) -> String {
 
 /// Seeds what an org-based forge held: the org `acme` with its repository `api` (two events,
 /// both delivered to the subscriber `audit`), a pending org `beta`, and a placement `org/acme`.
-async fn seed_org_based_forge(forge: &Forge) {
+async fn seed_org_based_forge(forge: &Forge, ids: &Ids) {
+    let (org_id, pending_org_id, repo_id) = (
+        ids.org.as_str(),
+        ids.pending_org.as_str(),
+        ids.repo.as_str(),
+    );
     let client = &forge.client;
     forge_handle(client)
         .expect("forge")
         .send(seed(&[
             "CREATE TABLE orgs (slug TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, pool TEXT, ready INTEGER NOT NULL DEFAULT 0)",
-            &format!("INSERT INTO orgs (slug, id, pool, ready) VALUES ('acme', '{ORG_ID}', NULL, 1)"),
-            &format!("INSERT INTO orgs (slug, id, pool, ready) VALUES ('beta', '{PENDING_ORG_ID}', NULL, 0)"),
+            &format!("INSERT INTO orgs (slug, id, pool, ready) VALUES ('acme', '{org_id}', NULL, 1)"),
+            &format!("INSERT INTO orgs (slug, id, pool, ready) VALUES ('beta', '{pending_org_id}', NULL, 0)"),
             "INSERT INTO placements (target, pool) VALUES ('org/acme', 'legacy-pool')",
         ]))
         .await
         .expect("seed the forge");
 
-    let org_ready = event_row(1, "org.ready", &json!({"org_id": ORG_ID, "slug": "acme"}));
+    let org_ready = event_row(1, "org.ready", &json!({"org_id": org_id, "slug": "acme"}));
     let repo_created = event_row(
         2,
         "repo.created",
-        &json!({"repo_id": REPO_ID, "org_id": ORG_ID, "org_slug": "acme", "slug": "api"}),
+        &json!({"repo_id": repo_id, "org_id": org_id, "org_slug": "acme", "slug": "api"}),
     );
-    group_handle(client, ORG_ID, None)
+    group_handle(client, org_id, None)
         .expect("org")
         .send(seed(&[
             "CREATE TABLE org (id TEXT PRIMARY KEY, slug TEXT NOT NULL)",
             "CREATE TABLE repos (slug TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, pool TEXT, ready INTEGER NOT NULL DEFAULT 0)",
-            &format!("INSERT INTO org (id, slug) VALUES ('{ORG_ID}', 'acme')"),
-            &format!("INSERT INTO repos (slug, id, pool, ready) VALUES ('api', '{REPO_ID}', NULL, 1)"),
+            &format!("INSERT INTO org (id, slug) VALUES ('{org_id}', 'acme')"),
+            &format!("INSERT INTO repos (slug, id, pool, ready) VALUES ('api', '{repo_id}', NULL, 1)"),
             &org_ready,
             &repo_created,
             "INSERT INTO _tartan_deliveries (subscriber, seq) VALUES ('audit', 2)",
@@ -69,11 +92,11 @@ async fn seed_org_based_forge(forge: &Forge) {
         .await
         .expect("seed the org");
 
-    repo_handle(client, REPO_ID, None)
+    repo_handle(client, repo_id, None)
         .expect("repo")
         .send(seed(&[
             "CREATE TABLE repo (id TEXT PRIMARY KEY, org_id TEXT NOT NULL, org_slug TEXT NOT NULL, slug TEXT NOT NULL)",
-            &format!("INSERT INTO repo (id, org_id, org_slug, slug) VALUES ('{REPO_ID}', '{ORG_ID}', 'acme', 'api')"),
+            &format!("INSERT INTO repo (id, org_id, org_slug, slug) VALUES ('{repo_id}', '{org_id}', 'acme', 'api')"),
         ]))
         .await
         .expect("seed the repository");
@@ -82,7 +105,7 @@ async fn seed_org_based_forge(forge: &Forge) {
     subscriber_handle(client, "audit")
         .expect("subscriber")
         .send(seed(&[&format!(
-            "INSERT INTO cursors (source, seq) VALUES ('org:{ORG_ID}', 2)"
+            "INSERT INTO cursors (source, seq) VALUES ('org:{org_id}', 2)"
         )]))
         .await
         .expect("seed the subscriber");
@@ -117,14 +140,19 @@ async fn received(forge: &Forge) -> Vec<Value> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs a Rivet engine; run scripts/e2e.sh"]
 async fn an_org_based_forge_becomes_a_tree() {
     let forge = Forge::start("migration").await;
     let (status, _) = forge
         .put("/-/api/subscribers/audit", json!({"pattern": ">"}))
         .await;
     assert_eq!(status, 204);
-    seed_org_based_forge(&forge).await;
+    let ids = Ids::new();
+    seed_org_based_forge(&forge, &ids).await;
+    let (org_id, pending_org_id, repo_id) = (
+        ids.org.as_str(),
+        ids.pending_org.as_str(),
+        ids.repo.as_str(),
+    );
     assert!(pending(&forge).await);
 
     // Stopped between adopting the groups and dropping `orgs`, as a crash would stop it.
@@ -166,13 +194,13 @@ async fn an_org_based_forge_becomes_a_tree() {
     assert_eq!(orgs, json!([{"slug": "acme"}, {"slug": "beta"}]));
     let (status, acme) = forge.get("/-/api/orgs/acme").await;
     assert_eq!(status, 200, "{acme}");
-    assert_eq!(acme["id"], ORG_ID);
+    assert_eq!(acme["id"], org_id);
     let (status, beta) = forge.get("/-/api/orgs/beta").await;
     assert_eq!(status, 200, "{beta}");
-    assert_eq!(beta["id"], PENDING_ORG_ID);
+    assert_eq!(beta["id"], pending_org_id);
     let (status, repo) = forge.get("/-/api/orgs/acme/repos/api").await;
     assert_eq!(status, 200, "{repo}");
-    assert_eq!(repo["id"], REPO_ID);
+    assert_eq!(repo["id"], repo_id);
     assert_eq!(repo["path"], "acme/api");
     assert_eq!(repo["git_location"], "acme/api");
     assert_eq!(repo["clone_url"], format!("{}/acme/api.git", forge.base));
@@ -185,7 +213,7 @@ async fn an_org_based_forge_becomes_a_tree() {
     assert_eq!(status, 400, "org/ targets are gone");
 
     // The group's log keeps its history under its new source.
-    let history = group_handle(&forge.client, ORG_ID, None)
+    let history = group_handle(&forge.client, org_id, None)
         .expect("group")
         .send(ReadEvents {
             after: 0,
@@ -198,7 +226,7 @@ async fn an_org_based_forge_becomes_a_tree() {
     assert!(
         history
             .iter()
-            .all(|e| e.source == format!("group:{ORG_ID}"))
+            .all(|e| e.source == format!("group:{org_id}"))
     );
 
     // Pushes reach the repository's log.
@@ -210,7 +238,7 @@ async fn an_org_based_forge_becomes_a_tree() {
         &"b".repeat(40)
     )]);
     assert_eq!(forge.hook(&push).await, 204);
-    let log = repo_handle(&forge.client, REPO_ID, None)
+    let log = repo_handle(&forge.client, repo_id, None)
         .expect("repo")
         .send(ReadEvents {
             after: 0,
@@ -221,7 +249,7 @@ async fn an_org_based_forge_becomes_a_tree() {
     assert!(log.iter().any(|e| e.kind == "push.accepted"), "{log:#?}");
 
     // The subscriber gets the group's next event, and nothing it had already stored.
-    let group_source = format!("group:{ORG_ID}");
+    let group_source = format!("group:{org_id}");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let events = loop {
         let events = received(&forge).await;
@@ -253,7 +281,7 @@ async fn an_org_based_forge_becomes_a_tree() {
     assert!(
         events
             .iter()
-            .any(|e| e["type"] == "group.created" && e["data"]["group_id"] == PENDING_ORG_ID),
+            .any(|e| e["type"] == "group.created" && e["data"]["group_id"] == pending_org_id),
         "{events:#?}"
     );
 }
