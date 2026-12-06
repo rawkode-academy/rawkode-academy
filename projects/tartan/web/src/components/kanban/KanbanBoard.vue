@@ -245,6 +245,8 @@ const styles = {
 									:key="card.id"
 									:card="card"
 									:columns="props.board.columns"
+									:defs="props.board.defs ?? []"
+									:chip-limit="props.board.chipLimit ?? 4"
 									:column="column.id"
 									:pending="props.pending.has(card.id)"
 									:dragging="dragged?.id === card.id"

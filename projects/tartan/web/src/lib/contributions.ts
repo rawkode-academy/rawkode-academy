@@ -192,6 +192,26 @@ export const pageEntity = (
 	return { kind, id: values[0]! };
 };
 
+/**
+ * Where the entity `kind`/`id` is shown, by the same convention as [`pageEntity`]: the page,
+ * of whichever extension, whose id is the kind and whose route is one parameter (Issues'
+ * `issue` page at `:number` shows issue 7). Null when no installed extension shows that kind.
+ */
+export const entityPath = (
+	all: Contributions | undefined,
+	org: string,
+	repo: string,
+	kind: string,
+	id: string,
+): string | null => {
+	const page = (all?.contributions ?? []).find((c) => {
+		const route = c.page?.route.split("/").filter(Boolean) ?? [];
+		return c.page?.id === kind && route.length === 1 && route[0]!.startsWith(":") && !route[0]!.endsWith("?");
+	});
+	if (!page) return null;
+	return `${basePath(all, org, repo, page.extension)}/${encodeURIComponent(id)}`;
+};
+
 /** Names the web's own repository routes use, which an alias may not take. */
 export const RESERVED_ALIASES = new Set(["-", "commit", "commits", "tree", "blob", "settings"]);
 

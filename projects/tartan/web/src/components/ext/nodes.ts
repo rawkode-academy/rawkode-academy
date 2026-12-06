@@ -8,12 +8,13 @@
 import { type Component, type PropType, defineComponent, h, type VNode } from "vue";
 import { RouterLink } from "vue-router";
 import { css, cx } from "styled-system/css";
-import { badge, card } from "styled-system/recipes";
+import { badge, button, card, chip } from "styled-system/recipes";
 import MarkdownView from "../issues/MarkdownView.vue";
 import PersonDisplay from "../PersonDisplay.vue";
 import CodeBlock from "../ui/CodeBlock.vue";
 import EmptyState from "../ui/EmptyState.vue";
 import Icon from "../ui/Icon.vue";
+import { iconFor } from "../../lib/icons.ts";
 import { useUiContext } from "../../lib/ui-context.ts";
 import {
 	type Cell,
@@ -101,6 +102,7 @@ const rowAlign = {
 	center: css({ justifyContent: "center" }),
 	end: css({ justifyContent: "flex-end" }),
 	between: css({ justifyContent: "space-between" }),
+	baseline: css({ alignItems: "baseline" }),
 };
 
 const styles = {
@@ -118,6 +120,21 @@ const styles = {
 	h2: css({ fontSize: "2xl", fontWeight: "semibold", letterSpacing: "-0.02em", textWrap: "balance" }),
 	h3: css({ fontSize: "lg", fontWeight: "semibold" }),
 	h4: css({ fontSize: "md", fontWeight: "semibold", color: "fg.muted" }),
+	headingRow: css({ display: "flex", alignItems: "baseline", gap: "2", flexWrap: "wrap", minW: 0 }),
+	subtitle: css({ color: "fg.muted", fontSize: "md", fontWeight: "normal", letterSpacing: "normal" }),
+	nav: css({ display: "flex", gap: "1.5", flexWrap: "wrap" }),
+	navNote: css({ fontFamily: "mono", fontSize: "xs", color: "fg.subtle" }),
+	plainLink: css({
+		display: "inline-flex",
+		alignItems: "center",
+		gap: "1.5",
+		color: "fg.muted",
+		fontSize: "md",
+		w: "fit-content",
+		_hover: { color: "accent.fg" },
+		focusRing: "outside",
+		borderRadius: "sm",
+	}),
 	text: css({ textWrap: "pretty", wordBreak: "break-word" }),
 	mono: css({ fontFamily: "mono", fontSize: "sm" }),
 	label: css({ fontSize: "sm", fontWeight: "medium", color: "fg.muted" }),
@@ -213,25 +230,65 @@ const alertTone: Record<Tone, string> = {
 	danger: css({ bg: "danger.subtle", borderColor: "danger.border", "& > svg": { color: "danger.fg" } }),
 };
 
-/** An id for a section's heading, so `#new-issue` can point at it. */
+/** An id for a section's heading, so a link (`#new-issue`) can point at it. */
 export const anchorOf = (title: string): string =>
 	title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
 
+/**
+ * A link: underlined text, or with `variant` a button (`primary` for the view's main action).
+ * A text link with an icon is a quiet navigation link (`← All issues`).
+ */
 const UiLink = defineComponent({
 	name: "Ui-link",
 	props: { node: { type: Object as PropType<NodeOf<"link">>, required: true } },
 	setup(props) {
 		const context = useUiContext();
 		return () => {
-			const target = context.link(props.node.href);
-			if (!target) return h("span", { title: "Not a link the forge opens" }, props.node.text);
-			if ("to" in target) return h(RouterLink, { to: target.to, class: styles.link }, () => props.node.text);
-			return h(
-				"a",
-				{ href: target.href, class: styles.link, target: "_blank", rel: "noopener noreferrer" },
-				[props.node.text, " ", h(Icon, { name: "external", size: 12 })],
-			);
+			const n = props.node;
+			const target = context.link(n.href);
+			if (!target) return h("span", { title: "Not a link the forge opens" }, n.text);
+			const variant = n.variant ?? "text";
+			const look =
+				variant === "primary"
+					? button({ variant: "solid" })
+					: variant === "button"
+					? button()
+					: n.icon
+					? styles.plainLink
+					: styles.link;
+			const content = () => [n.icon ? h(Icon, { name: iconFor(n.icon), size: variant === "text" ? 14 : 16 }) : null, " ", n.text];
+			if ("to" in target) return h(RouterLink, { to: target.to, class: look }, content);
+			return h("a", { href: target.href, class: look, target: "_blank", rel: "noopener noreferrer" }, [
+				...content(),
+				" ",
+				h(Icon, { name: "external", size: 12 }),
+			]);
 		};
+	},
+});
+
+/** Links between the extension's views, as pills; the current one is marked. */
+const UiNav = defineComponent({
+	name: "Ui-nav",
+	props: { node: { type: Object as PropType<NodeOf<"nav">>, required: true } },
+	setup(props) {
+		const context = useUiContext();
+		return () =>
+			h("nav", { class: styles.nav, "aria-label": props.node.label ?? "Views" }, props.node.items.map((item) => {
+				const target = context.link(item.href);
+				const content = () => [
+					h(Icon, { name: iconFor(item.icon ?? "link"), size: 14 }),
+					" ",
+					item.text,
+					item.note ? h("span", { class: styles.navNote }, item.note) : null,
+				];
+				const look = chip({ interactive: true, size: "md" });
+				if (!target) return h("span", { class: look }, content());
+				if ("to" in target) {
+					return h(RouterLink, { to: target.to, class: look, "aria-current": item.current ? "page" : undefined }, content);
+				}
+				return h("a", { href: target.href, class: look, target: "_blank", rel: "noopener noreferrer" }, content());
+			}));
 	},
 });
 
@@ -262,7 +319,9 @@ export const renderers = (): Record<NodeType, Component> => (table ??= {
 	divider: node("divider", () => h("hr", { class: styles.divider })),
 	heading: node("heading", (n) => {
 		const level = n.level === 3 || n.level === 4 ? n.level : 2;
-		return h(`h${level}`, { class: styles[`h${level}`] }, n.text);
+		const heading = h(`h${level}`, { class: styles[`h${level}`] }, n.text);
+		if (!n.subtitle) return heading;
+		return h("div", { class: styles.headingRow }, [heading, h("span", { class: styles.subtitle }, n.subtitle)]);
 	}),
 	text: node("text", (n) =>
 		h("p", { class: cx(styles.text, n.mono && styles.mono, n.tone && isTone(n.tone) && toneText[n.tone]) }, n.text)),
@@ -305,4 +364,5 @@ export const renderers = (): Record<NodeType, Component> => (table ??= {
 	query: UiQuery,
 	timeline: UiTimeline,
 	filterBar: UiFilterBar,
+	nav: UiNav,
 });

@@ -1,17 +1,22 @@
 <script setup lang="ts">
 /**
  * A card of a `board` node. It can be dragged to another column, or moved from the keyboard
- * with its column picker; a read-only card does neither. Its title links where the card's
- * `href` says; its badges show their tone, or a label hue from their text when they have none.
+ * with its column picker; a read-only card does neither. Its reference (`#12`) and badges head
+ * it; its title links where the card's `href` says, or to the page showing its `entity`; its
+ * properties show as chips typed and coloured by the board's definitions; its badges show their
+ * tone, or a label hue from their text when they have none.
  */
 import { computed } from "vue";
 import { RouterLink } from "vue-router";
 import { css } from "styled-system/css";
 import { chip } from "styled-system/recipes";
 import { hueOf } from "../../lib/hue.ts";
+import { iconFor } from "../../lib/icons.ts";
 import { type BoardCard, type BoardColumn, isTone } from "../../lib/tartan-ui.ts";
+import type { PropertyDef } from "../../lib/types.ts";
 import { useUiContext } from "../../lib/ui-context.ts";
-import { toneBadge, UiCell } from "../ext/nodes.ts";
+import { toneBadge, toneText, UiCell } from "../ext/nodes.ts";
+import PropertyChips from "../ext/PropertyChips.vue";
 import Icon from "../ui/Icon.vue";
 
 const props = defineProps<{
@@ -23,6 +28,9 @@ const props = defineProps<{
 	dragging: boolean;
 	/** The viewer may not move cards. */
 	readonly?: boolean;
+	/** The board's property definitions, for the card's chips. */
+	defs?: PropertyDef[];
+	chipLimit?: number;
 }>();
 const emit = defineEmits<{
 	move: [column: string];
@@ -32,7 +40,17 @@ const emit = defineEmits<{
 
 const context = useUiContext();
 const targets = computed(() => props.columns.filter((c) => c.id !== props.column));
-const link = computed(() => (props.card.href ? context.link(props.card.href) : null));
+const link = computed(() => {
+	if (props.card.href) return context.link(props.card.href);
+	const entity = props.card.entity;
+	const to = entity ? context.entityLink(entity.kind, entity.id) : null;
+	return to ? { to } : null;
+});
+const label = computed(() => (props.card.ref ? `${props.card.ref} ${props.card.title}` : props.card.title));
+/** Badges with an icon read as a state beside the reference; the rest as chips below. */
+const stateBadges = computed(() => props.card.badges?.filter((b) => b.icon) ?? []);
+const chipBadges = computed(() => props.card.badges?.filter((b) => !b.icon) ?? []);
+const hasHead = computed(() => !!props.card.ref || stateBadges.value.length > 0);
 
 const styles = {
 	card: css({
@@ -57,7 +75,10 @@ const styles = {
 		"&[aria-busy=true]": { borderStyle: "dashed", borderColor: "accent.solid" },
 		"&[data-dragging=true]": { opacity: 0.4, transform: "rotate(1deg)" },
 	}),
-	top: css({ display: "flex", alignItems: "flex-start", gap: "1.5", minW: 0 }),
+	top: css({ display: "flex", alignItems: "center", gap: "1.5", minW: 0, minH: "6" }),
+	ref: css({ fontFamily: "mono", fontSize: "sm", color: "fg.muted", fontVariantNumeric: "tabular-nums", flexShrink: 0 }),
+	state: css({ display: "inline-flex", alignItems: "center", gap: "1", fontSize: "sm" }),
+	spacer: css({ flex: 1 }),
 	chips: css({ display: "flex", flexWrap: "wrap", gap: "1" }),
 	fields: css({ display: "flex", flexWrap: "wrap", gap: "2", fontSize: "sm", color: "fg.muted" }),
 	title: css({ flex: 1, minW: 0, fontWeight: "medium", fontSize: "md", color: "fg.default", wordBreak: "break-word" }),
@@ -65,7 +86,7 @@ const styles = {
 		_hover: { color: "accent.fg", textDecoration: "underline" },
 		focusRing: "outside", borderRadius: "sm",
 	}),
-	grip: css({ color: "fg.subtle", mt: "1", flexShrink: 0 }),
+	grip: css({ color: "fg.subtle", flexShrink: 0 }),
 	move: css({
 		flexShrink: 0,
 		h: "6",
@@ -91,22 +112,24 @@ const styles = {
 		:class="['group', styles.card]"
 		:data-dragging="props.dragging"
 		:draggable="props.readonly ? 'false' : 'true'"
-		:aria-label="props.card.title"
+		:aria-label="label"
 		:aria-busy="props.pending"
 		@dragstart="emit('dragstart', $event)"
 		@dragend="emit('dragend')"
 	>
-		<div :class="styles.top">
+		<div v-if="hasHead || !props.readonly" :class="styles.top">
 			<Icon v-if="!props.readonly" name="grip" :size="12" :class="styles.grip" />
-			<div :class="styles.title">
-				<RouterLink v-if="link && 'to' in link" :to="link.to" :class="styles.link" draggable="false">{{ props.card.title }}</RouterLink>
-				<a v-else-if="link" :href="link.href" :class="styles.link" target="_blank" rel="noopener noreferrer">{{ props.card.title }}</a>
-				<span v-else>{{ props.card.title }}</span>
-			</div>
+			<span v-if="props.card.ref" :class="styles.ref">{{ props.card.ref }}</span>
+			<span
+				v-for="(b, index) in stateBadges"
+				:key="index"
+				:class="[styles.state, isTone(b.tone) ? toneText[b.tone] : undefined]"
+			><Icon :name="iconFor(b.icon)" :size="12" /> {{ b.text }}</span>
+			<span :class="styles.spacer" />
 			<select
 				v-if="!props.readonly"
 				:class="styles.move"
-				:aria-label="`Move ${props.card.title} to another column`"
+				:aria-label="`Move ${label} to another column`"
 				value=""
 				:disabled="props.pending"
 				@change="emit('move', ($event.target as HTMLSelectElement).value); ($event.target as HTMLSelectElement).value = ''"
@@ -115,13 +138,24 @@ const styles = {
 				<option v-for="c in targets" :key="c.id" :value="c.id">{{ c.title }}</option>
 			</select>
 		</div>
-		<div v-if="props.card.badges?.length" :class="styles.chips">
+		<div :class="styles.title">
+			<RouterLink v-if="link && 'to' in link" :to="link.to" :class="styles.link" draggable="false">{{ props.card.title }}</RouterLink>
+			<a v-else-if="link" :href="link.href" :class="styles.link" target="_blank" rel="noopener noreferrer">{{ props.card.title }}</a>
+			<span v-else>{{ props.card.title }}</span>
+		</div>
+		<div v-if="chipBadges.length" :class="styles.chips">
 			<span
-				v-for="(b, index) in props.card.badges"
+				v-for="(b, index) in chipBadges"
 				:key="index"
 				:class="isTone(b.tone) ? toneBadge(b.tone) : chip({ hue: hueOf(b.text) })"
 			>{{ b.text }}</span>
 		</div>
+		<PropertyChips
+			v-if="props.card.properties && props.defs?.length"
+			:defs="props.defs"
+			:values="props.card.properties"
+			:limit="props.chipLimit ?? 4"
+		/>
 		<div v-if="props.card.fields?.length" :class="styles.fields">
 			<UiCell v-for="(field, index) in props.card.fields" :key="index" :cell="field" />
 		</div>

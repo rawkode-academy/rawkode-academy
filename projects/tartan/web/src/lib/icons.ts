@@ -31,6 +31,20 @@ const KNOWN: Record<string, IconName> = {
 	"link-external": "external",
 	"git-commit": "signature",
 	verified: "signature",
+	plus: "plus",
+	check: "check",
+	x: "x",
+	alert: "alert",
+	"arrow-left": "arrow-left",
+	"chevron-right": "chevron-right",
+	"chevron-down": "chevron-down",
+	sync: "refresh",
+	refresh: "refresh",
+	"move-to-end": "move",
+	"arrow-right": "move",
+	"git-branch": "repo",
+	organization: "org",
+	copy: "copy",
 };
 
 export const iconFor = (name: string | null | undefined): IconName => (name && KNOWN[name]) || "puzzle";

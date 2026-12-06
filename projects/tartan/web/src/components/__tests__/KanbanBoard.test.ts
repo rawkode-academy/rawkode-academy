@@ -40,6 +40,30 @@ describe("drawing", () => {
 		expect(cardIn(w, "#1")).toBe("To do, P1 · urgent");
 	});
 
+	test("a card's reference, state badge, property chips and entity link", () => {
+		const w = renderDoc({
+			...node(),
+			defs: [{ name: "status", kind: "select", options: ["todo", "doing"], labels: { todo: "To do" } }],
+			cards: [
+				{
+					id: "8",
+					column: "done",
+					title: "Ship the web interface",
+					ref: "#8",
+					entity: { kind: "issue", id: "8" },
+					badges: [{ text: "closed", tone: "muted", icon: "issue-closed" }],
+					properties: { status: "todo" },
+				},
+			],
+		});
+		const card = w.find("article");
+		expect(card.attributes("aria-label")).toBe("#8 Ship the web interface");
+		expect(card.text()).toContain("#8");
+		expect(card.text()).toContain("closed");
+		expect(card.find("a").attributes("href")).toBe("/acme/api/issues/8");
+		expect(card.find("[data-hue]").text()).toBe("To do");
+	});
+
 	test("collapsing a lane hides its cells", async () => {
 		const w = renderDoc(node());
 		const before = w.findAll("article").length;

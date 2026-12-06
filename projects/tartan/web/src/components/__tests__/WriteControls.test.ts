@@ -13,12 +13,12 @@ const buttons = (wrapper: { findAll: (s: string) => { text: () => string }[] }) 
 	wrapper.findAll("button, a").map((b) => b.text().trim());
 
 describe.each([["owner", true], ["reader", false]] as const)("as %s", (who, writes) => {
-	test("the new-issue form on the issue list", async () => {
+	test("the new-issue link on the issue list", async () => {
 		viewer(who);
 		const { wrapper } = await mountAt("/acme/api/issues");
-		await settleUntil(() => wrapper.find("table").exists());
-		expect(wrapper.find("table").text()).toContain("Accept pushes over HTTP/2");
-		expect(buttons(wrapper).some((t) => t === "Open issue" || t.includes("New issue") || t === "Create")).toBe(writes);
+		await settleUntil(() => wrapper.find("ul[role=list] li").exists());
+		expect(wrapper.find("ul[role=list]").text()).toContain("Accept pushes over HTTP/2");
+		expect(buttons(wrapper).some((t) => t.includes("New issue"))).toBe(writes);
 	});
 
 	test("edits on an issue", async () => {
@@ -50,8 +50,9 @@ describe.each([["owner", true], ["reader", false]] as const)("as %s", (who, writ
 	});
 });
 
-test("issues/new goes to the list's new-issue form", async () => {
+test("issues/new is Issues' new-issue page, with its form", async () => {
 	viewer("owner");
-	const { router } = await mountAt("/acme/api/issues/new");
-	expect(router.currentRoute.value.fullPath).toBe("/acme/api/issues#new-issue");
+	const { wrapper } = await mountAt("/acme/api/issues/new");
+	await settleUntil(() => wrapper.find("form").exists());
+	expect(buttons(wrapper)).toContain("Open issue");
 });

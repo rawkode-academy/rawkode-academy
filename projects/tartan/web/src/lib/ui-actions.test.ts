@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { createMemoryHistory, createRouter } from "vue-router";
 import { ApiError } from "./api.ts";
 import { toasts } from "./toast.ts";
-import { applyResult, isForgePath, onInvalidate, runAction, running } from "./ui-actions.ts";
+import { applyResult, isForgePath, navigateTarget, onInvalidate, runAction, running } from "./ui-actions.ts";
 
 const router = () => createRouter({ history: createMemoryHistory(), routes: [{ path: "/:p(.*)*", component: { template: "<div />" } }] });
 
@@ -42,6 +42,14 @@ describe("applying a result", () => {
 		expect(isForgePath("/")).toBe(true);
 		expect(isForgePath("//host")).toBe(false);
 		expect(isForgePath("/a\\b")).toBe(false);
+	});
+
+	test("a relative navigate resolves against the extension's base page", () => {
+		expect(navigateTarget("7", "/acme/api/issues")).toBe("/acme/api/issues/7");
+		expect(navigateTarget("/acme/web", "/acme/api/issues")).toBe("/acme/web");
+		expect(navigateTarget("7", undefined)).toBeNull();
+		expect(navigateTarget("https://evil.example", "/acme/api/issues")).toBeNull();
+		expect(navigateTarget("javascript:alert(1)", "/acme/api/issues")).toBeNull();
 	});
 
 	test("an empty result does nothing", () => {

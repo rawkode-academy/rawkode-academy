@@ -30,19 +30,19 @@ export interface Option {
 export type Gap = "none" | "small" | "medium" | "large";
 
 export interface StackNode { t: "stack"; children: UiNode[]; gap?: Gap }
-export interface RowNode { t: "row"; children: UiNode[]; gap?: Gap; align?: "start" | "center" | "end" | "between" }
+export interface RowNode { t: "row"; children: UiNode[]; gap?: Gap; align?: "start" | "center" | "end" | "between" | "baseline" }
 export interface GridNode { t: "grid"; children: UiNode[]; cols?: number }
 export interface CardNode { t: "card"; children: UiNode[]; title?: string }
 export interface SectionNode { t: "section"; title: string; children: UiNode[] }
 export interface DividerNode { t: "divider" }
-export interface HeadingNode { t: "heading"; text: string; level?: 2 | 3 | 4 }
+export interface HeadingNode { t: "heading"; text: string; level?: 2 | 3 | 4; subtitle?: string }
 export interface TextNode { t: "text"; text: string; tone?: Tone; mono?: boolean }
 export interface LabelNode { t: "label"; text: string }
 export interface BadgeNode { t: "badge"; text: string; tone?: Tone }
 export interface EmptyNode { t: "empty"; text: string; body?: string }
 export interface MarkdownNode { t: "markdown"; md: string }
 export interface CodeNode { t: "code"; text: string; lang?: string }
-export interface LinkNode { t: "link"; text: string; href: string }
+export interface LinkNode { t: "link"; text: string; href: string; icon?: string; variant?: "text" | "button" | "primary" }
 export interface PersonNode { t: "person"; account?: string; did?: string }
 export interface StatNode { t: "stat"; label: string; value: number; tone?: Tone }
 export interface KvNode { t: "kv"; items: { k: string; v: Cell }[] }
@@ -80,10 +80,16 @@ export interface BoardCard {
 	lane?: string;
 	group?: string;
 	title: string;
+	/** A short reference shown above the title (`#12`). */
+	ref?: string;
 	href?: string;
+	/** What the card stands for; without `href` it links to the page showing that entity. */
+	entity?: { kind: string; id: string };
 	payload?: Record<string, unknown>;
 	fields?: Cell[];
-	badges?: { text: string; tone?: Tone }[];
+	badges?: { text: string; tone?: Tone; icon?: string }[];
+	/** Property values, shown as chips typed and coloured by the board's `defs`. */
+	properties?: Record<string, PropertyValue>;
 }
 export interface BoardNode {
 	t: "board";
@@ -93,6 +99,8 @@ export interface BoardNode {
 	onMove?: UiAction;
 	moveLanes?: boolean;
 	emptyText?: string;
+	defs?: PropertyDef[];
+	chipLimit?: number;
 }
 
 export interface PropertyEditorNode {
@@ -119,13 +127,32 @@ export interface DiffNode {
 	path?: string;
 	annotations?: { path: string; line: number; text: string; tone?: Tone }[];
 }
-export type QueryColumnKind = "text" | "number" | "date" | "person" | "link" | "badge";
+export type QueryColumnKind = "text" | "number" | "date" | "person" | "link" | "badge" | "id" | "icon" | "chips";
+export type QueryPlace = "lead" | "title" | "aside" | "meta";
+export interface QueryColumn {
+	key: string;
+	title: string;
+	kind?: QueryColumnKind;
+	/** Where a list row shows the cell. */
+	place?: QueryPlace;
+	/** Text before the value (`by`; an id's default is `#`). */
+	prefix?: string;
+	/** A badge's or icon's tone by value. */
+	tones?: Record<string, Tone>;
+	/** An icon's name by value. */
+	icons?: Record<string, string>;
+	/** Chips: the field of the tool's result holding the property definitions. */
+	defs?: string;
+	/** Chips: the most shown. */
+	limit?: number;
+}
 export interface QueryNode {
 	t: "query";
 	tool: string;
 	args?: Record<string, unknown>;
 	items: string;
-	columns: { key: string; title: string; kind?: QueryColumnKind }[];
+	layout?: "table" | "list";
+	columns: QueryColumn[];
 	rowHref?: string;
 	paginate?: { param: string; next: string };
 	empty?: string;
@@ -141,9 +168,18 @@ export interface FilterBarNode {
 		name: string;
 		label?: string;
 		kind: "select" | "text" | "toggle";
-		options?: Option[];
+		options?: (Option & { count?: number })[];
 		value?: string | boolean | null;
+		placeholder?: string;
+		variant?: "segmented" | "dropdown";
 	}[];
+	refresh?: boolean;
+	end?: UiNode[];
+}
+export interface NavNode {
+	t: "nav";
+	label?: string;
+	items: { text: string; href: string; icon?: string; note?: string; current?: boolean }[];
 }
 
 export type UiNode =
@@ -179,7 +215,8 @@ export type UiNode =
 	| DiffNode
 	| QueryNode
 	| TimelineNode
-	| FilterBarNode;
+	| FilterBarNode
+	| NavNode;
 
 export type NodeType = UiNode["t"];
 export type NodeOf<T extends NodeType> = Extract<UiNode, { t: T }>;
@@ -222,6 +259,7 @@ const NODE_TYPE_SET = {
 	query: 1,
 	timeline: 1,
 	filterBar: 1,
+	nav: 1,
 } satisfies Record<NodeType, 1>;
 export const NODE_TYPES = Object.keys(NODE_TYPE_SET) as NodeType[];
 
@@ -240,7 +278,7 @@ export interface UiDocument {
 export interface ActionResult {
 	v: 2;
 	toast?: { tone: Tone; text: string };
-	/** A forge path to go to. */
+	/** A forge path, or a path relative to the extension's base page, to go to. */
 	navigate?: string;
 	/** A document that replaces the contribution the action came from. */
 	render?: UiDocument;

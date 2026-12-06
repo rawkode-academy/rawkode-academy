@@ -8,7 +8,7 @@ import { useRouter } from "vue-router";
 import { css } from "styled-system/css";
 import { button, kbd } from "styled-system/recipes";
 import { client, registry } from "../../lib/client.ts";
-import { commands } from "../../lib/contributions.ts";
+import { basePath, commands } from "../../lib/contributions.ts";
 import { iconFor } from "../../lib/icons.ts";
 import { runAction } from "../../lib/ui-actions.ts";
 import Icon from "../ui/Icon.vue";
@@ -37,7 +37,7 @@ const choose = async (command: (typeof list.value)[number]) => {
 			command.extension,
 			{ id: command.action },
 			{ payload: {} },
-			{ router },
+			{ router, base: basePath(registry.get(props.org, props.repo), props.org, props.repo, command.extension) },
 		);
 		void registry.refresh(props.org, props.repo);
 	} catch {

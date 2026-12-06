@@ -46,8 +46,6 @@ export const routes: RouteRecordRaw[] = [
 			},
 			// Every extension page, generically: the extension's id, then its page's route.
 			{ path: "-/x/:ext/:rest(.*)*", name: "extension", component: ExtensionPage },
-			// Issues' new-issue page became a section of its list page.
-			{ path: "issues/new", redirect: (to) => ({ path: `/${String(to.params.org)}/${String(to.params.repo)}/issues`, hash: "#new-issue" }) },
 			// A tab's alias (`issues`, `boards`): the extension whose tab has that title.
 			{ path: ":alias/:rest(.*)*", name: "extension-alias", component: ExtensionPage },
 		],

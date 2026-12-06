@@ -6,7 +6,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { flushPromises } from "@vue/test-utils";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { NODE_TYPES, type NodeType, TONES, type UiNode } from "../../../lib/tartan-ui.ts";
 import { renderers } from "../nodes.ts";
 import { fakeContext, renderDoc } from "./context.ts";
@@ -61,6 +61,7 @@ const samples: Record<NodeType, [UiNode, string]> = {
 	query: [{ t: "query", tool: "list", items: "issues", columns: [{ key: "title", title: "Title" }] }, "Title"],
 	timeline: [{ t: "timeline", items: [{ time: 0, text: "opened" }] }, "opened"],
 	filterBar: [{ t: "filterBar", filters: [{ name: "state", label: "State", kind: "select", options: [{ value: "open", label: "Open" }], value: "open" }] }, "Open"],
+	nav: [{ t: "nav", label: "Boards", items: [{ text: "Triage", href: "triage", icon: "project", current: true }, { text: "Gateway", href: "gateway", note: "crates/gateway" }] }, "Gateway"],
 };
 
 describe("each node type renders", () => {
@@ -95,6 +96,79 @@ describe("display", () => {
 		expect(anchors.map((a) => a.attributes("href"))).toEqual(["/acme/api/test/7", "https://example.com"]);
 		expect(anchors[1]!.attributes("rel")).toContain("noopener");
 		expect(w.text()).toContain("bad");
+	});
+
+	test("a heading's subtitle, a link button and a nav's current link", () => {
+		const w = renderDoc({
+			t: "stack",
+			children: [
+				{ t: "heading", text: "Triage", subtitle: "Lanes by priority" },
+				{ t: "link", text: "New issue", href: "new", icon: "plus", variant: "primary" },
+				samples.nav[0],
+			],
+		});
+		expect(w.find("h2").text()).toBe("Triage");
+		expect(w.text()).toContain("Lanes by priority");
+		const anchors = w.findAll("a");
+		expect(anchors.map((a) => a.attributes("href"))).toEqual(["/acme/api/test/new", "/acme/api/test/triage", "/acme/api/test/gateway"]);
+		expect(anchors[0]!.find("svg").exists()).toBe(true);
+		expect(anchors[1]!.attributes("aria-current")).toBe("page");
+		expect(anchors[2]!.attributes("aria-current")).toBeUndefined();
+		expect(anchors[2]!.text()).toContain("crates/gateway");
+	});
+
+	test("a list query shows typed cells: state icon, title and id, time, person, badge and coloured chips", async () => {
+		const tool = async () => ({
+			issues: [
+				{
+					number: 7,
+					title: "Archive the old boards",
+					state: "open",
+					updatedAt: Date.now() - 60_000,
+					author: { kind: "agent", id: "acct_bot", onBehalfOf: "did:plc:alice" },
+					project: "web",
+					properties: { tags: ["bug", "infra"], estimate: 3, notes: "long" },
+				},
+			],
+			properties: [
+				{ name: "tags", kind: "multiselect", options: ["bug", "infra"], colors: { bug: "madder" } },
+				{ name: "estimate", kind: "number", label: "Estimate" },
+				{ name: "notes", kind: "longtext" },
+			],
+		});
+		const w = renderDoc(
+			{
+				t: "query",
+				tool: "list",
+				items: "issues",
+				layout: "list",
+				rowHref: "{number}",
+				columns: [
+					{ key: "state", title: "State", kind: "icon", tones: { open: "success" }, icons: { open: "issue-opened" } },
+					{ key: "title", title: "Title" },
+					{ key: "number", title: "Number", kind: "id" },
+					{ key: "updatedAt", title: "Updated", kind: "date" },
+					{ key: "author", title: "Author", kind: "person", prefix: "by" },
+					{ key: "project", title: "Project", kind: "badge" },
+					{ key: "properties", title: "Properties", kind: "chips", defs: "properties" },
+				],
+			},
+			fakeContext({ tool: tool as never }),
+		);
+		await flushPromises();
+		expect(w.find("table").exists()).toBe(false);
+		const row = w.find("li");
+		expect(row.find("a").attributes("href")).toBe("/acme/api/test/7");
+		expect(row.find("a").text()).toBe("Archive the old boards");
+		expect(row.text()).toContain("#7");
+		expect(row.find("svg[aria-label=open]").exists()).toBe(true);
+		expect(row.find("time").text()).toMatch(/ago|now/);
+		expect(row.text()).toContain("by");
+		expect(row.text()).toContain("web");
+		const chips = row.findAll("[data-hue]");
+		expect(chips.map((c) => c.text())).toEqual(["bug", "infra", "Estimate: 3"]);
+		expect(chips[0]!.attributes("data-hue")).toBe("madder");
+		expect(chips[2]!.attributes("data-hue")).toBe("neutral");
 	});
 
 	test("a button the caller may not run is hidden", () => {
@@ -145,6 +219,40 @@ describe("interaction", () => {
 		const t = renderDoc(closed, ctx);
 		await t.find("button").trigger("click");
 		expect(ctx.rerender).toHaveBeenLastCalledWith({ state: true });
+	});
+
+	test("a filter bar shows counts, a placeholder choice, a refresh and its end nodes; text applies as typed", async () => {
+		vi.useFakeTimers();
+		try {
+			const ctx = fakeContext();
+			const w = renderDoc(
+				{
+					t: "filterBar",
+					refresh: true,
+					filters: [
+						{ name: "state", kind: "select", variant: "segmented", value: "open", options: [{ value: "open", label: "Open", count: 7 }, { value: "all", label: "All", count: 8 }] },
+						{ name: "q", kind: "text", placeholder: "Search titles or #number" },
+						{ name: "project", kind: "select", variant: "dropdown", placeholder: "All projects", options: [{ value: "web" }] },
+					],
+					end: [{ t: "link", text: "New issue", href: "new", variant: "primary" }],
+				},
+				ctx,
+			);
+			expect(w.find("[role=group]").text()).toMatch(/Open\s*7\s*All\s*8/);
+			expect(w.find("input").attributes("placeholder")).toBe("Search titles or #number");
+			expect(w.findAll("option").map((o) => o.text())).toEqual(["All projects", "web"]);
+			expect(w.find("a").text()).toContain("New issue");
+			await w.find("input").setValue("push");
+			expect(ctx.rerender).not.toHaveBeenCalled();
+			vi.advanceTimersByTime(300);
+			expect(ctx.rerender).toHaveBeenCalledWith({ q: "push" });
+			await w.find("select").setValue("web");
+			expect(ctx.rerender).toHaveBeenLastCalledWith({ project: "web" });
+			await w.find("button[aria-label=Refresh]").trigger("click");
+			expect(ctx.rerender).toHaveBeenLastCalledWith({});
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	test("a query pages through its read tool", async () => {

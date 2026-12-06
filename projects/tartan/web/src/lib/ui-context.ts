@@ -32,6 +32,8 @@ export interface UiContext {
 	tool: <T = unknown>(name: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<T>;
 	/** Resolves a document's link; null for one that is not safe. */
 	link: (href: string) => ResolvedLink | null;
+	/** The router path of the page showing an entity, whichever extension shows it; null when none does. */
+	entityLink: (kind: string, id: string) => string | null;
 	/** Holds off background refreshes (while dragging or saving); call what it returns to let go. */
 	hold: () => () => void;
 }

@@ -40,6 +40,7 @@ export const fakeContext = (overrides: Partial<UiContext> = {}): UiContext & {
 		rerender: vi.fn(),
 		tool: vi.fn(async () => ({})),
 		link: (href: string) => resolveHref(href, "/acme/api/test"),
+		entityLink: (kind: string, id: string) => (kind === "issue" ? `/acme/api/issues/${id}` : null),
 		hold: () => () => undefined,
 		...overrides,
 	};

@@ -7,6 +7,7 @@ import {
 	type Contributions,
 	createRegistry,
 	entityPanels,
+	entityPath,
 	matchPage,
 	matchRoute,
 	mayRun,
@@ -115,6 +116,14 @@ describe("routes", () => {
 		expect(pagePath("/base", entry({ extension: "x", id: "p", slot: "repo.tab", page: { id: "p", route: "all/:x?", title: "" } }))).toBe(
 			"/base/all",
 		);
+	});
+});
+
+describe("entity links", () => {
+	test("an entity links to the page showing its kind, whichever extension contributes it", () => {
+		expect(entityPath(listing(), "acme", "api", "ticket", "7")).toBe("/acme/api/tickets/7");
+		expect(entityPath(listing(), "acme", "api", "issue", "7")).toBeNull();
+		expect(entityPath(listing(), "acme", "api", "new", "7")).toBeNull();
 	});
 });
 

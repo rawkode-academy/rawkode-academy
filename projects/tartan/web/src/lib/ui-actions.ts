@@ -7,7 +7,7 @@
 
 import { reactive } from "vue";
 import type { Router } from "vue-router";
-import type { ActionBody } from "./contributions.ts";
+import { type ActionBody, resolveHref } from "./contributions.ts";
 import type { ActionResult, Tone } from "./tartan-ui.ts";
 import { notify, type Toast } from "./toast.ts";
 
@@ -32,19 +32,36 @@ export const toastTone = (tone: Tone): Toast["tone"] =>
 /** Whether a forge path is one the web may go to: `/…`, never `//host`. */
 export const isForgePath = (path: string): boolean => /^\/([^/\s\\][^\s\\]*)?$/.test(path);
 
+/** Where an action result's `navigate` goes: a forge path, or a path relative to `base`. */
+export const navigateTarget = (navigate: string, base: string | undefined): string | null => {
+	if (isForgePath(navigate)) return navigate;
+	if (base === undefined || /^https?:/i.test(navigate)) return null;
+	const resolved = resolveHref(navigate, base);
+	return resolved && "to" in resolved ? resolved.to : null;
+};
+
+/** What applying a result needs besides the result. */
+export interface ApplyOptions {
+	router?: Router;
+	replace?: (doc: NonNullable<ActionResult["render"]>) => void;
+	/** The extension's base page, which a relative `navigate` resolves against. */
+	base?: string;
+}
+
 /**
  * Applies an action's result: shows its toast, goes where it says, hands a replacing document
  * to `replace` and invalidates the contributions it names.
  */
 export const applyResult = (
 	result: ActionResult | null | undefined,
-	options: { extension: string; router?: Router; replace?: (doc: NonNullable<ActionResult["render"]>) => void },
+	options: { extension: string } & ApplyOptions,
 ): void => {
 	if (!result || typeof result !== "object") return;
 	if (result.toast) notify(result.toast.text, toastTone(result.toast.tone));
 	if (result.render && options.replace) options.replace(result.render);
 	if (result.invalidate?.length) invalidate(options.extension, result.invalidate);
-	if (result.navigate && isForgePath(result.navigate)) void options.router?.push(result.navigate);
+	const target = result.navigate ? navigateTarget(result.navigate, options.base) : null;
+	if (target) void options.router?.push(target);
 };
 
 /** Who runs an action: the client's `act`, bound to a repository. */
@@ -63,7 +80,7 @@ export const runAction = async (
 	extension: string,
 	action: { id: string; confirm?: string },
 	body: ActionBody,
-	options: { router?: Router; replace?: (doc: NonNullable<ActionResult["render"]>) => void } = {},
+	options: ApplyOptions = {},
 ): Promise<ActionResult | null> => {
 	if (action.confirm && !globalThis.confirm?.(action.confirm)) return null;
 	const key = `${extension}\u0000${action.id}`;
