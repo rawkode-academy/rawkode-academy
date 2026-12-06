@@ -1,17 +1,21 @@
-//! Builders for `tartan-ui@1`, the same nodes as
-//! `@tartan/ext-api`'s `ui`. A render returns `ui::doc(root).to_string()`.
+//! Builders for `tartan-ui@2`, whose single source of truth is the JSON
+//! Schema `sdk/tartan-ui.schema.json` (this crate's tests check the builders'
+//! output against it). A render returns `ui::doc(root).to_string()`.
 //!
-//! The host validates every document (≤ 500 nodes, ≤ 64 KB, depth ≤ 16;
-//! links are same-origin paths `/…` or `https://` URLs; no HTML; a
-//! [`person`] names a valid DID) and shows an error chip instead of an
-//! invalid one.
+//! The host checks every document and refuses an invalid one: at most 500
+//! nodes, 64 KiB and 16 levels of nodes; only the schema's node types (there
+//! is no HTML); links are http(s) URLs, forge paths (`/…`) or paths relative to
+//! the extension's base page, never `javascript:` or `data:`; the six tones;
+//! intents ([`action`], `onMove`, `onChange`, `onSave`) name actions the
+//! manifest declares; a [`query`] names one of the extension's read tools;
+//! and a [`person`] names an account id or a DID.
 
 use serde_json::{Map, Value, json};
 
-/// A `tartan-ui@1` node.
+/// A `tartan-ui@2` node.
 pub type Node = Value;
 
-/// Semantic tones.
+/// Semantic tones, frozen: the web maps each to its palette.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
 	Neutral,
@@ -48,12 +52,12 @@ fn node(t: &str, fields: Vec<(&str, Value)>) -> Node {
 
 /// A document.
 pub fn doc(root: Node) -> Value {
-	json!({ "v": 1, "root": root })
+	json!({ "v": 2, "root": root })
 }
 
 /// A document the host re-renders when one of the event patterns arrives.
 pub fn doc_refreshing(root: Node, refresh_on: &[&str]) -> Value {
-	json!({ "v": 1, "root": root, "refreshOn": refresh_on })
+	json!({ "v": 2, "root": root, "refreshOn": refresh_on })
 }
 
 pub fn stack(children: Vec<Node>) -> Node {
@@ -150,7 +154,8 @@ pub fn code(text: impl Into<String>, lang: Option<&str>) -> Node {
 	)
 }
 
-/// `href`: a same-origin path (`/…`) or an `https://` URL.
+/// `href`: an http(s) URL, a forge path (`/…`) or a path relative to the
+/// extension's base page (`boards/triage`).
 pub fn link(text: impl Into<String>, href: impl Into<String>) -> Node {
 	node(
 		"link",
@@ -212,7 +217,8 @@ pub fn list(items: Vec<Node>) -> Node {
 	node("list", vec![("items", Value::Array(items))])
 }
 
-/// A button or menu action: `id` matches `[a-z0-9._-]{1,64}`.
+/// An intent bound to a declared action (`contributes.actions`): `id`
+/// matches `[a-z0-9._-]{1,64}`.
 pub fn action(id: &str, payload: Option<Value>, confirm: Option<&str>) -> Value {
 	let mut map = Map::new();
 	map.insert("id".to_string(), json!(id));
@@ -270,30 +276,306 @@ pub fn textarea(name: &str, label: Option<&str>, required: bool) -> Node {
 	field("textarea", name, label, required)
 }
 
-/// `on-action` results.
+/// A choice among `options` (value, title) in a [`form`].
+pub fn select(name: &str, label: Option<&str>, options: &[(&str, &str)], value: Option<&str>) -> Node {
+	let options: Vec<Value> = options
+		.iter()
+		.map(|(value, label)| json!({ "value": value, "label": label }))
+		.collect();
+	node(
+		"select",
+		vec![
+			("name", json!(name)),
+			("label", json!(label)),
+			("options", Value::Array(options)),
+			("value", json!(value)),
+		],
+	)
+}
+
+/// A yes/no field of a [`form`].
+pub fn checkbox(name: &str, label: Option<&str>, value: bool) -> Node {
+	node(
+		"checkbox",
+		vec![("name", json!(name)), ("label", json!(label)), ("value", json!(value))],
+	)
+}
+
+/// A board column.
+pub struct Column<'a> {
+	pub id: &'a str,
+	pub title: &'a str,
+	pub tone: Option<Tone>,
+}
+
+/// A board lane; `header` (a [`person`], say) is shown instead of the title
+/// when given.
+pub struct Lane<'a> {
+	pub id: &'a str,
+	pub title: &'a str,
+	pub header: Option<Node>,
+}
+
+/// A board card. `payload` is merged into the board's `onMove` payload when
+/// it is moved; cards of a cell are grouped by `group`, in order.
+pub struct Card<'a> {
+	pub id: String,
+	pub column: &'a str,
+	pub lane: Option<&'a str>,
+	pub group: Option<&'a str>,
+	pub title: String,
+	pub href: Option<String>,
+	pub payload: Option<Value>,
+	pub badges: Vec<(String, Tone)>,
+}
+
+/// A board: columns × lanes of cards. Dropping a card in another column posts
+/// `on_move` with `{…on_move.payload, …card.payload, column}`.
+pub fn board(columns: &[Column], lanes: &[Lane], cards: Vec<Card>, on_move: Option<Value>) -> Node {
+	let columns: Vec<Value> = columns
+		.iter()
+		.map(|c| {
+			node_fields(vec![
+				("id", json!(c.id)),
+				("title", json!(c.title)),
+				("tone", json!(c.tone.map(Tone::as_str))),
+			])
+		})
+		.collect();
+	let lanes: Vec<Value> = lanes
+		.iter()
+		.map(|l| {
+			node_fields(vec![
+				("id", json!(l.id)),
+				("title", json!(l.title)),
+				("header", l.header.clone().unwrap_or(Value::Null)),
+			])
+		})
+		.collect();
+	let cards: Vec<Value> = cards
+		.into_iter()
+		.map(|c| {
+			let badges: Vec<Value> = c
+				.badges
+				.iter()
+				.map(|(text, tone)| json!({ "text": text, "tone": tone.as_str() }))
+				.collect();
+			node_fields(vec![
+				("id", json!(c.id)),
+				("column", json!(c.column)),
+				("lane", json!(c.lane)),
+				("group", json!(c.group)),
+				("title", json!(c.title)),
+				("href", json!(c.href)),
+				("payload", c.payload.unwrap_or(Value::Null)),
+				("badges", if badges.is_empty() { Value::Null } else { Value::Array(badges) }),
+			])
+		})
+		.collect();
+	node(
+		"board",
+		vec![
+			("columns", Value::Array(columns)),
+			("lanes", if lanes.is_empty() { Value::Null } else { Value::Array(lanes) }),
+			("cards", Value::Array(cards)),
+			("onMove", on_move.unwrap_or(Value::Null)),
+		],
+	)
+}
+
+/// Typed properties with their values; changing one posts `on_change` with
+/// `{…on_change.payload, properties: {<name>: <value>}}`. `defs` are property
+/// definitions as Issues lists them (`name`, `kind`, `label`, `options`, …).
+pub fn property_editor(defs: Vec<Value>, values: Value, on_change: Option<Value>) -> Node {
+	node(
+		"propertyEditor",
+		vec![
+			("defs", Value::Array(defs)),
+			("values", values),
+			("onChange", on_change.unwrap_or(Value::Null)),
+		],
+	)
+}
+
+/// Markdown shown rendered with an editor; saving posts `on_save` with
+/// `{…on_save.payload, <name>: <text>}`.
+pub fn markdown_editor(name: &str, value: &str, label: Option<&str>, on_save: Option<Value>) -> Node {
+	node(
+		"markdownEditor",
+		vec![
+			("name", json!(name)),
+			("value", json!(value)),
+			("label", json!(label)),
+			("onSave", on_save.unwrap_or(Value::Null)),
+		],
+	)
+}
+
+/// A change's diff, which the web renders from Git itself, with annotations
+/// `(path, line, text)` beside their lines.
+pub fn diff(git_ref: &str, path: Option<&str>, annotations: &[(&str, u32, &str)]) -> Node {
+	let annotations: Vec<Value> = annotations
+		.iter()
+		.map(|(path, line, text)| json!({ "path": path, "line": line, "text": text }))
+		.collect();
+	node(
+		"diff",
+		vec![
+			("ref", json!(git_ref)),
+			("path", json!(path)),
+			("annotations", if annotations.is_empty() { Value::Null } else { Value::Array(annotations) }),
+		],
+	)
+}
+
+/// A query column: the row field `key`, its title and how it is shown
+/// (`text`, `number`, `date`, `person`, `link`, `badge`).
+pub struct QueryColumn<'a> {
+	pub key: &'a str,
+	pub title: &'a str,
+	pub kind: Option<&'a str>,
+}
+
+/// Rows from one of the extension's read tools, which the web calls itself:
+/// `items` is the result's field holding the rows; with `paginate` (`param`,
+/// `next`) the web calls again with `args[param] = result[next]` until it is
+/// null. `row_href` is a relative path template (`issues/{number}`).
+pub fn query(
+	tool: &str,
+	args: Value,
+	items: &str,
+	columns: &[QueryColumn],
+	row_href: Option<&str>,
+	paginate: Option<(&str, &str)>,
+) -> Node {
+	let columns: Vec<Value> = columns
+		.iter()
+		.map(|c| node_fields(vec![("key", json!(c.key)), ("title", json!(c.title)), ("kind", json!(c.kind))]))
+		.collect();
+	node(
+		"query",
+		vec![
+			("tool", json!(tool)),
+			("args", args),
+			("items", json!(items)),
+			("columns", Value::Array(columns)),
+			("rowHref", json!(row_href)),
+			("paginate", paginate.map_or(Value::Null, |(param, next)| json!({ "param": param, "next": next }))),
+		],
+	)
+}
+
+/// One entry of a [`timeline`]: when (Unix ms), who (an account id or DID),
+/// what.
+pub struct Moment {
+	pub time: u64,
+	pub actor: Option<String>,
+	pub text: String,
+	pub tone: Option<Tone>,
+}
+
+/// Entries in time order.
+pub fn timeline(items: Vec<Moment>) -> Node {
+	let items: Vec<Value> = items
+		.into_iter()
+		.map(|m| {
+			let actor = m.actor.map_or(Value::Null, |id| {
+				let mut person = person(id);
+				if let Some(map) = person.as_object_mut() {
+					map.remove("t");
+				}
+				person
+			});
+			node_fields(vec![
+				("time", json!(m.time)),
+				("actor", actor),
+				("text", json!(m.text)),
+				("tone", json!(m.tone.map(Tone::as_str))),
+			])
+		})
+		.collect();
+	node("timeline", vec![("items", Value::Array(items))])
+}
+
+/// A filter of a [`filter_bar`]: `kind` is `select`, `text` or `toggle`.
+pub struct Filter<'a> {
+	pub name: &'a str,
+	pub label: Option<&'a str>,
+	pub kind: &'a str,
+	pub options: &'a [(&'a str, &'a str)],
+	pub value: Option<Value>,
+}
+
+/// Filters; changing one renders the contribution again with props
+/// `{<name>: <value>}` merged.
+pub fn filter_bar(filters: &[Filter]) -> Node {
+	let filters: Vec<Value> = filters
+		.iter()
+		.map(|f| {
+			let options: Vec<Value> = f
+				.options
+				.iter()
+				.map(|(value, label)| json!({ "value": value, "label": label }))
+				.collect();
+			node_fields(vec![
+				("name", json!(f.name)),
+				("label", json!(f.label)),
+				("kind", json!(f.kind)),
+				("options", if options.is_empty() { Value::Null } else { Value::Array(options) }),
+				("value", f.value.clone().unwrap_or(Value::Null)),
+			])
+		})
+		.collect();
+	node("filterBar", vec![("filters", Value::Array(filters))])
+}
+
+/// An object of the fields that are not null.
+fn node_fields(fields: Vec<(&str, Value)>) -> Value {
+	let mut map = Map::new();
+	for (key, value) in fields {
+		if !value.is_null() {
+			map.insert(key.to_string(), value);
+		}
+	}
+	Value::Object(map)
+}
+
+/// `on-action` results: `{v: 2, toast?, navigate?, render?, invalidate?}`.
+/// Combine them with [`result::and`].
 pub mod result {
 	use super::Tone;
 	use serde_json::{Value, json};
 
 	pub fn ok() -> Value {
-		json!({ "v": 1 })
+		json!({ "v": 2 })
 	}
 
 	pub fn toast(tone: Tone, text: &str) -> Value {
-		json!({ "v": 1, "toast": { "tone": tone.as_str(), "text": text } })
+		json!({ "v": 2, "toast": { "tone": tone.as_str(), "text": text } })
 	}
 
+	/// A document shown in place of the view the action came from.
 	pub fn render(doc: Value) -> Value {
-		json!({ "v": 1, "render": doc })
+		json!({ "v": 2, "render": doc })
 	}
 
-	/// `path` must be same-origin (`/…`).
+	/// `path` must be a forge path (`/…`).
 	pub fn navigate(path: &str) -> Value {
-		json!({ "v": 1, "navigate": path })
+		json!({ "v": 2, "navigate": path })
 	}
 
-	pub fn refresh(slot_ids: &[&str]) -> Value {
-		json!({ "v": 1, "refresh": slot_ids })
+	/// The extension's pages and slot contributions (by id) to render again;
+	/// the manifest's `invalidates` for the action is applied as well.
+	pub fn invalidate(contribution_ids: &[&str]) -> Value {
+		json!({ "v": 2, "invalidate": contribution_ids })
+	}
+
+	/// `a` with `b`'s fields added.
+	pub fn and(mut a: Value, b: Value) -> Value {
+		if let (Some(a), Value::Object(b)) = (a.as_object_mut(), b) {
+			a.extend(b);
+		}
+		a
 	}
 }
 
@@ -325,7 +607,7 @@ mod tests {
 				kv(vec![("Verdict".into(), json!("veto"))]),
 			],
 		));
-		assert_eq!(d["v"], 1);
+		assert_eq!(d["v"], 2);
 		assert_eq!(d["root"]["t"], "section");
 		assert_eq!(d["root"]["title"], "Secrets");
 		assert_eq!(
@@ -382,5 +664,134 @@ mod tests {
 				"submit": { "text": "Create", "action": { "id": "create" } },
 			})
 		);
+	}
+
+	fn schema() -> Value {
+		serde_json::from_str(include_str!("../../../tartan-ui.schema.json")).expect("the schema is JSON")
+	}
+
+	fn assert_valid(schema: &Value, instance: &Value) {
+		let validator = jsonschema::validator_for(schema).expect("the schema compiles");
+		let errors: Vec<String> = validator.iter_errors(instance).map(|e| format!("{e} at {}", e.instance_path)).collect();
+		assert!(errors.is_empty(), "{instance}\n{errors:#?}");
+	}
+
+	fn assert_invalid(schema: &Value, instance: &Value) {
+		let validator = jsonschema::validator_for(schema).expect("the schema compiles");
+		assert!(!validator.is_valid(instance), "{instance} should be invalid");
+	}
+
+	/// A document using every builder.
+	fn everything() -> Value {
+		let move_card = action("move", Some(json!({ "board": "triage" })), None);
+		doc_refreshing(
+			stack(vec![
+				row(vec![heading("Board", 2), badge("3 open", Tone::Info)]),
+				grid(vec![stat("Open", 3.0), stat("Closed", 1.0)], 2),
+				card(vec![text("plain"), text_toned("warn", Tone::Warning), mono("x = 1"), label("L")]),
+				section("S", vec![divider(), empty("Nothing", Some("why")), markdown("**md**"), code("fn x()", Some("rust"))]),
+				link("Issue 3", "issues/3"),
+				link("Home", "/acme/web"),
+				link("Docs", "https://example.com/docs"),
+				person("acct_01jdzx3v6q8k9m2n4p5r7s8t9w"),
+				person("did:plc:ewvi7nxzyoun6zhxrhs64oiz"),
+				kv(vec![("State".into(), json!("open")), ("Who".into(), person("did:web:rawkode.dev"))]),
+				alert(Tone::Danger, "Careful", Some(text("body"))),
+				table(&["A", "B"], vec![vec![json!("a"), json!(1)], vec![json!(null), text("t")]]),
+				list(vec![text("one")]),
+				button("Go", action("go", None, Some("Sure?")), Some(Tone::Success)),
+				form(
+					vec![
+						input("title", Some("Title"), true),
+						textarea("body", None, false),
+						select("state", Some("State"), &[("open", "Open"), ("closed", "Closed")], Some("open")),
+						checkbox("notify", Some("Notify"), true),
+					],
+					"Create",
+					action("create", None, None),
+				),
+				board(
+					&[Column { id: "todo", title: "To do", tone: None }, Column { id: "done", title: "Done", tone: Some(Tone::Success) }],
+					&[Lane { id: "alice", title: "Alice", header: Some(person("did:plc:ewvi7nxzyoun6zhxrhs64oiz")) }],
+					vec![Card {
+						id: "1".into(),
+						column: "todo",
+						lane: Some("alice"),
+						group: Some("P1"),
+						title: "One".into(),
+						href: Some("issues/1".into()),
+						payload: Some(json!({ "number": 1 })),
+						badges: vec![("bug".into(), Tone::Danger)],
+					}],
+					Some(move_card),
+				),
+				property_editor(
+					vec![json!({ "name": "status", "kind": "select", "options": ["todo", "done"] })],
+					json!({ "status": "todo" }),
+					Some(action("update", Some(json!({ "number": 1 })), None)),
+				),
+				markdown_editor("body", "Hello", Some("Body"), Some(action("update", Some(json!({ "number": 1 })), None))),
+				diff("main", Some("src/lib.rs"), &[("src/lib.rs", 3, "here")]),
+				query(
+					"list",
+					json!({ "state": "open" }),
+					"issues",
+					&[QueryColumn { key: "number", title: "#", kind: Some("number") }, QueryColumn { key: "title", title: "Title", kind: None }],
+					Some("issues/{number}"),
+					Some(("before", "nextBefore")),
+				),
+				timeline(vec![Moment { time: 1, actor: Some("acct_01jdzx3v6q8k9m2n4p5r7s8t9w".into()), text: "opened".into(), tone: Some(Tone::Muted) }]),
+				filter_bar(&[Filter { name: "state", label: Some("State"), kind: "select", options: &[("open", "Open")], value: Some(json!("open")) }]),
+			]),
+			&["x.issues.*.issue.updated"],
+		)
+	}
+
+	#[test]
+	fn every_builder_validates_against_the_schema() {
+		assert_valid(&schema(), &everything());
+	}
+
+	#[test]
+	fn every_schema_node_has_a_builder() {
+		let used = everything().to_string();
+		let schema = schema();
+		for node in schema["$defs"]["node"]["oneOf"].as_array().expect("nodes") {
+			let name = node["$ref"].as_str().expect("ref").trim_start_matches("#/$defs/");
+			assert!(used.contains(&format!("\"t\":\"{name}\"")), "no builder emits {name}");
+		}
+	}
+
+	#[test]
+	fn action_results_validate_against_the_schema() {
+		let mut schema = schema();
+		schema["$ref"] = json!("#/$defs/actionResult");
+		for result in [
+			result::ok(),
+			result::toast(Tone::Success, "Moved"),
+			result::render(doc(text("x"))),
+			result::navigate("/acme/web/-/issues/3"),
+			result::invalidate(&["board"]),
+			result::and(result::toast(Tone::Info, "ok"), result::invalidate(&["board", "issue-board"])),
+		] {
+			assert_valid(&schema, &result);
+		}
+		assert_invalid(&schema, &json!({ "v": 2, "refresh": ["board"] }));
+		assert_invalid(&schema, &json!({ "v": 2, "navigate": "javascript:alert(1)" }));
+	}
+
+	#[test]
+	fn the_schema_refuses_what_the_host_refuses() {
+		let schema = schema();
+		for bad in [
+			doc(link("x", "javascript:alert(1)")),
+			doc(link("x", "data:text/html,x")),
+			doc(link("x", "//evil.example")),
+			json!({ "v": 2, "root": { "t": "html", "html": "<b>" } }),
+			json!({ "v": 1, "root": text("x") }),
+			doc(json!({ "t": "badge", "text": "x", "tone": "red" })),
+		] {
+			assert_invalid(&schema, &bad);
+		}
 	}
 }

@@ -1,6 +1,6 @@
 //! # tartan-ext
 //!
-//! The Rust SDK for Tartan extensions (`tartan:ext@0.1.0`).
+//! The Rust SDK for Tartan extensions (`tartan:ext@0.2.0`).
 //! An extension is a WebAssembly component: the forge runs it in wasmtime,
 //! one instance per call, against the installation's own SQLite database.
 //!
@@ -13,22 +13,30 @@
 //! struct Hello;
 //!
 //! impl Extension for Hello {
-//!     fn render(slot: String, _ctx: SlotContext, _props: Json) -> Result<Json, Error> {
-//!         Ok(ui::doc(ui::text(format!("hello from {slot}"))).to_string())
+//!     fn render(renderer: String, ctx: SlotContext, _props: Json) -> Result<Json, Error> {
+//!         let at = ctx.slot.unwrap_or_default();
+//!         Ok(ui::doc(ui::text(format!("{renderer} in {at}"))).to_string())
 //!     }
 //! }
 //!
 //! export!(Hello);
 //! ```
 //!
+//! What an extension contributes (pages, slot contributions, actions,
+//! commands) is declared in its manifest's `contributes` and checked against
+//! the host's slot catalogue when the package is registered; the host calls
+//! `render` and `on-action` only for what is declared, and only for callers
+//! holding the declared right.
+//!
 //! Payloads and UI trees cross the boundary as JSON strings ([`Json`]); the
-//! [`ui`] builders produce `tartan-ui@1` nodes, [`sql`] wraps the facet's
+//! [`ui`] builders produce `tartan-ui@2` nodes (`sdk/tartan-ui.schema.json`), [`sql`] wraps the facet's
 //! synchronous SQLite, [`host`] has the log, the installation config, the
 //! clock, entropy and ULIDs, and [`effects`] buffers events, notices, note
 //! sections and timers, which the host applies through the kernel's
 //! capabilities only after the export returns `Ok` (and never during
-//! `render` or `provide-context`, which are read-only), and [`calls`] reaches
-//! the tools of other extensions the manifest names.
+//! `render`, `badges` or `provide-context`, which are read-only), and [`calls`]
+//! reaches the tools of other extensions the manifest names (only their read
+//! tools during `render` and `badges`).
 
 pub mod account;
 pub mod calls;
@@ -82,6 +90,20 @@ impl Error {
 	}
 }
 
+/// The value of the page route's parameter `name` (`ctx.route`).
+pub fn route_param<'a>(ctx: &'a SlotContext, name: &str) -> Option<&'a str> {
+	ctx.route
+		.iter()
+		.find(|(key, _)| key == name)
+		.map(|(_, value)| value.as_str())
+}
+
+/// Whether the caller holds `right` (`read`, `write` or `admin`), to leave out
+/// intents it could not run.
+pub fn has_right(ctx: &SlotContext, right: &str) -> bool {
+	ctx.rights.iter().any(|r| r == right)
+}
+
 /// Parses a JSON payload, mapping a syntax error to `invalid`.
 pub fn parse_json(input: &str) -> Result<serde_json::Value, Error> {
 	serde_json::from_str(input).map_err(|e| Error::invalid(format!("invalid JSON: {e}")))
@@ -117,14 +139,25 @@ pub trait Extension {
 		Ok(Vec::new())
 	}
 
-	/// A dynamic slot: returns a `tartan-ui@1` document ([`ui::doc`]).
-	/// Read-only: SQL is SELECT-only and every effect is denied.
-	fn render(slot: String, _ctx: SlotContext, _props: Json) -> Result<Json, Error> {
-		Err(Error::not_found(format!("slot {slot}")))
+	/// Renders a declared page or slot contribution: `renderer` is the
+	/// `render` name its manifest entry declares (its id when it names none);
+	/// `ctx.slot` and `ctx.contribution` say which one, and `ctx.route`,
+	/// `ctx.git_ref`, `ctx.path` and `ctx.entity` carry what the slot provides.
+	/// Returns a `tartan-ui@2` document ([`ui::doc`]). Read-only: SQL is
+	/// SELECT-only, every effect is denied, and calls reach read tools only.
+	fn render(renderer: String, _ctx: SlotContext, _props: Json) -> Result<Json, Error> {
+		Err(Error::not_found(format!("renderer {renderer}")))
 	}
 
-	/// A slot action (button, form submit): returns an action result
-	/// ([`ui::result`]).
+	/// Badge values for the `badge` keys the manifest's slots declare, as a
+	/// JSON object of numbers, short strings or nulls. Read-only, as `render`.
+	fn badges(_ctx: SlotContext) -> Result<Json, Error> {
+		Ok("{}".to_string())
+	}
+
+	/// A declared action (`contributes.actions`), from a button, form or rich
+	/// node's intent; the host checked `payload` against the declared input.
+	/// Returns an action result ([`ui::result`]).
 	fn on_action(action: String, _payload: Json, _ctx: SlotContext) -> Result<Json, Error> {
 		Err(Error::not_found(format!("action {action}")))
 	}
@@ -156,8 +189,11 @@ impl<T: Extension> bindings::Guest for T {
 	fn echo(e: Event, input: Json) -> Result<Vec<String>, Error> {
 		T::echo(e, input)
 	}
-	fn render(slot: String, ctx: SlotContext, props: Json) -> Result<Json, Error> {
-		T::render(slot, ctx, props)
+	fn render(renderer: String, ctx: SlotContext, props: Json) -> Result<Json, Error> {
+		T::render(renderer, ctx, props)
+	}
+	fn badges(ctx: SlotContext) -> Result<Json, Error> {
+		T::badges(ctx)
 	}
 	fn on_action(action: String, payload: Json, ctx: SlotContext) -> Result<Json, Error> {
 		T::on_action(action, payload, ctx)
@@ -209,17 +245,32 @@ mod tests {
 			<Defaults as Extension>::call_tool("scan".into(), "{}".into(), ctx()),
 			Err(Error::NotFound(_))
 		));
+		assert_eq!(<Defaults as Extension>::badges(ctx()).unwrap(), "{}");
+	}
+
+	#[test]
+	fn route_params_are_read_by_name() {
+		let mut context = ctx();
+		context.route = vec![("board".into(), "triage".into())];
+		assert_eq!(route_param(&context, "board"), Some("triage"));
+		assert_eq!(route_param(&context, "other"), None);
+		assert!(!has_right(&context, "write"));
+		context.rights = vec!["read".into(), "write".into()];
+		assert!(has_right(&context, "write"));
 	}
 
 	pub(crate) fn ctx() -> SlotContext {
 		SlotContext {
 			slot: None,
+			contribution: None,
 			node: "n".into(),
 			repo: None,
 			git_ref: None,
 			path: None,
 			entity: None,
 			viewer: None,
+			rights: Vec::new(),
+			route: Vec::new(),
 			mode: InstallMode::Enforce,
 			extra: None,
 		}
