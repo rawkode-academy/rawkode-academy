@@ -1,0 +1,85 @@
+{
+	"schema": 1,
+	"id": "tartan.fixture",
+	"name": "Fixture",
+	"description": "Records the ref events it receives and emits one event for each; refs/heads/fail makes on-event fail. Contributes a tab, an issue panel, a settings section and a command that show the context the host gives them.",
+	"version": "0.1.0",
+	"api": "tartan:ext@0.2.0",
+	"runtime": "wasm",
+	"storage": {
+		"scope": "repo",
+		"migrations": [
+			"migrations/0001_seen.sql"
+		]
+	},
+	"subscribe": [
+		{
+			"event": "ref.*"
+		}
+	],
+	"permissions": {
+		"calls": {
+			"tartan.fixture": [
+				"seen"
+			]
+		}
+	},
+	"contributes": {
+		"pages": [
+			{
+				"id": "home",
+				"route": ":tab?",
+				"title": "Fixture"
+			}
+		],
+		"slots": [
+			{
+				"slot": "repo.tab",
+				"id": "fixture",
+				"page": "home",
+				"icon": "beaker",
+				"badge": "seen",
+				"right": "read"
+			},
+			{
+				"slot": "entity.panel:issue",
+				"id": "issue-panel",
+				"render": "panel",
+				"right": "read"
+			},
+			{
+				"slot": "settings.repo",
+				"id": "settings",
+				"right": "admin"
+			}
+		],
+		"actions": [
+			{
+				"id": "ping",
+				"right": "write",
+				"description": "Answers with a toast.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"note": {
+							"type": "string",
+							"maxLength": 100
+						}
+					}
+				},
+				"invalidates": [
+					"home"
+				]
+			}
+		],
+		"commands": [
+			{
+				"id": "ping",
+				"title": "Ping the fixture",
+				"action": "ping",
+				"icon": "beaker"
+			}
+		]
+	}
+}
