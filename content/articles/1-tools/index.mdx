@@ -1,7 +1,7 @@
 ---
 title: "A Tool Call Is One Line of JSON"
-subtitle: I start a real MCP server in a terminal, type the requests myself and read what comes back. Based on spec version 2026-07-28.
-description: "Hands-on with MCP tools: start the filesystem server, send tools/list and tools/call JSON over stdio and HTTP, and inspect replies, errors, and annotations."
+subtitle: I start an MCP server in a terminal, type the requests myself and read what comes back. Based on spec version 2026-07-28.
+description: "Hands-on with MCP tools: start a small incident server, send tools/list and tools/call JSON over stdio and HTTP, and inspect replies, errors and annotations."
 type: guide
 publishedAt: 2026-11-16
 authors:
@@ -23,10 +23,20 @@ resources:
     url: https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http
     description: The request headers and the two response formats.
     category: documentation
+  - title: Elicitation
+    type: url
+    url: https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation
+    description: How a server asks the user for input, and what it must not ask for.
+    category: documentation
+  - title: The on-call example server
+    type: url
+    url: https://github.com/rawkode-academy/rawkode-academy/blob/main/content/examples/mcp-oncall/server.ts
+    description: The server used in this series, one TypeScript file.
+    category: code
   - title: Filesystem MCP Server
     type: url
     url: https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem
-    description: The server used in this article, with its tools and options.
+    description: The second server in this article, with its tools and options.
     category: code
   - title: MCP Inspector
     type: url
@@ -37,36 +47,41 @@ resources:
 
 import Aside from "@/components/Aside.astro";
 
-In the first part I followed one question from your prompt to an MCP server and back, and every payload on the way was printed for you. At the end I promised to send such messages myself. So this time there's no host and no model, only a server in a terminal and me typing JSON.
+In [the first part](/read/0-what-is-mcp) I followed one question from your prompt to an MCP server and back, and every payload on the way was printed for you. At the end I promised to send such messages myself. So this time there's no host and no model, only a server in a terminal and me typing JSON. I want to see what the server does on its own and what the host did for me last time.
 
 I also wrote that you don't write the `_meta` block by hand. Well, today I do.
 
 <Aside variant="info">
-I use MCP **2026-07-28**, `@modelcontextprotocol/server-filesystem` 2.3.0 and `@modelcontextprotocol/server-everything` 2.3.0. Both packages need Node.js 24 or later. The shell commands are for bash or zsh. On Windows I'd use WSL. I indent the replies and trim them where I say so. Each request I show is ready to paste.
+I use MCP **2026-07-28** and the oncall server from the first part. It's [one TypeScript file](https://github.com/rawkode-academy/rawkode-academy/blob/main/content/examples/mcp-oncall/server.ts) and needs [Deno](https://deno.com) 2. Later I also use `@modelcontextprotocol/server-filesystem` 2.3.0, which needs Node.js 24 or later. The shell commands are for bash or zsh and use `curl`. On Windows I'd use WSL. I indent the replies and trim them where I say so. Each request I show is ready to paste.
 </Aside>
 
 ## A server without a host
 
-The filesystem server was the first entry in the config last time. A host would start it for me. Now I do that myself, in a new folder with one file in it:
+The oncall server was the first entry in the config last time. A host would start it for me. Now I do that myself. First I download it into a new folder:
 
 ```bash
 demo_dir=$(mktemp -d "${TMPDIR:-/tmp}/mcp-demo.XXXXXX") &&
-  cd -P "$demo_dir" &&
-  printf 'replicas: 3\nimage: ghcr.io/example/api:1.4.0\n' > deployment.yaml &&
-  npx -y @modelcontextprotocol/server-filesystem@2.3.0 .
+  cd "$demo_dir" &&
+  curl -fsSLo oncall.ts https://raw.githubusercontent.com/rawkode-academy/rawkode-academy/main/content/examples/mcp-oncall/server.ts
+```
+
+It's one file. I look through it before I run it, like I'd do with any command from a config. Then I start it.
+
+```bash
+deno run oncall.ts
 ```
 
 ```text
-Secure MCP Filesystem Server running on stdio
-Effective allowed directories (from the command line):
-  /tmp/mcp-demo.A1B2C3
+On-call example server running on stdio
 ```
 
-I shortened the directory name here and in the replies below. Yours will differ, and on macOS it's a long path under `/private/var/folders`. After that nothing happens. There's no prompt. The server just waits.
+The first time Deno also prints a few `Download` lines for the MCP SDK. After that nothing happens. There's no prompt. The server just waits.
 
-This is already the whole **stdio** transport. The server reads messages from standard input and writes its answers to standard output, and every message is one line of JSON. The three lines above went to standard error, which is where a stdio server is allowed to log.
+This is already the whole **stdio** transport. The server reads messages from standard input and writes its answers to standard output, and every message is one line of JSON. The line above went to standard error, which is where a stdio server is allowed to log.
 
-A message can't contain a literal line break, so I write every request on one line. I paste each one into the terminal where the server is waiting and press Enter. The `.` at the end of the command makes the current directory the only allowed directory in this run. I'll come back to that.
+A message can't contain a literal line break, so I write every request on one line. I paste each one into the terminal where the server is waiting and press Enter.
+
+The data is the same as in the first part. The server keeps it in memory, so every start gives me the same two open incidents.
 
 ## Who are you
 
@@ -76,7 +91,7 @@ The first line I paste is a `server/discover` request:
 {"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
 ```
 
-Most of that line is the `_meta` block. Every request in this version needs `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities`. The spec [also recommends](https://modelcontextprotocol.io/specification/2026-07-28/basic/index#meta) `io.modelcontextprotocol/clientInfo`, so I give myself a name.
+Most of that line is the `_meta` block. Every request in this version needs `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities`. The spec [also recommends](https://modelcontextprotocol.io/specification/2026-07-28/basic/index#_meta) `io.modelcontextprotocol/clientInfo`, so I give myself a name.
 
 The answer comes back as one line too. Indented it looks like this:
 
@@ -85,16 +100,18 @@ The answer comes back as one line too. Indented it looks like this:
   "result": {
     "supportedVersions": ["2026-07-28"],
     "capabilities": {
+      "resources": { "subscribe": true, "listChanged": true },
       "tools": { "listChanged": true },
-      "resources": { "listChanged": true }
+      "completions": {},
+      "prompts": { "listChanged": true }
     },
     "resultType": "complete",
     "ttlMs": 0,
     "cacheScope": "private",
     "_meta": {
       "io.modelcontextprotocol/serverInfo": {
-        "name": "secure-filesystem-server",
-        "version": "2.3.0"
+        "name": "oncall-example",
+        "version": "1.0.0"
       }
     }
   },
@@ -103,9 +120,9 @@ The answer comes back as one line too. Indented it looks like this:
 }
 ```
 
-The server speaks 2026-07-28 and has tools and resources. It doesn't offer prompts. `listChanged` means it can notify clients that subscribe when one of those lists changes. `ttlMs: 0` makes the answer stale right away, and `cacheScope: "private"` tells clients to keep separate caches for different credentials. The server gives its name and version in `_meta`, as the spec recommends for each result.
+The server speaks 2026-07-28 and has tools, resources and prompts. That's all three rows of the table from the first part. `listChanged` and `subscribe` are about telling a client that something changed, and `completions` is about suggesting values for an argument. Both come up in later parts. `ttlMs: 0` makes the answer stale right away, and `cacheScope: "private"` tells clients to keep separate caches for different credentials. The server gives its name and version in `_meta`, as the spec recommends for each result. From here on I leave that block out of the replies.
 
-A client doesn't have to call discovery, but every server that speaks 2026-07-28 has to answer it. A server that only knows the 2025 versions doesn't have this request and expects `initialize`. On stdio the spec recommends starting there when a client supports both the old and new protocols. This server uses the first request to pick which one to speak. When my first line was a `tools/list` without `_meta`, the server took me for a 2025 client. It stayed with the old format even when I sent `_meta` on later lines. That's how this server treats old clients on stdio. The spec itself wants every request with `_meta` handled on its own.
+A client doesn't have to call discovery, but every server that speaks 2026-07-28 has to answer it. A server that only knows the 2025 versions doesn't have this request and expects `initialize`.
 
 ## What a tool looks like
 
@@ -115,64 +132,58 @@ Next I ask the server what tools it has.
 {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
 ```
 
-The answer is a single line of 19,571 characters with 16 tools in it, so it fills the terminal. I look for `read_text_file`, the second tool, near the start. Its description says to use it to examine one file, and its `inputSchema` says it needs a string named `path`. That's enough to read my file. This is the whole definition:
+The answer is one long line with six tools in it. The first one is `list_incidents`, the tool the model picked in the first part. This is its definition, and I shortened the `outputSchema`:
 
-```json title="One tool from the tools/list response"
+```json title="One tool from the tools/list response (outputSchema trimmed)"
 {
-  "name": "read_text_file",
-  "title": "Read Text File",
-  "description": "Read the complete contents of a file from the file system as text. Handles various text encodings and provides detailed error messages if the file cannot be read. Use this tool when you need to examine the contents of a single file. Use the 'head' parameter to read only the first N lines of a file, or the 'tail' parameter to read only the last N lines of a file. Operates on the file as text regardless of extension. Only works within allowed directories.",
+  "name": "list_incidents",
+  "title": "List incidents",
+  "description": "List incidents with their severity and service. Open incidents by default. Use get_incident for the timeline of one incident.",
   "inputSchema": {
     "type": "object",
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "properties": {
-      "path": {
+      "status": {
+        "default": "open",
+        "description": "Which incidents to list",
         "type": "string",
-        "description": "The file to read as text. Absolute, or relative to an allowed directory; it must resolve inside the allowed directories."
-      },
-      "tail": {
-        "description": "If provided, returns only the last N lines of the file",
-        "type": "integer",
-        "minimum": 0,
-        "maximum": 9007199254740991
-      },
-      "head": {
-        "description": "If provided, returns only the first N lines of the file",
-        "type": "integer",
-        "minimum": 0,
-        "maximum": 9007199254740991
+        "enum": ["open", "resolved", "all"]
       }
-    },
-    "required": ["path"]
+    }
   },
   "annotations": {
     "readOnlyHint": true,
-    "idempotentHint": true,
-    "destructiveHint": false,
     "openWorldHint": false
   },
   "outputSchema": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",
     "properties": {
-      "content": { "type": "string" }
+      "incidents": {
+        "type": "array",
+        "items": { "type": "object" }
+      }
     },
-    "required": ["content"],
+    "required": ["incidents"],
     "additionalProperties": false
   }
 }
 ```
 
-`name` is what I put in `tools/call`. It only needs to be unique on this server, so a host can add a server prefix when it sends tool names to a model. A host can show the `title` to people and pass the `description` and the argument schema to the model. The description of `list_directory` even points the model to two other tools. That's handy, but it's also a server writing instructions for the model that I normally never see. The first tool, `read_file`, uses its title and description to say it's deprecated. I'll get to the `annotations` after I try a write.
+`name` is what I put in `tools/call`. It only needs to be unique on this server, so a host can add a server prefix when it sends tool names to a model. A host can show the `title` to people and pass the `description` and the argument schema to the model.
 
-The list has the same `ttlMs: 0` and `cacheScope: "private"` as the discovery answer. Close to half of the line is text from tool and argument descriptions. That text takes up context when a host sends it to the model. Some hosts load full descriptions only when they need them, as we saw in the first part.
+The description even points the model to another tool. That's handy, but it's also a server writing instructions for the model that I normally never see. I'll get to the `annotations` after I try a write.
+
+The other five tools are `get_incident`, `acknowledge_incident`, `open_incident`, `resolve_incident` and `run_diagnostics`. The last one is slow on purpose, and I need it for the HTTP section. Much of the line is text from descriptions. That text takes up context when a host sends it to the model. Some hosts load full descriptions only when they need them, as we saw in the first part.
+
+Near its end the list has `ttlMs: 300000` and `cacheScope: "public"`. Those are the two caching fields from hop 1 in the first part. The tools of this server are the same for everyone, so a client may keep the list for a while.
 
 ## Calling one
 
 Now the request a client sends after the model asked for a tool. I play the model as well and pick the arguments:
 
 ```json
-{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_text_file","arguments":{"path":"deployment.yaml"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_incidents","arguments":{"status":"open"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
 ```
 
 ```json title="tools/call response"
@@ -181,61 +192,315 @@ Now the request a client sends after the model asked for a tool. I play the mode
     "content": [
       {
         "type": "text",
-        "text": "replicas: 3\nimage: ghcr.io/example/api:1.4.0\n"
+        "text": "INC-101 sev2 checkout: p99 latency above 2s\nINC-102 sev1 api: 5xx rate at 4%"
       }
     ],
     "structuredContent": {
-      "content": "replicas: 3\nimage: ghcr.io/example/api:1.4.0\n"
+      "incidents": [
+        {
+          "id": "INC-101",
+          "service": "checkout",
+          "title": "p99 latency above 2s",
+          "severity": "sev2",
+          "status": "open"
+        },
+        {
+          "id": "INC-102",
+          "service": "api",
+          "title": "5xx rate at 4%",
+          "severity": "sev1",
+          "status": "open"
+        }
+      ]
     },
-    "resultType": "complete",
-    "_meta": {
-      "io.modelcontextprotocol/serverInfo": {
-        "name": "secure-filesystem-server",
-        "version": "2.3.0"
-      }
-    }
+    "resultType": "complete"
   },
   "jsonrpc": "2.0",
-  "id": 4
+  "id": 3
 }
 ```
 
-I gave it a relative path and the server resolved it against its allowed directory, like the schema said it would. The IDs are arbitrary, the server copies mine into the reply. They jump around because I sent more requests than I show here.
+That's the reply from hop 4 in the first part, this time with `structuredContent`. The IDs are arbitrary, the server copies mine into the reply.
 
-The file is in there twice. `content` is a list of blocks that a host can pass to the model. A block can contain text, an image, audio, a link to a resource or an embedded resource.
+The incidents are in there twice. `content` is a list of blocks that a host can pass to the model. A block can contain text, an image, audio, a link to a resource or an embedded resource. This server puts one line per incident into a text block.
 
-This server puts the raw YAML in the text block. It also puts the YAML in a JSON object with one string field named `content`, as its `outputSchema` describes. Code can read that field directly. For clients that don't support `structuredContent`, the spec [recommends](https://modelcontextprotocol.io/specification/2026-07-28/server/tools#structured-content) that servers also put the serialized JSON in a text block. This server puts the plain YAML there instead.
+`structuredContent` has the same incidents as JSON, in the shape the `outputSchema` describes. Code can read those fields directly. For clients that don't support `structuredContent`, the spec [recommends](https://modelcontextprotocol.io/specification/2026-07-28/server/tools#structured-content) that servers also put the serialized JSON in a text block. This server puts the readable lines there instead.
 
-`resultType` says the call is finished. The other value in the core protocol is `input_required`, which is how the elicitation from the first part starts.
+`resultType` says the call is finished. The other value in the core protocol is `input_required`. I'll run into that one further down.
 
 ## Two kinds of errors
 
-The issues server from the first part doesn't exist here. I call its tool anyway:
+I'd like to restart the api service, and no tool in the list does that. I call one anyway:
 
 ```json
-{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"issues_search","arguments":{"query":"is:open label:bug"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"restart_service","arguments":{"service":"api"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
 ```
 
-```json
+```json title="tools/call error"
 {
   "jsonrpc": "2.0",
-  "id": 9,
+  "id": 4,
   "error": {
     "code": -32602,
-    "message": "Tool issues_search not found"
+    "message": "Tool restart_service not found"
   }
 }
 ```
 
-That's a **protocol error**. JSON-RPC puts the error in `error`, and `-32602` means invalid parameters.
+That's a **protocol error**. JSON-RPC puts the error in `error` where the `result` would be, and `-32602` means invalid parameters.
 
-Now a tool that exists, with a path it isn't allowed to read:
+Now a tool that exists, with an incident ID that doesn't:
 
 ```json
-{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"read_text_file","arguments":{"path":"/etc/hosts"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_incident","arguments":{"id":"INC-7"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
 ```
 
-```json title="tools/call response (without _meta)"
+```json title="tools/call response"
+{
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "No incident INC-7. Use list_incidents to see which incidents exist."
+      }
+    ],
+    "isError": true,
+    "resultType": "complete"
+  },
+  "jsonrpc": "2.0",
+  "id": 5
+}
+```
+
+This one is a **tool execution error**. The server understood the request and the tool couldn't do it, so the reply has a `result` marked with `isError: true`.
+
+The host should pass a tool execution error to the model so it can read the text and try something else. That's why the text says what to try. A protocol error means something was wrong with the request or with the server, and the model usually can't fix that. Here no tool has that name, so the server never got as far as running one.
+
+I can also give a tool an input that fails its schema. This request has the right shape for `tools/call`, but the tool expects a string for `id`.
+
+```json
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_incident","arguments":{"id":42},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
+```
+
+I get `isError: true` again, with this text.
+
+```text
+Input validation error: Invalid arguments for tool get_incident: id: Invalid input: expected string, received number
+```
+
+That makes sense to me. The model wrote the arguments, so the model should hear what was wrong with them.
+
+Two more mistakes are mine and not the model's. The first is a request without the `_meta` block:
+
+```json
+{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{}}
+```
+
+```json title="tools/list error"
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "error": {
+    "code": -32602,
+    "message": "Request is missing the required _meta envelope for protocol revision 2026-07-28 (io.modelcontextprotocol/protocolVersion, io.modelcontextprotocol/clientCapabilities)"
+  }
+}
+```
+
+The second is a line that isn't complete JSON. I lose a bracket while pasting and press Enter. JSON-RPC has a parse error for that, `-32700`, but this server prints nothing. It just keeps waiting for the next line.
+
+## Nobody asked me
+
+So far I only read. This call changes something. It acknowledges INC-101, which tells the people on call that somebody is looking at it:
+
+```json
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"acknowledge_incident","arguments":{"id":"INC-101","by":"icepuma"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
+```
+
+The text in the result is `INC-101 acknowledged by icepuma`. I check with the tool the description pointed to.
+
+```json
+{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"get_incident","arguments":{"id":"INC-101"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
+```
+
+```json title="The text block from the tools/call response"
+{
+  "id": "INC-101",
+  "service": "checkout",
+  "title": "p99 latency above 2s",
+  "severity": "sev2",
+  "status": "open",
+  "acknowledgedBy": "icepuma",
+  "timeline": [
+    "alert fired: p99 latency above 2s",
+    "acknowledged by icepuma"
+  ]
+}
+```
+
+The server didn't ask if I'm sure. It sees the same request whether a host asked me first or I typed it in my terminal.
+
+It also didn't check who I am. `by` is an argument like any other, and in a host the model would fill it in. A real server takes the name from the credentials of the request and not from an argument. That's authorization, and it's a topic for a later part.
+
+The server remembered the acknowledgment of course. That's its own data. Stateless means it remembers nothing about me, the client.
+
+The approval prompt you know from your coding agent belongs to the host. The spec recommends that the application give a person a way to deny tool calls.
+
+## The server asks back
+
+A server can ask on its own though. That's the elicitation from the first part, and `resolve_incident` uses it. I try to resolve INC-102, the sev1:
+
+```json
+{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"resolve_incident","arguments":{"id":"INC-102","note":"rolled back api"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
+```
+
+```json title="tools/call error"
+{
+  "jsonrpc": "2.0",
+  "id": 10,
+  "error": {
+    "code": -32021,
+    "message": "Cannot request input 'confirm' (elicitation/create): the request's client capabilities do not declare the required capability",
+    "data": {
+      "requiredCapabilities": {
+        "elicitation": { "form": {} }
+      }
+    }
+  }
+}
+```
+
+The server wants to ask me something, and my request says I can't be asked. `clientCapabilities` has been empty in every line I pasted so far. So I send the request again and put `elicitation` in there, like the client in the first part did. An empty object is enough, it means the form kind the error asks for:
+
+```json
+{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"resolve_incident","arguments":{"id":"INC-102","note":"rolled back api"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{"elicitation":{}}}}}
+```
+
+```json title="tools/call response"
+{
+  "result": {
+    "resultType": "input_required",
+    "inputRequests": {
+      "confirm": {
+        "method": "elicitation/create",
+        "params": {
+          "message": "INC-102 is a sev1 (api: 5xx rate at 4%). Resolving it stops the paging. Resolve it?",
+          "requestedSchema": {
+            "type": "object",
+            "properties": {
+              "confirm": { "type": "boolean", "title": "Yes, resolve it" }
+            },
+            "required": ["confirm"],
+            "$schema": "https://json-schema.org/draft/2020-12/schema"
+          },
+          "mode": "form"
+        }
+      }
+    }
+  },
+  "jsonrpc": "2.0",
+  "id": 11
+}
+```
+
+That's the other `resultType`. The call isn't finished and nothing is resolved yet. The server sends a message for me and a schema for my answer. The outer `confirm` is the server's name for this question, and the inner one is the field in the schema. A host would show me the message and build a small form from the schema, here a single checkbox.
+
+The client answers by sending the request again under a new ID, with the same arguments and my answer added as `inputResponses`. I say no first.
+
+```json
+{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"resolve_incident","arguments":{"id":"INC-102","note":"rolled back api"},"inputResponses":{"confirm":{"action":"decline"}},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{"elicitation":{}}}}}
+```
+
+The text in the result is `INC-102 stays open. The user said no.` A host would hand that text to the model as the tool result. The model never sees the question. Then I say yes. The action is `accept` now and the content matches the schema.
+
+```json
+{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"resolve_incident","arguments":{"id":"INC-102","note":"rolled back api"},"inputResponses":{"confirm":{"action":"accept","content":{"confirm":true}}},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{"elicitation":{}}}}}
+```
+
+This time the text is `INC-102 resolved`.
+
+The server didn't keep anything between the question and my answer. The retry is a complete request with the arguments and the answer in it, so any instance of a server could handle it. A server that has to carry something across can put it into a `requestState` string, and the client sends that back unchanged. This one doesn't need it.
+
+The approval prompt comes from the host before the call, and the server doesn't know about it. This question comes from the server in the middle of the call, and only when the server thinks it's needed. For INC-101, a sev2, `resolve_incident` doesn't ask.
+
+I answered the question myself with a line of JSON, so the server can't tell if a person saw it. It has to trust the client with that. The yes even works in a first request, before the server asked anything.
+
+## Hints and limits
+
+The server describes its tools as well, in the annotations. These are the ones of `resolve_incident`:
+
+```json title="The annotations of resolve_incident"
+{
+  "readOnlyHint": false,
+  "destructiveHint": true,
+  "idempotentHint": true,
+  "openWorldHint": false
+}
+```
+
+| Hint | When it's true | Default |
+|---|---|---|
+| `readOnlyHint` | The tool doesn't change anything | `false` |
+| `destructiveHint` | It may overwrite or delete data | `true` |
+| `idempotentHint` | Calling it again with the same arguments changes nothing more | `false` |
+| `openWorldHint` | It may interact with an open set of external systems, like a web search tool does | `true` |
+
+The defaults assume the tool could make destructive changes or interact with external systems. The destructive and idempotent hints apply to tools that can make changes, which is why `list_incidents` didn't have them. `acknowledge_incident` has the same four values except `destructiveHint`, which is `false` there.
+
+A host can use them, for example to ask before `resolve_incident` and not before `list_incidents`. But every one of these names ends in "Hint", and they are what a server says about itself. The spec tells clients not to base decisions on annotations from a server they don't trust.
+
+A limit looks different. I press Ctrl-D on a blank line to close standard input and get my shell prompt back. Then I start the server again with one more option.
+
+```bash
+deno run oncall.ts --read-only
+```
+
+The line it prints now ends with `(read-only)`. I paste the same `tools/list` line. It now returns three tools instead of six, `list_incidents`, `get_incident` and `run_diagnostics`. They all have `readOnlyHint: true`.
+
+I try to acknowledge INC-101 again. It's a new process, so nobody has acknowledged it yet.
+
+```json
+{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"acknowledge_incident","arguments":{"id":"INC-101","by":"icepuma"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
+```
+
+```json title="tools/call error"
+{
+  "jsonrpc": "2.0",
+  "id": 20,
+  "error": {
+    "code": -32602,
+    "message": "Tool acknowledge_incident not found"
+  }
+}
+```
+
+In read-only mode the server leaves out every tool that changes something, so I get the same answer as for the tool that never existed. A host can ignore a hint. Here the server leaves the tools out on its own, so it doesn't matter what the host or the model asks for. It's only as good as the command that starts the server though. That's the kind of switch I meant when I wrote to start with read-only servers.
+
+I press Ctrl-D again.
+
+## A server I didn't write
+
+All of that could be a quirk of my own example. So I paste the same lines into a server other people wrote, the [filesystem server](https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem). It gives a model access to the files in one folder, and I start it in the demo folder.
+
+```bash
+npx -y @modelcontextprotocol/server-filesystem@2.3.0 .
+```
+
+```text
+Secure MCP Filesystem Server running on stdio
+Effective allowed directories (from the command line):
+  /tmp/mcp-demo.A1B2C3
+```
+
+I shortened the path. Yours will differ, and on macOS it's a long one under `/private/var/folders`.
+
+I paste my `server/discover` line and my `tools/list` line without changing them. The first answer names `secure-filesystem-server` 2.3.0 with tools and resources. The second has 16 tools with the same fields as mine. One of them is `read_text_file`, and I give it a path outside the demo folder:
+
+```json
+{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"read_text_file","arguments":{"path":"/etc/hosts"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
+```
+
+```json title="tools/call response"
 {
   "result": {
     "content": [
@@ -248,144 +513,29 @@ Now a tool that exists, with a path it isn't allowed to read:
     "resultType": "complete"
   },
   "jsonrpc": "2.0",
-  "id": 10
+  "id": 30
 }
 ```
 
-This one is a **tool execution error**. The server understood the request and the tool refused it, so the reply has a `result` marked with `isError: true`. The last path in the error will be your demo directory.
+It's a tool execution error like the one for INC-7. This server has a `--read-only` option too, and it removes tools the way mine does. With it the list goes from 16 tools to 10.
 
-The host should pass a tool execution error to the model so it can read the text and try something else. A protocol error means the server never got as far as running a tool. Here that's because no tool has that name.
-
-I can also give a tool an input that fails its schema. This request has the right shape for `tools/call`, but the tool expects a string for `path`.
-
-```json
-{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"read_text_file","arguments":{"path":42},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
-```
-
-I get `isError: true` again, with this text.
-
-```text
-Input validation error: Invalid arguments for tool read_text_file: path: Invalid input: expected string, received number
-```
-
-That makes sense to me. The model wrote the arguments, so the model should hear what was wrong with them.
-
-Two more mistakes are mine and not the model's. The first is a request without the `_meta` block:
-
-```json
-{"jsonrpc":"2.0","id":16,"method":"tools/list","params":{}}
-```
-
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 16,
-  "error": {
-    "code": -32602,
-    "message": "Request is missing the required _meta envelope for protocol revision 2026-07-28 (io.modelcontextprotocol/protocolVersion, io.modelcontextprotocol/clientCapabilities)"
-  }
-}
-```
-
-As my first line a request like that made the server switch to the 2025 protocol. After discovery it's an error.
-
-The second is a line that isn't complete JSON. I lose a bracket while pasting and press Enter. JSON-RPC has a parse error for that, `-32700`, but this server prints nothing. It just keeps waiting for the next line.
-
-## Nobody asked me
-
-So far I only read. This call writes:
-
-```json
-{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"notes.txt","content":"written over stdin\n"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
-```
-
-The text in the result is `Successfully wrote to notes.txt`. I press Ctrl-D on a blank line to close standard input and get my shell prompt back. The file is there.
-
-```bash
-cat notes.txt
-```
-
-```text
-written over stdin
-```
-
-The server didn't ask if I'm sure. It sees the same request whether a host asked me first or I typed it in my terminal. A server can ask for confirmation through elicitation if the client supports it, but that's the server's choice. This tool just writes the file.
-
-The approval prompt you know from your coding agent belongs to the host. The spec recommends that the application give a person a way to deny tool calls.
-
-On this connection the server does enforce the directory limit. It refused `/etc/hosts` because that file is outside the demo directory, and it would refuse a host the same way. Its README names two limits of that check. A 2025 client that supports roots can replace the allowed directories unless I start the server with `--confine-roots`. And the check goes by path, so a hard link inside the directory can still lead to a file outside.
-
-## Hints and limits
-
-The server won't ask, but it does describe its tools, in the annotations. These are the ones of `write_file`:
-
-```json
-{
-  "readOnlyHint": false,
-  "idempotentHint": true,
-  "destructiveHint": true,
-  "openWorldHint": false
-}
-```
-
-| Hint | When it's true | Default |
-|---|---|---|
-| `readOnlyHint` | The tool doesn't change anything | `false` |
-| `destructiveHint` | It may overwrite or delete data | `true` |
-| `idempotentHint` | Calling it again with the same arguments changes nothing more | `false` |
-| `openWorldHint` | It may interact with an open set of external systems, like a web search tool does | `true` |
-
-The defaults assume the tool could make destructive changes or interact with external systems. The destructive and idempotent hints apply to tools that can make changes.
-
-A host can use them, for example to ask before `write_file` and not before `read_text_file`. But every one of these names ends in "Hint", and they are what a server says about itself. The spec tells clients not to base decisions on annotations from a server they don't trust.
-
-A limit looks different. From the same demo directory, I start the server again with one more option.
-
-```bash
-npx -y @modelcontextprotocol/server-filesystem@2.3.0 --read-only .
-```
-
-I paste the discovery request again, then paste the same `tools/list` line. It now returns 10 tools instead of 16. They all have `readOnlyHint: true`, and the reply is about 12,400 characters.
-
-I try `write_file` again, with a new file name.
-
-```json
-{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"notes2.txt","content":"should not exist\n"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}
-```
-
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 24,
-  "error": {
-    "code": -32602,
-    "message": "Tool write_file not found"
-  }
-}
-```
-
-In read-only mode the server removes every tool it didn't mark `readOnlyHint: true`, so I get the same answer as for the tool that never existed. The hint and the limit come from the same annotation here. The difference is who acts on it, and this time it's a server I started myself. The process can still write as my user, so for a hard limit I'd add file permissions. That's the kind of switch I meant when I wrote to start with read-only servers.
-
-I press Ctrl-D again and remove the demo directory.
-
-```bash
-cd ~ && rm -r "$demo_dir"
-```
+One thing is different. This process runs as my user, and it only refuses `/etc/hosts` because the server checks the path. The oncall server never asks for a file. If it tried, Deno would stop it or ask me first, because I didn't give it any file access. I press Ctrl-D.
 
 ## The same over HTTP
 
-A server can get the same requests as HTTP POSTs. The filesystem server uses stdio, so here I use the everything server. It's a test server from the same repository with a bit of every MCP feature in it. I start it in one terminal and leave it running.
+A server can get the same requests as HTTP POSTs. The oncall server does that with `--http`. I start it in the same terminal and leave it running.
 
 ```bash
-npx -y @modelcontextprotocol/server-everything@2.3.0 streamableHttp
+deno run --allow-net=127.0.0.1:3001 oncall.ts --http
 ```
 
 ```text
-Starting Streamable HTTP server...
-MCP Streamable HTTP Server listening on 127.0.0.1:3001
+On-call example server listening on http://127.0.0.1:3001/mcp
 ```
 
-npm may print a deprecation warning before those two lines. In a second terminal I call its `echo` tool with curl.
+`--allow-net=127.0.0.1:3001` is the one permission the server needs now. This is an HTTP server on my own machine, so the transport doesn't say where a server runs. With stdio the host starts the process and is its only client. With HTTP the server is already running, and several clients can reach it. After the first request Deno also prints a warning about `request.signal` in this terminal. It's about the SDK the server is built with and doesn't change anything below.
+
+In a second terminal I call `list_incidents` with curl. In the replies I leave out some headers, the `structuredContent` and the `_meta` block.
 
 ```bash
 curl -sS -i http://127.0.0.1:3001/mcp \
@@ -393,37 +543,37 @@ curl -sS -i http://127.0.0.1:3001/mcp \
   -H 'Accept: application/json, text/event-stream' \
   -H 'MCP-Protocol-Version: 2026-07-28' \
   -H 'Mcp-Method: tools/call' \
-  -H 'Mcp-Name: echo' \
-  -d '{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"echo","arguments":{"message":"hello"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}'
+  -H 'Mcp-Name: list_incidents' \
+  -d '{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"list_incidents","arguments":{"status":"open"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}'
 ```
 
-```text title="Response (headers and _meta trimmed)"
+```text title="Response (trimmed)"
 HTTP/1.1 200 OK
 content-type: application/json
 
-{"result":{"content":[{"type":"text","text":"Echo: hello"}],"resultType":"complete"},"jsonrpc":"2.0","id":31}
+{"result":{"content":[{"type":"text","text":"INC-101 sev2 checkout: p99 latency above 2s\nINC-102 sev1 api: 5xx rate at 4%"}],"resultType":"complete"},"jsonrpc":"2.0","id":31}
 ```
 
-The real reply is much longer, because this server puts two icons into `_meta`. The body is the kind of line I pasted into the terminal before. Three headers copy values from that line. `MCP-Protocol-Version` carries the version from `_meta`, `Mcp-Method` carries the method, and `Mcp-Name` carries the tool name. A load balancer or a gateway can use those headers to route or limit requests without parsing JSON.
+The body is the kind of line I pasted into the terminal before. Three headers copy values from that line. `MCP-Protocol-Version` carries the version from `_meta`, `Mcp-Method` carries the method, and `Mcp-Name` carries the tool name. A load balancer or a gateway can use those headers to route or limit requests without parsing JSON.
 
-A copy can be wrong, so the server compares. I run the curl command again with `"id":34` and the `Mcp-Name` header changed to `get-sum`. The body still says `echo`. I get `400 Bad Request` and this error.
+A copy can be wrong, so the server compares. I run the curl command again with `"id":32` and the `Mcp-Name` header changed to `get_incident`. The body still says `list_incidents`. I get `400 Bad Request` and this error.
 
-```json title="Error (data trimmed)"
+```json title="tools/call error (trimmed)"
 {
   "jsonrpc": "2.0",
   "error": {
     "code": -32020,
-    "message": "Bad Request: the request headers and body disagree: the body carries params.name=\"echo\" but the Mcp-Name header names \"get-sum\""
+    "message": "Bad Request: the request headers and body disagree: the body carries params.name=\"list_incidents\" but the Mcp-Name header names \"get_incident\""
   },
-  "id": 34
+  "id": 32
 }
 ```
 
 Without that check a proxy in front could decide on the header while the server runs what's in the body.
 
-I run it one more time with `issues_search` in both the header and the body's tool name. I get the same `-32602` error as on stdio, with a `200 OK` in front of it. I have to read the body to see what happened.
+I run it one more time with `restart_service` in both the header and the body's tool name. I get the same `-32602` error as on stdio, with a `200 OK` in front of it. I have to read the body to see what happened.
 
-The `Accept` header names two formats because the server picks one per request. The echo reply was a single JSON object. The everything server also has a tool that takes a while, `trigger-long-running-operation`. I give it two seconds and two steps, and ask for progress with a `progressToken` in `_meta`. I add `-N` so curl prints the events as they arrive.
+The `Accept` header names two formats because the server picks one per request. The reply above was a single JSON object. The oncall server also has a tool that takes a while, `run_diagnostics`. It runs three checks on a service. I ask for progress with a `progressToken` in `_meta`. That's a value I pick, and the server puts it into every progress notification. I add `-N` so curl prints the events as they arrive.
 
 ```bash
 curl -sS -i -N http://127.0.0.1:3001/mcp \
@@ -431,27 +581,36 @@ curl -sS -i -N http://127.0.0.1:3001/mcp \
   -H 'Accept: application/json, text/event-stream' \
   -H 'MCP-Protocol-Version: 2026-07-28' \
   -H 'Mcp-Method: tools/call' \
-  -H 'Mcp-Name: trigger-long-running-operation' \
-  -d '{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"trigger-long-running-operation","arguments":{"duration":2,"steps":2},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{},"progressToken":"p1"}}}'
+  -H 'Mcp-Name: run_diagnostics' \
+  -d '{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"run_diagnostics","arguments":{"service":"api"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"by-hand","version":"0.1.0"},"io.modelcontextprotocol/clientCapabilities":{},"progressToken":"p1"}}}'
 ```
 
-```text title="Response (headers and _meta trimmed)"
+```text title="Response (trimmed)"
 HTTP/1.1 200 OK
-content-type: text/event-stream
+Content-Type: text/event-stream
 
 event: message
-data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1,"total":2,"progressToken":"p1"}}
+data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"p1","progress":1,"total":3,"message":"dns checked"}}
 
 event: message
-data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":2,"total":2,"progressToken":"p1"}}
+data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"p1","progress":2,"total":3,"message":"tls certificate checked"}}
 
 event: message
-data: {"result":{"content":[{"type":"text","text":"Long running operation completed. Duration: 2 seconds, Steps: 2."}],"resultType":"complete"},"jsonrpc":"2.0","id":40}
+data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"p1","progress":3,"total":3,"message":"error rate checked"}}
+
+event: message
+data: {"result":{"content":[{"type":"text","text":"api: dns ok, tls certificate ok, error rate too high"}],"resultType":"complete"},"jsonrpc":"2.0","id":40}
 ```
 
-That's the "streamable" in Streamable HTTP. Two notifications come first. They have no `id` because nobody answers them. Then I get the result, and the stream ends.
+That's the "streamable" in Streamable HTTP. Three notifications come first. They have no `id` because nobody answers them. Then I get the result, and the stream ends. Without the token I'd get a single JSON object like before.
 
-This demo server listens on the loopback address and accepts these calls without credentials. That keeps other machines out, not other programs on mine. The spec requires HTTP servers to check the `Origin` header, so a website in my browser can't call them, and it recommends authentication. This server checks the origin. It also has a tool that returns its environment variables, so I don't leave it running. How a protected server checks a token is a topic for a later part. I stop the server with Ctrl-C in its terminal.
+This server listens on the loopback address and accepts these calls without credentials. That keeps other machines out, not other programs on mine. The spec requires HTTP servers to check the `Origin` header, so a website in my browser can't call them, and it recommends authentication. This server checks the origin. With `-H 'Origin: https://example.com'` added to the first curl command I get `403 Forbidden`. How a protected server checks a token is a topic for a later part.
+
+I stop the server with Ctrl-C in its terminal and remove the demo folder there.
+
+```bash
+cd ~ && rm -r "$demo_dir"
+```
 
 ## What's next
 
@@ -459,4 +618,6 @@ I left out a few things about tools. Long lists can come in pages. Servers can n
 
 You don't have to type all of this either. The [MCP Inspector](https://modelcontextprotocol.io/docs/2026-07-28/tools/inspector) sends the same requests from a web UI, a command line or a terminal UI. I'd still do it by hand once. After that a tool call isn't magic anymore. It's one line of JSON going in and one coming back.
 
-The discovery answer said this server has resources too. Next time I'll try to read the same `deployment.yaml` with `resources/read` and see what a host can do with the result.
+So without a host the server still checked my arguments, ran the tools, asked back once and left tools out when I told it to. The approval prompt and knowing who I am were the host's part.
+
+The discovery answer said this server has resources too. Next time I'll read INC-101 without a tool call and see what a host can do with that.

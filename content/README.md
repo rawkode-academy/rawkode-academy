@@ -5,6 +5,9 @@ Markdown files in `content/articles`. To publish or fix one, open a pull
 request. Everything else on the site (videos, shows, people, technologies,
 courses, news) lives in the platform's databases, not here.
 
+`content/examples` holds example code that articles link to. It isn't built
+into the site.
+
 ## Add an article
 
 Create `content/articles/<slug>.mdx`. The file name is the URL:

@@ -9,7 +9,8 @@
         "flakes/*/flake.nix",
         "env.cue",
         "tsconfig.json"
-      ]
+      ],
+      "ignore": ["content/examples/**"]
     },
     "projects/rawkode.academy/website": {
       "entry": [
