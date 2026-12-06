@@ -325,6 +325,31 @@ fn env_or(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_owned())
 }
 
+/// Runs the forge's migration, retrying while the actors are still starting.
+async fn migrate(client: &Client) -> Result<tartan_forge::MigrationReport> {
+    let mut delay = std::time::Duration::from_millis(250);
+    loop {
+        let attempt = async {
+            tartan_forge::forge_handle(client)?
+                .send(tartan_forge::Migrate::default())
+                .await
+        };
+        match attempt.await {
+            Ok(report) => return Ok(report),
+            Err(error) if delay < std::time::Duration::from_secs(30) => {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    ?delay,
+                    "could not migrate the forge yet; trying again"
+                );
+                tokio::time::sleep(delay).await;
+                delay *= 2;
+            }
+            Err(error) => return Err(error.context("migrate the forge to groups")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -357,30 +382,5 @@ mod tests {
             "the lookup is still waiting on the directory"
         );
         logging.abort();
-    }
-}
-
-/// Runs the forge's migration, retrying while the actors are still starting.
-async fn migrate(client: &Client) -> Result<tartan_forge::MigrationReport> {
-    let mut delay = std::time::Duration::from_millis(250);
-    loop {
-        let attempt = async {
-            tartan_forge::forge_handle(client)?
-                .send(tartan_forge::Migrate::default())
-                .await
-        };
-        match attempt.await {
-            Ok(report) => return Ok(report),
-            Err(error) if delay < std::time::Duration::from_secs(30) => {
-                tracing::warn!(
-                    error = format!("{error:#}"),
-                    ?delay,
-                    "could not migrate the forge yet; trying again"
-                );
-                tokio::time::sleep(delay).await;
-                delay *= 2;
-            }
-            Err(error) => return Err(error.context("migrate the forge to groups")),
-        }
     }
 }

@@ -1,6 +1,6 @@
 //! Test support for the org migration (design, *Testing the migration*): an org-based forge
 //! cannot be built once orgs are gone, so tests seed one by running the old schemas' SQL in the
-//! forge, org and repository actors. Compiled only with the `legacy-org-seed` feature, never in
+//! forge, org, repository and subscriber actors. Compiled only with the `legacy-org-seed` feature, never in
 //! release builds.
 
 use std::sync::Arc;
@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::actors::forge::Forge;
 use crate::actors::group::Group;
 use crate::actors::repo::Repo;
+use crate::actors::subscriber::Subscriber;
 
 /// Runs SQL statements in the actor's database, in order, in one transaction.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -57,6 +58,12 @@ impl Handler<LegacySeed> for Group {
 }
 
 impl Handler<LegacySeed> for Repo {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: LegacySeed) -> Result<()> {
+        seed(&ctx, action.statements).await
+    }
+}
+
+impl Handler<LegacySeed> for Subscriber {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: LegacySeed) -> Result<()> {
         seed(&ctx, action.statements).await
     }

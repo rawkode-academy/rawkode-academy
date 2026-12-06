@@ -51,6 +51,8 @@ tracing-subscriber.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
+# The migration tests seed an org-based forge.
+tartan-forge = { workspace = true, features = ["legacy-org-seed"] }
 async-trait.workspace = true
 # The identity tests serve did:web documents from loopback hosts, which only the development
 # identity rules accept.

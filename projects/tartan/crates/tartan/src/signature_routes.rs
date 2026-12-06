@@ -110,7 +110,7 @@ async fn requeue(
     signer: Option<String>,
 ) -> Result<Json<Value>, ApiError> {
     let oid = check_oid(sha)?;
-    let info = resolve_repo(&state, org, repo).await?;
+    let info = resolve_repo(state, org, repo).await?;
     let outcome = repo_handle(&state.client, &info.id, info.pool)?
         .send(RecheckSignature {
             oid: oid.clone(),

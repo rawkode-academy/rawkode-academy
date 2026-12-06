@@ -96,10 +96,12 @@ impl Action for Received {
     const NAME: &'static str = "received";
 }
 
+crate::actors::action_set!(SubscriberActions = [Deliver, Received, RenameSource]);
+
 #[async_trait]
 impl Actor for Subscriber {
     type Input = ();
-    type Actions = (Deliver, Received, RenameSource);
+    type Actions = SubscriberActions;
     type Events = ();
     type ConnParams = ();
     type Action = action::Raw;
