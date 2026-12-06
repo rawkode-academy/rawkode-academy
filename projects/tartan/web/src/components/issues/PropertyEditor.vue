@@ -6,7 +6,8 @@
  */
 import { computed, ref, useId, watch } from "vue";
 import { css } from "styled-system/css";
-import { button, field } from "styled-system/recipes";
+import { button, chip, field, switchControl } from "styled-system/recipes";
+import { optionHue } from "../../lib/hue.ts";
 import {
 	fromMinorUnits,
 	isHttpUrl,
@@ -102,15 +103,15 @@ const describedBy = computed(() => (props.error || hint.value ? hintId : undefin
 
 const styles = {
 	root: css({ display: "grid", gap: "1.5" }),
-	label: css({ display: "flex", alignItems: "baseline", gap: "2", fontSize: "xs", fontWeight: "semibold", color: "fg.muted" }),
-	hint: css({ fontSize: "xs", color: "fg.subtle" }),
-	error: css({ fontSize: "xs", color: "danger.fg" }),
+	label: css({ display: "flex", alignItems: "baseline", gap: "2", fontSize: "sm", fontWeight: "semibold", color: "fg.muted" }),
+	hint: css({ fontSize: "sm", color: "fg.subtle" }),
+	error: css({ fontSize: "sm", color: "danger.fg" }),
 	affix: css({ display: "flex", alignItems: "stretch" }),
 	prefix: css({
 		display: "grid",
 		placeItems: "center",
 		px: "2.5",
-		fontSize: "xs",
+		fontSize: "sm",
 		fontFamily: "mono",
 		color: "fg.muted",
 		bg: "bg.subtle",
@@ -121,50 +122,10 @@ const styles = {
 	}),
 	joined: css({ borderLeftRadius: "0 !important" }),
 	chips: css({ display: "flex", flexWrap: "wrap", gap: "1.5" }),
-	chip: css({
-		display: "inline-flex",
-		alignItems: "center",
-		gap: "1",
-		h: "7",
-		px: "2.5",
-		fontSize: "xs",
-		borderRadius: "full",
-		borderWidth: "1px",
-		borderColor: "border.default",
-		bg: "bg.surface",
-		color: "fg.muted",
-		cursor: "pointer",
-		_hover: { borderColor: "border.strong", color: "fg.default" },
-		_focusVisible: { outline: "2px solid", outlineColor: "focus", outlineOffset: "1px" },
-		"&[aria-pressed=true]": { bg: "accent.subtle", borderColor: "accent.border", color: "accent.fg" },
-	}),
+	// A chosen option shows its label hue, and stays a pressable toggle.
+	chosen: css({ cursor: "pointer", focusRing: "outside", _hover: { filter: "saturate(1.15)" } }),
 	switchRow: css({ display: "flex", alignItems: "center", gap: "2", cursor: "pointer", w: "fit-content" }),
-	switch: css({
-		position: "relative",
-		w: "9",
-		h: "5",
-		borderRadius: "full",
-		bg: "bg.muted",
-		transition: "background 0.15s",
-		flexShrink: 0,
-		cursor: "pointer",
-		_focusVisible: { outline: "2px solid", outlineColor: "focus", outlineOffset: "2px" },
-		"&[aria-checked=true]": { bg: "accent.solid" },
-		"&::after": {
-			content: '""',
-			position: "absolute",
-			top: "2px",
-			left: "2px",
-			w: "4",
-			h: "4",
-			borderRadius: "full",
-			bg: "white",
-			boxShadow: "sm",
-			transition: "transform 0.15s",
-		},
-		"&[aria-checked=true]::after": { transform: "translateX(16px)" },
-	}),
-	switchText: css({ fontSize: "sm", color: "fg.muted" }),
+	switchText: css({ fontSize: "md", color: "fg.muted" }),
 	inline: css({ display: "flex", gap: "1.5", alignItems: "center" }),
 };
 </script>
@@ -231,7 +192,7 @@ const styles = {
 				:id="id"
 				type="button"
 				role="switch"
-				:class="styles.switch"
+				:class="switchControl()"
 				:aria-checked="props.modelValue === true"
 				:aria-labelledby="`${id}-label`"
 				@click="set(props.modelValue !== true)"
@@ -263,7 +224,9 @@ const styles = {
 				v-for="option in options"
 				:key="option"
 				type="button"
-				:class="styles.chip"
+				:class="selected.includes(option)
+					? [chip({ hue: optionHue(props.def, option), size: 'md' }), styles.chosen]
+					: chip({ interactive: true, size: 'md' })"
 				:aria-pressed="selected.includes(option)"
 				@click="toggleOption(option)"
 			>

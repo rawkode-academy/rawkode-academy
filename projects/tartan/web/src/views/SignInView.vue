@@ -79,10 +79,10 @@ const styles = {
 	page: css({ display: "grid", placeItems: "center", minH: "60vh" }),
 	box: css({ w: "full", maxW: "md" }),
 	head: css({ display: "flex", alignItems: "center", gap: "3", mb: "4" }),
-	title: css({ fontSize: "xl", fontWeight: "semibold" }),
+	title: css({ fontSize: "2xl", fontWeight: "semibold" }),
 	body: css({ display: "grid", gap: "4" }),
 	providers: css({ display: "grid", gap: "2" }),
-	help: css({ fontSize: "sm", color: "fg.muted", textWrap: "pretty" }),
+	help: css({ fontSize: "md", color: "fg.muted", textWrap: "pretty" }),
 	problem: css({
 		display: "grid",
 		gap: "1",
@@ -93,7 +93,7 @@ const styles = {
 		p: "3",
 	}),
 	problemTitle: css({ fontWeight: "semibold", color: "warning.fg" }),
-	server: css({ fontFamily: "mono", fontSize: "xs", wordBreak: "break-word", color: "fg.muted" }),
+	server: css({ fontFamily: "mono", fontSize: "sm", wordBreak: "break-word", color: "fg.muted" }),
 	dev: css({ borderTopWidth: "1px", borderColor: "border.default", pt: "4", display: "grid", gap: "2" }),
 };
 </script>

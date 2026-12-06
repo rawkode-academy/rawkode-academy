@@ -38,11 +38,11 @@ const cardStyles = card();
 const styles = {
 	stack: css({ display: "grid", gap: "4", maxW: "3xl" }),
 	row: css({ display: "grid", gap: "1.5" }),
-	label: css({ fontSize: "sm", fontWeight: "semibold" }),
-	help: css({ fontSize: "xs", color: "fg.muted", textWrap: "pretty", "& code": { bg: "bg.subtle", px: "1", borderRadius: "sm" } }),
+	label: css({ fontSize: "md", fontWeight: "semibold" }),
+	help: css({ fontSize: "sm", color: "fg.muted", textWrap: "pretty", "& code": { bg: "bg.subtle", px: "1", borderRadius: "sm" } }),
 	inline: css({ display: "flex", gap: "2", alignItems: "center" }),
 	body: css({ display: "grid", gap: "5" }),
-	result: css({ display: "flex", alignItems: "center", gap: "2", fontSize: "sm", color: "success.fg" }),
+	result: css({ display: "flex", alignItems: "center", gap: "2", fontSize: "md", color: "success.fg" }),
 	radios: css({ display: "flex", gap: "2", flexWrap: "wrap" }),
 	radio: css({
 		display: "inline-flex",
@@ -56,7 +56,7 @@ const styles = {
 		cursor: "pointer",
 		_hover: { borderColor: "border.strong" },
 		"&:has(input:checked)": { borderColor: "accent.solid", bg: "accent.subtle" },
-		"&:has(input:focus-visible)": { outline: "2px solid", outlineColor: "focus", outlineOffset: "2px" },
+		focusRing: "within",
 	}),
 	check: css({ display: "flex", gap: "3", alignItems: "flex-start", cursor: "pointer", "& input": { mt: "1" } }),
 	number: css({ w: "24 !important" }),

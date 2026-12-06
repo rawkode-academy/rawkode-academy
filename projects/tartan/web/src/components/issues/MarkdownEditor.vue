@@ -1,7 +1,8 @@
 <script setup lang="ts">
 /** A Markdown text area with a rendered preview tab. */
 import { ref, useId } from "vue";
-import { css } from "styled-system/css";
+import { css, cx } from "styled-system/css";
+import { tabs as tabsRecipe } from "styled-system/recipes";
 import MarkdownView from "./MarkdownView.vue";
 
 const props = defineProps<{
@@ -25,6 +26,7 @@ const onKey = (event: KeyboardEvent, current: "write" | "preview") => {
 	}
 };
 
+const tabStyles = tabsRecipe({ size: "sm" });
 const styles = {
 	root: css({
 		borderWidth: "1px",
@@ -35,33 +37,8 @@ const styles = {
 		_focusWithin: { borderColor: "accent.solid", boxShadow: "0 0 0 3px token(colors.accent.ring)" },
 		"&[data-invalid=true]": { borderColor: "danger.border" },
 	}),
-	tabs: css({
-		display: "flex",
-		alignItems: "center",
-		gap: "1",
-		px: "1.5",
-		pt: "1.5",
-		bg: "bg.subtle",
-		borderBottomWidth: "1px",
-		borderColor: "border.default",
-	}),
-	tab: css({
-		px: "3",
-		h: "7",
-		fontSize: "xs",
-		fontWeight: "medium",
-		color: "fg.muted",
-		borderTopRadius: "md",
-		borderWidth: "1px",
-		borderBottomWidth: 0,
-		borderColor: "transparent",
-		mb: "-1px",
-		cursor: "pointer",
-		_hover: { color: "fg.default" },
-		_focusVisible: { outline: "2px solid", outlineColor: "focus", outlineOffset: "-2px" },
-		"&[aria-selected=true]": { bg: "bg.surface", color: "fg.default", borderColor: "border.default" },
-	}),
-	hint: css({ ml: "auto", pr: "2", fontSize: "xs", color: "fg.subtle" }),
+	tabs: css({ flex: 1 }),
+	hint: css({ ml: "auto", pr: "2", fontSize: "sm", color: "fg.subtle" }),
 	area: css({
 		display: "block",
 		w: "full",
@@ -69,25 +46,25 @@ const styles = {
 		p: "3",
 		bg: "transparent",
 		color: "fg.default",
-		fontSize: "sm",
+		fontSize: "md",
 		lineHeight: "relaxed",
 		resize: "vertical",
 		border: "none",
 		outline: "none",
 	}),
 	preview: css({ p: "3", minH: "32" }),
-	count: css({ px: "3", pb: "1.5", fontSize: "xs", color: "fg.subtle", textAlign: "right" }),
+	count: css({ px: "3", pb: "1.5", fontSize: "sm", color: "fg.subtle", textAlign: "right" }),
 };
 </script>
 
 <template>
 	<div :class="styles.root" :data-invalid="props.invalid">
-		<div :class="styles.tabs" role="tablist" aria-label="Markdown editor">
+		<div :class="cx(tabStyles.list, styles.tabs)" role="tablist" aria-label="Markdown editor">
 			<button
 				:id="`${uid}-write`"
 				type="button"
 				role="tab"
-				:class="styles.tab"
+				:class="tabStyles.tab"
 				:aria-selected="tab === 'write'"
 				:aria-controls="`${uid}-panel`"
 				:tabindex="tab === 'write' ? 0 : -1"
@@ -98,7 +75,7 @@ const styles = {
 				:id="`${uid}-preview`"
 				type="button"
 				role="tab"
-				:class="styles.tab"
+				:class="tabStyles.tab"
 				:aria-selected="tab === 'preview'"
 				:aria-controls="`${uid}-panel`"
 				:tabindex="tab === 'preview' ? 0 : -1"

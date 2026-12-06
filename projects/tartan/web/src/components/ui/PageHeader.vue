@@ -12,7 +12,7 @@ const styles = {
 		gap: "4",
 		mb: "6",
 	}),
-	title: css({ fontSize: "2xl", fontWeight: "semibold", letterSpacing: "-0.02em", lineHeight: "tight" }),
+	title: css({ fontSize: "3xl", fontWeight: "semibold", letterSpacing: "-0.02em" }),
 	description: css({ color: "fg.muted", mt: "1", maxW: "2xl" }),
 	actions: css({ display: "flex", gap: "2", alignItems: "center", flexWrap: "wrap" }),
 };

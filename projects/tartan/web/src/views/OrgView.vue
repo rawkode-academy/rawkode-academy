@@ -64,7 +64,7 @@ const styles = {
 		color: "fg.default",
 		borderRadius: "sm",
 		_hover: { color: "accent.fg", textDecoration: "underline" },
-		_focusVisible: { outline: "2px solid", outlineColor: "focus", outlineOffset: "2px" },
+		focusRing: "outside",
 	}),
 	icon: css({ color: "fg.subtle" }),
 	clone: css({
@@ -77,7 +77,7 @@ const styles = {
 	}),
 	url: css({
 		fontFamily: "mono",
-		fontSize: "xs",
+		fontSize: "sm",
 		color: "fg.muted",
 		bg: "bg.subtle",
 		px: "2",
@@ -88,8 +88,8 @@ const styles = {
 		whiteSpace: "nowrap",
 	}),
 	create: css({ mb: "6" }),
-	eyebrow: css({ display: "flex", gap: "2", alignItems: "center", mb: "2", color: "fg.muted", fontSize: "xs" }),
-	section: css({ fontSize: "sm", fontWeight: "semibold", color: "fg.muted", mb: "3", textTransform: "uppercase", letterSpacing: "0.04em" }),
+	eyebrow: css({ display: "flex", gap: "2", alignItems: "center", mb: "2", color: "fg.muted", fontSize: "sm" }),
+	section: css({ fontSize: "md", fontWeight: "semibold", color: "fg.muted", mb: "3", textTransform: "uppercase", letterSpacing: "0.04em" }),
 	stack: css({ display: "grid", gap: "4" }),
 };
 </script>

@@ -105,10 +105,10 @@ const styles = {
 		px: "3",
 		h: "10",
 		bg: "bg.canvas",
-		borderBottomWidth: "2px",
-		borderColor: "accent.solid",
+		borderBottomWidth: "1px",
+		borderColor: "border.strong",
 		fontWeight: "semibold",
-		fontSize: "sm",
+		fontSize: "md",
 	}),
 	colCount: css({
 		ml: "auto",
@@ -117,7 +117,7 @@ const styles = {
 		px: "1.5",
 		display: "grid",
 		placeItems: "center",
-		borderRadius: "full",
+		borderRadius: "sm",
 		bg: "bg.subtle",
 		color: "fg.muted",
 		fontSize: "xs",
@@ -132,21 +132,23 @@ const styles = {
 		px: "1",
 		h: "9",
 		fontWeight: "semibold",
-		fontSize: "sm",
+		fontSize: "md",
 		color: "fg.default",
 		cursor: "pointer",
 		borderRadius: "md",
 		textAlign: "left",
 		_hover: { bg: "bg.subtle" },
-		_focusVisible: { outline: "2px solid", outlineColor: "focus" },
+		focusRing: "outside",
 	}),
 	laneChevron: css({
 		color: "fg.subtle",
-		transition: "transform 0.15s",
+		transitionProperty: "transform",
+		transitionDuration: "normal",
+		transitionTimingFunction: "default",
 		"&[data-collapsed=true]": { transform: "rotate(-90deg)" },
 	}),
 	laneNone: css({ color: "fg.muted", fontStyle: "italic" }),
-	laneCount: css({ fontSize: "xs", color: "fg.subtle", fontWeight: "normal" }),
+	laneCount: css({ fontSize: "sm", color: "fg.subtle", fontWeight: "normal" }),
 	cell: css({
 		display: "flex",
 		flexDirection: "column",
@@ -157,29 +159,35 @@ const styles = {
 		borderRadius: "lg",
 		borderWidth: "1px",
 		borderColor: "transparent",
-		transition: "background 0.1s, border-color 0.1s",
+		transitionProperty: "background-color, border-color",
+		transitionDuration: "fast",
+		transitionTimingFunction: "default",
 		"&[data-over=true]": { bg: "accent.subtle", borderColor: "accent.solid", borderStyle: "dashed" },
 	}),
+	// An empty cell is a faint drop zone: no words, until a card is being dragged.
 	cellEmpty: css({
 		flex: 1,
 		display: "grid",
 		placeItems: "center",
-		color: "fg.subtle",
-		fontSize: "xs",
+		color: "accent.fg",
+		fontSize: "sm",
+		fontWeight: "medium",
 		borderRadius: "md",
 		borderWidth: "1px",
 		borderStyle: "dashed",
 		borderColor: "border.default",
+		opacity: 0.7,
 		minH: "20",
+		"[data-over=true] > &": { borderColor: "transparent", opacity: 1 },
 	}),
-	group: css({ display: "grid", gap: "2" }),
+	group: css({ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: "2", minW: 0 }),
 	groupHead: css({
 		display: "flex",
 		alignItems: "center",
 		gap: "1.5",
 		px: "1",
 		pt: "1",
-		fontSize: "xs",
+		fontSize: "sm",
 		fontWeight: "semibold",
 		color: "fg.muted",
 		"&[data-none=true]": { fontStyle: "italic" },
@@ -193,7 +201,7 @@ const styles = {
 		borderRadius: "lg",
 	}),
 	trayHead: css({ display: "flex", alignItems: "center", gap: "2", fontWeight: "semibold", mb: "1" }),
-	trayText: css({ fontSize: "sm", color: "fg.muted", mb: "3" }),
+	trayText: css({ fontSize: "md", color: "fg.muted", mb: "3" }),
 	trayCards: css({
 		display: "grid",
 		gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))",
@@ -242,7 +250,9 @@ const styles = {
 						@dragleave="onDragLeave($event, lane.value, cell.column)"
 						@drop="onDrop($event, cell.column)"
 					>
-						<div v-if="cellCount(cell.groups) === 0" :class="styles.cellEmpty">{{ dragged ? "Drop here" : "No cards" }}</div>
+						<div v-if="cellCount(cell.groups) === 0" :class="styles.cellEmpty" data-empty-cell>
+							<span v-if="dragged">Drop here</span><span v-else class="sr-only">No cards</span>
+						</div>
 						<template v-else>
 						<section v-for="group in cell.groups" :key="laneKey(group.value)" :class="styles.group">
 							<h4 v-if="group.title || group.value !== null || board.group" :class="styles.groupHead" :data-none="group.value === null">

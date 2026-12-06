@@ -54,9 +54,9 @@ const styles = {
 		boxShadow: "xs",
 	}),
 	row: css({ display: "flex", gap: "2", flexWrap: { base: "wrap", sm: "nowrap" }, alignItems: "flex-start" }),
-	label: css({ fontWeight: "medium", fontSize: "sm" }),
-	hint: css({ fontSize: "xs", color: "fg.muted", mt: "1" }),
-	err: css({ fontSize: "xs", color: "danger.fg", mt: "1" }),
+	label: css({ fontWeight: "medium", fontSize: "md" }),
+	hint: css({ fontSize: "sm", color: "fg.muted", mt: "1" }),
+	err: css({ fontSize: "sm", color: "danger.fg", mt: "1" }),
 	grow: css({ flex: "1", minW: "48" }),
 };
 </script>

@@ -89,14 +89,14 @@ const styles = {
 		alignItems: "start",
 	}),
 	stack: css({ display: "grid", gap: "4" }),
-	label: css({ display: "block", fontSize: "xs", fontWeight: "semibold", color: "fg.muted", mb: "1.5" }),
-	error: css({ fontSize: "xs", color: "danger.fg", mt: "1" }),
-	hint: css({ fontSize: "xs", color: "fg.subtle", mt: "1" }),
-	titleInput: css({ fontSize: "md !important", h: "11 !important", fontWeight: "medium" }),
+	label: css({ display: "block", fontSize: "sm", fontWeight: "semibold", color: "fg.muted", mb: "1.5" }),
+	error: css({ fontSize: "sm", color: "danger.fg", mt: "1" }),
+	hint: css({ fontSize: "sm", color: "fg.subtle", mt: "1" }),
+	titleInput: css({ fontSize: "lg !important", h: "11 !important", fontWeight: "medium" }),
 	props: css({ display: "grid", gap: "4" }),
 	actions: css({ display: "flex", gap: "2", justifyContent: "flex-end", flexWrap: "wrap" }),
-	heading: css({ fontSize: "xl", fontWeight: "semibold", mb: "4" }),
-	none: css({ color: "fg.muted", fontSize: "sm" }),
+	heading: css({ fontSize: "2xl", fontWeight: "semibold", mb: "4" }),
+	none: css({ color: "fg.muted", fontSize: "md" }),
 };
 </script>
 

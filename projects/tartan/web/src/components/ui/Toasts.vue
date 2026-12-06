@@ -26,7 +26,7 @@ const styles = {
 		borderWidth: "1px",
 		bg: "bg.surface",
 		boxShadow: "lg",
-		fontSize: "sm",
+		fontSize: "md",
 	}),
 	success: css({ borderColor: "success.border" }),
 	danger: css({ borderColor: "danger.border" }),
@@ -40,7 +40,7 @@ const styles = {
 		cursor: "pointer",
 		borderRadius: "sm",
 		_hover: { color: "fg.default" },
-		_focusVisible: { outline: "2px solid", outlineColor: "focus" },
+		focusRing: "outside",
 	}),
 };
 </script>

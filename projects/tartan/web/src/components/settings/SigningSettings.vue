@@ -32,8 +32,8 @@ const cardStyles = card();
 const styles = {
 	body: css({ display: "grid", gap: "4" }),
 	step: css({ display: "grid", gap: "2" }),
-	head: css({ fontWeight: "semibold", fontSize: "sm" }),
-	help: css({ fontSize: "sm", color: "fg.muted", textWrap: "pretty" }),
+	head: css({ fontWeight: "semibold", fontSize: "md" }),
+	help: css({ fontSize: "md", color: "fg.muted", textWrap: "pretty" }),
 };
 </script>
 

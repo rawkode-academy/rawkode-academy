@@ -98,6 +98,11 @@ export interface PropertyDef {
 	options?: string[];
 	/** `select` and `multiselect`: titles for some options. */
 	labels?: Record<string, string>;
+	/**
+	 * `select` and `multiselect`: a label hue for some options (`loden`, `madder`, `ochre`,
+	 * `woad`, `heather`, `moss`, `rust` or `slate`); the rest get one from their value.
+	 */
+	colors?: Record<string, string>;
 	default?: Exclude<PropertyValue, null>;
 	/** `number`. */
 	min?: number;

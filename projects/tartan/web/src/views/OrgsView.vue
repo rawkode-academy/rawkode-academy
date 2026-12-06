@@ -3,7 +3,7 @@
 import { ref } from "vue";
 import { RouterLink, useRouter } from "vue-router";
 import { css } from "styled-system/css";
-import { button, card } from "styled-system/recipes";
+import { avatar, button, card, stepNumber } from "styled-system/recipes";
 import CreateSlugForm from "../components/CreateSlugForm.vue";
 import EmptyState from "../components/ui/EmptyState.vue";
 import Icon from "../components/ui/Icon.vue";
@@ -42,25 +42,15 @@ const styles = {
 		borderWidth: "1px",
 		borderColor: "border.default",
 		borderRadius: "lg",
-		transition: "all 0.15s",
-		_hover: { borderColor: "accent.border", boxShadow: "sm", transform: "translateY(-1px)" },
-		_focusVisible: { outline: "2px solid", outlineColor: "focus", outlineOffset: "2px" },
+		boxShadow: "xs",
+		transitionProperty: "border-color, background-color",
+		transitionDuration: "fast",
+		transitionTimingFunction: "default",
+		_hover: { borderColor: "border.strong", bg: "bg.subtle" },
+		focusRing: "outside",
 	}),
-	avatar: css({
-		display: "grid",
-		placeItems: "center",
-		w: "10",
-		h: "10",
-		borderRadius: "md",
-		bg: "accent.subtle",
-		color: "accent.fg",
-		fontWeight: "semibold",
-		fontSize: "md",
-		textTransform: "uppercase",
-		flexShrink: 0,
-	}),
-	name: css({ fontWeight: "semibold", fontSize: "md" }),
-	sub: css({ color: "fg.muted", fontSize: "xs" }),
+	name: css({ fontWeight: "semibold", fontSize: "lg" }),
+	sub: css({ color: "fg.muted", fontSize: "sm" }),
 	chevron: css({ ml: "auto", color: "fg.subtle" }),
 	create: css({ mb: "6" }),
 	intro: css({
@@ -75,20 +65,6 @@ const styles = {
 		counterReset: "step",
 		"& li": { display: "flex", gap: "3", color: "fg.muted" },
 		"& b": { color: "fg.default", fontWeight: "medium" },
-	}),
-	num: css({
-		display: "grid",
-		placeItems: "center",
-		w: "6",
-		h: "6",
-		flexShrink: 0,
-		borderRadius: "full",
-		bg: "bg.subtle",
-		borderWidth: "1px",
-		borderColor: "border.default",
-		fontSize: "xs",
-		fontWeight: "semibold",
-		color: "fg.default",
 	}),
 };
 </script>
@@ -137,16 +113,16 @@ const styles = {
 			<section :class="cardStyles.root" aria-labelledby="how-title">
 				<div :class="cardStyles.header"><h2 id="how-title" :class="cardStyles.title">How it fits together</h2></div>
 				<ol :class="[cardStyles.body, styles.steps]">
-					<li><span :class="styles.num">1</span><span><b>Create an org</b> and a repository in it.</span></li>
-					<li><span :class="styles.num">2</span><span><b>Push a <code>tartan.cue</code></b> that imports the extension modules this forge serves.</span></li>
-					<li><span :class="styles.num">3</span><span><b>Use the extensions</b>: file issues with typed properties and drag them across boards.</span></li>
+					<li><span :class="stepNumber()">1</span><span><b>Create an org</b> and a repository in it.</span></li>
+					<li><span :class="stepNumber()">2</span><span><b>Push a <code>tartan.cue</code></b> that imports the extension modules this forge serves.</span></li>
+					<li><span :class="stepNumber()">3</span><span><b>Use the extensions</b>: file issues with typed properties and drag them across boards.</span></li>
 				</ol>
 			</section>
 		</div>
 		<ul v-else :class="styles.grid" role="list">
 			<li v-for="org in orgs.data.value" :key="org.slug">
 				<RouterLink :to="{ name: 'org', params: { org: org.slug } }" :class="styles.tile">
-					<span :class="styles.avatar" aria-hidden="true">{{ org.slug.slice(0, 2) }}</span>
+					<span :class="avatar({ shape: 'square', size: 'lg' })" aria-hidden="true">{{ org.slug.slice(0, 2) }}</span>
 					<span>
 						<span :class="styles.name">{{ org.slug }}</span>
 						<br />

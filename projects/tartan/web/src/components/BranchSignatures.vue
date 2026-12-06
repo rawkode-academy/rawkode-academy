@@ -16,6 +16,7 @@ import { useResource } from "../lib/resource.ts";
 import { settings } from "../lib/settings.ts";
 import type { RefSignature, SigningViolation } from "../lib/types.ts";
 import Icon from "./ui/Icon.vue";
+import Id from "./ui/Id.vue";
 import ProblemAlert from "./ui/ProblemAlert.vue";
 import SignatureBadge from "./SignatureBadge.vue";
 
@@ -49,23 +50,22 @@ const missing = (error: unknown) => error instanceof ApiError && error.status ==
 const cardStyles = card();
 const styles = {
 	list: css({ display: "grid", gap: "2" }),
-	item: css({ display: "flex", alignItems: "center", gap: "3", flexWrap: "wrap", fontSize: "sm" }),
+	item: css({ display: "flex", alignItems: "center", gap: "3", flexWrap: "wrap", fontSize: "md" }),
 	ref: css({ fontFamily: "mono", fontWeight: "medium" }),
-	link: css({ fontSize: "xs", color: "fg.muted", _hover: { color: "accent.fg" } }),
+	link: css({ fontSize: "sm", color: "fg.muted", _hover: { color: "accent.fg" } }),
 	banner: css({
 		display: "grid",
 		gap: "1.5",
 		borderWidth: "1px",
 		borderRadius: "lg",
 		p: "3",
-		fontSize: "sm",
+		fontSize: "md",
 		borderColor: "danger.border",
 		bg: "danger.subtle",
 	}),
 	info: css({ borderColor: "border.default", bg: "bg.subtle" }),
 	bannerHead: css({ display: "flex", alignItems: "center", gap: "2", fontWeight: "semibold" }),
 	violations: css({ display: "grid", gap: "1", listStyle: "disc", pl: "5" }),
-	mono: css({ fontFamily: "mono", fontSize: "xs" }),
 };
 </script>
 
@@ -73,7 +73,7 @@ const styles = {
 	<div v-if="waiting" :class="[styles.banner, styles.info]" role="status" data-config-waiting>
 		<div :class="styles.bannerHead"><Icon name="signature" /> A configuration waits for its signature check</div>
 		<div>
-			The configuration pushed to <code>main</code> in <code :class="styles.mono">{{ waiting.commit.slice(0, 12) }}</code>
+			The configuration pushed to <code>main</code> in <Id :value="waiting.commit" :chars="12" />
 			is applied once its signatures are checked.
 		</div>
 	</div>
@@ -83,7 +83,7 @@ const styles = {
 		</div>
 		<ul :class="styles.violations">
 			<li v-for="v in listed(branch).shown" :key="v.oid">
-				<code :class="styles.mono">{{ v.oid.slice(0, 12) }}</code>: {{ v.problem }}
+				<Id :value="v.oid" :chars="12" />: {{ v.problem }}
 				<template v-if="v.did"> ({{ personLabel(v.did) }})</template>
 			</li>
 		</ul>
@@ -104,7 +104,7 @@ const styles = {
 					<RouterLink
 						:to="{ name: 'commit-signature', params: { org: props.org, repo: props.repo, sha: branch.oid } }"
 						:class="styles.link"
-					>{{ branch.oid.slice(0, 12) }}</RouterLink>
+					><Id :value="branch.oid" :chars="12" :copy="false" muted /></RouterLink>
 				</li>
 			</ul>
 		</div>

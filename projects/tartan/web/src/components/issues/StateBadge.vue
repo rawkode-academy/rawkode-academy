@@ -1,7 +1,7 @@
 <script setup lang="ts">
+/** An issue's state: a round, neutral outline with a dot in the state's colour. */
 import { css } from "styled-system/css";
 import type { IssueState } from "../../lib/types.ts";
-import Icon from "../ui/Icon.vue";
 
 const props = defineProps<{ state: IssueState }>();
 
@@ -9,21 +9,31 @@ const styles = {
 	root: css({
 		display: "inline-flex",
 		alignItems: "center",
-		gap: "1",
+		gap: "1.5",
 		h: "6",
-		px: "2.5",
+		pl: "2",
+		pr: "2.5",
 		borderRadius: "full",
-		fontSize: "xs",
-		fontWeight: "semibold",
+		borderWidth: "1px",
+		borderColor: "border.strong",
+		bg: "bg.surface",
+		color: "fg.default",
+		fontSize: "sm",
+		fontWeight: "medium",
 	}),
-	open: css({ bg: "accent.solid", color: "accent.contrast" }),
-	closed: css({ bg: "closed", color: { base: "white", _dark: "zinc.950" } }),
+	dot: css({
+		w: "2",
+		h: "2",
+		borderRadius: "full",
+		"&[data-state=open]": { bg: "success.solid" },
+		"&[data-state=closed]": { bg: "closed" },
+	}),
 };
 </script>
 
 <template>
-	<span :class="[styles.root, styles[props.state]]">
-		<Icon :name="props.state === 'open' ? 'issue-open' : 'issue-closed'" :size="13" />
+	<span :class="styles.root" :data-state="props.state">
+		<span :class="styles.dot" :data-state="props.state" aria-hidden="true" />
 		{{ props.state === "open" ? "Open" : "Closed" }}
 	</span>
 </template>

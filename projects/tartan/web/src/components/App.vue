@@ -51,7 +51,7 @@ const styles = {
 	skip: css({
 		position: "absolute",
 		left: "2",
-		top: "-12",
+		top: "-16",
 		zIndex: 100,
 		bg: "bg.surface",
 		px: "3",
@@ -66,14 +66,14 @@ const styles = {
 		zIndex: 20,
 		bg: "bg.surface/85",
 		backdropFilter: "saturate(1.4) blur(10px)",
-		borderBottomWidth: "1px",
-		borderColor: "border.default",
+		// The sett stripe: the forge's signature under its header.
+		_after: { content: "''", display: "block", h: "2px", backgroundImage: "token(gradients.sett)" },
 	}),
 	bar: css({
 		display: "flex",
 		alignItems: "center",
 		gap: "3",
-		h: "14",
+		h: "12",
 		px: { base: "4", md: "6" },
 		mx: "auto",
 	}),
@@ -82,10 +82,10 @@ const styles = {
 		alignItems: "center",
 		gap: "2",
 		fontWeight: "semibold",
-		fontSize: "md",
+		fontSize: "lg",
 		letterSpacing: "-0.01em",
 		borderRadius: "md",
-		_focusVisible: { outline: "2px solid", outlineColor: "focus", outlineOffset: "2px" },
+		focusRing: "outside",
 	}),
 	crumbs: css({
 		display: "flex",
@@ -101,7 +101,7 @@ const styles = {
 			overflow: "hidden",
 			textOverflow: "ellipsis",
 			_hover: { bg: "bg.subtle", color: "fg.default" },
-			_focusVisible: { outline: "2px solid", outlineColor: "focus" },
+			focusRing: "outside",
 		},
 	}),
 	current: css({ color: "fg.default", fontWeight: "medium" }),
@@ -117,7 +117,7 @@ const styles = {
 		gap: "2",
 		px: { base: "4", md: "6" },
 		py: "2",
-		fontSize: "sm",
+		fontSize: "md",
 		bg: "warning.subtle",
 		color: "warning.fg",
 		borderBottomWidth: "1px",
@@ -125,7 +125,7 @@ const styles = {
 	}),
 	private: css({ maxW: "xl", mx: "auto", mt: "12" }),
 	privateBody: css({ display: "grid", gap: "4", textAlign: "center", justifyItems: "center" }),
-	privateTitle: css({ fontSize: "lg", fontWeight: "semibold" }),
+	privateTitle: css({ fontSize: "xl", fontWeight: "semibold" }),
 };
 const cardStyles = card();
 </script>

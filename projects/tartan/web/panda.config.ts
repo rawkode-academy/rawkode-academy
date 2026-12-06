@@ -1,6 +1,115 @@
-import { defineConfig, defineRecipe, defineSlotRecipe } from "@pandacss/dev";
+/**
+ * Sett, the Tartan web interface's design system: warm stone neutrals, a loden accent, the
+ * madder, ochre, woad and heather of a tartan's dyes for status, and a small set of recipes.
+ * Every semantic colour is published as a CSS custom property (`--colors-fg-default`,
+ * `--colors-accent-solid`, …); the names are the theming contract for extension-rendered UI
+ * (see README.md), so rename them only with a migration.
+ */
+import { defineConfig, defineRecipe, defineSlotRecipe, defineUtility } from "@pandacss/dev";
 import presetBase from "@pandacss/preset-base";
 import presetPanda from "@pandacss/preset-panda";
+
+// ---------------------------------------------------------------------------------------------
+// Scales
+
+/** The type scale: 11/12/13 (base)/14/16/20/24 px, each with its line height. Nothing below 11. */
+const TYPE = {
+	xs: ["11px", "16px"],
+	sm: ["12px", "16px"],
+	md: ["13px", "20px"],
+	lg: ["14px", "20px"],
+	xl: ["16px", "24px"],
+	"2xl": ["20px", "28px"],
+	"3xl": ["24px", "32px"],
+} as const;
+
+/**
+ * Panda's own preset, with Sett's type scale and motion in place of its own, so a size below
+ * 11px (the old `2xs`) or an off-scale duration is not a token at all.
+ */
+const presetPandaSett = {
+	...presetPanda,
+	theme: {
+		...presetPanda.theme,
+		tokens: {
+			...presetPanda.theme?.tokens,
+			fontSizes: Object.fromEntries(Object.entries(TYPE).map(([k, [size]]) => [k, { value: size }])),
+			durations: {
+				fast: { value: "100ms", description: "Hovers, presses, small state changes" },
+				normal: { value: "160ms", description: "Things that move or open" },
+			},
+			easings: { default: { value: "cubic-bezier(0.2, 0, 0, 1)" } },
+		},
+	},
+};
+
+/**
+ * Font sizes carry their line height, so text on the scale always sits on the 4px grid. An
+ * explicit `lineHeight` (prose's `relaxed`) set with it in one style still wins.
+ */
+const fontSize = defineUtility({
+	className: "fs",
+	values: "fontSizes",
+	transform(value, { raw }) {
+		const leading = TYPE[raw as keyof typeof TYPE]?.[1];
+		return leading ? { fontSize: value, lineHeight: leading } : { fontSize: value };
+	},
+});
+
+/**
+ * The focus ring: a 2px loden outline shown for keyboard focus only. `outside` sits off the
+ * element, `inside` within it (rows, tabs, scrolled lists), `within` on a container whose
+ * control has focus.
+ */
+const focusRing = defineUtility({
+	className: "focus-ring",
+	values: ["outside", "inside", "within"],
+	transform(value: string) {
+		const ring = { outline: "2px solid var(--colors-focus)", outlineOffset: value === "inside" ? "-2px" : "2px" };
+		if (value === "within") return { "&:has(:focus-visible)": ring };
+		return { outline: "none", "&:focus-visible": ring };
+	},
+});
+
+// ---------------------------------------------------------------------------------------------
+// Label hues: eight categorical dyes, each a subtle ground, a readable text colour, a border
+// and a solid swatch, in both themes. Text on ground is at least 4.5:1 in both.
+
+const HUES = {
+	loden: { solid: ["#1F6B4F", "#4FB38A"], fg: ["#1A5A43", "#7FD1AE"], bg: ["#E7F2EC", "rgb(79 179 138 / 0.16)"], rgb: "31 107 79", drgb: "79 179 138" },
+	madder: { solid: ["#B4362C", "#F08A7E"], fg: ["#9A2E25", "#F08A7E"], bg: ["#FBEAE7", "rgb(240 138 126 / 0.16)"], rgb: "180 54 44", drgb: "240 138 126" },
+	ochre: { solid: ["#A86A0C", "#E9B754"], fg: ["#7F520A", "#E9B754"], bg: ["#FBF0DA", "rgb(233 183 84 / 0.16)"], rgb: "168 106 12", drgb: "233 183 84" },
+	woad: { solid: ["#2F5E8C", "#8AB4E0"], fg: ["#2F5E8C", "#8AB4E0"], bg: ["#E8EFF7", "rgb(138 180 224 / 0.16)"], rgb: "47 94 140", drgb: "138 180 224" },
+	heather: { solid: ["#6B4F8A", "#B9A3D6"], fg: ["#6B4F8A", "#B9A3D6"], bg: ["#F0EBF6", "rgb(185 163 214 / 0.16)"], rgb: "107 79 138", drgb: "185 163 214" },
+	moss: { solid: ["#5B7A2E", "#A9C77A"], fg: ["#4A6425", "#A9C77A"], bg: ["#EEF3E3", "rgb(169 199 122 / 0.16)"], rgb: "91 122 46", drgb: "169 199 122" },
+	rust: { solid: ["#A4542A", "#E59A72"], fg: ["#8E4723", "#E59A72"], bg: ["#F8EBE3", "rgb(229 154 114 / 0.16)"], rgb: "164 84 42", drgb: "229 154 114" },
+	slate: { solid: ["#4E5D6C", "#A9B7C5"], fg: ["#4E5D6C", "#A9B7C5"], bg: ["#ECEFF2", "rgb(169 183 197 / 0.16)"], rgb: "78 93 108", drgb: "169 183 197" },
+} as const;
+
+const LABEL_HUES = Object.keys(HUES) as (keyof typeof HUES)[];
+
+const pair = ([base, dark]: readonly [string, string]) => ({ value: { base, _dark: dark } });
+
+const labelTokens = Object.fromEntries(
+	Object.entries(HUES).map(([name, h]) => [
+		name,
+		{
+			solid: pair(h.solid),
+			fg: pair(h.fg),
+			bg: pair(h.bg),
+			border: { value: { base: `rgb(${h.rgb} / 0.28)`, _dark: `rgb(${h.drgb} / 0.34)` } },
+		},
+	]),
+);
+
+// ---------------------------------------------------------------------------------------------
+// Recipes
+
+const transition = (property: string) => ({
+	transitionProperty: property,
+	transitionDuration: "fast",
+	transitionTimingFunction: "default",
+});
 
 /** Buttons: one solid call to action per view, outline and ghost for the rest. */
 const button = defineRecipe({
@@ -10,17 +119,16 @@ const button = defineRecipe({
 		display: "inline-flex",
 		alignItems: "center",
 		justifyContent: "center",
-		gap: "2",
+		gap: "1.5",
 		fontWeight: "medium",
 		borderRadius: "md",
 		borderWidth: "1px",
 		borderColor: "transparent",
 		cursor: "pointer",
 		whiteSpace: "nowrap",
-		transitionProperty: "background, border-color, color, box-shadow",
-		transitionDuration: "fast",
 		userSelect: "none",
-		_focusVisible: { outline: "2px solid", outlineColor: "focus", outlineOffset: "2px" },
+		...transition("background-color, border-color, color, box-shadow"),
+		focusRing: "outside",
 		_disabled: { opacity: 0.55, cursor: "not-allowed" },
 	},
 	variants: {
@@ -28,12 +136,14 @@ const button = defineRecipe({
 			solid: {
 				bg: "accent.solid",
 				color: "accent.contrast",
+				boxShadow: "xs",
 				_hover: { bg: "accent.emphasis" },
 			},
 			outline: {
 				bg: "bg.surface",
 				borderColor: "border.default",
 				color: "fg.default",
+				boxShadow: "xs",
 				_hover: { bg: "bg.subtle", borderColor: "border.strong" },
 			},
 			ghost: {
@@ -49,15 +159,19 @@ const button = defineRecipe({
 			},
 		},
 		size: {
-			xs: { h: "6", px: "2", fontSize: "xs" },
-			sm: { h: "8", px: "3", fontSize: "sm" },
-			md: { h: "9", px: "4", fontSize: "sm" },
+			xs: { h: "6", px: "2", fontSize: "sm", gap: "1" },
+			sm: { h: "8", px: "3", fontSize: "md" },
+			md: { h: "9", px: "3.5", fontSize: "md" },
 		},
 	},
 	defaultVariants: { variant: "outline", size: "md" },
 });
 
-/** Text inputs, selects and text areas. */
+/**
+ * Text inputs, selects and text areas. Invalid shows only once the person has touched the
+ * field (`:user-invalid`) or the form says so (`aria-invalid`), never for an empty required
+ * field on load.
+ */
 const field = defineRecipe({
 	className: "field",
 	description: "Form controls",
@@ -69,9 +183,8 @@ const field = defineRecipe({
 		borderColor: "border.default",
 		borderRadius: "md",
 		px: "3",
-		fontSize: "sm",
-		transitionProperty: "border-color, box-shadow",
-		transitionDuration: "fast",
+		fontSize: "md",
+		...transition("border-color, box-shadow"),
 		_placeholder: { color: "fg.subtle" },
 		_hover: { borderColor: "border.strong" },
 		_focusVisible: {
@@ -79,7 +192,7 @@ const field = defineRecipe({
 			borderColor: "accent.solid",
 			boxShadow: "0 0 0 3px token(colors.accent.ring)",
 		},
-		_invalid: { borderColor: "danger.border" },
+		"&[aria-invalid=true], &:user-invalid": { borderColor: "danger.solid" },
 		_disabled: { opacity: 0.6, cursor: "not-allowed" },
 	},
 	variants: {
@@ -87,12 +200,20 @@ const field = defineRecipe({
 			true: { py: "2", minH: "24", resize: "vertical", lineHeight: "relaxed" },
 			false: { h: "9" },
 		},
-		mono: { true: { fontFamily: "mono", fontSize: "xs" } },
+		size: {
+			sm: { h: "8", fontSize: "md" },
+			md: {},
+		},
+		mono: { true: { fontFamily: "mono", fontSize: "sm" } },
 	},
-	defaultVariants: { multiline: false },
+	defaultVariants: { multiline: false, size: "md" },
 });
 
-/** Small labels for states, kinds and counts. */
+/**
+ * Small labels for kinds, counts and statuses, matching the SDK's tartan-ui tones (neutral,
+ * info, success, warning, danger, muted), plus accent. Square-ish: only state badges and
+ * avatars are round.
+ */
 const badge = defineRecipe({
 	className: "badge",
 	description: "Status and metadata labels",
@@ -100,24 +221,282 @@ const badge = defineRecipe({
 		display: "inline-flex",
 		alignItems: "center",
 		gap: "1",
-		borderRadius: "full",
-		px: "2",
+		borderRadius: "sm",
+		px: "1.5",
 		h: "5",
 		fontSize: "xs",
 		fontWeight: "medium",
 		whiteSpace: "nowrap",
 		borderWidth: "1px",
+		fontVariantNumeric: "tabular-nums",
 	},
 	variants: {
 		tone: {
 			neutral: { bg: "bg.subtle", color: "fg.muted", borderColor: "border.default" },
+			muted: { bg: "transparent", color: "fg.subtle", borderColor: "border.default" },
 			accent: { bg: "accent.subtle", color: "accent.fg", borderColor: "accent.border" },
+			info: { bg: "info.subtle", color: "info.fg", borderColor: "info.border" },
 			success: { bg: "success.subtle", color: "success.fg", borderColor: "success.border" },
 			danger: { bg: "danger.subtle", color: "danger.fg", borderColor: "danger.border" },
 			warning: { bg: "warning.subtle", color: "warning.fg", borderColor: "warning.border" },
 		},
 	},
 	defaultVariants: { tone: "neutral" },
+});
+
+const hueVariants = Object.fromEntries(
+	LABEL_HUES.map((hue) => [
+		hue,
+		{ bg: `label.${hue}.bg`, color: `label.${hue}.fg`, borderColor: `label.${hue}.border` },
+	]),
+);
+
+/**
+ * Chips: a property's option or value, a filter or a toggle. A hue colours an option;
+ * `interactive` chips are buttons or links that can be pressed (`aria-pressed`) or current
+ * (`aria-current`).
+ */
+const chip = defineRecipe({
+	className: "chip",
+	description: "Labels, options and toggles",
+	base: {
+		display: "inline-flex",
+		alignItems: "center",
+		gap: "1",
+		maxW: "full",
+		h: "5",
+		px: "1.5",
+		borderRadius: "sm",
+		borderWidth: "1px",
+		fontSize: "xs",
+		fontWeight: "medium",
+		whiteSpace: "nowrap",
+		overflow: "hidden",
+		textOverflow: "ellipsis",
+	},
+	variants: {
+		hue: {
+			neutral: { bg: "bg.subtle", color: "fg.muted", borderColor: "border.default" },
+			...hueVariants,
+		},
+		size: {
+			sm: {},
+			md: { h: "7", px: "2.5", fontSize: "sm", gap: "1.5" },
+		},
+		interactive: {
+			true: {
+				cursor: "pointer",
+				bg: "bg.surface",
+				color: "fg.muted",
+				borderColor: "border.default",
+				...transition("background-color, border-color, color"),
+				focusRing: "outside",
+				_hover: { borderColor: "border.strong", color: "fg.default" },
+				"&[aria-pressed=true], &[aria-current=page]": {
+					bg: "accent.subtle",
+					borderColor: "accent.border",
+					color: "accent.fg",
+				},
+			},
+		},
+	},
+	defaultVariants: { hue: "neutral", size: "sm" },
+});
+
+/** Tabs: a line under a row of tabs; the current one carries the sett stripe. */
+const tabs = defineSlotRecipe({
+	className: "tabs",
+	description: "Tabbed navigation and tab lists",
+	slots: ["list", "tab"],
+	base: {
+		list: {
+			display: "flex",
+			alignItems: "flex-end",
+			gap: "1",
+			boxShadow: "inset 0 -1px 0 token(colors.border.default)",
+			overflowX: "auto",
+			overflowY: "hidden",
+			scrollbarWidth: "none",
+		},
+		tab: {
+			position: "relative",
+			display: "inline-flex",
+			alignItems: "center",
+			gap: "2",
+			px: "3",
+			color: "fg.muted",
+			fontWeight: "medium",
+			whiteSpace: "nowrap",
+			cursor: "pointer",
+			borderTopRadius: "md",
+			...transition("color, background-color"),
+			focusRing: "inside",
+			_hover: { color: "fg.default", bg: "bg.subtle" },
+			"&::after": {
+				content: '""',
+				position: "absolute",
+				insetX: "0",
+				bottom: "0",
+				h: "2px",
+				bg: "transparent",
+			},
+			"&[aria-current=page], &[aria-selected=true]": {
+				color: "fg.default",
+				_after: { backgroundImage: "token(gradients.sett)" },
+				_hover: { bg: "transparent" },
+			},
+		},
+	},
+	variants: {
+		size: {
+			sm: { tab: { h: "8", fontSize: "sm" }, list: { px: "1.5" } },
+			md: { tab: { h: "10", fontSize: "md" } },
+		},
+	},
+	defaultVariants: { size: "md" },
+});
+
+/** A segmented control: a few mutually exclusive options, such as a filter. */
+const segmented = defineSlotRecipe({
+	className: "segmented",
+	description: "Segmented controls",
+	slots: ["root", "item", "count"],
+	base: {
+		root: {
+			display: "inline-flex",
+			p: "0.5",
+			gap: "0.5",
+			bg: "bg.subtle",
+			borderRadius: "md",
+			borderWidth: "1px",
+			borderColor: "border.default",
+		},
+		item: {
+			display: "inline-flex",
+			alignItems: "center",
+			gap: "1.5",
+			h: "7",
+			px: "2.5",
+			fontSize: "md",
+			fontWeight: "medium",
+			borderRadius: "sm",
+			color: "fg.muted",
+			cursor: "pointer",
+			...transition("background-color, color, box-shadow"),
+			focusRing: "outside",
+			_hover: { color: "fg.default" },
+			"&[aria-pressed=true], &[aria-checked=true]": {
+				bg: "bg.surface",
+				color: "fg.default",
+				boxShadow: "0 0 0 1px token(colors.border.default)",
+			},
+		},
+		count: { fontSize: "sm", color: "fg.subtle", fontVariantNumeric: "tabular-nums" },
+	},
+});
+
+/** An on/off switch: a `button` with `role="switch"` and `aria-checked`. */
+const switchControl = defineRecipe({
+	className: "switch-control",
+	description: "On/off switches",
+	base: {
+		position: "relative",
+		display: "inline-block",
+		w: "8",
+		h: "5",
+		flexShrink: 0,
+		borderRadius: "full",
+		bg: "bg.muted",
+		borderWidth: "1px",
+		borderColor: "border.strong",
+		cursor: "pointer",
+		...transition("background-color, border-color"),
+		focusRing: "outside",
+		"&[aria-checked=true]": { bg: "accent.solid", borderColor: "accent.solid" },
+		"&::after": {
+			content: '""',
+			position: "absolute",
+			top: "1px",
+			left: "1px",
+			w: "4",
+			h: "4",
+			borderRadius: "full",
+			bg: "bg.surface",
+			boxShadow: "xs",
+			transitionProperty: "transform",
+			transitionDuration: "normal",
+			transitionTimingFunction: "default",
+		},
+		"&[aria-checked=true]::after": { transform: "translateX(12px)", bg: "accent.contrast" },
+	},
+});
+
+/** A key on the keyboard, in shortcut hints. */
+const kbd = defineRecipe({
+	className: "kbd",
+	description: "Keyboard keys",
+	base: {
+		display: "inline-grid",
+		placeItems: "center",
+		minW: "5",
+		h: "5",
+		px: "1",
+		fontFamily: "body",
+		fontSize: "xs",
+		fontWeight: "medium",
+		color: "fg.muted",
+		bg: "bg.surface",
+		borderWidth: "1px",
+		borderBottomWidth: "2px",
+		borderColor: "border.default",
+		borderRadius: "sm",
+	},
+});
+
+/** An initial or picture for a person or org. */
+const avatar = defineRecipe({
+	className: "avatar",
+	description: "People and orgs",
+	base: {
+		display: "inline-grid",
+		placeItems: "center",
+		flexShrink: 0,
+		overflow: "hidden",
+		fontWeight: "semibold",
+		textTransform: "uppercase",
+		bg: "accent.subtle",
+		color: "accent.fg",
+		borderWidth: "1px",
+		borderColor: "accent.border",
+	},
+	variants: {
+		shape: { circle: { borderRadius: "full" }, square: { borderRadius: "md" } },
+		size: {
+			sm: { w: "6", h: "6", fontSize: "xs" },
+			md: { w: "8", h: "8", fontSize: "md" },
+			lg: { w: "10", h: "10", fontSize: "lg" },
+		},
+	},
+	defaultVariants: { shape: "circle", size: "md" },
+});
+
+/** The number of a step in a short how-to. */
+const stepNumber = defineRecipe({
+	className: "step-number",
+	description: "Numbered steps",
+	base: {
+		display: "inline-grid",
+		placeItems: "center",
+		w: "5",
+		h: "5",
+		flexShrink: 0,
+		borderRadius: "sm",
+		bg: "accent.subtle",
+		color: "accent.fg",
+		fontSize: "xs",
+		fontWeight: "semibold",
+		fontVariantNumeric: "tabular-nums",
+	},
 });
 
 /** Bordered surfaces with an optional header and body. */
@@ -140,18 +519,21 @@ const card = defineSlotRecipe({
 			justifyContent: "space-between",
 			gap: "3",
 			px: "4",
-			py: "3",
+			minH: "11",
+			py: "2",
 			borderBottomWidth: "1px",
 			borderColor: "border.default",
-			bg: "bg.subtle",
+			bg: "bg.surface",
 		},
-		title: { fontSize: "sm", fontWeight: "semibold", color: "fg.default" },
+		title: { fontSize: "lg", fontWeight: "semibold", color: "fg.default" },
 		body: { p: "4" },
 	},
 });
 
+// ---------------------------------------------------------------------------------------------
+
 export default defineConfig({
-	presets: [presetBase, presetPanda],
+	presets: [presetBase, presetPandaSett],
 	preflight: true,
 	include: ["./src/**/*.{ts,vue,astro}"],
 	exclude: ["./src/**/*.test.ts"],
@@ -165,20 +547,31 @@ export default defineConfig({
 			light: "[data-theme=light] &",
 		},
 	},
+	utilities: { extend: { fontSize, focusRing } },
 	globalCss: {
 		"html, body": {
 			bg: "bg.canvas",
 			color: "fg.default",
 			fontFamily: "body",
-			fontSize: "sm",
-			lineHeight: "normal",
+			fontSize: "md",
+			fontFeatureSettings: "'cv11', 'ss01'",
 			WebkitFontSmoothing: "antialiased",
 			colorScheme: "light",
 			_dark: { colorScheme: "dark" },
 		},
 		"::selection": { bg: "accent.subtle" },
-		"code, kbd, pre": { fontFamily: "mono" },
+		"code, kbd, pre, samp": { fontFamily: "mono", fontFeatureSettings: "normal" },
+		// Numbers that line up: times, counts and anything marked numeric.
+		"time, [data-numeric], td": { fontVariantNumeric: "tabular-nums" },
 		".sr-only": { srOnly: true },
+		"@media (prefers-reduced-motion: reduce)": {
+			"*, *::before, *::after": {
+				animationDuration: "0.01ms !important",
+				animationIterationCount: "1 !important",
+				transitionDuration: "0.01ms !important",
+				scrollBehavior: "auto !important",
+			},
+		},
 	},
 	theme: {
 		extend: {
@@ -193,71 +586,114 @@ export default defineConfig({
 							"'JetBrains Mono Variable', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
 					},
 				},
+				gradients: {
+					// The sett stripe: loden, madder and ochre in a tartan's uneven count.
+					sett: {
+						value:
+							"linear-gradient(90deg, {colors.dye.loden} 0 46%, {colors.dye.madder} 46% 54%, {colors.dye.loden} 54% 88%, {colors.dye.ochre} 88% 92%, {colors.dye.loden} 92% 100%)",
+					},
+				},
+				radii: {
+					sm: { value: "4px" },
+					md: { value: "6px" },
+					lg: { value: "8px" },
+				},
+				colors: {
+					// The dyes of the mark and the stripe.
+					dye: {
+						loden: { value: "#1F6B4F" },
+						lodenDeep: { value: "#14473A" },
+						madder: { value: "#B4362C" },
+						ochre: { value: "#D9A441" },
+					},
+				},
 			},
 			semanticTokens: {
 				colors: {
 					bg: {
-						canvas: { value: { base: "{colors.zinc.50}", _dark: "{colors.zinc.950}" } },
-						surface: { value: { base: "{colors.white}", _dark: "{colors.zinc.900}" } },
-						subtle: { value: { base: "{colors.zinc.100}", _dark: "{colors.zinc.800}" } },
-						muted: { value: { base: "{colors.zinc.200}", _dark: "{colors.zinc.700}" } },
+						canvas: { value: { base: "#FAF8F5", _dark: "#161412" } },
+						surface: { value: { base: "#FFFFFF", _dark: "#1E1B18" } },
+						subtle: { value: { base: "#F3EFE9", _dark: "#272320" } },
+						muted: { value: { base: "#E8E2D9", _dark: "#332E2A" } },
 						// Board lanes sit below cards; cards are raised above them in both themes.
-						lane: { value: { base: "{colors.zinc.100}", _dark: "{colors.zinc.900}" } },
-						raised: { value: { base: "{colors.white}", _dark: "{colors.zinc.800}" } },
+						lane: { value: { base: "#F3EFE9", _dark: "#1B1816" } },
+						raised: { value: { base: "#FFFFFF", _dark: "#24201D" } },
 					},
 					fg: {
-						default: { value: { base: "{colors.zinc.900}", _dark: "{colors.zinc.50}" } },
-						muted: { value: { base: "{colors.zinc.600}", _dark: "{colors.zinc.400}" } },
-						subtle: { value: { base: "{colors.zinc.500}", _dark: "{colors.zinc.500}" } },
+						default: { value: { base: "#1F1B17", _dark: "#F2EDE6" } },
+						muted: { value: { base: "#5E564D", _dark: "#B5ABA0" } },
+						// #766D63 was 4.43:1 on bg.subtle; #726960 is at least 4.7:1 on canvas, surface
+						// and subtle.
+						subtle: { value: { base: "#726960", _dark: "#948A7F" } },
 					},
 					border: {
-						default: { value: { base: "{colors.zinc.200}", _dark: "{colors.zinc.800}" } },
-						strong: { value: { base: "{colors.zinc.300}", _dark: "{colors.zinc.600}" } },
+						default: { value: { base: "#E4DED5", _dark: "#2F2A26" } },
+						strong: { value: { base: "#CFC6BA", _dark: "#48413B" } },
 					},
-					focus: { value: { base: "{colors.emerald.600}", _dark: "{colors.emerald.400}" } },
+					focus: { value: { base: "#1F6B4F", _dark: "#4FB38A" } },
 					accent: {
-						solid: { value: { base: "{colors.emerald.700}", _dark: "{colors.emerald.500}" } },
-						emphasis: {
-							value: { base: "{colors.emerald.800}", _dark: "{colors.emerald.400}" },
-						},
-						contrast: { value: { base: "{colors.white}", _dark: "{colors.zinc.950}" } },
-						fg: { value: { base: "{colors.emerald.800}", _dark: "{colors.emerald.300}" } },
-						subtle: {
-							value: { base: "{colors.emerald.50}", _dark: "rgb(16 185 129 / 0.14)" },
-						},
-						border: {
-							value: { base: "{colors.emerald.200}", _dark: "rgb(16 185 129 / 0.35)" },
-						},
-						ring: {
-							value: { base: "rgb(4 120 87 / 0.22)", _dark: "rgb(52 211 153 / 0.3)" },
-						},
+						solid: { value: { base: "#1F6B4F", _dark: "#4FB38A" } },
+						emphasis: { value: { base: "#17543E", _dark: "#6CC49F" } },
+						// Text on accent.solid: white on loden (6.4:1), dark stone on light loden (7.1:1).
+						contrast: { value: { base: "#FFFFFF", _dark: "#161412" } },
+						fg: { value: { base: "#1A5A43", _dark: "#7FD1AE" } },
+						subtle: { value: { base: "#E7F2EC", _dark: "rgb(79 179 138 / 0.14)" } },
+						border: { value: { base: "rgb(31 107 79 / 0.28)", _dark: "rgb(79 179 138 / 0.34)" } },
+						ring: { value: { base: "rgb(31 107 79 / 0.28)", _dark: "rgb(79 179 138 / 0.32)" } },
 					},
 					success: {
-						fg: { value: { base: "{colors.green.700}", _dark: "{colors.green.300}" } },
-						subtle: { value: { base: "{colors.green.50}", _dark: "rgb(34 197 94 / 0.14)" } },
-						border: {
-							value: { base: "{colors.green.200}", _dark: "rgb(34 197 94 / 0.35)" },
-						},
+						solid: { value: { base: "#2F7D4A", _dark: "#6FC08A" } },
+						// #2F7D4A is 4.41:1 on bg.subtle; text uses a deeper green.
+						fg: { value: { base: "#2B7444", _dark: "#6FC08A" } },
+						subtle: { value: { base: "#E6F2EA", _dark: "rgb(111 192 138 / 0.14)" } },
+						border: { value: { base: "rgb(47 125 74 / 0.3)", _dark: "rgb(111 192 138 / 0.34)" } },
 					},
 					danger: {
-						fg: { value: { base: "{colors.red.700}", _dark: "{colors.red.300}" } },
-						subtle: { value: { base: "{colors.red.50}", _dark: "rgb(239 68 68 / 0.14)" } },
-						border: { value: { base: "{colors.red.300}", _dark: "rgb(239 68 68 / 0.45)" } },
+						solid: { value: { base: "#B4362C", _dark: "#F08A7E" } },
+						fg: { value: { base: "#B4362C", _dark: "#F08A7E" } },
+						subtle: { value: { base: "#FBEAE7", _dark: "rgb(240 138 126 / 0.14)" } },
+						border: { value: { base: "rgb(180 54 44 / 0.35)", _dark: "rgb(240 138 126 / 0.4)" } },
 					},
 					warning: {
-						fg: { value: { base: "{colors.amber.800}", _dark: "{colors.amber.300}" } },
-						subtle: {
-							value: { base: "{colors.amber.50}", _dark: "rgb(245 158 11 / 0.14)" },
-						},
-						border: {
-							value: { base: "{colors.amber.300}", _dark: "rgb(245 158 11 / 0.4)" },
+						solid: { value: { base: "#A86A0C", _dark: "#E9B754" } },
+						// #A86A0C is 4.19:1 on canvas; text uses a deeper ochre (5.0:1 or better).
+						fg: { value: { base: "#8F5B0A", _dark: "#E9B754" } },
+						subtle: { value: { base: "#FBF0DA", _dark: "rgb(233 183 84 / 0.14)" } },
+						border: { value: { base: "rgb(168 106 12 / 0.35)", _dark: "rgb(233 183 84 / 0.38)" } },
+					},
+					info: {
+						solid: { value: { base: "#2F5E8C", _dark: "#8AB4E0" } },
+						fg: { value: { base: "#2F5E8C", _dark: "#8AB4E0" } },
+						subtle: { value: { base: "#E8EFF7", _dark: "rgb(138 180 224 / 0.14)" } },
+						border: { value: { base: "rgb(47 94 140 / 0.3)", _dark: "rgb(138 180 224 / 0.34)" } },
+					},
+					closed: {
+						DEFAULT: { value: { base: "#6B4F8A", _dark: "#B9A3D6" } },
+						fg: { value: { base: "#6B4F8A", _dark: "#B9A3D6" } },
+						subtle: { value: { base: "#F0EBF6", _dark: "rgb(185 163 214 / 0.14)" } },
+					},
+					label: labelTokens,
+					sett: {
+						// The mark's colours, which keep their dyes in both themes.
+						ground: { value: { base: "{colors.dye.loden}", _dark: "{colors.dye.lodenDeep}" } },
+						madder: { value: "{colors.dye.madder}" },
+						ochre: { value: "{colors.dye.ochre}" },
+					},
+				},
+				shadows: {
+					xs: { value: { base: "0 1px 0 rgb(31 27 23 / 0.04)", _dark: "0 1px 0 rgb(0 0 0 / 0.3)" } },
+					sm: { value: { base: "0 1px 2px rgb(31 27 23 / 0.06)", _dark: "0 1px 2px rgb(0 0 0 / 0.4)" } },
+					md: {
+						value: {
+							base: "0 8px 24px -6px rgb(60 40 20 / 0.16), 0 2px 6px -2px rgb(60 40 20 / 0.1)",
+							_dark: "0 8px 24px -6px rgb(0 0 0 / 0.55), 0 2px 6px -2px rgb(0 0 0 / 0.4)",
 						},
 					},
-					closed: { value: { base: "{colors.violet.700}", _dark: "{colors.violet.300}" } },
+					lg: { value: "{shadows.md}" },
 				},
 			},
-			recipes: { button, field, badge },
-			slotRecipes: { card },
+			recipes: { button, field, badge, chip, switchControl, kbd, avatar, stepNumber },
+			slotRecipes: { card, tabs, segmented },
 		},
 	},
 	staticCss: {
@@ -265,6 +701,7 @@ export default defineConfig({
 			button: ["*"],
 			field: ["*"],
 			badge: ["*"],
+			chip: ["*"],
 			card: ["*"],
 		},
 	},

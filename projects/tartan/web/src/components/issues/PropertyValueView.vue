@@ -9,7 +9,7 @@ const props = defineProps<{ def: PropertyDef; value: PropertyValue | undefined }
 
 const styles = {
 	row: css({ display: "grid", gap: "0.5", mb: "3" }),
-	title: css({ fontSize: "xs", fontWeight: "semibold", color: "fg.muted" }),
+	title: css({ fontSize: "sm", fontWeight: "semibold", color: "fg.muted" }),
 };
 </script>
 

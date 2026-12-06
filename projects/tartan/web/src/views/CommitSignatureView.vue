@@ -12,6 +12,7 @@ import { button, card } from "styled-system/recipes";
 import PersonDisplay from "../components/PersonDisplay.vue";
 import SignatureBadge from "../components/SignatureBadge.vue";
 import Icon from "../components/ui/Icon.vue";
+import Id from "../components/ui/Id.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import Skeleton from "../components/ui/Skeleton.vue";
 import { signedIn } from "../lib/account.ts";
@@ -69,19 +70,18 @@ const recheck = async () => {
 const cardStyles = card();
 const styles = {
 	head: css({ display: "grid", gap: "2", mb: "4" }),
-	sha: css({ fontFamily: "mono", fontSize: "sm", color: "fg.muted", wordBreak: "break-all" }),
+	sha: css({ fontSize: "md", minW: 0 }),
 	body: css({ display: "grid", gap: "4" }),
 	dl: css({
 		display: "grid",
 		gridTemplateColumns: { base: "1fr", sm: "max-content 1fr" },
 		gap: "2 4",
-		fontSize: "sm",
+		fontSize: "md",
 		"& dt": { color: "fg.muted" },
 		"& dd": { wordBreak: "break-word" },
 	}),
-	mono: css({ fontFamily: "mono", fontSize: "xs" }),
-	detail: css({ fontSize: "sm" }),
-	notes: css({ display: "grid", gap: "1", fontSize: "sm", color: "fg.muted", listStyle: "disc", pl: "5" }),
+	detail: css({ fontSize: "md" }),
+	notes: css({ display: "grid", gap: "1", fontSize: "md", color: "fg.muted", listStyle: "disc", pl: "5" }),
 	actions: css({ display: "flex", gap: "2", flexWrap: "wrap" }),
 };
 </script>
@@ -89,7 +89,7 @@ const styles = {
 <template>
 	<div :class="styles.head">
 		<h2>Commit signature</h2>
-		<div :class="styles.sha">{{ sha }}</div>
+		<div :class="styles.sha"><Id :value="sha" muted /></div>
 	</div>
 	<ProblemAlert v-if="result.error.value" :error="result.error.value" @retry="result.reload()" />
 	<Skeleton v-else-if="!result.data.value" :rows="4" />
@@ -111,11 +111,11 @@ const styles = {
 				<template v-if="stored.record_uri">
 					<dt>Signature record</dt>
 					<dd>
-						<code :class="styles.mono" data-record-uri>{{ stored.record_uri }}</code>
+						<span data-record-uri><Id :value="stored.record_uri" /></span>
 						<div v-if="stored.record_rev && stored.verified_at && stored.did">
 							in {{ personLabel(stored.did) }}'s repository since
 							<time :title="absoluteTime(stored.verified_at)">{{ labelDate(stored.verified_at) }}</time>
-							(revision <code :class="styles.mono">{{ stored.record_rev }}</code>)
+							(revision <Id :value="stored.record_rev" />)
 						</div>
 					</dd>
 				</template>

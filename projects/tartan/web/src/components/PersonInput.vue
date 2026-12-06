@@ -83,15 +83,15 @@ const styles = {
 		h: "7",
 		pl: "2.5",
 		pr: "1",
-		borderRadius: "full",
+		borderRadius: "md",
 		borderWidth: "1px",
 		borderColor: "border.default",
 		bg: "bg.subtle",
-		fontSize: "sm",
+		fontSize: "md",
 	}),
 	row: css({ display: "flex", gap: "2" }),
-	chips: css({ display: "flex", gap: "1.5", flexWrap: "wrap", fontSize: "xs", alignItems: "center", color: "fg.muted" }),
-	problem: css({ fontSize: "xs", color: "danger.fg" }),
+	chips: css({ display: "flex", gap: "1.5", flexWrap: "wrap", fontSize: "sm", alignItems: "center", color: "fg.muted" }),
+	problem: css({ fontSize: "sm", color: "danger.fg" }),
 };
 </script>
 

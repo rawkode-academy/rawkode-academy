@@ -7,7 +7,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 import { css } from "styled-system/css";
-import { badge, button } from "styled-system/recipes";
+import { badge, button, chip } from "styled-system/recipes";
 import KanbanBoard from "../components/kanban/KanbanBoard.vue";
 import EmptyState from "../components/ui/EmptyState.vue";
 import Icon from "../components/ui/Icon.vue";
@@ -146,31 +146,14 @@ const updatedText = computed(() => {
 const styles = {
 	top: css({ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "3", mb: "4" }),
 	pills: css({ display: "flex", gap: "1.5", flexWrap: "wrap", flex: 1 }),
-	pill: css({
-		display: "inline-flex",
-		alignItems: "center",
-		gap: "1.5",
-		h: "8",
-		px: "3",
-		borderRadius: "full",
-		borderWidth: "1px",
-		borderColor: "border.default",
-		bg: "bg.surface",
-		fontSize: "sm",
-		fontWeight: "medium",
-		color: "fg.muted",
-		_hover: { color: "fg.default", borderColor: "border.strong" },
-		_focusVisible: { outline: "2px solid", outlineColor: "focus", outlineOffset: "2px" },
-		"&[aria-current=page]": { bg: "accent.solid", borderColor: "accent.solid", color: "accent.contrast" },
-	}),
-	pillProject: css({ fontFamily: "mono", fontSize: "2xs", opacity: 0.8 }),
-	status: css({ display: "flex", alignItems: "center", gap: "2", fontSize: "xs", color: "fg.muted" }),
+	pillProject: css({ fontFamily: "mono", fontSize: "xs", color: "fg.subtle" }),
+	status: css({ display: "flex", alignItems: "center", gap: "2", fontSize: "sm", color: "fg.muted" }),
 	dot: css({
 		w: "2",
 		h: "2",
 		borderRadius: "full",
 		bg: "fg.subtle",
-		"&[data-live=true]": { bg: "success.fg", boxShadow: "0 0 0 3px token(colors.success.subtle)" },
+		"&[data-live=true]": { bg: "success.solid", boxShadow: "0 0 0 3px token(colors.success.subtle)" },
 	}),
 	invalid: css({
 		display: "grid",
@@ -181,13 +164,13 @@ const styles = {
 		borderWidth: "1px",
 		borderColor: "warning.border",
 		borderRadius: "lg",
-		fontSize: "sm",
+		fontSize: "md",
 	}),
 	invalidHead: css({ display: "flex", alignItems: "center", gap: "2", fontWeight: "semibold", color: "warning.fg" }),
 	invalidItem: css({ "& code": { fontWeight: "semibold" } }),
 	boardHead: css({ display: "flex", alignItems: "baseline", gap: "2", mb: "3", flexWrap: "wrap" }),
-	boardName: css({ fontSize: "xl", fontWeight: "semibold", letterSpacing: "-0.01em" }),
-	boardMeta: css({ color: "fg.muted", fontSize: "sm" }),
+	boardName: css({ fontSize: "2xl", fontWeight: "semibold", letterSpacing: "-0.01em" }),
+	boardMeta: css({ color: "fg.muted", fontSize: "md" }),
 	switchLabel: css({ display: "inline-flex", alignItems: "center", gap: "1.5", cursor: "pointer" }),
 };
 </script>
@@ -219,7 +202,7 @@ const styles = {
 						v-for="b in boards.data.value.boards"
 						:key="b.id"
 						:to="{ name: 'boards', params: { org, repo, board: b.id } }"
-						:class="styles.pill"
+						:class="chip({ interactive: true, size: 'md' })"
 						:aria-current="b.id === boardId ? 'page' : undefined"
 					>
 						<Icon name="board" :size="14" /> {{ b.name }}

@@ -49,8 +49,8 @@ const styles = {
 		py: "2",
 	}),
 	device: css({ fontWeight: "medium", flex: 1, minW: "32" }),
-	meta: css({ fontSize: "xs", color: "fg.muted" }),
-	help: css({ fontSize: "xs", color: "fg.muted" }),
+	meta: css({ fontSize: "sm", color: "fg.muted" }),
+	help: css({ fontSize: "sm", color: "fg.muted" }),
 };
 </script>
 

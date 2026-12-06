@@ -66,8 +66,8 @@ const cardStyles = card();
 const styles = {
 	box: css({ maxW: "xl" }),
 	body: css({ display: "grid", gap: "4" }),
-	question: css({ fontSize: "lg", textWrap: "pretty" }),
-	help: css({ fontSize: "sm", color: "fg.muted", textWrap: "pretty" }),
+	question: css({ fontSize: "xl", textWrap: "pretty" }),
+	help: css({ fontSize: "md", color: "fg.muted", textWrap: "pretty" }),
 	actions: css({ display: "flex", gap: "2" }),
 };
 </script>

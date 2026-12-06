@@ -74,9 +74,9 @@ const cardStyles = card();
 const styles = {
 	body: css({ display: "grid", gap: "4" }),
 	row: css({ display: "grid", gap: "1.5" }),
-	label: css({ fontSize: "sm", fontWeight: "semibold" }),
-	help: css({ fontSize: "xs", color: "fg.muted", textWrap: "pretty" }),
-	scopes: css({ display: "flex", gap: "3", flexWrap: "wrap", fontSize: "sm" }),
+	label: css({ fontSize: "md", fontWeight: "semibold" }),
+	help: css({ fontSize: "sm", color: "fg.muted", textWrap: "pretty" }),
+	scopes: css({ display: "flex", gap: "3", flexWrap: "wrap", fontSize: "md" }),
 	inline: css({ display: "flex", gap: "2", alignItems: "center", flexWrap: "wrap" }),
 	list: css({ display: "grid", gap: "2" }),
 	item: css({
@@ -91,7 +91,7 @@ const styles = {
 		py: "2",
 	}),
 	name: css({ fontWeight: "medium", flex: 1, minW: "32" }),
-	meta: css({ fontSize: "xs", color: "fg.muted" }),
+	meta: css({ fontSize: "sm", color: "fg.muted" }),
 	secret: css({
 		display: "grid",
 		gap: "2",
@@ -101,7 +101,7 @@ const styles = {
 		borderRadius: "lg",
 		p: "3",
 	}),
-	code: css({ fontFamily: "mono", fontSize: "sm", wordBreak: "break-all", bg: "bg.surface", p: "2", borderRadius: "md" }),
+	code: css({ fontFamily: "mono", fontSize: "md", wordBreak: "break-all", bg: "bg.surface", p: "2", borderRadius: "md" }),
 	number: css({ w: "24 !important" }),
 };
 </script>

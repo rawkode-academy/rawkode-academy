@@ -7,10 +7,11 @@
 import { computed } from "vue";
 import { RouterLink } from "vue-router";
 import { css } from "styled-system/css";
-import { badge, button, card } from "styled-system/recipes";
+import { badge, button, card, stepNumber } from "styled-system/recipes";
 import BranchSignatures from "../components/BranchSignatures.vue";
 import CodeBlock from "../components/ui/CodeBlock.vue";
 import Icon from "../components/ui/Icon.vue";
+import Id from "../components/ui/Id.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import Skeleton from "../components/ui/Skeleton.vue";
 import { hasRight } from "../lib/account.ts";
@@ -51,18 +52,7 @@ const styles = {
 	steps: css({ display: "grid", gap: "5" }),
 	step: css({ display: "grid", gap: "2" }),
 	stepHead: css({ display: "flex", alignItems: "center", gap: "2", fontWeight: "semibold" }),
-	num: css({
-		display: "grid",
-		placeItems: "center",
-		w: "6",
-		h: "6",
-		borderRadius: "full",
-		bg: "accent.subtle",
-		color: "accent.fg",
-		fontSize: "xs",
-		fontWeight: "bold",
-	}),
-	note: css({ color: "fg.muted", fontSize: "xs", "& code": { fontSize: "xs", bg: "bg.subtle", px: "1", borderRadius: "sm" } }),
+	note: css({ color: "fg.muted", fontSize: "sm", "& code": { fontSize: "sm", bg: "bg.subtle", px: "1", borderRadius: "sm" } }),
 	ext: css({
 		display: "grid",
 		gridTemplateColumns: "auto 1fr auto",
@@ -81,17 +71,17 @@ const styles = {
 		color: "accent.fg",
 	}),
 	extName: css({ fontWeight: "medium" }),
-	extId: css({ fontFamily: "mono", fontSize: "xs", color: "fg.muted" }),
-	digest: css({ fontFamily: "mono", fontSize: "2xs", color: "fg.subtle", wordBreak: "break-all" }),
-	empty: css({ color: "fg.muted", fontSize: "sm", textWrap: "pretty" }),
+	extId: css({ fontSize: "sm", minW: 0 }),
+	digest: css({ fontSize: "xs", minW: 0 }),
+	empty: css({ color: "fg.muted", fontSize: "md", textWrap: "pretty" }),
 	dl: css({
 		display: "grid",
 		gridTemplateColumns: "auto 1fr",
 		gap: "2",
 		columnGap: "4",
-		fontSize: "sm",
+		fontSize: "md",
 		"& dt": { color: "fg.muted" },
-		"& dd": { fontFamily: "mono", fontSize: "xs", wordBreak: "break-all", alignSelf: "center" },
+		"& dd": { fontFamily: "mono", fontSize: "sm", wordBreak: "break-all", alignSelf: "center" },
 	}),
 	quick: css({ display: "flex", gap: "2", flexWrap: "wrap" }),
 	registry: css({
@@ -104,7 +94,7 @@ const styles = {
 		borderWidth: "1px",
 		borderColor: "accent.border",
 		borderRadius: "md",
-		fontSize: "sm",
+		fontSize: "md",
 		"& code": { fontWeight: "semibold" },
 	}),
 };
@@ -136,11 +126,11 @@ const styles = {
 					<code>CUE_REGISTRY={{ registry }}</code>
 				</div>
 				<div :class="styles.step">
-					<div :class="styles.stepHead"><span :class="styles.num">1</span> Declare the module and its dependencies</div>
+					<div :class="styles.stepHead"><span :class="stepNumber()">1</span> Declare the module and its dependencies</div>
 					<CodeBlock filename="cue.mod/module.cue" :code="moduleCue(org, repo)" />
 				</div>
 				<div :class="styles.step">
-					<div :class="styles.stepHead"><span :class="styles.num">2</span> Install Issues and a Kanban board</div>
+					<div :class="styles.stepHead"><span :class="stepNumber()">2</span> Install Issues and a Kanban board</div>
 					<CodeBlock filename="tartan.cue" :code="tartanCue()" />
 					<p :class="styles.note">
 						A board's <code>columns</code> must be one of Issues' select properties, so a typo fails
@@ -148,7 +138,7 @@ const styles = {
 					</p>
 				</div>
 				<div :class="styles.step">
-					<div :class="styles.stepHead"><span :class="styles.num">3</span> Check it and push to <code>main</code></div>
+					<div :class="styles.stepHead"><span :class="stepNumber()">3</span> Check it and push to <code>main</code></div>
 					<CodeBlock language="shell" :code="commands" />
 					<p :class="styles.note">
 						<template v-if="gitHostToken()">
@@ -184,10 +174,10 @@ const styles = {
 							<span :class="styles.extIcon"><Icon :name="ext.extension_id === KANBAN_ID ? 'board' : ext.extension_id === ISSUES_ID ? 'issue-open' : 'puzzle'" /></span>
 							<div>
 								<div :class="styles.extName">{{ names[ext.extension_id] ?? ext.extension_id }}</div>
-								<div :class="styles.extId">{{ ext.extension_id }}</div>
-								<div :class="styles.digest" :title="ext.digest">{{ ext.digest.slice(0, 19) }}…</div>
+								<div :class="styles.extId"><Id :value="ext.extension_id" muted /></div>
+								<div :class="styles.digest"><Id :value="ext.digest" :chars="19" muted /></div>
 							</div>
-							<span :class="badge({ tone: 'accent' })">v{{ ext.version }}</span>
+							<span :class="badge({ tone: 'muted' })" data-numeric>v{{ ext.version }}</span>
 						</div>
 					</template>
 				</div>
@@ -212,7 +202,7 @@ const styles = {
 				<div :class="cardStyles.header"><h2 id="details-title" :class="cardStyles.title">Details</h2></div>
 				<dl :class="[cardStyles.body, styles.dl]">
 					<dt>Path</dt><dd>{{ info.data.value.org_slug }}/{{ info.data.value.slug }}</dd>
-					<dt>Actor</dt><dd>{{ info.data.value.id }}</dd>
+					<dt>Actor</dt><dd><Id :value="info.data.value.id" /></dd>
 					<dt>Pool</dt><dd>{{ info.data.value.hosted_in ?? "default" }}</dd>
 				</dl>
 			</section>

@@ -64,9 +64,9 @@ const styles = {
 	body: css({ display: "flex", flexDirection: "column", gap: "1.5", minW: 0, flex: 1 }),
 	heading: css({ fontWeight: "semibold", color: "danger.fg", "[data-unreachable=true] &": { color: "warning.fg" } }),
 	message: css({ wordBreak: "break-word" }),
-	meta: css({ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "2", color: "fg.muted", fontSize: "xs" }),
-	code: css({ fontFamily: "mono", fontSize: "xs" }),
-	details: css({ fontSize: "xs", color: "fg.muted", "& summary": { cursor: "pointer", w: "fit-content" } }),
+	meta: css({ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "2", color: "fg.muted", fontSize: "sm" }),
+	code: css({ fontFamily: "mono", fontSize: "sm" }),
+	details: css({ fontSize: "sm", color: "fg.muted", "& summary": { cursor: "pointer", w: "fit-content" } }),
 	pre: css({
 		mt: "2",
 		p: "2",

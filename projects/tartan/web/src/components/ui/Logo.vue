@@ -1,6 +1,14 @@
 <script setup lang="ts">
-/** Tartan's mark: a small plaid sett in the forge's green, red and gold. */
+/** Tartan's mark: a small plaid sett in the forge's loden, madder and ochre (`sett.*` tokens). */
+import { css } from "styled-system/css";
+
 const props = defineProps<{ size?: number }>();
+
+const fills = {
+	ground: css({ fill: "sett.ground" }),
+	madder: css({ fill: "sett.madder" }),
+	ochre: css({ fill: "sett.ochre" }),
+};
 </script>
 
 <template>
@@ -11,14 +19,14 @@ const props = defineProps<{ size?: number }>();
 		aria-hidden="true"
 		focusable="false"
 	>
-		<rect width="32" height="32" rx="7" fill="#065f46" />
-		<g opacity="0.85">
-			<rect x="6" width="5" height="32" fill="#b91c1c" />
-			<rect x="21" width="5" height="32" fill="#b91c1c" />
-			<rect y="6" width="32" height="5" fill="#b91c1c" opacity="0.8" />
-			<rect y="21" width="32" height="5" fill="#b91c1c" opacity="0.8" />
+		<rect width="32" height="32" rx="7" :class="fills.ground" />
+		<g opacity="0.85" :class="fills.madder">
+			<rect x="6" width="5" height="32" />
+			<rect x="21" width="5" height="32" />
+			<rect y="6" width="32" height="5" opacity="0.8" />
+			<rect y="21" width="32" height="5" opacity="0.8" />
 		</g>
-		<g fill="#fde68a" opacity="0.9">
+		<g :class="fills.ochre" opacity="0.9">
 			<rect x="15" width="2" height="32" />
 			<rect y="15" width="32" height="2" />
 		</g>

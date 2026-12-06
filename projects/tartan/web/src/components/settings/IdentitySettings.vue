@@ -16,6 +16,7 @@ import { type OutcomeDetails, problemText } from "../../lib/signin.ts";
 import { notify } from "../../lib/toast.ts";
 import type { AccountIdentity, AuthProviders } from "../../lib/types.ts";
 import Icon from "../ui/Icon.vue";
+import Id from "../ui/Id.vue";
 
 const route = useRoute();
 const router = useRouter();
@@ -84,9 +85,9 @@ const cardStyles = card();
 const styles = {
 	body: css({ display: "grid", gap: "4" }),
 	row: css({ display: "grid", gap: "1.5" }),
-	label: css({ fontSize: "sm", fontWeight: "semibold" }),
-	help: css({ fontSize: "sm", color: "fg.muted", textWrap: "pretty" }),
-	mono: css({ fontFamily: "mono", fontSize: "xs", color: "fg.muted", wordBreak: "break-all" }),
+	label: css({ fontSize: "md", fontWeight: "semibold" }),
+	help: css({ fontSize: "md", color: "fg.muted", textWrap: "pretty" }),
+	mono: css({ fontSize: "sm", minW: 0 }),
 	identity: css({ display: "flex", alignItems: "center", gap: "2", flexWrap: "wrap" }),
 	inline: css({ display: "flex", gap: "2", alignItems: "center" }),
 	problem: css({
@@ -99,7 +100,7 @@ const styles = {
 		p: "3",
 	}),
 	problemTitle: css({ fontWeight: "semibold", color: "warning.fg" }),
-	server: css({ fontFamily: "mono", fontSize: "xs", wordBreak: "break-word", color: "fg.muted" }),
+	server: css({ fontFamily: "mono", fontSize: "sm", wordBreak: "break-word", color: "fg.muted" }),
 };
 </script>
 
@@ -118,7 +119,7 @@ const styles = {
 
 			<div :class="styles.row">
 				<div :class="styles.label">{{ signedIn.name || "Your account" }}</div>
-				<div :class="styles.mono">{{ signedIn.account }}</div>
+				<div :class="styles.mono"><Id :value="signedIn.account" muted /></div>
 			</div>
 
 			<div :class="styles.row">
@@ -137,7 +138,7 @@ const styles = {
 						<strong>{{ atproto.handle ? `@${atproto.handle}` : atproto.did }}</strong>
 						<span v-if="atproto.status !== 'active'" :class="badge({ tone: 'warning' })">{{ atproto.status }}</span>
 					</div>
-					<div :class="styles.mono">{{ atproto.did }}</div>
+					<div :class="styles.mono"><Id :value="atproto.did" muted /></div>
 					<p :class="styles.help">
 						Commits you sign with <code>tt</code> are records in this account's repository. Unlinking keeps
 						them, but the forge no longer counts this DID as you.

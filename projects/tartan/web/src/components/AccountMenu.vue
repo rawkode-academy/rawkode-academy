@@ -10,6 +10,7 @@ import { describeMe, signedIn } from "../lib/account.ts";
 import { signOut } from "../lib/client.ts";
 import { notify } from "../lib/toast.ts";
 import Icon from "./ui/Icon.vue";
+import Id from "./ui/Id.vue";
 
 const router = useRouter();
 
@@ -40,7 +41,7 @@ const styles = {
 		gap: "2",
 		zIndex: 30,
 	}),
-	did: css({ fontFamily: "mono", fontSize: "xs", color: "fg.muted", wordBreak: "break-all" }),
+	did: css({ fontSize: "sm", minW: 0 }),
 	row: css({ display: "flex", alignItems: "center", gap: "2" }),
 };
 </script>
@@ -54,7 +55,7 @@ const styles = {
 		</summary>
 		<div :class="styles.panel">
 			<div :class="styles.row"><strong>{{ describeMe(signedIn) }}</strong></div>
-			<div :class="styles.did">{{ signedIn.did ?? signedIn.account }}</div>
+			<div :class="styles.did"><Id :value="signedIn.did ?? signedIn.account" muted /></div>
 			<RouterLink :to="{ name: 'settings' }" :class="button({ size: 'sm', variant: 'ghost' })">
 				<Icon name="settings" :size="14" /> Settings, tokens and sessions
 			</RouterLink>

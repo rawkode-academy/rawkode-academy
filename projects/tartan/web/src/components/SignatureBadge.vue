@@ -30,7 +30,7 @@ const tone = computed(() => {
 
 const styles = {
 	badge: css({ whiteSpace: "normal", h: "auto", minH: "5", py: "0.5", textAlign: "left" }),
-	note: css({ fontSize: "xs", color: "fg.muted", ml: "1" }),
+	note: css({ fontSize: "sm", color: "fg.muted", ml: "1" }),
 };
 </script>
 

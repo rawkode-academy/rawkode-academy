@@ -3,11 +3,12 @@
 import { computed, ref, watch } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 import { css } from "styled-system/css";
-import { badge, button, field } from "styled-system/recipes";
+import { badge, button, field, segmented } from "styled-system/recipes";
 import AuthorDisplay from "../components/AuthorDisplay.vue";
 import PropertyChips from "../components/issues/PropertyChips.vue";
 import EmptyState from "../components/ui/EmptyState.vue";
 import Icon from "../components/ui/Icon.vue";
+import Id from "../components/ui/Id.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import Skeleton from "../components/ui/Skeleton.vue";
 import { hasRight } from "../lib/account.ts";
@@ -96,32 +97,9 @@ const count = (f: Filter) => {
 	return f === "open" ? d.open : f === "closed" ? d.closed : d.open + d.closed;
 };
 
+const seg = segmented();
 const styles = {
 	toolbar: css({ display: "flex", flexWrap: "wrap", gap: "2", alignItems: "center", mb: "4" }),
-	segmented: css({
-		display: "inline-flex",
-		p: "0.5",
-		bg: "bg.subtle",
-		borderRadius: "md",
-		borderWidth: "1px",
-		borderColor: "border.default",
-	}),
-	segment: css({
-		display: "inline-flex",
-		alignItems: "center",
-		gap: "1.5",
-		h: "8",
-		px: "3",
-		fontSize: "sm",
-		fontWeight: "medium",
-		borderRadius: "sm",
-		color: "fg.muted",
-		cursor: "pointer",
-		_hover: { color: "fg.default" },
-		_focusVisible: { outline: "2px solid", outlineColor: "focus" },
-		"&[aria-pressed=true]": { bg: "bg.surface", color: "fg.default", boxShadow: "xs" },
-	}),
-	count: css({ fontSize: "xs", color: "fg.subtle", fontVariantNumeric: "tabular-nums" }),
 	search: css({ position: "relative", flex: "1", minW: "48", maxW: "sm" }),
 	searchIcon: css({ position: "absolute", left: "2.5", top: "50%", transform: "translateY(-50%)", color: "fg.subtle", pointerEvents: "none" }),
 	searchInput: css({ pl: "8 !important" }),
@@ -137,29 +115,48 @@ const styles = {
 	}),
 	row: css({
 		display: "grid",
-		gridTemplateColumns: "auto 1fr auto",
-		gap: "3",
+		gridTemplateColumns: "auto minmax(0, 1fr) auto",
+		columnGap: "3",
+		rowGap: "1",
 		px: "4",
-		py: "3",
-		alignItems: "start",
+		py: "2.5",
+		alignItems: "center",
 		position: "relative",
+		transitionProperty: "background-color",
+		transitionDuration: "fast",
+		transitionTimingFunction: "default",
 		_hover: { bg: "bg.subtle" },
 		_focusWithin: { bg: "bg.subtle" },
 	}),
-	stateOpen: css({ color: "accent.solid", mt: "0.5" }),
-	stateClosed: css({ color: "closed", mt: "0.5" }),
-	main: css({ display: "grid", gap: "1.5", minW: 0 }),
+	stateOpen: css({ color: "success.solid" }),
+	stateClosed: css({ color: "closed" }),
+	// Line 1: state, title and number, time. Line 2: who, project and the properties.
+	line: css({ display: "flex", alignItems: "baseline", gap: "2", minW: 0 }),
 	title: css({
 		fontWeight: "semibold",
 		color: "fg.default",
+		overflow: "hidden",
+		textOverflow: "ellipsis",
+		whiteSpace: "nowrap",
+		minW: 0,
 		_hover: { color: "accent.fg" },
 		_focusVisible: { outline: "none" },
 		// The link covers its whole row, so the row is the click target and shows the focus ring.
 		"&::after": { content: '""', position: "absolute", inset: 0 },
-		"&:focus-visible::after": { outline: "2px solid", outlineColor: "focus", outlineOffset: "-2px" },
+		"&:focus-visible::after": { outline: "2px solid var(--colors-focus)", outlineOffset: "-2px" },
 	}),
-	meta: css({ display: "flex", gap: "2", flexWrap: "wrap", alignItems: "center", fontSize: "xs", color: "fg.muted" }),
-	time: css({ fontSize: "xs", color: "fg.subtle", whiteSpace: "nowrap" }),
+	number: css({ flexShrink: 0, fontSize: "sm" }),
+	meta: css({
+		gridColumn: "2 / -1",
+		display: "flex",
+		gap: "2",
+		flexWrap: "wrap",
+		alignItems: "center",
+		fontSize: "sm",
+		color: "fg.muted",
+		minH: "5",
+	}),
+	time: css({ fontSize: "sm", color: "fg.subtle", whiteSpace: "nowrap" }),
 	foot: css({ display: "flex", justifyContent: "center", mt: "4" }),
 	noMatch: css({ p: "6", textAlign: "center", color: "fg.muted" }),
 };
@@ -167,17 +164,17 @@ const styles = {
 
 <template>
 	<div :class="styles.toolbar">
-		<div :class="styles.segmented" role="group" aria-label="Filter by state">
+		<div :class="seg.root" role="group" aria-label="Filter by state">
 			<button
 				v-for="f in filters"
 				:key="f.value"
 				type="button"
-				:class="styles.segment"
+				:class="seg.item"
 				:aria-pressed="filter === f.value"
 				@click="setQuery({ state: f.value === 'open' ? undefined : f.value })"
 			>
 				{{ f.label }}
-				<span v-if="count(f.value) !== undefined" :class="styles.count">{{ count(f.value) }}</span>
+				<span v-if="count(f.value) !== undefined" :class="seg.count">{{ count(f.value) }}</span>
 			</button>
 		</div>
 		<label :class="styles.search">
@@ -232,20 +229,20 @@ const styles = {
 						:class="issue.state === 'open' ? styles.stateOpen : styles.stateClosed"
 						:label="issue.state"
 					/>
-					<div :class="styles.main">
+					<div :class="styles.line">
 						<RouterLink :to="{ name: 'issue', params: { org, repo, number: issue.number } }" :class="styles.title">
 							{{ issue.title }}
 						</RouterLink>
-						<div :class="styles.meta">
-							<span>#{{ issue.number }}</span>
-							<span v-if="issue.project" :class="badge()">{{ issue.project }}</span>
-							<span>by <AuthorDisplay :principal="issue.author" /></span>
-						</div>
-						<PropertyChips v-if="defs.data.value" :defs="defs.data.value" :values="issue.properties" :limit="6" />
+						<Id :class="styles.number" :value="`#${issue.number}`" :copy="false" muted />
 					</div>
 					<time :class="styles.time" :datetime="new Date(issue.updatedAt).toISOString()" :title="absoluteTime(issue.updatedAt)">
 						{{ relativeTime(issue.updatedAt) }}
 					</time>
+					<div :class="styles.meta">
+						<span>by <AuthorDisplay :principal="issue.author" /></span>
+						<span v-if="issue.project" :class="badge()">{{ issue.project }}</span>
+						<PropertyChips v-if="defs.data.value" :defs="defs.data.value" :values="issue.properties" :limit="6" />
+					</div>
 				</li>
 				<li v-if="issues.length === 0" :class="styles.noMatch">No issue on this page matches “{{ search }}”.</li>
 			</ul>

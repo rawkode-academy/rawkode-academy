@@ -9,6 +9,7 @@ import { css } from "styled-system/css";
 import type { BoardColumn, Card, PropertyDef } from "../../lib/types.ts";
 import PropertyChips from "../issues/PropertyChips.vue";
 import Icon from "../ui/Icon.vue";
+import Id from "../ui/Id.vue";
 
 const props = defineProps<{
 	card: Card;
@@ -38,6 +39,8 @@ const styles = {
 	card: css({
 		position: "relative",
 		display: "grid",
+		gridTemplateColumns: "minmax(0, 1fr)",
+		minW: 0,
 		gap: "2",
 		p: "3",
 		bg: "bg.raised",
@@ -46,22 +49,24 @@ const styles = {
 		borderRadius: "md",
 		boxShadow: "xs",
 		cursor: "grab",
-		transition: "box-shadow 0.15s, border-color 0.15s, opacity 0.15s, transform 0.15s",
+		transitionProperty: "box-shadow, border-color, opacity, transform",
+		transitionDuration: "fast",
+		transitionTimingFunction: "default",
 		_hover: { borderColor: "border.strong", boxShadow: "sm" },
 		_focusWithin: { borderColor: "accent.solid" },
 		"&:active": { cursor: "grabbing" },
 		"&[aria-busy=true]": { borderStyle: "dashed", borderColor: "accent.solid" },
 		"&[data-dragging=true]": { opacity: 0.4, transform: "rotate(1deg)" },
 	}),
-	top: css({ display: "flex", alignItems: "center", gap: "1.5", fontSize: "xs", color: "fg.subtle" }),
+	top: css({ display: "flex", alignItems: "center", gap: "1.5", fontSize: "sm", color: "fg.subtle" }),
 	closed: css({ color: "closed", display: "inline-flex", alignItems: "center", gap: "1" }),
 	number: css({ fontFamily: "mono" }),
 	spacer: css({ flex: 1 }),
 	project: css({ fontFamily: "mono", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minW: 0 }),
-	title: css({ fontWeight: "medium", fontSize: "sm", lineHeight: "snug", color: "fg.default", wordBreak: "break-word" }),
+	title: css({ fontWeight: "medium", fontSize: "md", color: "fg.default", wordBreak: "break-word" }),
 	link: css({
 		_hover: { color: "accent.fg", textDecoration: "underline" },
-		_focusVisible: { outline: "2px solid", outlineColor: "focus", outlineOffset: "2px", borderRadius: "sm" },
+		focusRing: "outside", borderRadius: "sm",
 	}),
 	grip: css({ color: "fg.subtle" }),
 	move: css({
@@ -69,7 +74,7 @@ const styles = {
 		h: "6",
 		maxW: "28",
 		px: "1.5",
-		fontSize: "xs",
+		fontSize: "sm",
 		color: "fg.muted",
 		bg: "bg.subtle",
 		borderWidth: "1px",
@@ -79,7 +84,7 @@ const styles = {
 		opacity: { base: 1, md: 0 },
 		_groupHover: { opacity: 1 },
 		_groupFocusWithin: { opacity: 1 },
-		_focusVisible: { opacity: 1, outline: "2px solid", outlineColor: "focus" },
+		focusRing: "outside", _focusVisible: { opacity: 1 },
 	}),
 };
 </script>
@@ -96,7 +101,7 @@ const styles = {
 	>
 		<div :class="styles.top">
 			<Icon v-if="!props.readonly" name="grip" :size="12" :class="styles.grip" />
-			<span :class="styles.number">#{{ props.card.number }}</span>
+			<Id :class="styles.number" :value="`#${props.card.number}`" :copy="false" muted />
 			<span v-if="props.card.state === 'closed'" :class="styles.closed"><Icon name="issue-closed" :size="12" /> closed</span>
 			<span :class="styles.spacer" />
 			<span v-if="props.showProject && props.card.project" :class="styles.project" :title="props.card.project">{{ props.card.project }}</span>
