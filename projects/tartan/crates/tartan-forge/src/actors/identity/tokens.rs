@@ -265,12 +265,12 @@ impl Identity {
             .transaction(
                 move |tx| async move {
                     let account = match (owner, session_id) {
-                        (Some(owner), _) => {
-                            match account_for_owner(&tx, &owner, true, now).await? {
-                                Some(account) => account,
-                                None => return Ok(Err(TokenRefusal::NotOwner { owner })),
+                        (Some(owner), _) => match operator_account(&tx, &owner, true, now).await? {
+                            Ok(Some(account)) => account,
+                            Ok(None) | Err(_) => {
+                                return Ok(Err(TokenRefusal::NotOwner { owner }));
                             }
-                        }
+                        },
                         (None, Some(session)) => match live_session(&tx, &session, now).await? {
                             Some((account, _)) => account,
                             None => return Ok(Err(TokenRefusal::NoSession)),
@@ -316,30 +316,50 @@ impl Identity {
     }
 }
 
-/// The operator path's check: `owner` must be one of the forge's owners, as configured.
-fn require_owner(owner: &str) -> Result<Result<String, TokenRefusal>> {
-    let refused = || {
-        Ok(Err(TokenRefusal::NotOwner {
-            owner: owner.to_owned(),
-        }))
+/// The account the operator path acts on for `owner`, an identity reference: `Err` when
+/// `owner` is not an owner, else its account, if it has one. A reference listed in `owners`
+/// names its account, found or (with `create`) created; any other reference counts when the
+/// account already holding it is an owner's, such as a DID the owner linked to an account the
+/// configuration lists by subject.
+async fn operator_account(
+    tx: &SqliteTransaction,
+    owner: &str,
+    create: bool,
+    now: i64,
+) -> Result<Result<Option<String>, TokenRefusal>> {
+    let refused = || TokenRefusal::NotOwner {
+        owner: owner.to_owned(),
     };
     let Ok(reference) = owner.parse::<tartan_config::deployment::IdentityRef>() else {
-        return refused();
+        return Ok(Err(refused()));
     };
     let canonical = reference.canonical();
-    if services()?.is_owner(&[canonical.as_str()]) {
-        Ok(Ok(canonical))
-    } else {
-        refused()
+    let services = services()?;
+    if services.is_owner(&[canonical.as_str()]) {
+        return Ok(Ok(account_for_owner(tx, &canonical, create, now).await?));
     }
+    let Some(account) = account_for_owner(tx, &canonical, false, now).await? else {
+        return Ok(Err(refused()));
+    };
+    let owns = credential_facts(tx, &account)
+        .await?
+        .is_some_and(|facts| services.is_owner(&facts.references));
+    Ok(if owns {
+        Ok(Some(account))
+    } else {
+        Err(refused())
+    })
 }
 
-/// The account the operator path acts on: the one holding `owner`'s identity, if any.
-async fn owner_account(ctx: &Ctx<Identity>, owner: &str) -> Result<Option<String>> {
+/// The operator path's account for `owner`, if `owner` is an owner and has one.
+async fn owner_account(
+    ctx: &Ctx<Identity>,
+    owner: &str,
+) -> Result<Result<Option<String>, TokenRefusal>> {
     let owner = owner.to_owned();
     ctx.sql()
         .transaction(
-            move |tx| async move { account_for_owner(&tx, &owner, false, now_ms()).await },
+            move |tx| async move { operator_account(&tx, &owner, false, now_ms()).await },
             SqliteTransactionOptions {
                 name: Some("owner_account"),
                 timeout: None,
@@ -398,11 +418,7 @@ impl Handler<AdminCreateToken> for Identity {
         ctx: Ctx<Self>,
         action: AdminCreateToken,
     ) -> Result<Result<NewToken, TokenRefusal>> {
-        let owner = match require_owner(&action.owner)? {
-            Ok(owner) => owner,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        self.create_token(&ctx, Some(owner), None, action.request)
+        self.create_token(&ctx, Some(action.owner), None, action.request)
             .await
     }
 }
@@ -413,13 +429,10 @@ impl Handler<AdminListTokens> for Identity {
         ctx: Ctx<Self>,
         action: AdminListTokens,
     ) -> Result<Result<Vec<TokenInfo>, TokenRefusal>> {
-        let owner = match require_owner(&action.owner)? {
-            Ok(owner) => owner,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        match owner_account(&ctx, &owner).await? {
-            Some(account) => Ok(Ok(Self::list_tokens(&ctx, &account).await?)),
-            None => Ok(Ok(Vec::new())),
+        match owner_account(&ctx, &action.owner).await? {
+            Ok(Some(account)) => Ok(Ok(Self::list_tokens(&ctx, &account).await?)),
+            Ok(None) => Ok(Ok(Vec::new())),
+            Err(refusal) => Ok(Err(refusal)),
         }
     }
 }
@@ -430,12 +443,10 @@ impl Handler<AdminRevokeToken> for Identity {
         ctx: Ctx<Self>,
         action: AdminRevokeToken,
     ) -> Result<Result<(), TokenRefusal>> {
-        let owner = match require_owner(&action.owner)? {
-            Ok(owner) => owner,
+        let account = match owner_account(&ctx, &action.owner).await? {
+            Ok(Some(account)) => account,
+            Ok(None) => return Ok(Err(TokenRefusal::NotFound)),
             Err(refusal) => return Ok(Err(refusal)),
-        };
-        let Some(account) = owner_account(&ctx, &owner).await? else {
-            return Ok(Err(TokenRefusal::NotFound));
         };
         self.revoke(&ctx, action.id, OPERATOR.to_owned(), move |holder| {
             holder == account

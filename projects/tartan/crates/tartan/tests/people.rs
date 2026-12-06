@@ -17,7 +17,7 @@ use jacquard_oauth::resolver::OAuthResolver;
 use jacquard_oauth::types::OAuthClientMetadata;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tartan::jetstream::{JetstreamOptions, spawn as spawn_jetstream};
+use tartan::jetstream::{JetstreamOptions, JetstreamStats, spawn as spawn_jetstream};
 use tartan_forge::{ReadEvents, identity_handle};
 use tartan_identity_api::{KnownAs, People, WatchedDids};
 use tokio_util::sync::CancellationToken;
@@ -81,9 +81,9 @@ async fn people_and_the_cli() {
     let mut options = JetstreamOptions::new(&devnet.jetstream_url());
     options.watch_every = Duration::from_millis(200);
     options.reconnect_after = Duration::from_millis(200);
-    spawn_jetstream(forge.client.clone(), options, cancel.clone());
+    let stats = spawn_jetstream(forge.client.clone(), options, cancel.clone());
 
-    people(&forge).await;
+    people(&forge, &stats).await;
     tt_client_metadata(&forge).await;
     cli_hand_off(&forge).await;
 
@@ -91,7 +91,7 @@ async fn people_and_the_cli() {
     forge.stop().await;
 }
 
-async fn people(forge: &Forge) {
+async fn people(forge: &Forge, stats: &JetstreamStats) {
     let devnet = &forge.identity.devnet;
     let alice = forge.identity.owner_did.clone();
     let carol = devnet.did("carol.test").await.expect("carol");
@@ -128,6 +128,25 @@ async fn people(forge: &Forge) {
     let many: Vec<&str> = many.iter().map(String::as_str).collect();
     assert_eq!(get_people(forge, &many).await.0, 400);
     assert_eq!(get_people(forge, &["alice.test"]).await.0, 400);
+
+    // The owner's DID is watched once linked, and the task sends it to Jetstream on its next
+    // poll: until an identity event for it is handled, a handle change could go unseen.
+    let start = Instant::now();
+    loop {
+        let before = stats.refreshes.load(std::sync::atomic::Ordering::SeqCst);
+        devnet
+            .emit_jetstream(&alice, "identity", json!({}))
+            .await
+            .expect("emitted");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if stats.refreshes.load(std::sync::atomic::Ordering::SeqCst) > before {
+            break;
+        }
+        assert!(
+            start.elapsed() < DEADLINE,
+            "Jetstream never watched {alice}"
+        );
+    }
 
     // A handle change reaches the forge through Jetstream's identity event: the handle is
     // re-verified at once and `person.handle.changed` is recorded for the same DID.

@@ -407,13 +407,22 @@ impl Identity {
                         None,
                     )
                     .await?;
-                    let known = count(
-                        &tx,
-                        "SELECT COUNT(*) FROM people WHERE did = ? AND known_as <> '[]'",
-                        Some(vec![param_text(did.as_str())]),
-                    )
-                    .await?
-                        > 0;
+                    // Known for some reason other than having linked itself to an account:
+                    // linking alone is what any signed-in stranger can do, and an account's
+                    // read rights are `can_read`.
+                    let known_as = tx
+                        .execute(
+                            "SELECT known_as FROM people WHERE did = ?",
+                            Some(vec![param_text(did.as_str())]),
+                        )
+                        .await?;
+                    let known = match known_as.rows.first() {
+                        Some(row) => serde_json::from_str::<Vec<String>>(&text(row, 0)?)
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|reason| reason != KnownAs::Linked.as_str()),
+                        None => false,
+                    };
                     let as_u64 = |n: i64| u64::try_from(n).unwrap_or(u64::MAX);
                     let capped = if as_u64(mine) >= limits.pre_withdrawn_per_did {
                         Some(format!(
