@@ -12,6 +12,7 @@ import { badge, button, card } from "styled-system/recipes";
 import { account, describeMe, isPrivate, isReadOnly, signedIn } from "../lib/account.ts";
 import { READ_ONLY_MESSAGE } from "../lib/api.ts";
 import { loadAccount, signOut } from "../lib/client.ts";
+import { layout } from "../lib/layout.ts";
 import { settings, type ThemePreference } from "../lib/settings.ts";
 import { OPEN_TO_EVERYONE_SIGNED_IN } from "../router.ts";
 import AccountMenu from "./AccountMenu.vue";
@@ -34,7 +35,7 @@ const leave = async () => {
 
 const org = computed(() => (typeof route.params.org === "string" ? route.params.org : undefined));
 const repo = computed(() => (typeof route.params.repo === "string" ? route.params.repo : undefined));
-const wide = computed(() => route.name === "boards");
+const wide = computed(() => layout.wide);
 
 const themes: { value: ThemePreference; icon: IconName; label: string }[] = [
 	{ value: "system", icon: "monitor", label: "System theme" },

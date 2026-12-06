@@ -1,143 +1,77 @@
 /**
- * Pure helpers over Kanban's board view: finding cards and moving one between columns
- * locally, so a drag shows at once while the `move` call is in flight. The server's next
- * board replaces whatever these guessed.
+ * Pure helpers over a `board` node (tartan-ui@2): the cards of a cell grouped as the node
+ * orders them, counts, and moving a card between columns (and lanes) locally, so a drag shows
+ * at once while its `onMove` action is in flight. The next render replaces whatever these guessed.
  */
 
-import type { BoardView, Card, CardGroup, PropertyValue } from "./types.ts";
+import type { BoardCard, BoardNode } from "./tartan-ui.ts";
 
-/** Where a card sits: a lane, a column and a group within the cell, or the unplaced tray. */
-export interface CardPlace {
-	lane: string | null;
-	column: string;
-	group: string | null;
-}
-
-/** Every place a card appears on the board (several, under a multi-select lane or group). */
-export const placesOf = (view: BoardView, number: number): CardPlace[] => {
-	const places: CardPlace[] = [];
-	for (const lane of view.lanes) {
-		for (const cell of lane.cells) {
-			for (const group of cell.groups) {
-				if (group.cards.some((card) => card.number === number)) {
-					places.push({ lane: lane.value, column: cell.column, group: group.value });
-				}
-			}
-		}
-	}
-	return places;
+/** The lane id a card belongs to on a board with lanes; cards that name none go to the first lane. */
+export const laneOf = (board: BoardNode, card: BoardCard): string | null => {
+	const lanes = board.lanes ?? [];
+	if (lanes.length === 0) return null;
+	return lanes.some((l) => l.id === card.lane) ? card.lane! : lanes[0]!.id;
 };
 
-/** The card with this number, wherever it is. */
-export const findCard = (view: BoardView, number: number): Card | undefined => {
-	for (const lane of view.lanes) {
-		for (const cell of lane.cells) {
-			for (const group of cell.groups) {
-				const card = group.cards.find((c) => c.number === number);
-				if (card) return card;
-			}
-		}
+/** A cell's cards in groups, in the order the node lists them; a card without a group is in the `null` group. */
+export const cellGroups = (
+	board: BoardNode,
+	lane: string | null,
+	column: string,
+): { group: string | null; cards: BoardCard[] }[] => {
+	const groups = new Map<string | null, BoardCard[]>();
+	for (const card of board.cards) {
+		if (card.column !== column || laneOf(board, card) !== lane) continue;
+		const key = card.group ?? null;
+		groups.set(key, [...(groups.get(key) ?? []), card]);
 	}
-	return view.unplaced.find((c) => c.number === number);
-};
-
-/** The column a card is in, or `null` when it is unplaced or missing. */
-export const columnOf = (view: BoardView, number: number): string | null =>
-	placesOf(view, number)[0]?.column ?? null;
-
-/** The values a card has for a lane or group dimension (`project` or a property name). */
-const valuesBy = (card: Card, by: string): (string | null)[] => {
-	const raw: PropertyValue | undefined = by === "project" ? card.project : card.properties[by];
-	if (Array.isArray(raw)) return raw.length > 0 ? raw : [null];
-	if (raw === null || raw === undefined || raw === "") return [null];
-	return [String(raw)];
-};
-
-const cloneView = (view: BoardView): BoardView => ({
-	board: view.board,
-	unplaced: [...view.unplaced],
-	lanes: view.lanes.map((lane) => ({
-		...lane,
-		cells: lane.cells.map((cell) => ({
-			...cell,
-			groups: cell.groups.map((group) => ({ ...group, cards: [...group.cards] })),
-		})),
-	})),
-});
-
-const groupIn = (view: BoardView, place: CardPlace): CardGroup | undefined => {
-	const lane = view.lanes.find((l) => l.value === place.lane) ??
-		view.lanes.find((l) => l.value === null);
-	const cell = lane?.cells.find((c) => c.column === place.column);
-	return cell?.groups.find((g) => g.value === place.group) ??
-		cell?.groups.find((g) => g.value === null) ?? cell?.groups[0];
-};
-
-/**
- * The board with a card moved to another column, keeping its lanes and groups. An unplaced
- * card is placed by its own lane and group values. Returns the view unchanged when the card
- * or column does not exist.
- */
-export const moveCard = (view: BoardView, number: number, column: string): BoardView => {
-	if (!view.board.columns.some((c) => c.value === column)) return view;
-	const card = findCard(view, number);
-	if (!card) return view;
-	let places = placesOf(view, number);
-	if (places.length === 0) {
-		const lanes = view.board.lanes ? valuesBy(card, view.board.lanes.by) : [null];
-		const groups = view.board.group ? valuesBy(card, view.board.group.by) : [null];
-		places = lanes.flatMap((lane) => groups.map((group) => ({ lane, group, column })));
-	}
-	const next = cloneView(view);
-	next.unplaced = next.unplaced.filter((c) => c.number !== number);
-	for (const lane of next.lanes) {
-		for (const cell of lane.cells) {
-			for (const group of cell.groups) {
-				group.cards = group.cards.filter((c) => c.number !== number);
-			}
-		}
-	}
-	// A board whose columns are the issue states moves a card by opening or closing it.
-	const moved: Card = isStateBoard(view) && (column === "open" || column === "closed")
-		? { ...card, state: column }
-		: card;
-	const seen = new Set<string>();
-	for (const place of places) {
-		const key = `${place.lane}\u0000${place.group}`;
-		if (seen.has(key)) continue;
-		seen.add(key);
-		groupIn(next, { ...place, column })?.cards.push(moved);
-	}
-	return next;
-};
-
-/** Whether the board's columns are the issue states (`columns: "state"`). */
-export const isStateBoard = (view: BoardView): boolean =>
-	view.board.columns.length === 2 &&
-	view.board.columns.every((c) => c.value === "open" || c.value === "closed");
-
-/** Every card on the board once, placed or not. */
-export const allCards = (view: BoardView): Card[] => {
-	const byNumber = new Map<number, Card>();
-	for (const lane of view.lanes) {
-		for (const cell of lane.cells) {
-			for (const group of cell.groups) {
-				for (const card of group.cards) byNumber.set(card.number, card);
-			}
-		}
-	}
-	for (const card of view.unplaced) byNumber.set(card.number, card);
-	return [...byNumber.values()];
+	return [...groups].map(([group, cards]) => ({ group, cards }));
 };
 
 /** How many cards a column holds across lanes, each card once. */
-export const columnCount = (view: BoardView, column: string): number => {
-	const numbers = new Set<number>();
-	for (const lane of view.lanes) {
-		for (const cell of lane.cells) {
-			if (cell.column !== column) continue;
-			for (const group of cell.groups) for (const card of group.cards) numbers.add(card.number);
-		}
-	}
-	return numbers.size;
+export const columnCount = (board: BoardNode, column: string): number =>
+	new Set(board.cards.filter((c) => c.column === column).map((c) => c.id)).size;
+
+/** How many cards a lane holds, each card once. */
+export const laneCount = (board: BoardNode, lane: string | null): number =>
+	new Set(board.cards.filter((c) => laneOf(board, c) === lane).map((c) => c.id)).size;
+
+/** The column a card is in, or null when it is not on the board. */
+export const columnOf = (board: BoardNode, id: string): string | null =>
+	board.cards.find((c) => c.id === id)?.column ?? null;
+
+/**
+ * The board with a card moved to `column` (and, on a board whose cards move between lanes,
+ * to `lane`). A card shown in several lanes (a multi-select) moves in each. Returns the node
+ * unchanged when the card or column does not exist.
+ */
+export const moveCard = (board: BoardNode, id: string, column: string, lane?: string | null): BoardNode => {
+	if (!board.columns.some((c) => c.id === column)) return board;
+	if (!board.cards.some((c) => c.id === id)) return board;
+	const toLane = board.moveLanes && lane !== undefined && lane !== null ? lane : undefined;
+	const seen = new Set<string>();
+	const cards = board.cards
+		.map((card) => (card.id === id ? { ...card, column, ...(toLane !== undefined ? { lane: toLane } : {}) } : card))
+		// Moving to a lane may put two copies of a card in the same place: keep one.
+		.filter((card) => {
+			if (card.id !== id) return true;
+			const key = `${card.lane ?? ""}\u0000${card.column}`;
+			if (seen.has(key)) return false;
+			seen.add(key);
+			return true;
+		});
+	return { ...board, cards };
 };
+
+/** The payload a move posts (design D5): `{…onMove.payload, …card.payload, column}`, and `lane` when lanes move. */
+export const movePayload = (
+	board: BoardNode,
+	card: BoardCard,
+	column: string,
+	lane?: string | null,
+): Record<string, unknown> => ({
+	...board.onMove?.payload,
+	...card.payload,
+	column,
+	...(board.moveLanes && lane !== undefined && lane !== null ? { lane } : {}),
+});

@@ -6,6 +6,7 @@
 
 import { account, rights, setAccount } from "./account.ts";
 import { createClient } from "./api.ts";
+import { createRegistry } from "./contributions.ts";
 import { settings } from "./settings.ts";
 
 let sandboxFetch: Promise<typeof fetch> | undefined;
@@ -58,3 +59,12 @@ export const signOut = async (): Promise<void> => {
 	if (!settings.sandbox) await client.signOut();
 	setAccount({ anonymous: true, dev_identity: account.me?.dev_identity ?? false });
 };
+
+/**
+ * The contributions of the repositories this page has visited: one listing per repository
+ * (and per gateway, so turning the sandbox on never shows the real forge's listing).
+ */
+export const registry = createRegistry(
+	(org, repo, signal) => client.contributions(org, repo, signal),
+	() => (settings.sandbox ? "sandbox" : "gateway"),
+);

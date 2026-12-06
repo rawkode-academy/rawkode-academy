@@ -1,15 +1,18 @@
 <script setup lang="ts">
 /** A repository: its header and tabs, and the identity and extensions its pages share. */
-import { computed, provide } from "vue";
+import { computed, provide, watch } from "vue";
 import { RouterLink, RouterView, useRoute } from "vue-router";
 import { css } from "styled-system/css";
 import { badge, tabs as tabsRecipe } from "styled-system/recipes";
 import CopyButton from "../components/ui/CopyButton.vue";
-import Icon, { type IconName } from "../components/ui/Icon.vue";
+import Icon from "../components/ui/Icon.vue";
 import MissingNotice from "../components/ui/MissingNotice.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
-import { isNotFound, ISSUES_ID, KANBAN_ID } from "../lib/api.ts";
-import { client } from "../lib/client.ts";
+import CommandMenu from "../components/ext/CommandMenu.vue";
+import { isNotFound } from "../lib/api.ts";
+import { client, registry } from "../lib/client.ts";
+import { basePath, type Contribution, pagePath, resolveAlias, tabs as tabsOf } from "../lib/contributions.ts";
+import { iconFor } from "../lib/icons.ts";
 import { repoContextKey } from "../lib/repo-context.ts";
 import { useResource } from "../lib/resource.ts";
 import { settings } from "../lib/settings.ts";
@@ -25,32 +28,24 @@ const extensions = useResource(
 	(signal) => client.listExtensions(props.org, props.repo, signal),
 	sources,
 );
-const installed = (id: string) => extensions.data.value?.find((e) => e.extension_id === id);
+// The contributions: listed once per repository, and again when stale.
+watch(sources, () => void registry.ensure(props.org, props.repo), { immediate: true });
+const contributions = computed(() => registry.get(props.org, props.repo));
+const refreshExtensions = () => {
+	void extensions.reload();
+	void registry.refresh(props.org, props.repo);
+};
 
-provide(repoContextKey, { org, repo, info, extensions, installed });
+provide(repoContextKey, { org, repo, info, extensions, contributions, refreshExtensions });
 
-interface Tab {
-	name: string;
-	label: string;
-	icon: IconName;
-	matches: string[];
-	extension?: string;
-}
-const tabs = computed<Tab[]>(() => {
-	const all: Tab[] = [
-		{ name: "repo", label: "Overview", icon: "repo", matches: ["repo"] },
-		{
-			name: "issues",
-			label: "Issues",
-			icon: "issue-open",
-			matches: ["issues", "issue", "issue-new"],
-			extension: ISSUES_ID,
-		},
-		{ name: "boards", label: "Boards", icon: "board", matches: ["boards"], extension: KANBAN_ID },
-	];
-	return all.filter((t) => !t.extension || installed(t.extension));
+/** The extension the current page belongs to, if any. */
+const currentExtension = computed(() => {
+	if (typeof route.params.ext === "string") return route.params.ext;
+	return typeof route.params.alias === "string" ? resolveAlias(contributions.value, route.params.alias) : null;
 });
-const active = (tab: Tab) => tab.matches.includes(String(route.name));
+const tabs = computed(() => tabsOf(contributions.value));
+const tabPath = (tab: Contribution) => pagePath(basePath(contributions.value, props.org, props.repo, tab.extension), tab);
+const active = (tab: Contribution) => currentExtension.value === tab.extension;
 
 const tabStyles = tabsRecipe();
 const styles = {
@@ -59,6 +54,21 @@ const styles = {
 	title: css({ fontSize: "3xl", fontWeight: "semibold", letterSpacing: "-0.02em", display: "flex", gap: "1", alignItems: "baseline" }),
 	orgPart: css({ color: "fg.muted", fontWeight: "normal", _hover: { color: "accent.fg" } }),
 	clone: css({ display: "flex", alignItems: "center", gap: "1", minW: 0, maxW: "full" }),
+	tabRow: css({ display: "flex", alignItems: "center", gap: "2", boxShadow: "inset 0 -1px 0 token(colors.border.default)" }),
+	tabs: css({ flex: 1, minW: 0, boxShadow: "none !important" }),
+	count: css({
+		minW: "5",
+		h: "5",
+		px: "1.5",
+		display: "inline-grid",
+		placeItems: "center",
+		borderRadius: "full",
+		bg: "bg.subtle",
+		color: "fg.muted",
+		fontSize: "xs",
+		fontWeight: "medium",
+		fontVariantNumeric: "tabular-nums",
+	}),
 	url: css({
 		fontFamily: "mono",
 		fontSize: "sm",
@@ -98,17 +108,28 @@ const styles = {
 					<CopyButton :text="info.data.value.clone_url" label="Copy the clone URL" />
 				</div>
 			</div>
-			<nav :class="tabStyles.list" aria-label="Repository">
+			<div :class="styles.tabRow">
+			<nav :class="[tabStyles.list, styles.tabs]" aria-label="Repository">
+				<RouterLink
+					:to="{ name: 'repo', params: { org: props.org, repo: props.repo } }"
+					:class="tabStyles.tab"
+					:aria-current="route.name === 'repo' ? 'page' : undefined"
+				>
+					<Icon name="repo" :size="15" /> Overview
+				</RouterLink>
 				<RouterLink
 					v-for="tab in tabs"
-					:key="tab.name"
-					:to="{ name: tab.name, params: { org: props.org, repo: props.repo } }"
+					:key="`${tab.extension}/${tab.id}`"
+					:to="tabPath(tab)"
 					:class="tabStyles.tab"
 					:aria-current="active(tab) ? 'page' : undefined"
 				>
-					<Icon :name="tab.icon" :size="15" /> {{ tab.label }}
+					<Icon :name="iconFor(tab.icon)" :size="15" /> {{ tab.title ?? tab.extensionName }}
+					<span v-if="tab.badge !== undefined && tab.badge !== null" :class="styles.count" data-numeric>{{ tab.badge }}</span>
 				</RouterLink>
 			</nav>
+			<CommandMenu :org="props.org" :repo="props.repo" />
+			</div>
 		</div>
 		<RouterView />
 	</template>

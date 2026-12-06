@@ -1,59 +1,50 @@
 <script setup lang="ts">
 /**
- * A board view: lanes as rows, columns across, and headed groups inside each cell. Cards
- * move by drag and drop, or by their column picker; either way the parent performs the move.
- * A read-only board offers neither. A person lane or group is labelled by handle.
+ * A `board` node: lanes as rows, columns across, and headed groups inside each cell. Cards
+ * move by drag and drop, or by their column picker; either way the parent runs the move. A
+ * read-only board offers neither.
  */
 import { computed, reactive, ref } from "vue";
 import { css } from "styled-system/css";
-import { columnCount } from "../../lib/kanban.ts";
-import type { BoardView, Card, PropertyDef } from "../../lib/types.ts";
-import PersonDisplay from "../PersonDisplay.vue";
+import { cellGroups, columnCount, laneCount } from "../../lib/kanban.ts";
+import type { BoardCard, BoardNode } from "../../lib/tartan-ui.ts";
+import { UiNodeView } from "../ext/nodes.ts";
 import Icon from "../ui/Icon.vue";
 import KanbanCard from "./KanbanCard.vue";
 
 const props = defineProps<{
-	view: BoardView;
-	defs: PropertyDef[];
+	board: BoardNode;
 	/** Cards with a move in flight. */
-	pending: Set<number>;
-	/** Builds the link to a card's issue, when Issues is installed. */
-	issueLink?: (number: number) => { name: string; params: Record<string, string | number> };
+	pending: Set<string>;
 	/** The viewer may not move cards. */
 	readonly?: boolean;
 }>();
-const emit = defineEmits<{ move: [number: number, column: string]; dragging: [active: boolean] }>();
+const emit = defineEmits<{ move: [id: string, column: string, lane: string | null]; dragging: [active: boolean] }>();
 
 const DRAG_TYPE = "application/x-tartan-card";
 
-const dragged = ref<{ number: number; from: string | null } | null>(null);
+const dragged = ref<{ id: string; from: string; lane: string | null } | null>(null);
 const over = ref<string | null>(null);
 const collapsed = reactive<Record<string, boolean>>({});
 
-const board = computed(() => props.view.board);
-const hasLanes = computed(() => board.value.lanes !== null);
-const exclude = computed(() => [board.value.lanes?.by, board.value.group?.by].filter((b): b is string => !!b));
-const showProject = computed(() => board.value.lanes?.by !== "project" && board.value.group?.by !== "project");
-const gridColumns = computed(() => `repeat(${board.value.columns.length}, minmax(min(260px, 78vw), 1fr))`);
+const hasLanes = computed(() => (props.board.lanes?.length ?? 0) > 0);
+/** The rows: the lanes, or one unnamed lane. */
+const lanes = computed(() =>
+	hasLanes.value ? props.board.lanes!.map((l) => ({ id: l.id as string | null, title: l.title, header: l.header })) : [{ id: null, title: "", header: undefined }]
+);
+const grouped = computed(() => props.board.cards.some((c) => c.group !== undefined));
+const gridColumns = computed(() => `repeat(${props.board.columns.length}, minmax(min(260px, 78vw), 1fr))`);
 
-const laneKey = (value: string | null) => value ?? "\u0000none";
-const laneCount = (laneIndex: number) => {
-	const numbers = new Set<number>();
-	for (const cell of props.view.lanes[laneIndex]?.cells ?? []) {
-		for (const group of cell.groups) for (const card of group.cards) numbers.add(card.number);
-	}
-	return numbers.size;
-};
-const cellCount = (groups: { cards: Card[] }[]) => groups.reduce((n, g) => n + g.cards.length, 0);
-const columnTitle = (value: string) => board.value.columns.find((c) => c.value === value)?.title ?? value;
+const laneKey = (lane: string | null) => lane ?? "\u0000none";
+const columnTitle = (id: string) => props.board.columns.find((c) => c.id === id)?.title ?? id;
 
-const onDragStart = (event: DragEvent, card: Card, from: string | null) => {
-	dragged.value = { number: card.number, from };
+const onDragStart = (event: DragEvent, card: BoardCard, from: string, lane: string | null) => {
+	dragged.value = { id: card.id, from, lane };
 	emit("dragging", true);
 	if (event.dataTransfer) {
 		event.dataTransfer.effectAllowed = "move";
-		event.dataTransfer.setData(DRAG_TYPE, String(card.number));
-		event.dataTransfer.setData("text/plain", `#${card.number} ${card.title}`);
+		event.dataTransfer.setData(DRAG_TYPE, card.id);
+		event.dataTransfer.setData("text/plain", card.title);
 	}
 };
 const onDragEnd = () => {
@@ -73,13 +64,15 @@ const onDragLeave = (event: DragEvent, lane: string | null, column: string) => {
 	if (event.relatedTarget instanceof Node && target.contains(event.relatedTarget)) return;
 	if (over.value === dropKey(lane, column)) over.value = null;
 };
-const onDrop = (event: DragEvent, column: string) => {
+const onDrop = (event: DragEvent, lane: string | null, column: string) => {
 	event.preventDefault();
 	if (props.readonly) return;
-	const number = Number(event.dataTransfer?.getData(DRAG_TYPE) || dragged.value?.number);
-	const from = dragged.value?.from ?? null;
+	const id = event.dataTransfer?.getData(DRAG_TYPE) || dragged.value?.id;
+	const from = dragged.value;
 	onDragEnd();
-	if (Number.isInteger(number) && number > 0 && from !== column) emit("move", number, column);
+	if (!id) return;
+	const laneMoved = props.board.moveLanes && from && from.lane !== lane;
+	if (from?.from !== column || laneMoved) emit("move", id, column, laneMoved ? lane : null);
 };
 
 const styles = {
@@ -109,6 +102,11 @@ const styles = {
 		borderColor: "border.strong",
 		fontWeight: "semibold",
 		fontSize: "md",
+		"&[data-tone=success]": { borderColor: "success.solid" },
+		"&[data-tone=danger]": { borderColor: "danger.solid" },
+		"&[data-tone=warning]": { borderColor: "warning.solid" },
+		"&[data-tone=info]": { borderColor: "info.solid" },
+		"&[data-tone=muted]": { color: "fg.muted" },
 	}),
 	colCount: css({
 		ml: "auto",
@@ -147,7 +145,6 @@ const styles = {
 		transitionTimingFunction: "default",
 		"&[data-collapsed=true]": { transform: "rotate(-90deg)" },
 	}),
-	laneNone: css({ color: "fg.muted", fontStyle: "italic" }),
 	laneCount: css({ fontSize: "sm", color: "fg.subtle", fontWeight: "normal" }),
 	cell: css({
 		display: "flex",
@@ -192,123 +189,75 @@ const styles = {
 		color: "fg.muted",
 		"&[data-none=true]": { fontStyle: "italic" },
 	}),
-	tray: css({
-		mt: "6",
-		p: "4",
-		bg: "warning.subtle",
-		borderWidth: "1px",
-		borderColor: "warning.border",
-		borderRadius: "lg",
-	}),
-	trayHead: css({ display: "flex", alignItems: "center", gap: "2", fontWeight: "semibold", mb: "1" }),
-	trayText: css({ fontSize: "md", color: "fg.muted", mb: "3" }),
-	trayCards: css({
-		display: "grid",
-		gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))",
-		gap: "2",
-	}),
 	srOnly: css({ srOnly: true }),
 };
 </script>
 
 <template>
 	<div :class="styles.scroller">
-		<div :class="styles.grid" :style="{ gridTemplateColumns: gridColumns }" role="region" :aria-label="`Board ${board.name}`">
+		<div :class="styles.grid" :style="{ gridTemplateColumns: gridColumns }" role="region" aria-label="Board">
 			<div style="display: contents">
-				<div v-for="column in board.columns" :key="column.value" :class="styles.colHead">
+				<div v-for="column in props.board.columns" :key="column.id" :class="styles.colHead" :data-tone="column.tone">
 					<span>{{ column.title }}</span>
-					<span :class="styles.colCount" :aria-label="`${columnCount(props.view, column.value)} cards`">
-						{{ columnCount(props.view, column.value) }}
+					<span :class="styles.colCount" :aria-label="`${columnCount(props.board, column.id)} cards`">
+						{{ columnCount(props.board, column.id) }}
 					</span>
 				</div>
 			</div>
 
-			<template v-for="(lane, laneIndex) in props.view.lanes" :key="laneKey(lane.value)">
+			<template v-for="lane in lanes" :key="laneKey(lane.id)">
 				<div v-if="hasLanes" style="display: contents">
 					<button
 						type="button"
 						:class="styles.laneHead"
-						:aria-expanded="!collapsed[laneKey(lane.value)]"
-						@click="collapsed[laneKey(lane.value)] = !collapsed[laneKey(lane.value)]"
+						:aria-expanded="!collapsed[laneKey(lane.id)]"
+						@click="collapsed[laneKey(lane.id)] = !collapsed[laneKey(lane.id)]"
 					>
-						<Icon name="chevron-down" :class="styles.laneChevron" :data-collapsed="!!collapsed[laneKey(lane.value)]" />
-						<PersonDisplay v-if="lane.person" :did="lane.person" />
-						<span v-else :class="lane.value === null && styles.laneNone">{{ lane.title || (lane.value === null ? "None" : lane.value) }}</span>
-						<span :class="styles.laneCount">{{ laneCount(laneIndex) }}</span>
+						<Icon name="chevron-down" :class="styles.laneChevron" :data-collapsed="!!collapsed[laneKey(lane.id)]" />
+						<UiNodeView v-if="lane.header" :node="lane.header" />
+						<span v-else>{{ lane.title }}</span>
+						<span :class="styles.laneCount">{{ laneCount(props.board, lane.id) }}</span>
 					</button>
 				</div>
-				<div v-if="!collapsed[laneKey(lane.value)]" style="display: contents">
+				<div v-if="!collapsed[laneKey(lane.id)]" style="display: contents">
 					<div
-						v-for="cell in lane.cells"
-						:key="cell.column"
+						v-for="column in props.board.columns"
+						:key="column.id"
 						role="group"
-						:aria-label="`${columnTitle(cell.column)}${hasLanes ? `, ${lane.title || 'None'}` : ''}`"
+						:aria-label="`${column.title}${hasLanes ? `, ${lane.title}` : ''}`"
 						:class="styles.cell"
-						:data-over="over === dropKey(lane.value, cell.column)"
-						@dragover="onDragOver($event, lane.value, cell.column)"
-						@dragenter="onDragOver($event, lane.value, cell.column)"
-						@dragleave="onDragLeave($event, lane.value, cell.column)"
-						@drop="onDrop($event, cell.column)"
+						:data-over="over === dropKey(lane.id, column.id)"
+						@dragover="onDragOver($event, lane.id, column.id)"
+						@dragenter="onDragOver($event, lane.id, column.id)"
+						@dragleave="onDragLeave($event, lane.id, column.id)"
+						@drop="onDrop($event, lane.id, column.id)"
 					>
-						<div v-if="cellCount(cell.groups) === 0" :class="styles.cellEmpty" data-empty-cell>
-							<span v-if="dragged">Drop here</span><span v-else class="sr-only">No cards</span>
+						<div v-if="cellGroups(props.board, lane.id, column.id).length === 0" :class="styles.cellEmpty" data-empty-cell>
+							<span v-if="dragged">Drop here</span><span v-else class="sr-only">{{ props.board.emptyText ?? "No cards" }}</span>
 						</div>
 						<template v-else>
-						<section v-for="group in cell.groups" :key="laneKey(group.value)" :class="styles.group">
-							<h4 v-if="group.title || group.value !== null || board.group" :class="styles.groupHead" :data-none="group.value === null">
-								<PersonDisplay v-if="group.person" :did="group.person" />
-								<template v-else>{{ group.title || (group.value === null ? "None" : group.value) }}</template> · {{ group.cards.length }}
-							</h4>
-							<KanbanCard
-								v-for="card in group.cards"
-								:key="card.number"
-								:card="card"
-								:columns="board.columns"
-								:column="cell.column"
-								:defs="props.defs"
-								:exclude="exclude"
-								:show-project="showProject"
-								:issue-link="props.issueLink?.(card.number)"
-								:pending="props.pending.has(card.number)"
-								:dragging="dragged?.number === card.number"
-								:readonly="props.readonly"
-								@dragstart="onDragStart($event, card, cell.column)"
-								@dragend="onDragEnd"
-								@move="(to) => emit('move', card.number, to)"
-							/>
-						</section>
+							<section v-for="group in cellGroups(props.board, lane.id, column.id)" :key="group.group ?? '\u0000'" :class="styles.group">
+								<h4 v-if="grouped" :class="styles.groupHead" :data-none="group.group === null">
+									{{ group.group ?? "None" }} · {{ group.cards.length }}
+								</h4>
+								<KanbanCard
+									v-for="card in group.cards"
+									:key="card.id"
+									:card="card"
+									:columns="props.board.columns"
+									:column="column.id"
+									:pending="props.pending.has(card.id)"
+									:dragging="dragged?.id === card.id"
+									:readonly="props.readonly"
+									@dragstart="onDragStart($event, card, column.id, lane.id)"
+									@dragend="onDragEnd"
+									@move="(to) => emit('move', card.id, to, null)"
+								/>
+							</section>
 						</template>
 					</div>
 				</div>
 			</template>
 		</div>
 	</div>
-
-	<section v-if="props.view.unplaced.length > 0" :class="styles.tray" aria-labelledby="unplaced-title">
-		<h3 id="unplaced-title" :class="styles.trayHead">
-			<Icon name="inbox" /> Unplaced · {{ props.view.unplaced.length }}
-		</h3>
-		<p :class="styles.trayText">
-			These issues have a value that is not one of this board's columns. Drag one onto a column, or pick a column, to place it.
-		</p>
-		<div :class="styles.trayCards">
-			<KanbanCard
-				v-for="card in props.view.unplaced"
-				:key="card.number"
-				:card="card"
-				:columns="board.columns"
-				:column="null"
-				:defs="props.defs"
-				:exclude="[]"
-				:show-project="true"
-				:issue-link="props.issueLink?.(card.number)"
-				:pending="props.pending.has(card.number)"
-				:dragging="dragged?.number === card.number"
-								:readonly="props.readonly"
-				@dragstart="onDragStart($event, card, null)"
-				@dragend="onDragEnd"
-				@move="(to) => emit('move', card.number, to)"
-			/>
-		</div>
-	</section>
 </template>

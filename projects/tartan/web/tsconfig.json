@@ -8,5 +8,5 @@
 		}
 	},
 	"include": [".astro/types.d.ts", "src/**/*", "*.ts"],
-	"exclude": ["dist", "node_modules"]
+	"exclude": ["dist", "node_modules", "src/lib/sandbox/ext"]
 }

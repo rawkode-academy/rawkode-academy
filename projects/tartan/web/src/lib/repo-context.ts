@@ -1,6 +1,7 @@
-/** What a repository's pages share: its identity and installed extensions, loaded once. */
+/** What a repository's pages share: its identity, installations and contributions, loaded once. */
 
 import { inject, type InjectionKey, type ComputedRef } from "vue";
+import type { Contributions } from "./contributions.ts";
 import type { Resource } from "./resource.ts";
 import type { Installation, RepoView } from "./types.ts";
 
@@ -9,8 +10,10 @@ export interface RepoContext {
 	repo: ComputedRef<string>;
 	info: Resource<RepoView>;
 	extensions: Resource<Installation[]>;
-	/** The installation of an extension, once the list has loaded. */
-	installed: (id: string) => Installation | undefined;
+	/** The UI its extensions contribute, once listed. */
+	contributions: ComputedRef<Contributions | undefined>;
+	/** Lists the installations and contributions again, as after a push. */
+	refreshExtensions: () => void;
 }
 
 export const repoContextKey: InjectionKey<RepoContext> = Symbol("repo");

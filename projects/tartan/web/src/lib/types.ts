@@ -1,7 +1,7 @@
 /**
- * The shapes the gateway and the first-party extensions exchange. Field names follow the
- * wire format exactly: the gateway serialises Rust structs in snake_case, while extension
- * tools answer in camelCase.
+ * The shapes the gateway answers with. Field names follow the wire format exactly: the gateway
+ * serialises its own Rust structs in snake_case, and what extensions contribute in camelCase
+ * (see `contributions.ts` and `tartan-ui.ts`).
  */
 
 /** An org in the forge's list of orgs (`GET /-/api/orgs`). */
@@ -68,7 +68,7 @@ export type ExtensionErrorKind =
 export type CallKind = "tools" | "render" | "actions";
 
 // ---------------------------------------------------------------------------------------------
-// tartan.rawkode.academy/types and Issues
+// Typed properties (tartan.rawkode.academy/types), as `propertyEditor` nodes carry them
 
 /** Every property kind `tartan.rawkode.academy/types` defines. */
 export const PROPERTY_KINDS = [
@@ -86,10 +86,10 @@ export const PROPERTY_KINDS = [
 
 export type PropertyKind = (typeof PROPERTY_KINDS)[number];
 
-/** A property value as Issues stores it: by kind, a string, number, boolean or list. */
+/** A property value: by kind, a string, number, boolean or list. */
 export type PropertyValue = string | number | boolean | string[] | null;
 
-/** A property definition, as Issues' `properties` tool describes it. */
+/** A property definition. */
 export interface PropertyDef {
 	name: string;
 	kind: PropertyKind;
@@ -111,146 +111,6 @@ export interface PropertyDef {
 	maxLength?: number;
 	/** `money`: an ISO 4217 code; values are integers in its minor units. */
 	currency?: string;
-}
-
-/**
- * Who did something: a person (`kind: "user"`, `id` their DID), or an agent (`kind: "agent"`,
- * `id` `token:<id>`) on behalf of a person's DID. Issues filed before persons were DIDs keep
- * their earlier ids, such as `admin`.
- */
-export interface Principal {
-	kind: string;
-	id: string;
-	onBehalfOf?: string;
-}
-
-export type IssueState = "open" | "closed";
-
-/** An issue. `body` is present on `get` and `create`, absent from lists. */
-export interface Issue {
-	number: number;
-	title: string;
-	project: string | null;
-	state: IssueState;
-	author: Principal;
-	/** Unix milliseconds. */
-	createdAt: number;
-	updatedAt: number;
-	closedAt: number | null;
-	properties: Record<string, PropertyValue>;
-	version: number;
-	body?: string;
-}
-
-export interface IssueListInput {
-	state?: IssueState | "all";
-	limit?: number;
-	project?: string;
-	before?: number;
-}
-
-export interface IssueListOutput {
-	state: IssueState | "all";
-	project: string | null;
-	issues: Issue[];
-	open: number;
-	closed: number;
-	/** The repository's property definitions, as the `properties` tool gives them. */
-	properties: PropertyDef[];
-	nextBefore: number | null;
-}
-
-export interface IssueCreateInput {
-	title: string;
-	body?: string;
-	project?: string;
-	properties?: Record<string, PropertyValue>;
-}
-
-export interface IssueUpdateInput {
-	number: number;
-	title?: string;
-	body?: string;
-	properties?: Record<string, PropertyValue>;
-	state?: IssueState;
-	expectedVersion?: number;
-	project?: string;
-}
-
-export interface IssueChange {
-	issue: Issue;
-	changed: boolean;
-}
-
-// ---------------------------------------------------------------------------------------------
-// Kanban
-
-export interface BoardSummary {
-	id: string;
-	name: string;
-	project: string | null;
-}
-
-export interface InvalidBoard {
-	id: string;
-	problem: string;
-}
-
-export interface BoardList {
-	boards: BoardSummary[];
-	invalid: InvalidBoard[];
-}
-
-export interface Card {
-	number: number;
-	title: string;
-	state: IssueState;
-	project: string | null;
-	properties: Record<string, PropertyValue>;
-	version: number;
-}
-
-export interface BoardColumn {
-	value: string;
-	title: string;
-}
-
-export interface CardGroup {
-	/** `null` is the final "None" group, or the only group when the board has no grouping. */
-	value: string | null;
-	title: string;
-	/** For a person property: the DID the group is keyed by, shown by handle. */
-	person?: string;
-	cards: Card[];
-}
-
-export interface BoardCell {
-	column: string;
-	groups: CardGroup[];
-}
-
-export interface BoardLane {
-	/** `null` is the final "None" lane, or the only lane when the board has no lanes. */
-	value: string | null;
-	title: string;
-	/** For a person property: the DID the lane is keyed by, shown by handle. */
-	person?: string;
-	cells: BoardCell[];
-}
-
-export interface BoardMeta {
-	id: string;
-	name: string;
-	project: string | null;
-	columns: BoardColumn[];
-	lanes: { by: string } | null;
-	group: { by: string } | null;
-}
-
-export interface BoardView {
-	board: BoardMeta;
-	lanes: BoardLane[];
-	unplaced: Card[];
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 import { describe, expect, test, vi } from "vitest";
 import { ApiError, createClient, isNotFound, isUnreachable, READ_ONLY_MESSAGE } from "./api.ts";
-import { createSandboxFetch, SAMPLE_ACCOUNTS, SAMPLE_PEOPLE, sampleReader, sampleState } from "./sandbox.ts";
+import { createSandboxFetch, SAMPLE_ACCOUNTS, sampleReader, sampleState } from "./sandbox.ts";
 
 /** A fetch stub that records requests and answers with the given response. */
 const stub = (status: number, body?: unknown, raw?: string) => {
@@ -101,21 +101,31 @@ describe("requests", () => {
 		expect(calls[0]!.url).toBe(path);
 	});
 
-	test("calls extension tools through the repository call route", async () => {
-		const { calls, fetch } = stub(200, { card: { number: 3 } });
+	test("calls an extension's tools, renders and actions under its repository", async () => {
+		const { calls, fetch } = stub(200, {});
 		const client = createClient({ fetch });
-		const card = await client.kanban("acme", "api").move("triage", 3, "done");
-		expect(card).toEqual({ number: 3 });
-		expect(calls[0]!.url).toBe("/-/api/orgs/acme/repos/api/extensions/kanban.tartan.rawkode.academy/tools/move");
-		expect(JSON.parse(String(calls[0]!.init.body))).toEqual({ board: "triage", number: 3, column: "done" });
+		await client.tool("acme", "api", "x.y", "move", { board: "triage" });
+		await client.render("acme", "api", "x.y", "board", { route: "triage" });
+		await client.act("acme", "api", "x.y", "ping", { payload: {} });
+		await client.contributions("acme", "api");
+		expect(calls.map((c) => `${c.init.method} ${c.url}`)).toEqual([
+			"POST /-/api/orgs/acme/repos/api/extensions/x.y/tools/move",
+			"POST /-/api/orgs/acme/repos/api/extensions/x.y/render/board",
+			"POST /-/api/orgs/acme/repos/api/extensions/x.y/actions/ping",
+			"GET /-/api/orgs/acme/repos/api/contributions",
+		]);
+		expect(JSON.parse(String(calls[1]!.init.body))).toEqual({ route: "triage" });
 	});
 
-	test("issues tools use properties, not fields", async () => {
-		const { calls, fetch } = stub(200, { issue: { number: 1 } });
-		const client = createClient({ fetch });
-		await client.issues("acme", "api").create({ title: "x", properties: { status: "todo" } });
-		expect(calls[0]!.url).toBe("/-/api/orgs/acme/repos/api/extensions/issues.tartan.rawkode.academy/tools/create");
-		expect(JSON.parse(String(calls[0]!.init.body))).toEqual({ title: "x", properties: { status: "todo" } });
+	test("a reader may render and call reading tools, but not act", async () => {
+		const { fetch } = stub(403, { error: "forbidden: this route needs write" });
+		const client = createClient({ fetch, rights: () => ["read"] });
+		const render = (await client.render("acme", "api", "x.y", "home", {}).catch((e: unknown) => e)) as ApiError;
+		const read = (await client.tool("acme", "api", "x.y", "list", {}, undefined, "read").catch((e: unknown) => e)) as ApiError;
+		const act = (await client.act("acme", "api", "x.y", "ping", {}).catch((e: unknown) => e)) as ApiError;
+		expect(render.message).not.toBe(READ_ONLY_MESSAGE);
+		expect(read.message).not.toBe(READ_ONLY_MESSAGE);
+		expect(act.message).toBe(READ_ONLY_MESSAGE);
 	});
 
 	test("encodes path segments", async () => {
@@ -129,7 +139,7 @@ describe("errors", () => {
 	test("keep the gateway's problem body and extension kind", async () => {
 		const { fetch } = stub(400, { error: "status: Must be one of the options.", kind: "invalid" });
 		const client = createClient({ fetch });
-		const error = await client.issues("acme", "api").update({ number: 1 }).catch((e: unknown) => e);
+		const error = await client.tool("acme", "api", "x.y", "update", { number: 1 }).catch((e: unknown) => e);
 		expect(error).toBeInstanceOf(ApiError);
 		const e = error as ApiError;
 		expect(e.status).toBe(400);
@@ -148,7 +158,7 @@ describe("errors", () => {
 	test("explain a forced write refused for lack of the right", async () => {
 		const { fetch } = stub(403, { error: "forbidden: this route needs write" });
 		const client = createClient({ fetch, rights: () => ["read"] });
-		const error = (await client.issues("acme", "api").create({ title: "x" }).catch((e: unknown) => e)) as ApiError;
+		const error = (await client.act("acme", "api", "x.y", "create", {}).catch((e: unknown) => e)) as ApiError;
 		expect(error.status).toBe(403);
 		expect(error.message).toBe(READ_ONLY_MESSAGE);
 		const admin = (await client.createOrg("acme").catch((e: unknown) => e)) as ApiError;
@@ -159,7 +169,7 @@ describe("errors", () => {
 		const text = "the Origin header must be http://127.0.0.1:4321";
 		const { fetch } = stub(403, undefined, text);
 		const client = createClient({ fetch, rights: () => ["read", "write", "admin"] });
-		const error = (await client.issues("acme", "api").create({ title: "x" }).catch((e: unknown) => e)) as ApiError;
+		const error = (await client.act("acme", "api", "x.y", "create", {}).catch((e: unknown) => e)) as ApiError;
 		expect(error.status).toBe(403);
 		expect(error.message).toBe(text);
 	});
@@ -217,6 +227,9 @@ describe("errors", () => {
 	});
 });
 
+const ISSUES = "issues.tartan.rawkode.academy";
+const KANBAN = "kanban.tartan.rawkode.academy";
+
 describe("against the sandbox gateway", () => {
 	const client = () => createClient({ fetch: createSandboxFetch() });
 
@@ -234,14 +247,21 @@ describe("against the sandbox gateway", () => {
 		const c = createClient({ fetch: createSandboxFetch({ state }), rights: () => ["read"] });
 		expect((await c.listOrgs()).map((o) => o.slug)).toEqual(["acme"]);
 		await expect(c.createOrg("globex")).rejects.toMatchObject({ status: 403, message: READ_ONLY_MESSAGE });
-		await expect(c.issues("acme", "api").create({ title: "x" })).rejects.toMatchObject({
+		await expect(c.act("acme", "api", ISSUES, "create", { payload: { title: "x" } })).rejects.toMatchObject({
 			status: 403,
 			message: READ_ONLY_MESSAGE,
+		});
+		// Readers render, and run reading tools.
+		await expect(c.render("acme", "api", ISSUES, "issues", { route: "" })).resolves.toMatchObject({ v: 2 });
+		await expect(c.tool("acme", "api", ISSUES, "get", { number: 1 }, undefined, "read")).resolves.toMatchObject({
+			issue: { number: 1 },
 		});
 	});
 
 	test("records the caller's account as an issue's author", async () => {
-		const issue = await client().issues("acme", "api").create({ title: "Mine" });
+		const { issue } = await client().tool<{ issue: { author: unknown } }>("acme", "api", ISSUES, "create", {
+			title: "Mine",
+		});
 		expect(issue.author).toEqual({ kind: "user", id: SAMPLE_ACCOUNTS.alice });
 	});
 
@@ -263,54 +283,56 @@ describe("against the sandbox gateway", () => {
 		await expect(c.getOrg("missing")).rejects.toMatchObject({ status: 404, message: "org missing not found" });
 	});
 
-	test("creates, updates, closes and reopens an issue", async () => {
-		const issues = client().issues("acme", "api");
-		const created = await issues.create({ title: "Typed", properties: { priority: "p2", budget: 1999 } });
-		expect(created.properties).toMatchObject({ priority: "p2", budget: 1999, status: "todo" });
-		const updated = await issues.update({
-			number: created.number,
-			expectedVersion: created.version,
-			properties: { priority: null, tags: ["docs"] },
-		});
-		expect(updated.changed).toBe(true);
-		expect(updated.issue.properties.priority).toBeUndefined();
-		expect(updated.issue.properties.tags).toEqual(["docs"]);
-		await expect(
-			issues.update({ number: created.number, expectedVersion: created.version, title: "stale" }),
-		).rejects.toMatchObject({ status: 409, kind: "conflict" });
-		expect((await issues.close(created.number)).issue.state).toBe("closed");
-		expect((await issues.reopen(created.number)).issue.closedAt).toBeNull();
-	});
-
-	test("refuses a value that does not fit its property", async () => {
-		const issues = client().issues("acme", "api");
-		await expect(issues.create({ title: "x", properties: { link: "not a url" } })).rejects.toMatchObject({
-			status: 400,
-			kind: "invalid",
+	test("lists the installed extensions' contributions", async () => {
+		const { contributions, rights } = await client().contributions("acme", "api");
+		expect(rights).toEqual(["read", "write", "admin"]);
+		const tabs = contributions.filter((c) => c.slot === "repo.tab");
+		expect(tabs.map((t) => [t.extension, t.title, t.badge])).toEqual([
+			[ISSUES, "Issues", 6],
+			[KANBAN, "Boards", undefined],
+			["tartan.fixture", "Fixture", 2],
+		]);
+		expect(contributions.find((c) => c.slot === "entity.panel:issue")).toMatchObject({
+			extension: "tartan.fixture",
+			id: "issue-panel",
 		});
 	});
 
-	test("lists boards and moves a card through Issues", async () => {
+	test("refuses unknown body fields, unknown pages and unmatched routes", async () => {
 		const c = client();
-		const kanban = c.kanban("acme", "api");
-		const { boards } = await kanban.listBoards();
-		expect(boards.map((b) => b.id)).toEqual(["triage", "gateway", "open-closed", "people"]);
-		const view = await kanban.board("triage");
-		expect(view.board.columns.map((col) => col.title)).toEqual(["To do", "In progress", "In review", "Done"]);
-		expect(view.board.lanes).toEqual({ by: "priority" });
-		expect(view.lanes.at(-1)).toMatchObject({ value: null, title: "None" });
-		expect(view.unplaced.map((card) => card.number)).toEqual([7]);
-		const card = await kanban.move("triage", 2, "done");
-		expect(card.properties.status).toBe("done");
-		expect((await c.issues("acme", "api").get(2)).properties.status).toBe("done");
+		await expect(c.render("acme", "api", ISSUES, "issues", { nope: 1 } as never)).rejects.toMatchObject({ status: 400 });
+		await expect(c.render("acme", "api", ISSUES, "missing", {})).rejects.toMatchObject({ status: 404 });
+		await expect(c.render("acme", "api", ISSUES, "issue", { route: "a/b" })).rejects.toMatchObject({ status: 404 });
 	});
 
-	test("a board without lanes or groups has one lane and one group per cell", async () => {
-		const view = await client().kanban("acme", "api").board("gateway");
-		expect(view.lanes).toHaveLength(1);
-		expect(view.lanes[0]).toMatchObject({ value: null, title: "" });
-		for (const cell of view.lanes[0]!.cells) {
-			expect(cell.groups).toEqual([{ value: null, title: "", cards: expect.any(Array) }]);
-		}
+	test("runs an action in the real extension and answers its result", async () => {
+		const c = client();
+		const result = await c.act("acme", "api", ISSUES, "create", { payload: { _title: "Typed" } });
+		expect(result.toast).toMatchObject({ tone: "success" });
+		const { issues } = await c.tool<{ issues: { title: string }[] }>("acme", "api", ISSUES, "list", { state: "open" });
+		expect(issues.map((i) => i.title)).toContain("Typed");
+	});
+
+	test("keeps a stale update's 409 and a bad value's 400", async () => {
+		const c = client();
+		await expect(
+			c.tool("acme", "api", ISSUES, "update", { number: 1, expectedVersion: 0, title: "stale" }),
+		).rejects.toMatchObject({ status: 409, kind: "conflict" });
+		await expect(
+			c.tool("acme", "api", ISSUES, "create", { title: "x", properties: { spec: "not a url" } }),
+		).rejects.toMatchObject({ status: 400, kind: "invalid" });
+	});
+
+	test("moves a card on a board through Issues, via the event Issues emits", async () => {
+		const c = client();
+		const { boards } = await c.tool<{ boards: { id: string }[] }>("acme", "api", KANBAN, "list_boards", {});
+		expect(boards.map((b) => b.id).sort()).toEqual(["gateway", "open-closed", "people", "triage"]);
+		await c.act("acme", "api", KANBAN, "move", { payload: { board: "triage", number: 2, column: "done" } });
+		const { issue } = await c.tool<{ issue: { properties: Record<string, unknown> } }>("acme", "api", ISSUES, "get", {
+			number: 2,
+		});
+		expect(issue.properties.status).toBe("done");
+		const doc = await c.render("acme", "api", KANBAN, "board", { route: "triage" });
+		expect(JSON.stringify(doc)).toContain('"t":"board"');
 	});
 });

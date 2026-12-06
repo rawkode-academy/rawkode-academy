@@ -14,6 +14,14 @@ import { account } from "./lib/account.ts";
 import { loadAccount } from "./lib/client.ts";
 import { returnToFor } from "./lib/signin.ts";
 
+const ExtensionPage = () => import("./views/ExtensionPage.vue");
+
+/**
+ * Repository pages beyond the overview come from extensions: one generic mount takes every
+ * page an extension contributes (`/:org/:repo/-/x/<extension>/<route>`), and each tab is also
+ * reachable under an alias from its title (`/:org/:repo/issues/7`), resolved from the
+ * repository's contributions rather than from any extension the web knows.
+ */
 export const routes: RouteRecordRaw[] = [
 	{ path: "/", name: "orgs", component: () => import("./views/OrgsView.vue") },
 	{ path: "/-/settings", name: "settings", component: () => import("./views/SettingsView.vue") },
@@ -31,19 +39,17 @@ export const routes: RouteRecordRaw[] = [
 		props: (route) => ({ org: route.params.org, repo: route.params.repo }),
 		children: [
 			{ path: "", name: "repo", component: () => import("./views/RepoOverview.vue") },
-			{ path: "issues", name: "issues", component: () => import("./views/IssuesView.vue") },
-			{ path: "issues/new", name: "issue-new", component: () => import("./views/IssueNewView.vue") },
-			{
-				path: "issues/:number(\\d+)",
-				name: "issue",
-				component: () => import("./views/IssueView.vue"),
-			},
-			{ path: "boards/:board?", name: "boards", component: () => import("./views/BoardsView.vue") },
 			{
 				path: "commit/:sha([0-9a-f]{40,64})/signature",
 				name: "commit-signature",
 				component: () => import("./views/CommitSignatureView.vue"),
 			},
+			// Every extension page, generically: the extension's id, then its page's route.
+			{ path: "-/x/:ext/:rest(.*)*", name: "extension", component: ExtensionPage },
+			// Issues' new-issue page became a section of its list page.
+			{ path: "issues/new", redirect: (to) => ({ path: `/${String(to.params.org)}/${String(to.params.repo)}/issues`, hash: "#new-issue" }) },
+			// A tab's alias (`issues`, `boards`): the extension whose tab has that title.
+			{ path: ":alias/:rest(.*)*", name: "extension-alias", component: ExtensionPage },
 		],
 	},
 	{ path: "/:rest(.*)*", name: "not-found", component: () => import("./views/NotFoundView.vue") },

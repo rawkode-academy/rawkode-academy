@@ -1,27 +1,24 @@
 <script setup lang="ts">
 /**
- * A card on a board. It can be dragged to another column, or moved from the keyboard with
- * its column picker; a read-only card does neither.
+ * A card of a `board` node. It can be dragged to another column, or moved from the keyboard
+ * with its column picker; a read-only card does neither. Its title links where the card's
+ * `href` says; its badges show their tone, or a label hue from their text when they have none.
  */
 import { computed } from "vue";
 import { RouterLink } from "vue-router";
 import { css } from "styled-system/css";
-import type { BoardColumn, Card, PropertyDef } from "../../lib/types.ts";
-import PropertyChips from "../issues/PropertyChips.vue";
+import { chip } from "styled-system/recipes";
+import { hueOf } from "../../lib/hue.ts";
+import { type BoardCard, type BoardColumn, isTone } from "../../lib/tartan-ui.ts";
+import { useUiContext } from "../../lib/ui-context.ts";
+import { toneBadge, UiCell } from "../ext/nodes.ts";
 import Icon from "../ui/Icon.vue";
-import Id from "../ui/Id.vue";
 
 const props = defineProps<{
-	card: Card;
+	card: BoardCard;
 	columns: BoardColumn[];
-	/** The column it is in, or `null` in the unplaced tray. */
-	column: string | null;
-	defs: PropertyDef[];
-	/** Properties the board already shows by position (lanes, groups). */
-	exclude: string[];
-	showProject: boolean;
-	/** Where the card's issue opens, when Issues is installed. */
-	issueLink?: { name: string; params: Record<string, string | number> };
+	/** The column it is in. */
+	column: string;
 	pending: boolean;
 	dragging: boolean;
 	/** The viewer may not move cards. */
@@ -33,7 +30,9 @@ const emit = defineEmits<{
 	dragend: [];
 }>();
 
-const targets = computed(() => props.columns.filter((c) => c.value !== props.column));
+const context = useUiContext();
+const targets = computed(() => props.columns.filter((c) => c.id !== props.column));
+const link = computed(() => (props.card.href ? context.link(props.card.href) : null));
 
 const styles = {
 	card: css({
@@ -58,17 +57,15 @@ const styles = {
 		"&[aria-busy=true]": { borderStyle: "dashed", borderColor: "accent.solid" },
 		"&[data-dragging=true]": { opacity: 0.4, transform: "rotate(1deg)" },
 	}),
-	top: css({ display: "flex", alignItems: "center", gap: "1.5", fontSize: "sm", color: "fg.subtle" }),
-	closed: css({ color: "closed", display: "inline-flex", alignItems: "center", gap: "1" }),
-	number: css({ fontFamily: "mono" }),
-	spacer: css({ flex: 1 }),
-	project: css({ fontFamily: "mono", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minW: 0 }),
-	title: css({ fontWeight: "medium", fontSize: "md", color: "fg.default", wordBreak: "break-word" }),
+	top: css({ display: "flex", alignItems: "flex-start", gap: "1.5", minW: 0 }),
+	chips: css({ display: "flex", flexWrap: "wrap", gap: "1" }),
+	fields: css({ display: "flex", flexWrap: "wrap", gap: "2", fontSize: "sm", color: "fg.muted" }),
+	title: css({ flex: 1, minW: 0, fontWeight: "medium", fontSize: "md", color: "fg.default", wordBreak: "break-word" }),
 	link: css({
 		_hover: { color: "accent.fg", textDecoration: "underline" },
 		focusRing: "outside", borderRadius: "sm",
 	}),
-	grip: css({ color: "fg.subtle" }),
+	grip: css({ color: "fg.subtle", mt: "1", flexShrink: 0 }),
 	move: css({
 		flexShrink: 0,
 		h: "6",
@@ -94,33 +91,39 @@ const styles = {
 		:class="['group', styles.card]"
 		:data-dragging="props.dragging"
 		:draggable="props.readonly ? 'false' : 'true'"
-		:aria-label="`#${props.card.number} ${props.card.title}`"
+		:aria-label="props.card.title"
 		:aria-busy="props.pending"
 		@dragstart="emit('dragstart', $event)"
 		@dragend="emit('dragend')"
 	>
 		<div :class="styles.top">
 			<Icon v-if="!props.readonly" name="grip" :size="12" :class="styles.grip" />
-			<Id :class="styles.number" :value="`#${props.card.number}`" :copy="false" muted />
-			<span v-if="props.card.state === 'closed'" :class="styles.closed"><Icon name="issue-closed" :size="12" /> closed</span>
-			<span :class="styles.spacer" />
-			<span v-if="props.showProject && props.card.project" :class="styles.project" :title="props.card.project">{{ props.card.project }}</span>
+			<div :class="styles.title">
+				<RouterLink v-if="link && 'to' in link" :to="link.to" :class="styles.link" draggable="false">{{ props.card.title }}</RouterLink>
+				<a v-else-if="link" :href="link.href" :class="styles.link" target="_blank" rel="noopener noreferrer">{{ props.card.title }}</a>
+				<span v-else>{{ props.card.title }}</span>
+			</div>
 			<select
 				v-if="!props.readonly"
 				:class="styles.move"
-				:aria-label="`Move #${props.card.number} to another column`"
+				:aria-label="`Move ${props.card.title} to another column`"
 				value=""
 				:disabled="props.pending"
 				@change="emit('move', ($event.target as HTMLSelectElement).value); ($event.target as HTMLSelectElement).value = ''"
 			>
 				<option value="" disabled>Move to…</option>
-				<option v-for="c in targets" :key="c.value" :value="c.value">{{ c.title }}</option>
+				<option v-for="c in targets" :key="c.id" :value="c.id">{{ c.title }}</option>
 			</select>
 		</div>
-		<div :class="styles.title">
-			<RouterLink v-if="props.issueLink" :to="props.issueLink" :class="styles.link" draggable="false">{{ props.card.title }}</RouterLink>
-			<span v-else>{{ props.card.title }}</span>
+		<div v-if="props.card.badges?.length" :class="styles.chips">
+			<span
+				v-for="(b, index) in props.card.badges"
+				:key="index"
+				:class="isTone(b.tone) ? toneBadge(b.tone) : chip({ hue: hueOf(b.text) })"
+			>{{ b.text }}</span>
 		</div>
-		<PropertyChips :defs="props.defs" :values="props.card.properties" :exclude="props.exclude" :limit="4" />
+		<div v-if="props.card.fields?.length" :class="styles.fields">
+			<UiCell v-for="(field, index) in props.card.fields" :key="index" :cell="field" />
+		</div>
 	</article>
 </template>

@@ -7,6 +7,7 @@
 import { enableAutoUnmount } from "@vue/test-utils";
 import { afterEach, beforeEach, vi } from "vitest";
 import { setAccount } from "./lib/account.ts";
+import { registry } from "./lib/client.ts";
 import { resetPeople } from "./lib/people.ts";
 import { createSandboxFetch } from "./lib/sandbox.ts";
 
@@ -17,4 +18,5 @@ beforeEach(() => {
 	vi.stubGlobal("fetch", createSandboxFetch());
 	setAccount(null, "unknown");
 	resetPeople();
+	registry.clear();
 });

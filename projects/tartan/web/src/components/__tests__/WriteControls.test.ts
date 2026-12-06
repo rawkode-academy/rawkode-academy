@@ -1,42 +1,31 @@
 /**
- * Write controls follow the caller's rights (design D15, *Read-only presentation*). The
- * in-memory gateway answers as an owner here, so each view loads its data and only the
- * store's rights differ: the views must hide what the caller may not do.
+ * Write controls follow the caller's rights (design D15, *Read-only presentation*). Extension
+ * pages are rendered for the caller, and the web hides actions the caller may not run, so
+ * only the rights differ here: the pages must hide what the caller may not do.
  */
 import { describe, expect, test } from "vitest";
-import { setAccount } from "../../lib/account.ts";
-import { sampleOwner, sampleReader } from "../../lib/sandbox.ts";
-import type { Me } from "../../lib/types.ts";
-import { gateway, mountAt } from "../../test-utils.ts";
+import { as, mountAt, settleUntil } from "../../test-utils.ts";
+import { sampleOwner, sampleReader, sampleState } from "../../lib/sandbox.ts";
 
-const viewer = (who: "owner" | "reader") => {
-	gateway();
-	const me: Me = who === "owner" ? sampleOwner() : sampleReader();
-	setAccount(me);
-};
+const viewer = (who: "owner" | "reader") => as(who === "owner" ? sampleOwner() : sampleReader(), sampleState());
 
 const buttons = (wrapper: { findAll: (s: string) => { text: () => string }[] }) =>
 	wrapper.findAll("button, a").map((b) => b.text().trim());
 
 describe.each([["owner", true], ["reader", false]] as const)("as %s", (who, writes) => {
-	test("New issue on the issue list", async () => {
+	test("the new-issue form on the issue list", async () => {
 		viewer(who);
 		const { wrapper } = await mountAt("/acme/api/issues");
-		expect(buttons(wrapper).some((t) => t.includes("New issue"))).toBe(writes);
-	});
-
-	test("the new-issue form", async () => {
-		viewer(who);
-		const { wrapper } = await mountAt("/acme/api/issues/new");
-		expect(wrapper.find("form").exists()).toBe(writes);
-		expect(wrapper.find("[data-read-only]").exists()).toBe(!writes);
+		await settleUntil(() => wrapper.find("table").exists());
+		expect(wrapper.find("table").text()).toContain("Accept pushes over HTTP/2");
+		expect(buttons(wrapper).some((t) => t === "Open issue" || t.includes("New issue") || t === "Create")).toBe(writes);
 	});
 
 	test("edits on an issue", async () => {
 		viewer(who);
 		const { wrapper } = await mountAt("/acme/api/issues/1");
+		await settleUntil(() => wrapper.text().includes("Accept pushes over HTTP/2") && wrapper.text().includes("Fixture panel"));
 		const labels = buttons(wrapper);
-		expect(labels.includes("Edit title")).toBe(writes);
 		expect(labels.some((t) => t.includes("Close issue"))).toBe(writes);
 		expect(labels.includes("Edit")).toBe(writes);
 		expect(wrapper.find("[data-read-only-properties]").exists()).toBe(!writes);
@@ -47,28 +36,22 @@ describe.each([["owner", true], ["reader", false]] as const)("as %s", (who, writ
 	test("moving cards on a board", async () => {
 		viewer(who);
 		const { wrapper } = await mountAt("/acme/api/boards/triage");
+		await settleUntil(() => wrapper.find("article").exists());
 		const card = wrapper.find("article");
 		expect(card.attributes("draggable")).toBe(writes ? "true" : "false");
 		expect(wrapper.find("select[aria-label^='Move #']").exists()).toBe(writes);
 	});
 
-	test("the New issue shortcut on the overview", async () => {
+	test("the fixture page's Ping button", async () => {
 		viewer(who);
-		const { wrapper } = await mountAt("/acme/api");
-		expect(buttons(wrapper).some((t) => t.includes("New issue"))).toBe(writes);
+		const { wrapper } = await mountAt("/acme/api/fixture");
+		await settleUntil(() => wrapper.text().includes("Fixture"));
+		expect(buttons(wrapper).includes("Ping")).toBe(writes);
 	});
 });
 
-describe.each([["owner", true], ["reader", false]] as const)("as %s", (who, admin) => {
-	test("creating an org", async () => {
-		viewer(who);
-		const { wrapper } = await mountAt("/");
-		expect(buttons(wrapper).some((t) => t.includes("New org"))).toBe(admin);
-	});
-
-	test("creating a repository", async () => {
-		viewer(who);
-		const { wrapper } = await mountAt("/acme");
-		expect(buttons(wrapper).some((t) => t.includes("New repository"))).toBe(admin);
-	});
+test("issues/new goes to the list's new-issue form", async () => {
+	viewer("owner");
+	const { router } = await mountAt("/acme/api/issues/new");
+	expect(router.currentRoute.value.fullPath).toBe("/acme/api/issues#new-issue");
 });

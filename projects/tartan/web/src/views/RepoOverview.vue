@@ -1,7 +1,8 @@
 <script setup lang="ts">
 /**
- * A repository's overview: its installed extensions, and the files and commands that
- * configure it. Extensions are installed only by the repository's committed CUE, so the
+ * A repository's overview: its installed extensions, what they contribute here (overview
+ * widgets, sidebar entries and, for admins, settings sections), and the files and commands
+ * that configure it. Extensions are installed only by the repository's committed CUE, so the
  * onboarding shows what to commit rather than offering an install button.
  */
 import { computed } from "vue";
@@ -14,13 +15,14 @@ import Icon from "../components/ui/Icon.vue";
 import Id from "../components/ui/Id.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import Skeleton from "../components/ui/Skeleton.vue";
-import { hasRight } from "../lib/account.ts";
-import { ISSUES_ID, KANBAN_ID } from "../lib/api.ts";
+import ExtSlot from "../components/ext/ExtSlot.vue";
+import { extensionsOf, inSlot, tabs } from "../lib/contributions.ts";
+import { iconFor } from "../lib/icons.ts";
 import { moduleCue, pushCommands, tartanCue } from "../lib/onboarding.ts";
 import { useRepo } from "../lib/repo-context.ts";
 import { cueRegistry, gatewayOrigin, gitHostToken } from "../lib/settings.ts";
 
-const { org, repo, info, extensions, installed } = useRepo();
+const { org, repo, info, extensions, contributions, refreshExtensions } = useRepo();
 
 const registry = computed(() => cueRegistry(gatewayOrigin()));
 const commands = computed(() =>
@@ -33,10 +35,10 @@ const commands = computed(() =>
 );
 const configured = computed(() => (extensions.data.value?.length ?? 0) > 0);
 
-const names: Record<string, string> = {
-	[ISSUES_ID]: "Issues",
-	[KANBAN_ID]: "Kanban",
-};
+/** An extension's name and icon, from what it contributes (its first tab's icon). */
+const nameOf = (id: string) => extensionsOf(contributions.value).find((e) => e.id === id)?.name ?? id;
+const iconOf = (id: string) => iconFor(tabs(contributions.value).find((t) => t.extension === id)?.icon);
+const has = (slot: string) => inSlot(contributions.value, slot).length > 0;
 
 const cardStyles = card();
 const styles = {
@@ -83,7 +85,8 @@ const styles = {
 		"& dt": { color: "fg.muted" },
 		"& dd": { fontFamily: "mono", fontSize: "sm", wordBreak: "break-all", alignSelf: "center" },
 	}),
-	quick: css({ display: "flex", gap: "2", flexWrap: "wrap" }),
+	settings: css({ display: "grid", gap: "3" }),
+	settingsTitle: css({ display: "flex", alignItems: "center", gap: "2", fontSize: "lg", fontWeight: "semibold" }),
 	registry: css({
 		display: "flex",
 		alignItems: "center",
@@ -105,6 +108,7 @@ const styles = {
 		<BranchSignatures :org="org" :repo="repo" />
 	</div>
 	<div :class="styles.grid">
+		<div :class="styles.stack">
 		<section :class="cardStyles.root" aria-labelledby="setup-title">
 			<div :class="cardStyles.header">
 				<h2 id="setup-title" :class="cardStyles.title">
@@ -150,6 +154,12 @@ const styles = {
 			</div>
 		</section>
 
+		<section v-if="has('settings.repo')" :class="styles.settings" aria-labelledby="repo-settings-title">
+			<h2 id="repo-settings-title" :class="styles.settingsTitle"><Icon name="settings" /> Repository settings</h2>
+			<ExtSlot :org="org" :repo="repo" slot="settings.repo" />
+		</section>
+		</div>
+
 		<div :class="styles.stack">
 			<section :class="cardStyles.root" aria-labelledby="ext-title">
 				<div :class="cardStyles.header">
@@ -158,22 +168,22 @@ const styles = {
 						type="button"
 						:class="button({ size: 'xs', variant: 'ghost' })"
 						aria-label="Refresh extensions"
-						@click="extensions.reload()"
+						@click="refreshExtensions()"
 					>
 						<Icon name="refresh" :size="14" />
 					</button>
 				</div>
 				<div :class="cardStyles.body">
-					<ProblemAlert v-if="extensions.error.value" :error="extensions.error.value" compact @retry="extensions.reload()" />
+					<ProblemAlert v-if="extensions.error.value" :error="extensions.error.value" compact @retry="refreshExtensions()" />
 					<Skeleton v-else-if="!extensions.data.value" :rows="2" />
 					<p v-else-if="extensions.data.value.length === 0" :class="styles.empty">
 						None yet. Push a <code>tartan.cue</code> that installs extensions, then refresh.
 					</p>
 					<template v-else>
 						<div v-for="ext in extensions.data.value" :key="ext.installation_id" :class="styles.ext">
-							<span :class="styles.extIcon"><Icon :name="ext.extension_id === KANBAN_ID ? 'board' : ext.extension_id === ISSUES_ID ? 'issue-open' : 'puzzle'" /></span>
+							<span :class="styles.extIcon"><Icon :name="iconOf(ext.extension_id)" /></span>
 							<div>
-								<div :class="styles.extName">{{ names[ext.extension_id] ?? ext.extension_id }}</div>
+								<div :class="styles.extName">{{ nameOf(ext.extension_id) }}</div>
 								<div :class="styles.extId"><Id :value="ext.extension_id" muted /></div>
 								<div :class="styles.digest"><Id :value="ext.digest" :chars="19" muted /></div>
 							</div>
@@ -183,20 +193,8 @@ const styles = {
 				</div>
 			</section>
 
-			<section v-if="installed(ISSUES_ID) || installed(KANBAN_ID)" :class="cardStyles.root" aria-labelledby="go-title">
-				<div :class="cardStyles.header"><h2 id="go-title" :class="cardStyles.title">Jump in</h2></div>
-				<div :class="[cardStyles.body, styles.quick]">
-					<RouterLink v-if="installed(ISSUES_ID) && hasRight('write')" :to="{ name: 'issue-new', params: { org, repo } }" :class="button({ variant: 'solid', size: 'sm' })">
-						<Icon name="plus" :size="14" /> New issue
-					</RouterLink>
-					<RouterLink v-if="installed(ISSUES_ID)" :to="{ name: 'issues', params: { org, repo } }" :class="button({ size: 'sm' })">
-						<Icon name="issue-open" :size="14" /> Issues
-					</RouterLink>
-					<RouterLink v-if="installed(KANBAN_ID)" :to="{ name: 'boards', params: { org, repo } }" :class="button({ size: 'sm' })">
-						<Icon name="board" :size="14" /> Boards
-					</RouterLink>
-				</div>
-			</section>
+			<ExtSlot v-if="has('repo.overview.widget')" :org="org" :repo="repo" slot="repo.overview.widget" />
+			<ExtSlot v-if="has('repo.sidebar')" :org="org" :repo="repo" slot="repo.sidebar" />
 
 			<section v-if="info.data.value" :class="cardStyles.root" aria-labelledby="details-title">
 				<div :class="cardStyles.header"><h2 id="details-title" :class="cardStyles.title">Details</h2></div>

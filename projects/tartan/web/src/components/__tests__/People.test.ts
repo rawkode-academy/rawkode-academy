@@ -4,7 +4,6 @@ import { defineComponent, h } from "vue";
 import { setAccount } from "../../lib/account.ts";
 import { SAMPLE_ACCOUNTS, SAMPLE_PEOPLE, sampleOwner, sampleState } from "../../lib/sandbox.ts";
 import { gateway, settle } from "../../test-utils.ts";
-import AuthorDisplay from "../AuthorDisplay.vue";
 import PersonDisplay from "../PersonDisplay.vue";
 import PersonInput from "../PersonInput.vue";
 
@@ -46,16 +45,6 @@ test("a value recorded before people were DIDs is plain text", () => {
 	const wrapper = mount(PersonDisplay, { props: { did: "admin" } });
 	expect(wrapper.text()).toBe("admin");
 	expect(wrapper.find("[data-person]").exists()).toBe(false);
-});
-
-test("an agent shows as the person it acts for", async () => {
-	gateway();
-	setAccount(sampleOwner());
-	const wrapper = mount(AuthorDisplay, {
-		props: { principal: { kind: "agent", id: "token:01J", onBehalfOf: SAMPLE_PEOPLE.alice } },
-	});
-	await settle();
-	expect(wrapper.text()).toBe("@alice.test (agent)");
 });
 
 test("a handle typed into a person input becomes the account that linked it", async () => {

@@ -48,6 +48,16 @@ export const mountAt = async (path: string, root: Component = Shell) => {
 	return { wrapper, router };
 };
 
+/** Settles until `ready()` holds (extensions run as real wasm, which takes a moment), or gives up. */
+export const settleUntil = async (ready: () => boolean, timeout = 5000) => {
+	const end = Date.now() + timeout;
+	while (!ready() && Date.now() < end) {
+		await flushPromises();
+		await new Promise((r) => setTimeout(r, 10));
+	}
+	await settle();
+};
+
 /** Lets pending requests, their sandbox latency-free answers and re-renders finish. */
 export const settle = async () => {
 	for (let i = 0; i < 10; i++) {

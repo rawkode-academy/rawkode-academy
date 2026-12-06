@@ -536,7 +536,7 @@ export default defineConfig({
 	presets: [presetBase, presetPandaSett],
 	preflight: true,
 	include: ["./src/**/*.{ts,vue,astro}"],
-	exclude: ["./src/**/*.test.ts"],
+	exclude: ["./src/**/*.test.ts", "./src/lib/sandbox/ext/**"],
 	outdir: "styled-system",
 	jsxFramework: "vue",
 	jsxStyleProps: "none",

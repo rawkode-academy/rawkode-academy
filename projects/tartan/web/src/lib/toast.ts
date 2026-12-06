@@ -4,7 +4,7 @@ import { reactive } from "vue";
 
 export interface Toast {
 	id: number;
-	tone: "success" | "danger" | "neutral";
+	tone: "success" | "danger" | "warning" | "info" | "neutral";
 	message: string;
 }
 
