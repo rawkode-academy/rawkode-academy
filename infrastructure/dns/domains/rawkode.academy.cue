@@ -22,6 +22,11 @@ zones: "rawkode.academy": zone.#CloudflareRegistrar & zone.#Gmail & zone.#WwwToA
 	}
 
 	cname: {
+		// ACME DNS-01 delegation for the Waddle S2S certificate: Waddle answers the
+		// challenge in acme.waddle.social and holds no credential for this zone.
+		"_acme-challenge":        target: "rawkode.academy.acme.waddle.social"
+		"_acme-challenge.muc":    target: "muc.rawkode.academy.acme.waddle.social"
+		"_acme-challenge.spaces": target: "spaces.rawkode.academy.acme.waddle.social"
 		www: {target: "rawkode.academy", proxied: true}
 		// SavvyCal booking pages and its Postmark bounce domain.
 		meet: target:         "custom.savvycal.com"
