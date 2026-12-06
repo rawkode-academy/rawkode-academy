@@ -33,6 +33,8 @@ pub struct Extension {
     calls: Mutex<()>,
 }
 
+// `org_id` holds the parent group's id: a migrated org's id is its group's, so the column keeps
+// its name.
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS _tartan_installation (
         id TEXT PRIMARY KEY,
@@ -40,7 +42,7 @@ const SCHEMA: &str = "
         version TEXT NOT NULL,
         digest TEXT NOT NULL,
         config TEXT NOT NULL,
-        org_id TEXT NOT NULL, -- the parent group's id; a migrated org's id is its group's
+        org_id TEXT NOT NULL,
         repo_id TEXT NOT NULL,
         path TEXT NOT NULL,
         disabled INTEGER NOT NULL DEFAULT 0

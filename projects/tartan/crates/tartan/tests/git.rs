@@ -432,18 +432,19 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         ]
     );
 
-    // The forge reads files at a commit through walgit.
+    // The forge reads files at a commit through walgit, at the repository's location there.
+    let (git_owner, git_name) = location.split_once('/').expect("owner/name");
     let walgit_client = WalgitClient::new(
         &format!("http://127.0.0.1:{walgit_port}"),
         Some(GIT_HOST_TOKEN.to_owned()),
     );
     let readme = walgit_client
-        .read_file("acme", "api", &second, "README.md")
+        .read_file(git_owner, git_name, &second, "README.md")
         .await
         .expect("read a file");
     assert_eq!(readme.as_deref(), Some(&b"two\n"[..]));
     let missing = walgit_client
-        .read_file("acme", "api", &second, "tartan.cue")
+        .read_file(git_owner, git_name, &second, "tartan.cue")
         .await
         .expect("read a missing file");
     assert_eq!(missing, None);
@@ -455,13 +456,13 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         tartan_forge::GIT_CACHE_MAX_BYTES,
     ));
     let walk = walgit_client
-        .read_new_objects("acme", "api", &second, &[], 1000, &|_| false)
+        .read_new_objects(git_owner, git_name, &second, &[], 1000, &|_| false)
         .await
         .expect("read the pushed objects");
     assert_eq!(walk.listed[0].0, second);
     assert_eq!(walk.raw.len(), walk.listed.len());
     let gone = walgit_client
-        .read_new_objects("acme", "api", &"1".repeat(40), &[], 1000, &|_| false)
+        .read_new_objects(git_owner, git_name, &"1".repeat(40), &[], 1000, &|_| false)
         .await
         .expect_err("not served");
     assert!(
