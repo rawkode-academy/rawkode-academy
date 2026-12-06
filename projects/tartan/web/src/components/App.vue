@@ -57,8 +57,7 @@ const styles = {
 		px: "3",
 		py: "2",
 		borderRadius: "md",
-		boxShadow: "md",
-		_focus: { top: "2" },
+		_focus: { top: "2", boxShadow: "md" },
 	}),
 	header: css({
 		position: "sticky",
