@@ -20,12 +20,12 @@ use crate::actors::signing::{
     self, BranchSignatures, CONFIG_BRANCH, ConfigStatusQuery, Gate, ProofReferenced,
     RecheckSignature, RefSignatures, SIGNING_SCHEMA, SignatureQuery, Verify, VerifySchedules,
 };
-use crate::actors::{apply_schema, key_id};
+use crate::actors::{apply_schema, key_id, table_exists};
 use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, append, read};
 use crate::outbox::{Flush, FlushTree, Outbox, SubscriberSource};
 use crate::services::services;
 use crate::sql::{param_integer, param_text, text};
-use crate::{Envelope, RefEvent, Slug};
+use crate::{Envelope, NodePath, RefEvent};
 use rivetkit::TypedClientExt;
 
 /// The repository actor.
@@ -44,12 +44,16 @@ pub struct Repo {
     pub(crate) verify_schedule_lock: tokio::sync::Mutex<()>,
 }
 
+// `node` records where the repository is in the tree and on the Git host. A repository created
+// in an org-based forge also has the old `repo (id, org_id, org_slug, slug)` table, which is
+// read until the migration records its `node` row.
 const SCHEMA: &str = "
-    CREATE TABLE IF NOT EXISTS repo (
+    CREATE TABLE IF NOT EXISTS node (
         id TEXT PRIMARY KEY,
-        org_id TEXT NOT NULL,
-        org_slug TEXT NOT NULL,
-        slug TEXT NOT NULL
+        parent_id TEXT NOT NULL,
+        path TEXT NOT NULL,
+        git_owner TEXT NOT NULL,
+        git_name TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS host_pushes (
         seq INTEGER PRIMARY KEY
@@ -71,34 +75,74 @@ const SCHEMA: &str = "
 pub struct RepoStatus {
     /// The repository actor's id.
     pub id: String,
-    /// The org actor's id.
-    pub org_id: String,
-    /// The org's slug.
-    pub org_slug: Slug,
-    /// The repository's slug.
-    pub slug: Slug,
+    /// The parent group's id.
+    pub parent_id: String,
+    /// The repository's path.
+    pub path: NodePath,
+    /// Its location on the Git host, `owner/name`.
+    pub git_location: String,
     /// The Rivet pool hosting the actor.
     pub pool: Option<String>,
 }
 
-/// Creates the repository on the Git host and records its identity. Sent by its org actor;
+/// Where a repository is: in the tree, and on the Git host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RepoNode {
+    pub(crate) parent_id: String,
+    pub(crate) path: NodePath,
+    pub(crate) git_owner: String,
+    pub(crate) git_name: String,
+}
+
+impl RepoNode {
+    /// The Git host's `owner/name` for the repository.
+    pub(crate) fn git_location(&self) -> String {
+        format!("{}/{}", self.git_owner, self.git_name)
+    }
+}
+
+/// Creates the repository on the Git host and records its identity. Sent by its parent group;
 /// repeating it changes nothing.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Init {
     /// The repository actor's id, which is also its key.
     pub id: String,
-    /// The org actor's id.
-    pub org_id: String,
-    /// The org's slug.
-    pub org_slug: Slug,
-    /// The repository's slug.
-    pub slug: Slug,
+    /// The parent group's id.
+    pub parent_id: String,
+    /// The repository's path.
+    pub path: NodePath,
+    /// The Git host owner it is stored under.
+    pub git_owner: String,
+    /// The Git host name it is stored under.
+    pub git_name: String,
 }
 
 impl Action for Init {
     type Output = ();
 
     const NAME: &'static str = "init";
+}
+
+/// Records where a repository created in an org now is in the tree; its Git host location
+/// stays `<org>/<repo>`. Sent by its group during migration; repeating it changes nothing.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Adopt {
+    /// The repository actor's id.
+    pub id: String,
+    /// The group, which was its org.
+    pub parent_id: String,
+    /// Its path, `<org>/<repo>`.
+    pub path: NodePath,
+    /// The Git host owner, the org's slug.
+    pub git_owner: String,
+    /// The Git host name, the repository's slug.
+    pub git_name: String,
+}
+
+impl Action for Adopt {
+    type Output = ();
+
+    const NAME: &'static str = "adopt";
 }
 
 /// Records ref events from the Git host. Events already recorded are skipped, so the host may
@@ -125,11 +169,10 @@ impl Action for RepoStatusQuery {
     const NAME: &'static str = "status";
 }
 
-#[async_trait]
-impl Actor for Repo {
-    type Input = ();
-    type Actions = (
+crate::actors::action_set!(
+    RepoActions = [
         Init,
+        Adopt,
         RecordRefEvents,
         RepoStatusQuery,
         InstallationQuery,
@@ -145,7 +188,13 @@ impl Actor for Repo {
         RecheckSignature,
         ProofReferenced,
         VerifySchedules,
-    );
+    ]
+);
+
+#[async_trait]
+impl Actor for Repo {
+    type Input = ();
+    type Actions = RepoActions;
     type Events = ();
     type ConnParams = ();
     type Action = action::Raw;
@@ -194,16 +243,41 @@ impl Repo {
         format!("repo:{}", self.id)
     }
 
-    /// The repository's `org/slug` path, or an error before [`Init`].
-    pub(crate) async fn path(&self, ctx: &Ctx<Self>) -> Result<(Slug, Slug)> {
+    /// Where the repository is, or an error before [`Init`]. A repository created in an org
+    /// that is not migrated yet is read from its old table: its group has the org's id, its path
+    /// is `<org>/<repo>`, and so is its Git host location.
+    pub(crate) async fn node(&self, ctx: &Ctx<Self>) -> Result<RepoNode> {
         let result = ctx
             .sql()
-            .query("SELECT org_slug, slug FROM repo", None)
+            .query(
+                "SELECT parent_id, path, git_owner, git_name FROM node",
+                None,
+            )
             .await?;
-        match result.rows.first() {
-            Some(row) => Ok((text(row, 0)?.parse()?, text(row, 1)?.parse()?)),
-            None => bail!("repository {} has not been initialized", self.id),
+        if let Some(row) = result.rows.first() {
+            return Ok(RepoNode {
+                parent_id: text(row, 0)?,
+                path: text(row, 1)?.parse()?,
+                git_owner: text(row, 2)?,
+                git_name: text(row, 3)?,
+            });
         }
+        if table_exists(ctx.sql(), "repo").await? {
+            let result = ctx
+                .sql()
+                .query("SELECT org_id, org_slug, slug FROM repo", None)
+                .await?;
+            if let Some(row) = result.rows.first() {
+                let (org_slug, slug) = (text(row, 1)?, text(row, 2)?);
+                return Ok(RepoNode {
+                    parent_id: text(row, 0)?,
+                    path: format!("{org_slug}/{slug}").parse()?,
+                    git_owner: org_slug,
+                    git_name: slug,
+                });
+            }
+        }
+        bail!("repository {} has not been initialized", self.id)
     }
 }
 
@@ -212,30 +286,30 @@ impl Handler<Init> for Repo {
         if action.id != self.id {
             bail!("init for repository {} sent to {}", action.id, self.id);
         }
-        let host = &services()?.git_host;
-        host.create_repo(action.org_slug.as_str(), action.slug.as_str())
+        let services = services()?;
+        services
+            .git_host
+            .create_repo(&action.git_owner, &action.git_name)
             .await?;
-        let clone_url = host.clone_url(action.org_slug.as_str(), action.slug.as_str());
+        let clone_url = services.clone_url(&action.path);
         let source = self.source();
         ctx.sql()
             .transaction(
                 move |tx| async move {
-                    let inserted = tx
-                        .execute(
-                            "INSERT OR IGNORE INTO repo (id, org_id, org_slug, slug)
-                             VALUES (?, ?, ?, ?)",
-                            Some(vec![
-                                param_text(action.id.as_str()),
-                                param_text(action.org_id.as_str()),
-                                param_text(action.org_slug.as_str()),
-                                param_text(action.slug.as_str()),
-                            ]),
-                        )
-                        .await?;
-                    if inserted.changes == 1 {
+                    let inserted = insert_node(
+                        &tx,
+                        &action.id,
+                        &action.parent_id,
+                        &action.path,
+                        &action.git_owner,
+                        &action.git_name,
+                    )
+                    .await?;
+                    if inserted {
                         let data = json!({
                             "repo_id": action.id,
-                            "path": format!("{}/{}", action.org_slug, action.slug),
+                            "parent_id": action.parent_id,
+                            "path": action.path,
                             "clone_url": clone_url,
                         });
                         append(&tx, &source, "repo.ready", data).await?;
@@ -253,14 +327,68 @@ impl Handler<Init> for Repo {
     }
 }
 
+async fn insert_node(
+    tx: &rivetkit::SqliteTransaction,
+    id: &str,
+    parent_id: &str,
+    path: &NodePath,
+    git_owner: &str,
+    git_name: &str,
+) -> Result<bool> {
+    let inserted = tx
+        .execute(
+            "INSERT OR IGNORE INTO node (id, parent_id, path, git_owner, git_name)
+             VALUES (?, ?, ?, ?, ?)",
+            Some(vec![
+                param_text(id),
+                param_text(parent_id),
+                param_text(path.to_string()),
+                param_text(git_owner),
+                param_text(git_name),
+            ]),
+        )
+        .await?;
+    Ok(inserted.changes == 1)
+}
+
+impl Handler<Adopt> for Repo {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Adopt) -> Result<()> {
+        if action.id != self.id {
+            bail!("adopt for repository {} sent to {}", action.id, self.id);
+        }
+        ctx.sql()
+            .transaction(
+                move |tx| async move {
+                    insert_node(
+                        &tx,
+                        &action.id,
+                        &action.parent_id,
+                        &action.path,
+                        &action.git_owner,
+                        &action.git_name,
+                    )
+                    .await?;
+                    Ok(())
+                },
+                SqliteTransactionOptions {
+                    name: Some("adopt_repo"),
+                    timeout: None,
+                },
+            )
+            .await
+    }
+}
+
 impl Handler<RecordRefEvents> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: RecordRefEvents) -> Result<u32> {
-        let (org_slug, slug) = self.path(&ctx).await?;
-        let path = format!("{org_slug}/{slug}");
+        let location = self.node(&ctx).await?.git_location();
         let mut events = Vec::with_capacity(action.events.len());
         for event in action.events {
-            if event.repo != path {
-                bail!("ref event for {} sent to repository {path}", event.repo);
+            if event.repo != location {
+                bail!(
+                    "ref event for {} sent to repository at {location}",
+                    event.repo
+                );
             }
             let seq: u64 = event.walgit.seq.parse()?;
             events.push((seq, event));
@@ -398,12 +526,12 @@ impl Handler<RepoStatusQuery> for Repo {
         ctx: Ctx<Self>,
         _action: RepoStatusQuery,
     ) -> Result<RepoStatus> {
-        let (org_slug, slug) = self.path(&ctx).await?;
+        let node = self.node(&ctx).await?;
         Ok(RepoStatus {
             id: self.id.clone(),
-            org_id: self.org_id(&ctx).await?,
-            org_slug,
-            slug,
+            git_location: node.git_location(),
+            parent_id: node.parent_id,
+            path: node.path,
             pool: ctx.inner().client_pool_name().map(str::to_owned),
         })
     }
@@ -487,11 +615,10 @@ impl Repo {
             Gate::Open => {}
         }
         let available = services()?.extensions.available().await;
-        let (org_slug, slug) = self.path(ctx).await?;
-        let org_id = self.org_id(ctx).await?;
+        let node = self.node(ctx).await?;
         let source = HostSource {
-            owner: org_slug.to_string(),
-            name: slug.to_string(),
+            owner: node.git_owner.clone(),
+            name: node.git_name.clone(),
             rev: sha.clone(),
         };
         let evaluated = match tartan_config::load(&source, tartan_config::LIMITS).await {
@@ -522,7 +649,7 @@ impl Repo {
                 if wanted.as_deref() != Some(rule.as_str()) {
                     let descends = services()?
                         .git_host
-                        .is_ancestor(org_slug.as_str(), slug.as_str(), &config_commit, &sha)
+                        .is_ancestor(&node.git_owner, &node.git_name, &config_commit, &sha)
                         .await;
                     let refusal = match descends {
                         Ok(true) => None,
@@ -569,9 +696,9 @@ impl Repo {
                 })
                 .collect();
             let target = InstallTarget {
-                org_id: org_id.clone(),
+                parent_id: node.parent_id.clone(),
                 repo_id: self.id.clone(),
-                path: format!("{org_slug}/{slug}"),
+                path: node.path.to_string(),
             };
             let applied = installations::reconcile(
                 ctx,
@@ -626,14 +753,6 @@ impl Repo {
                 }
             }
         });
-    }
-
-    async fn org_id(&self, ctx: &Ctx<Self>) -> Result<String> {
-        let result = ctx.sql().query("SELECT org_id FROM repo", None).await?;
-        match result.rows.first() {
-            Some(row) => text(row, 0),
-            None => bail!("repository {} has not been initialized", self.id),
-        }
     }
 }
 

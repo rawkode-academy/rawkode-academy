@@ -40,7 +40,7 @@ const SCHEMA: &str = "
         version TEXT NOT NULL,
         digest TEXT NOT NULL,
         config TEXT NOT NULL,
-        org_id TEXT NOT NULL,
+        org_id TEXT NOT NULL, -- the parent group's id; a migrated org's id is its group's
         repo_id TEXT NOT NULL,
         path TEXT NOT NULL,
         disabled INTEGER NOT NULL DEFAULT 0
@@ -72,11 +72,11 @@ pub struct InstallationSpec {
     pub digest: String,
     /// The installation's configuration, as JSON.
     pub config: String,
-    /// The org the repository belongs to.
-    pub org_id: String,
+    /// The group the repository belongs to.
+    pub parent_id: String,
     /// The repository the installation is on.
     pub repo_id: String,
-    /// The repository's `org/repo` path.
+    /// The repository's path.
     pub path: String,
 }
 
@@ -326,7 +326,7 @@ impl Extension {
             version: text(row, 1)?,
             digest: text(row, 2)?,
             config: text(row, 3)?,
-            org_id: text(row, 4)?,
+            parent_id: text(row, 4)?,
             repo_id: text(row, 5)?,
             path: text(row, 6)?,
         }))
@@ -452,7 +452,7 @@ impl Extension {
                         format!("x.{}.{kind}", spec.extension_id),
                         json!({
                             "installation_id": self.id,
-                            "org_id": spec.org_id,
+                            "parent_id": spec.parent_id,
                             "repo_id": spec.repo_id,
                             "path": spec.path,
                             "subject": subject,
@@ -545,7 +545,7 @@ impl Handler<Init> for Extension {
                     param_text(spec.version.as_str()),
                     param_text(spec.digest.as_str()),
                     param_text(spec.config.as_str()),
-                    param_text(spec.org_id.as_str()),
+                    param_text(spec.parent_id.as_str()),
                     param_text(spec.repo_id.as_str()),
                     param_text(spec.path.as_str()),
                 ]),

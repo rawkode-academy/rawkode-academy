@@ -16,7 +16,8 @@ pub trait GitHost: Send + Sync {
     /// Creates the repository `owner/name`; creating one that exists succeeds.
     async fn create_repo(&self, owner: &str, name: &str) -> Result<()>;
 
-    /// The URL `git clone` takes for `owner/name`.
+    /// The URL of `owner/name` on the Git host itself. Clients clone at the forge's public URL
+    /// instead ([`Services::clone_url`]); this one keeps working for remotes made before.
     fn clone_url(&self, owner: &str, name: &str) -> String;
 
     /// The entries of directory `path` (`""` for the root) in commit `rev` of `owner/name`, or
@@ -71,6 +72,8 @@ pub struct Services {
     pub forge_id: String,
     /// The Git host.
     pub git_host: Arc<dyn GitHost>,
+    /// `TARTAN_PUBLIC_URL`, the browser-facing origin; repositories are cloned under it.
+    pub public_url: String,
     /// Extension packages and their runtime.
     pub extensions: Arc<Extensions>,
     /// The forge's clock: [`SystemClock`](crate::SystemClock) in the `tartan` binary.
@@ -116,6 +119,12 @@ impl Default for IdentityLimits {
 }
 
 impl Services {
+    /// A repository's clone URL: `<TARTAN_PUBLIC_URL>/<path>.git`, which the gateway forwards to
+    /// the repository's location on the Git host.
+    pub fn clone_url(&self, path: &crate::NodePath) -> String {
+        format!("{}/{path}.git", self.public_url.trim_end_matches('/'))
+    }
+
     /// Whether an account with these canonical references is one of the forge's owners.
     pub fn is_owner<S: AsRef<str>>(&self, references: &[S]) -> bool {
         tartan_config::deployment::matches_any(&self.owners, references)

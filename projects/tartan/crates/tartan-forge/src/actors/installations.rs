@@ -80,11 +80,11 @@ pub(crate) struct Wanted {
 
 /// The repository installations are made on.
 pub(crate) struct InstallTarget {
-    /// The org the repository belongs to.
-    pub(crate) org_id: String,
+    /// The group the repository belongs to.
+    pub(crate) parent_id: String,
     /// The repository.
     pub(crate) repo_id: String,
-    /// `org/repo`.
+    /// The repository's path.
     pub(crate) path: String,
 }
 
@@ -176,7 +176,7 @@ where
                     version: package.version.clone(),
                     digest: package.digest.clone(),
                     config: config.clone(),
-                    org_id: target.org_id.clone(),
+                    parent_id: target.parent_id.clone(),
                     repo_id: target.repo_id.clone(),
                     path: target.path.clone(),
                 },

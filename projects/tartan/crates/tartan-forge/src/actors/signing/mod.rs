@@ -587,7 +587,7 @@ impl Repo {
     ) -> Result<()> {
         let now = now_ms();
         let first = row.first_attempt_at.unwrap_or(now);
-        let (org, repo) = self.path(ctx).await?;
+        let node = self.node(ctx).await?;
         let hidden: Vec<String> = row.old.iter().cloned().collect();
         let host = services()?.git_host.clone();
         // Results already stored are reused, not read again.
@@ -601,8 +601,8 @@ impl Repo {
             .collect::<Result<_>>()?;
         let walked = host
             .read_new_objects(
-                org.as_str(),
-                repo.as_str(),
+                &node.git_owner,
+                &node.git_name,
                 &row.new,
                 &hidden,
                 WALK_LIMIT,

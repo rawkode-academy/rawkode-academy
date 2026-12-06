@@ -1,5 +1,5 @@
-//! The forge actor: one per forge. It owns the org directory, the placement directory and the
-//! subscriber registry.
+//! The forge actor: one per forge. It records the root group, and owns the placement directory
+//! and the subscriber registry. On start it migrates an org-based forge to the tree (design D5).
 
 use std::sync::Arc;
 
@@ -10,12 +10,13 @@ use rivetkit::{Handler, action};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::actors::apply_schema;
-use crate::actors::org::Init as InitOrg;
+use crate::actors::group::{Adopt, AdoptChild, InitGroup, group_source};
+use crate::actors::subscriber::RenameSource;
+use crate::actors::{apply_schema, table_exists};
 use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, append, read};
 use crate::outbox::{Flush, FlushTree, Outbox, SubscriberSource};
-use crate::sql::{optional_text, param_optional_text, param_text, text};
-use crate::{Envelope, EventPattern, Slug, org_handle};
+use crate::sql::{integer, optional_text, param_optional_text, param_text, text};
+use crate::{Envelope, EventPattern, NodePath, Slug, group_handle, subscriber_handle};
 
 /// The forge actor.
 #[derive(Debug)]
@@ -26,11 +27,11 @@ pub struct Forge {
 /// The source name of the forge's events.
 const SOURCE: &str = "forge";
 
+// An org-based forge also has an `orgs (slug, id, pool, ready)` table until it is migrated.
 const SCHEMA: &str = "
-    CREATE TABLE IF NOT EXISTS orgs (
-        slug TEXT PRIMARY KEY,
-        id TEXT NOT NULL UNIQUE,
-        pool TEXT,
+    CREATE TABLE IF NOT EXISTS root (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        group_id TEXT NOT NULL,
         ready INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS placements (
@@ -57,15 +58,11 @@ const SCHEMA: &str = "
     );
 ";
 
-/// An org as the forge knows it.
+/// The root group: the top level of the forge's tree.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OrgInfo {
-    /// The org actor's id.
+pub struct RootGroupInfo {
+    /// The root group actor's id. The root always runs in the default pool.
     pub id: String,
-    /// The org's slug.
-    pub slug: Slug,
-    /// The Rivet pool the org actor was created in; `None` is the default pool.
-    pub pool: Option<String>,
 }
 
 /// A subscriber: who receives events, and which.
@@ -143,48 +140,60 @@ impl Action for SubscribeInstallation {
     const NAME: &'static str = "subscribeInstallation";
 }
 
-/// Creates an org, or returns the existing org with that slug.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CreateOrg {
-    /// The org's slug.
-    pub slug: Slug,
-}
-
-impl Action for CreateOrg {
-    type Output = OrgInfo;
-
-    const NAME: &'static str = "createOrg";
-}
-
-/// Finds an org by slug.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ResolveOrg {
-    /// The org's slug.
-    pub slug: Slug,
-}
-
-impl Action for ResolveOrg {
-    type Output = Option<OrgInfo>;
-
-    const NAME: &'static str = "resolveOrg";
-}
-
-/// Every org of the forge, by slug.
+/// The root group, created on first use.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ListOrgs {}
+pub struct RootGroup {}
 
-impl Action for ListOrgs {
-    type Output = Vec<OrgInfo>;
+impl Action for RootGroup {
+    type Output = RootGroupInfo;
 
-    const NAME: &'static str = "listOrgs";
+    const NAME: &'static str = "rootGroup";
 }
 
-/// Names the pool new actors for `target` are created in: `org/<org>` covers the org and its
-/// repositories, `repo/<org>/<repo>` one repository. `None` removes the entry. Actors that
+/// Migrates an org-based forge to the tree, if it is one (design D5): each org becomes a
+/// top-level group with the same id and slug, its repositories keep their ids and Git host
+/// locations, `org/<org>` placements become `group/<org>`, and subscribers' cursors move from
+/// `org:<id>` to `group:<id>`. Every step is idempotent, and the `orgs` table is dropped only
+/// in the transaction that completes the migration, so a crash part way re-runs it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Migrate {
+    /// Test support: fail after adopting the groups and before dropping `orgs`.
+    #[cfg(feature = "legacy-org-seed")]
+    #[serde(default)]
+    pub fail_before_drop: bool,
+}
+
+/// What a [`Migrate`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrationReport {
+    /// The orgs turned into groups; 0 when there was nothing to migrate.
+    pub groups: u32,
+    /// The repositories they hold.
+    pub repos: u32,
+}
+
+impl Action for Migrate {
+    type Output = MigrationReport;
+
+    const NAME: &'static str = "migrate";
+}
+
+/// Whether the forge still holds orgs that are not migrated.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MigrationPending {}
+
+impl Action for MigrationPending {
+    type Output = bool;
+
+    const NAME: &'static str = "migrationPending";
+}
+
+/// Names the pool new actors for `target` are created in: `group/<path>` covers the group and
+/// everything below it, `repo/<path>` one repository. `None` removes the entry. Actors that
 /// already exist stay where they are.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SetPlacement {
-    /// `org/<org>` or `repo/<org>/<repo>`.
+    /// `group/<path>` or `repo/<path>`.
     pub target: String,
     /// The Rivet pool.
     pub pool: Option<String>,
@@ -196,10 +205,11 @@ impl Action for SetPlacement {
     const NAME: &'static str = "setPlacement";
 }
 
-/// The pool for `target`: its own entry, else its org's, else `None` for the default pool.
+/// The pool for `target`: its own entry, else that of its nearest ancestor group with one, else
+/// `None` for the default pool.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Placement {
-    /// `org/<org>` or `repo/<org>/<repo>`.
+    /// `group/<path>` or `repo/<path>`.
     pub target: String,
 }
 
@@ -287,22 +297,7 @@ impl Action for ListPackages {
 #[async_trait]
 impl Actor for Forge {
     type Input = ();
-    type Actions = (
-        CreateOrg,
-        ResolveOrg,
-        ListOrgs,
-        SetPlacement,
-        Placement,
-        RegisterSubscriber,
-        ListSubscribers,
-        ListRecipients,
-        SubscribeInstallation,
-        PublishPackage,
-        PackageQuery,
-        ListPackages,
-        ReadEvents,
-        Flush,
-    );
+    type Actions = ForgeActions;
     type Events = ();
     type ConnParams = ();
     type Action = action::Raw;
@@ -321,6 +316,25 @@ impl Actor for Forge {
     }
 }
 
+crate::actors::action_set!(
+    ForgeActions = [
+        RootGroup,
+        Migrate,
+        MigrationPending,
+        SetPlacement,
+        Placement,
+        RegisterSubscriber,
+        ListSubscribers,
+        ListRecipients,
+        SubscribeInstallation,
+        PublishPackage,
+        PackageQuery,
+        ListPackages,
+        ReadEvents,
+        Flush,
+    ]
+);
+
 impl Forge {
     async fn flush_later(&self, ctx: &Ctx<Self>) {
         match recipients(ctx).await {
@@ -329,32 +343,12 @@ impl Forge {
         }
     }
 
-    async fn org_by_slug(ctx: &Ctx<Self>, slug: &Slug) -> Result<Option<(OrgInfo, bool)>> {
-        let result = ctx
-            .sql()
-            .query(
-                "SELECT id, pool, ready FROM orgs WHERE slug = ?",
-                Some(vec![param_text(slug.as_str())]),
-            )
-            .await?;
-        let Some(row) = result.rows.first() else {
-            return Ok(None);
-        };
-        let info = OrgInfo {
-            id: text(row, 0)?,
-            slug: slug.clone(),
-            pool: optional_text(row, 1)?,
-        };
-        Ok(Some((info, crate::sql::integer(row, 2)? != 0)))
-    }
-
     async fn placement_for(ctx: &Ctx<Self>, target: &str) -> Result<Option<String>> {
-        let mut candidates = vec![target.to_owned()];
-        if let Some(rest) = target.strip_prefix("repo/")
-            && let Some((org, _)) = rest.split_once('/')
-        {
-            candidates.push(format!("org/{org}"));
-        }
+        let Some((_, path)) = parse_placement_target(target) else {
+            bail!("placement target {target:?} is not group/<path> or repo/<path>");
+        };
+        let candidates = std::iter::once(target.to_owned())
+            .chain(path.ancestors().map(|ancestor| format!("group/{ancestor}")));
         for candidate in candidates {
             let result = ctx
                 .sql()
@@ -369,105 +363,167 @@ impl Forge {
         }
         Ok(None)
     }
-}
 
-impl Handler<CreateOrg> for Forge {
-    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: CreateOrg) -> Result<OrgInfo> {
-        let slug = action.slug;
-        if Self::org_by_slug(&ctx, &slug).await?.is_none() {
-            let pool = Self::placement_for(&ctx, &format!("org/{slug}")).await?;
-            let id = ulid::Ulid::new().to_string().to_lowercase();
-            // A concurrent create of the same slug keeps the first id.
+    /// The root group's id, creating and initializing the root on first use.
+    async fn root(ctx: &Ctx<Self>) -> Result<RootGroupInfo> {
+        let id = ulid::Ulid::new().to_string().to_lowercase();
+        ctx.sql()
+            .execute(
+                "INSERT OR IGNORE INTO root (id, group_id) VALUES (1, ?)",
+                Some(vec![param_text(id)]),
+            )
+            .await?;
+        let result = ctx
+            .sql()
+            .query("SELECT group_id, ready FROM root WHERE id = 1", None)
+            .await?;
+        let Some(row) = result.rows.first() else {
+            bail!("the root group vanished while being created");
+        };
+        let info = RootGroupInfo { id: text(row, 0)? };
+        if integer(row, 1)? == 0 {
+            // As with every node: initialize first, then mark ready, so a retry reuses the id.
+            group_handle(&ctx.client()?, &info.id, None)?
+                .send(InitGroup {
+                    id: info.id.clone(),
+                    parent_id: None,
+                    path: NodePath::root(),
+                })
+                .await?;
             ctx.sql()
-                .execute(
-                    "INSERT OR IGNORE INTO orgs (slug, id, pool) VALUES (?, ?, ?)",
-                    Some(vec![
-                        param_text(slug.as_str()),
-                        param_text(id),
-                        param_optional_text(pool),
-                    ]),
-                )
+                .execute("UPDATE root SET ready = 1 WHERE id = 1", None)
                 .await?;
         }
-        let Some((info, ready)) = Self::org_by_slug(&ctx, &slug).await? else {
-            bail!("org {slug} vanished while being created");
-        };
-        if ready {
-            return Ok(info);
+        Ok(info)
+    }
+
+    async fn migrate(ctx: &Ctx<Self>, action: &Migrate) -> Result<MigrationReport> {
+        if !table_exists(ctx.sql(), "orgs").await? {
+            return Ok(MigrationReport::default());
+        }
+        let root = Self::root(ctx).await?;
+        let client = ctx.client()?;
+        let orgs = ctx
+            .sql()
+            .query("SELECT slug, id, pool, ready FROM orgs ORDER BY slug", None)
+            .await?;
+        // Subscribers keep a cursor per source. Moving each from `org:<id>` to `group:<id>`
+        // before a group records anything keeps delivery going without a gap or a redelivery.
+        let mut sources = Vec::with_capacity(orgs.rows.len());
+        for row in &orgs.rows {
+            let id = text(row, 1)?;
+            sources.push((format!("org:{id}"), group_source(&id)));
+        }
+        for subscriber in subscribers(ctx).await? {
+            let handle = subscriber_handle(&client, subscriber.name.as_str())?;
+            for (from, to) in &sources {
+                handle
+                    .send(RenameSource {
+                        from: from.clone(),
+                        to: to.clone(),
+                    })
+                    .await?;
+            }
         }
 
-        // The org actor is initialized first, so a retry after a failure here finds the same
-        // pending id and initializes it again, which is idempotent.
-        org_handle(&ctx.client()?, &info.id, info.pool.clone())?
-            .send(InitOrg {
-                id: info.id.clone(),
-                slug: slug.clone(),
-            })
-            .await?;
+        let mut report = MigrationReport::default();
+        for row in &orgs.rows {
+            let slug: Slug = text(row, 0)?.parse()?;
+            let id = text(row, 1)?;
+            let pool = optional_text(row, 2)?;
+            // A pending org is finished as a retried create would finish it: adopting creates
+            // the group, and the root announces it because no `org.created` did.
+            let announce = integer(row, 3)? == 0;
+            let locations = group_handle(&client, &id, pool.clone())?
+                .send(Adopt {
+                    id: id.clone(),
+                    slug: slug.clone(),
+                    root_id: root.id.clone(),
+                })
+                .await?;
+            report.groups += 1;
+            report.repos += u32::try_from(locations.len())?;
+            group_handle(&client, &root.id, None)?
+                .send(AdoptChild {
+                    slug,
+                    id: id.clone(),
+                    pool,
+                    locations,
+                    announce,
+                })
+                .await?;
+        }
 
-        let event_info = info.clone();
+        #[cfg(feature = "legacy-org-seed")]
+        if action.fail_before_drop {
+            bail!("migration stopped before dropping orgs (fault injection)");
+        }
+        #[cfg(not(feature = "legacy-org-seed"))]
+        let _ = action;
+
+        let migrated = report.clone();
         ctx.sql()
             .transaction(
                 move |tx| async move {
-                    let marked = tx
+                    let placed = tx
                         .execute(
-                            "UPDATE orgs SET ready = 1 WHERE slug = ? AND ready = 0",
-                            Some(vec![param_text(event_info.slug.as_str())]),
+                            "SELECT target, pool FROM placements WHERE target LIKE 'org/%'",
+                            None,
                         )
                         .await?;
-                    if marked.changes == 1 {
-                        let data = json!({
-                            "org_id": event_info.id,
-                            "slug": event_info.slug,
-                            "pool": event_info.pool,
-                        });
-                        append(&tx, SOURCE, "org.created", data).await?;
+                    for row in &placed.rows {
+                        let target = text(row, 0)?;
+                        let group = format!("group/{}", &target["org/".len()..]);
+                        tx.execute(
+                            "INSERT OR IGNORE INTO placements (target, pool) VALUES (?, ?)",
+                            Some(vec![param_text(group), param_text(text(row, 1)?)]),
+                        )
+                        .await?;
+                        tx.execute(
+                            "DELETE FROM placements WHERE target = ?",
+                            Some(vec![param_text(target)]),
+                        )
+                        .await?;
                     }
+                    tx.execute("DROP TABLE orgs", None).await?;
+                    let data = json!({ "groups": migrated.groups, "repos": migrated.repos });
+                    append(&tx, SOURCE, "forge.migrated", data).await?;
                     Ok(())
                 },
                 SqliteTransactionOptions {
-                    name: Some("create_org"),
+                    name: Some("finish_migration"),
                     timeout: None,
                 },
             )
             .await?;
-        self.flush_later(&ctx).await;
-        Ok(info)
+        tracing::info!(
+            groups = report.groups,
+            repos = report.repos,
+            "migrated the forge's orgs to groups"
+        );
+        Ok(report)
     }
 }
 
-impl Handler<ResolveOrg> for Forge {
-    async fn handle(
-        self: Arc<Self>,
-        ctx: Ctx<Self>,
-        action: ResolveOrg,
-    ) -> Result<Option<OrgInfo>> {
-        Ok(Self::org_by_slug(&ctx, &action.slug)
-            .await?
-            .and_then(|(info, ready)| ready.then_some(info)))
+impl Handler<RootGroup> for Forge {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: RootGroup) -> Result<RootGroupInfo> {
+        Self::root(&ctx).await
     }
 }
 
-impl Handler<ListOrgs> for Forge {
-    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: ListOrgs) -> Result<Vec<OrgInfo>> {
-        let result = ctx
-            .sql()
-            .query(
-                "SELECT slug, id, pool FROM orgs WHERE ready = 1 ORDER BY slug",
-                None,
-            )
-            .await?;
-        result
-            .rows
-            .iter()
-            .map(|row| {
-                Ok(OrgInfo {
-                    slug: text(row, 0)?.parse()?,
-                    id: text(row, 1)?,
-                    pool: optional_text(row, 2)?,
-                })
-            })
-            .collect()
+impl Handler<Migrate> for Forge {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Migrate) -> Result<MigrationReport> {
+        let report = Self::migrate(&ctx, &action).await?;
+        if report.groups > 0 {
+            self.flush_later(&ctx).await;
+        }
+        Ok(report)
+    }
+}
+
+impl Handler<MigrationPending> for Forge {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: MigrationPending) -> Result<bool> {
+        table_exists(ctx.sql(), "orgs").await
     }
 }
 
@@ -475,7 +531,7 @@ impl Handler<SetPlacement> for Forge {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: SetPlacement) -> Result<()> {
         if !valid_placement_target(&action.target) {
             bail!(
-                "placement target {:?} is not org/<org> or repo/<org>/<repo>",
+                "placement target {:?} is not group/<path> or repo/<path>",
                 action.target
             );
         }
@@ -518,7 +574,7 @@ impl Handler<Placement> for Forge {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Placement) -> Result<Option<String>> {
         if !valid_placement_target(&action.target) {
             bail!(
-                "placement target {:?} is not org/<org> or repo/<org>/<repo>",
+                "placement target {:?} is not group/<path> or repo/<path>",
                 action.target
             );
         }
@@ -810,15 +866,18 @@ async fn subscribers(ctx: &Ctx<Forge>) -> Result<Vec<SubscriberSpec>> {
         .collect()
 }
 
-/// Whether `target` names a placement: `org/<org>` or `repo/<org>/<repo>`.
-pub fn valid_placement_target(target: &str) -> bool {
-    let parts: Vec<&str> = target.split('/').collect();
-    let slugs_valid = |slugs: &[&str]| slugs.iter().all(|s| s.parse::<Slug>().is_ok());
-    match parts.as_slice() {
-        ["org", org] => slugs_valid(&[org]),
-        ["repo", org, repo] => slugs_valid(&[org, repo]),
-        _ => false,
+/// The kind and path a placement target names: `group/<path>` or `repo/<path>`.
+fn parse_placement_target(target: &str) -> Option<(&str, NodePath)> {
+    let (kind, path) = target.split_once('/')?;
+    if !matches!(kind, "group" | "repo") {
+        return None;
     }
+    Some((kind, path.parse().ok()?))
+}
+
+/// Whether `target` names a placement: `group/<path>` or `repo/<path>`.
+pub fn valid_placement_target(target: &str) -> bool {
+    parse_placement_target(target).is_some()
 }
 
 #[cfg(test)]
@@ -827,10 +886,15 @@ mod tests {
 
     #[test]
     fn placement_targets() {
-        assert!(valid_placement_target("org/acme"));
-        assert!(valid_placement_target("repo/acme/api"));
+        assert!(valid_placement_target("group/acme"));
+        assert!(valid_placement_target("group/acme/platform"));
+        assert!(valid_placement_target("repo/notes"));
+        assert!(valid_placement_target("repo/acme/platform/api"));
         assert!(!valid_placement_target("acme"));
-        assert!(!valid_placement_target("repo/acme"));
-        assert!(!valid_placement_target("org/Acme"));
+        assert!(!valid_placement_target("org/acme"));
+        assert!(!valid_placement_target("repo/"));
+        assert!(!valid_placement_target("group/Acme"));
+        assert!(!valid_placement_target("group/acme/-/x"));
+        assert!(!valid_placement_target("nonsense"));
     }
 }

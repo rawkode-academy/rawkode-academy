@@ -5,9 +5,9 @@ use rivetkit::TypedActorHandle;
 use rivetkit::TypedClientExt;
 use rivetkit::client::{Client, GetOrCreateOptions};
 
-use crate::actors::{EXTENSION, FORGE, IDENTITY, ORG, REPO, SUBSCRIBER};
+use crate::actors::{EXTENSION, FORGE, GROUP, IDENTITY, REPO, SUBSCRIBER};
 use crate::services::services;
-use crate::{Extension, Forge, Identity, Org, Repo, Subscriber};
+use crate::{Extension, Forge, Group, Identity, Repo, Subscriber};
 
 /// The forge's single [`Forge`] actor.
 pub fn forge_handle(client: &Client) -> Result<TypedActorHandle<Forge>> {
@@ -21,14 +21,14 @@ pub fn identity_handle(client: &Client) -> Result<TypedActorHandle<Identity>> {
     client.get_or_create_typed::<Identity>(IDENTITY, [forge_id], GetOrCreateOptions::default())
 }
 
-/// The [`Org`] actor `org_id`, created in `pool` (the client's pool when `None`) if it does not
-/// exist yet.
-pub fn org_handle(
+/// The [`Group`] actor `group_id`, created in `pool` (the client's pool when `None`) if it does
+/// not exist yet.
+pub fn group_handle(
     client: &Client,
-    org_id: &str,
+    group_id: &str,
     pool: Option<String>,
-) -> Result<TypedActorHandle<Org>> {
-    client.get_or_create_typed::<Org>(ORG, [org_id], in_pool(pool))
+) -> Result<TypedActorHandle<Group>> {
+    client.get_or_create_typed::<Group>(GROUP, [group_id], in_pool(pool))
 }
 
 /// The [`Repo`] actor `repo_id`, created in `pool` if it does not exist yet.
