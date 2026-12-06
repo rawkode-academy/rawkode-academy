@@ -78,12 +78,7 @@ async fn call_extension(
             extension_id: extension.to_owned(),
         })
         .await?
-        .ok_or_else(|| {
-            ApiError::NotFound(format!(
-                "extension {extension} on {}",
-                repo.path
-            ))
-        })?;
+        .ok_or_else(|| ApiError::NotFound(format!("extension {extension} on {}", repo.path)))?;
     let handle = extension_handle(
         &state.client,
         &installation.installation_id,

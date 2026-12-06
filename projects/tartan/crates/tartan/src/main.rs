@@ -201,7 +201,11 @@ async fn main() -> Result<()> {
     // An org-based forge becomes a tree before the gateway serves anything (design D5).
     let migrated = migrate(&client).await?;
     if migrated.groups > 0 {
-        tracing::info!(groups = migrated.groups, repos = migrated.repos, "migrated orgs to groups");
+        tracing::info!(
+            groups = migrated.groups,
+            repos = migrated.repos,
+            "migrated orgs to groups"
+        );
     }
 
     let listener = tokio::net::TcpListener::bind(listen)
@@ -368,8 +372,11 @@ async fn migrate(client: &Client) -> Result<tartan_forge::MigrationReport> {
         match attempt.await {
             Ok(report) => return Ok(report),
             Err(error) if delay < std::time::Duration::from_secs(30) => {
-                tracing::warn!(error = format!("{error:#}"), ?delay,
-                    "could not migrate the forge yet; trying again");
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    ?delay,
+                    "could not migrate the forge yet; trying again"
+                );
                 tokio::time::sleep(delay).await;
                 delay *= 2;
             }

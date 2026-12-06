@@ -240,6 +240,7 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     let identity = common::IdentityWorld::start().await;
     let clock = Arc::new(common::TestClock::default());
     install_services(Services {
+        public_url: base.clone(),
         extensions: extensions.clone(),
         forge_id: format!("git-test-{nanos}"),
         git_host: Arc::new(
@@ -272,6 +273,7 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         access: identity.access(&base, tartan_config::deployment::Readers::default(), clock),
         webhook_secret: Arc::from(WEBHOOK_SECRET.as_bytes()),
         registry: registry.clone(),
+        tree: Arc::default(),
     };
     common::serve(listener, router(state));
     let minted = common::admin_token(&client, &identity.owner, common::all_scopes()).await;
@@ -354,7 +356,8 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         &logs.join("walgit-reader.log"),
     )
     .await;
-    let reader_url = clone_url.replace(&walgit_port.to_string(), &reader_port.to_string());
+    let location = repo["git_location"].as_str().expect("Git host location");
+    let reader_url = format!("http://127.0.0.1:{reader_port}/{location}.git");
     let from_reader = dir.join("from-reader");
     run(
         dir,

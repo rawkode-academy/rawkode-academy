@@ -205,7 +205,13 @@ async fn forge_end_to_end() {
         store.clone(),
     ));
     let identity = common::IdentityWorld::start().await;
+    // Bound first: clone URLs are under the gateway's address.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("address"));
     install_services(Services {
+        public_url: base.clone(),
         extensions: extensions.clone(),
         forge_id: format!("test-{nanos}"),
         git_host: git_host.clone(),
@@ -240,10 +246,6 @@ async fn forge_end_to_end() {
     };
     tokio::spawn(dedicated.serve_with_config(dedicated_config, shutdown.clone()));
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    let base = format!("http://{}", listener.local_addr().expect("address"));
     let state = GatewayState {
         client: actors.client().clone(),
         access: identity.access(
@@ -253,6 +255,7 @@ async fn forge_end_to_end() {
         ),
         webhook_secret: Arc::from(WEBHOOK_SECRET),
         registry: RegistryStore::new(store),
+        tree: Arc::default(),
     };
     common::serve(listener, router(state));
     let minted = common::admin_token(actors.client(), &identity.owner, common::all_scopes()).await;
@@ -263,8 +266,8 @@ async fn forge_end_to_end() {
     };
 
     the_api_requires_a_credential(&forge).await;
-    orgs_and_repositories_emit_events(&forge, &git_host).await;
-    ref_events_are_recorded_once_and_filtered_by_pattern(&forge).await;
+    let location = orgs_and_repositories_emit_events(&forge, &git_host).await;
+    ref_events_are_recorded_once_and_filtered_by_pattern(&forge, &location).await;
     placement_puts_actors_in_their_pool(&forge, &dedicated_pool).await;
 
     shutdown.cancel();
@@ -288,7 +291,8 @@ async fn the_api_requires_a_credential(forge: &Forge) {
     assert_eq!(status, 400);
 }
 
-async fn orgs_and_repositories_emit_events(forge: &Forge, git_host: &FakeGitHost) {
+/// Returns the repository's Git host location.
+async fn orgs_and_repositories_emit_events(forge: &Forge, git_host: &FakeGitHost) -> String {
     let (status, _) = forge
         .put("/-/api/subscribers/audit", json!({"pattern": ">"}))
         .await;
@@ -308,13 +312,20 @@ async fn orgs_and_repositories_emit_events(forge: &Forge, git_host: &FakeGitHost
         .post("/-/api/orgs/acme/repos", json!({"slug": "api"}))
         .await;
     assert_eq!(status, 201, "{repo}");
-    assert_eq!(repo["clone_url"], "http://git.test/acme/api.git");
+    assert_eq!(repo["clone_url"], format!("{}/acme/api.git", forge.base));
+    assert_eq!(repo["path"], "acme/api");
+    let location = repo["git_location"].as_str().expect("location").to_owned();
+    assert_eq!(
+        location,
+        format!("tartan/{}", repo["id"].as_str().expect("id")),
+        "new repositories live at tartan/<id> on the Git host"
+    );
     assert!(
         git_host
             .created
             .lock()
             .expect("never poisoned")
-            .contains(&"acme/api".to_owned())
+            .contains(&location)
     );
 
     let (status, _) = forge.get("/-/api/orgs/acme/repos/nope").await;
@@ -327,39 +338,56 @@ async fn orgs_and_repositories_emit_events(forge: &Forge, git_host: &FakeGitHost
     assert_eq!(status, 200);
     assert_eq!(
         repos,
-        json!([{"slug": "api", "path": "acme/api", "clone_url": "http://git.test/acme/api.git"}])
+        json!([{"slug": "api", "path": "acme/api", "clone_url": format!("{}/acme/api.git", forge.base)}])
     );
     let (status, _) = forge.get("/-/api/orgs/nope/repos").await;
     assert_eq!(status, 404);
 
-    let wanted = ["org.created", "org.ready", "repo.created", "repo.ready"];
+    let wanted = ["group.created", "group.ready", "repo.created", "repo.ready"];
     let events = forge
         .received_until("audit", |events| {
             let seen = types(events);
             wanted.iter().all(|kind| seen.iter().any(|t| t == kind))
         })
         .await;
-    let org_source = format!("org:{}", org["id"].as_str().expect("id"));
+    let group_source = format!("group:{}", org["id"].as_str().expect("id"));
     let repo_source = format!("repo:{}", repo["id"].as_str().expect("id"));
+    let created = events
+        .iter()
+        .find(|e| e["type"] == "group.created")
+        .expect("group.created");
+    // A top-level group is created in the root group's log.
+    let root_source = created["source"].as_str().expect("source").to_owned();
+    assert!(root_source.starts_with("group:"), "{root_source}");
+    assert_ne!(root_source, group_source);
     for (kind, source) in [
-        ("org.created", "forge"),
-        ("org.ready", org_source.as_str()),
-        ("repo.created", org_source.as_str()),
+        ("group.created", root_source.as_str()),
+        ("group.ready", group_source.as_str()),
+        ("repo.created", group_source.as_str()),
         ("repo.ready", repo_source.as_str()),
     ] {
         let matching: Vec<_> = events.iter().filter(|e| e["type"] == kind).collect();
         assert_eq!(matching.len(), 1, "exactly one {kind}: {events:#?}");
         assert_eq!(matching[0]["source"], source, "{kind}");
     }
+    let repo_created = events
+        .iter()
+        .find(|e| e["type"] == "repo.created")
+        .expect("repo.created");
+    assert_eq!(repo_created["data"]["path"], "acme/api");
+    assert_eq!(repo_created["data"]["parent_id"], org["id"]);
+    location
 }
 
-async fn ref_events_are_recorded_once_and_filtered_by_pattern(forge: &Forge) {
+async fn ref_events_are_recorded_once_and_filtered_by_pattern(forge: &Forge, location: &str) {
     let zero = "0".repeat(40);
     let (a, b) = ("a".repeat(40), "b".repeat(40));
     let batch = json!([
-        ref_event("acme/api", "1", "refs/heads/main", &zero, &a),
-        ref_event("acme/api", "1", "refs/heads/dev", &zero, &a),
-        ref_event("acme/api", "2", "refs/heads/main", &a, &b),
+        ref_event(location, "1", "refs/heads/main", &zero, &a),
+        ref_event(location, "1", "refs/heads/dev", &zero, &a),
+        ref_event(location, "2", "refs/heads/main", &a, &b),
+        // The repository's path is not a location the Git host uses.
+        ref_event("acme/api", "7", "refs/heads/main", &zero, &a),
         ref_event("elsewhere/unknown", "7", "refs/heads/main", &zero, &a),
     ]);
     let body = serde_json::to_vec(&batch).expect("encode");
@@ -434,7 +462,7 @@ async fn placement_puts_actors_in_their_pool(forge: &Forge, dedicated_pool: &str
     let (status, body) = forge
         .put(
             "/-/api/placements",
-            json!({"target": "org/big", "pool": dedicated_pool}),
+            json!({"target": "group/big", "pool": dedicated_pool}),
         )
         .await;
     assert_eq!(status, 204, "{body}");

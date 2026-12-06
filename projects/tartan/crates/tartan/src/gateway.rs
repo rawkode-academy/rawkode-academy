@@ -375,7 +375,9 @@ async fn git_host_events(
 
 /// The top-level group `org`, or 404.
 pub(crate) async fn resolve_org(state: &GatewayState, org: &str) -> Result<NodeInfo, ApiError> {
-    let path = NodePath::root().child(&parse_slug(org)?).map_err(bad_path)?;
+    let path = NodePath::root()
+        .child(&parse_slug(org)?)
+        .map_err(bad_path)?;
     state.tree.group(&state.client, &path).await
 }
 

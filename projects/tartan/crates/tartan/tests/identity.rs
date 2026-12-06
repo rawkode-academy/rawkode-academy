@@ -388,6 +388,7 @@ async fn identity_actor() {
     );
     install_services(Services {
         forge_id: format!("identity-{nanos}"),
+        public_url: "http://127.0.0.1:1".to_owned(),
         git_host: Arc::new(FakeGitHost::default()),
         extensions: Arc::new(Extensions::new(
             tartan_extensions::ExtensionRuntime::new().expect("runtime"),

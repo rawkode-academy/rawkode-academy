@@ -291,6 +291,7 @@ async fn sign_in_sign_push_and_protect_main() {
     let alice = identity.owner_did.clone();
     let clock = Arc::new(common::TestClock::default());
     install_services(Services {
+        public_url: base.clone(),
         extensions: extensions.clone(),
         forge_id: forge_id.clone(),
         git_host: Arc::new(
@@ -322,6 +323,7 @@ async fn sign_in_sign_push_and_protect_main() {
         access: identity.access(&base, Readers::default(), clock),
         webhook_secret: Arc::from(WEBHOOK_SECRET.as_bytes()),
         registry,
+        tree: Arc::default(),
     };
     common::serve(listener, router(state));
 

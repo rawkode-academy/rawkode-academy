@@ -68,7 +68,10 @@ fn not_found() -> Response {
 }
 
 /// The gateway's fallback: Git smart HTTP for a repository path, else 404.
-pub(crate) async fn git_smart_http(State(state): State<GatewayState>, request: Request) -> Response {
+pub(crate) async fn git_smart_http(
+    State(state): State<GatewayState>,
+    request: Request,
+) -> Response {
     let uri_path = request.uri().path().to_owned();
     let Some((path, suffix)) = parse(&uri_path) else {
         return not_found();

@@ -736,9 +736,15 @@ impl object_store::ObjectStore for ProofStore {
 }
 
 /// A Git host that keeps each pushed commit's files and every object pushed, per repository.
+///
+/// Tests name repositories by their forge path (`acme/api`); the forge stores new repositories
+/// at `tartan/<id>`. Each location learned is an alias of its path, so data stored under the
+/// path is what the forge reads at the location.
 #[derive(Default)]
 pub struct FakeGitHost {
     pub created: Mutex<Vec<String>>,
+    /// Git host location (`tartan/<id>`) to the repository's forge path.
+    aliases: Mutex<HashMap<String, String>>,
     /// `(owner/name, sha)` to the commit's files, by path.
     files: Mutex<HashMap<(String, String), BTreeMap<String, String>>>,
     objects: Mutex<HashMap<String, Arc<tartan_forge::MemoryObjects>>>,
@@ -749,6 +755,25 @@ pub struct FakeGitHost {
 }
 
 impl FakeGitHost {
+    /// Records that the repository at forge path `path` is stored at `location`.
+    pub fn alias(&self, location: &str, path: &str) {
+        self.aliases
+            .lock()
+            .expect("never poisoned")
+            .insert(location.to_owned(), path.to_owned());
+    }
+
+    /// The key data is kept under for `owner/name`: the forge path when it is an alias.
+    fn key(&self, owner: &str, name: &str) -> String {
+        let location = format!("{owner}/{name}");
+        self.aliases
+            .lock()
+            .expect("never poisoned")
+            .get(&location)
+            .cloned()
+            .unwrap_or(location)
+    }
+
     /// The objects of `repo` (`owner/name`).
     pub fn objects(&self, repo: &str) -> Arc<tartan_forge::MemoryObjects> {
         self.objects
@@ -795,7 +820,7 @@ impl GitHost for FakeGitHost {
         path: &str,
     ) -> Result<Option<Vec<DirEntry>>> {
         let files = self.files.lock().expect("never poisoned");
-        let Some(commit) = files.get(&(format!("{owner}/{name}"), rev.to_owned())) else {
+        let Some(commit) = files.get(&(self.key(owner, name), rev.to_owned())) else {
             return Ok(None);
         };
         let prefix = if path.is_empty() {
@@ -832,7 +857,7 @@ impl GitHost for FakeGitHost {
     ) -> Result<Option<Vec<u8>>> {
         let files = self.files.lock().expect("never poisoned");
         Ok(files
-            .get(&(format!("{owner}/{name}"), rev.to_owned()))
+            .get(&(self.key(owner, name), rev.to_owned()))
             .and_then(|commit| commit.get(path))
             .map(|contents| contents.clone().into_bytes()))
     }
@@ -850,7 +875,7 @@ impl GitHost for FakeGitHost {
         if self.failing.load(Ordering::SeqCst) {
             anyhow::bail!("git.test: connection refused");
         }
-        self.objects(&format!("{owner}/{name}"))
+        self.objects(&self.key(owner, name))
             .read_new_objects(new, hidden, limit, skip)
     }
 
@@ -864,7 +889,7 @@ impl GitHost for FakeGitHost {
         if self.failing.load(Ordering::SeqCst) {
             anyhow::bail!("git.test: connection refused");
         }
-        self.objects(&format!("{owner}/{name}"))
+        self.objects(&self.key(owner, name))
             .is_ancestor(ancestor, head)
     }
 }
@@ -1138,9 +1163,13 @@ impl Forge {
         ));
         let clock = Arc::new(TestClock::default());
         let identity = IdentityWorld::start().await;
+        // Bound first: clone URLs are under the gateway's address.
+        let listener = gateway_listener().await;
+        let base = format!("http://{}", listener.local_addr().expect("address"));
         install_services(Services {
             forge_id: forge_id.clone(),
             git_host: git.clone(),
+            public_url: base.clone(),
             extensions: extensions.clone(),
             clock: clock.clone(),
             owners: identity.owners(),
@@ -1155,13 +1184,12 @@ impl Forge {
         register_actors(&mut actor_registry);
         let actors = Actors::start(actor_registry, "forge").await;
         let client = actors.client().clone();
-        let listener = gateway_listener().await;
-        let base = format!("http://{}", listener.local_addr().expect("address"));
         let state = GatewayState {
             client: client.clone(),
             access: identity.access(&base, readers, clock.clone()),
             webhook_secret: Arc::from(WEBHOOK_SECRET),
             registry: registry.clone(),
+            tree: Arc::default(),
         };
         serve(listener, router(state));
         let token = admin_token(&client, &identity.owner, all_scopes()).await;
@@ -1217,6 +1245,7 @@ impl Forge {
             ),
             webhook_secret: Arc::from(WEBHOOK_SECRET),
             registry: self.registry.clone(),
+            tree: Arc::default(),
         };
         serve(listener, router(state));
         base
@@ -1402,9 +1431,33 @@ impl Forge {
         self.seq.fetch_add(1, Ordering::SeqCst)
     }
 
-    /// Posts ref events to the webhook, signed.
+    /// The Git host location of the repository at `path` (`org/repo`), learned from the forge
+    /// and recorded as an alias in the fake Git host; `None` for a repository the forge does not
+    /// have.
+    pub async fn location(&self, path: &str) -> Option<String> {
+        let (org, repo) = path.split_once('/')?;
+        let (status, view) = self.get(&format!("/-/api/orgs/{org}/repos/{repo}")).await;
+        if status != 200 {
+            return None;
+        }
+        let location = view["git_location"].as_str()?.to_owned();
+        self.git.alias(&location, path);
+        Some(location)
+    }
+
+    /// Posts ref events to the webhook, signed. Events name repositories by forge path, as the
+    /// tests do; each is sent with the repository's Git host location, as the Git host would.
     pub async fn hook(&self, events: &Value) -> u16 {
-        let body = serde_json::to_vec(events).expect("encode");
+        let mut events = events.clone();
+        if let Some(list) = events.as_array_mut() {
+            for event in list {
+                let path = event["repo"].as_str().unwrap_or_default().to_owned();
+                if let Some(location) = self.location(&path).await {
+                    event["repo"] = Value::String(location);
+                }
+            }
+        }
+        let body = serde_json::to_vec(&events).expect("encode");
         let mut mac = Hmac::<Sha256>::new_from_slice(WEBHOOK_SECRET).expect("any key length");
         mac.update(&body);
         let signature = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));

@@ -29,12 +29,12 @@ mod people_routes;
 pub mod registry;
 pub mod settings;
 mod signature_routes;
-mod tree;
 pub mod sync;
+mod tree;
 
 pub use crate::access::{Access, AccessConfig, Principal, Rights};
 pub use crate::api_error::ApiError;
 pub use crate::gateway::{GatewayState, router};
 pub use crate::registry::RegistryStore;
-pub use crate::tree::Tree;
 pub use crate::sync::{Problem, SyncReport, SyncTargets, sync_modules};
+pub use crate::tree::Tree;

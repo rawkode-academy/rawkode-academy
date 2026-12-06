@@ -386,7 +386,7 @@ async fn rights_by_read_mode() {
         As::Bearer(&limited),
         reqwest::Method::PUT,
         "/-/api/placements",
-        Some(json!({"target": "org/acme"})),
+        Some(json!({"target": "group/acme"})),
     )
     .await;
     assert_eq!(status, 403);

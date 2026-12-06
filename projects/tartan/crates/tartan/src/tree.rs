@@ -59,7 +59,8 @@ impl Tree {
             return Ok(Some(node));
         }
         // Start from the deepest cached ancestor, else the root.
-        let mut parent: Option<NodeInfo> = path.ancestors().find_map(|ancestor| self.cached(&ancestor));
+        let mut parent: Option<NodeInfo> =
+            path.ancestors().find_map(|ancestor| self.cached(&ancestor));
         let start = parent.as_ref().map_or(0, |node| node.path.segments().len());
         for slug in &path.segments()[start..] {
             let (group_id, pool) = match &parent {
@@ -80,7 +81,11 @@ impl Tree {
     }
 
     /// The repository at `path`, or 404.
-    pub(crate) async fn repo(&self, client: &Client, path: &NodePath) -> Result<NodeInfo, ApiError> {
+    pub(crate) async fn repo(
+        &self,
+        client: &Client,
+        path: &NodePath,
+    ) -> Result<NodeInfo, ApiError> {
         match self.resolve(client, path).await? {
             Some(node) if node.kind == NodeKind::Repo => Ok(node),
             _ => Err(ApiError::NotFound(format!("repository {path}"))),
@@ -88,7 +93,11 @@ impl Tree {
     }
 
     /// The group at `path`, or 404.
-    pub(crate) async fn group(&self, client: &Client, path: &NodePath) -> Result<NodeInfo, ApiError> {
+    pub(crate) async fn group(
+        &self,
+        client: &Client,
+        path: &NodePath,
+    ) -> Result<NodeInfo, ApiError> {
         match self.resolve(client, path).await? {
             Some(node) if node.kind == NodeKind::Group => Ok(node),
             _ => Err(ApiError::NotFound(format!("group {path}"))),
