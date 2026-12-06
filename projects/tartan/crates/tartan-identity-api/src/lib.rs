@@ -88,8 +88,8 @@ macro_rules! identity_action {
 pub enum KnownAs {
     /// Listed in the deployment configuration's `owners`.
     Owner,
-    /// Signed in with read rights.
-    SignedIn,
+    /// Linked to a forge account.
+    Linked,
     /// Made a signature the forge verified.
     Signer,
     /// Named by a signing rule.
@@ -101,15 +101,16 @@ impl KnownAs {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Owner => "owner",
-            Self::SignedIn => "signed_in",
+            Self::Linked => "linked",
             Self::Signer => "signer",
             Self::RuleSigner => "rule_signer",
         }
     }
 }
 
-/// Whether an account status refuses the DID's sessions and tokens: every status but `active`,
-/// `throttled` and `desynchronized`, including values this crate does not know (design D10).
+/// Whether an ATProto account status is inactive: every status but `active`, `throttled` and
+/// `desynchronized`, including values this crate does not know (design D10). An inactive DID's
+/// new signatures are `signer_inactive`, and it stops matching identity references.
 pub fn status_is_inactive(status: &str) -> bool {
     !matches!(status, "active" | "throttled" | "desynchronized")
 }
@@ -138,6 +139,9 @@ pub struct Person {
     pub first_seen_at: i64,
     /// When the DID last made a signature the forge verified.
     pub last_signed_at: Option<i64>,
+    /// The forge account the DID is linked to, if any.
+    #[serde(default)]
+    pub account: Option<String>,
 }
 
 /// Makes `did` known for `because`, so its identity and account status are watched. Answers
@@ -152,18 +156,6 @@ pub struct KnowDid {
 }
 
 identity_action!(KnowDid, "knowDid", bool);
-
-/// Records a sign-in by `did`. Only a DID with read rights is recorded, as `person.signed_in`,
-/// and made known as `signed_in` (design D13, *Who becomes known*); answers whether it was.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SignedIn {
-    /// The DID that signed in.
-    pub did: String,
-    /// Its verified handle, if any.
-    pub handle: Option<String>,
-}
-
-identity_action!(SignedIn, "signedIn", bool);
 
 /// Re-learns `did`'s identity, handle and account status from its verified PLC log or did:web
 /// document, its handle's DNS or HTTPS answer and its PDS (design D9, D10 *Account status*). It
@@ -207,6 +199,145 @@ pub struct People {
 
 identity_action!(People, "people", Vec<Option<Person>>);
 
+// Accounts (design `oidc-accounts` D1) ----------------------------------------------------------
+
+/// The prefix of an account id: `acct_` and a lowercase ULID.
+pub const ACCOUNT_PREFIX: &str = "acct_";
+
+/// Whether `id` is an account id: [`ACCOUNT_PREFIX`] and 26 lowercase Crockford base32
+/// characters.
+pub fn is_account_id(id: &str) -> bool {
+    id.strip_prefix(ACCOUNT_PREFIX).is_some_and(|ulid| {
+        ulid.len() == 26
+            && ulid
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b.is_ascii_lowercase() && !b"ilou".contains(&b)))
+            && ulid.as_bytes()[0] <= b'7'
+    })
+}
+
+/// One identity of an account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AccountIdentity {
+    /// An OpenID Connect identity.
+    Oidc {
+        /// The provider's id.
+        provider: String,
+        /// The `sub` claim.
+        subject: String,
+        /// The verified email the provider asserted at the latest sign-in, if any.
+        email: Option<String>,
+        /// When it was linked (clock milliseconds).
+        linked_at: i64,
+    },
+    /// A linked ATProto identity.
+    Atproto {
+        /// The DID.
+        did: String,
+        /// Its verified handle, if known.
+        handle: Option<String>,
+        /// Its account status.
+        status: String,
+        /// When it was linked (clock milliseconds).
+        linked_at: i64,
+    },
+}
+
+/// What the forge knows about an account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Account {
+    /// The account id.
+    pub id: String,
+    /// The display name from the latest sign-in, if any.
+    pub name: Option<String>,
+    /// The linked DID, if any.
+    pub did: Option<String>,
+    /// The linked DID's verified handle, if known.
+    pub handle: Option<String>,
+    /// Its identities.
+    pub identities: Vec<AccountIdentity>,
+    /// When it was created (clock milliseconds).
+    pub created_at: i64,
+}
+
+/// Signs `subject` of OpenID provider `provider` in: finds the account of that identity, or
+/// creates one, updates its name and the identity's verified email, and creates a browser
+/// session for it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignInOidc {
+    /// The provider's id.
+    pub provider: String,
+    /// The `sub` claim.
+    pub subject: String,
+    /// The display name the ID token or user info gave, if any.
+    pub name: Option<String>,
+    /// The email, only when the provider marked it verified.
+    pub email: Option<String>,
+    /// The browser's user agent.
+    pub device: Option<String>,
+}
+
+/// A completed OpenID Connect sign-in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedInOidc {
+    /// The new session and its secret.
+    pub session: NewSession,
+    /// Whether the account was created by this sign-in.
+    pub created: bool,
+}
+
+identity_action!(SignInOidc, "signInOidc", SignedInOidc);
+
+/// What [`LinkAtproto`] did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum Linked {
+    /// The DID is now the account's ATProto identity; `replaced` names a DID it had before.
+    Linked {
+        /// The DID the account had linked before, now unlinked.
+        replaced: Option<String>,
+    },
+    /// The DID was already the account's.
+    Unchanged,
+    /// The DID belongs to another account.
+    AlreadyLinked,
+    /// The account does not exist.
+    NoAccount,
+}
+
+/// Links the proved DID `did` to `account` (design `oidc-accounts` D4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkAtproto {
+    /// The account.
+    pub account: String,
+    /// The DID the link flow proved.
+    pub did: String,
+    /// Its verified handle, if any.
+    pub handle: Option<String>,
+}
+
+identity_action!(LinkAtproto, "linkAtproto", Linked);
+
+/// Unlinks `account`'s ATProto identity; answers the DID that was unlinked, if any.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnlinkAtproto {
+    /// The account.
+    pub account: String,
+}
+
+identity_action!(UnlinkAtproto, "unlinkAtproto", Option<String>);
+
+/// What the forge knows about each of `ids`, in order; `None` for an unknown id. It never
+/// fetches.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Accounts {
+    /// The account ids.
+    pub ids: Vec<String>,
+}
+
+identity_action!(Accounts, "accounts", Vec<Option<Account>>);
+
 /// The handle stored for a DID whose claimed handle affirmatively failed verification
 /// (design D9, *Caching and display*).
 pub const INVALID_HANDLE: &str = "handle.invalid";
@@ -233,12 +364,12 @@ impl SessionKind {
     }
 }
 
-/// Creates a session for `did`. The answer carries the secret once: the cookie value for a
+/// Creates a session for `account`. The answer carries the secret once: the cookie value for a
 /// browser session, `tartan_cli_…` for a CLI session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateSession {
-    /// The person.
-    pub did: String,
+    /// The account.
+    pub account: String,
     /// How the session is presented.
     pub kind: SessionKind,
     /// The browser's user agent, or the device name `tt` sent.
@@ -250,8 +381,8 @@ pub struct CreateSession {
 pub struct NewSession {
     /// The session's id (a ULID).
     pub id: String,
-    /// The DID it acts as.
-    pub did: String,
+    /// The account it acts as.
+    pub account: String,
     /// The secret.
     pub secret: String,
     /// When it expires at the latest (clock milliseconds).
@@ -277,20 +408,20 @@ pub struct SessionInfo {
     pub expires_at: i64,
 }
 
-/// The live sessions of `did`, newest first.
+/// The live sessions of `account`, newest first.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListSessions {
-    /// The person.
-    pub did: String,
+    /// The account.
+    pub account: String,
 }
 
 identity_action!(ListSessions, "listSessions", Vec<SessionInfo>);
 
-/// Ends session `id` of `did`; answers whether there was one.
+/// Ends session `id` of `account`; answers whether there was one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndSession {
-    /// The person.
-    pub did: String,
+    /// The account.
+    pub account: String,
     /// The session.
     pub id: String,
 }
@@ -310,8 +441,7 @@ pub enum CredentialKind {
 }
 
 /// Looks up the credential whose secret hashes to `secret_sha256`. Answers nothing for an
-/// unknown, expired, idle, revoked or mismatched credential, and for one whose DID's account
-/// status is inactive.
+/// unknown, expired, idle, revoked or mismatched credential.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Authenticate {
     /// The SHA-256 of the presented secret, as lowercase hex.
@@ -323,8 +453,16 @@ pub struct Authenticate {
 /// A credential the identity actor accepted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Authenticated {
-    /// The DID the credential acts as, or on behalf of.
-    pub did: String,
+    /// The account the credential acts as, or on behalf of.
+    pub account: String,
+    /// The account's display name, if known.
+    pub name: Option<String>,
+    /// The ATProto DID linked to the account, if any.
+    pub did: Option<String>,
+    /// The account's identity references in canonical form (design `oidc-accounts` D2): one
+    /// `<provider>:sub:<subject>` per OIDC identity, a `<provider>:email:<address>` for each
+    /// verified email, and the linked DID while its status is active.
+    pub references: Vec<String>,
     /// The credential.
     pub credential: Credential,
 }
@@ -394,8 +532,8 @@ pub struct NewToken {
 pub struct TokenInfo {
     /// The id (a ULID).
     pub id: String,
-    /// The DID it acts on behalf of.
-    pub did: String,
+    /// The account it acts on behalf of.
+    pub account: String,
     /// Its name.
     pub name: String,
     /// Its scopes.
@@ -410,7 +548,7 @@ pub struct TokenInfo {
     pub last_used_at: Option<i64>,
     /// When it was revoked, if it was.
     pub revoked_at: Option<i64>,
-    /// Who revoked it: a DID, or `operator`.
+    /// Who revoked it: an account, or `operator`.
     pub revoked_by: Option<String>,
 }
 
@@ -426,14 +564,15 @@ pub enum TokenRefusal {
     },
     /// The session that asked is not live.
     NoSession,
-    /// The DID already holds [`MAX_TOKENS_PER_DID`] live tokens.
+    /// The account already holds [`MAX_TOKENS_PER_DID`] live tokens.
     TooMany,
     /// No such token, or not one the caller may act on.
     NotFound,
-    /// The operator path named a DID that is not one of the forge's owners.
+    /// The operator path named a reference that is not one of the forge's owners, or an email
+    /// reference no account has signed in with yet.
     NotOwner {
-        /// The DID.
-        did: String,
+        /// The identity reference.
+        owner: String,
     },
 }
 
@@ -444,10 +583,13 @@ impl std::fmt::Display for TokenRefusal {
             Self::NoSession => write!(f, "tokens are created only from a live session"),
             Self::TooMany => write!(
                 f,
-                "a DID may hold at most {MAX_TOKENS_PER_DID} unexpired, unrevoked tokens"
+                "an account may hold at most {MAX_TOKENS_PER_DID} unexpired, unrevoked tokens"
             ),
             Self::NotFound => write!(f, "no such token"),
-            Self::NotOwner { did } => write!(f, "{did} is not one of this forge's owners"),
+            Self::NotOwner { owner } => write!(
+                f,
+                "{owner} is not one of this forge's owners, or (for an email reference) has never signed in"
+            ),
         }
     }
 }
@@ -465,19 +607,19 @@ pub struct CreateToken {
 
 identity_action!(CreateToken, "createToken", Result<NewToken, TokenRefusal>);
 
-/// The tokens of `did`, newest first, revoked and expired ones included.
+/// The tokens of `account`, newest first, revoked and expired ones included.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListTokens {
-    /// The person.
-    pub did: String,
+    /// The account.
+    pub account: String,
 }
 
 identity_action!(ListTokens, "listTokens", Vec<TokenInfo>);
 
-/// Revokes token `id` on behalf of `by`, who must be the token's DID or an owner.
+/// Revokes token `id` on behalf of account `by`, who must be the token's account or an owner.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevokeToken {
-    /// The DID asking.
+    /// The account asking.
     pub by: String,
     /// The token.
     pub id: String,
@@ -485,23 +627,24 @@ pub struct RevokeToken {
 
 identity_action!(RevokeToken, "revokeToken", Result<(), TokenRefusal>);
 
-/// The operator path (`tt admin token create`): creates a token for owner `did`. Refused for a
-/// DID that is not one of the forge's owners.
+/// The operator path (`tt admin token create`): creates a token for the account of `owner`, an
+/// identity reference listed in `owners`. A `sub` or DID reference no account holds yet gets a
+/// new account; an email reference must already belong to one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminCreateToken {
-    /// The owner.
-    pub did: String,
+    /// The owner's identity reference.
+    pub owner: String,
     /// The token.
     pub request: TokenRequest,
 }
 
 identity_action!(AdminCreateToken, "adminCreateToken", Result<NewToken, TokenRefusal>);
 
-/// The operator path (`tt admin token list`): the tokens of owner `did`.
+/// The operator path (`tt admin token list`): the tokens of the account of `owner`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminListTokens {
-    /// The owner.
-    pub did: String,
+    /// The owner's identity reference.
+    pub owner: String,
 }
 
 identity_action!(
@@ -510,11 +653,11 @@ identity_action!(
     Result<Vec<TokenInfo>, TokenRefusal>
 );
 
-/// The operator path (`tt admin token revoke`): revokes token `id` of owner `did`.
+/// The operator path (`tt admin token revoke`): revokes token `id` of the account of `owner`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminRevokeToken {
-    /// The owner.
-    pub did: String,
+    /// The owner's identity reference.
+    pub owner: String,
     /// The token.
     pub id: String,
 }
@@ -532,7 +675,7 @@ pub enum CliRefusal {
         /// What is wrong.
         message: String,
     },
-    /// The DID already holds [`MAX_CLI_CODES_PER_DID`] live codes.
+    /// The account already holds [`MAX_CLI_CODES_PER_DID`] live codes.
     TooMany,
     /// The code is unknown, already used or expired, or the verifier does not match.
     Refused,
@@ -550,12 +693,12 @@ impl std::fmt::Display for CliRefusal {
 
 impl std::error::Error for CliRefusal {}
 
-/// Issues a one-time CLI code for `did`, valid for 60 seconds. The answer is the code, shown
-/// only here; the actor stores its SHA-256.
+/// Issues a one-time CLI code for `account`, valid for 60 seconds. The answer is the code,
+/// shown only here; the actor stores its SHA-256.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssueCliCode {
-    /// The person approving.
-    pub did: String,
+    /// The account approving.
+    pub account: String,
     /// The PKCE S256 challenge `tt` sent: 43 base64url characters.
     pub challenge: String,
     /// The device name `tt` sent, at most [`MAX_DEVICE_CHARS`] characters.
@@ -595,20 +738,40 @@ pub const MAX_OUTCOMES_PER_ADDRESS: usize = 20;
 /// The most failure details kept across the forge; beyond it the oldest is dropped.
 pub const MAX_OUTCOMES: usize = 10_000;
 
-/// A sign-in that has passed PAR and waits for its callback.
+/// What a pending authorization request is for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AuthPurpose {
+    /// Signing in with an OpenID Connect provider.
+    OidcSignIn {
+        /// The provider's id in the deployment configuration.
+        provider: String,
+    },
+    /// Linking an ATProto identity to a signed-in account.
+    LinkAtproto {
+        /// The account the DID will be linked to.
+        account: String,
+    },
+}
+
+/// An authorization request that has been sent and waits for its callback: an OpenID Connect
+/// sign-in, or an ATProto link that has passed PAR.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingSignIn {
     /// The OAuth `state`, single-use.
     pub state: String,
-    /// The DID the sign-in started with.
+    /// What it is for.
+    pub purpose: AuthPurpose,
+    /// The DID the link started with; empty for an OpenID Connect sign-in.
     pub did: String,
     /// The handle the person typed, when it was verified in both directions at the start.
     pub handle: Option<String>,
     /// The authorization server's issuer.
     pub issuer: String,
-    /// The PDS the DID document named at the start.
+    /// The PDS the DID document named at the start; empty for an OpenID Connect sign-in.
     pub pds: String,
-    /// jacquard's serialized `AuthRequestData` (PKCE verifier, DPoP key and nonce, endpoints).
+    /// For a link, jacquard's serialized `AuthRequestData` (PKCE verifier, DPoP key and nonce,
+    /// endpoints); for an OpenID Connect sign-in, the PKCE verifier and the nonce as JSON.
     pub auth_request: String,
     /// The validated path to return to.
     pub return_to: String,
@@ -994,9 +1157,31 @@ mod tests {
     }
 
     #[test]
+    fn account_ids() {
+        assert!(is_account_id("acct_01jf9z8x7y6w5v4t3s2r1q0p9n"));
+        assert!(
+            !is_account_id("acct_01JF9Z8X7Y6W5V4T3S2R1Q0P9N"),
+            "lower case only"
+        );
+        assert!(
+            !is_account_id("acct_01jf9z8x7y6w5v4t3s2r1q0p9"),
+            "26 characters"
+        );
+        assert!(
+            !is_account_id("acct_81jf9z8x7y6w5v4t3s2r1q0p9n"),
+            "a ULID starts at most 7"
+        );
+        assert!(
+            !is_account_id("acct_01jf9z8x7y6w5v4t3s2r1q0p9i"),
+            "no i, l, o or u"
+        );
+        assert!(!is_account_id("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"));
+    }
+
+    #[test]
     fn refusals_travel_as_tagged_json() {
         let refusal: Result<(), TokenRefusal> = Err(TokenRefusal::NotOwner {
-            did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            owner: "google:sub:1".into(),
         });
         let json = serde_json::to_value(&refusal).expect("encode");
         assert_eq!(json["Err"]["reason"], "not_owner");

@@ -11,7 +11,7 @@ use tartan_identity_api::{
 
 use super::secrets::{constant_time_eq, is_base64url, random_secret, s256, sha256};
 use super::sessions::insert_session;
-use super::{Identity, MINUTE_MS, is_display_text, parse_did};
+use super::{Identity, MINUTE_MS, is_display_text, require_account};
 use crate::sql::{integer, now_ms, param_blob, param_integer, param_text, text};
 
 /// How long a CLI code can be redeemed.
@@ -37,7 +37,7 @@ impl Handler<IssueCliCode> for Identity {
         ctx: Ctx<Self>,
         action: IssueCliCode,
     ) -> Result<Result<String, CliRefusal>> {
-        parse_did(&action.did)?;
+        require_account(&action.account)?;
         if action.challenge.len() != 43 || !is_base64url(&action.challenge) {
             return Ok(Err(invalid(
                 "the challenge is a base64url SHA-256: 43 characters",
@@ -54,8 +54,8 @@ impl Handler<IssueCliCode> for Identity {
                 move |tx| async move {
                     let live = tx
                         .execute(
-                            "SELECT COUNT(*) FROM cli_codes WHERE did = ? AND expires_at > ?",
-                            Some(vec![param_text(action.did.as_str()), param_integer(now)]),
+                            "SELECT COUNT(*) FROM cli_codes WHERE account = ? AND expires_at > ?",
+                            Some(vec![param_text(action.account.as_str()), param_integer(now)]),
                         )
                         .await?;
                     let count = live.rows.first().map_or(Ok(0), |row| integer(row, 0))?;
@@ -65,11 +65,11 @@ impl Handler<IssueCliCode> for Identity {
                     let code = random_secret()?;
                     tx.execute(
                         "INSERT INTO cli_codes
-                         (code_sha256, did, challenge, device, client_ip, created_at, expires_at)
+                         (code_sha256, account, challenge, device, client_ip, created_at, expires_at)
                          VALUES (?, ?, ?, ?, ?, ?, ?)",
                         Some(vec![
                             param_blob(sha256(&code)),
-                            param_text(action.did.as_str()),
+                            param_text(action.account.as_str()),
                             param_text(action.challenge.as_str()),
                             param_text(action.device.as_str()),
                             param_text(action.client_ip.as_str()),
@@ -102,14 +102,14 @@ impl Handler<RedeemCliCode> for Identity {
             .sql()
             .execute(
                 "DELETE FROM cli_codes WHERE code_sha256 = ?
-                 RETURNING did, challenge, device, expires_at",
+                 RETURNING account, challenge, device, expires_at",
                 Some(vec![param_blob(sha256(&action.code))]),
             )
             .await?;
         let Some(row) = taken.rows.first() else {
             return Ok(Err(CliRefusal::Refused));
         };
-        let (did, challenge, device) = (text(row, 0)?, text(row, 1)?, text(row, 2)?);
+        let (account, challenge, device) = (text(row, 0)?, text(row, 1)?, text(row, 2)?);
         if integer(row, 3)? <= now
             || !is_verifier(&action.verifier)
             || !constant_time_eq(s256(&action.verifier).as_bytes(), challenge.as_bytes())
@@ -120,7 +120,7 @@ impl Handler<RedeemCliCode> for Identity {
             .sql()
             .transaction(
                 move |tx| async move {
-                    insert_session(&tx, &did, SessionKind::Cli, Some(device), now).await
+                    insert_session(&tx, &account, SessionKind::Cli, Some(device), now).await
                 },
                 SqliteTransactionOptions {
                     name: Some("redeem_cli_code"),

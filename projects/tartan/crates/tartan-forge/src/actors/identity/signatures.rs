@@ -333,7 +333,24 @@ impl Identity {
         }
         let services = services()?;
         let limits = services.identity_limits.clone();
-        let can_read = services.can_read(&action.did);
+        let can_read = match super::accounts::account_of_did(ctx.sql(), &action.did).await? {
+            Some(account) => {
+                let facts =
+                    ctx.sql()
+                        .transaction(
+                            move |tx| async move {
+                                super::accounts::credential_facts(&tx, &account).await
+                            },
+                            SqliteTransactionOptions {
+                                name: Some("withdrawer"),
+                                timeout: None,
+                            },
+                        )
+                        .await?;
+                facts.is_some_and(|facts| services.can_read(&facts.references))
+            }
+            None => false,
+        };
         let now = now_ms();
         let WithdrawSignature { did, rkey, cid } = action;
         let (did_tx, rkey_tx) = (did.clone(), rkey.clone());

@@ -1,7 +1,8 @@
-//! The identity actor: one per forge (design D3). It keeps people (the DIDs the forge watches,
-//! their verified PDS, key and account status), browser and CLI sessions, access tokens, the
-//! one-time codes of the `tt login` hand-off, and the bookkeeping of sign-in and signature
-//! records. It logs to the event source `identity`.
+//! The identity actor: one per forge (design D3). It keeps accounts and their identities (OpenID
+//! Connect subjects and linked DIDs, design `oidc-accounts` D1), people (the DIDs the forge
+//! watches, their verified PDS, key and account status), browser and CLI sessions, access
+//! tokens, the one-time codes of the `tt login` hand-off, and the bookkeeping of sign-in and
+//! signature records. It logs to the event source `identity`.
 //!
 //! Like the forge actor it always runs in the default pool: placements name only org and
 //! repository targets, so it is never moved.
@@ -9,6 +10,7 @@
 //! Secrets never reach its database or its events: sessions, tokens and CLI codes are stored by
 //! the SHA-256 of their secret, and an action that creates one answers with the secret once.
 
+mod accounts;
 mod auth;
 mod cli;
 mod people;
@@ -25,13 +27,15 @@ use async_trait::async_trait;
 use rivetkit::prelude::*;
 use rivetkit::{CronEveryOptions, Handler, action};
 use tartan_identity_api::{
-    AdminCreateToken, AdminListTokens, AdminRevokeToken, Authenticate, BeginAuth, CompleteAuth,
-    CreateSession, CreateToken, EndSession, GetJetstreamCursor, IssueCliCode, KnowDid, KnownAs,
-    ListSessions, ListTokens, People, PutOutcome, RecordSignature, RedeemCliCode, RefreshIdentity,
-    ReproveSignature, RevokeToken, SWEEP_SCHEDULE, Schedules, SetJetstreamCursor, SignInCapacity,
-    SignatureRecordQuery, SignedIn, SignerStanding, Sweep, TakeOutcome, WatchedDids,
-    WithdrawSignature,
+    Accounts, AdminCreateToken, AdminListTokens, AdminRevokeToken, Authenticate, BeginAuth,
+    CompleteAuth, CreateSession, CreateToken, EndSession, GetJetstreamCursor, IssueCliCode,
+    KnowDid, KnownAs, LinkAtproto, ListSessions, ListTokens, People, PutOutcome, RecordSignature,
+    RedeemCliCode, RefreshIdentity, ReproveSignature, RevokeToken, SWEEP_SCHEDULE, Schedules,
+    SetJetstreamCursor, SignInCapacity, SignInOidc, SignatureRecordQuery, SignerStanding, Sweep,
+    TakeOutcome, UnlinkAtproto, WatchedDids, WithdrawSignature,
 };
+
+use accounts::require_account;
 
 use crate::Envelope;
 use crate::actors::apply_schema;
@@ -48,9 +52,27 @@ const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
 const DAY_MS: i64 = 24 * HOUR_MS;
 
-/// The schema of design D3. `people.last_credential_at` is when the DID last held a live
-/// session or token, so the sweep can tell how long a signed-in DID has had none.
+/// The schema of design D3, with accounts and identities (design `oidc-accounts` D1).
 const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS accounts (
+        id TEXT PRIMARY KEY,
+        name TEXT,
+        created_at INTEGER NOT NULL,
+        last_signed_in_at INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS identities (
+        kind TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        account TEXT NOT NULL,
+        email TEXT,
+        linked_at INTEGER NOT NULL,
+        PRIMARY KEY (kind, provider, subject)
+    );
+    CREATE INDEX IF NOT EXISTS identities_account ON identities (account);
+    CREATE INDEX IF NOT EXISTS identities_email ON identities (provider, email);
+    CREATE UNIQUE INDEX IF NOT EXISTS identities_one_did ON identities (account)
+        WHERE kind = 'atproto';
     CREATE TABLE IF NOT EXISTS people (
         did TEXT PRIMARY KEY,
         handle TEXT,
@@ -61,24 +83,23 @@ const SCHEMA: &str = "
         status_checked_at INTEGER,
         known_as TEXT NOT NULL,
         first_seen_at INTEGER NOT NULL,
-        last_signed_at INTEGER,
-        last_credential_at INTEGER
+        last_signed_at INTEGER
     );
     CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY,
         secret_sha256 BLOB NOT NULL UNIQUE,
-        did TEXT NOT NULL,
+        account TEXT NOT NULL,
         kind TEXT NOT NULL,
         device TEXT,
         created_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL,
         last_used_at INTEGER NOT NULL
     );
-    CREATE INDEX IF NOT EXISTS sessions_did ON sessions (did);
+    CREATE INDEX IF NOT EXISTS sessions_account ON sessions (account);
     CREATE TABLE IF NOT EXISTS tokens (
         id TEXT PRIMARY KEY,
         secret_sha256 BLOB NOT NULL UNIQUE,
-        did TEXT NOT NULL,
+        account TEXT NOT NULL,
         name TEXT NOT NULL,
         scopes TEXT NOT NULL,
         repos TEXT,
@@ -88,7 +109,7 @@ const SCHEMA: &str = "
         revoked_at INTEGER,
         revoked_by TEXT
     );
-    CREATE INDEX IF NOT EXISTS tokens_did ON tokens (did);
+    CREATE INDEX IF NOT EXISTS tokens_account ON tokens (account);
     CREATE TABLE IF NOT EXISTS oauth_requests (
         state TEXT PRIMARY KEY,
         did TEXT NOT NULL,
@@ -112,7 +133,7 @@ const SCHEMA: &str = "
     );
     CREATE TABLE IF NOT EXISTS cli_codes (
         code_sha256 BLOB PRIMARY KEY,
-        did TEXT NOT NULL,
+        account TEXT NOT NULL,
         challenge TEXT NOT NULL,
         device TEXT NOT NULL,
         client_ip TEXT NOT NULL,
@@ -147,7 +168,10 @@ impl Actor for Identity {
     type Input = ();
     type Actions = (
         KnowDid,
-        SignedIn,
+        SignInOidc,
+        LinkAtproto,
+        UnlinkAtproto,
+        Accounts,
         RefreshIdentity,
         People,
         CreateSession,
@@ -208,7 +232,7 @@ impl Actor for Identity {
         people::drop_former_owners(&ctx).await?;
         // Owners are watched from the start; resolving them waits on the network, so it runs in
         // the background and never delays the actor (design D13).
-        let owners = crate::services::services()?.owners.clone();
+        let owners = crate::services::services()?.owner_dids();
         let this = Arc::clone(&self);
         let background = ctx.clone();
         ctx.wait_until(async move {

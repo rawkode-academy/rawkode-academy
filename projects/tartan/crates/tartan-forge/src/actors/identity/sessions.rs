@@ -10,9 +10,9 @@ use tartan_identity_api::{
     EndSession, ListSessions, MAX_DEVICE_CHARS, NewSession, SessionInfo, SessionKind, TokenScope,
 };
 
-use super::people::{is_inactive, mark_credential};
+use super::accounts::credential_facts;
 use super::secrets::{digest_from_hex, random_secret, sha256};
-use super::{DAY_MS, HOUR_MS, Identity, is_display_text, parse_did};
+use super::{DAY_MS, HOUR_MS, Identity, is_display_text, require_account};
 use crate::sql::{
     integer, now_ms, optional_integer, optional_text, param_blob, param_integer,
     param_optional_text, param_text, text,
@@ -58,10 +58,10 @@ fn device_text(kind: SessionKind, device: Option<String>) -> Result<Option<Strin
     }
 }
 
-/// Inserts a session for `did` in `tx` and answers it with its secret.
+/// Inserts a session for `account` in `tx` and answers it with its secret.
 pub(super) async fn insert_session(
     tx: &SqliteTransaction,
-    did: &str,
+    account: &str,
     kind: SessionKind,
     device: Option<String>,
     now: i64,
@@ -74,12 +74,12 @@ pub(super) async fn insert_session(
     let expires_at = now + SESSION_LIFETIME_MS;
     tx.execute(
         "INSERT INTO sessions
-         (id, secret_sha256, did, kind, device, created_at, expires_at, last_used_at)
+         (id, secret_sha256, account, kind, device, created_at, expires_at, last_used_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         Some(vec![
             param_text(id.as_str()),
             param_blob(sha256(&secret)),
-            param_text(did),
+            param_text(account),
             param_text(kind.as_str()),
             param_optional_text(device),
             param_integer(now),
@@ -88,16 +88,15 @@ pub(super) async fn insert_session(
         ]),
     )
     .await?;
-    mark_credential(tx, did, now).await?;
     Ok(NewSession {
         id,
-        did: did.to_owned(),
+        account: account.to_owned(),
         secret,
         expires_at,
     })
 }
 
-/// The live session `id`, as `(did, kind)`.
+/// The live session `id`, as `(account, kind)`.
 pub(super) async fn live_session(
     tx: &SqliteTransaction,
     id: &str,
@@ -105,7 +104,7 @@ pub(super) async fn live_session(
 ) -> Result<Option<(String, SessionKind)>> {
     let result = tx
         .execute(
-            "SELECT did, kind FROM sessions WHERE id = ? AND expires_at > ? AND last_used_at > ?",
+            "SELECT account, kind FROM sessions WHERE id = ? AND expires_at > ? AND last_used_at > ?",
             Some(vec![
                 param_text(id),
                 param_integer(now),
@@ -116,19 +115,19 @@ pub(super) async fn live_session(
     let Some(row) = result.rows.first() else {
         return Ok(None);
     };
-    let did = text(row, 0)?;
-    Ok(kind_from_str(&text(row, 1)?).map(|kind| (did, kind)))
+    let account = text(row, 0)?;
+    Ok(kind_from_str(&text(row, 1)?).map(|kind| (account, kind)))
 }
 
 impl Handler<CreateSession> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: CreateSession) -> Result<NewSession> {
-        parse_did(&action.did)?;
+        require_account(&action.account)?;
         let device = device_text(action.kind, action.device)?;
         let now = now_ms();
         ctx.sql()
             .transaction(
                 move |tx| async move {
-                    insert_session(&tx, &action.did, action.kind, device, now).await
+                    insert_session(&tx, &action.account, action.kind, device, now).await
                 },
                 SqliteTransactionOptions {
                     name: Some("create_session"),
@@ -179,22 +178,18 @@ async fn authenticate_session(
 ) -> Result<Option<Authenticated>> {
     let result = tx
         .execute(
-            "SELECT id, did, kind, expires_at, last_used_at FROM sessions WHERE secret_sha256 = ?",
+            "SELECT id, account, kind, expires_at, last_used_at FROM sessions WHERE secret_sha256 = ?",
             Some(vec![param_blob(digest)]),
         )
         .await?;
     let Some(row) = result.rows.first() else {
         return Ok(None);
     };
-    let (id, did) = (text(row, 0)?, text(row, 1)?);
+    let (id, account) = (text(row, 0)?, text(row, 1)?);
     let kind = kind_from_str(&text(row, 2)?);
     let (expires_at, last_used_at) = (integer(row, 3)?, integer(row, 4)?);
     // A cookie value presented as a bearer secret, or the reverse, is refused.
-    if kind != Some(expected)
-        || expires_at <= now
-        || last_used_at <= now - SESSION_IDLE_MS
-        || is_inactive(tx, &did).await?
-    {
+    if kind != Some(expected) || expires_at <= now || last_used_at <= now - SESSION_IDLE_MS {
         return Ok(None);
     }
     if now - last_used_at >= LAST_USED_EVERY_MS {
@@ -203,10 +198,15 @@ async fn authenticate_session(
             Some(vec![param_integer(now), param_text(id.as_str())]),
         )
         .await?;
-        mark_credential(tx, &did, now).await?;
     }
+    let Some(facts) = credential_facts(tx, &account).await? else {
+        return Ok(None);
+    };
     Ok(Some(Authenticated {
-        did,
+        account,
+        name: facts.name,
+        did: facts.did,
+        references: facts.references,
         credential: Credential::Session { id, kind: expected },
     }))
 }
@@ -218,7 +218,7 @@ async fn authenticate_token(
 ) -> Result<Option<Authenticated>> {
     let result = tx
         .execute(
-            "SELECT id, did, scopes, repos, expires_at, last_used_at, revoked_at FROM tokens
+            "SELECT id, account, scopes, repos, expires_at, last_used_at, revoked_at FROM tokens
              WHERE secret_sha256 = ?",
             Some(vec![param_blob(digest)]),
         )
@@ -226,14 +226,14 @@ async fn authenticate_token(
     let Some(row) = result.rows.first() else {
         return Ok(None);
     };
-    let (id, did) = (text(row, 0)?, text(row, 1)?);
+    let (id, account) = (text(row, 0)?, text(row, 1)?);
     let scopes: Vec<TokenScope> = serde_json::from_str(&text(row, 2)?)?;
     let repos: Option<Vec<String>> = optional_text(row, 3)?
         .map(|repos| serde_json::from_str(&repos))
         .transpose()?;
     let expires_at = integer(row, 4)?;
     let last_used_at = optional_integer(row, 5)?;
-    if optional_integer(row, 6)?.is_some() || expires_at <= now || is_inactive(tx, &did).await? {
+    if optional_integer(row, 6)?.is_some() || expires_at <= now {
         return Ok(None);
     }
     if last_used_at.is_none_or(|used| now - used >= LAST_USED_EVERY_MS) {
@@ -243,8 +243,14 @@ async fn authenticate_token(
         )
         .await?;
     }
+    let Some(facts) = credential_facts(tx, &account).await? else {
+        return Ok(None);
+    };
     Ok(Some(Authenticated {
-        did,
+        account,
+        name: facts.name,
+        did: facts.did,
+        references: facts.references,
         credential: Credential::Token { id, scopes, repos },
     }))
 }
@@ -260,10 +266,10 @@ impl Handler<ListSessions> for Identity {
             .sql()
             .query(
                 "SELECT id, kind, device, created_at, last_used_at, expires_at FROM sessions
-                 WHERE did = ? AND expires_at > ? AND last_used_at > ?
+                 WHERE account = ? AND expires_at > ? AND last_used_at > ?
                  ORDER BY created_at DESC, id DESC",
                 Some(vec![
-                    param_text(action.did.as_str()),
+                    param_text(action.account.as_str()),
                     param_integer(now),
                     param_integer(now - SESSION_IDLE_MS),
                 ]),
@@ -289,31 +295,17 @@ impl Handler<ListSessions> for Identity {
 
 impl Handler<EndSession> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: EndSession) -> Result<bool> {
-        let now = now_ms();
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    let ended = tx
-                        .execute(
-                            "DELETE FROM sessions WHERE id = ? AND did = ?",
-                            Some(vec![
-                                param_text(action.id.as_str()),
-                                param_text(action.did.as_str()),
-                            ]),
-                        )
-                        .await?
-                        .changes
-                        > 0;
-                    if ended {
-                        mark_credential(&tx, &action.did, now).await?;
-                    }
-                    Ok(ended)
-                },
-                SqliteTransactionOptions {
-                    name: Some("end_session"),
-                    timeout: None,
-                },
+        Ok(ctx
+            .sql()
+            .execute(
+                "DELETE FROM sessions WHERE id = ? AND account = ?",
+                Some(vec![
+                    param_text(action.id.as_str()),
+                    param_text(action.account.as_str()),
+                ]),
             )
-            .await
+            .await?
+            .changes
+            > 0)
     }
 }

@@ -14,10 +14,10 @@ use tartan_identity_api::{
     TokenRefusal, TokenRequest, TokenScope,
 };
 
-use super::people::mark_credential;
+use super::accounts::{account_for_owner, credential_facts};
 use super::secrets::{random_secret, sha256};
 use super::sessions::live_session;
-use super::{DAY_MS, Identity, SOURCE, is_display_text, parse_did};
+use super::{DAY_MS, Identity, SOURCE, is_display_text};
 use crate::Slug;
 use crate::event_log::append;
 use crate::services::services;
@@ -106,13 +106,13 @@ fn valid_repo_entry(entry: &str) -> bool {
     org.parse::<Slug>().is_ok() && (repo == "*" || repo.parse::<Slug>().is_ok())
 }
 
-const TOKEN_COLUMNS: &str = "id, did, name, scopes, repos, created_at, expires_at, last_used_at, \
+const TOKEN_COLUMNS: &str = "id, account, name, scopes, repos, created_at, expires_at, last_used_at, \
      revoked_at, revoked_by";
 
 fn token_from_row(row: &[ColumnValue]) -> Result<TokenInfo> {
     Ok(TokenInfo {
         id: text(row, 0)?,
-        did: text(row, 1)?,
+        account: text(row, 1)?,
         name: text(row, 2)?,
         scopes: serde_json::from_str(&text(row, 3)?)?,
         repos: optional_text(row, 4)?
@@ -126,18 +126,18 @@ fn token_from_row(row: &[ColumnValue]) -> Result<TokenInfo> {
     })
 }
 
-/// Creates a token for `did` in `tx`, within the per-DID cap, recording `token.created`
-/// without the secret.
+/// Creates a token for `account` in `tx`, within the per-account cap, recording
+/// `token.created` without the secret.
 async fn insert_token(
     tx: &SqliteTransaction,
-    did: &str,
+    account: &str,
     request: Validated,
     now: i64,
 ) -> Result<Result<NewToken, TokenRefusal>> {
     let live = tx
         .execute(
-            "SELECT COUNT(*) FROM tokens WHERE did = ? AND revoked_at IS NULL AND expires_at > ?",
-            Some(vec![param_text(did), param_integer(now)]),
+            "SELECT COUNT(*) FROM tokens WHERE account = ? AND revoked_at IS NULL AND expires_at > ?",
+            Some(vec![param_text(account), param_integer(now)]),
         )
         .await?;
     let count = live.rows.first().map_or(Ok(0), |row| integer(row, 0))?;
@@ -147,7 +147,7 @@ async fn insert_token(
     let secret = format!("{TOKEN_PREFIX}{}", random_secret()?);
     let token = TokenInfo {
         id: ulid::Ulid::new().to_string(),
-        did: did.to_owned(),
+        account: account.to_owned(),
         name: request.name,
         scopes: request.scopes,
         repos: request.repos,
@@ -158,12 +158,12 @@ async fn insert_token(
         revoked_by: None,
     };
     tx.execute(
-        "INSERT INTO tokens (id, secret_sha256, did, name, scopes, repos, created_at, expires_at)
+        "INSERT INTO tokens (id, secret_sha256, account, name, scopes, repos, created_at, expires_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         Some(vec![
             param_text(token.id.as_str()),
             param_blob(sha256(&secret)),
-            param_text(did),
+            param_text(account),
             param_text(token.name.as_str()),
             param_text(serde_json::to_string(&token.scopes)?),
             param_optional_text(
@@ -178,10 +178,9 @@ async fn insert_token(
         ]),
     )
     .await?;
-    mark_credential(tx, did, now).await?;
     let data = json!({
         "id": token.id,
-        "did": token.did,
+        "account": token.account,
         "name": token.name,
         "scopes": token.scopes,
         "repos": token.repos,
@@ -191,7 +190,7 @@ async fn insert_token(
     Ok(Ok(NewToken { token, secret }))
 }
 
-/// Revokes token `id` in `tx` when `allowed` accepts its DID, recording `token.revoked`.
+/// Revokes token `id` in `tx` when `allowed` accepts its account, recording `token.revoked`.
 /// Revoking a revoked token changes nothing.
 async fn revoke_token(
     tx: &SqliteTransaction,
@@ -202,16 +201,16 @@ async fn revoke_token(
 ) -> Result<Result<bool, TokenRefusal>> {
     let result = tx
         .execute(
-            "SELECT did, revoked_at FROM tokens WHERE id = ?",
+            "SELECT account, revoked_at FROM tokens WHERE id = ?",
             Some(vec![param_text(id)]),
         )
         .await?;
     let Some(row) = result.rows.first() else {
         return Ok(Err(TokenRefusal::NotFound));
     };
-    let did = text(row, 0)?;
+    let account = text(row, 0)?;
     // Someone who may not revoke the token learns nothing about it either.
-    if !allowed(&did) {
+    if !allowed(&account) {
         return Ok(Err(TokenRefusal::NotFound));
     }
     if optional_integer(row, 1)?.is_some() {
@@ -222,34 +221,33 @@ async fn revoke_token(
         Some(vec![param_integer(now), param_text(by), param_text(id)]),
     )
     .await?;
-    mark_credential(tx, &did, now).await?;
     append(
         tx,
         SOURCE,
         "token.revoked",
-        json!({ "id": id, "did": did, "by": by }),
+        json!({ "id": id, "account": account, "by": by }),
     )
     .await?;
     Ok(Ok(true))
 }
 
 impl Identity {
-    async fn list_tokens(ctx: &Ctx<Self>, did: &str) -> Result<Vec<TokenInfo>> {
+    async fn list_tokens(ctx: &Ctx<Self>, account: &str) -> Result<Vec<TokenInfo>> {
         let result = ctx
             .sql()
             .query(
                 &format!(
-                    "SELECT {TOKEN_COLUMNS} FROM tokens WHERE did = ?
+                    "SELECT {TOKEN_COLUMNS} FROM tokens WHERE account = ?
                      ORDER BY created_at DESC, id DESC"
                 ),
-                Some(vec![param_text(did)]),
+                Some(vec![param_text(account)]),
             )
             .await?;
         result.rows.iter().map(|row| token_from_row(row)).collect()
     }
 
-    /// Creates a token for `did`, or for the person of session `session_id` when `did` is
-    /// `None`.
+    /// Creates a token for the account of `owner` (an identity reference, found or created),
+    /// or for the account of session `session_id` when `owner` is `None`.
     async fn create_token(
         &self,
         ctx: &Ctx<Self>,
@@ -266,15 +264,20 @@ impl Identity {
             .sql()
             .transaction(
                 move |tx| async move {
-                    let did = match (owner, session_id) {
-                        (Some(did), _) => did,
+                    let account = match (owner, session_id) {
+                        (Some(owner), _) => {
+                            match account_for_owner(&tx, &owner, true, now).await? {
+                                Some(account) => account,
+                                None => return Ok(Err(TokenRefusal::NotOwner { owner })),
+                            }
+                        }
                         (None, Some(session)) => match live_session(&tx, &session, now).await? {
-                            Some((did, _)) => did,
+                            Some((account, _)) => account,
                             None => return Ok(Err(TokenRefusal::NoSession)),
                         },
                         (None, None) => return Ok(Err(TokenRefusal::NoSession)),
                     };
-                    insert_token(&tx, &did, request, now).await
+                    insert_token(&tx, &account, request, now).await
                 },
                 SqliteTransactionOptions {
                     name: Some("create_token"),
@@ -313,15 +316,36 @@ impl Identity {
     }
 }
 
-/// The operator path's check: `did` must be one of the forge's owners.
-fn require_owner(did: &str) -> Result<Result<(), TokenRefusal>> {
-    if services()?.is_owner(did) {
-        Ok(Ok(()))
-    } else {
+/// The operator path's check: `owner` must be one of the forge's owners, as configured.
+fn require_owner(owner: &str) -> Result<Result<String, TokenRefusal>> {
+    let refused = || {
         Ok(Err(TokenRefusal::NotOwner {
-            did: did.to_owned(),
+            owner: owner.to_owned(),
         }))
+    };
+    let Ok(reference) = owner.parse::<tartan_config::deployment::IdentityRef>() else {
+        return refused();
+    };
+    let canonical = reference.canonical();
+    if services()?.is_owner(&[canonical.as_str()]) {
+        Ok(Ok(canonical))
+    } else {
+        refused()
     }
+}
+
+/// The account the operator path acts on: the one holding `owner`'s identity, if any.
+async fn owner_account(ctx: &Ctx<Identity>, owner: &str) -> Result<Option<String>> {
+    let owner = owner.to_owned();
+    ctx.sql()
+        .transaction(
+            move |tx| async move { account_for_owner(&tx, &owner, false, now_ms()).await },
+            SqliteTransactionOptions {
+                name: Some("owner_account"),
+                timeout: None,
+            },
+        )
+        .await
 }
 
 impl Handler<CreateToken> for Identity {
@@ -337,7 +361,7 @@ impl Handler<CreateToken> for Identity {
 
 impl Handler<ListTokens> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ListTokens) -> Result<Vec<TokenInfo>> {
-        Self::list_tokens(&ctx, &action.did).await
+        Self::list_tokens(&ctx, &action.account).await
     }
 }
 
@@ -348,9 +372,23 @@ impl Handler<RevokeToken> for Identity {
         action: RevokeToken,
     ) -> Result<Result<(), TokenRefusal>> {
         let by = action.by.clone();
-        let by_owner = services()?.is_owner(&by);
-        self.revoke(&ctx, action.id, action.by, move |did| by_owner || did == by)
-            .await
+        let asking = action.by.clone();
+        let facts = ctx
+            .sql()
+            .transaction(
+                move |tx| async move { credential_facts(&tx, &asking).await },
+                SqliteTransactionOptions {
+                    name: Some("revoker"),
+                    timeout: None,
+                },
+            )
+            .await?;
+        let by_owner =
+            facts.is_some_and(|facts| services().is_ok_and(|s| s.is_owner(&facts.references)));
+        self.revoke(&ctx, action.id, action.by, move |account| {
+            by_owner || account == by
+        })
+        .await
     }
 }
 
@@ -360,11 +398,11 @@ impl Handler<AdminCreateToken> for Identity {
         ctx: Ctx<Self>,
         action: AdminCreateToken,
     ) -> Result<Result<NewToken, TokenRefusal>> {
-        parse_did(&action.did)?;
-        if let Err(refusal) = require_owner(&action.did)? {
-            return Ok(Err(refusal));
-        }
-        self.create_token(&ctx, Some(action.did), None, action.request)
+        let owner = match require_owner(&action.owner)? {
+            Ok(owner) => owner,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        self.create_token(&ctx, Some(owner), None, action.request)
             .await
     }
 }
@@ -375,10 +413,14 @@ impl Handler<AdminListTokens> for Identity {
         ctx: Ctx<Self>,
         action: AdminListTokens,
     ) -> Result<Result<Vec<TokenInfo>, TokenRefusal>> {
-        if let Err(refusal) = require_owner(&action.did)? {
-            return Ok(Err(refusal));
+        let owner = match require_owner(&action.owner)? {
+            Ok(owner) => owner,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        match owner_account(&ctx, &owner).await? {
+            Some(account) => Ok(Ok(Self::list_tokens(&ctx, &account).await?)),
+            None => Ok(Ok(Vec::new())),
         }
-        Ok(Ok(Self::list_tokens(&ctx, &action.did).await?))
     }
 }
 
@@ -388,12 +430,15 @@ impl Handler<AdminRevokeToken> for Identity {
         ctx: Ctx<Self>,
         action: AdminRevokeToken,
     ) -> Result<Result<(), TokenRefusal>> {
-        if let Err(refusal) = require_owner(&action.did)? {
-            return Ok(Err(refusal));
-        }
-        let owner = action.did;
-        self.revoke(&ctx, action.id, OPERATOR.to_owned(), move |did| {
-            did == owner
+        let owner = match require_owner(&action.owner)? {
+            Ok(owner) => owner,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let Some(account) = owner_account(&ctx, &owner).await? else {
+            return Ok(Err(TokenRefusal::NotFound));
+        };
+        self.revoke(&ctx, action.id, OPERATOR.to_owned(), move |holder| {
+            holder == account
         })
         .await
     }

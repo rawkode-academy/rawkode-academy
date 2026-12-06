@@ -39,6 +39,7 @@
 pub mod deployment;
 pub mod did;
 mod files;
+pub mod identity_ref;
 pub mod signing;
 
 use std::collections::BTreeMap;

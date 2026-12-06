@@ -5,7 +5,7 @@ use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 
 use tartan_atproto::resolver::VerifyingResolver;
-use tartan_config::deployment::Readers;
+use tartan_config::deployment::{IdentityRef, Readers};
 
 use crate::Extensions;
 use crate::clock::Clock;
@@ -75,9 +75,9 @@ pub struct Services {
     pub extensions: Arc<Extensions>,
     /// The forge's clock: [`SystemClock`](crate::SystemClock) in the `tartan` binary.
     pub clock: Arc<dyn Clock>,
-    /// The deployment configuration's `owners`, as DIDs. Every runner process reads the same
+    /// The deployment configuration's `owners`. Every runner process reads the same
     /// `TARTAN_CONFIG`, so actors in any pool see the same list.
-    pub owners: Vec<String>,
+    pub owners: Vec<IdentityRef>,
     /// The deployment configuration's `readers`.
     pub readers: Readers,
     /// The identity resolver, over the fetch-safe client (design D9).
@@ -116,14 +116,26 @@ impl Default for IdentityLimits {
 }
 
 impl Services {
-    /// Whether `did` is one of the forge's owners.
-    pub fn is_owner(&self, did: &str) -> bool {
-        self.owners.iter().any(|owner| owner == did)
+    /// Whether an account with these canonical references is one of the forge's owners.
+    pub fn is_owner<S: AsRef<str>>(&self, references: &[S]) -> bool {
+        tartan_config::deployment::matches_any(&self.owners, references)
     }
 
-    /// Whether `did` may read: an owner, or a DID the `readers` setting admits.
-    pub fn can_read(&self, did: &str) -> bool {
-        self.is_owner(did) || self.readers.admits(did)
+    /// Whether an account with these canonical references may read: an owner, or one the
+    /// `readers` setting admits.
+    pub fn can_read<S: AsRef<str>>(&self, references: &[S]) -> bool {
+        self.is_owner(references) || self.readers.admits(references)
+    }
+
+    /// The DIDs listed in `owners`, which the identity actor watches.
+    pub fn owner_dids(&self) -> Vec<String> {
+        self.owners
+            .iter()
+            .filter_map(|owner| match owner {
+                IdentityRef::Did(did) => Some(did.as_str().to_owned()),
+                _ => None,
+            })
+            .collect()
     }
 }
 

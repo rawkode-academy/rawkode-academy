@@ -1,5 +1,6 @@
-//! Sign-in bookkeeping (design D1): pending OAuth requests, bound to the browser that started
-//! them, and the details of failed sign-ins, readable once by that browser.
+//! Sign-in bookkeeping (design D1): pending OAuth requests (OpenID Connect sign-ins and ATProto
+//! links), bound to the browser that started them, and the details of failed sign-ins and links,
+//! readable once by that browser.
 //!
 //! Both are secret-bearing bookkeeping: they record no events, expire after 10 minutes and are
 //! deleted by the sweep. A pending request holds jacquard's serialized `AuthRequestData`, whose
@@ -15,9 +16,9 @@ use rivetkit::SqliteTransaction;
 use rivetkit::prelude::*;
 use serde::{Deserialize, Serialize};
 use tartan_identity_api::{
-    BeginAuth, CompleteAuth, MAX_OUTCOMES, MAX_OUTCOMES_PER_ADDRESS, MAX_PENDING_SIGN_INS,
-    MAX_PENDING_SIGN_INS_PER_ADDRESS, PendingSignIn, PutOutcome, SIGN_IN_LIFETIME_MS,
-    SignInCapacity, SignInRefusal, TakeOutcome,
+    AuthPurpose, BeginAuth, CompleteAuth, MAX_OUTCOMES, MAX_OUTCOMES_PER_ADDRESS,
+    MAX_PENDING_SIGN_INS, MAX_PENDING_SIGN_INS_PER_ADDRESS, PendingSignIn, PutOutcome,
+    SIGN_IN_LIFETIME_MS, SignInCapacity, SignInRefusal, TakeOutcome,
 };
 
 use super::Identity;
@@ -29,9 +30,11 @@ const MAX_DETAIL_CHARS: usize = 300;
 /// The longest host kept in an outcome's details, in characters.
 const MAX_HOST_CHARS: usize = 253;
 
-/// What the `auth_request` column holds: jacquard's request and the verified handle typed.
+/// What the `auth_request` column holds: what the request is for, the flow's own request data
+/// and, for a link, the verified handle typed.
 #[derive(Serialize, Deserialize)]
 struct StoredRequest {
+    purpose: AuthPurpose,
     request: String,
     handle: Option<String>,
 }
@@ -101,10 +104,21 @@ impl Handler<BeginAuth> for Identity {
         action: BeginAuth,
     ) -> Result<Result<(), SignInRefusal>> {
         let pending = action.pending;
-        super::parse_did(&pending.did)?;
+        match &pending.purpose {
+            AuthPurpose::LinkAtproto { account } => {
+                super::require_account(account)?;
+                super::parse_did(&pending.did)?;
+            }
+            AuthPurpose::OidcSignIn { provider } => {
+                if !tartan_config::identity_ref::is_provider_id(provider) {
+                    anyhow::bail!("{provider:?} is not a provider id");
+                }
+            }
+        }
         let browser = digest_from_hex(&pending.browser_sha256)
             .ok_or_else(|| anyhow::anyhow!("browser_sha256 is not a SHA-256"))?;
         let stored = serde_json::to_string(&StoredRequest {
+            purpose: pending.purpose,
             request: pending.auth_request,
             handle: pending.handle,
         })?;
@@ -177,6 +191,7 @@ impl Handler<CompleteAuth> for Identity {
                     let stored: StoredRequest = serde_json::from_str(&text(row, 3)?)?;
                     Ok(Some(PendingSignIn {
                         state: action.state,
+                        purpose: stored.purpose,
                         did: text(row, 0)?,
                         handle: stored.handle,
                         issuer: text(row, 1)?,

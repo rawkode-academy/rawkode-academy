@@ -14,7 +14,7 @@ use tartan_atproto::handle::HandleVerdict;
 use tartan_atproto::resolver::VerifyingResolver;
 use tartan_identity_api::{
     INVALID_HANDLE, KnowDid, KnownAs, MAX_SIGNERS, People, Person, RefreshIdentity, Refreshed,
-    SignedIn, Sweep, SweepReport, WatchedDids,
+    Sweep, SweepReport, WatchedDids,
 };
 
 use super::{DAY_MS, HOUR_MS, Identity, SOURCE, parse_did};
@@ -27,8 +27,7 @@ use crate::sql::{
 
 /// A known DID whose status is older than this is refreshed by the sweep.
 const REFRESH_AFTER_MS: i64 = 6 * HOUR_MS;
-/// A DID known only as a signer, or only as signed in, is dropped after this long without a
-/// verified signature, or without a live session or token.
+/// A DID known only as a signer is dropped after this long without a verified signature.
 const DROP_AFTER_MS: i64 = 30 * DAY_MS;
 /// The most DIDs one sweep refreshes; the rest wait for the next run 15 minutes later.
 const REFRESH_BATCH: i64 = 100;
@@ -67,6 +66,7 @@ fn person_from_row(row: &[ColumnValue]) -> Result<Person> {
         first_seen_at: integer(row, 7)?,
         last_signed_at: optional_integer(row, 8)?,
         handle_checked_at: optional_integer(row, 9)?,
+        account: None,
     })
 }
 
@@ -349,15 +349,6 @@ impl Identity {
         for row in &signers.rows {
             dropped.push((text(row, 0)?, KnownAs::Signer));
         }
-        for did in idle_signed_in(&ctx, now).await? {
-            ctx.sql()
-                .execute(
-                    "UPDATE people SET known_as = '[]' WHERE did = ? AND known_as = '[\"signed_in\"]'",
-                    Some(vec![param_text(did.as_str())]),
-                )
-                .await?;
-            dropped.push((did, KnownAs::SignedIn));
-        }
         Ok(SweepReport {
             expired,
             refreshed,
@@ -452,23 +443,13 @@ fn is_status_word(status: &str) -> bool {
 }
 
 /// Deletes expired pending sign-ins, outcome records, CLI codes and sessions, and answers how
-/// many rows went. A session's DID is first marked as holding a live credential until now.
+/// many rows went.
 pub(super) async fn delete_expired(ctx: &Ctx<Identity>) -> Result<u64> {
     let now = now_ms();
     let idle_before = now - super::sessions::SESSION_IDLE_MS;
     ctx.sql()
         .transaction(
             move |tx| async move {
-                tx.execute(
-                    "UPDATE people SET last_credential_at = ? WHERE did IN
-                     (SELECT did FROM sessions WHERE expires_at <= ? OR last_used_at <= ?)",
-                    Some(vec![
-                        param_integer(now),
-                        param_integer(now),
-                        param_integer(idle_before),
-                    ]),
-                )
-                .await?;
                 let mut deleted = tx
                     .execute(
                         "DELETE FROM sessions WHERE expires_at <= ? OR last_used_at <= ?",
@@ -508,7 +489,7 @@ pub(super) async fn drop_former_owners(ctx: &Ctx<Identity>) -> Result<Vec<String
     let mut dropped = Vec::new();
     for row in &tagged.rows {
         let did = text(row, 0)?;
-        if services.is_owner(&did) {
+        if services.owner_dids().contains(&did) {
             continue;
         }
         let known_as: Vec<KnownAs> = decode_known_as(&text(row, 1)?)
@@ -529,59 +510,6 @@ pub(super) async fn drop_former_owners(ctx: &Ctx<Identity>) -> Result<Vec<String
     Ok(dropped)
 }
 
-/// Non-owner DIDs known only as signed in that have had no live session or token for 30 days.
-async fn idle_signed_in(ctx: &Ctx<Identity>, now: i64) -> Result<Vec<String>> {
-    let services = services()?;
-    let candidates = ctx
-        .sql()
-        .query(
-            "SELECT did, COALESCE(last_credential_at, first_seen_at) FROM people
-             WHERE known_as = '[\"signed_in\"]'",
-            None,
-        )
-        .await?;
-    let mut idle = Vec::new();
-    for row in &candidates.rows {
-        let did = text(row, 0)?;
-        if services.is_owner(&did) {
-            continue;
-        }
-        let mut last_live = integer(row, 1)?;
-        let sessions = ctx
-            .sql()
-            .query(
-                "SELECT COUNT(*) FROM sessions WHERE did = ?",
-                Some(vec![param_text(did.as_str())]),
-            )
-            .await?;
-        // Expired sessions were deleted above, so any remaining row is live.
-        if sessions.rows.first().map_or(Ok(0), |row| integer(row, 0))? > 0 {
-            continue;
-        }
-        let tokens = ctx
-            .sql()
-            .query(
-                "SELECT MAX(MIN(expires_at, COALESCE(revoked_at, expires_at))) FROM tokens
-                 WHERE did = ?",
-                Some(vec![param_text(did.as_str())]),
-            )
-            .await?;
-        if let Some(token_live_until) = tokens
-            .rows
-            .first()
-            .map(|row| optional_integer(row, 0))
-            .transpose()?
-            .flatten()
-        {
-            last_live = last_live.max(token_live_until);
-        }
-        if last_live <= now - DROP_AFTER_MS {
-            idle.push(did);
-        }
-    }
-    Ok(idle)
-}
-
 impl Handler<KnowDid> for Identity {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: KnowDid) -> Result<bool> {
         let (known, never_checked) = self.know(&ctx, &action.did, action.because).await?;
@@ -592,49 +520,6 @@ impl Handler<KnowDid> for Identity {
             });
         }
         Ok(known)
-    }
-}
-
-impl Handler<SignedIn> for Identity {
-    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: SignedIn) -> Result<bool> {
-        // A stranger to a private forge leaves no event and is not watched (design D13).
-        if !services()?.can_read(&action.did) {
-            return Ok(false);
-        }
-        self.know(&ctx, &action.did, KnownAs::SignedIn).await?;
-        let now = now_ms();
-        let SignedIn { did, handle } = action;
-        ctx.sql()
-            .transaction(
-                move |tx| async move {
-                    if let Some(handle) = &handle {
-                        tx.execute(
-                            "UPDATE people SET handle = ?, handle_checked_at = ? WHERE did = ?",
-                            Some(vec![
-                                param_text(handle.as_str()),
-                                param_integer(now),
-                                param_text(did.as_str()),
-                            ]),
-                        )
-                        .await?;
-                    }
-                    tx.execute(
-                        "UPDATE people SET last_credential_at = ? WHERE did = ?",
-                        Some(vec![param_integer(now), param_text(did.as_str())]),
-                    )
-                    .await?;
-                    let data = json!({ "did": did, "handle": handle });
-                    append(&tx, SOURCE, "person.signed_in", data).await?;
-                    Ok(())
-                },
-                SqliteTransactionOptions {
-                    name: Some("signed_in"),
-                    timeout: None,
-                },
-            )
-            .await?;
-        self.flush_later(&ctx);
-        Ok(true)
     }
 }
 
@@ -662,13 +547,15 @@ impl Handler<People> for Identity {
                     Some(vec![param_text(did.as_str())]),
                 )
                 .await?;
-            people.push(
-                result
-                    .rows
-                    .first()
-                    .map(|row| person_from_row(row))
-                    .transpose()?,
-            );
+            let mut person = result
+                .rows
+                .first()
+                .map(|row| person_from_row(row))
+                .transpose()?;
+            if let Some(person) = &mut person {
+                person.account = super::accounts::account_of_did(ctx.sql(), &person.did).await?;
+            }
+            people.push(person);
         }
         Ok(people)
     }
@@ -693,30 +580,6 @@ impl Handler<WatchedDids> for Identity {
     }
 }
 
-/// Whether `did`'s stored account status refuses its sessions and tokens.
-pub(super) async fn is_inactive(tx: &SqliteTransaction, did: &str) -> Result<bool> {
-    let result = tx
-        .execute(
-            "SELECT status FROM people WHERE did = ?",
-            Some(vec![param_text(did)]),
-        )
-        .await?;
-    Ok(match result.rows.first() {
-        Some(row) => tartan_identity_api::status_is_inactive(&text(row, 0)?),
-        None => false,
-    })
-}
-
-/// Records that `did` holds a live credential now.
-pub(super) async fn mark_credential(tx: &SqliteTransaction, did: &str, now: i64) -> Result<()> {
-    tx.execute(
-        "UPDATE people SET last_credential_at = ? WHERE did = ?",
-        Some(vec![param_integer(now), param_text(did)]),
-    )
-    .await?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -728,7 +591,7 @@ mod tests {
             "[\"owner\",\"signer\"]"
         );
         assert_eq!(encode_known_as(&[KnownAs::Signer]), "[\"signer\"]");
-        assert_eq!(encode_known_as(&[KnownAs::SignedIn]), "[\"signed_in\"]");
+        assert_eq!(encode_known_as(&[KnownAs::Linked]), "[\"linked\"]");
         assert_eq!(encode_known_as(&[]), "[]");
         assert_eq!(
             decode_known_as("[\"rule_signer\",\"owner\"]"),
