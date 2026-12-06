@@ -11,11 +11,11 @@ use crate::{SqlBackend, SqlRows, SqlValue, check_statement};
 /// Whether a call may change the installation's data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallKind {
-    /// `render` and `provide-context`: SQL may only read, and effects and calls are refused.
+    /// `provide-context`: SQL may only read, and effects and calls are refused.
     ReadOnly,
-    /// A tool the manifest declares `access: "read"`, called for someone who may only read:
-    /// SQL may only read and effects are refused, but it may call other installations' tools,
-    /// which the caller in its environment runs the same way.
+    /// `render`, `badges`, and a tool the manifest declares `access: "read"` called for
+    /// someone who may only read: SQL may only read and effects are refused, but it may call
+    /// other installations' tools, which the caller in its environment runs the same way.
     ReadTool,
     /// Every other export.
     ReadWrite,

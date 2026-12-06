@@ -9,10 +9,13 @@ use rivetkit::prelude::*;
 use rivetkit::{BindParam, ColumnValue, Handler, SqliteDb, action};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tartan_extensions::contributions::{
+    ContextField, RenderTarget, Slot, check_input, match_route,
+};
 use tartan_extensions::{
-    Actor as ExtensionActor, ActorKind, CallEnvironment, CallLimits, CallOutcome, Effect,
-    ExtensionError, InstallMode, SlotContext, SqlBackend, SqlRows, SqlValue, ToolCaller,
-    apply_migrations,
+    Actor as ExtensionActor, ActorKind, CallEnvironment, CallLimits, CallOutcome, Contributes,
+    Effect, EntityRef, ExtensionError, InstallMode, Right, SlotContext, SqlBackend, SqlRows,
+    SqlValue, ToolCaller, apply_migrations,
 };
 use tokio::sync::Mutex;
 
@@ -203,15 +206,50 @@ impl Action for CallTool {
     const NAME: &'static str = "callTool";
 }
 
-/// Renders one of the extension's slots; the extension may only read.
+/// Where a view is shown, as the web gives it: the context a contribution's slot may provide
+/// to `render` and `on-action`. The host keeps only what the slot's catalogue entry provides.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewContext {
+    /// The path below the extension's base page, matched against the page's route.
+    #[serde(default)]
+    pub route: Option<String>,
+    /// The Git ref or JJ change shown.
+    #[serde(default, rename = "ref")]
+    pub git_ref: Option<String>,
+    /// The file shown.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// The entity shown.
+    #[serde(default)]
+    pub entity: Option<ViewEntity>,
+}
+
+/// An entity a view is about: `{kind: issue, id: "12"}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewEntity {
+    /// Its kind.
+    pub kind: String,
+    /// Its id.
+    pub id: String,
+}
+
+/// Renders one of the extension's contributions (a page, or a slot contribution that renders
+/// in place); the extension may only read.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Render {
-    /// The slot contribution's id, such as `issues`.
-    pub slot: String,
+    /// The contribution's id: a page's, or a slot contribution's.
+    pub contribution: String,
     /// Properties for the render.
     pub props: Value,
+    /// Where it is shown.
+    #[serde(default)]
+    pub context: ViewContext,
     /// The principal viewing it.
     pub viewer: Caller,
+    /// The principal's rights (`read`, `write`, `admin`); the contribution's right must be
+    /// among them.
+    #[serde(default)]
+    pub rights: Vec<String>,
 }
 
 impl Action for Render {
@@ -220,21 +258,47 @@ impl Action for Render {
     const NAME: &'static str = "render";
 }
 
-/// Runs one of the extension's UI actions.
+/// Runs one of the extension's declared actions.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Act {
     /// The action.
     pub action: String,
-    /// Its JSON payload.
+    /// Its JSON payload, checked against the action's declared input.
     pub payload: Value,
+    /// The contribution whose view it came from, if any.
+    #[serde(default)]
+    pub contribution: Option<String>,
+    /// Where that view is shown.
+    #[serde(default)]
+    pub context: ViewContext,
     /// The principal acting.
     pub viewer: Caller,
+    /// The principal's rights; the action's right must be among them.
+    #[serde(default)]
+    pub rights: Vec<String>,
 }
 
 impl Action for Act {
     type Output = CallReply;
 
     const NAME: &'static str = "act";
+}
+
+/// The installation's badge values: `badges`, filtered to the keys its slot contributions
+/// declare. `{}` when it declares none, without calling the extension.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Badges {
+    /// The principal viewing them.
+    pub viewer: Caller,
+    /// The principal's rights.
+    #[serde(default)]
+    pub rights: Vec<String>,
+}
+
+impl Action for Badges {
+    type Output = CallReply;
+
+    const NAME: &'static str = "badges";
 }
 
 /// Events for the installation's `on-event`, in order, from one source. Each event reaches
@@ -275,6 +339,7 @@ impl Actor for Extension {
         CallTool,
         Render,
         Act,
+        Badges,
         DeliverEvents,
         Timer,
         ReadEvents,
@@ -567,29 +632,66 @@ impl Handler<Disable> for Extension {
     }
 }
 
-/// A `render` or `on-action` reply whose `tartan-ui@1` nodes the host accepts: a `person` node
-/// must name a valid DID (design D14), else the call fails as `internal`.
-fn checked_ui(reply: CallReply) -> CallReply {
+/// The resolver's mode, for `person` nodes.
+fn resolver_mode() -> tartan_atproto::Mode {
+    services()
+        .map(|services| services.resolver.mode())
+        .unwrap_or_default()
+}
+
+/// A `render` reply whose `tartan-ui@2` document the host accepts (spec:
+/// extension-contributions), else `internal`.
+fn checked_document(reply: CallReply, contributes: &Contributes) -> CallReply {
     let CallReply::Ok(mut value) = reply else {
         return reply;
     };
-    let mode = services()
-        .map(|services| services.resolver.mode())
-        .unwrap_or_default();
-    match crate::ui_check::check_person_nodes(&mut value, mode) {
+    match crate::ui_check::check_document(&mut value, resolver_mode(), contributes) {
         Ok(()) => CallReply::Ok(value),
-        Err(message) => CallReply::Failed {
-            kind: "internal".to_owned(),
-            message: format!("the extension returned an invalid tartan-ui document: {message}"),
-        },
+        Err(message) => refused_ui(message),
     }
+}
+
+/// An `on-action` reply whose action result the host accepts, else `internal`.
+fn checked_action_result(reply: CallReply, contributes: &Contributes) -> CallReply {
+    let CallReply::Ok(mut value) = reply else {
+        return reply;
+    };
+    match crate::ui_check::check_action_result(&mut value, resolver_mode(), contributes) {
+        Ok(()) => CallReply::Ok(value),
+        Err(message) => refused_ui(message),
+    }
+}
+
+fn refused_ui(message: String) -> CallReply {
+    CallReply::Failed {
+        kind: "internal".to_owned(),
+        message: format!("the extension returned invalid tartan-ui: {message}"),
+    }
+}
+
+fn refusal(kind: &str, message: String) -> CallReply {
+    CallReply::Failed {
+        kind: kind.to_owned(),
+        message,
+    }
+}
+
+/// `denied` unless `rights` hold `needed`.
+fn lacks(rights: &[String], needed: Right, what: &str) -> Option<CallReply> {
+    if Right::set(rights).contains(&needed) {
+        return None;
+    }
+    Some(refusal(
+        "denied",
+        format!("{what} needs the {} right", needed.as_str()),
+    ))
 }
 
 impl Handler<CallTool> for Extension {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: CallTool) -> Result<CallReply> {
         let _call = self.calls.lock().await;
         let (spec, loaded) = self.installed(&ctx).await?;
-        let context = slot_context(&spec, None, &action.viewer);
+        let context = slot_context(&spec, &action.viewer);
         let outcome = if action.read_only {
             if !declares_read_tool(&loaded.package.manifest.raw, &action.tool) {
                 return Ok(CallReply::Failed {
@@ -626,17 +728,37 @@ impl Handler<Render> for Extension {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Render) -> Result<CallReply> {
         let _call = self.calls.lock().await;
         let (spec, loaded) = self.installed(&ctx).await?;
-        let context = slot_context(&spec, Some(&action.slot), &action.viewer);
+        let contributes = &loaded.package.manifest.contributes;
+        let Some(target) = contributes.render_target(&action.contribution) else {
+            return Ok(refusal(
+                "not_found",
+                format!(
+                    "{} contributes no page or slot {:?}",
+                    spec.extension_id, action.contribution
+                ),
+            ));
+        };
+        if let Some(denied) = lacks(&action.rights, target.right, &target.contribution) {
+            return Ok(denied);
+        }
+        let context = match view_context(
+            &spec,
+            Some(&target),
+            &action.context,
+            &action.viewer,
+            &action.rights,
+        ) {
+            Ok(context) => context,
+            Err(reply) => return Ok(reply),
+        };
+        let mut env = self.environment(&ctx, &spec, &loaded, &action.viewer);
+        env.caller = self.caller(&ctx, &spec, &loaded, &action.viewer, true);
         let outcome = loaded
             .component
-            .render(
-                self.environment(&ctx, &spec, &loaded, &action.viewer),
-                &action.slot,
-                &context,
-                &action.props.to_string(),
-            )
+            .render(env, &target.renderer, &context, &action.props.to_string())
             .await?;
-        Ok(checked_ui(self.reply(&ctx, &spec, outcome).await?))
+        let reply = self.reply(&ctx, &spec, outcome).await?;
+        Ok(checked_document(reply, contributes))
     }
 }
 
@@ -644,7 +766,50 @@ impl Handler<Act> for Extension {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Act) -> Result<CallReply> {
         let _call = self.calls.lock().await;
         let (spec, loaded) = self.installed(&ctx).await?;
-        let context = slot_context(&spec, None, &action.viewer);
+        let contributes = &loaded.package.manifest.contributes;
+        let Some(declared) = contributes.action(&action.action) else {
+            return Ok(refusal(
+                "not_found",
+                format!(
+                    "{} declares no action {:?}",
+                    spec.extension_id, action.action
+                ),
+            ));
+        };
+        if let Some(denied) = lacks(
+            &action.rights,
+            declared.right,
+            &format!("action {}", declared.id),
+        ) {
+            return Ok(denied);
+        }
+        if let Some(schema) = &declared.input
+            && let Err(problem) = check_input(schema, &action.payload)
+        {
+            return Ok(refusal("invalid", problem));
+        }
+        let target = match &action.contribution {
+            Some(id) => match contributes.render_target(id) {
+                Some(target) => Some(target),
+                None => {
+                    return Ok(refusal(
+                        "not_found",
+                        format!("{} contributes no page or slot {id:?}", spec.extension_id),
+                    ));
+                }
+            },
+            None => None,
+        };
+        let context = match view_context(
+            &spec,
+            target.as_ref(),
+            &action.context,
+            &action.viewer,
+            &action.rights,
+        ) {
+            Ok(context) => context,
+            Err(reply) => return Ok(reply),
+        };
         let outcome = loaded
             .component
             .on_action(
@@ -654,7 +819,53 @@ impl Handler<Act> for Extension {
                 &context,
             )
             .await?;
-        Ok(checked_ui(self.reply(&ctx, &spec, outcome).await?))
+        let reply = self.reply(&ctx, &spec, outcome).await?;
+        Ok(checked_action_result(reply, contributes))
+    }
+}
+
+impl Handler<Badges> for Extension {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Badges) -> Result<CallReply> {
+        let _call = self.calls.lock().await;
+        let (spec, loaded) = self.installed(&ctx).await?;
+        let contributes = &loaded.package.manifest.contributes;
+        if !contributes.has_badges() {
+            return Ok(CallReply::Ok(json!({})));
+        }
+        let context = match view_context(
+            &spec,
+            None,
+            &ViewContext::default(),
+            &action.viewer,
+            &action.rights,
+        ) {
+            Ok(context) => context,
+            Err(reply) => return Ok(reply),
+        };
+        let mut env = self.environment(&ctx, &spec, &loaded, &action.viewer);
+        env.caller = self.caller(&ctx, &spec, &loaded, &action.viewer, true);
+        let outcome = loaded.component.badges(env, &context).await?;
+        Ok(match self.reply(&ctx, &spec, outcome).await? {
+            CallReply::Ok(Value::Object(values)) => {
+                let declared: Vec<&str> = contributes
+                    .slots
+                    .iter()
+                    .filter_map(|s| s.badge.as_deref())
+                    .collect();
+                let kept = values
+                    .into_iter()
+                    .filter(|(key, value)| {
+                        declared.contains(&key.as_str())
+                            && (value.is_number()
+                                || value.is_null()
+                                || value.as_str().is_some_and(|s| s.chars().count() <= 16))
+                    })
+                    .collect();
+                CallReply::Ok(Value::Object(kept))
+            }
+            CallReply::Ok(_) => refusal("internal", "badges returns an object".to_owned()),
+            failed => failed,
+        })
     }
 }
 
@@ -797,18 +1008,113 @@ fn to_extension_event(envelope: &Envelope, spec: &InstallationSpec) -> tartan_ex
 }
 
 /// The context of a call: the installation's repository and the principal calling.
-fn slot_context(spec: &InstallationSpec, slot: Option<&str>, viewer: &Caller) -> SlotContext {
+fn slot_context(spec: &InstallationSpec, viewer: &Caller) -> SlotContext {
     SlotContext {
-        slot: slot.map(str::to_owned),
+        slot: None,
+        contribution: None,
         node: spec.repo_id.clone(),
         repo: Some(spec.repo_id.clone()),
         git_ref: None,
         path: None,
         entity: None,
         viewer: Some(viewer.to_extension()),
+        rights: Vec::new(),
+        route: Vec::new(),
         mode: InstallMode::Enforce,
         extra: None,
     }
+}
+
+/// The context of a `render`, `on-action` or `badges` call for `target` (none: no view), from
+/// what the web says the view shows, keeping only what the target's slot provides: the page
+/// route's parameters, the ref, the path (which must match a `file.renderer` glob) and the
+/// entity (whose kind must be the slot's).
+fn view_context(
+    spec: &InstallationSpec,
+    target: Option<&RenderTarget>,
+    view: &ViewContext,
+    viewer: &Caller,
+    rights: &[String],
+) -> Result<SlotContext, CallReply> {
+    let mut context = slot_context(spec, viewer);
+    context.rights = Right::set(rights)
+        .into_iter()
+        .map(|r| r.as_str().to_owned())
+        .collect();
+    let Some(target) = target else {
+        return Ok(context);
+    };
+    let slot = Slot::parse(&target.slot).map_err(|e| refusal("internal", e))?;
+    context.slot = Some(target.slot.clone());
+    context.contribution = Some(target.contribution.clone());
+    if slot.provides(ContextField::Route) {
+        let pattern = target.route.as_deref().unwrap_or_default();
+        let path = view.route.as_deref().unwrap_or_default().trim_matches('/');
+        context.route = match_route(pattern, path).ok_or_else(|| {
+            refusal(
+                "not_found",
+                format!(
+                    "page {} has no route {path:?} ({pattern:?})",
+                    target.contribution
+                ),
+            )
+        })?;
+    }
+    let required = |value: &Option<String>, what: &str| {
+        value
+            .clone()
+            .filter(|v| !v.is_empty() && v.len() <= 1024)
+            .ok_or_else(|| {
+                refusal(
+                    "invalid",
+                    format!("slot {} needs the view's {what}", slot.spec.name),
+                )
+            })
+    };
+    if slot.provides(ContextField::GitRef) {
+        context.git_ref = Some(required(&view.git_ref, "ref")?);
+    }
+    if slot.provides(ContextField::Path) {
+        let path = required(&view.path, "path")?;
+        if slot.spec.name == "file.renderer"
+            && let Some(pattern) = &slot.parameter
+            && !tartan_extensions::contributions::glob_matches(pattern, &path)
+        {
+            return Err(refusal(
+                "not_found",
+                format!("{} does not render {path:?}", target.contribution),
+            ));
+        }
+        context.path = Some(path);
+    }
+    if slot.provides(ContextField::Entity) {
+        let entity = view.entity.clone().ok_or_else(|| {
+            refusal(
+                "invalid",
+                format!("slot {} needs the view's entity", slot.spec.name),
+            )
+        })?;
+        let kind = match slot.spec.name {
+            "change.panel" => Some("change"),
+            _ => slot.parameter.as_deref(),
+        };
+        if kind.is_some_and(|kind| kind != entity.kind) {
+            return Err(refusal(
+                "invalid",
+                format!(
+                    "slot {} shows {} entities, not {:?}",
+                    target.slot,
+                    kind.unwrap_or_default(),
+                    entity.kind
+                ),
+            ));
+        }
+        context.entity = Some(EntityRef {
+            kind: entity.kind,
+            id: entity.id,
+        });
+    }
+    Ok(context)
 }
 
 fn failed(error: ExtensionError) -> CallReply {
@@ -1024,7 +1330,142 @@ fn from_column(value: ColumnValue) -> SqlValue {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_event_kind;
+    use serde_json::json;
+    use tartan_extensions::Contributes;
+
+    use super::*;
+
+    fn spec() -> InstallationSpec {
+        InstallationSpec {
+            installation_id: "inst".into(),
+            extension_id: "x.example".into(),
+            version: "1.0.0".into(),
+            digest: "d".into(),
+            config: "{}".into(),
+            org_id: "org".into(),
+            repo_id: "repo".into(),
+            path: "acme/web".into(),
+        }
+    }
+
+    fn contributes() -> Contributes {
+        Contributes::parse(Some(&json!({
+            "pages": [{"id": "board", "route": "boards/:board?", "title": "Boards"}],
+            "slots": [
+                {"slot": "repo.tab", "id": "boards", "page": "board"},
+                {"slot": "entity.panel:issue", "id": "issue-board", "render": "issue_panel"},
+                {"slot": "file.renderer:*.md", "id": "md"},
+                {"slot": "settings.repo", "id": "settings", "right": "admin"},
+            ],
+        })))
+        .expect("valid")
+    }
+
+    fn context_for(id: &str, view: ViewContext) -> Result<SlotContext, CallReply> {
+        let target = contributes().render_target(id).expect("a target");
+        let rights = vec!["read".to_owned(), "write".to_owned(), "bogus".to_owned()];
+        view_context(
+            &spec(),
+            Some(&target),
+            &view,
+            &Caller::user("acct_x"),
+            &rights,
+        )
+    }
+
+    fn kind(reply: CallReply) -> String {
+        match reply {
+            CallReply::Failed { kind, .. } => kind,
+            CallReply::Ok(value) => format!("ok {value}"),
+        }
+    }
+
+    #[test]
+    fn a_page_gets_its_slot_contribution_and_route() {
+        let view = ViewContext {
+            route: Some("boards/triage".into()),
+            git_ref: Some("main".into()),
+            ..ViewContext::default()
+        };
+        let context = context_for("boards", view).expect("context");
+        assert_eq!(context.slot.as_deref(), Some("repo.tab"));
+        assert_eq!(context.contribution.as_deref(), Some("board"));
+        assert_eq!(
+            context.route,
+            vec![("board".to_owned(), "triage".to_owned())]
+        );
+        assert_eq!(context.rights, vec!["read".to_owned(), "write".to_owned()]);
+        assert_eq!(context.repo.as_deref(), Some("repo"));
+        assert_eq!(context.git_ref, None, "repo.tab provides no ref");
+        let missing = ViewContext {
+            route: Some("elsewhere".into()),
+            ..ViewContext::default()
+        };
+        assert_eq!(
+            kind(context_for("board", missing).expect_err("no route")),
+            "not_found"
+        );
+    }
+
+    #[test]
+    fn an_entity_panel_gets_its_entity_of_its_kind() {
+        let issue = ViewContext {
+            entity: Some(ViewEntity {
+                kind: "issue".into(),
+                id: "12".into(),
+            }),
+            path: Some("ignored".into()),
+            ..ViewContext::default()
+        };
+        let context = context_for("issue-board", issue).expect("context");
+        assert_eq!(context.slot.as_deref(), Some("entity.panel:issue"));
+        assert_eq!(context.contribution.as_deref(), Some("issue-board"));
+        let entity = context.entity.expect("entity");
+        assert_eq!((entity.kind.as_str(), entity.id.as_str()), ("issue", "12"));
+        assert_eq!(context.path, None);
+        let change = ViewContext {
+            entity: Some(ViewEntity {
+                kind: "change".into(),
+                id: "k".into(),
+            }),
+            ..ViewContext::default()
+        };
+        assert_eq!(
+            kind(context_for("issue-board", change).expect_err("kind")),
+            "invalid"
+        );
+        assert_eq!(
+            kind(context_for("issue-board", ViewContext::default()).expect_err("none")),
+            "invalid"
+        );
+    }
+
+    #[test]
+    fn a_file_renderer_gets_matching_files_only() {
+        let file = |path: &str| ViewContext {
+            git_ref: Some("main".into()),
+            path: Some(path.into()),
+            ..ViewContext::default()
+        };
+        let context = context_for("md", file("docs/guide.md")).expect("context");
+        assert_eq!(context.git_ref.as_deref(), Some("main"));
+        assert_eq!(context.path.as_deref(), Some("docs/guide.md"));
+        assert_eq!(
+            kind(context_for("md", file("src/main.rs")).expect_err("glob")),
+            "not_found"
+        );
+    }
+
+    #[test]
+    fn rights_are_checked_per_contribution() {
+        let rights = vec!["read".to_owned(), "write".to_owned()];
+        let target = contributes().render_target("settings").expect("settings");
+        assert!(lacks(&rights, target.right, "settings").is_some());
+        assert!(lacks(&["admin".to_owned()], target.right, "settings").is_none());
+        let tab = contributes().render_target("boards").expect("tab");
+        assert!(lacks(&rights, tab.right, "boards").is_none());
+        assert!(lacks(&[], tab.right, "boards").is_some());
+    }
 
     #[test]
     fn emitted_event_types() {

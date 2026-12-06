@@ -4,9 +4,14 @@
 //   the publish-time import ⊆ permissions check)
 //   → jco transpile --instantiation sync --no-typescript.
 // WIT has no optional exports: the Rust SDK (`tartan-ext`) supplies defaults.
-// During `render` and `provide-context` the shim runs `sql.exec` read-only and
-// answers every `effects` import with `denied("read-only")`.
-package tartan:ext@0.1.0;
+// During `render`, `badges` and `provide-context` the host runs `sql.exec` read-only and
+// answers every `effects` import with `denied("read-only")`; `render` and `badges` may call
+// other installations' read tools, which run read-only too.
+//
+// 0.2.0: `slot-context` names the catalogue slot and the contribution separately and carries
+// the caller's rights and route parameters; `render` takes the contribution's renderer;
+// `badges` is new. Documents are tartan-ui@2 (sdk/tartan-ui.schema.json).
+package tartan:ext@0.2.0;
 
 interface types {
   // WIT has no recursive types: payloads and UI trees are JSON strings.
@@ -28,18 +33,26 @@ interface types {
   enum install-mode { enforce, shadow }
 
   // Derived server-side and confined to the installation subtree (K12).
-  // `slot` is the catalogue slot (`repo.tab`, …) of the contribution being
-  // rendered or acted on; none for gates and tools.
-  // `extra` carries kernel-derived context without a dedicated field
-  // (`route`, `revision`, `lines`), as a JSON object.
+  // `slot` is the catalogue slot (`repo.tab`, `entity.panel:issue`, …) of the
+  // contribution being rendered or acted on, and `contribution` that
+  // contribution's id from the manifest (`board`, `issue-board`); both are none
+  // for gates, tools, events and timers. The host fills `git-ref`, `path` and
+  // `entity` only where the slot's catalogue entry provides them.
+  // `rights` are the caller's rights (`read`, `write`, `admin`); `route` holds
+  // the page route's parameters (`board` → `triage`), in declaration order.
+  // `extra` carries kernel-derived context without a dedicated field, as a JSON
+  // object.
   record slot-context {
     slot: option<string>,
+    contribution: option<string>,
     node: string,
     repo: option<string>,
     git-ref: option<string>,
     path: option<string>,
     entity: option<entity-ref>,
     viewer: option<actor>,
+    rights: list<string>,
+    route: list<tuple<string, string>>,
     mode: install-mode,
     extra: option<json>,
   }
@@ -175,8 +188,15 @@ world extension {
   export on-timer: func(key: string) -> result<_, error>;
   export gate: func(point: string, input: json, ctx: slot-context) -> result<gate-decision, error>;
   export echo: func(e: event, input: json) -> result<list<string>, error>;
-  // Returns a tartan-ui@1 document.
-  export render: func(slot: string, ctx: slot-context, props: json) -> result<json, error>;
+  // Renders a contribution: `renderer` is the `render` name its manifest entry
+  // declares (its id when it names none). Returns a tartan-ui@2 document.
+  export render: func(renderer: string, ctx: slot-context, props: json) -> result<json, error>;
+  // Counts for tabs and navigation: a JSON object from each `badge` key the
+  // manifest's slots declare to a number, a short string or null. Read-only.
+  export badges: func(ctx: slot-context) -> result<json, error>;
+  // A declared action (`contributes.actions`); `payload` passed its input
+  // check. Returns an action result: {v: 2, toast?, navigate?, render?,
+  // invalidate?: [contribution ids]}.
   export on-action: func(action: string, payload: json, ctx: slot-context) -> result<json, error>;
   export call-tool: func(name: string, args: json, ctx: slot-context) -> result<json, error>;
   export provide-context: func(req: json) -> result<json, error>;

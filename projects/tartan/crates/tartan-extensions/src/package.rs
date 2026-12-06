@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::EXTENSION_API;
+use crate::contributions::Contributes;
 
 /// The parts of an extension's `tartan.json` this host reads. Other fields are kept in
 /// [`Manifest::raw`] for the forge.
@@ -27,6 +28,10 @@ pub struct Manifest {
     /// The events the extension receives through `on-event`.
     #[serde(default)]
     pub subscribe: Vec<Subscription>,
+    /// The pages, slot contributions, actions and commands it contributes, checked against
+    /// the slot catalogue.
+    #[serde(skip)]
+    pub contributes: Contributes,
     /// The whole manifest as published.
     #[serde(skip)]
     pub raw: serde_json::Value,
@@ -178,6 +183,8 @@ impl Manifest {
             .map_err(|error| PackageError::Manifest(error.to_string()))?;
         let mut manifest: Manifest = serde_json::from_value(raw.clone())
             .map_err(|error| PackageError::Manifest(error.to_string()))?;
+        manifest.contributes =
+            Contributes::parse(raw.get("contributes")).map_err(PackageError::Manifest)?;
         manifest.raw = raw;
         if manifest.api != EXTENSION_API {
             return Err(PackageError::Manifest(format!(
@@ -226,7 +233,7 @@ mod tests {
     fn parses_the_fields_the_host_reads() {
         let manifest = Manifest::parse(
             br#"{"schema":1,"id":"issues.tartan.rawkode.academy","name":"Issues","version":"0.4.0",
-                "api":"tartan:ext@0.1.0","runtime":"wasm",
+                "api":"tartan:ext@0.2.0","runtime":"wasm",
                 "storage":{"scope":"repo","migrations":["migrations/0001_init.sql"]},
                 "subscribe":[{"event":"ref.*"}]}"#,
         )
@@ -238,18 +245,35 @@ mod tests {
     }
 
     #[test]
+    fn checks_contributions_when_parsed() {
+        let manifest = |contributes: &str| {
+            format!(
+                r#"{{"id":"a","name":"A","version":"1.0.0","api":"tartan:ext@0.2.0",
+                "storage":{{"scope":"repo"}},"contributes":{contributes}}}"#
+            )
+        };
+        let good = r#"{"pages":[{"id":"home","route":"","title":"Home"}],
+            "slots":[{"slot":"repo.tab","id":"tab","page":"home"}]}"#;
+        let parsed = Manifest::parse(manifest(good).as_bytes()).expect("valid");
+        assert_eq!(parsed.contributes.slots[0].slot, "repo.tab");
+        let bad = r#"{"slots":[{"slot":"repo.nowhere","id":"tab","render":"x"}]}"#;
+        let error = Manifest::parse(manifest(bad).as_bytes()).expect_err("unknown slot");
+        assert!(error.to_string().contains("catalogue"), "{error}");
+    }
+
+    #[test]
     fn refuses_other_apis_and_escaping_paths() {
-        let other = br#"{"id":"a","name":"A","version":"1.0.0","api":"tartan:ext@9",
+        let other = br#"{"id":"a","name":"A","version":"1.0.0","api":"tartan:ext@0.1.0",
             "storage":{"scope":"repo"}}"#;
         assert!(Manifest::parse(other).is_err());
-        let escaping = br#"{"id":"a","name":"A","version":"1.0.0","api":"tartan:ext@0.1.0",
+        let escaping = br#"{"id":"a","name":"A","version":"1.0.0","api":"tartan:ext@0.2.0",
             "storage":{"scope":"repo","migrations":["../x.sql"]}}"#;
         assert!(Manifest::parse(escaping).is_err());
     }
 
     #[test]
     fn every_package_installs_on_repositories() {
-        let org = br#"{"id":"a","name":"A","version":"1.0.0","api":"tartan:ext@0.1.0",
+        let org = br#"{"id":"a","name":"A","version":"1.0.0","api":"tartan:ext@0.2.0",
             "storage":{"scope":"org"}}"#;
         let error = Manifest::parse(org).expect_err("org scope");
         assert!(error.to_string().contains("repo"), "{error}");
@@ -259,7 +283,7 @@ mod tests {
     fn requires_names_other_extensions_once() {
         let manifest = |requires: &str| {
             format!(
-                r#"{{"id":"kanban.tartan.rawkode.academy","name":"K","version":"1.0.0","api":"tartan:ext@0.1.0",
+                r#"{{"id":"kanban.tartan.rawkode.academy","name":"K","version":"1.0.0","api":"tartan:ext@0.2.0",
                 "storage":{{"scope":"repo"}},"requires":{requires}}}"#
             )
         };
@@ -299,7 +323,7 @@ mod tests {
 
     #[test]
     fn reads_a_module_and_refuses_unlisted_or_missing_migrations() {
-        let manifest = r#"{"id":"a","name":"A","version":"1.0.0","api":"tartan:ext@0.1.0",
+        let manifest = r#"{"id":"a","name":"A","version":"1.0.0","api":"tartan:ext@0.2.0",
             "storage":{"scope":"repo","migrations":["migrations/0001.sql","migrations/0002.sql"]}}"#;
         let both = [
             ("migrations/0002.sql", "two"),

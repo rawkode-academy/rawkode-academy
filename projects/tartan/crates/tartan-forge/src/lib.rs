@@ -30,8 +30,8 @@ mod ui_check;
 mod walgit;
 
 pub use crate::actors::extension::{
-    Act, CallReply, CallTool, Caller, CallerKind, DeliverEvents, Disable, Extension,
-    InstallationSpec, Render,
+    Act, Badges, CallReply, CallTool, Caller, CallerKind, DeliverEvents, Disable, Extension,
+    InstallationSpec, Render, ViewContext, ViewEntity,
 };
 pub use crate::actors::forge::{
     Forge, ListPackages, ListRecipients, ListSubscribers, Migrate, MigrationPending,
@@ -66,9 +66,9 @@ pub use crate::git_objects::{
     WALK_LIMIT, Walk,
 };
 pub use crate::outbox::{Flush, FlushTree};
-pub use crate::services::{GitHost, IdentityLimits, Services, git_host_url, install_services};
-pub use crate::slug::{NodePath, NodePathError, PATH_MAX, Slug, SlugError};
-pub use crate::ui_check::check_person_nodes;
+pub use crate::services::{GitHost, IdentityLimits, Services, install_services};
+pub use crate::slug::{Slug, SlugError};
+pub use crate::ui_check::{check_action_result, check_document, check_person_nodes, safe_link};
 pub use crate::walgit::{RefEvent, WalgitClient, verify_signature};
 
 use rivetkit::Registry;

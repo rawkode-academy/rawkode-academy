@@ -1,0 +1,1404 @@
+{
+	"$schema": "https://json-schema.org/draft/2020-12/schema",
+	"$id": "https://tartan.rawkode.academy/schemas/tartan-ui@2.json",
+	"title": "tartan-ui@2",
+	"description": "A document an extension's render returns (and the render of an action result). The host also refuses documents over 500 nodes, 64 KiB or 16 levels deep, intents bound to actions the manifest does not declare, query nodes naming tools that are not the extension's read tools, and person nodes that are not account ids or DIDs. $defs/actionResult is what on-action returns.",
+	"$ref": "#/$defs/document",
+	"$defs": {
+		"tone": {
+			"enum": [
+				"neutral",
+				"info",
+				"success",
+				"warning",
+				"danger",
+				"muted"
+			],
+			"description": "Frozen: the web maps each to its palette."
+		},
+		"href": {
+			"type": "string",
+			"maxLength": 2048,
+			"pattern": "^(https?://[^\\s]+|/([^/\\s\\\\][^\\s\\\\]*)?|[A-Za-z0-9._~-]+([/?#][^\\s\\\\]*)?)$",
+			"description": "An http(s) URL, a forge path (/\u2026), or a path relative to the extension's base page. No other scheme (javascript:, data:) is accepted."
+		},
+		"id": {
+			"type": "string",
+			"pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+		},
+		"fieldName": {
+			"type": "string",
+			"pattern": "^[a-z0-9_]{1,32}$"
+		},
+		"action": {
+			"type": "object",
+			"required": [
+				"id"
+			],
+			"additionalProperties": false,
+			"description": "An intent bound to an action the manifest declares (contributes.actions).",
+			"properties": {
+				"id": {
+					"type": "string",
+					"pattern": "^[a-z0-9._-]{1,64}$"
+				},
+				"payload": {
+					"type": "object"
+				},
+				"confirm": {
+					"type": "string",
+					"maxLength": 200
+				}
+			}
+		},
+		"cell": {
+			"oneOf": [
+				{
+					"type": "string"
+				},
+				{
+					"type": "number"
+				},
+				{
+					"type": "null"
+				},
+				{
+					"$ref": "#/$defs/node"
+				}
+			]
+		},
+		"option": {
+			"type": "object",
+			"required": [
+				"value"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"value": {
+					"type": "string"
+				},
+				"label": {
+					"type": "string"
+				}
+			}
+		},
+		"personRef": {
+			"type": "object",
+			"additionalProperties": false,
+			"minProperties": 1,
+			"maxProperties": 1,
+			"properties": {
+				"account": {
+					"type": "string",
+					"pattern": "^acct_[0-9a-z]{26}$"
+				},
+				"did": {
+					"type": "string",
+					"pattern": "^did:[a-z]+:.+$"
+				}
+			}
+		},
+		"document": {
+			"type": "object",
+			"required": [
+				"v",
+				"root"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"v": {
+					"const": 2
+				},
+				"root": {
+					"$ref": "#/$defs/node"
+				},
+				"refreshOn": {
+					"type": "array",
+					"maxItems": 16,
+					"items": {
+						"type": "string",
+						"pattern": "^[a-z0-9_*-]+(\\.[a-z0-9_*-]+)*$"
+					},
+					"description": "Event types (patterns) after which the web renders the contribution again."
+				}
+			}
+		},
+		"actionResult": {
+			"type": "object",
+			"required": [
+				"v"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"v": {
+					"const": 2
+				},
+				"toast": {
+					"type": "object",
+					"required": [
+						"tone",
+						"text"
+					],
+					"additionalProperties": false,
+					"properties": {
+						"tone": {
+							"$ref": "#/$defs/tone"
+						},
+						"text": {
+							"type": "string",
+							"maxLength": 500
+						}
+					}
+				},
+				"navigate": {
+					"type": "string",
+					"maxLength": 2048,
+					"pattern": "^/([^/\\s\\\\][^\\s\\\\]*)?$",
+					"description": "A forge path; the web goes there."
+				},
+				"render": {
+					"$ref": "#/$defs/document"
+				},
+				"invalidate": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/id"
+					},
+					"description": "Contribution ids (pages and slot contributions) of this extension to render again."
+				}
+			}
+		},
+		"stack": {
+			"type": "object",
+			"required": [
+				"t",
+				"children"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "stack"
+				},
+				"children": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/node"
+					}
+				},
+				"gap": {
+					"enum": [
+						"none",
+						"small",
+						"medium",
+						"large"
+					]
+				}
+			}
+		},
+		"row": {
+			"type": "object",
+			"required": [
+				"t",
+				"children"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "row"
+				},
+				"children": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/node"
+					}
+				},
+				"gap": {
+					"enum": [
+						"none",
+						"small",
+						"medium",
+						"large"
+					]
+				},
+				"align": {
+					"enum": [
+						"start",
+						"center",
+						"end",
+						"between"
+					]
+				}
+			}
+		},
+		"grid": {
+			"type": "object",
+			"required": [
+				"t",
+				"children"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "grid"
+				},
+				"children": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/node"
+					}
+				},
+				"cols": {
+					"type": "integer",
+					"minimum": 1,
+					"maximum": 12
+				}
+			}
+		},
+		"card": {
+			"type": "object",
+			"required": [
+				"t",
+				"children"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "card"
+				},
+				"children": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/node"
+					}
+				},
+				"title": {
+					"type": "string"
+				}
+			}
+		},
+		"section": {
+			"type": "object",
+			"required": [
+				"t",
+				"title",
+				"children"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "section"
+				},
+				"title": {
+					"type": "string"
+				},
+				"children": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/node"
+					}
+				}
+			}
+		},
+		"divider": {
+			"type": "object",
+			"required": [
+				"t"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "divider"
+				}
+			}
+		},
+		"heading": {
+			"type": "object",
+			"required": [
+				"t",
+				"text"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "heading"
+				},
+				"text": {
+					"type": "string"
+				},
+				"level": {
+					"type": "integer",
+					"minimum": 2,
+					"maximum": 4
+				}
+			}
+		},
+		"text": {
+			"type": "object",
+			"required": [
+				"t",
+				"text"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "text"
+				},
+				"text": {
+					"type": "string",
+					"maxLength": 10000
+				},
+				"tone": {
+					"$ref": "#/$defs/tone"
+				},
+				"mono": {
+					"type": "boolean"
+				}
+			}
+		},
+		"label": {
+			"type": "object",
+			"required": [
+				"t",
+				"text"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "label"
+				},
+				"text": {
+					"type": "string"
+				}
+			}
+		},
+		"badge": {
+			"type": "object",
+			"required": [
+				"t",
+				"text"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "badge"
+				},
+				"text": {
+					"type": "string"
+				},
+				"tone": {
+					"$ref": "#/$defs/tone"
+				}
+			}
+		},
+		"empty": {
+			"type": "object",
+			"required": [
+				"t",
+				"text"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "empty"
+				},
+				"text": {
+					"type": "string"
+				},
+				"body": {
+					"type": "string"
+				}
+			}
+		},
+		"markdown": {
+			"type": "object",
+			"required": [
+				"t",
+				"md"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "markdown"
+				},
+				"md": {
+					"type": "string",
+					"maxLength": 60000
+				}
+			},
+			"description": "Markdown; the web renders it without raw HTML."
+		},
+		"code": {
+			"type": "object",
+			"required": [
+				"t",
+				"text"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "code"
+				},
+				"text": {
+					"type": "string"
+				},
+				"lang": {
+					"type": "string"
+				}
+			}
+		},
+		"link": {
+			"type": "object",
+			"required": [
+				"t",
+				"text",
+				"href"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "link"
+				},
+				"text": {
+					"type": "string"
+				},
+				"href": {
+					"$ref": "#/$defs/href"
+				}
+			}
+		},
+		"person": {
+			"allOf": [
+				{
+					"type": "object",
+					"required": [
+						"t"
+					],
+					"additionalProperties": false,
+					"properties": {
+						"t": {
+							"const": "person"
+						},
+						"account": {
+							"type": "string"
+						},
+						"did": {
+							"type": "string"
+						}
+					}
+				},
+				{
+					"oneOf": [
+						{
+							"required": [
+								"account"
+							]
+						},
+						{
+							"required": [
+								"did"
+							]
+						}
+					]
+				}
+			],
+			"description": "A person by forge account id or DID; the host refuses one that is neither."
+		},
+		"stat": {
+			"type": "object",
+			"required": [
+				"t",
+				"label",
+				"value"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "stat"
+				},
+				"label": {
+					"type": "string"
+				},
+				"value": {
+					"type": "number"
+				},
+				"tone": {
+					"$ref": "#/$defs/tone"
+				}
+			}
+		},
+		"kv": {
+			"type": "object",
+			"required": [
+				"t",
+				"items"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "kv"
+				},
+				"items": {
+					"type": "array",
+					"items": {
+						"type": "object",
+						"required": [
+							"k",
+							"v"
+						],
+						"additionalProperties": false,
+						"properties": {
+							"k": {
+								"type": "string"
+							},
+							"v": {
+								"$ref": "#/$defs/cell"
+							}
+						}
+					}
+				}
+			}
+		},
+		"alert": {
+			"type": "object",
+			"required": [
+				"t",
+				"tone",
+				"title"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "alert"
+				},
+				"tone": {
+					"$ref": "#/$defs/tone"
+				},
+				"title": {
+					"type": "string"
+				},
+				"body": {
+					"$ref": "#/$defs/node"
+				}
+			}
+		},
+		"table": {
+			"type": "object",
+			"required": [
+				"t",
+				"columns",
+				"rows"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "table"
+				},
+				"columns": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				},
+				"rows": {
+					"type": "array",
+					"items": {
+						"type": "array",
+						"items": {
+							"$ref": "#/$defs/cell"
+						}
+					}
+				}
+			}
+		},
+		"list": {
+			"type": "object",
+			"required": [
+				"t",
+				"items"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "list"
+				},
+				"items": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/node"
+					}
+				}
+			}
+		},
+		"button": {
+			"type": "object",
+			"required": [
+				"t",
+				"text",
+				"action"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "button"
+				},
+				"text": {
+					"type": "string"
+				},
+				"action": {
+					"$ref": "#/$defs/action"
+				},
+				"tone": {
+					"$ref": "#/$defs/tone"
+				}
+			}
+		},
+		"form": {
+			"type": "object",
+			"required": [
+				"t",
+				"fields",
+				"submit"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "form"
+				},
+				"fields": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/node"
+					}
+				},
+				"submit": {
+					"type": "object",
+					"required": [
+						"text",
+						"action"
+					],
+					"additionalProperties": false,
+					"properties": {
+						"text": {
+							"type": "string"
+						},
+						"action": {
+							"$ref": "#/$defs/action"
+						}
+					}
+				}
+			},
+			"description": "On submit the web posts submit.action with the field values by name, the action's payload merged over them."
+		},
+		"input": {
+			"type": "object",
+			"required": [
+				"t",
+				"name"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "input"
+				},
+				"name": {
+					"$ref": "#/$defs/fieldName"
+				},
+				"label": {
+					"type": "string"
+				},
+				"required": {
+					"type": "boolean"
+				},
+				"value": {
+					"type": "string"
+				},
+				"placeholder": {
+					"type": "string"
+				},
+				"inputType": {
+					"enum": [
+						"text",
+						"number",
+						"date",
+						"url"
+					]
+				}
+			}
+		},
+		"textarea": {
+			"type": "object",
+			"required": [
+				"t",
+				"name"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "textarea"
+				},
+				"name": {
+					"$ref": "#/$defs/fieldName"
+				},
+				"label": {
+					"type": "string"
+				},
+				"required": {
+					"type": "boolean"
+				},
+				"value": {
+					"type": "string"
+				},
+				"placeholder": {
+					"type": "string"
+				}
+			}
+		},
+		"select": {
+			"type": "object",
+			"required": [
+				"t",
+				"name",
+				"options"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "select"
+				},
+				"name": {
+					"$ref": "#/$defs/fieldName"
+				},
+				"label": {
+					"type": "string"
+				},
+				"required": {
+					"type": "boolean"
+				},
+				"multiple": {
+					"type": "boolean"
+				},
+				"value": {
+					"oneOf": [
+						{
+							"type": "string"
+						},
+						{
+							"type": "array",
+							"items": {
+								"type": "string"
+							}
+						}
+					]
+				},
+				"options": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/option"
+					}
+				}
+			},
+			"description": "With multiple, the value is a list of option values."
+		},
+		"checkbox": {
+			"type": "object",
+			"required": [
+				"t",
+				"name"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "checkbox"
+				},
+				"name": {
+					"$ref": "#/$defs/fieldName"
+				},
+				"label": {
+					"type": "string"
+				},
+				"value": {
+					"type": "boolean"
+				}
+			}
+		},
+		"board": {
+			"type": "object",
+			"required": [
+				"t",
+				"columns",
+				"cards"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "board"
+				},
+				"columns": {
+					"type": "array",
+					"minItems": 1,
+					"items": {
+						"type": "object",
+						"required": [
+							"id",
+							"title"
+						],
+						"additionalProperties": false,
+						"properties": {
+							"id": {
+								"type": "string"
+							},
+							"title": {
+								"type": "string"
+							},
+							"tone": {
+								"$ref": "#/$defs/tone"
+							}
+						}
+					}
+				},
+				"lanes": {
+					"type": "array",
+					"items": {
+						"type": "object",
+						"required": [
+							"id",
+							"title"
+						],
+						"additionalProperties": false,
+						"properties": {
+							"id": {
+								"type": "string"
+							},
+							"title": {
+								"type": "string"
+							},
+							"header": {
+								"$ref": "#/$defs/node"
+							}
+						}
+					}
+				},
+				"cards": {
+					"type": "array",
+					"items": {
+						"type": "object",
+						"required": [
+							"id",
+							"column",
+							"title"
+						],
+						"additionalProperties": false,
+						"properties": {
+							"id": {
+								"type": "string"
+							},
+							"column": {
+								"type": "string"
+							},
+							"lane": {
+								"type": "string"
+							},
+							"group": {
+								"type": "string"
+							},
+							"title": {
+								"type": "string"
+							},
+							"href": {
+								"$ref": "#/$defs/href"
+							},
+							"payload": {
+								"type": "object"
+							},
+							"fields": {
+								"type": "array",
+								"items": {
+									"$ref": "#/$defs/cell"
+								}
+							},
+							"badges": {
+								"type": "array",
+								"items": {
+									"type": "object",
+									"required": [
+										"text"
+									],
+									"additionalProperties": false,
+									"properties": {
+										"text": {
+											"type": "string"
+										},
+										"tone": {
+											"$ref": "#/$defs/tone"
+										}
+									}
+								}
+							}
+						}
+					}
+				},
+				"onMove": {
+					"$ref": "#/$defs/action"
+				},
+				"moveLanes": {
+					"type": "boolean"
+				},
+				"emptyText": {
+					"type": "string"
+				}
+			},
+			"description": "Columns \u00d7 lanes of cards; cards of a cell are grouped by group in order. Dropping a card in another column posts onMove with {\u2026onMove.payload, \u2026card.payload, column} (and lane when moveLanes)."
+		},
+		"propertyEditor": {
+			"type": "object",
+			"required": [
+				"t",
+				"defs",
+				"values"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "propertyEditor"
+				},
+				"defs": {
+					"type": "array",
+					"items": {
+						"type": "object",
+						"required": [
+							"name",
+							"kind"
+						],
+						"additionalProperties": false,
+						"properties": {
+							"name": {
+								"type": "string"
+							},
+							"kind": {
+								"enum": [
+									"shorttext",
+									"longtext",
+									"number",
+									"date",
+									"boolean",
+									"select",
+									"multiselect",
+									"person",
+									"url",
+									"money"
+								]
+							},
+							"label": {
+								"type": "string"
+							},
+							"options": {
+								"type": "array",
+								"items": {
+									"type": "string"
+								}
+							},
+							"labels": {
+								"type": "object",
+								"additionalProperties": {
+									"type": "string"
+								}
+							},
+							"min": {
+								"type": "number"
+							},
+							"max": {
+								"type": "number"
+							},
+							"maxLength": {
+								"type": "integer"
+							},
+							"currency": {
+								"type": "string"
+							}
+						}
+					}
+				},
+				"values": {
+					"type": "object"
+				},
+				"onChange": {
+					"$ref": "#/$defs/action"
+				},
+				"readOnly": {
+					"type": "boolean"
+				}
+			},
+			"description": "Typed properties; changing one posts onChange with {\u2026onChange.payload, properties: {<name>: <value>}} (null clears)."
+		},
+		"markdownEditor": {
+			"type": "object",
+			"required": [
+				"t",
+				"name",
+				"value"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "markdownEditor"
+				},
+				"name": {
+					"$ref": "#/$defs/fieldName"
+				},
+				"value": {
+					"type": "string",
+					"maxLength": 60000
+				},
+				"label": {
+					"type": "string"
+				},
+				"placeholder": {
+					"type": "string"
+				},
+				"maxLength": {
+					"type": "integer",
+					"minimum": 1
+				},
+				"onSave": {
+					"$ref": "#/$defs/action"
+				},
+				"readOnly": {
+					"type": "boolean"
+				}
+			},
+			"description": "Markdown shown rendered, with an editor; saving posts onSave with {\u2026onSave.payload, <name>: <text>}."
+		},
+		"diff": {
+			"type": "object",
+			"required": [
+				"t",
+				"ref"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "diff"
+				},
+				"ref": {
+					"type": "string"
+				},
+				"base": {
+					"type": "string"
+				},
+				"path": {
+					"type": "string"
+				},
+				"annotations": {
+					"type": "array",
+					"items": {
+						"type": "object",
+						"required": [
+							"path",
+							"line",
+							"text"
+						],
+						"additionalProperties": false,
+						"properties": {
+							"path": {
+								"type": "string"
+							},
+							"line": {
+								"type": "integer",
+								"minimum": 1
+							},
+							"text": {
+								"type": "string"
+							},
+							"tone": {
+								"$ref": "#/$defs/tone"
+							}
+						}
+					}
+				}
+			},
+			"description": "The web renders the change's diff from Git itself, with the annotations beside their lines."
+		},
+		"query": {
+			"type": "object",
+			"required": [
+				"t",
+				"tool",
+				"items",
+				"columns"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "query"
+				},
+				"tool": {
+					"type": "string",
+					"pattern": "^[a-z0-9_]{1,64}$"
+				},
+				"args": {
+					"type": "object"
+				},
+				"items": {
+					"type": "string",
+					"description": "The field of the tool's result holding the rows."
+				},
+				"columns": {
+					"type": "array",
+					"minItems": 1,
+					"items": {
+						"type": "object",
+						"required": [
+							"key",
+							"title"
+						],
+						"additionalProperties": false,
+						"properties": {
+							"key": {
+								"type": "string"
+							},
+							"title": {
+								"type": "string"
+							},
+							"kind": {
+								"enum": [
+									"text",
+									"number",
+									"date",
+									"person",
+									"link",
+									"badge"
+								]
+							}
+						}
+					}
+				},
+				"rowHref": {
+					"type": "string",
+					"pattern": "^[A-Za-z0-9._~/{}-]{1,256}$",
+					"description": "A relative path template; {key} is replaced by the row's value."
+				},
+				"paginate": {
+					"type": "object",
+					"required": [
+						"param",
+						"next"
+					],
+					"additionalProperties": false,
+					"properties": {
+						"param": {
+							"type": "string"
+						},
+						"next": {
+							"type": "string"
+						}
+					},
+					"description": "The web calls the tool again with args[param] = result[next] until it is null."
+				},
+				"empty": {
+					"type": "string"
+				}
+			},
+			"description": "Rows from a read tool of the same extension, which the web calls (and pages through) itself."
+		},
+		"timeline": {
+			"type": "object",
+			"required": [
+				"t",
+				"items"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "timeline"
+				},
+				"items": {
+					"type": "array",
+					"items": {
+						"type": "object",
+						"required": [
+							"time",
+							"text"
+						],
+						"additionalProperties": false,
+						"properties": {
+							"time": {
+								"type": "integer",
+								"minimum": 0,
+								"description": "Unix milliseconds"
+							},
+							"actor": {
+								"$ref": "#/$defs/personRef"
+							},
+							"text": {
+								"type": "string"
+							},
+							"body": {
+								"$ref": "#/$defs/node"
+							},
+							"tone": {
+								"$ref": "#/$defs/tone"
+							}
+						}
+					}
+				}
+			}
+		},
+		"filterBar": {
+			"type": "object",
+			"required": [
+				"t",
+				"filters"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "filterBar"
+				},
+				"filters": {
+					"type": "array",
+					"items": {
+						"type": "object",
+						"required": [
+							"name",
+							"kind"
+						],
+						"additionalProperties": false,
+						"properties": {
+							"name": {
+								"$ref": "#/$defs/fieldName"
+							},
+							"label": {
+								"type": "string"
+							},
+							"kind": {
+								"enum": [
+									"select",
+									"text",
+									"toggle"
+								]
+							},
+							"options": {
+								"type": "array",
+								"items": {
+									"$ref": "#/$defs/option"
+								}
+							},
+							"value": {
+								"type": [
+									"string",
+									"boolean",
+									"null"
+								]
+							}
+						}
+					}
+				}
+			},
+			"description": "Changing a filter renders the contribution again with props {<name>: <value>} merged."
+		},
+		"node": {
+			"oneOf": [
+				{
+					"$ref": "#/$defs/stack"
+				},
+				{
+					"$ref": "#/$defs/row"
+				},
+				{
+					"$ref": "#/$defs/grid"
+				},
+				{
+					"$ref": "#/$defs/card"
+				},
+				{
+					"$ref": "#/$defs/section"
+				},
+				{
+					"$ref": "#/$defs/divider"
+				},
+				{
+					"$ref": "#/$defs/heading"
+				},
+				{
+					"$ref": "#/$defs/text"
+				},
+				{
+					"$ref": "#/$defs/label"
+				},
+				{
+					"$ref": "#/$defs/badge"
+				},
+				{
+					"$ref": "#/$defs/empty"
+				},
+				{
+					"$ref": "#/$defs/markdown"
+				},
+				{
+					"$ref": "#/$defs/code"
+				},
+				{
+					"$ref": "#/$defs/link"
+				},
+				{
+					"$ref": "#/$defs/person"
+				},
+				{
+					"$ref": "#/$defs/stat"
+				},
+				{
+					"$ref": "#/$defs/kv"
+				},
+				{
+					"$ref": "#/$defs/alert"
+				},
+				{
+					"$ref": "#/$defs/table"
+				},
+				{
+					"$ref": "#/$defs/list"
+				},
+				{
+					"$ref": "#/$defs/button"
+				},
+				{
+					"$ref": "#/$defs/form"
+				},
+				{
+					"$ref": "#/$defs/input"
+				},
+				{
+					"$ref": "#/$defs/textarea"
+				},
+				{
+					"$ref": "#/$defs/select"
+				},
+				{
+					"$ref": "#/$defs/checkbox"
+				},
+				{
+					"$ref": "#/$defs/board"
+				},
+				{
+					"$ref": "#/$defs/propertyEditor"
+				},
+				{
+					"$ref": "#/$defs/markdownEditor"
+				},
+				{
+					"$ref": "#/$defs/diff"
+				},
+				{
+					"$ref": "#/$defs/query"
+				},
+				{
+					"$ref": "#/$defs/timeline"
+				},
+				{
+					"$ref": "#/$defs/filterBar"
+				}
+			],
+			"description": "A tartan-ui@2 node, by its t."
+		}
+	}
+}

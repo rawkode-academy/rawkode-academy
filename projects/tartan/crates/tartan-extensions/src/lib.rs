@@ -1,6 +1,6 @@
 //! Runs Tartan extensions.
 //!
-//! An extension is a WebAssembly component of the `tartan:ext@0.1.0` world (`wit/tartan.wit`),
+//! An extension is a WebAssembly component of the `tartan:ext@0.2.0` world (`wit/tartan.wit`),
 //! packaged with a manifest (`tartan.json`) and SQL migrations. [`ExtensionRuntime`] compiles
 //! components and calls their exports, one fresh instance per call, each with its own fuel,
 //! memory and time limits. The host side of the world is backed by:
@@ -13,8 +13,12 @@
 //!   the manifest's `permissions.calls`;
 //! - an effects buffer: events the call emits and timers it sets are returned with its result,
 //!   so the caller applies them only when the call succeeds.
+//!
+//! [`contributions`] holds the host's slot catalogue and checks the pages, slot contributions,
+//! actions and commands a manifest's `contributes` declares.
 
 mod bindings;
+pub mod contributions;
 mod host_state;
 mod migrations;
 mod package;
@@ -25,6 +29,7 @@ pub use crate::bindings::types::{
     Actor, ActorKind, EntityRef, Error as ExtensionError, Event, GateDecision, InstallMode,
     SlotContext, Verdict,
 };
+pub use crate::contributions::{Contributes, Right, SLOT_CATALOGUE};
 pub use crate::host_state::{CallKind, Effect};
 pub use crate::migrations::apply_migrations;
 pub use crate::package::{
@@ -36,4 +41,4 @@ pub use crate::runtime::{
 pub use crate::sql::{SqlBackend, SqlRows, SqlValue, ToolCaller, check_statement};
 
 /// The extension API this host implements.
-pub const EXTENSION_API: &str = "tartan:ext@0.1.0";
+pub const EXTENSION_API: &str = "tartan:ext@0.2.0";
