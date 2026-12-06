@@ -14,5 +14,10 @@ zones: "rawkode.chat": zone.#CloudflareRegistrar & zone.#NoEmail & {
 		"_xmpp-server._tcp.spaces": {weight: 5, port: 5269, target: "xmpp.waddle.social"}
 	}
 	// Waddle XMPP; DNS only, XMPP cannot go through the Cloudflare proxy.
-	cname: waddle: target: "xmpp.waddle.social"
+	cname: {
+		waddle:                  target: "xmpp.waddle.social"
+		"_acme-challenge":        target: "rawkode.chat.acme.waddle.social"
+		"_acme-challenge.muc":    target: "muc.rawkode.chat.acme.waddle.social"
+		"_acme-challenge.spaces": target: "spaces.rawkode.chat.acme.waddle.social"
+	}
 }
