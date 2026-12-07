@@ -1,0 +1,32 @@
+{
+  "lexicon": 1,
+  "id": "rawkode.academy.kist.revocation",
+  "description": "Kist. Byte fields are unpadded base64url strings; signatures cover a length-prefixed transcript, never the JSON.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "description": "Revokes a device. Public. Record key is the device id.",
+      "key": "any",
+      "record": {
+        "type": "object",
+        "required": [
+          "deviceId",
+          "revokedAt",
+          "sig"
+        ],
+        "properties": {
+          "deviceId": {
+            "type": "string"
+          },
+          "revokedAt": {
+            "type": "integer"
+          },
+          "sig": {
+            "type": "string",
+            "description": "Root key signature. Unpadded base64url."
+          }
+        }
+      }
+    }
+  }
+}
