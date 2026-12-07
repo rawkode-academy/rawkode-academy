@@ -92,10 +92,10 @@ const styles = {
 	day: css({ display: "flex", alignItems: "center", gap: "2", fontSize: "sm", fontWeight: "semibold", color: "fg.muted", mt: "5", mb: "2" }),
 	row: css({
 		display: "grid",
-		gridTemplateColumns: "auto minmax(0, 1fr) auto auto",
+		gridTemplateColumns: { base: "auto minmax(0, 1fr) auto", sm: "auto minmax(0, 1fr) auto auto" },
+		px: { base: "3", sm: "4" },
 		alignItems: "center",
 		gap: "3",
-		px: "4",
 		py: "2.5",
 		"& + &": { borderTopWidth: "1px", borderColor: "border.default" },
 		_hover: { bg: "bg.subtle" },
@@ -107,6 +107,7 @@ const styles = {
 	meta: css({ fontSize: "sm", color: "fg.muted" }),
 	line: css({ display: "flex", alignItems: "center", gap: "2", minW: 0 }),
 	conflicted: css({ display: "inline-flex", alignItems: "center", gap: "1", flexShrink: 0, fontSize: "xs", fontWeight: "medium", color: "danger.fg" }),
+	sha: css({ display: { base: "none", sm: "inline-flex" } }),
 	actions: css({ display: "flex", alignItems: "center", gap: "1" }),
 	more: css({ display: "flex", justifyContent: "center", mt: "4" }),
 };
@@ -144,7 +145,7 @@ const styles = {
 								{{ commit.author }} · {{ relativeTime(Date.parse(commit.commit_date)) }}
 							</span>
 						</div>
-						<Id :value="commit.sha" :chars="8" muted />
+						<span :class="styles.sha"><Id :value="commit.sha" :chars="8" muted /></span>
 						<div :class="styles.actions">
 							<RouterLink :to="path ? browseLink(commit.sha) : treeAt(commit.sha)" :class="button({ variant: 'ghost', size: 'sm' })" title="Browse the files at this change">
 								<Icon name="code" :size="14" label="Browse files" />

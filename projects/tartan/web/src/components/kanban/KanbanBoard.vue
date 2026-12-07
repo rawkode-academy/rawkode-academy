@@ -79,6 +79,9 @@ const styles = {
 	// The board scrolls in both directions inside its own frame, so the column headers can
 	// stick to its top while lanes scroll beneath them.
 	scroller: css({
+		// Positioned, so what it holds out of sight (the screen-reader text) scrolls with it
+		// instead of widening the page.
+		position: "relative",
 		overflow: "auto",
 		maxH: "calc(100dvh - 15rem)",
 		minH: "80",

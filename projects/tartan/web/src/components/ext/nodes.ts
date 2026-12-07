@@ -184,6 +184,7 @@ const styles = {
 	alertTitle: css({ fontWeight: "semibold" }),
 	alertBody: css({ gridColumn: "2", color: "fg.muted" }),
 	tableWrap: css({
+		position: "relative",
 		overflowX: "auto",
 		bg: "bg.surface",
 		borderWidth: "1px",

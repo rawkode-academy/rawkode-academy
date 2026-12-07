@@ -52,11 +52,11 @@ const active = (tab: Contribution) => currentExtension.value === tab.extension;
 
 const tabStyles = tabsRecipe();
 const styles = {
-	head: css({ mb: "6", display: "grid", gap: "3" }),
+	head: css({ mb: "6", display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: "3" }),
 	titleRow: css({ display: "flex", alignItems: "center", gap: "3", flexWrap: "wrap" }),
-	title: css({ fontSize: "3xl", fontWeight: "semibold", letterSpacing: "-0.02em", display: "flex", gap: "1", alignItems: "baseline" }),
+	title: css({ fontSize: { base: "2xl", md: "3xl" }, minW: 0, overflowWrap: "anywhere", fontWeight: "semibold", letterSpacing: "-0.02em", display: "flex", gap: "1", alignItems: "baseline" }),
 	orgPart: css({ color: "fg.muted", fontWeight: "normal", _hover: { color: "accent.fg" } }),
-	clone: css({ display: "flex", alignItems: "center", gap: "1", minW: 0, maxW: "full" }),
+	clone: css({ display: "flex", alignItems: "center", gap: "1", minW: 0, maxW: "full", flex: { base: "1 1 100%", md: "0 1 auto" } }),
 	tabRow: css({ display: "flex", alignItems: "center", gap: "2", boxShadow: "inset 0 -1px 0 token(colors.border.default)" }),
 	tabs: css({ flex: 1, minW: 0, boxShadow: "none !important" }),
 	count: css({
@@ -75,6 +75,7 @@ const styles = {
 	url: css({
 		fontFamily: "mono",
 		fontSize: "sm",
+		minW: 0,
 		color: "fg.muted",
 		bg: "bg.subtle",
 		borderWidth: "1px",

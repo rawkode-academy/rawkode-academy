@@ -107,6 +107,7 @@ const styles = {
 	icon: css({ color: "fg.subtle", gridRow: "span 2" }),
 	title: css({ fontSize: "md", fontWeight: "medium" }),
 	from: css({ fontSize: "xs", color: "fg.subtle" }),
+	label: css({ display: { base: "none", md: "inline" } }),
 	hint: css({ display: { base: "none", md: "inline-flex" }, gap: "0.5" }),
 };
 </script>
@@ -117,11 +118,12 @@ const styles = {
 			type="button"
 			:class="button({ size: 'sm', variant: 'ghost' })"
 			aria-haspopup="menu"
+			aria-label="Commands"
 			:aria-expanded="open"
 			:aria-controls="id"
 			@click.stop="open ? close() : show()"
 		>
-			<Icon name="terminal" :size="14" /> Commands
+			<Icon name="terminal" :size="14" /> <span :class="styles.label">Commands</span>
 			<span :class="styles.hint" aria-hidden="true"><kbd :class="kbd()">Ctrl</kbd><kbd :class="kbd()">K</kbd></span>
 		</button>
 		<div v-if="open" :id="id" :class="styles.menu" role="menu" aria-label="Commands" @keydown="onMenuKey">

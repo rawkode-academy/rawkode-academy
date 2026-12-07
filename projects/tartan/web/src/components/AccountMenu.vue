@@ -25,12 +25,14 @@ const leave = async () => {
 
 const styles = {
 	root: css({ position: "relative", "& > summary": { listStyle: "none" }, "& > summary::-webkit-details-marker": { display: "none" } }),
+	wideOnly: css({ display: { base: "none", md: "inline-flex" } }),
 	summary: css({ display: "inline-flex", alignItems: "center", gap: "1.5", cursor: "pointer" }),
 	panel: css({
 		position: "absolute",
 		right: 0,
 		mt: "2",
 		minW: "64",
+		maxW: "calc(100vw - token(spacing.8))",
 		bg: "bg.surface",
 		borderWidth: "1px",
 		borderColor: "border.default",
@@ -50,8 +52,8 @@ const styles = {
 	<details v-if="signedIn" :class="styles.root" data-account-menu>
 		<summary :class="[button({ variant: 'ghost', size: 'sm' }), styles.summary]" aria-label="Account">
 			<Icon name="user" :size="14" />
-			<span>{{ describeMe(signedIn) }}</span>
-			<span v-if="signedIn.owner" :class="badge({ tone: 'accent' })" data-owner-badge>owner</span>
+			<span :class="styles.wideOnly">{{ describeMe(signedIn) }}</span>
+			<span v-if="signedIn.owner" :class="[badge({ tone: 'accent' }), styles.wideOnly]" data-owner-badge>owner</span>
 		</summary>
 		<div :class="styles.panel">
 			<div :class="styles.row"><strong>{{ describeMe(signedIn) }}</strong></div>

@@ -75,3 +75,34 @@ test("a missing repository says so, with a way back, and no retry", async () => 
 	expect(missing.find("a").attributes("href")).toBe("/acme");
 	expect(wrapper.find("[role=alert]").exists()).toBe(false);
 });
+
+test("the sidebar button collapses the sidebar beside a wide page and remembers it", async () => {
+	const state = sampleState();
+	state.me = sampleOwner();
+	gateway(state);
+	const { wrapper } = await mountAt("/", App);
+	const toggle = wrapper.find("[data-testid=sidebar-toggle]");
+	expect(toggle.attributes("aria-expanded")).toBe("true");
+	await toggle.trigger("click");
+	expect(wrapper.find("#sidebar").attributes("data-collapsed")).toBe("true");
+	expect(toggle.attributes("aria-expanded")).toBe("false");
+	await vi.waitFor(() => expect(localStorage.getItem("tartan.shell.v1")).toBe('{"collapsed":true}'));
+	await toggle.trigger("click");
+	expect(wrapper.find("#sidebar").attributes("data-collapsed")).toBe("false");
+});
+
+test("on a narrow window the sidebar opens as a drawer that closes on navigating", async () => {
+	const matchMedia = vi.spyOn(globalThis, "matchMedia").mockImplementation(
+		(query: string) => ({ matches: false, media: query }) as MediaQueryList,
+	);
+	const state = sampleState();
+	state.me = sampleOwner();
+	gateway(state);
+	const { wrapper, router } = await mountAt("/", App);
+	await wrapper.find("[data-testid=sidebar-toggle]").trigger("click");
+	expect(wrapper.find("#sidebar").attributes("data-open")).toBe("true");
+	expect(wrapper.find("[data-testid=sidebar-scrim]").exists()).toBe(true);
+	await router.push("/-/settings");
+	await vi.waitFor(() => expect(wrapper.find("#sidebar").exists() ? wrapper.find("#sidebar").attributes("data-open") : "false").toBe("false"));
+	matchMedia.mockRestore();
+});

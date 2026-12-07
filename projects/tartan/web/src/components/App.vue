@@ -6,16 +6,18 @@
  * read-only notice under the header, and a participant what they may do. Beside the page, the
  * sidebar shows the tree of groups and repositories, and the breadcrumbs name the page's node
  * by its path. The inbox button shows the unread count, read when the
- * person is known, on each navigation, and every minute.
+ * person is known, on each navigation, and every minute. Every page takes the window's full
+ * width, so the page never moves between tabs; the sidebar collapses beside a wide page and
+ * opens as a drawer over a narrow one.
  */
-import { computed, onBeforeUnmount, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { RouterLink, RouterView, useRoute, useRouter } from "vue-router";
 import { css } from "styled-system/css";
 import { badge, button, card } from "styled-system/recipes";
 import { account, describeMe, isParticipant, isPrivate, isReadOnly, signedIn } from "../lib/account.ts";
 import { PARTICIPANT_MESSAGE, READ_ONLY_MESSAGE } from "../lib/api.ts";
 import { client, loadAccount, signOut } from "../lib/client.ts";
-import { layout } from "../lib/layout.ts";
+import { shell, toggleSidebar } from "../lib/layout.ts";
 import { inbox } from "../lib/notifications.ts";
 import { settings, type ThemePreference } from "../lib/settings.ts";
 import { OPEN_TO_EVERYONE_SIGNED_IN } from "../router.ts";
@@ -45,9 +47,21 @@ const crumbs = computed(() => {
 	if (typeof route.params.repo === "string") return ancestry(joinPath(orgParam(route.params), route.params.repo));
 	return [];
 });
-const wide = computed(() => layout.wide);
 /** The sidebar: everywhere a person who reads the forge browses it. */
 const showTree = computed(() => !showPrivate.value && !open.value && !showError.value && Boolean(signedIn.value));
+const sidebar = ref<HTMLElement | null>(null);
+// The drawer closes on navigating and on Escape, and takes focus when it opens.
+watch(() => route.fullPath, () => (shell.drawer = false));
+watch(
+	() => shell.drawer,
+	(drawer) => drawer && void nextTick(() => sidebar.value?.querySelector<HTMLElement>("input, a, button")?.focus()),
+);
+const onKey = (event: KeyboardEvent) => {
+	if (event.key === "Escape" && shell.drawer) shell.drawer = false;
+};
+onMounted(() => addEventListener("keydown", onKey));
+onBeforeUnmount(() => removeEventListener("keydown", onKey));
+const sidebarLabel = computed(() => (shell.drawer || !shell.collapsed ? "Hide the sidebar" : "Show the sidebar"));
 
 const themes: { value: ThemePreference; icon: IconName; label: string }[] = [
 	{ value: "system", icon: "monitor", label: "System theme" },
@@ -120,11 +134,16 @@ const styles = {
 		alignItems: "center",
 		gap: "1",
 		minW: 0,
+		flexShrink: 1,
+		overflow: "hidden",
 		color: "fg.muted",
+		// On a narrow window only the page's own node is named.
+		"& > [data-crumb]:not(:last-child)": { display: { base: "none", md: "inline-flex" } },
 		"& a": {
 			px: "1.5",
 			py: "1",
 			borderRadius: "md",
+			minW: 0,
 			whiteSpace: "nowrap",
 			overflow: "hidden",
 			textOverflow: "ellipsis",
@@ -132,25 +151,59 @@ const styles = {
 			focusRing: "outside",
 		},
 	}),
+	crumb: css({ display: "inline-flex", alignItems: "center", gap: "1", minW: 0 }),
 	current: css({ color: "fg.default", fontWeight: "medium" }),
 	sep: css({ color: "fg.subtle" }),
 	spacer: css({ flex: 1 }),
-	main: css({ mx: "auto", px: { base: "4", md: "6" }, py: { base: "6", md: "8" }, minW: 0, w: "full" }),
-	shell: css({ display: { base: "block", lg: "grid" }, gridTemplateColumns: "15rem minmax(0, 1fr)" }),
+	main: css({ px: { base: "4", md: "6" }, py: { base: "5", md: "8" }, minW: 0, w: "full" }),
+	shell: css({ display: "grid", gridTemplateColumns: "minmax(0, 1fr)" }),
+	withTree: css({ lg: { gridTemplateColumns: "16rem minmax(0, 1fr)" } }),
 	sidebar: css({
-		display: { base: "none", lg: "block" },
-		position: "sticky",
-		top: "12",
-		alignSelf: "start",
-		maxH: "calc(100vh - token(sizes.12))",
+		// A drawer over a narrow page.
+		position: "fixed",
+		insetBlock: 0,
+		left: 0,
+		zIndex: 40,
+		w: "min(18rem, 85vw)",
+		bg: "bg.surface",
+		boxShadow: "lg",
+		transform: "translateX(-100%)",
+		visibility: "hidden",
+		transitionProperty: "transform, visibility",
+		transitionDuration: "normal",
+		transitionTimingFunction: "default",
 		overflowY: "auto",
+		overscrollBehavior: "contain",
 		px: "3",
-		py: "6",
-		borderRightWidth: "1px",
-		borderColor: "border.default",
+		py: "4",
+		"&[data-open=true]": { transform: "none", visibility: "visible" },
+		// Beside a wide page, unless collapsed.
+		lg: {
+			position: "sticky",
+			top: "12",
+			zIndex: "auto",
+			alignSelf: "start",
+			w: "auto",
+			h: "calc(100dvh - token(sizes.12))",
+			bg: "transparent",
+			boxShadow: "none",
+			transform: "none",
+			visibility: "visible",
+			transition: "none",
+			py: "6",
+			borderRightWidth: "1px",
+			borderColor: "border.default",
+			"&[data-collapsed=true]": { display: "none" },
+		},
 	}),
-	narrow: css({ maxW: "6xl" }),
-	wideMain: css({ maxW: "none" }),
+	scrim: css({
+		position: "fixed",
+		inset: 0,
+		zIndex: 39,
+		bg: "black/40",
+		lg: { display: "none" },
+	}),
+	drawerHead: css({ display: { base: "flex", lg: "none" }, alignItems: "center", justifyContent: "space-between", mb: "3", fontWeight: "semibold" }),
 	inbox: css({ position: "relative" }),
 	unread: css({
 		position: "absolute",
@@ -167,6 +220,7 @@ const styles = {
 		textAlign: "center",
 	}),
 	hideSm: css({ display: { base: "none", sm: "inline" } }),
+	hideMobile: css({ display: { base: "none", md: "inline-flex" } }),
 	notice: css({
 		display: "flex",
 		alignItems: "center",
@@ -190,25 +244,38 @@ const cardStyles = card();
 	<a href="#main" :class="styles.skip">Skip to content</a>
 	<header :class="styles.header">
 		<div :class="styles.bar">
+			<button
+				v-if="showTree"
+				type="button"
+				:class="button({ variant: 'ghost', size: 'sm' })"
+				:aria-label="sidebarLabel"
+				:title="sidebarLabel"
+				:aria-expanded="shell.drawer || !shell.collapsed"
+				aria-controls="sidebar"
+				data-testid="sidebar-toggle"
+				@click="toggleSidebar"
+			>
+				<Icon name="sidebar" />
+			</button>
 			<RouterLink to="/" :class="styles.brand" aria-label="Tartan home">
 				<Logo :size="24" />
 				<span :class="styles.hideSm">Tartan</span>
 			</RouterLink>
 			<nav v-if="crumbs.length" :class="styles.crumbs" aria-label="Breadcrumb" data-testid="breadcrumbs">
-				<template v-for="(crumb, i) in crumbs" :key="crumb.path">
+				<span v-for="(crumb, i) in crumbs" :key="crumb.path" data-crumb :class="styles.crumb">
 					<Icon name="chevron-right" :size="14" :class="styles.sep" />
 					<RouterLink
 						:to="nodeLocation(crumb.path)"
 						:class="i === crumbs.length - 1 && styles.current"
 						:aria-current="i === crumbs.length - 1 && route.name === 'node' ? 'page' : undefined"
 					>{{ crumb.slug }}</RouterLink>
-				</template>
+				</span>
 			</nav>
 			<span :class="styles.spacer" />
 			<RouterLink
 				v-if="settings.sandbox"
 				:to="{ name: 'settings' }"
-				:class="badge({ tone: 'warning' })"
+				:class="[badge({ tone: 'warning' }), styles.hideMobile]"
 				title="Requests are answered by sample data in this browser. Turn it off in Settings."
 			>
 				<Icon name="sandbox" :size="12" /> Sandbox
@@ -251,11 +318,26 @@ const cardStyles = card();
 			<Icon name="lock" :size="14" /> {{ READ_ONLY_MESSAGE }}
 		</div>
 	</header>
-	<div :class="showTree ? styles.shell : undefined">
-	<aside v-if="showTree" :class="styles.sidebar">
+	<div :class="[styles.shell, showTree && !shell.collapsed && styles.withTree]">
+	<div v-if="showTree && shell.drawer" :class="styles.scrim" aria-hidden="true" data-testid="sidebar-scrim" @click="shell.drawer = false" />
+	<aside
+		v-if="showTree"
+		id="sidebar"
+		ref="sidebar"
+		:class="styles.sidebar"
+		:data-open="shell.drawer"
+		:data-collapsed="shell.collapsed"
+		aria-label="Groups and repositories"
+	>
+		<div :class="styles.drawerHead">
+			<span>Groups and repositories</span>
+			<button type="button" :class="button({ variant: 'ghost', size: 'sm' })" aria-label="Close the sidebar" @click="shell.drawer = false">
+				<Icon name="x" />
+			</button>
+		</div>
 		<TreeNav />
 	</aside>
-	<main id="main" tabindex="-1" :class="[styles.main, wide ? styles.wideMain : styles.narrow]">
+	<main id="main" tabindex="-1" :class="styles.main">
 		<section v-if="showPrivate" :class="[cardStyles.root, styles.private]" data-private-forge>
 			<div :class="[cardStyles.body, styles.privateBody]">
 				<Icon name="lock" :size="28" />

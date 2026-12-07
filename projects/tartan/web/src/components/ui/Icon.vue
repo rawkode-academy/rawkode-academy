@@ -28,6 +28,7 @@ export type IconName =
 	| "eye-off"
 	| "terminal"
 	| "move"
+	| "sidebar"
 	| "inbox"
 	| "sandbox"
 	| "user"
@@ -113,6 +114,7 @@ const paths: Record<IconName, string[]> = {
 	"eye-off": ["M3 3l18 18", "M10.6 5.1A10 10 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3 3.9", "M6.6 6.6C3.8 8.4 2 12 2 12s3.5 7 10 7a9.6 9.6 0 0 0 5.4-1.6", "M9.9 9.9a3 3 0 0 0 4.2 4.2"],
 	terminal: ["M4 5h16v14H4z", "M8 10l2.5 2L8 14", "M13 14h3"],
 	move: ["M5 12h14", "M15 8l4 4-4 4"],
+	sidebar: ["M4 4h16v16H4z", "M9.5 4v16"],
 	inbox: ["M3 13l3-8h12l3 8v6H3z", "M3 13h5l1.5 2.5h5L16 13h5"],
 	sandbox: ["M4 20h16", "M6 20l2-8h8l2 8", "M12 12V4", "M12 4l5 3-5 2"],
 	user: ["M12 4a4 4 0 1 0 0 8 4 4 0 0 0 0-8z", "M4 20a8 8 0 0 1 16 0"],
