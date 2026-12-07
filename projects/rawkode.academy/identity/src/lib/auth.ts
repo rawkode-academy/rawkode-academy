@@ -373,6 +373,25 @@ export const createAuth = async (env: AuthEnv) => {
 						skipConsent: true,
 						metadata: null,
 					},
+					{
+						// Tartan, the forge at code.rawkode.academy. Its callback is
+						// <TARTAN_PUBLIC_URL>/-/auth/oidc/callback; the loopback ones are
+						// for a forge run locally (Tartan's scripts/dev.sh uses http://127.0.0.1:4321).
+						clientId: "tartan",
+						name: "Tartan",
+						type: "public",
+						// Workaround for https://github.com/better-auth/better-auth/issues/6651
+						// Better Auth incorrectly requires a secret for ID token signing even for public clients
+						clientSecret: "pkce-public-client-placeholder",
+						redirectUrls: [
+							"https://code.rawkode.academy/-/auth/oidc/callback",
+							"http://localhost:4321/-/auth/oidc/callback",
+							"http://127.0.0.1:4321/-/auth/oidc/callback",
+						],
+						disabled: false,
+						skipConsent: true,
+						metadata: null,
+					},
 				],
 			}),
 			organization({
