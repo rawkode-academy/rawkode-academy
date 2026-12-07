@@ -173,3 +173,21 @@ test("search at a branch names that branch's commit", async () => {
 	expect(calls).toContain(`GET /-/api/tree/acme/api/-/code/search/${middle!.sha}`);
 	await settleUntil(() => !wrapper.find("[aria-busy=true]").exists());
 });
+
+test("Activity lists the repository's events newest first, a page at a time", async () => {
+	const { calls } = gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt("/acme/api/-/activity");
+	await settleUntil(() => wrapper.findAll("[data-testid=activity-row]").length > 0);
+	const rows = wrapper.findAll("[data-testid=activity-row]");
+	// The push record repeats its ref updates, so the feed leaves it out.
+	expect(rows.map((r) => r.attributes("data-type"))).not.toContain("push.accepted");
+	expect(rows[0]!.attributes("data-type")).toBe("ref.signatures.checked");
+	expect(rows[0]!.text()).toContain("Signature check failed on");
+	expect(rows[0]!.text()).toContain("1 commit is not signed");
+	expect(rows[1]!.text()).toContain("pushed to");
+	expect(rows[1]!.text()).toContain("main");
+	expect(rows.at(-1)!.text()).toContain("Repository created");
+	expect(calls).toContain("GET /-/api/tree/acme/api/-/activity");
+	expect(wrapper.find("nav[aria-label=Repository] [aria-current=page]").text()).toContain("Activity");
+});

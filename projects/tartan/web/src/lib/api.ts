@@ -14,6 +14,7 @@
  */
 
 import { isAccountId } from "./account-id.ts";
+import type { ActivityPage } from "./activity.ts";
 import type { Blob, CommitDetail, CommitPage, RefPage, Refs, Resolved, Revisions, SearchResult, TreeListing } from "./code.ts";
 import { encodePath } from "./code.ts";
 import type { ActionBody, Contributions, RenderBody } from "./contributions.ts";
@@ -288,6 +289,13 @@ export const createClient = (options: ClientOptions) => {
 
 	return {
 		code,
+		/** A repository's activity, newest first: a page before the event `before` names. */
+		activity: (
+			org: string,
+			repo: string,
+			options: { before?: number; n?: number } = {},
+			signal?: AbortSignal,
+		) => request<ActivityPage>("GET", `${repoPath(org, repo)}/activity${query(options)}`, undefined, signal),
 		/** Who the caller is; anonymous callers get `{anonymous: true}`, not a 401. */
 		me: (signal?: AbortSignal) => request<Me>("GET", "/-/api/me", undefined, signal),
 		/**

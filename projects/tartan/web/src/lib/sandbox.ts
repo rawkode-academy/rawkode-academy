@@ -8,7 +8,7 @@
  * call needing a right the caller lacks gets 403. People are DIDs shown by handle.
  */
 
-import { answerCode, CodeMissing } from "./sandbox/code.ts";
+import { answerActivity, answerCode, CodeMissing } from "./sandbox/code.ts";
 import {
 	ExtensionFailure,
 	type InstallSpec,
@@ -353,6 +353,7 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 				throw error;
 			}
 		}
+		if (extSeg === "activity" && extension === undefined) return json(200, answerActivity(SAMPLE_ACCOUNTS.alice, url.searchParams));
 		if (extSeg === "signatures") return json(200, repoEntry.branches);
 		if (extSeg === "config" && extension === "status") return json(200, repoEntry.config);
 		if (extSeg === "commits" && extension !== undefined && call === "signature") {

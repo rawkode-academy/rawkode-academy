@@ -18,6 +18,7 @@
 
 pub mod access;
 mod account_routes;
+mod activity_routes;
 mod api_error;
 pub mod auth;
 pub mod cli_auth;

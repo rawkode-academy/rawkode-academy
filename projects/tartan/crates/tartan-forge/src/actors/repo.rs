@@ -22,7 +22,7 @@ use crate::actors::signing::{
     RecheckSignature, RefSignatures, SIGNING_SCHEMA, SignatureQuery, Verify, VerifySchedules,
 };
 use crate::actors::{apply_schema, key_id, table_exists};
-use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, append, read};
+use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, ReadRecentEvents, append, read, read_recent};
 use crate::outbox::{Flush, FlushTree, Outbox, SubscriberSource};
 use crate::services::services;
 use crate::sql::{param_integer, param_text, text};
@@ -179,6 +179,7 @@ crate::actors::action_set!(
         InstallationQuery,
         ListInstallations,
         ReadEvents,
+        ReadRecentEvents,
         Flush,
         FlushTree,
         Verify,
@@ -804,6 +805,16 @@ impl Handler<FlushTree> for Repo {
 impl Handler<ReadEvents> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReadEvents) -> Result<Vec<Envelope>> {
         read(ctx.sql(), &self.source(), action.after, action.limit).await
+    }
+}
+
+impl Handler<ReadRecentEvents> for Repo {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        action: ReadRecentEvents,
+    ) -> Result<Vec<Envelope>> {
+        read_recent(ctx.sql(), &self.source(), action.before, action.limit).await
     }
 }
 

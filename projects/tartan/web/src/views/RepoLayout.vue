@@ -132,6 +132,13 @@ const styles = {
 					<Icon name="history" :size="15" /> Changes
 				</RouterLink>
 				<RouterLink
+					:to="{ name: 'activity', params: { org: props.org, repo: props.repo } }"
+					:class="tabStyles.tab"
+					:aria-current="route.name === 'activity' ? 'page' : undefined"
+				>
+					<Icon name="inbox" :size="15" /> Activity
+				</RouterLink>
+				<RouterLink
 					v-for="tab in tabs"
 					:key="`${tab.extension}/${tab.id}`"
 					:to="tabPath(tab)"

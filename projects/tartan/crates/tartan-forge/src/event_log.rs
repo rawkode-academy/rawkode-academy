@@ -1,6 +1,6 @@
 use anyhow::Result;
 use rivetkit::prelude::*;
-use rivetkit::{SqliteDb, SqliteTransaction};
+use rivetkit::{ColumnValue, SqliteDb, SqliteTransaction};
 use serde::{Deserialize, Serialize};
 
 use crate::Envelope;
@@ -39,6 +39,23 @@ impl Action for ReadEvents {
     const NAME: &'static str = "readEvents";
 }
 
+/// Reads a source's events newest first: those before `before` (all, when `None`), at most
+/// `limit` of them. An activity feed pages back through the log with it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReadRecentEvents {
+    /// The sequence number to read before; `None` reads from the newest.
+    #[serde(default)]
+    pub before: Option<u64>,
+    /// The most events to return; capped at 500.
+    pub limit: u32,
+}
+
+impl Action for ReadRecentEvents {
+    type Output = Vec<Envelope>;
+
+    const NAME: &'static str = "readRecentEvents";
+}
+
 /// Appends an event in `transaction`, so it commits or rolls back with the change it records.
 pub(crate) async fn append(
     transaction: &SqliteTransaction,
@@ -73,6 +90,28 @@ pub(crate) async fn append(
     })
 }
 
+/// The events before `before` (or the newest), newest first.
+pub(crate) async fn read_recent(
+    db: &SqliteDb,
+    source: &str,
+    before: Option<u64>,
+    limit: u32,
+) -> Result<Vec<Envelope>> {
+    let limit = limit.clamp(1, READ_LIMIT);
+    let before = match before {
+        Some(seq) => i64::try_from(seq)?,
+        None => i64::MAX,
+    };
+    let result = db
+        .query(
+            "SELECT seq, id, type, at_ms, data FROM _tartan_events WHERE seq < ?
+             ORDER BY seq DESC LIMIT ?",
+            Some(vec![param_integer(before), param_integer(i64::from(limit))]),
+        )
+        .await?;
+    envelopes(&result.rows, source)
+}
+
 /// The events after `after`, oldest first.
 pub(crate) async fn read(
     db: &SqliteDb,
@@ -90,9 +129,11 @@ pub(crate) async fn read(
             ]),
         )
         .await?;
-    result
-        .rows
-        .iter()
+    envelopes(&result.rows, source)
+}
+
+fn envelopes(rows: &[Vec<ColumnValue>], source: &str) -> Result<Vec<Envelope>> {
+    rows.iter()
         .map(|row| {
             Ok(Envelope {
                 seq: u64::try_from(integer(row, 0)?)?,

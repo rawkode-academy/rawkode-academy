@@ -4,6 +4,7 @@
  * gateway serves `…/code/…` from the Git host's browsing API.
  */
 
+import type { ActivityEvent, ActivityPage } from "../activity.ts";
 import { filePatch, smartCase, type Blob, type Commit, type CommitDetail, type CommitPage, type RefHead, type Resolved, type Revisions, type SearchResult, type TreeEntry, type TreeListing } from "../code.ts";
 
 type Files = Record<string, string>;
@@ -332,3 +333,32 @@ export const SAMPLE_COMMITS = COMMITS.map((c) => c.commit);
 
 /** The earlier revision of the second sample commit's change, for tests. */
 export const SAMPLE_EARLIER_REVISION = secondEarlier.commit;
+
+/**
+ * The sample repository's activity log, oldest first, as the forge records it: the repository
+ * created, then each push's ref updates and signature checks, and a configuration change.
+ */
+export const sampleActivity = (pusher: string): ActivityEvent[] => {
+	const zero = "0".repeat(40);
+	const at = (c: SampleCommit, minutes = 0) => Date.parse(c.commit.commit_date) + minutes * 60_000;
+	const raw: Omit<ActivityEvent, "id" | "seq">[] = [
+		{ type: "repo.ready", at_ms: at(first, -10), data: {} },
+		{ type: "push.accepted", at_ms: at(first), data: { pusher } },
+		{ type: "ref.updated", at_ms: at(first), data: { action: "create", ref_type: "branch", ref_name: "refs/heads/main", old: zero, new: first.commit.sha, pusher } },
+		{ type: "ref.updated", at_ms: at(first), data: { action: "create", ref_type: "tag", ref_name: "refs/tags/v0.1.0", old: zero, new: first.commit.sha, pusher } },
+		{ type: "ref.signatures.checked", at_ms: at(first, 1), data: { ref_name: "refs/heads/main", new: first.commit.sha, compliant: true, covered: true, objects_count: 1 } },
+		{ type: "config.applied", at_ms: at(first, 2), data: { sha: first.commit.sha, changes: [{ extension_id: "issues", change: "installed" }] } },
+		{ type: "ref.updated", at_ms: at(second), data: { action: "create", ref_type: "branch", ref_name: "refs/heads/feature/routes", old: zero, new: second.commit.sha, pusher } },
+		{ type: "ref.updated", at_ms: at(third), data: { action: "update", ref_type: "branch", ref_name: "refs/heads/main", old: second.commit.sha, new: third.commit.sha, pusher } },
+		{ type: "ref.signatures.checked", at_ms: at(third, 1), data: { ref_name: "refs/heads/main", new: third.commit.sha, compliant: false, covered: true, problem: "1 commit is not signed", objects_count: 2 } },
+	];
+	return raw.map((event, i) => ({ ...event, id: `sample-${i + 1}`, seq: i + 1 }));
+};
+
+/** `GET <repo>/-/activity` over [`sampleActivity`]. */
+export const answerActivity = (pusher: string, query: URLSearchParams): ActivityPage => {
+	const before = Number(query.get("before") ?? Number.POSITIVE_INFINITY);
+	const n = Math.min(Math.max(Number(query.get("n") ?? 30), 1), 100);
+	const older = sampleActivity(pusher).filter((e) => e.seq < before).reverse();
+	return { events: older.slice(0, n), more: older.length > n };
+};

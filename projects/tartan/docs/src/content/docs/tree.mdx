@@ -41,6 +41,8 @@ A repository's resources follow its path after `/-/`, which no path contains bec
 | `GET …/-/signatures[?ref=<ref>]` | the branch heads' results, or one ref's |
 | `GET …/-/proofs/<sha256>` | a proof bundle |
 | `GET …/-/config/status` | the applied configuration and what a pending one waits on |
+| `GET …/-/activity[?before=<seq>&n=<count>]` | its event log, newest first, `{ events, more }` (see [Events](/events/#activity)) |
+| `GET …/-/code/<rest>` | its files, history and diffs, read from the Git host: `refs`, `tree/…`, `blob/…`, `commits`, `commit/<rev>`, and from the forge `revisions/<change id>` and `search/<sha>?q=` |
 
 ## Clone URLs
 

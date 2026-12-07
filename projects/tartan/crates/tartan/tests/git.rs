@@ -596,6 +596,46 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         ]
     );
 
+    // The repository's activity: its event log, newest first, a page at a time.
+    let activity = |query: String| {
+        let http = http.clone();
+        let base = base.clone();
+        async move {
+            let response = http
+                .get(format!(
+                    "{base}/-/api/tree/acme/platform/api/-/activity{query}"
+                ))
+                .bearer_auth(token())
+                .send()
+                .await
+                .expect("gateway answers");
+            assert_eq!(response.status().as_u16(), 200);
+            response.json::<Value>().await.expect("json")
+        }
+    };
+    let page = activity("?n=2".to_owned()).await;
+    let events = page["events"].as_array().expect("events");
+    assert_eq!(events.len(), 2, "{page}");
+    assert_eq!(page["more"], true, "{page}");
+    let newest = events[0]["seq"].as_u64().expect("seq");
+    assert!(newest > events[1]["seq"].as_u64().expect("seq"), "{page}");
+    let all = activity(format!("?before={}&n=100", newest + 1)).await;
+    let recorded: Vec<&Value> = all["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|e| e["type"] == "ref.updated")
+        .collect();
+    assert!(
+        recorded.iter().any(|e| e["data"]["ref_name"] == "refs/heads/topic"
+            && e["data"]["action"] == "delete"),
+        "{all}"
+    );
+    assert!(
+        recorded.iter().any(|e| e["data"]["new"] == second.as_str()),
+        "{all}"
+    );
+
     // The forge reads files at a commit through walgit, at the repository's location there.
     let (git_owner, git_name) = location.split_once('/').expect("owner/name");
     let walgit_client = WalgitClient::new(

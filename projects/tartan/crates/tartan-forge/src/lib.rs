@@ -59,7 +59,7 @@ pub use crate::clients::{
 };
 pub use crate::clock::{Clock, SystemClock, real_time_ms};
 pub use crate::envelope::Envelope;
-pub use crate::event_log::ReadEvents;
+pub use crate::event_log::{ReadEvents, ReadRecentEvents};
 pub use crate::event_pattern::{EventPattern, EventPatternError};
 pub use crate::extensions::{Extensions, Loaded, RegisterError, register_package};
 pub use crate::git_objects::{
