@@ -7,15 +7,15 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use kist_core::cert::VerifiedAccount;
-use kist_core::engine::{Engine, ItemInput};
-use kist_core::item::ItemType;
-use kist_core::keys::LocalIdentity;
-use kist_core::membership::Role;
-use kist_core::ports::memory::{MemoryNetwork, MemoryTrust};
-use kist_core::ports::{ItemMark, SpacePolicy, SystemClock, VaultSnapshot, VaultTransport as _};
-use kist_core::records::RawRecord;
-use kist_core::view::{self, ViewContext};
+use dern_core::cert::VerifiedAccount;
+use dern_core::engine::{Engine, ItemInput};
+use dern_core::item::ItemType;
+use dern_core::keys::LocalIdentity;
+use dern_core::membership::Role;
+use dern_core::ports::memory::{MemoryNetwork, MemoryTrust};
+use dern_core::ports::{ItemMark, SpacePolicy, SystemClock, VaultSnapshot, VaultTransport as _};
+use dern_core::records::RawRecord;
+use dern_core::view::{self, ViewContext};
 use libfuzzer_sys::fuzz_target;
 
 struct Fixture {

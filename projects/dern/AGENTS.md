@@ -1,10 +1,10 @@
 # AGENTS.md
 
-Guidance for coding agents working on Kist. Read [README.md](README.md) for
+Guidance for coding agents working on Dern. Read [README.md](README.md) for
 the design, the trust model and the CLI; this file covers how to work in the
 repo.
 
-## What Kist is
+## What Dern is
 
 A prototype, post-quantum, end-to-end encrypted password and secrets manager
 that uses atproto spaces for identity, sharing and sync. Item types and
@@ -19,13 +19,13 @@ is sans-IO and the other crates are adapters for its ports.
 
 | Path | What it holds |
 | --- | --- |
-| `crates/kist-core` | Domain model, crypto, records, state machines (`pairing`, `rotation`, `device`), ports (`ports.rs`, in-memory adapters in `ports/memory.rs`), the `Engine` and `view::build`. No IO. Scenario tests in `src/engine/tests.rs`, property tests in `tests/properties.rs`. |
-| `crates/kist-atproto` | PDS sessions, DID resolution, spaces transport (`Directory`, `Publisher`, `VaultTransport`). `tests/devnet.rs` runs only with `KIST_DEVNET`. |
-| `crates/kist-store` | Passphrase-protected keyring and the Turso `TrustStore`. |
-| `crates/kist-p2p` | iroh `PairingChannel` and pairing drivers. |
-| `crates/kist-cue` | CUE `Evaluator`, core types, the pull/push working copy. |
-| `crates/kist-cli` | The `kist` binary (package name `kist`); one module per command group in `src/commands/`. |
-| `lexicons/` | atproto lexicons for `rawkode.academy.kist.*` records. Keep in sync with `kist-core` record types. |
+| `crates/dern-core` | Domain model, crypto, records, state machines (`pairing`, `rotation`, `device`), ports (`ports.rs`, in-memory adapters in `ports/memory.rs`), the `Engine` and `view::build`. No IO. Scenario tests in `src/engine/tests.rs`, property tests in `tests/properties.rs`. |
+| `crates/dern-atproto` | PDS sessions, DID resolution, spaces transport (`Directory`, `Publisher`, `VaultTransport`). `tests/devnet.rs` runs only with `DERN_DEVNET`. |
+| `crates/dern-store` | Passphrase-protected keyring and the Turso `TrustStore`. |
+| `crates/dern-p2p` | iroh `PairingChannel` and pairing drivers. |
+| `crates/dern-cue` | CUE `Evaluator`, core types, the pull/push working copy. |
+| `crates/dern-cli` | The `dern` binary (package name `dern`); one module per command group in `src/commands/`. |
+| `lexicons/` | atproto lexicons for `rawkode.academy.dern.*` records. Keep in sync with `dern-core` record types. |
 | `specs/` | Quint models of membership, pairing and rollback, each with an attacker. |
 | `fuzz/` | `cargo-fuzz` targets: `parsers`, `pairing`, `bundle`, `view`. |
 | `devnet/` | Local PLC plus two PDSes with spaces (`@atproto/dev-env`, Node 24+). |
@@ -57,8 +57,8 @@ Devnet integration and the end-to-end CLI walkthrough:
 
 ```sh
 (cd devnet && npm install && npm start) &      # writes devnet/devnet.json
-KIST_DEVNET=$PWD/devnet/devnet.json cargo test -p kist-atproto --test devnet -- --nocapture
-cargo build -p kist && scripts/e2e.sh devnet/devnet.json
+DERN_DEVNET=$PWD/devnet/devnet.json cargo test -p dern-atproto --test devnet -- --nocapture
+cargo build -p dern && scripts/e2e.sh devnet/devnet.json
 ```
 
 `e2e.sh` needs `jq` and a fresh devnet (CI restarts it between the two runs).
@@ -69,7 +69,7 @@ cargo build -p kist && scripts/e2e.sh devnet/devnet.json
   `missing_docs` and `unsafe_code = "forbid"`, all warnings denied in CI.
   Every public item needs a doc comment. Don't add `#[allow]` without a
   comment saying why.
-- Keep `kist-core` sans-IO. Network, disk and time go behind a trait in
+- Keep `dern-core` sans-IO. Network, disk and time go behind a trait in
   `ports.rs`, with an in-memory implementation for tests.
 - Multi-step protocols are pure `StateMachine`s that return effects for a
   driver to run. Test them without IO.
@@ -86,7 +86,7 @@ cargo build -p kist && scripts/e2e.sh devnet/devnet.json
 ## Commits
 
 - Conventional Commits. Types in use: `feat`, `fix`, `test`, `ci`, `docs`,
-  `chore`. The scope is the crate without its `kist-` prefix (`core`, `cli`,
+  `chore`. The scope is the crate without its `dern-` prefix (`core`, `cli`,
   `atproto`, `store`, `p2p`, `cue`). Mark breaking changes with `!`.
 - Subject in the imperative, lower case, no trailing full stop. Bodies, when
   needed, explain what changed and why, in prose or short bullets.

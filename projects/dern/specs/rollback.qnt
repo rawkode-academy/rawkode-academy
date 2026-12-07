@@ -1,6 +1,6 @@
 // -*- mode: Bluespec; -*-
 /**
- * Freshness of item versions against a malicious host (`kist_core::view`).
+ * Freshness of item versions against a malicious host (`dern_core::view`).
  *
  * Writers append versions of one item; concurrent writers can produce two
  * different records with the same version; rotation re-encrypts into a new

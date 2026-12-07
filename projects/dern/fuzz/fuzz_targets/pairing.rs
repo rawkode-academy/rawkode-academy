@@ -3,14 +3,14 @@
 //! certifies a device the user did not approve.
 #![no_main]
 
-use kist_core::cert;
-use kist_core::fsm::StateMachine as _;
-use kist_core::keys::{AccountKeys, DeviceKeys, DeviceKind};
-use kist_core::pairing::{
+use dern_core::cert;
+use dern_core::fsm::StateMachine as _;
+use dern_core::keys::{AccountKeys, DeviceKeys, DeviceKind};
+use dern_core::pairing::{
     Joiner, JoinerContext, JoinerEffect, JoinerEvent, PairingMessage, PairingSecret, Sponsor,
     SponsorContext, SponsorEffect, SponsorEvent,
 };
-use kist_core::records::RootRecord;
+use dern_core::records::RootRecord;
 use libfuzzer_sys::fuzz_target;
 
 // Key generation is slow; reuse keys and vary only the pairing secret.

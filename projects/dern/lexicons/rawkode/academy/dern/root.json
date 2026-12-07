@@ -1,0 +1,39 @@
+{
+  "lexicon": 1,
+  "id": "rawkode.academy.dern.root",
+  "description": "Dern. Byte fields are unpadded base64url strings; signatures cover a length-prefixed transcript, never the JSON.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "description": "An account's Dern root key (ML-DSA-65) and account key (X-Wing). Public.",
+      "key": "literal:self",
+      "record": {
+        "type": "object",
+        "required": [
+          "rootKey",
+          "accountKey",
+          "createdAt",
+          "sig"
+        ],
+        "properties": {
+          "rootKey": {
+            "type": "string",
+            "description": "ML-DSA-65 public key. Unpadded base64url."
+          },
+          "accountKey": {
+            "type": "string",
+            "description": "X-Wing public key that receives a copy of every vault key. Unpadded base64url."
+          },
+          "createdAt": {
+            "type": "integer",
+            "description": "Unix seconds."
+          },
+          "sig": {
+            "type": "string",
+            "description": "ML-DSA-65 signature by the root key over the record's transcript. Unpadded base64url."
+          }
+        }
+      }
+    }
+  }
+}

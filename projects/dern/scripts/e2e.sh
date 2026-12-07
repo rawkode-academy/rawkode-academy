@@ -4,18 +4,18 @@
 set -euo pipefail
 
 DEVNET=${1:?devnet.json}
-KIST=${KIST_BIN:-$PWD/target/debug/kist}
+DERN=${DERN_BIN:-$PWD/target/debug/dern}
 WORK=$(mktemp -d)
-export KIST_PASSPHRASE="correct horse battery staple"
-KIST_PLC=$(jq -r .plc "$DEVNET")
-export KIST_PLC
+export DERN_PASSPHRASE="correct horse battery staple"
+DERN_PLC=$(jq -r .plc "$DEVNET")
+export DERN_PLC
 
 acct() { jq -r ".accounts.$1.$2" "$DEVNET"; }
-as() { # as <home> <account> kist args...
+as() { # as <home> <account> dern args...
   local home=$1 who=$2
   shift 2
-  KIST_HOME="$WORK/$home" KIST_PDS=$(acct "$who" pds) KIST_HANDLE=$(acct "$who" handle) \
-    KIST_APP_PASSWORD=$(acct "$who" password) "$KIST" "$@"
+  DERN_HOME="$WORK/$home" DERN_PDS=$(acct "$who" pds) DERN_HANDLE=$(acct "$who" handle) \
+    DERN_APP_PASSWORD=$(acct "$who" password) "$DERN" "$@"
 }
 step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 fail() {
@@ -26,7 +26,7 @@ fail() {
 step "alice: init with a few core types and a working copy"
 as alice-laptop alice init --device-name laptop --dir "$WORK/alice-config" \
   --core-types Login,Secret,Env,Database | tee "$WORK/init.txt"
-KIT=$(grep -o 'KIST-[0-9a-f-]*' "$WORK/init.txt")
+KIT=$(grep -o 'DERN-[0-9a-f-]*' "$WORK/init.txt")
 ls "$WORK/alice-config/personal"
 
 step "alice: typed items, validated by CUE"
@@ -77,10 +77,10 @@ as alice-laptop alice item set "$TEAM" db -t '#Database' \
 as alice-laptop alice item set "$TEAM" stripe -f value=sk-live-123
 as alice-laptop alice push
 as alice-laptop alice run --vault api-prod -- sh -c 'echo "run sees DATABASE_URL=$DATABASE_URL"'
-if as alice-laptop alice run --vault api-prod -- sh -c '[ -n "${KIST_PASSPHRASE:-}" ]'; then
+if as alice-laptop alice run --vault api-prod -- sh -c '[ -n "${DERN_PASSPHRASE:-}" ]'; then
   fail "the passphrase leaked into the child"
 fi
-echo "KIST_* variables are not passed on"
+echo "DERN_* variables are not passed on"
 
 step "bob: init on another PDS; alice confirms his fingerprint and shares"
 as bob-laptop bob init --device-name laptop --dir "$WORK/bob-config" > /dev/null
@@ -106,41 +106,41 @@ step "alice: pair a second device over iroh (needs the kit and the code)"
 as alice-phone alice device join --name phone --local > "$WORK/join.txt" 2>&1 &
 JOIN_PID=$!
 for _ in $(seq 1 50); do
-  grep -q kistpair: "$WORK/join.txt" && break
+  grep -q dernpair: "$WORK/join.txt" && break
   sleep 0.2
 done
-TICKET=$(grep -o 'kistpair:[A-Za-z0-9_-]*' "$WORK/join.txt")
-if KIST_RECOVERY_KIT="KIST-$(printf '0%.0s' $(seq 1 64))" \
+TICKET=$(grep -o 'dernpair:[A-Za-z0-9_-]*' "$WORK/join.txt")
+if DERN_RECOVERY_KIT="DERN-$(printf '0%.0s' $(seq 1 64))" \
   as alice-laptop alice device add - --local <<<"$TICKET" 2>/dev/null; then
   fail "a wrong kit was accepted"
 fi
 {
   echo "$TICKET"
   echo y
-} | KIST_RECOVERY_KIT="$KIT" as alice-laptop alice device add - --local
+} | DERN_RECOVERY_KIT="$KIT" as alice-laptop alice device add - --local
 wait $JOIN_PID
-grep -v kistpair "$WORK/join.txt"
+grep -v dernpair "$WORK/join.txt"
 as alice-phone alice item get Personal db --field url
 as alice-laptop alice device list
 PHONE=$(as alice-laptop alice device list | grep phone | cut -d' ' -f1)
 
 step "machine: keygen, bundle, run, replay"
-MACHINE=$("$KIST" machine keygen --out "$WORK/machine.key")
+MACHINE=$("$DERN" machine keygen --out "$WORK/machine.key")
 [ "$(stat -c %a "$WORK/machine.key")" = 600 ] || fail "machine key is not 0600"
 as alice-laptop alice machine bundle api-prod --to "$MACHINE" --out "$WORK/old.json" --ttl 10m
 sleep 1
 as alice-laptop alice machine bundle api-prod --to "$MACHINE" --out "$WORK/new.json"
 ANCHOR=$(as alice-laptop alice anchor)
-"$KIST" machine run --key "$WORK/machine.key" --bundle "$WORK/new.json" --trust "$ANCHOR" \
+"$DERN" machine run --key "$WORK/machine.key" --bundle "$WORK/new.json" --trust "$ANCHOR" \
   -- sh -c 'echo "machine sees API_KEY=$API_KEY"'
-if "$KIST" machine run --key "$WORK/machine.key" --bundle "$WORK/old.json" --trust "$ANCHOR" \
+if "$DERN" machine run --key "$WORK/machine.key" --bundle "$WORK/old.json" --trust "$ANCHOR" \
   -- true 2>/dev/null; then
   fail "an older bundle was replayed"
 fi
 echo "older bundle refused"
 
 step "alice: revoke the phone (needs the kit)"
-KIST_RECOVERY_KIT="$KIT" as alice-laptop alice device revoke "$PHONE"
+DERN_RECOVERY_KIT="$KIT" as alice-laptop alice device revoke "$PHONE"
 if as alice-phone alice item get Personal db 2>/dev/null; then fail "revoked phone still reads"; fi
 echo "phone is locked out"
 
@@ -151,7 +151,7 @@ if as bob-laptop bob item list "$TEAM" 2>/dev/null; then fail "bob still has acc
 echo "bob is locked out"
 
 step "alice: recover on a new device from the kit"
-KIST_RECOVERY_KIT="$KIT" as alice-new alice recover --device-name rebuilt --dir "$WORK/alice-new-config"
+DERN_RECOVERY_KIT="$KIT" as alice-new alice recover --device-name rebuilt --dir "$WORK/alice-new-config"
 as alice-new alice item get Personal passport --field country
 ls "$WORK/alice-new-config"
 

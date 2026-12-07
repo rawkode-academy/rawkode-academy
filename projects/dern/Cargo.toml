@@ -7,14 +7,14 @@ version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 rust-version = "1.91"
-repository = "https://github.com/rawkode/kist"
+repository = "https://github.com/rawkode/dern"
 
 [workspace.dependencies]
-kist-core = { path = "crates/kist-core" }
-kist-atproto = { path = "crates/kist-atproto" }
-kist-store = { path = "crates/kist-store" }
-kist-p2p = { path = "crates/kist-p2p" }
-kist-cue = { path = "crates/kist-cue" }
+dern-core = { path = "crates/dern-core" }
+dern-atproto = { path = "crates/dern-atproto" }
+dern-store = { path = "crates/dern-store" }
+dern-p2p = { path = "crates/dern-p2p" }
+dern-cue = { path = "crates/dern-cue" }
 
 anyhow = "1"
 argon2 = "0.5"

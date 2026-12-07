@@ -1,6 +1,6 @@
-# Kist
+# Dern
 
-Kist (Scots for a chest you keep valuables in) is a prototype password and
+Dern (Scots for secret or hidden) is a prototype password and
 secrets manager. It is end-to-end encrypted with post-quantum cryptography and
 uses [atproto spaces](https://atproto.com/guides/spaces) for identity, sharing
 and sync.
@@ -12,24 +12,24 @@ It covers both halves of the brief:
   and a recovery kit.
 - **Team (Infisical-style):** shared vaults with roles and time-limited
   grants, sharing a single item, key rotation when someone is removed or
-  demoted, `kist run` to inject environment variables, and sealed bundles for
+  demoted, `dern run` to inject environment variables, and sealed bundles for
   machines.
 
 Item types and environments are defined in [CUE](https://cuelang.org),
 evaluated in-process by [cuengine](https://crates.io/crates/cuengine). Each
 vault's config is a CUE module kept in the vault, encrypted like everything
-else, and edited in a local working copy with `kist pull` and `kist push`.
+else, and edited in a local working copy with `dern pull` and `dern push`.
 
 > **Status:** prototype. The cryptography has not been reviewed. Spaces itself
 > entered public beta on 1 December 2026. Do not store real secrets in it yet.
 
 ## Cryptography
 
-Kist uses no classical signatures, and only hybrid key exchange.
+Dern uses no classical signatures, and only hybrid key exchange.
 
 | Purpose | Primitive |
 | --- | --- |
-| Signatures (root, devices, every record) | ML-DSA-65 (FIPS 204), context `kist/v1` |
+| Signatures (root, devices, every record) | ML-DSA-65 (FIPS 204), context `dern/v1` |
 | Key encapsulation (envelopes, pairing, bundles) | X-Wing: ML-KEM-768 + X25519 (draft-06), then HKDF-SHA256 and ChaCha20-Poly1305 |
 | Item and vault-name encryption | XChaCha20-Poly1305 with 256-bit keys derived by HKDF-SHA256 |
 | Local keyring | Argon2id (64 MiB, t=3), then XChaCha20-Poly1305 |
@@ -38,36 +38,36 @@ Kist uses no classical signatures, and only hybrid key exchange.
 
 atproto's own authentication is classical: session JWTs, P-256 space
 credentials and repo commit signatures. So are iroh's Ed25519 endpoint
-identities and TLS. Kist does not rely on any of them for confidentiality or
+identities and TLS. Dern does not rely on any of them for confidentiality or
 integrity. Everything that reaches a PDS or an iroh stream is already sealed
 and signed with the keys above. A quantum attacker who breaks the transport
 learns metadata, not secrets.
 
 ## Architecture
 
-The design is hexagonal. `kist-core` is sans-IO: pure domain logic, state
+The design is hexagonal. `dern-core` is sans-IO: pure domain logic, state
 machines, and ports (traits). The other crates are adapters.
 
 ```text
-                ┌──────────────────────────── kist (CLI) ───────────────────────────┐
+                ┌──────────────────────────── dern (CLI) ───────────────────────────┐
                 │  clap commands → Engine<AtprotoNetwork, TursoTrustStore, Clock>   │
                 └──────┬──────────────────────┬───────────────────────┬─────────────┘
                        │                      │                       │
           ┌────────────▼─────────┐  ┌─────────▼──────────┐  ┌─────────▼──────────┐
-          │     kist-atproto     │  │     kist-store     │  │      kist-p2p      │
+          │     dern-atproto     │  │     dern-store     │  │      dern-p2p      │
           │ Directory, Publisher,│  │ TrustStore (Turso),│  │ PairingChannel     │
           │ VaultTransport (PDS, │  │ Keyring +          │  │ (iroh / memory),   │
           │ spaces, credentials) │  │ KeyProtector       │  │ pairing drivers    │
           └────────────┬─────────┘  └─────────┬──────────┘  └─────────┬──────────┘
                        └──────────────────────┼───────────────────────┘
                                    ┌──────────▼───────────┐
-                                   │      kist-core       │
+                                   │      dern-core       │
                                    │ ports · engine · FSMs│
                                    │ crypto · records     │
                                    └──────────────────────┘
 ```
 
-`kist-cue` sits beside them: the CUE `Evaluator` and the config working copy.
+`dern-cue` sits beside them: the CUE `Evaluator` and the config working copy.
 
 ### Traits (ports)
 
@@ -105,7 +105,7 @@ membership entry activate the epoch.
 
 ### Recovery kit and account keys
 
-`kist init` prints a recovery kit: 256 random bits as `KIST-xxxx-…`. The
+`dern init` prints a recovery kit: 256 random bits as `DERN-xxxx-…`. The
 account's root key (which certifies and revokes devices) and account key
 (which receives a copy of every vault key) are derived from it with
 HKDF-SHA256. No device stores them, and pairing never sends them.
@@ -113,18 +113,18 @@ HKDF-SHA256. No device stores them, and pairing never sends them.
 So a stolen laptop holds only its own device keys. Once revoked, it cannot
 certify a new device, revoke yours, or read any epoch after the rotation. The
 kit is needed for exactly the operations that change which devices you trust:
-`kist device add`, `kist device revoke` and `kist recover`. Recovery derives
+`dern device add`, `dern device revoke` and `dern recover`. Recovery derives
 the account keys, checks them against your published root, enrols the new
 device and opens every vault through the envelopes wrapped to the account key.
 
 ### Trust model
 
-Kist treats everything a PDS returns as untrusted. The rules below are what
+Dern treats everything a PDS returns as untrusted. The rules below are what
 `view::build` enforces; `tests/` and `specs/` check them.
 
 - **Accounts.** The root key (ML-DSA-65) certifies devices. Root keys are
   pinned on first use and a change is refused. The first time you share with
-  someone, Kist shows their fingerprint to check against their `kist anchor`.
+  someone, Dern shows their fingerprint to check against their `dern anchor`.
   Revocations are remembered, so a PDS that later hides one changes nothing.
 - **Membership.** Membership is a hash-chained log. Entry 0 is signed by the
   space authority; every later entry by an owner from the entry before it.
@@ -136,7 +136,7 @@ Kist treats everything a PDS returns as untrusted. The rules below are what
   with a new key. A demoted writer keeps the old key, so without the rotation
   they could keep writing.
 - **Grants that expire.** `--ttl` records an expiry in the membership entry.
-  `kist vault sweep` (from cron, say) removes expired members and rotates.
+  `dern vault sweep` (from cron, say) removes expired members and rotates.
 - **Envelopes.** An envelope counts only if an active, certified device of a
   member wrapped it, in that member's own repo. Wrapping for someone else
   requires an owner.
@@ -157,7 +157,7 @@ Kist treats everything a PDS returns as untrusted. The rules below are what
   record at the same version that is neither newer-epoch nor the higher
   digest of a race, is refused. A missing item is a warning: hiding data is
   always possible for a host.
-- **Environment.** `kist run` strips every `KIST_*` variable from the child,
+- **Environment.** `dern run` strips every `DERN_*` variable from the child,
   and refuses vault variables that change how programs load code
   (`LD_*`, `DYLD_*`, `BASH_ENV`, `NODE_OPTIONS`, …).
 - **Machines.** Bundles come only from full devices, live one hour by
@@ -171,7 +171,7 @@ Kist treats everything a PDS returns as untrusted. The rules below are what
 ### Types, interpolation and the working copy
 
 A vault's config is a CUE module (package `vault`): its types, and
-optionally an `env` mapping for `kist run` and bundles. Items are unified
+optionally an `env` mapping for `dern run` and bundles. Items are unified
 with their type when written and when read, so a `#Login` without a password
 is refused and a `#Database` derives its `url`:
 
@@ -191,22 +191,22 @@ env: DATABASE_URL: items.db.url
 
 Core types (`#Secret`, `#Login`, `#Note`, `#Env`, `#ApiKey`, `#Database`,
 `#SshKey`, `#CreditCard`, `#Passport`, `#DrivingLicence`) are optional:
-`kist init --core-types all|none|Login,Passport,…`. Your own types go next to
+`dern init --core-types all|none|Login,Passport,…`. Your own types go next to
 them, and because the config is an ordinary CUE module, types can be imported
 from a CUE registry by adding a dependency to `cue.mod/module.cue`.
 
-The working copy holds config only, never secret values. `kist init` writes
-it (default `./kist`, one directory per vault). Edit it, then `kist push`:
+The working copy holds config only, never secret values. `dern init` writes
+it (default `./dern`, one directory per vault). Edit it, then `dern push`:
 each push is checked against every item already in the vault, and refused if
-someone else pushed since your last `kist pull`. Secret values are only ever
+someone else pushed since your last `dern pull`. Secret values are only ever
 decrypted in memory. Values reach CUE as escaped string literals, so a value
 like `\(…)` is data, not an interpolation.
 
 ### Records
 
-Records use the `rawkode.academy.kist.*` namespace, with schemas in
+Records use the `rawkode.academy.dern.*` namespace, with schemas in
 [`lexicons/`](lexicons/). atproto reads NSID authorities in reverse, so these
-resolve as `kist.academy.rawkode`. Records and OAuth `repo:` scopes work, but
+resolve as `dern.academy.rawkode`. Records and OAuth `repo:` scopes work, but
 the schemas can't be published for DNS lexicon resolution.
 
 | Collection | Where | Content |
@@ -215,50 +215,50 @@ the schemas can't be published for DNS lexicon resolution.
 | `.device` / `.revocation` | public repo | Device certificates and revocations |
 | `.meta` | space | Membership log entry, with the vault name encrypted |
 | `.envelope` | space | Vault key sealed to one device or account key |
-| `.item` | space | One encrypted, signed item version: an item, the vault's config (`kist.config`) or a shared item's link (`kist.link`) |
+| `.item` | space | One encrypted, signed item version: an item, the vault's config (`dern.config`) or a shared item's link (`dern.link`) |
 
 ## Using the CLI
 
 ```sh
 cargo build --release
-export KIST_PDS=https://bsky.social KIST_HANDLE=you.bsky.social KIST_APP_PASSWORD=...
+export DERN_PDS=https://bsky.social DERN_HANDLE=you.bsky.social DERN_APP_PASSWORD=...
 
-kist init --device-name laptop --dir ~/kist   # prints your recovery kit and trust anchor
-kist item set Personal github -t '#Login' -f username=you -f password=-
-kist item get Personal github --field password
-kist types                                    # the built-in core types
+dern init --device-name laptop --dir ~/dern   # prints your recovery kit and trust anchor
+dern item set Personal github -t '#Login' -f username=you -f password=-
+dern item get Personal github --field password
+dern types                                    # the built-in core types
 
 # Your own type: edit the working copy, then push.
-$EDITOR ~/kist/personal/wifi.cue              # #Wifi: { ssid: string, password: string }
-kist push
-kist item set Personal home -t '#Wifi' -f ssid=home -f password=-
+$EDITOR ~/dern/personal/wifi.cue              # #Wifi: { ssid: string, password: string }
+dern push
+dern item set Personal home -t '#Wifi' -f ssid=home -f password=-
 
-kist vault create api-prod                    # starts with your personal vault's types
-kist pull                                     # adds ~/kist/api-prod/; define env there
-kist item set api-prod db -t '#Database' -f user=app -f password=- -f host=db -f name=prod
-kist run --vault api-prod -- ./server
+dern vault create api-prod                    # starts with your personal vault's types
+dern pull                                     # adds ~/dern/api-prod/; define env there
+dern item set api-prod db -t '#Database' -f user=app -f password=- -f host=db -f name=prod
+dern run --vault api-prod -- ./server
 
-kist vault share api-prod alice.example.com --role writer --ttl 30d
-kist vault join at:space/did:plc:.../rawkode.academy.kist.vault/...    # on alice's side
-kist vault sweep                              # removes expired grants, rotating keys
-kist vault unshare api-prod alice.example.com # rotates the key
-kist item share Personal netflix bob.example.com --ttl 7d                # one item
+dern vault share api-prod alice.example.com --role writer --ttl 30d
+dern vault join at:space/did:plc:.../rawkode.academy.dern.vault/...    # on alice's side
+dern vault sweep                              # removes expired grants, rotating keys
+dern vault unshare api-prod alice.example.com # rotates the key
+dern item share Personal netflix bob.example.com --ttl 7d                # one item
 
 # New device: shows a ticket. Existing device: enter the kit, compare codes.
-kist device join --name phone
-kist device add -                             # reads the ticket from stdin
-kist device list
-kist device revoke <id>                       # needs the kit
+dern device join --name phone
+dern device add -                             # reads the ticket from stdin
+dern device list
+dern device revoke <id>                       # needs the kit
 
 # Machines: no atproto account, just a key pair and a trust anchor.
-kist machine keygen --out machine.key                                  # on the machine
-kist machine bundle api-prod --to kist-machine:... --out bundle.json   # on your laptop
-kist machine run --key machine.key --bundle bundle.json --trust "$(kist anchor)" -- ./server
+dern machine keygen --out machine.key                                  # on the machine
+dern machine bundle api-prod --to dern-machine:... --out bundle.json   # on your laptop
+dern machine run --key machine.key --bundle bundle.json --trust "$(dern anchor)" -- ./server
 ```
 
-`KIST_PASSPHRASE` unlocks the keyring non-interactively, and
-`KIST_RECOVERY_KIT` supplies the kit. `KIST_HOME` moves the state directory,
-which defaults to `~/.kist`.
+`DERN_PASSPHRASE` unlocks the keyring non-interactively, and
+`DERN_RECOVERY_KIT` supplies the kit. `DERN_HOME` moves the state directory,
+which defaults to `~/.dern`.
 
 ## Testing
 
@@ -289,8 +289,8 @@ spaces, from `@atproto/dev-env`. Node 24 or later is required.
 
 ```sh
 (cd devnet && npm install && npm start) &   # writes devnet/devnet.json
-KIST_DEVNET=$PWD/devnet/devnet.json cargo test -p kist-atproto --test devnet -- --nocapture
-cargo build -p kist && scripts/e2e.sh devnet/devnet.json
+DERN_DEVNET=$PWD/devnet/devnet.json cargo test -p dern-atproto --test devnet -- --nocapture
+cargo build -p dern && scripts/e2e.sh devnet/devnet.json
 ```
 
 `scripts/e2e.sh` drives the CLI through the full story on those PDSes:
@@ -298,7 +298,7 @@ cargo build -p kist && scripts/e2e.sh devnet/devnet.json
 1. Init with chosen core types and a working copy.
 2. Typed items, refused when invalid; a custom type pushed from the working
    copy; a derived field.
-3. A team vault with `env` defined in CUE, and `kist run`, which does not
+3. A team vault with `env` defined in CUE, and `dern run`, which does not
    pass the passphrase on.
 4. Sharing with an account on the other PDS after a fingerprint check.
 5. Sharing one item for 15 seconds, then sweeping it away.
@@ -320,13 +320,13 @@ clippy and those API guidelines, so this setup follows that.
 ## Known gaps
 
 - **Login.** It uses app-password sessions. A real client should use atproto
-  OAuth with a `rawkode.academy.kist.vault` space scope.
-- **Joining shared vaults.** Readers find a shared vault with `kist vault join
+  OAuth with a `rawkode.academy.dern.vault` space scope.
+- **Joining shared vaults.** Readers find a shared vault with `dern vault join
   <ref>`. A space only appears in `listSpaces` once you have written to it.
-- **Expiry needs a sweep.** A grant ends when an owner runs `kist vault
+- **Expiry needs a sweep.** A grant ends when an owner runs `dern vault
   sweep`, not at the instant it expires. Readers' clients do not enforce it.
 - **Resuming rotation.** If the process dies mid-rotation, the state machine
-  can't resume; run `kist vault rotate`. A write that races a rotation, made
+  can't resume; run `dern vault rotate`. A write that races a rotation, made
   under the old epoch after re-encryption, is lost.
 - **Revocation scope.** Revoking a device rotates only the vaults you own.
   Owners of vaults shared with you must rotate those themselves. Machines
@@ -341,5 +341,5 @@ clippy and those API guidelines, so this setup follows that.
 
 ## Licence
 
-Kist is licensed under the GNU Affero General Public License v3.0 or later.
+Dern is licensed under the GNU Affero General Public License v3.0 or later.
 See [LICENSE](LICENSE).

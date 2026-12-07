@@ -1,6 +1,6 @@
 // -*- mode: Bluespec; -*-
 /**
- * Kist device pairing (`kist_core::pairing`) against a network attacker.
+ * Dern device pairing (`dern_core::pairing`) against a network attacker.
  *
  * The joiner shows a ticket (address + pairing secret). The sponsor, an
  * enrolled device whose user entered the recovery kit, certifies the
@@ -17,7 +17,7 @@
  *   quint run specs/pairing.qnt --main=pairing --invariant=safety --max-steps=12 --max-samples=20000
  */
 module pairingSpec {
-  // Whether the sponsor mixes its fresh nonce into the code, as Kist does.
+  // Whether the sponsor mixes its fresh nonce into the code, as Dern does.
   const CHALLENGE: bool
 
   pure val JOINER_KEY = "joiner"
@@ -52,7 +52,7 @@ module pairingSpec {
   var ticketLeaked: bool
   // Keys the sponsor's user approved.
   var approved: Set[str]
-  // Did any message ever carry account keys? (None does in Kist.)
+  // Did any message ever carry account keys? (None does in Dern.)
   var accountKeysOnWire: bool
 
   // What each screen shows. With CHALLENGE, the code depends on the nonce
@@ -207,7 +207,7 @@ module pairingSpec {
   }
 }
 
-// Kist as built.
+// Dern as built.
 module pairing {
   import pairingSpec(CHALLENGE = true).*
 }
