@@ -501,9 +501,15 @@ async fn contributions_need_no_web_change(forge: &Forge) {
             json!({"ref": "0123abcd", "entity": {"kind": "change", "id": "zzzzyyyyxxxxwwwwvvvvuuuuttttssss"}}),
         )
         .await;
-    assert_eq!(kv(&change)["entity"], "change:zzzzyyyyxxxxwwwwvvvvuuuuttttssss");
+    assert_eq!(
+        kv(&change)["entity"],
+        "change:zzzzyyyyxxxxwwwwvvvvuuuuttttssss"
+    );
     let (status, _) = forge
-        .post(&format!("{base}/render/change-panel"), json!({"ref": "0123abcd"}))
+        .post(
+            &format!("{base}/render/change-panel"),
+            json!({"ref": "0123abcd"}),
+        )
         .await;
     assert_eq!(status, 400, "a change panel needs its change");
     let (status, _) = forge
