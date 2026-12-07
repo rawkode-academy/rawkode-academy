@@ -332,6 +332,33 @@ only print the link, for example over SSH with the port forwarded.
 It exists for the devnet and should not be used with a real account: it
 grants Dern everything the account can do.
 
+### The Android app
+
+`android/` is a prototype Android app for a phone that joins an account
+already set up with the CLI. It is a Kotlin and Compose UI over
+`crates/dern-mobile`, which UniFFI binds. The phone:
+
+- signs in with OAuth in the phone's browser, through the same loopback
+  redirect as the CLI;
+- enrols by pairing (it shows a `dernpair:` ticket for `dern device add` on
+  an enrolled device, then a pairing code to compare) or with the recovery
+  kit;
+- seals its keyring with its own passphrase, kept out of backups and device
+  transfers, and locks after five minutes in the background;
+- lists vaults and items, and shows or copies fields. Screenshots are
+  blocked, and copied secrets are marked sensitive and cleared after a minute.
+
+It is read-only: it cannot create, edit, share or delete anything. Writes
+must satisfy the vault's CUE config, and cuengine's Go bridge does not build
+for Android yet, so the app runs without the evaluator and keeps to reading.
+Items show their stored fields, not fields derived by their type.
+
+`scripts/android.sh` builds a debug APK (arm64 only). It needs the Android
+SDK and NDK, `cargo-ndk`, JDK 17 and Gradle 8.14. The `dern-android`
+workflow builds it on every change to the crates it uses and uploads it as
+the `dern-android-debug-apk` artifact. Debug builds are signed with a
+throwaway key, so uninstall the app before installing a newer build.
+
 ## Testing
 
 ```sh
@@ -422,8 +449,8 @@ clippy and those API guidelines, so this setup follows that.
   cannot see revocations at all, hence short bundle lifetimes.
 - **CUE registry imports** need the module cache or network at evaluation
   time, and evaluation runs Go (cuengine) in-process.
-- **Clients.** There are no browser, mobile or autofill clients. The core is
-  sans-IO so it can be bound with uniffi or compiled to WASM.
+- **Clients.** The Android app is read-only and arm64 only (see above).
+  There are no browser, iOS or autofill clients.
 - **Review.** There has been an internal review, not an external
   cryptographic one, and no key-transparency log for root keys beyond
   trust-on-first-use pinning with a fingerprint check.
