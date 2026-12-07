@@ -4,7 +4,8 @@
 #   RustFS        127.0.0.1:9100   object store for Git, the registry and extension packages
 #   walgit        127.0.0.1:9200   the Git host
 #   registry      127.0.0.1:9300   a source CUE registry (CNCF distribution) holding the
-#                                  tartan.rawkode.academy/types, Issues and Kanban modules
+#                                  tartan.rawkode.academy/types, Issues, Kanban and Fixture
+#                                  modules
 #   tartan-devnet 127.0.0.1:9400   a local ATProto network: PLC directory, PDS, authorization
 #                                  server and Jetstream, with the people @alice.test,
 #                                  @bob.test, @carol.test, @dave.test and @erin.test
@@ -26,12 +27,15 @@
 # acme/api and a group acme/platform with the repository acme/platform/gateway. It pushes a
 # configuration to acme/api with git through
 # walgit: a cue.mod/module.cue depending on the modules, and a tartan.cue installing Issues with
-# typed properties, Kanban with two boards, and a signing rule that main and release/* must be
-# signed by @alice.test. alice and bob are signed in to `tt` without a browser, each with their
-# own `tt` state under the demo's state directory. The configuration commit is signed by alice;
-# then a commit signed by bob goes to release/1.0, which the rule does not allow, so the
-# repository shows a signing violation there. A dozen issues are filed, assigned to the devnet
-# people by DID.
+# typed properties, Kanban with two boards, the Fixture extension (which fills every UI slot an
+# extension can contribute to: a repository tab, an issue panel, a renderer for *.toml files, a
+# file decorator, a change panel, a settings section and a command), and a signing rule that
+# main and release/* must be signed by @alice.test. alice and bob are signed in to `tt` without
+# a browser, each with their own `tt` state under the demo's state directory. The configuration
+# commit is signed by alice; then a commit signed by bob goes to release/1.0, which the rule does
+# not allow, so the repository shows a signing violation there. A dozen issues are filed,
+# assigned to the devnet people by DID. acme/platform/gateway gets a small service whose
+# configuration installs Issues, a Kanban board and Fixture too, and a couple of issues.
 #
 #   scripts/demo.sh          start from nothing: earlier demo state is deleted and reseeded
 #   scripts/demo.sh --keep   reuse the previous demo's state (the OAuth key and the seeded
@@ -234,8 +238,10 @@ devnet_bin="$root/target/debug/tartan-devnet"
 modules=()
 issues_dir="$("$root/scripts/build-extension.sh" "$root/extensions/issues" "$state/modules/issues")"
 kanban_dir="$("$root/scripts/build-extension.sh" "$root/extensions/kanban" "$state/modules/kanban")"
+fixture_dir="$("$root/scripts/build-extension.sh" "$root/extensions/fixture" "$state/modules/fixture")"
 issues_version="$(jq -r .version "$issues_dir/tartan.json")"
 kanban_version="$(jq -r .version "$kanban_dir/tartan.json")"
+fixture_version="$(jq -r .version "$fixture_dir/tartan.json")"
 
 # Sign-in: tartan-devnet's OpenID provider, in both modes. Its client secret is a development
 # constant (tartan_devnet::OIDC_CLIENT_SECRET).
@@ -345,6 +351,7 @@ publish() {
 modules+=("$(publish "$root/cue/types" v0.2.0)")
 modules+=("$(publish "$issues_dir" "v$issues_version")")
 modules+=("$(publish "$kanban_dir" "v$kanban_version")")
+modules+=("$(publish "$fixture_dir" "v$fixture_version")")
 {
 	echo "package forge"
 	echo
@@ -521,9 +528,9 @@ seed() {
 		demo_git alice init --quiet
 		demo_git alice add .
 		if $devnet_mode; then
-			signed_commit alice "Install Issues and Kanban, and require alice's signature"
+			signed_commit alice "Install Issues, Kanban and Fixture, and require alice's signature"
 		else
-			demo_git alice commit --quiet -m "Install Issues and Kanban"
+			demo_git alice commit --quiet -m "Install Issues, Kanban and Fixture"
 		fi
 		demo_git alice push --quiet "$clone_url" main
 	)
@@ -531,7 +538,7 @@ seed() {
 	config_commit="$(demo_git alice -C "$work" rev-parse HEAD)"
 	installed() {
 		api GET /-/api/tree/acme/api/-/extensions |
-			jq -e '[.[].extension_id] | sort == ["issues.tartan.rawkode.academy", "kanban.tartan.rawkode.academy"]'
+			jq -e '[.[].extension_id] | sort == ["issues.tartan.rawkode.academy", "kanban.tartan.rawkode.academy", "tartan.fixture"]'
 	}
 	wait_for "the installations from the pushed configuration" "$state/logs/tartan.log" installed
 	applied() {
@@ -557,6 +564,8 @@ seed() {
 			jq -e '[.lanes[].cells[].groups[].cards[]] | length >= 10'
 	}
 	wait_for "the boards" "$state/logs/tartan.log" boards_ready
+
+	seed_gateway
 
 	if $devnet_mode; then
 		# The configuration commit was judged by the rule before it (none); this one is judged
@@ -597,6 +606,97 @@ MD
 	touch "$state/seeded"
 }
 
+# seed_gateway: pushes a small service to acme/platform/gateway, with a configuration that
+# installs Issues, a Kanban board and Fixture, so the nested repository shows every extension
+# too, and files a few issues there. The repository has no signing rule, so the commit is not
+# signed.
+seed_gateway() {
+	step "Pushing a service and its configuration to acme/platform/gateway"
+	local work="$state/work/gateway" url
+	url="$(api GET /-/api/tree/acme/platform/gateway | jq -r .clone_url)"
+	rm -rf "$work"
+	mkdir -p "$work/cue.mod" "$work/src"
+	cat >"$work/cue.mod/module.cue" <<CUE
+module: "example.com/acme/platform/gateway"
+language: version: "v0.14.1"
+deps: {
+	"tartan.rawkode.academy/types@v0": v: "v0.2.0"
+	"tartan.rawkode.academy/issues@v0": v: "v$issues_version"
+	"tartan.rawkode.academy/kanban@v0": v: "v$kanban_version"
+	"tartan.rawkode.academy/fixture@v0": v: "v$fixture_version"
+}
+CUE
+	cat >"$work/tartan.cue" <<CUE
+package tartan
+
+import (
+	"tartan.rawkode.academy/types"
+	"tartan.rawkode.academy/issues"
+	"tartan.rawkode.academy/kanban"
+	"tartan.rawkode.academy/fixture"
+)
+
+let props = extensions."issues.tartan.rawkode.academy".settings.properties
+
+extensions: "issues.tartan.rawkode.academy": issues.#Extension & {settings: properties: {
+	status: types.#Select & {
+		label:   "Status"
+		options: ["todo", "doing", "done"]
+		labels: {todo: "To do", doing: "In progress", done: "Done"}
+		default: "todo"
+	}
+	assignee: types.#Person & {label: "Assignee"}
+}}
+
+extensions: "kanban.tartan.rawkode.academy": kanban.#Extension & {
+	#issues: extensions."issues.tartan.rawkode.academy"
+	settings: boards: work: {
+		name:    "Work"
+		columns: props.status
+	}
+}
+
+extensions: "tartan.fixture": fixture.#Extension & {version: "$fixture_version"}
+CUE
+	cat >"$work/Cargo.toml" <<'TOML'
+[package]
+name = "gateway"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+TOML
+	cat >"$work/src/main.rs" <<'RS'
+use axum::{Router, routing::get};
+
+#[tokio::main]
+async fn main() {
+    let app = Router::new().route("/health", get(|| async { "ok" }));
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
+    axum::serve(listener, app).await.unwrap();
+}
+RS
+	printf '# gateway\n\nThe edge gateway for acme'"'"'s APIs.\n' >"$work/README.md"
+	(cd "$work" && "$cue" export --out json . >/dev/null)
+	(
+		cd "$work"
+		demo_git alice init --quiet
+		demo_git alice add .
+		demo_git alice commit --quiet -m "Start the gateway, with Issues, a Work board and Fixture"
+		demo_git alice push --quiet "$url" main
+	)
+	gateway_installed() {
+		api GET /-/api/tree/acme/platform/gateway/-/extensions |
+			jq -e '[.[].extension_id] | sort == ["issues.tartan.rawkode.academy", "kanban.tartan.rawkode.academy", "tartan.fixture"]'
+	}
+	wait_for "the gateway's installations" "$state/logs/tartan.log" gateway_installed
+	local tool=/-/api/tree/acme/platform/gateway/-/extensions/issues.tartan.rawkode.academy/tools
+	api POST "$tool/create" '{"title":"Per-route rate limits","properties":{"status":"doing"}}' >/dev/null
+	api POST "$tool/create" '{"title":"Structured access logs","properties":{"status":"todo"}}' >/dev/null
+}
+
 write_configuration() {
 	local dir="$1"
 	cat >"$dir/cue.mod/module.cue" <<CUE
@@ -606,6 +706,7 @@ deps: {
 	"tartan.rawkode.academy/types@v0": v: "v0.2.0"
 	"tartan.rawkode.academy/issues@v0": v: "v$issues_version"
 	"tartan.rawkode.academy/kanban@v0": v: "v$kanban_version"
+	"tartan.rawkode.academy/fixture@v0": v: "v$fixture_version"
 }
 CUE
 	cat >"$dir/tartan.cue" <<'CUE'
@@ -615,6 +716,7 @@ import (
 	"tartan.rawkode.academy/types"
 	"tartan.rawkode.academy/issues"
 	"tartan.rawkode.academy/kanban"
+	"tartan.rawkode.academy/fixture"
 )
 
 let props = extensions."issues.tartan.rawkode.academy".settings.properties
@@ -666,6 +768,13 @@ extensions: "kanban.tartan.rawkode.academy": kanban.#Extension & {
 	}
 }
 CUE
+	cat >>"$dir/tartan.cue" <<CUE
+
+// Fixture, which contributes to every UI slot an extension can fill: its own tab, a panel on
+// each issue, a view of *.toml files, a note beside each file, a panel on each change, a section
+// in the repository's settings and a "Ping the fixture" command.
+extensions: "tartan.fixture": fixture.#Extension & {version: "$fixture_version"}
+CUE
 	if $devnet_mode; then
 		cat >>"$dir/tartan.cue" <<CUE
 
@@ -679,9 +788,18 @@ CUE
 	cat >"$dir/README.md" <<'MD'
 # acme/api
 
-The demo repository. `tartan.cue` installs Issues and Kanban; `cue export` with
+The demo repository. `tartan.cue` installs Issues, Kanban and Fixture; `cue export` with
 `CUE_REGISTRY=127.0.0.1:8080+insecure` shows exactly what the forge applies.
 MD
+	# A TOML file, which Fixture's file renderer shows in its own view.
+	cat >"$dir/service.toml" <<'TOML'
+[service]
+name = "api"
+listen = "0.0.0.0:3000"
+
+[limits]
+requests_per_second = 100
+TOML
 }
 
 # The demo's issues: properties by name (money in pence, assignees by the person's short name,
