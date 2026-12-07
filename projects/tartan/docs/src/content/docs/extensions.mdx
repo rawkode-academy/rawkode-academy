@@ -151,7 +151,7 @@ The forge defines where contributions go (catalogue `tartan-slots@1`); a manifes
 | `command` | command-palette entries, declared in `contributes.commands` | — |
 | `org.dashboard.widget`, `org.nav` | reserved for org pages; accepted, not served yet | — |
 
-When a package is registered the forge checks that every slot is in the catalogue, that ids are unique and well formed, that each page has a well-formed route (`boards/:board?`) and is opened by a slot, that `page`, `render`, `invalidates`, `$ref` inputs and command actions resolve, and that each `right` is `read`, `write` or `admin` (actions need `write` or `admin`; `settings.repo` needs `admin`).
+When a package is registered the forge checks that every slot is in the catalogue, that ids are unique and well formed, that each page has a well-formed route (`boards/:board?`) and is opened by a slot, that `page`, `render`, `invalidates`, `$ref` inputs and command actions resolve, and that each `right` is `read`, `participate`, `write` or `admin` (actions need `participate`, `write` or `admin`; `settings.repo` needs `admin`). A tool's `access` is `read`, `participate` or `write`, and a tool that declares none, or another value, is `write`: readers call only `read` tools, run read-only, and the forge's participants also `participate` tools, so an extension declares `participate` only for what any participant may do, such as opening an issue or commenting, never for changes to what others wrote.
 
 ### What the web asks for
 

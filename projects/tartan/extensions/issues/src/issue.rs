@@ -549,7 +549,9 @@ pub fn properties_allowed(new: &NewIssue, access: Access) -> Result<(), Error> {
 	if new.properties.is_empty() || access.write {
 		Ok(())
 	} else {
-		Err(Error::denied("only those who may write set an issue's properties"))
+		Err(Error::denied(
+			"only those who may write set an issue's properties",
+		))
 	}
 }
 
@@ -1795,24 +1797,45 @@ mod tests {
 		);
 		assert_eq!(Access::of(&rights(&["read", "write"])), WRITER);
 
-		assert_eq!(comment_body(&json!({ "body": "  looks good \n" })).unwrap(), "  looks good");
-		assert!(matches!(comment_body(&json!({ "body": " \n " })), Err(Error::Invalid(_))));
+		assert_eq!(
+			comment_body(&json!({ "body": "  looks good \n" })).unwrap(),
+			"  looks good"
+		);
+		assert!(matches!(
+			comment_body(&json!({ "body": " \n " })),
+			Err(Error::Invalid(_))
+		));
 		assert!(matches!(comment_body(&json!({})), Err(Error::Invalid(_))));
 		let long = "x".repeat(COMMENT_MAX_CHARS + 1);
-		assert!(matches!(comment_body(&json!({ "body": long })), Err(Error::Invalid(_))));
+		assert!(matches!(
+			comment_body(&json!({ "body": long })),
+			Err(Error::Invalid(_))
+		));
 
-		let defs = property_defs(&json!({ "properties": { "priority": { "kind": "select", "options": ["p1"] } } }));
+		let defs =
+			property_defs(&json!({ "properties": { "priority": { "kind": "select", "options": ["p1"] } } }));
 		let plain = new_issue(&json!({ "title": "Bug" }), &defs).unwrap();
 		let participant = Access {
 			participate: true,
 			write: false,
 		};
 		assert!(properties_allowed(&plain, participant).is_ok());
-		let typed = new_issue(&json!({ "title": "Bug", "properties": { "priority": "p1" } }), &defs).unwrap();
-		assert!(matches!(properties_allowed(&typed, participant), Err(Error::Denied(_))));
+		let typed = new_issue(
+			&json!({ "title": "Bug", "properties": { "priority": "p1" } }),
+			&defs,
+		)
+		.unwrap();
+		assert!(matches!(
+			properties_allowed(&typed, participant),
+			Err(Error::Denied(_))
+		));
 		assert!(properties_allowed(&typed, WRITER).is_ok());
 		let form = &new_doc(&defs, participant)["root"]["children"][2]["children"][0];
-		assert_eq!(form["fields"].as_array().map(Vec::len), Some(2), "title and body only");
+		assert_eq!(
+			form["fields"].as_array().map(Vec::len),
+			Some(2),
+			"title and body only"
+		);
 
 		let i = issue(3, State::Open);
 		let comment = Comment {
@@ -1831,8 +1854,17 @@ mod tests {
 		assert_eq!(section["children"][1]["submit"]["action"]["id"], COMMENT_ACTION);
 		assert_eq!(section["children"][1]["submit"]["action"]["payload"]["number"], 3);
 		let read = issue_doc(&i, &[], &[], Access::default());
-		let section = read["root"]["children"].as_array().unwrap().last().unwrap().clone();
-		assert_eq!(section["children"].as_array().map(Vec::len), Some(1), "no form for readers");
+		let section = read["root"]["children"]
+			.as_array()
+			.unwrap()
+			.last()
+			.unwrap()
+			.clone();
+		assert_eq!(
+			section["children"].as_array().map(Vec::len),
+			Some(1),
+			"no form for readers"
+		);
 		assert_eq!(comment_json(&comment)["author"]["id"], "usr_dev");
 	}
 }

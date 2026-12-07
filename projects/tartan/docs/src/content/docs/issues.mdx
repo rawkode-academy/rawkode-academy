@@ -82,7 +82,9 @@ An issue is `{number, title, project, state, author, createdAt, updatedAt, close
 
 ## Views
 
-Issues contributes the page `issues`, opened by a `repo.tab` with the open count as its badge: the counts, a state filter, the issues as a `query` over the `list` tool (the web pages through it), and a form that opens an issue (action `create`). The page `issue` (route `:number`) shows one issue with a property editor and a Markdown editor for its body, both bound to the `update` action, and a button to close or reopen it; readers see them read-only. See [UI contributions](/extensions/#ui-contributions).
+Issues contributes the page `issues`, opened by a `repo.tab` with the open count as its badge: the counts, a state filter, the issues as a `query` over the `list` tool (the web pages through it), and a link to the page `new`, whose form opens an issue (action `create`). The page `issue` (route `:number`) shows one issue with a property editor and a Markdown editor for its body, both bound to the `update` action, and a button to close or reopen it; readers see them read-only. Under them come the issue's comments, oldest first, and a form that adds one (action `comment`).
+
+The forge's participants (`participants` in [the deployment configuration](/deploying/#owners-readers-and-participants)) may open issues and comment: `create` and `comment`, as tools and as actions, are declared `participate`. A participant's new issue has a title and a body only, since `create` refuses their property values with `denied`, and the form they see has no property fields. Editing, closing and reopening stay `write`. See [UI contributions](/extensions/#ui-contributions).
 
 ## Events
 

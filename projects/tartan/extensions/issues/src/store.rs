@@ -274,10 +274,13 @@ pub fn comment(number: u32, body: &str, author: &Author) -> Result<Comment, Erro
 			at
 		],
 	)?;
-	let id = sql::first("SELECT MAX(id) AS id FROM comments WHERE number = ?", &params![number])?
-		.and_then(|r| r.int("id"))
-		.and_then(|id| u32::try_from(id).ok())
-		.ok_or_else(|| Error::internal("no comment id"))?;
+	let id = sql::first(
+		"SELECT MAX(id) AS id FROM comments WHERE number = ?",
+		&params![number],
+	)?
+	.and_then(|r| r.int("id"))
+	.and_then(|id| u32::try_from(id).ok())
+	.ok_or_else(|| Error::internal("no comment id"))?;
 	let created = Comment {
 		id,
 		number,

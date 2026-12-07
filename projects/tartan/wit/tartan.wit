@@ -38,7 +38,7 @@ interface types {
   // contribution's id from the manifest (`board`, `issue-board`); both are none
   // for gates, tools, events and timers. The host fills `git-ref`, `path` and
   // `entity` only where the slot's catalogue entry provides them.
-  // `rights` are the caller's rights (`read`, `write`, `admin`); `route` holds
+  // `rights` are the caller's rights (`read`, `participate`, `write`, `admin`); `route` holds
   // the page route's parameters (`board` → `triage`), in declaration order.
   // `extra` carries kernel-derived context without a dedicated field, as a JSON
   // object.

@@ -27,6 +27,7 @@ auth: oidc: google: {
 }
 owners: ["google:email:alice@example.com", "did:plc:abcdefghijklmnopqrstuvwx"]
 readers: "owners"
+participants: ["did:plc:bcdefghijklmnopqrstuvwxy"]
 ```
 
 | Field | Meaning |
@@ -36,6 +37,7 @@ readers: "owners"
 | `auth: oidc:` | the OpenID Connect providers people sign in with, by id (see below) |
 | `owners` | identity references of the forge's administrators: at least one, each listed once |
 | `readers` | who else may read: `"owners"` (the default when left out), `"signed_in"` or a list of identity references |
+| `participants` | who may also open issues and comment: `"owners"` (the default when left out), `"signed_in"` or a list of identity references |
 
 ### Sign-in providers
 
@@ -71,9 +73,9 @@ The client id and its redirect URIs, `<TARTAN_PUBLIC_URL>/-/auth/oidc/callback` 
 
 Each person is a forge account (`acct_…`), created at their first sign-in. Once signed in, they can link one [ATProto](https://atproto.com) account in Settings: the forge then counts its DID as theirs, and they sign commits with `tt` as that DID. Linking needs `TARTAN_OAUTH_KEYS_FILE` (below); without it, people still sign in, but cannot link.
 
-### Owners and readers
+### Owners, readers and participants
 
-`owners` and a `readers` list name people by identity reference, never by a handle or display name, because those can change hands:
+`owners` and the `readers` and `participants` lists name people by identity reference, never by a handle or display name, because those can change hands:
 
 | Reference | Names |
 | --- | --- |
@@ -91,11 +93,13 @@ A DID is a `did:plc` (`did:plc:` and 24 characters from `a-z` and `2-7`) or a ho
 | `"signed_in"` | anyone who can sign in with a listed provider: they may read every org, repository and issue |
 | a list of references | the owners and the people listed |
 
-Until org and repository membership exist, only owners may make changes; readers who are not owners may only read. Both settings change only when the forge restarts with a new configuration.
+`participants` takes the same values and decides who other than the owners may take part: participants read everything readers do, and may also call the extension tools and actions declared `participate`, such as Issues' `create` and `comment`, so they open issues and comment on them. They cannot set an issue's properties, edit, close or reopen issues, push, create groups or repositories, or make any other change. To keep an open forge from being flooded, each participant may make 10 participating calls at once and then one every 30 seconds, and the forge as a whole 200 at once and then one a second; past either limit the gateway answers 429 with `too many issues and comments for now; try again later`. Reads never count. An access token a participant creates only reads: participation stays with their own browser and CLI sessions.
+
+Until org and repository membership exist, only owners may make other changes. These settings change only when the forge restarts with a new configuration.
 
 A module comes from the source whose prefix matches the most whole elements of its path, and its repository there is the source's prefix followed by the module path. A registry on `localhost` or `127.0.0.1` is reached over plain HTTP unless it says `+secure`.
 
-The file is evaluated as `cue export` evaluates it, without a registry, and may import only CUE's standard library. It is the operator's file, so unlike a repository's configuration it needs no `cue.mod/module.cue`: the forge evaluates a file or directory without one in an empty module of its own, which changes nothing it exports. Values must be concrete. The forge does not start when it does not evaluate, has a field other than `modules`, `sources`, `auth`, `owners` and `readers`, lists a module without a full version (`@v0` is not one) or lists a module no source serves, lists no owner, lists a reference twice or lists anything that is not an identity reference (a handle such as `alice.bsky.social` is not one) or names a provider `auth: oidc:` does not list, lists a provider whose issuer is not `https`, or sets `readers` to anything else; the log names the problem and the entry. Without `TARTAN_CONFIG` the forge starts with no modules.
+The file is evaluated as `cue export` evaluates it, without a registry, and may import only CUE's standard library. It is the operator's file, so unlike a repository's configuration it needs no `cue.mod/module.cue`: the forge evaluates a file or directory without one in an empty module of its own, which changes nothing it exports. Values must be concrete. The forge does not start when it does not evaluate, has a field other than `modules`, `sources`, `auth`, `owners`, `readers` and `participants`, lists a module without a full version (`@v0` is not one) or lists a module no source serves, lists no owner, lists a reference twice or lists anything that is not an identity reference (a handle such as `alice.bsky.social` is not one) or names a provider `auth: oidc:` does not list, lists a provider whose issuer is not `https`, or sets `readers` or `participants` to anything else; the log names the problem and the entry. Without `TARTAN_CONFIG` the forge starts with no modules.
 
 ## Identity and sign-in
 
@@ -109,7 +113,7 @@ People sign in with a listed OpenID provider and link their ATProto account; the
 | `TARTAN_JETSTREAM_URL` | the Jetstream the forge follows to learn of deleted signature records and account changes; default `wss://jetstream2.us-east.bsky.network/subscribe`, empty to disable |
 | `TARTAN_STATE_DIR` | where the Git object cache lives (default `$XDG_STATE_HOME/tartan`, else `~/.local/state/tartan`); disposable |
 
-**Owners** are the accounts the configuration's `owners` references name. **Readers** default to `"owners"`, which keeps the forge private: other people who sign in see a private-forge page. A list of references admits those people to read, and `"signed_in"` lets anyone who can sign in with a listed provider read every org, repository, issue and proof bundle; with a public provider, that is anyone. The forge logs the mode in force when it starts, for example `readers: owners (only owners can read; other people who sign in see a private-forge page)`.
+**Owners** are the accounts the configuration's `owners` references name. **Readers** default to `"owners"`, which keeps the forge private: other people who sign in see a private-forge page. A list of references admits those people to read, and `"signed_in"` lets anyone who can sign in with a listed provider read every org, repository, issue and proof bundle; with a public provider, that is anyone. **Participants** default to `"owners"` too, so only owners open issues until the configuration names others. The forge logs both modes in force when it starts, for example `readers: owners (only owners can read; other people who sign in see a private-forge page)`.
 
 **The public URL is load-bearing for signing.** `tt`'s signing sessions use the forge's client metadata (`<TARTAN_PUBLIC_URL>/-/auth/tt/client-metadata.json`), and authorization servers fetch it again at each token refresh, caching it for only about 10 minutes. While the forge is down for longer, `tt` queues signatures and publishes them once it is back. A decommissioned forge, or a changed `TARTAN_PUBLIC_URL`, ends every signing session made through it: people run `tt sign --login --forge <new URL>`. A private forge that ATProto authorization servers cannot reach cannot link ATProto accounts; people still sign in with an OpenID provider that can redirect to it, and it can be administered with operator tokens (below).
 

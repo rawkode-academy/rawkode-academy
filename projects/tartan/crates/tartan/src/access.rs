@@ -715,7 +715,10 @@ mod tests {
             "a reader's tool call, which the extension runs read only"
         );
         let act = "/-/api/tree/a/-/extensions/issues/actions/create";
-        assert_eq!(tree_class(&post, at(act).as_ref(), reader), RouteClass::Write);
+        assert_eq!(
+            tree_class(&post, at(act).as_ref(), reader),
+            RouteClass::Write
+        );
         assert_eq!(
             tree_class(&post, at(act).as_ref(), participant),
             RouteClass::Read,
@@ -771,7 +774,9 @@ mod tests {
             "a participant's token only reads"
         );
         assert_eq!(
-            Rights::ALL.within(&[TokenScope::Read, TokenScope::Write]).names(),
+            Rights::ALL
+                .within(&[TokenScope::Read, TokenScope::Write])
+                .names(),
             vec!["read", "participate", "write"]
         );
         assert_eq!(

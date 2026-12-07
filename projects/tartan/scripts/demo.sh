@@ -19,7 +19,7 @@
 # is a `dev-identity` build with TARTAN_DEV_IDENTITY=1, so ATProto identities and signature
 # records come from tartan-devnet too. Its owner is the devnet's alice (`devnet:sub:alice`) and
 # `readers` is "signed_in", so any devnet person can sign in and read (sign in as bob to see
-# read-only access). Each person links their @<name>.test ATProto account in Settings.
+# read-only access), and carol is a participant, who may also open issues and comment. Each person links their @<name>.test ATProto account in Settings.
 #
 # The demo creates group acme and repository acme/api and pushes a configuration with git through
 # walgit: a cue.mod/module.cue depending on the modules, and a tartan.cue installing Issues with
@@ -356,8 +356,10 @@ modules+=("$(publish "$kanban_dir" "v$kanban_version")")
 		echo "owners: [\"devnet:sub:alice\", \"$owner\"]"
 	fi
 	if $devnet_mode; then
-		echo "// Any devnet person who signs in may read; only the owner writes."
+		echo "// Any devnet person who signs in may read; carol may also open issues and comment;"
+		echo "// only the owner makes other changes."
 		echo "readers: \"signed_in\""
+		echo "participants: [\"devnet:sub:carol\"]"
 	fi
 	echo
 	echo "sources: {"

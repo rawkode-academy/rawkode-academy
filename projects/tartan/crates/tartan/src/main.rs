@@ -102,7 +102,10 @@ async fn main() -> Result<()> {
         "deployment configuration read"
     );
     log_read_mode(&deployment.readers);
-    tracing::info!("{}", settings::participation_mode_line(&deployment.participants));
+    tracing::info!(
+        "{}",
+        settings::participation_mode_line(&deployment.participants)
+    );
     log_owners(&resolver, &deployment);
 
     let listen: SocketAddr = env_or("TARTAN_LISTEN", "127.0.0.1:8080")

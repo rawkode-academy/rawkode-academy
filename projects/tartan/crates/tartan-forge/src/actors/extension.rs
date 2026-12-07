@@ -248,7 +248,7 @@ pub struct Render {
     pub context: ViewContext,
     /// The principal viewing it.
     pub viewer: Caller,
-    /// The principal's rights (`read`, `write`, `admin`); the contribution's right must be
+    /// The principal's rights (`read`, `participate`, `write`, `admin`); the contribution's right must be
     /// among them.
     #[serde(default)]
     pub rights: Vec<String>,
@@ -694,10 +694,7 @@ impl Handler<CallTool> for Extension {
         let _call = self.calls.lock().await;
         let (spec, loaded) = self.installed(&ctx).await?;
         let mut context = slot_context(&spec, &action.viewer);
-        context.rights = Right::set(&action.rights)
-            .into_iter()
-            .map(|r| r.as_str().to_owned())
-            .collect();
+        grant(&mut context, &action.rights);
         let level = Right::level(&action.rights);
         let declared = declared_tool_access(&loaded.package.manifest.raw, &action.tool);
         if declared > level {
@@ -827,12 +824,7 @@ impl Handler<Act> for Extension {
         env.caller = self.caller(&ctx, &spec, &loaded, &action.viewer, action.rights.clone());
         let outcome = loaded
             .component
-            .on_action(
-                env,
-                &action.action,
-                &action.payload.to_string(),
-                &context,
-            )
+            .on_action(env, &action.action, &action.payload.to_string(), &context)
             .await?;
         let reply = self.reply(&ctx, &spec, outcome).await?;
         Ok(checked_action_result(reply, contributes))
@@ -1040,6 +1032,21 @@ fn slot_context(spec: &InstallationSpec, viewer: &Caller) -> SlotContext {
     }
 }
 
+/// Gives `context` the caller's rights and, in `extra`, their role (design D4): `owner` for
+/// those who may write (only owners do), `participant`, or `reader`.
+fn grant(context: &mut SlotContext, rights: &[String]) {
+    context.rights = Right::set(rights)
+        .into_iter()
+        .map(|r| r.as_str().to_owned())
+        .collect();
+    let role = match Right::level(rights) {
+        Right::Write | Right::Admin => "owner",
+        Right::Participate => "participant",
+        Right::Read => "reader",
+    };
+    context.extra = Some(serde_json::json!({ "role": role }).to_string());
+}
+
 /// The context of a `render`, `on-action` or `badges` call for `target` (none: no view), from
 /// what the web says the view shows, keeping only what the target's slot provides: the page
 /// route's parameters, the ref, the path (which must match a `file.renderer` glob) and the
@@ -1052,10 +1059,7 @@ fn view_context(
     rights: &[String],
 ) -> Result<SlotContext, CallReply> {
     let mut context = slot_context(spec, viewer);
-    context.rights = Right::set(rights)
-        .into_iter()
-        .map(|r| r.as_str().to_owned())
-        .collect();
+    grant(&mut context, rights);
     let Some(target) = target else {
         return Ok(context);
     };
@@ -1420,6 +1424,7 @@ mod tests {
             vec![("board".to_owned(), "triage".to_owned())]
         );
         assert_eq!(context.rights, vec!["read".to_owned(), "write".to_owned()]);
+        assert_eq!(context.extra.as_deref(), Some(r#"{"role":"owner"}"#));
         assert_eq!(context.repo.as_deref(), Some("repo"));
         assert_eq!(context.git_ref, None, "repo.tab provides no ref");
         let missing = ViewContext {

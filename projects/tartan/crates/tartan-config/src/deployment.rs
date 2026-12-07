@@ -800,9 +800,11 @@ owners: ["did:web:rawkode.dev", "google:email:Ada@Example.com", "google:sub:1029
         assert_eq!(participants(json!("signed_in")), Ok(Readers::SignedIn));
         assert_eq!(
             participants(json!(["did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"])),
-            Ok(Readers::Listed(vec!["did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"
-                .parse()
-                .expect("a reference")]))
+            Ok(Readers::Listed(vec![
+                "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"
+                    .parse()
+                    .expect("a reference")
+            ]))
         );
         let anyone = participants(json!("anyone")).expect_err("refused");
         assert!(anyone.contains("participants is \"anyone\""), "{anyone}");

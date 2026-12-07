@@ -579,7 +579,7 @@ impl Contributes {
             }
             if action.right == Right::Read {
                 return Err(at(
-                    "actions change data: their right is participate, write or admin".to_owned()
+                    "actions change data: their right is participate, write or admin".to_owned(),
                 ));
             }
             for id in &action.invalidates {

@@ -98,8 +98,9 @@ pub fn route_param<'a>(ctx: &'a SlotContext, name: &str) -> Option<&'a str> {
 		.map(|(_, value)| value.as_str())
 }
 
-/// Whether the caller holds `right` (`read`, `write` or `admin`), to leave out
-/// intents it could not run.
+/// Whether the caller holds `right` (`read`, `participate`, `write` or `admin`), to leave
+/// out intents it could not run. Write implies participate for the forge's own people, but
+/// check both where either will do.
 pub fn has_right(ctx: &SlotContext, right: &str) -> bool {
 	ctx.rights.iter().any(|r| r == right)
 }

@@ -533,7 +533,7 @@ extensions: "kanban.tartan.rawkode.academy": kanban.#Extension & {
     assert!(tab["badge"].is_number(), "{tab}");
     assert_eq!(
         ids(&owned, "actions"),
-        vec!["create", "update", "close", "reopen", "move"]
+        vec!["create", "update", "close", "reopen", "comment", "move"]
     );
     let response = common::browser()
         .get(format!("{open}{contributions}"))
@@ -597,5 +597,183 @@ extensions: "kanban.tartan.rawkode.academy": kanban.#Extension & {
         issue_page.to_string().contains("markdownEditor"),
         "{issue_page}"
     );
+
+    participants(&forge, &issues_tool).await;
     forge.stop().await;
+}
+
+/// Participants (spec forge-access, *Participants*): on a private forge, carol, listed in
+/// `participants`, reads, opens issues and comments, but sets no properties and closes nothing;
+/// bob, listed nowhere, is refused. Reading never spends her budget, and opening and commenting
+/// do until the gateway answers 429.
+async fn participants(forge: &Forge, issues_tool: &dyn Fn(&str) -> String) {
+    use tartan_config::deployment::Readers;
+    let carol_did = forge
+        .identity
+        .devnet
+        .did("carol.test")
+        .await
+        .expect("carol");
+    let joining = forge
+        .gateway_participating(
+            Readers::Owners,
+            Readers::Listed(vec![carol_did.parse().expect("a DID")]),
+        )
+        .await;
+    let carol = common::sign_in(&joining, "carol.test", "/", None)
+        .await
+        .session();
+    let bob = common::sign_in(&joining, "bob.test", "/", None)
+        .await
+        .session();
+    let as_who = async |session: &str, path: String, body: Option<Value>| {
+        let request = match body {
+            Some(body) => common::browser()
+                .post(format!("{joining}{path}"))
+                .json(&body),
+            None => common::browser().get(format!("{joining}{path}")),
+        };
+        let response = request
+            .header("cookie", format!("tartan_session={session}"))
+            .header("origin", &joining)
+            .send()
+            .await
+            .expect("answers");
+        let status = response.status().as_u16();
+        (status, response.json::<Value>().await.unwrap_or_default())
+    };
+    let carol_account = common::account(&joining, &forge.identity.devnet, &carol_did).await;
+
+    let (status, me) = as_who(&carol, "/-/api/me".to_owned(), None).await;
+    assert_eq!(
+        (status, me["rights"].clone()),
+        (200, json!(["read", "participate"]))
+    );
+
+    let (status, opened) = as_who(
+        &carol,
+        issues_tool("create"),
+        Some(json!({"title": "Typo in the README"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{opened}");
+    assert_eq!(
+        opened["issue"]["author"],
+        json!({"kind": "user", "id": carol_account}),
+        "{opened}"
+    );
+    let number = opened["issue"]["number"].clone();
+    let (status, refusal) = as_who(
+        &carol,
+        issues_tool("create"),
+        Some(json!({"title": "Typed", "properties": {"priority": "p1"}})),
+    )
+    .await;
+    assert_eq!(status, 403, "{refusal}");
+    assert!(refusal.to_string().contains("properties"), "{refusal}");
+    let (status, commented) = as_who(
+        &carol,
+        issues_tool("comment"),
+        Some(json!({"number": number, "body": "Seen on main too"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{commented}");
+    let (status, acted) = as_who(
+        &carol,
+        "/-/api/tree/acme/api/-/extensions/issues.tartan.rawkode.academy/actions/comment"
+            .to_owned(),
+        Some(json!({"payload": {"number": number, "body": "And on the docs site"}})),
+    )
+    .await;
+    assert_eq!(status, 200, "{acted}");
+    let (status, got) = as_who(&carol, issues_tool("get"), Some(json!({"number": number}))).await;
+    assert_eq!(status, 200, "{got}");
+    let comments = got["comments"].as_array().cloned().unwrap_or_default();
+    assert_eq!(comments.len(), 2, "{got}");
+    assert_eq!(comments[0]["body"], "Seen on main too");
+    assert_eq!(comments[0]["author"]["id"], json!(carol_account));
+
+    // Closing is the owners' to do, by tool or by action; so is making a group.
+    let (status, refusal) = as_who(
+        &carol,
+        issues_tool("close"),
+        Some(json!({"number": number})),
+    )
+    .await;
+    assert_eq!(status, 403, "{refusal}");
+    assert!(
+        refusal
+            .to_string()
+            .contains("participants may call only participate tools"),
+        "{refusal}"
+    );
+    let (status, refusal) = as_who(
+        &carol,
+        "/-/api/tree/acme/api/-/extensions/issues.tartan.rawkode.academy/actions/close".to_owned(),
+        Some(json!({"payload": {"number": number}})),
+    )
+    .await;
+    assert_eq!(status, 403, "{refusal}");
+    let (status, refusal) = as_who(
+        &carol,
+        "/-/api/tree".to_owned(),
+        Some(json!({"kind": "group", "slug": "carols"})),
+    )
+    .await;
+    assert_eq!(status, 403, "{refusal}");
+
+    // She sees the new-issue page and the participate actions; bob, listed nowhere on this
+    // private forge, cannot even read.
+    let (status, offered) = as_who(
+        &carol,
+        "/-/api/tree/acme/api/-/contributions".to_owned(),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{offered}");
+    let actions: Vec<&str> = offered["actions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a["id"].as_str())
+        .collect();
+    assert_eq!(actions, vec!["create", "comment"], "{offered}");
+    assert!(offered.to_string().contains("new-issue-page"), "{offered}");
+    let (status, refusal) = as_who(
+        &bob,
+        issues_tool("comment"),
+        Some(json!({"number": number, "body": "me too"})),
+    )
+    .await;
+    assert_eq!(status, 403, "{refusal}");
+    let (status, _) = as_who(&bob, issues_tool("list"), Some(json!({}))).await;
+    assert_eq!(status, 403);
+
+    // Reading spends nothing: after four participating calls (the refused create counts), a
+    // dozen reads leave six of her ten; then commenting runs out with 429.
+    for _ in 0..12 {
+        let (status, _) = as_who(&carol, issues_tool("get"), Some(json!({"number": number}))).await;
+        assert_eq!(status, 200);
+    }
+    let mut accepted = 0;
+    let refusal = loop {
+        let (status, body) = as_who(
+            &carol,
+            issues_tool("comment"),
+            Some(json!({"number": number, "body": format!("ping {accepted}")})),
+        )
+        .await;
+        match status {
+            200 => accepted += 1,
+            429 => break body,
+            other => panic!("comment answered {other}: {body}"),
+        }
+        assert!(accepted <= 8, "no limit after {accepted} comments");
+    };
+    // One token may have refilled while the test ran (one per 30 s).
+    assert!(
+        (6..=7).contains(&accepted),
+        "{accepted} comments before 429"
+    );
+    assert!(refusal.to_string().contains("try again later"), "{refusal}");
 }

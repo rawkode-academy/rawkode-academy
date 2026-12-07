@@ -50,7 +50,7 @@ The script builds Issues and Kanban as modules with `scripts/build-extension.sh`
 
 ## Signing in
 
-Open the web interface and use **Sign in as alice**, or **Continue with Devnet** and pick a person: alice is the forge's owner (`devnet:sub:alice`), and bob (or carol, dave or erin) is a signed-in person who is not an owner. The devnet approves every sign-in at once, so there is no password. Link your `@<name>.test` ATProto account under Settings, Account, to be shown by handle and to sign. A non-owner sees what the forge's `readers` setting allows: the demo admits them to read, so bob can browse issues and boards (through the tools Issues and Kanban declare read-only) but sees the read-only notice and no write controls, and a write he forces anyway is refused with that explanation.
+Open the web interface and use **Sign in as alice**, or **Continue with Devnet** and pick a person: alice is the forge's owner (`devnet:sub:alice`), and bob (or carol, dave or erin) is a signed-in person who is not an owner. The devnet approves every sign-in at once, so there is no password. Link your `@<name>.test` ATProto account under Settings, Account, to be shown by handle and to sign. A non-owner sees what the forge's `readers` setting allows: the demo admits them to read, so bob can browse issues and boards (through the tools Issues and Kanban declare read-only) but sees the read-only notice and no write controls, and a write he forces anyway is refused with that explanation. carol is also a participant (`participants: ["devnet:sub:carol"]`): she may open issues, without properties, and comment on them, but not edit or close them.
 
 For scripts, an owner's token comes from the operator command, which needs no browser:
 
