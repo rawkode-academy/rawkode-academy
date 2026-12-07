@@ -215,3 +215,8 @@ clippy and those API guidelines, so this setup follows that.
   sans-IO so it can be bound with uniffi or compiled to WASM.
 - **Review.** There has been no external cryptographic review, and no
   key-transparency log for root keys beyond trust-on-first-use pinning.
+
+## Licence
+
+Kist is licensed under the GNU Affero General Public License v3.0 or later.
+See [LICENSE](LICENSE).
