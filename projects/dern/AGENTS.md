@@ -25,6 +25,8 @@ is sans-IO and the other crates are adapters for its ports.
 | `crates/dern-store` | Passphrase-protected keyring and the Turso `TrustStore`. |
 | `crates/dern-p2p` | iroh `PairingChannel` and pairing drivers. |
 | `crates/dern-cue` | CUE `Evaluator`, core types, the pull/push working copy. |
+| `crates/dern-mobile` | The client behind the Android app, bound with UniFFI (`DernClient`). Read-only, without the CUE evaluator. The only crate allowed generated unsafe code (UniFFI's scaffolding); it denies its own. |
+| `android/` | Kotlin and Compose app over `dern-mobile`. `scripts/android.sh` builds the APK; the hand-written `.github/workflows/dern-android.yml` runs it on GitHub's Ubuntu runners, which carry the SDK and NDK. |
 | `crates/dern-cli` | The `dern` binary (package name `dern`); one module per command group in `src/commands/`. |
 | `lexicons/` | atproto lexicons for `academy.rawkode.dern.*` records and the vault space type. Keep in sync with `dern-core` record types; republish with `scripts/publish-lexicons.sh` when they change. |
 | `specs/` | Quint models of membership, pairing and rollback, each with an attacker. |
@@ -121,7 +123,7 @@ looks), else one from `npx playwright install chromium`. The devnet uses npm and
 - Conventional Commits. Types in use: `feat`, `fix`, `test`, `ci`, `docs`,
   `chore`. The scope is `dern/` plus the crate without its `dern-` prefix
   (`dern/core`, `dern/cli`, `dern/atproto`, `dern/store`, `dern/p2p`,
-  `dern/cue`), or `dern` alone. Mark breaking changes with `!`.
+  `dern/cue`, `dern/mobile`; `dern/android` for the app), or `dern` alone. Mark breaking changes with `!`.
 - Subject in the imperative, lower case, no trailing full stop. Bodies, when
   needed, explain what changed and why, in prose or short bullets.
 - One logical change per commit.
