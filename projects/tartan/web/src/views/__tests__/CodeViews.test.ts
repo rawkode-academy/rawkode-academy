@@ -64,3 +64,16 @@ test("a change shows its description and one diff per touched file", async () =>
 		"src/main.rs",
 	]);
 });
+
+test("the overview leads with recent changes and the README, and folds the setup steps once configured", async () => {
+	gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt("/acme/api");
+	await settleUntil(() => wrapper.findAll("[data-testid=recent-change]").length === 3);
+	expect(wrapper.findAll("[data-testid=recent-change]")[0]!.text()).toContain("Document the layout");
+	expect(wrapper.find("[aria-label=README]").text()).toContain("The sample service");
+	await settleUntil(() => wrapper.find("[aria-controls=setup-steps]").exists());
+	expect(wrapper.find("#setup-steps").isVisible()).toBe(false);
+	await wrapper.find("[aria-controls=setup-steps]").trigger("click");
+	expect(wrapper.find("#setup-steps").isVisible()).toBe(true);
+});

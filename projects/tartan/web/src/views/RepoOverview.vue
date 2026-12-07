@@ -5,7 +5,7 @@
  * that configure it. Extensions are installed only by the repository's committed CUE, so the
  * onboarding shows what to commit rather than offering an install button.
  */
-import { computed } from "vue";
+import { computed, ref, watch } from "vue";
 import { RouterLink } from "vue-router";
 import { css } from "styled-system/css";
 import { badge, button, card, stepNumber } from "styled-system/recipes";
@@ -16,6 +16,7 @@ import Id from "../components/ui/Id.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import Skeleton from "../components/ui/Skeleton.vue";
 import ExtSlot from "../components/ext/ExtSlot.vue";
+import RepoCodeSummary from "../components/code/RepoCodeSummary.vue";
 import { extensionsOf, inSlot, tabs } from "../lib/contributions.ts";
 import { iconFor } from "../lib/icons.ts";
 import { moduleCue, pushCommands, tartanCue } from "../lib/onboarding.ts";
@@ -35,6 +36,13 @@ const commands = computed(() =>
 );
 const configured = computed(() => (extensions.data.value?.length ?? 0) > 0);
 
+/** Whether the repository has code to show; the setup steps fold away once it is configured. */
+const hasCode = ref(false);
+const setupOpen = ref(true);
+watch([configured, hasCode], ([isConfigured, withCode]) => {
+	setupOpen.value = !(isConfigured && withCode);
+}, { immediate: true });
+
 /** An extension's name and icon, from what it contributes (its first tab's icon). */
 const nameOf = (id: string) => extensionsOf(contributions.value).find((e) => e.id === id)?.name ?? id;
 const iconOf = (id: string) => iconFor(tabs(contributions.value).find((t) => t.extension === id)?.icon);
@@ -48,7 +56,8 @@ const styles = {
 		gap: "6",
 		alignItems: "start",
 	}),
-	stack: css({ display: "grid", gap: "4" }),
+	stack: css({ display: "grid", gap: "4", minW: 0 }),
+	status: css({ ml: "auto" }),
 	signing: css({ display: "grid", gap: "3", mb: "6", _empty: { display: "none" } }),
 	lead: css({ color: "fg.muted", textWrap: "pretty" }),
 	steps: css({ display: "grid", gap: "5" }),
@@ -109,16 +118,27 @@ const styles = {
 	</div>
 	<div :class="styles.grid">
 		<div :class="styles.stack">
+		<RepoCodeSummary :org="org" :repo="repo" @code="hasCode = $event" />
 		<section :class="cardStyles.root" aria-labelledby="setup-title">
 			<div :class="cardStyles.header">
 				<h2 id="setup-title" :class="cardStyles.title">
 					{{ configured ? "Configuration" : "Set up this repository" }}
 				</h2>
-				<span :class="badge({ tone: configured ? 'success' : 'warning' })">
+				<span :class="[badge({ tone: configured ? 'success' : 'warning' }), styles.status]">
 					{{ configured ? "configured" : "not configured" }}
 				</span>
+				<button
+					v-if="configured"
+					type="button"
+					:class="button({ size: 'xs', variant: 'ghost' })"
+					:aria-expanded="setupOpen"
+					aria-controls="setup-steps"
+					@click="setupOpen = !setupOpen"
+				>
+					{{ setupOpen ? "Hide steps" : "Show steps" }}
+				</button>
 			</div>
-			<div :class="[cardStyles.body, styles.steps]">
+			<div v-show="setupOpen" id="setup-steps" :class="[cardStyles.body, styles.steps]">
 				<p :class="styles.lead">
 					Extensions are installed by the repository's committed CUE. The forge evaluates the root
 					package <code>tartan</code> exactly as <code>cue export</code> does, against its own
