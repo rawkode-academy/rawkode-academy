@@ -66,13 +66,15 @@ _projectSecretPaths: {
 	youtubeSync: "/projects/rawkode-academy/platform/youtube-sync"
 	// The partner portal's S3 credentials for its private drafts bucket.
 	collab: "/projects/collab-rawkode-academy"
+	// Tartan's S3 credentials for its R2 bucket, which the cluster reads.
+	tartan: "/projects/tartan"
 }
 // Every folder the collector's infrastructure writes BASIN_SQL_TOKEN into
 // (youtube-control's verify tasks query Basin too).
 _basinWritePaths: [_projectSecretPaths.collector, _projectSecretPaths.mcp, _projectSecretPaths.website, _projectSecretPaths.youtube]
 // Every folder a project's infrastructure writes secrets into: an apply writes
 // them, a plan reads them.
-_infrastructureWritePaths: list.Concat([_basinWritePaths, [_projectSecretPaths.collab]])
+_infrastructureWritePaths: list.Concat([_basinWritePaths, [_projectSecretPaths.collab, _projectSecretPaths.tartan]])
 
 _github: {
 	issuer:     "https://token.actions.githubusercontent.com"
@@ -531,6 +533,14 @@ infrastructure: {
 				environment_slug: _infisical.environment
 				folder_path:      "/projects"
 				name:             "collab-rawkode-academy"
+			}
+		}
+		tartan_folder: infisical_secret_folder.#Resource & {
+			configuration: {
+				project_id:       _infisical.projectId
+				environment_slug: _infisical.environment
+				folder_path:      "/projects"
+				name:             "tartan"
 			}
 		}
 		website_folder: infisical_secret_folder.#Resource & {
