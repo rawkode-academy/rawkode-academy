@@ -221,7 +221,7 @@ mod tests {
 
     #[test]
     fn steps_through_rotation_in_order() {
-        let vault = VaultRef::parse("at:space/did:a/rawkode.academy.dern.vault/v").unwrap();
+        let vault = VaultRef::parse("at:space/did:a/academy.rawkode.dern.vault/v").unwrap();
         let members = BTreeMap::from([
             ("did:a".to_owned(), Role::Owner),
             ("did:b".to_owned(), Role::Writer),

@@ -144,7 +144,7 @@ mod tests {
     use crate::keys::DeviceKeys;
 
     fn vault() -> VaultRef {
-        VaultRef::parse("at:space/did:plc:a/rawkode.academy.dern.vault/3abc").unwrap()
+        VaultRef::parse("at:space/did:plc:a/academy.rawkode.dern.vault/3abc").unwrap()
     }
 
     #[test]

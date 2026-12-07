@@ -1,23 +1,22 @@
 //! Lexicon identifiers used by Dern.
 //!
-//! Dern uses the `rawkode.academy.dern.*` namespace. Note that atproto reads an
-//! NSID's authority in reverse, so these resolve as `dern.academy.rawkode`:
-//! records and OAuth `repo:` scopes work, but the schemas cannot be published
-//! for DNS-based lexicon resolution.
+//! Dern uses the `academy.rawkode.dern.*` namespace: the authority is
+//! `dern.rawkode.academy`, so `_lexicon.dern.rawkode.academy` can point lexicon
+//! resolution at the repo that publishes the schemas in `lexicons/`.
 
 /// Space type of every Dern vault. Also the OAuth consent boundary.
-pub const VAULT_SPACE: &str = "rawkode.academy.dern.vault";
+pub const VAULT_SPACE: &str = "academy.rawkode.dern.vault";
 /// Public record holding an account's root and account keys (`rkey = self`).
-pub const ROOT: &str = "rawkode.academy.dern.root";
+pub const ROOT: &str = "academy.rawkode.dern.root";
 /// Public record certifying one device's keys.
-pub const DEVICE: &str = "rawkode.academy.dern.device";
+pub const DEVICE: &str = "academy.rawkode.dern.device";
 /// Public record revoking a device.
-pub const REVOCATION: &str = "rawkode.academy.dern.revocation";
+pub const REVOCATION: &str = "academy.rawkode.dern.revocation";
 /// Space record: a vault key wrapped to one recipient.
-pub const ENVELOPE: &str = "rawkode.academy.dern.envelope";
+pub const ENVELOPE: &str = "academy.rawkode.dern.envelope";
 /// Space record: a vault's membership for one epoch.
-pub const META: &str = "rawkode.academy.dern.meta";
+pub const META: &str = "academy.rawkode.dern.meta";
 /// Space record: one version of an encrypted item.
-pub const ITEM: &str = "rawkode.academy.dern.item";
+pub const ITEM: &str = "academy.rawkode.dern.item";
 /// Bundle format identifier for machine deliveries.
-pub const BUNDLE: &str = "rawkode.academy.dern.bundle";
+pub const BUNDLE: &str = "academy.rawkode.dern.bundle";

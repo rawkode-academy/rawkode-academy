@@ -557,7 +557,7 @@ mod tests {
     fn enforces_owner_signatures_chain_and_rotation_on_removal() {
         let alice = party("did:alice");
         let bob = party("did:bob");
-        let vault = VaultRef::parse("at:space/did:alice/rawkode.academy.dern.vault/v").unwrap();
+        let vault = VaultRef::parse("at:space/did:alice/academy.rawkode.dern.vault/v").unwrap();
         let accounts = BTreeMap::from([
             (alice.did.clone(), alice.account.clone()),
             (bob.did.clone(), bob.account.clone()),
@@ -670,7 +670,7 @@ mod tests {
     #[test]
     fn drops_entries_with_duplicate_or_unsorted_members() {
         let alice = party("did:alice");
-        let vault = VaultRef::parse("at:space/did:alice/rawkode.academy.dern.vault/v").unwrap();
+        let vault = VaultRef::parse("at:space/did:alice/academy.rawkode.dern.vault/v").unwrap();
         let accounts = BTreeMap::from([(alice.did.clone(), alice.account.clone())]);
         let key = VaultKey::generate();
         let a = author(&alice);

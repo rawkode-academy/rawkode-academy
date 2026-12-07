@@ -245,10 +245,10 @@ like `\(…)` is data, not an interpolation.
 
 ### Records
 
-Records use the `rawkode.academy.dern.*` namespace, with schemas in
-[`lexicons/`](lexicons/). atproto reads NSID authorities in reverse, so these
-resolve as `dern.academy.rawkode`. Records and OAuth `repo:` scopes work, but
-the schemas can't be published for DNS lexicon resolution.
+Records use the `academy.rawkode.dern.*` namespace, with schemas in
+[`lexicons/`](lexicons/). The NSID authority is `dern.rawkode.academy`, so
+`_lexicon.dern.rawkode.academy` in DNS can point lexicon resolution at the
+repo that publishes the schemas.
 
 | Collection | Where | Content |
 | --- | --- | --- |
@@ -285,7 +285,7 @@ dern item set api-prod db -t '#Database' -f user=app -f password=- -f host=db -f
 dern run --vault api-prod -- ./server
 
 dern vault share api-prod alice.example.com --role writer --ttl 30d
-dern vault join at:space/did:plc:.../rawkode.academy.dern.vault/... --trust did:plc:...#<fingerprint>    # on alice's side
+dern vault join at:space/did:plc:.../academy.rawkode.dern.vault/... --trust did:plc:...#<fingerprint>    # on alice's side
 dern vault sweep                              # removes expired grants, rotating keys
 dern vault unshare api-prod alice.example.com # rotates the key
 dern item share Personal netflix bob.example.com --ttl 7d                # one item
@@ -368,7 +368,7 @@ clippy and those API guidelines, so this setup follows that.
 ## Known gaps
 
 - **Login.** It uses app-password sessions. A real client should use atproto
-  OAuth with a `rawkode.academy.dern.vault` space scope.
+  OAuth with an `academy.rawkode.dern.vault` space scope.
 - **Joining shared vaults.** Readers find a shared vault with `dern vault join
   <ref>`. A space only appears in `listSpaces` once you have written to it.
   A new or recovered device has to join other people's vaults again, and an

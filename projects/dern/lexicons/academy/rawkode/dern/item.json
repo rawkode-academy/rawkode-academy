@@ -1,6 +1,6 @@
 {
   "lexicon": 1,
-  "id": "rawkode.academy.dern.item",
+  "id": "academy.rawkode.dern.item",
   "description": "Dern. Byte fields are unpadded base64url strings; signatures cover a length-prefixed transcript, never the JSON.",
   "defs": {
     "main": {

@@ -25,7 +25,7 @@ is sans-IO and the other crates are adapters for its ports.
 | `crates/dern-p2p` | iroh `PairingChannel` and pairing drivers. |
 | `crates/dern-cue` | CUE `Evaluator`, core types, the pull/push working copy. |
 | `crates/dern-cli` | The `dern` binary (package name `dern`); one module per command group in `src/commands/`. |
-| `lexicons/` | atproto lexicons for `rawkode.academy.dern.*` records. Keep in sync with `dern-core` record types. |
+| `lexicons/` | atproto lexicons for `academy.rawkode.dern.*` records. Keep in sync with `dern-core` record types. |
 | `specs/` | Quint models of membership, pairing and rollback, each with an attacker. |
 | `fuzz/` | `cargo-fuzz` targets: `parsers`, `pairing`, `bundle`, `view`, `items`. |
 | `devnet/` | Local PLC plus two PDSes with spaces (`@atproto/dev-env`, Node 24+). |
