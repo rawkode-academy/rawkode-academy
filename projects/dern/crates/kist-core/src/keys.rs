@@ -5,8 +5,9 @@
 //! account key (X-Wing)       ◀── vault keys are also wrapped here, for recovery
 //! ```
 //!
-//! The root and account keys live only on full devices and in the recovery
-//! backup. Machines hold device keys and nothing else.
+//! The root and account keys are derived from the recovery kit and exist only
+//! while it is entered (initial setup, enrolling or revoking a device,
+//! recovery). Devices hold their own device keys and nothing else.
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -42,7 +43,7 @@ impl std::fmt::Display for DeviceId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DeviceKind {
-    /// A phone, laptop or CLI install that holds the account keys.
+    /// A phone, laptop or CLI install used by a person.
     Full,
     /// A workload that only ever receives the vault keys it needs.
     Machine,
@@ -185,7 +186,7 @@ impl AccountKeys {
         &self.account
     }
 
-    /// Serializes both secrets, for pairing transfer and recovery backup.
+    /// Serializes both secrets as 64 bytes of seeds.
     #[must_use]
     pub fn export(&self) -> Zeroizing<Vec<u8>> {
         let mut out = Zeroizing::new(Vec::with_capacity(64));
@@ -227,7 +228,7 @@ pub struct LocalIdentity {
     pub kind: DeviceKind,
     /// Human-readable device name.
     pub name: String,
-    /// Account keys, present on full devices only.
+    /// Account keys, present only while a recovery kit is entered.
     pub account: Option<AccountKeys>,
 }
 
@@ -276,10 +277,10 @@ impl LocalIdentity {
         })
     }
 
-    /// Returns the account keys or a clear error on machine devices.
+    /// Returns the account keys, or an error asking for the recovery kit.
     pub fn account(&self) -> Result<&AccountKeys> {
         self.account.as_ref().ok_or_else(|| {
-            Error::NotAuthorized("this device does not hold the account keys".into())
+            Error::NotAuthorized("this needs the account keys: enter the recovery kit".into())
         })
     }
 }
