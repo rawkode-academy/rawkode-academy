@@ -17,8 +17,8 @@ test("the Code tab lists the default branch's root, with its README and latest c
 	expect(listing).toContain("Document the layout");
 	expect(wrapper.find("[aria-label=README]").text()).toContain("The sample service");
 	expect(wrapper.find("[data-testid=code-tree]").exists()).toBe(true);
-	expect(calls).toContain("GET /-/api/orgs/acme/repos/api/code/resolve/");
-	expect(calls).toContain(`GET /-/api/orgs/acme/repos/api/code/tree/${tip!.sha}`);
+	expect(calls).toContain("GET /-/api/tree/acme/api/-/code/resolve/");
+	expect(calls).toContain(`GET /-/api/tree/acme/api/-/code/tree/${tip!.sha}`);
 });
 
 test("a branch whose name holds a slash resolves, and its file opens", async () => {
@@ -28,9 +28,9 @@ test("a branch whose name holds a slash resolves, and its file opens", async () 
 	await settleUntil(() => wrapper.find("[data-testid=code-file]").exists());
 	expect(wrapper.find("[aria-label='lib.rs']").exists()).toBe(true);
 	expect(wrapper.find("nav[aria-label=Path]").text()).toContain("lib.rs");
-	expect(calls).toContain(`GET /-/api/orgs/acme/repos/api/code/blob/${middle!.sha}/src/lib.rs`);
+	expect(calls).toContain(`GET /-/api/tree/acme/api/-/code/blob/${middle!.sha}/src/lib.rs`);
 	// The tree lists the root and the file's directory.
-	expect(calls).toContain(`GET /-/api/orgs/acme/repos/api/code/tree/${middle!.sha}/src`);
+	expect(calls).toContain(`GET /-/api/tree/acme/api/-/code/tree/${middle!.sha}/src`);
 });
 
 test("a missing path says what the forge said", async () => {

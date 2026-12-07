@@ -1,5 +1,5 @@
 /**
- * A repository's code as the gateway serves it at `/-/api/orgs/{org}/repos/{repo}/code/…`: the
+ * A repository's code as the gateway serves it at `/-/api/tree/{repo path}/-/code/…`: the
  * Git host's browsing API (walgit `web/API.md`), read as the caller, with each commit's
  * Jujutsu change id where the commit records one.
  *

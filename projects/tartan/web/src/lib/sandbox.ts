@@ -328,7 +328,7 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 		if (!repoEntry) throw new Refusal(404, `repository ${org}/${repo} not found`);
 		if (extSeg === "code") {
 			try {
-				const answer = answerCode(parts.slice(5), url.searchParams);
+				const answer = answerCode(resource.slice(1), url.searchParams);
 				return typeof answer === "string"
 					? new Response(answer, { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } })
 					: json(200, answer);
