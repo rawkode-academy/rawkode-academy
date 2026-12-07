@@ -60,8 +60,10 @@ devenv.local.nix
 /cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/
 /cue.mod/gen/registry.terraform.io/dnsimple/dnsimple/
 /cue.mod/gen/registry.terraform.io/hashicorp/random/
+/cue.mod/gen/registry.terraform.io/hashicorp/tls/
 /cue.mod/gen/registry.terraform.io/infisical/infisical/
 /cue.mod/gen/registry.terraform.io/integrations/github/
+/cue.mod/gen/registry.terraform.io/iwarapter/jwks/
 # END cuenv infrastructure
 
 # swamp (kept by hand: cuenv rejects swamp's BEGIN/END markers, see gitignoreManaged in .swamp.yaml)
