@@ -19,7 +19,5 @@ pub const ENVELOPE: &str = "rawkode.academy.kist.envelope";
 pub const META: &str = "rawkode.academy.kist.meta";
 /// Space record: one version of an encrypted item.
 pub const ITEM: &str = "rawkode.academy.kist.item";
-/// Space record: the account's recovery backup, in the personal vault.
-pub const RECOVERY: &str = "rawkode.academy.kist.recovery";
 /// Bundle format identifier for machine deliveries.
 pub const BUNDLE: &str = "rawkode.academy.kist.bundle";
