@@ -22,15 +22,21 @@
 //! every device key is certified by the account's root key, and root keys are
 //! pinned on first use. Secrets are encrypted before they leave the device.
 
+pub mod bundle;
 pub mod cert;
 pub mod crypto;
+pub mod device;
 pub mod encoding;
 pub mod error;
+pub mod fsm;
 pub mod item;
 pub mod keys;
 pub mod membership;
 pub mod nsid;
+pub mod pairing;
 pub mod records;
+pub mod recovery;
+pub mod rotation;
 pub mod vault;
 
 pub use error::{Error, Result};
