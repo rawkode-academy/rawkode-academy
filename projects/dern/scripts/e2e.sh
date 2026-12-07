@@ -108,7 +108,7 @@ URL=$(as alice-laptop alice item get Personal db --field url)
 echo "url = $URL"
 
 step "alice: team vault with env from config; the passphrase stays out of the child"
-TEAM=$(as alice-laptop alice vault create api-prod | head -1)
+TEAM=$(as alice-laptop alice vault create api-prod | sed -n 1p)
 as alice-laptop alice pull
 cat >> "$WORK/alice-config/api-prod/vault.cue" <<'CUE'
 
