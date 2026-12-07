@@ -1084,6 +1084,248 @@ async fn keys_are_not_wrapped_to_unconfirmed_members() {
     bob.open_vault(&team).await.unwrap().current_key().unwrap();
 }
 
+/// An engine for another device of `did`, with nothing remembered yet.
+fn device_of(net: &MemoryNetwork, did: &str, keys: &DeviceKeys, name: &str) -> TestEngine {
+    Engine::new(
+        net.client(did, &format!("{did}.test")),
+        MemoryTrust::default(),
+        SystemClock,
+        LocalIdentity {
+            did: did.into(),
+            device: keys.clone(),
+            kind: DeviceKind::Full,
+            name: name.into(),
+            account: None,
+        },
+    )
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one attack, read top to bottom
+async fn a_removed_owner_cannot_fork_the_log() {
+    let net = MemoryNetwork::new();
+    let (alice, kit) = account(&net, "did:alice").await;
+    let (bob, _) = account(&net, "did:bob").await;
+    let (_mallory, _) = account(&net, "did:mallory").await;
+    introduce(&alice, &bob).await;
+    let team = alice
+        .create_vault("Team", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    alice
+        .share(&team, "did:bob", Role::Owner, None)
+        .await
+        .unwrap();
+    let stale = bob.open_vault(&team).await.unwrap();
+    alice.unshare(&team, "did:bob").await.unwrap();
+    let honest = alice.open_vault(&team).await.unwrap().log.head().clone();
+
+    // Bob, no longer an owner, signs a rival entry at the removal's position
+    // that makes Mallory an owner under the key he kept, and grinds its
+    // digest above the honest one. The host serves it to everyone.
+    net.set_leaky(true);
+    let mut members = stale.log.members();
+    members.insert("did:mallory".into(), Role::Owner);
+    let forged = loop {
+        let e = membership::sign_entry(
+            NewEntry {
+                vault: &team,
+                seq: honest.seq,
+                epoch: stale.epoch(),
+                key: stale.current_key().unwrap(),
+                name: "Team",
+                members: members.clone(),
+                expiries: BTreeMap::new(),
+                prev: Some(stale.log.head()),
+                author: &bob.author(),
+            },
+            bob.me.device.signer(),
+        );
+        if e.digest() > honest.digest() {
+            break e;
+        }
+    };
+    bob.network()
+        .put_record(
+            &team,
+            &TestEngine::record(
+                nsid::META,
+                crate::records::MetaRecord::rkey_for(forged.seq),
+                &forged,
+            ),
+        )
+        .await
+        .unwrap();
+
+    // A newly paired device and a recovered device have seen nothing, yet
+    // both follow Alice's branch, and nobody wraps a key to Mallory.
+    let tablet_keys = DeviceKeys::generate();
+    alice
+        .certify(
+            &kit.account_keys(),
+            &tablet_keys.public(),
+            "tablet",
+            DeviceKind::Full,
+        )
+        .await
+        .unwrap();
+    alice.open_vault(&team).await.unwrap();
+    let tablet = device_of(&net, "did:alice", &tablet_keys, "tablet");
+    let (recovered, _) = Engine::recover(
+        net.client("did:alice", "did:alice.test"),
+        MemoryTrust::default(),
+        SystemClock,
+        &kit,
+        "new laptop",
+    )
+    .await
+    .unwrap();
+    for device in [&tablet, &recovered, &alice] {
+        let view = device.open_vault(&team).await.unwrap();
+        assert_eq!(view.log.head().digest(), honest.digest());
+        assert!(!view.log.members().contains_key("did:mallory"));
+        assert!(
+            view.warnings
+                .iter()
+                .any(|w| w.contains("may not change membership"))
+        );
+        for epoch in 1..=view.epoch() {
+            assert!(!view.has_envelope(epoch, "did:mallory", None));
+        }
+    }
+    let snapshot = alice.network().snapshot(&team).await.unwrap();
+    assert!(
+        snapshot
+            .repos
+            .iter()
+            .filter(|r| r.did == "did:alice")
+            .all(|r| !format!("{:?}", r.records).contains("did:mallory")),
+        "Alice's devices never wrap a key to Mallory"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario, read top to bottom
+async fn devices_paired_after_a_revocation_open_every_vault() {
+    let net = MemoryNetwork::new();
+    let (laptop, kit) = account(&net, "did:alice").await;
+    let (bob, _) = account(&net, "did:bob").await;
+    introduce(&laptop, &bob).await;
+    let v = personal("did:alice");
+    laptop.put_item(&v, login("github", "pw")).await.unwrap();
+    let team = laptop
+        .create_vault("Team", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    laptop
+        .put_item(&team, login("aws", "root-pw"))
+        .await
+        .unwrap();
+    laptop
+        .share(&team, "did:bob", Role::Writer, None)
+        .await
+        .unwrap();
+
+    // Pair a phone, then revoke the laptop that ran `dern init` from it.
+    let phone_keys = DeviceKeys::generate();
+    laptop
+        .certify(
+            &kit.account_keys(),
+            &phone_keys.public(),
+            "phone",
+            DeviceKind::Full,
+        )
+        .await
+        .unwrap();
+    for vault in [&v, &team] {
+        laptop.open_vault(vault).await.unwrap();
+    }
+    let phone = device_of(&net, "did:alice", &phone_keys, "phone");
+    // A new device confirms only its own account; Bob must be confirmed
+    // again before the phone may wrap keys to him.
+    introduce(&phone, &bob).await;
+    for vault in [&v, &team] {
+        phone.open_vault(vault).await.unwrap();
+    }
+    let outcome = phone
+        .revoke_device(&kit.account_keys(), &laptop.identity().device.id())
+        .await
+        .unwrap();
+    assert_eq!(outcome.failed, []);
+    assert!(laptop.open_vault(&v).await.is_err());
+
+    // A tablet paired afterwards opens both vaults at the current epoch.
+    let tablet_keys = DeviceKeys::generate();
+    phone
+        .certify(
+            &kit.account_keys(),
+            &tablet_keys.public(),
+            "tablet",
+            DeviceKind::Full,
+        )
+        .await
+        .unwrap();
+    for vault in [&v, &team] {
+        phone.open_vault(vault).await.unwrap();
+    }
+    let tablet = device_of(&net, "did:alice", &tablet_keys, "tablet");
+    for (vault, item, password) in [(&v, "github", "pw"), (&team, "aws", "root-pw")] {
+        let current = phone.open_vault(vault).await.unwrap();
+        let view = tablet.open_vault(vault).await.unwrap();
+        assert_eq!(view.epoch(), current.epoch());
+        assert_eq!(view.log.head().digest(), current.log.head().digest());
+        assert_eq!(
+            view.item(item).unwrap().plaintext.fields["password"],
+            password
+        );
+    }
+
+    // The stolen laptop cannot extend the log: its entry is ignored.
+    let view = phone.open_vault(&team).await.unwrap();
+    let mut members = view.log.members();
+    members.insert("did:bob".into(), Role::Owner);
+    laptop
+        .append_entry(
+            &view,
+            view.epoch(),
+            view.current_key().unwrap(),
+            members,
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    let after = tablet.open_vault(&team).await.unwrap();
+    assert_eq!(after.log.head().digest(), view.log.head().digest());
+    assert_eq!(after.log.members()["did:bob"], Role::Writer);
+
+    // Nor can it hand a key it chose to a device that has no other envelope.
+    let watch_keys = DeviceKeys::generate();
+    phone
+        .certify(
+            &kit.account_keys(),
+            &watch_keys.public(),
+            "watch",
+            DeviceKind::Full,
+        )
+        .await
+        .unwrap();
+    laptop
+        .put_envelope(
+            &team,
+            view.epoch(),
+            &VaultKey::generate(),
+            "did:alice",
+            Some(&watch_keys.public()),
+        )
+        .await
+        .unwrap();
+    let watch = device_of(&net, "did:alice", &watch_keys, "watch");
+    assert!(matches!(
+        watch.open_vault(&team).await,
+        Err(Error::NotAuthorized(_))
+    ));
+}
+
 mod freshness {
     //! Whatever subset of records a host serves, a device never accepts an
     //! item older than one it already accepted.

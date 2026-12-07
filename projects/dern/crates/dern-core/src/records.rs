@@ -148,7 +148,7 @@ pub struct MetaRecord {
     pub seq: u64,
     /// Key epoch in force from this entry on.
     pub epoch: u64,
-    /// Members, sorted by DID.
+    /// Members, strictly sorted by DID. Readers drop entries that are not.
     pub members: Vec<Member>,
     /// Vault name, encrypted under this epoch's vault key.
     pub name_nonce: Bytes,

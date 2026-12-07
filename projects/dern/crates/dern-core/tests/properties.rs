@@ -11,7 +11,7 @@ use dern_core::fsm::StateMachine as _;
 use dern_core::item::{self, ItemPlaintext, ItemType, SealItem};
 use dern_core::keys::{AccountKeys, DeviceId, DeviceKeys, DeviceKind};
 use dern_core::membership::{self, MembershipLog, NewEntry, Role};
-use dern_core::records::AuthorRef;
+use dern_core::records::{AuthorRef, MetaRecord};
 use dern_core::recovery::RecoveryKit;
 use dern_core::schema;
 use dern_core::vault::{VaultKey, VaultRef};
@@ -347,7 +347,7 @@ proptest! {
     #![proptest_config(config(32))]
 
     /// A log built by the authority verifies to the same head whatever order
-    /// the host returns the entries in, and with junk mixed in.
+    /// the host returns the entries in, and with forks by a co-owner mixed in.
     #[test]
     fn membership_log_is_order_independent(
         ops in prop::collection::vec(prop_oneof![
@@ -356,6 +356,7 @@ proptest! {
         ], 0..8),
         shuffle in any::<prop::sample::Index>(),
         junk in any::<bool>(),
+        fork in any::<prop::sample::Index>(),
     ) {
         let v = vault();
         let (alice_dev, alice) = account("did:plc:alice", 1);
@@ -390,17 +391,23 @@ proptest! {
         let expected = entries.last().unwrap().digest();
 
         let mut tagged: Vec<(String, _)> = entries.iter().cloned().map(|e| ("did:plc:alice".to_owned(), e)).collect();
-        // Junk only from someone who may not append: a non-owner.
-        let junk = junk && members.get("did:plc:bob") != Some(&Role::Owner);
+        // Bob forges a rival entry at any position, whether he is an owner
+        // now, was one before or never was, and grinds its digest above the
+        // honest one. Only the authority writes the log, so it is dropped.
         if junk {
-            // Bob, not an owner, signs an entry promoting himself.
-            let head = entries.last().unwrap();
+            let parent = &entries[fork.index(entries.len())];
+            let honest = entries.get(usize::try_from(parent.seq + 1).unwrap()).map(MetaRecord::digest);
             let mut m = members.clone();
             m.insert("did:plc:bob".into(), Role::Owner);
-            let forged = membership::sign_entry(
-                NewEntry { vault: &v, seq: head.seq + 1, epoch, key: &key, name: "Team", members: m, expiries: BTreeMap::new(), prev: Some(head), author: &AuthorRef { did: "did:plc:bob".into(), device: bob_dev.id() } },
-                bob_dev.signer(),
-            );
+            let forged = loop {
+                let e = membership::sign_entry(
+                    NewEntry { vault: &v, seq: parent.seq + 1, epoch: parent.epoch, key: &key, name: "Team", members: m.clone(), expiries: BTreeMap::new(), prev: Some(parent), author: &AuthorRef { did: "did:plc:bob".into(), device: bob_dev.id() } },
+                    bob_dev.signer(),
+                );
+                if honest.is_none_or(|h| e.digest() > h) {
+                    break e;
+                }
+            };
             tagged.push(("did:plc:bob".to_owned(), forged));
         }
         let k = shuffle.index(tagged.len());

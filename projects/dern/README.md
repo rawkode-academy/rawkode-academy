@@ -146,20 +146,28 @@ Dern treats everything a PDS returns as untrusted. The rules below are what
   device starts with only its own account confirmed. Revocations of a
   confirmed account are remembered, so a PDS that later hides one changes
   nothing.
-- **Membership.** Membership is a hash-chained log. Entry 0 is signed by the
-  space authority; every later entry by an owner from the entry before it.
-  Entries are read only from their author's repo. Invalid ones are dropped
-  with a warning, so a writer cannot break a vault by planting junk. Two valid
-  entries at one position are a fork: the branch this device saw before wins,
-  otherwise the higher digest, so every reader resolves a race alike.
+- **Membership.** Membership is a hash-chained log, and only the space
+  authority's devices sign it. Co-owners may wrap keys for others but cannot
+  change membership, so a removed co-owner cannot fork the log. Entries are
+  read only from their author's repo, and their members must be strictly
+  sorted by DID. Invalid ones are dropped with a warning, so a writer cannot
+  break a vault by planting junk. An entry from a device revoked since still
+  counts once an entry from an active device chains over it, so revoking the
+  device that created a vault does not lock out devices paired later; a
+  revoked device cannot extend the log. Two valid entries at one position
+  are a fork between the authority's own devices: the branch this device saw
+  before wins, otherwise the branch the authority extended furthest, then the
+  higher digest, so every reader resolves a race alike.
 - **Epochs.** Removing a member or lowering their role starts a new epoch
   with a new key. A demoted writer keeps the old key, so without the rotation
   they could keep writing.
 - **Grants that expire.** `--ttl` records an expiry in the membership entry.
   `dern vault sweep` (from cron, say) removes expired members and rotates.
-- **Envelopes.** An envelope counts only if an active, certified device of a
-  member wrapped it, in that member's own repo. Wrapping for someone else
-  requires an owner.
+- **Envelopes.** An envelope counts only if a certified device of a member
+  wrapped it, in that member's own repo. Wrapping for someone else requires
+  an owner. If that device has since been revoked, the key it wrapped is used
+  only if it opens the vault name the log encrypted under that epoch, and an
+  owner wraps the key again from an active device.
 - **Items.** A version is accepted only if all of these hold:
   - it is in its author's own repo;
   - it is signed by a certified device of the author;

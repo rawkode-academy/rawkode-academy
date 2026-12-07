@@ -189,15 +189,19 @@ pub fn involved_dids(snapshot: &VaultSnapshot) -> Vec<String> {
     dids
 }
 
-fn active_device<'a>(
+/// A certified device, revoked or not, and whether it is still active.
+fn certified_device<'a>(
     accounts: &'a BTreeMap<String, VerifiedAccount>,
     did: &str,
     device: &crate::keys::DeviceId,
-) -> Result<&'a VerifiedDevice> {
-    accounts
+) -> Result<(&'a VerifiedDevice, bool)> {
+    let account = accounts
         .get(did)
-        .ok_or_else(|| Error::NotFound(format!("account {did}")))?
-        .device(device)
+        .ok_or_else(|| Error::NotFound(format!("account {did}")))?;
+    match account.device(device) {
+        Ok(d) => Ok((d, true)),
+        Err(e) => account.any_device(device).map(|d| (d, false)).ok_or(e),
+    }
 }
 
 fn verify_envelope(
@@ -205,7 +209,7 @@ fn verify_envelope(
     env: &EnvelopeRecord,
     log: &MembershipLog,
     ctx: &ViewContext<'_>,
-) -> Result<()> {
+) -> Result<bool> {
     if env.author.did != repo {
         return Err(Error::Protocol(
             "envelope stored outside its author's repo".into(),
@@ -219,8 +223,9 @@ fn verify_envelope(
             "only owners wrap keys for others".into(),
         ));
     }
-    let author = active_device(ctx.accounts, &env.author.did, &env.author.device)?;
-    vault::verify_envelope(env, &author.public.sign)
+    let (author, active) = certified_device(ctx.accounts, &env.author.did, &env.author.device)?;
+    vault::verify_envelope(env, &author.public.sign)?;
+    Ok(active)
 }
 
 fn open_envelopes(
@@ -234,18 +239,25 @@ fn open_envelopes(
     let mut keys = BTreeMap::new();
     let mut verified = Vec::new();
     for (repo, env) in envelopes {
-        if let Err(e) = verify_envelope(repo, env, log, ctx) {
-            warnings.push(format!(
-                "envelope from {} for epoch {}: {e}",
-                env.author.did, env.epoch
+        let active = match verify_envelope(repo, env, log, ctx) {
+            Ok(active) => active,
+            Err(e) => {
+                warnings.push(format!(
+                    "envelope from {} for epoch {}: {e}",
+                    env.author.did, env.epoch
+                ));
+                continue;
+            }
+        };
+        // An envelope from a since-revoked device does not count as
+        // delivered, so an owner wraps the key again from an active device.
+        if active {
+            verified.push((
+                env.epoch,
+                env.recipient_did.clone(),
+                env.recipient_device.as_ref().map(|d| d.0.clone()),
             ));
-            continue;
         }
-        verified.push((
-            env.epoch,
-            env.recipient_did.clone(),
-            env.recipient_device.as_ref().map(|d| d.0.clone()),
-        ));
         if env.recipient_did != me.did || keys.contains_key(&env.epoch) {
             continue;
         }
@@ -259,6 +271,14 @@ fn open_envelopes(
             None
         };
         match opened {
+            // A revoked device's key could be anyone's now, so its envelope
+            // counts only if the key opens what the log encrypted under it.
+            Some(Ok(k)) if !active && !log.encrypted_under(env.epoch, &k) => {
+                warnings.push(format!(
+                    "envelope for epoch {} from a revoked device does not match the log",
+                    env.epoch
+                ));
+            }
             Some(Ok(k)) => {
                 keys.insert(env.epoch, k);
             }
