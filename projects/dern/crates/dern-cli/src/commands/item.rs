@@ -192,54 +192,165 @@ pub async fn run(ctx: &Ctx, cmd: ItemCommand) -> Result<i32> {
     Ok(0)
 }
 
-/// Runs a command with a vault's environment.
-pub async fn exec(ctx: &Ctx, vault: &str, command: &[String]) -> Result<i32> {
+/// Runs a command with a vault's environment. With `clean`, the child gets
+/// only the vault's variables and `PATH`, not the rest of this process's
+/// environment.
+pub async fn exec(ctx: &Ctx, vault: &str, clean: bool, command: &[String]) -> Result<i32> {
     let (engine, _) = ctx.engine().await?;
     let env = engine.env(&resolve_vault(&engine, vault).await?).await?;
-    spawn(&env, command)
+    spawn(&env, clean, command)
 }
 
-/// Variables a vault may not set: they change how the child process loads
-/// code, so anyone who can write to the vault could run code as the user.
+/// Exact names a vault may not set (compared in upper case): they change
+/// how the child process, its shell or the tools it starts find and load
+/// code, configuration, certificates or proxies.
+const FORBIDDEN_EXACT: &[&str] = &[
+    // Shells.
+    "BASH_ENV",
+    "ENV",
+    "BASHOPTS",
+    "SHELLOPTS",
+    "PROMPT_COMMAND",
+    "PS1",
+    "PS2",
+    "PS3",
+    "PS4",
+    "IFS",
+    "CDPATH",
+    "GLOBIGNORE",
+    "ZDOTDIR",
+    "SHELL",
+    "HOME",
+    // Where programs and libraries are found.
+    "PATH",
+    "MANPATH",
+    "GCONV_PATH",
+    "LOCPATH",
+    "NLSPATH",
+    "GLIBC_TUNABLES",
+    "HOSTALIASES",
+    "LOCALDOMAIN",
+    "RES_OPTIONS",
+    "TMPDIR",
+    // Programs other tools start.
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "MANPAGER",
+    "BROWSER",
+    "LESSOPEN",
+    "LESSCLOSE",
+    "LESSKEY",
+    "VIMINIT",
+    "EXINIT",
+    "MYVIMRC",
+    // Language runtimes.
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "NODE_TLS_REJECT_UNAUTHORIZED",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_REPL_EXTERNAL_MODULE",
+    "CLASSPATH",
+    "JDK_JAVA_OPTIONS",
+    "_JAVA_OPTIONS",
+    "MAVEN_OPTS",
+    "GRADLE_OPTS",
+    "PHPRC",
+    "PHP_INI_SCAN_DIR",
+    "GOFLAGS",
+    "GOROOT",
+    "GOTOOLCHAIN",
+    "GOPROXY",
+    "GOSUMDB",
+    "GONOSUMDB",
+    "GOINSECURE",
+    "GOPRIVATE",
+    "RUSTC",
+    "RUSTDOC",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "RUSTFLAGS",
+    "RUSTDOCFLAGS",
+    "CARGO_HOME",
+    // TLS trust and proxies.
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "FTP_PROXY",
+    "NO_PROXY",
+];
+
+/// Prefixes a vault may not set (compared in upper case), for families of
+/// variables that load code or configuration.
+const FORBIDDEN_PREFIXES: &[&str] = &[
+    "DERN_",
+    "LD_",
+    "DYLD_",
+    "BASH_FUNC_",
+    "GIT_",
+    "SSH_",
+    "XDG_",
+    "MALLOC_",
+    "PYTHON",
+    "PERL",
+    "RUBY",
+    "GEM_",
+    "BUNDLE_",
+    "LUA_",
+    "JAVA_",
+    "DOTNET_",
+    "CORECLR_",
+    "COR_",
+    "NPM_CONFIG_",
+    "CARGO_BUILD_",
+    "CARGO_TARGET_",
+];
+
+/// Variables a vault may not set: names that are not plain identifiers, or
+/// that change how the child process loads code. Only vault owners choose
+/// names (see `Engine::env`); this is a second layer against an owner's
+/// config passing through a name it should not.
 fn forbidden(name: &str) -> bool {
-    const EXACT: [&str; 12] = [
-        "BASH_ENV",
-        "ENV",
-        "PROMPT_COMMAND",
-        "IFS",
-        "NODE_OPTIONS",
-        "PYTHONSTARTUP",
-        "PYTHONPATH",
-        "PERL5OPT",
-        "PERL5LIB",
-        "RUBYOPT",
-        "JAVA_TOOL_OPTIONS",
-        "GIT_SSH_COMMAND",
-    ];
+    let mut chars = name.chars();
+    let identifier = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !identifier {
+        return true;
+    }
     let upper = name.to_ascii_uppercase();
-    EXACT.contains(&upper.as_str())
-        || upper.starts_with("LD_")
-        || upper.starts_with("DYLD_")
-        || upper.starts_with("DERN_")
-        || name.is_empty()
-        || name.contains(['=', '\0'])
+    FORBIDDEN_EXACT.contains(&upper.as_str())
+        || FORBIDDEN_PREFIXES.iter().any(|p| upper.starts_with(p))
 }
 
-/// Spawns `command` with `env` added to the environment. Dern's own
-/// variables (passphrase, app password, recovery kit) are removed first, and
-/// variables that would change how the child loads code are refused.
-pub fn spawn(env: &BTreeMap<String, String>, command: &[String]) -> Result<i32> {
+/// Spawns `command` with `env` added to the environment, or with only `env`
+/// and this process's `PATH` when `clean`. Dern's own variables (passphrase, app password, recovery
+/// kit) are removed first, and variables that would change how the child
+/// loads code are refused.
+pub fn spawn(env: &BTreeMap<String, String>, clean: bool, command: &[String]) -> Result<i32> {
     let Some((program, args)) = command.split_first() else {
         bail!("no command given");
     };
     let mut cmd = std::process::Command::new(program);
     cmd.args(args);
-    for (k, _) in std::env::vars_os() {
-        if k.to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("DERN_")
-        {
-            cmd.env_remove(&k);
+    if clean {
+        cmd.env_clear();
+        if let Some(path) = std::env::var_os("PATH") {
+            cmd.env("PATH", path);
+        }
+    } else {
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("DERN_")
+            {
+                cmd.env_remove(&k);
+            }
         }
     }
     for (k, v) in env {
@@ -282,12 +393,69 @@ mod tests {
             "BASH_ENV",
             "NODE_OPTIONS",
             "A=B",
+            "A\0B",
+            "1ABC",
+            "WITH SPACE",
             "",
         ] {
             assert!(forbidden(bad), "{bad}");
         }
-        for ok in ["DATABASE_URL", "AWS_SECRET_ACCESS_KEY", "PATHLIKE"] {
+        for ok in [
+            "DATABASE_URL",
+            "AWS_SECRET_ACCESS_KEY",
+            "PATHLIKE",
+            "GITHUB_TOKEN",
+            "NPM_TOKEN",
+            "NODE_AUTH_TOKEN",
+            "CARGO_REGISTRY_TOKEN",
+            "_PRIVATE",
+        ] {
             assert!(!forbidden(ok), "{ok}");
+        }
+    }
+
+    /// Every name the security review found a vault could set to run code.
+    #[test]
+    fn names_from_the_review_are_forbidden() {
+        for bad in [
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "GIT_CONFIG_KEY_17",
+            "GIT_CONFIG_VALUE_17",
+            "GIT_SSH",
+            "GIT_SSH_COMMAND",
+            "GIT_EXEC_PATH",
+            "GIT_ASKPASS",
+            "SSH_ASKPASS",
+            "SHELLOPTS",
+            "PS4",
+            "PAGER",
+            "EDITOR",
+            "LESSOPEN",
+            "PATH",
+            "NODE_PATH",
+            "PYTHONHOME",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "_JAVA_OPTIONS",
+            "JDK_JAVA_OPTIONS",
+            "JAVA_TOOL_OPTIONS",
+            "CLASSPATH",
+            "RUBYLIB",
+            "RUBYOPT",
+            "PERL5DB",
+            "PERL5OPT",
+            "PERL5LIB",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "NODE_TLS_REJECT_UNAUTHORIZED",
+            "SSL_CERT_FILE",
+            "PROMPT_COMMAND",
+            "IFS",
+            "ENV",
+        ] {
+            assert!(forbidden(bad), "{bad}");
         }
     }
 }

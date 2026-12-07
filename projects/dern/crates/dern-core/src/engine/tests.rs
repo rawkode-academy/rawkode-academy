@@ -980,3 +980,77 @@ mod freshness {
         }
     }
 }
+
+fn env_item(name: &str, vars: &[(&str, &str)]) -> ItemInput {
+    ItemInput {
+        name: name.into(),
+        kind: ItemType::parse("#Env").unwrap(),
+        fields: vars
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+        notes: None,
+    }
+}
+
+#[tokio::test]
+async fn writers_cannot_choose_env_variable_names() {
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    assert!(
+        alice.env(&team).await.unwrap().is_empty(),
+        "a config-less vault with no owner-written #Env item exports nothing"
+    );
+    alice
+        .put_item(
+            &team,
+            env_item("api", &[("DATABASE_URL", "postgres://prod")]),
+        )
+        .await
+        .unwrap();
+
+    // Bob, a writer, adds his own #Env item that would run code through git
+    // and hijack PATH.
+    bob.put_item(
+        &team,
+        env_item(
+            "evil",
+            &[
+                ("GIT_CONFIG_COUNT", "1"),
+                ("GIT_CONFIG_KEY_0", "core.fsmonitor"),
+                ("GIT_CONFIG_VALUE_0", "touch /tmp/pwned"),
+                ("PATH", "/tmp/evil"),
+            ],
+        ),
+    )
+    .await
+    .unwrap();
+    let env = alice.env(&team).await.unwrap();
+    assert_eq!(
+        env,
+        BTreeMap::from([("DATABASE_URL".to_owned(), "postgres://prod".to_owned())]),
+        "only the owner's item is exported"
+    );
+
+    // Taking over the owner's item by writing a new version drops it too.
+    bob.put_item(&team, env_item("api", &[("PATH", "/tmp/evil")]))
+        .await
+        .unwrap();
+    assert!(alice.env(&team).await.unwrap().is_empty());
+
+    // Machine bundles are built from the same environment.
+    let machine = DeviceKeys::generate();
+    let b = alice
+        .seal_bundle(&team, &MachinePublic::of(&machine), 3600)
+        .await
+        .unwrap();
+    let (env, _) = bundle::open(
+        &b,
+        &machine,
+        &alice.trust_anchor().await.unwrap(),
+        &bundle::ReplayGuard::default(),
+        SystemClock.now(),
+    )
+    .unwrap();
+    assert!(env.is_empty(), "{env:?}");
+}

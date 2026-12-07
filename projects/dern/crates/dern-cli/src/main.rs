@@ -100,6 +100,10 @@ enum Command {
         /// Vault name or reference.
         #[arg(long)]
         vault: String,
+        /// Start the command with only the vault's variables and `PATH`, not
+        /// the rest of this shell's environment.
+        #[arg(long)]
+        clean: bool,
         /// Command and arguments.
         #[arg(trailing_var_arg = true, required = true)]
         command: Vec<String>,
@@ -132,7 +136,11 @@ async fn main() {
         Command::Device(cmd) => commands::device::run(&ctx, cmd).await,
         Command::Vault(cmd) => commands::vault::run(&ctx, cmd).await,
         Command::Item(cmd) => commands::item::run(&ctx, cmd).await,
-        Command::Run { vault, command } => commands::item::exec(&ctx, &vault, &command).await,
+        Command::Run {
+            vault,
+            clean,
+            command,
+        } => commands::item::exec(&ctx, &vault, clean, &command).await,
         Command::Machine(cmd) => commands::machine::run(&ctx, cmd).await,
     };
     match result {
