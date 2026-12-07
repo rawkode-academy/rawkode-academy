@@ -45,7 +45,13 @@ jobs:
           workspaces: projects/tartan
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
+      # The forge's tests start actors on a local Rivet engine, as scripts/e2e.sh does.
+      - name: Cache the Rivet engine
+        uses: actions/cache@v5
+        with:
+          path: projects/tartan/.dev/bin
+          key: rivet-engine-${{ hashFiles('projects/tartan/scripts/rivet-engine.sh') }}
+      - run: RIVET_ENGINE_BINARY_PATH="$(scripts/rivet-engine.sh)" cargo test --locked
 
   extensions:
     name: extension (${{ matrix.extension }})
