@@ -5,7 +5,12 @@
 [advisories]
 # Every RustSec advisory, including unmaintained and unsound crates, fails the
 # check. Add an entry here only with a comment saying why it does not apply.
-ignore = []
+ignore = [
+    # chrono is unmaintained, with no vulnerability. It comes in through iroh
+    # (netwatch) and turso, not through Dern's own code, and neither offers a
+    # build without it yet. Drop this once they move to jiff or time.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained chrono, transitive via iroh and turso; no fix upstream" },
+]
 
 [licenses]
 allow = [
