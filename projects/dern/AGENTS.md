@@ -21,7 +21,7 @@ is sans-IO and the other crates are adapters for its ports.
 | Path | What it holds |
 | --- | --- |
 | `crates/dern-core` | Domain model, crypto, records, state machines (`pairing`, `rotation`, `device`), ports (`ports.rs`, in-memory adapters in `ports/memory.rs`), the `Engine` and `view::build`. No IO. Scenario tests in `src/engine/tests.rs`, property tests in `tests/properties.rs`. |
-| `crates/dern-atproto` | PDS sessions, DID resolution, spaces transport (`Directory`, `Publisher`, `VaultTransport`). `tests/devnet.rs` runs only with `DERN_DEVNET`. |
+| `crates/dern-atproto` | PDS sessions (OAuth with DPoP in `oauth.rs`; account password for the devnet), DID resolution, spaces transport (`Directory`, `Publisher`, `VaultTransport`). `tests/devnet.rs` runs only with `DERN_DEVNET`. |
 | `crates/dern-store` | Passphrase-protected keyring and the Turso `TrustStore`. |
 | `crates/dern-p2p` | iroh `PairingChannel` and pairing drivers. |
 | `crates/dern-cue` | CUE `Evaluator`, core types, the pull/push working copy. |
@@ -30,7 +30,7 @@ is sans-IO and the other crates are adapters for its ports.
 | `specs/` | Quint models of membership, pairing and rollback, each with an attacker. |
 | `fuzz/` | `cargo-fuzz` targets: `parsers`, `pairing`, `bundle`, `view`, `items`. |
 | `devnet/` | Local PLC plus two PDSes with spaces (`@atproto/dev-env`, Node 24+). |
-| `scripts/` | `quint.sh` (model checks), `fuzz.sh` (every fuzz target), `devnet.sh` (devnet tests and walkthrough) and `e2e.sh` (CLI walkthrough on a running devnet). |
+| `scripts/` | `quint.sh` (model checks), `fuzz.sh` (every fuzz target), `devnet.sh` (devnet tests, walkthrough and OAuth check), `e2e.sh` (CLI walkthrough on a running devnet, password sign-in) and `oauth-e2e.mjs` (OAuth sign-in on a running devnet, approved with Playwright). |
 | `env.cue` | cuenv tasks and CI pipelines. The workflows in the repository's `.github/workflows/dern-*.yml` are generated from it. |
 
 ## Build, test and check
@@ -72,7 +72,7 @@ code, so coverage-guided fuzzing still catches panics and logic errors.
 Devnet integration and the end-to-end CLI walkthrough:
 
 ```sh
-cuenv task devnet     # scripts/devnet.sh: starts a devnet, runs both, restarts it in between
+cuenv task devnet     # scripts/devnet.sh: starts a devnet, runs all three, restarts it before the walkthrough
 ```
 
 Or by hand:
@@ -81,9 +81,13 @@ Or by hand:
 (cd devnet && npm install && npm start) &      # writes devnet/devnet.json
 DERN_DEVNET=$PWD/devnet/devnet.json cargo test -p dern-atproto --test devnet -- --nocapture
 cargo build -p dern && scripts/e2e.sh devnet/devnet.json
+node scripts/oauth-e2e.mjs devnet/devnet.json   # OAuth sign-in in a headless browser
 ```
 
-`e2e.sh` needs `jq` and a fresh devnet. The devnet uses npm and its own
+`e2e.sh` needs `jq` and a fresh devnet. `oauth-e2e.mjs` uses the devnet's
+`dave` account, which only ever signs in with OAuth. It drives a Chromium:
+`DERN_CHROMIUM`, else `chromium` or `google-chrome` on `PATH` (`devnet.sh`
+looks), else one from `npx playwright install chromium`. The devnet uses npm and its own
 `node_modules`; it is left out of the repository's Bun workspace.
 
 ## Code conventions

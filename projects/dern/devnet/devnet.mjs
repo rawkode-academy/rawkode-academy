@@ -1,5 +1,5 @@
 // Local atproto network for Dern integration tests: a PLC directory and two
-// PDSes with spaces enabled, plus one account on each. Writes connection
+// PDSes with spaces enabled, plus test accounts on them. Writes connection
 // details to devnet.json and keeps running until killed.
 import { writeFileSync } from 'node:fs'
 import { TestNetworkNoAppView } from '@atproto/dev-env'
@@ -23,10 +23,12 @@ const pdsB = net.extraPdses[0]
 const alice = await createAccount(pdsA, 'alice.test', 'alice-pass')
 const bob = await createAccount(pdsB, 'bob.test2', 'bob-pass')
 const carol = await createAccount(pdsA, 'carol.test', 'carol-pass')
+// Signs in only with OAuth (scripts/oauth-e2e.mjs).
+const dave = await createAccount(pdsB, 'dave.test2', 'dave-pass')
 
 const info = {
   plc: net.plc.url,
-  accounts: { alice, bob, carol },
+  accounts: { alice, bob, carol, dave },
 }
 writeFileSync(new URL('./devnet.json', import.meta.url), JSON.stringify(info, null, 2))
 console.log('DEVNET READY', JSON.stringify(info))
