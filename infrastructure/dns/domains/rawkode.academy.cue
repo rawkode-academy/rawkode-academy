@@ -41,6 +41,8 @@ zones: "rawkode.academy": zone.#CloudflareRegistrar & zone.#Gmail & zone.#WwwToA
 		"@": "google-site-verification": {value: "google-site-verification=dlh9jxVzubowYFoVO82naJOotuUwY8zNG2VYGWlDhsU", ttl: 300}
 		"_acme-challenge.billing": stripe: value: "sJV8MAy9curK26zz05xdgnDL3X6uf-2IEdua78oHimw"
 		"_atproto": bluesky: {value: "did=did:plc:qtpysarntxepux4to4dr4hgr", ttl: 300}
+		// Lexicon resolution for Dern's academy.rawkode.dern.* NSIDs.
+		"_lexicon.dern": dern: {value: "did=did:plc:qtpysarntxepux4to4dr4hgr", ttl: 300}
 		"_dmarc": dmarc: value:                         "v=DMARC1;  p=reject; rua=mailto:8ace6880c8424bc0b933ec999b35c3e2@dmarc-reports.cloudflare.net"
 		"_gh-rawkodeacademy-o": github: value:          "0dcb5aad05"
 		"default._bimi": bimi: value:                   "v=BIMI1; l=https://rawkode.academy/icon-gradient-bimi.svg; a=;"
