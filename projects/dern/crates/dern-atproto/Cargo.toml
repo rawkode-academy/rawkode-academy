@@ -13,9 +13,11 @@ base64.workspace = true
 bs58.workspace = true
 dern-core.workspace = true
 p256.workspace = true
+rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
