@@ -14,6 +14,8 @@ ARG DEBIAN_RELEASE=trixie
 # Matches rust-toolchain.toml.
 ARG RUST_VERSION=1.98.1
 ARG NODE_VERSION=22
+# The CUE evaluator (the cuengine crate) builds a Go bridge, which needs Go 1.25 or newer.
+ARG GO_VERSION=1.26
 
 # ---- Rust toolchain: protoc and the well-known types for walgit, jq for extension packages ----
 FROM docker.io/library/rust:${RUST_VERSION}-${DEBIAN_RELEASE} AS rust
@@ -48,7 +50,12 @@ RUN --mount=type=cache,target=/root/.npm \
 	&& test -f dist/index.html
 
 # ---- tartan and tt -----------------------------------------------------------------------------
+FROM docker.io/library/golang:${GO_VERSION}-${DEBIAN_RELEASE} AS go
+
 FROM rust AS tartan
+COPY --from=go /usr/local/go /usr/local/go
+ENV PATH="/usr/local/go/bin:${PATH}" \
+	GOTOOLCHAIN=local
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
