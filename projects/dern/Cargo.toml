@@ -23,12 +23,18 @@ base64 = "0.22"
 bs58 = "0.5"
 chacha20poly1305 = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
-ml-dsa = { version = "0.1.2", features = ["zeroize"] }
+# Pre-1.0 post-quantum crates are pinned exactly: account keys are derived
+# deterministically through them, so any change to seed expansion would stop
+# existing envelopes and recovery kits opening. Bump only with an explicit
+# edit here and green known-answer tests (crates/dern-core/tests/kat.rs).
+ml-dsa = { version = "=0.1.2", features = ["zeroize"] }
 hkdf = "0.12"
 hmac = "0.12"
-x-wing = { version = "0.1.1", features = ["getrandom", "zeroize"] }
+x-wing = { version = "=0.1.1", features = ["getrandom", "zeroize"] }
+# Transitive through x-wing; listed so dern-core can pin it exactly.
+ml-kem = { version = "=0.3.4", default-features = false }
 iroh = "1.6"
-p256 = { version = "0.13", features = ["ecdsa"] }
+p256 = { version = "0.14", features = ["ecdsa", "getrandom"] }
 proptest = "1"
 rand = "0.8"
 rpassword = "7"

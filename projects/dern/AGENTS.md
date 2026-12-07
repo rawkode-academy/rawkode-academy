@@ -80,6 +80,12 @@ cargo build -p dern && scripts/e2e.sh devnet/devnet.json
   its must-fail check failing.
 - Add workspace dependencies in the root `Cargo.toml` and use
   `foo.workspace = true` in crates.
+- The pre-1.0 post-quantum crates (`ml-dsa`, `x-wing` and the `ml-kem`
+  inside it) are pinned with `=`. Bump them only by editing the pin, and
+  only if `crates/dern-core/tests/kat.rs` still passes unchanged: a changed
+  known answer means existing envelopes or recovery kits may stop opening.
+- `deny.toml` configures `cargo deny check advisories sources licenses`,
+  which CI runs on every push and daily. Justify any `ignore` entry.
 - Prose in docs and comments is plain British English in short sentences.
   Update README.md when behaviour, the trust model or the CLI changes.
 

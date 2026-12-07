@@ -15,6 +15,7 @@ use dern_core::vault::VaultRef;
 use dern_core::{Error, Result};
 use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{Signature, SigningKey};
+use p256::elliptic_curve::Generate as _;
 use reqwest::header::{HeaderMap, HeaderValue};
 use tokio::sync::Mutex;
 
@@ -46,7 +47,7 @@ impl Default for SpaceCredentials {
 
 /// Encodes a P-256 public key as a `did:key`.
 fn did_key(key: &SigningKey) -> String {
-    let point = key.verifying_key().to_encoded_point(true);
+    let point = key.verifying_key().to_sec1_point(true);
     let mut bytes = vec![0x80, 0x24]; // multicodec p256-pub, varint encoded
     bytes.extend_from_slice(point.as_bytes());
     format!("did:key:z{}", bs58::encode(bytes).into_string())
@@ -73,7 +74,7 @@ impl SpaceCredentials {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            key: SigningKey::random(&mut rand::rngs::OsRng),
+            key: SigningKey::generate(),
             cache: Mutex::new(HashMap::new()),
         }
     }

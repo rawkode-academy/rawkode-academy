@@ -1,0 +1,36 @@
+# cargo-deny configuration. CI runs `cargo deny check advisories sources
+# licenses` on every push and pull request, and daily so that a new RustSec
+# advisory against the lock file fails without a code change.
+
+[advisories]
+# Every RustSec advisory, including unmaintained and unsound crates, fails the
+# check. Add an entry here only with a comment saying why it does not apply.
+ignore = []
+
+[licenses]
+allow = [
+    "AGPL-3.0-or-later",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+# cfg_block ships the Apache-2.0 text as a licence file instead of declaring
+# an SPDX expression.
+[[licenses.clarify]]
+crate = "cfg_block"
+expression = "Apache-2.0"
+license-files = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

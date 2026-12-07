@@ -272,20 +272,32 @@ impl KemPublicKey {
         let ek = x_wing::EncapsulationKey::try_from(self.0.as_slice())
             .map_err(|_| Error::malformed("X-Wing public key", "invalid"))?;
         let (enc, shared) = ek.encapsulate();
-        let key = dem_key(shared.as_slice(), enc.as_slice(), info);
-        let ct = ChaCha20Poly1305::new(key.as_ref().into())
-            .encrypt(
-                Nonce::from_slice(&[0u8; 12]),
-                Payload {
-                    msg: plaintext,
-                    aad,
-                },
-            )
-            .expect("ChaCha20-Poly1305 encryption cannot fail for in-memory buffers");
-        Ok(Sealed {
-            enc: Bytes(enc.to_vec()),
-            ct: Bytes(ct),
-        })
+        Ok(seal_to(
+            enc.as_slice(),
+            shared.as_slice(),
+            info,
+            aad,
+            plaintext,
+        ))
+    }
+}
+
+/// The DEM half of [`KemPublicKey::seal`], split out so the known-answer
+/// tests can drive it with a fixed encapsulation.
+fn seal_to(enc: &[u8], shared: &[u8], info: &[u8], aad: &[u8], plaintext: &[u8]) -> Sealed {
+    let key = dem_key(shared, enc, info);
+    let ct = ChaCha20Poly1305::new(key.as_ref().into())
+        .encrypt(
+            Nonce::from_slice(&[0u8; 12]),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .expect("ChaCha20-Poly1305 encryption cannot fail for in-memory buffers");
+    Sealed {
+        enc: Bytes(enc.to_vec()),
+        ct: Bytes(ct),
     }
 }
 
@@ -427,5 +439,36 @@ mod tests {
         assert!(key.verifying_key().verify("t", b"n", &sig).is_err());
         let restored = MlDsaKey::from_seed(&key.to_seed());
         assert_eq!(restored.verifying_key(), key.verifying_key());
+    }
+
+    /// Known answer for the whole KEM-DEM: a fixed X-Wing seed and fixed
+    /// encapsulation randomness must give these exact bytes, and the
+    /// recipient must open them. A change here means existing envelopes may
+    /// no longer open; see `tests/kat.rs`.
+    #[test]
+    fn kem_dem_known_answer() {
+        let key = KemKey::from_secret([0x11; 32]);
+        let ek = x_wing::EncapsulationKey::try_from(key.public_key().as_slice()).unwrap();
+        let (enc, shared) = ek.encapsulate_deterministic(&[0x22; 64].into());
+        let sealed = seal_to(
+            enc.as_slice(),
+            shared.as_slice(),
+            b"dern/kat/info",
+            b"dern/kat/aad",
+            b"dern known-answer plaintext",
+        );
+        assert_eq!(
+            crate::encoding::hex(&crate::encoding::sha256(sealed.enc.as_slice())),
+            "b4b222334a17b0e6d4d7ee5af139d472312aa7530a9ce1dac17890ba5fe7f02b"
+        );
+        assert_eq!(
+            crate::encoding::hex(sealed.ct.as_slice()),
+            "1f861e03ca36f35edc88f9655f3a8056bacc717ec76aeb8c112eaf75e78bfd4e2887592e6591a9a1d4af11"
+        );
+        assert_eq!(
+            key.open("kat", b"dern/kat/info", b"dern/kat/aad", &sealed)
+                .unwrap(),
+            b"dern known-answer plaintext"
+        );
     }
 }

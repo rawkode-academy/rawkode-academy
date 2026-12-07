@@ -1,0 +1,15 @@
+name: deny
+on:
+  push:
+  pull_request:
+  schedule:
+    # Daily, so a new RustSec advisory against Cargo.lock fails without a push.
+    - cron: "17 6 * * *"
+jobs:
+  cargo-deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories sources licenses
