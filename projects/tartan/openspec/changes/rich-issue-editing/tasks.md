@@ -24,4 +24,4 @@
 ## 4. Docs and verification
 
 - [x] 4.1 Nimbus docs: extensions (nodes) and issues (composer, page)
-- [ ] 4.2 Run scripts/e2e.sh
+- [x] 4.2 Run scripts/e2e.sh
