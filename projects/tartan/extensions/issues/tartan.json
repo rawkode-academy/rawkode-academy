@@ -1,0 +1,1281 @@
+{
+	"schema": 1,
+	"id": "issues.tartan.rawkode.academy",
+	"name": "Issues",
+	"description": "Per-repository issues and comments with typed properties (tartan.rawkode.academy/types), optionally filed against a project; every write emits the issue as x.issues.tartan.rawkode.academy.issue.created or .updated, so other extensions can build on them",
+	"version": "0.9.0",
+	"api": "tartan:ext@0.2.0",
+	"runtime": "wasm",
+	"storage": {
+		"scope": "repo",
+		"migrations": [
+			"migrations/0001_init.sql",
+			"migrations/0002_project.sql",
+			"migrations/0003_fields.sql",
+			"migrations/0004_properties.sql",
+			"migrations/0005_comments.sql"
+		]
+	},
+	"permissions": {},
+	"contributes": {
+		"pages": [
+			{
+				"id": "issues",
+				"route": "",
+				"title": "Issues",
+				"render": "issues"
+			},
+			{
+				"id": "new",
+				"route": "new",
+				"title": "New issue",
+				"render": "new"
+			},
+			{
+				"id": "issue",
+				"route": ":number",
+				"title": "Issue",
+				"render": "issue"
+			}
+		],
+		"slots": [
+			{
+				"slot": "repo.tab",
+				"id": "issues-tab",
+				"page": "issues",
+				"icon": "issue-opened",
+				"badge": "open",
+				"right": "read"
+			},
+			{
+				"slot": "repo.page",
+				"id": "issue-page",
+				"page": "issue",
+				"right": "read"
+			},
+			{
+				"slot": "repo.page",
+				"id": "new-issue-page",
+				"page": "new",
+				"right": "participate"
+			}
+		],
+		"actions": [
+			{
+				"id": "create",
+				"right": "participate",
+				"description": "Open an issue from the new-issue page's composer: _title, _body and, for those who may write, the typed values under properties (or, from a plain form, one field per property).",
+				"input": {
+					"type": "object",
+					"required": [
+						"_title"
+					],
+					"properties": {
+						"_title": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 200
+						},
+						"_body": {
+							"type": "string",
+							"maxLength": 20000
+						}
+					}
+				},
+				"invalidates": [
+					"issues"
+				],
+				"events": [
+					"x.issues.tartan.rawkode.academy.issue.created"
+				]
+			},
+			{
+				"id": "update",
+				"right": "write",
+				"description": "Change an issue's title, body, properties or state.",
+				"input": {
+					"$ref": "#/tools/update/input"
+				},
+				"invalidates": [
+					"issues",
+					"issue"
+				],
+				"events": [
+					"x.issues.tartan.rawkode.academy.issue.updated"
+				]
+			},
+			{
+				"id": "close",
+				"right": "write",
+				"input": {
+					"$ref": "#/tools/close/input"
+				},
+				"invalidates": [
+					"issues",
+					"issue"
+				],
+				"events": [
+					"x.issues.tartan.rawkode.academy.issue.updated"
+				]
+			},
+			{
+				"id": "reopen",
+				"right": "write",
+				"input": {
+					"$ref": "#/tools/reopen/input"
+				},
+				"invalidates": [
+					"issues",
+					"issue"
+				],
+				"events": [
+					"x.issues.tartan.rawkode.academy.issue.updated"
+				]
+			},
+			{
+				"id": "comment",
+				"right": "participate",
+				"description": "Comment on an issue from its page.",
+				"input": {
+					"$ref": "#/tools/comment/input"
+				},
+				"invalidates": [
+					"issue"
+				],
+				"events": [
+					"x.issues.tartan.rawkode.academy.comment.created"
+				]
+			}
+		],
+		"tools": [
+			{
+				"name": "list",
+				"description": "List the repository's issues, newest first, without their bodies; with project, only that project's; with q, only those whose title contains it or whose number it is.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {
+						"state": {
+							"type": "string",
+							"enum": [
+								"open",
+								"closed",
+								"all"
+							],
+							"default": "open",
+							"description": "Which issues to list (default open)"
+						},
+						"limit": {
+							"type": "integer",
+							"minimum": 1,
+							"maximum": 100,
+							"default": 30
+						},
+						"project": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 512,
+							"description": "Only this project's issues: a root path (crates/lsp), as the kernel passes it"
+						},
+						"q": {
+							"type": "string",
+							"maxLength": 200,
+							"description": "Only issues whose title contains this (ignoring case), or the issue of this number (12 or #12)"
+						},
+						"before": {
+							"type": "integer",
+							"minimum": 1,
+							"maximum": 2147483647,
+							"description": "Only issues numbered below this: the previous page's nextBefore"
+						}
+					}
+				},
+				"export": "issues@1",
+				"access": "read",
+				"output": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": [
+						"state",
+						"project",
+						"issues",
+						"open",
+						"closed",
+						"properties",
+						"nextBefore"
+					],
+					"properties": {
+						"state": {
+							"enum": [
+								"open",
+								"closed",
+								"all"
+							]
+						},
+						"project": {
+							"type": [
+								"string",
+								"null"
+							]
+						},
+						"issues": {
+							"type": "array",
+							"items": {
+								"type": "object",
+								"additionalProperties": false,
+								"required": [
+									"number",
+									"title",
+									"project",
+									"state",
+									"author",
+									"createdAt",
+									"updatedAt",
+									"closedAt",
+									"properties",
+									"version"
+								],
+								"properties": {
+									"number": {
+										"type": "integer"
+									},
+									"title": {
+										"type": "string"
+									},
+									"project": {
+										"type": [
+											"string",
+											"null"
+										]
+									},
+									"state": {
+										"enum": [
+											"open",
+											"closed"
+										]
+									},
+									"author": {
+										"type": "object",
+										"additionalProperties": false,
+										"required": [
+											"kind",
+											"id"
+										],
+										"properties": {
+											"kind": {
+												"type": "string"
+											},
+											"id": {
+												"type": "string"
+											},
+											"onBehalfOf": {
+												"type": "string"
+											}
+										}
+									},
+									"createdAt": {
+										"type": "integer"
+									},
+									"updatedAt": {
+										"type": "integer"
+									},
+									"closedAt": {
+										"type": [
+											"integer",
+											"null"
+										]
+									},
+									"version": {
+										"type": "integer"
+									},
+									"properties": {
+										"type": "object",
+										"additionalProperties": {
+											"type": [
+												"string",
+												"number",
+												"boolean",
+												"array",
+												"null"
+											],
+											"items": {
+												"type": "string"
+											}
+										}
+									}
+								}
+							}
+						},
+						"open": {
+							"type": "integer"
+						},
+						"closed": {
+							"type": "integer"
+						},
+						"nextBefore": {
+							"type": [
+								"integer",
+								"null"
+							]
+						},
+						"properties": {
+							"type": "array",
+							"items": {
+								"type": "object",
+								"additionalProperties": false,
+								"required": [
+									"name",
+									"kind"
+								],
+								"properties": {
+									"name": {
+										"type": "string"
+									},
+									"kind": {
+										"type": "string",
+										"description": "One of shorttext, longtext, number, date, boolean, select, multiselect, person, url, money; a kind this version does not know holds no values"
+									},
+									"label": {
+										"type": "string"
+									},
+									"options": {
+										"type": "array",
+										"items": {
+											"type": "string"
+										}
+									},
+									"labels": {
+										"type": "object",
+										"additionalProperties": {
+											"type": "string"
+										},
+										"description": "Titles of options, by option"
+									},
+									"default": {
+										"type": [
+											"string",
+											"number",
+											"boolean",
+											"array"
+										],
+										"items": {
+											"type": "string"
+										}
+									},
+									"min": {
+										"type": "number"
+									},
+									"max": {
+										"type": "number"
+									},
+									"maxLength": {
+										"type": "integer"
+									},
+									"currency": {
+										"type": "string",
+										"description": "ISO 4217 code; money values are integers in its minor units"
+									}
+								}
+							}
+						}
+					}
+				}
+			},
+			{
+				"name": "get",
+				"description": "One issue by its number, with its body and its comments, oldest first; with project, not found unless it is that project's.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": [
+						"number"
+					],
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1,
+							"maximum": 2147483647
+						},
+						"project": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 512,
+							"description": "The project it must belong to: a root path (crates/lsp), as the kernel passes it"
+						}
+					}
+				},
+				"export": "issues@1",
+				"access": "read",
+				"output": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": [
+						"issue",
+						"comments"
+					],
+					"properties": {
+						"issue": {
+							"type": "object",
+							"additionalProperties": false,
+							"required": [
+								"number",
+								"title",
+								"project",
+								"state",
+								"author",
+								"createdAt",
+								"updatedAt",
+								"closedAt",
+								"properties",
+								"version",
+								"body"
+							],
+							"properties": {
+								"number": {
+									"type": "integer"
+								},
+								"title": {
+									"type": "string"
+								},
+								"project": {
+									"type": [
+										"string",
+										"null"
+									]
+								},
+								"state": {
+									"enum": [
+										"open",
+										"closed"
+									]
+								},
+								"author": {
+									"type": "object",
+									"additionalProperties": false,
+									"required": [
+										"kind",
+										"id"
+									],
+									"properties": {
+										"kind": {
+											"type": "string"
+										},
+										"id": {
+											"type": "string"
+										},
+										"onBehalfOf": {
+											"type": "string"
+										}
+									}
+								},
+								"createdAt": {
+									"type": "integer"
+								},
+								"updatedAt": {
+									"type": "integer"
+								},
+								"closedAt": {
+									"type": [
+										"integer",
+										"null"
+									]
+								},
+								"version": {
+									"type": "integer"
+								},
+								"body": {
+									"type": "string"
+								},
+								"properties": {
+									"type": "object",
+									"additionalProperties": {
+										"type": [
+											"string",
+											"number",
+											"boolean",
+											"array",
+											"null"
+										],
+										"items": {
+											"type": "string"
+										}
+									}
+								}
+							}
+						},
+						"comments": {
+							"type": "array",
+							"items": {
+								"type": "object",
+								"additionalProperties": false,
+								"required": [
+									"id",
+									"number",
+									"body",
+									"author",
+									"createdAt"
+								],
+								"properties": {
+									"id": {
+										"type": "integer"
+									},
+									"number": {
+										"type": "integer"
+									},
+									"body": {
+										"type": "string"
+									},
+									"author": {
+										"type": "object",
+										"additionalProperties": false,
+										"required": [
+											"kind",
+											"id"
+										],
+										"properties": {
+											"kind": {
+												"type": "string"
+											},
+											"id": {
+												"type": "string"
+											},
+											"onBehalfOf": {
+												"type": "string"
+											}
+										}
+									},
+									"createdAt": {
+										"type": "integer"
+									}
+								}
+							}
+						}
+					}
+				}
+			},
+			{
+				"name": "create",
+				"description": "Open an issue in the repository, in a project when given. The caller is its author. Those who may only participate cannot set properties.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": [
+						"title"
+					],
+					"properties": {
+						"title": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 200
+						},
+						"body": {
+							"type": "string",
+							"maxLength": 20000,
+							"description": "Markdown"
+						},
+						"project": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 512,
+							"description": "The project to file it against: a root path (crates/lsp), as the kernel passes it"
+						},
+						"properties": {
+							"type": "object",
+							"additionalProperties": {
+								"type": [
+									"string",
+									"number",
+									"boolean",
+									"array",
+									"null"
+								],
+								"items": {
+									"type": "string"
+								}
+							},
+							"description": "Values of the repository's properties, by name"
+						}
+					}
+				},
+				"export": "issues@1",
+				"access": "participate",
+				"output": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": [
+						"issue"
+					],
+					"properties": {
+						"issue": {
+							"type": "object",
+							"additionalProperties": false,
+							"required": [
+								"number",
+								"title",
+								"project",
+								"state",
+								"author",
+								"createdAt",
+								"updatedAt",
+								"closedAt",
+								"properties",
+								"version",
+								"body"
+							],
+							"properties": {
+								"number": {
+									"type": "integer"
+								},
+								"title": {
+									"type": "string"
+								},
+								"project": {
+									"type": [
+										"string",
+										"null"
+									]
+								},
+								"state": {
+									"enum": [
+										"open",
+										"closed"
+									]
+								},
+								"author": {
+									"type": "object",
+									"additionalProperties": false,
+									"required": [
+										"kind",
+										"id"
+									],
+									"properties": {
+										"kind": {
+											"type": "string"
+										},
+										"id": {
+											"type": "string"
+										},
+										"onBehalfOf": {
+											"type": "string"
+										}
+									}
+								},
+								"createdAt": {
+									"type": "integer"
+								},
+								"updatedAt": {
+									"type": "integer"
+								},
+								"closedAt": {
+									"type": [
+										"integer",
+										"null"
+									]
+								},
+								"version": {
+									"type": "integer"
+								},
+								"body": {
+									"type": "string"
+								},
+								"properties": {
+									"type": "object",
+									"additionalProperties": {
+										"type": [
+											"string",
+											"number",
+											"boolean",
+											"array",
+											"null"
+										],
+										"items": {
+											"type": "string"
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			},
+			{
+				"name": "close",
+				"description": "Close an issue by its number (idempotent); with project, not found unless it is that project's.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": [
+						"number"
+					],
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1,
+							"maximum": 2147483647
+						},
+						"project": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 512,
+							"description": "The project it must belong to: a root path (crates/lsp), as the kernel passes it"
+						}
+					}
+				},
+				"export": "issues@1",
+				"access": "write",
+				"output": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": [
+						"issue",
+						"changed"
+					],
+					"properties": {
+						"issue": {
+							"type": "object",
+							"additionalProperties": false,
+							"required": [
+								"number",
+								"title",
+								"project",
+								"state",
+								"author",
+								"createdAt",
+								"updatedAt",
+								"closedAt",
+								"properties",
+								"version"
+							],
+							"properties": {
+								"number": {
+									"type": "integer"
+								},
+								"title": {
+									"type": "string"
+								},
+								"project": {
+									"type": [
+										"string",
+										"null"
+									]
+								},
+								"state": {
+									"enum": [
+										"open",
+										"closed"
+									]
+								},
+								"author": {
+									"type": "object",
+									"additionalProperties": false,
+									"required": [
+										"kind",
+										"id"
+									],
+									"properties": {
+										"kind": {
+											"type": "string"
+										},
+										"id": {
+											"type": "string"
+										},
+										"onBehalfOf": {
+											"type": "string"
+										}
+									}
+								},
+								"createdAt": {
+									"type": "integer"
+								},
+								"updatedAt": {
+									"type": "integer"
+								},
+								"closedAt": {
+									"type": [
+										"integer",
+										"null"
+									]
+								},
+								"version": {
+									"type": "integer"
+								},
+								"properties": {
+									"type": "object",
+									"additionalProperties": {
+										"type": [
+											"string",
+											"number",
+											"boolean",
+											"array",
+											"null"
+										],
+										"items": {
+											"type": "string"
+										}
+									}
+								}
+							}
+						},
+						"changed": {
+							"type": "boolean"
+						}
+					}
+				}
+			},
+			{
+				"name": "reopen",
+				"description": "Reopen a closed issue by its number (idempotent); with project, not found unless it is that project's.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": [
+						"number"
+					],
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1,
+							"maximum": 2147483647
+						},
+						"project": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 512,
+							"description": "The project it must belong to: a root path (crates/lsp), as the kernel passes it"
+						}
+					}
+				},
+				"export": "issues@1",
+				"access": "write",
+				"output": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": [
+						"issue",
+						"changed"
+					],
+					"properties": {
+						"issue": {
+							"type": "object",
+							"additionalProperties": false,
+							"required": [
+								"number",
+								"title",
+								"project",
+								"state",
+								"author",
+								"createdAt",
+								"updatedAt",
+								"closedAt",
+								"properties",
+								"version"
+							],
+							"properties": {
+								"number": {
+									"type": "integer"
+								},
+								"title": {
+									"type": "string"
+								},
+								"project": {
+									"type": [
+										"string",
+										"null"
+									]
+								},
+								"state": {
+									"enum": [
+										"open",
+										"closed"
+									]
+								},
+								"author": {
+									"type": "object",
+									"additionalProperties": false,
+									"required": [
+										"kind",
+										"id"
+									],
+									"properties": {
+										"kind": {
+											"type": "string"
+										},
+										"id": {
+											"type": "string"
+										},
+										"onBehalfOf": {
+											"type": "string"
+										}
+									}
+								},
+								"createdAt": {
+									"type": "integer"
+								},
+								"updatedAt": {
+									"type": "integer"
+								},
+								"closedAt": {
+									"type": [
+										"integer",
+										"null"
+									]
+								},
+								"version": {
+									"type": "integer"
+								},
+								"properties": {
+									"type": "object",
+									"additionalProperties": {
+										"type": [
+											"string",
+											"number",
+											"boolean",
+											"array",
+											"null"
+										],
+										"items": {
+											"type": "string"
+										}
+									}
+								}
+							}
+						},
+						"changed": {
+							"type": "boolean"
+						}
+					}
+				}
+			},
+			{
+				"name": "update",
+				"description": "Change an issue's title, body, properties or state in one write. With expectedVersion, it fails if the issue changed since that version.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": [
+						"number"
+					],
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1,
+							"maximum": 2147483647
+						},
+						"title": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 200
+						},
+						"body": {
+							"type": "string",
+							"maxLength": 20000
+						},
+						"state": {
+							"enum": [
+								"open",
+								"closed"
+							]
+						},
+						"expectedVersion": {
+							"type": "integer",
+							"minimum": 1
+						},
+						"project": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 512
+						},
+						"properties": {
+							"type": "object",
+							"additionalProperties": {
+								"type": [
+									"string",
+									"number",
+									"boolean",
+									"array",
+									"null"
+								],
+								"items": {
+									"type": "string"
+								}
+							},
+							"description": "Values of the repository's properties, by name; null clears one"
+						}
+					}
+				},
+				"access": "write",
+				"export": "issues@1",
+				"output": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": [
+						"issue",
+						"changed"
+					],
+					"properties": {
+						"issue": {
+							"type": "object",
+							"additionalProperties": false,
+							"required": [
+								"number",
+								"title",
+								"project",
+								"state",
+								"author",
+								"createdAt",
+								"updatedAt",
+								"closedAt",
+								"properties",
+								"version"
+							],
+							"properties": {
+								"number": {
+									"type": "integer"
+								},
+								"title": {
+									"type": "string"
+								},
+								"project": {
+									"type": [
+										"string",
+										"null"
+									]
+								},
+								"state": {
+									"enum": [
+										"open",
+										"closed"
+									]
+								},
+								"author": {
+									"type": "object",
+									"additionalProperties": false,
+									"required": [
+										"kind",
+										"id"
+									],
+									"properties": {
+										"kind": {
+											"type": "string"
+										},
+										"id": {
+											"type": "string"
+										},
+										"onBehalfOf": {
+											"type": "string"
+										}
+									}
+								},
+								"createdAt": {
+									"type": "integer"
+								},
+								"updatedAt": {
+									"type": "integer"
+								},
+								"closedAt": {
+									"type": [
+										"integer",
+										"null"
+									]
+								},
+								"version": {
+									"type": "integer"
+								},
+								"properties": {
+									"type": "object",
+									"additionalProperties": {
+										"type": [
+											"string",
+											"number",
+											"boolean",
+											"array",
+											"null"
+										],
+										"items": {
+											"type": "string"
+										}
+									}
+								}
+							}
+						},
+						"changed": {
+							"type": "boolean"
+						}
+					}
+				}
+			},
+			{
+				"name": "comment",
+				"description": "Comment on an issue by its number, open or closed; the caller is the comment's author. With project, not found unless it is that project's.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": [
+						"number",
+						"body"
+					],
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1,
+							"maximum": 2147483647
+						},
+						"body": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 20000,
+							"description": "Markdown"
+						},
+						"project": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 512,
+							"description": "The project it must belong to: a root path (crates/lsp), as the kernel passes it"
+						}
+					}
+				},
+				"export": "issues@1",
+				"access": "participate",
+				"output": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": [
+						"comment"
+					],
+					"properties": {
+						"comment": {
+							"type": "object",
+							"additionalProperties": false,
+							"required": [
+								"id",
+								"number",
+								"body",
+								"author",
+								"createdAt"
+							],
+							"properties": {
+								"id": {
+									"type": "integer"
+								},
+								"number": {
+									"type": "integer"
+								},
+								"body": {
+									"type": "string"
+								},
+								"author": {
+									"type": "object",
+									"additionalProperties": false,
+									"required": [
+										"kind",
+										"id"
+									],
+									"properties": {
+										"kind": {
+											"type": "string"
+										},
+										"id": {
+											"type": "string"
+										},
+										"onBehalfOf": {
+											"type": "string"
+										}
+									}
+								},
+								"createdAt": {
+									"type": "integer"
+								}
+							}
+						}
+					}
+				}
+			},
+			{
+				"name": "properties",
+				"description": "The typed properties this repository's configuration gives its issues (settings.properties).",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"properties": {}
+				},
+				"access": "read",
+				"export": "issues@1",
+				"output": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": [
+						"properties"
+					],
+					"properties": {
+						"properties": {
+							"type": "array",
+							"items": {
+								"type": "object",
+								"additionalProperties": false,
+								"required": [
+									"name",
+									"kind"
+								],
+								"properties": {
+									"name": {
+										"type": "string"
+									},
+									"kind": {
+										"type": "string",
+										"description": "One of shorttext, longtext, number, date, boolean, select, multiselect, person, url, money; a kind this version does not know holds no values"
+									},
+									"label": {
+										"type": "string"
+									},
+									"options": {
+										"type": "array",
+										"items": {
+											"type": "string"
+										}
+									},
+									"labels": {
+										"type": "object",
+										"additionalProperties": {
+											"type": "string"
+										},
+										"description": "Titles of options, by option"
+									},
+									"default": {
+										"type": [
+											"string",
+											"number",
+											"boolean",
+											"array"
+										],
+										"items": {
+											"type": "string"
+										}
+									},
+									"min": {
+										"type": "number"
+									},
+									"max": {
+										"type": "number"
+									},
+									"maxLength": {
+										"type": "integer"
+									},
+									"currency": {
+										"type": "string",
+										"description": "ISO 4217 code; money values are integers in its minor units"
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		],
+		"protocol": "protocol.md"
+	},
+	"limits": {
+		"render_cpu_ms": 100,
+		"action_cpu_ms": 200,
+		"tool_cpu_ms": 200
+	}
+}

@@ -1,0 +1,117 @@
+/**
+ * Routes, as clean URLs in history mode. Every group and repository is at its path in the
+ * tree (`/acme/platform/api`), and a repository's pages follow `/-/` (`/acme/platform/api/-/tree`).
+ * Whatever serves the web answers every app route with `index.html` (see `lib/app-routes.ts`),
+ * and links from the hash router's days (`/#/acme/api`) are rewritten before the first route.
+ * Slugs never start with `-`, so the forge's own pages (`/-/settings`, `/-/inbox`, `/-/sign-in`,
+ * `/-/cli-login`) cannot collide with a node, and `/-/` always ends a node's path.
+ *
+ * Every page but sign-in needs to know who the caller is: the guard reads `GET /-/api/me`
+ * once and sends an anonymous visitor to sign in, with `return_to` naming the page they asked
+ * for. There is no public view: anonymous callers get 401 on all of `/-/api`.
+ */
+
+import { createRouter, createWebHistory, type Router, type RouteRecordRaw } from "vue-router";
+import { account } from "./lib/account.ts";
+import { loadAccount } from "./lib/client.ts";
+import { legacyHashPath, orgParam } from "./lib/paths.ts";
+import { returnToFor } from "./lib/signin.ts";
+
+const ExtensionPage = () => import("./views/ExtensionPage.vue");
+const CodeView = () => import("./views/CodeView.vue");
+
+/** A path segment that is a slug: anything but one starting with `-`. */
+const SLUG = "[^/-][^/]*";
+
+/**
+ * A node (`/:path+`) is a group or a repository, which `NodeView` learns from the tree API: a
+ * group's page lists its children, a repository's is its overview. Repository pages beyond the
+ * overview are under `/-/`, where `org` is the parent group path (zero or more segments) and
+ * `repo` the slug. Extensions add the rest: one generic mount takes every page an extension
+ * contributes (`/-/x/<extension>/<route>`), and each tab is also reachable under an alias from
+ * its title (`/-/issues/7`), resolved from the repository's contributions rather than from any
+ * extension the web knows.
+ */
+export const routes: RouteRecordRaw[] = [
+	{ path: "/", name: "orgs", component: () => import("./views/OrgsView.vue") },
+	{ path: "/-/settings", name: "settings", component: () => import("./views/SettingsView.vue") },
+	{ path: "/-/inbox", name: "inbox", component: () => import("./views/InboxView.vue") },
+	{
+		path: "/-/sign-in",
+		name: "sign-in",
+		component: () => import("./views/SignInView.vue"),
+		meta: { public: true },
+	},
+	{
+		path: "/-/design",
+		name: "design",
+		component: () => import("./views/DesignView.vue"),
+		meta: { public: true },
+	},
+	{ path: "/-/cli-login", name: "cli-login", component: () => import("./views/CliLoginView.vue") },
+	{
+		path: `/:org(${SLUG})*/:repo(${SLUG})/-`,
+		component: () => import("./views/RepoLayout.vue"),
+		props: (route) => ({ org: orgParam(route.params), repo: route.params.repo }),
+		children: [
+			{
+				path: "commit/:sha([0-9a-f]{40,64})/signature",
+				name: "commit-signature",
+				component: () => import("./views/CommitSignatureView.vue"),
+			},
+			// The code spine: files at a ref, the history, and one change with its diff.
+			{ path: "tree/:rest(.*)*", name: "code-tree", component: CodeView },
+			{ path: "blob/:rest(.*)*", name: "code-blob", component: CodeView },
+			{ path: "search", name: "code-search", component: () => import("./views/SearchView.vue") },
+			{ path: "activity", name: "activity", component: () => import("./views/ActivityView.vue") },
+			{ path: "changes", name: "changes", component: () => import("./views/ChangesView.vue") },
+			{
+				path: "change/:sha([0-9a-f]{7,64})",
+				name: "change",
+				component: () => import("./views/ChangeView.vue"),
+				props: true,
+			},
+			// Every extension page, generically: the extension's id, then its page's route.
+			{ path: "x/:ext/:rest(.*)*", name: "extension", component: ExtensionPage },
+			// A tab's alias (`issues`, `boards`): the extension whose tab has that title.
+			{ path: ":alias/:rest(.*)*", name: "extension-alias", component: ExtensionPage },
+		],
+	},
+	// A group or a repository's overview, by its path.
+	{
+		path: `/:path(${SLUG})+`,
+		name: "node",
+		component: () => import("./views/NodeView.vue"),
+		props: (route) => ({ path: ([] as string[]).concat(route.params.path ?? []).join("/") }),
+	},
+	{ path: "/:rest(.*)*", name: "not-found", component: () => import("./views/NotFoundView.vue") },
+];
+
+/** Pages a person the forge does not admit may still use: sign-in and approving `tt`. */
+export const OPEN_TO_EVERYONE_SIGNED_IN = ["sign-in", "cli-login", "design"];
+
+/** Sends anonymous visitors to sign in, keeping where they were going. */
+export const guard = (router: Router): void => {
+	router.beforeEach(async (to) => {
+		if (to.meta.public) return true;
+		await loadAccount();
+		if (account.status === "ready" && account.me?.anonymous) {
+			return { name: "sign-in", query: { return_to: returnToFor(to.fullPath) } };
+		}
+		return true;
+	});
+};
+
+// A link from the hash router (`/#/acme/api/-/issues`) becomes its clean URL, in place.
+if (typeof window !== "undefined") {
+	const legacy = legacyHashPath(window.location.hash);
+	if (legacy) window.history.replaceState(window.history.state, "", legacy);
+}
+
+export const router = createRouter({
+	history: createWebHistory(),
+	routes,
+	scrollBehavior: (_to, _from, saved) => saved ?? { top: 0 },
+});
+
+guard(router);

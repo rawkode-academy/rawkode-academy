@@ -1,0 +1,825 @@
+//! Who is calling and what they may do (design D4, spec forge-access).
+//!
+//! [`authenticate`] runs on every `/-/api` route. It resolves the request to a principal: a
+//! bearer `tartan_pat_` access token (an agent acting for an account) or `tartan_cli_` CLI
+//! session, else the session cookie, else anonymous. It then checks the route's class against
+//! the principal's rights, which are computed per request by matching the account's identity
+//! references against the deployment configuration's `owners` and `readers`, and, for
+//! cookie-authenticated writes, the `Origin` header.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use axum::extract::{MatchedPath, OriginalUri, RawPathParams, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use ipnet::IpNet;
+use rivetkit::client::Client;
+use sha2::{Digest, Sha256};
+use tartan_atproto::resolver::VerifyingResolver;
+use tartan_config::deployment::{IdentityRef, Readers, matches_any};
+use tartan_forge::{Caller, Clock, identity_handle};
+use tartan_identity_api::{
+    Authenticate, Authenticated, CLI_SESSION_PREFIX, Credential, CredentialKind, SessionKind,
+    TOKEN_PREFIX, TokenScope,
+};
+
+use crate::ApiError;
+use crate::client_ip::RateLimiter;
+use crate::gateway::GatewayState;
+use crate::oidc::OidcProviders;
+use crate::settings::{PublicUrl, WebClient};
+use crate::tree_routes::{self, Resource, TreeTarget};
+
+/// How long an answer about a credential is reused within one gateway process.
+const CACHE_MS: i64 = 30_000;
+
+/// What the gateway needs to sign people in and to authorize requests.
+#[derive(Clone)]
+pub struct AccessConfig {
+    /// The browser-facing origin (`TARTAN_PUBLIC_URL`).
+    pub public_url: PublicUrl,
+    /// The ATProto link's OAuth client; `None` when the forge has no client keys.
+    pub client: Option<WebClient>,
+    /// The OpenID Connect providers people sign in with.
+    pub oidc: Arc<OidcProviders>,
+    /// The identity resolver, over the fetch-safe client.
+    pub resolver: VerifyingResolver,
+    /// The deployment configuration's owners.
+    pub owners: Vec<IdentityRef>,
+    /// The deployment configuration's readers.
+    pub readers: Readers,
+    /// The deployment configuration's participants, who also read.
+    pub participants: Readers,
+    /// Reverse proxies whose `X-Forwarded-For` gives the client address.
+    pub trusted_proxies: Vec<IpNet>,
+    /// The forge's clock.
+    pub clock: Arc<dyn Clock>,
+}
+
+/// The gateway's sign-in and access state.
+pub struct Access {
+    pub(crate) config: AccessConfig,
+    cache: Mutex<HashMap<String, (Option<Authenticated>, i64)>>,
+    /// Starting sign-ins, per client address.
+    pub(crate) sign_ins: RateLimiter,
+    /// `GET /-/api/people` lookups of DIDs not cached yet, per client address.
+    pub(crate) people_lookups: RateLimiter,
+    /// `POST /-/api/people/resolve`, per client address.
+    pub(crate) resolves: RateLimiter,
+    /// `POST /-/auth/cli/token`, per client address.
+    pub(crate) cli_tokens: RateLimiter,
+    /// `self` calls that insert a row or make the forge fetch, per principal account (design
+    /// D4, *Route classes*): 600 an hour, bursts of 100.
+    pub(crate) self_calls: RateLimiter,
+    /// A participant's calls of `participate` tools and actions, per account: 120 an hour,
+    /// bursts of 10 (spec forge-access, *Participation is rate-limited*).
+    pub(crate) participation: RateLimiter,
+    /// Every participant's `participate` calls together, forge-wide: 3,600 an hour, bursts of
+    /// 200, so many accounts cannot flood the forge either.
+    pub(crate) participation_total: RateLimiter,
+    /// Registered manifests by `id@version`, which never change, for a tool's or action's
+    /// declared access.
+    pub(crate) manifests: Mutex<HashMap<String, Arc<serde_json::Value>>>,
+    /// DIDs whose background lookup is running, so each has at most one in flight.
+    pub(crate) lookups: Mutex<std::collections::HashSet<String>>,
+}
+
+impl Access {
+    /// Builds the access state from `config`.
+    pub fn new(config: AccessConfig) -> Self {
+        let clock = config.clock.clone();
+        Self {
+            config,
+            cache: Mutex::new(HashMap::new()),
+            sign_ins: RateLimiter::new(30, 6_000, clock.clone()),
+            people_lookups: RateLimiter::new(200, 500, clock.clone()),
+            resolves: RateLimiter::new(30, 2_000, clock.clone()),
+            cli_tokens: RateLimiter::new(10, 6_000, clock.clone()),
+            self_calls: RateLimiter::new(100, 6_000, clock.clone()),
+            participation: RateLimiter::new(10, 30_000, clock.clone()),
+            participation_total: RateLimiter::new(200, 1_000, clock),
+            manifests: Mutex::new(HashMap::new()),
+            lookups: Mutex::new(std::collections::HashSet::new()),
+        }
+    }
+
+    /// The session cookie's name: `__Host-` prefixed except over plain HTTP in development.
+    pub(crate) fn session_cookie(&self) -> &'static str {
+        if self.config.public_url.is_http() {
+            "tartan_session"
+        } else {
+            "__Host-tartan_session"
+        }
+    }
+
+    /// The pre-auth cookie's name (design D1, *Browser binding*).
+    pub(crate) fn oauth_cookie(&self) -> &'static str {
+        if self.config.public_url.is_http() {
+            "tartan_oauth"
+        } else {
+            "__Host-tartan_oauth"
+        }
+    }
+
+    /// The outcome cookie's name (design D1, *Outcome details*).
+    pub(crate) fn outcome_cookie(&self) -> &'static str {
+        if self.config.public_url.is_http() {
+            "tartan_outcome"
+        } else {
+            "__Host-tartan_outcome"
+        }
+    }
+
+    /// A `Set-Cookie` value for `name`, HttpOnly, SameSite=Lax, Path=/, Secure over HTTPS.
+    pub(crate) fn cookie(&self, name: &str, value: &str, max_age: Option<u64>) -> HeaderValue {
+        let mut cookie = format!("{name}={value}; HttpOnly; SameSite=Lax; Path=/");
+        if !self.config.public_url.is_http() {
+            cookie.push_str("; Secure");
+        }
+        if let Some(age) = max_age {
+            cookie.push_str(&format!("; Max-Age={age}"));
+        }
+        HeaderValue::from_str(&cookie).unwrap_or_else(|_| HeaderValue::from_static(""))
+    }
+
+    /// A `Set-Cookie` value that clears `name`.
+    pub(crate) fn clear_cookie(&self, name: &str) -> HeaderValue {
+        self.cookie(name, "", Some(0))
+    }
+
+    /// The rights an account with these canonical identity references has now (design D4,
+    /// *Rights*).
+    pub fn rights_of<S: AsRef<str>>(&self, references: &[S]) -> Rights {
+        if self.is_owner(references) {
+            Rights::ALL
+        } else if self.config.participants.admits(references) {
+            Rights {
+                read: true,
+                participate: true,
+                ..Rights::NONE
+            }
+        } else if self.config.readers.admits(references) {
+            Rights {
+                read: true,
+                ..Rights::NONE
+            }
+        } else {
+            Rights::NONE
+        }
+    }
+
+    /// Whether an account with these canonical identity references is one of the owners.
+    pub fn is_owner<S: AsRef<str>>(&self, references: &[S]) -> bool {
+        matches_any(&self.config.owners, references)
+    }
+
+    /// The principal an authenticated credential gives: the account's rights, narrowed to a
+    /// token's scopes.
+    pub(crate) fn principal(&self, authenticated: Authenticated) -> Principal {
+        let account_rights = self.rights_of(&authenticated.references);
+        let owner = self.is_owner(&authenticated.references);
+        let (kind, rights) = match authenticated.credential {
+            Credential::Session { id, kind } => {
+                (PrincipalKind::Session { id, kind }, account_rights)
+            }
+            Credential::Token { id, scopes, repos } => (
+                PrincipalKind::Token { id, repos },
+                account_rights.within(&scopes),
+            ),
+        };
+        Principal {
+            account: authenticated.account,
+            name: authenticated.name,
+            did: authenticated.did,
+            references: authenticated.references,
+            kind,
+            rights,
+            owner,
+        }
+    }
+
+    /// The principal of a bearer secret: an access token or a CLI session. `Ok(None)` when it
+    /// is neither, or names no live credential.
+    pub(crate) async fn bearer_principal(
+        &self,
+        client: &Client,
+        secret: &str,
+    ) -> Result<Option<Principal>, ApiError> {
+        let kind = if secret.starts_with(TOKEN_PREFIX) {
+            CredentialKind::Token
+        } else if secret.starts_with(CLI_SESSION_PREFIX) {
+            CredentialKind::CliSession
+        } else {
+            return Ok(None);
+        };
+        Ok(self
+            .lookup(client, secret, kind)
+            .await?
+            .map(|authenticated| self.principal(authenticated)))
+    }
+
+    /// Looks up a presented secret, through the per-process cache.
+    pub(crate) async fn lookup(
+        &self,
+        client: &Client,
+        secret: &str,
+        kind: CredentialKind,
+    ) -> Result<Option<Authenticated>, ApiError> {
+        let digest = hex::encode(Sha256::digest(secret.as_bytes()));
+        let key = format!("{kind:?}:{digest}");
+        let now = self.config.clock.now_ms();
+        if let Some((answer, at)) = self.lock_cache().get(&key)
+            && now - at < CACHE_MS
+        {
+            return Ok(answer.clone());
+        }
+        let answer = identity_handle(client)?
+            .send(Authenticate {
+                secret_sha256: digest,
+                kind,
+            })
+            .await?;
+        let mut cache = self.lock_cache();
+        if cache.len() > 50_000 {
+            cache.retain(|_, (_, at)| now - *at < CACHE_MS);
+        }
+        cache.insert(key, (answer.clone(), now));
+        Ok(answer)
+    }
+
+    /// Forgets cached answers for the session or token `id`, after it ended or was revoked.
+    pub(crate) fn forget(&self, id: &str) {
+        self.lock_cache().retain(|_, (answer, _)| {
+            !answer
+                .as_ref()
+                .is_some_and(|answer| match &answer.credential {
+                    Credential::Session { id: cached, .. }
+                    | Credential::Token { id: cached, .. } => cached == id,
+                })
+        });
+    }
+
+    /// Forgets every cached answer for `account`'s credentials, after its identities changed.
+    pub(crate) fn forget_account(&self, account: &str) {
+        self.lock_cache().retain(|_, (answer, _)| {
+            !answer
+                .as_ref()
+                .is_some_and(|answer| answer.account == account)
+        });
+    }
+
+    /// Forgets a cached answer for a presented secret.
+    pub(crate) fn forget_secret(&self, secret: &str, kind: CredentialKind) {
+        let digest = hex::encode(Sha256::digest(secret.as_bytes()));
+        self.lock_cache().remove(&format!("{kind:?}:{digest}"));
+    }
+
+    fn lock_cache(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, (Option<Authenticated>, i64)>> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Checks a browser request's `Origin` against `TARTAN_PUBLIC_URL` (design D4, *CSRF*).
+    pub(crate) fn check_origin(&self, headers: &HeaderMap) -> Option<Response> {
+        let expected = self.config.public_url.origin();
+        let received = headers
+            .get(header::ORIGIN)
+            .and_then(|value| value.to_str().ok());
+        if received == Some(expected) {
+            return None;
+        }
+        tracing::warn!(
+            expected,
+            received = received.unwrap_or("(none)"),
+            "refused a browser write whose Origin is not TARTAN_PUBLIC_URL"
+        );
+        Some(
+            (
+                StatusCode::FORBIDDEN,
+                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                format!(
+                    "Origin must be {expected} (TARTAN_PUBLIC_URL); got {}\n",
+                    received.unwrap_or("none")
+                ),
+            )
+                .into_response(),
+        )
+    }
+
+    /// The session cookie's value, if the request carries one.
+    pub(crate) fn session_secret<'h>(&self, headers: &'h HeaderMap) -> Option<&'h str> {
+        cookie_value(headers, self.session_cookie())
+    }
+}
+
+/// The value of cookie `name` in the request's `Cookie` headers.
+pub(crate) fn cookie_value<'h>(headers: &'h HeaderMap, name: &str) -> Option<&'h str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value)
+        .filter(|value| !value.is_empty())
+}
+
+/// What a principal may do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rights {
+    /// `GET` routes and extension `render` calls.
+    pub read: bool,
+    /// Calls of the tools and actions extensions declare `participate`.
+    pub participate: bool,
+    /// Extension `tool` and `act` calls.
+    pub write: bool,
+    /// Creating groups and repositories, placements and subscribers.
+    pub admin: bool,
+}
+
+impl Rights {
+    /// Every right: an owner.
+    pub const ALL: Rights = Rights {
+        read: true,
+        participate: true,
+        write: true,
+        admin: true,
+    };
+    /// No right: a signed-in person the forge does not let read.
+    pub const NONE: Rights = Rights {
+        read: false,
+        participate: false,
+        write: false,
+        admin: false,
+    };
+
+    /// The rights as names, for `GET /-/api/me`.
+    pub fn names(self) -> Vec<&'static str> {
+        [
+            (self.read, "read"),
+            (self.participate, "participate"),
+            (self.write, "write"),
+            (self.admin, "admin"),
+        ]
+        .into_iter()
+        .filter_map(|(has, name)| has.then_some(name))
+        .collect()
+    }
+
+    /// The rights of a token with `scopes` acting for an account with these rights. Only an
+    /// owner's token with `write` participates: a participant's token is a reader's, so
+    /// participation stays with the person's own sessions (spec forge-access).
+    fn within(self, scopes: &[TokenScope]) -> Rights {
+        Rights {
+            read: self.read && scopes.contains(&TokenScope::Read),
+            participate: self.write && self.participate && scopes.contains(&TokenScope::Write),
+            write: self.write && scopes.contains(&TokenScope::Write),
+            admin: self.admin && scopes.contains(&TokenScope::Admin),
+        }
+    }
+}
+
+/// How a principal authenticated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrincipalKind {
+    /// A browser or CLI session: the person.
+    Session {
+        /// The session's id.
+        id: String,
+        /// Browser (cookie) or CLI (`tartan_cli_` bearer).
+        kind: SessionKind,
+    },
+    /// An access token: an agent acting for the person.
+    Token {
+        /// The token's id.
+        id: String,
+        /// The repositories it is limited to, if any.
+        repos: Option<Vec<String>>,
+    },
+}
+
+/// The caller of a request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Principal {
+    /// The account, or the account a token acts for.
+    pub account: String,
+    /// The account's display name, if known.
+    pub name: Option<String>,
+    /// The ATProto DID linked to the account, if any.
+    pub did: Option<String>,
+    /// The account's identity references, canonical.
+    pub references: Vec<String>,
+    /// How the principal authenticated.
+    pub kind: PrincipalKind,
+    /// What it may do now.
+    pub rights: Rights,
+    /// Whether the account is an owner.
+    pub owner: bool,
+}
+
+impl Principal {
+    /// The caller extensions see.
+    pub fn caller(&self) -> Caller {
+        match &self.kind {
+            PrincipalKind::Session { .. } => Caller::user(&self.account),
+            PrincipalKind::Token { id, .. } => Caller::agent(id, &self.account),
+        }
+    }
+
+    /// The session id, for a session principal.
+    pub fn session_id(&self) -> Option<&str> {
+        match &self.kind {
+            PrincipalKind::Session { id, .. } => Some(id),
+            PrincipalKind::Token { .. } => None,
+        }
+    }
+
+    /// `browser`, `cli` or `token`.
+    pub fn kind_name(&self) -> &'static str {
+        match &self.kind {
+            PrincipalKind::Session { kind, .. } => kind.as_str(),
+            PrincipalKind::Token { .. } => "token",
+        }
+    }
+}
+
+/// The request's principal, or anonymous; put into every `/-/api` request's extensions.
+#[derive(Clone, Debug)]
+pub struct RequestPrincipal(pub Option<Principal>);
+
+/// The class of a route (design D4, *Route classes*).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteClass {
+    /// `GET /-/api/me`: anyone, anonymous included.
+    Me,
+    /// The caller's own sessions: any signed-in session principal, whatever its rights.
+    Sessions,
+    /// Access tokens: a session principal with some right.
+    Tokens,
+    /// A signer's own signature records: the principal whose DID is the route's `{did}`,
+    /// whatever its rights, or an owner.
+    OwnDid,
+    /// Re-checking an `unverifiable` result: an owner, or the principal whose DID is stored on
+    /// the result, whatever its rights; the handler decides which, since only the repository
+    /// knows the stored DID.
+    Recheck,
+    /// Reading.
+    Read,
+    /// Extension `tool` and `act` calls.
+    Write,
+    /// Forge administration.
+    Admin,
+}
+
+/// The class of `method` on `path` (relative to `/-/api`, as the router matched it), for routes
+/// outside the tree; tree requests are classed by [`tree_class`].
+pub fn classify(method: &Method, path: &str) -> RouteClass {
+    let is_get = method == Method::GET || method == Method::HEAD;
+    match path {
+        "/me" => RouteClass::Me,
+        "/sessions" | "/sessions/current" | "/sessions/{id}" | "/me/identities/atproto" => {
+            RouteClass::Sessions
+        }
+        "/tokens" | "/tokens/{id}" => RouteClass::Tokens,
+        "/people/{did}/signatures/{rkey}/refresh" => RouteClass::OwnDid,
+        "/people" | "/people/resolve" => RouteClass::Read,
+        // Only the caller's own notifications; marking them read changes nothing else.
+        "/notifications" | "/notifications/read" => RouteClass::Read,
+        "/placements" | "/subscribers/{name}" | "/subscribers/{name}/events" => RouteClass::Admin,
+        _ if is_get => RouteClass::Read,
+        // A new non-GET route is forge administration until it is classified.
+        _ => RouteClass::Admin,
+    }
+}
+
+/// The class of a tree request (design D2): from the method and the parsed resource, never
+/// from a route template. `GET` reads; creating a child is administration; an extension call is
+/// a write, except `render`; a tool call by someone who may read but not write, and an action
+/// by a participant, are admitted as reads, because the extension actor checks the tool's
+/// declared access and the action's right against the caller's rights; a signature re-check is
+/// its own class.
+pub fn tree_class(method: &Method, target: Option<&TreeTarget>, rights: Rights) -> RouteClass {
+    let is_get = method == Method::GET || method == Method::HEAD;
+    let limited = rights.read && !rights.write;
+    match target.map(|target| &target.resource) {
+        Some(Resource::Recheck(_)) => RouteClass::Recheck,
+        Some(Resource::ExtensionCall { call, .. }) if !is_get => {
+            let admitted = call == "render"
+                || (call == "tools" && limited)
+                || (call == "actions" && limited && rights.participate);
+            if admitted {
+                RouteClass::Read
+            } else {
+                RouteClass::Write
+            }
+        }
+        _ if is_get => RouteClass::Read,
+        _ => RouteClass::Admin,
+    }
+}
+
+fn forbidden(message: &str) -> Response {
+    ApiError::Forbidden(message.to_owned()).into_response()
+}
+
+/// The `authenticate` middleware of the `/-/api` router.
+pub async fn authenticate(
+    State(state): State<GatewayState>,
+    params: Result<RawPathParams, axum::extract::rejection::RawPathParamsRejection>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let params = params.ok();
+    let access = state.access.clone();
+    let headers = request.headers().clone();
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .map(|value| value.to_str().ok().and_then(|v| v.strip_prefix("Bearer ")));
+    let (found, by_cookie) = match bearer {
+        Some(Some(secret)) => {
+            let kind = if secret.starts_with(TOKEN_PREFIX) {
+                CredentialKind::Token
+            } else if secret.starts_with(CLI_SESSION_PREFIX) {
+                CredentialKind::CliSession
+            } else {
+                return ApiError::Unauthorized.into_response();
+            };
+            match access.lookup(&state.client, secret, kind).await {
+                // A bad bearer credential is refused even when a good cookie comes with it.
+                Ok(None) => return ApiError::Unauthorized.into_response(),
+                Ok(found) => (found, false),
+                Err(error) => return error.into_response(),
+            }
+        }
+        Some(None) => return ApiError::Unauthorized.into_response(),
+        None => match access.session_secret(&headers) {
+            Some(secret) => match access
+                .lookup(&state.client, secret, CredentialKind::BrowserSession)
+                .await
+            {
+                Ok(found) => (found, true),
+                Err(error) => return error.into_response(),
+            },
+            None => (None, false),
+        },
+    };
+    let principal = found.map(|authenticated| access.principal(authenticated));
+
+    let path = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|matched| matched.as_str().to_owned())
+        .unwrap_or_default();
+    let path = path.strip_prefix("/-/api").unwrap_or(&path).to_owned();
+    let method = request.method().clone();
+    let tree = path == "/tree" || path.starts_with("/tree/");
+    let target = if tree {
+        let uri = request
+            .extensions()
+            .get::<OriginalUri>()
+            .map_or_else(|| request.uri().clone(), |original| original.0.clone());
+        tree_routes::parse(uri.path(), uri.query())
+    } else {
+        None
+    };
+    // A reader's or participant's tool call is admitted here; the extension actor runs it only
+    // when the manifest declares the tool's access within the caller's rights.
+    let rights = principal.as_ref().map_or(Rights::NONE, |p| p.rights);
+    let class = if tree {
+        tree_class(&method, target.as_ref(), rights)
+    } else {
+        classify(&method, &path)
+    };
+    let param = |name: &str| {
+        params.as_ref().and_then(|params| {
+            params
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_owned())
+        })
+    };
+
+    let Some(principal) = principal else {
+        if class == RouteClass::Me {
+            request.extensions_mut().insert(RequestPrincipal(None));
+            return next.run(request).await;
+        }
+        return ApiError::Unauthorized.into_response();
+    };
+
+    let is_get = method == Method::GET || method == Method::HEAD;
+    if by_cookie
+        && !is_get
+        && let Some(response) = access.check_origin(&headers)
+    {
+        return response;
+    }
+
+    if let PrincipalKind::Token {
+        repos: Some(repos), ..
+    } = &principal.kind
+    {
+        let exempt = class == RouteClass::Me || (path == "/people" && is_get);
+        let allowed = target
+            .as_ref()
+            .is_some_and(|target| tree_routes::repos_allow(repos, target, is_get));
+        if !exempt && !allowed {
+            return forbidden("this token is limited to other repositories");
+        }
+    }
+
+    let rights = principal.rights;
+    let allowed = match class {
+        RouteClass::Me => true,
+        RouteClass::Sessions => principal.session_id().is_some(),
+        RouteClass::Tokens => {
+            principal.session_id().is_some() && (rights.read || rights.write || rights.admin)
+        }
+        RouteClass::OwnDid => {
+            (principal.did.is_some() && param("did") == principal.did) || principal.owner
+        }
+        RouteClass::Recheck => true,
+        RouteClass::Read => rights.read,
+        RouteClass::Write => rights.write,
+        RouteClass::Admin => rights.admin,
+    };
+    if !allowed {
+        let message = match class {
+            RouteClass::Sessions | RouteClass::Tokens if principal.session_id().is_none() => {
+                "only a browser or CLI session may do this, not an access token"
+            }
+            RouteClass::Write | RouteClass::Admin if rights.participate => {
+                "participants may open issues and comment; only forge owners can make other changes"
+            }
+            RouteClass::Write | RouteClass::Admin if rights.read => {
+                "read-only: only forge owners can make changes until membership exists"
+            }
+            _ => "this forge is private; ask an owner for access",
+        };
+        return forbidden(message);
+    }
+    request
+        .extensions_mut()
+        .insert(RequestPrincipal(Some(principal)));
+    next.run(request).await
+}
+
+/// Adds `X-Content-Type-Options: nosniff` and a sandboxing `Content-Security-Policy` to a
+/// response (design D4, *Registry responses on the forge origin*).
+pub async fn security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox; default-src 'none'"),
+    );
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_classes() {
+        let get = Method::GET;
+        let post = Method::POST;
+        assert_eq!(classify(&get, "/me"), RouteClass::Me);
+        assert_eq!(classify(&Method::PUT, "/placements"), RouteClass::Admin);
+        assert_eq!(
+            classify(&get, "/subscribers/{name}/events"),
+            RouteClass::Admin
+        );
+        assert_eq!(classify(&post, "/people/resolve"), RouteClass::Read);
+        assert_eq!(
+            classify(&post, "/people/{did}/signatures/{rkey}/refresh"),
+            RouteClass::OwnDid
+        );
+        assert_eq!(
+            classify(&Method::DELETE, "/sessions/current"),
+            RouteClass::Sessions
+        );
+        assert_eq!(classify(&post, "/tokens"), RouteClass::Tokens);
+        assert_eq!(classify(&post, "/notifications/read"), RouteClass::Read);
+        assert_eq!(classify(&post, "/something/new"), RouteClass::Admin);
+    }
+
+    #[test]
+    fn tree_classes() {
+        let get = Method::GET;
+        let post = Method::POST;
+        let at = |text: &str| tree_routes::parse(text, None);
+        let owner = Rights::ALL;
+        let reader = Rights {
+            read: true,
+            ..Rights::NONE
+        };
+        let participant = Rights {
+            participate: true,
+            ..reader
+        };
+        let class = |method: &Method, text: &str| tree_class(method, at(text).as_ref(), owner);
+        assert_eq!(class(&get, "/-/api/tree"), RouteClass::Read);
+        assert_eq!(class(&post, "/-/api/tree"), RouteClass::Admin);
+        assert_eq!(class(&post, "/-/api/tree/acme/platform"), RouteClass::Admin);
+        assert_eq!(
+            class(&get, "/-/api/tree/acme/api/-/extensions"),
+            RouteClass::Read
+        );
+        let tool = "/-/api/tree/acme/platform/api/-/extensions/issues/tools/create";
+        assert_eq!(class(&post, tool), RouteClass::Write);
+        assert_eq!(
+            tree_class(&post, at(tool).as_ref(), reader),
+            RouteClass::Read,
+            "a reader's tool call, which the extension runs read only"
+        );
+        let act = "/-/api/tree/a/-/extensions/issues/actions/create";
+        assert_eq!(
+            tree_class(&post, at(act).as_ref(), reader),
+            RouteClass::Write
+        );
+        assert_eq!(
+            tree_class(&post, at(act).as_ref(), participant),
+            RouteClass::Read,
+            "a participant's action, which the extension checks against its declared right"
+        );
+        assert_eq!(
+            class(&post, "/-/api/tree/a/-/extensions/issues/render/board"),
+            RouteClass::Read
+        );
+        assert_eq!(
+            class(&post, "/-/api/tree/a/-/extensions/issues/actions/move"),
+            RouteClass::Write
+        );
+        assert_eq!(
+            class(&post, "/-/api/tree/a/b/-/commits/abc/signature/recheck"),
+            RouteClass::Recheck
+        );
+        assert_eq!(
+            class(&post, "/-/api/tree/BAD/-/commits/abc/signature/recheck"),
+            RouteClass::Recheck,
+            "a malformed path still reaches the uniform 404"
+        );
+        // An encoded separator is part of a segment, never a resource: this is a create in a
+        // node whose path is malformed.
+        assert_eq!(
+            class(
+                &post,
+                "/-/api/tree/acme%2F-%2Fextensions%2Fissues%2Frender%2Fx"
+            ),
+            RouteClass::Admin
+        );
+        assert_eq!(class(&post, "/-/api/tree/a/-/unknown"), RouteClass::Admin);
+        assert_eq!(class(&get, "/-/api/tree/a/-/unknown"), RouteClass::Read);
+    }
+
+    #[test]
+    fn token_rights_are_scopes_within_the_did_rights() {
+        let reader = Rights {
+            read: true,
+            ..Rights::NONE
+        };
+        assert_eq!(
+            reader.within(&[TokenScope::Read, TokenScope::Write, TokenScope::Admin]),
+            reader
+        );
+        let participant = Rights {
+            participate: true,
+            ..reader
+        };
+        assert_eq!(
+            participant.within(&[TokenScope::Read, TokenScope::Write]),
+            reader,
+            "a participant's token only reads"
+        );
+        assert_eq!(
+            Rights::ALL
+                .within(&[TokenScope::Read, TokenScope::Write])
+                .names(),
+            vec!["read", "participate", "write"]
+        );
+        assert_eq!(
+            Rights::ALL.within(&[TokenScope::Write]).names(),
+            vec!["participate", "write"]
+        );
+    }
+
+    #[test]
+    fn cookies() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("a=1; tartan_session=abc; b=2"),
+        );
+        assert_eq!(cookie_value(&headers, "tartan_session"), Some("abc"));
+        assert_eq!(cookie_value(&headers, "c"), None);
+    }
+}

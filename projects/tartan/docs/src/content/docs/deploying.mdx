@@ -1,0 +1,169 @@
+---
+title: Deploying
+description: The deployment configuration, the modules it makes available, and the forge's own CUE registry.
+sidebar:
+  order: 2.5
+---
+
+A forge is one process: the gateway, its share of the actors, and the forge's CUE registry. What it needs besides the variables in [Running locally](/running-locally/#configuration) is a deployment configuration listing the CUE modules it makes available, and `CUE_REGISTRY` pointing at itself.
+
+## The deployment configuration
+
+`TARTAN_CONFIG` names a CUE file, or a directory such as a mounted config map, holding the package `forge`:
+
+```cue
+package forge
+
+sources: "tartan.rawkode.academy": "ghcr.io/rawkode/cue"
+modules: [
+	"tartan.rawkode.academy/types@v0.1.0",
+	"tartan.rawkode.academy/issues@v0.6.0",
+	"tartan.rawkode.academy/kanban@v0.3.0",
+]
+auth: oidc: google: {
+	issuer:    "https://accounts.google.com"
+	client_id: "1234567890-abc.apps.googleusercontent.com"
+	name:      "Google"
+}
+owners: ["google:email:alice@example.com", "did:plc:abcdefghijklmnopqrstuvwx"]
+readers: "owners"
+participants: ["did:plc:bcdefghijklmnopqrstuvwxy"]
+```
+
+| Field | Meaning |
+| --- | --- |
+| `modules` | each module version the forge makes available, fully qualified as `path@vX.Y.Z` |
+| `sources` | module path prefixes and the OCI registry each is copied from, written as `CUE_REGISTRY` writes one: `host[:port][/repository-prefix]`, with `+insecure` for plain HTTP |
+| `auth: oidc:` | the OpenID Connect providers people sign in with, by id (see below) |
+| `owners` | identity references of the forge's administrators: at least one, each listed once |
+| `readers` | who else may read: `"owners"` (the default when left out), `"signed_in"` or a list of identity references |
+| `participants` | who may also open issues and comment: `"owners"` (the default when left out), `"signed_in"` or a list of identity references |
+
+### Sign-in providers
+
+People sign in with any OpenID Connect provider listed under `auth: oidc:`. Each entry's id (lowercase letters, digits and `-`, starting with a letter) names it in identity references and in the client secret's variable:
+
+| Field | Meaning |
+| --- | --- |
+| `issuer` | the provider's issuer URL, `https` (plain `http` only for `localhost` or `127.0.0.1`); the forge reads `<issuer>/.well-known/openid-configuration` |
+| `client_id` | the forge's client id at the provider |
+| `name` | the button's label on the sign-in page (the id when left out) |
+| `scopes` | the scopes asked for, default `["openid", "email", "profile"]` |
+| `public` | `true` when the forge is a public client of the provider, with no client secret (default `false`) |
+
+Register the forge at the provider as a confidential web client with the redirect URI `<TARTAN_PUBLIC_URL>/-/auth/oidc/callback`, and give the forge its client secret in `TARTAN_OIDC_<ID>_CLIENT_SECRET` (the id upper-cased, `-` as `_`: `TARTAN_OIDC_GOOGLE_CLIENT_SECRET`). The forge refuses to start when a listed provider has no secret. For a provider that registers the forge as a public client (token endpoint authentication `none`), set `public: true` and no secret: PKCE alone then proves the code exchange, and the forge refuses to start if the secret variable is set anyway. Either way it uses the authorization code flow with PKCE, `state` and `nonce`, verifies the ID token, and keeps no provider tokens. It accepts ID tokens signed with the asymmetric algorithms (RS, PS, ES256, ES384 or EdDSA) that the provider's discovery document lists, and never HMAC or `none`; a provider that lists none of those cannot sign anyone in.
+
+The `issuer` must be exactly the `issuer` of the provider's discovery document, including any trailing `/`, or every sign-in fails with `server_unreachable`.
+
+#### Rawkode Academy
+
+[Rawkode Academy's identity service](https://id.rawkode.academy/.well-known/openid-configuration) is a standard OpenID provider (Better Auth's OAuth provider). It signs people in with GitHub and registers its clients as public PKCE clients, so the forge needs no secret:
+
+```cue
+auth: oidc: "rawkode-academy": {
+	issuer:    "https://id.rawkode.academy"
+	client_id: "tartan"
+	name:      "Rawkode Academy"
+	public:    true
+}
+owners: ["rawkode-academy:sub:<your user id>"]
+```
+
+The client id and its redirect URIs, `<TARTAN_PUBLIC_URL>/-/auth/oidc/callback` for each forge (`https://code.rawkode.academy/-/auth/oidc/callback`, and `http://127.0.0.1:4321/-/auth/oidc/callback` or `http://localhost:4321/-/auth/oidc/callback` for a forge started with `scripts/dev.sh`), are registered by the identity service's maintainers in a migration of its `oauth_application` table, like its other clients. Its ID tokens carry `sub` (the person's Rawkode Academy user id), `name`, `email` with `email_verified`, and `preferred_username`. GitHub often keeps people's emails private, so prefer a `sub` reference for owners. To find yours, list the provider with `readers: "owners"` and any owner, sign in once, and read your `subject` under `identities` in `GET /-/api/me` (open `<TARTAN_PUBLIC_URL>/-/api/me` in the same browser); then put `rawkode-academy:sub:<id>` in `owners` and restart the forge.
+
+Each person is a forge account (`acct_…`), created at their first sign-in. Once signed in, they can link one [ATProto](https://atproto.com) account in Settings: the forge then counts its DID as theirs, and they sign commits with `tt` as that DID. Linking needs `TARTAN_OAUTH_KEYS_FILE` (below); without it, people still sign in, but cannot link.
+
+### Owners, readers and participants
+
+`owners` and the `readers` and `participants` lists name people by identity reference, never by a handle or display name, because those can change hands:
+
+| Reference | Names |
+| --- | --- |
+| `<provider>:sub:<subject>` | the account that signs in with that provider's `sub` claim: the most precise reference |
+| `<provider>:email:<address>` | the account whose provider asserted that address as verified at its latest sign-in |
+| a DID | the account that linked that ATProto identity, while the DID's account status is active |
+
+A DID is a `did:plc` (`did:plc:` and 24 characters from `a-z` and `2-7`) or a hostname-level `did:web` (`did:web:rawkode.dev`); a `did:web` with a path, such as `did:web:example.com:alice`, is refused. Find a person's DID from their handle with `tt identity resolve <handle>`, or any ATProto tool. A reference must name a listed provider.
+
+`readers` decides who other than the owners may read:
+
+| Value | Who may read |
+| --- | --- |
+| `"owners"` (the default) | only the owners: the forge stays private, and other people who sign in are told so |
+| `"signed_in"` | anyone who can sign in with a listed provider: they may read every group, repository and issue |
+| a list of references | the owners and the people listed |
+
+`participants` takes the same values and decides who other than the owners may take part: participants read everything readers do, and may also call the extension tools and actions declared `participate`, such as Issues' `create` and `comment`, so they open issues and comment on them. They cannot set an issue's properties, edit, close or reopen issues, push, create groups or repositories, or make any other change. To keep an open forge from being flooded, each participant may make 10 participating calls at once and then one every 30 seconds, and the forge as a whole 200 at once and then one a second; past either limit the gateway answers 429 with `too many issues and comments for now; try again later`. Reads never count. An access token a participant creates only reads: participation stays with their own browser and CLI sessions.
+
+Until group and repository membership exist, only owners may make other changes. These settings change only when the forge restarts with a new configuration.
+
+A module comes from the source whose prefix matches the most whole elements of its path, and its repository there is the source's prefix followed by the module path. A registry on `localhost` or `127.0.0.1` is reached over plain HTTP unless it says `+secure`.
+
+The file is evaluated as `cue export` evaluates it, without a registry, and may import only CUE's standard library. It is the operator's file, so unlike a repository's configuration it needs no `cue.mod/module.cue`: the forge evaluates a file or directory without one in an empty module of its own, which changes nothing it exports. Values must be concrete. The forge does not start when it does not evaluate, has a field other than `modules`, `sources`, `auth`, `owners`, `readers` and `participants`, lists a module without a full version (`@v0` is not one) or lists a module no source serves, lists no owner, lists a reference twice or lists anything that is not an identity reference (a handle such as `alice.bsky.social` is not one) or names a provider `auth: oidc:` does not list, lists a provider whose issuer is not `https`, or sets `readers` or `participants` to anything else; the log names the problem and the entry. Without `TARTAN_CONFIG` the forge starts with no modules.
+
+## Identity and sign-in
+
+People sign in with a listed OpenID provider and link their ATProto account; there is no admin token (`TARTAN_ADMIN_TOKEN` is gone, and a forge started with it set refuses to start, naming it). A forge needs these besides `TARTAN_CONFIG` and each provider's `TARTAN_OIDC_<ID>_CLIENT_SECRET`:
+
+| Variable | Meaning |
+| --- | --- |
+| `TARTAN_PUBLIC_URL` | the browser-facing origin, `https` with no port or path. In production it serves the web interface, answering every app route (any path but the gateway's, such as `/acme/api/-/issues` or `/-/settings`) with its `index.html`, and proxies `/-/api/`, `/-/auth/`, `/-/hooks/`, `/-/health`, `/v2` and Git's smart HTTP endpoints (`<path>.git/info/refs`, `<path>.git/git-upload-pack` and `<path>.git/git-receive-pack`, unbuffered, with no request size limit) to the gateway from that one origin, since clone URLs are `<TARTAN_PUBLIC_URL>/<path>.git`; it is not the gateway's own address. OpenID providers redirect to it, and ATProto authorization servers fetch the forge's client metadata from it, so it must be reachable over public HTTPS by the authorization server of everyone who links an account or signs with `tt` |
+| `TARTAN_WEB_DIR` | optional: the built web interface (`npm --prefix web run build` writes `web/dist`) for the gateway to serve itself, so `TARTAN_PUBLIC_URL` can front the gateway alone. It serves the build's files and `index.html` for every app route. Unset, something else must serve the web interface |
+| `TARTAN_OAUTH_KEYS_FILE` | the forge's private ES256 JWKS (mode 0600 or narrower) for linking ATProto accounts, made with `tt admin oauth keygen > keys.json`; the first key signs. Optional: without it, accounts cannot link ATProto identities |
+| `TARTAN_TRUSTED_PROXIES` | comma-separated CIDRs of your reverse proxies, whose `X-Forwarded-For` gives the client's address for rate limits; list exactly the proxy's addresses (empty by default) |
+| `TARTAN_JETSTREAM_URL` | the Jetstream the forge follows to learn of deleted signature records and account changes; default `wss://jetstream2.us-east.bsky.network/subscribe`, empty to disable |
+| `TARTAN_STATE_DIR` | where the Git object cache lives (default `$XDG_STATE_HOME/tartan`, else `~/.local/state/tartan`); disposable |
+
+**Owners** are the accounts the configuration's `owners` references name. **Readers** default to `"owners"`, which keeps the forge private: other people who sign in see a private-forge page. A list of references admits those people to read, and `"signed_in"` lets anyone who can sign in with a listed provider read every group, repository, issue and proof bundle; with a public provider, that is anyone. **Participants** default to `"owners"` too, so only owners open issues until the configuration names others. The forge logs both modes in force when it starts, for example `readers: owners (only owners can read; other people who sign in see a private-forge page)`.
+
+**The public URL is load-bearing for signing.** `tt`'s signing sessions use the forge's client metadata (`<TARTAN_PUBLIC_URL>/-/auth/tt/client-metadata.json`), and authorization servers fetch it again at each token refresh, caching it for only about 10 minutes. While the forge is down for longer, `tt` queues signatures and publishes them once it is back. A decommissioned forge, or a changed `TARTAN_PUBLIC_URL`, ends every signing session made through it: people run `tt sign --login --forge <new URL>`. A private forge that ATProto authorization servers cannot reach cannot link ATProto accounts; people still sign in with an OpenID provider that can redirect to it, and it can be administered with operator tokens (below).
+
+**Operator tokens.** `tt admin token create --owner <reference> --name <name> --scopes read,write,admin --expires-in-days <n>` creates an owner's access token without a browser, for scripts and seeding. The reference is one listed in `owners`, or any reference of an owner's existing account, such as the DID an owner listed by `sub` has linked. A listed `sub` or DID reference that no account holds yet gets a new account, which that person's first sign-in (or link) then finds, while an `email` reference only finds an existing account. It reaches the identity actor through Rivet with `RIVET_ENDPOINT`, `RIVET_TOKEN`, `RIVET_NAMESPACE` and `TARTAN_FORGE_ID`. The Rivet engine endpoint and `RIVET_TOKEN` are therefore admin credentials: anyone holding them can mint an owner's token, so keep them as private as the OAuth key file.
+
+**Jetstream and privacy.** To follow the signature records it relies on, the forge asks Jetstream for the DIDs it watches, so the Jetstream operator learns which DIDs use this forge. The default, `jetstream2.us-east.bsky.network`, is a third party. To keep that private, run your own Jetstream, or set `TARTAN_JETSTREAM_URL` empty: the identity actor's scheduled sweep still re-checks people's account status every 6 hours, but the forge then learns that a signature record was deleted only through `tt sign revoke` (which calls the forge's refresh route) or a later proof of that record, not as it happens.
+
+**Log lines to watch.**
+
+- `Jetstream: disconnected; reconnecting` and `Jetstream: connection failed; retrying`: the forge is not hearing about deleted records and account changes until it reconnects. `Jetstream is disabled (TARTAN_JETSTREAM_URL is empty)` is logged once at start when it is off.
+- `signature check failed; retrying later`, with the repository, ref, `attempts` and `reason`: signature checks are piling up, usually because a signer's PDS or the Git host cannot be reached. `a signature check attempt failed` names an error on the forge's own side (the object store, for example). `ref update judged` ends each check.
+- `could not schedule queued signature checks`: the repository's check schedule could not be registered; the next push or restart registers it.
+
+### Upgrading a forge that used the admin token
+
+1. Deploy the new binary with an `auth: oidc:` provider and its client secret, `owners` in the configuration, `TARTAN_PUBLIC_URL`, and `TARTAN_OAUTH_KEYS_FILE` from `tt admin oauth keygen`, and remove `TARTAN_ADMIN_TOKEN`. The forge refuses to start until all of this is done, so a half-migrated forge never starts. Leaving `readers` out keeps the forge as private as the admin token kept it; check the startup log for the mode in force.
+2. Replace scripts' admin token with an operator token from `tt admin token create`.
+3. List `tartan.rawkode.academy/types@v0.2.0` and the matching Issues and Kanban versions in `modules`, and bump repositories' dependencies when they want people stored as account ids or DIDs; repositories on `v0.1.0` keep working.
+
+## The forge's registry
+
+The gateway serves the read half of the OCI Distribution API at `/v2/`: manifests, blobs and tag lists, `GET` and `HEAD`. It is what `CUE_REGISTRY` points at, both for the forge and for people:
+
+```sh
+export CUE_REGISTRY=forge.example.com
+cue mod tidy
+cue export
+```
+
+Every write answers 405: only the forge fills its registry. Modules hold schemas and extension packages, never repository data, so the registry needs no token.
+
+The registry serves only the module versions `modules` lists: a version it holds but the deployment no longer lists answers 404, as an unknown one does. A blob, or a manifest asked for by digest, is served under a module's name only when a listed version of that module is or references it.
+
+The forge's process must start with `CUE_REGISTRY` set to its own registry, such as `127.0.0.1:8080+insecure` or its public host. The CUE evaluator reads it once, at startup, and resolves every repository's imports through it, so a configuration that `cue export` accepts against the forge's registry is the configuration the forge applies. The forge refuses to start without it.
+
+## Syncing modules
+
+At startup the forge copies each listed module from its source into its registry, under `registry/` in its object store, and then serves it.
+
+- A version the registry already holds with the source's digest is not copied again.
+- A version the registry holds is never replaced. If its source now serves other contents, the forge keeps its copy and logs the mismatch.
+- A source that cannot be reached is logged; the forge starts with the modules it holds and tries again at the next start.
+
+A module whose files include `tartan.json` is an extension. Its package becomes installable once it passes the checks in [Extensions](/extensions/#packages), and the forge's log records `package.published`. A module that fails them stays in the registry for `cue`, but its package is not available, and the log says why. No blob larger than 64 MiB is copied, and no module holding more than 64 MiB of files is registered.
+
+Repositories apply configurations pushed while the sync runs once it has finished, so a module the deployment has just started to list is in the registry before any configuration needs it.
+
+Removing a module from `modules` makes it unavailable at the next start: the registry stops serving it, and a configuration naming its package, by importing the module or by writing its version in a plain entry, is refused. What the store holds stays, and an installation of the package keeps running until its repository's configuration changes.
+
+## Upgrading an extension
+
+Publish the new version of its module to a source, add it to `modules`, and restart the forge. Repositories move to it by changing the version their `cue.mod/module.cue` depends on (`cue mod get tartan.rawkode.academy/issues@v0.9.0`) and pushing to `main`.

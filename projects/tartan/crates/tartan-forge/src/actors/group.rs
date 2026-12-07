@@ -1,0 +1,966 @@
+//! The group actor: one per group, the root group included. It owns the group's children,
+//! groups and repositories sharing one namespace, and in the root the index from Git host
+//! locations to repositories.
+//!
+//! The registered actor name stays `org` (design D1): Rivet finds an actor by name and key, so
+//! a group migrated from an org keeps its repository list, event log and subscriber cursors.
+
+use std::sync::Arc;
+
+use anyhow::{Result, bail};
+use async_trait::async_trait;
+use rivetkit::prelude::*;
+use rivetkit::{Handler, TypedClientExt, action};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::actors::repo::{Adopt as AdoptRepo, Init as InitRepo};
+use crate::actors::{apply_schema, key_id, table_exists};
+use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, append, read};
+use crate::outbox::{Flush, Outbox, SubscriberSource};
+use crate::rollup::{self, ChildCount, PushOpenIssues, ROLLUP_SCHEMA, ReportOpenIssues};
+use crate::services::services;
+use crate::sql::{integer, optional_text, param_optional_text, param_text, text};
+use crate::{
+    Envelope, NodePath, Placement, RootGroup, Slug, forge_handle, group_handle, repo_handle,
+};
+
+/// The group actor.
+#[derive(Debug)]
+pub struct Group {
+    id: String,
+    outbox: Arc<Outbox>,
+}
+
+// `grp` records the group itself: the root has no parent and an empty path. `children` holds
+// groups and repositories together, so a slug names at most one of them. `git_locations` is
+// filled only in the root group: it maps a Git host `owner/name` to the repository stored there.
+const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS grp (
+        id TEXT PRIMARY KEY,
+        parent_id TEXT,
+        path TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS children (
+        slug TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        id TEXT NOT NULL UNIQUE,
+        pool TEXT,
+        git_location TEXT,
+        ready INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS git_locations (
+        location TEXT PRIMARY KEY,
+        repo_id TEXT NOT NULL,
+        pool TEXT
+    );
+";
+
+/// What a node of the tree is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeKind {
+    /// A group: it holds groups and repositories.
+    Group,
+    /// A repository: a leaf.
+    Repo,
+}
+
+impl NodeKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Group => "group",
+            Self::Repo => "repo",
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self> {
+        match text {
+            "group" => Ok(Self::Group),
+            "repo" => Ok(Self::Repo),
+            other => bail!("unknown node kind {other:?}"),
+        }
+    }
+}
+
+impl std::fmt::Display for NodeKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A group or repository as its parent knows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeInfo {
+    /// Group or repository.
+    pub kind: NodeKind,
+    /// The node actor's id.
+    pub id: String,
+    /// The parent group's id.
+    pub parent_id: String,
+    /// The node's path.
+    pub path: NodePath,
+    /// The Rivet pool the node's actor was created in; `None` is the default pool.
+    pub pool: Option<String>,
+    /// A repository's clone URL, `<public url>/<path>.git`.
+    pub clone_url: Option<String>,
+    /// A repository's location on the Git host, `owner/name`.
+    pub git_location: Option<String>,
+    /// The open issues in the node and below it, as its parent last heard; filled in listings.
+    #[serde(default)]
+    pub open_issues: u64,
+}
+
+impl NodeInfo {
+    /// The node's own slug.
+    pub fn slug(&self) -> &Slug {
+        self.path
+            .slug()
+            .expect("a child's path has at least one segment")
+    }
+}
+
+/// What a group is and where it runs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupStatus {
+    /// The group actor's id.
+    pub id: String,
+    /// The parent group's id; `None` for the root.
+    pub parent_id: Option<String>,
+    /// The group's path; empty for the root.
+    pub path: NodePath,
+    /// The Rivet pool hosting the actor.
+    pub pool: Option<String>,
+    /// The open issues in the group and below it.
+    #[serde(default)]
+    pub open_issues: u64,
+}
+
+/// Records the group's identity. Sent by its parent, or by the forge actor for the root;
+/// repeating it changes nothing.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InitGroup {
+    /// The group actor's id, which is also its key.
+    pub id: String,
+    /// The parent group's id; `None` for the root.
+    pub parent_id: Option<String>,
+    /// The group's path; empty for the root.
+    pub path: NodePath,
+}
+
+impl Action for InitGroup {
+    type Output = ();
+
+    const NAME: &'static str = "initGroup";
+}
+
+/// Creates a child of the group, or returns the existing child of that kind with that slug.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateChild {
+    /// Group or repository.
+    pub kind: NodeKind,
+    /// The child's slug.
+    pub slug: Slug,
+}
+
+/// What a [`CreateChild`] came to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CreateChildReply {
+    /// The child, created now or before.
+    Created(NodeInfo),
+    /// The slug is taken by a child of another kind; nothing was created.
+    Taken(NodeKind),
+    /// The child's path would be longer than 1024 bytes; nothing was created.
+    PathTooLong,
+}
+
+impl Action for CreateChild {
+    type Output = CreateChildReply;
+
+    const NAME: &'static str = "createChild";
+}
+
+/// Finds a ready child of the group by slug.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ResolveChild {
+    /// The child's slug.
+    pub slug: Slug,
+}
+
+impl Action for ResolveChild {
+    type Output = Option<NodeInfo>;
+
+    const NAME: &'static str = "resolveChild";
+}
+
+/// Every ready child of the group, by slug.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ListChildren {}
+
+impl Action for ListChildren {
+    type Output = Vec<NodeInfo>;
+
+    const NAME: &'static str = "listChildren";
+}
+
+/// What and where the group actor is.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GroupStatusQuery {}
+
+impl Action for GroupStatusQuery {
+    type Output = GroupStatus;
+
+    const NAME: &'static str = "status";
+}
+
+/// A repository at a Git host location.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitLocation {
+    /// The Git host's `owner/name`.
+    pub location: String,
+    /// The repository actor's id.
+    pub repo_id: String,
+    /// The pool the repository actor was created in.
+    pub pool: Option<String>,
+}
+
+/// Records that a repository is stored at a Git host location. Sent to the root group before a
+/// repository is marked ready, so no ref event can arrive for a location the forge does not
+/// know; repeating it changes nothing.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RecordLocation {
+    /// The location and its repository.
+    pub location: GitLocation,
+}
+
+impl Action for RecordLocation {
+    type Output = ();
+
+    const NAME: &'static str = "recordLocation";
+}
+
+/// Finds the repository stored at a Git host location. Answered by the root group.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ResolveLocation {
+    /// The Git host's `owner/name`.
+    pub location: String,
+}
+
+impl Action for ResolveLocation {
+    type Output = Option<GitLocation>;
+
+    const NAME: &'static str = "resolveLocation";
+}
+
+/// Turns an org actor into a top-level group with the same id and slug (design D5). Its ready
+/// repositories become its children at their old Git host location `<org>/<repo>`; pending ones
+/// are finished as a retried create would finish them. Returns every repository's location for
+/// the root's index. Repeating it changes nothing.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Adopt {
+    /// The org's id, which is also the group's.
+    pub id: String,
+    /// The org's slug, which becomes the group's path.
+    pub slug: Slug,
+    /// The root group's id: the new parent.
+    pub root_id: String,
+}
+
+impl Action for Adopt {
+    type Output = Vec<GitLocation>;
+
+    const NAME: &'static str = "adopt";
+}
+
+/// Adds an adopted group to the root, with its repositories' locations. Sent by the forge
+/// actor during migration; repeating it changes nothing.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AdoptChild {
+    /// The group's slug.
+    pub slug: Slug,
+    /// The group actor's id.
+    pub id: String,
+    /// The pool it runs in.
+    pub pool: Option<String>,
+    /// Its repositories' locations.
+    pub locations: Vec<GitLocation>,
+    /// Whether to record `group.created`: the org was still pending, so no `org.created`
+    /// announced it.
+    pub announce: bool,
+}
+
+impl Action for AdoptChild {
+    type Output = ();
+
+    const NAME: &'static str = "adoptChild";
+}
+
+crate::actors::action_set!(
+    GroupActions = [
+        InitGroup,
+        CreateChild,
+        ResolveChild,
+        ListChildren,
+        GroupStatusQuery,
+        RecordLocation,
+        ResolveLocation,
+        Adopt,
+        AdoptChild,
+        ReadEvents,
+        Flush,
+        ReportOpenIssues,
+        PushOpenIssues,
+    ]
+);
+
+#[async_trait]
+impl Actor for Group {
+    type Input = ();
+    type Actions = GroupActions;
+    type Events = ();
+    type ConnParams = ();
+    type Action = action::Raw;
+
+    async fn create(ctx: &Ctx<Self>) -> Result<Self> {
+        apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
+        apply_schema(ctx.sql(), SCHEMA).await?;
+        apply_schema(ctx.sql(), ROLLUP_SCHEMA).await?;
+        let id = key_id(ctx.key())?;
+        let outbox = Outbox::new(group_source(&id));
+        Ok(Self { outbox, id })
+    }
+
+    async fn on_start(self: Arc<Self>, ctx: Ctx<Self>) -> Result<()> {
+        self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+        // A total its parent may not have yet is reported again.
+        self.push_open_issues_later(&ctx);
+        Ok(())
+    }
+}
+
+/// The event source of group `id`.
+pub(crate) fn group_source(id: &str) -> String {
+    format!("group:{id}")
+}
+
+/// A child row: its info and whether it is ready.
+struct ChildRow {
+    info: NodeInfo,
+    ready: bool,
+}
+
+impl Group {
+    /// Reports the group's open-issue total to its parent in the background, retrying on
+    /// failure. The root has no parent: its total is the forge's.
+    fn push_open_issues_later(self: &Arc<Self>, ctx: &Ctx<Self>) {
+        let (group, ctx) = (Arc::clone(self), ctx.clone());
+        ctx.clone().wait_until(async move {
+            if let Err(error) = group.push_open_issues(&ctx).await {
+                tracing::warn!(group = %group.id, %error, "could not report open issues; retrying");
+                rollup::schedule_retry(&ctx, &group.id).await;
+            }
+        });
+    }
+
+    async fn push_open_issues(&self, ctx: &Ctx<Self>) -> Result<()> {
+        let Some(report) = rollup::pending(ctx.sql(), &self.id).await? else {
+            return Ok(());
+        };
+        let version = report.version;
+        // Before its identity is recorded a group has no parent to report to; InitGroup or
+        // Adopt starts it again.
+        let Ok((parent, _)) = self.identity(ctx).await else {
+            return Ok(());
+        };
+        if let Some(parent) = parent {
+            ctx.client()?
+                .get_typed::<Group>(
+                    crate::actors::GROUP,
+                    [parent.as_str()],
+                    rivetkit::client::GetOptions::default(),
+                )?
+                .send(report)
+                .await?;
+        }
+        rollup::mark_reported(ctx.sql(), version).await
+    }
+
+    fn source(&self) -> String {
+        group_source(&self.id)
+    }
+
+    /// The group's parent and path, or an error before [`InitGroup`] or [`Adopt`].
+    async fn identity(&self, ctx: &Ctx<Self>) -> Result<(Option<String>, NodePath)> {
+        let result = ctx
+            .sql()
+            .query("SELECT parent_id, path FROM grp", None)
+            .await?;
+        match result.rows.first() {
+            Some(row) => {
+                let path = text(row, 1)?;
+                let path = if path.is_empty() {
+                    NodePath::root()
+                } else {
+                    path.parse()?
+                };
+                Ok((optional_text(row, 0)?, path))
+            }
+            None => bail!("group {} has not been initialized", self.id),
+        }
+    }
+
+    /// The root group's id: this group's, or the forge actor's answer.
+    async fn root_id(&self, ctx: &Ctx<Self>, parent: Option<&String>) -> Result<String> {
+        match parent {
+            None => Ok(self.id.clone()),
+            Some(_) => Ok(forge_handle(&ctx.client()?)?.send(RootGroup {}).await?.id),
+        }
+    }
+
+    async fn child(
+        &self,
+        ctx: &Ctx<Self>,
+        own: &NodePath,
+        slug: &Slug,
+    ) -> Result<Option<ChildRow>> {
+        let result = ctx
+            .sql()
+            .query(
+                "SELECT kind, id, pool, git_location, ready FROM children WHERE slug = ?",
+                Some(vec![param_text(slug.as_str())]),
+            )
+            .await?;
+        let Some(row) = result.rows.first() else {
+            return Ok(None);
+        };
+        let info = self.child_info(own, slug.clone(), row)?;
+        Ok(Some(ChildRow {
+            info,
+            ready: integer(row, 4)? != 0,
+        }))
+    }
+
+    /// Builds a child's info from a `kind, id, pool, git_location` row.
+    fn child_info(
+        &self,
+        own: &NodePath,
+        slug: Slug,
+        row: &[rivetkit::ColumnValue],
+    ) -> Result<NodeInfo> {
+        let kind = NodeKind::parse(&text(row, 0)?)?;
+        let path = own.child(&slug)?;
+        let clone_url = match kind {
+            NodeKind::Repo => Some(services()?.clone_url(&path)),
+            NodeKind::Group => None,
+        };
+        Ok(NodeInfo {
+            kind,
+            id: text(row, 1)?,
+            parent_id: self.id.clone(),
+            path,
+            pool: optional_text(row, 2)?,
+            clone_url,
+            git_location: optional_text(row, 3)?,
+            open_issues: 0,
+        })
+    }
+
+    /// Initializes a pending child's actor, indexes a repository's location, and marks the child
+    /// ready with its event. Every step is idempotent, so a retry after a failure resumes here.
+    ///
+    /// `root_id` is the root group's id when the caller knows it; otherwise it is looked up.
+    /// The migration passes it, because the forge actor is busy migrating.
+    async fn finish_child(
+        &self,
+        ctx: &Ctx<Self>,
+        root_id: Option<&str>,
+        info: &NodeInfo,
+    ) -> Result<()> {
+        let client = ctx.client()?;
+        match info.kind {
+            NodeKind::Group => {
+                group_handle(&client, &info.id, info.pool.clone())?
+                    .send(InitGroup {
+                        id: info.id.clone(),
+                        parent_id: Some(self.id.clone()),
+                        path: info.path.clone(),
+                    })
+                    .await?;
+            }
+            NodeKind::Repo => {
+                let location = info.git_location.clone().ok_or_else(|| {
+                    anyhow::anyhow!("repository {} has no Git host location", info.id)
+                })?;
+                let Some((git_owner, git_name)) = location.split_once('/') else {
+                    bail!("Git host location {location:?} is not owner/name");
+                };
+                repo_handle(&client, &info.id, info.pool.clone())?
+                    .send(InitRepo {
+                        id: info.id.clone(),
+                        parent_id: self.id.clone(),
+                        path: info.path.clone(),
+                        git_owner: git_owner.to_owned(),
+                        git_name: git_name.to_owned(),
+                    })
+                    .await?;
+                let entry = GitLocation {
+                    location,
+                    repo_id: info.id.clone(),
+                    pool: info.pool.clone(),
+                };
+                let root_id = match root_id {
+                    Some(id) => id.to_owned(),
+                    None => {
+                        let (parent, _) = self.identity(ctx).await?;
+                        self.root_id(ctx, parent.as_ref()).await?
+                    }
+                };
+                if root_id == self.id {
+                    record_location(ctx, &entry).await?;
+                } else {
+                    group_handle(&client, &root_id, None)?
+                        .send(RecordLocation { location: entry })
+                        .await?;
+                }
+            }
+        }
+
+        let source = self.source();
+        let event = info.clone();
+        ctx.sql()
+            .transaction(
+                move |tx| async move {
+                    let marked = tx
+                        .execute(
+                            "UPDATE children SET ready = 1 WHERE slug = ? AND ready = 0",
+                            Some(vec![param_text(event.slug().as_str())]),
+                        )
+                        .await?;
+                    if marked.changes == 1 {
+                        let (kind, data) = created_event(&event);
+                        append(&tx, &source, kind, data).await?;
+                    }
+                    Ok(())
+                },
+                SqliteTransactionOptions {
+                    name: Some("finish_child"),
+                    timeout: None,
+                },
+            )
+            .await?;
+        self.outbox.flush_later(ctx, SubscriberSource::Forge);
+        Ok(())
+    }
+}
+
+/// The event a parent records when a child is ready: `group.created` or `repo.created`.
+fn created_event(info: &NodeInfo) -> (&'static str, serde_json::Value) {
+    match info.kind {
+        NodeKind::Group => (
+            "group.created",
+            json!({
+                "group_id": info.id,
+                "parent_id": info.parent_id,
+                "path": info.path,
+                "slug": info.slug(),
+                "pool": info.pool,
+            }),
+        ),
+        NodeKind::Repo => (
+            "repo.created",
+            json!({
+                "repo_id": info.id,
+                "parent_id": info.parent_id,
+                "path": info.path,
+                "slug": info.slug(),
+                "pool": info.pool,
+                "clone_url": info.clone_url,
+            }),
+        ),
+    }
+}
+
+async fn record_location<A: Actor>(ctx: &Ctx<A>, entry: &GitLocation) -> Result<()> {
+    ctx.sql()
+        .execute(
+            "INSERT OR IGNORE INTO git_locations (location, repo_id, pool) VALUES (?, ?, ?)",
+            Some(vec![
+                param_text(entry.location.as_str()),
+                param_text(entry.repo_id.as_str()),
+                param_optional_text(entry.pool.clone()),
+            ]),
+        )
+        .await?;
+    Ok(())
+}
+
+impl Handler<InitGroup> for Group {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: InitGroup) -> Result<()> {
+        if action.id != self.id {
+            bail!("init for group {} sent to group {}", action.id, self.id);
+        }
+        let source = self.source();
+        ctx.sql()
+            .transaction(
+                move |tx| async move {
+                    let inserted = tx
+                        .execute(
+                            "INSERT OR IGNORE INTO grp (id, parent_id, path) VALUES (?, ?, ?)",
+                            Some(vec![
+                                param_text(action.id.as_str()),
+                                param_optional_text(action.parent_id.clone()),
+                                param_text(action.path.to_string()),
+                            ]),
+                        )
+                        .await?;
+                    // The root is not created by anyone, so it records no event.
+                    if inserted.changes == 1 && action.parent_id.is_some() {
+                        let data = json!({
+                            "group_id": action.id,
+                            "parent_id": action.parent_id,
+                            "path": action.path,
+                        });
+                        append(&tx, &source, "group.ready", data).await?;
+                    }
+                    Ok(())
+                },
+                SqliteTransactionOptions {
+                    name: Some("init_group"),
+                    timeout: None,
+                },
+            )
+            .await?;
+        self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+        self.push_open_issues_later(&ctx);
+        Ok(())
+    }
+}
+
+impl Handler<CreateChild> for Group {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        action: CreateChild,
+    ) -> Result<CreateChildReply> {
+        let (_, own) = self.identity(&ctx).await?;
+        let Ok(path) = own.child(&action.slug) else {
+            return Ok(CreateChildReply::PathTooLong);
+        };
+        if self.child(&ctx, &own, &action.slug).await?.is_none() {
+            let target = format!("{}/{path}", action.kind);
+            let pool = forge_handle(&ctx.client()?)?
+                .send(Placement { target })
+                .await?;
+            let id = ulid::Ulid::new().to_string().to_lowercase();
+            // New repositories live at `tartan/<id>` on the Git host, which names a repository
+            // by two segments whatever its depth in the tree.
+            let git_location = match action.kind {
+                NodeKind::Repo => Some(format!("tartan/{id}")),
+                NodeKind::Group => None,
+            };
+            // A concurrent create of the same slug keeps the first row.
+            ctx.sql()
+                .execute(
+                    "INSERT OR IGNORE INTO children (slug, kind, id, pool, git_location)
+                     VALUES (?, ?, ?, ?, ?)",
+                    Some(vec![
+                        param_text(action.slug.as_str()),
+                        param_text(action.kind.as_str()),
+                        param_text(id),
+                        param_optional_text(pool),
+                        param_optional_text(git_location),
+                    ]),
+                )
+                .await?;
+        }
+        let Some(row) = self.child(&ctx, &own, &action.slug).await? else {
+            bail!("{path} vanished while being created");
+        };
+        if row.info.kind != action.kind {
+            return Ok(CreateChildReply::Taken(row.info.kind));
+        }
+        if !row.ready {
+            self.finish_child(&ctx, None, &row.info).await?;
+        }
+        Ok(CreateChildReply::Created(row.info))
+    }
+}
+
+impl Handler<ResolveChild> for Group {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        action: ResolveChild,
+    ) -> Result<Option<NodeInfo>> {
+        let (_, own) = self.identity(&ctx).await?;
+        Ok(self
+            .child(&ctx, &own, &action.slug)
+            .await?
+            .and_then(|row| row.ready.then_some(row.info)))
+    }
+}
+
+impl Handler<ListChildren> for Group {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        _action: ListChildren,
+    ) -> Result<Vec<NodeInfo>> {
+        let (_, own) = self.identity(&ctx).await?;
+        let result = ctx
+            .sql()
+            .query(
+                "SELECT kind, id, pool, git_location, slug FROM children
+                 WHERE ready = 1 ORDER BY slug",
+                None,
+            )
+            .await?;
+        let counts = rollup::children(ctx.sql()).await?;
+        result
+            .rows
+            .iter()
+            .map(|row| {
+                let mut info = self.child_info(&own, text(row, 4)?.parse()?, row)?;
+                info.open_issues = counts.get(&info.id).copied().unwrap_or(0);
+                Ok(info)
+            })
+            .collect()
+    }
+}
+
+impl Handler<GroupStatusQuery> for Group {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        _action: GroupStatusQuery,
+    ) -> Result<GroupStatus> {
+        let (parent_id, path) = self.identity(&ctx).await?;
+        Ok(GroupStatus {
+            id: self.id.clone(),
+            parent_id,
+            path,
+            pool: ctx.inner().client_pool_name().map(str::to_owned),
+            open_issues: rollup::total(ctx.sql()).await?.count,
+        })
+    }
+}
+
+impl Handler<RecordLocation> for Group {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: RecordLocation) -> Result<()> {
+        record_location(&ctx, &action.location).await
+    }
+}
+
+impl Handler<ResolveLocation> for Group {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        action: ResolveLocation,
+    ) -> Result<Option<GitLocation>> {
+        let result = ctx
+            .sql()
+            .query(
+                "SELECT repo_id, pool FROM git_locations WHERE location = ?",
+                Some(vec![param_text(action.location.as_str())]),
+            )
+            .await?;
+        result
+            .rows
+            .first()
+            .map(|row| {
+                Ok(GitLocation {
+                    location: action.location.clone(),
+                    repo_id: text(row, 0)?,
+                    pool: optional_text(row, 1)?,
+                })
+            })
+            .transpose()
+    }
+}
+
+impl Handler<Adopt> for Group {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Adopt) -> Result<Vec<GitLocation>> {
+        if action.id != self.id {
+            bail!("adopt for group {} sent to group {}", action.id, self.id);
+        }
+        let path: NodePath = action.slug.as_str().parse()?;
+        let source = self.source();
+        let (id, root_id, recorded) = (action.id.clone(), action.root_id.clone(), path.clone());
+        let legacy = table_exists(ctx.sql(), "repos").await?;
+        ctx.sql()
+            .transaction(
+                move |tx| async move {
+                    let inserted = tx
+                        .execute(
+                            "INSERT OR IGNORE INTO grp (id, parent_id, path) VALUES (?, ?, ?)",
+                            Some(vec![
+                                param_text(id.as_str()),
+                                param_text(root_id.as_str()),
+                                param_text(recorded.to_string()),
+                            ]),
+                        )
+                        .await?;
+                    if inserted.changes == 1 {
+                        let data = json!({ "group_id": id, "parent_id": root_id, "path": recorded });
+                        append(&tx, &source, "group.ready", data).await?;
+                    }
+                    // The org's repositories keep their ids, pools and Git host locations.
+                    if legacy {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO children (slug, kind, id, pool, git_location, ready)
+                             SELECT slug, 'repo', id, pool, ? || '/' || slug, ready FROM repos",
+                            Some(vec![param_text(action.slug.as_str())]),
+                        )
+                        .await?;
+                    }
+                    Ok(())
+                },
+                SqliteTransactionOptions {
+                    name: Some("adopt_group"),
+                    timeout: None,
+                },
+            )
+            .await?;
+
+        let result = ctx
+            .sql()
+            .query(
+                "SELECT kind, id, pool, git_location, slug, ready FROM children
+                 WHERE kind = 'repo' ORDER BY slug",
+                None,
+            )
+            .await?;
+        let client = ctx.client()?;
+        let mut locations = Vec::with_capacity(result.rows.len());
+        for row in &result.rows {
+            let info = self.child_info(&path, text(row, 4)?.parse()?, row)?;
+            let location = info.git_location.clone().ok_or_else(|| {
+                anyhow::anyhow!("repository {} has no Git host location", info.id)
+            })?;
+            if integer(row, 5)? == 0 {
+                // A pending repository is finished as a retried create would finish it.
+                self.finish_child(&ctx, Some(&action.root_id), &info)
+                    .await?;
+            } else {
+                let Some((git_owner, git_name)) = location.split_once('/') else {
+                    bail!("Git host location {location:?} is not owner/name");
+                };
+                repo_handle(&client, &info.id, info.pool.clone())?
+                    .send(AdoptRepo {
+                        id: info.id.clone(),
+                        parent_id: self.id.clone(),
+                        path: info.path.clone(),
+                        git_owner: git_owner.to_owned(),
+                        git_name: git_name.to_owned(),
+                    })
+                    .await?;
+            }
+            locations.push(GitLocation {
+                location,
+                repo_id: info.id,
+                pool: info.pool,
+            });
+        }
+        self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+        self.push_open_issues_later(&ctx);
+        Ok(locations)
+    }
+}
+
+impl Handler<AdoptChild> for Group {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: AdoptChild) -> Result<()> {
+        let (parent, own) = self.identity(&ctx).await?;
+        if parent.is_some() {
+            bail!("only the root group adopts migrated groups");
+        }
+        let info = NodeInfo {
+            kind: NodeKind::Group,
+            id: action.id.clone(),
+            parent_id: self.id.clone(),
+            path: own.child(&action.slug)?,
+            pool: action.pool.clone(),
+            clone_url: None,
+            git_location: None,
+            open_issues: 0,
+        };
+        let source = self.source();
+        ctx.sql()
+            .transaction(
+                move |tx| async move {
+                    for entry in &action.locations {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO git_locations (location, repo_id, pool)
+                             VALUES (?, ?, ?)",
+                            Some(vec![
+                                param_text(entry.location.as_str()),
+                                param_text(entry.repo_id.as_str()),
+                                param_optional_text(entry.pool.clone()),
+                            ]),
+                        )
+                        .await?;
+                    }
+                    let inserted = tx
+                        .execute(
+                            "INSERT OR IGNORE INTO children (slug, kind, id, pool, ready)
+                             VALUES (?, 'group', ?, ?, 1)",
+                            Some(vec![
+                                param_text(action.slug.as_str()),
+                                param_text(action.id.as_str()),
+                                param_optional_text(action.pool.clone()),
+                            ]),
+                        )
+                        .await?;
+                    if inserted.changes == 1 && action.announce {
+                        let (kind, data) = created_event(&info);
+                        append(&tx, &source, kind, data).await?;
+                    }
+                    Ok(())
+                },
+                SqliteTransactionOptions {
+                    name: Some("adopt_child"),
+                    timeout: None,
+                },
+            )
+            .await?;
+        self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+        Ok(())
+    }
+}
+
+impl Handler<ReadEvents> for Group {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReadEvents) -> Result<Vec<Envelope>> {
+        read(ctx.sql(), &self.source(), action.after, action.limit).await
+    }
+}
+
+impl Handler<Flush> for Group {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Flush) -> Result<()> {
+        self.outbox.flush(&ctx, SubscriberSource::Forge).await
+    }
+}
+
+impl Handler<ReportOpenIssues> for Group {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReportOpenIssues) -> Result<()> {
+        let changed = rollup::record(
+            ctx.sql(),
+            vec![ChildCount {
+                child: action.child,
+                count: action.count,
+                version: action.version,
+            }],
+        )
+        .await?;
+        if changed {
+            self.push_open_issues_later(&ctx);
+        }
+        Ok(())
+    }
+}
+
+impl Handler<PushOpenIssues> for Group {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: PushOpenIssues) -> Result<()> {
+        self.push_open_issues_later(&ctx);
+        Ok(())
+    }
+}

@@ -1,0 +1,62 @@
+---
+title: Git hosting
+description: Repositories live in the object store and are served by walgit.
+sidebar:
+  order: 4
+---
+
+[walgit](https://github.com/tobi/walgit) hosts every repository in the object store: the bucket is the repository, and any walgit host pointed at it can serve it, even with an empty cache.
+
+## Clone and push
+
+Creating a repository through the forge creates it on walgit, as `tartan/<repository id>`, and returns its clone URL, `<TARTAN_PUBLIC_URL>/<path>.git`. The gateway forwards Git requests at that URL to walgit (see [Groups and repositories](/tree/)).
+
+Push with your own access token (Settings, Access tokens; it needs `write`), as a bearer header or as the password Git asks for:
+
+```sh
+git -c http.extraHeader="Authorization: Bearer $TARTAN_TOKEN" push http://127.0.0.1:8080/acme/api.git main
+```
+
+The gateway checks the token: pushing needs write on the forge, fetching needs read, and a token limited to some repositories reaches only those. It then forwards the request with the forge's own Git host token and names your account in `X-Walgit-Principal`, so walgit records you as the pusher: every `push.accepted` and `ref.updated` event, and the repository's Activity, carry your account. walgit must trust the forge's token to name people, with its principal in `server.auth.trusted_forwarders`:
+
+```toml
+[server.auth]
+tokens = [{ principal = "tartan", token_env = "TARTAN_GIT_HOST_TOKEN", write = true, admin = true }]
+trusted_forwarders = ["tartan"]
+```
+
+A wrong Tartan credential is answered 401 with a Basic challenge, so Git asks again. Any other credential, such as the Git host token itself, is forwarded unchanged; pushes made with it are recorded as the Git host token's principal, not a person.
+
+Anonymous reads are allowed.
+
+## Ref events
+
+walgit posts each batch of ref changes to `/-/hooks/git-host`, signed with `X-Walgit-Signature` (HMAC-SHA256 of the body). The forge answers 401 to a wrong signature, maps each walgit `owner/name` to its repository, skips locations it does not know, and records one `push.accepted` per walgit log entry and one `ref.updated` per ref in the repository's log, once each however often walgit sends them.
+
+Without bucket notifications, walgit's event bridge wakes on its sweep (`events.sweep_interval`, one second in development). In production, point the object store's bucket notifications at walgit's `/_events/notify`.
+
+## Browsing code
+
+The forge serves a repository's files, history and diffs from walgit's read-only browsing API under `/-/api/tree/<repo path>/-/code/`, with the caller's read access: `refs`, `refs/branches` and `refs/tags`, `resolve/<ref>/<path>`, `tree/<sha>/<path>`, `blob/<sha>/<path>` (`?raw` for the bytes), `commits?ref=&path=&skip=&n=` (at most 200 a page) and `commit/<sha>`, whose unified patch the web app renders with Pierre's diff view. Nothing else on the Git host is reachable this way.
+
+Every commit in `commits` and `commit` carries `change_id`: the Jujutsu change id from the commit's `change-id` header, or `null` for a commit Jujutsu did not write.
+
+## Change revisions
+
+A push carries a Jujutsu change's current commit, not its history, so the forge records each revision of a change as it first sees it: the signature walk of every branch and tag update reads the new commits, and each one with a `change-id` header is kept as a revision of that change. `code/revisions/<change id>` lists them, oldest first, with the push that first carried each. The web app's change page lists a change's revisions and compares any two, file by file, over the files either revision touches.
+
+## Searching code
+
+`code/search/<commit>?q=<query>` searches one commit, named by its full id. The forge reads the commit from its own copy of the repository's objects, so search needs nothing from the Git host beyond the objects it already serves. It answers the paths that contain the query (every path, for an empty query) and the lines that contain it, each cut at 300 characters. Matching is case-insensitive unless the query has an upper-case letter. Binary files and files over 1 MiB are skipped, and a search stops after 200 matching lines, 20,000 paths or 64 MiB of file contents, saying it was cut short. A query is at most 200 characters.
+
+The web app's Search page (`<repo>/-/search`, also linked from the Code page) resolves a branch, tag or commit first, then searches the commit it resolved to; each matching line links to that line in the file.
+
+## Jujutsu conflicts
+
+Jujutsu can record a conflict in a commit instead of stopping. Such a commit names the conflict's trees in a `jj:trees` header (a side, then a base and a side for each further side) and keeps them reachable under `.jjconflict-base-*` and `.jjconflict-side-*` directories in its Git tree, beside the first side's files. The forge reads the header: every commit it lists carries `conflicted`, and `code/conflicts/<commit>` (a full id) answers the conflict file by file, with each side's and base's text (up to 256 KiB, UTF-8). A path is conflicted when its terms do not simplify to one value: a base equal to a side cancels with it, and sides that all agree resolve, as Jujutsu decides. At most 200 paths are listed.
+
+The web app marks conflicted changes in the history, and a conflicted change's page shows what each side changed from its base, then the first side's diff against the parent without the `.jjconflict-*` bookkeeping.
+
+## Bookmarks
+
+Jujutsu pushes bookmarks as Git branches. The history and each change's page show the branches (as bookmarks) and tags that point at a change, each linking to its history.

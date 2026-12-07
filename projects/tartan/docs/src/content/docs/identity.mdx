@@ -1,0 +1,133 @@
+---
+title: Identity and sign-in
+description: Signing in with an OpenID provider, linking an ATProto account, owners and readers, and who may do what.
+sidebar:
+  order: 6.4
+---
+
+Each person on a forge is a **forge account**, with an id such as `acct_01jdzx3v6q8k9m2n4p5r7s8t9w`. People sign in with one of the OpenID Connect providers the operator lists (Google, GitHub through an OIDC bridge, Keycloak, Authentik, Okta, a company's own…), and the account is created at their first sign-in. Once signed in, they can link one **ATProto account**, the same one they use for Bluesky or any other ATProto service, to sign commits and tags with `tt`. Other ATProto features build on that link.
+
+## Signing in
+
+The sign-in page shows a button for each provider in the deployment configuration's `auth: oidc:`. The forge sends you to the provider, which confirms who you are; the forge never sees your password. It uses the authorization code flow with PKCE, `state` and `nonce`, verifies the ID token the provider signed, and keeps no provider tokens: it gives your browser its own session cookie instead.
+
+The forge can be a confidential client of a provider (with a client secret) or a public one (`public: true`, PKCE alone), and accepts ID tokens signed only with an asymmetric algorithm the provider lists. [Rawkode Academy's identity service](/deploying/#rawkode-academy) is configured as a public client.
+
+The forge records the provider's `sub` claim for your account, your name from the `name` (or `preferred_username`) claim, and your email only when the provider says it is verified. A later sign-in with the same provider and subject finds the same account and updates the name and email.
+
+Sessions last 30 days, or 7 days without use. Signing out ends the session. Settings lists your browser and `tt` sessions with their device names, and you can end any of them there.
+
+## Linking an ATProto account
+
+In Settings, under Account, enter your handle or DID and choose Link. A pasted `@Alice.Example.com ` works too: the forge trims it, removes one leading `@` or `at://`, and lowercases a handle. The forge finds your PDS and its authorization server and sends you there to approve. It asks only for `atproto`, which proves who you are: it cannot read or write anything in your account, and it revokes the OAuth tokens as soon as the link is made.
+
+An account links at most one DID, and a DID belongs to at most one account. Linking another DID replaces the first; Unlink removes it. Signatures you made stay in your ATProto repository either way, but the forge counts a DID as yours only while it is linked.
+
+### Handles and DIDs
+
+A **DID** is a permanent identifier such as `did:plc:ewvi7nxzyoun6zhxrhs64oiz` or `did:web:example.com`. A **handle** such as `alice.example.com` is a name for a DID that its owner can change. The forge trusts a DID only on evidence it checks itself: a `did:plc` DID's operation log is fetched from the PLC directory and replayed, and a `did:web` DID's document is fetched from its host over TLS. A handle is shown only when it resolves to the DID and the DID's document names the handle back. The web UI shows a person by their linked handle, else their name.
+
+To find a DID from a handle, run `tt identity resolve alice.example.com`.
+
+### Reachability
+
+Your ATProto authorization server fetches the forge's client metadata and keys from `TARTAN_PUBLIC_URL` itself. That URL must therefore be reachable over public HTTPS by the authorization servers of everyone who links an account. A forge on a private network can still sign people in with a provider that can redirect to it, but cannot link ATProto accounts.
+
+### When sign-in or linking fails
+
+The page explains each problem and offers to try again, returning you to the page you started from. Sign-in problems show on the sign-in page; link problems show in Settings.
+
+| Problem | Meaning |
+| --- | --- |
+| `unknown_provider` | The sign-in named a provider this forge does not list. |
+| `invalid_token` | The provider's ID token did not verify: wrong issuer, audience, signature, nonce or expiry. Try again; tell the forge's operator if it persists. |
+| `handle_not_found` | The handle or DID to link does not resolve. Check the spelling. |
+| `server_unreachable` | The provider, the PLC directory, your PDS or its authorization server could not be reached, or answered with something that is not a valid document. Try again later. |
+| `client_rejected` | The provider or your authorization server refused this forge's configuration. Tell the forge's operator, and pass on the server's message the page shows. |
+| `denied` | Sign-in or linking was cancelled or refused at the provider or authorization server. |
+| `expired` | It took longer than 10 minutes, or the link was already used. |
+| `browser_mismatch` | It finished in a different browser from the one that started it, or another account is now signed in there. |
+| `signed_out` | Linking needs you to be signed in. |
+| `already_linked` | Another forge account has linked that DID. Unlink it there first. |
+| `link_unavailable` | The forge has no ATProto client key (`TARTAN_OAUTH_KEYS_FILE`), so it cannot link accounts. |
+| `wrong_issuer`, `wrong_subject`, `missing_scope` | The authorization server's answer did not match the link, for example because the account moved to another PDS meanwhile. Try again. |
+| `account_inactive` | Your ATProto account is not active at its PDS. A `deactivated` account can be reactivated at its PDS; link again afterwards. A `takendown` or `suspended` account means contacting your hosting provider. A `deleted` account no longer exists. `throttled` and `desynchronized` accounts are not blocked. |
+| `rate_limited` | Too many sign-ins from your address. Try again in a few minutes. |
+| `busy` | The forge has too many sign-ins in progress. Try again shortly. |
+
+Hosts and server messages, such as which server could not be reached or what it said, are shown only in the browser that ran the flow, once, and for at most 10 minutes. The link to the page never carries them, so a shared problem link shows only the generic text for its problem.
+
+## Owners and readers
+
+The deployment configuration (package `forge`, read from `TARTAN_CONFIG`) lists the sign-in providers, the forge's **owners**, and who else may read with **readers**. Owners and readers are **identity references**:
+
+| Reference | Names the account that |
+| --- | --- |
+| `<provider>:sub:<subject>` | signs in with that provider and `sub` claim |
+| `<provider>:email:<address>` | was last asserted that verified email by that provider |
+| a DID | has linked that ATProto identity, while the DID's account is active |
+
+```cue
+package forge
+
+auth: oidc: corp: {
+	issuer:    "https://id.example.com"
+	client_id: "tartan"
+	name:      "Example Corp"
+}
+owners: ["corp:sub:248289761001", "did:plc:abcdefghijklmnopqrstuvwx"]
+readers: "owners"                       // the default: only owners read
+// readers: "signed_in"                 // anyone who can sign in reads everything
+// readers: ["corp:email:bob@example.com"]  // owners and these people read
+```
+
+- With the default `"owners"`, the forge is private: other people can sign in, but they see a page saying the forge is private and are asked to contact an owner.
+- `"signed_in"` lets anyone who can sign in with a listed provider read every group, repository, issue and proof bundle. Membership of groups and repositories does not exist yet, so this is all or nothing.
+- A list admits the people named.
+
+Prefer `sub` references: an email can be reassigned at a provider. Owners and readers change only when the forge restarts with a new configuration. At startup the forge logs the read mode in force and each owner reference.
+
+## Who may do what
+
+| Caller | May |
+| --- | --- |
+| Anonymous | Nothing: every `/-/api` route but `GET /-/api/me` answers 401, and the web UI sends you to sign in. There is no public read-only view yet. |
+| An owner | Read, write (extension tools and actions) and administer (groups, repositories, placements, subscribers). |
+| A participant | Read, and call the extension tools and actions declared `participate`, such as opening issues and commenting, within a rate limit ([Deploying](/deploying/#owners-readers-and-participants)). The web UI shows them the controls they may use and says so. |
+| A reader | Read only. The web UI hides its write controls and says so. |
+| Anyone else signed in | Nothing but `GET /-/api/me`, their own sessions and identities, and their own signature records. |
+| An access token | Its scopes, within the rights its account has now, and only on its repositories when it is limited to some (see [Access tokens](/tokens/)). |
+
+Writes from a browser must come from the forge's own pages: the forge refuses a cookie-authenticated request whose `Origin` is not `TARTAN_PUBLIC_URL`, naming the origin it expected. Bearer credentials (access tokens and `tt` sessions) need no `Origin`.
+
+### ATProto accounts that are not active
+
+The forge learns a linked DID's status from its PLC log and from `com.atproto.sync.getRepoStatus` on its PDS, when it is linked, on Jetstream identity and account events, and at least every 6 hours. A Jetstream event never sets the status by itself. While a DID is inactive (anything but `active`, `throttled` and `desynchronized`), it does not count as a reference of its account, so an owner or reader listed only by that DID loses those rights; the account still signs in with its provider, and regains them once the PDS reports the DID active again.
+
+### How quickly changes take effect
+
+Each gateway process caches the answer for a session or token for 30 seconds. Signing out, ending a session, revoking a token, linking or unlinking a DID, removing an owner and a DID becoming inactive take effect at once in the process that handled them, and within 30 seconds in the others.
+
+## Operators
+
+- `tt admin token create --owner <reference>` makes an access token for an owner without a browser, through the Rivet engine. It is the way in when the sign-in provider is down. A `sub` or DID reference that no account holds yet gets a new account, which that person's first sign-in or link then finds.
+- Anyone who can reach the Rivet engine with `RIVET_TOKEN` can create tokens for owners. The engine endpoint and `RIVET_TOKEN` are admin credentials: keep them private.
+- People push with their own access tokens, and the forge records their account as the pusher ([Git hosting](/git-hosting/#clone-and-push)). Holders of the Git host token can still push to every repository, unattributed. Signatures, not pushes, tell who vouched for a commit.
+
+## Development sign-in
+
+`tartan-devnet` serves a development OpenID provider at `<devnet>/oidc`, with the client secret `devnet-oidc-secret` and any client id. A client id starting with `public-` is a public client instead, which sends no secret: use it with `public: true` to try a public-client setup such as Rawkode Academy's. Its authorize page lists the seeded people (alice, bob, carol, dave and erin, each `<name>@devnet.test`); a `login_hint` signs that person in at once. List it like any provider:
+
+```cue
+auth: oidc: devnet: {issuer: "http://127.0.0.1:9400/oidc", client_id: "tartan-dev", name: "Devnet"}
+owners: ["devnet:sub:alice"]
+```
+
+and set `TARTAN_OIDC_DEVNET_CLIENT_SECRET=devnet-oidc-secret`. Plain `http` issuers are accepted only on `localhost` and `127.0.0.1`.
+
+Development builds (`--features dev-identity`) link ATProto accounts against the same devnet when started with `TARTAN_DEV_IDENTITY=1`. For a forge on your own machine that should link real ATProto accounts, whose servers cannot reach it, two switches replace the confidential ATProto client. Both need `TARTAN_PUBLIC_URL=http://127.0.0.1:<port>` and no key file, and a release build refuses to start with either set:
+
+- `TARTAN_DEV_LOCALHOST_CLIENT=1` links as ATProto's `http://localhost` development client, which authorization servers that follow the reference implementation, such as bsky.social, accept without fetching anything.
+- `TARTAN_DEV_CLIENT_METADATA_URL=https://…/tartan-dev.json` links as a public native client whose metadata you host at that `https` URL. Copy the document the forge serves at `/-/auth/client-metadata.json` to it. Use this for authorization servers that accept only `https` client ids.
+
+Alternatively, put the forge behind a tunnel that gives it a public `https` origin and run the normal confidential client with that origin as `TARTAN_PUBLIC_URL`.

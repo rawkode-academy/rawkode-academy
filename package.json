@@ -11,7 +11,8 @@
     "!projects/rawkode.academy/platform/youtube-sync",
     "!projects/rawkode.tools/mcp",
     "!projects/rawkode.chat",
-    "!projects/collab.rawkode.academy"
+    "!projects/collab.rawkode.academy",
+    "!projects/tartan/**"
   ],
   "devDependencies": {
     "@types/node": "^24.10.1",

@@ -1,0 +1,680 @@
+//! The tree API (design D2, spec forge-tree): `/-/api/tree` and `/-/api/tree/<path>` read and
+//! create groups and repositories, and `/-/api/tree/<repo path>/-/<resource>` reaches a
+//! repository's resources.
+//!
+//! axum cannot match a wildcard before a static suffix, so one catch-all route takes every tree
+//! request and [`parse`] splits it. The same parse runs in `authenticate`, which derives the
+//! access class from the method and the parsed resource, never from a route template.
+
+use axum::body::Bytes;
+use axum::extract::{OriginalUri, Query, Request, State};
+use axum::http::{Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::any;
+use axum::{Extension, Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tartan_forge::{
+    GroupStatusQuery, ListChildren, NodeInfo, NodeKind, NodePath, RepoStatusQuery, Slug,
+    group_handle, repo_handle,
+};
+
+use crate::ApiError;
+use crate::access::RequestPrincipal;
+use crate::gateway::{GatewayState, create_child};
+
+/// The prefix every tree request starts with.
+const PREFIX: &str = "/-/api/tree";
+
+/// The routes, relative to `/-/api`.
+pub(crate) fn routes() -> Router<GatewayState> {
+    Router::new()
+        .route("/tree", any(dispatch))
+        .route("/tree/{*rest}", any(dispatch))
+}
+
+/// What a tree request addresses below its node path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Resource {
+    /// The node itself: read it, or create a child in it.
+    Node,
+    /// `-/extensions`: a repository's installations.
+    Extensions,
+    /// `-/contributions`: the UI its installations contribute.
+    Contributions,
+    /// `-/extensions/<extension>/<call>/<name>`: a tool, render or action call.
+    ExtensionCall {
+        /// The installation's extension id.
+        extension: String,
+        /// `tools`, `render` or `actions`.
+        call: String,
+        /// The tool, slot or action.
+        name: String,
+    },
+    /// `-/commits/<sha>/signature`.
+    Signature(String),
+    /// `-/commits/<sha>/signature/recheck`.
+    Recheck(String),
+    /// `-/proofs/<sha256>`.
+    Proof(String),
+    /// `-/signatures`.
+    Signatures,
+    /// `-/config/status`.
+    ConfigStatus,
+    /// `-/activity`: the repository's event log, newest first.
+    Activity,
+    /// `-/code/<rest>`: Git browsing, read only.
+    Code(String),
+}
+
+impl Resource {
+    /// Whether this resource belongs to a repository (it follows a `/-/`).
+    pub fn of_repository(&self) -> bool {
+        !matches!(self, Self::Node)
+    }
+}
+
+/// A parsed tree request: the node path, `None` when it is malformed, and the resource.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeTarget {
+    /// The node's path; `None` when a segment is not a slug or the path is too long.
+    pub path: Option<NodePath>,
+    /// What the request addresses.
+    pub resource: Resource,
+    /// `?flat=1` on the top level.
+    pub flat: bool,
+}
+
+/// Parses the request target `uri_path` (with its query `query`), which starts with
+/// `/-/api/tree`. Answers `None` when it is not a tree request or its resource is not in the
+/// grammar.
+///
+/// The path is split on the raw `/` before any segment is percent-decoded, so an encoded
+/// `%2F-%2F` is never a separator: it decodes into a segment that is not a slug.
+pub fn parse(uri_path: &str, query: Option<&str>) -> Option<TreeTarget> {
+    let rest = uri_path.strip_prefix(PREFIX)?;
+    let rest = match rest {
+        "" => "",
+        _ => rest.strip_prefix('/')?,
+    };
+    let flat = query.is_some_and(|query| query.split('&').any(|pair| pair == "flat=1"));
+    let raw: Vec<&str> = if rest.is_empty() {
+        Vec::new()
+    } else {
+        rest.split('/').collect()
+    };
+    let (node, resource) = match raw.iter().position(|segment| *segment == "-") {
+        Some(at) => (&raw[..at], parse_resource(&raw[at + 1..])?),
+        None => (&raw[..], Resource::Node),
+    };
+    if resource.of_repository() && node.is_empty() {
+        return None;
+    }
+    let path = node_path(node);
+    Some(TreeTarget {
+        path,
+        resource,
+        flat,
+    })
+}
+
+fn node_path(raw: &[&str]) -> Option<NodePath> {
+    let mut path = NodePath::root();
+    for segment in raw {
+        let slug: Slug = decode(segment)?.parse().ok()?;
+        path = path.child(&slug).ok()?;
+    }
+    Some(path)
+}
+
+/// The resource grammar, matched segment by segment.
+fn parse_resource(raw: &[&str]) -> Option<Resource> {
+    let decoded: Vec<String> = raw
+        .iter()
+        .map(|segment| decode(segment))
+        .collect::<Option<_>>()?;
+    if decoded.iter().any(String::is_empty) && decoded.first().map(String::as_str) != Some("code") {
+        return None;
+    }
+    let parts: Vec<&str> = decoded.iter().map(String::as_str).collect();
+    Some(match parts.as_slice() {
+        ["extensions"] => Resource::Extensions,
+        ["contributions"] => Resource::Contributions,
+        [
+            "extensions",
+            extension,
+            call @ ("tools" | "render" | "actions"),
+            name,
+        ] => Resource::ExtensionCall {
+            extension: (*extension).to_owned(),
+            call: (*call).to_owned(),
+            name: (*name).to_owned(),
+        },
+        ["commits", sha, "signature"] => Resource::Signature((*sha).to_owned()),
+        ["commits", sha, "signature", "recheck"] => Resource::Recheck((*sha).to_owned()),
+        ["proofs", sha256] => Resource::Proof((*sha256).to_owned()),
+        ["signatures"] => Resource::Signatures,
+        ["config", "status"] => Resource::ConfigStatus,
+        ["activity"] => Resource::Activity,
+        // Code browsing keeps its own path (refs and file paths have their own grammar).
+        ["code", rest @ ..] => Resource::Code(rest.join("/")),
+        _ => return None,
+    })
+}
+
+/// Percent-decodes one path segment; `None` when it is not valid UTF-8 or a `%` is malformed.
+fn decode(segment: &str) -> Option<String> {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = segment.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Whether a token limited to `repos` may make this request (spec access-tokens): a listed
+/// repository's node and resources, any node below a `<group>/*` entry, and, for reading, a
+/// group above a listed entry. The top level, `?flat=1` and creates are refused.
+pub fn repos_allow(repos: &[String], target: &TreeTarget, reading: bool) -> bool {
+    let Some(path) = &target.path else {
+        return false;
+    };
+    let segments: Vec<&str> = path.segments().iter().map(Slug::as_str).collect();
+    let creating = target.resource == Resource::Node && !reading;
+    if segments.is_empty() || target.flat || creating {
+        return false;
+    }
+    let node_read = target.resource == Resource::Node && reading;
+    repos.iter().any(|entry| {
+        let listed = entry.strip_suffix("/*").unwrap_or(entry);
+        let listed: Vec<&str> = listed.split('/').collect();
+        entry_covers(entry, &segments) || (node_read && listed.starts_with(&segments))
+    })
+}
+
+/// Whether a token limited to `repos` may reach the repository at `segments`: a listed path,
+/// or one below a listed `<group>/*`.
+pub fn repos_cover(repos: &[String], segments: &[&str]) -> bool {
+    !segments.is_empty() && repos.iter().any(|entry| entry_covers(entry, segments))
+}
+
+fn entry_covers(entry: &str, segments: &[&str]) -> bool {
+    let (prefix, wildcard) = match entry.strip_suffix("/*") {
+        Some(prefix) => (prefix, true),
+        None => (entry, false),
+    };
+    let listed: Vec<&str> = prefix.split('/').collect();
+    if wildcard {
+        segments.len() > listed.len() && segments.starts_with(&listed)
+    } else {
+        segments == listed
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateBody {
+    kind: NodeKind,
+    slug: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TreeQuery {
+    #[serde(rename = "ref")]
+    ref_name: Option<String>,
+    /// The activity page's cursor: events before this sequence number.
+    before: Option<u64>,
+    /// The activity page's size.
+    n: Option<u32>,
+}
+
+/// Every tree request.
+async fn dispatch(
+    State(state): State<GatewayState>,
+    Extension(caller): Extension<RequestPrincipal>,
+    OriginalUri(uri): OriginalUri,
+    Query(query): Query<TreeQuery>,
+    request: Request,
+) -> Response {
+    let method = request.method().clone();
+    let headers = request.headers().clone();
+    let body = match axum::body::to_bytes(request.into_body(), 16 * 1024 * 1024).await {
+        Ok(body) => body,
+        Err(_) => return ApiError::BadRequest("the body is too large".to_owned()).into_response(),
+    };
+    let Some(target) = parse(uri.path(), uri.query()) else {
+        return ApiError::NotFound(uri.path().to_owned()).into_response();
+    };
+    let result = handle(
+        &state,
+        &caller,
+        &method,
+        &headers,
+        uri.query(),
+        target,
+        query,
+        body,
+    )
+    .await;
+    match result {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle(
+    state: &GatewayState,
+    caller: &RequestPrincipal,
+    method: &Method,
+    headers: &axum::http::HeaderMap,
+    raw_query: Option<&str>,
+    target: TreeTarget,
+    query: TreeQuery,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let reading = method == Method::GET || method == Method::HEAD;
+    let not_found = || ApiError::NotFound("no such group or repository".to_owned());
+
+    // A signature re-check answers one uniform 404 however it fails to find a result, so it
+    // reveals nothing about which groups and repositories exist (spec commit-signatures).
+    if let Resource::Recheck(sha) = &target.resource {
+        if *method != Method::POST {
+            return Err(method_not_allowed());
+        }
+        let principal = caller.0.as_ref().ok_or(ApiError::Unauthorized)?;
+        let repo = match &target.path {
+            Some(path) => state.tree.repo(&state.client, path).await,
+            None => Err(not_found()),
+        };
+        return crate::signature_routes::recheck(state, principal, repo, sha)
+            .await
+            .map(IntoResponse::into_response);
+    }
+
+    let path = target.path.clone().ok_or_else(not_found)?;
+    if target.resource == Resource::Node {
+        return match *method {
+            Method::GET | Method::HEAD if path.segments().is_empty() => {
+                list_top_level(state, target.flat).await
+            }
+            Method::GET | Method::HEAD => read_node(state, &path).await,
+            Method::POST => create(state, &path, &body).await,
+            _ => Err(method_not_allowed()),
+        };
+    }
+
+    let repo = state.tree.repo(&state.client, &path).await?;
+    match (&target.resource, reading) {
+        (Resource::Extensions, true) => crate::extension_routes::list_on_repo(state, &repo)
+            .await
+            .map(IntoResponse::into_response),
+        (Resource::Contributions, true) => {
+            let principal = caller.0.as_ref().ok_or(ApiError::Unauthorized)?;
+            crate::extension_routes::contributions_on_repo(state, principal, &repo)
+                .await
+                .map(IntoResponse::into_response)
+        }
+        (Resource::ExtensionCall { .. }, true) => Err(method_not_allowed()),
+        (
+            Resource::ExtensionCall {
+                extension,
+                call,
+                name,
+            },
+            false,
+        ) => {
+            if *method != Method::POST {
+                return Err(method_not_allowed());
+            }
+            let principal = caller.0.as_ref().ok_or(ApiError::Unauthorized)?;
+            let input: Value = if body.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&body)
+                    .map_err(|error| ApiError::BadRequest(format!("body: {error}")))?
+            };
+            crate::extension_routes::call_extension(
+                state,
+                &repo,
+                extension,
+                call,
+                name.clone(),
+                input,
+                principal,
+            )
+            .await
+            .map(IntoResponse::into_response)
+        }
+        (Resource::Signature(sha), true) => crate::signature_routes::signature(state, &repo, sha)
+            .await
+            .map(IntoResponse::into_response),
+        (Resource::Proof(sha256), true) => {
+            crate::signature_routes::proof(state, &repo, sha256).await
+        }
+        (Resource::Signatures, true) => {
+            crate::signature_routes::ref_signatures(state, &repo, query.ref_name)
+                .await
+                .map(IntoResponse::into_response)
+        }
+        (Resource::ConfigStatus, true) => crate::signature_routes::config_status(state, &repo)
+            .await
+            .map(IntoResponse::into_response),
+        (Resource::Activity, true) => {
+            crate::activity_routes::activity(state, &repo, query.before, query.n)
+                .await
+                .map(IntoResponse::into_response)
+        }
+        (Resource::Code(rest), true) => {
+            let rest = match rest.trim_matches('/') {
+                "" => "refs",
+                rest => rest,
+            };
+            if !crate::code_routes::allowed(rest) {
+                return Err(ApiError::NotFound(format!("code/{rest}")));
+            }
+            crate::code_routes::browse_node(state, &repo, rest, raw_query, headers).await
+        }
+        _ => Err(method_not_allowed()),
+    }
+}
+
+fn method_not_allowed() -> ApiError {
+    ApiError::MethodNotAllowed
+}
+
+/// A node as the tree API shows it.
+pub(crate) fn node_view(node: &NodeInfo) -> Value {
+    let mut view = json!({
+        "kind": node.kind,
+        "id": node.id,
+        "slug": node.slug(),
+        "path": node.path,
+        "parent_id": node.parent_id,
+        "pool": node.pool,
+    });
+    if node.kind == NodeKind::Repo {
+        view["clone_url"] = json!(node.clone_url);
+        view["git_location"] = json!(node.git_location);
+    }
+    view
+}
+
+fn child_view(node: &NodeInfo) -> Value {
+    let mut view = json!({
+        "kind": node.kind,
+        "slug": node.slug(),
+        "path": node.path,
+        "open_issues": node.open_issues,
+    });
+    if node.kind == NodeKind::Repo {
+        view["clone_url"] = json!(node.clone_url);
+    }
+    view
+}
+
+async fn children(
+    state: &GatewayState,
+    group_id: &str,
+    pool: Option<String>,
+) -> Result<Vec<NodeInfo>, ApiError> {
+    let children = group_handle(&state.client, group_id, pool)?
+        .send(ListChildren {})
+        .await?;
+    for child in &children {
+        state.tree.remember(child);
+    }
+    Ok(children)
+}
+
+/// `GET /-/api/tree`: the top level; with `?flat=1`, every node's path and kind.
+async fn list_top_level(state: &GatewayState, flat: bool) -> Result<Response, ApiError> {
+    let root = state.tree.root_id(&state.client).await?;
+    let top = children(state, &root, None).await?;
+    if !flat {
+        let listed: Vec<Value> = top.iter().map(child_view).collect();
+        let total = group_handle(&state.client, &root, None)?
+            .send(GroupStatusQuery {})
+            .await?
+            .open_issues;
+        return Ok(Json(json!({ "children": listed, "open_issues": total })).into_response());
+    }
+    let mut all = Vec::new();
+    let mut pending = top;
+    while let Some(node) = pending.pop() {
+        if node.kind == NodeKind::Group {
+            pending.extend(children(state, &node.id, node.pool.clone()).await?);
+        }
+        all.push(json!({ "kind": node.kind, "path": node.path }));
+    }
+    all.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+    Ok(Json(json!({ "nodes": all })).into_response())
+}
+
+/// `GET /-/api/tree/<path>`: a group with its children, or a repository.
+async fn read_node(state: &GatewayState, path: &NodePath) -> Result<Response, ApiError> {
+    let node = state
+        .tree
+        .resolve(&state.client, path)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("{path}")))?;
+    let mut view = node_view(&node);
+    match node.kind {
+        NodeKind::Group => {
+            let status = group_handle(&state.client, &node.id, node.pool.clone())?
+                .send(GroupStatusQuery {})
+                .await?;
+            view["hosted_in"] = json!(status.pool);
+            view["open_issues"] = json!(status.open_issues);
+            let listed: Vec<Value> = children(state, &node.id, node.pool.clone())
+                .await?
+                .iter()
+                .map(child_view)
+                .collect();
+            view["children"] = Value::Array(listed);
+        }
+        NodeKind::Repo => {
+            let status = repo_handle(&state.client, &node.id, node.pool.clone())?
+                .send(RepoStatusQuery {})
+                .await?;
+            view["hosted_in"] = json!(status.pool);
+            view["open_issues"] = json!(status.open_issues);
+        }
+    }
+    Ok(Json(view).into_response())
+}
+
+/// `POST /-/api/tree[/<group path>]`: creates a group or repository there.
+async fn create(state: &GatewayState, path: &NodePath, body: &Bytes) -> Result<Response, ApiError> {
+    let body: CreateBody = serde_json::from_slice(body)
+        .map_err(|error| ApiError::BadRequest(format!("body: {error}")))?;
+    let slug: Slug = body
+        .slug
+        .parse()
+        .map_err(|error| ApiError::BadRequest(format!("{error}")))?;
+    let parent = if path.segments().is_empty() {
+        None
+    } else {
+        let node = state
+            .tree
+            .resolve(&state.client, path)
+            .await?
+            .ok_or_else(|| ApiError::NotFound(format!("{path}")))?;
+        if node.kind == NodeKind::Repo {
+            return Err(ApiError::BadRequest(format!(
+                "{path} is a repository, and a repository holds nothing"
+            )));
+        }
+        Some(node)
+    };
+    let node = create_child(state, parent.as_ref(), body.kind, slug).await?;
+    state.tree.remember(&node);
+    Ok((StatusCode::CREATED, Json(node_view(&node))).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn path(text: &str) -> Option<NodePath> {
+        Some(text.parse().expect("parses"))
+    }
+
+    #[test]
+    fn nodes() {
+        let top = parse("/-/api/tree", None).expect("parses");
+        assert_eq!(top.path, Some(NodePath::root()));
+        assert_eq!(top.resource, Resource::Node);
+        assert!(!top.flat);
+        assert!(parse("/-/api/tree", Some("flat=1")).expect("parses").flat);
+        let group = parse("/-/api/tree/acme/platform", None).expect("parses");
+        assert_eq!(group.path, path("acme/platform"));
+        assert_eq!(group.resource, Resource::Node);
+        assert_eq!(
+            parse("/-/api/tree/Not%20Valid", None).expect("parses").path,
+            None
+        );
+        assert_eq!(
+            parse("/-/api/tree/acme//api", None).expect("parses").path,
+            None
+        );
+        assert_eq!(parse("/-/api/treehouse", None), None);
+    }
+
+    #[test]
+    fn resources() {
+        let call = parse(
+            "/-/api/tree/acme/platform/api/-/extensions/issues/tools/list",
+            None,
+        )
+        .expect("parses");
+        assert_eq!(call.path, path("acme/platform/api"));
+        assert_eq!(
+            call.resource,
+            Resource::ExtensionCall {
+                extension: "issues".to_owned(),
+                call: "tools".to_owned(),
+                name: "list".to_owned(),
+            }
+        );
+        let recheck =
+            parse("/-/api/tree/notes/-/commits/abc/signature/recheck", None).expect("parses");
+        assert_eq!(recheck.resource, Resource::Recheck("abc".to_owned()));
+        assert_eq!(
+            parse("/-/api/tree/a/b/-/contributions", None)
+                .expect("parses")
+                .resource,
+            Resource::Contributions
+        );
+        assert_eq!(
+            parse("/-/api/tree/a/-/config/status", None)
+                .expect("parses")
+                .resource,
+            Resource::ConfigStatus
+        );
+        assert_eq!(
+            parse("/-/api/tree/a/b/-/activity", None)
+                .expect("parses")
+                .resource,
+            Resource::Activity
+        );
+        assert_eq!(
+            parse("/-/api/tree/a/-/code/tree/main/src/lib.rs", None)
+                .expect("parses")
+                .resource,
+            Resource::Code("tree/main/src/lib.rs".to_owned())
+        );
+        assert_eq!(
+            parse("/-/api/tree/a/-/code/blob/main/a%20b.md", None)
+                .expect("parses")
+                .resource,
+            Resource::Code("blob/main/a b.md".to_owned()),
+            "decoded, as the browsing reader encodes each segment again"
+        );
+        assert_eq!(
+            parse("/-/api/tree/a/-/code", None)
+                .expect("parses")
+                .resource,
+            Resource::Code(String::new())
+        );
+        assert_eq!(parse("/-/api/tree/a/-/extensions/x/delete/y", None), None);
+        assert_eq!(parse("/-/api/tree/a/-/signatures/more", None), None);
+        assert_eq!(parse("/-/api/tree/-/signatures", None), None, "no node");
+    }
+
+    #[test]
+    fn an_encoded_separator_is_not_a_separator() {
+        let target = parse("/-/api/tree/acme%2F-%2Fapi/-/signatures", None).expect("parses");
+        assert_eq!(target.path, None, "acme/-/api is not a slug");
+        let target = parse("/-/api/tree/acme/api%2F-%2Fsignatures", None).expect("parses");
+        assert_eq!(target.resource, Resource::Node);
+        assert_eq!(target.path, None);
+        // A malformed path still parses its resource, so a re-check answers its uniform 404.
+        let target =
+            parse("/-/api/tree/BAD/-/commits/abc/signature/recheck", None).expect("parses");
+        assert_eq!(target.path, None);
+        assert_eq!(target.resource, Resource::Recheck("abc".to_owned()));
+    }
+
+    #[test]
+    fn repository_limits() {
+        let repos = vec!["acme/api".to_owned(), "acme/platform/*".to_owned()];
+        let at = |text: &str| parse(text, None).expect("parses");
+        assert!(repos_allow(
+            &repos,
+            &at("/-/api/tree/acme/api/-/extensions"),
+            true
+        ));
+        assert!(repos_allow(&repos, &at("/-/api/tree/acme/api"), true));
+        assert!(!repos_allow(
+            &repos,
+            &at("/-/api/tree/acme/web/-/extensions"),
+            true
+        ));
+        assert!(repos_allow(
+            &repos,
+            &at("/-/api/tree/acme/platform/tools/lint/-/extensions"),
+            true
+        ));
+        assert!(repos_allow(
+            &repos,
+            &at("/-/api/tree/acme/platform/tools/lint/-/extensions/issues/tools/create"),
+            false
+        ));
+        assert!(
+            repos_allow(&repos, &at("/-/api/tree/acme"), true),
+            "a group above"
+        );
+        assert!(repos_allow(&repos, &at("/-/api/tree/acme/platform"), true));
+        assert!(
+            !repos_allow(&repos, &at("/-/api/tree/acme"), false),
+            "create"
+        );
+        assert!(
+            !repos_allow(&repos, &at("/-/api/tree/acme/platform/tools"), false),
+            "create below the group"
+        );
+        assert!(
+            !repos_allow(&repos, &at("/-/api/tree"), true),
+            "the top level"
+        );
+        assert!(!repos_allow(
+            &repos,
+            &parse("/-/api/tree", Some("flat=1")).expect("parses"),
+            true
+        ));
+        assert!(!repos_allow(&repos, &at("/-/api/tree/beta"), true));
+        assert!(!repos_allow(
+            &repos,
+            &at("/-/api/tree/BAD/-/signatures"),
+            true
+        ));
+    }
+}
