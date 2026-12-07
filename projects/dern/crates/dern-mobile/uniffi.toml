@@ -1,0 +1,4 @@
+[bindings.kotlin]
+package_name = "academy.rawkode.dern.core"
+# Use the cleaner that works on every Android version the app supports.
+android = true
