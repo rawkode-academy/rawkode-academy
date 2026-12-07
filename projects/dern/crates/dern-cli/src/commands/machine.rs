@@ -51,6 +51,10 @@ pub enum MachineCommand {
         /// bundle applied. Defaults to the key file with `.state` appended.
         #[arg(long, env = "DERN_MACHINE_STATE")]
         state: Option<PathBuf>,
+        /// Start the command with only the bundle's variables and `PATH`,
+        /// not the rest of this process's environment.
+        #[arg(long)]
+        clean: bool,
         /// Command and arguments.
         #[arg(trailing_var_arg = true, required = true)]
         command: Vec<String>,
@@ -92,6 +96,7 @@ pub async fn run(ctx: &Ctx, cmd: MachineCommand) -> Result<i32> {
             bundle: path,
             trust,
             state,
+            clean,
             command,
         } => {
             let keys = read_key(&key)?;
@@ -119,7 +124,7 @@ pub async fn run(ctx: &Ctx, cmd: MachineCommand) -> Result<i32> {
                 std::fs::write(&tmp, serde_json::to_vec(&next)?)?;
                 std::fs::rename(&tmp, &state)?;
             }
-            return spawn(&env, &command);
+            return spawn(&env, clean, &command);
         }
     }
     Ok(0)

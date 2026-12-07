@@ -825,7 +825,14 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     }
 
     /// The vault's environment: its config's `env` if it defines one,
-    /// otherwise the fields of every `#Env` item, later names winning.
+    /// otherwise the fields of every `#Env` item whose latest version an
+    /// owner wrote, later names winning.
+    ///
+    /// Variable names decide what a child process does with them (`PATH`,
+    /// `GIT_CONFIG_*`, `LD_PRELOAD`), so only owners choose them: the config
+    /// is accepted only from owners, and a writer's `#Env` item is left out.
+    /// Callers should still refuse names that change how a process loads
+    /// code, as a second layer.
     pub async fn env(&self, vault: &VaultRef) -> Result<BTreeMap<String, String>> {
         let view = self.open_vault(vault).await?;
         let evaluated = self.evaluate_view(&view, &Self::item_data(&view))?;
@@ -836,6 +843,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             .items()
             .values()
             .filter(|i| i.plaintext.kind.as_str() == ItemType::ENV)
+            .filter(|i| {
+                view.log.role_during(&i.record.author.did, i.record.epoch) == Some(Role::Owner)
+            })
             .flat_map(|i| i.plaintext.fields.clone())
             .collect())
     }

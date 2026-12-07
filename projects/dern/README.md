@@ -162,9 +162,17 @@ Dern treats everything a PDS returns as untrusted. The rules below are what
   record at the same version that is neither newer-epoch nor the higher
   digest of a race, is refused. A missing item is a warning: hiding data is
   always possible for a host.
-- **Environment.** `dern run` strips every `DERN_*` variable from the child,
-  and refuses vault variables that change how programs load code
-  (`LD_*`, `DYLD_*`, `BASH_ENV`, `NODE_OPTIONS`, …).
+- **Environment.** Only owners choose variable names: `dern run` and
+  bundles export the config's `env` (configs come only from owners) or,
+  without one, the fields of `#Env` items whose latest version an owner
+  wrote. A writer's `#Env` item is not exported, so a vault with no config
+  and no owner-written `#Env` item exports nothing. As a second layer,
+  `dern run` strips every `DERN_*` variable from the child and refuses names
+  that are not plain identifiers or that change how programs find or load
+  code, configuration, certificates or proxies (`PATH`, `HOME`, `LD_*`,
+  `GIT_*`, `SSH_*`, `PYTHON*`, `NODE_OPTIONS`, `HTTPS_PROXY`,
+  `SSL_CERT_FILE`, …). `--clean` starts the child with only the vault's
+  variables and `PATH`.
 - **Machines.** Bundles come only from full devices, live one hour by
   default (a week at most), and a machine binds to the first vault it takes a
   bundle from and refuses any bundle older than the last one it applied.
