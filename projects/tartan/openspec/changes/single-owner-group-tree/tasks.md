@@ -32,10 +32,10 @@
 ## 5. Participants
 
 - [x] 5.1 Add `participants` to `tartan-config/src/deployment.rs` (it refuses unknown keys), carry it in `GatewayState` and `Services` so the identity actor's sign-in rule and the stranger cap treat participants as readers, log the mode at startup, and verify the upgraded-forge-stays-closed scenario and a participant's sign-in recording `person.signed_in`
-- [ ] 5.2 Replace `read_only: bool` in `actors/extension.rs` with an access level checked at every nested call (missing or unknown `access` is `write`), add `participate` to the SDK and the WIT doc comments, pass the role in `slot-context.extra`, and verify a participant is refused on a `write` tool with 403 and that a participate tool calling another installation's write tool is refused with `denied`
+- [x] 5.2 Replace `read_only: bool` in `actors/extension.rs` with an access level checked at every nested call (missing or unknown `access` is `write`), add `participate` to the SDK and the WIT doc comments, pass the role in `slot-context.extra`, and verify a participant is refused on a `write` tool with 403 and that a participate tool calling another installation's write tool is refused with `denied`
 - [x] 5.3 Resolve a tool's declared access in the gateway (cached by package version) and add the per-DID and forge-wide participation limits for `participate` calls only; verify the 429 scenario, that `list`/`get` never spend the budget, and that owners are never limited
 - [x] 5.3a Restrict token creation for participants who are not readers, keep non-owner token scopes at `read`, and update `valid_repo_entry` for top-level paths, `group/*` at any depth and legacy `org/*`; verify with token tests
-- [ ] 5.4 Update `tests/access.rs` (including `Participant reads a private forge` and nested-repository `Another repository` denial in extension calls, and the two-forges-one-engine scenario) for orgs removal and add participant scenarios (open issue, comment, close refused, create group refused, listed participants)
+- [x] 5.4 Update `tests/access.rs` (including `Participant reads a private forge` and nested-repository `Another repository` denial in extension calls, and the two-forges-one-engine scenario) for orgs removal and add participant scenarios (open issue, comment, close refused, create group refused, listed participants)
 
 ## 6. Issues extension
 
@@ -50,11 +50,11 @@
 
 ## 8. Web UI
 
-- [ ] 8.1 Change `router.ts`, `api.ts`, `repo-context.ts` and the views to path routing (`#/<path>`, `#/<repo path>/-/<page>`) with group listings and breadcrumbs; verify with vitest router and API tests (including the mock API in `web/src/lib/sandbox.ts`)
-- [ ] 8.1a Build the sidebar tree (lazy expansion, icons, active highlight, ancestors expanded from the URL, per-browser expansion) and the jump field; verify with vitest component tests for the `tree-navigation` expansion, breadcrumb and jump scenarios
+- [x] 8.1 Change `router.ts`, `api.ts`, `repo-context.ts` and the views to path routing (`#/<path>`, `#/<repo path>/-/<page>`) with group listings and breadcrumbs; verify with vitest router and API tests (including the mock API in `web/src/lib/sandbox.ts`)
+- [x] 8.1a Build the sidebar tree (lazy expansion, icons, active highlight, ancestors expanded from the URL, per-browser expansion) and the jump field; verify with vitest component tests for the `tree-navigation` expansion, breadcrumb and jump scenarios
 - [ ] 8.1b Add rolled-up open-issue counters (repository count set from Issues snapshot events delivered as a recipient; per-child `(count, version)` rows summed in each group and sent upward through the outbox; seeding by recounting migrated repositories; counts in listings; `GET /-/api/tree?flat=1`); verify the rolled-up and issue-opened scenarios in `tests/forge.rs`
-- [ ] 8.2 Show create-group and create-repository controls to owners only; verify with view tests for owner, participant and reader
-- [ ] 8.3 Show participants the New issue and Comment controls and the participant notice, and keep the read-only and private-forge pages; verify with `SignInView` and issues view tests
+- [x] 8.2 Show create-group and create-repository controls to owners only; verify with view tests for owner, participant and reader
+- [x] 8.3 Show participants the New issue and Comment controls and the participant notice, and keep the read-only and private-forge pages; verify with `SignInView` and issues view tests
 - [ ] 8.4 Run the web unit tests (`npm --prefix web test`) and a browser check against `scripts/demo.sh`
 
 ## 9. Demo, scripts and docs

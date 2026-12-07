@@ -741,8 +741,8 @@ if $devnet_mode; then
 Tartan demo is running, with every person from tartan-devnet (nothing leaves this machine).
 
   Web interface   $web/#/acme/api
-  Triage board    $web/#/acme/api/boards/triage
-  Web app board   $web/#/acme/api/boards/web
+  Triage board    $web/#/acme/api/-/boards/triage
+  Web app board   $web/#/acme/api/-/boards/web
   Sign in as      alice (the owner), or bob, carol, dave or erin to see read-only access, with
                   "Continue with Devnet"; the devnet approves at once, with no password. Link
                   your @<name>.test ATProto account in Settings to be shown by handle
