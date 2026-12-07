@@ -331,7 +331,7 @@ fn forbidden(name: &str) -> bool {
 }
 
 /// Spawns `command` with `env` added to the environment, or with only `env`
-/// and this process's `PATH` when `clean`. Dern's own variables (passphrase, app password, recovery
+/// and this process's `PATH` when `clean`. Dern's own variables (passphrase, account password, recovery
 /// kit) are removed first, and variables that would change how the child
 /// loads code are refused.
 pub fn spawn(env: &BTreeMap<String, String>, clean: bool, command: &[String]) -> Result<i32> {

@@ -265,9 +265,10 @@ evaluator), or with Nix, which brings both:
 
 ```sh
 cargo build --release          # or: nix build (binary in ./result/bin/dern)
-export DERN_PDS=https://bsky.social DERN_HANDLE=you.bsky.social DERN_APP_PASSWORD=...
+export DERN_HANDLE=you.example.com
 
-dern init --device-name laptop --dir ~/dern   # new accounts only: shows your recovery kit,
+dern init --device-name laptop --dir ~/dern   # signs in with OAuth in your browser;
+                                              # new accounts only: shows your recovery kit,
                                               # asks for its last group, prints your trust anchor
 dern kit verify                               # checks a kit (DERN_RECOVERY_KIT, or asked for)
 dern item set Personal github -t '#Login' -f username=you -f password=-
@@ -295,6 +296,7 @@ dern device join --name phone
 dern device add -                             # reads the ticket from stdin
 dern device list
 dern device revoke <id>                       # needs the kit
+dern login                                    # approve Dern again when the session ends
 
 # Machines: no atproto account, just a key pair and a trust anchor.
 dern machine keygen --out machine.key                                  # on the machine
@@ -305,6 +307,28 @@ dern machine run --key machine.key --bundle bundle.json --trust "$(dern anchor)"
 `DERN_PASSPHRASE` unlocks the keyring non-interactively, and
 `DERN_RECOVERY_KIT` supplies the kit. `DERN_HOME` moves the state directory,
 which defaults to `~/.dern`.
+
+### Signing in
+
+Any PDS with atproto spaces works: the spaces public beta (December 2026) is
+on by default in the reference PDS and on Bluesky's hosts. Spaces refuse
+app-password tokens, so Dern signs in with atproto OAuth. `dern init`,
+`dern recover`, `dern device join` and `dern login` print a link (and try to
+open it) where you approve Dern on your PDS; the code comes back to a
+listener on `127.0.0.1`. Dern is a loopback client, so nothing needs hosting.
+The handle resolves over HTTPS, through `--pds` if given, or through the
+public Bluesky resolver for DNS handles.
+
+Dern asks only for its own public records (`repo:academy.rawkode.dern.root`,
+`.device`, `.revocation`) and for Dern vaults
+(`space:academy.rawkode.dern.vault`, any authority, its three collections,
+create and update). The tokens are DPoP-bound; the refresh token and the
+DPoP key live in the passphrase-protected keyring. Set `DERN_NO_BROWSER` to
+only print the link, for example over SSH with the port forwarded.
+
+`--password` (`DERN_PASSWORD`) signs in with the account password instead.
+It exists for the devnet and should not be used with a real account: it
+grants Dern everything the account can do.
 
 ## Testing
 
@@ -343,6 +367,7 @@ spaces, from `@atproto/dev-env`. Node 24 or later is required.
 (cd devnet && npm install && npm start) &   # writes devnet/devnet.json
 DERN_DEVNET=$PWD/devnet/devnet.json cargo test -p dern-atproto --test devnet -- --nocapture
 cargo build -p dern && scripts/e2e.sh devnet/devnet.json
+node scripts/oauth-e2e.mjs devnet/devnet.json   # OAuth sign-in in a headless browser
 ```
 
 `scripts/devnet.sh` (`cuenv task devnet`) does all of this, restarting the
@@ -375,8 +400,11 @@ clippy and those API guidelines, so this setup follows that.
 
 ## Known gaps
 
-- **Login.** It uses app-password sessions. A real client should use atproto
-  OAuth with an `academy.rawkode.dern.vault` space scope.
+- **Login.** OAuth sessions for a loopback client last two weeks, after
+  which `dern login` asks for approval again. Refresh tokens are single use,
+  so two `dern` processes refreshing at the same moment can end the session.
+  Dern asks for explicit scopes rather than a published permission set, so
+  sign-in works whether or not the lexicons resolve.
 - **Joining shared vaults.** Readers find a shared vault with `dern vault join
   <ref>`. A space only appears in `listSpaces` once you have written to it.
   A new or recovered device has to join other people's vaults again, and an

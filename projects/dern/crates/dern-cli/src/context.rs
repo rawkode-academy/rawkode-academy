@@ -2,9 +2,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use dern_atproto::{AtprotoNetwork, PlcResolver, Session, Xrpc};
+use dern_atproto::oauth::{self, GrantSink, Loopback, OAuthGrant};
+use dern_atproto::{
+    AtprotoNetwork, DidResolver as _, PlcResolver, Session, Xrpc, resolve_identity,
+};
 use dern_core::bundle::TrustAnchor;
 use dern_core::engine::Engine;
 use dern_core::keys::AccountKeys;
@@ -12,7 +16,9 @@ use dern_core::ports::SystemClock;
 use dern_core::recovery::RecoveryKit;
 use dern_core::vault::VaultRef;
 use dern_cue::{CueEvaluator, Workspace};
-use dern_store::{Keyring, KeyringContents, PassphraseProtector, SessionConfig, TursoTrustStore};
+use dern_store::{
+    Keyring, KeyringContents, OAuthSession, PassphraseProtector, SessionConfig, TursoTrustStore,
+};
 
 use crate::LoginArgs;
 
@@ -70,20 +76,106 @@ impl Ctx {
         Ok(TursoTrustStore::open(&self.home.join("dern.db"), &contents.db_key).await?)
     }
 
-    /// Signs in and builds the network adapter.
+    /// Resumes the stored session and builds the network adapter. A rotated
+    /// OAuth refresh token is written back to the keyring at once.
     pub async fn network(&self, session: &SessionConfig) -> Result<AtprotoNetwork> {
-        let s = Session::login(
-            Xrpc::new(),
-            &session.pds,
-            &session.identifier,
-            &session.password,
-        )
-        .await
-        .with_context(|| format!("signing in to {}", session.pds))?;
+        let xrpc = Xrpc::new();
+        let s = if let Some(o) = &session.oauth {
+            Session::oauth(xrpc, to_grant(o), None, Some(self.grant_sink()?))
+                .await
+                .context("resuming the OAuth session; run `dern login` to sign in again")?
+        } else {
+            Session::login(xrpc, &session.pds, &session.identifier, &session.password)
+                .await
+                .with_context(|| format!("signing in to {}", session.pds))?
+        };
         Ok(AtprotoNetwork::new(
             s,
             Arc::new(PlcResolver::new(&session.plc)),
         ))
+    }
+
+    /// Saves rotated refresh tokens into the keyring's stored session.
+    fn grant_sink(&self) -> Result<GrantSink> {
+        let path = self.home.join("keyring.json");
+        let passphrase = self.passphrase()?;
+        Ok(Arc::new(move |grant: &OAuthGrant| {
+            let ring = Keyring::new(&path, PassphraseProtector::new(passphrase.clone()));
+            let Ok(mut contents) = ring.load() else {
+                return;
+            };
+            let Some(stored) = contents.session.as_mut().and_then(|s| s.oauth.as_mut()) else {
+                // Not saved yet (first sign-in): the caller saves the session.
+                return;
+            };
+            if stored.did == grant.did {
+                *stored = from_grant(grant);
+                if let Err(e) = ring.save(&contents) {
+                    eprintln!("warning: could not save the refreshed OAuth session: {e}");
+                }
+            }
+        }))
+    }
+
+    /// Signs in afresh: with OAuth in a browser, or with a password on a
+    /// test network.
+    pub async fn sign_in(&self, login: &LoginArgs) -> Result<AtprotoNetwork> {
+        let xrpc = Xrpc::new();
+        let resolver = Arc::new(PlcResolver::new(&login.plc));
+        let did = resolve_identity(&xrpc, login.pds.as_deref(), &login.handle)
+            .await
+            .with_context(|| format!("resolving {}", login.handle))?;
+        let session = if let Some(password) = &login.password {
+            let pds = match &login.pds {
+                Some(p) => p.clone(),
+                None => resolver.pds_endpoint(&did).await?,
+            };
+            Session::login(xrpc, &pds, &login.handle, password)
+                .await
+                .with_context(|| format!("signing in to {pds}"))?
+        } else {
+            let loopback = Loopback::bind()?;
+            let hint = (!login.handle.starts_with("did:")).then_some(login.handle.as_str());
+            let auth = oauth::authorize(
+                &xrpc,
+                resolver.as_ref(),
+                &did,
+                hint,
+                loopback.redirect_uri(),
+            )
+            .await
+            .context("starting OAuth sign-in")?;
+            eprintln!(
+                "To let Dern use {did}, open this link and approve:\n\n  {}\n",
+                auth.url()
+            );
+            open_browser(auth.url());
+            eprintln!("Waiting for approval...");
+            let query = loopback.wait(Duration::from_mins(10)).await?;
+            let (grant, access) = auth.complete(&xrpc, &query).await?;
+            Session::oauth(xrpc, grant, Some(access), None).await?
+        };
+        if session.did() != did {
+            bail!("signed in as {}, not {did}", session.did());
+        }
+        Ok(AtprotoNetwork::new(session, resolver))
+    }
+
+    /// The session to store for `net`, with its current OAuth grant.
+    pub async fn session_config(net: &AtprotoNetwork, login: &LoginArgs) -> SessionConfig {
+        let s = net.session();
+        let oauth = s.oauth_grant().await.as_ref().map(from_grant);
+        SessionConfig {
+            pds: s.pds().to_owned(),
+            identifier: login.handle.clone(),
+            password: if oauth.is_some() {
+                String::new()
+            } else {
+                login.password.clone().unwrap_or_default()
+            },
+            plc: login.plc.clone(),
+            oauth,
+        }
     }
 
     /// Loads an enrolled device's engine.
@@ -155,15 +247,47 @@ pub fn account_keys() -> Result<AccountKeys> {
     Ok(recovery_kit()?.account_keys())
 }
 
-impl From<&LoginArgs> for SessionConfig {
-    fn from(l: &LoginArgs) -> Self {
-        Self {
-            pds: l.pds.clone(),
-            identifier: l.handle.clone(),
-            password: l.password.clone(),
-            plc: l.plc.clone(),
-        }
+fn to_grant(o: &OAuthSession) -> OAuthGrant {
+    OAuthGrant {
+        did: o.did.clone(),
+        pds: o.pds.clone(),
+        issuer: o.issuer.clone(),
+        token_endpoint: o.token_endpoint.clone(),
+        client_id: o.client_id.clone(),
+        dpop_key: o.dpop_key.clone(),
+        refresh_token: o.refresh_token.clone(),
     }
+}
+
+fn from_grant(g: &OAuthGrant) -> OAuthSession {
+    OAuthSession {
+        did: g.did.clone(),
+        pds: g.pds.clone(),
+        issuer: g.issuer.clone(),
+        token_endpoint: g.token_endpoint.clone(),
+        client_id: g.client_id.clone(),
+        dpop_key: g.dpop_key.clone(),
+        refresh_token: g.refresh_token.clone(),
+    }
+}
+
+/// Tries to open `url` in a browser; the link is printed either way.
+fn open_browser(url: &str) {
+    if std::env::var_os("DERN_NO_BROWSER").is_some() {
+        return;
+    }
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(opener)
+        .arg(url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }
 
 /// Resolves a vault argument: a full `at:space/...` reference, or the name of

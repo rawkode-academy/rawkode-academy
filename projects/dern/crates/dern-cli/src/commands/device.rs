@@ -16,7 +16,7 @@ use dern_p2p::{
     JoinerHooks, JoinerListener, PairingTicket, RelayChoice, SponsorHooks, connect_to_joiner,
     drive_joiner, drive_sponsor,
 };
-use dern_store::{KeyringContents, SessionConfig, TursoTrustStore};
+use dern_store::{KeyringContents, TursoTrustStore};
 
 use crate::LoginArgs;
 use crate::context::{self, Ctx, DernEngine};
@@ -134,8 +134,7 @@ async fn join(
     if contents.identity.is_some() {
         bail!("this device is already set up");
     }
-    let session = SessionConfig::from(login);
-    let net = ctx.network(&session).await?;
+    let net = ctx.sign_in(login).await?;
     let did = net.did().to_owned();
     let store = ctx.store(&contents).await?;
 
@@ -182,7 +181,7 @@ async fn join(
                 })?
                 .0;
             contents.identity = Some(identity.clone());
-            contents.session = Some(session);
+            contents.session = Some(Ctx::session_config(&net, login).await);
             ring.save(&contents)?;
             println!("Enrolled as {} in {}.", identity.device.id(), identity.did);
             Ok(0)

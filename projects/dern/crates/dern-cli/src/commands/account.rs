@@ -11,7 +11,6 @@ use dern_core::ports::SystemClock;
 use dern_core::recovery::RecoveryKit;
 use dern_core::vault::VaultRef;
 use dern_cue::core_types;
-use dern_store::SessionConfig;
 
 use crate::LoginArgs;
 use crate::commands::config::report_pull;
@@ -103,8 +102,7 @@ pub async fn init(
     if contents.identity.is_some() {
         bail!("this device is already set up ({})", ring.path().display());
     }
-    let session = SessionConfig::from(login);
-    let net = ctx.network(&session).await?;
+    let net = ctx.sign_in(login).await?;
     DernEngine::ensure_new_account(&net).await?;
 
     let kit = RecoveryKit::generate();
@@ -121,7 +119,7 @@ pub async fn init(
     })?;
     contents.state = state;
     contents.identity = Some(me.clone());
-    contents.session = Some(session);
+    contents.session = Some(Ctx::session_config(engine.network(), login).await);
     ring.save(&contents)?;
 
     let module = core_types::module_with(&types).expect("validated above");
@@ -142,8 +140,7 @@ pub async fn recover(ctx: &Ctx, login: &LoginArgs, device_name: &str, dir: &Path
         bail!("this device is already set up ({})", ring.path().display());
     }
     let kit = context::recovery_kit()?;
-    let session = SessionConfig::from(login);
-    let net = ctx.network(&session).await?;
+    let net = ctx.sign_in(login).await?;
     let store = ctx.store(&contents).await?;
     let (engine, failed) = Engine::recover(net, store, SystemClock, &kit, device_name).await?;
     drop(kit);
@@ -155,7 +152,7 @@ pub async fn recover(ctx: &Ctx, login: &LoginArgs, device_name: &str, dir: &Path
     })?;
     contents.state = state;
     contents.identity = Some(me.clone());
-    contents.session = Some(session);
+    contents.session = Some(Ctx::session_config(engine.network(), login).await);
     ring.save(&contents)?;
     println!("Recovered {} on new device {}.", me.did, me.device.id());
     for (vault, why) in &failed {
@@ -163,6 +160,27 @@ pub async fn recover(ctx: &Ctx, login: &LoginArgs, device_name: &str, dir: &Path
     }
     pull_into(ctx, &engine, dir).await?;
     println!("Revoke lost devices with `dern device revoke <id>`.");
+    Ok(0)
+}
+
+/// Signs an enrolled device in to its PDS again and stores the new session.
+pub async fn login(ctx: &Ctx, login: &LoginArgs) -> Result<i32> {
+    let ring = ctx.keyring()?;
+    let mut contents = ring.load()?;
+    let Some(identity) = contents.identity.clone() else {
+        bail!("this device is not set up; use `dern init`, `dern recover` or `dern device join`");
+    };
+    let net = ctx.sign_in(login).await?;
+    if net.session().did() != identity.did {
+        bail!(
+            "signed in as {}, but this device belongs to {}",
+            net.session().did(),
+            identity.did
+        );
+    }
+    contents.session = Some(Ctx::session_config(&net, login).await);
+    ring.save(&contents)?;
+    println!("Signed in as {} on {}.", identity.did, net.session().pds());
     Ok(0)
 }
 

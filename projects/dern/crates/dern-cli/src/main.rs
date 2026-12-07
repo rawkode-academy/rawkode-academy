@@ -20,17 +20,23 @@ struct Cli {
 }
 
 /// How to sign in to the account's PDS.
+///
+/// Without `--password`, Dern signs in with OAuth: it prints a link (and
+/// tries to open it) where you approve Dern on your PDS. atproto spaces
+/// refuse app passwords, so `--password` takes the account password and is
+/// meant for test networks.
 #[derive(Args, Clone)]
 pub struct LoginArgs {
-    /// PDS base URL.
-    #[arg(long, env = "DERN_PDS")]
-    pub pds: String,
     /// Handle or DID.
     #[arg(long, env = "DERN_HANDLE")]
     pub handle: String,
-    /// App password.
-    #[arg(long, env = "DERN_APP_PASSWORD", hide_env_values = true)]
-    pub password: String,
+    /// PDS base URL. Optional: used to resolve the handle, which otherwise
+    /// resolves over HTTPS or through the public Bluesky resolver.
+    #[arg(long, env = "DERN_PDS")]
+    pub pds: Option<String>,
+    /// Account password, for test networks only. Without it Dern uses OAuth.
+    #[arg(long, env = "DERN_PASSWORD", hide_env_values = true)]
+    pub password: Option<String>,
     /// PLC directory URL.
     #[arg(long, env = "DERN_PLC", default_value = "https://plc.directory")]
     pub plc: String,
@@ -66,6 +72,12 @@ enum Command {
         /// Working copy directory for vault config.
         #[arg(long, default_value = "dern")]
         dir: PathBuf,
+    },
+    /// Sign this device in to its PDS again, for example when the OAuth
+    /// session has ended (they last two weeks).
+    Login {
+        #[command(flatten)]
+        login: LoginArgs,
     },
     /// Fetch vault config into the working copy.
     Pull {
@@ -141,6 +153,7 @@ async fn main() {
             device_name,
             dir,
         } => commands::account::recover(&ctx, &login, &device_name, &dir).await,
+        Command::Login { login } => commands::account::login(&ctx, &login).await,
         Command::Pull { dir, force } => commands::config::pull(&ctx, dir.as_deref(), force).await,
         Command::Push { dir } => commands::config::push(&ctx, dir.as_deref()).await,
         Command::Types => commands::config::types(),

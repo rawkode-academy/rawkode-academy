@@ -11,9 +11,9 @@
 //! a check that the token's subject is the account that was asked for and
 //! that its PDS names the issuing authorization server.
 //!
-//! The scopes ask only for Dern's own public records and Dern vaults; the
-//! space collections are listed explicitly because `academy.rawkode.dern.*`
-//! lexicons cannot be resolved over DNS.
+//! The scopes ask only for Dern's own public records and Dern vaults. The
+//! space collections are listed explicitly, so issuing a token never depends
+//! on resolving the `academy.rawkode.dern.vault` lexicon.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;

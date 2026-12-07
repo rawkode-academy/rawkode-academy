@@ -15,7 +15,7 @@ as() { # as <home> <account> dern args...
   local home=$1 who=$2
   shift 2
   DERN_HOME="$WORK/$home" DERN_PDS=$(acct "$who" pds) DERN_HANDLE=$(acct "$who" handle) \
-    DERN_APP_PASSWORD=$(acct "$who" password) "$DERN" "$@"
+    DERN_PASSWORD=$(acct "$who" password) "$DERN" "$@"
 }
 init_as() { # init_as <home> <account> <transcript> init-args...: types the kit's last group back
   local home=$1 who=$2 out=$3 fifo line kit="" wr status
