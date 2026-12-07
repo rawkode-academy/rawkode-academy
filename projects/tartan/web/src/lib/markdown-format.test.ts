@@ -5,11 +5,12 @@ import { applyFormat, continueList, pasteLink, type TextState } from "./markdown
 const at = (marked: string): TextState => {
 	if (marked.includes("|")) {
 		const i = marked.indexOf("|");
-		return { text: marked.replace("|", ""), start: i, end: i };
+		return { text: marked.slice(0, i) + marked.slice(i + 1), start: i, end: i };
 	}
 	const start = marked.indexOf("[");
 	const end = marked.indexOf("]") - 1;
-	return { text: marked.replace("[", "").replace("]", ""), start, end };
+	const text = marked.slice(0, start) + marked.slice(start + 1, end + 1) + marked.slice(end + 2);
+	return { text, start, end };
 };
 const show = (s: TextState) =>
 	s.start === s.end ? s.text.slice(0, s.start) + "|" + s.text.slice(s.start) : s.text.slice(0, s.start) + "[" + s.text.slice(s.start, s.end) + "]" + s.text.slice(s.end);
