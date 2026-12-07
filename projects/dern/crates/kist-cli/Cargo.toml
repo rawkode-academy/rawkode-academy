@@ -16,11 +16,16 @@ async-trait.workspace = true
 clap.workspace = true
 kist-atproto.workspace = true
 kist-core.workspace = true
+kist-cue.workspace = true
 kist-p2p.workspace = true
 kist-store.workspace = true
 rpassword.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

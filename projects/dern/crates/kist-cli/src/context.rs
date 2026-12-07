@@ -1,13 +1,17 @@
-//! Loads this device's keyring, store and network session.
+//! Loads this device's keyring, store, network session and working copy.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context as _, Result, bail};
 use kist_atproto::{AtprotoNetwork, PlcResolver, Session, Xrpc};
+use kist_core::bundle::TrustAnchor;
 use kist_core::engine::Engine;
+use kist_core::keys::AccountKeys;
 use kist_core::ports::SystemClock;
+use kist_core::recovery::RecoveryKit;
 use kist_core::vault::VaultRef;
+use kist_cue::{CueEvaluator, Workspace};
 use kist_store::{Keyring, KeyringContents, PassphraseProtector, SessionConfig, TursoTrustStore};
 
 use crate::LoginArgs;
@@ -99,8 +103,56 @@ impl Ctx {
             bail!("PDS session is for a different account than this device");
         }
         let store = self.store(&contents).await?;
-        Ok((Engine::new(net, store, SystemClock, identity), contents))
+        Ok((
+            wire(Engine::new(net, store, SystemClock, identity)),
+            contents,
+        ))
     }
+
+    /// The working copy: `dir` if given, else the one `kist init` recorded.
+    pub fn workspace(&self, dir: Option<&Path>) -> Result<Workspace> {
+        if let Some(d) = dir {
+            return Ok(Workspace::new(d));
+        }
+        let pointer = self.home.join("workspace");
+        let path = std::fs::read_to_string(&pointer).with_context(|| {
+            format!(
+                "no working copy recorded in {}; pass --dir",
+                pointer.display()
+            )
+        })?;
+        Ok(Workspace::new(path.trim()))
+    }
+
+    /// Records `dir` as the default working copy.
+    pub fn set_workspace(&self, dir: &Path) -> Result<()> {
+        std::fs::create_dir_all(&self.home)?;
+        let abs = std::path::absolute(dir)?;
+        std::fs::write(
+            self.home.join("workspace"),
+            abs.to_string_lossy().as_bytes(),
+        )?;
+        Ok(())
+    }
+}
+
+/// Attaches the CUE evaluator to an engine.
+pub fn wire(engine: KistEngine) -> KistEngine {
+    engine.with_evaluator(Arc::new(CueEvaluator))
+}
+
+/// Reads the recovery kit from `KIST_RECOVERY_KIT`, or asks for it.
+pub fn recovery_kit() -> Result<RecoveryKit> {
+    let raw = match std::env::var("KIST_RECOVERY_KIT") {
+        Ok(k) => k,
+        Err(_) => rpassword::prompt_password("Recovery kit: ").context("reading recovery kit")?,
+    };
+    Ok(RecoveryKit::parse(&raw)?)
+}
+
+/// The account keys, from the recovery kit.
+pub fn account_keys() -> Result<AccountKeys> {
+    Ok(recovery_kit()?.account_keys())
 }
 
 impl From<&LoginArgs> for SessionConfig {
@@ -131,7 +183,13 @@ pub async fn resolve_vault(engine: &KistEngine, arg: &str) -> Result<VaultRef> {
     match found.len() {
         0 => bail!("no vault named {arg:?}; use `kist vault list`"),
         1 => Ok(found.remove(0)),
-        _ => bail!("several vaults are named {arg:?}; pass the at:space/ reference"),
+        _ => {
+            let refs: Vec<String> = found.iter().map(ToString::to_string).collect();
+            bail!(
+                "several vaults are named {arg:?}; pass one of:\n  {}",
+                refs.join("\n  ")
+            )
+        }
     }
 }
 
@@ -141,4 +199,87 @@ pub async fn resolve_account(engine: &KistEngine, arg: &str) -> Result<String> {
         return Ok(arg.to_owned());
     }
     Ok(kist_core::ports::Directory::resolve_handle(engine.network(), arg).await?)
+}
+
+/// Shows who an account is and, the first time, asks the user to confirm
+/// its fingerprint out of band. Later the pinned key is enforced.
+pub async fn confirm_account(engine: &KistEngine, did: &str, yes: bool) -> Result<()> {
+    let first_time = kist_core::ports::TrustStore::pinned_root(engine.trust(), did)
+        .await?
+        .is_none();
+    let account = engine.verified_account(did).await?;
+    let anchor = TrustAnchor::for_root(did, account.root.as_slice());
+    if !first_time {
+        return Ok(());
+    }
+    eprintln!("First time sharing with {did}.");
+    eprintln!("Fingerprint: {}", anchor.fingerprint);
+    eprintln!("Ask them to run `kist anchor` and check it matches.");
+    if yes || confirm("Does it match?")? {
+        Ok(())
+    } else {
+        bail!("not confirmed")
+    }
+}
+
+/// Asks a yes/no question on the terminal.
+pub fn confirm(question: &str) -> Result<bool> {
+    use std::io::Write as _;
+    eprint!("{question} [y/N] ");
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line.trim().eq_ignore_ascii_case("y"))
+}
+
+/// Parses a duration like `90s`, `30m`, `12h`, `7d` or `2w` into seconds.
+pub fn parse_duration(s: &str) -> Result<u64> {
+    let s = s.trim();
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (n, unit) = s.split_at(split);
+    let n: u64 = n.parse().with_context(|| format!("bad duration {s:?}"))?;
+    let mult = match unit {
+        "" | "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        "w" => 604_800,
+        _ => bail!("bad duration unit in {s:?}; use s, m, h, d or w"),
+    };
+    n.checked_mul(mult)
+        .filter(|v| *v > 0)
+        .with_context(|| format!("bad duration {s:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::parse_duration;
+
+    proptest! {
+        #[test]
+        fn durations_never_panic_and_are_positive(s in ".*") {
+            if let Ok(n) = parse_duration(&s) {
+                prop_assert!(n > 0);
+            }
+        }
+
+        #[test]
+        fn durations_scale(n in 1u64..1_000_000) {
+            prop_assert_eq!(parse_duration(&format!("{n}m")).unwrap(), n * 60);
+            prop_assert_eq!(parse_duration(&format!("{n}d")).unwrap(), n * 86_400);
+        }
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("90").unwrap(), 90);
+        assert_eq!(parse_duration("30m").unwrap(), 1800);
+        assert_eq!(parse_duration("7d").unwrap(), 604_800);
+        assert!(parse_duration("0h").is_err());
+        assert!(parse_duration("1y").is_err());
+        assert!(parse_duration("h").is_err());
+        assert!(parse_duration("99999999999999999999w").is_err());
+    }
 }

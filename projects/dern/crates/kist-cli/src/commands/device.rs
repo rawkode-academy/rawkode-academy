@@ -19,14 +19,14 @@ use kist_p2p::{
 use kist_store::{KeyringContents, SessionConfig, TursoTrustStore};
 
 use crate::LoginArgs;
-use crate::context::{Ctx, KistEngine};
+use crate::context::{self, Ctx, KistEngine};
 
 /// Kind of device to enroll.
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Kind {
-    /// Holds the account keys.
+    /// A device a person uses: reads and writes vaults, pairs others.
     Full,
-    /// Receives vault keys only.
+    /// A workload: reads vaults, cannot pair devices or issue bundles.
     Machine,
 }
 
@@ -47,11 +47,14 @@ pub enum DeviceCommand {
         #[arg(long)]
         local: bool,
     },
-    /// On an ENROLLED device: enroll the device that showed `ticket`.
+    /// On an ENROLLED device: enroll the device that showed a ticket. Needs
+    /// the recovery kit.
     Add {
-        /// The `kistpair:` ticket the new device printed.
+        /// The `kistpair:` ticket the new device printed, or `-` to read it
+        /// from stdin (keeps it out of shell history).
         ticket: String,
-        /// Approve without asking.
+        /// Approve a machine without asking. People's devices are always
+        /// confirmed by comparing the pairing code.
         #[arg(long)]
         yes: bool,
         /// Connect directly on this machine or LAN, without n0's relays.
@@ -60,7 +63,8 @@ pub enum DeviceCommand {
     },
     /// List this account's devices.
     List,
-    /// Revoke a device and rotate every vault this account owns.
+    /// Revoke a device and rotate every vault this account owns. Needs the
+    /// recovery kit.
     Revoke {
         /// Device id from `kist device list`.
         id: String,
@@ -206,7 +210,7 @@ impl SponsorHooks for SponsorUi<'_> {
             device.public.id,
             device.sas
         );
-        if self.yes {
+        if self.yes && device.kind == DeviceKind::Machine {
             return true;
         }
         print!("Does the code match on the new device? Approve? [y/N] ");
@@ -227,14 +231,28 @@ impl SponsorHooks for SponsorUi<'_> {
 }
 
 async fn add(ctx: &Ctx, ticket: &str, yes: bool, relay: RelayChoice) -> Result<i32> {
+    let ticket = if ticket == "-" {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        line.trim().to_owned()
+    } else {
+        ticket.to_owned()
+    };
+    let ticket = PairingTicket::decode(&ticket)?;
     let (engine, _) = ctx.engine().await?;
-    let ticket = PairingTicket::decode(ticket)?;
     let (root, _) = engine.my_records().await?;
+    let account = context::account_keys()?;
+    if account.root().verifying_key().as_slice() != root.root_key.as_slice() {
+        bail!(
+            "this recovery kit does not belong to {}",
+            engine.identity().did
+        );
+    }
     let me = engine.identity();
     let machine = Sponsor::new(SponsorContext {
         secret: ticket.secret.clone(),
         did: me.did.clone(),
-        account: me.account()?.clone(),
+        account,
         root,
         now: SystemClock.now(),
     });
@@ -272,7 +290,13 @@ async fn list(ctx: &Ctx) -> Result<i32> {
 
 async fn revoke(ctx: &Ctx, id: &str) -> Result<i32> {
     let (engine, _) = ctx.engine().await?;
-    let rotated = engine.revoke_device(&DeviceId(id.into())).await?;
-    println!("Revoked {id}. Rotated {} vault(s).", rotated.len());
-    Ok(0)
+    let account = context::account_keys()?;
+    let outcome = engine.revoke_device(&account, &DeviceId(id.into())).await?;
+    drop(account);
+    println!("Revoked {id}. Rotated {} vault(s).", outcome.rotated.len());
+    println!("Items in them are flagged: rotate those secrets at their source.");
+    for (vault, why) in &outcome.failed {
+        eprintln!("warning: {vault} was not rotated ({why}); run `kist vault rotate` on it");
+    }
+    Ok(i32::from(!outcome.failed.is_empty()))
 }

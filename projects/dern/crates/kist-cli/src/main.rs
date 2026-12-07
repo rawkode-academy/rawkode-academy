@@ -3,6 +3,8 @@
 mod commands;
 mod context;
 
+use std::path::PathBuf;
+
 use clap::{Args, Parser, Subcommand};
 
 /// Kist: a post-quantum, end-to-end encrypted password and secrets manager
@@ -12,7 +14,7 @@ use clap::{Args, Parser, Subcommand};
 struct Cli {
     /// State directory.
     #[arg(long, env = "KIST_HOME", global = true)]
-    home: Option<std::path::PathBuf>,
+    home: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -36,26 +38,53 @@ pub struct LoginArgs {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Create Kist keys for an account and set up this device.
+    /// Create Kist keys for an account, set up this device and a working
+    /// copy of the vault config.
     Init {
         #[command(flatten)]
         login: LoginArgs,
         /// Name of this device.
         #[arg(long, default_value = "cli")]
         device_name: String,
+        /// Working copy directory for vault config.
+        #[arg(long, default_value = "kist")]
+        dir: PathBuf,
+        /// Core types to start with: `all`, `none`, or a comma-separated list
+        /// such as `Login,ApiKey,Passport`.
+        #[arg(long, default_value = "all")]
+        core_types: String,
     },
-    /// Restore access on a new device from a recovery kit.
+    /// Set up this device from the recovery kit (`KIST_RECOVERY_KIT`, or
+    /// asked for).
     Recover {
         #[command(flatten)]
         login: LoginArgs,
-        /// The recovery kit, `KIST-xxxx-...`.
-        #[arg(long, env = "KIST_RECOVERY_KIT", hide_env_values = true)]
-        kit: String,
         /// Name of this device.
         #[arg(long, default_value = "cli")]
         device_name: String,
+        /// Working copy directory for vault config.
+        #[arg(long, default_value = "kist")]
+        dir: PathBuf,
     },
-    /// Show this account's trust anchor, for configuring machines.
+    /// Fetch vault config into the working copy.
+    Pull {
+        /// Working copy (default: the one from `kist init`).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Overwrite local edits.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Publish edited vault config from the working copy.
+    Push {
+        /// Working copy (default: the one from `kist init`).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// List the built-in core types.
+    Types,
+    /// Show this account's trust anchor, for machines and for others to
+    /// check before sharing with you.
     Anchor,
     /// Manage devices.
     #[command(subcommand)]
@@ -66,7 +95,7 @@ enum Command {
     /// Manage items in a vault.
     #[command(subcommand)]
     Item(commands::item::ItemCommand),
-    /// Run a command with a vault's `env` items as environment variables.
+    /// Run a command with a vault's environment.
     Run {
         /// Vault name or reference.
         #[arg(long)]
@@ -85,14 +114,20 @@ async fn main() {
     let cli = Cli::parse();
     let ctx = context::Ctx::new(cli.home);
     let result = match cli.command {
-        Command::Init { login, device_name } => {
-            commands::account::init(&ctx, &login, &device_name).await
-        }
+        Command::Init {
+            login,
+            device_name,
+            dir,
+            core_types,
+        } => commands::account::init(&ctx, &login, &device_name, &dir, &core_types).await,
         Command::Recover {
             login,
-            kit,
             device_name,
-        } => commands::account::recover(&ctx, &login, &kit, &device_name).await,
+            dir,
+        } => commands::account::recover(&ctx, &login, &device_name, &dir).await,
+        Command::Pull { dir, force } => commands::config::pull(&ctx, dir.as_deref(), force).await,
+        Command::Push { dir } => commands::config::push(&ctx, dir.as_deref()).await,
+        Command::Types => commands::config::types(),
         Command::Anchor => commands::account::anchor(&ctx).await,
         Command::Device(cmd) => commands::device::run(&ctx, cmd).await,
         Command::Vault(cmd) => commands::vault::run(&ctx, cmd).await,
