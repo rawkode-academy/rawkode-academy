@@ -1,18 +1,34 @@
 {
   description = "Dern: a post-quantum, end-to-end encrypted secrets manager on atproto spaces";
 
-  # The channel tarball locks to an immutable release URL, like `github:`.
-  inputs.nixpkgs.url = "https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz";
+  # The toolchains are the repository's shared flakes. They follow this flake's
+  # nixpkgs, so flake.lock here pins every tool in the shell and the package.
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    rust = {
+      url = "path:../../flakes/rust";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    # Node 24 runs the devnet and Quint.
+    node = {
+      url = "path:../../flakes/node";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
 
   outputs =
-    { self, nixpkgs }:
+    {
+      self,
+      nixpkgs,
+      rust,
+      node,
+    }:
     let
       inherit (nixpkgs) lib;
 
       systems = [
         "x86_64-linux"
         "aarch64-linux"
-        "x86_64-darwin"
         "aarch64-darwin"
       ];
       forAllSystems = f: lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
@@ -90,7 +106,7 @@
 
             meta = {
               description = "Post-quantum, end-to-end encrypted secrets manager on atproto spaces";
-              homepage = "https://github.com/rawkode/dern";
+              homepage = "https://github.com/rawkode-academy/rawkode-academy/tree/main/projects/dern";
               license = lib.licenses.agpl3Plus;
               mainProgram = "dern";
             };
@@ -109,21 +125,30 @@
         inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) dern;
       });
 
-      devShells = forAllSystems (pkgs: {
-        default = pkgs.mkShell {
-          inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.dern ];
-          packages = with pkgs; [
-            cargo
-            clippy
-            rustc
-            rustfmt
-            rust-analyzer
-            go
-            jq
-            nodejs_24
-          ];
-        };
-      });
+      devShells = forAllSystems (
+        pkgs:
+        let
+          system = pkgs.stdenv.hostPlatform.system;
+        in
+        {
+          default = pkgs.mkShell {
+            inputsFrom = [
+              rust.devShells.${system}.default
+              node.devShells.${system}.default
+              self.packages.${system}.dern
+            ];
+            packages = with pkgs; [
+              # cuengine compiles CUE's Go evaluator.
+              go
+              cargo-deny
+              # Fuzzing runs on the stable toolchain; see scripts/fuzz.sh.
+              cargo-fuzz
+              # scripts/e2e.sh reads devnet.json.
+              jq
+            ];
+          };
+        }
+      );
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt);
     };

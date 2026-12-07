@@ -1,8 +1,9 @@
 # AGENTS.md
 
 Guidance for coding agents working on Dern. Read [README.md](README.md) for
-the design, the trust model and the CLI; this file covers how to work in the
-repo.
+the design, the trust model and the CLI; this file covers how to work on it.
+Dern lives in `projects/dern` of the Rawkode Academy monorepo; the root
+`AGENTS.md` and `CLAUDE.md` apply too.
 
 ## What Dern is
 
@@ -29,13 +30,15 @@ is sans-IO and the other crates are adapters for its ports.
 | `specs/` | Quint models of membership, pairing and rollback, each with an attacker. |
 | `fuzz/` | `cargo-fuzz` targets: `parsers`, `pairing`, `bundle`, `view`, `items`. |
 | `devnet/` | Local PLC plus two PDSes with spaces (`@atproto/dev-env`, Node 24+). |
-| `scripts/` | `quint.sh` (model checks) and `e2e.sh` (CLI walkthrough on the devnet). |
+| `scripts/` | `quint.sh` (model checks), `fuzz.sh` (every fuzz target), `devnet.sh` (devnet tests and walkthrough) and `e2e.sh` (CLI walkthrough on a running devnet). |
+| `env.cue` | cuenv tasks and CI pipelines. The workflows in the repository's `.github/workflows/dern-*.yml` are generated from it. |
 
 ## Build, test and check
 
 Building needs a Rust toolchain and Go, because `cuengine` compiles CUE's Go
-evaluator. `nix develop` gives a shell with both, and `nix build` builds the
-`dern` binary.
+evaluator. `flake.nix` gives a shell with both, built on the repository's
+shared `flakes/rust` and `flakes/node`, and `nix build .#dern` builds the
+`dern` binary. cuenv enters that shell for every task.
 
 The flake builds cuengine's Go bridge as its own derivation (`.#cue-bridge`),
 because the Nix sandbox has no network for `go build`. It reads the cuengine
@@ -43,24 +46,36 @@ version from `Cargo.lock`, so when cuengine is bumped, set
 `cueBridgeVendorHash` in `flake.nix` to `lib.fakeHash`, run
 `nix build .#cue-bridge` and copy in the hash Nix reports.
 
-These are what CI runs (`.github/workflows/ci.yml`); run the first three
-before every commit:
+CI runs the cuenv pipelines in `env.cue`: `pullRequest` and `default` run
+`fmt`, `clippy`, `test`, `deny`, `quint` and `build`; `devnet` and `fuzz` run
+as their own jobs; `advisories` runs `deny` daily. Run the first three before
+every commit:
 
 ```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cuenv task fmt        # cargo fmt --all --check
+cuenv task clippy     # cargo clippy --workspace --all-targets -- -D warnings
+cuenv task test       # cargo test --workspace
 ```
 
 When the change touches the protocols or parsers, also run the relevant
 slower layers:
 
 ```sh
-scripts/quint.sh 10000                         # needs: npm i -g @informalsystems/quint
-cd fuzz && cargo +nightly fuzz run view -- -max_total_time=120   # or parsers, pairing, bundle, items
+cuenv task quint                       # scripts/quint.sh 10000, with Quint from npm
+scripts/fuzz.sh 120 view               # or parsers, pairing, bundle, items; all by default
 ```
 
+`fuzz.sh` runs on the stable toolchain with `RUSTC_BOOTSTRAP=1` and without
+the address sanitizer, which stable rustc can't link. Dern forbids unsafe
+code, so coverage-guided fuzzing still catches panics and logic errors.
+
 Devnet integration and the end-to-end CLI walkthrough:
+
+```sh
+cuenv task devnet     # scripts/devnet.sh: starts a devnet, runs both, restarts it in between
+```
+
+Or by hand:
 
 ```sh
 (cd devnet && npm install && npm start) &      # writes devnet/devnet.json
@@ -68,7 +83,8 @@ DERN_DEVNET=$PWD/devnet/devnet.json cargo test -p dern-atproto --test devnet -- 
 cargo build -p dern && scripts/e2e.sh devnet/devnet.json
 ```
 
-`e2e.sh` needs `jq` and a fresh devnet (CI restarts it between the two runs).
+`e2e.sh` needs `jq` and a fresh devnet. The devnet uses npm and its own
+`node_modules`; it is left out of the repository's Bun workspace.
 
 ## Code conventions
 
@@ -92,17 +108,19 @@ cargo build -p dern && scripts/e2e.sh devnet/devnet.json
   only if `crates/dern-core/tests/kat.rs` still passes unchanged: a changed
   known answer means existing envelopes or recovery kits may stop opening.
 - `deny.toml` configures `cargo deny check advisories sources licenses`,
-  which CI runs on every push and daily. Justify any `ignore` entry.
+  which CI runs on every pull request, on `main` and daily. Justify any `ignore` entry.
 - Prose in docs and comments is plain British English in short sentences.
   Update README.md when behaviour, the trust model or the CLI changes.
 
 ## Commits
 
 - Conventional Commits. Types in use: `feat`, `fix`, `test`, `ci`, `docs`,
-  `chore`. The scope is the crate without its `dern-` prefix (`core`, `cli`,
-  `atproto`, `store`, `p2p`, `cue`). Mark breaking changes with `!`.
+  `chore`. The scope is `dern/` plus the crate without its `dern-` prefix
+  (`dern/core`, `dern/cli`, `dern/atproto`, `dern/store`, `dern/p2p`,
+  `dern/cue`), or `dern` alone. Mark breaking changes with `!`.
 - Subject in the imperative, lower case, no trailing full stop. Bodies, when
   needed, explain what changed and why, in prose or short bullets.
 - One logical change per commit.
 - No AI co-author or attribution trailers in commits or pull requests.
-- The repo uses git (there is no `.jj`).
+- The repo uses git (there is no `.jj`). History from before the move, in
+  rawkode/dern, is kept: its pull request numbers read `rawkode/dern#N`.

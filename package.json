@@ -12,7 +12,8 @@
     "!projects/rawkode.tools/mcp",
     "!projects/rawkode.chat",
     "!projects/collab.rawkode.academy",
-    "!projects/tartan/**"
+    "!projects/tartan/**",
+    "!projects/dern/**"
   ],
   "devDependencies": {
     "@types/node": "^24.10.1",

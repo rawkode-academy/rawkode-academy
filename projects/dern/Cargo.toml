@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 rust-version = "1.91"
-repository = "https://github.com/rawkode/dern"
+repository = "https://github.com/rawkode-academy/rawkode-academy"
 
 [workspace.dependencies]
 dern-core = { path = "crates/dern-core" }
