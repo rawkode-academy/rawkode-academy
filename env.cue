@@ -101,8 +101,7 @@ _ciInfisicalInfrastructure?: true
 // environment, so a job that skipped review is refused even if it asks for it.
 // Infrastructure plans on pull requests use github-read-only, which reads
 // credentials that can't change anything. Other pull request jobs that log in
-// (previews, in the approval-gated `preview` environment) use github-preview,
-// which reads nothing. Deploys on main use github-actions, which reads project
+// (rawkode.dev's previews) use github-preview, which reads nothing. Deploys on main use github-actions, which reads project
 // secrets.
 let _infisicalIdentity = "${{ endsWith(github.workflow, '-infrastructure-apply') && vars.INFISICAL_READ_WRITE_IDENTITY_ID || endsWith(github.workflow, '-infrastructure-plan') && vars.INFISICAL_READ_ONLY_IDENTITY_ID || github.event_name == 'pull_request' && vars.INFISICAL_PREVIEW_IDENTITY_ID || vars.INFISICAL_MACHINE_IDENTITY_ID }}"
 let _infisicalOidcTasks = (c.#InfisicalOidc & {#identityId: _infisicalIdentity}).tasks

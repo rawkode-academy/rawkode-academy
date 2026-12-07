@@ -15,19 +15,9 @@ name: "rawkode-dev"
 let _t = tasks
 
 // infrastructure.cue reads its state credentials from Infisical, so every
-// job of this project logs in to it, previews included. Previews run in the
-// `preview` GitHub environment, which waits for a reviewer's approval, and log
-// in as github-preview, which reads nothing (infrastructure/bootstrap).
+// job of this project logs in to it. Pull request previews log in as
+// github-preview, which reads nothing (infrastructure/bootstrap).
 _ciInfisicalInfrastructure: true
-
-// Previews deploy with the same Workers token as production. The bindings in
-// wrangler.jsonc's previews block keep them off the production PDS.
-env: {
-	environment: preview: CLOUDFLARE_ACCOUNT_ID: "0aeb879de8e3cdde5fb3d413025222ce"
-	context: workload: environment: preview: CLOUDFLARE_API_TOKEN: schema.#OnePasswordRef & {
-		ref: "op://sa.rawkode.academy/cloudflare/api-tokens/workers"
-	}
-}
 
 let _buildInputs = [
 	"astro.config.mjs",
@@ -73,11 +63,13 @@ ci: pipelines: {
 		tasks: [_t.verify]
 	}
 
-	// One Worker Preview per pull request, once a reviewer approves the job.
+	// One Worker Preview per pull request, deployed with the production Workers
+	// token like the website's previews. The bindings in wrangler.jsonc's
+	// previews block keep it off the production PDS.
 	// .github/workflows/rawkode-dev-preview-cleanup.yml deletes it when the
 	// pull request closes.
 	pullRequest: {
-		environment: "preview"
+		environment: "production"
 		when: pullRequest: true
 		tasks: [_t.previews.deploy]
 		annotations: "Preview URL": schema.#TaskCaptureRef & {

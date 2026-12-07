@@ -59,7 +59,7 @@ jobs:
         OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
     - name: Delete Preview
       working-directory: projects/rawkode.dev
-      run: cuenv task -e preview previews.delete
+      run: cuenv task -e production previews.delete
       env:
         # Same shape as pull_request runs ("<number>/merge"), so the task
         # derives the same Preview name, pr-<number>.
