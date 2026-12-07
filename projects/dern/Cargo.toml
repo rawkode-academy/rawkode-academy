@@ -15,6 +15,7 @@ dern-atproto = { path = "crates/dern-atproto" }
 dern-store = { path = "crates/dern-store" }
 dern-p2p = { path = "crates/dern-p2p" }
 dern-cue = { path = "crates/dern-cue" }
+dern-mobile = { path = "crates/dern-mobile" }
 
 anyhow = "1"
 argon2 = "0.5"
@@ -45,6 +46,8 @@ sha2 = "0.10"
 tempfile = "3"
 cuengine = "0.40.6"
 thiserror = "2"
+# Binds dern-mobile for the Android app.
+uniffi = "0.33"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "fs", "io-util", "time"] }
 turso = { version = "=0.9.0-pre.8", default-features = false, features = ["pure-rust-crypto"] }
 zeroize = { version = "1", features = ["derive"] }

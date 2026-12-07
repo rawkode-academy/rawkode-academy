@@ -1,0 +1,52 @@
+[package]
+name = "dern-mobile"
+description = "Dern for mobile apps: the client behind the Android app, bound with UniFFI."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+# `cdylib` is the library the app loads; `lib` lets the bindgen binary and
+# tests link it.
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+# Builds the `uniffi-bindgen` binary that writes the Kotlin bindings.
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+async-trait.workspace = true
+dern-atproto.workspace = true
+dern-core.workspace = true
+dern-p2p.workspace = true
+dern-store.workspace = true
+# Android has no root store that rustls-native-certs can read, so the app
+# also trusts the Mozilla roots that webpki-roots carries.
+reqwest = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+thiserror.workspace = true
+tokio.workspace = true
+uniffi = { workspace = true, features = ["tokio"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true
+
+# Not `workspace = true`: UniFFI's generated scaffolding is the FFI boundary
+# and needs unsafe code, which the workspace forbids. This crate writes none
+# itself (`deny`), and the scaffolding is allowed inside the macros.
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"

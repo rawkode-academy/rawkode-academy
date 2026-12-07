@@ -21,6 +21,9 @@ allow = [
     "CDLA-Permissive-2.0",
     "ISC",
     "MIT",
+    # UniFFI, which binds dern-mobile for the Android app. MPL-2.0 is
+    # file-level copyleft and compatible with the AGPL.
+    "MPL-2.0",
     "Unicode-3.0",
     "Unlicense",
     "Zlib",
