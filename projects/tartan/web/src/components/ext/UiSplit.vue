@@ -16,7 +16,7 @@ const panels = inject(pagePanelsKey, null);
 const styles = {
 	root: css({
 		display: "grid",
-		gridTemplateColumns: { base: "minmax(0, 1fr)", lg: "minmax(0, 1fr) 18rem", xl: "minmax(0, 1fr) 20rem" },
+		gridTemplateColumns: { base: "minmax(0, 1fr)", lg: "minmax(0, 1fr) 20rem", "2xl": "minmax(0, 1fr) 22rem" },
 		gap: { base: "6", lg: "8", xl: "10" },
 		alignItems: "start",
 	}),
@@ -30,7 +30,7 @@ const styles = {
 		top: { lg: "4" },
 		pl: { lg: "6" },
 		borderLeftWidth: { lg: "1px" },
-		borderColor: "border.subtle",
+		borderColor: "border.default",
 	}),
 };
 </script>

@@ -80,15 +80,15 @@ const options = computed(() =>
 );
 const selected = computed<string[]>(() => (Array.isArray(props.modelValue) ? props.modelValue : []));
 const single = computed<string>(() => (typeof props.modelValue === "string" ? props.modelValue : ""));
-const pickOne = (value: string | string[]) => {
-	const next = Array.isArray(value) ? value[0] ?? "" : value;
+const pickOne = (value: string | string[] | undefined) => {
+	const next = Array.isArray(value) ? value[0] ?? "" : value ?? "";
 	commit(next === single.value ? null : next);
 	open.value = false;
 };
 // A multi-select keeps its list open while options are toggled and saves once it closes.
 const multiDraft = ref<string[]>([]);
-const pickMany = (value: string | string[]) => {
-	const chosen = Array.isArray(value) ? value : [value];
+const pickMany = (value: string | string[] | undefined) => {
+	const chosen = Array.isArray(value) ? value : value ? [value] : [];
 	// In the property's order, as Issues stores them.
 	multiDraft.value = (props.def.options ?? []).filter((o) => chosen.includes(o));
 };
@@ -301,7 +301,7 @@ const styles = {
 				>
 					<template v-if="empty">
 						<Icon :name="icon" :size="14" :class="styles.icon" />
-						<span>{{ props.variant === 'pill' ? title : `Set ${title.toLowerCase()}` }}</span>
+						<span :class="styles.value">{{ props.variant === 'pill' ? title : "Empty" }}</span>
 					</template>
 					<span v-else-if="kind === 'select'" :class="chip({ hue: optionHue(props.def, single), size: 'md' })">{{ shown }}</span>
 					<span v-else-if="kind === 'multiselect'" :class="styles.chips">

@@ -2,7 +2,7 @@ import { expect, test } from "vitest";
 import { setAccount } from "../../lib/account.ts";
 import { SAMPLE_PEOPLE, sampleOwner, sampleReader, sampleState } from "../../lib/sandbox.ts";
 import type { RefSignature, StoredSignature } from "../../lib/types.ts";
-import { gateway, mountAt, settle } from "../../test-utils.ts";
+import { gateway, mountAt, settle, settleUntil } from "../../test-utils.ts";
 
 const MAIN = "4f1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c";
 
@@ -10,6 +10,7 @@ test("each branch head has a badge, and a non-compliant branch a banner", async 
 	gateway();
 	setAccount(sampleOwner());
 	const { wrapper } = await mountAt("/acme/api");
+	await settleUntil(() => wrapper.find("[data-branches]").exists() && wrapper.find("[data-violation]").exists());
 	const branches = wrapper.find("[data-branches]").text();
 	expect(branches).toContain("main");
 	expect(branches).toContain("Signed by @alice.test");
@@ -34,6 +35,7 @@ test("a violation lists disallowed signers first and counts the rest", async () 
 	gateway(state);
 	setAccount(sampleOwner());
 	const { wrapper } = await mountAt("/acme/api");
+	await settleUntil(() => wrapper.find("[data-violation] li").exists() && wrapper.find("[data-config-waiting]").exists());
 	const items = wrapper.findAll("[data-violation] li").map((li) => li.text());
 	expect(items).toHaveLength(1);
 	expect(items[0]).toContain("222222222222");
@@ -60,6 +62,7 @@ test("a pending head shows its check, naming the signer it waits for", async () 
 	gateway(state);
 	setAccount(sampleOwner());
 	const { wrapper } = await mountAt("/acme/api");
+	await settleUntil(() => wrapper.find("[data-branches]").text().includes("Waiting for"));
 	expect(wrapper.find("[data-branches]").text()).toContain("Waiting for @carol.test to publish the signature record");
 });
 

@@ -69,6 +69,14 @@ export const personLabel = (id: string): string => {
 	return isAccountId(id) ? shortAccount(id) : shortDid(id);
 };
 
+/** The name an avatar shows initials of: their name, else their handle's first label. */
+export const avatarName = (id: string): string => {
+	const name = people.get(id)?.name?.trim();
+	if (name) return name;
+	const handle = handleOf(id);
+	return handle ? handle.split(".")[0]! : "?";
+};
+
 /** Forgets every answer, as a test or a sign-out does. */
 export const resetPeople = (): void => {
 	people.clear();

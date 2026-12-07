@@ -64,7 +64,7 @@ const styles = { body: css({ display: "grid" }) };
 </script>
 
 <template>
-	<Dialog v-model:open="open" :title="pageDialog.title" size="lg">
+	<Dialog v-model:open="open" :title="pageDialog.title" size="xl">
 		<div v-if="target" :class="styles.body" data-page-dialog>
 			<ExtView
 				:key="pageDialog.path ?? ''"

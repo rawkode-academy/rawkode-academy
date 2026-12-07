@@ -109,7 +109,7 @@ const styles = {
 		flexWrap: "wrap",
 		pt: "3",
 		borderTopWidth: "1px",
-		borderColor: "border.subtle",
+		borderColor: "border.default",
 	}),
 	spacer: css({ flex: 1 }),
 	hint: css({ display: { base: "none", sm: "inline-flex" }, alignItems: "center", gap: "1", fontSize: "sm", color: "fg.subtle" }),

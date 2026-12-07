@@ -51,7 +51,7 @@ const styles = {
 </script>
 
 <template>
-	<section :class="styles.root" aria-label="Properties" data-property-sidebar>
+	<section :class="styles.root" aria-label="Properties" data-property-sidebar :data-read-only-properties="editable ? undefined : ''">
 		<h3 :class="styles.title">Properties</h3>
 		<p v-if="props.node.defs.length === 0" :class="styles.none">No properties defined.</p>
 		<PropertyPicker

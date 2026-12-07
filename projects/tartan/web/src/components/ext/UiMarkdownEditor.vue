@@ -9,7 +9,7 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { css } from "styled-system/css";
 import { signedIn } from "../../lib/account.ts";
-import { personLabel } from "../../lib/people.ts";
+import { avatarName } from "../../lib/people.ts";
 import type { NodeOf } from "../../lib/tartan-ui.ts";
 import { useUiContext } from "../../lib/ui-context.ts";
 import { Avatar, Button, Kbd, MarkdownEditor } from "../ds";
@@ -113,7 +113,7 @@ const styles = {
 
 <template>
 	<div v-if="composer && editable" :class="styles.composer" data-composer>
-		<Avatar :name="me ? personLabel(me) : '?'" size="md" />
+		<Avatar :name="signedIn?.name?.trim() || (me ? avatarName(me) : '?')" size="md" />
 		<div :class="styles.composerBox">
 			<MarkdownEditor
 				v-model="draft"

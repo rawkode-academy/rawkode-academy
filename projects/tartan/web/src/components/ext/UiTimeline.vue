@@ -6,7 +6,7 @@
  */
 import { css } from "styled-system/css";
 import { iconFor } from "../../lib/icons.ts";
-import { personLabel } from "../../lib/people.ts";
+import { avatarName } from "../../lib/people.ts";
 import { isTone, type NodeOf, type PersonRef } from "../../lib/tartan-ui.ts";
 import { absoluteTime, relativeTime } from "../../lib/time.ts";
 import { Avatar } from "../ds";
@@ -34,7 +34,7 @@ const styles = {
 			top: "0",
 			bottom: "0",
 			w: "2px",
-			bg: "border.subtle",
+			bg: "border.default",
 		},
 	}),
 	marker: css({
@@ -77,7 +77,7 @@ const styles = {
 		color: "fg.muted",
 		bg: "bg.subtle",
 		borderBottomWidth: "1px",
-		borderColor: "border.subtle",
+		borderColor: "border.default",
 	}),
 	bubbleBody: css({ px: "3.5", py: "3" }),
 	eventBody: css({ gridColumn: "2", mt: "1.5" }),
@@ -94,7 +94,7 @@ const styles = {
 		>
 			<template v-if="item.variant === 'comment'">
 				<span :class="styles.avatar">
-					<Avatar :name="item.actor ? personLabel(idOf(item.actor)) : '?'" size="md" />
+					<Avatar :name="item.actor ? avatarName(idOf(item.actor)) : '?'" size="md" />
 				</span>
 				<article :class="styles.bubble">
 					<header :class="styles.bubbleHead">

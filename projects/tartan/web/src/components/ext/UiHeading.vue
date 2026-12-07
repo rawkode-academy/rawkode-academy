@@ -49,13 +49,16 @@ const styles = {
 	h2: css({ fontSize: { base: "xl", md: "2xl" }, fontWeight: "semibold", letterSpacing: "-0.02em", lineHeight: "snug", textWrap: "balance" }),
 	h3: css({ fontSize: "lg", fontWeight: "semibold" }),
 	h4: css({ fontSize: "md", fontWeight: "semibold", color: "fg.muted" }),
-	edit: css({ flex: 1, minW: "48" }),
+	// Inline, so a long title wraps with the subtitle after its last word.
+	editRow: css({ display: "block", minW: 0, flex: 1 }),
+	edit: css({ display: "inline !important" }),
+	editSubtitle: css({ ml: "2", whiteSpace: "nowrap" }),
 	subtitle: css({ color: "fg.subtle", fontSize: "md", fontWeight: "normal", letterSpacing: "normal", "&[data-level='2']": { fontSize: { base: "lg", md: "xl" } } }),
 };
 </script>
 
 <template>
-	<div v-if="editable" :class="styles.row" data-editable-heading>
+	<div v-if="editable" :class="styles.editRow" data-editable-heading>
 		<InlineEdit
 			v-model="draft"
 			:as="level === 2 ? 'h2' : 'h3'"
@@ -64,7 +67,7 @@ const styles = {
 			:label="`Edit ${props.node.name}`"
 			@commit="commit"
 		/>
-		<span v-if="props.node.subtitle" :class="styles.subtitle" :data-level="level">{{ props.node.subtitle }}</span>
+		<span v-if="props.node.subtitle" :class="[styles.subtitle, styles.editSubtitle]" :data-level="level">{{ props.node.subtitle }}</span>
 	</div>
 	<div v-else-if="props.node.subtitle" :class="styles.row">
 		<component :is="`h${level}`" :class="styles[`h${level}`]">{{ shown }}</component>

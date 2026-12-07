@@ -50,11 +50,12 @@ describe.each([["owner", true], ["reader", false]] as const)("as %s", (who, writ
 	});
 });
 
-test("issues/new is Issues' new-issue page, with its form", async () => {
+test("issues/new is Issues' new-issue page, with its composer and a pill per property", async () => {
 	viewer("owner");
 	const { wrapper } = await mountAt("/acme/api/-/issues/new");
-	await settleUntil(() => wrapper.find("form").exists());
-	expect(buttons(wrapper)).toContain("Open issue");
+	await settleUntil(() => wrapper.find("form[data-compose]").exists());
+	expect(buttons(wrapper)).toContain("Create issue");
+	expect(wrapper.find("[role=group][aria-label=Properties]").exists()).toBe(true);
 });
 
 describe("as participant", () => {
@@ -68,7 +69,7 @@ describe("as participant", () => {
 		list.wrapper.unmount();
 
 		const { wrapper } = await mountAt("/acme/api/-/issues/1");
-		await settleUntil(() => wrapper.text().includes("Accept pushes over HTTP/2") && wrapper.text().includes("Comments"));
+		await settleUntil(() => wrapper.text().includes("Accept pushes over HTTP/2") && wrapper.text().includes("Activity"));
 		const labels = buttons(wrapper);
 		expect(labels.some((t) => t.includes("Close issue"))).toBe(false);
 		expect(labels.includes("Edit")).toBe(false);
@@ -83,8 +84,9 @@ describe("as participant", () => {
 	test("the new-issue page has a title and a body only", async () => {
 		participant();
 		const { wrapper } = await mountAt("/acme/api/-/issues/new");
-		await settleUntil(() => wrapper.find("form").exists());
-		expect(buttons(wrapper)).toContain("Open issue");
-		expect(wrapper.findAll("form input, form textarea, form select")).toHaveLength(2);
+		await settleUntil(() => wrapper.find("form[data-compose]").exists());
+		expect(buttons(wrapper)).toContain("Create issue");
+		expect(wrapper.find("[role=group][aria-label=Properties]").exists()).toBe(false);
+		expect(wrapper.findAll("form textarea")).toHaveLength(2);
 	});
 });

@@ -56,12 +56,14 @@ const samples: Record<NodeType, [UiNode, string]> = {
 	checkbox: [{ t: "checkbox", name: "c", label: "Check" }, "Check"],
 	board: [{ t: "board", columns: [{ id: "todo", title: "To do" }], cards: [{ id: "1", column: "todo", title: "#1 Card" }] }, "#1 Card"],
 	propertyEditor: [{ t: "propertyEditor", defs: [{ name: "priority", kind: "select", label: "Priority", options: ["p1"] }], values: { priority: "p1" } }, "Priority"],
-	markdownEditor: [{ t: "markdownEditor", name: "body", label: "Description", value: "Some *text*" }, "Description"],
+	markdownEditor: [{ t: "markdownEditor", name: "body", label: "Description", value: "Some *text*" }, "Some text"],
 	diff: [{ t: "diff", ref: "main", annotations: [{ path: "a.rs", line: 3, text: "here" }] }, "here"],
 	query: [{ t: "query", tool: "list", items: "issues", columns: [{ key: "title", title: "Title" }] }, "Title"],
 	timeline: [{ t: "timeline", items: [{ time: 0, text: "opened" }] }, "opened"],
 	filterBar: [{ t: "filterBar", filters: [{ name: "state", label: "State", kind: "select", options: [{ value: "open", label: "Open" }], value: "open" }] }, "Open"],
 	nav: [{ t: "nav", label: "Boards", items: [{ text: "Triage", href: "triage", icon: "project", current: true }, { text: "Gateway", href: "gateway", note: "crates/gateway" }] }, "Gateway"],
+	split: [{ t: "split", main: [text("the content")], aside: [text("the aside")] }, "the aside"],
+	compose: [{ t: "compose", title: { name: "_title", placeholder: "Issue title" }, body: { name: "_body" }, submit: { text: "Create issue", action } }, "Create issue"],
 };
 
 describe("each node type renders", () => {

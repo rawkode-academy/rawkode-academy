@@ -661,6 +661,23 @@ export const sampleState = (): SandboxState => {
 		as: authors[index % 2]!,
 		at: base + index * DAY,
 	}));
+	// A short conversation on the first issue, so its page shows activity.
+	calls.push(
+		{
+			extension: issuesId,
+			tool: "comment",
+			args: { number: 1, body: "The gateway's listener already speaks h2; the push path still forces HTTP/1.1 for `git-receive-pack`." },
+			as: SAMPLE_ACCOUNTS.bob,
+			at: base + DAY + 3_600_000,
+		},
+		{
+			extension: issuesId,
+			tool: "comment",
+			args: { number: 1, body: "Good catch. I'll take it.\n\n- [x] reproduce with `GIT_TRACE_CURL`\n- [ ] fix the upgrade\n- [ ] add an e2e test" },
+			as: SAMPLE_ACCOUNTS.alice,
+			at: base + 2 * DAY,
+		},
+	);
 	seed.forEach(([, , , state], index) => {
 		if (state === "closed") {
 			calls.push({ extension: issuesId, tool: "close", args: { number: index + 1 }, as: SAMPLE_ACCOUNTS.alice, at: base + index * DAY + 7_200_000 });
