@@ -1,0 +1,104 @@
+{
+  "lexicon": 1,
+  "id": "rawkode.academy.kist.meta",
+  "description": "Kist. Byte fields are unpadded base64url strings; signatures cover a length-prefixed transcript, never the JSON.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "description": "One entry of a vault's hash-chained membership log. Space record; record key is s<seq>.",
+      "key": "any",
+      "record": {
+        "type": "object",
+        "required": [
+          "vault",
+          "seq",
+          "epoch",
+          "members",
+          "nameNonce",
+          "nameCt",
+          "author",
+          "sig"
+        ],
+        "properties": {
+          "vault": {
+            "type": "string",
+            "format": "at-uri"
+          },
+          "seq": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "epoch": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "type": "ref",
+              "ref": "#member"
+            }
+          },
+          "nameNonce": {
+            "type": "string",
+            "description": "XChaCha20-Poly1305 nonce. Unpadded base64url."
+          },
+          "nameCt": {
+            "type": "string",
+            "description": "Vault name encrypted under the epoch key. Unpadded base64url."
+          },
+          "prev": {
+            "type": "string",
+            "description": "Digest of the previous entry. Unpadded base64url."
+          },
+          "author": {
+            "type": "ref",
+            "ref": "#author"
+          },
+          "sig": {
+            "type": "string",
+            "description": "Author device signature. Unpadded base64url."
+          }
+        }
+      }
+    },
+    "author": {
+      "type": "object",
+      "required": [
+        "did",
+        "device"
+      ],
+      "properties": {
+        "did": {
+          "type": "string",
+          "format": "did"
+        },
+        "device": {
+          "type": "string",
+          "description": "Device id: hex of the first 16 bytes of SHA-256(signKey || kemKey)."
+        }
+      }
+    },
+    "member": {
+      "type": "object",
+      "required": [
+        "did",
+        "role"
+      ],
+      "properties": {
+        "did": {
+          "type": "string",
+          "format": "did"
+        },
+        "role": {
+          "type": "string",
+          "knownValues": [
+            "reader",
+            "writer",
+            "owner"
+          ]
+        }
+      }
+    }
+  }
+}
