@@ -1,0 +1,18 @@
+{
+  "lexicon": 1,
+  "id": "academy.rawkode.dern.vault",
+  "description": "Dern. Space type of every Dern vault.",
+  "defs": {
+    "main": {
+      "type": "space",
+      "title": "Dern vaults",
+      "description": "An end-to-end encrypted Dern vault: membership log, wrapped vault keys and encrypted items. The PDS sees only ciphertext.",
+      "key": "any",
+      "collections": [
+        "academy.rawkode.dern.envelope",
+        "academy.rawkode.dern.item",
+        "academy.rawkode.dern.meta"
+      ]
+    }
+  }
+}
