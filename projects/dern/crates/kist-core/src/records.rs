@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::encoding::{Bytes, Transcript, sha256};
+use crate::encoding::{Bytes, Transcript};
 use crate::keys::{DeviceId, DeviceKind};
 use crate::membership::Role;
 use crate::nsid;
@@ -130,6 +130,9 @@ pub struct Member {
     pub did: String,
     /// What the member may do.
     pub role: Role,
+    /// Unix seconds after which owners remove the member and rotate the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
 }
 
 /// Space record: one entry in a vault's membership log. `rkey = s<seq>`.
@@ -187,6 +190,12 @@ impl MetaRecord {
         for m in &self.members {
             t.append_str("member.did", &m.did)
                 .append_str("member.role", m.role.as_str());
+            match m.expires_at {
+                Some(e) => t
+                    .append_u64("member.hasExpiry", 1)
+                    .append_u64("member.expiresAt", e),
+                None => t.append_u64("member.hasExpiry", 0),
+            };
         }
         t.append("nameNonce", self.name_nonce.as_slice())
             .append("nameCt", self.name_ct.as_slice())
@@ -344,22 +353,6 @@ impl ItemRecord {
     }
 }
 
-/// Space record in the personal vault: account keys encrypted under the
-/// recovery kit. `rkey = self`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RecoveryRecord {
-    /// Lexicon type.
-    #[serde(rename = "$type")]
-    pub ty: String,
-    /// SHA-256 of the root key this backup restores, for a quick check.
-    pub root_key_hash: Bytes,
-    /// XChaCha20-Poly1305 nonce.
-    pub nonce: Bytes,
-    /// Encrypted account keys.
-    pub ct: Bytes,
-}
-
 /// A record as listed from a repo, before it is interpreted.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RawRecord {
@@ -383,12 +376,6 @@ pub fn to_value<T: Serialize>(record: &T) -> serde_json::Value {
     serde_json::to_value(record).expect("records serialize")
 }
 
-/// The root key hash stored alongside a recovery backup.
-#[must_use]
-pub fn root_key_hash(root_key: &[u8]) -> Bytes {
-    Bytes::from(sha256(root_key))
-}
-
 /// Default `$type` for each record kind.
 pub mod types {
     use super::nsid;
@@ -404,6 +391,4 @@ pub mod types {
     pub const ENVELOPE: &str = nsid::ENVELOPE;
     /// [`super::ItemRecord`].
     pub const ITEM: &str = nsid::ITEM;
-    /// [`super::RecoveryRecord`].
-    pub const RECOVERY: &str = nsid::RECOVERY;
 }

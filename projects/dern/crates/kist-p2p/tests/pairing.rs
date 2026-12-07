@@ -88,10 +88,15 @@ async fn pairs_over_memory_channel() {
     );
     let (device, identity) = (device.unwrap(), identity.unwrap());
     assert_eq!(device.public, identity.device.public());
-    assert_eq!(
-        identity.account().unwrap().root().verifying_key(),
-        account.root().verifying_key()
+    assert!(
+        identity.account.is_none(),
+        "account keys never cross the wire"
     );
+    assert_eq!(
+        s_hooks.published.lock().unwrap()[0].device_id,
+        identity.device.id()
+    );
+    drop(account);
     assert_eq!(*s_hooks.sas.lock().unwrap(), *j_hooks.sas.lock().unwrap());
     assert_eq!(s_hooks.published.lock().unwrap().len(), 1);
     assert_eq!(s_hooks.wrapped.lock().unwrap().len(), 1);

@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use kist_atproto::{AtprotoNetwork, PlcResolver, Session, Xrpc};
 use kist_core::engine::{Engine, ItemInput, PERSONAL_SKEY};
-use kist_core::item::ItemKind;
+use kist_core::item::ItemType;
 use kist_core::membership::Role;
 use kist_core::nsid;
 use kist_core::ports::memory::MemoryTrust;
@@ -41,7 +41,7 @@ async fn network(devnet: &serde_json::Value, who: &str) -> AtprotoNetwork {
 fn secret(name: &str, value: &str) -> ItemInput {
     ItemInput {
         name: name.into(),
-        kind: ItemKind::Secret,
+        kind: ItemType::parse("#Secret").unwrap(),
         fields: BTreeMap::from([("value".into(), value.into())]),
         notes: None,
     }
@@ -114,7 +114,7 @@ async fn full_flow_against_real_pdses() {
         alice_did
     );
     alice
-        .share(&team, &bob_did, Role::Writer)
+        .share(&team, &bob_did, Role::Writer, None)
         .await
         .expect("share");
     eprintln!("shared");
