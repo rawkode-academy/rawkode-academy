@@ -1,0 +1,95 @@
+# AGENTS.md
+
+Guidance for coding agents working on Kist. Read [README.md](README.md) for
+the design, the trust model and the CLI; this file covers how to work in the
+repo.
+
+## What Kist is
+
+A prototype, post-quantum, end-to-end encrypted password and secrets manager
+that uses atproto spaces for identity, sharing and sync. Item types and
+environments are CUE, evaluated in-process by `cuengine`. It is a security
+product: treat every change to crypto, records, membership, rotation,
+pairing or `view::build` as security-sensitive.
+
+## Layout
+
+A Cargo workspace (edition 2024, MSRV 1.91, resolver 3). Hexagonal: the core
+is sans-IO and the other crates are adapters for its ports.
+
+| Path | What it holds |
+| --- | --- |
+| `crates/kist-core` | Domain model, crypto, records, state machines (`pairing`, `rotation`, `device`), ports (`ports.rs`, in-memory adapters in `ports/memory.rs`), the `Engine` and `view::build`. No IO. Scenario tests in `src/engine/tests.rs`, property tests in `tests/properties.rs`. |
+| `crates/kist-atproto` | PDS sessions, DID resolution, spaces transport (`Directory`, `Publisher`, `VaultTransport`). `tests/devnet.rs` runs only with `KIST_DEVNET`. |
+| `crates/kist-store` | Passphrase-protected keyring and the Turso `TrustStore`. |
+| `crates/kist-p2p` | iroh `PairingChannel` and pairing drivers. |
+| `crates/kist-cue` | CUE `Evaluator`, core types, the pull/push working copy. |
+| `crates/kist-cli` | The `kist` binary (package name `kist`); one module per command group in `src/commands/`. |
+| `lexicons/` | atproto lexicons for `rawkode.academy.kist.*` records. Keep in sync with `kist-core` record types. |
+| `specs/` | Quint models of membership, pairing and rollback, each with an attacker. |
+| `fuzz/` | `cargo-fuzz` targets: `parsers`, `pairing`, `bundle`, `view`. |
+| `devnet/` | Local PLC plus two PDSes with spaces (`@atproto/dev-env`, Node 24+). |
+| `scripts/` | `quint.sh` (model checks) and `e2e.sh` (CLI walkthrough on the devnet). |
+
+## Build, test and check
+
+Building needs a Rust toolchain and Go, because `cuengine` compiles CUE's Go
+evaluator.
+
+These are what CI runs (`.github/workflows/ci.yml`); run the first three
+before every commit:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+When the change touches the protocols or parsers, also run the relevant
+slower layers:
+
+```sh
+scripts/quint.sh 10000                         # needs: npm i -g @informalsystems/quint
+cd fuzz && cargo +nightly fuzz run view -- -max_total_time=120   # or parsers, pairing, bundle
+```
+
+Devnet integration and the end-to-end CLI walkthrough:
+
+```sh
+(cd devnet && npm install && npm start) &      # writes devnet/devnet.json
+KIST_DEVNET=$PWD/devnet/devnet.json cargo test -p kist-atproto --test devnet -- --nocapture
+cargo build -p kist && scripts/e2e.sh devnet/devnet.json
+```
+
+`e2e.sh` needs `jq` and a fresh devnet (CI restarts it between the two runs).
+
+## Code conventions
+
+- rustfmt defaults with `max_width = 100`. Lints are `clippy::pedantic`,
+  `missing_docs` and `unsafe_code = "forbid"`, all warnings denied in CI.
+  Every public item needs a doc comment. Don't add `#[allow]` without a
+  comment saying why.
+- Keep `kist-core` sans-IO. Network, disk and time go behind a trait in
+  `ports.rs`, with an in-memory implementation for tests.
+- Multi-step protocols are pure `StateMachine`s that return effects for a
+  driver to run. Test them without IO.
+- Everything a PDS returns is untrusted. New record kinds or acceptance rules
+  go through `view::build` and get a scenario test with a malicious network,
+  plus a property test or fuzz coverage for any parser.
+- When changing a modelled protocol, update the matching Quint spec and keep
+  its must-fail check failing.
+- Add workspace dependencies in the root `Cargo.toml` and use
+  `foo.workspace = true` in crates.
+- Prose in docs and comments is plain British English in short sentences.
+  Update README.md when behaviour, the trust model or the CLI changes.
+
+## Commits
+
+- Conventional Commits. Types in use: `feat`, `fix`, `test`, `ci`, `docs`,
+  `chore`. The scope is the crate without its `kist-` prefix (`core`, `cli`,
+  `atproto`, `store`, `p2p`, `cue`). Mark breaking changes with `!`.
+- Subject in the imperative, lower case, no trailing full stop. Bodies, when
+  needed, explain what changed and why, in prose or short bullets.
+- One logical change per commit.
+- No AI co-author or attribution trailers in commits or pull requests.
+- The repo uses git (there is no `.jj`).
