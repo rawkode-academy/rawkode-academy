@@ -37,6 +37,10 @@ import (
 //   infrastructure writes BASIN_SQL_TOKEN into, which its plan refreshes.
 // - github-actions, the identity deploys on main log in as, in the
 //   `production` GitHub environment. It reads project secrets only.
+// - github-preview, the identity pull request previews log in as, in the
+//   `preview` GitHub environment, whose jobs wait for a reviewer's approval.
+//   It reads nothing: a project whose infrastructure reads Infisical has every
+//   job log in, so its previews need a login that works.
 //
 // Every other pull request job gets no identity and no secrets. Only main can
 // enter the `infrastructure` environment, and the rulesets below make every
@@ -93,6 +97,10 @@ _github: {
 	infrastructureEnvironment: "infrastructure"
 	// The one infrastructure plans on pull requests run in.
 	planEnvironment: "infrastructure-plan"
+	// The one pull request previews run in, once a reviewer approves.
+	previewEnvironment: "preview"
+	// rawkode, who approves previews.
+	previewReviewerId: 145816
 	// The check every pull request must pass: .github/workflows/pull-request.yml.
 	requiredCheck: "validate"
 	// GitHub Actions, as the app that reports the required check.
@@ -354,6 +362,50 @@ infrastructure: {
 			}
 		}
 
+		// Previews on pull requests, for projects whose jobs log in to
+		// Infisical. Its role is no-access: the login only has to succeed.
+		preview_identity: infisical_project_scoped_identity.#Resource & {
+			configuration: {
+				project_id: _infisical.projectId
+				name:       "github-preview"
+				roles: [{role_slug: "no-access"}]
+			}
+		}
+
+		// A pull request workflow, in the `preview` environment, after a
+		// reviewer approved the job.
+		preview_oidc_login: infisical_identity_oidc_auth.#Resource & {
+			configuration: {
+				identity_id:        infrastructure.resources.preview_identity.outputs.id
+				oidc_discovery_url: _github.issuer
+				bound_issuer:       _github.issuer
+				bound_audiences: [_github.audience]
+				bound_claims: {
+					repository:          _github.repo
+					repository_id:       _github.repositoryId
+					repository_owner_id: _github.ownerId
+					ref:                 "refs/pull/*/merge"
+					environment:         _github.previewEnvironment
+					event_name:          "pull_request"
+					workflow_ref:        "\(_github.repo)/.github/workflows/*-pullrequest.yml@refs/pull/*/merge"
+				}
+				access_token_ttl:     3600
+				access_token_max_ttl: 3600
+			}
+		}
+
+		// Every job that enters it waits for rawkode's approval, including
+		// rawkode's own pull requests. It holds no secrets.
+		preview_environment: github_repository_environment.#Resource & {
+			configuration: {
+				repository:          _github.repository
+				environment:         _github.previewEnvironment
+				can_admins_bypass:   false
+				prevent_self_review: false
+				reviewers: [{users: [_github.previewReviewerId]}]
+			}
+		}
+
 		// Deploys, and website previews on pull requests. Any branch can enter
 		// it and it holds no secrets: github-actions only logs in from main.
 		production_environment: github_repository_environment.#Resource & {
@@ -472,6 +524,14 @@ infrastructure: {
 				repository:    _github.repository
 				variable_name: "INFISICAL_READ_ONLY_IDENTITY_ID"
 				value:         infrastructure.resources.read_only_identity.outputs.id
+			}
+		}
+
+		preview_identity_variable: github_actions_variable.#Resource & {
+			configuration: {
+				repository:    _github.repository
+				variable_name: "INFISICAL_PREVIEW_IDENTITY_ID"
+				value:         infrastructure.resources.preview_identity.outputs.id
 			}
 		}
 
