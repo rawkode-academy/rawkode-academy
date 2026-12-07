@@ -47,6 +47,8 @@ const commit = async (value?: string) => {
 const styles = {
 	row: css({ display: "flex", alignItems: "baseline", gap: "2", flexWrap: "wrap", minW: 0, flex: 1 }),
 	h2: css({ fontSize: { base: "xl", md: "2xl" }, fontWeight: "semibold", letterSpacing: "-0.02em", lineHeight: "snug", textWrap: "balance" }),
+	// An entity's own title, edited in place: the page's largest text.
+	title: css({ fontSize: { base: "2xl", md: "3xl" }, fontWeight: "semibold", letterSpacing: "-0.022em", lineHeight: "tight", textWrap: "balance" }),
 	h3: css({ fontSize: "lg", fontWeight: "semibold" }),
 	h4: css({ fontSize: "md", fontWeight: "semibold", color: "fg.muted" }),
 	// Inline, so a long title wraps with the subtitle after its last word.
@@ -54,6 +56,7 @@ const styles = {
 	edit: css({ display: "inline !important" }),
 	editSubtitle: css({ ml: "2", whiteSpace: "nowrap" }),
 	subtitle: css({ color: "fg.subtle", fontSize: "md", fontWeight: "normal", letterSpacing: "normal", "&[data-level='2']": { fontSize: { base: "lg", md: "xl" } } }),
+	titleSubtitle: css({ fontSize: { base: "xl !important", md: "2xl !important" }, fontWeight: "normal" }),
 };
 </script>
 
@@ -62,12 +65,12 @@ const styles = {
 		<InlineEdit
 			v-model="draft"
 			:as="level === 2 ? 'h2' : 'h3'"
-			:class="[styles[`h${level}`], styles.edit]"
+			:class="[level === 2 ? styles.title : styles[`h${level}`], styles.edit]"
 			:maxlength="props.node.maxLength"
 			:label="`Edit ${props.node.name}`"
 			@commit="commit"
 		/>
-		<span v-if="props.node.subtitle" :class="[styles.subtitle, styles.editSubtitle]" :data-level="level">{{ props.node.subtitle }}</span>
+		<span v-if="props.node.subtitle" :class="[styles.subtitle, styles.editSubtitle, level === 2 && styles.titleSubtitle]" :data-level="level">{{ props.node.subtitle }}</span>
 	</div>
 	<div v-else-if="props.node.subtitle" :class="styles.row">
 		<component :is="`h${level}`" :class="styles[`h${level}`]">{{ shown }}</component>

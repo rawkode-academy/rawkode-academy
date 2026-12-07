@@ -6,6 +6,7 @@
  */
 import { computed, reactive, ref } from "vue";
 import { css } from "styled-system/css";
+import { optionHue } from "../../lib/hue.ts";
 import { cellGroups, columnCount, laneCount } from "../../lib/kanban.ts";
 import type { BoardCard, BoardNode } from "../../lib/tartan-ui.ts";
 import { UiNodeView } from "../ext/nodes.ts";
@@ -36,6 +37,20 @@ const grouped = computed(() => props.board.cards.some((c) => c.group !== undefin
 const gridColumns = computed(() => `repeat(${props.board.columns.length}, minmax(min(260px, 78vw), 1fr))`);
 
 const laneKey = (lane: string | null) => lane ?? "\u0000none";
+
+/** The select property the columns are (every column one of its options), if any. */
+const columnDef = computed(() =>
+	(props.board.defs ?? []).find(
+		(d) => d.kind === "select" && props.board.columns.every((c) => d.options?.includes(c.id)),
+	),
+);
+const exclude = computed(() => (columnDef.value ? [columnDef.value.name] : undefined));
+/** A column's dot: its option's hue, else its tone, else a quiet ring. */
+const dotOf = (column: { id: string; tone?: string }): Record<string, string> | undefined => {
+	if (columnDef.value) return { "--dot": `var(--colors-label-${optionHue(columnDef.value, column.id)}-solid)` };
+	if (column.tone && column.tone !== "neutral" && column.tone !== "muted") return { "--dot": `var(--colors-${column.tone}-solid)` };
+	return undefined;
+};
 const columnTitle = (id: string) => props.board.columns.find((c) => c.id === id)?.title ?? id;
 
 const onDragStart = (event: DragEvent, card: BoardCard, from: string, lane: string | null) => {
@@ -90,7 +105,7 @@ const styles = {
 		px: { base: "4", md: "6" },
 		overscrollBehavior: "contain",
 	}),
-	grid: css({ display: "grid", gap: "3", minW: "fit-content" }),
+	grid: css({ display: "grid", columnGap: "3", rowGap: "2", minW: "fit-content" }),
 	colHead: css({
 		position: "sticky",
 		top: 0,
@@ -101,27 +116,26 @@ const styles = {
 		px: "3",
 		h: "10",
 		bg: "bg.canvas",
-		borderBottomWidth: "1px",
-		borderColor: "border.strong",
+		borderRadius: "xl",
+		"[data-lanes=false] &": { bg: "bg.lane", borderBottomRadius: "0" },
 		fontWeight: "semibold",
 		fontSize: "md",
-		"&[data-tone=success]": { borderColor: "success.solid" },
-		"&[data-tone=danger]": { borderColor: "danger.solid" },
-		"&[data-tone=warning]": { borderColor: "warning.solid" },
-		"&[data-tone=info]": { borderColor: "info.solid" },
+		color: "fg.default",
 		"&[data-tone=muted]": { color: "fg.muted" },
 	}),
+	colDot: css({
+		w: "2.5",
+		h: "2.5",
+		flexShrink: 0,
+		borderRadius: "full",
+		borderWidth: "2px",
+		borderColor: "var(--dot, token(colors.fg.subtle))",
+		bg: "var(--dot, transparent)",
+	}),
 	colCount: css({
-		ml: "auto",
-		minW: "6",
-		h: "5",
-		px: "1.5",
-		display: "grid",
-		placeItems: "center",
-		borderRadius: "sm",
-		bg: "bg.subtle",
-		color: "fg.muted",
-		fontSize: "xs",
+		color: "fg.subtle",
+		fontSize: "sm",
+		fontWeight: "medium",
 		fontVariantNumeric: "tabular-nums",
 	}),
 	laneHead: css({
@@ -129,7 +143,7 @@ const styles = {
 		display: "flex",
 		alignItems: "center",
 		gap: "2",
-		mt: "2",
+		mt: "3",
 		px: "1",
 		h: "9",
 		fontWeight: "semibold",
@@ -156,7 +170,9 @@ const styles = {
 		p: "2",
 		minH: "28",
 		bg: "bg.lane",
-		borderRadius: "lg",
+		borderRadius: "xl",
+		// Without lanes, a column's cards sit under its header in one lane.
+		"[data-lanes=false] &": { borderTopRadius: "0", mt: "-2", pt: "1" },
 		borderWidth: "1px",
 		borderColor: "transparent",
 		transitionProperty: "background-color, border-color",
@@ -175,9 +191,9 @@ const styles = {
 		borderRadius: "md",
 		borderWidth: "1px",
 		borderStyle: "dashed",
-		borderColor: "border.default",
-		opacity: 0.7,
+		borderColor: "transparent",
 		minH: "20",
+		"[data-dragging=true] &": { borderColor: "border.strong" },
 		"[data-over=true] > &": { borderColor: "transparent", opacity: 1 },
 	}),
 	group: css({ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: "2", minW: 0 }),
@@ -198,9 +214,10 @@ const styles = {
 
 <template>
 	<div :class="styles.scroller">
-		<div :class="styles.grid" :style="{ gridTemplateColumns: gridColumns }" role="region" aria-label="Board">
+		<div :class="styles.grid" :style="{ gridTemplateColumns: gridColumns }" role="region" aria-label="Board" :data-lanes="hasLanes" :data-dragging="!!dragged">
 			<div style="display: contents">
 				<div v-for="column in props.board.columns" :key="column.id" :class="styles.colHead" :data-tone="column.tone">
+					<span :class="styles.colDot" :style="dotOf(column)" aria-hidden="true" />
 					<span>{{ column.title }}</span>
 					<span :class="styles.colCount" :aria-label="`${columnCount(props.board, column.id)} cards`">
 						{{ columnCount(props.board, column.id) }}
@@ -250,6 +267,7 @@ const styles = {
 									:columns="props.board.columns"
 									:defs="props.board.defs ?? []"
 									:chip-limit="props.board.chipLimit ?? 4"
+									:exclude="exclude"
 									:column="column.id"
 									:pending="props.pending.has(card.id)"
 									:dragging="dragged?.id === card.id"

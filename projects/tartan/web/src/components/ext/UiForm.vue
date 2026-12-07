@@ -6,10 +6,9 @@
  */
 import { provide, reactive, ref } from "vue";
 import { css } from "styled-system/css";
-import { button } from "styled-system/recipes";
 import { FIELD_TYPES, type NodeOf, type UiNode } from "../../lib/tartan-ui.ts";
 import { formStateKey, useUiContext } from "../../lib/ui-context.ts";
-import Icon from "../ui/Icon.vue";
+import { Button } from "../ds";
 import { UiNodeView } from "./nodes.ts";
 
 const props = defineProps<{ node: NodeOf<"form"> }>();
@@ -56,11 +55,11 @@ const styles = {
 	form: css({
 		display: "grid",
 		gap: "4",
-		p: "4",
+		p: { base: "4", md: "5" },
 		bg: "bg.surface",
 		borderWidth: "1px",
 		borderColor: "border.default",
-		borderRadius: "lg",
+		borderRadius: "xl",
 		boxShadow: "xs",
 		gridTemplateColumns: { base: "minmax(0, 1fr)", md: "repeat(2, minmax(0, 1fr))" },
 		// Text areas and the actions take the whole width.
@@ -74,9 +73,7 @@ const styles = {
 	<form v-if="context.may(props.node.submit.action.id)" :class="styles.form" @submit.prevent="submit">
 		<UiNodeView v-for="(field, index) in props.node.fields" :key="index" :node="field" />
 		<div :class="styles.actions" data-wide>
-			<button type="submit" :class="button({ variant: 'solid' })" :disabled="busy">
-				<Icon name="plus" :size="14" /> {{ props.node.submit.text }}
-			</button>
+			<Button type="submit" variant="solid" icon="plus" :loading="busy">{{ props.node.submit.text }}</Button>
 		</div>
 	</form>
 </template>

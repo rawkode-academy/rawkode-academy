@@ -9,14 +9,15 @@
 import { computed } from "vue";
 import { RouterLink } from "vue-router";
 import { css } from "styled-system/css";
-import { chip } from "styled-system/recipes";
 import { hueOf } from "../../lib/hue.ts";
 import { iconFor } from "../../lib/icons.ts";
 import { type BoardCard, type BoardColumn, isTone } from "../../lib/tartan-ui.ts";
 import type { PropertyDef } from "../../lib/types.ts";
 import { useUiContext } from "../../lib/ui-context.ts";
 import { toneBadge, toneText, UiCell } from "../ext/nodes.ts";
+import PersonAvatar from "../ext/PersonAvatar.vue";
 import PropertyChips from "../ext/PropertyChips.vue";
+import { propertyTitle } from "../../lib/properties.ts";
 import Icon from "../ui/Icon.vue";
 
 const props = defineProps<{
@@ -31,6 +32,8 @@ const props = defineProps<{
 	/** The board's property definitions, for the card's chips. */
 	defs?: PropertyDef[];
 	chipLimit?: number;
+	/** Properties the board already shows (its columns'), left off the card. */
+	exclude?: string[];
 }>();
 const emit = defineEmits<{
 	move: [column: string];
@@ -52,6 +55,16 @@ const stateBadges = computed(() => props.card.badges?.filter((b) => b.icon) ?? [
 const chipBadges = computed(() => props.card.badges?.filter((b) => !b.icon) ?? []);
 const hasHead = computed(() => !!props.card.ref || stateBadges.value.length > 0);
 
+/** People among the card's properties (an assignee): an avatar at its foot. */
+const people = computed(() =>
+	(props.defs ?? [])
+		.filter((d) => d.kind === "person" && !props.exclude?.includes(d.name))
+		.map((d) => ({ name: d.name, title: propertyTitle(d), id: props.card.properties?.[d.name] }))
+		.filter((p): p is { name: string; title: string; id: string } => typeof p.id === "string" && p.id !== ""),
+);
+const hasChips = computed(() => !!props.card.properties && !!props.defs?.length);
+const hasFoot = computed(() => chipBadges.value.length > 0 || hasChips.value || people.value.length > 0 || !!props.card.fields?.length);
+
 const styles = {
 	card: css({
 		position: "relative",
@@ -59,34 +72,55 @@ const styles = {
 		gridTemplateColumns: "minmax(0, 1fr)",
 		minW: 0,
 		gap: "2",
-		p: "3",
+		px: "3.5",
+		py: "3",
 		bg: "bg.raised",
 		borderWidth: "1px",
 		borderColor: "border.default",
-		borderRadius: "md",
-		boxShadow: "xs",
+		borderRadius: "xl",
+		boxShadow: "sm",
 		cursor: "grab",
 		transitionProperty: "box-shadow, border-color, opacity, transform",
 		transitionDuration: "fast",
 		transitionTimingFunction: "default",
-		_hover: { borderColor: "border.strong", boxShadow: "sm" },
+		_hover: { borderColor: "border.strong", boxShadow: "md", transform: "translateY(-1px)" },
 		_focusWithin: { borderColor: "accent.solid" },
 		"&:active": { cursor: "grabbing" },
 		"&[aria-busy=true]": { borderStyle: "dashed", borderColor: "accent.solid" },
 		"&[data-dragging=true]": { opacity: 0.4, transform: "rotate(1deg)" },
+		"&[draggable=false]": { cursor: "default" },
 	}),
-	top: css({ display: "flex", alignItems: "center", gap: "1.5", minW: 0, minH: "6" }),
-	ref: css({ fontFamily: "mono", fontSize: "sm", color: "fg.muted", fontVariantNumeric: "tabular-nums", flexShrink: 0 }),
+	top: css({ display: "flex", alignItems: "center", gap: "1.5", minW: 0, minH: "5" }),
+	ref: css({ fontSize: "sm", color: "fg.subtle", fontVariantNumeric: "tabular-nums", flexShrink: 0 }),
 	state: css({ display: "inline-flex", alignItems: "center", gap: "1", fontSize: "sm" }),
 	spacer: css({ flex: 1 }),
-	chips: css({ display: "flex", flexWrap: "wrap", gap: "1" }),
-	fields: css({ display: "flex", flexWrap: "wrap", gap: "2", fontSize: "sm", color: "fg.muted" }),
-	title: css({ flex: 1, minW: 0, fontWeight: "medium", fontSize: "md", color: "fg.default", wordBreak: "break-word" }),
-	link: css({
-		_hover: { color: "accent.fg", textDecoration: "underline" },
-		focusRing: "outside", borderRadius: "sm",
+	foot: css({ display: "flex", alignItems: "center", gap: "2", minW: 0 }),
+	footChips: css({ display: "flex", flexWrap: "wrap", gap: "1.5", flex: 1, minW: 0 }),
+	people: css({ display: "inline-flex", alignItems: "center", flexShrink: 0, ml: "auto", "& > * + *": { ml: "-1.5" } }),
+	badge: css({
+		display: "inline-flex",
+		alignItems: "center",
+		gap: "1.5",
+		h: "6",
+		px: "2",
+		borderRadius: "full",
+		borderWidth: "1px",
+		borderColor: "border.default",
+		bg: "bg.raised",
+		color: "fg.default",
+		fontSize: "sm",
+		fontWeight: "medium",
+		whiteSpace: "nowrap",
 	}),
-	grip: css({ color: "fg.subtle", flexShrink: 0 }),
+	dot: css({ w: "2", h: "2", flexShrink: 0, borderRadius: "full", bg: "var(--hue)" }),
+	fields: css({ display: "flex", flexWrap: "wrap", gap: "2", fontSize: "sm", color: "fg.muted" }),
+	title: css({ flex: 1, minW: 0, fontWeight: "medium", fontSize: "md", lineHeight: "snug", color: "fg.default", wordBreak: "break-word", textWrap: "pretty" }),
+	link: css({
+		_hover: { color: "accent.fg" },
+		focusRing: "outside",
+		borderRadius: "sm",
+	}),
+	grip: css({ color: "fg.subtle", flexShrink: 0, opacity: 0, transition: "opacity 120ms", _groupHover: { opacity: 1 } }),
 	move: css({
 		flexShrink: 0,
 		h: "6",
@@ -97,12 +131,13 @@ const styles = {
 		bg: "bg.subtle",
 		borderWidth: "1px",
 		borderColor: "border.default",
-		borderRadius: "sm",
+		borderRadius: "md",
 		cursor: "pointer",
 		opacity: { base: 1, md: 0 },
 		_groupHover: { opacity: 1 },
 		_groupFocusWithin: { opacity: 1 },
-		focusRing: "outside", _focusVisible: { opacity: 1 },
+		focusRing: "outside",
+		_focusVisible: { opacity: 1 },
 	}),
 };
 </script>
@@ -114,11 +149,11 @@ const styles = {
 		:draggable="props.readonly ? 'false' : 'true'"
 		:aria-label="label"
 		:aria-busy="props.pending"
+		data-board-card
 		@dragstart="emit('dragstart', $event)"
 		@dragend="emit('dragend')"
 	>
 		<div v-if="hasHead || !props.readonly" :class="styles.top">
-			<Icon v-if="!props.readonly" name="grip" :size="12" :class="styles.grip" />
 			<span v-if="props.card.ref" :class="styles.ref">{{ props.card.ref }}</span>
 			<span
 				v-for="(b, index) in stateBadges"
@@ -126,6 +161,7 @@ const styles = {
 				:class="[styles.state, isTone(b.tone) ? toneText[b.tone] : undefined]"
 			><Icon :name="iconFor(b.icon)" :size="12" /> {{ b.text }}</span>
 			<span :class="styles.spacer" />
+			<Icon v-if="!props.readonly" name="grip" :size="12" :class="styles.grip" />
 			<select
 				v-if="!props.readonly"
 				:class="styles.move"
@@ -143,21 +179,29 @@ const styles = {
 			<a v-else-if="link" :href="link.href" :class="styles.link" target="_blank" rel="noopener noreferrer">{{ props.card.title }}</a>
 			<span v-else>{{ props.card.title }}</span>
 		</div>
-		<div v-if="chipBadges.length" :class="styles.chips">
-			<span
-				v-for="(b, index) in chipBadges"
-				:key="index"
-				:class="isTone(b.tone) ? toneBadge(b.tone) : chip({ hue: hueOf(b.text) })"
-			>{{ b.text }}</span>
-		</div>
-		<PropertyChips
-			v-if="props.card.properties && props.defs?.length"
-			:defs="props.defs"
-			:values="props.card.properties"
-			:limit="props.chipLimit ?? 4"
-		/>
-		<div v-if="props.card.fields?.length" :class="styles.fields">
-			<UiCell v-for="(field, index) in props.card.fields" :key="index" :cell="field" />
+		<div v-if="hasFoot" :class="styles.foot">
+			<div :class="styles.footChips">
+				<template v-for="(b, index) in chipBadges" :key="index">
+					<span v-if="isTone(b.tone)" :class="toneBadge(b.tone)">{{ b.text }}</span>
+					<span v-else :class="styles.badge" :style="{ '--hue': `var(--colors-label-${hueOf(b.text)}-solid)` }">
+						<span :class="styles.dot" aria-hidden="true" />{{ b.text }}
+					</span>
+				</template>
+				<PropertyChips
+					v-if="hasChips"
+					:defs="props.defs!"
+					:values="props.card.properties!"
+					:exclude="props.exclude"
+					:limit="props.chipLimit ?? 4"
+					avatars
+				/>
+				<div v-if="props.card.fields?.length" :class="styles.fields">
+					<UiCell v-for="(field, index) in props.card.fields" :key="index" :cell="field" />
+				</div>
+			</div>
+			<span v-if="people.length" :class="styles.people">
+				<PersonAvatar v-for="p in people" :key="p.name" :id="p.id" :role="p.title" size="sm" />
+			</span>
 		</div>
 	</article>
 </template>

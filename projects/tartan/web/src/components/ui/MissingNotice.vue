@@ -4,10 +4,8 @@
  * gateway answers both with 404, so the words cover both. Not an error to retry.
  */
 import type { RouteLocationRaw } from "vue-router";
-import { RouterLink } from "vue-router";
-import { button } from "styled-system/recipes";
+import Button from "../ds/Button.vue";
 import EmptyState from "./EmptyState.vue";
-import Icon from "./Icon.vue";
 
 const props = defineProps<{ what: string; back: RouteLocationRaw; backLabel: string }>();
 </script>
@@ -16,9 +14,7 @@ const props = defineProps<{ what: string; back: RouteLocationRaw; backLabel: str
 	<div data-missing>
 		<EmptyState icon="search">
 			<template #title>There's no <code>{{ props.what }}</code>, or you can't see it.</template>
-			<RouterLink :to="props.back" :class="button()">
-				<Icon name="arrow-left" :size="14" /> {{ props.backLabel }}
-			</RouterLink>
+			<Button :to="props.back" icon="arrow-left">{{ props.backLabel }}</Button>
 		</EmptyState>
 	</div>
 </template>

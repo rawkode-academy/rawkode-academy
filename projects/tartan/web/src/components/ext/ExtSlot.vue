@@ -23,6 +23,8 @@ const styles = {
 	title: css({ display: "flex", alignItems: "center", gap: "2" }),
 	icon: css({ color: "fg.subtle" }),
 	from: css({ fontSize: "sm", color: "fg.subtle", fontWeight: "normal" }),
+	// A panel is a small place: its document's headings step down.
+	body: css({ p: "4 !important", "& h2": { fontSize: "lg !important" }, "& h3": { fontSize: "md !important" } }),
 };
 </script>
 
@@ -41,7 +43,7 @@ const styles = {
 				</h3>
 				<span v-if="entry.title" :class="styles.from">{{ entry.extensionName }}</span>
 			</div>
-			<div :class="cardStyles.body">
+			<div :class="[cardStyles.body, styles.body]">
 				<ExtView :org="props.org" :repo="props.repo" :contribution="entry" :view="props.view" />
 			</div>
 		</section>

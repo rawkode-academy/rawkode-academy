@@ -12,17 +12,19 @@
 import { computed, ref, shallowRef, watch } from "vue";
 import { RouterLink } from "vue-router";
 import { css } from "styled-system/css";
-import { badge, button } from "styled-system/recipes";
+import { badge } from "styled-system/recipes";
 import { iconFor } from "../../lib/icons.ts";
 import { isTone, type NodeOf, type QueryColumn, type QueryPlace, type Tone } from "../../lib/tartan-ui.ts";
 import { absoluteTime, relativeTime } from "../../lib/time.ts";
 import type { PropertyDef, PropertyValue } from "../../lib/types.ts";
 import { useUiContext } from "../../lib/ui-context.ts";
+import { Button, EmptyState } from "../ds";
 import PersonDisplay from "../PersonDisplay.vue";
 import Icon from "../ui/Icon.vue";
 import ProblemAlert from "../ui/ProblemAlert.vue";
 import Skeleton from "../ui/Skeleton.vue";
 import { toneBadge, toneText } from "./nodes.ts";
+import PersonAvatar from "./PersonAvatar.vue";
 import PropertyChips from "./PropertyChips.vue";
 
 const props = defineProps<{ node: NodeOf<"query"> }>();
@@ -160,6 +162,21 @@ const defsOf = (column: QueryColumn): PropertyDef[] => {
 const valuesOf = (value: unknown): Record<string, PropertyValue> =>
 	typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, PropertyValue>) : {};
 
+/** People among a row's properties (an assignee): shown as avatars at the row's end. */
+const peopleOf = (row: Row): { key: string; title: string; id: string }[] =>
+	placed("meta")
+		.filter((c) => kindOf(c) === "chips")
+		.flatMap((c) => {
+			const values = valuesOf(row[c.key]);
+			return defsOf(c)
+				.filter((d) => d.kind === "person" && typeof values[d.name] === "string" && values[d.name] !== "")
+				.map((d) => ({ key: `${c.key}:${d.name}`, title: d.label ?? d.name.charAt(0).toUpperCase() + d.name.slice(1), id: values[d.name] as string }));
+		});
+/** Whether rows can have a person among their properties: they keep a place for one. */
+const hasPeople = computed(() =>
+	placed("meta").some((c) => kindOf(c) === "chips" && defsOf(c).some((d) => d.kind === "person")),
+);
+
 const styles = {
 	list: css({
 		bg: "bg.surface",
@@ -167,7 +184,6 @@ const styles = {
 		borderColor: "border.default",
 		borderRadius: "lg",
 		overflow: "hidden",
-		boxShadow: "xs",
 	}),
 	table: css({ w: "full", borderCollapse: "collapse", fontSize: "md" }),
 	th: css({
@@ -186,63 +202,107 @@ const styles = {
 		position: "relative",
 		transitionProperty: "background-color",
 		transitionDuration: "fast",
-		_hover: { bg: "bg.subtle" },
-		_focusWithin: { bg: "bg.subtle" },
-		"& + &": { borderTopWidth: "1px", borderColor: "border.default" },
+		_hover: { bg: "bg.hover" },
+		_focusWithin: { bg: "bg.hover" },
+		"& + &": { borderTopWidth: "1px", borderColor: "border.subtle" },
 	}),
 	td: css({ px: "4", py: "2.5", verticalAlign: "middle" }),
 	number: css({ fontFamily: "mono", fontSize: "sm", color: "fg.muted", whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums", w: "1%" }),
 	time: css({ fontSize: "sm", color: "fg.subtle", whiteSpace: "nowrap", w: "1%" }),
 	narrow: css({ w: "1%", whiteSpace: "nowrap" }),
 	title: css({
-		fontWeight: "semibold",
+		fontWeight: "medium",
 		color: "fg.default",
-		_hover: { color: "accent.fg" },
 		_focusVisible: { outline: "none" },
 		// The link covers its whole row, so the row is the click target and shows the focus ring.
 		"&::after": { content: '""', position: "absolute", inset: 0 },
-		"&:focus-visible::after": { outline: "2px solid var(--colors-focus)", outlineOffset: "-2px" },
+		"&:focus-visible::after": { outline: "2px solid var(--colors-focus)", outlineOffset: "-2px", borderRadius: "inherit" },
 	}),
-	// List rows. Line 1: lead, title and id, aside. Line 2: the meta cells.
+	// List rows, one line on a wide screen: lead, title and id, meta (chips), aside (people,
+	// time). On a phone the meta wraps under the title.
 	item: css({
-		display: "grid",
-		gridTemplateColumns: "auto minmax(0, 1fr) auto",
-		columnGap: "3",
-		rowGap: "1",
-		px: "4",
-		py: "2.5",
-		alignItems: "center",
-	}),
-	lead: css({ display: "inline-flex", alignItems: "center", minW: "4" }),
-	line: css({ display: "flex", alignItems: "baseline", gap: "2", minW: 0 }),
-	strong: css({ fontWeight: "semibold" }),
-	lineTitle: css({ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minW: 0 }),
-	id: css({ flexShrink: 0, fontFamily: "mono", fontSize: "sm", color: "fg.muted", fontVariantNumeric: "tabular-nums" }),
-	aside: css({ display: "flex", gap: "2", alignItems: "center", fontSize: "sm", color: "fg.subtle", whiteSpace: "nowrap" }),
-	meta: css({
-		gridColumn: "2 / -1",
 		display: "flex",
-		gap: "2",
-		flexWrap: "wrap",
+		flexWrap: { base: "wrap", md: "nowrap" },
 		alignItems: "center",
-		fontSize: "sm",
-		color: "fg.muted",
-		minH: "5",
-		minW: 0,
+		columnGap: "3",
+		rowGap: "1.5",
+		minH: "12",
+		px: { base: "3", md: "4" },
+		py: { base: "2.5", md: "1.5" },
 	}),
-	metaCell: css({ display: "inline-flex", alignItems: "center", gap: "1", minW: 0 }),
-	empty: css({ p: "6", textAlign: "center", color: "fg.muted" }),
-	foot: css({ display: "flex", justifyContent: "center", mt: "3" }),
+	lead: css({ display: "inline-flex", alignItems: "center", justifyContent: "center", w: "4", flexShrink: 0, color: "fg.muted" }),
+	line: css({ display: "flex", alignItems: "baseline", gap: "2", minW: 0, flex: { base: "1 1 0", md: "1 1 auto" } }),
+	strong: css({ fontWeight: "medium" }),
+	lineTitle: css({ fontSize: "md", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: { base: "normal", md: "nowrap" }, minW: 0 }),
+	id: css({ flexShrink: 0, fontSize: "sm", color: "fg.subtle", fontVariantNumeric: "tabular-nums" }),
+	aside: css({
+		display: "flex",
+		gap: "3",
+		alignItems: "center",
+		justifyContent: "flex-end",
+		flexShrink: 0,
+		fontSize: "sm",
+		color: "fg.subtle",
+		whiteSpace: "nowrap",
+	}),
+	asideTime: css({ minW: { md: "24" }, textAlign: "right", fontVariantNumeric: "tabular-nums" }),
+	people: css({ display: "inline-flex", alignItems: "center", "& > * + *": { ml: "-1.5" } }),
+	nobody: css({
+		display: { base: "none", md: "inline-block" },
+		w: "6",
+		h: "6",
+		borderRadius: "full",
+		borderWidth: "1px",
+		borderStyle: "dashed",
+		borderColor: "border.strong",
+	}),
+	meta: css({
+		order: { base: 3, md: 0 },
+		flex: { base: "1 0 100%", md: "0 1 auto" },
+		display: "flex",
+		gap: "1.5",
+		flexWrap: { base: "wrap", md: "nowrap" },
+		alignItems: "center",
+		justifyContent: { base: "flex-start", md: "flex-end" },
+		// Under the title, past the lead.
+		pl: { base: "7", md: "0" },
+		fontSize: "sm",
+		color: "fg.subtle",
+		minW: 0,
+		overflow: { md: "hidden" },
+		"&:empty": { display: "none" },
+	}),
+	metaCell: css({ display: "inline-flex", alignItems: "center", gap: "1", minW: 0, whiteSpace: "nowrap", flexShrink: 0 }),
+	metaChips: css({ minW: 0, flexShrink: 1 }),
+	badge: css({
+		display: "inline-flex",
+		alignItems: "center",
+		gap: "1.5",
+		h: "6",
+		px: "2",
+		flexShrink: 0,
+		borderRadius: "full",
+		borderWidth: "1px",
+		borderColor: "border.default",
+		bg: "bg.surface",
+		color: "fg.muted",
+		fontSize: "sm",
+		fontWeight: "medium",
+		whiteSpace: "nowrap",
+	}),
+	foot: css({ display: "flex", justifyContent: "center", mt: "4" }),
 };
 </script>
 
 <template>
 	<ProblemAlert v-if="error && rows === null" :error="error" compact @retry="load" />
-	<Skeleton v-else-if="rows === null" :rows="4" />
+	<div v-else-if="rows === null" :class="styles.list" aria-busy="true">
+		<Skeleton :rows="4" />
+	</div>
 	<div v-else>
-		<div :class="styles.list">
-			<p v-if="rows.length === 0" :class="styles.empty">{{ props.node.empty ?? "Nothing here." }}</p>
-			<ul v-else-if="props.node.layout === 'list'" role="list" :aria-busy="loadingMore">
+		<EmptyState v-if="rows.length === 0" icon="inbox" :title="props.node.empty ?? 'Nothing here.'" />
+		<div v-else :class="styles.list">
+			<ul v-if="props.node.layout === 'list'" role="list" :aria-busy="loadingMore">
 				<li v-for="(row, index) in rows" :key="index" :class="[styles.row, styles.item]">
 					<span :class="styles.lead">
 						<template v-for="column in placed('lead')" :key="column.key">
@@ -266,44 +326,51 @@ const styles = {
 							<span v-else :class="[styles.lineTitle, isTextual(column) && styles.strong]">{{ text(row[column.key]) }}</span>
 						</template>
 					</div>
+					<div :class="styles.meta"><template v-for="column in placed('meta')" :key="column.key"><template v-if="!isBlank(row[column.key])">
+						<PropertyChips
+							v-if="kindOf(column) === 'chips'"
+							:class="styles.metaChips"
+							:defs="defsOf(column)"
+							:values="valuesOf(row[column.key])"
+							:limit="column.limit ?? 6"
+							avatars
+						/>
+						<span v-else-if="kindOf(column) === 'person' && actorOf(row[column.key])" :class="styles.metaCell">
+							<template v-if="column.prefix">{{ column.prefix }}&nbsp;</template>
+							<PersonDisplay :did="actorOf(row[column.key])!.id" :agent="actorOf(row[column.key])!.agent" />
+							<template v-if="actorOf(row[column.key])!.forWhom">
+								&nbsp;for&nbsp;<PersonDisplay :did="actorOf(row[column.key])!.forWhom" />
+							</template>
+						</span>
+						<span v-else-if="kindOf(column) === 'badge' && toneOf(column, row[column.key])" :class="toneBadge(toneOf(column, row[column.key]))">
+							{{ column.prefix ? `${column.prefix} ` : "" }}{{ text(row[column.key]) }}
+						</span>
+						<span v-else-if="kindOf(column) === 'badge'" :class="styles.badge" :title="column.title">
+							<Icon name="folder" :size="12" />{{ column.prefix ? `${column.prefix} ` : "" }}{{ text(row[column.key]) }}
+						</span>
+						<time
+							v-else-if="kindOf(column) === 'date' && asTime(row[column.key]) !== null"
+							:class="styles.metaCell"
+							:datetime="new Date(asTime(row[column.key])!).toISOString()"
+							:title="absoluteTime(asTime(row[column.key])!)"
+						>{{ relativeTime(asTime(row[column.key])!) }}</time>
+						<span v-else :class="styles.metaCell">{{ column.prefix ? `${column.prefix} ` : "" }}{{ text(row[column.key]) }}</span>
+					</template></template></div>
 					<span :class="styles.aside">
+						<span v-if="hasPeople" :class="styles.people">
+							<PersonAvatar v-for="person in peopleOf(row)" :key="person.key" :id="person.id" :role="person.title" />
+							<span v-if="peopleOf(row).length === 0" :class="styles.nobody" title="Nobody" aria-hidden="true" />
+						</span>
 						<template v-for="column in placed('aside')" :key="column.key">
 							<time
 								v-if="kindOf(column) === 'date' && asTime(row[column.key]) !== null"
+								:class="styles.asideTime"
 								:datetime="new Date(asTime(row[column.key])!).toISOString()"
 								:title="absoluteTime(asTime(row[column.key])!)"
 							>{{ relativeTime(asTime(row[column.key])!) }}</time>
 							<span v-else-if="!isBlank(row[column.key])">{{ text(row[column.key]) }}</span>
 						</template>
 					</span>
-					<div :class="styles.meta">
-						<template v-for="column in placed('meta')" :key="column.key">
-							<template v-if="!isBlank(row[column.key])">
-								<PropertyChips
-									v-if="kindOf(column) === 'chips'"
-									:defs="defsOf(column)"
-									:values="valuesOf(row[column.key])"
-									:limit="column.limit ?? 6"
-								/>
-								<span v-else-if="kindOf(column) === 'person' && actorOf(row[column.key])" :class="styles.metaCell">
-									<template v-if="column.prefix">{{ column.prefix }}&nbsp;</template>
-									<PersonDisplay :did="actorOf(row[column.key])!.id" :agent="actorOf(row[column.key])!.agent" />
-									<template v-if="actorOf(row[column.key])!.forWhom">
-										&nbsp;for&nbsp;<PersonDisplay :did="actorOf(row[column.key])!.forWhom" />
-									</template>
-								</span>
-								<span v-else-if="kindOf(column) === 'badge'" :class="toneBadge(toneOf(column, row[column.key]))">
-									{{ column.prefix ? `${column.prefix} ` : "" }}{{ text(row[column.key]) }}
-								</span>
-								<time
-									v-else-if="kindOf(column) === 'date' && asTime(row[column.key]) !== null"
-									:datetime="new Date(asTime(row[column.key])!).toISOString()"
-									:title="absoluteTime(asTime(row[column.key])!)"
-								>{{ relativeTime(asTime(row[column.key])!) }}</time>
-								<span v-else :class="styles.metaCell">{{ column.prefix ? `${column.prefix} ` : "" }}{{ text(row[column.key]) }}</span>
-							</template>
-						</template>
-					</div>
 				</li>
 			</ul>
 			<table v-else :class="styles.table">
@@ -362,9 +429,7 @@ const styles = {
 		</div>
 		<ProblemAlert v-if="error" :error="error" compact @retry="more" />
 		<div v-if="props.node.paginate && next !== null && next !== undefined" :class="styles.foot">
-			<button type="button" :class="button()" :disabled="loadingMore" @click="more">
-				{{ loadingMore ? "Loading…" : "Load more" }}
-			</button>
+			<Button size="sm" variant="ghost" :loading="loadingMore" icon="arrow-down" @click="more">Load more</Button>
 		</div>
 	</div>
 </template>

@@ -8,7 +8,7 @@
 import { type Component, type PropType, defineComponent, h, type VNode } from "vue";
 import { RouterLink, useRouter } from "vue-router";
 import { css, cx } from "styled-system/css";
-import { badge, button, card, chip } from "styled-system/recipes";
+import { badge, button, card } from "styled-system/recipes";
 import MarkdownView from "../issues/MarkdownView.vue";
 import PersonDisplay from "../PersonDisplay.vue";
 import CodeBlock from "../ui/CodeBlock.vue";
@@ -121,14 +121,42 @@ const styles = {
 	section: css({ display: "grid", gap: "3", scrollMarginTop: "20" }),
 	sectionTitle: css({ fontSize: "lg", fontWeight: "semibold", letterSpacing: "-0.01em" }),
 	divider: css({ borderColor: "border.default", my: "1" }),
-	nav: css({ display: "flex", gap: "1.5", flexWrap: "wrap" }),
-	navNote: css({ fontFamily: "mono", fontSize: "xs", color: "fg.subtle" }),
+	nav: css({
+		display: "flex",
+		gap: "1",
+		flexWrap: { base: "nowrap", md: "wrap" },
+		alignItems: "center",
+		overflowX: { base: "auto", md: "visible" },
+		scrollbarWidth: "none",
+		maxW: "full",
+	}),
+	navItem: css({
+		display: "inline-flex",
+		alignItems: "center",
+		gap: "1.5",
+		h: "8",
+		px: "3",
+		borderRadius: "full",
+		borderWidth: "1px",
+		borderColor: "transparent",
+		color: "fg.muted",
+		fontSize: "md",
+		fontWeight: "medium",
+		whiteSpace: "nowrap",
+		transitionProperty: "background-color, color, border-color",
+		transitionDuration: "fast",
+		focusRing: "outside",
+		_hover: { bg: "bg.hover", color: "fg.default" },
+		"&[aria-current=page]": { bg: "bg.surface", borderColor: "border.default", color: "fg.default", boxShadow: "xs" },
+		"& svg": { color: "fg.subtle" },
+	}),
+	navNote: css({ fontSize: "sm", color: "fg.subtle", fontWeight: "normal" }),
 	linkKey: css({
+		display: { base: "none", md: "inline-grid" },
 		ml: "1",
 		px: "1",
 		minW: "4",
 		h: "4",
-		display: "inline-grid",
 		placeItems: "center",
 		borderRadius: "sm",
 		borderWidth: "1px",
@@ -178,13 +206,14 @@ const styles = {
 	statLabel: css({ fontSize: "sm", color: "fg.muted" }),
 	kv: css({
 		display: "grid",
-		gridTemplateColumns: "max-content minmax(0, 1fr)",
-		columnGap: "4",
-		rowGap: "2",
+		gridTemplateColumns: "minmax(6rem, max-content) minmax(0, 1fr)",
+		columnGap: "6",
 		fontSize: "md",
-		alignItems: "center",
-		"& dt": { color: "fg.muted" },
-		"& dd": { minW: 0, display: "flex", alignItems: "center", gap: "1.5", flexWrap: "wrap" },
+		alignItems: "baseline",
+		"& dt, & dd": { py: "2", borderTopWidth: "1px", borderColor: "border.subtle" },
+		"& dt:first-of-type, & dt:first-of-type + dd": { borderTopWidth: "0", pt: "0" },
+		"& dt": { color: "fg.muted", whiteSpace: "nowrap" },
+		"& dd": { minW: 0, display: "flex", alignItems: "center", gap: "1.5", flexWrap: "wrap", overflowWrap: "anywhere" },
 	}),
 	alert: css({
 		display: "grid",
@@ -330,7 +359,7 @@ const UiNav = defineComponent({
 					item.text,
 					item.note ? h("span", { class: styles.navNote }, item.note) : null,
 				];
-				const look = chip({ interactive: true, size: "md" });
+				const look = styles.navItem;
 				if (!target) return h("span", { class: look }, content());
 				if ("to" in target) {
 					return h(RouterLink, { to: target.to, class: look, "aria-current": item.current ? "page" : undefined }, content);

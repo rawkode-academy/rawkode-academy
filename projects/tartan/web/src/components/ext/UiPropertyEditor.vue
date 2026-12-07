@@ -7,14 +7,14 @@
  */
 import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { css } from "styled-system/css";
-import { button, card, kbd } from "styled-system/recipes";
+import { card } from "styled-system/recipes";
 import { signedIn } from "../../lib/account.ts";
 import { changedProperties, validateAll } from "../../lib/properties.ts";
 import type { NodeOf, PropertyValue } from "../../lib/tartan-ui.ts";
 import { useUiContext } from "../../lib/ui-context.ts";
 import PropertyEditor from "../issues/PropertyEditor.vue";
 import PropertyValueView from "../issues/PropertyValueView.vue";
-import Icon from "../ui/Icon.vue";
+import { Button, Kbd } from "../ds";
 import UiPropertySidebar from "./UiPropertySidebar.vue";
 
 const props = defineProps<{ node: NodeOf<"propertyEditor"> }>();
@@ -126,11 +126,11 @@ const styles = {
 			</dl>
 		</div>
 		<div v-if="editable && dirty" :class="styles.savebar" role="region" aria-label="Unsaved changes">
-			<span :class="styles.savebarText">Unsaved changes <kbd :class="kbd()">Ctrl</kbd> <kbd :class="kbd()">Enter</kbd> saves</span>
-			<button type="button" :class="button({ variant: 'ghost', size: 'sm' })" @click="reset">Discard</button>
-			<button type="button" :class="button({ variant: 'solid', size: 'sm' })" :disabled="!valid || saving" @click="save">
-				<Icon name="check" :size="14" /> {{ saving ? "Saving…" : "Save changes" }}
-			</button>
+			<span :class="styles.savebarText">Unsaved changes <Kbd :keys="['Ctrl', 'Enter']" /> saves</span>
+			<Button variant="ghost" size="sm" @click="reset">Discard</Button>
+			<Button variant="solid" size="sm" icon="check" :disabled="!valid || saving" @click="save">
+				{{ saving ? "Saving…" : "Save changes" }}
+			</Button>
 		</div>
 	</section>
 </template>

@@ -1,11 +1,10 @@
 <script setup lang="ts">
 /** A `button`: runs its action with the action's payload. Hidden from callers who may not run it. */
 import { ref } from "vue";
-import { css, cx } from "styled-system/css";
-import { button } from "styled-system/recipes";
+import { css } from "styled-system/css";
 import type { NodeOf } from "../../lib/tartan-ui.ts";
 import { useUiContext } from "../../lib/ui-context.ts";
-import Icon from "../ui/Icon.vue";
+import { Button } from "../ds";
 
 const props = defineProps<{ node: NodeOf<"button"> }>();
 const context = useUiContext();
@@ -29,15 +28,12 @@ const press = async () => {
 </script>
 
 <template>
-	<button
+	<Button
 		v-if="context.may(props.node.action.id)"
-		type="button"
-		:class="cx(button({ variant: variant(), size: 'sm' }), natural)"
-		:disabled="busy"
-		:aria-busy="busy"
+		:variant="variant()"
+		size="sm"
+		:class="natural"
+		:loading="busy"
 		@click="press"
-	>
-		<Icon v-if="busy" name="refresh" :size="14" />
-		{{ props.node.text }}
-	</button>
+	>{{ props.node.text }}</Button>
 </template>

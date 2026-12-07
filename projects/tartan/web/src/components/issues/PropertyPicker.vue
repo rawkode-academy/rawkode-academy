@@ -11,7 +11,6 @@
  */
 import { computed, nextTick, ref, watch } from "vue";
 import { css, cx } from "styled-system/css";
-import { chip } from "styled-system/recipes";
 import { signedIn } from "../../lib/account.ts";
 import { optionHue } from "../../lib/hue.ts";
 import { personLabel } from "../../lib/people.ts";
@@ -156,6 +155,8 @@ const placeholder = computed(() =>
 );
 const shown = computed(() => (kind.value === "person" && typeof props.modelValue === "string" ? personLabel(props.modelValue) : formatValue(props.def, props.modelValue)));
 
+const hueVar = (hue: string) => ({ "--hue": `var(--colors-label-${hue}-solid)` });
+
 const styles = {
 	row: css({
 		display: "grid",
@@ -209,6 +210,27 @@ const styles = {
 		"&[data-empty=true]": { color: "fg.muted", borderStyle: "dashed" },
 	}),
 	value: css({ minW: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }),
+	// An option: a hue dot and its title, as the issue list shows it.
+	option: css({
+		display: "inline-flex",
+		alignItems: "center",
+		gap: "1.5",
+		h: "6",
+		maxW: "full",
+		px: "2",
+		borderRadius: "full",
+		borderWidth: "1px",
+		borderColor: "border.default",
+		bg: "bg.surface",
+		color: "fg.default",
+		fontSize: "sm",
+		fontWeight: "medium",
+		whiteSpace: "nowrap",
+		overflow: "hidden",
+		textOverflow: "ellipsis",
+		"[data-pill] &": { h: "auto", px: "0", borderWidth: "0", bg: "transparent" },
+	}),
+	dot: css({ w: "2", h: "2", flexShrink: 0, borderRadius: "full", bg: "var(--hue)" }),
 	chips: css({ display: "flex", flexWrap: "wrap", gap: "1", minW: 0 }),
 	icon: css({ color: "fg.subtle", flexShrink: 0 }),
 	panel: css({ display: "grid", gap: "2", p: "2", minW: "64" }),
@@ -247,10 +269,11 @@ const styles = {
 			w: "3.5",
 			h: "3.5",
 			borderRadius: "full",
-			bg: "white",
+			bg: "bg.surface",
+			boxShadow: "xs",
 			transition: "transform 120ms",
 		},
-		"&[data-on=true]::after": { transform: "translateX(0.875rem)" },
+		"&[data-on=true]::after": { transform: "translateX(0.875rem)", bg: "accent.contrast" },
 	}),
 };
 </script>
@@ -279,9 +302,9 @@ const styles = {
 		<!-- Read only: the value. -->
 		<div v-else-if="props.readOnly" :class="styles.trigger" data-read-only="true" :data-empty="empty">
 			<template v-if="empty">—</template>
-			<span v-else-if="kind === 'select'" :class="chip({ hue: optionHue(props.def, single), size: 'md' })">{{ shown }}</span>
+			<span v-else-if="kind === 'select'" :class="styles.option" :style="hueVar(optionHue(props.def, single))"><span :class="styles.dot" aria-hidden="true" />{{ shown }}</span>
 			<span v-else-if="kind === 'multiselect'" :class="styles.chips">
-				<span v-for="option in selected" :key="option" :class="chip({ hue: optionHue(props.def, option) })">{{ optionTitle(props.def, option) }}</span>
+				<span v-for="option in selected" :key="option" :class="styles.option" :style="hueVar(optionHue(props.def, option))"><span :class="styles.dot" aria-hidden="true" />{{ optionTitle(props.def, option) }}</span>
 			</span>
 			<PersonDisplay v-else-if="kind === 'person'" :did="single" />
 			<a v-else-if="kind === 'url'" :href="single" target="_blank" rel="noopener noreferrer" :class="styles.value">{{ single }}</a>
@@ -294,6 +317,7 @@ const styles = {
 				<button
 					type="button"
 					:class="props.variant === 'pill' ? styles.pill : styles.trigger"
+					:data-pill="props.variant === 'pill' || undefined"
 					:data-empty="empty"
 					:data-pending="props.pending || undefined"
 					:aria-label="`${title}: ${empty ? 'not set' : shown}`"
@@ -303,9 +327,9 @@ const styles = {
 						<Icon :name="icon" :size="14" :class="styles.icon" />
 						<span :class="styles.value">{{ props.variant === 'pill' ? title : "Empty" }}</span>
 					</template>
-					<span v-else-if="kind === 'select'" :class="chip({ hue: optionHue(props.def, single), size: 'md' })">{{ shown }}</span>
+					<span v-else-if="kind === 'select'" :class="styles.option" :style="hueVar(optionHue(props.def, single))"><span :class="styles.dot" aria-hidden="true" />{{ shown }}</span>
 					<span v-else-if="kind === 'multiselect'" :class="styles.chips">
-						<span v-for="option in selected" :key="option" :class="chip({ hue: optionHue(props.def, option) })">{{ optionTitle(props.def, option) }}</span>
+						<span v-for="option in selected" :key="option" :class="styles.option" :style="hueVar(optionHue(props.def, option))"><span :class="styles.dot" aria-hidden="true" />{{ optionTitle(props.def, option) }}</span>
 					</span>
 					<template v-else>
 						<Icon :name="icon" :size="14" :class="styles.icon" />

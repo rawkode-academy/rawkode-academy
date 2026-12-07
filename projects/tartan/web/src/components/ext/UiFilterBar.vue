@@ -9,10 +9,10 @@
  */
 import { onBeforeUnmount, ref, watch } from "vue";
 import { css } from "styled-system/css";
-import { button, field, segmented, switchControl } from "styled-system/recipes";
+import { field, segmented } from "styled-system/recipes";
 import type { NodeOf } from "../../lib/tartan-ui.ts";
 import { useUiContext } from "../../lib/ui-context.ts";
-import Icon from "../ui/Icon.vue";
+import { IconButton, Input, Switch } from "../ds";
 import { UiNodeView } from "./nodes.ts";
 
 const props = defineProps<{ node: NodeOf<"filterBar"> }>();
@@ -54,22 +54,24 @@ const segmentedFor = (filter: Filter) =>
 
 const seg = segmented();
 const styles = {
-	bar: css({ display: "flex", flexWrap: "wrap", gap: "2", alignItems: "center" }),
+	// One tidy row: the filters, then the end (refresh, the main action) pushed right. On a
+	// phone the search takes a line of its own.
+	bar: css({ display: "flex", flexWrap: "wrap", gap: "2", alignItems: "center", rowGap: "2" }),
 	group: css({ display: "inline-flex", alignItems: "center", gap: "2" }),
 	label: css({ fontSize: "sm", color: "fg.muted", fontWeight: "medium" }),
-	search: css({ position: "relative", flex: "1", minW: "48", maxW: "sm" }),
-	searchIcon: css({ position: "absolute", left: "2.5", top: "50%", transform: "translateY(-50%)", color: "fg.subtle", pointerEvents: "none" }),
-	searchInput: css({ pl: "8 !important" }),
-	select: css({ w: "auto !important", minW: "40" }),
-	spacer: css({ flex: 1 }),
-	end: css({ display: "inline-flex", alignItems: "center", gap: "2" }),
+	segmented: css({ flexShrink: 0, maxW: "full", overflowX: "auto", scrollbarWidth: "none" }),
+	search: css({ flex: { base: "1 1 12rem", sm: "1 1 14rem" }, minW: 0, maxW: { sm: "xs" }, order: { base: 3, sm: 0 } }),
+	selectGroup: css({ order: { base: 4, sm: 0 } }),
+	select: css({ w: "auto !important", minW: "36", maxW: "56" }),
+	spacer: css({ flex: 1, display: { base: "none", sm: "block" } }),
+	end: css({ display: "inline-flex", alignItems: "center", gap: "2", ml: { base: "auto", sm: "0" }, order: { base: 1, sm: 0 } }),
 };
 </script>
 
 <template>
 	<div :class="styles.bar" role="search">
 		<template v-for="filter in props.node.filters" :key="filter.name">
-			<div v-if="segmentedFor(filter)" :class="seg.root" role="group" :aria-label="filter.label ?? filter.name">
+			<div v-if="segmentedFor(filter)" :class="[seg.root, styles.segmented]" role="group" :aria-label="filter.label ?? filter.name">
 				<button
 					v-for="option in filter.options"
 					:key="option.value"
@@ -82,7 +84,7 @@ const styles = {
 					<span v-if="option.count !== undefined" :class="seg.count">{{ option.count.toLocaleString() }}</span>
 				</button>
 			</div>
-			<label v-else-if="filter.kind === 'select'" :class="styles.group">
+			<label v-else-if="filter.kind === 'select'" :class="[styles.group, styles.selectGroup]">
 				<span :class="filter.placeholder ? 'sr-only' : styles.label">{{ filter.label ?? filter.name }}</span>
 				<select
 					:class="[field(), styles.select]"
@@ -95,45 +97,33 @@ const styles = {
 					</option>
 				</select>
 			</label>
-			<label v-else-if="filter.kind === 'text'" :class="styles.search">
+			<label
+				v-else-if="filter.kind === 'text'"
+				:class="styles.search"
+				@input="typed(filter)"
+				@keydown.enter.prevent="typed(filter, true)"
+				@focusin="focused = filter.name"
+				@focusout="focused = null"
+			>
 				<span class="sr-only">{{ filter.label ?? filter.name }}</span>
-				<Icon name="search" :class="styles.searchIcon" :size="14" />
-				<input
+				<Input
 					v-model="texts[filter.name]"
 					type="search"
-					:class="[field(), styles.searchInput]"
+					icon="search"
 					:placeholder="filter.placeholder ?? filter.label ?? filter.name"
-					@input="typed(filter)"
-					@keydown.enter.prevent="typed(filter, true)"
-					@search="typed(filter, true)"
-					@focus="focused = filter.name"
-					@blur="focused = null"
 				/>
 			</label>
 			<span v-else :class="styles.group">
-				<button
-					type="button"
-					role="switch"
-					:class="switchControl()"
-					:aria-checked="current(filter) === true"
-					:aria-label="filter.label ?? filter.name"
-					@click="set(filter, current(filter) !== true)"
+				<Switch
+					:model-value="current(filter) === true"
+					:label="filter.label ?? filter.name"
+					@update:model-value="set(filter, current(filter) !== true)"
 				/>
-				<span :class="styles.label">{{ filter.label ?? filter.name }}</span>
 			</span>
 		</template>
 		<span :class="styles.spacer" />
 		<span v-if="props.node.refresh || props.node.end?.length" :class="styles.end">
-			<button
-				v-if="props.node.refresh"
-				type="button"
-				:class="button({ variant: 'ghost', size: 'md' })"
-				aria-label="Refresh"
-				title="Refresh"
-				@click="context.rerender({})"
-			>
-				<Icon name="refresh" />
-			</button>
+			<IconButton v-if="props.node.refresh" icon="refresh" label="Refresh" size="md" @click="context.rerender({})" />
 			<UiNodeView v-for="(node, index) in props.node.end" :key="index" :node="node" />
 		</span>
 	</div>

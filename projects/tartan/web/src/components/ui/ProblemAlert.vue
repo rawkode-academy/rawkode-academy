@@ -6,11 +6,11 @@
  * to explore the sandbox.
  */
 import { computed } from "vue";
-import { RouterLink } from "vue-router";
 import { css } from "styled-system/css";
-import { badge, button } from "styled-system/recipes";
+import { badge } from "styled-system/recipes";
 import { ApiError, isUnreachable } from "../../lib/api.ts";
 import { gatewayOrigin, settings } from "../../lib/settings.ts";
+import Button from "../ds/Button.vue";
 import Icon from "./Icon.vue";
 
 const props = defineProps<{ error: unknown; title?: string; compact?: boolean; noRetry?: boolean }>();
@@ -56,7 +56,8 @@ const styles = {
 		bg: "danger.subtle",
 		color: "fg.default",
 		borderRadius: "lg",
-		p: "4",
+		px: "4",
+		py: "3.5",
 		"&[data-compact=true]": { p: "3" },
 		"&[data-unreachable=true]": { borderColor: "warning.border", bg: "warning.subtle" },
 	}),
@@ -100,30 +101,22 @@ const styles = {
 				<pre :class="styles.pre">{{ raw }}</pre>
 			</details>
 			<div :class="styles.actions">
-				<button
-					v-if="!props.noRetry"
-					type="button"
-					:class="button({ size: 'sm' })"
-					@click="emit('retry')"
-				>
-					<Icon name="refresh" :size="14" /> Try again
-				</button>
-				<button
+				<Button v-if="!props.noRetry" size="sm" icon="refresh" @click="emit('retry')">Try again</Button>
+				<Button
 					v-if="unreachable && canExplore"
-					type="button"
-					:class="button({ size: 'sm', variant: 'ghost' })"
+					size="sm"
+					variant="ghost"
+					icon="sandbox"
 					data-explore-sandbox
 					@click="settings.sandbox = true"
-				>
-					<Icon name="sandbox" :size="14" /> Explore the sandbox
-				</button>
-				<RouterLink
+				>Explore the sandbox</Button>
+				<Button
 					v-if="apiError && apiError.status === 401 && !settings.sandbox"
+					size="sm"
+					variant="ghost"
+					icon="user"
 					:to="{ name: 'sign-in' }"
-					:class="button({ size: 'sm', variant: 'ghost' })"
-				>
-					<Icon name="user" :size="14" /> Sign in
-				</RouterLink>
+				>Sign in</Button>
 			</div>
 		</div>
 	</div>
