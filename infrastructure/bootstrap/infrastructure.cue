@@ -113,6 +113,7 @@ _permissionNames: {
 	accountAPITokensRead: "Account API Tokens Read"
 	massURLRedirectsRead: "Mass URL Redirects Read"
 	dynamicURLRedirectsRead: "Dynamic URL Redirects Read"
+	secretsStoreRead: "Secrets Store Read"
 }
 
 // Permission group IDs by name, read from Cloudflare.
@@ -639,6 +640,7 @@ infrastructure: {
 						{id: _permissions.accountAPITokensRead},
 						{id: _permissions.massURLRedirectsRead},
 						{id: _permissions.dynamicURLRedirectsRead},
+						{id: _permissions.secretsStoreRead},
 					]
 				}]
 			}
