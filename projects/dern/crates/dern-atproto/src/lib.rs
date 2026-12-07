@@ -2,7 +2,8 @@
 //!
 //! Implements Dern's network ports against a real PDS:
 //!
-//! * [`Session`]: a password session with the signed-in account's PDS.
+//! * [`Session`]: a session with the signed-in account's PDS, by OAuth
+//!   ([`oauth`]) or, on test networks, by account password.
 //! * [`DidResolver`]: DID → PDS endpoint, with [`PlcResolver`] for
 //!   `did:plc` and `did:web`.
 //! * [`SpaceCredentials`]: delegation tokens, space credentials and the
@@ -19,9 +20,10 @@
 mod credential;
 mod identity;
 mod network;
+pub mod oauth;
 mod xrpc;
 
 pub use credential::SpaceCredentials;
-pub use identity::{DidResolver, PlcResolver};
+pub use identity::{DidResolver, PlcResolver, resolve_identity};
 pub use network::AtprotoNetwork;
 pub use xrpc::{Session, Xrpc};

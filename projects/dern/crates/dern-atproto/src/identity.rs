@@ -69,19 +69,8 @@ impl DidResolver for PlcResolver {
             .json()
             .await
             .map_err(|e| Error::malformed("did document", e))?;
-        let endpoint = doc["service"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|s| {
-                s["id"]
-                    .as_str()
-                    .is_some_and(|id| id.ends_with("#atproto_pds"))
-            })
-            .and_then(|s| s["serviceEndpoint"].as_str())
-            .ok_or_else(|| Error::NotFound(format!("PDS endpoint of {did}")))?
-            .trim_end_matches('/')
-            .to_owned();
+        let endpoint = crate::xrpc::pds_from_did_doc(&doc)
+            .ok_or_else(|| Error::NotFound(format!("PDS endpoint of {did}")))?;
         self.cache
             .lock()
             .expect("lock")
@@ -121,4 +110,23 @@ pub(crate) async fn resolve_handle_well_known(handle: &str) -> Result<String> {
     } else {
         Err(Error::NotFound(format!("handle {handle}")))
     }
+}
+
+/// Resolves a handle or DID to a DID: through `pds` when given, then
+/// `https://<handle>/.well-known/atproto-did`, then the public Bluesky
+/// resolver (which covers DNS TXT handles).
+pub async fn resolve_identity(xrpc: &Xrpc, pds: Option<&str>, identifier: &str) -> Result<String> {
+    let handle = identifier.trim_start_matches('@');
+    if handle.starts_with("did:") {
+        return Ok(handle.to_owned());
+    }
+    if let Some(pds) = pds
+        && let Ok(did) = resolve_handle(xrpc, pds.trim_end_matches('/'), handle).await
+    {
+        return Ok(did);
+    }
+    if let Ok(did) = resolve_handle_well_known(handle).await {
+        return Ok(did);
+    }
+    resolve_handle(xrpc, "https://public.api.bsky.app", handle).await
 }

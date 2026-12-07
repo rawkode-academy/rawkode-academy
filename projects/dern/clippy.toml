@@ -1,0 +1,2 @@
+# Proper nouns that clippy::doc_markdown would otherwise ask to backtick.
+doc-valid-idents = ["DPoP", ".."]
