@@ -4,8 +4,8 @@ import "github.com/cuenv/cuenv/schema"
 
 schema.#Project
 
-// rawkode.chat: the Waddle web client, deployed from the build Waddle's CI
-// publishes (ghcr.io/waddle-social/waddle/chat-dist:main) and pointed at the
+// rawkode.chat: the Waddle chat embedded in a static shell, deployed from the
+// library build Waddle's CI publishes (ghcr.io/waddle-social/waddle/chat-lib:main) and pointed at the
 // hosted Waddle tenant at waddle.rawkode.chat.
 name: "rawkode-chat"
 
@@ -19,7 +19,7 @@ ci: pipelines: {
 			defaultBranch: true
 			manual:        true
 			// The hosted server runs waddle:main, so the client follows
-			// chat-dist:main; the daily run picks up new upstream builds.
+			// chat-lib:main; the daily run picks up new upstream builds.
 			scheduled: "17 5 * * *"
 		}
 		tasks: [_t.deploy]

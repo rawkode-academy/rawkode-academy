@@ -1,0 +1,16 @@
+{
+	"name": "rawkode.chat",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"build": "astro build",
+		"deploy": "bun deploy.ts",
+		"dev": "astro dev"
+	},
+	"dependencies": {
+		"astro": "7.4.2"
+	},
+	"devDependencies": {
+		"wrangler": "^4"
+	}
+}

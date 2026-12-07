@@ -1,0 +1,4 @@
+vendor/
+dist/
+.astro/
+node_modules/

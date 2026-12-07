@@ -1,0 +1,16 @@
+{
+	"name": "rawkode-chat",
+	"compatibility_date": "2026-12-01",
+	"workers_dev": false,
+	"preview_urls": false,
+	"routes": [{ "pattern": "rawkode.chat", "custom_domain": true }],
+	// dist/ is the Astro build (deploy.ts pulls Waddle's published chat package first).
+	"assets": {
+		"directory": "dist",
+		"not_found_handling": "single-page-application"
+	},
+	"observability": {
+		"traces": { "enabled": true, "destinations": ["grafana-traces"] },
+		"logs": { "enabled": true, "destinations": ["grafana-logs"] }
+	}
+}
