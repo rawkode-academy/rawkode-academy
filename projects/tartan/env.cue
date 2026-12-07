@@ -1,0 +1,117 @@
+package cuenv
+
+import (
+	"list"
+
+	"github.com/cuenv/cuenv/schema"
+)
+
+schema.#Project
+
+// Tartan: a Git forge configured as code, extended with WebAssembly. Tasks run
+// in this directory's flake.nix dev shell (rustup, node, cue, wasm-tools,
+// protoc, rustfs, rclone and the CNCF registry).
+name: "tartan"
+
+let _t = tasks
+
+// The container image and module publishing stay in
+// .github/workflows/tartan-container.yml, which builds each architecture on a
+// native runner.
+
+// The forge's tests start actors on a local Rivet engine (scripts/rivet-engine.sh).
+let _engine = "RIVET_ENGINE_BINARY_PATH=\"$(scripts/rivet-engine.sh)\" "
+
+// Debug info fills the runner's disk across the workspace, the extensions and walgit.
+let _env = {
+	CARGO_TERM_COLOR:         "always"
+	CARGO_PROFILE_DEV_DEBUG:  "0"
+	CARGO_PROFILE_TEST_DEBUG: "0"
+}
+
+let _rust = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "crates/**", "lexicons/**", "cue/**", "scripts/**", "flake.nix", "flake.lock"]
+
+ci: pipelines: {
+	pullRequest: {
+		when: pullRequest: true
+		tasks: [_t.rust, _t.extensions, _t.web, _t.docs, _t.e2e]
+	}
+	default: {
+		when: {
+			branch:        ["main"]
+			defaultBranch: true
+			manual:        true
+		}
+		tasks: [_t.rust, _t.extensions, _t.web, _t.docs, _t.e2e]
+	}
+}
+
+tasks: [string]: hermetic: false
+
+tasks: {
+	rust: schema.#Task & {
+		description: "Formatting, lints and tests for the workspace"
+		env:         _env
+		command:     "bash"
+		args:        ["-euo", "pipefail", "-c", "cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && " + _engine + "cargo test --locked"]
+		inputs:      _rust
+	}
+
+	extensions: schema.#Task & {
+		description: "Formatting, lints and tests for each first-party extension"
+		env:         _env
+		command:     "bash"
+		args: ["-euo", "pipefail", "-c", """
+			for extension in issues kanban fixture; do
+			  (cd "extensions/$extension" && cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked)
+			done
+			"""]
+		inputs: ["extensions/**", "rust-toolchain.toml"]
+	}
+
+	web: schema.#Task & {
+		description: "The web interface, with its sandbox's extensions built from source"
+		env:         _env
+		command:     "bash"
+		args: ["-euo", "pipefail", "-c", """
+			rustup target add wasm32-unknown-unknown
+			cd web
+			npm ci --no-audit --no-fund
+			scripts/sandbox-extensions.sh
+			npm run check
+			npm test
+			npm run build
+			"""]
+		inputs: ["web/**", "extensions/**", "scripts/**"]
+	}
+
+	docs: schema.#Task & {
+		description: "The documentation site"
+		command:     "bash"
+		args:        ["-euo", "pipefail", "-c", "cd docs && npm ci --no-audit --no-fund && npm run build && npm run lint:docs"]
+		inputs:      ["docs/**"]
+	}
+
+	e2e: schema.#Task & {
+		description: "The end-to-end suite (scripts/e2e.sh), with walgit at dev/walgit-rev"
+		env:         _env
+		command:     "bash"
+		args: ["-euo", "pipefail", "-c", """
+			rustup target add wasm32-unknown-unknown
+			bin="$HOME/.local/bin/walgit-server"
+			if [ ! -x "$bin" ] || [ "$(cat "$bin.rev" 2>/dev/null)" != "$(cat dev/walgit-rev)" ]; then
+			  src="$(mktemp -d)"
+			  git -C "$src" init -q
+			  git -C "$src" fetch -q --depth 1 https://github.com/tobi/walgit "$(cat dev/walgit-rev)"
+			  git -C "$src" checkout -q FETCH_HEAD
+			  (cd "$src" && cargo build --release --locked -p walgit-cli --bin walgit-server)
+			  install -D -m 0755 "$src/target/release/walgit-server" "$bin"
+			  cat dev/walgit-rev > "$bin.rev"
+			  rm -rf "$src"
+			fi
+			WALGIT_BIN="$bin" scripts/e2e.sh
+			"""]
+		inputs: list.Concat([_rust, ["extensions/**", "dev/**", "web/**"]])
+	}
+
+}
