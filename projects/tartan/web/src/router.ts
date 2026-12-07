@@ -41,6 +41,12 @@ export const routes: RouteRecordRaw[] = [
 		component: () => import("./views/SignInView.vue"),
 		meta: { public: true },
 	},
+	{
+		path: "/-/design",
+		name: "design",
+		component: () => import("./views/DesignView.vue"),
+		meta: { public: true },
+	},
 	{ path: "/-/cli-login", name: "cli-login", component: () => import("./views/CliLoginView.vue") },
 	{
 		path: `/:org(${SLUG})*/:repo(${SLUG})/-`,
@@ -81,7 +87,7 @@ export const routes: RouteRecordRaw[] = [
 ];
 
 /** Pages a person the forge does not admit may still use: sign-in and approving `tt`. */
-export const OPEN_TO_EVERYONE_SIGNED_IN = ["sign-in", "cli-login"];
+export const OPEN_TO_EVERYONE_SIGNED_IN = ["sign-in", "cli-login", "design"];
 
 /** Sends anonymous visitors to sign in, keeping where they were going. */
 export const guard = (router: Router): void => {

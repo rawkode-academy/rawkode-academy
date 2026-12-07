@@ -23,7 +23,7 @@ import AccountMenu from "./AccountMenu.vue";
 import Icon, { type IconName } from "./ui/Icon.vue";
 import Logo from "./ui/Logo.vue";
 import ProblemAlert from "./ui/ProblemAlert.vue";
-import Toasts from "./ui/Toasts.vue";
+import Toaster from "./ds/Toaster.vue";
 import { ancestry, joinPath, nodeLocation, orgParam } from "../lib/paths.ts";
 import TreeNav from "./TreeNav.vue";
 
@@ -273,5 +273,5 @@ const cardStyles = card();
 		<RouterView v-else />
 	</main>
 	</div>
-	<Toasts />
+	<Toaster />
 </template>

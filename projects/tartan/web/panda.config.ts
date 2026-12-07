@@ -8,6 +8,7 @@
 import { defineConfig, defineRecipe, defineSlotRecipe, defineUtility } from "@pandacss/dev";
 import presetBase from "@pandacss/preset-base";
 import presetPanda from "@pandacss/preset-panda";
+import { RECIPES, SLOT_RECIPES } from "./design/recipes.ts";
 
 // ---------------------------------------------------------------------------------------------
 // Scales
@@ -37,8 +38,13 @@ const presetPandaSett = {
 			durations: {
 				fast: { value: "100ms", description: "Hovers, presses, small state changes" },
 				normal: { value: "160ms", description: "Things that move or open" },
+				slow: { value: "240ms", description: "Sheets and dialogs entering" },
 			},
-			easings: { default: { value: "cubic-bezier(0.2, 0, 0, 1)" } },
+			easings: {
+				default: { value: "cubic-bezier(0.2, 0, 0, 1)" },
+				out: { value: "cubic-bezier(0.16, 1, 0.3, 1)", description: "Entering: fast start, soft landing" },
+				in: { value: "cubic-bezier(0.4, 0, 1, 1)", description: "Leaving" },
+			},
 		},
 	},
 };
@@ -157,12 +163,37 @@ const button = defineRecipe({
 				color: "danger.fg",
 				_hover: { bg: "danger.subtle" },
 			},
+			dangerSolid: {
+				bg: "danger.solid",
+				color: "danger.contrast",
+				boxShadow: "xs",
+				_hover: { bg: "danger.emphasis" },
+			},
+			subtle: {
+				bg: "bg.subtle",
+				color: "fg.default",
+				_hover: { bg: "bg.muted" },
+			},
+			link: {
+				h: "auto",
+				px: "0",
+				bg: "transparent",
+				color: "accent.fg",
+				textDecoration: "underline",
+				textDecorationColor: "accent.border",
+				textUnderlineOffset: "3px",
+				_hover: { textDecorationColor: "currentColor" },
+			},
 		},
 		size: {
 			xs: { h: "6", px: "2", fontSize: "sm", gap: "1" },
 			sm: { h: "8", px: "3", fontSize: "md" },
 			md: { h: "9", px: "3.5", fontSize: "md" },
+			lg: { h: "10", px: "4", fontSize: "lg", gap: "2" },
 		},
+		/** Square, for a button that shows only an icon (it still needs an accessible label). */
+		iconOnly: { true: { px: "0", aspectRatio: "1" } },
+		full: { true: { w: "full" } },
 	},
 	defaultVariants: { variant: "outline", size: "md" },
 });
@@ -472,10 +503,15 @@ const avatar = defineRecipe({
 	variants: {
 		shape: { circle: { borderRadius: "full" }, square: { borderRadius: "md" } },
 		size: {
+			xs: { w: "5", h: "5", fontSize: "xs", borderWidth: "0" },
 			sm: { w: "6", h: "6", fontSize: "xs" },
 			md: { w: "8", h: "8", fontSize: "md" },
 			lg: { w: "10", h: "10", fontSize: "lg" },
+			xl: { w: "16", h: "16", fontSize: "2xl" },
 		},
+		hue: Object.fromEntries(
+			LABEL_HUES.map((hue) => [hue, { bg: `label.${hue}.bg`, color: `label.${hue}.fg`, borderColor: `label.${hue}.border` }]),
+		),
 	},
 	defaultVariants: { shape: "circle", size: "md" },
 });
@@ -572,6 +608,10 @@ export default defineConfig({
 		// Numbers that line up: times, counts and anything marked numeric.
 		"time, [data-numeric], td": { fontVariantNumeric: "tabular-nums" },
 		".sr-only": { srOnly: true },
+		// DataTable columns that give way on narrow screens.
+		"@media (max-width: 639.98px)": { ".hide-below-sm": { display: "none" } },
+		"@media (max-width: 767.98px)": { ".hide-below-md": { display: "none" } },
+		"@media (max-width: 1023.98px)": { ".hide-below-lg": { display: "none" } },
 		"@media (prefers-reduced-motion: reduce)": {
 			"*, *::before, *::after": {
 				animationDuration: "0.01ms !important",
@@ -583,6 +623,17 @@ export default defineConfig({
 	},
 	theme: {
 		extend: {
+			keyframes: {
+				fadeIn: { from: { opacity: 0 }, to: { opacity: 1 } },
+				fadeOut: { from: { opacity: 1 }, to: { opacity: 0 } },
+				popIn: { from: { opacity: 0, transform: "scale(0.96)" }, to: { opacity: 1, transform: "scale(1)" } },
+				popOut: { from: { opacity: 1, transform: "scale(1)" }, to: { opacity: 0, transform: "scale(0.96)" } },
+				dialogIn: { from: { opacity: 0, transform: "translateY(8px) scale(0.98)" }, to: { opacity: 1, transform: "none" } },
+				sheetIn: { from: { transform: "translateX(100%)" }, to: { transform: "none" } },
+				sheetUp: { from: { transform: "translateY(100%)" }, to: { transform: "none" } },
+				toastIn: { from: { opacity: 0, transform: "translateY(12px)" }, to: { opacity: 1, transform: "none" } },
+				shimmer: { from: { backgroundPosition: "200% 0" }, to: { backgroundPosition: "-200% 0" } },
+			},
 			tokens: {
 				fonts: {
 					body: {
@@ -605,6 +656,31 @@ export default defineConfig({
 					sm: { value: "4px" },
 					md: { value: "6px" },
 					lg: { value: "8px" },
+					xl: { value: "12px" },
+					full: { value: "9999px" },
+				},
+				/** Stacking layers, lowest first. Nothing else sets a z-index above `sticky`. */
+				zIndex: {
+					base: { value: 0 },
+					raised: { value: 1 },
+					sticky: { value: 20 },
+					header: { value: 30 },
+					overlay: { value: 50 },
+					modal: { value: 60 },
+					popover: { value: 70 },
+					toast: { value: 80 },
+					tooltip: { value: 90 },
+				},
+				animations: {
+					fadeIn: { value: "fadeIn {durations.fast} {easings.out}" },
+					fadeOut: { value: "fadeOut {durations.fast} {easings.in}" },
+					popIn: { value: "popIn {durations.fast} {easings.out}" },
+					popOut: { value: "popOut {durations.fast} {easings.in}" },
+					dialogIn: { value: "dialogIn {durations.normal} {easings.out}" },
+					sheetIn: { value: "sheetIn {durations.slow} {easings.out}" },
+					sheetUp: { value: "sheetUp {durations.slow} {easings.out}" },
+					toastIn: { value: "toastIn {durations.normal} {easings.out}" },
+					shimmer: { value: "shimmer 1.6s linear infinite" },
 				},
 				colors: {
 					// The dyes of the mark and the stripe.
@@ -626,6 +702,8 @@ export default defineConfig({
 						// Board lanes sit below cards; cards are raised above them in both themes.
 						lane: { value: { base: "#F3EFE9", _dark: "#1B1816" } },
 						raised: { value: { base: "#FFFFFF", _dark: "#24201D" } },
+						// Behind a dialog or sheet.
+						scrim: { value: { base: "rgb(31 27 23 / 0.32)", _dark: "rgb(0 0 0 / 0.6)" } },
 					},
 					fg: {
 						default: { value: { base: "#1F1B17", _dark: "#F2EDE6" } },
@@ -659,6 +737,9 @@ export default defineConfig({
 					danger: {
 						solid: { value: { base: "#B4362C", _dark: "#F08A7E" } },
 						fg: { value: { base: "#B4362C", _dark: "#F08A7E" } },
+						emphasis: { value: { base: "#962C24", _dark: "#F4A398" } },
+						// Text on danger.solid: white on madder (5.9:1), dark stone on light madder.
+						contrast: { value: { base: "#FFFFFF", _dark: "#161412" } },
 						subtle: { value: { base: "#FBEAE7", _dark: "rgb(240 138 126 / 0.14)" } },
 						border: { value: { base: "rgb(180 54 44 / 0.35)", _dark: "rgb(240 138 126 / 0.4)" } },
 					},
@@ -698,10 +779,23 @@ export default defineConfig({
 						},
 					},
 					lg: { value: "{shadows.md}" },
+					// Menus, popovers and toasts float above the page.
+					overlay: {
+						value: {
+							base: "0 12px 32px -8px rgb(60 40 20 / 0.2), 0 2px 6px -2px rgb(60 40 20 / 0.12)",
+							_dark: "0 12px 32px -8px rgb(0 0 0 / 0.7), 0 0 0 1px rgb(255 255 255 / 0.04)",
+						},
+					},
+					dialog: {
+						value: {
+							base: "0 24px 64px -12px rgb(60 40 20 / 0.32)",
+							_dark: "0 24px 64px -12px rgb(0 0 0 / 0.8), 0 0 0 1px rgb(255 255 255 / 0.05)",
+						},
+					},
 				},
 			},
-			recipes: { button, field, badge, chip, switchControl, kbd, avatar, stepNumber },
-			slotRecipes: { card, tabs, segmented },
+			recipes: { button, field, badge, chip, switchControl, kbd, avatar, stepNumber, ...RECIPES },
+			slotRecipes: { card, tabs, segmented, ...SLOT_RECIPES },
 		},
 	},
 	staticCss: {
@@ -711,6 +805,19 @@ export default defineConfig({
 			badge: ["*"],
 			chip: ["*"],
 			card: ["*"],
+			avatar: ["*"],
+			menu: ["*"],
+			popover: ["*"],
+			tooltip: ["*"],
+			dialog: ["*"],
+			formField: ["*"],
+			listbox: ["*"],
+			check: ["*"],
+			table: ["*"],
+			toast: ["*"],
+			alert: ["*"],
+			spinner: ["*"],
+			tabs: ["*"],
 		},
 	},
 });
