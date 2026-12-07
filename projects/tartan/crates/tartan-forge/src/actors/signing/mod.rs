@@ -661,6 +661,15 @@ impl Repo {
             walk.tip_not_commit.as_deref(),
         )
         .await?;
+        // A change's revisions come from the same walk; failing to record them does not hold
+        // up the signature check.
+        if let Err(error) = self
+            .record_revisions(ctx, row.seq, &row.ref_name, &walk.raw)
+            .await
+        {
+            tracing::warn!(repo = %self.id, seq = row.seq, ref_name = %row.ref_name,
+                error = %format!("{error:#}"), "could not record change revisions");
+        }
         let listing = Listing {
             listed: walk.listed.clone(),
             truncated: walk.truncated,

@@ -7,6 +7,8 @@
  * resolves it (`resolve`) and every later read names the commit it resolved to.
  */
 
+import { createTwoFilesPatch } from "diff";
+
 /** A branch or tag and the commit it points at. */
 export interface RefHead {
 	name: string;
@@ -93,6 +95,22 @@ export interface CommitDetail {
 }
 
 /** Encodes a slash-separated path segment by segment. */
+/** One recorded revision of a Jujutsu change: a commit the forge saw pushed. */
+export interface Revision {
+	sha: string;
+	/** The Git host's log sequence of the push that first carried it. */
+	seq: number;
+	ref_name: string;
+	/** When the forge first saw it (milliseconds since the epoch). */
+	seen_at: number;
+}
+
+/** `GET …/code/revisions/{change id}`: a change's revisions, oldest first. */
+export interface Revisions {
+	change_id: string;
+	revisions: Revision[];
+}
+
 export const encodePath = (path: string): string =>
 	path.split("/").filter((s) => s.length > 0).map(encodeURIComponent).join("/");
 
@@ -203,3 +221,26 @@ export const totals = (stats: CommitDetail["stats"]) => ({
 	additions: stats.reduce((sum, s) => sum + Math.max(0, s.additions), 0),
 	deletions: stats.reduce((sum, s) => sum + Math.max(0, s.deletions), 0),
 });
+
+/**
+ * A `git diff`-style patch for one file, from `before` to `after` (`undefined` when the file
+ * is absent on that side), or `""` when they are the same.
+ */
+export const filePatch = (path: string, before: string | undefined, after: string | undefined): string => {
+	if (before === after) return "";
+	const body = createTwoFilesPatch(
+		before === undefined ? "/dev/null" : `a/${path}`,
+		after === undefined ? "/dev/null" : `b/${path}`,
+		before ?? "",
+		after ?? "",
+		"",
+		"",
+	)
+		.split("\n")
+		.slice(1)
+		.join("\n");
+	let header = `diff --git a/${path} b/${path}\n`;
+	if (before === undefined) header += "new file mode 100644\n";
+	if (after === undefined) header += "deleted file mode 100644\n";
+	return header + body.replace(/\t$/gm, "");
+};

@@ -329,10 +329,14 @@ async fn handle(
             .await
             .map(IntoResponse::into_response),
         (Resource::Code(rest), true) => {
-            let _ = (rest, headers);
-            Err(ApiError::NotFound(
-                "code browsing is not available yet".to_owned(),
-            ))
+            let rest = match rest.trim_matches('/') {
+                "" => "refs",
+                rest => rest,
+            };
+            if !crate::code_routes::allowed(rest) {
+                return Err(ApiError::NotFound(format!("code/{rest}")));
+            }
+            crate::code_routes::browse_node(state, &repo, rest, raw_query, headers).await
         }
         _ => Err(method_not_allowed()),
     }

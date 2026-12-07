@@ -16,6 +16,7 @@ use crate::actors::installations::{
     self, INSTALLATIONS_SCHEMA, InstallTarget, InstallationInfo, InstallationQuery,
     ListInstallations, Wanted,
 };
+use crate::actors::revisions::{ChangeRevisions, REVISIONS_SCHEMA};
 use crate::actors::signing::{
     self, BranchSignatures, CONFIG_BRANCH, ConfigStatusQuery, Gate, ProofReferenced,
     RecheckSignature, RefSignatures, SIGNING_SCHEMA, SignatureQuery, Verify, VerifySchedules,
@@ -188,6 +189,7 @@ crate::actors::action_set!(
         RecheckSignature,
         ProofReferenced,
         VerifySchedules,
+        ChangeRevisions,
     ]
 );
 
@@ -204,6 +206,7 @@ impl Actor for Repo {
         apply_schema(ctx.sql(), SCHEMA).await?;
         apply_schema(ctx.sql(), INSTALLATIONS_SCHEMA).await?;
         apply_schema(ctx.sql(), SIGNING_SCHEMA).await?;
+        apply_schema(ctx.sql(), REVISIONS_SCHEMA).await?;
         let id = key_id(ctx.key())?;
         let outbox = Outbox::new(format!("repo:{id}"));
         outbox.set_repo(id.clone());

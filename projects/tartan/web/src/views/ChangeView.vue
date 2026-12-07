@@ -2,11 +2,13 @@
 /**
  * One change: its description, change and commit ids, author, parents and signature, then its
  * diff against its first parent through Pierre's `FileDiff`, with Pierre's file tree of the
- * files it touched beside it. Extensions add panels below (`change.panel`), given the commit.
+ * files it touched beside it. A Jujutsu change lists the revisions the forge has seen pushed,
+ * and `?since=<sha>` shows what changed since an earlier revision instead (an interdiff).
+ * Extensions add panels below (`change.panel`), given the commit.
  */
 import { parsePatchFiles, type FileDiffMetadata } from "@pierre/diffs";
 import { computed, ref, watch } from "vue";
-import { RouterLink } from "vue-router";
+import { RouterLink, useRoute } from "vue-router";
 import { css } from "styled-system/css";
 import { button, card } from "styled-system/recipes";
 import CodeDiff from "../components/code/CodeDiff.vue";
@@ -19,7 +21,8 @@ import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import Skeleton from "../components/ui/Skeleton.vue";
 import { isNotFound } from "../lib/api.ts";
 import { client } from "../lib/client.ts";
-import { ancestorDirs, shortChange, statusOf, totals } from "../lib/code.ts";
+import { ancestorDirs, shortChange, shortSha, statusOf, totals, type Revision } from "../lib/code.ts";
+import { interdiff } from "../lib/interdiff.ts";
 import { useRepo } from "../lib/repo-context.ts";
 import { useResource } from "../lib/resource.ts";
 import { absoluteTime, relativeTime } from "../lib/time.ts";
@@ -32,16 +35,66 @@ const detail = useResource(
 	[org, repo, () => props.sha],
 );
 
-/** The patch, file by file. A patch Pierre cannot read shows as no files rather than failing. */
-const files = computed<FileDiffMetadata[]>(() => {
-	const patch = detail.data.value?.patch;
+const route = useRoute();
+const changeId = computed(() => detail.data.value?.commit.change_id ?? null);
+
+/** The change's recorded revisions; none for a plain Git commit or when the forge can't say. */
+const revisions = useResource<Revision[]>(
+	async (signal) => {
+		const id = changeId.value;
+		if (!id) return [];
+		try {
+			return (await client.code.revisions(org.value, repo.value, id, signal)).revisions;
+		} catch (error) {
+			if (signal.aborted) throw error;
+			return [];
+		}
+	},
+	[org, repo, changeId],
+);
+const revisionList = computed(() => revisions.data.value ?? []);
+const position = (sha: string) => revisionList.value.findIndex((r) => r.sha === sha);
+const current = computed(() => position(props.sha));
+const latest = computed(() => revisionList.value.at(-1));
+const isLatest = computed(() => !latest.value || latest.value.sha === props.sha || current.value < 0);
+
+/** The earlier revision `?since=` names, if it is one of this change's other revisions. */
+const since = computed(() => {
+	const sha = typeof route.query.since === "string" ? route.query.since : "";
+	return sha && sha !== props.sha ? sha : null;
+});
+const compared = useResource(
+	async (signal) => {
+		const from = since.value;
+		const to = detail.data.value;
+		if (!from || !to) return null;
+		const base = await client.code.commit(org.value, repo.value, from, signal);
+		return interdiff(org.value, repo.value, base, to, signal);
+	},
+	[org, repo, since, () => detail.data.value?.commit.sha],
+);
+
+/** A patch, file by file. A patch Pierre cannot read shows as no files rather than failing. */
+const parse = (patch: string | undefined, key: string): FileDiffMetadata[] => {
 	if (!patch) return [];
 	try {
-		return parsePatchFiles(patch, { cacheKeyPrefix: props.sha }).flatMap((parsed) => parsed.files);
+		return parsePatchFiles(patch, { cacheKeyPrefix: key }).flatMap((parsed) => parsed.files);
 	} catch {
 		return [];
 	}
-});
+};
+const files = computed<FileDiffMetadata[]>(() =>
+	since.value
+		? parse(compared.data.value?.patch, `${since.value}..${props.sha}`)
+		: parse(detail.data.value?.patch, props.sha),
+);
+const revisionLabel = (sha: string) => {
+	const at = position(sha);
+	return at >= 0 ? `revision ${at + 1}` : shortSha(sha);
+};
+const revisionLink = (sha: string) => ({ name: "change", params: { org: org.value, repo: repo.value, sha } });
+const compareLink = (sha: string) => ({ ...revisionLink(props.sha), query: { since: sha } });
+const parentLink = computed(() => revisionLink(props.sha));
 const paths = computed(() => files.value.map((file) => file.name));
 const status = computed(() => files.value.map((file) => ({ path: file.name, status: statusOf(file.type) })));
 const expanded = computed(() => ancestorDirs(paths.value));
@@ -100,6 +153,21 @@ const styles = {
 	}),
 	none: css({ color: "fg.muted", py: "6", textAlign: "center" }),
 	panels: css({ mt: "6" }),
+	revisions: css({ mb: "5" }),
+	revisionRow: css({
+		display: "grid",
+		gridTemplateColumns: "auto auto minmax(0, 1fr) auto",
+		alignItems: "center",
+		gap: "3",
+		px: "4",
+		py: "2",
+		fontSize: "md",
+		"& + &": { borderTopWidth: "1px", borderColor: "border.default" },
+		"&[aria-current=true]": { bg: "accent.subtle" },
+	}),
+	revisionName: css({ fontWeight: "medium", minW: "24", _hover: { textDecoration: "underline" } }),
+	notice: css({ display: "flex", alignItems: "center", gap: "2", fontSize: "md", color: "fg.muted" }),
+	compareLink: css({ fontSize: "sm", color: "accent.fg", fontWeight: "medium", _hover: { textDecoration: "underline" } }),
 };
 </script>
 
@@ -146,7 +214,53 @@ const styles = {
 			</dl>
 		</header>
 
-		<div :class="styles.bar">
+		<section v-if="revisionList.length > 1" :class="[cardStyles.root, styles.revisions]" aria-labelledby="revisions-title">
+			<div :class="cardStyles.header">
+				<h3 id="revisions-title" :class="cardStyles.title">Revisions of this change</h3>
+				<span v-if="!isLatest && latest" :class="styles.notice">
+					<Icon name="history" :size="14" /> A newer revision exists.
+					<RouterLink :to="revisionLink(latest.sha)" :class="styles.compareLink">See the latest</RouterLink>
+				</span>
+			</div>
+			<div
+				v-for="(revision, i) in revisionList"
+				:key="revision.sha"
+				:class="styles.revisionRow"
+				:aria-current="revision.sha === props.sha"
+				data-testid="revision"
+			>
+				<RouterLink :to="revisionLink(revision.sha)" :class="styles.revisionName">Revision {{ i + 1 }}</RouterLink>
+				<Id :value="revision.sha" :chars="8" muted />
+				<span :class="styles.meta" :title="absoluteTime(revision.seen_at)">
+					pushed to {{ revision.ref_name.replace(/^refs\/(heads|tags)\//, "") }} · {{ relativeTime(revision.seen_at) }}
+				</span>
+				<span v-if="revision.sha === props.sha" :class="styles.label">this page</span>
+				<span v-else-if="revision.sha === since" :class="styles.label">compared</span>
+				<RouterLink
+					v-else-if="i < current || current < 0"
+					:to="compareLink(revision.sha)"
+					:class="styles.compareLink"
+					:aria-label="`Compare with revision ${i + 1}`"
+				>
+					Compare
+				</RouterLink>
+				<span v-else />
+			</div>
+		</section>
+
+		<div v-if="since" :class="styles.bar">
+			<span :class="styles.stat" data-testid="interdiff-summary">
+				Changes since {{ revisionLabel(since) }}, in the files either revision touches:
+				{{ files.length }} {{ files.length === 1 ? "file differs" : "files differ" }}
+			</span>
+			<span :class="styles.spacer" />
+			<RouterLink :to="parentLink" :class="button({ variant: 'ghost', size: 'sm' })">Show the diff against its parent</RouterLink>
+			<div :class="styles.segmented" role="group" aria-label="Diff layout">
+				<button type="button" :aria-pressed="diffStyle === 'split'" @click="diffStyle = 'split'">Split</button>
+				<button type="button" :aria-pressed="diffStyle === 'unified'" @click="diffStyle = 'unified'">Unified</button>
+			</div>
+		</div>
+		<div v-else :class="styles.bar">
 			<span :class="styles.stat">
 				{{ sum.files }} {{ sum.files === 1 ? "file" : "files" }} changed,
 				<span :class="styles.add">+{{ sum.additions }}</span>
@@ -159,10 +273,14 @@ const styles = {
 			</div>
 		</div>
 
-		<p v-if="files.length === 0" :class="[cardStyles.root, styles.none]">This change touches no files.</p>
+		<ProblemAlert v-if="since && compared.error.value" :error="compared.error.value" compact @retry="compared.reload()" />
+		<Skeleton v-else-if="since && !compared.data.value" :rows="6" />
+		<p v-else-if="files.length === 0" :class="[cardStyles.root, styles.none]">
+			{{ since ? `The two revisions agree on every file this change touches.` : "This change touches no files." }}
+		</p>
 		<div v-else :class="styles.layout">
 			<aside :class="styles.side">
-				<CodeTree :key="props.sha" :paths="paths" :expanded="expanded" :status="status" label="Changed files" @select="jump" />
+				<CodeTree :key="`${since ?? ''}..${props.sha}`" :paths="paths" :expanded="expanded" :status="status" label="Changed files" @select="jump" />
 			</aside>
 			<CodeDiff :files="files" :diff-style="diffStyle" />
 		</div>

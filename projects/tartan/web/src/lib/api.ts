@@ -14,7 +14,7 @@
  */
 
 import { isAccountId } from "./account-id.ts";
-import type { Blob, CommitDetail, CommitPage, RefPage, Refs, Resolved, TreeListing } from "./code.ts";
+import type { Blob, CommitDetail, CommitPage, RefPage, Refs, Resolved, Revisions, TreeListing } from "./code.ts";
 import { encodePath } from "./code.ts";
 import type { ActionBody, Contributions, RenderBody } from "./contributions.ts";
 import type { ActionResult, UiDocument } from "./tartan-ui.ts";
@@ -273,6 +273,9 @@ export const createClient = (options: ClientOptions) => {
 		/** A commit with its patch against its first parent. */
 		commit: (org: string, repo: string, rev: string, signal?: AbortSignal) =>
 			request<CommitDetail>("GET", codePath(org, repo, `commit/${encodeURIComponent(rev)}`), undefined, signal),
+		/** The revisions of a Jujutsu change the forge has seen pushed, oldest first. */
+		revisions: (org: string, repo: string, changeId: string, signal?: AbortSignal) =>
+			request<Revisions>("GET", codePath(org, repo, `revisions/${encodeURIComponent(changeId)}`), undefined, signal),
 	};
 
 	return {

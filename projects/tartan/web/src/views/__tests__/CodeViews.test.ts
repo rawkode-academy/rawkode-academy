@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 import { setAccount } from "../../lib/account.ts";
 import { sampleOwner } from "../../lib/sandbox.ts";
-import { SAMPLE_COMMITS } from "../../lib/sandbox/code.ts";
+import { SAMPLE_COMMITS, SAMPLE_EARLIER_REVISION } from "../../lib/sandbox/code.ts";
 import { gateway, mountAt, settleUntil } from "../../test-utils.ts";
 
 const [tip, middle] = SAMPLE_COMMITS;
@@ -76,4 +76,37 @@ test("the overview leads with recent changes and the README, and folds the setup
 	expect(wrapper.find("#setup-steps").isVisible()).toBe(false);
 	await wrapper.find("[aria-controls=setup-steps]").trigger("click");
 	expect(wrapper.find("#setup-steps").isVisible()).toBe(true);
+});
+
+test("a change lists its revisions, and compares with an earlier one", async () => {
+	const { calls } = gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt(`/acme/api/-/change/${middle!.sha}`);
+	await settleUntil(() => wrapper.findAll("[data-testid=revision]").length === 2);
+	const rows = wrapper.findAll("[data-testid=revision]");
+	expect(rows[1]!.attributes("aria-current")).toBe("true");
+	expect(wrapper.text()).not.toContain("A newer revision exists");
+	expect(calls).toContain(`GET /-/api/tree/acme/api/-/code/revisions/${middle!.change_id}`);
+
+	const compared = await mountAt(`/acme/api/-/change/${middle!.sha}?since=${SAMPLE_EARLIER_REVISION.sha}`);
+	await settleUntil(() => compared.wrapper.find("[data-testid=interdiff-summary]").exists() && compared.wrapper.findAll("[data-testid=diff-file]").length > 0);
+	expect(compared.wrapper.find("[data-testid=interdiff-summary]").text()).toContain("since revision 1");
+	expect(compared.wrapper.findAll("[data-testid=diff-file]").map((f) => f.attributes("aria-label"))).toEqual(["src/lib.rs"]);
+});
+
+test("an earlier revision points at the latest", async () => {
+	gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt(`/acme/api/-/change/${SAMPLE_EARLIER_REVISION.sha}`);
+	await settleUntil(() => wrapper.text().includes("A newer revision exists"));
+	expect(wrapper.find("[aria-label='Compare with revision 2']").exists()).toBe(false);
+});
+
+test("a plain Git commit asks for no revisions", async () => {
+	const { calls } = gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt(`/acme/api/-/change/${tip!.sha}`);
+	await settleUntil(() => wrapper.findAll("[data-testid=diff-file]").length > 0);
+	expect(calls.some((call) => call.includes("/code/revisions/"))).toBe(false);
+	expect(wrapper.find("[data-testid=revision]").exists()).toBe(false);
 });

@@ -435,6 +435,51 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         "zzzzyyyyxxxxwwwwvvvvuuuuttttssss"
     );
     assert_eq!(page["commits"][1]["change_id"], Value::Null);
+
+    // Rewriting the change and pushing again records a second revision of it; the forge
+    // learns each from the signature walk of the update that brought it.
+    let rewritten = format!(
+        "{headers}\nchange-id zzzzyyyyxxxxwwwwvvvvuuuuttttssss\n\njj: rewritten {message}\n"
+    );
+    std::fs::write(dir.join("jj-commit-2"), &rewritten).expect("write");
+    let jj_rewritten = run(
+        &work,
+        "git",
+        &[
+            "hash-object",
+            "-t",
+            "commit",
+            "-w",
+            dir.join("jj-commit-2").to_str().expect("utf-8"),
+        ],
+    )
+    .await;
+    run(
+        &work,
+        "git",
+        &["update-ref", "refs/heads/jj", &jj_rewritten],
+    )
+    .await;
+    push("+refs/heads/jj:refs/heads/jj").await;
+    let start = Instant::now();
+    let revisions = loop {
+        let (status, body) = code("revisions/zzzzyyyyxxxxwwwwvvvvuuuuttttssss".to_owned()).await;
+        assert_eq!(status, 200, "{body}");
+        let body = json(&body);
+        let shas: Vec<String> = body["revisions"]
+            .as_array()
+            .expect("revisions")
+            .iter()
+            .map(|r| r["sha"].as_str().expect("sha").to_owned())
+            .collect();
+        if shas.len() == 2 || start.elapsed() > Duration::from_secs(60) {
+            break shas;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    assert_eq!(revisions, vec![jj_commit.clone(), jj_rewritten.clone()]);
+    let (status, _) = code("revisions/abc".to_owned()).await;
+    assert_eq!(status, 404);
     push(":refs/heads/jj").await;
 
     // Clone from a second walgit host with an empty cache: the bucket is the repository.

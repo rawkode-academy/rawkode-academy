@@ -48,6 +48,7 @@ pub use crate::actors::installations::{InstallationInfo, InstallationQuery, List
 #[cfg(feature = "legacy-org-seed")]
 pub use crate::actors::legacy::LegacySeed;
 pub use crate::actors::repo::{RecordRefEvents, Repo, RepoStatus, RepoStatusQuery};
+pub use crate::actors::revisions::{ChangeRevisions, Revision, is_change_id};
 pub use crate::actors::signing::{
     BranchSignatures, ConfigStatus, ConfigStatusQuery, ProofReferenced, RecheckOutcome,
     RecheckSignature, RefSignatures, SignatureQuery, SignatureView, Verify, VerifySchedules,

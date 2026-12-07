@@ -8,6 +8,7 @@ pub(crate) mod installations;
 #[cfg(feature = "legacy-org-seed")]
 pub(crate) mod legacy;
 pub(crate) mod repo;
+pub(crate) mod revisions;
 pub(crate) mod signing;
 pub(crate) mod subscriber;
 

@@ -4,8 +4,7 @@
  * gateway serves `…/code/…` from the Git host's browsing API.
  */
 
-import { createTwoFilesPatch } from "diff";
-import type { Blob, Commit, CommitDetail, CommitPage, RefHead, Resolved, TreeEntry, TreeListing } from "../code.ts";
+import { filePatch, type Blob, type Commit, type CommitDetail, type CommitPage, type RefHead, type Resolved, type Revisions, type TreeEntry, type TreeListing } from "../code.ts";
 
 type Files = Record<string, string>;
 
@@ -131,6 +130,20 @@ const second = make(
 	"kmnwpxrsvtlyzoqukmnwpxrsvtlyzoqu",
 	{ ...first.files, "src/main.rs": MAIN_2, "src/lib.rs": LIB_2 },
 );
+/** The first revision of `second`'s change, rewritten before it landed: on no branch. */
+const secondEarlier = make(
+	"second-earlier",
+	first.commit.sha,
+	2.5,
+	"List the routes",
+	"",
+	second.commit.change_id ?? null,
+	{
+		...first.files,
+		"src/main.rs": MAIN_2,
+		"src/lib.rs": LIB_2.replace(', "POST /orgs"', "").replace("len(), 3", "len(), 2"),
+	},
+);
 const third = make("third", second.commit.sha, 0, "Document the layout", "", null, {
 	...second.files,
 	"README.md": README_2,
@@ -139,6 +152,8 @@ const third = make("third", second.commit.sha, 0, "Document the layout", "", nul
 
 /** Newest first. */
 const COMMITS: SampleCommit[] = [third, second, first];
+/** Every commit the sandbox knows, including revisions on no branch. */
+const ALL: SampleCommit[] = [...COMMITS, secondEarlier];
 const BRANCHES: RefHead[] = [
 	{ name: "feature/routes", sha: second.commit.sha },
 	{ name: "main", sha: third.commit.sha },
@@ -150,7 +165,7 @@ export class CodeMissing extends Error {}
 const bySha = (rev: string): SampleCommit => {
 	const named = [...BRANCHES, ...TAGS].find((r) => r.name === rev);
 	const full = named?.sha ?? rev;
-	const found = COMMITS.find((c) => c.commit.sha === full || (rev.length >= 7 && c.commit.sha.startsWith(rev)));
+	const found = ALL.find((c) => c.commit.sha === full || (rev.length >= 7 && c.commit.sha.startsWith(rev)));
 	if (!found) throw new CodeMissing(`unknown revision ${rev}`);
 	return found;
 };
@@ -200,18 +215,8 @@ const patchOf = (c: SampleCommit): CommitDetail => {
 		const before = parent[path];
 		const after = c.files[path];
 		if (before === after) continue;
-		const body = createTwoFilesPatch(
-			before === undefined ? "/dev/null" : `a/${path}`,
-			after === undefined ? "/dev/null" : `b/${path}`,
-			before ?? "",
-			after ?? "",
-			"",
-			"",
-		).split("\n").slice(1).join("\n");
-		let header = `diff --git a/${path} b/${path}\n`;
-		if (before === undefined) header += "new file mode 100644\n";
-		if (after === undefined) header += "deleted file mode 100644\n";
-		patch += header + body.replace(/\t$/gm, "");
+		const body = filePatch(path, before, after);
+		patch += body;
 		const lines = body.split("\n");
 		stats.push({
 			path,
@@ -289,6 +294,13 @@ export const answerCode = (rest: string[], query: URLSearchParams): unknown => {
 		}
 		case "commit":
 			return patchOf(bySha(tail[0] ?? ""));
+		case "revisions": {
+			const change = tail[0] ?? "";
+			const revisions = ALL.filter((c) => c.commit.change_id === change)
+				.sort((a, b) => Date.parse(a.commit.commit_date) - Date.parse(b.commit.commit_date))
+				.map((c, i) => ({ sha: c.commit.sha, seq: i + 1, ref_name: "refs/heads/feature/routes", seen_at: Date.parse(c.commit.commit_date) }));
+			return { change_id: change, revisions } satisfies Revisions;
+		}
 		default:
 			throw new CodeMissing(`code/${rest.join("/")}`);
 	}
@@ -296,3 +308,6 @@ export const answerCode = (rest: string[], query: URLSearchParams): unknown => {
 
 /** The sample commits' ids, newest first, for tests. */
 export const SAMPLE_COMMITS = COMMITS.map((c) => c.commit);
+
+/** The earlier revision of the second sample commit's change, for tests. */
+export const SAMPLE_EARLIER_REVISION = secondEarlier.commit;
