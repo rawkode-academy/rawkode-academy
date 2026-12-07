@@ -224,7 +224,7 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun messageOf(e: Exception): String = when (e) {
-        is DernException.Failed -> e.message.removePrefix("message=")
+        is DernException.Failed -> e.reason
         else -> e.message ?: e.toString()
     }
 }
