@@ -1,0 +1,130 @@
+{
+  description = "Dern: a post-quantum, end-to-end encrypted secrets manager on atproto spaces";
+
+  # The channel tarball locks to an immutable release URL, like `github:`.
+  inputs.nixpkgs.url = "https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz";
+
+  outputs =
+    { self, nixpkgs }:
+    let
+      inherit (nixpkgs) lib;
+
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+        "x86_64-darwin"
+        "aarch64-darwin"
+      ];
+      forAllSystems = f: lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+
+      workspaceToml = lib.importTOML ./Cargo.toml;
+      cliToml = lib.importTOML ./crates/dern-cli/Cargo.toml;
+
+      # cuengine's build script compiles CUE's Go evaluator with `go build`,
+      # which needs the network. Nix builds are sandboxed, so the Go bridge is
+      # built here as its own derivation and handed to the build script
+      # through CUE_BRIDGE_PATH. The crate is the one Cargo.lock pins, so a
+      # cuengine bump only needs `cueBridgeVendorHash` updating: set it to
+      # lib.fakeHash, run `nix build .#cue-bridge` and copy the hash Nix
+      # reports.
+      cuengine = lib.findFirst (
+        p: p.name == "cuengine"
+      ) (throw "cuengine is not in Cargo.lock") (lib.importTOML ./Cargo.lock).package;
+      cueBridgeVendorHash = "sha256-UD/YJvkzTVVI2gx8LsY8DSKaNIYcDsx+RrtzgryUec8=";
+
+      packagesFor =
+        pkgs:
+        let
+          cueBridge = pkgs.buildGoModule {
+            pname = "cue-bridge";
+            inherit (cuengine) version;
+            src = pkgs.fetchurl {
+              name = "cuengine-${cuengine.version}.tar.gz";
+              url = "https://static.crates.io/crates/cuengine/cuengine-${cuengine.version}.crate";
+              sha256 = cuengine.checksum;
+            };
+            vendorHash = cueBridgeVendorHash;
+            env.CGO_ENABLED = "1";
+            buildPhase = ''
+              runHook preBuild
+              go build -buildmode=c-archive -o libcue_bridge.a bridge.go
+              runHook postBuild
+            '';
+            doCheck = false;
+            installPhase = ''
+              runHook preInstall
+              install -Dm644 -t $out/release libcue_bridge.a libcue_bridge.h
+              runHook postInstall
+            '';
+          };
+
+          dern = pkgs.rustPlatform.buildRustPackage {
+            pname = cliToml.package.name;
+            inherit (workspaceToml.workspace.package) version;
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [
+                ./Cargo.toml
+                ./Cargo.lock
+                ./crates
+              ];
+            };
+            cargoLock.lockFile = ./Cargo.lock;
+            cargoBuildFlags = [
+              "--package"
+              cliToml.package.name
+            ];
+
+            # The build script skips a prebuilt bridge that looks older than
+            # its Go sources, and store paths all carry the epoch as their
+            # mtime, so hand it a freshly touched copy.
+            preBuild = ''
+              export CUE_BRIDGE_PATH=$TMPDIR/cue-bridge
+              install -Dm644 -t $CUE_BRIDGE_PATH/release ${cueBridge}/release/*
+              touch $CUE_BRIDGE_PATH/release/*
+            '';
+
+            # CI runs the full suite with `cargo test --workspace`; the package
+            # build only proves the binary compiles and links.
+            doCheck = false;
+
+            meta = {
+              description = "Post-quantum, end-to-end encrypted secrets manager on atproto spaces";
+              homepage = "https://github.com/rawkode/dern";
+              license = lib.licenses.agpl3Plus;
+              mainProgram = "dern";
+            };
+          };
+        in
+        {
+          inherit dern;
+          cue-bridge = cueBridge;
+          default = dern;
+        };
+    in
+    {
+      packages = forAllSystems packagesFor;
+
+      checks = forAllSystems (pkgs: {
+        inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) dern;
+      });
+
+      devShells = forAllSystems (pkgs: {
+        default = pkgs.mkShell {
+          inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.dern ];
+          packages = with pkgs; [
+            cargo
+            clippy
+            rustc
+            rustfmt
+            rust-analyzer
+            go
+            jq
+            nodejs_24
+          ];
+        };
+      });
+
+      formatter = forAllSystems (pkgs: pkgs.nixfmt);
+    };
+}

@@ -260,8 +260,11 @@ the schemas can't be published for DNS lexicon resolution.
 
 ## Using the CLI
 
+Build with Cargo (needs Rust and Go, because `cuengine` compiles CUE's Go
+evaluator), or with Nix, which brings both:
+
 ```sh
-cargo build --release
+cargo build --release          # or: nix build (binary in ./result/bin/dern)
 export DERN_PDS=https://bsky.social DERN_HANDLE=you.bsky.social DERN_APP_PASSWORD=...
 
 dern init --device-name laptop --dir ~/dern   # new accounts only: shows your recovery kit,

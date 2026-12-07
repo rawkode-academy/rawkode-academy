@@ -34,7 +34,14 @@ is sans-IO and the other crates are adapters for its ports.
 ## Build, test and check
 
 Building needs a Rust toolchain and Go, because `cuengine` compiles CUE's Go
-evaluator.
+evaluator. `nix develop` gives a shell with both, and `nix build` builds the
+`dern` binary.
+
+The flake builds cuengine's Go bridge as its own derivation (`.#cue-bridge`),
+because the Nix sandbox has no network for `go build`. It reads the cuengine
+version from `Cargo.lock`, so when cuengine is bumped, set
+`cueBridgeVendorHash` in `flake.nix` to `lib.fakeHash`, run
+`nix build .#cue-bridge` and copy in the hash Nix reports.
 
 These are what CI runs (`.github/workflows/ci.yml`); run the first three
 before every commit:
