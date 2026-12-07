@@ -107,6 +107,23 @@ proptest! {
         }
     }
 
+    /// Items come from other writers, so deserialising one checks its type
+    /// as strictly as parsing what a user typed.
+    #[test]
+    fn deserialised_item_types_are_definitions_or_reserved(s in "#?[ -~]{0,24}|dern\\.[a-z]{0,8}|.*") {
+        let json = serde_json::to_string(&s).unwrap();
+        match serde_json::from_str::<ItemType>(&json) {
+            Ok(t) => {
+                prop_assert_eq!(t.as_str(), s.as_str());
+                prop_assert!(
+                    matches!(t.as_str(), ItemType::CONFIG | ItemType::LINK)
+                        || ItemType::parse(&s).is_ok()
+                );
+            }
+            Err(_) => prop_assert!(ItemType::parse(&s).is_err()),
+        }
+    }
+
     /// No module path can escape the evaluation sandbox.
     #[test]
     fn module_paths_stay_inside_the_sandbox(s in "[a-zA-Z0-9_./\\\\:-]{0,40}") {

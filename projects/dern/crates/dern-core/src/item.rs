@@ -15,9 +15,22 @@ const PAD_BUCKETS: [usize; 5] = [256, 1024, 4096, 16_384, 65_536];
 
 /// An item's type: the name of a CUE definition in the vault's config, such
 /// as `#Passport`, or one of Dern's reserved internal types.
+///
+/// Every way of making one checks it, deserialising included, because items
+/// come from other writers and the type is used to build CUE source.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(try_from = "String", into = "String")]
 pub struct ItemType(String);
+
+/// Whether `s` is a CUE identifier that is safe to use as a definition name:
+/// an ASCII letter or `_`, then ASCII letters, digits or `_`.
+fn is_identifier(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
 
 impl ItemType {
     /// The vault's CUE config module (hidden from listings).
@@ -33,12 +46,7 @@ impl ItemType {
         let name = s
             .strip_prefix('#')
             .ok_or_else(|| Error::malformed("item type", "must look like #Name"))?;
-        let mut chars = name.chars();
-        let valid = chars
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if valid {
+        if is_identifier(name) {
             Ok(Self(s.to_owned()))
         } else {
             Err(Error::malformed(
@@ -48,10 +56,30 @@ impl ItemType {
         }
     }
 
-    /// An internal type.
+    /// An internal type: [`Self::CONFIG`] or [`Self::LINK`].
+    ///
+    /// # Panics
+    ///
+    /// If `name` is not one of those, which is a bug in the caller.
     #[must_use]
     pub fn internal(name: &'static str) -> Self {
+        assert!(
+            Self::is_reserved(name),
+            "{name:?} is not a reserved internal type"
+        );
         Self(name.to_owned())
+    }
+
+    fn is_reserved(s: &str) -> bool {
+        matches!(s, Self::CONFIG | Self::LINK)
+    }
+
+    /// The CUE definition this type names, without its `#`, checked again
+    /// here so that callers building CUE source never splice raw text.
+    /// `None` for internal types.
+    #[must_use]
+    pub fn definition(&self) -> Option<&str> {
+        self.0.strip_prefix('#').filter(|name| is_identifier(name))
     }
 
     /// The type as written.
@@ -64,6 +92,26 @@ impl ItemType {
     #[must_use]
     pub fn is_internal(&self) -> bool {
         self.0.starts_with("dern.")
+    }
+}
+
+impl TryFrom<String> for ItemType {
+    type Error = Error;
+
+    /// Accepts a CUE definition name or a reserved internal type, and
+    /// nothing else.
+    fn try_from(s: String) -> Result<Self> {
+        if Self::is_reserved(&s) {
+            Ok(Self(s))
+        } else {
+            Self::parse(&s)
+        }
+    }
+}
+
+impl From<ItemType> for String {
+    fn from(t: ItemType) -> Self {
+        t.0
     }
 }
 
@@ -167,6 +215,17 @@ pub fn seal(
     signer: &dyn Signer,
     plaintext: &ItemPlaintext,
 ) -> Result<ItemRecord> {
+    let json = serde_json::to_vec(plaintext).map_err(|e| Error::malformed("item", e))?;
+    seal_json(args, signer, &json)
+}
+
+/// Encrypts and signs already-serialised plaintext. Tests use it to forge
+/// items that [`ItemPlaintext`] cannot represent.
+pub(crate) fn seal_json(
+    args: &SealItem<'_>,
+    signer: &dyn Signer,
+    json: &[u8],
+) -> Result<ItemRecord> {
     if args.version == 0 || (args.version == 1) != args.prev.is_none() {
         return Err(Error::Protocol(
             "version 1 has no prev; later versions must".into(),
@@ -184,9 +243,8 @@ pub fn seal(
         author: args.author.clone(),
         sig: Bytes::default(),
     };
-    let json = serde_json::to_vec(plaintext).map_err(|e| Error::malformed("item", e))?;
     let key = item_key(args.key, &rec.vault, &rec.item_id, rec.epoch, rec.version);
-    let (nonce, ct) = key.seal(&rec.aad(), &pad(&json)?);
+    let (nonce, ct) = key.seal(&rec.aad(), &pad(json)?);
     rec.nonce = nonce;
     rec.ct = ct;
     rec.sig = signer.sign(rec.transcript().as_bytes());
@@ -252,5 +310,47 @@ mod tests {
         bumped.version = 2;
         assert!(verify(&bumped, &device.public().sign).is_err());
         assert!(open(&bumped, &key).is_err());
+    }
+
+    fn kind_of(s: &str) -> Result<ItemType> {
+        let json = serde_json::to_string(s).unwrap();
+        serde_json::from_str(&json).map_err(|e| Error::malformed("item type", e))
+    }
+
+    #[test]
+    fn deserialising_checks_the_type() {
+        assert_eq!(kind_of("#Login").unwrap().as_str(), "#Login");
+        assert_eq!(kind_of("dern.config").unwrap().as_str(), ItemType::CONFIG);
+        assert_eq!(kind_of("dern.link").unwrap().as_str(), ItemType::LINK);
+        for bad in [
+            "",
+            "#",
+            "Login",
+            "#1Login",
+            "dern.other",
+            "#Env} & {}\nenv: GIT_CONFIG_COUNT: \"1\"\nx: #Env & {",
+            "#Login ",
+            "#L\u{f6}gin",
+        ] {
+            assert!(kind_of(bad).is_err(), "{bad:?} was accepted");
+        }
+        let mut json = serde_json::to_value(plaintext()).unwrap();
+        json["kind"] = serde_json::json!("#Env} & {}\nenv: X: \"1\"\nz: {");
+        assert!(serde_json::from_value::<ItemPlaintext>(json).is_err());
+    }
+
+    #[test]
+    fn definitions_are_identifiers() {
+        assert_eq!(
+            ItemType::parse("#Login").unwrap().definition(),
+            Some("Login")
+        );
+        assert_eq!(ItemType::internal(ItemType::LINK).definition(), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "not a reserved internal type")]
+    fn only_reserved_names_are_internal() {
+        let _ = ItemType::internal("dern.other");
     }
 }
