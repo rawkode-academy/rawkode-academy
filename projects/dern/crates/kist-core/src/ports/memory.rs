@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 
 use super::{
-    Directory, Publisher, RepoSnapshot, SpacePolicy, TrustStore, VaultSnapshot, VaultTransport,
+    Directory, ItemMark, Publisher, RepoSnapshot, SpacePolicy, TrustStore, VaultSnapshot,
+    VaultTransport,
 };
 use crate::cert::AccountRecords;
 use crate::crypto::VerifyingKey;
@@ -22,6 +23,7 @@ struct Space {
     policy: Option<SpacePolicy>,
     members: BTreeMap<String, Role>,
     repos: BTreeMap<String, BTreeMap<(String, String), serde_json::Value>>,
+    removed: std::collections::BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -30,6 +32,7 @@ struct World {
     public: BTreeMap<String, AccountRecords>,
     spaces: BTreeMap<VaultRef, Space>,
     next_skey: u64,
+    leaky: bool,
 }
 
 /// A shared in-memory network of accounts and spaces.
@@ -59,6 +62,13 @@ impl MemoryNetwork {
         }
     }
 
+    /// Makes every host ignore access control and serve every repo, removed
+    /// members' included, as a compromised PDS might. Only cryptography then
+    /// protects the vault.
+    pub fn set_leaky(&self, leaky: bool) {
+        self.world.lock().expect("lock").leaky = leaky;
+    }
+
     /// Mutates a record in place, as a malicious PDS might.
     pub fn tamper(
         &self,
@@ -70,6 +80,12 @@ impl MemoryNetwork {
         if let Some(r) = w.spaces.get_mut(vault).and_then(|s| s.repos.get_mut(repo)) {
             f(r);
         }
+    }
+
+    /// Mutates an account's published records, as a malicious PDS might.
+    pub fn tamper_account(&self, did: &str, f: impl FnOnce(&mut AccountRecords)) {
+        let mut w = self.world.lock().expect("lock");
+        f(w.public.entry(did.into()).or_default());
     }
 }
 
@@ -86,8 +102,8 @@ impl MemoryClient {
     }
 }
 
-fn can_read(space: &Space, vault: &VaultRef, did: &str) -> bool {
-    vault.authority() == did || space.members.contains_key(did)
+fn can_read(space: &Space, vault: &VaultRef, did: &str, leaky: bool) -> bool {
+    leaky || vault.authority() == did || space.members.contains_key(did)
 }
 
 #[async_trait]
@@ -180,9 +196,10 @@ impl VaultTransport for MemoryClient {
             if vault.authority() != self.did || space.policy != Some(SpacePolicy::Members) {
                 return Err(Error::NotAuthorized("putMembers".into()));
             }
-            space
-                .members
-                .extend(members.iter().map(|(d, r)| (d.clone(), *r)));
+            for (d, r) in members {
+                space.removed.remove(d);
+                space.members.insert(d.clone(), *r);
+            }
             Ok(())
         })
     }
@@ -198,7 +215,7 @@ impl VaultTransport for MemoryClient {
             }
             for did in dids {
                 space.members.remove(did);
-                space.repos.remove(did);
+                space.removed.insert(did.clone());
             }
             Ok(())
         })
@@ -210,7 +227,8 @@ impl VaultTransport for MemoryClient {
                 .spaces
                 .get_mut(vault)
                 .ok_or_else(|| Error::NotFound(vault.to_string()))?;
-            let may_write = vault.authority() == self.did
+            let may_write = w.leaky
+                || vault.authority() == self.did
                 || space.members.get(&self.did).is_some_and(|r| r.can_write());
             if !may_write {
                 return Err(Error::NotAuthorized(format!(
@@ -232,15 +250,17 @@ impl VaultTransport for MemoryClient {
                 .spaces
                 .get(vault)
                 .ok_or_else(|| Error::NotFound(vault.to_string()))?;
-            if !can_read(space, vault, &self.did) {
+            if !can_read(space, vault, &self.did, w.leaky) {
                 return Err(Error::NotAuthorized(format!(
                     "{} may not read {vault}",
                     self.did
                 )));
             }
+            let leaky = w.leaky;
             let repos = space
                 .repos
                 .iter()
+                .filter(|(did, _)| leaky || !space.removed.contains(*did))
                 .map(|(did, recs)| RepoSnapshot {
                     did: did.clone(),
                     records: recs
@@ -264,8 +284,9 @@ impl VaultTransport for MemoryClient {
 #[derive(Default)]
 struct TrustState {
     pins: BTreeMap<String, VerifyingKey>,
-    items: BTreeMap<VaultRef, BTreeMap<String, (u64, [u8; 32])>>,
-    metas: BTreeMap<VaultRef, u64>,
+    items: BTreeMap<VaultRef, BTreeMap<String, ItemMark>>,
+    metas: BTreeMap<VaultRef, (u64, [u8; 32])>,
+    revoked: BTreeMap<String, std::collections::BTreeSet<crate::keys::DeviceId>>,
     cache: BTreeMap<VaultRef, VaultSnapshot>,
     known: std::collections::BTreeSet<VaultRef>,
 }
@@ -291,7 +312,7 @@ impl TrustStore for MemoryTrust {
         Ok(())
     }
 
-    async fn item_high_water(&self, vault: &VaultRef) -> Result<BTreeMap<String, (u64, [u8; 32])>> {
+    async fn item_high_water(&self, vault: &VaultRef) -> Result<BTreeMap<String, ItemMark>> {
         Ok(self
             .state
             .lock()
@@ -305,7 +326,7 @@ impl TrustStore for MemoryTrust {
     async fn set_item_high_water(
         &self,
         vault: &VaultRef,
-        marks: &BTreeMap<String, (u64, [u8; 32])>,
+        marks: &BTreeMap<String, ItemMark>,
     ) -> Result<()> {
         self.state
             .lock()
@@ -315,16 +336,45 @@ impl TrustStore for MemoryTrust {
         Ok(())
     }
 
-    async fn meta_high_water(&self, vault: &VaultRef) -> Result<Option<u64>> {
+    async fn meta_high_water(&self, vault: &VaultRef) -> Result<Option<(u64, [u8; 32])>> {
         Ok(self.state.lock().expect("lock").metas.get(vault).copied())
     }
 
-    async fn set_meta_high_water(&self, vault: &VaultRef, seq: u64) -> Result<()> {
+    async fn set_meta_high_water(&self, vault: &VaultRef, head: (u64, [u8; 32])) -> Result<()> {
         self.state
             .lock()
             .expect("lock")
             .metas
-            .insert(vault.clone(), seq);
+            .insert(vault.clone(), head);
+        Ok(())
+    }
+
+    async fn revocations(
+        &self,
+        did: &str,
+    ) -> Result<std::collections::BTreeSet<crate::keys::DeviceId>> {
+        Ok(self
+            .state
+            .lock()
+            .expect("lock")
+            .revoked
+            .get(did)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn remember_revocations(
+        &self,
+        did: &str,
+        devices: &std::collections::BTreeSet<crate::keys::DeviceId>,
+    ) -> Result<()> {
+        self.state
+            .lock()
+            .expect("lock")
+            .revoked
+            .entry(did.into())
+            .or_default()
+            .extend(devices.iter().cloned());
         Ok(())
     }
 

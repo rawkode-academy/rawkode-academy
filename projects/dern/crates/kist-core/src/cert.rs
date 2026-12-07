@@ -98,18 +98,24 @@ pub struct VerifiedAccount {
     pub account_key: KemPublicKey,
     /// Devices that are certified and not revoked.
     pub devices: BTreeMap<DeviceId, VerifiedDevice>,
-    /// Devices with a valid revocation.
+    /// Devices with a valid revocation, published or remembered.
     pub revoked: BTreeSet<DeviceId>,
+    /// Certificates of revoked devices, to recognise records they wrote
+    /// before revocation.
+    pub revoked_devices: BTreeMap<DeviceId, VerifiedDevice>,
 }
 
 impl VerifiedAccount {
     /// Verifies every record against the root key. Records with bad
     /// signatures are dropped, not trusted. `pinned` is the root key seen
-    /// before, if any; a different key is refused.
+    /// before, if any; a different key is refused. `remembered` are
+    /// revocations seen before, which stay in force even if the PDS hides
+    /// them.
     pub fn verify(
         did: &str,
         records: &AccountRecords,
         pinned: Option<&VerifyingKey>,
+        remembered: &BTreeSet<DeviceId>,
     ) -> Result<Self> {
         let root_rec = records
             .root
@@ -126,22 +132,27 @@ impl VerifiedAccount {
         )?;
         let account_key = KemPublicKey::from_bytes(&root_rec.account_key)?;
 
-        let revoked: BTreeSet<DeviceId> = records
-            .revocations
-            .iter()
-            .filter(|r| {
-                root.verify("revocation", r.transcript(did).as_bytes(), &r.sig)
-                    .is_ok()
-            })
-            .map(|r| r.device_id.clone())
-            .collect();
+        let mut revoked: BTreeSet<DeviceId> = remembered.clone();
+        revoked.extend(
+            records
+                .revocations
+                .iter()
+                .filter(|r| {
+                    root.verify("revocation", r.transcript(did).as_bytes(), &r.sig)
+                        .is_ok()
+                })
+                .map(|r| r.device_id.clone()),
+        );
 
         let mut devices = BTreeMap::new();
+        let mut revoked_devices = BTreeMap::new();
         for rec in &records.devices {
             let Ok(device) = verify_device(did, &root, rec) else {
                 continue;
             };
-            if !revoked.contains(&device.public.id) {
+            if revoked.contains(&device.public.id) {
+                revoked_devices.insert(device.public.id.clone(), device);
+            } else {
                 devices.insert(device.public.id.clone(), device);
             }
         }
@@ -151,7 +162,17 @@ impl VerifiedAccount {
             account_key,
             devices,
             revoked,
+            revoked_devices,
         })
+    }
+
+    /// Returns a certified device, revoked or not. Only for recognising
+    /// records that were already accepted before the revocation.
+    #[must_use]
+    pub fn any_device(&self, id: &DeviceId) -> Option<&VerifiedDevice> {
+        self.devices
+            .get(id)
+            .or_else(|| self.revoked_devices.get(id))
     }
 
     /// Returns a certified, unrevoked device.
@@ -223,7 +244,7 @@ mod tests {
             ],
             revocations: vec![revoke_device("did:x", account.root(), &phone.id(), 2)],
         };
-        let verified = VerifiedAccount::verify("did:x", &records, None).unwrap();
+        let verified = VerifiedAccount::verify("did:x", &records, None, &BTreeSet::new()).unwrap();
         assert!(verified.device(&laptop.id()).is_ok());
         assert!(matches!(
             verified.device(&phone.id()),
@@ -248,7 +269,7 @@ mod tests {
             )],
             revocations: vec![],
         };
-        let verified = VerifiedAccount::verify("did:x", &records, None).unwrap();
+        let verified = VerifiedAccount::verify("did:x", &records, None, &BTreeSet::new()).unwrap();
         assert!(
             verified.devices.is_empty(),
             "forged certificate must be dropped"
@@ -257,7 +278,7 @@ mod tests {
         let pinned = account.root().verifying_key();
         records.root = Some(sign_root("did:x", &attacker, 2));
         assert!(matches!(
-            VerifiedAccount::verify("did:x", &records, Some(&pinned)),
+            VerifiedAccount::verify("did:x", &records, Some(&pinned), &BTreeSet::new()),
             Err(Error::RootKeyChanged { .. })
         ));
     }

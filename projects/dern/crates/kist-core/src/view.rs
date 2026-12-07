@@ -1,29 +1,37 @@
 //! Turns an untrusted vault snapshot into a verified, decrypted view.
 //!
 //! This is the heart of Kist's "trust nothing from the network" model. Given
-//! every record from every writer's repo, the verified accounts of everyone
-//! involved and this device's high-water marks, it:
+//! every record from every writer's repo, the verified accounts of those
+//! writers and this device's high-water marks, it:
 //!
-//! 1. verifies the membership log ([`MembershipLog`]);
-//! 2. finds and opens this device's envelopes, accepting only those wrapped
-//!    by a member's certified device (and by an owner if wrapped for someone
-//!    else);
-//! 3. picks the latest valid version of each item: signed by a certified,
-//!    unrevoked device of a member who could write during that epoch, stored
-//!    in that member's own repo, and encrypted under the current epoch;
-//! 4. refuses any item older than one this device has already seen.
+//! 1. verifies the membership log ([`MembershipLog`]), dropping invalid
+//!    entries and refusing forks and rollbacks of the head it saw before;
+//! 2. verifies every envelope: wrapped by an active, certified device of a
+//!    member (an owner, if wrapped for someone else), stored in the wrapper's
+//!    own repo; and opens this device's;
+//! 3. verifies each item's version chain: every version is signed by a
+//!    certified device of a member who could write during its epoch, stored in
+//!    that member's repo, numbered one past its predecessor and pointing at
+//!    its digest;
+//! 4. picks the newest version encrypted under the current epoch, written by
+//!    an active device (or by a since-revoked one, if this device already
+//!    accepted exactly that version); config items only from owners;
+//! 5. refuses any item older than one this device has already accepted.
 
 use std::collections::BTreeMap;
 
-use crate::cert::VerifiedAccount;
-use crate::item::{self, ItemPlaintext};
+use crate::cert::{VerifiedAccount, VerifiedDevice};
+use crate::item::{self, ItemPlaintext, ItemType};
 use crate::keys::LocalIdentity;
 use crate::membership::{MembershipLog, Role};
 use crate::nsid;
-use crate::ports::VaultSnapshot;
+use crate::ports::{ItemMark, VaultSnapshot};
 use crate::records::{EnvelopeRecord, ItemRecord, MetaRecord};
 use crate::vault::{self, VaultKey, VaultRef};
 use crate::{Error, Result};
+
+/// Item versions above this are refused, so a version can never overflow.
+pub const MAX_VERSION: u64 = 1 << 48;
 
 /// One live item.
 #[derive(Debug, Clone)]
@@ -47,8 +55,8 @@ pub struct VaultView {
     pub keys: BTreeMap<u64, VaultKey>,
     /// Latest version of every item, deleted ones included, by item id.
     pub latest: BTreeMap<String, ViewItem>,
-    /// Envelopes already present, as `(epoch, recipient did, recipient device)`.
-    pub envelopes: Vec<(u64, String, Option<String>)>,
+    /// Verified envelopes, as `(epoch, recipient did, recipient device)`.
+    pub envelopes: Vec<EnvelopeEntry>,
     /// Problems that were skipped rather than fatal.
     pub warnings: Vec<String>,
 }
@@ -71,12 +79,12 @@ impl VaultView {
         })
     }
 
-    /// Live (not deleted) items by name.
+    /// Live (not deleted) items by name, the config excluded.
     #[must_use]
     pub fn items(&self) -> BTreeMap<&str, &ViewItem> {
         self.latest
             .values()
-            .filter(|i| !i.plaintext.deleted)
+            .filter(|i| !i.plaintext.deleted && i.plaintext.kind.as_str() != ItemType::CONFIG)
             .map(|i| (i.plaintext.name.as_str(), i))
             .collect()
     }
@@ -89,16 +97,25 @@ impl VaultView {
             .ok_or_else(|| Error::NotFound(format!("item {name}")))
     }
 
-    /// High-water marks to persist after accepting this view.
+    /// High-water marks to persist after accepting this view: `previous`,
+    /// raised by every item seen now.
     #[must_use]
-    pub fn high_water(&self) -> BTreeMap<String, (u64, [u8; 32])> {
-        self.latest
-            .iter()
-            .map(|(id, i)| (id.clone(), (i.record.version, i.record.digest())))
-            .collect()
+    pub fn high_water(&self, previous: &BTreeMap<String, ItemMark>) -> BTreeMap<String, ItemMark> {
+        let mut marks = previous.clone();
+        marks.extend(self.latest.iter().map(|(id, i)| {
+            (
+                id.clone(),
+                ItemMark {
+                    version: i.record.version,
+                    epoch: i.record.epoch,
+                    digest: i.record.digest(),
+                },
+            )
+        }));
+        marks
     }
 
-    /// Whether an envelope already exists for a recipient in an epoch.
+    /// Whether a verified envelope exists for a recipient in an epoch.
     #[must_use]
     pub fn has_envelope(&self, epoch: u64, did: &str, device: Option<&str>) -> bool {
         self.envelopes
@@ -107,21 +124,24 @@ impl VaultView {
     }
 }
 
+/// A verified envelope: `(epoch, recipient did, recipient device)`.
+pub type EnvelopeEntry = (u64, String, Option<String>);
+
 /// Everything [`build`] needs besides the snapshot.
 #[derive(Debug)]
 pub struct ViewContext<'a> {
     /// This device.
     pub me: &'a LocalIdentity,
-    /// Verified accounts of every DID in the snapshot.
+    /// Verified accounts of every repo in the snapshot and the authority.
     pub accounts: &'a BTreeMap<String, VerifiedAccount>,
-    /// Highest item versions this device has seen.
-    pub item_high_water: &'a BTreeMap<String, (u64, [u8; 32])>,
-    /// Highest membership log position this device has seen.
-    pub meta_high_water: Option<u64>,
+    /// Newest item versions this device has accepted.
+    pub item_high_water: &'a BTreeMap<String, ItemMark>,
+    /// Membership log head this device has accepted.
+    pub meta_high_water: Option<(u64, [u8; 32])>,
 }
 
 struct Parsed {
-    metas: Vec<MetaRecord>,
+    metas: Vec<(String, MetaRecord)>,
     envelopes: Vec<(String, EnvelopeRecord)>,
     items: Vec<(String, ItemRecord)>,
     warnings: Vec<String>,
@@ -137,7 +157,9 @@ fn parse(snapshot: &VaultSnapshot) -> Parsed {
     for repo in &snapshot.repos {
         for raw in &repo.records {
             let res = match raw.collection.as_str() {
-                nsid::META => raw.parse::<MetaRecord>().map(|r| p.metas.push(r)),
+                nsid::META => raw
+                    .parse::<MetaRecord>()
+                    .map(|r| p.metas.push((repo.did.clone(), r))),
                 nsid::ENVELOPE => raw
                     .parse::<EnvelopeRecord>()
                     .map(|r| p.envelopes.push((repo.did.clone(), r))),
@@ -155,95 +177,119 @@ fn parse(snapshot: &VaultSnapshot) -> Parsed {
     p
 }
 
-/// Every DID whose account must be verified before [`build`] can run.
+/// The accounts [`build`] needs: every repo in the snapshot, and the space
+/// authority. Members named only inside records are never fetched here, so a
+/// writer cannot make readers contact arbitrary hosts.
 #[must_use]
 pub fn involved_dids(snapshot: &VaultSnapshot) -> Vec<String> {
-    let p = parse(snapshot);
     let mut dids: Vec<String> = snapshot.repos.iter().map(|r| r.did.clone()).collect();
     dids.push(snapshot.vault.authority().to_owned());
-    dids.extend(
-        p.metas
-            .iter()
-            .flat_map(|m| m.members.iter().map(|x| x.did.clone())),
-    );
     dids.sort();
     dids.dedup();
     dids
 }
 
-fn open_keys(
+fn active_device<'a>(
+    accounts: &'a BTreeMap<String, VerifiedAccount>,
+    did: &str,
+    device: &crate::keys::DeviceId,
+) -> Result<&'a VerifiedDevice> {
+    accounts
+        .get(did)
+        .ok_or_else(|| Error::NotFound(format!("account {did}")))?
+        .device(device)
+}
+
+fn verify_envelope(
+    repo: &str,
+    env: &EnvelopeRecord,
+    log: &MembershipLog,
+    ctx: &ViewContext<'_>,
+) -> Result<()> {
+    if env.author.did != repo {
+        return Err(Error::Protocol(
+            "envelope stored outside its author's repo".into(),
+        ));
+    }
+    let role = log
+        .role_during(&env.author.did, env.epoch)
+        .ok_or_else(|| Error::NotAuthorized("envelope author was not a member".into()))?;
+    if env.author.did != env.recipient_did && role != Role::Owner {
+        return Err(Error::NotAuthorized(
+            "only owners wrap keys for others".into(),
+        ));
+    }
+    let author = active_device(ctx.accounts, &env.author.did, &env.author.device)?;
+    vault::verify_envelope(env, &author.public.sign)
+}
+
+fn open_envelopes(
     log: &MembershipLog,
     envelopes: &[(String, EnvelopeRecord)],
     ctx: &ViewContext<'_>,
     warnings: &mut Vec<String>,
-) -> BTreeMap<u64, VaultKey> {
+) -> (BTreeMap<u64, VaultKey>, Vec<EnvelopeEntry>) {
     let me = ctx.me;
     let my_device = me.device.id();
     let mut keys = BTreeMap::new();
+    let mut verified = Vec::new();
     for (repo, env) in envelopes {
+        if let Err(e) = verify_envelope(repo, env, log, ctx) {
+            warnings.push(format!(
+                "envelope from {} for epoch {}: {e}",
+                env.author.did, env.epoch
+            ));
+            continue;
+        }
+        verified.push((
+            env.epoch,
+            env.recipient_did.clone(),
+            env.recipient_device.as_ref().map(|d| d.0.clone()),
+        ));
         if env.recipient_did != me.did || keys.contains_key(&env.epoch) {
             continue;
         }
-        let for_device = env.recipient_device.as_ref() == Some(&my_device);
-        let for_account = env.recipient_device.is_none() && me.account.is_some();
-        if !(for_device || for_account) {
-            continue;
-        }
-        let check = || -> Result<VaultKey> {
-            if &env.author.did != repo {
-                return Err(Error::Protocol(
-                    "envelope stored outside its author's repo".into(),
-                ));
-            }
-            let role = log
-                .role_during(&env.author.did, env.epoch)
-                .ok_or_else(|| Error::NotAuthorized("envelope author was not a member".into()))?;
-            if env.author.did != env.recipient_did && role != Role::Owner {
-                return Err(Error::NotAuthorized(
-                    "only owners wrap keys for others".into(),
-                ));
-            }
-            let author = ctx
-                .accounts
-                .get(&env.author.did)
-                .ok_or_else(|| Error::NotFound(env.author.did.clone()))?
-                .device(&env.author.device)?;
-            vault::verify_envelope(env, &author.public.sign)?;
-            if for_device {
-                vault::open_envelope(env, me.device.opener())
-            } else {
-                vault::open_envelope(env, me.account()?.account())
-            }
+        let opened = if env.recipient_device.as_ref() == Some(&my_device) {
+            Some(vault::open_envelope(env, me.device.opener()))
+        } else if env.recipient_device.is_none() {
+            me.account
+                .as_ref()
+                .map(|a| vault::open_envelope(env, a.account()))
+        } else {
+            None
         };
-        match check() {
-            Ok(k) => {
+        match opened {
+            Some(Ok(k)) => {
                 keys.insert(env.epoch, k);
             }
-            Err(e) => warnings.push(format!(
-                "envelope from {} for epoch {}: {e}",
-                env.author.did, env.epoch
-            )),
+            Some(Err(e)) => warnings.push(format!("envelope for epoch {}: {e}", env.epoch)),
+            None => {}
         }
     }
-    keys
+    (keys, verified)
 }
 
-fn valid_item(
-    repo: &str,
-    rec: &ItemRecord,
+/// An item version whose signature and authorship check out.
+struct Authentic<'a> {
+    repo: &'a str,
+    rec: &'a ItemRecord,
+    digest: [u8; 32],
+    active: bool,
+}
+
+fn authenticate<'a>(
+    repo: &'a str,
+    rec: &'a ItemRecord,
     log: &MembershipLog,
-    keys: &BTreeMap<u64, VaultKey>,
-    ctx: &ViewContext<'_>,
-) -> Result<ItemPlaintext> {
+    accounts: &BTreeMap<String, VerifiedAccount>,
+) -> Result<Authentic<'a>> {
     if rec.author.did != repo {
-        return Err(Error::Protocol(
-            "item stored outside its author's repo".into(),
-        ));
+        return Err(Error::Protocol("stored outside its author's repo".into()));
     }
-    if rec.epoch != log.epoch() {
+    if rec.version == 0 || rec.version > MAX_VERSION {
         return Err(Error::Protocol(format!(
-            "item is from stale epoch {}",
-            rec.epoch
+            "version {} out of range",
+            rec.version
         )));
     }
     if !log
@@ -251,20 +297,102 @@ fn valid_item(
         .is_some_and(Role::can_write)
     {
         return Err(Error::NotAuthorized(format!(
-            "{} may not write items",
-            rec.author.did
+            "{} could not write in epoch {}",
+            rec.author.did, rec.epoch
         )));
     }
-    let author = ctx
-        .accounts
+    let account = accounts
         .get(&rec.author.did)
-        .ok_or_else(|| Error::NotFound(rec.author.did.clone()))?
-        .device(&rec.author.device)?;
-    item::verify(rec, &author.public.sign)?;
-    let key = keys
-        .get(&rec.epoch)
-        .ok_or_else(|| Error::NotAuthorized(format!("no key for epoch {}", rec.epoch)))?;
-    item::open(rec, key)
+        .ok_or_else(|| Error::NotFound(format!("account {}", rec.author.did)))?;
+    let device = account
+        .any_device(&rec.author.device)
+        .ok_or_else(|| Error::NotFound(format!("device {}", rec.author.device)))?;
+    item::verify(rec, &device.public.sign)?;
+    Ok(Authentic {
+        repo,
+        rec,
+        digest: rec.digest(),
+        active: account.devices.contains_key(&rec.author.device),
+    })
+}
+
+/// Picks the live version of one item, or explains why there is none.
+fn resolve_item(
+    versions: &[Authentic<'_>],
+    log: &MembershipLog,
+    keys: &BTreeMap<u64, VaultKey>,
+    mark: Option<&ItemMark>,
+    warnings: &mut Vec<String>,
+) -> Option<ViewItem> {
+    // Chain: v1 has no prev; every later version points at a valid v-1, so
+    // a writer cannot jump an item's version to the limit and freeze it.
+    // Owners may re-base an item whose history is gone (a removed member's
+    // repo is no longer served), as rotation does; and a version this device
+    // accepted before stays acceptable.
+    let mut chained: Vec<&Authentic<'_>> = Vec::new();
+    let mut sorted: Vec<&Authentic<'_>> = versions.iter().collect();
+    sorted.sort_by_key(|a| (a.rec.version, a.digest));
+    for a in sorted {
+        let owner = log.role_during(&a.rec.author.did, a.rec.epoch) == Some(Role::Owner);
+        let seen = mark.is_some_and(|m| m.version == a.rec.version && m.digest == a.digest);
+        let ok = seen
+            || match (a.rec.version, &a.rec.prev) {
+                (1, None) => true,
+                (v, Some(prev)) if v > 1 => {
+                    owner
+                        || chained.iter().any(|p| {
+                            p.rec.version == v - 1 && p.digest.as_slice() == prev.as_slice()
+                        })
+                }
+                _ => false,
+            };
+        if ok {
+            chained.push(a);
+        } else {
+            warnings.push(format!(
+                "item {} v{} from {}: not chained to an earlier version",
+                a.rec.item_id, a.rec.version, a.repo
+            ));
+        }
+    }
+    let mut live: Vec<&&Authentic<'_>> = chained
+        .iter()
+        .filter(|a| a.rec.epoch == log.epoch())
+        .filter(|a| {
+            a.active || mark.is_some_and(|m| m.version == a.rec.version && m.digest == a.digest)
+        })
+        .collect();
+    live.sort_by_key(|a| std::cmp::Reverse((a.rec.version, a.digest)));
+    for a in live {
+        let Some(key) = keys.get(&a.rec.epoch) else {
+            continue;
+        };
+        match item::open(a.rec, key) {
+            Ok(plaintext) => {
+                if plaintext.kind.as_str() == ItemType::CONFIG
+                    && log.role_during(&a.rec.author.did, a.rec.epoch) != Some(Role::Owner)
+                {
+                    warnings.push(format!(
+                        "config from non-owner {} ignored",
+                        a.rec.author.did
+                    ));
+                    continue;
+                }
+                if plaintext.kind.is_internal()
+                    && !matches!(plaintext.kind.as_str(), ItemType::CONFIG | ItemType::LINK)
+                {
+                    warnings.push(format!("item {} has unknown internal type", a.rec.item_id));
+                    continue;
+                }
+                return Some(ViewItem {
+                    record: a.rec.clone(),
+                    plaintext,
+                });
+            }
+            Err(e) => warnings.push(format!("item {} v{}: {e}", a.rec.item_id, a.rec.version)),
+        }
+    }
+    None
 }
 
 /// Builds a verified view of a vault. See the module docs for the rules.
@@ -277,85 +405,64 @@ pub fn build(snapshot: &VaultSnapshot, ctx: &ViewContext<'_>) -> Result<VaultVie
     } = parse(snapshot);
     let vault = snapshot.vault.clone();
 
-    let log = MembershipLog::verify(&vault, metas, ctx.accounts)?;
-    if ctx.meta_high_water.is_some_and(|hw| log.head().seq < hw) {
-        return Err(Error::Rollback(format!("membership log of {vault}")));
-    }
-    let keys = open_keys(&log, &envelopes, ctx, &mut warnings);
-    if !keys.contains_key(&log.epoch()) {
-        return Err(Error::NotAuthorized(format!(
+    let log = MembershipLog::verify(
+        &vault,
+        metas,
+        ctx.accounts,
+        ctx.meta_high_water,
+        &mut warnings,
+    )?;
+    let (keys, envelopes) = open_envelopes(&log, &envelopes, ctx, &mut warnings);
+    let current = keys.get(&log.epoch()).ok_or_else(|| {
+        Error::NotAuthorized(format!(
             "this device has no key for epoch {} of {vault}",
             log.epoch()
-        )));
-    }
-    let name = log.name(&keys[&log.epoch()])?;
+        ))
+    })?;
+    let name = log.name(current)?;
 
-    let mut latest: BTreeMap<String, ViewItem> = BTreeMap::new();
-    for (repo, rec) in items {
-        // Older epochs are history; newer ones belong to a rotation that has
-        // not been activated yet. Neither is live.
-        if rec.epoch != log.epoch() {
-            continue;
-        }
-        match valid_item(&repo, &rec, &log, &keys, ctx) {
-            Ok(plaintext) => {
-                let replace = latest.get(&rec.item_id).is_none_or(|cur| {
-                    (rec.version, rec.digest()) > (cur.record.version, cur.record.digest())
-                });
-                if let Some(cur) = latest.get(&rec.item_id)
-                    && cur.record.version == rec.version
-                    && cur.record.digest() != rec.digest()
-                {
-                    warnings.push(format!(
-                        "item {} has conflicting version {}",
-                        rec.item_id, rec.version
-                    ));
-                }
-                if replace {
-                    latest.insert(
-                        rec.item_id.clone(),
-                        ViewItem {
-                            record: rec,
-                            plaintext,
-                        },
-                    );
-                }
-            }
+    let mut by_item: BTreeMap<&str, Vec<Authentic<'_>>> = BTreeMap::new();
+    for (repo, rec) in &items {
+        match authenticate(repo, rec, &log, ctx.accounts) {
+            Ok(a) => by_item.entry(rec.item_id.as_str()).or_default().push(a),
             Err(e) => warnings.push(format!(
                 "item {} v{} from {repo}: {e}",
                 rec.item_id, rec.version
             )),
         }
     }
-
-    for (id, (version, digest)) in ctx.item_high_water {
-        match latest.get(id) {
-            None => return Err(Error::Rollback(format!("item {id} disappeared"))),
-            Some(cur) if cur.record.version < *version => {
-                return Err(Error::Rollback(format!(
-                    "item {id} went back from v{version} to v{}",
-                    cur.record.version
-                )));
-            }
-            Some(cur) if cur.record.version == *version && cur.record.digest() != *digest => {
-                return Err(Error::Rollback(format!(
-                    "item {id} v{version} was replaced"
-                )));
-            }
-            Some(_) => {}
+    let mut latest = BTreeMap::new();
+    for (id, versions) in &by_item {
+        let mark = ctx.item_high_water.get(*id);
+        if let Some(item) = resolve_item(versions, &log, &keys, mark, &mut warnings) {
+            latest.insert((*id).to_owned(), item);
         }
     }
 
-    let envelopes = envelopes
-        .iter()
-        .map(|(_, e)| {
-            (
-                e.epoch,
-                e.recipient_did.clone(),
-                e.recipient_device.as_ref().map(|d| d.0.clone()),
-            )
-        })
-        .collect();
+    for (id, mark) in ctx.item_high_water {
+        // A missing item is withheld or not yet re-encrypted. Hiding is
+        // always possible for a host, so warn; the mark is kept, so an older
+        // copy reappearing later is still refused.
+        let Some(cur) = latest.get(id) else {
+            warnings.push(format!("item {id} is missing from this copy of the vault"));
+            continue;
+        };
+        let (version, epoch, digest) = (cur.record.version, cur.record.epoch, cur.record.digest());
+        let older = version < mark.version;
+        // At the same version, a different record is acceptable only if it
+        // is a re-encryption into a newer epoch, or the deterministic winner
+        // of a concurrent write (the higher digest).
+        let replaced = version == mark.version
+            && digest != mark.digest
+            && epoch <= mark.epoch
+            && digest < mark.digest;
+        if older || replaced {
+            return Err(Error::Rollback(format!(
+                "item {id} went back from v{} to v{version}",
+                mark.version
+            )));
+        }
+    }
 
     Ok(VaultView {
         vault,

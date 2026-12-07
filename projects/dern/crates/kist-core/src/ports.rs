@@ -3,7 +3,7 @@
 //! Adapter crates implement these; [`crate::engine`] only ever talks to them.
 //! In-memory implementations for tests live in [`memory`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::Result;
 use crate::cert::AccountRecords;
 use crate::crypto::VerifyingKey;
+use crate::keys::DeviceId;
 use crate::membership::Role;
 use crate::records::{DeviceRecord, RawRecord, RevocationRecord, RootRecord};
 use crate::vault::VaultRef;
@@ -101,6 +102,17 @@ pub trait VaultTransport: Send + Sync {
     async fn snapshot(&self, vault: &VaultRef) -> Result<VaultSnapshot>;
 }
 
+/// The newest version of an item this device has accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemMark {
+    /// Version number.
+    pub version: u64,
+    /// Epoch it was encrypted under.
+    pub epoch: u64,
+    /// Record digest.
+    pub digest: [u8; 32],
+}
+
 /// Local, encrypted-at-rest state that protects against a lying network.
 #[async_trait]
 pub trait TrustStore: Send + Sync {
@@ -108,18 +120,23 @@ pub trait TrustStore: Send + Sync {
     async fn pinned_root(&self, did: &str) -> Result<Option<VerifyingKey>>;
     /// Pins an account's root key on first use.
     async fn pin_root(&self, did: &str, key: &VerifyingKey) -> Result<()>;
-    /// Highest version and its digest seen for each item of a vault.
-    async fn item_high_water(&self, vault: &VaultRef) -> Result<BTreeMap<String, (u64, [u8; 32])>>;
-    /// Records the highest versions seen for a vault's items.
+    /// Newest accepted version of each item of a vault.
+    async fn item_high_water(&self, vault: &VaultRef) -> Result<BTreeMap<String, ItemMark>>;
+    /// Records the newest accepted versions of a vault's items.
     async fn set_item_high_water(
         &self,
         vault: &VaultRef,
-        marks: &BTreeMap<String, (u64, [u8; 32])>,
+        marks: &BTreeMap<String, ItemMark>,
     ) -> Result<()>;
-    /// Highest membership log position seen for a vault.
-    async fn meta_high_water(&self, vault: &VaultRef) -> Result<Option<u64>>;
-    /// Records the highest membership log position seen.
-    async fn set_meta_high_water(&self, vault: &VaultRef, seq: u64) -> Result<()>;
+    /// Head of the membership log last accepted: position and digest.
+    async fn meta_high_water(&self, vault: &VaultRef) -> Result<Option<(u64, [u8; 32])>>;
+    /// Records the accepted membership log head.
+    async fn set_meta_high_water(&self, vault: &VaultRef, head: (u64, [u8; 32])) -> Result<()>;
+    /// Device revocations seen for an account, kept even if the PDS later
+    /// hides them.
+    async fn revocations(&self, did: &str) -> Result<BTreeSet<DeviceId>>;
+    /// Remembers device revocations for an account.
+    async fn remember_revocations(&self, did: &str, devices: &BTreeSet<DeviceId>) -> Result<()>;
     /// Stores a vault snapshot for offline use.
     async fn cache_snapshot(&self, snapshot: &VaultSnapshot) -> Result<()>;
     /// Loads the cached snapshot of a vault.

@@ -36,6 +36,8 @@ pub struct Plan {
     pub removed: Vec<String>,
     /// Members after rotation.
     pub members: BTreeMap<String, Role>,
+    /// Expiry times carried over for remaining members.
+    pub expiries: BTreeMap<String, u64>,
     /// Whether removed parties could read existing items.
     pub flag_items: bool,
 }
@@ -111,29 +113,35 @@ pub enum RotationEffect {
         key: VaultKey,
         /// Members after rotation.
         members: BTreeMap<String, Role>,
+        /// Expiry times of remaining members.
+        expiries: BTreeMap<String, u64>,
     },
 }
 
 impl Rotation {
-    /// Plans a rotation from the current epoch.
+    /// Plans a rotation from the current epoch. Items are flagged for
+    /// rotation if anyone is removed, or if `compromised` (a device that
+    /// could read them was revoked).
     #[must_use]
     pub fn plan(
         vault: VaultRef,
         current_epoch: u64,
         members: BTreeMap<String, Role>,
+        expiries: BTreeMap<String, u64>,
         removed: Vec<String>,
+        compromised: bool,
     ) -> Self {
-        let flag_items = !removed.is_empty();
-        let members = members
-            .into_iter()
-            .filter(|(d, _)| !removed.contains(d))
-            .collect();
+        let flag_items = compromised || !removed.is_empty();
+        let keep = |d: &String| !removed.contains(d);
+        let members = members.into_iter().filter(|(d, _)| keep(d)).collect();
+        let expiries = expiries.into_iter().filter(|(d, _)| keep(d)).collect();
         Self::Planned(Plan {
             vault,
-            new_epoch: current_epoch + 1,
+            new_epoch: current_epoch.saturating_add(1),
             new_key: VaultKey::generate(),
             removed,
             members,
+            expiries,
             flag_items,
         })
     }
@@ -189,6 +197,7 @@ impl StateMachine for Rotation {
                     epoch: p.new_epoch,
                     key: p.new_key.clone(),
                     members: p.members.clone(),
+                    expiries: p.expiries.clone(),
                 };
                 Ok((Self::Activating(p), vec![effect]))
             }
@@ -217,7 +226,14 @@ mod tests {
             ("did:a".to_owned(), Role::Owner),
             ("did:b".to_owned(), Role::Writer),
         ]);
-        let rot = Rotation::plan(vault, 1, members, vec!["did:b".into()]);
+        let rot = Rotation::plan(
+            vault,
+            1,
+            members,
+            BTreeMap::new(),
+            vec!["did:b".into()],
+            false,
+        );
         let (rot, effects) = fsm::run(
             rot,
             [

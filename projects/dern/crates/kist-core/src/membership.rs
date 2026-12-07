@@ -73,6 +73,8 @@ pub struct NewEntry<'a> {
     pub name: &'a str,
     /// Members.
     pub members: BTreeMap<String, Role>,
+    /// Expiry times for members granted access with a TTL.
+    pub expiries: BTreeMap<String, u64>,
     /// Previous entry.
     pub prev: Option<&'a MetaRecord>,
     /// Signing device.
@@ -92,7 +94,11 @@ pub fn sign_entry(args: NewEntry<'_>, signer: &dyn Signer) -> MetaRecord {
         members: args
             .members
             .into_iter()
-            .map(|(did, role)| Member { did, role })
+            .map(|(did, role)| Member {
+                expires_at: args.expiries.get(&did).copied(),
+                did,
+                role,
+            })
             .collect(),
         name_nonce,
         name_ct,
@@ -111,95 +117,109 @@ pub struct MembershipLog {
 }
 
 impl MembershipLog {
-    /// Verifies a set of entries, in any order, from any repos.
+    /// Verifies a set of `(repo, entry)` pairs, in any order.
+    ///
+    /// Entries are only considered from their author's own repo. Invalid
+    /// entries (bad signature, unauthorised author, broken chain) are dropped
+    /// with a warning rather than failing the whole log, so a writer cannot
+    /// break a vault by planting junk. Two different valid entries at the same
+    /// position are a fork: the one matching `seen` (the head this device
+    /// accepted before) wins; with no such evidence the higher digest does,
+    /// so every reader resolves a race between the authority's devices alike.
+    /// `seen` must also still be part of the log, or it is a rollback.
     ///
     /// `accounts` must contain every author's verified account.
     pub fn verify(
         vault: &VaultRef,
-        mut entries: Vec<MetaRecord>,
+        entries: Vec<(String, MetaRecord)>,
         accounts: &BTreeMap<String, VerifiedAccount>,
+        seen: Option<(u64, [u8; 32])>,
+        warnings: &mut Vec<String>,
     ) -> Result<Self> {
-        entries.retain(|e| e.vault == vault.as_str());
-        entries.sort_by_key(|e| e.seq);
-        entries.dedup_by(|a, b| a.seq == b.seq && a.sig == b.sig);
-
-        let mut log: Vec<MetaRecord> = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let expected = log.len() as u64;
-            if entry.seq != expected {
-                return Err(Error::Protocol(format!(
-                    "membership log has {} at position {expected}",
-                    if entry.seq < expected {
-                        "two entries"
-                    } else {
-                        "a gap"
-                    }
-                )));
+        let mut by_seq: BTreeMap<u64, Vec<MetaRecord>> = BTreeMap::new();
+        for (repo, entry) in entries {
+            if entry.vault != vault.as_str() {
+                continue;
             }
-            let signer_ok = match log.last() {
-                None => entry.author.did == vault.authority(),
-                Some(prev) => role_in(prev, &entry.author.did) == Some(Role::Owner),
+            if entry.author.did != repo {
+                warnings.push(format!(
+                    "membership entry {} stored outside its author's repo",
+                    entry.seq
+                ));
+                continue;
+            }
+            let group = by_seq.entry(entry.seq).or_default();
+            if !group.iter().any(|e| e.sig == entry.sig) {
+                group.push(entry);
+            }
+        }
+
+        // Digests of the branch this device accepted before, by position,
+        // so a fork below the remembered head resolves to that branch.
+        let mut accepted: BTreeMap<u64, [u8; 32]> = BTreeMap::new();
+        if let Some((seq, digest)) = seen {
+            let mut cursor = Some((seq, digest));
+            while let Some((s, d)) = cursor {
+                accepted.insert(s, d);
+                cursor = by_seq
+                    .get(&s)
+                    .and_then(|g| g.iter().find(|e| e.digest() == d))
+                    .and_then(|e| {
+                        Some((
+                            s.checked_sub(1)?,
+                            <[u8; 32]>::try_from(e.prev.as_ref()?.0.as_slice()).ok()?,
+                        ))
+                    });
+            }
+        }
+
+        let mut log: Vec<MetaRecord> = Vec::new();
+        loop {
+            let seq = log.len() as u64;
+            let Some(candidates) = by_seq.remove(&seq) else {
+                break;
             };
-            if !signer_ok {
-                return Err(Error::NotAuthorized(format!(
-                    "{} may not write membership entry {}",
-                    entry.author.did, entry.seq
-                )));
-            }
-            let account = accounts
-                .get(&entry.author.did)
-                .ok_or_else(|| Error::NotFound(format!("account {}", entry.author.did)))?;
-            let device = account.device(&entry.author.device)?;
-            device.public.sign.verify(
-                "membership entry",
-                entry.transcript().as_bytes(),
-                &entry.sig,
-            )?;
-
-            match log.last() {
-                None => {
-                    if entry.prev.is_some() || entry.epoch != 1 {
-                        return Err(Error::Protocol(
-                            "first membership entry must be epoch 1 without prev".into(),
-                        ));
-                    }
-                    if role_in(&entry, vault.authority()) != Some(Role::Owner) {
-                        return Err(Error::Protocol(
-                            "space authority must be the first owner".into(),
-                        ));
-                    }
-                }
-                Some(prev) => {
-                    if entry.prev.as_ref().map(Bytes::as_slice) != Some(prev.digest().as_slice()) {
-                        return Err(Error::Protocol(format!(
-                            "membership entry {} breaks the chain",
-                            entry.seq
-                        )));
-                    }
-                    let removed = prev
-                        .members
-                        .iter()
-                        .any(|m| role_in(&entry, &m.did).is_none());
-                    let rotated = entry.epoch == prev.epoch + 1;
-                    if !(rotated || (!removed && entry.epoch == prev.epoch)) {
-                        return Err(Error::Protocol(format!(
-                            "membership entry {} has epoch {} after {}{}",
-                            entry.seq,
-                            entry.epoch,
-                            prev.epoch,
-                            if removed {
-                                " and removes a member, so must rotate"
-                            } else {
-                                ""
-                            }
-                        )));
-                    }
+            let mut valid: Vec<MetaRecord> = Vec::new();
+            for entry in candidates {
+                match check_entry(vault, &entry, log.last(), accounts, seen) {
+                    Ok(()) => valid.push(entry),
+                    Err(e) => warnings.push(format!("membership entry {seq}: {e}")),
                 }
             }
-            log.push(entry);
+            let chosen = match valid.len() {
+                0 => break,
+                1 => valid.remove(0),
+                _ => {
+                    if let Some(digest) = accepted.get(&seq).copied() {
+                        valid
+                            .into_iter()
+                            .find(|e| e.digest() == digest)
+                            .ok_or_else(|| {
+                                Error::Rollback(format!("membership log of {vault} forks at {seq}"))
+                            })?
+                    } else {
+                        // Two devices of the authority raced. Pick the same
+                        // branch everywhere, and say so.
+                        warnings.push(format!(
+                            "membership log forks at entry {seq}; using the higher digest"
+                        ));
+                        valid
+                            .into_iter()
+                            .max_by_key(MetaRecord::digest)
+                            .expect("two or more")
+                    }
+                }
+            };
+            log.push(chosen);
         }
         if log.is_empty() {
             return Err(Error::NotFound(format!("membership log of {vault}")));
+        }
+        if let Some((seq, digest)) = seen {
+            let held = log.get(usize::try_from(seq).unwrap_or(usize::MAX));
+            if held.is_none_or(|e| e.digest() != digest) {
+                return Err(Error::Rollback(format!("membership log of {vault}")));
+            }
         }
         Ok(Self { entries: log })
     }
@@ -223,6 +243,26 @@ impl MembershipLog {
             .members
             .iter()
             .map(|m| (m.did.clone(), m.role))
+            .collect()
+    }
+
+    /// Current members' expiry times, for those granted access with a TTL.
+    #[must_use]
+    pub fn expiries(&self) -> BTreeMap<String, u64> {
+        self.head()
+            .members
+            .iter()
+            .filter_map(|m| m.expires_at.map(|e| (m.did.clone(), e)))
+            .collect()
+    }
+
+    /// Members whose access has expired at `now`.
+    #[must_use]
+    pub fn expired(&self, now: u64) -> Vec<String> {
+        self.expiries()
+            .into_iter()
+            .filter(|(_, e)| *e <= now)
+            .map(|(d, _)| d)
             .collect()
     }
 
@@ -255,6 +295,83 @@ impl MembershipLog {
         )?;
         String::from_utf8(raw).map_err(|e| Error::malformed("vault name", e))
     }
+}
+
+/// Checks one entry as the successor of `prev`.
+fn check_entry(
+    vault: &VaultRef,
+    entry: &MetaRecord,
+    prev: Option<&MetaRecord>,
+    accounts: &BTreeMap<String, VerifiedAccount>,
+    seen: Option<(u64, [u8; 32])>,
+) -> Result<()> {
+    let signer_ok = match prev {
+        None => entry.author.did == vault.authority(),
+        Some(prev) => role_in(prev, &entry.author.did) == Some(Role::Owner),
+    };
+    if !signer_ok {
+        return Err(Error::NotAuthorized(format!(
+            "{} may not change membership",
+            entry.author.did
+        )));
+    }
+    let account = accounts
+        .get(&entry.author.did)
+        .ok_or_else(|| Error::NotFound(format!("account {}", entry.author.did)))?;
+    // A device revoked later still vouches for entries this device already
+    // accepted; it cannot extend the log.
+    let already_seen = seen.is_some_and(|(s, _)| entry.seq <= s);
+    let device = match account.device(&entry.author.device) {
+        Ok(d) => d,
+        Err(e) => match account.any_device(&entry.author.device) {
+            Some(d) if already_seen => d,
+            _ => return Err(e),
+        },
+    };
+    device.public.sign.verify(
+        "membership entry",
+        entry.transcript().as_bytes(),
+        &entry.sig,
+    )?;
+    match prev {
+        None => {
+            if entry.prev.is_some() || entry.epoch != 1 {
+                return Err(Error::Protocol(
+                    "first entry must be epoch 1 without prev".into(),
+                ));
+            }
+            if role_in(entry, vault.authority()) != Some(Role::Owner) {
+                return Err(Error::Protocol(
+                    "space authority must be the first owner".into(),
+                ));
+            }
+        }
+        Some(prev) => {
+            if entry.prev.as_ref().map(Bytes::as_slice) != Some(prev.digest().as_slice()) {
+                return Err(Error::Protocol("breaks the chain".into()));
+            }
+            // Removing someone, or lowering their role, must rotate the key:
+            // otherwise they keep powers the old key still grants.
+            let weakened = prev
+                .members
+                .iter()
+                .any(|m| role_in(entry, &m.did).is_none_or(|r| r < m.role));
+            let rotated = entry.epoch == prev.epoch + 1;
+            if !(rotated || (!weakened && entry.epoch == prev.epoch)) {
+                return Err(Error::Protocol(format!(
+                    "epoch {} after {}{}",
+                    entry.epoch,
+                    prev.epoch,
+                    if weakened {
+                        " removes or demotes a member, so must rotate"
+                    } else {
+                        ""
+                    }
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn role_in(entry: &MetaRecord, did: &str) -> Option<Role> {
@@ -290,7 +407,13 @@ mod tests {
         };
         Party {
             did: did.into(),
-            account: VerifiedAccount::verify(did, &records, None).unwrap(),
+            account: VerifiedAccount::verify(
+                did,
+                &records,
+                None,
+                &std::collections::BTreeSet::new(),
+            )
+            .unwrap(),
             device,
         }
     }
@@ -303,6 +426,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // one scenario, read top to bottom
     fn enforces_owner_signatures_chain_and_rotation_on_removal() {
         let alice = party("did:alice");
         let bob = party("did:bob");
@@ -321,6 +445,7 @@ mod tests {
                 key: &key,
                 name: "team",
                 members: BTreeMap::from([(alice.did.clone(), Role::Owner)]),
+                expiries: BTreeMap::new(),
                 prev: None,
                 author: &a,
             },
@@ -337,16 +462,20 @@ mod tests {
                     (alice.did.clone(), Role::Owner),
                     (bob.did.clone(), Role::Writer),
                 ]),
+                expiries: BTreeMap::new(),
                 prev: Some(&e0),
                 author: &a,
             },
             alice.device.signer(),
         );
-        let log = MembershipLog::verify(&vault, vec![e1.clone(), e0.clone()], &accounts).unwrap();
+        let tag = |e: &MetaRecord| ("did:alice".to_owned(), e.clone());
+        let mut w = Vec::new();
+        let log = MembershipLog::verify(&vault, vec![tag(&e1), tag(&e0)], &accounts, None, &mut w)
+            .unwrap();
         assert_eq!(log.members().get("did:bob"), Some(&Role::Writer));
         assert_eq!(log.name(&key).unwrap(), "team");
 
-        // Removing bob without rotating the epoch is refused.
+        // Removing bob without rotating the epoch is dropped.
         let lazy = sign_entry(
             NewEntry {
                 vault: &vault,
@@ -355,16 +484,27 @@ mod tests {
                 key: &key,
                 name: "team",
                 members: BTreeMap::from([(alice.did.clone(), Role::Owner)]),
+                expiries: BTreeMap::new(),
                 prev: Some(&e1),
                 author: &a,
             },
             alice.device.signer(),
         );
-        assert!(
-            MembershipLog::verify(&vault, vec![e0.clone(), e1.clone(), lazy], &accounts).is_err()
+        assert_eq!(
+            MembershipLog::verify(
+                &vault,
+                vec![tag(&e0), tag(&e1), tag(&lazy)],
+                &accounts,
+                None,
+                &mut w
+            )
+            .unwrap()
+            .head()
+            .seq,
+            1
         );
 
-        // A writer cannot change membership.
+        // A writer cannot change membership, nor break the log by trying.
         let b = author(&bob);
         let coup = sign_entry(
             NewEntry {
@@ -377,14 +517,26 @@ mod tests {
                     (alice.did.clone(), Role::Owner),
                     (bob.did.clone(), Role::Owner),
                 ]),
+                expiries: BTreeMap::new(),
                 prev: Some(&e1),
                 author: &b,
             },
             bob.device.signer(),
         );
-        assert!(matches!(
-            MembershipLog::verify(&vault, vec![e0, e1, coup], &accounts),
-            Err(Error::NotAuthorized(_))
-        ));
+        assert!(
+            matches!(
+                MembershipLog::verify(
+                    &vault,
+                    vec![tag(&e0), tag(&e1), ("did:bob".to_owned(), coup)],
+                    &accounts,
+                    None,
+                    &mut w
+                )
+                .map(|l| l.head().seq),
+                Ok(1)
+            ),
+            "a writer's entry is dropped, not applied"
+        );
+        assert!(w.iter().any(|w| w.contains("may not change membership")));
     }
 }
