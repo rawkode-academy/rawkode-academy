@@ -10,7 +10,8 @@ import { parsePatchFiles, type FileDiffMetadata } from "@pierre/diffs";
 import { computed, ref, watch } from "vue";
 import { RouterLink, useRoute } from "vue-router";
 import { css } from "styled-system/css";
-import { button, card } from "styled-system/recipes";
+import { card, segmented } from "styled-system/recipes";
+import { Avatar, Badge, Button } from "../components/ds/index.ts";
 import CodeDiff from "../components/code/CodeDiff.vue";
 import ConflictView from "../components/code/ConflictView.vue";
 import RefLabels from "../components/code/RefLabels.vue";
@@ -140,70 +141,92 @@ const browse = computed(() => ({ name: "code-tree", params: { ...repoParams(org.
 const signature = computed(() => ({ name: "commit-signature", params: { ...repoParams(org.value, repo.value), sha: props.sha } }));
 
 const cardStyles = card();
+const segmentedStyles = segmented();
 const styles = {
-	head: css({ display: "grid", gap: "3", mb: "5" }),
-	title: css({ fontSize: "2xl", fontWeight: "semibold", letterSpacing: "-0.01em", textWrap: "balance" }),
-	body: css({ whiteSpace: "pre-wrap", fontFamily: "mono", fontSize: "sm", color: "fg.muted", bg: "bg.subtle", p: "3", borderRadius: "md" }),
-	meta: css({ display: "flex", alignItems: "center", gap: "3", flexWrap: "wrap", fontSize: "md", color: "fg.muted" }),
+	head: css({ display: "grid", gap: "3", mb: "6" }),
+	titleRow: css({ display: "flex", alignItems: "flex-start", gap: "4", flexWrap: "wrap" }),
+	title: css({ flex: "1 1 20rem", minW: 0, fontSize: { base: "xl", md: "2xl" }, fontWeight: "semibold", letterSpacing: "-0.015em", textWrap: "balance" }),
+	actions: css({ display: "flex", alignItems: "center", gap: "2", flexShrink: 0 }),
+	byline: css({ display: "flex", alignItems: "center", gap: "2", flexWrap: "wrap", fontSize: "md", color: "fg.muted" }),
+	author: css({ fontWeight: "medium", color: "fg.default" }),
+	dot: css({ color: "fg.subtle" }),
+	ids: css({
+		display: "flex",
+		alignItems: "center",
+		columnGap: "4",
+		rowGap: "2",
+		flexWrap: "wrap",
+		fontSize: "sm",
+		color: "fg.muted",
+	}),
+	idPart: css({ display: "inline-flex", alignItems: "center", gap: "1.5", minW: 0 }),
 	label: css({ fontSize: "sm", color: "fg.subtle" }),
-	change: css({ fontFamily: "mono", color: "accent.fg", fontWeight: "semibold" }),
-	trailers: css({ display: "grid", gridTemplateColumns: "auto 1fr", gap: "1 3", fontSize: "sm", "& dt": { color: "fg.subtle" } }),
-	bar: css({ display: "flex", alignItems: "center", gap: "3", mb: "3", flexWrap: "wrap" }),
-	stat: css({ fontSize: "md", fontVariantNumeric: "tabular-nums" }),
+	change: css({ fontFamily: "mono", fontSize: "sm", color: "accent.fg", fontWeight: "medium" }),
+	body: css({
+		whiteSpace: "pre-wrap",
+		fontFamily: "mono",
+		fontSize: "sm",
+		color: "fg.muted",
+		bg: "bg.subtle",
+		px: "4",
+		py: "3",
+		borderRadius: "lg",
+		borderWidth: "1px",
+		borderColor: "border.subtle",
+		overflowX: "auto",
+	}),
+	trailers: css({ display: "grid", gridTemplateColumns: "auto 1fr", gap: "1 4", fontSize: "sm", "& dt": { color: "fg.subtle" }, "& dd": { color: "fg.muted" } }),
+	bar: css({
+		display: "flex",
+		alignItems: "center",
+		gap: "3",
+		mb: "4",
+		flexWrap: "wrap",
+	}),
+	stat: css({ fontSize: "md", fontWeight: "medium", fontVariantNumeric: "tabular-nums", color: "fg.default" }),
 	add: css({ color: "success.fg" }),
 	del: css({ color: "danger.fg" }),
 	spacer: css({ flex: 1 }),
-	segmented: css({
-		display: "inline-flex",
-		borderWidth: "1px",
-		borderColor: "border.default",
-		borderRadius: "md",
-		overflow: "hidden",
-		"& button": { px: "2.5", h: "7", fontSize: "sm" },
-		"& button[aria-pressed=true]": { bg: "bg.muted", fontWeight: "medium" },
+	layout: css({
+		display: "grid",
+		gridTemplateColumns: { base: "minmax(0, 1fr)", lg: "248px minmax(0, 1fr)", xl: "272px minmax(0, 1fr)" },
+		gap: "6",
+		alignItems: "start",
 	}),
-	layout: css({ display: "grid", gridTemplateColumns: { base: "1fr", lg: "260px minmax(0, 1fr)" }, gap: "5", alignItems: "start" }),
 	side: css({
 		position: { lg: "sticky" },
 		top: "4",
-		h: { lg: "calc(100vh - 12rem)" },
-		maxH: "calc(100vh - 12rem)",
+		h: { lg: "min(calc(100dvh - 8rem), 32rem)" },
 		bg: "bg.surface",
 		borderWidth: "1px",
 		borderColor: "border.default",
-		borderRadius: "lg",
+		borderRadius: "xl",
+		boxShadow: "xs",
 		overflow: "hidden",
 		display: { base: "none", lg: "block" },
 	}),
-	none: css({ color: "fg.muted", py: "6", textAlign: "center" }),
-	panels: css({ mt: "6" }),
-	revisions: css({ mb: "5" }),
+	none: css({ color: "fg.muted", px: "5", py: "10", textAlign: "center", fontSize: "md" }),
+	panels: css({ mt: "8", _empty: { display: "none" } }),
+	revisions: css({ mb: "6" }),
 	revisionRow: css({
 		display: "grid",
-		gridTemplateColumns: "auto auto minmax(0, 1fr) auto",
+		gridTemplateColumns: { base: "auto minmax(0, 1fr) auto", sm: "7rem auto minmax(0, 1fr) auto" },
 		alignItems: "center",
-		gap: "3",
-		px: "4",
-		py: "2",
+		columnGap: "4",
+		px: "5",
+		minH: "11",
+		py: "1.5",
 		fontSize: "md",
-		"& + &": { borderTopWidth: "1px", borderColor: "border.default" },
+		"& + &": { borderTopWidth: "1px", borderColor: "border.subtle" },
+		_hover: { bg: "bg.hover" },
 		"&[aria-current=true]": { bg: "accent.subtle" },
 	}),
-	revisionName: css({ fontWeight: "medium", minW: "24", _hover: { textDecoration: "underline" } }),
-	notice: css({ display: "flex", alignItems: "center", gap: "2", fontSize: "md", color: "fg.muted" }),
-	conflicted: css({
-		display: "inline-flex",
-		alignItems: "center",
-		gap: "1",
-		px: "2",
-		py: "0.5",
-		borderRadius: "sm",
-		fontSize: "sm",
-		fontWeight: "medium",
-		color: "danger.fg",
-		bg: "danger.subtle",
-	}),
+	revisionName: css({ fontWeight: "medium", _hover: { color: "accent.fg", textDecoration: "underline" } }),
+	revisionSha: css({ display: { base: "none", sm: "block" }, fontSize: "sm" }),
+	revisionMeta: css({ fontSize: "sm", color: "fg.muted", minW: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }),
+	notice: css({ display: "flex", alignItems: "center", gap: "2", fontSize: "sm", color: "fg.muted", "& svg": { color: "warning.fg" } }),
 	compareLink: css({ fontSize: "sm", color: "accent.fg", fontWeight: "medium", _hover: { textDecoration: "underline" } }),
+	thisPage: css({ fontSize: "sm", color: "accent.fg", fontWeight: "medium" }),
 };
 </script>
 
@@ -218,34 +241,38 @@ const styles = {
 	<Skeleton v-else-if="!detail.data.value" :rows="10" />
 	<template v-else>
 		<header :class="styles.head">
-			<h2 :class="styles.title">{{ detail.data.value.commit.subject || "(no description)" }}</h2>
-			<pre v-if="detail.data.value.commit.body" :class="styles.body">{{ detail.data.value.commit.body }}</pre>
-			<div :class="styles.meta">
-				<template v-if="detail.data.value.commit.change_id">
-					<span :class="styles.label">Change</span>
-					<span :class="styles.change" :title="detail.data.value.commit.change_id">{{ shortChange(detail.data.value.commit.change_id) }}</span>
-				</template>
-				<span :class="styles.label">Commit</span>
-				<Id :value="detail.data.value.commit.sha" :chars="12" />
-				<RefLabels :labels="labelsAt(detail.data.value.commit.sha)" :org="org" :repo="repo" />
-				<span v-if="detail.data.value.commit.conflicted" :class="styles.conflicted" data-testid="conflicted">
-					<Icon name="alert" :size="13" /> Conflicted
-				</span>
-				<template v-for="parent in detail.data.value.commit.parents" :key="parent">
-					<span :class="styles.label">Parent</span>
-					<RouterLink :to="commitLink(parent)"><Id :value="parent" :chars="8" :copy="false" muted /></RouterLink>
-				</template>
+			<div :class="styles.titleRow">
+				<h2 :class="styles.title">{{ detail.data.value.commit.subject || "(no description)" }}</h2>
+				<div :class="styles.actions">
+					<Button :to="signature" variant="ghost" size="sm" icon="signature">Signature</Button>
+					<Button :to="browse" variant="outline" size="sm" icon="code">Browse files</Button>
+				</div>
 			</div>
-			<div :class="styles.meta">
-				<Icon name="user" :size="14" />
-				<span>{{ detail.data.value.commit.author }}</span>
+			<div :class="styles.byline">
+				<Avatar :name="detail.data.value.commit.author" size="sm" />
+				<span :class="styles.author">{{ detail.data.value.commit.author }}</span>
+				<span>committed</span>
 				<span :title="absoluteTime(Date.parse(detail.data.value.commit.author_date))">
 					{{ relativeTime(Date.parse(detail.data.value.commit.author_date)) }}
 				</span>
-				<span :class="styles.spacer" />
-				<RouterLink :to="signature" :class="button({ variant: 'ghost', size: 'sm' })"><Icon name="signature" :size="14" /> Signature</RouterLink>
-				<RouterLink :to="browse" :class="button({ variant: 'outline', size: 'sm' })"><Icon name="code" :size="14" /> Browse files</RouterLink>
+				<Badge v-if="detail.data.value.commit.conflicted" tone="danger" icon="alert" data-testid="conflicted">Conflicted</Badge>
 			</div>
+			<div :class="styles.ids">
+				<span v-if="detail.data.value.commit.change_id" :class="styles.idPart">
+					<span :class="styles.label">Change</span>
+					<span :class="styles.change" :title="detail.data.value.commit.change_id">{{ shortChange(detail.data.value.commit.change_id) }}</span>
+				</span>
+				<span :class="styles.idPart">
+					<span :class="styles.label">Commit</span>
+					<Id :value="detail.data.value.commit.sha" :chars="12" bare />
+				</span>
+				<span v-for="parent in detail.data.value.commit.parents" :key="parent" :class="styles.idPart">
+					<span :class="styles.label">Parent</span>
+					<RouterLink :to="commitLink(parent)"><Id :value="parent" :chars="7" bare :copy="false" muted /></RouterLink>
+				</span>
+				<RefLabels :labels="labelsAt(detail.data.value.commit.sha)" :org="org" :repo="repo" />
+			</div>
+			<pre v-if="detail.data.value.commit.body" :class="styles.body">{{ detail.data.value.commit.body }}</pre>
 			<dl v-if="detail.data.value.commit.trailers.length" :class="styles.trailers">
 				<template v-for="(trailer, i) in detail.data.value.commit.trailers" :key="i">
 					<dt>{{ trailer.key }}</dt>
@@ -270,11 +297,11 @@ const styles = {
 				data-testid="revision"
 			>
 				<RouterLink :to="revisionLink(revision.sha)" :class="styles.revisionName">Revision {{ i + 1 }}</RouterLink>
-				<Id :value="revision.sha" :chars="8" muted />
-				<span :class="styles.meta" :title="absoluteTime(revision.seen_at)">
+				<span :class="styles.revisionSha"><Id :value="revision.sha" :chars="7" bare muted /></span>
+				<span :class="styles.revisionMeta" :title="absoluteTime(revision.seen_at)">
 					pushed to {{ revision.ref_name.replace(/^refs\/(heads|tags)\//, "") }} · {{ relativeTime(revision.seen_at) }}
 				</span>
-				<span v-if="revision.sha === props.sha" :class="styles.label">this page</span>
+				<span v-if="revision.sha === props.sha" :class="styles.thisPage">this page</span>
 				<span v-else-if="revision.sha === since" :class="styles.label">compared</span>
 				<RouterLink
 					v-else-if="i < current || current < 0"
@@ -294,28 +321,21 @@ const styles = {
 			<ConflictView v-else-if="conflicts.data.value.paths.length" :conflicts="conflicts.data.value" :diff-style="diffStyle" />
 		</template>
 
-		<div v-if="since" :class="styles.bar">
-			<span :class="styles.stat" data-testid="interdiff-summary">
+		<div :class="styles.bar">
+			<span v-if="since" :class="styles.stat" data-testid="interdiff-summary">
 				Changes since {{ revisionLabel(since) }}, in the files either revision touches:
 				{{ files.length }} {{ files.length === 1 ? "file differs" : "files differ" }}
 			</span>
-			<span :class="styles.spacer" />
-			<RouterLink :to="parentLink" :class="button({ variant: 'ghost', size: 'sm' })">Show the diff against its parent</RouterLink>
-			<div :class="styles.segmented" role="group" aria-label="Diff layout">
-				<button type="button" :aria-pressed="diffStyle === 'split'" @click="diffStyle = 'split'">Split</button>
-				<button type="button" :aria-pressed="diffStyle === 'unified'" @click="diffStyle = 'unified'">Unified</button>
-			</div>
-		</div>
-		<div v-else :class="styles.bar">
-			<span :class="styles.stat">
+			<span v-else :class="styles.stat">
 				<template v-if="conflicted">Side 1: </template>{{ sum.files }} {{ sum.files === 1 ? "file" : "files" }} changed,
 				<span :class="styles.add">+{{ sum.additions }}</span>
 				<span :class="styles.del">−{{ sum.deletions }}</span>
 			</span>
 			<span :class="styles.spacer" />
-			<div :class="styles.segmented" role="group" aria-label="Diff layout">
-				<button type="button" :aria-pressed="diffStyle === 'split'" @click="diffStyle = 'split'">Split</button>
-				<button type="button" :aria-pressed="diffStyle === 'unified'" @click="diffStyle = 'unified'">Unified</button>
+			<Button v-if="since" :to="parentLink" variant="ghost" size="sm">Show the diff against its parent</Button>
+			<div :class="segmentedStyles.root" role="group" aria-label="Diff layout">
+				<button type="button" :class="segmentedStyles.item" :aria-pressed="diffStyle === 'split'" @click="diffStyle = 'split'">Split</button>
+				<button type="button" :class="segmentedStyles.item" :aria-pressed="diffStyle === 'unified'" @click="diffStyle = 'unified'">Unified</button>
 			</div>
 		</div>
 

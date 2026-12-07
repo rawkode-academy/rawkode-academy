@@ -1,7 +1,8 @@
 <script setup lang="ts">
 /** The branches (Jujutsu bookmarks) and tags at a commit, as small chips linking to their history. */
 import { RouterLink } from "vue-router";
-import { css } from "styled-system/css";
+import { css, cx } from "styled-system/css";
+import { chip } from "styled-system/recipes";
 import type { RefLabel } from "../../lib/code.ts";
 import Icon from "../ui/Icon.vue";
 import { repoParams } from "../../lib/paths.ts";
@@ -10,20 +11,17 @@ defineProps<{ labels: readonly RefLabel[]; org: string; repo: string }>();
 
 const styles = {
 	list: css({ display: "inline-flex", flexWrap: "wrap", gap: "1", flexShrink: 0 }),
-	chip: css({
-		display: "inline-flex",
-		alignItems: "center",
-		gap: "1",
-		px: "1.5",
-		borderRadius: "sm",
-		borderWidth: "1px",
-		borderColor: "border.default",
-		fontFamily: "mono",
-		fontSize: "xs",
-		color: "fg.muted",
-		bg: "bg.subtle",
-		_hover: { color: "accent.fg", borderColor: "accent.border" },
-	}),
+	chip: cx(
+		chip(),
+		css({
+			fontFamily: "mono",
+			fontWeight: "normal",
+			transitionProperty: "color, border-color",
+			transitionDuration: "fast",
+			"& svg": { color: "fg.subtle" },
+			_hover: { color: "accent.fg", borderColor: "accent.border", "& svg": { color: "accent.fg" } },
+		}),
+	),
 };
 </script>
 

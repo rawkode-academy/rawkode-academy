@@ -9,6 +9,7 @@ import { RouterLink } from "vue-router";
 import { css } from "styled-system/css";
 import { card } from "styled-system/recipes";
 import MarkdownView from "../issues/MarkdownView.vue";
+import { Avatar, Button } from "../ds/index.ts";
 import Icon from "../ui/Icon.vue";
 import Id from "../ui/Id.vue";
 import Skeleton from "../ui/Skeleton.vue";
@@ -66,26 +67,39 @@ const readmeLink = computed(() => {
 
 const cardStyles = card();
 const styles = {
-	head: css({ display: "flex", alignItems: "center", gap: "2" }),
-	branch: css({ fontFamily: "mono", fontSize: "sm", color: "fg.muted", fontWeight: "normal" }),
-	links: css({ display: "flex", gap: "3" }),
-	link: css({ fontSize: "sm", fontWeight: "medium", color: "accent.fg", _hover: { textDecoration: "underline" } }),
+	head: css({ display: "flex", alignItems: "center", gap: "2", minW: 0, "& svg": { color: "fg.muted" } }),
+	branch: css({ display: "inline-flex", alignItems: "center", gap: "1", fontFamily: "mono", fontSize: "sm", color: "fg.subtle", fontWeight: "normal" }),
+	links: css({ display: "flex", gap: "1", flexShrink: 0 }),
+	list: css({ display: "grid" }),
 	row: css({
+		position: "relative",
 		display: "grid",
-		gridTemplateColumns: "auto minmax(0, 1fr) auto",
+		gridTemplateColumns: { base: "minmax(0, 1fr) auto", sm: "5.5rem minmax(0, 1fr) auto" },
 		alignItems: "center",
-		gap: "3",
-		px: "4",
-		py: "2.5",
-		"& + &": { borderTopWidth: "1px", borderColor: "border.default" },
-		_hover: { bg: "bg.subtle" },
+		columnGap: "4",
+		px: "5",
+		minH: "14",
+		py: "2",
+		"& + &": { borderTopWidth: "1px", borderColor: "border.subtle" },
+		_hover: { bg: "bg.hover" },
 	}),
-	change: css({ fontFamily: "mono", fontSize: "sm", color: "accent.fg", minW: "20" }),
-	noChange: css({ fontFamily: "mono", fontSize: "sm", color: "fg.subtle", minW: "20" }),
+	change: css({ display: { base: "none", sm: "block" }, fontFamily: "mono", fontSize: "sm", color: "fg.muted" }),
+	noChange: css({ display: { base: "none", sm: "block" }, fontFamily: "mono", fontSize: "sm", color: "fg.subtle" }),
 	text: css({ minW: 0, display: "grid", gap: "0.5" }),
-	subject: css({ fontWeight: "medium", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", _hover: { textDecoration: "underline" } }),
-	meta: css({ fontSize: "sm", color: "fg.muted" }),
-	readme: css({ px: "6", py: "5" }),
+	subject: css({
+		fontWeight: "medium",
+		color: "fg.default",
+		overflow: "hidden",
+		textOverflow: "ellipsis",
+		whiteSpace: "nowrap",
+		// The whole row opens the change.
+		_after: { content: '""', position: "absolute", inset: "0" },
+		_focusVisible: { outline: "none", _after: { outline: "2px solid token(colors.accent.solid)", outlineOffset: "-2px" } },
+	}),
+	meta: css({ display: "flex", alignItems: "center", gap: "1.5", fontSize: "sm", color: "fg.muted", minW: 0 }),
+	sha: css({ position: "relative", zIndex: 1, fontSize: "sm", "& [data-id]": { maxW: "none" } }),
+	readme: css({ px: { base: "4", sm: "8" }, py: { base: "5", sm: "6" } }),
+	empty: css({ px: "5", py: "4", fontSize: "sm", color: "fg.muted" }),
 };
 </script>
 
@@ -95,22 +109,23 @@ const styles = {
 		<section :class="cardStyles.root" aria-labelledby="recent-title">
 			<div :class="cardStyles.header">
 				<h2 id="recent-title" :class="[cardStyles.title, styles.head]">
-					<Icon name="history" :size="16" /> Recent changes
-					<span :class="styles.branch">on {{ summary.data.value.head.name }}</span>
+					<Icon name="history" :size="15" /> Recent changes
+					<span :class="styles.branch"><Icon name="branch" :size="12" />{{ summary.data.value.head.name }}</span>
 				</h2>
-				<RouterLink :to="route('changes')" :class="styles.link">All changes</RouterLink>
+				<Button :to="route('changes')" size="xs" variant="ghost" icon-end="chevron-right">All changes</Button>
 			</div>
-			<div>
+			<div :class="styles.list">
 				<article v-for="commit in summary.data.value.recent.commits" :key="commit.sha" :class="styles.row" data-testid="recent-change">
 					<span v-if="commit.change_id" :class="styles.change" :title="`Change ${commit.change_id}`">{{ shortChange(commit.change_id) }}</span>
 					<span v-else :class="styles.noChange" title="A Git commit with no change id">–</span>
 					<div :class="styles.text">
 						<RouterLink :to="changeLink(commit.sha)" :class="styles.subject">{{ commit.subject || "(no description)" }}</RouterLink>
 						<span :class="styles.meta" :title="absoluteTime(Date.parse(commit.commit_date))">
+							<Avatar :name="commit.author" size="xs" />
 							{{ commit.author }} · {{ relativeTime(Date.parse(commit.commit_date)) }}
 						</span>
 					</div>
-					<Id :value="commit.sha" :chars="8" muted />
+					<span :class="styles.sha"><Id :value="commit.sha" :chars="7" bare muted /></span>
 				</article>
 			</div>
 		</section>
@@ -118,17 +133,17 @@ const styles = {
 		<section :class="cardStyles.root" aria-label="README">
 			<div :class="cardStyles.header">
 				<h2 :class="[cardStyles.title, styles.head]">
-					<Icon name="file" :size="16" /> {{ summary.data.value.listing.readme?.name ?? "Files" }}
+					<Icon name="file" :size="15" /> {{ summary.data.value.listing.readme?.name ?? "Files" }}
 				</h2>
 				<span :class="styles.links">
-					<RouterLink v-if="readmeLink" :to="readmeLink" :class="styles.link">View file</RouterLink>
-					<RouterLink :to="codeLink" :class="styles.link">Browse code</RouterLink>
+					<Button v-if="readmeLink" :to="readmeLink" size="xs" variant="ghost">View file</Button>
+					<Button :to="codeLink" size="xs" variant="ghost" icon="code">Browse code</Button>
 				</span>
 			</div>
 			<div v-if="summary.data.value.listing.readme" :class="styles.readme">
 				<MarkdownView :source="summary.data.value.listing.readme.contents" />
 			</div>
-			<p v-else :class="[cardStyles.body, styles.meta]">
+			<p v-else :class="styles.empty">
 				No README at the root of {{ summary.data.value.head.name }}.
 				{{ summary.data.value.listing.entries.length }} entries.
 			</p>

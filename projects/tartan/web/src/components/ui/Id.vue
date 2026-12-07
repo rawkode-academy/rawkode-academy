@@ -14,6 +14,8 @@ const props = withDefaults(
 		display?: string;
 		/** Shows at most this many characters, ending in `…`. */
 		chars?: number;
+		/** Shortens to `chars` without the `…`, as a short commit id reads. */
+		bare?: boolean;
 		copy?: boolean;
 		/** Muted, for ids that support a line rather than lead it. */
 		muted?: boolean;
@@ -23,7 +25,7 @@ const props = withDefaults(
 
 const shown = computed(() => {
 	const text = props.display ?? props.value;
-	return props.chars && text.length > props.chars ? `${text.slice(0, props.chars)}…` : text;
+	return props.chars && text.length > props.chars ? `${text.slice(0, props.chars)}${props.bare ? "" : "…"}` : text;
 });
 const copied = ref(false);
 let timer: ReturnType<typeof setTimeout> | undefined;
@@ -63,7 +65,7 @@ const styles = {
 		transitionDuration: "fast",
 		transitionTimingFunction: "default",
 		focusRing: "outside",
-		_hover: { bg: "bg.subtle" },
+		_hover: { bg: "bg.hover", color: "fg.default" },
 		"&[data-copied=true]": { bg: "accent.subtle", color: "accent.fg" },
 	}),
 };

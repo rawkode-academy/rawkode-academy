@@ -7,6 +7,7 @@
 import { FileDiff, type DiffLineAnnotation, type FileDiffMetadata } from "@pierre/diffs";
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { css } from "styled-system/css";
+import { token } from "styled-system/tokens";
 import { annotationsFor, type DiffNote } from "../../lib/code.ts";
 import { PIERRE_CSS, pierreThemeType } from "../../lib/pierre-theme.ts";
 import { settings } from "../../lib/settings.ts";
@@ -20,12 +21,13 @@ const props = defineProps<{
 const hosts = ref<HTMLElement[]>([]);
 let views: FileDiff<DiffNote>[] = [];
 
+// Pierre draws in a shadow root, which inherits the page's custom properties.
 const toneColour: Record<string, string> = {
-	danger: "#B4362C",
-	warning: "#A86A0C",
-	success: "#2F7D4A",
-	info: "#2F5E8C",
-	accent: "#1F6B4F",
+	danger: token.var("colors.danger.solid"),
+	warning: token.var("colors.warning.solid"),
+	success: token.var("colors.success.solid"),
+	info: token.var("colors.info.solid"),
+	accent: token.var("colors.accent.solid"),
 };
 
 const note = (annotation: DiffLineAnnotation<DiffNote>) => {
@@ -33,7 +35,7 @@ const note = (annotation: DiffLineAnnotation<DiffNote>) => {
 	const tone = annotation.metadata?.tone ?? "warning";
 	el.textContent = annotation.metadata?.text ?? "";
 	el.style.cssText =
-		`padding:4px 12px;font:12px/1.5 system-ui,sans-serif;border-left:3px solid ${toneColour[tone] ?? "#766D63"}`;
+		`padding:4px 12px;font:12px/1.5 system-ui,sans-serif;border-left:3px solid ${toneColour[tone] ?? token.var("colors.border.strong")}`;
 	return el;
 };
 
@@ -79,7 +81,9 @@ const styles = {
 	file: css({
 		borderWidth: "1px",
 		borderColor: "border.default",
-		borderRadius: "lg",
+		borderRadius: "xl",
+		boxShadow: "xs",
+		bg: "bg.surface",
 		overflow: "hidden",
 		scrollMarginTop: "4",
 	}),

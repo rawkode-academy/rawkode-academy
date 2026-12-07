@@ -8,7 +8,8 @@
 import { computed, ref, watchEffect } from "vue";
 import { useRoute } from "vue-router";
 import { css } from "styled-system/css";
-import { button, card } from "styled-system/recipes";
+import { card } from "styled-system/recipes";
+import { Button } from "../components/ds/index.ts";
 import PersonDisplay from "../components/PersonDisplay.vue";
 import SignatureBadge from "../components/SignatureBadge.vue";
 import Icon from "../components/ui/Icon.vue";
@@ -69,34 +70,65 @@ const recheck = async () => {
 
 const cardStyles = card();
 const styles = {
-	head: css({ display: "grid", gap: "2", mb: "4" }),
-	sha: css({ fontSize: "md", minW: 0 }),
-	body: css({ display: "grid", gap: "4" }),
+	head: css({ display: "flex", alignItems: "flex-end", justifyContent: "space-between", gap: "4", flexWrap: "wrap", mb: "6" }),
+	heading: css({ display: "grid", gap: "1", minW: 0 }),
+	title: css({ fontSize: { base: "xl", md: "2xl" }, fontWeight: "semibold", letterSpacing: "-0.015em" }),
+	sha: css({ display: "flex", alignItems: "center", gap: "1.5", fontSize: "sm", color: "fg.subtle", minW: 0, "& [data-id]": { minW: 0 } }),
+	page: css({ minW: 0 }),
+	status: css({ display: "grid", gap: "2", px: { base: "4", sm: "5" }, py: "4", borderBottomWidth: "1px", borderColor: "border.subtle" }),
+	detail: css({ fontSize: "md", color: "fg.muted" }),
 	dl: css({
 		display: "grid",
-		gridTemplateColumns: { base: "1fr", sm: "max-content 1fr" },
-		gap: "2 4",
+		gridTemplateColumns: { base: "minmax(0, 1fr)", sm: "max-content minmax(0, 1fr)" },
 		fontSize: "md",
-		"& dt": { color: "fg.muted" },
-		"& dd": { wordBreak: "break-word" },
+		"& dt": { color: "fg.muted", whiteSpace: "nowrap", pr: { sm: "10" }, px: { base: "4", sm: "5" }, pt: { base: "3", sm: "3" }, pb: { base: "0", sm: "3" } },
+		"& dd": { px: { base: "4", sm: "5" }, pt: { base: "1", sm: "3" }, pb: "3", wordBreak: "break-word", color: "fg.default", minW: 0 },
+		"& > dt:not(:first-child)": { borderTopWidth: "1px", borderColor: "border.subtle" },
+		"& > dd:not(:nth-child(2))": { borderTopWidth: { base: "0", sm: "1px" }, borderColor: "border.subtle" },
 	}),
-	detail: css({ fontSize: "md" }),
-	notes: css({ display: "grid", gap: "1", fontSize: "md", color: "fg.muted", listStyle: "disc", pl: "5" }),
-	actions: css({ display: "flex", gap: "2", flexWrap: "wrap" }),
+	record: css({ display: "grid", gap: "1", "& [data-record-uri] [data-id]": { whiteSpace: "normal", wordBreak: "break-all", textAlign: "left" } }),
+	recordNote: css({ fontSize: "sm", color: "fg.muted" }),
+	notes: css({
+		display: "grid",
+		gap: "1",
+		fontSize: "sm",
+		color: "fg.muted",
+		listStyle: "disc",
+		pl: "9",
+		pr: "5",
+		py: "3",
+		borderTopWidth: "1px",
+		borderColor: "border.subtle",
+	}),
+	footer: css({
+		display: "flex",
+		gap: "2",
+		flexWrap: "wrap",
+		justifyContent: "flex-end",
+		px: { base: "4", sm: "5" },
+		py: "3",
+		borderTopWidth: "1px",
+		borderColor: "border.subtle",
+		bg: "bg.subtle",
+	}),
 };
 </script>
 
 <template>
-	<div :class="styles.head">
-		<h2>Commit signature</h2>
-		<div :class="styles.sha"><Id :value="sha" muted /></div>
-	</div>
-	<ProblemAlert v-if="result.error.value" :error="result.error.value" @retry="result.reload()" />
-	<Skeleton v-else-if="!result.data.value" :rows="4" />
-	<section v-else :class="cardStyles.root">
-		<div :class="[cardStyles.body, styles.body]">
-			<div><SignatureBadge :result="result.data.value" /></div>
-			<p v-if="label?.detail" :class="styles.detail" data-detail>{{ label.detail }}</p>
+	<div :class="styles.page">
+		<div :class="styles.head">
+			<div :class="styles.heading">
+				<h2 :class="styles.title">Commit signature</h2>
+				<div :class="styles.sha"><Icon name="change" :size="13" /><Id :value="sha" muted /></div>
+			</div>
+		</div>
+		<ProblemAlert v-if="result.error.value" :error="result.error.value" @retry="result.reload()" />
+		<Skeleton v-else-if="!result.data.value" :rows="4" />
+		<section v-else :class="cardStyles.root" aria-label="Signature">
+			<div :class="styles.status">
+				<div><SignatureBadge :result="result.data.value" /></div>
+				<p v-if="label?.detail" :class="styles.detail" data-detail>{{ label.detail }}</p>
+			</div>
 
 			<dl v-if="stored" :class="styles.dl">
 				<dt>Verified signer</dt>
@@ -110,9 +142,9 @@ const styles = {
 				<dd>{{ person(stored.committer) }}</dd>
 				<template v-if="stored.record_uri">
 					<dt>Signature record</dt>
-					<dd>
+					<dd :class="styles.record">
 						<span data-record-uri><Id :value="stored.record_uri" /></span>
-						<div v-if="stored.record_rev && stored.verified_at && stored.did">
+						<div v-if="stored.record_rev && stored.verified_at && stored.did" :class="styles.recordNote">
 							in {{ personLabel(stored.did) }}'s repository since
 							<time :title="absoluteTime(stored.verified_at)">{{ labelDate(stored.verified_at) }}</time>
 							(revision <Id :value="stored.record_rev" />)
@@ -133,14 +165,10 @@ const styles = {
 				<li v-for="note in annotations" :key="note">{{ note }}</li>
 			</ul>
 
-			<div :class="styles.actions">
-				<a v-if="stored?.proof_url" :href="stored.proof_url" :class="button({ size: 'sm' })" download>
-					<Icon name="download" :size="14" /> Download the proof
-				</a>
-				<button v-if="recheckable" type="button" :class="button({ size: 'sm' })" :disabled="rechecking" @click="recheck">
-					<Icon name="refresh" :size="14" /> Check again
-				</button>
+			<div v-if="stored?.proof_url || recheckable" :class="styles.footer">
+				<Button v-if="stored?.proof_url" :href="stored.proof_url" size="sm" icon="download" download>Download the proof</Button>
+				<Button v-if="recheckable" size="sm" icon="refresh" :loading="rechecking" @click="recheck">Check again</Button>
 			</div>
-		</div>
-	</section>
+		</section>
+	</div>
 </template>

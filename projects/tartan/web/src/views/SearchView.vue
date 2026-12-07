@@ -5,10 +5,11 @@
  * forge reads the commit itself, so the search names the commit `ref` resolved to.
  * Matching is case-insensitive unless the query has an upper-case letter.
  */
-import { computed, ref, watch } from "vue";
+import { computed, ref, useId, watch } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 import { css } from "styled-system/css";
-import { button, card, field } from "styled-system/recipes";
+import { card } from "styled-system/recipes";
+import { Alert, Button, Input } from "../components/ds/index.ts";
 import RefPicker from "../components/code/RefPicker.vue";
 import EmptyState from "../components/ui/EmptyState.vue";
 import Icon from "../components/ui/Icon.vue";
@@ -61,38 +62,61 @@ const blobLink = (path: string, line?: number) => ({
 });
 const headName = computed(() => refName.value || at.data.value?.ref || "");
 
+const searchId = useId();
 const cardStyles = card();
 const styles = {
-	bar: css({ display: "flex", alignItems: "center", gap: "3", mb: "4", flexWrap: "wrap" }),
-	form: css({ display: "flex", gap: "2", flex: "1", minW: "64" }),
-	field: css({ flex: "1" }),
-	heading: css({ display: "flex", alignItems: "baseline", gap: "2", fontSize: "sm", fontWeight: "semibold", color: "fg.muted", mt: "5", mb: "2" }),
-	count: css({ fontWeight: "normal" }),
+	bar: css({ display: "flex", alignItems: "center", gap: "3", mb: "6", flexWrap: "wrap" }),
+	form: css({ display: "flex", gap: "2", flex: "1 1 20rem", minW: 0 }),
+	field: css({ flex: "1", minW: 0 }),
+	at: css({ fontSize: "sm", color: "fg.subtle", display: "inline-flex", alignItems: "center", gap: "1.5" }),
+	hidden: css({ srOnly: true }),
+	sections: css({ display: "grid", gap: "8" }),
+	section: css({ display: "grid", gap: "3" }),
+	heading: css({ display: "flex", alignItems: "center", gap: "2", fontSize: "md", fontWeight: "semibold", color: "fg.default" }),
+	count: css({ color: "fg.subtle", fontWeight: "normal", fontSize: "sm", fontVariantNumeric: "tabular-nums" }),
 	pathRow: css({
 		display: "flex",
 		alignItems: "center",
-		gap: "2",
-		px: "4",
-		py: "2",
+		gap: "2.5",
+		px: "5",
+		h: "10",
 		fontFamily: "mono",
 		fontSize: "sm",
-		"& + &": { borderTopWidth: "1px", borderColor: "border.default" },
-		_hover: { bg: "bg.subtle" },
+		color: "fg.default",
+		"& + &": { borderTopWidth: "1px", borderColor: "border.subtle" },
+		"& svg": { color: "fg.subtle", flexShrink: 0 },
+		_hover: { bg: "bg.hover", color: "accent.fg" },
 	}),
-	file: css({ mb: "3" }),
-	fileHead: css({ display: "flex", alignItems: "center", gap: "2", px: "4", py: "2", fontFamily: "mono", fontSize: "sm", fontWeight: "semibold", borderBottomWidth: "1px", borderColor: "border.default", bg: "bg.subtle" }),
+	files: css({ display: "grid", gap: "3" }),
+	fileHead: css({
+		display: "flex",
+		alignItems: "center",
+		gap: "2",
+		px: "5",
+		h: "10",
+		fontFamily: "mono",
+		fontSize: "sm",
+		fontWeight: "semibold",
+		color: "fg.default",
+		borderBottomWidth: "1px",
+		borderColor: "border.subtle",
+		"& svg": { color: "fg.subtle" },
+		_hover: { color: "accent.fg" },
+	}),
+	lines: css({ py: "1.5", overflowX: "auto" }),
 	line: css({
 		display: "grid",
-		gridTemplateColumns: "4rem minmax(0, 1fr)",
+		gridTemplateColumns: "4.5rem minmax(0, 1fr)",
 		fontFamily: "mono",
 		fontSize: "sm",
-		_hover: { bg: "bg.subtle" },
+		lineHeight: "relaxed",
+		_hover: { bg: "bg.hover" },
 	}),
-	lineNo: css({ textAlign: "right", pr: "3", color: "fg.subtle", userSelect: "none", _hover: { color: "accent.fg" } }),
-	text: css({ whiteSpace: "pre", overflow: "hidden", textOverflow: "ellipsis" }),
-	hit: css({ bg: "warning.subtle", color: "fg.default", borderRadius: "sm" }),
+	lineNo: css({ textAlign: "right", pr: "4", color: "fg.subtle", userSelect: "none", fontVariantNumeric: "tabular-nums", _hover: { color: "accent.fg" } }),
+	text: css({ whiteSpace: "pre", overflow: "hidden", textOverflow: "ellipsis", pr: "4" }),
+	hit: css({ bg: "warning.subtle", color: "fg.default", borderRadius: "sm", boxShadow: "0 0 0 1px token(colors.warning.border)" }),
 	meta: css({ fontSize: "sm", color: "fg.muted" }),
-	more: css({ display: "flex", justifyContent: "center", py: "2" }),
+	more: css({ display: "flex", justifyContent: "center", py: "2", borderTopWidth: "1px", borderColor: "border.subtle" }),
 };
 </script>
 
@@ -101,30 +125,34 @@ const styles = {
 		<div :class="styles.bar">
 			<RefPicker v-if="headName" :org="org" :repo="repo" :current="headName" @select="switchRef" />
 			<form :class="styles.form" role="search" @submit.prevent="submit">
-				<input
+				<label :for="searchId" :class="styles.hidden">Search the code</label>
+				<Input
+					:id="searchId"
 					v-model="draft"
-					:class="[field(), styles.field]"
+					:class="styles.field"
 					type="search"
 					name="q"
-					maxlength="200"
+					icon="search"
+					:maxlength="200"
 					placeholder="Search file names and contents"
-					aria-label="Search the code"
 					autofocus
 				/>
-				<button type="submit" :class="button({ variant: 'solid' })"><Icon name="search" :size="14" /> Search</button>
+				<Button type="submit" variant="solid">Search</Button>
 			</form>
-			<Id v-if="at.data.value" :value="at.data.value.sha" :chars="8" muted />
+			<span v-if="at.data.value" :class="styles.at" title="The commit searched">
+				<Icon name="change" :size="13" /><Id :value="at.data.value.sha" :chars="7" bare muted />
+			</span>
 		</div>
 
 		<ProblemAlert v-if="at.error.value || found.error.value" :error="at.error.value ?? found.error.value" @retry="found.reload()" />
 		<EmptyState v-else-if="!q" icon="search" title="Search the code" description="Find files by name and lines by their text, at any branch, tag or commit." />
 		<Skeleton v-else-if="!found.data.value" :rows="6" />
 		<EmptyState v-else-if="nothing" icon="search" title="Nothing found" :description="`No file name or line contains “${q}”.`" />
-		<template v-else>
-			<p v-if="found.data.value.truncated" :class="styles.meta" data-testid="search-truncated">
+		<div v-else :class="styles.sections">
+			<Alert v-if="found.data.value.truncated" tone="warning" data-testid="search-truncated">
 				The search stopped early: the repository is large, so some results are missing. Try a longer query.
-			</p>
-			<section v-if="found.data.value.paths.length" aria-label="Files">
+			</Alert>
+			<section v-if="found.data.value.paths.length" :class="styles.section" aria-label="Files">
 				<h2 :class="styles.heading">Files <span :class="styles.count">{{ found.data.value.paths.length }}</span></h2>
 				<div :class="cardStyles.root">
 					<RouterLink v-for="path in paths" :key="path" :to="blobLink(path)" :class="styles.pathRow" data-testid="search-path">
@@ -136,26 +164,30 @@ const styles = {
 						</span>
 					</RouterLink>
 					<div v-if="!allPaths && found.data.value.paths.length > PATHS" :class="styles.more">
-						<button type="button" :class="button({ variant: 'ghost', size: 'sm' })" @click="allPaths = true">
+						<Button variant="ghost" size="sm" @click="allPaths = true">
 							Show all {{ found.data.value.paths.length }} files
-						</button>
+						</Button>
 					</div>
 				</div>
 			</section>
-			<section v-if="files.length" aria-label="Lines">
+			<section v-if="files.length" :class="styles.section" aria-label="Lines">
 				<h2 :class="styles.heading">Lines <span :class="styles.count">{{ found.data.value.matches.length }}</span></h2>
-				<article v-for="file in files" :key="file.path" :class="[cardStyles.root, styles.file]" data-testid="search-file">
-					<RouterLink :to="blobLink(file.path)" :class="styles.fileHead">{{ file.path }}</RouterLink>
-					<div v-for="match in file.matches" :key="match.line" :class="styles.line" data-testid="search-line">
-						<RouterLink :to="blobLink(file.path, match.line)" :class="styles.lineNo" :aria-label="`${file.path} line ${match.line}`">{{ match.line }}</RouterLink>
-						<span :class="styles.text">
-							<template v-for="(part, i) in highlight(match.text, q)" :key="i">
-								<mark v-if="part.hit" :class="styles.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
-							</template>
-						</span>
-					</div>
-				</article>
+				<div :class="styles.files">
+					<article v-for="file in files" :key="file.path" :class="cardStyles.root" data-testid="search-file">
+						<RouterLink :to="blobLink(file.path)" :class="styles.fileHead">{{ file.path }}</RouterLink>
+						<div :class="styles.lines">
+							<div v-for="match in file.matches" :key="match.line" :class="styles.line" data-testid="search-line">
+								<RouterLink :to="blobLink(file.path, match.line)" :class="styles.lineNo" :aria-label="`${file.path} line ${match.line}`">{{ match.line }}</RouterLink>
+								<span :class="styles.text">
+									<template v-for="(part, i) in highlight(match.text, q)" :key="i">
+										<mark v-if="part.hit" :class="styles.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
+									</template>
+								</span>
+							</div>
+						</div>
+					</article>
+				</div>
 			</section>
-		</template>
+		</div>
 	</div>
 </template>

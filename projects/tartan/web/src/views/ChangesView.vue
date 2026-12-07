@@ -8,6 +8,7 @@ import { computed, ref, watch } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 import { css } from "styled-system/css";
 import { button, card } from "styled-system/recipes";
+import { Avatar, Badge, Button } from "../components/ds/index.ts";
 import RefLabels from "../components/code/RefLabels.vue";
 import RefPicker from "../components/code/RefPicker.vue";
 import EmptyState from "../components/ui/EmptyState.vue";
@@ -87,29 +88,71 @@ const empty = computed(() => head.data.value?.head === null);
 const cardStyles = card();
 const styles = {
 	bar: css({ display: "flex", alignItems: "center", gap: "3", mb: "4", flexWrap: "wrap" }),
-	path: css({ fontFamily: "mono", fontSize: "md", color: "fg.muted" }),
-	clear: css({ fontSize: "sm", color: "accent.fg", _hover: { textDecoration: "underline" } }),
-	day: css({ display: "flex", alignItems: "center", gap: "2", fontSize: "sm", fontWeight: "semibold", color: "fg.muted", mt: "5", mb: "2" }),
-	row: css({
-		display: "grid",
-		gridTemplateColumns: { base: "auto minmax(0, 1fr) auto", sm: "auto minmax(0, 1fr) auto auto" },
-		px: { base: "3", sm: "4" },
+	filter: css({
+		display: "inline-flex",
 		alignItems: "center",
-		gap: "3",
-		py: "2.5",
-		"& + &": { borderTopWidth: "1px", borderColor: "border.default" },
-		_hover: { bg: "bg.subtle" },
+		gap: "1.5",
+		h: "8",
+		pl: "2.5",
+		pr: "1",
+		bg: "bg.subtle",
+		borderWidth: "1px",
+		borderColor: "border.default",
+		borderRadius: "md",
+		fontSize: "sm",
+		color: "fg.muted",
+		minW: 0,
 	}),
-	change: css({ fontFamily: "mono", fontSize: "sm", color: "accent.fg", minW: "20" }),
-	noChange: css({ fontFamily: "mono", fontSize: "sm", color: "fg.subtle", minW: "20" }),
+	path: css({ fontFamily: "mono", color: "fg.default", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }),
+	clear: css({ fontSize: "sm", color: "fg.muted", px: "1.5", borderRadius: "sm", _hover: { color: "accent.fg", bg: "bg.hover" } }),
+	list: css({ display: "grid" }),
+	day: css({
+		display: "flex",
+		alignItems: "center",
+		gap: "2",
+		px: { base: "4", sm: "5" },
+		h: "9",
+		fontSize: "sm",
+		fontWeight: "medium",
+		color: "fg.muted",
+		bg: "bg.subtle",
+		borderBottomWidth: "1px",
+		borderColor: "border.subtle",
+		"section + section &": { borderTopWidth: "1px", borderTopColor: "border.default" },
+		"& svg": { color: "fg.subtle" },
+	}),
+	row: css({
+		position: "relative",
+		display: "grid",
+		gridTemplateColumns: { base: "minmax(0, 1fr) auto", sm: "5.5rem minmax(0, 1fr) auto auto" },
+		px: { base: "4", sm: "5" },
+		alignItems: "center",
+		columnGap: "4",
+		minH: "14",
+		py: "2",
+		"& + &": { borderTopWidth: "1px", borderColor: "border.subtle" },
+		_hover: { bg: "bg.hover" },
+	}),
+	change: css({ display: { base: "none", sm: "block" }, fontFamily: "mono", fontSize: "sm", color: "fg.muted" }),
+	noChange: css({ display: { base: "none", sm: "block" }, fontFamily: "mono", fontSize: "sm", color: "fg.subtle" }),
 	text: css({ minW: 0, display: "grid", gap: "0.5" }),
-	subject: css({ fontWeight: "medium", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", _hover: { textDecoration: "underline" } }),
-	meta: css({ fontSize: "sm", color: "fg.muted" }),
-	line: css({ display: "flex", alignItems: "center", gap: "2", minW: 0 }),
-	conflicted: css({ display: "inline-flex", alignItems: "center", gap: "1", flexShrink: 0, fontSize: "xs", fontWeight: "medium", color: "danger.fg" }),
-	sha: css({ display: { base: "none", sm: "inline-flex" } }),
-	actions: css({ display: "flex", alignItems: "center", gap: "1" }),
+	subject: css({
+		fontWeight: "medium",
+		color: "fg.default",
+		overflow: "hidden",
+		textOverflow: "ellipsis",
+		whiteSpace: "nowrap",
+		minW: 0,
+		_after: { content: '""', position: "absolute", inset: "0" },
+		_focusVisible: { outline: "none", _after: { outline: "2px solid token(colors.accent.solid)", outlineOffset: "-2px" } },
+	}),
+	meta: css({ display: "flex", alignItems: "center", gap: "1.5", fontSize: "sm", color: "fg.muted", minW: 0 }),
+	line: css({ display: "flex", alignItems: "center", gap: "2", minW: 0, "& > a:not(:first-child), & > span": { position: "relative", zIndex: 1 } }),
+	conflicted: css({ flexShrink: 0 }),
+	sha: css({ position: "relative", zIndex: 1, display: { base: "none", sm: "block" }, fontSize: "sm", "& [data-id]": { maxW: "none" } }),
+	actions: css({ position: "relative", zIndex: 1, display: "flex", alignItems: "center" }),
 	more: css({ display: "flex", justifyContent: "center", mt: "4" }),
+	empty: css({ px: "5", py: "10", textAlign: "center", fontSize: "md", color: "fg.muted" }),
 };
 </script>
 
@@ -118,47 +161,60 @@ const styles = {
 	<div v-else>
 		<div :class="styles.bar">
 			<RefPicker v-if="refName" :org="org" :repo="repo" :current="refName" @select="switchRef" />
-			<template v-if="path">
+			<span v-if="path" :class="styles.filter">
+				<Icon name="filter" :size="13" />
 				<span :class="styles.path">{{ path }}</span>
 				<RouterLink :to="{ query: { ...route.query, path: undefined } }" :class="styles.clear">Whole repository</RouterLink>
-			</template>
+			</span>
 		</div>
 		<ProblemAlert v-if="first.error.value || head.error.value" :error="first.error.value ?? head.error.value" @retry="first.reload()" />
 		<Skeleton v-else-if="!first.data.value" :rows="8" />
 		<template v-else>
-			<p v-if="commits.length === 0" :class="styles.meta">No changes touch this path.</p>
-			<section v-for="group in groups" :key="group.day" :aria-label="group.day">
-				<h2 :class="styles.day"><Icon name="history" :size="14" /> {{ group.day }}</h2>
-				<div :class="cardStyles.root">
-					<article v-for="commit in group.commits" :key="commit.sha" :class="styles.row" data-testid="change-row">
-						<span v-if="commit.change_id" :class="styles.change" :title="`Change ${commit.change_id}`">{{ shortChange(commit.change_id) }}</span>
-						<span v-else :class="styles.noChange" title="A Git commit with no change id">–</span>
-						<div :class="styles.text">
-							<span :class="styles.line">
-								<RouterLink :to="commitLink(commit.sha)" :class="styles.subject">{{ commit.subject || "(no description)" }}</RouterLink>
-								<RefLabels :labels="labelsAt(commit.sha)" :org="org" :repo="repo" />
-								<span v-if="commit.conflicted" :class="styles.conflicted" data-testid="conflicted" title="Jujutsu recorded an unresolved conflict in this change">
-									<Icon name="alert" :size="12" /> conflict
+			<div v-if="commits.length === 0" :class="[cardStyles.root, styles.empty]">No changes touch this path.</div>
+			<div v-else :class="cardStyles.root">
+				<section v-for="group in groups" :key="group.day" :aria-label="group.day">
+					<h2 :class="styles.day"><Icon name="calendar" :size="13" /> {{ group.day }}</h2>
+					<div :class="styles.list">
+						<article v-for="commit in group.commits" :key="commit.sha" :class="styles.row" data-testid="change-row">
+							<span v-if="commit.change_id" :class="styles.change" :title="`Change ${commit.change_id}`">{{ shortChange(commit.change_id) }}</span>
+							<span v-else :class="styles.noChange" title="A Git commit with no change id">–</span>
+							<div :class="styles.text">
+								<span :class="styles.line">
+									<RouterLink :to="commitLink(commit.sha)" :class="styles.subject">{{ commit.subject || "(no description)" }}</RouterLink>
+									<RefLabels :labels="labelsAt(commit.sha)" :org="org" :repo="repo" />
+									<Badge
+										v-if="commit.conflicted"
+										:class="styles.conflicted"
+										tone="danger"
+										icon="alert"
+										data-testid="conflicted"
+										title="Jujutsu recorded an unresolved conflict in this change"
+									>conflict</Badge>
 								</span>
-							</span>
-							<span :class="styles.meta" :title="absoluteTime(Date.parse(commit.commit_date))">
-								{{ commit.author }} · {{ relativeTime(Date.parse(commit.commit_date)) }}
-							</span>
-						</div>
-						<span :class="styles.sha"><Id :value="commit.sha" :chars="8" muted /></span>
-						<div :class="styles.actions">
-							<RouterLink :to="path ? browseLink(commit.sha) : treeAt(commit.sha)" :class="button({ variant: 'ghost', size: 'sm' })" title="Browse the files at this change">
-								<Icon name="code" :size="14" label="Browse files" />
-							</RouterLink>
-						</div>
-					</article>
-				</div>
-			</section>
+								<span :class="styles.meta" :title="absoluteTime(Date.parse(commit.commit_date))">
+									<Avatar :name="commit.author" size="xs" />
+									{{ commit.author }} · {{ relativeTime(Date.parse(commit.commit_date)) }}
+								</span>
+							</div>
+							<span :class="styles.sha"><Id :value="commit.sha" :chars="7" bare muted /></span>
+							<div :class="styles.actions">
+								<RouterLink
+									:to="path ? browseLink(commit.sha) : treeAt(commit.sha)"
+									:class="button({ variant: 'ghost', size: 'sm', iconOnly: true })"
+									title="Browse the files at this change"
+								>
+									<Icon name="code" :size="15" label="Browse files" />
+								</RouterLink>
+							</div>
+						</article>
+					</div>
+				</section>
+			</div>
 			<ProblemAlert v-if="moreError" :error="moreError" compact @retry="older" />
 			<div v-if="more" :class="styles.more">
-				<button type="button" :class="button({ variant: 'outline' })" :disabled="loadingMore" @click="older">
+				<Button :loading="loadingMore" icon="arrow-down" @click="older">
 					{{ loadingMore ? "Loading…" : "Older changes" }}
-				</button>
+				</Button>
 			</div>
 		</template>
 	</div>

@@ -6,6 +6,7 @@
 import { File, type LineAnnotation } from "@pierre/diffs";
 import { onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { css } from "styled-system/css";
+import { token } from "styled-system/tokens";
 import type { DiffNote } from "../../lib/code.ts";
 import { PIERRE_CSS, pierreThemeType } from "../../lib/pierre-theme.ts";
 import { settings } from "../../lib/settings.ts";
@@ -29,7 +30,7 @@ const note = (annotation: LineAnnotation<DiffNote>) => {
 	const el = document.createElement("div");
 	el.className = "tartan-note";
 	el.textContent = annotation.metadata?.text ?? "";
-	el.style.cssText = "padding:4px 12px;font:12px/1.5 system-ui,sans-serif;border-left:3px solid #A86A0C";
+	el.style.cssText = `padding:4px 12px;font:12px/1.5 system-ui,sans-serif;border-left:3px solid ${token.var("colors.warning.solid")}`;
 	return el;
 };
 

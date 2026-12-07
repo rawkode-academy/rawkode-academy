@@ -8,8 +8,9 @@
 import { computed, ref, watch } from "vue";
 import { RouterLink } from "vue-router";
 import { css } from "styled-system/css";
-import { badge, button, card, stepNumber } from "styled-system/recipes";
-import BranchSignatures from "../components/BranchSignatures.vue";
+import { button, card, stepNumber } from "styled-system/recipes";
+import BranchSignatures, { type SignatureSources } from "../components/BranchSignatures.vue";
+import { Badge, IconButton } from "../components/ds/index.ts";
 import CodeBlock from "../components/ui/CodeBlock.vue";
 import Icon from "../components/ui/Icon.vue";
 import Id from "../components/ui/Id.vue";
@@ -21,7 +22,9 @@ import { extensionsOf, inSlot, tabs } from "../lib/contributions.ts";
 import { iconFor } from "../lib/icons.ts";
 import { moduleCue, pushCommands, tartanCue } from "../lib/onboarding.ts";
 import { useRepo } from "../lib/repo-context.ts";
-import { cueRegistry, gatewayOrigin, gitHostToken } from "../lib/settings.ts";
+import { client } from "../lib/client.ts";
+import { useResource } from "../lib/resource.ts";
+import { cueRegistry, gatewayOrigin, gitHostToken, settings } from "../lib/settings.ts";
 
 const { org, repo, info, extensions, contributions, refreshExtensions } = useRepo();
 
@@ -48,182 +51,203 @@ const nameOf = (id: string) => extensionsOf(contributions.value).find((e) => e.i
 const iconOf = (id: string) => iconFor(tabs(contributions.value).find((t) => t.extension === id)?.icon);
 const has = (slot: string) => inSlot(contributions.value, slot).length > 0;
 
+const signatures: SignatureSources = (() => {
+	const watched = [org, repo, () => settings.sandbox];
+	return {
+		branches: useResource((signal) => client.branchSignatures(org.value, repo.value, signal), watched),
+		config: useResource((signal) => client.configStatus(org.value, repo.value, signal), watched),
+	};
+})();
+
 const cardStyles = card();
 const styles = {
+	notices: css({ display: "grid", gap: "3", mb: "6", _empty: { display: "none" } }),
 	grid: css({
 		display: "grid",
-		gridTemplateColumns: { base: "1fr", lg: "minmax(0, 1fr) 340px" },
-		gap: "6",
+		gridTemplateColumns: { base: "minmax(0, 1fr)", lg: "minmax(0, 1fr) 300px", xl: "minmax(0, 1fr) 320px" },
+		columnGap: { base: "6", xl: "10" },
+		rowGap: "8",
 		alignItems: "start",
 	}),
-	stack: css({ display: "grid", gap: "4", minW: 0 }),
+	main: css({ display: "grid", gap: "6", minW: 0 }),
+	side: css({
+		display: "grid",
+		minW: 0,
+		"& > *": { py: "5", borderTopWidth: "1px", borderColor: "border.subtle" },
+		"& > *:first-child": { pt: { base: "5", lg: "0" }, borderTopWidth: { base: "1px", lg: "0" } },
+	}),
+	section: css({ display: "grid", gap: "1" }),
+	sectionHead: css({ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "2", mb: "1", minH: "6" }),
+	sectionTitle: css({ display: "flex", alignItems: "center", gap: "2", fontSize: "md", fontWeight: "semibold", color: "fg.default" }),
+	count: css({ color: "fg.subtle", fontWeight: "normal", fontSize: "sm", fontVariantNumeric: "tabular-nums" }),
 	status: css({ ml: "auto" }),
-	signing: css({ display: "grid", gap: "3", mb: "6", _empty: { display: "none" } }),
-	lead: css({ color: "fg.muted", textWrap: "pretty" }),
-	steps: css({ display: "grid", gap: "5" }),
-	step: css({ display: "grid", gap: "2" }),
-	stepHead: css({ display: "flex", alignItems: "center", gap: "2", fontWeight: "semibold" }),
-	note: css({ color: "fg.muted", fontSize: "sm", "& code": { fontSize: "sm", bg: "bg.subtle", px: "1", borderRadius: "sm" } }),
+	lead: css({ color: "fg.muted", textWrap: "pretty", "& code": { fontFamily: "mono", fontSize: "sm", bg: "bg.subtle", px: "1", borderRadius: "sm" } }),
+	steps: css({ display: "grid", gap: "6" }),
+	step: css({ display: "grid", gap: "2.5" }),
+	stepHead: css({ display: "flex", alignItems: "center", gap: "2.5", fontWeight: "semibold", "& code": { fontFamily: "mono", fontSize: "sm" } }),
+	note: css({ color: "fg.muted", fontSize: "sm", "& code": { fontFamily: "mono", fontSize: "sm", bg: "bg.subtle", px: "1", borderRadius: "sm" } }),
 	ext: css({
 		display: "grid",
-		gridTemplateColumns: "auto 1fr auto",
+		gridTemplateColumns: "auto minmax(0, 1fr) auto",
 		alignItems: "center",
 		gap: "3",
-		py: "2.5",
-		"& + &": { borderTopWidth: "1px", borderColor: "border.default" },
+		py: "2",
+		"& + &": { borderTopWidth: "1px", borderColor: "border.subtle" },
 	}),
 	extIcon: css({
 		display: "grid",
 		placeItems: "center",
-		w: "8",
-		h: "8",
+		w: "7",
+		h: "7",
 		borderRadius: "md",
-		bg: "accent.subtle",
-		color: "accent.fg",
+		bg: "bg.subtle",
+		borderWidth: "1px",
+		borderColor: "border.subtle",
+		color: "fg.muted",
 	}),
-	extName: css({ fontWeight: "medium" }),
-	extId: css({ fontSize: "sm", minW: 0 }),
-	digest: css({ fontSize: "xs", minW: 0 }),
-	empty: css({ color: "fg.muted", fontSize: "md", textWrap: "pretty" }),
+	extText: css({ display: "grid", minW: 0 }),
+	extName: css({ fontWeight: "medium", fontSize: "md", lineHeight: "tight" }),
+	extId: css({ fontSize: "xs", minW: 0, color: "fg.subtle", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }),
+	empty: css({ color: "fg.muted", fontSize: "sm", textWrap: "pretty", "& code": { fontFamily: "mono" } }),
 	dl: css({
 		display: "grid",
-		gridTemplateColumns: "auto 1fr",
-		gap: "2",
+		gridTemplateColumns: "auto minmax(0, 1fr)",
+		rowGap: "2",
 		columnGap: "4",
 		fontSize: "md",
 		"& dt": { color: "fg.muted" },
-		"& dd": { fontFamily: "mono", fontSize: "sm", wordBreak: "break-all", alignSelf: "center" },
+		"& dd": { fontFamily: "mono", fontSize: "sm", color: "fg.default", minW: 0, overflowWrap: "anywhere", alignSelf: "center", textAlign: "right" },
 	}),
 	settings: css({ display: "grid", gap: "3" }),
-	settingsTitle: css({ display: "flex", alignItems: "center", gap: "2", fontSize: "lg", fontWeight: "semibold" }),
+	settingsTitle: css({ display: "flex", alignItems: "center", gap: "2", fontSize: "md", fontWeight: "semibold", color: "fg.default", "& svg": { color: "fg.muted" } }),
 	registry: css({
 		display: "flex",
 		alignItems: "center",
 		gap: "2",
 		flexWrap: "wrap",
-		p: "3",
-		bg: "accent.subtle",
+		px: "3",
+		py: "2.5",
+		bg: "bg.subtle",
 		borderWidth: "1px",
-		borderColor: "accent.border",
+		borderColor: "border.subtle",
 		borderRadius: "md",
 		fontSize: "md",
-		"& code": { fontWeight: "semibold" },
+		color: "fg.muted",
+		"& svg": { color: "fg.subtle" },
+		"& code": { fontFamily: "mono", fontSize: "sm", fontWeight: "medium", color: "fg.default" },
 	}),
 };
 </script>
 
 <template>
-	<div :class="styles.signing">
-		<BranchSignatures :org="org" :repo="repo" />
+	<div :class="styles.notices">
+		<BranchSignatures :org="org" :repo="repo" part="notices" :sources="signatures" />
 	</div>
 	<div :class="styles.grid">
-		<div :class="styles.stack">
-		<RepoCodeSummary :org="org" :repo="repo" @code="hasCode = $event" />
-		<section :class="cardStyles.root" aria-labelledby="setup-title">
-			<div :class="cardStyles.header">
-				<h2 id="setup-title" :class="cardStyles.title">
-					{{ configured ? "Configuration" : "Set up this repository" }}
-				</h2>
-				<span :class="[badge({ tone: configured ? 'success' : 'warning' }), styles.status]">
-					{{ configured ? "configured" : "not configured" }}
-				</span>
-				<button
-					v-if="configured"
-					type="button"
-					:class="button({ size: 'xs', variant: 'ghost' })"
-					:aria-expanded="setupOpen"
-					aria-controls="setup-steps"
-					@click="setupOpen = !setupOpen"
-				>
-					{{ setupOpen ? "Hide steps" : "Show steps" }}
-				</button>
-			</div>
-			<div v-show="setupOpen" id="setup-steps" :class="[cardStyles.body, styles.steps]">
-				<p :class="styles.lead">
-					Extensions are installed by the repository's committed CUE. The forge evaluates the root
-					package <code>tartan</code> exactly as <code>cue export</code> does, against its own
-					registry, so what you check locally is what the forge applies.
-				</p>
-				<div :class="styles.registry">
-					<Icon name="terminal" />
-					<span>Point <code>cue</code> at this forge:</span>
-					<code>CUE_REGISTRY={{ registry }}</code>
-				</div>
-				<div :class="styles.step">
-					<div :class="styles.stepHead"><span :class="stepNumber()">1</span> Declare the module and its dependencies</div>
-					<CodeBlock filename="cue.mod/module.cue" :code="moduleCue(org, repo)" />
-				</div>
-				<div :class="styles.step">
-					<div :class="styles.stepHead"><span :class="stepNumber()">2</span> Install Issues and a Kanban board</div>
-					<CodeBlock filename="tartan.cue" :code="tartanCue()" />
-					<p :class="styles.note">
-						A board's <code>columns</code> must be one of Issues' select properties, so a typo fails
-						<code>cue export</code> before it reaches the forge.
-					</p>
-				</div>
-				<div :class="styles.step">
-					<div :class="styles.stepHead"><span :class="stepNumber()">3</span> Check it and push to <code>main</code></div>
-					<CodeBlock language="shell" :code="commands" />
-					<p :class="styles.note">
-						<template v-if="gitHostToken()">
-							The push uses the Git host token from <RouterLink :to="{ name: 'settings' }">Settings</RouterLink>.
-						</template>
-						Extensions appear here a moment after the push, once the forge has applied the configuration.
-					</p>
-				</div>
-			</div>
-		</section>
-
-		<section v-if="has('settings.repo')" :class="styles.settings" aria-labelledby="repo-settings-title">
-			<h2 id="repo-settings-title" :class="styles.settingsTitle"><Icon name="settings" /> Repository settings</h2>
-			<ExtSlot :org="org" :repo="repo" slot="settings.repo" />
-		</section>
-		</div>
-
-		<div :class="styles.stack">
-			<section :class="cardStyles.root" aria-labelledby="ext-title">
+		<div :class="styles.main">
+			<RepoCodeSummary :org="org" :repo="repo" @code="hasCode = $event" />
+			<section :class="cardStyles.root" aria-labelledby="setup-title">
 				<div :class="cardStyles.header">
-					<h2 id="ext-title" :class="cardStyles.title">Installed extensions</h2>
+					<h2 id="setup-title" :class="cardStyles.title">
+						<Icon name="settings" :size="15" />
+						{{ configured ? "Configuration" : "Set up this repository" }}
+					</h2>
+					<Badge :class="styles.status" :tone="configured ? 'success' : 'warning'" dot>
+						{{ configured ? "configured" : "not configured" }}
+					</Badge>
 					<button
+						v-if="configured"
 						type="button"
 						:class="button({ size: 'xs', variant: 'ghost' })"
-						aria-label="Refresh extensions"
-						@click="refreshExtensions()"
+						:aria-expanded="setupOpen"
+						aria-controls="setup-steps"
+						@click="setupOpen = !setupOpen"
 					>
-						<Icon name="refresh" :size="14" />
+						{{ setupOpen ? "Hide steps" : "Show steps" }}
+						<Icon :name="setupOpen ? 'chevron-up' : 'chevron-down'" :size="12" />
 					</button>
 				</div>
-				<div :class="cardStyles.body">
-					<ProblemAlert v-if="extensions.error.value" :error="extensions.error.value" compact @retry="refreshExtensions()" />
-					<Skeleton v-else-if="!extensions.data.value" :rows="2" />
-					<p v-else-if="extensions.data.value.length === 0" :class="styles.empty">
-						None yet. Push a <code>tartan.cue</code> that installs extensions, then refresh.
+				<div v-show="setupOpen" id="setup-steps" :class="[cardStyles.body, styles.steps]">
+					<p :class="styles.lead">
+						Extensions are installed by the repository's committed CUE. The forge evaluates the root
+						package <code>tartan</code> exactly as <code>cue export</code> does, against its own
+						registry, so what you check locally is what the forge applies.
 					</p>
-					<template v-else>
-						<div v-for="ext in extensions.data.value" :key="ext.installation_id" :class="styles.ext">
-							<span :class="styles.extIcon"><Icon :name="iconOf(ext.extension_id)" /></span>
-							<div>
-								<div :class="styles.extName">{{ nameOf(ext.extension_id) }}</div>
-								<div :class="styles.extId"><Id :value="ext.extension_id" muted /></div>
-								<div :class="styles.digest"><Id :value="ext.digest" :chars="19" muted /></div>
-							</div>
-							<span :class="badge({ tone: 'muted' })" data-numeric>v{{ ext.version }}</span>
-						</div>
-					</template>
+					<div :class="styles.registry">
+						<Icon name="terminal" :size="15" />
+						<span>Point <code>cue</code> at this forge:</span>
+						<code>CUE_REGISTRY={{ registry }}</code>
+					</div>
+					<div :class="styles.step">
+						<div :class="styles.stepHead"><span :class="stepNumber()">1</span> Declare the module and its dependencies</div>
+						<CodeBlock filename="cue.mod/module.cue" :code="moduleCue(org, repo)" />
+					</div>
+					<div :class="styles.step">
+						<div :class="styles.stepHead"><span :class="stepNumber()">2</span> Install Issues and a Kanban board</div>
+						<CodeBlock filename="tartan.cue" :code="tartanCue()" />
+						<p :class="styles.note">
+							A board's <code>columns</code> must be one of Issues' select properties, so a typo fails
+							<code>cue export</code> before it reaches the forge.
+						</p>
+					</div>
+					<div :class="styles.step">
+						<div :class="styles.stepHead"><span :class="stepNumber()">3</span> Check it and push to <code>main</code></div>
+						<CodeBlock language="shell" :code="commands" />
+						<p :class="styles.note">
+							<template v-if="gitHostToken()">
+								The push uses the Git host token from <RouterLink :to="{ name: 'settings' }">Settings</RouterLink>.
+							</template>
+							Extensions appear here a moment after the push, once the forge has applied the configuration.
+						</p>
+					</div>
 				</div>
 			</section>
 
-			<ExtSlot v-if="has('repo.overview.widget')" :org="org" :repo="repo" slot="repo.overview.widget" />
-			<ExtSlot v-if="has('repo.sidebar')" :org="org" :repo="repo" slot="repo.sidebar" />
+			<section v-if="has('settings.repo')" :class="styles.settings" aria-labelledby="repo-settings-title">
+				<h2 id="repo-settings-title" :class="styles.settingsTitle"><Icon name="settings" :size="15" /> Repository settings</h2>
+				<ExtSlot :org="org" :repo="repo" slot="settings.repo" />
+			</section>
+		</div>
 
-			<section v-if="info.data.value" :class="cardStyles.root" aria-labelledby="details-title">
-				<div :class="cardStyles.header"><h2 id="details-title" :class="cardStyles.title">Details</h2></div>
-				<dl :class="[cardStyles.body, styles.dl]">
+		<aside :class="styles.side" aria-label="About this repository">
+			<section v-if="info.data.value" :class="styles.section" aria-labelledby="details-title">
+				<div :class="styles.sectionHead"><h2 id="details-title" :class="styles.sectionTitle">About</h2></div>
+				<dl :class="styles.dl">
 					<dt>Path</dt><dd>{{ info.data.value.org_slug }}/{{ info.data.value.slug }}</dd>
 					<dt>Actor</dt><dd><Id :value="info.data.value.id" /></dd>
 					<dt>Pool</dt><dd>{{ info.data.value.hosted_in ?? "default" }}</dd>
 				</dl>
 			</section>
-		</div>
+
+			<BranchSignatures :org="org" :repo="repo" part="branches" :sources="signatures" />
+
+			<section :class="styles.section" aria-labelledby="ext-title">
+				<div :class="styles.sectionHead">
+					<h2 id="ext-title" :class="styles.sectionTitle">
+						Extensions
+						<span v-if="extensions.data.value?.length" :class="styles.count" data-numeric>{{ extensions.data.value.length }}</span>
+					</h2>
+					<IconButton icon="refresh" label="Refresh extensions" size="xs" @click="refreshExtensions()" />
+				</div>
+				<ProblemAlert v-if="extensions.error.value" :error="extensions.error.value" compact @retry="refreshExtensions()" />
+				<Skeleton v-else-if="!extensions.data.value" :rows="2" />
+				<p v-else-if="extensions.data.value.length === 0" :class="styles.empty">
+					None yet. Push a <code>tartan.cue</code> that installs extensions, then refresh.
+				</p>
+				<div v-else>
+					<div v-for="ext in extensions.data.value" :key="ext.installation_id" :class="styles.ext">
+						<span :class="styles.extIcon"><Icon :name="iconOf(ext.extension_id)" :size="15" /></span>
+						<div :class="styles.extText">
+							<span :class="styles.extName">{{ nameOf(ext.extension_id) }}</span>
+							<span :class="styles.extId"><Id :value="ext.extension_id" muted /></span>
+						</div>
+						<Badge tone="muted" :title="ext.digest" data-numeric>v{{ ext.version }}</Badge>
+					</div>
+				</div>
+			</section>
+
+			<ExtSlot v-if="has('repo.overview.widget')" :org="org" :repo="repo" slot="repo.overview.widget" />
+			<ExtSlot v-if="has('repo.sidebar')" :org="org" :repo="repo" slot="repo.sidebar" />
+		</aside>
 	</div>
 </template>

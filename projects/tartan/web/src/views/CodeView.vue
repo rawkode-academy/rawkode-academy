@@ -8,7 +8,8 @@
 import { computed, ref, watch } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 import { css } from "styled-system/css";
-import { button, card } from "styled-system/recipes";
+import { card, segmented } from "styled-system/recipes";
+import { Avatar, Button } from "../components/ds/index.ts";
 import CodeFile from "../components/code/CodeFile.vue";
 import CodeTree from "../components/code/CodeTree.vue";
 import RefPicker from "../components/code/RefPicker.vue";
@@ -35,7 +36,7 @@ import type { ViewContext } from "../lib/contributions.ts";
 import { globMatches } from "../lib/glob.ts";
 import { useRepo } from "../lib/repo-context.ts";
 import { useResource } from "../lib/resource.ts";
-import { relativeTime } from "../lib/time.ts";
+import { absoluteTime, relativeTime } from "../lib/time.ts";
 import { repoParams } from "../lib/paths.ts";
 
 const { org, repo, contributions } = useRepo();
@@ -166,26 +167,29 @@ const searchLink = computed(() => ({ name: "code-search", params: { ...repoParam
 const commitLink = (sha: string) => ({ name: "change", params: { ...repoParams(org.value, repo.value), sha } });
 
 const cardStyles = card();
+const segmentedStyles = segmented();
 const styles = {
 	layout: css({
 		display: "grid",
-		gridTemplateColumns: { base: "1fr", lg: "280px minmax(0, 1fr)" },
-		gap: "5",
+		gridTemplateColumns: { base: "minmax(0, 1fr)", lg: "260px minmax(0, 1fr)", xl: "288px minmax(0, 1fr)" },
+		gap: "6",
 		alignItems: "start",
 	}),
 	side: css({
 		position: { lg: "sticky" },
 		top: "4",
-		h: { base: "72", lg: "calc(100vh - 12rem)" },
+		h: { lg: "calc(100dvh - 14rem)" },
+		minH: "80",
 		bg: "bg.surface",
 		borderWidth: "1px",
 		borderColor: "border.default",
-		borderRadius: "lg",
+		borderRadius: "xl",
+		boxShadow: "xs",
 		overflow: "hidden",
 		display: { base: "none", lg: "block" },
 	}),
 	main: css({ display: "grid", gap: "4", minW: 0 }),
-	bar: css({ display: "flex", alignItems: "center", gap: "3", flexWrap: "wrap" }),
+	bar: css({ display: "flex", alignItems: "center", gap: "3", flexWrap: "wrap", minH: "8" }),
 	crumbs: css({
 		display: "flex",
 		alignItems: "center",
@@ -194,49 +198,68 @@ const styles = {
 		fontSize: "md",
 		flexWrap: "wrap",
 		minW: 0,
-		"& a": { color: "accent.fg", _hover: { textDecoration: "underline" } },
+		color: "fg.default",
+		"& a": { color: "fg.muted", _hover: { color: "accent.fg", textDecoration: "underline" } },
 	}),
+	current: css({ fontWeight: "semibold" }),
 	sep: css({ color: "fg.subtle" }),
+	tools: css({ display: "flex", alignItems: "center", gap: "1", ml: "auto" }),
 	spacer: css({ flex: 1 }),
 	commit: css({
 		display: "flex",
 		alignItems: "center",
-		gap: "3",
-		px: "4",
-		py: "2.5",
+		gap: "2.5",
+		px: { base: "4", sm: "5" },
+		minH: "12",
+		py: "2",
 		fontSize: "md",
-		bg: "bg.subtle",
 		borderBottomWidth: "1px",
 		borderColor: "border.default",
 		minW: 0,
 	}),
-	subject: css({ flex: 1, minW: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", "& a:hover": { textDecoration: "underline" } }),
-	when: css({ color: "fg.muted", fontSize: "sm", whiteSpace: "nowrap" }),
-	table: css({ w: "full", fontSize: "md", borderCollapse: "collapse" }),
-	row: css({
-		"& td": { px: "4", py: "1.5", borderTopWidth: "1px", borderColor: "border.default" },
-		_hover: { bg: "bg.subtle" },
+	author: css({ fontWeight: "medium", flexShrink: 0 }),
+	subject: css({
+		flex: 1,
+		minW: 0,
+		color: "fg.muted",
+		overflow: "hidden",
+		textOverflow: "ellipsis",
+		whiteSpace: "nowrap",
+		"& a": { _hover: { color: "accent.fg", textDecoration: "underline" } },
 	}),
-	entry: css({ display: "flex", alignItems: "center", gap: "2", "& a:hover": { textDecoration: "underline", color: "accent.fg" } }),
-	dirIcon: css({ color: "accent.fg" }),
-	fileIcon: css({ color: "fg.subtle" }),
-	size: css({ color: "fg.muted", textAlign: "right", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }),
-	fileHead: css({
+	commitSha: css({ fontSize: "sm", display: { base: "none", sm: "inline" } }),
+	when: css({ color: "fg.subtle", fontSize: "sm", whiteSpace: "nowrap" }),
+	entries: css({ display: "grid" }),
+	row: css({
+		position: "relative",
 		display: "flex",
 		alignItems: "center",
-		gap: "3",
-		px: "4",
-		h: "11",
-		bg: "bg.subtle",
-		borderBottomWidth: "1px",
-		borderColor: "border.default",
+		gap: "2.5",
+		px: { base: "4", sm: "5" },
+		h: "10",
 		fontSize: "md",
+		"& + &": { borderTopWidth: "1px", borderColor: "border.subtle" },
+		_hover: { bg: "bg.hover" },
 	}),
-	name: css({ fontFamily: "mono", fontWeight: "semibold" }),
-	notice: css({ px: "4", py: "6", color: "fg.muted", textAlign: "center" }),
-	readme: css({ px: "6", py: "5" }),
-	readmeHead: css({ display: "flex", alignItems: "center", gap: "2", px: "4", h: "10", borderBottomWidth: "1px", borderColor: "border.default", fontWeight: "semibold", fontSize: "md" }),
-	segmented: css({ display: "inline-flex", borderWidth: "1px", borderColor: "border.default", borderRadius: "md", overflow: "hidden", "& button": { px: "2.5", h: "7", fontSize: "sm" }, "& button[aria-pressed=true]": { bg: "bg.muted", fontWeight: "medium" } }),
+	entryLink: css({
+		minW: 0,
+		overflow: "hidden",
+		textOverflow: "ellipsis",
+		whiteSpace: "nowrap",
+		color: "fg.default",
+		_after: { content: '""', position: "absolute", inset: "0" },
+		_hover: { color: "accent.fg" },
+		_focusVisible: { outline: "none", _after: { outline: "2px solid token(colors.accent.solid)", outlineOffset: "-2px" } },
+	}),
+	dirIcon: css({ color: "accent.fg", flexShrink: 0 }),
+	fileIcon: css({ color: "fg.subtle", flexShrink: 0 }),
+	size: css({ ml: "auto", pl: "4", color: "fg.subtle", fontSize: "sm", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }),
+	fileHead: css({ flexWrap: "wrap", rowGap: "2" }),
+	name: css({ fontFamily: "mono", fontWeight: "semibold", fontSize: "md", minW: 0, overflowWrap: "anywhere" }),
+	fileTools: css({ display: "flex", alignItems: "center", gap: "2", ml: "auto" }),
+	notice: css({ px: "5", py: "10", color: "fg.muted", textAlign: "center", fontSize: "md" }),
+	readme: css({ px: { base: "4", sm: "8" }, py: { base: "5", sm: "6" } }),
+	headTitle: css({ "& svg": { color: "fg.muted" } }),
 };
 </script>
 
@@ -265,92 +288,107 @@ const styles = {
 			<div :class="styles.bar">
 				<RefPicker :org="org" :repo="repo" :current="refName" :kind="page.data.value.at.kind" @select="switchRef" />
 				<nav :class="styles.crumbs" aria-label="Path">
-					<RouterLink :to="link('tree', '')">{{ repo }}</RouterLink>
+					<RouterLink v-if="here" :to="link('tree', '')">{{ repo }}</RouterLink>
+					<span v-else :class="styles.current">{{ repo }}</span>
 					<template v-for="(crumb, index) in crumbs(here)" :key="crumb.path">
 						<span :class="styles.sep">/</span>
 						<RouterLink v-if="index < crumbs(here).length - 1" :to="link('tree', crumb.path)">{{ crumb.name }}</RouterLink>
-						<span v-else>{{ crumb.name }}</span>
+						<span v-else :class="styles.current">{{ crumb.name }}</span>
 					</template>
 				</nav>
-				<span :class="styles.spacer" />
-				<RouterLink :to="searchLink" :class="button({ variant: 'ghost', size: 'sm' })">
-					<Icon name="search" :size="14" /> Search
-				</RouterLink>
-				<RouterLink :to="historyLink" :class="button({ variant: 'ghost', size: 'sm' })">
-					<Icon name="history" :size="14" /> History
-				</RouterLink>
+				<div :class="styles.tools">
+					<Button :to="searchLink" variant="ghost" size="sm" icon="search">Search</Button>
+					<Button :to="historyLink" variant="ghost" size="sm" icon="history">History</Button>
+				</div>
 			</div>
 
 			<section v-if="page.data.value.listing" :class="cardStyles.root" aria-label="Directory">
 				<div v-if="page.data.value.listing.commit" :class="styles.commit">
+					<Avatar :name="page.data.value.listing.commit.author" size="sm" />
+					<span :class="styles.author">{{ page.data.value.listing.commit.author }}</span>
+					<span :class="styles.subject">
+						<RouterLink :to="commitLink(page.data.value.listing.commit.sha)">{{ page.data.value.listing.commit.subject }}</RouterLink>
+					</span>
 					<Id
 						v-if="page.data.value.listing.commit.change_id"
+						:class="styles.commitSha"
 						:value="page.data.value.listing.commit.change_id"
 						:display="shortChange(page.data.value.listing.commit.change_id)"
 						muted
 					/>
-					<span :class="styles.subject">
-						<RouterLink :to="commitLink(page.data.value.listing.commit.sha)">{{ page.data.value.listing.commit.subject }}</RouterLink>
-						· {{ page.data.value.listing.commit.author }}
+					<Id :class="styles.commitSha" :value="page.data.value.listing.commit.sha" :chars="7" bare muted />
+					<span :class="styles.when" :title="absoluteTime(Date.parse(page.data.value.listing.commit.commit_date))">
+						{{ relativeTime(Date.parse(page.data.value.listing.commit.commit_date)) }}
 					</span>
-					<Id :value="page.data.value.listing.commit.sha" :chars="8" muted />
-					<span :class="styles.when">{{ relativeTime(Date.parse(page.data.value.listing.commit.commit_date)) }}</span>
 				</div>
-				<table :class="styles.table">
-					<tbody>
-						<tr v-if="here" :class="styles.row">
-							<td colspan="2">
-								<span :class="styles.entry">
-									<Icon name="folder" :size="15" :class="styles.dirIcon" />
-									<RouterLink :to="link('tree', parentOf(here))">..</RouterLink>
-								</span>
-							</td>
-						</tr>
-						<tr v-for="entry in page.data.value.listing.entries" :key="entry.name" :class="styles.row">
-							<td>
-								<span :class="styles.entry">
-									<Icon
-										:name="entry.type === 'tree' ? 'folder' : 'file'"
-										:size="15"
-										:class="entry.type === 'tree' ? styles.dirIcon : styles.fileIcon"
-									/>
-									<span v-if="entry.type === 'commit'">{{ entry.name }} @ <Id :value="entry.sha" :chars="8" muted /></span>
-									<RouterLink v-else :to="link(entry.type === 'tree' ? 'tree' : 'blob', here ? `${here}/${entry.name}` : entry.name)">
-										{{ entry.name }}
-									</RouterLink>
-								</span>
-							</td>
-							<td :class="styles.size">{{ entry.size >= 0 ? formatBytes(entry.size) : "" }}</td>
-						</tr>
-					</tbody>
-				</table>
+				<div :class="styles.entries" role="list">
+					<div v-if="here" :class="styles.row" role="listitem">
+						<Icon name="folder" :size="15" :class="styles.dirIcon" />
+						<RouterLink :to="link('tree', parentOf(here))" :class="styles.entryLink" aria-label="Parent directory">..</RouterLink>
+					</div>
+					<div v-for="entry in page.data.value.listing.entries" :key="entry.name" :class="styles.row" role="listitem">
+						<Icon
+							:name="entry.type === 'tree' ? 'folder' : 'file'"
+							:size="15"
+							:class="entry.type === 'tree' ? styles.dirIcon : styles.fileIcon"
+						/>
+						<span v-if="entry.type === 'commit'">{{ entry.name }} @ <Id :value="entry.sha" :chars="7" bare muted /></span>
+						<RouterLink
+							v-else
+							:class="styles.entryLink"
+							:to="link(entry.type === 'tree' ? 'tree' : 'blob', here ? `${here}/${entry.name}` : entry.name)"
+						>
+							{{ entry.name }}
+						</RouterLink>
+						<span :class="styles.size">{{ entry.size >= 0 ? formatBytes(entry.size) : "" }}</span>
+					</div>
+				</div>
 				<p v-if="page.data.value.listing.entries.length === 0" :class="styles.notice">This directory is empty.</p>
 			</section>
 
 			<section v-if="page.data.value.listing?.readme" :class="cardStyles.root" aria-label="README">
-				<div :class="styles.readmeHead"><Icon name="file" :size="15" /> {{ page.data.value.listing.readme.name }}</div>
+				<div :class="cardStyles.header">
+					<h2 :class="[cardStyles.title, styles.headTitle]"><Icon name="file" :size="15" /> {{ page.data.value.listing.readme.name }}</h2>
+				</div>
 				<div :class="styles.readme"><MarkdownView :source="page.data.value.listing.readme.contents" /></div>
 			</section>
 
 			<ExtSlot v-if="page.data.value.blob" :org="org" :repo="repo" slot="file.decorator" :view="fileView" />
 			<section v-if="page.data.value.blob" :class="cardStyles.root" :aria-label="page.data.value.blob.name">
-				<div :class="styles.fileHead">
-					<Icon name="file" :size="15" />
-					<span :class="styles.name">{{ page.data.value.blob.name }}</span>
-					<span :class="styles.when">{{ formatBytes(page.data.value.blob.size) }}</span>
-					<span :class="styles.spacer" />
-					<div v-if="viewers.length > 1 && page.data.value.blob.contents !== undefined" :class="styles.segmented" role="group" aria-label="View">
-						<button
-							v-for="option in viewers"
-							:key="option.key"
-							type="button"
-							:aria-pressed="viewer.key === option.key"
-							@click="chosen = option.key"
+				<div :class="[cardStyles.header, styles.fileHead]">
+					<h2 :class="[cardStyles.title, styles.headTitle]">
+						<Icon name="file" :size="15" />
+						<span :class="styles.name">{{ page.data.value.blob.name }}</span>
+						<span :class="styles.when">{{ formatBytes(page.data.value.blob.size) }}</span>
+					</h2>
+					<div :class="styles.fileTools">
+						<div
+							v-if="viewers.length > 1 && page.data.value.blob.contents !== undefined"
+							:class="segmentedStyles.root"
+							role="group"
+							aria-label="View"
 						>
-							{{ option.label }}
-						</button>
+							<button
+								v-for="option in viewers"
+								:key="option.key"
+								type="button"
+								:class="segmentedStyles.item"
+								:aria-pressed="viewer.key === option.key"
+								@click="chosen = option.key"
+							>
+								{{ option.label }}
+							</button>
+						</div>
+						<Button
+							v-if="page.data.value.blob.contents !== undefined"
+							:href="rawUrl"
+							variant="ghost"
+							size="sm"
+							icon="external"
+							target="_blank"
+							rel="noopener"
+						>Raw</Button>
 					</div>
-					<a v-if="page.data.value.blob.contents !== undefined" :href="rawUrl" :class="button({ variant: 'ghost', size: 'sm' })" target="_blank" rel="noopener">Raw</a>
 				</div>
 				<p v-if="page.data.value.blob.binary" :class="styles.notice">This is a binary file ({{ formatBytes(page.data.value.blob.size) }}).</p>
 				<p v-else-if="page.data.value.blob.too_large" :class="styles.notice">

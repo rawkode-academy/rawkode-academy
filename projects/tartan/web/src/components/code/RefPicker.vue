@@ -3,10 +3,12 @@
  * The branch or tag a page shows, and a menu to switch: branches and tags filtered as you type,
  * one page each from the forge.
  */
-import { computed, ref, watch } from "vue";
+import { computed, ref, useId, watch } from "vue";
 import { css } from "styled-system/css";
 import { client } from "../../lib/client.ts";
 import { shortSha, type RefHead } from "../../lib/code.ts";
+import { button, menu } from "styled-system/recipes";
+import { Input, Popover } from "../ds/index.ts";
 import Icon from "../ui/Icon.vue";
 
 const props = defineProps<{ org: string; repo: string; current: string; kind?: string }>();
@@ -53,105 +55,68 @@ const choose = (name: string) => {
 	emit("select", name);
 };
 
+const findId = useId();
+const menuStyles = menu();
 const styles = {
-	root: css({ position: "relative" }),
-	trigger: css({
-		display: "inline-flex",
-		alignItems: "center",
-		gap: "1.5",
-		h: "8",
-		px: "2.5",
-		borderWidth: "1px",
-		borderColor: "border.default",
-		borderRadius: "md",
-		bg: "bg.surface",
-		fontFamily: "mono",
-		fontSize: "sm",
-		maxW: "64",
-		_hover: { bg: "bg.subtle" },
-	}),
+	trigger: css({ maxW: "64", fontFamily: "mono", fontSize: "sm", fontWeight: "medium", "& svg": { color: "fg.subtle", flexShrink: 0 } }),
 	label: css({ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }),
-	menu: css({
-		position: "absolute",
-		zIndex: 20,
-		top: "calc(100% + 4px)",
-		left: 0,
-		w: "72",
-		maxH: "96",
-		overflowY: "auto",
-		bg: "bg.raised",
-		borderWidth: "1px",
-		borderColor: "border.default",
-		borderRadius: "lg",
-		boxShadow: "lg",
-		p: "1.5",
-	}),
-	input: css({
-		w: "full",
-		h: "8",
-		px: "2",
-		mb: "1",
-		borderWidth: "1px",
-		borderColor: "border.default",
-		borderRadius: "md",
-		bg: "bg.surface",
-		fontSize: "sm",
-	}),
-	group: css({ px: "2", pt: "2", pb: "1", fontSize: "xs", fontWeight: "semibold", color: "fg.subtle", textTransform: "uppercase", letterSpacing: "0.04em" }),
-	item: css({
-		display: "flex",
-		alignItems: "center",
-		gap: "2",
-		w: "full",
-		textAlign: "left",
-		px: "2",
-		py: "1.5",
-		borderRadius: "md",
-		fontFamily: "mono",
-		fontSize: "sm",
-		_hover: { bg: "bg.subtle" },
-		"&[aria-current=true]": { color: "accent.fg", fontWeight: "semibold" },
-	}),
-	none: css({ px: "2", py: "2", color: "fg.muted", fontSize: "sm" }),
+	search: css({ p: "2", borderBottomWidth: "1px", borderColor: "border.subtle" }),
+	list: css({ maxH: "80", overflowY: "auto", p: "1" }),
+	item: css({ w: "full", textAlign: "left", fontFamily: "mono", fontSize: "sm", _hover: { bg: "bg.hover" }, _focusVisible: { bg: "bg.hover" } }),
+	itemIcon: css({ color: "fg.subtle", flexShrink: 0 }),
+	itemName: css({ flex: 1, minW: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }),
+	check: css({ color: "accent.fg", flexShrink: 0 }),
+	current: css({ fontWeight: "semibold" }),
+	none: css({ px: "2", py: "1.5", color: "fg.subtle", fontSize: "sm" }),
+	hidden: css({ srOnly: true }),
 };
 </script>
 
 <template>
-	<div :class="styles.root" @keydown.esc="open = false">
-		<button type="button" :class="styles.trigger" :aria-expanded="open" aria-haspopup="listbox" @click="open = !open">
-			<Icon name="branch" :size="14" />
-			<span :class="styles.label">{{ label }}</span>
-			<Icon name="chevron-down" :size="12" />
-		</button>
-		<div v-if="open" :class="styles.menu" role="dialog" aria-label="Switch branch or tag">
-			<input v-model="query" :class="styles.input" placeholder="Find a branch or tag" aria-label="Find a branch or tag" autofocus />
+	<Popover v-model:open="open" flush width="18rem" label="Switch branch or tag">
+		<template #trigger>
+			<button type="button" :class="[button({ variant: 'outline', size: 'sm' }), styles.trigger]" :title="props.current">
+				<Icon :name="props.kind === 'commit' ? 'change' : 'branch'" :size="14" />
+				<span :class="styles.label">{{ label }}</span>
+				<Icon name="chevron-down" :size="12" />
+			</button>
+		</template>
+		<div>
+			<div :class="styles.search">
+				<label :for="findId" :class="styles.hidden">Find a branch or tag</label>
+				<Input :id="findId" v-model="query" size="sm" icon="search" placeholder="Find a branch or tag" autofocus />
+			</div>
 			<p v-if="failed" :class="styles.none">Could not list branches and tags.</p>
-			<template v-else>
-				<div :class="styles.group">Branches</div>
+			<div v-else :class="styles.list">
+				<div :class="menuStyles.label">Branches</div>
 				<button
 					v-for="b in branches"
 					:key="`b:${b.name}`"
 					type="button"
-					:class="styles.item"
+					:class="[menuStyles.item, styles.item, b.name === props.current && styles.current]"
 					:aria-current="b.name === props.current"
 					@click="choose(b.name)"
 				>
-					{{ b.name }}
+					<Icon name="branch" :size="13" :class="styles.itemIcon" />
+					<span :class="styles.itemName">{{ b.name }}</span>
+					<Icon v-if="b.name === props.current" name="check" :size="14" :class="styles.check" />
 				</button>
 				<p v-if="branches.length === 0" :class="styles.none">No branches match.</p>
-				<div :class="styles.group">Tags</div>
+				<div :class="menuStyles.label">Tags</div>
 				<button
 					v-for="t in tags"
 					:key="`t:${t.name}`"
 					type="button"
-					:class="styles.item"
+					:class="[menuStyles.item, styles.item, t.name === props.current && styles.current]"
 					:aria-current="t.name === props.current"
 					@click="choose(t.name)"
 				>
-					{{ t.name }}
+					<Icon name="tag" :size="13" :class="styles.itemIcon" />
+					<span :class="styles.itemName">{{ t.name }}</span>
+					<Icon v-if="t.name === props.current" name="check" :size="14" :class="styles.check" />
 				</button>
 				<p v-if="tags.length === 0" :class="styles.none">No tags match.</p>
-			</template>
+			</div>
 		</div>
-	</div>
+	</Popover>
 </template>
