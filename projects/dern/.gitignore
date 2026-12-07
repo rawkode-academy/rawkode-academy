@@ -2,3 +2,5 @@
 /devnet/node_modules
 /devnet/devnet.json
 /devnet/package-lock.json
+/result
+/result-*
