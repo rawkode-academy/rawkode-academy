@@ -4,8 +4,7 @@
 	"workers_dev": false,
 	"preview_urls": false,
 	"routes": [{ "pattern": "rawkode.chat", "custom_domain": true }],
-	// dist/ is assembled by deploy.ts from the site shell and Waddle's
-	// published library build.
+	// dist/ is the Astro build (deploy.ts pulls Waddle's published chat package first).
 	"assets": {
 		"directory": "dist",
 		"not_found_handling": "single-page-application"
