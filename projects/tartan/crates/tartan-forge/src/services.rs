@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
@@ -62,6 +63,48 @@ pub trait GitHost: Send + Sync {
         ancestor: &str,
         head: &str,
     ) -> Result<bool>;
+
+    /// A read of the Git host's browsing API for `owner/name`: `rest` is the path after the
+    /// repository's API base (such as `tree/<sha>/src`), `query` its query string, and
+    /// `if_none_match` a revalidation's entity tag. A host without one refuses.
+    async fn browse(
+        &self,
+        owner: &str,
+        name: &str,
+        rest: &str,
+        query: Option<&str>,
+        if_none_match: Option<&str>,
+    ) -> Result<BrowseReply> {
+        let _ = (owner, name, rest, query, if_none_match);
+        anyhow::bail!("this Git host has no browsing API")
+    }
+
+    /// The Jujutsu change id of each of `commits` in `owner/name` that records one, keyed by
+    /// commit id. A host that cannot read commits finds none.
+    async fn change_ids(
+        &self,
+        owner: &str,
+        name: &str,
+        commits: &[String],
+    ) -> Result<HashMap<String, String>> {
+        let _ = (owner, name, commits);
+        Ok(HashMap::new())
+    }
+}
+
+/// What the Git host's browsing API answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowseReply {
+    /// The HTTP status.
+    pub status: u16,
+    /// The `Content-Type`.
+    pub content_type: Option<String>,
+    /// The `Cache-Control`.
+    pub cache_control: Option<String>,
+    /// The `ETag`.
+    pub etag: Option<String>,
+    /// The body.
+    pub body: Vec<u8>,
 }
 
 /// What the actors of this process reach outside the actor system.
@@ -163,6 +206,30 @@ pub fn install_services(services: Services) -> Result<()> {
 /// to: `<TARTAN_GIT_HOST_URL>/<owner>/<name>.git`.
 pub fn git_host_url(owner: &str, name: &str) -> Result<String> {
     Ok(services()?.git_host.clone_url(owner, name))
+}
+
+/// Reads the Git host's browsing API for the location `owner/name` (see [`GitHost::browse`]).
+pub async fn git_host_browse(
+    owner: &str,
+    name: &str,
+    rest: &str,
+    query: Option<&str>,
+    if_none_match: Option<&str>,
+) -> Result<BrowseReply> {
+    services()?
+        .git_host
+        .browse(owner, name, rest, query, if_none_match)
+        .await
+}
+
+/// The Jujutsu change ids of `commits` in the Git host location `owner/name` (see
+/// [`GitHost::change_ids`]).
+pub async fn git_host_change_ids(
+    owner: &str,
+    name: &str,
+    commits: &[String],
+) -> Result<HashMap<String, String>> {
+    services()?.git_host.change_ids(owner, name, commits).await
 }
 
 /// The installed services.

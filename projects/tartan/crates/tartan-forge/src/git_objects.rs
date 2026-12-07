@@ -325,6 +325,42 @@ impl GitCache {
         walk_contains(&repo, head, ancestor)
     }
 
+    /// The Jujutsu change id of each of `commits` in the repository at `url` that records one
+    /// (its `change-id` header), keyed by commit id. Commits without the header are left out.
+    /// Blocking: call it from a blocking task.
+    pub fn change_ids(
+        &self,
+        key: &str,
+        url: &str,
+        token: Option<&str>,
+        commits: &[String],
+    ) -> Result<HashMap<String, String>> {
+        let path = self.path(key)?;
+        let lock = repository_lock(&path);
+        let found = {
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut repo = self.open(&path)?;
+            let ids = commits
+                .iter()
+                .map(|oid| parse_oid(oid))
+                .collect::<Result<Vec<_>>>()?;
+            self.ensure(&mut repo, url, token, &ids)?;
+            let mut found = HashMap::new();
+            for id in ids {
+                let (kind, bytes) = read_checked(&repo, id)?;
+                if kind != gix::object::Kind::Commit {
+                    continue;
+                }
+                if let Some(change) = change_id_header(&bytes) {
+                    found.insert(id.to_string(), change);
+                }
+            }
+            found
+        };
+        self.prune(&path);
+        Ok(found)
+    }
+
     /// Removes least-recently-used cache repositories, other than `keep`, while the cache is
     /// larger than its bound.
     fn prune(&self, keep: &Path) {
@@ -418,6 +454,22 @@ fn read_checked(repo: &gix::Repository, id: gix::ObjectId) -> Result<(gix::objec
         bail!("object {id} does not hash to its id");
     }
     Ok((kind, data))
+}
+
+/// The `change-id` header of a raw commit, as Jujutsu writes it: its change id in Jujutsu's
+/// reverse-hex alphabet (`k`..`z`). Only the headers, before the first blank line, are read.
+pub fn change_id_header(commit: &[u8]) -> Option<String> {
+    for line in commit.split(|b| *b == b'\n') {
+        if line.is_empty() {
+            return None;
+        }
+        if let Some(value) = line.strip_prefix(b"change-id ") {
+            let value = std::str::from_utf8(value).ok()?.trim();
+            let valid = !value.is_empty() && value.bytes().all(|b| (b'k'..=b'z').contains(&b));
+            return valid.then(|| value.to_owned());
+        }
+    }
+    None
 }
 
 /// The target of a raw annotated tag.

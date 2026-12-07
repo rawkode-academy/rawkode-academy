@@ -377,3 +377,21 @@ fn prunes_least_recently_used_repositories() {
         "kept: just used"
     );
 }
+
+#[test]
+fn reads_the_jujutsu_change_id_header() {
+    let commit = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\
+author A <a@example.com> 1700000000 +0000\n\
+committer A <a@example.com> 1700000000 +0000\n\
+change-id zyxwvutsrqponmlkzyxwvutsrqponmlk\n\
+\n\
+change-id kkkk is only the message\n";
+    assert_eq!(
+        change_id_header(commit).as_deref(),
+        Some("zyxwvutsrqponmlkzyxwvutsrqponmlk")
+    );
+    let plain = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\nchange-id zzzz\n";
+    assert_eq!(change_id_header(plain), None, "the message is not a header");
+    let odd = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nchange-id 0123abcd\n\n";
+    assert_eq!(change_id_header(odd), None, "not Jujutsu's alphabet");
+}

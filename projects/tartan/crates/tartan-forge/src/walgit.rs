@@ -7,10 +7,11 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::GitHost;
 use crate::git_objects::{GitCache, ObjectNotServed, Walk};
+use crate::{BrowseReply, GitHost};
 
 /// A walgit server reached over HTTP.
 #[derive(Clone, Debug)]
@@ -204,6 +205,73 @@ impl GitHost for WalgitClient {
         let (token, ancestor, head) = (self.token.clone(), ancestor.to_owned(), head.to_owned());
         tokio::task::spawn_blocking(move || {
             cache.is_ancestor(&key, &url, token.as_deref(), &ancestor, &head)
+        })
+        .await?
+    }
+
+    async fn browse(
+        &self,
+        owner: &str,
+        name: &str,
+        rest: &str,
+        query: Option<&str>,
+        if_none_match: Option<&str>,
+    ) -> Result<BrowseReply> {
+        // walgit's read API (`web/API.md`): `/{owner}/{repo}/api/{rest}`. Only plain JSON is
+        // asked for, so walgit never answers with its progress stream.
+        let mut url = format!("{}/{owner}/{name}/api/{rest}", self.base_url);
+        if let Some(query) = query.filter(|q| !q.is_empty()) {
+            url.push('?');
+            url.push_str(query);
+        }
+        let mut request = self.http.get(&url).header("accept", "application/json");
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        if let Some(tag) = if_none_match {
+            request = request.header("if-none-match", tag);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|error| anyhow::anyhow!("GET {url}: {}", error.without_url()))?;
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+        let (content_type, cache_control, etag) = (
+            header("content-type"),
+            header("cache-control"),
+            header("etag"),
+        );
+        let status = response.status().as_u16();
+        let body = response.bytes().await?.to_vec();
+        Ok(BrowseReply {
+            status,
+            content_type,
+            cache_control,
+            etag,
+            body,
+        })
+    }
+
+    async fn change_ids(
+        &self,
+        owner: &str,
+        name: &str,
+        commits: &[String],
+    ) -> Result<HashMap<String, String>> {
+        if commits.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let cache = self.cache()?;
+        let (key, url) = (format!("{owner}/{name}"), self.clone_url(owner, name));
+        let (token, commits) = (self.token.clone(), commits.to_vec());
+        tokio::task::spawn_blocking(move || {
+            cache.change_ids(&key, &url, token.as_deref(), &commits)
         })
         .await?
     }
