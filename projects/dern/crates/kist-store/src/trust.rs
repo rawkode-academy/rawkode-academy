@@ -1,23 +1,26 @@
 //! [`TrustStore`] on an encrypted Turso database.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use async_trait::async_trait;
 use kist_core::crypto::{SymmetricKey, VerifyingKey};
 use kist_core::encoding::{Bytes, hex};
-use kist_core::ports::{TrustStore, VaultSnapshot};
+use kist_core::keys::DeviceId;
+use kist_core::ports::{ItemMark, TrustStore, VaultSnapshot};
 use kist_core::vault::VaultRef;
 use kist_core::{Error, Result};
 use turso::Value;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS pins (did TEXT PRIMARY KEY, root_key BLOB NOT NULL);
-CREATE TABLE IF NOT EXISTS item_high_water (
-  vault TEXT NOT NULL, item TEXT NOT NULL, version INTEGER NOT NULL, digest BLOB NOT NULL,
+CREATE TABLE IF NOT EXISTS item_marks (
+  vault TEXT NOT NULL, item TEXT NOT NULL,
+  version INTEGER NOT NULL, epoch INTEGER NOT NULL, digest BLOB NOT NULL,
   PRIMARY KEY (vault, item)
 );
-CREATE TABLE IF NOT EXISTS meta_high_water (vault TEXT PRIMARY KEY, seq INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS meta_heads (vault TEXT PRIMARY KEY, seq INTEGER NOT NULL, digest BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS revocations (did TEXT NOT NULL, device TEXT NOT NULL, PRIMARY KEY (did, device));
 CREATE TABLE IF NOT EXISTS snapshots (vault TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS known_vaults (vault TEXT PRIMARY KEY);
 ";
@@ -106,6 +109,12 @@ fn as_text(v: &Value) -> Result<String> {
     }
 }
 
+fn as_digest(v: &Value) -> Result<[u8; 32]> {
+    as_blob(v)?
+        .try_into()
+        .map_err(|_| Error::malformed("trust store", "digest length"))
+}
+
 fn int(n: u64) -> Result<Value> {
     i64::try_from(n)
         .map(Value::Integer)
@@ -131,57 +140,98 @@ impl TrustStore for TursoTrustStore {
         .await
     }
 
-    async fn item_high_water(&self, vault: &VaultRef) -> Result<BTreeMap<String, (u64, [u8; 32])>> {
+    async fn item_high_water(&self, vault: &VaultRef) -> Result<BTreeMap<String, ItemMark>> {
         let rows = self
             .rows(
-                "SELECT item, version, digest FROM item_high_water WHERE vault = ?1",
+                "SELECT item, version, epoch, digest FROM item_marks WHERE vault = ?1",
                 vec![text(vault.as_str())],
             )
             .await?;
         rows.iter()
             .map(|r| {
-                let digest: [u8; 32] = as_blob(&r[2])?
-                    .try_into()
-                    .map_err(|_| Error::malformed("trust store", "digest length"))?;
-                Ok((as_text(&r[0])?, (as_int(&r[1])?, digest)))
+                Ok((
+                    as_text(&r[0])?,
+                    ItemMark {
+                        version: as_int(&r[1])?,
+                        epoch: as_int(&r[2])?,
+                        digest: as_digest(&r[3])?,
+                    },
+                ))
             })
             .collect()
     }
 
+    // The engine only ever raises marks; the store also refuses to lower a
+    // version, as a second line of defence.
     async fn set_item_high_water(
         &self,
         vault: &VaultRef,
-        marks: &BTreeMap<String, (u64, [u8; 32])>,
+        marks: &BTreeMap<String, ItemMark>,
     ) -> Result<()> {
-        for (item, (version, digest)) in marks {
+        for (item, m) in marks {
             self.exec(
-                "INSERT INTO item_high_water (vault, item, version, digest) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (vault, item) DO UPDATE SET version = excluded.version, digest = excluded.digest
-                 WHERE excluded.version >= item_high_water.version",
-                vec![text(vault.as_str()), text(item), int(*version)?, Value::Blob(digest.to_vec())],
+                "INSERT INTO item_marks (vault, item, version, epoch, digest) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (vault, item) DO UPDATE
+                 SET version = excluded.version, epoch = excluded.epoch, digest = excluded.digest
+                 WHERE excluded.version >= item_marks.version",
+                vec![
+                    text(vault.as_str()),
+                    text(item),
+                    int(m.version)?,
+                    int(m.epoch)?,
+                    Value::Blob(m.digest.to_vec()),
+                ],
             )
             .await?;
         }
         Ok(())
     }
 
-    async fn meta_high_water(&self, vault: &VaultRef) -> Result<Option<u64>> {
+    async fn meta_high_water(&self, vault: &VaultRef) -> Result<Option<(u64, [u8; 32])>> {
         let rows = self
             .rows(
-                "SELECT seq FROM meta_high_water WHERE vault = ?1",
+                "SELECT seq, digest FROM meta_heads WHERE vault = ?1",
                 vec![text(vault.as_str())],
             )
             .await?;
-        rows.first().map(|r| as_int(&r[0])).transpose()
+        rows.first()
+            .map(|r| Ok((as_int(&r[0])?, as_digest(&r[1])?)))
+            .transpose()
     }
 
-    async fn set_meta_high_water(&self, vault: &VaultRef, seq: u64) -> Result<()> {
+    async fn set_meta_high_water(&self, vault: &VaultRef, head: (u64, [u8; 32])) -> Result<()> {
         self.exec(
-            "INSERT INTO meta_high_water (vault, seq) VALUES (?1, ?2)
-             ON CONFLICT (vault) DO UPDATE SET seq = excluded.seq WHERE excluded.seq >= meta_high_water.seq",
-            vec![text(vault.as_str()), int(seq)?],
+            "INSERT INTO meta_heads (vault, seq, digest) VALUES (?1, ?2, ?3)
+             ON CONFLICT (vault) DO UPDATE SET seq = excluded.seq, digest = excluded.digest
+             WHERE excluded.seq >= meta_heads.seq",
+            vec![
+                text(vault.as_str()),
+                int(head.0)?,
+                Value::Blob(head.1.to_vec()),
+            ],
         )
         .await
+    }
+
+    async fn revocations(&self, did: &str) -> Result<BTreeSet<DeviceId>> {
+        let rows = self
+            .rows(
+                "SELECT device FROM revocations WHERE did = ?1",
+                vec![text(did)],
+            )
+            .await?;
+        rows.iter().map(|r| Ok(DeviceId(as_text(&r[0])?))).collect()
+    }
+
+    async fn remember_revocations(&self, did: &str, devices: &BTreeSet<DeviceId>) -> Result<()> {
+        for d in devices {
+            self.exec(
+                "INSERT INTO revocations (did, device) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+                vec![text(did), text(&d.0)],
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     async fn cache_snapshot(&self, snapshot: &VaultSnapshot) -> Result<()> {
@@ -231,6 +281,14 @@ mod tests {
     use super::*;
     use kist_core::crypto::{MlDsaKey, Signer as _};
 
+    fn mark(version: u64, fill: u8) -> ItemMark {
+        ItemMark {
+            version,
+            epoch: 1,
+            digest: [fill; 32],
+        }
+    }
+
     #[tokio::test]
     async fn persists_pins_and_high_water_encrypted() {
         let dir = tempfile::tempdir().unwrap();
@@ -242,23 +300,44 @@ mod tests {
             let store = TursoTrustStore::open(&path, &key).await.unwrap();
             store.pin_root("did:a", &root).await.unwrap();
             store
-                .set_item_high_water(&vault, &BTreeMap::from([("i".to_owned(), (3, [7u8; 32]))]))
+                .set_item_high_water(&vault, &BTreeMap::from([("i".to_owned(), mark(3, 7))]))
                 .await
                 .unwrap();
             // Lower marks never overwrite higher ones.
             store
-                .set_item_high_water(&vault, &BTreeMap::from([("i".to_owned(), (2, [1u8; 32]))]))
+                .set_item_high_water(&vault, &BTreeMap::from([("i".to_owned(), mark(2, 1))]))
                 .await
                 .unwrap();
-            store.set_meta_high_water(&vault, 4).await.unwrap();
+            store
+                .set_meta_high_water(&vault, (4, [9; 32]))
+                .await
+                .unwrap();
+            store
+                .set_meta_high_water(&vault, (3, [1; 32]))
+                .await
+                .unwrap();
+            store
+                .remember_revocations("did:a", &BTreeSet::from([DeviceId("dev".into())]))
+                .await
+                .unwrap();
         }
         let store = TursoTrustStore::open(&path, &key).await.unwrap();
         assert_eq!(store.pinned_root("did:a").await.unwrap(), Some(root));
         assert_eq!(
             store.item_high_water(&vault).await.unwrap()["i"],
-            (3, [7u8; 32])
+            mark(3, 7)
         );
-        assert_eq!(store.meta_high_water(&vault).await.unwrap(), Some(4));
+        assert_eq!(
+            store.meta_high_water(&vault).await.unwrap(),
+            Some((4, [9; 32]))
+        );
+        assert!(
+            store
+                .revocations("did:a")
+                .await
+                .unwrap()
+                .contains(&DeviceId("dev".into()))
+        );
 
         let raw = std::fs::read(&path).unwrap();
         assert!(

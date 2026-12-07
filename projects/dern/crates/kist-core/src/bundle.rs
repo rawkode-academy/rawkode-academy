@@ -5,6 +5,11 @@
 //! and is configured with a [`TrustAnchor`]: the DID and root key fingerprint
 //! of the account whose devices may issue bundles to it. A bundle carries the
 //! issuer's root record and device certificate, so it verifies offline.
+//!
+//! Offline verification cannot see revocations, so bundles are short-lived
+//! (an hour by default) and a machine remembers, in a [`ReplayGuard`], the
+//! vault it is bound to and the newest bundle it applied: an old bundle, or
+//! one from another vault, is refused even while unexpired.
 
 use std::collections::BTreeMap;
 
@@ -14,12 +19,21 @@ use zeroize::Zeroizing;
 use crate::cert;
 use crate::crypto::{KemPublicKey, Sealed, VerifyingKey};
 use crate::encoding::{Bytes, Transcript, b64, hex, sha256, unb64};
-use crate::keys::{DeviceId, DeviceKeys, LocalIdentity};
+use crate::keys::{DeviceId, DeviceKeys, DeviceKind, LocalIdentity};
 use crate::nsid;
 use crate::records::{DeviceRecord, RootRecord};
 use crate::{Error, Result};
 
 const MACHINE_PREFIX: &str = "kist-machine:";
+
+/// Default bundle lifetime: one hour.
+pub const DEFAULT_TTL: u64 = 3600;
+
+/// Longest lifetime a bundle may have: one week.
+pub const MAX_TTL: u64 = 7 * 24 * 3600;
+
+/// How far in the future a bundle's issue time may be, for clock skew.
+pub const MAX_SKEW: u64 = 300;
 
 /// A machine's public keys, shareable as a single string.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,7 +99,7 @@ impl MachinePublic {
 pub struct TrustAnchor {
     /// Issuing account.
     pub did: String,
-    /// First 16 bytes of SHA-256 of its root key, hex.
+    /// SHA-256 of its root key, hex.
     pub fingerprint: String,
 }
 
@@ -95,7 +109,7 @@ impl TrustAnchor {
     pub fn for_root(did: &str, root_key: &[u8]) -> Self {
         Self {
             did: did.into(),
-            fingerprint: hex(&sha256(root_key)[..16]),
+            fingerprint: hex(&sha256(root_key)),
         }
     }
 
@@ -105,9 +119,19 @@ impl TrustAnchor {
             .trim()
             .split_once('#')
             .ok_or_else(|| Error::malformed("trust anchor", "expected <did>#<fingerprint>"))?;
+        let fingerprint = fp.to_ascii_lowercase();
+        if !did.starts_with("did:")
+            || fingerprint.len() != 64
+            || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(Error::malformed(
+                "trust anchor",
+                "expected <did>#<64 hex digit fingerprint>",
+            ));
+        }
         Ok(Self {
             did: did.into(),
-            fingerprint: fp.to_ascii_lowercase(),
+            fingerprint,
         })
     }
 }
@@ -194,14 +218,28 @@ pub struct SealBundle<'a> {
     pub ttl: u64,
 }
 
-/// Seals and signs a bundle.
+/// Seals and signs a bundle. Only full devices issue bundles.
 pub fn seal(args: &SealBundle<'_>) -> Result<Bundle> {
+    if args.issuer.kind != DeviceKind::Full {
+        return Err(Error::NotAuthorized(
+            "only full devices issue bundles".into(),
+        ));
+    }
+    if args.ttl == 0 || args.ttl > MAX_TTL {
+        return Err(Error::Protocol(format!(
+            "bundle lifetime must be 1..={MAX_TTL} seconds"
+        )));
+    }
+    let expires_at = args
+        .now
+        .checked_add(args.ttl)
+        .ok_or_else(|| Error::Protocol("bundle expiry overflows".into()))?;
     let mut b = Bundle {
         ty: nsid::BUNDLE.into(),
         vault: args.vault.into(),
         epoch: args.epoch,
         issued_at: args.now,
-        expires_at: args.now + args.ttl,
+        expires_at,
         recipient: args.recipient.id(),
         issuer_did: args.issuer.did.clone(),
         issuer_root: args.issuer_root.clone(),
@@ -220,13 +258,26 @@ pub fn seal(args: &SealBundle<'_>) -> Result<Bundle> {
     Ok(b)
 }
 
-/// Verifies a bundle against the machine's trust anchor and opens it.
+/// What a machine remembers between bundles.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayGuard {
+    /// The vault this machine takes bundles from, fixed by the first one.
+    pub vault: Option<String>,
+    /// Issue time of the newest bundle applied.
+    pub issued_at: u64,
+}
+
+/// Verifies a bundle against the machine's trust anchor and replay guard and
+/// opens it. Returns the environment and the guard to store if the
+/// environment is applied.
 pub fn open(
     bundle: &Bundle,
     machine: &DeviceKeys,
     anchor: &TrustAnchor,
+    guard: &ReplayGuard,
     now: u64,
-) -> Result<BTreeMap<String, String>> {
+) -> Result<(BTreeMap<String, String>, ReplayGuard)> {
     if bundle.issuer_did != anchor.did {
         return Err(Error::NotAuthorized(format!(
             "bundle issued by {}, expected {}",
@@ -245,6 +296,9 @@ pub fn open(
         &bundle.issuer_root.sig,
     )?;
     let device = cert::verify_device(&anchor.did, &root, &bundle.issuer_device)?;
+    if device.kind != DeviceKind::Full {
+        return Err(Error::NotAuthorized("bundle issued by a machine".into()));
+    }
     device
         .public
         .sign
@@ -257,6 +311,23 @@ pub fn open(
     if now > bundle.expires_at {
         return Err(Error::NotAuthorized("bundle has expired".into()));
     }
+    if bundle.issued_at > now.saturating_add(MAX_SKEW)
+        || bundle.expires_at.saturating_sub(bundle.issued_at) > MAX_TTL
+    {
+        return Err(Error::NotAuthorized("bundle times are implausible".into()));
+    }
+    if guard.vault.as_ref().is_some_and(|v| *v != bundle.vault) {
+        return Err(Error::NotAuthorized(format!(
+            "this machine takes bundles from {}, not {}",
+            guard.vault.as_deref().unwrap_or_default(),
+            bundle.vault
+        )));
+    }
+    if bundle.issued_at < guard.issued_at {
+        return Err(Error::Rollback(
+            "bundle is older than one already applied".into(),
+        ));
+    }
     let ctx = bundle.context();
     let plain = Zeroizing::new(machine.open(
         "bundle",
@@ -267,7 +338,14 @@ pub fn open(
             ct: bundle.ct.clone(),
         },
     )?);
-    serde_json::from_slice(&plain).map_err(|e| Error::malformed("bundle env", e))
+    let env = serde_json::from_slice(&plain).map_err(|e| Error::malformed("bundle env", e))?;
+    Ok((
+        env,
+        ReplayGuard {
+            vault: Some(bundle.vault.clone()),
+            issued_at: bundle.issued_at,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -314,16 +392,62 @@ mod tests {
             &TrustAnchor::for_root("did:alice", root.root_key.as_slice()).to_string(),
         )
         .unwrap();
-        assert_eq!(open(&b, &machine, &anchor, 120).unwrap(), env);
-        assert!(open(&b, &machine, &anchor, 161).is_err(), "expired");
+        let fresh = ReplayGuard::default();
+        let (opened, guard) = open(&b, &machine, &anchor, &fresh, 120).unwrap();
+        assert_eq!(opened, env);
+        assert!(open(&b, &machine, &anchor, &fresh, 161).is_err(), "expired");
         assert!(
-            open(&b, &DeviceKeys::generate(), &anchor, 120).is_err(),
+            open(&b, &DeviceKeys::generate(), &anchor, &fresh, 120).is_err(),
             "other machine"
         );
         let other = TrustAnchor::for_root(
             "did:alice",
             AccountKeys::generate().root().verifying_key().as_slice(),
         );
-        assert!(open(&b, &machine, &other, 120).is_err(), "other anchor");
+        assert!(
+            open(&b, &machine, &other, &fresh, 120).is_err(),
+            "other anchor"
+        );
+
+        // Replays of older bundles and bundles from other vaults are refused.
+        let newer = ReplayGuard {
+            issued_at: 101,
+            ..guard.clone()
+        };
+        assert!(open(&b, &machine, &anchor, &newer, 120).is_err(), "older");
+        let elsewhere = ReplayGuard {
+            vault: Some("at:space/did:alice/rawkode.academy.kist.vault/dev".into()),
+            issued_at: 0,
+        };
+        assert!(
+            open(&b, &machine, &anchor, &elsewhere, 120).is_err(),
+            "other vault"
+        );
+        assert!(
+            open(&b, &machine, &anchor, &guard, 120).is_ok(),
+            "same bundle again"
+        );
+
+        // Machines cannot issue bundles.
+        let mut machine_issuer = issuer.clone();
+        machine_issuer.kind = DeviceKind::Machine;
+        assert!(
+            seal(&SealBundle {
+                vault: "v",
+                epoch: 1,
+                env: &env,
+                issuer: &machine_issuer,
+                issuer_root: &root,
+                issuer_device: &cert,
+                recipient: &recipient,
+                now: 100,
+                ttl: 60,
+            })
+            .is_err()
+        );
+        assert!(
+            TrustAnchor::parse("did:alice#abcd").is_err(),
+            "short fingerprint"
+        );
     }
 }
