@@ -1,9 +1,12 @@
 import { mount } from "@vue/test-utils";
 import { describe, expect, it } from "vitest";
-import { defineComponent, h, nextTick, ref } from "vue";
+import { defineComponent, h, nextTick, ref, type Component } from "vue";
 import Avatar from "../Avatar.vue";
 import Field from "../Field.vue";
-import InlineEdit from "../InlineEdit.vue";
+import InlineEditSfc from "../InlineEdit.vue";
+
+/** astro check reads .vue types without defineModel's props, so tests mount it untyped. */
+const InlineEdit = InlineEditSfc as Component;
 import Input from "../Input.vue";
 
 describe("Field", () => {
@@ -28,19 +31,29 @@ describe("Field", () => {
 
 describe("InlineEdit", () => {
 	it("commits on Enter and restores on Escape", async () => {
-		const wrapper = mount(InlineEdit, { props: { modelValue: "Old", label: "Title", "onUpdate:modelValue": (v: string) => wrapper.setProps({ modelValue: v }) } });
+		const value = ref("Old");
+		const commits: string[] = [];
+		const Host = defineComponent(() => () =>
+			h(InlineEdit, {
+				modelValue: value.value,
+				"onUpdate:modelValue": (v: string) => (value.value = v),
+				onCommit: (v: string) => commits.push(v),
+				label: "Title",
+			}),
+		);
+		const wrapper = mount(Host);
 		await wrapper.get("[role=button]").trigger("click");
 		const input = wrapper.get("input");
 		await input.setValue("New title");
 		await input.trigger("keydown", { key: "Enter" });
-		expect(wrapper.emitted("commit")).toEqual([["New title"]]);
+		expect(commits).toEqual(["New title"]);
 		expect(wrapper.get("[role=button]").text()).toBe("New title");
 
 		await wrapper.get("[role=button]").trigger("click");
 		await wrapper.get("input").setValue("Discarded");
 		await wrapper.get("input").trigger("keydown", { key: "Escape" });
 		expect(wrapper.get("[role=button]").text()).toBe("New title");
-		expect(wrapper.emitted("commit")).toHaveLength(1);
+		expect(commits).toHaveLength(1);
 	});
 	it("refuses to empty a required value", async () => {
 		const wrapper = mount(InlineEdit, { props: { modelValue: "Keep", label: "Title", required: true } });
