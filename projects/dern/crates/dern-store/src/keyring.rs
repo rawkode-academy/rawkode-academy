@@ -96,7 +96,7 @@ pub struct KeyringContents {
     pub state: DeviceState,
     /// Key of the local Turso database.
     pub db_key: SymmetricKey,
-    /// PDS URL, handle and app password for the session.
+    /// How to sign in to the PDS.
     pub session: Option<SessionConfig>,
 }
 
@@ -107,10 +107,14 @@ pub struct SessionConfig {
     pub pds: String,
     /// Handle or DID to sign in as.
     pub identifier: String,
-    /// App password.
+    /// Account password, for test networks; empty when signed in with OAuth.
+    #[serde(default)]
     pub password: String,
     /// PLC directory URL.
     pub plc: String,
+    /// The OAuth grant, when signed in with OAuth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<OAuthSession>,
 }
 
 impl std::fmt::Debug for SessionConfig {
@@ -119,6 +123,35 @@ impl std::fmt::Debug for SessionConfig {
             .field("pds", &self.pds)
             .field("identifier", &self.identifier)
             .field("plc", &self.plc)
+            .field("oauth", &self.oauth.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A stored OAuth grant: the refresh token and the DPoP key it is bound to.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OAuthSession {
+    /// The signed-in account.
+    pub did: String,
+    /// The account's PDS.
+    pub pds: String,
+    /// The authorization server that issued the grant.
+    pub issuer: String,
+    /// Its token endpoint.
+    pub token_endpoint: String,
+    /// The client ID the grant was issued to.
+    pub client_id: String,
+    /// The DPoP private key, base64url.
+    pub dpop_key: String,
+    /// The current, single-use refresh token.
+    pub refresh_token: String,
+}
+
+impl std::fmt::Debug for OAuthSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthSession")
+            .field("did", &self.did)
+            .field("issuer", &self.issuer)
             .finish_non_exhaustive()
     }
 }
@@ -232,6 +265,38 @@ impl<P: KeyProtector> Keyring<P> {
 mod tests {
     use super::*;
     use dern_core::keys::{AccountKeys, DeviceKeys, DeviceKind};
+
+    #[test]
+    fn password_sessions_from_before_oauth_still_load() {
+        let old = r#"{"pds":"http://p","identifier":"a.test","password":"pw","plc":"http://plc"}"#;
+        let s: SessionConfig = serde_json::from_str(old).unwrap();
+        assert_eq!(s.password, "pw");
+        assert!(s.oauth.is_none());
+        assert!(!serde_json::to_string(&s).unwrap().contains("oauth"));
+    }
+
+    #[test]
+    fn session_debug_hides_secrets() {
+        let s = SessionConfig {
+            pds: "http://p".into(),
+            identifier: "a.test".into(),
+            password: "hunter2".into(),
+            plc: "http://plc".into(),
+            oauth: Some(OAuthSession {
+                did: "did:a".into(),
+                pds: "http://p".into(),
+                issuer: "http://p".into(),
+                token_endpoint: "http://p/oauth/token".into(),
+                client_id: "http://localhost".into(),
+                dpop_key: "secret-key".into(),
+                refresh_token: "secret-refresh".into(),
+            }),
+        };
+        let shown = format!("{s:?} {:?}", s.oauth);
+        for secret in ["hunter2", "secret-key", "secret-refresh"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+    }
 
     #[test]
     fn keyring_round_trips_and_rejects_wrong_passphrase() {
