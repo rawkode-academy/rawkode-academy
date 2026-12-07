@@ -194,7 +194,7 @@ async fn sign_in_end_to_end() {
     assert_eq!(who["did"], Value::Null);
     assert_eq!(who["name"], json!("Alice"));
     assert_eq!(who["owner"], json!(true));
-    assert_eq!(who["rights"], json!(["read", "write", "admin"]));
+    assert_eq!(who["rights"], json!(["read", "participate", "write", "admin"]));
     let events = identity_event_types(&forge).await;
     assert!(
         events

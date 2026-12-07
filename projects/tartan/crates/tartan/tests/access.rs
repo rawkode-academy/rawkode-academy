@@ -310,7 +310,7 @@ async fn rights_by_read_mode() {
     .await;
     assert_eq!(
         (me["kind"].clone(), me["rights"].clone()),
-        (json!("token"), json!(["read", "write"]))
+        (json!("token"), json!(["read", "participate", "write"]))
     );
     // Revoked: refused at once in this process, even with a good cookie alongside.
     let (status, _, _) = call(
