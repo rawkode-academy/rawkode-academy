@@ -6,10 +6,6 @@ import (
 	"github.com/cuenv/cuenv/schema"
 	"registry.terraform.io/cloudflare/cloudflare:cloudflare_provider"
 	"registry.terraform.io/infisical/infisical:infisical_provider"
-	"registry.terraform.io/hashicorp/tls:tls_provider"
-	"registry.terraform.io/iwarapter/jwks:jwks_provider"
-	private_key "registry.terraform.io/hashicorp/tls/resources/tls_private_key"
-	jwks_from_key "registry.terraform.io/iwarapter/jwks/data/jwks_from_key"
 	account_token "registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_account_token"
 	r2_bucket "registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_r2_bucket"
 	r2_managed_domain "registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_r2_managed_domain"
@@ -24,7 +20,10 @@ import (
 //   and extension packages (tartan/). No r2.dev URL and no custom domain: only
 //   the forge reaches it, with one API token scoped to this bucket alone.
 // - the forge's ES256 key for linking ATProto accounts, as the private JWKS
-//   TARTAN_OAUTH_KEYS_FILE holds.
+//   TARTAN_OAUTH_KEYS_FILE holds, made by oauth-keygen.ts and written
+//   write-only, so it never reaches state. The R2 credentials do reach state:
+//   the token's value is an output, and write-only arguments take secrets,
+//   not outputs.
 //
 // infrastructure/bootstrap creates the Infisical folder and lets this
 // project's apply write it. Merging creates the bucket and the token.
@@ -74,8 +73,6 @@ infrastructure: {
 
 	providers: {
 		cloudflare: cloudflare_provider.#Provider
-		tls:        tls_provider.#Provider
-		jwks:       jwks_provider.#Provider
 		infisical: infisical_provider.#Provider & {
 			configuration: {
 				host: "https://app.infisical.com"
@@ -91,15 +88,6 @@ infrastructure: {
 	}
 
 	data: {
-		// The key as a private JWK (it keeps `d`).
-		oauth_jwk: jwks_from_key.#DataSource & {
-			configuration: {
-				key: infrastructure.resources.oauth_key.outputs.private_key_pem
-				kid: infrastructure.resources.oauth_key.outputs.id
-				alg: "ES256"
-				use: "sig"
-			}
-		}
 		for k, n in _permissionNames {
 			(k): permission_groups.#DataSource & {
 				configuration: {
@@ -161,18 +149,15 @@ infrastructure: {
 		}
 
 		// ATProto authorization servers verify the forge's client assertions
-		// with this key. Replacing it ends every signing session made
-		// through the forge.
-		oauth_key: private_key.#Resource & {
-			configuration: {
-				algorithm:   "ECDSA"
-				ecdsa_curve: "P256"
-			}
-		}
+		// with this key. It is generated when the secret is created and goes
+		// straight to Infisical as a write-only value, never into state. Bump
+		// value_wo_version to rotate it, which ends every signing session
+		// made through the forge.
 		oauth_keys: infisical_secret.#Resource & {
 			configuration: _tartanSecret & {
-				name:  "TARTAN_OAUTH_KEYS"
-				value: schema.#Format & {parts: ["{\"keys\":[", infrastructure.data.oauth_jwk.outputs.jwks, "]}"]}
+				name:             "TARTAN_OAUTH_KEYS"
+				value_wo:         schema.#WriteOnly & schema.#ExecSecret & {command: "bun", args: ["oauth-keygen.ts"]}
+				value_wo_version: 1
 			}
 		}
 	}
