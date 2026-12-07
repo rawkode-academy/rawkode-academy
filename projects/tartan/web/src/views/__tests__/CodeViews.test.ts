@@ -140,3 +140,36 @@ test("a change panel is told the change", async () => {
 	await settleUntil(() => wrapper.find("[data-slot='change.panel']").text().includes("Fixture change panel"));
 	expect(wrapper.find("[data-slot='change.panel']").text()).toContain(`change:${middle!.change_id}`);
 });
+
+test("search finds file names and lines at the resolved commit, and links each line", async () => {
+	const { calls } = gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt("/acme/api/-/search?q=routes");
+	await settleUntil(() => wrapper.findAll("[data-testid=search-line]").length > 0);
+	expect(calls).toContain(`GET /-/api/tree/acme/api/-/code/search/${tip!.sha}`);
+	const files = wrapper.findAll("[data-testid=search-file]").map((f) => f.find("a").text());
+	expect(files).toContain("src/lib.rs");
+	expect(files).toContain("src/main.rs");
+	const line = wrapper.find("[aria-label='src/lib.rs line 2']");
+	expect(line.attributes("href")).toBe(`/acme/api/-/blob/${tip!.sha}/src/lib.rs?L=2`);
+	expect(wrapper.find("mark").text()).toBe("routes");
+});
+
+test("search matches case only when the query has capitals, and file names too", async () => {
+	gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt("/acme/api/-/search?q=README");
+	await settleUntil(() => wrapper.findAll("[data-testid=search-path]").length > 0);
+	expect(wrapper.findAll("[data-testid=search-path]").map((p) => p.text())).toEqual(["README.md"]);
+	const { wrapper: lower } = await mountAt("/acme/api/-/search?q=Nothing-Here");
+	await settleUntil(() => lower.text().includes("Nothing found"));
+});
+
+test("search at a branch names that branch's commit", async () => {
+	const { calls } = gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt("/acme/api/-/search?q=docs&ref=feature/routes");
+	await settleUntil(() => calls.some((c) => c.includes("/code/search/")));
+	expect(calls).toContain(`GET /-/api/tree/acme/api/-/code/search/${middle!.sha}`);
+	await settleUntil(() => !wrapper.find("[aria-busy=true]").exists());
+});

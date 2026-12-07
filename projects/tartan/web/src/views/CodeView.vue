@@ -161,6 +161,7 @@ const historyLink = computed(() => ({
 	params: { org: org.value, repo: repo.value },
 	query: { ref: refName.value, ...(here.value ? { path: here.value } : {}) },
 }));
+const searchLink = computed(() => ({ name: "code-search", params: { org: org.value, repo: repo.value }, query: { ref: refName.value } }));
 const commitLink = (sha: string) => ({ name: "change", params: { org: org.value, repo: repo.value, sha } });
 
 const cardStyles = card();
@@ -271,6 +272,9 @@ const styles = {
 					</template>
 				</nav>
 				<span :class="styles.spacer" />
+				<RouterLink :to="searchLink" :class="button({ variant: 'ghost', size: 'sm' })">
+					<Icon name="search" :size="14" /> Search
+				</RouterLink>
 				<RouterLink :to="historyLink" :class="button({ variant: 'ghost', size: 'sm' })">
 					<Icon name="history" :size="14" /> History
 				</RouterLink>

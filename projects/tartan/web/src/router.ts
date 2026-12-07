@@ -48,6 +48,7 @@ export const routes: RouteRecordRaw[] = [
 			// The code spine: files at a ref, the history, and one change with its diff.
 			{ path: "-/tree/:rest(.*)*", name: "code-tree", component: CodeView },
 			{ path: "-/blob/:rest(.*)*", name: "code-blob", component: CodeView },
+			{ path: "-/search", name: "code-search", component: () => import("./views/SearchView.vue") },
 			{ path: "-/changes", name: "changes", component: () => import("./views/ChangesView.vue") },
 			{
 				path: "-/change/:sha([0-9a-f]{7,64})",

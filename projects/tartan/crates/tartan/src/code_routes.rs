@@ -9,13 +9,13 @@
 
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{Path, RawQuery, State};
+use axum::extract::Query;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use tartan_forge::{
-    BrowseReply, ChangeRevisions, NodeInfo, git_host_browse, git_host_change_ids, is_change_id,
-    repo_handle,
+    BrowseReply, ChangeRevisions, NodeInfo, ObjectNotServed, git_host_browse, git_host_change_ids,
+    git_host_search, is_change_id, repo_handle,
 };
 
 use crate::ApiError;
@@ -40,8 +40,35 @@ pub(crate) fn allowed(rest: &str) -> bool {
         "tree" | "blob" => !tail.is_empty() && !tail[0].is_empty(),
         // Answered by the forge, not the Git host: a change's recorded revisions.
         "revisions" => matches!(tail.as_slice(), [change] if is_change_id(change)),
+        // Answered by the forge from its object cache: a commit's paths and text, searched.
+        "search" => matches!(tail.as_slice(), [sha] if is_full_sha(sha)),
         _ => false,
     }
+}
+
+/// The longest search query, in characters.
+const QUERY_MAX: usize = 200;
+
+/// Whether `text` is a full lowercase hex object id.
+fn is_full_sha(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The `q` of a search's query string: empty lists paths only; longer than [`QUERY_MAX`] is
+/// refused.
+fn search_query(query: Option<&str>) -> Result<String, ApiError> {
+    let uri: axum::http::Uri = format!("/?{}", query.unwrap_or_default())
+        .parse()
+        .map_err(|_| ApiError::BadRequest("the query string is not valid".to_owned()))?;
+    let Query(params) = Query::<std::collections::HashMap<String, String>>::try_from_uri(&uri)
+        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+    let q = params.get("q").cloned().unwrap_or_default();
+    if q.chars().count() > QUERY_MAX {
+        return Err(ApiError::BadRequest(format!(
+            "a search is at most {QUERY_MAX} characters"
+        )));
+    }
+    Ok(q)
 }
 
 /// Percent-encodes one path segment: everything but RFC 3986's unreserved characters.
@@ -126,6 +153,16 @@ pub(crate) async fn browse_node(
         return Ok(Json(json!({ "change_id": change, "revisions": revisions })).into_response());
     }
     let (owner, name) = location(node)?;
+    if let Some(sha) = rest.strip_prefix("search/") {
+        let q = search_query(query)?;
+        let found = git_host_search(&owner, &name, sha, &q)
+            .await
+            .map_err(|error| match error.downcast_ref::<ObjectNotServed>() {
+                Some(_) => ApiError::NotFound(format!("commit {sha}")),
+                None => ApiError::Unavailable(error),
+            })?;
+        return Ok(Json(found).into_response());
+    }
     let query = query.map(|q| cap_page(rest, q));
     let if_none_match = headers
         .get(header::IF_NONE_MATCH)
@@ -263,6 +300,7 @@ mod tests {
             "commits",
             "commit/abc123",
             "revisions/zzzzyyyyxxxxwwwwvvvvuuuuttttssss",
+            "search/0123456789abcdef0123456789abcdef01234567",
         ] {
             assert!(allowed(rest), "{rest}");
         }
@@ -282,6 +320,9 @@ mod tests {
             "revisions",
             "revisions/abc",
             "revisions/zzzzyyyyxxxxwwwwvvvvuuuuttttssss/x",
+            "search",
+            "search/main",
+            "search/0123456789ABCDEF0123456789abcdef01234567",
         ] {
             assert!(!allowed(rest), "{rest}");
         }
@@ -312,5 +353,22 @@ mod tests {
         assert_eq!(commits_of("commits", &mut page).len(), 2);
         let mut one = serde_json::json!({"commit": {"sha": "a"}, "patch": ""});
         assert_eq!(commits_of("commit", &mut one).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[test]
+    fn search_queries_are_decoded_and_bounded() {
+        assert_eq!(search_query(None).ok(), Some(String::new()));
+        assert_eq!(
+            search_query(Some("q=fn%20main&x=1")).ok(),
+            Some("fn main".to_owned())
+        );
+        assert_eq!(search_query(Some("q=a+b")).ok(), Some("a b".to_owned()));
+        let long = format!("q={}", "x".repeat(QUERY_MAX + 1));
+        assert!(search_query(Some(&long)).is_err());
     }
 }

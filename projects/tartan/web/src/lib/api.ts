@@ -14,7 +14,7 @@
  */
 
 import { isAccountId } from "./account-id.ts";
-import type { Blob, CommitDetail, CommitPage, RefPage, Refs, Resolved, Revisions, TreeListing } from "./code.ts";
+import type { Blob, CommitDetail, CommitPage, RefPage, Refs, Resolved, Revisions, SearchResult, TreeListing } from "./code.ts";
 import { encodePath } from "./code.ts";
 import type { ActionBody, Contributions, RenderBody } from "./contributions.ts";
 import type { ActionResult, UiDocument } from "./tartan-ui.ts";
@@ -276,6 +276,14 @@ export const createClient = (options: ClientOptions) => {
 		/** The revisions of a Jujutsu change the forge has seen pushed, oldest first. */
 		revisions: (org: string, repo: string, changeId: string, signal?: AbortSignal) =>
 			request<Revisions>("GET", codePath(org, repo, `revisions/${encodeURIComponent(changeId)}`), undefined, signal),
+		/** Paths and lines containing `q` at the full commit id `sha`; an empty `q` lists every path. */
+		search: (org: string, repo: string, sha: string, q: string, signal?: AbortSignal) =>
+			request<SearchResult>(
+				"GET",
+				codePath(org, repo, `search/${encodeURIComponent(sha)}?q=${encodeURIComponent(q)}`),
+				undefined,
+				signal,
+			),
 	};
 
 	return {

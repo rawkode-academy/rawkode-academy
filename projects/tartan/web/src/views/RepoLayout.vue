@@ -120,7 +120,7 @@ const styles = {
 				<RouterLink
 					:to="{ name: 'code-tree', params: { org: props.org, repo: props.repo, rest: [] } }"
 					:class="tabStyles.tab"
-					:aria-current="route.name === 'code-tree' || route.name === 'code-blob' ? 'page' : undefined"
+					:aria-current="route.name === 'code-tree' || route.name === 'code-blob' || route.name === 'code-search' ? 'page' : undefined"
 				>
 					<Icon name="code" :size="15" /> Code
 				</RouterLink>

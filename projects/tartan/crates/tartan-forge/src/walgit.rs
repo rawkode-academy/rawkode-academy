@@ -10,7 +10,7 @@ use sha2::Sha256;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::git_objects::{GitCache, ObjectNotServed, Walk};
+use crate::git_objects::{GitCache, ObjectNotServed, SearchLimits, SearchResult, Walk};
 use crate::{BrowseReply, GitHost};
 
 /// A walgit server reached over HTTP.
@@ -272,6 +272,29 @@ impl GitHost for WalgitClient {
         let (token, commits) = (self.token.clone(), commits.to_vec());
         tokio::task::spawn_blocking(move || {
             cache.change_ids(&key, &url, token.as_deref(), &commits)
+        })
+        .await?
+    }
+
+    async fn search(
+        &self,
+        owner: &str,
+        name: &str,
+        commit: &str,
+        query: &str,
+    ) -> Result<SearchResult> {
+        let cache = self.cache()?;
+        let (key, url) = (format!("{owner}/{name}"), self.clone_url(owner, name));
+        let (token, commit, query) = (self.token.clone(), commit.to_owned(), query.to_owned());
+        tokio::task::spawn_blocking(move || {
+            cache.search(
+                &key,
+                &url,
+                token.as_deref(),
+                &commit,
+                &query,
+                &SearchLimits::default(),
+            )
         })
         .await?
     }

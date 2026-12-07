@@ -32,3 +32,9 @@ Every commit in `commits` and `commit` carries `change_id`: the Jujutsu change i
 ## Change revisions
 
 A push carries a Jujutsu change's current commit, not its history, so the forge records each revision of a change as it first sees it: the signature walk of every branch and tag update reads the new commits, and each one with a `change-id` header is kept as a revision of that change. `code/revisions/<change id>` lists them, oldest first, with the push that first carried each. The web app's change page lists a change's revisions and compares any two, file by file, over the files either revision touches.
+
+## Searching code
+
+`code/search/<commit>?q=<query>` searches one commit, named by its full id. The forge reads the commit from its own copy of the repository's objects, so search needs nothing from the Git host beyond the objects it already serves. It answers the paths that contain the query (every path, for an empty query) and the lines that contain it, each cut at 300 characters. Matching is case-insensitive unless the query has an upper-case letter. Binary files and files over 1 MiB are skipped, and a search stops after 200 matching lines, 20,000 paths or 64 MiB of file contents, saying it was cut short. A query is at most 200 characters.
+
+The web app's Search page (`<repo>/-/search`, also linked from the Code page) resolves a branch, tag or commit first, then searches the commit it resolved to; each matching line links to that line in the file.

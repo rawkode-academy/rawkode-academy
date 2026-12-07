@@ -94,7 +94,6 @@ export interface CommitDetail {
 	patch: string;
 }
 
-/** Encodes a slash-separated path segment by segment. */
 /** One recorded revision of a Jujutsu change: a commit the forge saw pushed. */
 export interface Revision {
 	sha: string;
@@ -111,6 +110,61 @@ export interface Revisions {
 	revisions: Revision[];
 }
 
+/** A line that matched a search. */
+export interface SearchMatch {
+	path: string;
+	/** From 1. */
+	line: number;
+	text: string;
+}
+
+/** What a search of one commit found. */
+export interface SearchResult {
+	sha: string;
+	/** Paths containing the query (every path, for an empty query), sorted. */
+	paths: string[];
+	matches: SearchMatch[];
+	/** How many files the commit has. */
+	files: number;
+	/** Whether a limit cut the answer short. */
+	truncated: boolean;
+}
+
+/** Case-insensitive unless the query has an upper-case letter, as the forge searches. */
+export const smartCase = (query: string): ((text: string) => boolean) => {
+	if (query !== query.toLowerCase()) return (text) => text.includes(query);
+	const lower = query.toLowerCase();
+	return (text) => text.toLowerCase().includes(lower);
+};
+
+/** `text` cut into plain and matching parts, matching as [`smartCase`] does. */
+export const highlight = (text: string, query: string): { text: string; hit: boolean }[] => {
+	if (!query) return [{ text, hit: false }];
+	const haystack = query === query.toLowerCase() ? text.toLowerCase() : text;
+	const needle = query === query.toLowerCase() ? query.toLowerCase() : query;
+	const parts: { text: string; hit: boolean }[] = [];
+	let from = 0;
+	for (let at = haystack.indexOf(needle); at >= 0; at = haystack.indexOf(needle, at + needle.length)) {
+		if (at > from) parts.push({ text: text.slice(from, at), hit: false });
+		parts.push({ text: text.slice(at, at + needle.length), hit: true });
+		from = at + needle.length;
+	}
+	if (from < text.length) parts.push({ text: text.slice(from), hit: false });
+	return parts;
+};
+
+/** Matching lines grouped by file, in order. */
+export const byFile = (matches: readonly SearchMatch[]): { path: string; matches: SearchMatch[] }[] => {
+	const groups: { path: string; matches: SearchMatch[] }[] = [];
+	for (const match of matches) {
+		const last = groups.at(-1);
+		if (last?.path === match.path) last.matches.push(match);
+		else groups.push({ path: match.path, matches: [match] });
+	}
+	return groups;
+};
+
+/** Encodes a slash-separated path segment by segment. */
 export const encodePath = (path: string): string =>
 	path.split("/").filter((s) => s.length > 0).map(encodeURIComponent).join("/");
 

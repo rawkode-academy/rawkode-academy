@@ -2,6 +2,9 @@ import { parsePatchFiles } from "@pierre/diffs";
 import { describe, expect, it } from "vitest";
 import {
 	ancestorDirs,
+	byFile,
+	highlight,
+	smartCase,
 	annotationsFor,
 	byDay,
 	crumbs,
@@ -129,4 +132,32 @@ describe("the sandbox's sample code", () => {
 		]);
 		expect(detail.stats).toHaveLength(2);
 	});
+});
+
+it("highlight marks every match, ignoring case for a lower-case query", () => {
+	expect(highlight("Routes and routes", "routes")).toEqual([
+		{ text: "Routes", hit: true },
+		{ text: " and ", hit: false },
+		{ text: "routes", hit: true },
+	]);
+	expect(highlight("Routes and routes", "Routes")).toEqual([
+		{ text: "Routes", hit: true },
+		{ text: " and routes", hit: false },
+	]);
+	expect(highlight("text", "")).toEqual([{ text: "text", hit: false }]);
+});
+
+it("smartCase and byFile", () => {
+	expect(smartCase("abc")("xABCx")).toBe(true);
+	expect(smartCase("Abc")("xabcx")).toBe(false);
+	expect(
+		byFile([
+			{ path: "a", line: 1, text: "" },
+			{ path: "a", line: 4, text: "" },
+			{ path: "b", line: 2, text: "" },
+		]).map((g) => [g.path, g.matches.length]),
+	).toEqual([
+		["a", 2],
+		["b", 1],
+	]);
 });

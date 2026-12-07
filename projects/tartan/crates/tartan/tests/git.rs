@@ -403,6 +403,26 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         Value::Null,
         "a plain Git commit"
     );
+    // Search finds file paths and matching lines at a commit.
+    let (status, found) = code(format!("search/{second}?q=TWO")).await;
+    assert_eq!(status, 200, "{found}");
+    let found = json(&found);
+    assert_eq!(
+        found["matches"].as_array().map(Vec::len),
+        Some(0),
+        "{found}"
+    );
+    let (status, found) = code(format!("search/{second}?q=two")).await;
+    assert_eq!(status, 200, "{found}");
+    let found = json(&found);
+    assert_eq!(found["files"], 1, "{found}");
+    assert_eq!(found["matches"][0]["path"], "README.md", "{found}");
+    assert_eq!(found["matches"][0]["line"], 1, "{found}");
+    let (status, found) = code(format!("search/{second}?q=readme")).await;
+    assert_eq!(status, 200, "{found}");
+    assert_eq!(json(&found)["paths"][0], "README.md", "{found}");
+    // Only a full commit id is searched.
+    assert_eq!(code("search/main?q=two".to_owned()).await.0, 404);
     // The Git host's administration is not reachable through the forge.
     assert_eq!(code("settings".to_owned()).await.0, 404);
     assert_eq!(code("ops/fsck".to_owned()).await.0, 404);

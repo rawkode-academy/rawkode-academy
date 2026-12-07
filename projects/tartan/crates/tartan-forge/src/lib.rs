@@ -64,12 +64,12 @@ pub use crate::event_pattern::{EventPattern, EventPatternError};
 pub use crate::extensions::{Extensions, Loaded, RegisterError, register_package};
 pub use crate::git_objects::{
     GIT_CACHE_MAX_BYTES, GitCache, MemoryObjects, ObjectKind, ObjectNotServed, RawObject,
-    WALK_LIMIT, Walk,
+    SearchLimits, SearchMatch, SearchResult, WALK_LIMIT, Walk,
 };
 pub use crate::outbox::{Flush, FlushTree};
 pub use crate::services::{
     BrowseReply, GitHost, IdentityLimits, Services, git_host_browse, git_host_change_ids,
-    git_host_url, install_services,
+    git_host_search, git_host_url, install_services,
 };
 pub use crate::slug::{NodePath, NodePathError, PATH_MAX, Slug, SlugError};
 pub use crate::ui_check::check_person_nodes;

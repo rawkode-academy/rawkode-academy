@@ -325,6 +325,32 @@ impl GitCache {
         walk_contains(&repo, head, ancestor)
     }
 
+    /// Searches the files of `commit` in the repository at `url`: paths containing `query`,
+    /// and lines containing it in text files, within `limits`. A query with no capital letter
+    /// matches case-insensitively. An empty query lists the paths only. Blocking: call it from
+    /// a blocking task.
+    pub fn search(
+        &self,
+        key: &str,
+        url: &str,
+        token: Option<&str>,
+        commit: &str,
+        query: &str,
+        limits: &SearchLimits,
+    ) -> Result<SearchResult> {
+        let path = self.path(key)?;
+        let lock = repository_lock(&path);
+        let result = {
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut repo = self.open(&path)?;
+            let id = parse_oid(commit)?;
+            self.ensure(&mut repo, url, token, &[id])?;
+            search_commit(&repo, id, query, limits)?
+        };
+        self.prune(&path);
+        Ok(result)
+    }
+
     /// The Jujutsu change id of each of `commits` in the repository at `url` that records one
     /// (its `change-id` header), keyed by commit id. Commits without the header are left out.
     /// Blocking: call it from a blocking task.
@@ -761,3 +787,137 @@ impl MemoryObjects {
 
 #[cfg(test)]
 mod tests;
+
+/// How much one search may read and answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchLimits {
+    /// The most paths answered.
+    pub paths: usize,
+    /// The most matching lines answered.
+    pub matches: usize,
+    /// Files larger than this are not searched.
+    pub file_bytes: u64,
+    /// The most bytes read in all.
+    pub total_bytes: u64,
+}
+
+impl Default for SearchLimits {
+    fn default() -> Self {
+        Self {
+            paths: 20_000,
+            matches: 200,
+            file_bytes: 1 << 20,
+            total_bytes: 64 << 20,
+        }
+    }
+}
+
+/// One matching line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchMatch {
+    /// The file.
+    pub path: String,
+    /// The line number, from 1.
+    pub line: usize,
+    /// The line, cut at [`LINE_CHARS`] characters.
+    pub text: String,
+}
+
+/// What a search found.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchResult {
+    /// The commit searched.
+    pub sha: String,
+    /// Paths containing the query (every file path, for an empty query), sorted.
+    pub paths: Vec<String>,
+    /// Matching lines, by path then line.
+    pub matches: Vec<SearchMatch>,
+    /// How many files the commit has.
+    pub files: usize,
+    /// Whether a limit cut the answer short.
+    pub truncated: bool,
+}
+
+/// Matching lines are cut at this many characters.
+pub const LINE_CHARS: usize = 300;
+
+fn search_commit(
+    repo: &gix::Repository,
+    id: gix::ObjectId,
+    query: &str,
+    limits: &SearchLimits,
+) -> Result<SearchResult> {
+    let tree = repo.find_commit(id).map_err(chain)?.tree().map_err(chain)?;
+    let mut entries: Vec<(String, gix::ObjectId)> = tree
+        .traverse()
+        .breadthfirst
+        .files()
+        .map_err(chain)?
+        .into_iter()
+        .filter(|entry| entry.mode.is_blob())
+        .map(|entry| (entry.filepath.to_string(), entry.oid))
+        .collect();
+    entries.sort();
+    let mut result = SearchResult {
+        sha: id.to_string(),
+        files: entries.len(),
+        ..SearchResult::default()
+    };
+    let fold = !query.chars().any(char::is_uppercase);
+    let needle = if fold {
+        query.to_lowercase()
+    } else {
+        query.to_owned()
+    };
+    let contains = |text: &str| {
+        if fold {
+            text.to_lowercase().contains(&needle)
+        } else {
+            text.contains(&needle)
+        }
+    };
+    for (path, _) in &entries {
+        if needle.is_empty() || contains(path) {
+            if result.paths.len() == limits.paths {
+                result.truncated = true;
+                break;
+            }
+            result.paths.push(path.clone());
+        }
+    }
+    if needle.is_empty() {
+        return Ok(result);
+    }
+    let mut read = 0_u64;
+    'files: for (path, oid) in &entries {
+        let header = repo.find_header(*oid).map_err(chain)?;
+        if header.size() > limits.file_bytes {
+            continue;
+        }
+        if read + header.size() > limits.total_bytes {
+            result.truncated = true;
+            break;
+        }
+        read += header.size();
+        let blob = repo.find_object(*oid).map_err(chain)?;
+        let data = &blob.data;
+        if data[..data.len().min(8000)].contains(&0) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(data);
+        for (index, line) in text.lines().enumerate() {
+            if contains(line) {
+                if result.matches.len() == limits.matches {
+                    result.truncated = true;
+                    break 'files;
+                }
+                result.matches.push(SearchMatch {
+                    path: path.clone(),
+                    line: index + 1,
+                    text: line.chars().take(LINE_CHARS).collect(),
+                });
+            }
+        }
+    }
+    Ok(result)
+}

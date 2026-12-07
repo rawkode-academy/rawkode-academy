@@ -395,3 +395,72 @@ change-id kkkk is only the message\n";
     let odd = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nchange-id 0123abcd\n\n";
     assert_eq!(change_id_header(odd), None, "not Jujutsu's alphabet");
 }
+
+#[test]
+fn searches_a_commits_paths_and_text_files() {
+    let source = Source::new();
+    let files = source.path.join("work");
+    std::fs::create_dir_all(files.join("src")).expect("mkdir");
+    std::fs::write(files.join("README.md"), "# Api\nRun the Service.\n").expect("write");
+    std::fs::write(
+        files.join("src/main.rs"),
+        "fn main() {\n    service::start();\n}\n",
+    )
+    .expect("write");
+    std::fs::write(files.join("logo.bin"), b"service\0binary").expect("write");
+    git(&files, &["init", "-q", "-b", "main"]);
+    git(&files, &["add", "."]);
+    git(&files, &["commit", "-q", "-m", "files"]);
+    let commit = git(&files, &["rev-parse", "HEAD"]);
+    git(
+        &files,
+        &["push", "-q", &source.url(), "main:refs/keep/files"],
+    );
+    let (_dir, cache) = cache();
+    let limits = SearchLimits::default();
+
+    let all = cache
+        .search("acme/api", &source.url(), None, &commit, "", &limits)
+        .expect("search");
+    assert_eq!(all.paths, ["README.md", "logo.bin", "src/main.rs"]);
+    assert_eq!(all.files, 3);
+    assert!(all.matches.is_empty());
+
+    // Lower case folds; the binary file is skipped.
+    let found = cache
+        .search("acme/api", &source.url(), None, &commit, "service", &limits)
+        .expect("search");
+    let lines: Vec<(&str, usize)> = found
+        .matches
+        .iter()
+        .map(|m| (m.path.as_str(), m.line))
+        .collect();
+    assert_eq!(lines, [("README.md", 2), ("src/main.rs", 2)]);
+    assert!(!found.truncated);
+
+    // A capital letter matches exactly; paths match too.
+    let exact = cache
+        .search("acme/api", &source.url(), None, &commit, "Service", &limits)
+        .expect("search");
+    assert_eq!(exact.matches.len(), 1);
+    let named = cache
+        .search("acme/api", &source.url(), None, &commit, "main", &limits)
+        .expect("search");
+    assert_eq!(named.paths, ["src/main.rs"]);
+
+    let capped = cache
+        .search(
+            "acme/api",
+            &source.url(),
+            None,
+            &commit,
+            "service",
+            &SearchLimits {
+                matches: 1,
+                ..SearchLimits::default()
+            },
+        )
+        .expect("search");
+    assert_eq!(capped.matches.len(), 1);
+    assert!(capped.truncated);
+}

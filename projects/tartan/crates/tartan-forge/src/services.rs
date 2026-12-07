@@ -10,6 +10,7 @@ use tartan_config::deployment::{IdentityRef, Readers};
 
 use crate::Extensions;
 use crate::clock::Clock;
+use crate::git_objects::SearchResult;
 
 /// The service that hosts Git repositories: storage, the wire protocol and ref events.
 #[async_trait]
@@ -90,6 +91,32 @@ pub trait GitHost: Send + Sync {
         let _ = (owner, name, commits);
         Ok(HashMap::new())
     }
+
+    /// The paths of `commit` in `owner/name` containing `query`, and the lines of its text
+    /// files that do, within the default [`SearchLimits`]. An empty query lists every path.
+    async fn search(
+        &self,
+        owner: &str,
+        name: &str,
+        commit: &str,
+        query: &str,
+    ) -> Result<SearchResult> {
+        let _ = (owner, name, commit, query);
+        anyhow::bail!("this Git host cannot be searched")
+    }
+}
+
+/// Searches `commit` of `owner/name` (see [`crate::git_objects::GitCache::search`]).
+pub async fn git_host_search(
+    owner: &str,
+    name: &str,
+    commit: &str,
+    query: &str,
+) -> Result<SearchResult> {
+    services()?
+        .git_host
+        .search(owner, name, commit, query)
+        .await
 }
 
 /// What the Git host's browsing API answered.

@@ -4,7 +4,7 @@
  * gateway serves `…/code/…` from the Git host's browsing API.
  */
 
-import { filePatch, type Blob, type Commit, type CommitDetail, type CommitPage, type RefHead, type Resolved, type Revisions, type TreeEntry, type TreeListing } from "../code.ts";
+import { filePatch, smartCase, type Blob, type Commit, type CommitDetail, type CommitPage, type RefHead, type Resolved, type Revisions, type SearchResult, type TreeEntry, type TreeListing } from "../code.ts";
 
 type Files = Record<string, string>;
 
@@ -300,6 +300,27 @@ export const answerCode = (rest: string[], query: URLSearchParams): unknown => {
 				.sort((a, b) => Date.parse(a.commit.commit_date) - Date.parse(b.commit.commit_date))
 				.map((c, i) => ({ sha: c.commit.sha, seq: i + 1, ref_name: "refs/heads/feature/routes", seen_at: Date.parse(c.commit.commit_date) }));
 			return { change_id: change, revisions } satisfies Revisions;
+		}
+		case "search": {
+			const c = bySha(tail[0] ?? "");
+			if (c.commit.sha !== tail[0]) throw new CodeMissing(`search/${tail[0]}`);
+			const q = query.get("q") ?? "";
+			const hit = smartCase(q);
+			const paths = Object.keys(c.files).sort();
+			const matches = q
+				? paths.flatMap((path) =>
+						(c.files[path] ?? "")
+							.split("\n")
+							.flatMap((text, i) => (hit(text) ? [{ path, line: i + 1, text }] : [])),
+					)
+				: [];
+			return {
+				sha: c.commit.sha,
+				paths: paths.filter((path) => !q || hit(path)),
+				matches,
+				files: paths.length,
+				truncated: false,
+			} satisfies SearchResult;
 		}
 		default:
 			throw new CodeMissing(`code/${rest.join("/")}`);
