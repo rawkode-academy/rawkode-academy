@@ -1,0 +1,36 @@
+//! Kist core: the domain model, cryptography, state machines and ports of an
+//! end-to-end encrypted password and secrets manager that uses atproto spaces
+//! as its sharing and sync layer.
+//!
+//! The crate is sans-IO. Everything that touches the network, the disk or the
+//! clock is a trait in [`ports`], implemented by adapter crates:
+//!
+//! * `kist-atproto` implements [`ports::Directory`] and [`ports::VaultTransport`]
+//!   against a PDS.
+//! * `kist-store` implements [`ports::TrustStore`] on an encrypted Turso
+//!   database.
+//! * `kist-p2p` carries the [`pairing`] state machines over iroh.
+//!
+//! Every multi-step protocol is a [`fsm::StateMachine`]: device pairing
+//! ([`pairing`]), key rotation ([`rotation`]) and the local device lifecycle
+//! ([`device`]). State machines are pure; drivers feed them events and execute
+//! the effects they return.
+//!
+//! # Trust model
+//!
+//! Nothing a PDS returns is trusted. Every record is signed by a device key,
+//! every device key is certified by the account's root key, and root keys are
+//! pinned on first use. Secrets are encrypted before they leave the device.
+
+pub mod cert;
+pub mod crypto;
+pub mod encoding;
+pub mod error;
+pub mod item;
+pub mod keys;
+pub mod membership;
+pub mod nsid;
+pub mod records;
+pub mod vault;
+
+pub use error::{Error, Result};
