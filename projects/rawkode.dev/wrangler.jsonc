@@ -58,7 +58,7 @@
   },
 
   // P-256 key behind did:web:rawkode.dev#atproto_kem, managed by
-  // infrastructure/rawkode-dev (store_id and secret_name must match it).
+  // infrastructure.cue (store_id and secret_name must match it).
   "secrets_store_secrets": [
     {
       "binding": "REPO_KEM_KEY",

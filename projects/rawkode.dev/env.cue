@@ -10,6 +10,10 @@ name: "rawkode-dev"
 
 let _t = tasks
 
+// infrastructure.cue reads its state credentials from Infisical, so plan and
+// apply jobs log in to it.
+_ciInfisicalInfrastructure: true
+
 let _buildInputs = [
 	"astro.config.mjs",
 	"package.json",

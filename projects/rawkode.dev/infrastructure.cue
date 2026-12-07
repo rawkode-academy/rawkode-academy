@@ -8,9 +8,8 @@ import (
 )
 
 // REPO_KEM_KEY lives in the account's Cloudflare Secrets Store and reaches the
-// rawkode-dev Worker through `secrets_store_secrets` in
-// projects/rawkode.dev/wrangler.jsonc, which must name the same store and
-// secret.
+// Worker through `secrets_store_secrets` in wrangler.jsonc, which must name the
+// same store and secret.
 _account:              "0aeb879de8e3cdde5fb3d413025222ce"
 _secretsStoreId:       "492e5e40b9d64ebeac7e7a77db91ff6e" // default_secrets_store
 _repoKemKeySecretName: "rawkode-dev-repo-kem-key"
