@@ -27,11 +27,11 @@ RUN apt-get update \
 FROM rust AS extensions
 # The version flake.nix's development shell has.
 ARG WASM_TOOLS_VERSION=1.263.0
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 	cargo install --locked --root /usr/local wasm-tools --version "$WASM_TOOLS_VERSION"
 WORKDIR /src
 COPY . .
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 	rustup target add wasm32-unknown-unknown \
 	&& for extension in issues kanban fixture; do \
 		CARGO_TARGET_DIR=/tmp/target scripts/build-extension.sh "extensions/$extension" "/out/$extension" >/dev/null; \
@@ -58,7 +58,7 @@ ENV PATH="/usr/local/go/bin:${PATH}" \
 	GOTOOLCHAIN=local
 WORKDIR /src
 COPY . .
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 	--mount=type=cache,target=/src/target \
 	CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=debuginfo cargo build --release --locked -p tartan -p tt \
 	&& install -D -m 0755 target/release/tartan /out/tartan \
@@ -74,7 +74,7 @@ WORKDIR /src/walgit
 RUN git init -q . \
 	&& git fetch -q --depth 1 "$WALGIT_REPOSITORY" "$(cat /tmp/walgit-rev)" \
 	&& git checkout -q FETCH_HEAD
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 	--mount=type=cache,target=/src/walgit/target \
 	CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=debuginfo \
 		cargo build --release --locked -p walgit-cli --bin walgit-server \
