@@ -1,0 +1,127 @@
+---
+title: Kanban
+description: kanban.tartan.rawkode.academy — boards over a repository's issues, with columns, lanes and groups from Issues properties.
+sidebar:
+  order: 10
+---
+
+Kanban installs on a repository beside [Issues](/issues/). It keeps a card for every issue of the repository from Issues' events, including issues created before it was installed, and shows them on boards. Boards are defined in the repository's configuration, for the whole repository or for one of its projects, and refer to Issues' properties: CUE checks every reference, so a board that names a property Issues does not have, or a property of the wrong kind, fails evaluation instead of showing an empty board.
+
+## A worked example
+
+The repository depends on the types module and on both extensions' modules:
+
+```cue
+// cue.mod/module.cue
+module: "example.com/acme-api"
+language: version: "v0.14.1"
+deps: {
+	"tartan.rawkode.academy/types@v0":                     v: "v0.2.0"
+	"tartan.rawkode.academy/issues@v0": v: "v0.9.0"
+	"tartan.rawkode.academy/kanban@v0": v: "v0.4.0"
+}
+```
+
+Its configuration gives Issues the properties the boards use, and binds Issues' entry to Kanban's `#issues`:
+
+```cue
+// tartan.cue
+package tartan
+
+import (
+	"tartan.rawkode.academy/types"
+	"tartan.rawkode.academy/issues"
+	"tartan.rawkode.academy/kanban"
+)
+
+let props = extensions."issues.tartan.rawkode.academy".settings.properties
+
+extensions: "issues.tartan.rawkode.academy": issues.#Extension & {settings: properties: {
+	status:   types.#Select & {options: ["todo", "doing", "review", "done"], labels: todo: "To do", default: "todo"}
+	priority: types.#Select & {options: ["p1", "p2", "p3"], labels: {p1: "Urgent", p2: "Soon", p3: "Later"}}
+	tags:     types.#MultiSelect & {options: ["bug", "docs", "perf"]}
+	owner:    types.#Person
+	notes:    types.#LongText
+}}
+
+extensions: "kanban.tartan.rawkode.academy": kanban.#Extension & {
+	#issues: extensions."issues.tartan.rawkode.academy"
+	settings: boards: {
+		// Every issue: a column per status, a lane per priority, grouped by project.
+		triage: {name: "Triage", columns: props.status, lanes: props.priority, group: "project"}
+		// The language server's issues: three of the statuses in a chosen order,
+		// a lane per tag, grouped by owner.
+		lsp: {
+			name:    "Language server"
+			project: "crates/lsp"
+			columns: {property: props.status, values: ["todo", "doing", "done"]}
+			lanes:   props.tags
+			group:   props.owner
+		}
+		// Open and closed.
+		state: {columns: "state"}
+	}
+}
+```
+
+This gives three boards. `triage` has the columns To do, doing, review and done, a lane for each of Urgent, Soon and Later, and a final "None" lane for issues without a priority; inside each cell, cards are grouped under their projects, with issues of the whole repository under "None". `lsp` shows only issues filed against `crates/lsp`: an issue tagged both `bug` and `docs` appears in both lanes. `state` is named after its id and has the columns Open and Closed.
+
+## Board settings
+
+| Key | Meaning |
+| --- | --- |
+| `name` | the board's title; defaults to its id (1 to 64 lowercase letters, digits and `-`) |
+| `project` | show only the issues filed against this project, by its root path |
+| `columns` | one of Issues' select properties, with a column per option in order; `{property, values}` for some of its options in a chosen order; or `"state"` for open and closed |
+| `lanes` | rows: one of Issues' select, multi-select or person properties, or `"project"` |
+| `group` | headed groups inside each cell, by the same kinds of values as `lanes` |
+
+Kanban's module refuses, at evaluation:
+
+- a board whose `columns`, `lanes` or `group` is not one of `#issues`' properties, such as an inline `types.#Select` whose options differ from every Issues select property;
+- columns that are not a select property (a short text, a multi-select, a person), and lanes or groups by a short text, number, date, URL or money property;
+- `values` that are not options of the property, repeat one, or are empty;
+- a board without columns, an unknown key, or an invalid board id;
+- Kanban without the `#issues` binding, unless every board's columns are `"state"`.
+
+CUE compares values, not where they were written: an inline select identical to one of Issues' select properties, name aside, unifies with it and is that property. For the same reason CUE cannot tell that `#issues` is bound to the repository's own Issues entry, so Kanban also checks every board against the properties the installed Issues lists (its `properties` tool): a board using a property Issues does not have, or one whose definition differs from Issues' property of that name, is listed under `invalid` and cannot be shown or moved on. Kanban's manifest also requires `issues.tartan.rawkode.academy`, so a configuration that installs Kanban without Issues is refused.
+
+## Boards
+
+Column titles come from the property's labels, falling back to the values; lane and group titles likewise, and project roots as they are. Lanes and groups by a `person` property are keyed by DID: each carries `person`, the DID, and the board shows it as `@handle` (a shortened DID until the forge knows the handle), so a person keeps one lane when their handle changes. A value stored before persons were DIDs (such as `admin`) has a lane of its own, labelled as it is. A select's lanes include every option, in order; groups include only the values with cards. Other values come next, sorted, and cards without a value come last under "None". An issue that never set the column property has its default as its value, as Issues shows it; with no default, its card is in the first column. A card whose value is no column's, such as an option a subset leaves out (a default included), is listed as unplaced.
+
+## Tools
+
+| Tool | Does |
+| --- | --- |
+| `list_boards` | `{boards: [{id, name, project}], invalid: [{id, problem}]}` |
+| `board` | one board (`board`: its id) as lanes × columns × groups |
+| `move` | moves a card (`board`, `number`, `column`) and returns `{card}` |
+
+`board` returns `{board, lanes, unplaced}`. `board` is `{id, name, project, columns: [{value, title}], lanes: {by} | null, group: {by} | null}`. Each lane is `{value, title, cells}`, each cell `{column, groups}`, and each group `{value, title, cards}`. Without lanes there is exactly one lane, and without a group exactly one group per cell, each with a null value and an empty title. A card is `{number, title, state, project, properties, version}`.
+
+```json
+{
+	"board": {"id": "triage", "name": "Triage", "project": null,
+		"columns": [{"value": "todo", "title": "To do"}, {"value": "doing", "title": "doing"}],
+		"lanes": {"by": "priority"}, "group": {"by": "project"}},
+	"lanes": [
+		{"value": "p1", "title": "Urgent", "cells": [
+			{"column": "todo", "groups": [
+				{"value": "crates/lsp", "title": "crates/lsp", "cards": [
+					{"number": 4, "title": "Hover is slow", "state": "open", "project": "crates/lsp",
+						"properties": {"priority": "p1"}, "version": 2}
+				]}
+			]},
+			{"column": "doing", "groups": []}
+		]}
+	],
+	"unplaced": []
+}
+```
+
+## Moving cards
+
+`move` (and the declared `move` action, which the `board` page's board node binds to dropping a card) sets the board's column property, or the issue's state for a `"state"` board, by calling Issues' `update` on the repository, which Kanban's manifest permits with `"calls": {"issues.tartan.rawkode.academy": ["properties", "update"]}`. Moving to a value that is not a column is refused, and so is a card that is not on the board. The card is then kept as the issue `update` returns it, title and every property included, and Issues' snapshot of that version replaces it when it arrives.
+
+Kanban contributes the page `board` (route `:board?`), opened by the `repo.tab` `boards`: without a board in the route it lists the boards (or shows the only one), and with one it renders a `board` node whose cards can be dragged to another column by those who may write. See [UI contributions](/extensions/#ui-contributions).

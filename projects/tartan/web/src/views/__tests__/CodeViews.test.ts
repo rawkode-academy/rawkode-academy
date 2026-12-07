@@ -1,0 +1,240 @@
+import { expect, test } from "vitest";
+import { setAccount } from "../../lib/account.ts";
+import { sampleOwner } from "../../lib/sandbox.ts";
+import { SAMPLE_COMMITS, SAMPLE_CONFLICTED, SAMPLE_EARLIER_REVISION } from "../../lib/sandbox/code.ts";
+import { gateway, mountAt, settleUntil } from "../../test-utils.ts";
+
+const [tip, middle] = SAMPLE_COMMITS;
+
+test("the Code tab lists the default branch's root, with its README and latest change", async () => {
+	const { calls } = gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt("/acme/api/-/tree");
+	await settleUntil(() => wrapper.find("[aria-label=Directory]").exists());
+	const listing = wrapper.find("[aria-label=Directory]").text();
+	expect(listing).toContain("docs");
+	expect(listing).toContain("Cargo.toml");
+	expect(listing).toContain("Document the layout");
+	expect(wrapper.find("[aria-label=README]").text()).toContain("The sample service");
+	expect(wrapper.find("[data-testid=code-tree]").exists()).toBe(true);
+	expect(calls).toContain("GET /-/api/tree/acme/api/-/code/resolve/");
+	expect(calls).toContain(`GET /-/api/tree/acme/api/-/code/tree/${tip!.sha}`);
+});
+
+test("a branch whose name holds a slash resolves, and its file opens", async () => {
+	const { calls } = gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt("/acme/api/-/blob/feature/routes/src/lib.rs");
+	await settleUntil(() => wrapper.find("[data-testid=code-file]").exists());
+	expect(wrapper.find("[aria-label='lib.rs']").exists()).toBe(true);
+	expect(wrapper.find("nav[aria-label=Path]").text()).toContain("lib.rs");
+	expect(calls).toContain(`GET /-/api/tree/acme/api/-/code/blob/${middle!.sha}/src/lib.rs`);
+	// The tree lists the root and the file's directory.
+	expect(calls).toContain(`GET /-/api/tree/acme/api/-/code/tree/${middle!.sha}/src`);
+});
+
+test("a missing path says what the forge said", async () => {
+	gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt("/acme/api/-/blob/main/nope.rs");
+	await settleUntil(() => wrapper.text().includes("blob nope.rs"));
+	expect(wrapper.text()).toContain("blob nope.rs");
+});
+
+test("Changes lists history by day, leading with change ids", async () => {
+	gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt("/acme/api/-/changes");
+	await settleUntil(() => wrapper.findAll("[data-testid=change-row]").length === 3);
+	const rows = wrapper.findAll("[data-testid=change-row]").map((row) => row.text());
+	expect(rows[0]).toContain("Document the layout");
+	expect(rows[0]).toContain("–");
+	expect(rows[1]).toContain(middle!.change_id!.slice(0, 8));
+});
+
+test("a change shows its description and one diff per touched file", async () => {
+	gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt(`/acme/api/-/change/${middle!.sha}`);
+	await settleUntil(() => wrapper.findAll("[data-testid=diff-file]").length === 2);
+	expect(wrapper.text()).toContain("List the routes at start-up");
+	expect(wrapper.text()).toContain("2 files changed");
+	expect(wrapper.findAll("[data-testid=diff-file]").map((f) => f.attributes("aria-label"))).toEqual([
+		"src/lib.rs",
+		"src/main.rs",
+	]);
+});
+
+test("the overview leads with recent changes and the README, and folds the setup steps once configured", async () => {
+	gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt("/acme/api");
+	await settleUntil(() => wrapper.findAll("[data-testid=recent-change]").length === 3);
+	expect(wrapper.findAll("[data-testid=recent-change]")[0]!.text()).toContain("Document the layout");
+	expect(wrapper.find("[aria-label=README]").text()).toContain("The sample service");
+	await settleUntil(() => wrapper.find("[aria-controls=setup-steps]").exists());
+	expect(wrapper.find("#setup-steps").isVisible()).toBe(false);
+	await wrapper.find("[aria-controls=setup-steps]").trigger("click");
+	expect(wrapper.find("#setup-steps").isVisible()).toBe(true);
+});
+
+test("a change lists its revisions, and compares with an earlier one", async () => {
+	const { calls } = gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt(`/acme/api/-/change/${middle!.sha}`);
+	await settleUntil(() => wrapper.findAll("[data-testid=revision]").length === 2);
+	const rows = wrapper.findAll("[data-testid=revision]");
+	expect(rows[1]!.attributes("aria-current")).toBe("true");
+	expect(wrapper.text()).not.toContain("A newer revision exists");
+	expect(calls).toContain(`GET /-/api/tree/acme/api/-/code/revisions/${middle!.change_id}`);
+
+	const compared = await mountAt(`/acme/api/-/change/${middle!.sha}?since=${SAMPLE_EARLIER_REVISION.sha}`);
+	await settleUntil(() => compared.wrapper.find("[data-testid=interdiff-summary]").exists() && compared.wrapper.findAll("[data-testid=diff-file]").length > 0);
+	expect(compared.wrapper.find("[data-testid=interdiff-summary]").text()).toContain("since revision 1");
+	expect(compared.wrapper.findAll("[data-testid=diff-file]").map((f) => f.attributes("aria-label"))).toEqual(["src/lib.rs"]);
+});
+
+test("an earlier revision points at the latest", async () => {
+	gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt(`/acme/api/-/change/${SAMPLE_EARLIER_REVISION.sha}`);
+	await settleUntil(() => wrapper.text().includes("A newer revision exists"));
+	expect(wrapper.find("[aria-label='Compare with revision 2']").exists()).toBe(false);
+});
+
+test("a plain Git commit asks for no revisions", async () => {
+	const { calls } = gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt(`/acme/api/-/change/${tip!.sha}`);
+	await settleUntil(() => wrapper.findAll("[data-testid=diff-file]").length > 0);
+	expect(calls.some((call) => call.includes("/code/revisions/"))).toBe(false);
+	expect(wrapper.find("[data-testid=revision]").exists()).toBe(false);
+});
+
+test("an extension's file renderer shows matching files, beside the source, under its decorators", async () => {
+	gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt("/acme/api/-/blob/main/Cargo.toml");
+	await settleUntil(() => wrapper.find("[data-testid=file-renderer]").text().includes("Fixture file view"));
+	expect(wrapper.find("[data-testid=file-renderer]").text()).toContain("Cargo.toml");
+	await settleUntil(() => wrapper.find("[data-slot='file.decorator']").text().includes("Fixture decorator"));
+	const code = wrapper.findAll("[aria-label=View] button").find((b) => b.text() === "Code");
+	await code!.trigger("click");
+	await settleUntil(() => wrapper.find("[data-testid=code-file]").exists());
+	expect(wrapper.find("[data-testid=file-renderer]").exists()).toBe(false);
+});
+
+test("a file no renderer matches shows its source, still decorated", async () => {
+	gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt("/acme/api/-/blob/main/src/main.rs");
+	await settleUntil(() => wrapper.find("[data-testid=code-file]").exists());
+	expect(wrapper.find("[aria-label=View]").exists()).toBe(false);
+	await settleUntil(() => wrapper.find("[data-slot='file.decorator']").text().includes("src/main.rs"));
+});
+
+test("a change panel is told the change", async () => {
+	gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt(`/acme/api/-/change/${middle!.sha}`);
+	await settleUntil(() => wrapper.find("[data-slot='change.panel']").text().includes("Fixture change panel"));
+	expect(wrapper.find("[data-slot='change.panel']").text()).toContain(`change:${middle!.change_id}`);
+});
+
+test("search finds file names and lines at the resolved commit, and links each line", async () => {
+	const { calls } = gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt("/acme/api/-/search?q=routes");
+	await settleUntil(() => wrapper.findAll("[data-testid=search-line]").length > 0);
+	expect(calls).toContain(`GET /-/api/tree/acme/api/-/code/search/${tip!.sha}`);
+	const files = wrapper.findAll("[data-testid=search-file]").map((f) => f.find("a").text());
+	expect(files).toContain("src/lib.rs");
+	expect(files).toContain("src/main.rs");
+	const line = wrapper.find("[aria-label='src/lib.rs line 2']");
+	expect(line.attributes("href")).toBe(`/acme/api/-/blob/${tip!.sha}/src/lib.rs?L=2`);
+	expect(wrapper.find("mark").text()).toBe("routes");
+});
+
+test("search matches case only when the query has capitals, and file names too", async () => {
+	gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt("/acme/api/-/search?q=README");
+	await settleUntil(() => wrapper.findAll("[data-testid=search-path]").length > 0);
+	expect(wrapper.findAll("[data-testid=search-path]").map((p) => p.text())).toEqual(["README.md"]);
+	const { wrapper: lower } = await mountAt("/acme/api/-/search?q=Nothing-Here");
+	await settleUntil(() => lower.text().includes("Nothing found"));
+});
+
+test("search at a branch names that branch's commit", async () => {
+	const { calls } = gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt("/acme/api/-/search?q=docs&ref=feature/routes");
+	await settleUntil(() => calls.some((c) => c.includes("/code/search/")));
+	expect(calls).toContain(`GET /-/api/tree/acme/api/-/code/search/${middle!.sha}`);
+	await settleUntil(() => !wrapper.find("[aria-busy=true]").exists());
+});
+
+test("Activity lists the repository's events newest first, a page at a time", async () => {
+	const { calls } = gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt("/acme/api/-/activity");
+	await settleUntil(() => wrapper.findAll("[data-testid=activity-row]").length > 0);
+	const rows = wrapper.findAll("[data-testid=activity-row]");
+	// The push record repeats its ref updates, so the feed leaves it out.
+	expect(rows.map((r) => r.attributes("data-type"))).not.toContain("push.accepted");
+	expect(rows[0]!.attributes("data-type")).toBe("ref.signatures.checked");
+	expect(rows[0]!.text()).toContain("Signature check failed on");
+	expect(rows[0]!.text()).toContain("1 commit is not signed");
+	expect(rows[1]!.text()).toContain("pushed to");
+	expect(rows[1]!.text()).toContain("main");
+	expect(rows.at(-1)!.text()).toContain("Repository created");
+	expect(calls).toContain("GET /-/api/tree/acme/api/-/activity");
+	expect(wrapper.find("nav[aria-label=Repository] [aria-current=page]").text()).toContain("Activity");
+});
+
+test("a change with a Jujutsu conflict shows what each side did to the base", async () => {
+	const { calls } = gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt(`/acme/api/-/change/${SAMPLE_CONFLICTED.sha}`);
+	await settleUntil(() => wrapper.findAll("[data-testid=conflict-file]").length === 1);
+	expect(wrapper.find("[data-testid=conflicted]").text()).toContain("Conflicted");
+	expect(calls).toContain(`GET /-/api/tree/acme/api/-/code/conflicts/${SAMPLE_CONFLICTED.sha}`);
+	const file = wrapper.find("[data-testid=conflict-file]");
+	expect(file.attributes("aria-label")).toBe("README.md");
+	expect(file.findAll("[data-testid=conflict-side]").map((s) => s.text())).toEqual(["Side 1", "Side 2"]);
+	expect(wrapper.text()).toContain("1 file has an unresolved 2-sided conflict");
+});
+
+test("a change without a conflict never asks for one", async () => {
+	const { calls } = gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt(`/acme/api/-/change/${middle!.sha}`);
+	await settleUntil(() => wrapper.findAll("[data-testid=diff-file]").length === 2);
+	expect(wrapper.find("[data-testid=conflicted]").exists()).toBe(false);
+	expect(calls.some((c) => c.includes("/code/conflicts/"))).toBe(false);
+});
+
+test("changes carry their bookmarks and tags", async () => {
+	gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt("/acme/api/-/changes");
+	await settleUntil(() => wrapper.findAll("[data-testid=ref-label]").length >= 3);
+	const rows = wrapper.findAll("[data-testid=change-row]");
+	const labels = (i: number) => rows[i]!.findAll("[data-testid=ref-label]").map((l) => l.text());
+	expect(labels(0)).toEqual(["main"]);
+	expect(labels(1)).toEqual(["feature/routes"]);
+	expect(labels(2)).toEqual(["v0.1.0"]);
+	expect(rows[0]!.find("[data-testid=ref-label]").attributes("href")).toBe("/acme/api/-/changes?ref=main");
+});
+
+test("a conflicted change's diff leaves out Jujutsu's bookkeeping", async () => {
+	gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt(`/acme/api/-/change/${SAMPLE_CONFLICTED.sha}`);
+	await settleUntil(() => wrapper.findAll("[data-testid=conflict-file]").length === 1);
+	// The only diffs are the conflict's own, one per side.
+	const diffs = wrapper.findAll("[data-testid=diff-file]").map((f) => f.attributes("aria-label"));
+	expect(diffs).toEqual(["README.md", "README.md"]);
+	expect(wrapper.text()).not.toContain(".jjconflict");
+	expect(wrapper.text()).toContain("Side 1: 0 files changed");
+});

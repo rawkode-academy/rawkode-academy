@@ -1,0 +1,149 @@
+<script setup lang="ts">
+/**
+ * The sidebar: the forge's tree of groups and repositories, expanded lazily, with the page's
+ * node highlighted and its ancestors open, each row with its open issues and the heading with
+ * the total, and a jump field that goes to any path, listing the paths and abbreviations
+ * (`a/p` for `acme/platform`) that match as it is typed.
+ */
+import { computed, ref, watch } from "vue";
+import { useRoute, useRouter } from "vue-router";
+import { css } from "styled-system/css";
+import { field } from "styled-system/recipes";
+import { client } from "../lib/client.ts";
+import { joinPath, jumpMatches, nodeLocation, orgParam } from "../lib/paths.ts";
+import { settings } from "../lib/settings.ts";
+import { treeNav } from "../lib/tree-nav.ts";
+import TreeNavItem from "./TreeNavItem.vue";
+
+const route = useRoute();
+const router = useRouter();
+
+/** The node the page shows: a group or repository path, or "" off the tree. */
+const active = computed(() => {
+	if (route.name === "node") return ([] as string[]).concat(route.params.path ?? []).join("/");
+	if (typeof route.params.repo === "string") return joinPath(orgParam(route.params), route.params.repo);
+	return "";
+});
+watch(active, (path) => path && treeNav.reveal(path), { immediate: true });
+watch(
+	() => settings.sandbox,
+	() => {
+		treeNav.reset();
+		paths.value = null;
+	},
+);
+
+const top = computed(() => treeNav.listing(""));
+/** Every open issue in the forge: the top-level rows' counts summed. */
+const total = computed(() => (top.value.children ?? []).reduce((sum, child) => sum + (child.open_issues ?? 0), 0));
+
+// The jump field: every node's path, listed once it is first focused.
+const jump = ref("");
+const paths = ref<string[] | null>(null);
+const loadPaths = async () => {
+	if (paths.value) return;
+	try {
+		paths.value = (await client.allNodes()).map((n) => n.path);
+	} catch {
+		paths.value = [];
+	}
+};
+const matches = computed(() => jumpMatches(jump.value, paths.value ?? []));
+const open = async (path: string) => {
+	jump.value = "";
+	await router.push(nodeLocation(path));
+};
+/** Enter opens the typed path if it is one, else the best match, else the typed path (which
+ * then says it is missing). */
+const go = async () => {
+	const typed = jump.value.trim().replace(/^\/+|\/+$/g, "");
+	if (!typed) return;
+	const known = paths.value?.includes(typed);
+	await open(known ? typed : matches.value[0] ?? typed);
+};
+
+const styles = {
+	root: css({ display: "grid", gap: "3", alignContent: "start" }),
+	tree: css({ display: "grid", gap: "px", fontSize: "md" }),
+	heading: css({
+		display: "flex",
+		justifyContent: "space-between",
+		alignItems: "center",
+		fontSize: "xs",
+		fontWeight: "semibold",
+		color: "fg.subtle",
+		textTransform: "uppercase",
+		letterSpacing: "0.06em",
+		px: "2",
+		pt: "1",
+	}),
+	count: css({ fontVariantNumeric: "tabular-nums", textTransform: "none", letterSpacing: "normal", fontWeight: "normal" }),
+	matches: css({
+		display: "grid",
+		gap: "0.5",
+		mt: "1",
+		p: "1",
+		borderWidth: "1px",
+		borderColor: "border.default",
+		borderRadius: "md",
+		bg: "bg.default",
+		fontSize: "sm",
+	}),
+	match: css({
+		display: "block",
+		w: "full",
+		textAlign: "left",
+		px: "2",
+		py: "1",
+		borderRadius: "sm",
+		cursor: "pointer",
+		overflow: "hidden",
+		textOverflow: "ellipsis",
+		whiteSpace: "nowrap",
+		_hover: { bg: "bg.subtle" },
+		focusRing: "outside",
+	}),
+	muted: css({ color: "fg.muted", fontSize: "sm", px: "2" }),
+	jump: css({ bg: "bg.surface", pl: "8", backgroundImage: "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23948A7F' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z'/%3E%3Cpath d='M20 20l-4-4'/%3E%3C/svg%3E\")", backgroundRepeat: "no-repeat", backgroundPosition: "0.65rem center" }),
+};
+</script>
+
+<template>
+	<nav :class="styles.root" aria-label="Groups and repositories" data-testid="tree-nav">
+		<form role="search" @submit.prevent="go">
+			<input
+				v-model="jump"
+				:class="[field({ size: 'sm' }), styles.jump]"
+				type="search"
+				placeholder="Jump to…"
+				aria-label="Jump to a group or repository by its path or an abbreviation of it"
+				aria-controls="tree-nav-matches"
+				autocomplete="off"
+				data-testid="tree-jump"
+				@focus="loadPaths"
+			/>
+			<ul v-if="matches.length > 0" id="tree-nav-matches" :class="styles.matches" role="listbox" aria-label="Matching paths">
+				<li v-for="path in matches" :key="path" role="option" :aria-selected="false">
+					<button type="button" :class="styles.match" :data-testid="`tree-match-${path}`" @click="open(path)">
+						{{ path }}
+					</button>
+				</li>
+			</ul>
+		</form>
+		<h2 :class="styles.heading">
+			Tree
+			<span
+				v-if="top.children"
+				:class="styles.count"
+				:title="`${total} open issues in all`"
+				data-testid="tree-total"
+			>{{ total }} open</span>
+		</h2>
+		<p v-if="top.loading && !top.children" :class="styles.muted">Loading…</p>
+		<p v-else-if="top.error" :class="styles.muted">The tree could not be listed.</p>
+		<p v-else-if="top.children?.length === 0" :class="styles.muted">Nothing yet.</p>
+		<ul v-else :class="styles.tree" role="tree">
+			<TreeNavItem v-for="child in top.children" :key="child.path" :node="child" :active="active" :depth="0" />
+		</ul>
+	</nav>
+</template>

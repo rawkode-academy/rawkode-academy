@@ -1,0 +1,8 @@
+/* Panda's cascade layers; @pandacss/vite injects the generated styles for this file. */
+@layer reset, base, tokens, recipes, utilities;
+
+/* The scrollbar's room is kept whether or not a page scrolls, so moving between a short page
+ * and a long one never shifts the layout sideways. */
+html {
+	scrollbar-gutter: stable;
+}

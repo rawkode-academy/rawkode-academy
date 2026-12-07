@@ -1,0 +1,913 @@
+//! The repository actor: one per repository. Git storage belongs to the [`GitHost`]; this
+//! actor owns the repository's forge state and turns the host's ref events into forge events.
+//!
+//! [`GitHost`]: crate::GitHost
+
+use std::sync::Arc;
+
+use anyhow::{Result, bail};
+use async_trait::async_trait;
+use rivetkit::prelude::*;
+use rivetkit::{Handler, action};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::actors::installations::{
+    self, INSTALLATIONS_SCHEMA, InstallTarget, InstallationInfo, InstallationQuery,
+    ListInstallations, Wanted,
+};
+use crate::actors::revisions::{ChangeRevisions, REVISIONS_SCHEMA};
+use crate::actors::signing::{
+    self, BranchSignatures, CONFIG_BRANCH, ConfigStatusQuery, Gate, ProofReferenced,
+    RecheckSignature, RefSignatures, SIGNING_SCHEMA, SignatureQuery, Verify, VerifySchedules,
+};
+use crate::actors::{apply_schema, key_id, table_exists};
+use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, ReadRecentEvents, append, read, read_recent};
+use crate::outbox::{Flush, FlushTree, Outbox, SubscriberSource};
+use crate::rollup::{self, ChildCount, PushOpenIssues, ROLLUP_SCHEMA, ReportOpenIssues};
+use crate::services::services;
+use crate::sql::{param_integer, param_text, text};
+use crate::{Envelope, NodePath, RefEvent};
+use rivetkit::TypedClientExt;
+
+/// The repository actor.
+#[derive(Debug)]
+pub struct Repo {
+    pub(crate) id: String,
+    pub(crate) outbox: Arc<Outbox>,
+    // One reconciliation at a time; each applies the latest recorded `main`.
+    reconciling: tokio::sync::Mutex<()>,
+    // One `verify` run at a time (design D8, *Serialised runs*).
+    pub(crate) verifying: tokio::sync::Mutex<()>,
+    // Set by a `verify` wake that found a run in progress, so the run looks at the queue again.
+    pub(crate) verify_rerun: std::sync::atomic::AtomicBool,
+    // Serialises `ensure_verify_at`, so two callers never both register a schedule. Never held
+    // while `verifying` is acquired.
+    pub(crate) verify_schedule_lock: tokio::sync::Mutex<()>,
+}
+
+// `node` records where the repository is in the tree and on the Git host. A repository created
+// in an org-based forge also has the old `repo (id, org_id, org_slug, slug)` table, which is
+// read until the migration records its `node` row.
+const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS node (
+        id TEXT PRIMARY KEY,
+        parent_id TEXT NOT NULL,
+        path TEXT NOT NULL,
+        git_owner TEXT NOT NULL,
+        git_name TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS host_pushes (
+        seq INTEGER PRIMARY KEY
+    );
+    CREATE TABLE IF NOT EXISTS host_ref_updates (
+        seq INTEGER NOT NULL,
+        ref_name TEXT NOT NULL,
+        PRIMARY KEY (seq, ref_name)
+    );
+    CREATE TABLE IF NOT EXISTS config_head (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        sha TEXT NOT NULL,
+        applied INTEGER NOT NULL DEFAULT 0
+    );
+";
+
+/// Where a repository actor runs, and what it is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoStatus {
+    /// The repository actor's id.
+    pub id: String,
+    /// The parent group's id.
+    pub parent_id: String,
+    /// The repository's path.
+    pub path: NodePath,
+    /// Its location on the Git host, `owner/name`.
+    pub git_location: String,
+    /// The Rivet pool hosting the actor.
+    pub pool: Option<String>,
+    /// The open issues of the repository's installations.
+    #[serde(default)]
+    pub open_issues: u64,
+}
+
+/// Where a repository is: in the tree, and on the Git host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RepoNode {
+    pub(crate) parent_id: String,
+    pub(crate) path: NodePath,
+    pub(crate) git_owner: String,
+    pub(crate) git_name: String,
+}
+
+impl RepoNode {
+    /// The Git host's `owner/name` for the repository.
+    pub(crate) fn git_location(&self) -> String {
+        format!("{}/{}", self.git_owner, self.git_name)
+    }
+}
+
+/// Creates the repository on the Git host and records its identity. Sent by its parent group;
+/// repeating it changes nothing.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Init {
+    /// The repository actor's id, which is also its key.
+    pub id: String,
+    /// The parent group's id.
+    pub parent_id: String,
+    /// The repository's path.
+    pub path: NodePath,
+    /// The Git host owner it is stored under.
+    pub git_owner: String,
+    /// The Git host name it is stored under.
+    pub git_name: String,
+}
+
+impl Action for Init {
+    type Output = ();
+
+    const NAME: &'static str = "init";
+}
+
+/// Records where a repository created in an org now is in the tree; its Git host location
+/// stays `<org>/<repo>`. Sent by its group during migration; repeating it changes nothing.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Adopt {
+    /// The repository actor's id.
+    pub id: String,
+    /// The group, which was its org.
+    pub parent_id: String,
+    /// Its path, `<org>/<repo>`.
+    pub path: NodePath,
+    /// The Git host owner, the org's slug.
+    pub git_owner: String,
+    /// The Git host name, the repository's slug.
+    pub git_name: String,
+}
+
+impl Action for Adopt {
+    type Output = ();
+
+    const NAME: &'static str = "adopt";
+}
+
+/// Records ref events from the Git host. Events already recorded are skipped, so the host may
+/// deliver them more than once. Returns how many forge events were appended.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RecordRefEvents {
+    /// The host's events for this repository, in its log order.
+    pub events: Vec<RefEvent>,
+}
+
+impl Action for RecordRefEvents {
+    type Output = u32;
+
+    const NAME: &'static str = "recordRefEvents";
+}
+
+/// What and where the repository actor is.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RepoStatusQuery {}
+
+impl Action for RepoStatusQuery {
+    type Output = RepoStatus;
+
+    const NAME: &'static str = "status";
+}
+
+crate::actors::action_set!(
+    RepoActions = [
+        Init,
+        Adopt,
+        RecordRefEvents,
+        RepoStatusQuery,
+        InstallationQuery,
+        ListInstallations,
+        ReadEvents,
+        ReadRecentEvents,
+        Flush,
+        FlushTree,
+        ReportOpenIssues,
+        PushOpenIssues,
+        Verify,
+        SignatureQuery,
+        RefSignatures,
+        BranchSignatures,
+        ConfigStatusQuery,
+        RecheckSignature,
+        ProofReferenced,
+        VerifySchedules,
+        ChangeRevisions,
+    ]
+);
+
+#[async_trait]
+impl Actor for Repo {
+    type Input = ();
+    type Actions = RepoActions;
+    type Events = ();
+    type ConnParams = ();
+    type Action = action::Raw;
+
+    async fn create(ctx: &Ctx<Self>) -> Result<Self> {
+        apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
+        apply_schema(ctx.sql(), SCHEMA).await?;
+        apply_schema(ctx.sql(), INSTALLATIONS_SCHEMA).await?;
+        apply_schema(ctx.sql(), SIGNING_SCHEMA).await?;
+        apply_schema(ctx.sql(), REVISIONS_SCHEMA).await?;
+        apply_schema(ctx.sql(), ROLLUP_SCHEMA).await?;
+        let id = key_id(ctx.key())?;
+        let outbox = Outbox::new(format!("repo:{id}"));
+        outbox.set_repo(id.clone());
+        Ok(Self {
+            outbox,
+            id,
+            reconciling: tokio::sync::Mutex::new(()),
+            verifying: tokio::sync::Mutex::new(()),
+            verify_rerun: std::sync::atomic::AtomicBool::new(false),
+            verify_schedule_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    async fn on_start(self: Arc<Self>, ctx: Ctx<Self>) -> Result<()> {
+        self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+        // Queued signature checks are scheduled first; a schedule lost to a crash is recovered
+        // and a surviving one is not duplicated.
+        if let Err(error) = self.schedule_queue(&ctx).await {
+            // The next push or start schedules the queue again.
+            tracing::error!(repo = %self.id, %error, "could not schedule queued signature checks");
+        }
+        // Verified records the identity actor was not told of are told now.
+        let (repo, background) = (Arc::clone(&self), ctx.clone());
+        ctx.wait_until(async move {
+            if let Err(error) = repo.replay_recorded(&background).await {
+                tracing::warn!(repo = %repo.id, %error, "could not replay verified signature records");
+            }
+        });
+        // A configuration recorded but not applied before the actor stopped is applied now.
+        self.reconcile_later(&ctx);
+        // A repository not counted yet asks its installations for their counts; one counted
+        // reports a total its parent may not have yet.
+        self.push_open_issues_later(&ctx);
+        Ok(())
+    }
+}
+
+impl Repo {
+    /// Reports the repository's open-issue total to its group in the background, retrying on
+    /// failure. Before the first count, it asks each installation to report its own.
+    fn push_open_issues_later(self: &Arc<Self>, ctx: &Ctx<Self>) {
+        let (repo, ctx) = (Arc::clone(self), ctx.clone());
+        ctx.clone().wait_until(async move {
+            if let Err(error) = repo.push_open_issues(&ctx).await {
+                tracing::warn!(repo = %repo.id, %error, "could not report open issues; retrying");
+                rollup::schedule_retry(&ctx, &repo.id).await;
+            }
+        });
+    }
+
+    async fn push_open_issues(&self, ctx: &Ctx<Self>) -> Result<()> {
+        let client = ctx.client()?;
+        if !rollup::counted(ctx.sql()).await? {
+            for installation in installations::list(ctx).await? {
+                client
+                    .get_typed::<crate::Extension>(
+                        crate::actors::EXTENSION,
+                        [installation.installation_id.as_str()],
+                        rivetkit::client::GetOptions::default(),
+                    )?
+                    .send(PushOpenIssues {})
+                    .await?;
+            }
+            // Every installation has been asked; their reports arrive as they count.
+            rollup::record(ctx.sql(), Vec::new()).await?;
+        }
+        let Some(report) = rollup::pending(ctx.sql(), &self.id).await? else {
+            return Ok(());
+        };
+        let version = report.version;
+        // Before its identity is recorded a repository has no group to report to; Init or
+        // Adopt starts it again.
+        let Ok(node) = self.node(ctx).await else {
+            return Ok(());
+        };
+        client
+            .get_typed::<crate::Group>(
+                crate::actors::GROUP,
+                [node.parent_id.as_str()],
+                rivetkit::client::GetOptions::default(),
+            )?
+            .send(report)
+            .await?;
+        rollup::mark_reported(ctx.sql(), version).await
+    }
+
+    pub(crate) fn source(&self) -> String {
+        format!("repo:{}", self.id)
+    }
+
+    /// Where the repository is, or an error before [`Init`]. A repository created in an org
+    /// that is not migrated yet is read from its old table: its group has the org's id, its path
+    /// is `<org>/<repo>`, and so is its Git host location.
+    pub(crate) async fn node(&self, ctx: &Ctx<Self>) -> Result<RepoNode> {
+        let result = ctx
+            .sql()
+            .query(
+                "SELECT parent_id, path, git_owner, git_name FROM node",
+                None,
+            )
+            .await?;
+        if let Some(row) = result.rows.first() {
+            return Ok(RepoNode {
+                parent_id: text(row, 0)?,
+                path: text(row, 1)?.parse()?,
+                git_owner: text(row, 2)?,
+                git_name: text(row, 3)?,
+            });
+        }
+        if table_exists(ctx.sql(), "repo").await? {
+            let result = ctx
+                .sql()
+                .query("SELECT org_id, org_slug, slug FROM repo", None)
+                .await?;
+            if let Some(row) = result.rows.first() {
+                let (org_slug, slug) = (text(row, 1)?, text(row, 2)?);
+                return Ok(RepoNode {
+                    parent_id: text(row, 0)?,
+                    path: format!("{org_slug}/{slug}").parse()?,
+                    git_owner: org_slug,
+                    git_name: slug,
+                });
+            }
+        }
+        bail!("repository {} has not been initialized", self.id)
+    }
+}
+
+impl Handler<Init> for Repo {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Init) -> Result<()> {
+        if action.id != self.id {
+            bail!("init for repository {} sent to {}", action.id, self.id);
+        }
+        let services = services()?;
+        services
+            .git_host
+            .create_repo(&action.git_owner, &action.git_name)
+            .await?;
+        let clone_url = services.clone_url(&action.path);
+        let source = self.source();
+        ctx.sql()
+            .transaction(
+                move |tx| async move {
+                    let inserted = insert_node(
+                        &tx,
+                        &action.id,
+                        &action.parent_id,
+                        &action.path,
+                        &action.git_owner,
+                        &action.git_name,
+                    )
+                    .await?;
+                    if inserted {
+                        let data = json!({
+                            "repo_id": action.id,
+                            "parent_id": action.parent_id,
+                            "path": action.path,
+                            "clone_url": clone_url,
+                        });
+                        append(&tx, &source, "repo.ready", data).await?;
+                    }
+                    Ok(())
+                },
+                SqliteTransactionOptions {
+                    name: Some("init_repo"),
+                    timeout: None,
+                },
+            )
+            .await?;
+        self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+        self.push_open_issues_later(&ctx);
+        Ok(())
+    }
+}
+
+async fn insert_node(
+    tx: &rivetkit::SqliteTransaction,
+    id: &str,
+    parent_id: &str,
+    path: &NodePath,
+    git_owner: &str,
+    git_name: &str,
+) -> Result<bool> {
+    let inserted = tx
+        .execute(
+            "INSERT OR IGNORE INTO node (id, parent_id, path, git_owner, git_name)
+             VALUES (?, ?, ?, ?, ?)",
+            Some(vec![
+                param_text(id),
+                param_text(parent_id),
+                param_text(path.to_string()),
+                param_text(git_owner),
+                param_text(git_name),
+            ]),
+        )
+        .await?;
+    Ok(inserted.changes == 1)
+}
+
+impl Handler<Adopt> for Repo {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: Adopt) -> Result<()> {
+        if action.id != self.id {
+            bail!("adopt for repository {} sent to {}", action.id, self.id);
+        }
+        ctx.sql()
+            .transaction(
+                move |tx| async move {
+                    insert_node(
+                        &tx,
+                        &action.id,
+                        &action.parent_id,
+                        &action.path,
+                        &action.git_owner,
+                        &action.git_name,
+                    )
+                    .await?;
+                    Ok(())
+                },
+                SqliteTransactionOptions {
+                    name: Some("adopt_repo"),
+                    timeout: None,
+                },
+            )
+            .await?;
+        // A migrated repository is counted from its installations' own records.
+        self.push_open_issues_later(&ctx);
+        Ok(())
+    }
+}
+
+impl Handler<RecordRefEvents> for Repo {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: RecordRefEvents) -> Result<u32> {
+        let location = self.node(&ctx).await?.git_location();
+        let mut events = Vec::with_capacity(action.events.len());
+        for event in action.events {
+            if event.repo != location {
+                bail!(
+                    "ref event for {} sent to repository at {location}",
+                    event.repo
+                );
+            }
+            let seq: u64 = event.walgit.seq.parse()?;
+            events.push((seq, event));
+        }
+        // The host's log order; a stable sort keeps the order of updates within one push.
+        events.sort_by_key(|(seq, _)| *seq);
+
+        let source = self.source();
+        let (appended, config_moved, queued) = ctx
+            .sql()
+            .transaction(
+                move |tx| async move {
+                    let mut appended = 0_u32;
+                    let mut config_head = None;
+                    let mut queued = false;
+                    for (seq, event) in events {
+                        let seq_param = param_integer(i64::try_from(seq)?);
+                        let new_push = tx
+                            .execute(
+                                "INSERT OR IGNORE INTO host_pushes (seq) VALUES (?)",
+                                Some(vec![seq_param.clone()]),
+                            )
+                            .await?;
+                        if new_push.changes == 1 {
+                            let data = json!({
+                                "host_seq": seq,
+                                "pusher": event.pusher,
+                                "entry_kind": event.walgit.entry_kind,
+                            });
+                            append(&tx, &source, "push.accepted", data).await?;
+                            appended += 1;
+                        }
+                        let new_update = tx
+                            .execute(
+                                "INSERT OR IGNORE INTO host_ref_updates (seq, ref_name)
+                                 VALUES (?, ?)",
+                                Some(vec![seq_param, param_text(event.ref_name.as_str())]),
+                            )
+                            .await?;
+                        if new_update.changes == 1 {
+                            let data = json!({
+                                "host_seq": seq,
+                                "action": event.action,
+                                "ref_type": event.ref_type,
+                                "ref_name": event.ref_name,
+                                "old": event.old,
+                                "new": event.new,
+                                "pusher": event.pusher,
+                            });
+                            append(&tx, &source, "ref.updated", data).await?;
+                            appended += 1;
+                            if signing::is_checked_ref(&event.ref_name, &event.new) {
+                                signing::enqueue(
+                                    &tx,
+                                    i64::try_from(seq)?,
+                                    &event.ref_name,
+                                    &event.old,
+                                    &event.new,
+                                )
+                                .await?;
+                                queued = true;
+                            } else if signing::is_zero(&event.new) {
+                                signing::record_deletion(&tx, i64::try_from(seq)?, &event.ref_name)
+                                    .await?;
+                            }
+                            let moved = event.ref_name == CONFIG_BRANCH
+                                && !event.new.bytes().all(|b| b == b'0');
+                            if moved {
+                                config_head = Some(event.new.clone());
+                            }
+                        }
+                    }
+                    if let Some(sha) = &config_head {
+                        tx.execute(
+                            "INSERT INTO config_head (id, sha, applied) VALUES (1, ?, 0)
+                             ON CONFLICT (id) DO UPDATE SET sha = excluded.sha, applied = 0",
+                            Some(vec![param_text(sha.as_str())]),
+                        )
+                        .await?;
+                    }
+                    Ok((appended, config_head.is_some(), queued))
+                },
+                SqliteTransactionOptions {
+                    name: Some("record_ref_events"),
+                    timeout: None,
+                },
+            )
+            .await?;
+        if appended > 0 {
+            self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+        }
+        if config_moved {
+            self.reconcile_later(&ctx);
+        }
+        if queued {
+            // The rows are recorded, and a redelivery of these events would queue nothing, so
+            // a failure to register the schedule is not the push's failure: the next push or
+            // `on_start` registers it.
+            if let Err(error) = self.ensure_verify_at(&ctx, crate::sql::now_ms()).await {
+                tracing::warn!(repo = %self.id, error = %format!("{error:#}"),
+                    "could not schedule signature checks; the next push or restart does");
+            }
+        }
+        Ok(appended)
+    }
+}
+
+/// The repository at one commit, read through the Git host.
+struct HostSource {
+    owner: String,
+    name: String,
+    rev: String,
+}
+
+#[async_trait]
+impl tartan_config::ConfigSource for HostSource {
+    async fn list(&self, dir: &str) -> Result<Option<Vec<tartan_config::DirEntry>>> {
+        services()?
+            .git_host
+            .list_dir(&self.owner, &self.name, &self.rev, dir)
+            .await
+    }
+
+    async fn read(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        services()?
+            .git_host
+            .read_file(&self.owner, &self.name, &self.rev, path)
+            .await
+    }
+}
+
+impl Handler<RepoStatusQuery> for Repo {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        _action: RepoStatusQuery,
+    ) -> Result<RepoStatus> {
+        let node = self.node(&ctx).await?;
+        Ok(RepoStatus {
+            id: self.id.clone(),
+            git_location: node.git_location(),
+            parent_id: node.parent_id,
+            path: node.path,
+            pool: ctx.inner().client_pool_name().map(str::to_owned),
+            open_issues: rollup::total(ctx.sql()).await?.count,
+        })
+    }
+}
+
+/// What one attempt to apply the configuration came to.
+pub(crate) enum Reconciled {
+    /// The configuration was applied or refused, or there is none to apply.
+    Done,
+    /// It could not be evaluated for a reason that may pass, such as the Git host or the
+    /// registry failing; it stays unapplied and is tried again.
+    Later(String),
+}
+
+/// The wait before trying a configuration again; it doubles up to [`RETRY_LAST_DELAY`], about
+/// two minutes in all. After that the configuration stays unapplied until the actor starts
+/// again or `main` moves.
+const RETRY_FIRST_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+const RETRY_LAST_DELAY: std::time::Duration = std::time::Duration::from_secs(64);
+
+impl Repo {
+    /// Applies the latest recorded `main` in the background, trying again with a growing delay
+    /// while it fails for a reason that may pass.
+    pub(crate) fn reconcile_later(self: &Arc<Self>, ctx: &Ctx<Self>) {
+        let repo = Arc::clone(self);
+        let ctx = ctx.clone();
+        ctx.clone().wait_until(async move {
+            let mut delay = RETRY_FIRST_DELAY;
+            loop {
+                let last = delay > RETRY_LAST_DELAY;
+                let reason = match repo.reconcile(&ctx, last).await {
+                    Ok(Reconciled::Done) => return,
+                    Ok(Reconciled::Later(reason)) => reason,
+                    Err(error) => format!("{error:#}"),
+                };
+                if delay > RETRY_LAST_DELAY {
+                    tracing::warn!(repo = %repo.id, %reason,
+                        "could not apply the repository's configuration; it stays unapplied");
+                    return;
+                }
+                tracing::info!(repo = %repo.id, %reason, ?delay,
+                    "could not apply the repository's configuration yet; trying again");
+                tokio::time::sleep(delay).await;
+                delay *= 2;
+            }
+        });
+    }
+
+    /// Applies the configuration at the latest recorded `main`, unless it is applied already.
+    /// It waits for this process's module sync first, so the registry holds every module the
+    /// deployment lists and the packages available are known.
+    ///
+    /// When the signing rule covers `main`, the head update's signature check decides first
+    /// (design D11, *Configuration gating*): while it is queued nothing is applied and the head
+    /// stays unapplied, and a non-compliant head is refused. A configuration that changes the
+    /// rule in force is applied only from a descendant of the commit that set the rule; `last`
+    /// says this is reconciliation's last try, when an ancestry check that cannot be made
+    /// refuses instead of trying again.
+    pub(crate) async fn reconcile(&self, ctx: &Ctx<Self>, last: bool) -> Result<Reconciled> {
+        let _reconciling = self.reconciling.lock().await;
+        let head = ctx
+            .sql()
+            .query("SELECT sha, applied FROM config_head WHERE id = 1", None)
+            .await?;
+        let Some(row) = head.rows.first() else {
+            return Ok(Reconciled::Done);
+        };
+        let (sha, applied) = (text(row, 0)?, crate::sql::integer(row, 1)? != 0);
+        if applied {
+            return Ok(Reconciled::Done);
+        }
+        match self.signing_gate(ctx).await? {
+            // The scheduled `verify` action reconciles once the check resolves.
+            Gate::Waiting => return Ok(Reconciled::Done),
+            Gate::Refused(problem) => {
+                installations::refuse(ctx, &self.outbox, &self.source(), &sha, vec![problem])
+                    .await?;
+                self.mark_applied(ctx, &sha).await?;
+                return Ok(Reconciled::Done);
+            }
+            Gate::Open => {}
+        }
+        let available = services()?.extensions.available().await;
+        let node = self.node(ctx).await?;
+        let source = HostSource {
+            owner: node.git_owner.clone(),
+            name: node.git_name.clone(),
+            rev: sha.clone(),
+        };
+        let evaluated = match tartan_config::load(&source, tartan_config::LIMITS).await {
+            Ok(files) => tartan_config::evaluate(files).await,
+            Err(error) => Err(error),
+        };
+        let config = match evaluated {
+            Ok(config) => Some(config),
+            Err(error) if error.is_transient() => return Ok(Reconciled::Later(error.to_string())),
+            Err(error) => {
+                let problems = vec![error.to_string()];
+                installations::refuse(ctx, &self.outbox, &self.source(), &sha, problems).await?;
+                None
+            }
+        };
+        if let Some(config) = config {
+            // The rule changes only through descent (design D11).
+            let current = ctx
+                .sql()
+                .query(
+                    "SELECT rule, config_commit FROM signing_rule WHERE id = 1",
+                    None,
+                )
+                .await?;
+            if let Some(row) = current.rows.first() {
+                let (rule, config_commit) = (text(row, 0)?, text(row, 1)?);
+                let wanted = config.signing.as_ref().map(|rule| rule.to_json());
+                if wanted.as_deref() != Some(rule.as_str()) {
+                    let descends = services()?
+                        .git_host
+                        .is_ancestor(&node.git_owner, &node.git_name, &config_commit, &sha)
+                        .await;
+                    let refusal = match descends {
+                        Ok(true) => None,
+                        Ok(false) => Some(format!(
+                            "signing: the signing rule can only change in a descendant of {config_commit}"
+                        )),
+                        Err(_) if last => Some(format!(
+                            "signing: could not check that {sha} descends from {config_commit}"
+                        )),
+                        Err(error) => {
+                            return Ok(Reconciled::Later(format!(
+                                "could not check that {sha} descends from {config_commit}: {error:#}"
+                            )));
+                        }
+                    };
+                    if let Some(problem) = refusal {
+                        installations::refuse(
+                            ctx,
+                            &self.outbox,
+                            &self.source(),
+                            &sha,
+                            vec![problem],
+                        )
+                        .await?;
+                        self.mark_applied(ctx, &sha).await?;
+                        return Ok(Reconciled::Done);
+                    }
+                }
+            }
+            let signers = config
+                .signing
+                .as_ref()
+                .map(|rule| rule.signers())
+                .unwrap_or_default();
+            let wanted = config
+                .extensions
+                .into_iter()
+                .map(|(extension_id, entry)| {
+                    let wanted = Wanted {
+                        version: entry.version,
+                        config: entry.settings,
+                    };
+                    (extension_id, wanted)
+                })
+                .collect();
+            let target = InstallTarget {
+                parent_id: node.parent_id.clone(),
+                repo_id: self.id.clone(),
+                path: node.path.to_string(),
+            };
+            let applied = installations::reconcile(
+                ctx,
+                &self.outbox,
+                &self.source(),
+                &target,
+                &sha,
+                wanted,
+                &available,
+                config.signing.as_ref(),
+            )
+            .await?;
+            if applied && !signers.is_empty() {
+                self.know_rule_signers(ctx, signers);
+            }
+        }
+        self.mark_applied(ctx, &sha).await?;
+        Ok(Reconciled::Done)
+    }
+
+    /// Marks the configuration at `sha` handled, unless `main` has moved since.
+    async fn mark_applied(&self, ctx: &Ctx<Self>, sha: &str) -> Result<()> {
+        ctx.sql()
+            .execute(
+                "UPDATE config_head SET applied = 1 WHERE id = 1 AND sha = ?",
+                Some(vec![param_text(sha)]),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Makes the rule's signers known to the identity actor, in the background.
+    fn know_rule_signers(&self, ctx: &Ctx<Self>, signers: std::collections::BTreeSet<String>) {
+        let (background, repo) = (ctx.clone(), self.id.clone());
+        ctx.wait_until(async move {
+            let identity = match background.client().and_then(|c| crate::identity_handle(&c)) {
+                Ok(identity) => identity,
+                Err(error) => {
+                    tracing::warn!(%repo, %error, "could not reach the identity actor");
+                    return;
+                }
+            };
+            for did in signers {
+                let known = identity
+                    .send(tartan_identity_api::KnowDid {
+                        did: did.clone(),
+                        because: tartan_identity_api::KnownAs::RuleSigner,
+                    })
+                    .await;
+                if let Err(error) = known {
+                    tracing::warn!(%repo, %did, %error, "could not make a rule signer known");
+                }
+            }
+        });
+    }
+}
+
+impl Handler<InstallationQuery> for Repo {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        action: InstallationQuery,
+    ) -> Result<Option<InstallationInfo>> {
+        installations::ready(&ctx, &action.extension_id).await
+    }
+}
+
+impl Handler<ListInstallations> for Repo {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        _action: ListInstallations,
+    ) -> Result<Vec<InstallationInfo>> {
+        installations::list(&ctx).await
+    }
+}
+
+impl Handler<FlushTree> for Repo {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: FlushTree) -> Result<()> {
+        self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+        let client = ctx.client()?;
+        for installation in installations::list(&ctx).await? {
+            let flushed = client
+                .get_typed::<crate::Extension>(
+                    crate::actors::EXTENSION,
+                    [installation.installation_id.as_str()],
+                    rivetkit::client::GetOptions::default(),
+                )?
+                .send(Flush {})
+                .await;
+            if let Err(error) = flushed {
+                tracing::warn!(installation = %installation.installation_id, %error,
+                    "could not flush an installation");
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Handler<ReadEvents> for Repo {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReadEvents) -> Result<Vec<Envelope>> {
+        read(ctx.sql(), &self.source(), action.after, action.limit).await
+    }
+}
+
+impl Handler<ReadRecentEvents> for Repo {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        action: ReadRecentEvents,
+    ) -> Result<Vec<Envelope>> {
+        read_recent(ctx.sql(), &self.source(), action.before, action.limit).await
+    }
+}
+
+impl Handler<Flush> for Repo {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Flush) -> Result<()> {
+        self.outbox.flush(&ctx, SubscriberSource::Forge).await
+    }
+}
+
+impl Handler<ReportOpenIssues> for Repo {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReportOpenIssues) -> Result<()> {
+        let changed = rollup::record(
+            ctx.sql(),
+            vec![ChildCount {
+                child: action.child,
+                count: action.count,
+                version: action.version,
+            }],
+        )
+        .await?;
+        if changed {
+            self.push_open_issues_later(&ctx);
+        }
+        Ok(())
+    }
+}
+
+impl Handler<PushOpenIssues> for Repo {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: PushOpenIssues) -> Result<()> {
+        self.push_open_issues_later(&ctx);
+        Ok(())
+    }
+}

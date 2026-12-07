@@ -1,0 +1,91 @@
+---
+title: Issues
+description: issues.tartan.rawkode.academy — numbered issues per repository with typed properties.
+sidebar:
+  order: 9
+---
+
+Issues installs on a repository, from the repository's configuration. Each repository's issues are numbered from 1, open or closed, and may be filed against a project (a root path such as `crates/lsp`). Issues has the typed properties the configuration gives it.
+
+## Installing
+
+Issues is the CUE module `tartan.rawkode.academy/issues`. Its `#Extension` fixes the extension's id and version and types its settings with [`tartan.rawkode.academy/types`](/property-types/), so the module version a repository depends on is the Issues version it installs:
+
+```cue
+// cue.mod/module.cue
+module: "example.com/acme-api"
+language: version: "v0.14.1"
+deps: {
+	"tartan.rawkode.academy/types@v0":                     v: "v0.2.0"
+	"tartan.rawkode.academy/issues@v0": v: "v0.9.0"
+}
+```
+
+```cue
+// tartan.cue
+package tartan
+
+import (
+	"tartan.rawkode.academy/types"
+	"tartan.rawkode.academy/issues"
+)
+
+extensions: "issues.tartan.rawkode.academy": issues.#Extension & {settings: properties: {
+	status:   types.#Select & {options: ["todo", "doing", "done"], labels: todo: "To do", default: "todo"}
+	priority: types.#Select & {options: ["p1", "p2", "p3"]}
+	tags:     types.#MultiSelect & {options: ["bug", "docs"]}
+	owner:    types.#Person & {label: "Owner"}
+	notes:    types.#LongText & {label: "Notes"}
+	spec:     types.#URL
+	budget:   types.#Money & {currency: "GBP"}
+	due:      types.#Date
+}}
+```
+
+Run `cue export` with `CUE_REGISTRY` set to the forge to see exactly what the forge applies. A property name is a lowercase identifier of up to 32 characters (`^[a-z][a-z0-9_]{0,31}$`). Each property records its own name (`properties.status.name` is `"status"`), so another extension's configuration, such as a [Kanban](/kanban/) board, can refer to the property itself and CUE checks the reference.
+
+## Values
+
+| Kind | Values | Shown as |
+| --- | --- | --- |
+| `shorttext` | one line, at most `maxLength` characters (200) | text |
+| `longtext` | Markdown, at most `maxLength` characters (20000) | rendered Markdown |
+| `number` | a number within `min` and `max` | number |
+| `date` | a real day, `YYYY-MM-DD` | date |
+| `boolean` | `true` or `false` | Yes or No |
+| `select` | one of `options` | the option's label, or the option |
+| `multiselect` | distinct options | their labels |
+| `person` | a forge account id, such as `acct_01jf3k5m8n9p2q4r6s7t8v9w0x`, or a DID, such as `did:plc:ewvi7nxzyoun6zhxrhs64oiz` | their name, or the handle of their linked ATProto account |
+| `url` | an `http` or `https` URL | a link, for `https` |
+| `money` | an integer of minor units in the property's currency | `GBP 12.50` |
+
+A value is checked when it is written: one that does not fit its property is refused with `invalid`, and so is a property the configuration does not define. `null`, an empty string and an empty list all mean no value: on `update` they clear the property, and on `create` they leave it unset, so an unset property is always absent from what Issues stores. A default fills in when an issue is read. Changing the configuration never rewrites stored values: a removed property or option stays on the issues that have it.
+
+## People
+
+A `person` value is a forge account id (`acct_` and a lowercase ULID) or a DID, never a handle or an email address: those change, account ids and DIDs do not. Account ids are what the forge stores for people who sign in; a DID names someone by their ATProto identity, whether or not they have an account. The web interface lets you type an account id, a handle (`alice.bsky.social` or `@alice.bsky.social`) or a DID. It asks the forge to resolve a handle (`POST /-/api/people/resolve`, checked both ways) and stores the account that linked that DID, or the DID itself when no account linked it. It shows the person by name or `@handle`, or a shortened id until the forge knows them. Over the API or MCP, send the account id or DID. Anything else, such as `admin`, is refused with `invalid`. Person values stored by Issues before 0.7.0 (bare ids such as `admin`) are kept and shown as plain text, and the next edit of that property must set an account id or DID.
+
+Every issue's `author` is whoever called `create`: a signed-in person is `{"kind": "user", "id": <their account id>}`, and an access token is an agent acting for its person, `{"kind": "agent", "id": "token:<id>", "onBehalfOf": <their account id>}`, shown with `(agent)`. Issues' own views show people with `person` nodes (`ui::person`), which the interface resolves to names and handles.
+
+## Tools
+
+| Tool | Does |
+| --- | --- |
+| `list` | issues newest first, without bodies (`state`, `limit`, `project`, `before`), with the counts and the properties |
+| `get` | one issue with its body |
+| `properties` | the configured properties: `name`, `kind`, and `label`, `options`, `labels`, `default`, `min`, `max`, `maxLength` and `currency` where set |
+| `create` | a new issue (`title`, `body`, `project`, `properties`) |
+| `update` | title, body, `properties` or state in one write (`expectedVersion` guards against concurrent edits) |
+| `close`, `reopen` | change the state |
+
+An issue is `{number, title, project, state, author, createdAt, updatedAt, closedAt, properties, version}`, with `body` from `get`, `create` and the issue view. `properties` holds the stored values with the configured defaults filled in.
+
+## Views
+
+Issues contributes the page `issues`, opened by a `repo.tab` with the open count as its badge: the counts, a state filter, the issues as a `query` over the `list` tool (the web pages through it), and a **New issue** button (or the key `c`) that opens the page `new` in a dialog over the list. There a title, a Markdown description and a pill per property make the issue (action `create`); Ctrl or Cmd + Enter submits, and **Create more** keeps the dialog open for the next one. The page `issue` (route `:number`) shows one issue: its title and description, each edited in place, and a button to close or reopen it; beside them its properties, each picked in a popover (searchable options, people, dates, amounts) and saved as soon as it changes, the new value showing at once. All of these run the `update` action; readers see them read-only. Under the description comes the issue's activity, oldest first (opened, comments, closed), and a composer that adds a comment (action `comment`).
+
+The forge's participants (`participants` in [the deployment configuration](/deploying/#owners-readers-and-participants)) may open issues and comment: `create` and `comment`, as tools and as actions, are declared `participate`. A participant's new issue has a title and a body only, since `create` refuses their property values with `denied`, and the composer they see has no property pickers. Editing, closing and reopening stay `write`. See [UI contributions](/extensions/#ui-contributions).
+
+## Events
+
+Every write emits `x.issues.tartan.rawkode.academy.issue.created` or `.updated` with the issue's number, title, project, state, stored `properties`, version and update time, but not its body. Other extensions keep a copy by keeping the highest version.

@@ -1,0 +1,295 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+
+use anyhow::{Result, anyhow};
+use async_trait::async_trait;
+
+use tartan_atproto::resolver::VerifyingResolver;
+use tartan_config::deployment::{IdentityRef, Readers};
+
+use crate::Extensions;
+use crate::clock::Clock;
+use crate::git_objects::{Conflicts, JjCommit, SearchResult};
+
+/// The service that hosts Git repositories: storage, the wire protocol and ref events.
+#[async_trait]
+pub trait GitHost: Send + Sync {
+    /// Creates the repository `owner/name`; creating one that exists succeeds.
+    async fn create_repo(&self, owner: &str, name: &str) -> Result<()>;
+
+    /// The URL of `owner/name` on the Git host itself. Clients clone at the forge's public URL
+    /// instead ([`Services::clone_url`]); this one keeps working for remotes made before.
+    fn clone_url(&self, owner: &str, name: &str) -> String;
+
+    /// The credential the forge itself holds for the Git host, which the gateway presents when
+    /// it forwards a push on a person's behalf (the Git host trusts it to name the pusher).
+    fn forwarding_token(&self) -> Option<String> {
+        None
+    }
+
+    /// The entries of directory `path` (`""` for the root) in commit `rev` of `owner/name`, or
+    /// `None` if there is no such directory.
+    async fn list_dir(
+        &self,
+        owner: &str,
+        name: &str,
+        rev: &str,
+        path: &str,
+    ) -> Result<Option<Vec<tartan_config::DirEntry>>>;
+
+    /// The file at `path` in commit `rev` of `owner/name`, or `None` if there is none.
+    async fn read_file(
+        &self,
+        owner: &str,
+        name: &str,
+        rev: &str,
+        path: &str,
+    ) -> Result<Option<Vec<u8>>>;
+
+    /// Lists the objects the update `hidden..new` of `owner/name` introduced and reads those
+    /// `skip` does not exclude (design D8, *Reading objects*): the annotated tags `new` names
+    /// and the commit they peel to, then every commit reachable from it but not from `hidden`,
+    /// newest first, up to `limit` commits. Fails with [`ObjectNotServed`](crate::ObjectNotServed)
+    /// when the host no longer serves `new`.
+    async fn read_new_objects(
+        &self,
+        owner: &str,
+        name: &str,
+        new: &str,
+        hidden: &[String],
+        limit: usize,
+        skip: &(dyn for<'s> Fn(&'s str) -> bool + Send + Sync),
+    ) -> Result<crate::Walk>;
+
+    /// Whether `ancestor` is `head` or one of its ancestors in `owner/name`.
+    async fn is_ancestor(
+        &self,
+        owner: &str,
+        name: &str,
+        ancestor: &str,
+        head: &str,
+    ) -> Result<bool>;
+
+    /// A read of the Git host's browsing API for `owner/name`: `rest` is the path after the
+    /// repository's API base (such as `tree/<sha>/src`), `query` its query string, and
+    /// `if_none_match` a revalidation's entity tag. A host without one refuses.
+    async fn browse(
+        &self,
+        owner: &str,
+        name: &str,
+        rest: &str,
+        query: Option<&str>,
+        if_none_match: Option<&str>,
+    ) -> Result<BrowseReply> {
+        let _ = (owner, name, rest, query, if_none_match);
+        anyhow::bail!("this Git host has no browsing API")
+    }
+
+    /// What Jujutsu recorded in each of `commits` in `owner/name` (change id, conflict), keyed
+    /// by commit id; commits Jujutsu did not write are left out. A host that cannot read
+    /// commits finds none.
+    async fn jj_commits(
+        &self,
+        owner: &str,
+        name: &str,
+        commits: &[String],
+    ) -> Result<HashMap<String, JjCommit>> {
+        let _ = (owner, name, commits);
+        Ok(HashMap::new())
+    }
+
+    /// The unresolved conflict Jujutsu recorded in `commit` of `owner/name`, path by path.
+    async fn conflicts(&self, owner: &str, name: &str, commit: &str) -> Result<Conflicts> {
+        let _ = (owner, name, commit);
+        anyhow::bail!("this Git host cannot read commits")
+    }
+
+    /// The paths of `commit` in `owner/name` containing `query`, and the lines of its text
+    /// files that do, within the default [`SearchLimits`]. An empty query lists every path.
+    async fn search(
+        &self,
+        owner: &str,
+        name: &str,
+        commit: &str,
+        query: &str,
+    ) -> Result<SearchResult> {
+        let _ = (owner, name, commit, query);
+        anyhow::bail!("this Git host cannot be searched")
+    }
+}
+
+/// Searches `commit` of `owner/name` (see [`crate::git_objects::GitCache::search`]).
+pub async fn git_host_search(
+    owner: &str,
+    name: &str,
+    commit: &str,
+    query: &str,
+) -> Result<SearchResult> {
+    services()?
+        .git_host
+        .search(owner, name, commit, query)
+        .await
+}
+
+/// What the Git host's browsing API answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowseReply {
+    /// The HTTP status.
+    pub status: u16,
+    /// The `Content-Type`.
+    pub content_type: Option<String>,
+    /// The `Cache-Control`.
+    pub cache_control: Option<String>,
+    /// The `ETag`.
+    pub etag: Option<String>,
+    /// The body.
+    pub body: Vec<u8>,
+}
+
+/// What the actors of this process reach outside the actor system.
+#[derive(Clone)]
+pub struct Services {
+    /// This forge's id. It keys the forge's singleton actors, so several forges can share one
+    /// Rivet namespace.
+    pub forge_id: String,
+    /// The Git host.
+    pub git_host: Arc<dyn GitHost>,
+    /// `TARTAN_PUBLIC_URL`, the browser-facing origin; repositories are cloned under it.
+    pub public_url: String,
+    /// Extension packages and their runtime.
+    pub extensions: Arc<Extensions>,
+    /// The forge's clock: [`SystemClock`](crate::SystemClock) in the `tartan` binary.
+    pub clock: Arc<dyn Clock>,
+    /// The deployment configuration's `owners`. Every runner process reads the same
+    /// `TARTAN_CONFIG`, so actors in any pool see the same list.
+    pub owners: Vec<IdentityRef>,
+    /// The deployment configuration's `readers`.
+    pub readers: Readers,
+    /// The deployment configuration's `participants`, who also read.
+    pub participants: Readers,
+    /// The identity resolver, over the fetch-safe client (design D9).
+    pub resolver: VerifyingResolver,
+    /// The caps the identity actor enforces.
+    pub identity_limits: IdentityLimits,
+    /// The object store, under the forge's `tartan/` prefix: proof bundles are stored at
+    /// `proofs/sha256/<hex>.json`, beside `registry/` and `packages/` (design D8, *Store*).
+    pub objects: Arc<dyn object_store::ObjectStore>,
+    /// `TARTAN_STATE_DIR`: local state that can be rebuilt, such as the Git object cache.
+    pub state_dir: PathBuf,
+}
+
+/// Caps the identity actor enforces (design D4, *Route classes*). The `tartan` binary always
+/// uses [`IdentityLimits::default`], the values of the design; tests lower them so a cap can be
+/// reached quickly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdentityLimits {
+    /// The most untracked records one DID may withdraw in advance.
+    pub pre_withdrawn_per_did: u64,
+    /// The most `pre_withdrawn` rows forge-wide.
+    pub pre_withdrawn: u64,
+    /// The forge-wide count below which a stranger (no `read` right, not known) may still
+    /// withdraw an untracked record.
+    pub pre_withdrawn_for_strangers: u64,
+}
+
+impl Default for IdentityLimits {
+    fn default() -> Self {
+        Self {
+            pre_withdrawn_per_did: tartan_identity_api::MAX_PRE_WITHDRAWN_PER_DID,
+            pre_withdrawn: tartan_identity_api::MAX_PRE_WITHDRAWN,
+            pre_withdrawn_for_strangers: tartan_identity_api::MAX_PRE_WITHDRAWN_FOR_STRANGERS,
+        }
+    }
+}
+
+impl Services {
+    /// A repository's clone URL: `<TARTAN_PUBLIC_URL>/<path>.git`, which the gateway forwards to
+    /// the repository's location on the Git host.
+    pub fn clone_url(&self, path: &crate::NodePath) -> String {
+        format!("{}/{path}.git", self.public_url.trim_end_matches('/'))
+    }
+
+    /// Whether an account with these canonical references is one of the forge's owners.
+    pub fn is_owner<S: AsRef<str>>(&self, references: &[S]) -> bool {
+        tartan_config::deployment::matches_any(&self.owners, references)
+    }
+
+    /// Whether an account with these canonical references may read: an owner, or one the
+    /// `readers` or `participants` setting admits.
+    pub fn can_read<S: AsRef<str>>(&self, references: &[S]) -> bool {
+        self.is_owner(references)
+            || self.readers.admits(references)
+            || self.participants.admits(references)
+    }
+
+    /// The DIDs listed in `owners`, which the identity actor watches.
+    pub fn owner_dids(&self) -> Vec<String> {
+        self.owners
+            .iter()
+            .filter_map(|owner| match owner {
+                IdentityRef::Did(did) => Some(did.as_str().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+// Actors are built by the Rivet runtime, which gives them no constructor arguments, so the
+// services they need are installed once per process before the registry serves.
+static SERVICES: OnceLock<Services> = OnceLock::new();
+
+/// Installs the services for every actor in this process. Call once, before serving.
+pub fn install_services(services: Services) -> Result<()> {
+    SERVICES
+        .set(services)
+        .map_err(|_| anyhow!("services are already installed"))
+}
+
+/// The URL of the Git host location `owner/name` itself, which the gateway's Git proxy forwards
+/// to: `<TARTAN_GIT_HOST_URL>/<owner>/<name>.git`.
+pub fn git_host_url(owner: &str, name: &str) -> Result<String> {
+    Ok(services()?.git_host.clone_url(owner, name))
+}
+
+/// The forge's own Git host credential (see [`GitHost::forwarding_token`]).
+pub fn git_host_forwarding_token() -> Result<Option<String>> {
+    Ok(services()?.git_host.forwarding_token())
+}
+
+/// Reads the Git host's browsing API for the location `owner/name` (see [`GitHost::browse`]).
+pub async fn git_host_browse(
+    owner: &str,
+    name: &str,
+    rest: &str,
+    query: Option<&str>,
+    if_none_match: Option<&str>,
+) -> Result<BrowseReply> {
+    services()?
+        .git_host
+        .browse(owner, name, rest, query, if_none_match)
+        .await
+}
+
+/// What Jujutsu recorded in `commits` in the Git host location `owner/name` (see
+/// [`GitHost::jj_commits`]).
+pub async fn git_host_jj_commits(
+    owner: &str,
+    name: &str,
+    commits: &[String],
+) -> Result<HashMap<String, JjCommit>> {
+    services()?.git_host.jj_commits(owner, name, commits).await
+}
+
+/// The unresolved conflict of `commit` in the Git host location `owner/name` (see
+/// [`GitHost::conflicts`]).
+pub async fn git_host_conflicts(owner: &str, name: &str, commit: &str) -> Result<Conflicts> {
+    services()?.git_host.conflicts(owner, name, commit).await
+}
+
+/// The installed services.
+pub(crate) fn services() -> Result<&'static Services> {
+    SERVICES
+        .get()
+        .ok_or_else(|| anyhow!("install_services was not called before serving actors"))
+}

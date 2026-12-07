@@ -1,0 +1,22 @@
+[package]
+name = "tartan-config"
+description = "Loads and evaluates a repository's CUE package tartan: the extensions it installs and their settings."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+regex.workspace = true
+anyhow.workspace = true
+cuengine.workspace = true
+glob.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
