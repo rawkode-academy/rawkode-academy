@@ -346,6 +346,15 @@ if (shouldMountLiveGate) {
 	});
 }
 
+{
+	const cacheTiming = (Astro.locals as Record<symbol, unknown>)[
+		Symbol.for("rawkode.contentCache.timing")
+	] as { generationMs: number; collectionsMs: number } | undefined;
+	if (cacheTiming) {
+		timingMarks.push(`generation;dur=${Math.round(cacheTiming.generationMs)}`);
+		timingMarks.push(`collections;dur=${Math.round(cacheTiming.collectionsMs)}`);
+	}
+}
 markTiming("cache");
 Astro.response.headers.set("Server-Timing", timingMarks.join(", "));
 
