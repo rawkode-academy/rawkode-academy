@@ -1,0 +1,20 @@
+[package]
+name = "kist-p2p"
+description = "iroh transport for Kist device pairing."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+iroh.workspace = true
+kist-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
