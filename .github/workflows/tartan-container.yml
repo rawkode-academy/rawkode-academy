@@ -144,3 +144,34 @@ jobs:
             rustup target add wasm32-unknown-unknown
             scripts/publish-modules.sh "$MODULES"
           '
+
+  gitops:
+    name: publish gitops
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # The deployment names the image this run published, so Flux rolls out exactly it.
+      - name: Pin the image to the commit
+        run: sed -i "s|$IMAGE:latest|$IMAGE:$GITHUB_SHA|g" projects/tartan/gitops/deployment.yaml
+      - uses: fluxcd/flux2/action@main
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Flux on rawkode.cloud follows the latest tag (projects/rawkode.cloud/gitops/tartan).
+      - name: Push the gitops artifact
+        run: |
+          flux push artifact "oci://$IMAGE/gitops:$GITHUB_SHA" \
+            --path=projects/tartan/gitops \
+            --source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --revision="$GITHUB_REF_NAME@sha1:$GITHUB_SHA"
+          flux tag artifact "oci://$IMAGE/gitops:$GITHUB_SHA" --tag latest

@@ -1,0 +1,14 @@
+# The Rivet engine's data, which is the forge's database (accounts, groups,
+# repositories, issues and every other actor's state), beside the disposable
+# Git caches. Git objects, the CUE registry and packages live in R2.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: tartan-data
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: openebs-single-replica
+  resources:
+    requests:
+      storage: 20Gi

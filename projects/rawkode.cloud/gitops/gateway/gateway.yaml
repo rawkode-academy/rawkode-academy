@@ -52,3 +52,18 @@ spec:
       allowedRoutes:
         namespaces:
           from: All
+    # Tartan, the forge (projects/tartan).
+    - name: code-rawkode-academy
+      protocol: HTTPS
+      port: 443
+      hostname: code.rawkode.academy
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: code-rawkode-academy-tls
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              kubernetes.io/metadata.name: tartan

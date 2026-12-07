@@ -1,0 +1,18 @@
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: tartan
+spec:
+  parentRefs:
+    - name: rawkode-cloud
+      namespace: gateway
+      sectionName: code-rawkode-academy
+  hostnames:
+    - code.rawkode.academy
+  rules:
+    # Git pushes and clones stream for as long as they take.
+    - timeouts:
+        request: 0s
+      backendRefs:
+        - name: tartan
+          port: 8080
