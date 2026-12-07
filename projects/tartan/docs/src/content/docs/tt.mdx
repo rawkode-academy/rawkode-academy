@@ -33,7 +33,7 @@ Put it on your `PATH`. Git runs it by name when `gpg.x509.program` is `tt`, so a
 | `tt sign --setup --undo [--global]` | Remove what `--setup` wrote and restore your own `pre-push` hook. |
 | `tt sign --flush [--hook]` | Publish queued signature records. |
 | `tt sign revoke <commit-or-at-uri>` | Delete a signature record and withdraw it on the forge. |
-| `tt sign recheck <commit> --repo <org>/<repo>` | Ask the forge to re-check your commit's `unverifiable` signature after publishing its record late. |
+| `tt sign recheck <commit> --repo <repository path>` | Ask the forge to re-check your commit's `unverifiable` signature after publishing its record late. |
 | `tt admin token create\|list\|revoke --owner <reference>` | Operator tokens for an owner, through the Rivet engine. |
 | `tt admin oauth keygen` | Print a fresh ES256 private JWKS for `TARTAN_OAUTH_KEYS_FILE`. |
 
@@ -148,7 +148,7 @@ Access tokens are for the forge's API only and cannot sign. Signing by agents an
 
 `tt sign revoke <commit or at:// URI>` deletes the record at your PDS after a one-off authorization for `repo:academy.rawkode.tartan.signature?action=delete`, revokes that authorization again, and, when you are signed in to the forge with `tt login` as the record's DID, withdraws the signature there. Signed in only with an access token, the forge re-proves the record instead and `tt` says withdrawing needs `tt login`. A record still in your local queue is just removed from the queue. If a signing credential may be compromised, follow the procedure `tt sign revoke --help` prints, described in [Signing commits](/signing/).
 
-`tt sign recheck <commit> --repo <org>/<repo>` publishes the commit's record if it is still queued and asks the forge to re-check a result it gave up on as `unverifiable` after seven days.
+`tt sign recheck <commit> --repo <repository path>` publishes the commit's record if it is still queued and asks the forge to re-check a result it gave up on as `unverifiable` after seven days.
 
 ## Operator commands
 

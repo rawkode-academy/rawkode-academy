@@ -112,7 +112,7 @@ The `calls` import calls another installation's tool, acting for the same princi
 
 ```sh
 curl -X POST -H "Authorization: Bearer $TOKEN" \
-  localhost:8080/-/api/orgs/acme/repos/api/extensions/issues.tartan.rawkode.academy/tools/list -d '{}'
+  localhost:8080/-/api/tree/acme/api/-/extensions/issues.tartan.rawkode.academy/tools/list -d '{}'
 ```
 
-`GET /-/api/orgs/<org>/repos/<repo>/extensions` lists a repository's installations. Besides `tools/<tool>` there are `render/<slot>` and `actions/<action>`. Extension errors map to statuses: `denied` 403, `not_found` 404, `invalid` 400, `conflict` 409, `unavailable` 503.
+`GET /-/api/tree/<repository path>/-/extensions` lists a repository's installations. Besides `tools/<tool>` there are `render/<slot>` and `actions/<action>`. Extension errors map to statuses: `denied` 403, `not_found` 404, `invalid` 400, `conflict` 409, `unavailable` 503.

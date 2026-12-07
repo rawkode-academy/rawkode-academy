@@ -18,8 +18,8 @@ Tartan is three services and a set of actors.
 
 | Actor | One per | Holds |
 | --- | --- | --- |
-| `forge` | forge | orgs, placements, subscribers, published packages |
-| `org` | org | the org's repositories |
+| `forge` | forge | the root group's id, placements, subscribers, published packages |
+| `org` | group | the group's child groups and repositories; the root group also maps Git host locations to repositories |
 | `repo` | repository | the repository's installations and the record of its pushes |
 | `extension` | installation | the installation's own database |
 | `subscriber` | subscriber | the events it has received |

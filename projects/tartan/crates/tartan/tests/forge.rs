@@ -267,6 +267,7 @@ async fn forge_end_to_end() {
 
     the_api_requires_a_credential(&forge).await;
     let location = orgs_and_repositories_emit_events(&forge, &git_host).await;
+    the_tree_nests(&forge, &git_host).await;
     ref_events_are_recorded_once_and_filtered_by_pattern(&forge, &location).await;
     placement_puts_actors_in_their_pool(&forge, &dedicated_pool).await;
 
@@ -481,8 +482,6 @@ async fn orgs_and_repositories_emit_events(forge: &Forge, git_host: &FakeGitHost
     );
     let (status, _) = forge.get("/-/api/tree/nope").await;
     assert_eq!(status, 404);
-
-    the_tree_nests(forge, git_host).await;
 
     let wanted = ["group.created", "group.ready", "repo.created", "repo.ready"];
     let events = forge

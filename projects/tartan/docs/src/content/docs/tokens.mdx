@@ -28,20 +28,20 @@ You can hold at most 50 tokens that have not expired or been revoked.
 
 | Setting | Values |
 | --- | --- |
-| `scopes` | any of `read` (`GET` routes and extension renders), `write` (extension tool and act calls) and `admin` (orgs, repositories, placements and subscribers) |
-| `repos` | optional: `org/repo` or `org/*` entries |
+| `scopes` | any of `read` (`GET` routes and extension renders), `write` (extension tool and act calls) and `admin` (groups, repositories, placements and subscribers) |
+| `repos` | optional: repository paths and `<group>/*` prefixes |
 | `expires_in_days` | 1 to 365 |
 
-A token with `repos` works only on routes addressed to a listed repository, and for reads also on that repository's org. It is refused on every other route, including creating orgs, placements and the forge-wide event stream; `GET /-/api/me` and `GET /-/api/people` are the exceptions. `org/*` covers every repository of the org.
+`repos` lists repository paths (`acme/platform/api`, or a top-level `notes`) and group prefixes (`acme/platform/*`, every repository at any depth below `acme/platform`). A token with `repos` works only on routes addressed to a listed repository, and for reads also on the groups above it. It is refused on every other route, including the top-level listing, creating groups and repositories, placements and the forge-wide event stream; `GET /-/api/me` and `GET /-/api/people` are the exceptions.
 
-The forge refuses an unknown scope, a malformed repository entry or an expiry outside 1 to 365 days with 400. Until the forge has org and repository membership, only owners can write, so a token made by someone who is not an owner gains nothing from `write` or `admin`; the web UI offers them only `read`.
+The forge refuses an unknown scope, a malformed repository entry or an expiry outside 1 to 365 days with 400. Until the forge has group and repository membership, only owners can write, so a token made by someone who is not an owner gains nothing from `write` or `admin`; the web UI offers them only `read`.
 
 ## Using a token
 
 Send it as a bearer token:
 
 ```sh
-curl -H "Authorization: Bearer $TARTAN_TOKEN" https://forge.example/-/api/orgs
+curl -H "Authorization: Bearer $TARTAN_TOKEN" https://forge.example/-/api/tree
 ```
 
 For CI and remote machines, `tt` can act with a token instead of a browser login:

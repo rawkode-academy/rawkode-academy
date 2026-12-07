@@ -134,7 +134,7 @@ walgit cannot refuse a push, so a push that breaks the rule is accepted, recorde
 
 ### Configuration on `main`
 
-When the rule covers `main`, a pushed configuration waits for its update's signature check; `GET /-/api/orgs/<org>/repos/<repo>/config/status` and the repository page show what it waits on. It is applied once the check completes, with no other push, or refused with `signing: <commit> is <status>` (for example `is unsigned`, `is unverifiable`, `signature was revoked`). The previous configuration stays applied meanwhile.
+When the rule covers `main`, a pushed configuration waits for its update's signature check; `GET /-/api/tree/<repository path>/-/config/status` and the repository page show what it waits on. It is applied once the check completes, with no other push, or refused with `signing: <commit> is <status>` (for example `is unsigned`, `is unverifiable`, `signature was revoked`). The previous configuration stays applied meanwhile.
 
 ## Verification on the forge
 
@@ -163,7 +163,7 @@ After every push to a branch or tag the forge checks each new commit and annotat
 
 ### Proof bundles
 
-Each `verified` result keeps a proof bundle (`tartan.signature-proof/2`): the DID evidence as fetched (the `did:plc` audit log, or the `did:web` document), the `#atproto` key, the record's key and CID, the repository commit that proved it, the `getRecord` answer, and the object's `payload_sha256` and salt. Download it from the commit's signature page or `GET /-/api/orgs/<org>/repos/<repo>/proofs/<sha256>`; like the rest of `/-/api` it needs a session or a token with `read`, and a repository serves only the bundles its own results reference.
+Each `verified` result keeps a proof bundle (`tartan.signature-proof/2`): the DID evidence as fetched (the `did:plc` audit log, or the `did:web` document), the `#atproto` key, the record's key and CID, the repository commit that proved it, the `getRecord` answer, and the object's `payload_sha256` and salt. Download it from the commit's signature page or `GET /-/api/tree/<repository path>/-/proofs/<sha256>`; like the rest of `/-/api` it needs a session or a token with `read`, and a repository serves only the bundles its own results reference.
 
 To check one offline against the commit: the SHA-256 of the commit without its `gpgsig` header is `payload_sha256`; the commit's `Salt` line is the bundle's `salt`; HMAC-SHA256 of the same bytes keyed with that salt is the record's `digest`; the CAR proves the record under a commit signed by `atproto_key`; and, for `did:plc`, replaying the audit log yields that key. For `did:web` the document is a record of what the host served when it was fetched, not an offline proof.
 

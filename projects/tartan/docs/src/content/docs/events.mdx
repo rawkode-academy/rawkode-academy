@@ -18,7 +18,7 @@ Each actor appends an event to its own log in the same transaction as the change
 }
 ```
 
-`source` names the log (`forge`, `org:<id>`, `repo:<id>`, `extension:<id>`) and `seq` is the event's position in it. `(source, seq)` identifies an event.
+`source` names the log (`forge`, `group:<id>`, `repo:<id>`, `extension:<id>`) and `seq` is the event's position in it. `(source, seq)` identifies an event.
 
 ## Subscribers
 
@@ -40,9 +40,10 @@ An extension installation receives the events matching its manifest's `subscribe
 
 | Type | Source | When |
 | --- | --- | --- |
-| `org.created` | forge | an org is created |
-| `org.ready` | org | the org actor is set up |
-| `repo.created` | org | a repository is created |
+| `group.created` | group | a child group is created (the root group's log holds the top-level ones), with its `path` and `parent_id` |
+| `group.ready` | group | the group actor is set up |
+| `repo.created` | group | a repository is created in the group, with its `path`, `parent_id` and `clone_url` |
+| `forge.migrated` | forge | an org-based forge finished migrating to groups |
 | `repo.ready` | repo | the repository exists on the Git host |
 | `push.accepted` | repo | walgit committed a push |
 | `ref.updated` | repo | a ref changed in a push |

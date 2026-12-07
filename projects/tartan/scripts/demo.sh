@@ -21,7 +21,7 @@
 # `readers` is "signed_in", so any devnet person can sign in and read (sign in as bob to see
 # read-only access). Each person links their @<name>.test ATProto account in Settings.
 #
-# The demo creates org acme and repository acme/api and pushes a configuration with git through
+# The demo creates group acme and repository acme/api and pushes a configuration with git through
 # walgit: a cue.mod/module.cue depending on the modules, and a tartan.cue installing Issues with
 # typed properties, Kanban with two boards, and a signing rule that main and release/* must be
 # signed by @alice.test. alice and bob are signed in to `tt` without a browser, each with their
@@ -483,13 +483,13 @@ tt_login() {
 }
 
 seed() {
-	step "Creating org acme and repository acme/api"
+	step "Creating group acme and repository acme/api"
 	# The first calls after a start can find the actors still warming up; wait_for retries.
-	wait_for "org acme" "$state/logs/tartan.log" api POST /-/api/orgs '{"slug":"acme"}'
+	wait_for "group acme" "$state/logs/tartan.log" api POST /-/api/tree '{"kind":"group","slug":"acme"}'
 	wait_for "repository acme/api" "$state/logs/tartan.log" \
-		api POST /-/api/orgs/acme/repos '{"slug":"api"}'
+		api POST /-/api/tree/acme '{"kind":"repo","slug":"api"}'
 	local clone_url
-	clone_url="$(api GET /-/api/orgs/acme/repos/api | jq -r .clone_url)"
+	clone_url="$(api GET /-/api/tree/acme/api | jq -r .clone_url)"
 	# The forge's ref and signing events, kept for anyone who reads them with the token.
 	api PUT /-/api/subscribers/demo '{"pattern":"ref.>"}' >/dev/null
 
@@ -521,18 +521,18 @@ seed() {
 	local config_commit
 	config_commit="$(demo_git alice -C "$work" rev-parse HEAD)"
 	installed() {
-		api GET /-/api/orgs/acme/repos/api/extensions |
+		api GET /-/api/tree/acme/api/-/extensions |
 			jq -e '[.[].extension_id] | sort == ["issues.tartan.rawkode.academy", "kanban.tartan.rawkode.academy"]'
 	}
 	wait_for "the installations from the pushed configuration" "$state/logs/tartan.log" installed
 	applied() {
-		api GET /-/api/orgs/acme/repos/api/config/status |
+		api GET /-/api/tree/acme/api/-/config/status |
 			jq -e --arg commit "$config_commit" '.applied.commit == $commit'
 	}
 	wait_for "the configuration (and its signing rule) in force" "$state/logs/tartan.log" applied
 
 	step "Filing issues"
-	local tool=/-/api/orgs/acme/repos/api/extensions/issues.tartan.rawkode.academy/tools
+	local tool=/-/api/tree/acme/api/-/extensions/issues.tartan.rawkode.academy/tools
 	local issue number dids
 	dids="$(for name in "${!people[@]}"; do echo "$name ${people[$name]}"; done |
 		jq -Rn '[inputs | split(" ") | {(.[0]): .[1]}] | add')"
@@ -544,7 +544,7 @@ seed() {
 	done < <(jq -c --argjson dids "$dids" '.[] |
 		if .properties.assignee then .properties.assignee = $dids[.properties.assignee] else . end' <<<"$ISSUES")
 	boards_ready() {
-		api POST /-/api/orgs/acme/repos/api/extensions/kanban.tartan.rawkode.academy/tools/board '{"board":"triage"}' |
+		api POST /-/api/tree/acme/api/-/extensions/kanban.tartan.rawkode.academy/tools/board '{"board":"triage"}' |
 			jq -e '[.lanes[].cells[].groups[].cards[]] | length >= 10'
 	}
 	wait_for "the boards" "$state/logs/tartan.log" boards_ready
@@ -564,7 +564,7 @@ MD
 			demo_git alice push --quiet "$clone_url" main
 		)
 		main_compliant() {
-			api GET "/-/api/orgs/acme/repos/api/signatures?ref=refs/heads/main" |
+			api GET "/-/api/tree/acme/api/-/signatures?ref=refs/heads/main" |
 				jq -e --arg did "${people[alice]}" \
 					'.compliant == true and .status == "verified" and .did == $did'
 		}
@@ -580,7 +580,7 @@ MD
 			demo_git bob push --quiet "$clone_url" release/1.0
 		)
 		judged() {
-			api GET "/-/api/orgs/acme/repos/api/signatures?ref=refs/heads/release/1.0" |
+			api GET "/-/api/tree/acme/api/-/signatures?ref=refs/heads/release/1.0" |
 				jq -e '.compliant == false'
 		}
 		wait_for "the signature check of release/1.0" "$state/logs/tartan.log" judged

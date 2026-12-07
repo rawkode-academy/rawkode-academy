@@ -394,14 +394,14 @@ async fn sign_in_sign_push_and_protect_main() {
         .call(
             reqwest::Method::POST,
             "/-/api/tree",
-            Some(json!({"slug": "acme"})),
+            Some(json!({"kind": "group", "slug": "acme"})),
         )
         .await;
     let repo = forge
         .call(
             reqwest::Method::POST,
             "/-/api/tree/acme",
-            Some(json!({"slug": "api"})),
+            Some(json!({"kind": "repo", "slug": "api"})),
         )
         .await;
     let clone_url = repo["clone_url"].as_str().expect("clone url").to_owned();
