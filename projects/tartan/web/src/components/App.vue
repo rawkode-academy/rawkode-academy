@@ -3,16 +3,18 @@
  * The application shell: the header with breadcrumbs, theme, settings and the account menu,
  * and the routed view. A signed-in person the forge does not admit sees only the private-forge
  * page (design D15), which makes no request beyond `GET /-/api/me`; a reader sees the
- * read-only notice under the header.
+ * read-only notice under the header. The inbox button shows the unread count, read when the
+ * person is known, on each navigation, and every minute.
  */
-import { computed } from "vue";
+import { computed, onBeforeUnmount, watch } from "vue";
 import { RouterLink, RouterView, useRoute, useRouter } from "vue-router";
 import { css } from "styled-system/css";
 import { badge, button, card } from "styled-system/recipes";
 import { account, describeMe, isPrivate, isReadOnly, signedIn } from "../lib/account.ts";
 import { READ_ONLY_MESSAGE } from "../lib/api.ts";
-import { loadAccount, signOut } from "../lib/client.ts";
+import { client, loadAccount, signOut } from "../lib/client.ts";
 import { layout } from "../lib/layout.ts";
+import { inbox } from "../lib/notifications.ts";
 import { settings, type ThemePreference } from "../lib/settings.ts";
 import { OPEN_TO_EVERYONE_SIGNED_IN } from "../router.ts";
 import AccountMenu from "./AccountMenu.vue";
@@ -42,6 +44,22 @@ const themes: { value: ThemePreference; icon: IconName; label: string }[] = [
 	{ value: "light", icon: "sun", label: "Light theme" },
 	{ value: "dark", icon: "moon", label: "Dark theme" },
 ];
+/** How often the unread count is read again while the page stays open. */
+const UNREAD_EVERY_MS = 60_000;
+const showInbox = computed(() => Boolean(signedIn.value) && !showPrivate.value);
+const refreshUnread = async () => {
+	if (!showInbox.value) return;
+	try {
+		inbox.unread = (await client.notifications({ unread: true, n: 1 })).unread;
+	} catch {
+		// The count is a hint; the inbox page shows any failure.
+	}
+};
+watch([showInbox, () => route.fullPath, () => settings.sandbox], () => void refreshUnread(), { immediate: true });
+const poll = setInterval(() => void refreshUnread(), UNREAD_EVERY_MS);
+onBeforeUnmount(() => clearInterval(poll));
+const unreadLabel = computed(() => (inbox.unread > 99 ? "99+" : String(inbox.unread)));
+
 const theme = computed(() => themes.find((t) => t.value === settings.theme) ?? themes[0]!);
 const nextTheme = () => {
 	const index = themes.findIndex((t) => t.value === settings.theme);
@@ -110,6 +128,21 @@ const styles = {
 	main: css({ mx: "auto", px: { base: "4", md: "6" }, py: { base: "6", md: "8" } }),
 	narrow: css({ maxW: "6xl" }),
 	wideMain: css({ maxW: "none" }),
+	inbox: css({ position: "relative" }),
+	unread: css({
+		position: "absolute",
+		top: "0",
+		right: "0",
+		minW: "4",
+		h: "4",
+		px: "1",
+		borderRadius: "full",
+		bg: "accent.solid",
+		color: "accent.contrast",
+		fontSize: "xs",
+		fontWeight: "semibold",
+		textAlign: "center",
+	}),
 	hideSm: css({ display: { base: "none", sm: "inline" } }),
 	notice: css({
 		display: "flex",
@@ -171,6 +204,17 @@ const cardStyles = card();
 			>
 				<Icon :name="theme.icon" />
 			</button>
+			<RouterLink
+				v-if="showInbox"
+				:to="{ name: 'inbox' }"
+				:class="[button({ variant: 'ghost', size: 'sm' }), styles.inbox]"
+				:aria-label="inbox.unread ? `Inbox, ${inbox.unread} unread` : 'Inbox'"
+				title="Inbox"
+				data-testid="inbox-link"
+			>
+				<Icon name="inbox" />
+				<span v-if="inbox.unread" :class="styles.unread" data-testid="unread-count">{{ unreadLabel }}</span>
+			</RouterLink>
 			<RouterLink
 				v-if="!showPrivate"
 				:to="{ name: 'settings' }"

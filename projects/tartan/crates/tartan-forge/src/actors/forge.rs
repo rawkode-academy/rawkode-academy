@@ -95,6 +95,8 @@ pub enum Recipient {
         /// The pool its actor was created in.
         pool: Option<String>,
     },
+    /// The forge's inbox, which receives every event and files notifications from them.
+    Inbox,
 }
 
 impl Recipient {
@@ -107,11 +109,13 @@ impl Recipient {
                 pattern,
                 ..
             } => format!("installation:{installation_id}:{pattern}"),
+            // Subscriber names are slugs, which cannot start with `_`.
+            Self::Inbox => "_inbox".to_owned(),
         }
     }
 }
 
-/// Every recipient: subscribers and extension installations.
+/// Every recipient: the inbox, subscribers and extension installations.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ListRecipients {}
 
@@ -825,11 +829,13 @@ impl Handler<SubscribeInstallation> for Forge {
 }
 
 async fn recipients(ctx: &Ctx<Forge>) -> Result<Vec<Recipient>> {
-    let mut list: Vec<Recipient> = subscribers(ctx)
-        .await?
-        .into_iter()
-        .map(|subscriber| Recipient::Store { subscriber })
-        .collect();
+    let mut list = vec![Recipient::Inbox];
+    list.extend(
+        subscribers(ctx)
+            .await?
+            .into_iter()
+            .map(|subscriber| Recipient::Store { subscriber }),
+    );
     let result = ctx
         .sql()
         .query(

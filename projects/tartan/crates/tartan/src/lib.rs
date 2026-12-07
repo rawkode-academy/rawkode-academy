@@ -28,6 +28,7 @@ mod extension_routes;
 mod gateway;
 mod git_proxy;
 pub mod jetstream;
+mod notification_routes;
 pub mod oidc;
 mod people_routes;
 pub mod registry;

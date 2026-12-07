@@ -8,7 +8,7 @@
  * call needing a right the caller lacks gets 403. People are DIDs shown by handle.
  */
 
-import { answerActivity, answerCode, CodeMissing } from "./sandbox/code.ts";
+import { answerActivity, answerCode, CodeMissing, sampleNotifications } from "./sandbox/code.ts";
 import {
 	ExtensionFailure,
 	type InstallSpec,
@@ -17,6 +17,7 @@ import {
 	type SeedEvent,
 	startRepository,
 } from "./sandbox/host.ts";
+import type { Notification } from "./notifications.ts";
 import type {
 	CommitSignature,
 	ConfigStatus,
@@ -115,6 +116,8 @@ export interface SandboxState {
 	people: Map<string, PersonInfo>;
 	sessions: SessionInfo[];
 	tokens: TokenInfo[];
+	/** The caller's notifications, oldest first. */
+	notifications: Notification[];
 }
 
 const json = (status: number, body: unknown): Response =>
@@ -196,6 +199,28 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 		if (path === "/-/auth/cli/approve" && method === "POST") {
 			if (!signedIn()) throw new Refusal(401, "unauthorized");
 			return json(200, { redirect: `http://127.0.0.1:${String(body.port)}/forge?code=sandbox&state=${String(body.state)}` });
+		}
+		if (path === "/-/api/notifications" || path === "/-/api/notifications/read") {
+			if (!signedIn()) throw new Refusal(401, "unauthorized");
+			const unread = () => state.notifications.filter((n) => !n.read).length;
+			if (method === "POST") {
+				const ns = Array.isArray(body.ns) ? new Set(body.ns as number[]) : undefined;
+				let marked = 0;
+				for (const n of state.notifications) {
+					if (!n.read && (!ns || ns.has(n.n))) {
+						n.read = true;
+						marked++;
+					}
+				}
+				return json(200, { marked, unread: unread() });
+			}
+			const before = Number(url.searchParams.get("before") ?? Number.POSITIVE_INFINITY);
+			const n = Math.min(Math.max(Number(url.searchParams.get("n") ?? 30), 1), 100);
+			const onlyUnread = url.searchParams.get("unread") === "true";
+			const older = state.notifications
+				.filter((x) => x.n < before && (!onlyUnread || !x.read))
+				.reverse();
+			return json(200, { notifications: older.slice(0, n), more: older.length > n, unread: unread() });
 		}
 		if (path === "/-/api/sessions") {
 			if (!signedIn()) throw new Refusal(401, "unauthorized");
@@ -630,6 +655,7 @@ export const sampleState = (): SandboxState => {
 			},
 		],
 		tokens: [],
+		notifications: sampleNotifications(SAMPLE_ACCOUNTS.alice, SAMPLE_PEOPLE.bob),
 	};
 };
 

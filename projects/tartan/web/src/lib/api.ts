@@ -15,6 +15,7 @@
 
 import { isAccountId } from "./account-id.ts";
 import type { ActivityPage } from "./activity.ts";
+import type { MarkReadResult, NotificationPage } from "./notifications.ts";
 import type { Blob, CommitDetail, Conflicts, CommitPage, RefPage, Refs, Resolved, Revisions, SearchResult, TreeListing } from "./code.ts";
 import { encodePath } from "./code.ts";
 import type { ActionBody, Contributions, RenderBody } from "./contributions.ts";
@@ -299,6 +300,17 @@ export const createClient = (options: ClientOptions) => {
 			options: { before?: number; n?: number } = {},
 			signal?: AbortSignal,
 		) => request<ActivityPage>("GET", `${repoPath(org, repo)}/activity${query(options)}`, undefined, signal),
+		/** The caller's notifications, newest first: a page before the one `before` names. */
+		notifications: (options: { unread?: boolean; before?: number; n?: number } = {}, signal?: AbortSignal) =>
+			request<NotificationPage>(
+				"GET",
+				`/-/api/notifications${query({ ...options, unread: options.unread ? "true" : undefined })}`,
+				undefined,
+				signal,
+			),
+		/** Marks the caller's notifications at `ns` read, or every one when `ns` is left out. */
+		markNotificationsRead: (ns?: number[]) =>
+			request<MarkReadResult>("POST", "/-/api/notifications/read", ns ? { ns } : {}),
 		/** Who the caller is; anonymous callers get `{anonymous: true}`, not a 401. */
 		me: (signal?: AbortSignal) => request<Me>("GET", "/-/api/me", undefined, signal),
 		/**

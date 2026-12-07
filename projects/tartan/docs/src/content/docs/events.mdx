@@ -36,6 +36,24 @@ Each source delivers matching events in order and retries until the subscriber h
 
 People read a repository's own log as its activity: `GET <repo>/-/activity` answers the newest events, up to `n` (30 by default, at most 100), and whether older ones remain; ask again with `before` set to the last event's `seq` for the next page. Anyone who can read the repository can read it. The feed cuts lists only a machine reads to counts (`objects` becomes `objects_count`, `violations` becomes `violations_count`). The web app's Activity tab shows it, leaving out `push.accepted`, which repeats the ref updates of its push.
 
+## Notifications
+
+The forge's inbox receives every event, as a built-in subscriber, and files a notification for each person an event concerns:
+
+- the person who pushed a ref update whose signature check failed (`ref.signatures.checked` not compliant, or `ref.signature.violation`);
+- the person who pushed a configuration commit the forge applied or refused (`config.applied`, `config.refused`);
+- every account id (`acct_…`) or DID an event lists in its data's `notify`, at most 50, which is how an extension tells someone they were assigned or mentioned.
+
+The pusher is known when the push was made with a Tartan token (see [Git hosting](/git-hosting/)); a push with the Git host's own token concerns no one. Nobody is notified of their own action: an event whose data's `actor` is the recipient files nothing for them.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" "localhost:8080/-/api/notifications?unread=true"
+curl -X POST -H "Authorization: Bearer $TOKEN" localhost:8080/-/api/notifications/read \
+  -d '{"ns": [3]}'
+```
+
+`GET /-/api/notifications` answers the caller's notifications newest first (`n` per page, 30 by default, at most 100; `before` for the next page; `unread=true` for unread only), whether older ones remain, and how many are unread. Each names its event (`type`, `source`, `seq`, `at_ms`, `data`, trimmed like the activity feed), its `reason` (`signature_failed`, `signature_violation`, `config_applied`, `config_refused` or `named`), the repository's `repo_path` and whether it was `read`. `POST /-/api/notifications/read` marks the notifications at `ns` read, or every one when `ns` is left out. Notifications filed for the caller's account and for its linked DID are both theirs. A token limited to some repositories cannot read them. The web app's Inbox, in the header, shows them with the unread count.
+
 ## Extensions
 
 An extension installation receives the events matching its manifest's `subscribe` patterns from its repository (`repo:<id>`) and from the other extensions installed on that repository (`extension:<id>`), never its own and never another repository's. When it subscribes, those sources deliver their history at once. See [Extensions](/extensions/#events).

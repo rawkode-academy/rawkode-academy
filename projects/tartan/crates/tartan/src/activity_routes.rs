@@ -39,7 +39,19 @@ pub(crate) async fn activity(
 
 /// An event as the feed shows it: its envelope, with lists only a machine reads cut to counts.
 fn feed_item(event: Envelope) -> Value {
-    let mut data = event.data;
+    let data = trimmed(event.data);
+    json!({
+        "id": event.id,
+        "seq": event.seq,
+        "type": event.kind,
+        "at_ms": event.at_ms,
+        "data": data,
+    })
+}
+
+/// An event's data with lists only a machine reads, such as every object a signature check
+/// judged, cut to counts (`objects` becomes `objects_count`).
+pub(crate) fn trimmed(mut data: Value) -> Value {
     if let Some(fields) = data.as_object_mut() {
         for key in ["objects", "violations"] {
             if let Some(list) = fields.get(key).and_then(Value::as_array) {
@@ -49,13 +61,7 @@ fn feed_item(event: Envelope) -> Value {
             }
         }
     }
-    json!({
-        "id": event.id,
-        "seq": event.seq,
-        "type": event.kind,
-        "at_ms": event.at_ms,
-        "data": data,
-    })
+    data
 }
 
 #[cfg(test)]

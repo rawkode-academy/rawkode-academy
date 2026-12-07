@@ -5,6 +5,7 @@
  */
 
 import type { ActivityEvent, ActivityPage } from "../activity.ts";
+import type { Notification } from "../notifications.ts";
 import { filePatch, smartCase, type Blob, type Commit, type CommitDetail, type CommitPage, type RefHead, type Resolved, type Conflicts, type Revisions, type SearchResult, type TreeEntry, type TreeListing } from "../code.ts";
 
 type Files = Record<string, string>;
@@ -399,4 +400,38 @@ export const answerActivity = (pusher: string, query: URLSearchParams): Activity
 	const n = Math.min(Math.max(Number(query.get("n") ?? 30), 1), 100);
 	const older = sampleActivity(pusher).filter((e) => e.seq < before).reverse();
 	return { events: older.slice(0, n), more: older.length > n };
+};
+
+/**
+ * The sample notifications of `pusher`, oldest first: the configuration they pushed applied,
+ * an issue `assigner` assigned them, and their push to main failing the signature check (unread).
+ */
+export const sampleNotifications = (pusher: string, assigner: string): Notification[] => {
+	const log = sampleActivity(pusher);
+	const of = (type: string, pick: (e: ActivityEvent) => boolean = () => true) => log.find((e) => e.type === type && pick(e))!;
+	const applied = of("config.applied");
+	const failed = of("ref.signatures.checked", (e) => e.data.compliant === false);
+	const filed = (n: number, event: ActivityEvent, reason: string, read: boolean): Notification => ({
+		n,
+		type: event.type,
+		reason,
+		at_ms: event.at_ms,
+		source: "repo:sample",
+		seq: event.seq,
+		repo_path: "acme/api",
+		read,
+		data: event.data,
+	});
+	const assigned: ActivityEvent = {
+		id: "sample-assigned",
+		seq: log.length + 1,
+		type: "extension.issues.assigned",
+		at_ms: failed.at_ms - 30 * 60_000,
+		data: { actor: assigner, title: "Assigned you issue #1, Accept pushes over HTTP/2", notify: [] },
+	};
+	return [
+		filed(1, applied, "config_applied", true),
+		filed(2, assigned, "named", false),
+		filed(3, failed, "signature_failed", false),
+	];
 };

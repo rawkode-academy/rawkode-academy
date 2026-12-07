@@ -845,6 +845,58 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+    // The person who pushed the configuration is told the forge applied it.
+    let start = Instant::now();
+    let inbox = loop {
+        let inbox: Value = http
+            .get(format!("{base}/-/api/notifications?unread=true"))
+            .bearer_auth(token())
+            .send()
+            .await
+            .expect("answers")
+            .json()
+            .await
+            .expect("json");
+        let applied = inbox["notifications"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|n| n["reason"] == "config_applied"));
+        if applied {
+            break inbox;
+        }
+        assert!(
+            start.elapsed() < DEADLINE,
+            "the pusher was not notified that the configuration was applied: {inbox}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    let applied = inbox["notifications"]
+        .as_array()
+        .expect("notifications")
+        .iter()
+        .find(|n| n["reason"] == "config_applied")
+        .expect("applied");
+    assert_eq!(applied["type"], "config.applied", "{inbox}");
+    assert_eq!(applied["repo_path"], "acme/platform/api", "{inbox}");
+    assert_eq!(applied["read"], false, "{inbox}");
+    assert!(inbox["unread"].as_u64().unwrap_or_default() >= 1, "{inbox}");
+    let marked: Value = http
+        .post(format!("{base}/-/api/notifications/read"))
+        .bearer_auth(token())
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("answers")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(marked["unread"], 0, "{marked}");
+    let anonymous = http
+        .get(format!("{base}/-/api/notifications"))
+        .send()
+        .await
+        .expect("answers");
+    assert_eq!(anonymous.status(), 401);
+
     let created = api(
         &http,
         &base,

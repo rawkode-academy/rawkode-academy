@@ -44,6 +44,7 @@ pub use crate::actors::group::{
     NodeInfo, NodeKind, ResolveChild, ResolveLocation,
 };
 pub use crate::actors::identity::Identity;
+pub use crate::actors::inbox::{Inbox, ListNotifications, MarkRead, Notification, UnreadCount};
 pub use crate::actors::installations::{InstallationInfo, InstallationQuery, ListInstallations};
 #[cfg(feature = "legacy-org-seed")]
 pub use crate::actors::legacy::LegacySeed;
@@ -55,7 +56,8 @@ pub use crate::actors::signing::{
 };
 pub use crate::actors::subscriber::{Received, ReceivedEvent, Subscriber};
 pub use crate::clients::{
-    extension_handle, forge_handle, group_handle, identity_handle, repo_handle, subscriber_handle,
+    extension_handle, forge_handle, group_handle, identity_handle, inbox_handle, repo_handle,
+    subscriber_handle,
 };
 pub use crate::clock::{Clock, SystemClock, real_time_ms};
 pub use crate::envelope::Envelope;
@@ -86,5 +88,6 @@ pub fn register_actors(registry: &mut Registry) {
     registry.register_actor::<Group>(actors::GROUP);
     registry.register_actor::<Repo>(actors::REPO);
     registry.register_actor::<Subscriber>(actors::SUBSCRIBER);
+    registry.register_actor::<Inbox>(actors::INBOX);
     registry.register_actor::<Extension>(actors::EXTENSION);
 }

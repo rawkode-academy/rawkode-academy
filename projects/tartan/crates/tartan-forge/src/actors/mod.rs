@@ -4,6 +4,7 @@ pub(crate) mod extension;
 pub(crate) mod forge;
 pub(crate) mod group;
 pub(crate) mod identity;
+pub(crate) mod inbox;
 pub(crate) mod installations;
 #[cfg(feature = "legacy-org-seed")]
 pub(crate) mod legacy;
@@ -21,6 +22,8 @@ pub(crate) const EXTENSION: &str = "extension";
 pub(crate) const FORGE: &str = "forge";
 /// The registered name of the [`identity::Identity`] actor type.
 pub(crate) const IDENTITY: &str = tartan_identity_api::ACTOR_NAME;
+/// The registered name of the [`inbox::Inbox`] actor type.
+pub(crate) const INBOX: &str = "inbox";
 /// The registered name of the [`group::Group`] actor type. It is still `org`, so a group
 /// migrated from an org is the same Rivet actor (design D1).
 pub(crate) const GROUP: &str = "org";

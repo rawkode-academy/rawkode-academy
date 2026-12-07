@@ -487,6 +487,8 @@ pub fn classify(method: &Method, path: &str) -> RouteClass {
         "/tokens" | "/tokens/{id}" => RouteClass::Tokens,
         "/people/{did}/signatures/{rkey}/refresh" => RouteClass::OwnDid,
         "/people" | "/people/resolve" => RouteClass::Read,
+        // Only the caller's own notifications; marking them read changes nothing else.
+        "/notifications" | "/notifications/read" => RouteClass::Read,
         "/placements" | "/subscribers/{name}" | "/subscribers/{name}/events" => RouteClass::Admin,
         _ if is_get => RouteClass::Read,
         // A new non-GET route is forge administration until it is classified.
@@ -706,6 +708,7 @@ mod tests {
             RouteClass::Sessions
         );
         assert_eq!(classify(&post, "/tokens"), RouteClass::Tokens);
+        assert_eq!(classify(&post, "/notifications/read"), RouteClass::Read);
         assert_eq!(classify(&post, "/something/new"), RouteClass::Admin);
     }
 

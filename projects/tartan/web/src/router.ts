@@ -1,7 +1,7 @@
 /**
  * Routes, in the URL hash so the static build works from any file server and deep links
  * survive reloads without server rewrites. Org and repository slugs never start with `-`,
- * so the forge's own pages (`/-/settings`, `/-/sign-in`, `/-/cli-login`) cannot collide with
+ * so the forge's own pages (`/-/settings`, `/-/inbox`, `/-/sign-in`, `/-/cli-login`) cannot collide with
  * an org.
  *
  * Every page but sign-in needs to know who the caller is: the guard reads `GET /-/api/me`
@@ -26,6 +26,7 @@ const CodeView = () => import("./views/CodeView.vue");
 export const routes: RouteRecordRaw[] = [
 	{ path: "/", name: "orgs", component: () => import("./views/OrgsView.vue") },
 	{ path: "/-/settings", name: "settings", component: () => import("./views/SettingsView.vue") },
+	{ path: "/-/inbox", name: "inbox", component: () => import("./views/InboxView.vue") },
 	{
 		path: "/-/sign-in",
 		name: "sign-in",

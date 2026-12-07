@@ -5,9 +5,9 @@ use rivetkit::TypedActorHandle;
 use rivetkit::TypedClientExt;
 use rivetkit::client::{Client, GetOrCreateOptions};
 
-use crate::actors::{EXTENSION, FORGE, GROUP, IDENTITY, REPO, SUBSCRIBER};
+use crate::actors::{EXTENSION, FORGE, GROUP, IDENTITY, INBOX, REPO, SUBSCRIBER};
 use crate::services::services;
-use crate::{Extension, Forge, Group, Identity, Repo, Subscriber};
+use crate::{Extension, Forge, Group, Identity, Inbox, Repo, Subscriber};
 
 /// The forge's single [`Forge`] actor.
 pub fn forge_handle(client: &Client) -> Result<TypedActorHandle<Forge>> {
@@ -58,6 +58,12 @@ pub fn subscriber_handle(client: &Client, name: &str) -> Result<TypedActorHandle
         [forge_id, name],
         GetOrCreateOptions::default(),
     )
+}
+
+/// The [`Inbox`] actor of this forge.
+pub fn inbox_handle(client: &Client) -> Result<TypedActorHandle<Inbox>> {
+    let forge_id = services()?.forge_id.as_str();
+    client.get_or_create_typed::<Inbox>(INBOX, [forge_id], GetOrCreateOptions::default())
 }
 
 fn in_pool(pool: Option<String>) -> GetOrCreateOptions {
