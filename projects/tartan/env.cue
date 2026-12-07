@@ -112,7 +112,7 @@ tasks: {
 			  cat dev/walgit-rev > "$bin.rev"
 			  rm -rf "$src"
 			fi
-			WALGIT_BIN="$bin" scripts/e2e.sh
+			WALGIT_BIN="$bin" scripts/e2e.sh || { \(_engineLogs); exit 1; }
 			"""]
 		inputs: list.Concat([_rust, ["extensions/**", "dev/**", "web/**"]])
 	}
