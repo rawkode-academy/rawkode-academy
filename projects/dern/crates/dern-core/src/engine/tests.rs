@@ -23,6 +23,20 @@ async fn account(net: &MemoryNetwork, did: &str) -> (TestEngine, RecoveryKit) {
     .unwrap()
 }
 
+/// Has each account confirm the other's fingerprint, as two people would by
+/// comparing `dern anchor` output out of band.
+async fn introduce<C1: Clock, C2: Clock>(
+    a: &Engine<MemoryClient, MemoryTrust, C1>,
+    b: &Engine<MemoryClient, MemoryTrust, C2>,
+) {
+    a.confirm_account(&b.trust_anchor().await.unwrap())
+        .await
+        .unwrap();
+    b.confirm_account(&a.trust_anchor().await.unwrap())
+        .await
+        .unwrap();
+}
+
 fn login(name: &str, password: &str) -> ItemInput {
     ItemInput {
         name: name.into(),
@@ -103,6 +117,7 @@ async fn sharing_and_removal_rotate_keys() {
     let net = MemoryNetwork::new();
     let (alice, _) = account(&net, "did:alice").await;
     let (bob, _) = account(&net, "did:bob").await;
+    introduce(&alice, &bob).await;
     let team = alice
         .create_vault("Team", SpacePolicy::Members, None)
         .await
@@ -155,6 +170,8 @@ async fn writers_cannot_change_membership_and_readers_cannot_write() {
     let (alice, _) = account(&net, "did:alice").await;
     let (bob, _) = account(&net, "did:bob").await;
     let (carol, _) = account(&net, "did:carol").await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &carol).await;
     let team = alice
         .create_vault("Team", SpacePolicy::Members, None)
         .await
@@ -438,6 +455,7 @@ async fn ttl_grants_are_swept_with_rotation() {
     .await
     .unwrap();
     let (bob, _) = account(&net, "did:bob").await;
+    introduce(&alice, &bob).await;
     let team = alice
         .create_vault("Team", SpacePolicy::Members, None)
         .await
@@ -471,6 +489,7 @@ async fn sharing_one_item_leaves_a_link() {
     let net = MemoryNetwork::new();
     let (alice, _) = account(&net, "did:alice").await;
     let (bob, _) = account(&net, "did:bob").await;
+    introduce(&alice, &bob).await;
     let v = personal("did:alice");
     alice.put_item(&v, login("netflix", "pw1")).await.unwrap();
     alice.put_item(&v, login("bank", "private")).await.unwrap();
@@ -577,6 +596,7 @@ async fn config_validates_items_and_detects_concurrent_pushes() {
 async fn team_with_bob(net: &MemoryNetwork) -> (TestEngine, TestEngine, VaultRef) {
     let (alice, _) = account(net, "did:alice").await;
     let (bob, _) = account(net, "did:bob").await;
+    introduce(&alice, &bob).await;
     let team = alice
         .create_vault("Team", SpacePolicy::Members, None)
         .await
@@ -897,6 +917,171 @@ async fn a_revoked_authors_items_survive_until_rotation() {
         view.item("wifi").unwrap().plaintext.fields["password"],
         "from-phone"
     );
+}
+
+#[tokio::test]
+async fn accounts_are_pinned_only_after_confirmation() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:alice").await;
+    let (bob, _) = account(&net, "did:bob").await;
+    let (carol, _) = account(&net, "did:carol").await;
+    let pinned = |e: &TestEngine, did: &'static str| {
+        let trust = e.trust().clone();
+        async move { trust.pinned_root(did).await.unwrap() }
+    };
+
+    // Looking an account up, as `dern vault share` does before it asks,
+    // pins nothing; nor does a rejected confirmation.
+    let shown = alice.published_anchor("did:bob").await.unwrap();
+    assert_eq!(shown, bob.trust_anchor().await.unwrap());
+    alice.verified_account("did:bob").await.unwrap();
+    assert_eq!(pinned(&alice, "did:bob").await, None);
+    assert!(!alice.is_confirmed("did:bob").await.unwrap());
+
+    // Sharing with an unconfirmed account is refused.
+    let team = alice
+        .create_vault("Team", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        alice.share(&team, "did:bob", Role::Writer, None).await,
+        Err(Error::NotAuthorized(_))
+    ));
+
+    // A fingerprint that does not match what bob publishes pins nothing.
+    let wrong = TrustAnchor {
+        did: "did:bob".into(),
+        fingerprint: carol.trust_anchor().await.unwrap().fingerprint,
+    };
+    assert!(alice.confirm_account(&wrong).await.is_err());
+    assert_eq!(pinned(&alice, "did:bob").await, None);
+
+    alice.confirm_account(&shown).await.unwrap();
+    assert!(pinned(&alice, "did:bob").await.is_some());
+    alice
+        .share(&team, "did:bob", Role::Writer, None)
+        .await
+        .unwrap();
+
+    // Opening a vault verifies co-members without pinning them: carol
+    // confirmed only alice, and reads bob's item without trusting bob.
+    carol
+        .confirm_account(&alice.trust_anchor().await.unwrap())
+        .await
+        .unwrap();
+    alice
+        .share(&team, "did:carol", Role::Reader, None)
+        .await
+        .unwrap_err();
+    alice
+        .confirm_account(&carol.trust_anchor().await.unwrap())
+        .await
+        .unwrap();
+    alice
+        .share(&team, "did:carol", Role::Reader, None)
+        .await
+        .unwrap();
+    bob.confirm_account(&alice.trust_anchor().await.unwrap())
+        .await
+        .unwrap();
+    bob.put_item(&team, login("gcp", "from-bob")).await.unwrap();
+    let view = carol.open_vault(&team).await.unwrap();
+    assert_eq!(
+        view.item("gcp").unwrap().plaintext.fields["password"],
+        "from-bob"
+    );
+    assert_eq!(pinned(&carol, "did:bob").await, None);
+}
+
+#[tokio::test]
+async fn join_refuses_a_forged_authority_root() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:alice").await;
+    let (bob, _) = account(&net, "did:bob").await;
+    alice
+        .confirm_account(&bob.trust_anchor().await.unwrap())
+        .await
+        .unwrap();
+    let team = alice
+        .create_vault("Team", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    alice.put_item(&team, login("aws", "pw")).await.unwrap();
+    alice
+        .share(&team, "did:bob", Role::Writer, None)
+        .await
+        .unwrap();
+    let real = alice.trust_anchor().await.unwrap();
+
+    // Bob's first contact goes through a host that swaps alice's root for
+    // one it controls.
+    let elsewhere = MemoryNetwork::new();
+    let (mallory, _) = account(&elsewhere, "did:alice").await;
+    let forged = elsewhere
+        .client("did:alice", "x")
+        .account_records("did:alice")
+        .await
+        .unwrap();
+    let genuine = net
+        .client("did:bob", "x")
+        .account_records("did:alice")
+        .await
+        .unwrap();
+    net.tamper_account("did:alice", |r| *r = forged.clone());
+
+    assert!(
+        matches!(bob.open_vault(&team).await, Err(Error::NotAuthorized(_))),
+        "an unconfirmed authority is never trusted on first use"
+    );
+    assert!(matches!(
+        bob.join_vault(&team, None).await,
+        Err(Error::NotAuthorized(_))
+    ));
+    assert!(bob.join_vault(&team, Some(&real)).await.is_err());
+    let other = TrustAnchor {
+        did: "did:carol".into(),
+        fingerprint: real.fingerprint.clone(),
+    };
+    assert!(bob.join_vault(&team, Some(&other)).await.is_err());
+    assert!(!bob.is_confirmed("did:alice").await.unwrap());
+    drop(mallory);
+
+    // With the genuine records and the fingerprint alice read out, the
+    // join succeeds and pins her root.
+    net.tamper_account("did:alice", |r| *r = genuine);
+    let view = bob.join_vault(&team, Some(&real)).await.unwrap();
+    assert_eq!(view.item("aws").unwrap().plaintext.fields["password"], "pw");
+    assert!(bob.is_confirmed("did:alice").await.unwrap());
+    bob.open_vault(&team).await.unwrap();
+}
+
+#[tokio::test]
+async fn keys_are_not_wrapped_to_unconfirmed_members() {
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    // A fresh device of alice's (here, a new trust store) has confirmed
+    // only her own account. Rotating would wrap to bob's unconfirmed keys,
+    // so it is refused until she confirms him again.
+    let fresh = Engine::new(
+        net.client("did:alice", "x"),
+        MemoryTrust::default(),
+        SystemClock,
+        alice.identity().clone(),
+    );
+    fresh
+        .confirm_account(&alice.trust_anchor().await.unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(
+        fresh.rotate(&team).await,
+        Err(Error::NotAuthorized(_))
+    ));
+    fresh
+        .confirm_account(&bob.trust_anchor().await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(fresh.rotate(&team).await.unwrap(), 2);
+    bob.open_vault(&team).await.unwrap().current_key().unwrap();
 }
 
 mod freshness {

@@ -9,7 +9,9 @@ use dern_core::item::ItemType;
 use dern_core::membership::Role;
 use dern_core::ports::{Clock as _, SystemClock};
 
-use crate::context::{Ctx, confirm_account, parse_duration, resolve_account, resolve_vault};
+use crate::context::{
+    Ctx, confirm_account, parse_duration, print_join, resolve_account, resolve_vault,
+};
 
 /// Item subcommands.
 #[derive(Subcommand)]
@@ -186,7 +188,7 @@ pub async fn run(ctx: &Ctx, cmd: ItemCommand) -> Result<i32> {
             let shared = engine
                 .share_item(&vault, &name, &did, Role::parse(&role)?, expires)
                 .await?;
-            println!("Shared {name} with {did}. Send them this reference to join:\n  {shared}");
+            print_join(&engine, &format!("Shared {name} with {did}."), &shared).await?;
         }
     }
     Ok(0)

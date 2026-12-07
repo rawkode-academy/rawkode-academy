@@ -54,6 +54,16 @@ fn fixture() -> &'static Fixture {
             let (alice, _) = init("did:alice").await.unwrap();
             let (bob, _) = init("did:bob").await.unwrap();
             let (carol, _) = init("did:carol").await.unwrap();
+            for other in [&bob, &carol] {
+                alice
+                    .confirm_account(&other.trust_anchor().await.unwrap())
+                    .await
+                    .unwrap();
+                other
+                    .confirm_account(&alice.trust_anchor().await.unwrap())
+                    .await
+                    .unwrap();
+            }
             drop(carol);
             let team = alice
                 .create_vault("Team", SpacePolicy::Members, None)
