@@ -48,17 +48,18 @@ const PLC: &str = "https://plc.directory";
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum DernError {
     /// The operation failed.
-    #[error("{message}")]
+    #[error("{reason}")]
     Failed {
-        /// What went wrong.
-        message: String,
+        /// What went wrong. Not `message`, which clashes with Kotlin's
+        /// `Throwable.message`.
+        reason: String,
     },
 }
 
 impl DernError {
-    fn new(message: impl Into<String>) -> Self {
+    fn new(reason: impl Into<String>) -> Self {
         Self::Failed {
-            message: message.into(),
+            reason: reason.into(),
         }
     }
 }
