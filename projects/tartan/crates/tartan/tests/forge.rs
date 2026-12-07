@@ -323,7 +323,7 @@ async fn the_tree_nests(forge: &Forge, git_host: &FakeGitHost) {
     assert_eq!((status, node["kind"].clone()), (200, json!("group")));
     assert_eq!(
         node["children"],
-        json!([{"kind": "repo", "slug": "api", "path": "acme/platform/api", "clone_url": api["clone_url"]}])
+        json!([{"kind": "repo", "slug": "api", "path": "acme/platform/api", "clone_url": api["clone_url"], "open_issues": 0}])
     );
 
     // A group and a repository with one name.
@@ -472,14 +472,14 @@ async fn orgs_and_repositories_emit_events(forge: &Forge, git_host: &FakeGitHost
     assert_eq!(status, 200);
     assert_eq!(
         top,
-        json!({"children": [{"kind": "group", "slug": "acme", "path": "acme"}]})
+        json!({"children": [{"kind": "group", "slug": "acme", "path": "acme", "open_issues": 0}], "open_issues": 0})
     );
     let (status, acme) = forge.get("/-/api/tree/acme").await;
     assert_eq!(status, 200);
     assert_eq!(acme["kind"], "group");
     assert_eq!(
         acme["children"],
-        json!([{"kind": "repo", "slug": "api", "path": "acme/api", "clone_url": format!("{}/acme/api.git", forge.base)}])
+        json!([{"kind": "repo", "slug": "api", "path": "acme/api", "clone_url": format!("{}/acme/api.git", forge.base), "open_issues": 0}])
     );
     let (status, _) = forge.get("/-/api/tree/nope").await;
     assert_eq!(status, 404);

@@ -67,7 +67,7 @@
 
 - [x] 10.0 Add delta specs for the main specs this change leaves with org wording (access-tokens 'A token acts as an agent…', extension-runtime's events requirement) and split the three requirements over 500 characters; verify `openspec validate single-owner-group-tree --strict` has no warnings. Deltas carry requirements only, so the forge-hierarchy and extension-installations purposes are rewritten when the change is archived; `extension.installed` names no org, so it needs no delta
 
-- [ ] 10.1 Run `WALGIT_BIN=… scripts/e2e.sh` (fmt, clippy `-D warnings`, every test) and verify it passes
+- [x] 10.1 Run `WALGIT_BIN=… scripts/e2e.sh` (fmt, clippy `-D warnings`, every test) and verify it passes
 
 ## Workflow follow-up
 

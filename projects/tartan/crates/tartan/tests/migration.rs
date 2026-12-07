@@ -194,9 +194,9 @@ async fn an_org_based_forge_becomes_a_tree() {
     assert_eq!(
         top,
         json!({"children": [
-            {"kind": "group", "slug": "acme", "path": "acme"},
-            {"kind": "group", "slug": "beta", "path": "beta"},
-        ]})
+            {"kind": "group", "slug": "acme", "path": "acme", "open_issues": 0},
+            {"kind": "group", "slug": "beta", "path": "beta", "open_issues": 0},
+        ], "open_issues": 0})
     );
     let (status, acme) = forge.get("/-/api/tree/acme").await;
     assert_eq!(status, 200, "{acme}");
