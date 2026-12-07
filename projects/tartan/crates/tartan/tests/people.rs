@@ -392,7 +392,10 @@ async fn cli_hand_off(forge: &Forge) {
             .is_some_and(|account| account.starts_with("acct_"))
     );
     assert_eq!(who["kind"], "cli");
-    assert_eq!(who["rights"], json!(["read", "participate", "write", "admin"]));
+    assert_eq!(
+        who["rights"],
+        json!(["read", "participate", "write", "admin"])
+    );
 
     // Code replayed: refused, no session.
     let (status, replayed) = exchange(base, &code, &verifier).await;
