@@ -29,14 +29,21 @@ spec:
           type: RuntimeDefault
       terminationGracePeriodSeconds: 60
       initContainers:
-        # The forge refuses a key file readable by anyone but its owner, and a
-        # secret volume is group-readable under fsGroup, so copy it to 0600.
+        # The forge's ES256 JWKS for linking ATProto accounts, made once on
+        # first start and kept on the volume beside the database it belongs to.
         - name: oauth-keys
           image: ghcr.io/rawkode-academy/tartan:latest
           command:
             - sh
             - -c
-            - install -m 0600 /etc/tartan/secrets/oauth-keys.json /var/lib/tartan/oauth-keys.json
+            - |
+              set -eu
+              keys=/var/lib/tartan/oauth-keys.json
+              if [ ! -s "$keys" ]; then
+                umask 077
+                tt admin oauth keygen > "$keys.tmp"
+                mv "$keys.tmp" "$keys"
+              fi
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -44,9 +51,6 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /var/lib/tartan
-            - name: secrets
-              mountPath: /etc/tartan/secrets
-              readOnly: true
       containers:
         - name: tartan
           image: ghcr.io/rawkode-academy/tartan:latest
@@ -122,9 +126,3 @@ spec:
         - name: config
           configMap:
             name: tartan-config
-        - name: secrets
-          secret:
-            secretName: tartan
-            items:
-              - key: oauth-keys.json
-                path: oauth-keys.json
