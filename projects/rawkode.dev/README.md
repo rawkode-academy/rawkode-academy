@@ -32,5 +32,6 @@ Alteran is the npm package `@alteran-social/astro`, declared in `package.json`. 
 ## Pull request previews
 
 - Previews deploy with the production Workers token from 1Password, like the website's, and log in to Infisical as `github-preview` (from `infrastructure/bootstrap`), which reads nothing. Every job of this project has to log in, because `infrastructure.cue` reads Infisical.
+- Only pull requests from a branch of this repository, opened by an owner, member or collaborator, get a preview. `scripts/preview.sh` checks the pull request event and skips everyone else (forks, Dependabot) with a notice, so their run stays green. GitHub already gives forks no secrets; set Settings > Actions > "Require approval for all external contributors" so fork runs wait for you too.
 - `previews.deploy` applies Alteran's migrations to the shared preview D1 database (`wrangler.preview-migrations.jsonc`), then runs `wrangler preview --name pr-<number>`. The `previews` block in `wrangler.jsonc` binds only preview resources (`rawkode-dev-pds-preview` D1 and R2, `rawkode-dev-session-preview` KV) and no secrets, so a preview can't touch the production PDS or sign as `did:web:rawkode.dev`.
 - `.github/workflows/rawkode-dev-preview-cleanup.yml` (hand-written, because cuenv pipelines can't trigger on a closed pull request) deletes the preview when the pull request closes.

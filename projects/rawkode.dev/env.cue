@@ -46,6 +46,14 @@ let _deployInputs = [
 	"wrangler.jsonc",
 ]
 
+// scripts/preview.sh reads these to give Previews only to pull requests
+// from this repository's branches by its owners, members and collaborators.
+let _previewTrustEnv = {
+	GITHUB_EVENT_NAME: schema.#EnvPassthrough & {cuenvPassthrough: true}
+	GITHUB_EVENT_PATH: schema.#EnvPassthrough & {cuenvPassthrough: true}
+	GITHUB_REPOSITORY: schema.#EnvPassthrough & {cuenvPassthrough: true}
+}
+
 let _previewInputs = list.Concat([_buildInputs, [
 	"env.cue",
 	"scripts/preview.sh",
@@ -152,15 +160,16 @@ tasks: {
 		migrate: schema.#Task & {
 			description: "Apply Alteran D1 migrations to the shared preview database"
 			hermetic:    false
-			command:     "bun"
-			args: ["x", "wrangler", "d1", "migrations", "apply", "ALTERAN_DB", "--remote", "--config", "wrangler.preview-migrations.jsonc"]
+			env:         _previewTrustEnv
+			command:     "sh"
+			args: ["scripts/preview.sh", "migrate"]
 			inputs: _previewInputs
 		}
 
 		deploy: schema.#Task & {
 			description: "Create or update the Worker Preview for this pull request"
 			hermetic:    false
-			env: GITHUB_REF_NAME: schema.#EnvPassthrough & {cuenvPassthrough: true}
+			env: _previewTrustEnv & {GITHUB_REF_NAME: schema.#EnvPassthrough & {cuenvPassthrough: true}}
 			// It names the Preview pr-<number> from GITHUB_REF_NAME.
 			command: "sh"
 			args: ["scripts/preview.sh", "deploy"]
