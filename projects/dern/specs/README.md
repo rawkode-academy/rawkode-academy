@@ -7,12 +7,15 @@ wrong. Each models the Rust code it names, plus an attacker.
 | Spec | Models | Safety properties |
 |---|---|---|
 | `membership.qnt` | `membership`, `rotation`, `Engine::share`/`unshare`/`sweep`, `view` acceptance | the authority stays owner; nobody outside a vault holds its current key; every accepted write comes from a current writer; a sweep leaves no expired grant |
+| `membershiplog.qnt` | `MembershipLog::verify` on a fresh device; the authority's laptop and phone, a co-owner who is later removed, revocation of the laptop, and attackers who forge entries anywhere with ground digests | `noForkAccepted`: a fresh device never follows a branch the authority did not write; `freshDeviceSeesHead`: it sees the authority's latest entry, even after the device that created the vault is revoked |
 | `pairing.qnt` | `pairing` sponsor/joiner FSMs, a network attacker who may hold a leaked ticket | only approved keys are certified; the user only ever approves the joiner's keys; an enrolled joiner holds a certificate for its own keys; no account keys on the wire |
 | `rollback.qnt` | `view::build` freshness rules, a host serving any subset of records and any epoch at or above the accepted one | accepted state only moves forward; the accepted record exists |
 
 Each spec also has a check that must fail, so a passing run is not vacuous:
 `membershipWithoutDemotionRotation` drops key rotation on demotion and the
 checker finds a demoted writer whose writes are still accepted;
+`membershipLogAsBefore` is the log rule up to `07d154d` and violates both
+log properties;
 `pairingCompletes` and `witnessNoProgress` show pairing completes and items
 advance.
 

@@ -1,11 +1,11 @@
 //! Vault membership as a signed, hash-chained log.
 //!
-//! Entry 0 is signed by a device of the space authority, who is its first
-//! owner. Each later entry must be signed by an owner listed in the entry
-//! before it, and must point at that entry's digest. If an entry drops a
-//! member, its epoch must be one higher: removing someone always rotates the
-//! vault key. An entry may also rotate without removing anyone, for example
-//! after a device is revoked.
+//! Every entry is signed by a device of the space authority, who is its
+//! first owner and stays an owner. Each later entry must point at the digest
+//! of the entry before it. Members are strictly sorted by DID. If an entry
+//! drops a member, its epoch must be one higher: removing someone always
+//! rotates the vault key. An entry may also rotate without removing anyone,
+//! for example after a device is revoked.
 
 use std::collections::BTreeMap;
 
@@ -119,14 +119,22 @@ pub struct MembershipLog {
 impl MembershipLog {
     /// Verifies a set of `(repo, entry)` pairs, in any order.
     ///
-    /// Entries are only considered from their author's own repo. Invalid
-    /// entries (bad signature, unauthorised author, broken chain) are dropped
-    /// with a warning rather than failing the whole log, so a writer cannot
-    /// break a vault by planting junk. Two different valid entries at the same
-    /// position are a fork: the one matching `seen` (the head this device
-    /// accepted before) wins; with no such evidence the higher digest does,
-    /// so every reader resolves a race between the authority's devices alike.
-    /// `seen` must also still be part of the log, or it is a rollback.
+    /// Entries are only considered from their author's own repo, and only
+    /// the space authority's devices may sign them. Invalid entries (bad
+    /// signature, unauthorised author, broken chain, unsorted members) are
+    /// dropped with a warning rather than failing the whole log, so a writer
+    /// cannot break a vault by planting junk.
+    ///
+    /// An entry signed by a device that has since been revoked still counts
+    /// if an entry signed by an active device chains over it, or if this
+    /// device accepted it before (`seen`). So a revocation does not break
+    /// history, but a revoked device cannot extend the log.
+    ///
+    /// Two different valid entries at the same position are a fork. The one
+    /// on the branch this device accepted before wins. With no such evidence
+    /// the branch the authority went on to extend furthest wins; if that is
+    /// a tie, the fork is unexplained and the log is refused. `seen` must
+    /// also still be part of the log, or it is a rollback.
     ///
     /// `accounts` must contain every author's verified account.
     pub fn verify(
@@ -173,45 +181,8 @@ impl MembershipLog {
             }
         }
 
-        let mut log: Vec<MetaRecord> = Vec::new();
-        loop {
-            let seq = log.len() as u64;
-            let Some(candidates) = by_seq.remove(&seq) else {
-                break;
-            };
-            let mut valid: Vec<MetaRecord> = Vec::new();
-            for entry in candidates {
-                match check_entry(vault, &entry, log.last(), accounts, seen) {
-                    Ok(()) => valid.push(entry),
-                    Err(e) => warnings.push(format!("membership entry {seq}: {e}")),
-                }
-            }
-            let chosen = match valid.len() {
-                0 => break,
-                1 => valid.remove(0),
-                _ => {
-                    if let Some(digest) = accepted.get(&seq).copied() {
-                        valid
-                            .into_iter()
-                            .find(|e| e.digest() == digest)
-                            .ok_or_else(|| {
-                                Error::Rollback(format!("membership log of {vault} forks at {seq}"))
-                            })?
-                    } else {
-                        // Two devices of the authority raced. Pick the same
-                        // branch everywhere, and say so.
-                        warnings.push(format!(
-                            "membership log forks at entry {seq}; using the higher digest"
-                        ));
-                        valid
-                            .into_iter()
-                            .max_by_key(MetaRecord::digest)
-                            .expect("two or more")
-                    }
-                }
-            };
-            log.push(chosen);
-        }
+        let tree = Tree::grow(vault, by_seq, accounts, &accepted, warnings);
+        let log = tree.choose(vault, &accepted, warnings)?;
         if log.is_empty() {
             return Err(Error::NotFound(format!("membership log of {vault}")));
         }
@@ -283,6 +254,18 @@ impl MembershipLog {
         &self.entries
     }
 
+    /// Whether some entry of `epoch` has its vault name encrypted under
+    /// `key`, which ties the key to the log.
+    #[must_use]
+    pub fn encrypted_under(&self, epoch: u64, key: &VaultKey) -> bool {
+        self.entries.iter().filter(|e| e.epoch == epoch).any(|e| {
+            let aad = MetaRecord::name_aad(&e.vault, e.seq, e.epoch);
+            key.0
+                .open("vault name", &e.name_nonce, &aad, e.name_ct.as_slice())
+                .is_ok()
+        })
+    }
+
     /// Decrypts the vault name from the head entry.
     pub fn name(&self, key: &VaultKey) -> Result<String> {
         let head = self.head();
@@ -297,35 +280,179 @@ impl MembershipLog {
     }
 }
 
-/// Checks one entry as the successor of `prev`.
+/// Every valid membership entry, linked to the entry it chains from.
+struct Tree {
+    nodes: Vec<Node>,
+}
+
+struct Node {
+    entry: MetaRecord,
+    digest: [u8; 32],
+    parent: Option<usize>,
+    /// Signed by a device that is still active, or accepted before.
+    vouched: bool,
+    /// Vouched for, by itself or by an entry that chains over it.
+    anchored: bool,
+    /// Anchored entries after this one on its longest anchored branch.
+    height: u64,
+}
+
+impl Tree {
+    /// Links each entry to its predecessor and keeps those that verify.
+    fn grow(
+        vault: &VaultRef,
+        mut by_seq: BTreeMap<u64, Vec<MetaRecord>>,
+        accounts: &BTreeMap<String, VerifiedAccount>,
+        accepted: &BTreeMap<u64, [u8; 32]>,
+        warnings: &mut Vec<String>,
+    ) -> Self {
+        let mut nodes: Vec<Node> = Vec::new();
+        let mut level: Vec<usize> = Vec::new();
+        let mut seq = 0u64;
+        while let Some(candidates) = by_seq.remove(&seq) {
+            let mut next = Vec::new();
+            for entry in candidates {
+                let parent = if seq == 0 {
+                    None
+                } else {
+                    let prev = entry.prev.as_ref().map(Bytes::as_slice);
+                    let Some(i) = level
+                        .iter()
+                        .copied()
+                        .find(|&i| prev == Some(nodes[i].digest.as_slice()))
+                    else {
+                        warnings.push(format!("membership entry {seq}: breaks the chain"));
+                        continue;
+                    };
+                    Some(i)
+                };
+                match check_entry(vault, &entry, parent.map(|i| &nodes[i].entry), accounts) {
+                    Ok(active) => {
+                        let digest = entry.digest();
+                        next.push(nodes.len());
+                        nodes.push(Node {
+                            vouched: active || accepted.get(&seq) == Some(&digest),
+                            entry,
+                            digest,
+                            parent,
+                            anchored: false,
+                            height: 0,
+                        });
+                    }
+                    Err(e) => warnings.push(format!("membership entry {seq}: {e}")),
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            level = next;
+            seq += 1;
+        }
+        // Successors come after their predecessors, so one backwards pass
+        // carries anchors and heights all the way down.
+        for i in (0..nodes.len()).rev() {
+            nodes[i].anchored |= nodes[i].vouched;
+            if !nodes[i].anchored {
+                warnings.push(format!(
+                    "membership entry {}: signed by a revoked device and not confirmed since",
+                    nodes[i].entry.seq
+                ));
+                continue;
+            }
+            if let Some(p) = nodes[i].parent {
+                let height = nodes[i].height + 1;
+                nodes[p].anchored = true;
+                nodes[p].height = nodes[p].height.max(height);
+            }
+        }
+        Self { nodes }
+    }
+
+    /// Walks from entry 0 along anchored entries, resolving forks.
+    fn choose(
+        self,
+        vault: &VaultRef,
+        accepted: &BTreeMap<u64, [u8; 32]>,
+        warnings: &mut Vec<String>,
+    ) -> Result<Vec<MetaRecord>> {
+        let nodes = &self.nodes;
+        let mut chosen: Vec<usize> = Vec::new();
+        loop {
+            let parent = chosen.last().copied();
+            let seq = chosen.len() as u64;
+            let kids: Vec<usize> = (0..nodes.len())
+                .filter(|&i| {
+                    nodes[i].anchored && nodes[i].parent == parent && nodes[i].entry.seq == seq
+                })
+                .collect();
+            let pick = match kids.as_slice() {
+                [] => break,
+                [only] => *only,
+                _ => {
+                    if let Some(digest) = accepted.get(&seq) {
+                        kids.iter()
+                            .copied()
+                            .find(|&i| nodes[i].digest == *digest)
+                            .ok_or_else(|| {
+                                Error::Rollback(format!("membership log of {vault} forks at {seq}"))
+                            })?
+                    } else {
+                        // Only the authority's devices can sign entries, so
+                        // this is a race between them, and grinding a digest
+                        // gains an attacker nothing. Follow the branch the
+                        // authority went on to extend; on a tie, pick the
+                        // same branch everywhere.
+                        warnings.push(format!(
+                            "membership log forks at entry {seq}; following the longest branch"
+                        ));
+                        kids.iter()
+                            .copied()
+                            .max_by_key(|&i| (nodes[i].height, nodes[i].digest))
+                            .expect("two or more")
+                    }
+                }
+            };
+            chosen.push(pick);
+        }
+        Ok(chosen.into_iter().map(|i| nodes[i].entry.clone()).collect())
+    }
+}
+
+/// Checks one entry as the successor of `prev`. Returns whether its signing
+/// device is still active; an entry from a revoked device needs an active
+/// one to chain over it before it counts.
 fn check_entry(
     vault: &VaultRef,
     entry: &MetaRecord,
     prev: Option<&MetaRecord>,
     accounts: &BTreeMap<String, VerifiedAccount>,
-    seen: Option<(u64, [u8; 32])>,
-) -> Result<()> {
-    let signer_ok = match prev {
-        None => entry.author.did == vault.authority(),
-        Some(prev) => role_in(prev, &entry.author.did) == Some(Role::Owner),
-    };
+) -> Result<bool> {
+    // Only the space authority changes membership. Co-owners may wrap keys
+    // for others, but the log has a single writer, so a removed co-owner
+    // cannot fork it.
+    let signer_ok = entry.author.did == vault.authority()
+        && prev.is_none_or(|p| role_in(p, &entry.author.did) == Some(Role::Owner));
     if !signer_ok {
         return Err(Error::NotAuthorized(format!(
             "{} may not change membership",
             entry.author.did
         )));
     }
+    // Lookups take the first match and listings the last, so a DID listed
+    // twice could show one role and grant another.
+    if !entry.members.windows(2).all(|w| w[0].did < w[1].did) {
+        return Err(Error::Protocol(
+            "members are not sorted by DID or are listed twice".into(),
+        ));
+    }
     let account = accounts
         .get(&entry.author.did)
         .ok_or_else(|| Error::NotFound(format!("account {}", entry.author.did)))?;
-    // A device revoked later still vouches for entries this device already
-    // accepted; it cannot extend the log.
-    let already_seen = seen.is_some_and(|(s, _)| entry.seq <= s);
-    let device = match account.device(&entry.author.device) {
-        Ok(d) => d,
+    let (device, active) = match account.device(&entry.author.device) {
+        Ok(d) => (d, true),
         Err(e) => match account.any_device(&entry.author.device) {
-            Some(d) if already_seen => d,
-            _ => return Err(e),
+            Some(d) => (d, false),
+            None => return Err(e),
         },
     };
     device.public.sign.verify(
@@ -371,7 +498,7 @@ fn check_entry(
             }
         }
     }
-    Ok(())
+    Ok(active)
 }
 
 fn role_in(entry: &MetaRecord, did: &str) -> Option<Role> {
@@ -538,5 +665,60 @@ mod tests {
             "a writer's entry is dropped, not applied"
         );
         assert!(w.iter().any(|w| w.contains("may not change membership")));
+    }
+
+    #[test]
+    fn drops_entries_with_duplicate_or_unsorted_members() {
+        let alice = party("did:alice");
+        let vault = VaultRef::parse("at:space/did:alice/rawkode.academy.dern.vault/v").unwrap();
+        let accounts = BTreeMap::from([(alice.did.clone(), alice.account.clone())]);
+        let key = VaultKey::generate();
+        let a = author(&alice);
+        let entry = |seq, prev, members: BTreeMap<String, Role>| {
+            sign_entry(
+                NewEntry {
+                    vault: &vault,
+                    seq,
+                    epoch: 1,
+                    key: &key,
+                    name: "team",
+                    members,
+                    expiries: BTreeMap::new(),
+                    prev,
+                    author: &a,
+                },
+                alice.device.signer(),
+            )
+        };
+        let e0 = entry(0, None, BTreeMap::from([(alice.did.clone(), Role::Owner)]));
+        let honest = entry(
+            1,
+            Some(&e0),
+            BTreeMap::from([
+                (alice.did.clone(), Role::Owner),
+                ("did:bob".to_owned(), Role::Writer),
+            ]),
+        );
+        // Bob listed twice: lookups would see Writer and listings Reader.
+        let mut twice = honest.clone();
+        twice.members.push(Member {
+            did: "did:bob".into(),
+            role: Role::Reader,
+            expires_at: None,
+        });
+        twice.sig = alice.device.signer().sign(twice.transcript().as_bytes());
+        let mut unsorted = honest.clone();
+        unsorted.members.reverse();
+        unsorted.sig = alice.device.signer().sign(unsorted.transcript().as_bytes());
+
+        let tag = |e: &MetaRecord| ("did:alice".to_owned(), e.clone());
+        for bad in [twice, unsorted] {
+            let mut w = Vec::new();
+            let log =
+                MembershipLog::verify(&vault, vec![tag(&e0), tag(&bad)], &accounts, None, &mut w)
+                    .unwrap();
+            assert_eq!(log.head().seq, 0);
+            assert!(w.iter().any(|w| w.contains("not sorted by DID")), "{w:?}");
+        }
     }
 }

@@ -23,6 +23,9 @@ fails() { # fails <file> <module> <invariant> <steps>
 
 holds membership.qnt membership safety 25
 fails membership.qnt membershipWithoutDemotionRotation safety 25
+holds membershiplog.qnt membershipLog safety 8
+fails membershiplog.qnt membershipLogAsBefore noForkAccepted 8
+fails membershiplog.qnt membershipLogAsBefore freshDeviceSeesHead 8
 holds pairing.qnt pairing safety 12
 fails pairing.qnt pairingCompletes notEnrolled 12
 holds rollback.qnt rollback safety 20
