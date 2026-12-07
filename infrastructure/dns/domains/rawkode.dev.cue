@@ -19,8 +19,6 @@ zones: "rawkode.dev": zone.#CloudflareRegistrar & zone.#Gmail & {
 			"google-site-verification": value: "google-site-verification=RnbvxDOTdobTiAetVoa-U3Xc0Irk76nan_OcRCGuQTM"
 			apple: {value: "apple-domain=hTUfoO5bLwq9Wisb", ttl: 3600}
 		}
-		// Lexicon resolution for Dern's dev.rawkode.dern.* NSIDs (rawkode/dern).
-		"_lexicon.dern": dern: {value: "did=did:plc:qtpysarntxepux4to4dr4hgr", ttl: 300}
 		"_dmarc": dmarc: value: "v=DMARC1;  p=reject; rua=mailto:918223e32cc34079ab2d9b0513124238@dmarc-reports.cloudflare.net,mailto:39ae0f24899d499b8b138f351cc0a58d@dmarc-reports.cloudflare.net"
 	}
 }
