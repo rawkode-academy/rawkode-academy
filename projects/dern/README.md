@@ -247,8 +247,10 @@ like `\(…)` is data, not an interpolation.
 
 Records use the `academy.rawkode.dern.*` namespace, with schemas in
 [`lexicons/`](lexicons/). The NSID authority is `dern.rawkode.academy`, so
-`_lexicon.dern.rawkode.academy` in DNS can point lexicon resolution at the
-repo that publishes the schemas.
+`_lexicon.dern.rawkode.academy` in DNS points lexicon resolution at the
+repo that publishes the schemas. `vault.json` declares the space type and its
+collections. `scripts/publish-lexicons.sh` writes the schemas as
+`com.atproto.lexicon.schema` records.
 
 | Collection | Where | Content |
 | --- | --- | --- |
