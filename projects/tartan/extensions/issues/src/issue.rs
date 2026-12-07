@@ -979,7 +979,12 @@ pub fn list_doc(counts: (i64, i64), view: &ListView, projects: &[String], can_op
 			..Default::default()
 		});
 	}
-	let new_issue = || ui::in_dialog(ui::link_button("New issue", NEW_PAGE_ROUTE, Some("plus"), true), Some("c"));
+	let new_issue = || {
+		ui::in_dialog(
+			ui::link_button("New issue", NEW_PAGE_ROUTE, Some("plus"), true),
+			Some("c"),
+		)
+	};
 	let end = if can_open { vec![new_issue()] } else { Vec::new() };
 	let bar = ui::filter_bar_with(&filters, true, end);
 	if open + closed == 0 && view.project.is_none() {
@@ -1178,7 +1183,13 @@ pub fn issue_doc(i: &Issue, comments: &[Comment], defs: &[PropertyDef], access: 
 	}
 	let mut body = ui::markdown_editor("body", &i.body, Some("Description"), update.clone());
 	body["placeholder"] = json!("No description provided.");
-	let mut main = vec![back_link(), head, ui::row(meta), body, ui::section("Activity", vec![activity(i, comments)])];
+	let mut main = vec![
+		back_link(),
+		head,
+		ui::row(meta),
+		body,
+		ui::section("Activity", vec![activity(i, comments)]),
+	];
 	if access.participate {
 		main.push(ui::markdown_composer(
 			"body",
@@ -1736,9 +1747,16 @@ mod tests {
 			.iter()
 			.filter_map(|d| d["name"].as_str())
 			.collect();
-		assert_eq!(shown, ["budget", "due", "flag", "link", "notes", "owner", "size", "tags"]);
+		assert_eq!(
+			shown,
+			["budget", "due", "flag", "link", "notes", "owner", "size", "tags"]
+		);
 		assert_eq!(composer["defs"][7]["labels"], json!({ "b": "Bee" }));
-		assert_eq!(composer["values"], json!({ "flag": true, "tags": ["a"] }), "the defaults");
+		assert_eq!(
+			composer["values"],
+			json!({ "flag": true, "tags": ["a"] }),
+			"the defaults"
+		);
 		let args = form_args(
 			&json!({
 				"_title": "t",
@@ -1793,7 +1811,10 @@ mod tests {
 		assert_eq!(title["text"], "Issue 5");
 		assert_eq!(title["subtitle"], "#5");
 		assert_eq!(title["name"], "title", "the title is edited in place");
-		assert_eq!(title["onSave"], json!({ "id": "update", "payload": { "number": 5 } }));
+		assert_eq!(
+			title["onSave"],
+			json!({ "id": "update", "payload": { "number": 5 } })
+		);
 		assert_eq!(head["children"][1]["action"]["id"], CLOSE_ACTION);
 		let facts = &children[2]["children"];
 		assert_eq!(facts[0]["text"], "Open");
@@ -1821,7 +1842,11 @@ mod tests {
 		let editor = &read["root"]["aside"][0];
 		assert_eq!(editor["readOnly"], true);
 		assert!(editor.get("onChange").is_none());
-		assert_eq!(children.last().unwrap()["t"], "section", "no composer for readers");
+		assert_eq!(
+			children.last().unwrap()["t"],
+			"section",
+			"no composer for readers"
+		);
 	}
 
 	#[test]
