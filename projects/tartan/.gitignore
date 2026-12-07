@@ -5,3 +5,8 @@
 /docs/dist
 /docs/.astro
 /sdk/rust/*/target
+# Local secrets: environment files and the forge's OAuth JWKS from `tt admin oauth keygen`
+.env
+.env.*
+keys.json
+*.pem

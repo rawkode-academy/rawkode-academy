@@ -36,11 +36,12 @@ browser ──► tartan gateway ──► actors on Rivet, each with its own SQ
   Extensions declare the UI they contribute (pages, slots of the forge's slot catalogue, actions, commands) in their
   manifest; `GET /-/api/tree/<path>/-/contributions` lists it for the caller, and views are `tartan-ui@2` documents
   (`sdk/tartan-ui.schema.json`).
-- **Identity.** People sign in with ATProto OAuth and are identified by DID; the deployment configuration's
-  `owners` administer the forge, `readers` decides who else may read, and `participants` who may also open
-  issues and comment. Scripts use access tokens
-  (`tt token create`, or `tt admin token create` for an owner). Commits are signed with `tt` as records in the
-  signer's own ATProto repository, and the forge verifies them against a repository's signing rule.
+- **Identity.** People sign in with an OpenID Connect provider that the deployment configuration lists, and each
+  becomes a forge account (`acct_…`). They can link one ATProto account in Settings, which lets them sign commits with
+  `tt` as its DID. The deployment configuration's `owners` administer the forge, `readers` decides who else may read,
+  and `participants` who may also open issues and comment. Scripts use access tokens (`tt token create`, or
+  `tt admin token create` for an owner). Commits are signed with `tt` as records in the signer's own ATProto
+  repository, and the forge verifies them against a repository's signing rule.
 - **Docs and specs.** `docs/` is the Nimbus documentation site; `openspec/` holds the specs and changes.
 - **Placement.** The forge actor maps `group/<path>` or `repo/<path>` to a Rivet pool. New actors for that target
   are created in the pool, so a large group or repository runs on its own machines while staying part of the forge.
@@ -137,9 +138,10 @@ WALGIT_BIN=/path/to/walgit scripts/e2e.sh   # fmt, clippy and every test, git in
 WALGIT_BIN=/path/to/walgit scripts/dev.sh   # RustFS, the Rivet engine, walgit, tartan-devnet and the gateway
 ```
 
-A deployed forge needs `TARTAN_CONFIG` with at least one owner DID (`tt identity resolve <handle>` finds yours),
-`TARTAN_PUBLIC_URL` (its public `https` origin) and `TARTAN_OAUTH_KEYS_FILE` (from `tt admin oauth keygen`); there is
-no admin token. See `docs/` (Deploying) for every setting, Jetstream's privacy trade-off and the upgrade steps.
+A deployed forge needs `TARTAN_CONFIG` listing at least one OpenID provider under `auth: oidc:` and at least one
+owner, the provider's `TARTAN_OIDC_<ID>_CLIENT_SECRET` (unless it registers the forge as a public client),
+`TARTAN_PUBLIC_URL` (its public `https` origin) and, to let people link ATProto accounts, `TARTAN_OAUTH_KEYS_FILE`
+(from `tt admin oauth keygen`); there is no admin token. See `docs/` (Deploying) for every setting, Jetstream's privacy trade-off and the upgrade steps.
 
 Both also need `REGISTRY_BIN` (a CNCF distribution `registry` binary), `cue` (or `CUE_BIN`), `jq`, `wasm-tools` and
 the `wasm32-unknown-unknown` target: `scripts/build-extension.sh` builds an extension crate (`extensions/*`, built on
@@ -150,9 +152,9 @@ migrations.
 
 ## License
 
-The forge (`crates/*`) is AGPL-3.0-or-later: it links [cuengine](https://crates.io/crates/cuengine), which is
-AGPL-licensed, to evaluate CUE. The extension SDK (`sdk/`) and the first-party extensions (`extensions/`) are MIT;
-they are separate WebAssembly components and do not link the forge.
+The forge (`crates/*`) is AGPL-3.0-or-later (`LICENSE`): it links [cuengine](https://crates.io/crates/cuengine), which
+is AGPL-licensed, to evaluate CUE. The extension SDK (`sdk/`) and the first-party extensions (`extensions/`) are MIT
+(`sdk/LICENSE`, `extensions/LICENSE`); they are separate WebAssembly components and do not link the forge.
 
 ## Style
 
