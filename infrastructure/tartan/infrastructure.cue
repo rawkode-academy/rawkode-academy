@@ -155,8 +155,13 @@ infrastructure: {
 		// made through the forge.
 		oauth_keys: infisical_secret.#Resource & {
 			configuration: _tartanSecret & {
-				name:             "TARTAN_OAUTH_KEYS"
-				value_wo:         schema.#WriteOnly & schema.#ExecSecret & {command: "bun", args: ["oauth-keygen.ts"]}
+				name: "TARTAN_OAUTH_KEYS"
+				// cuenv runs the resolver from where it was started, outside the
+				// dev shell, so enter both.
+				value_wo: schema.#WriteOnly & schema.#ExecSecret & {
+					command: "sh"
+					args:    ["-c", "cd \"$(git rev-parse --show-toplevel)/infrastructure/tartan\" && cuenv exec -- bun oauth-keygen.ts"]
+				}
 				value_wo_version: 1
 			}
 		}
