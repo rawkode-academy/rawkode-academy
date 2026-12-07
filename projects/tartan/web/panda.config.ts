@@ -560,6 +560,14 @@ export default defineConfig({
 			_dark: { colorScheme: "dark" },
 		},
 		"::selection": { bg: "accent.subtle" },
+		// The theme setting decides light or dark, also inside Pierre's trees and diffs, whose
+		// shadow roots otherwise follow the system's preference.
+		"html[data-theme=dark], [data-theme=dark] file-tree-container, [data-theme=dark] diffs-container": {
+			colorScheme: "dark",
+		},
+		"html[data-theme=light], [data-theme=light] file-tree-container, [data-theme=light] diffs-container": {
+			colorScheme: "light",
+		},
 		"code, kbd, pre, samp": { fontFamily: "mono", fontFeatureSettings: "normal" },
 		// Numbers that line up: times, counts and anything marked numeric.
 		"time, [data-numeric], td": { fontVariantNumeric: "tabular-nums" },

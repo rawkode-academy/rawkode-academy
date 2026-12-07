@@ -14,6 +14,8 @@
  */
 
 import { isAccountId } from "./account-id.ts";
+import type { Blob, CommitDetail, CommitPage, RefPage, Refs, Resolved, TreeListing } from "./code.ts";
+import { encodePath } from "./code.ts";
 import type { ActionBody, Contributions, RenderBody } from "./contributions.ts";
 import type { ActionResult, UiDocument } from "./tartan-ui.ts";
 import type {
@@ -221,7 +223,60 @@ export const createClient = (options: ClientOptions) => {
 			need,
 		);
 
+	const codePath = (org: string, repo: string, rest: string) => `${repoPath(org, repo)}/code/${rest}`;
+	const query = (params: Record<string, string | number | undefined>) => {
+		const search = new URLSearchParams();
+		for (const [key, value] of Object.entries(params)) {
+			if (value !== undefined && value !== "") search.set(key, String(value));
+		}
+		const text = search.toString();
+		return text ? `?${text}` : "";
+	};
+
+	/** The repository's code: files, history and diffs from the Git host. */
+	const code = {
+		/** The default branch, or `head: null` for an empty repository. */
+		refs: (org: string, repo: string, signal?: AbortSignal) =>
+			request<Refs>("GET", codePath(org, repo, "refs"), undefined, signal),
+		/** One page of branch or tag names, filtered by `q`. */
+		listRefs: (
+			org: string,
+			repo: string,
+			kind: "branches" | "tags",
+			options: { q?: string; after?: string; n?: number } = {},
+			signal?: AbortSignal,
+		) => request<RefPage>("GET", codePath(org, repo, `refs/${kind}${query(options)}`), undefined, signal),
+		/** Where `<ref>/<path>` points: the longest branch or tag, else a commit id. */
+		resolve: (org: string, repo: string, rest: string, signal?: AbortSignal) =>
+			request<Resolved>("GET", codePath(org, repo, `resolve/${encodePath(rest)}`), undefined, signal),
+		/** A directory at a commit. */
+		tree: (org: string, repo: string, sha: string, path: string, signal?: AbortSignal) =>
+			request<TreeListing>(
+				"GET",
+				codePath(org, repo, `tree/${[encodeURIComponent(sha), encodePath(path)].filter(Boolean).join("/")}`),
+				undefined,
+				signal,
+			),
+		/** A file at a commit. */
+		blob: (org: string, repo: string, sha: string, path: string, signal?: AbortSignal) =>
+			request<Blob>("GET", codePath(org, repo, `blob/${encodeURIComponent(sha)}/${encodePath(path)}`), undefined, signal),
+		/** The URL of a file's raw bytes. */
+		rawUrl: (org: string, repo: string, sha: string, path: string) =>
+			`${baseUrl}${codePath(org, repo, `blob/${encodeURIComponent(sha)}/${encodePath(path)}`)}?raw`,
+		/** A page of history from `ref`, limited to `path` when given. */
+		commits: (
+			org: string,
+			repo: string,
+			options: { ref: string; path?: string; skip?: number; n?: number },
+			signal?: AbortSignal,
+		) => request<CommitPage>("GET", codePath(org, repo, `commits${query(options)}`), undefined, signal),
+		/** A commit with its patch against its first parent. */
+		commit: (org: string, repo: string, rev: string, signal?: AbortSignal) =>
+			request<CommitDetail>("GET", codePath(org, repo, `commit/${encodeURIComponent(rev)}`), undefined, signal),
+	};
+
 	return {
+		code,
 		/** Who the caller is; anonymous callers get `{anonymous: true}`, not a 401. */
 		me: (signal?: AbortSignal) => request<Me>("GET", "/-/api/me", undefined, signal),
 		/**

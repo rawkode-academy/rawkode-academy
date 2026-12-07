@@ -35,7 +35,13 @@ export type IconName =
 	| "lock"
 	| "logout"
 	| "signature"
-	| "download";
+	| "download"
+	| "code"
+	| "file"
+	| "folder"
+	| "history"
+	| "branch"
+	| "change";
 
 const props = defineProps<{ name: IconName; size?: number; label?: string }>();
 
@@ -93,6 +99,12 @@ const paths: Record<IconName, string[]> = {
 	logout: ["M15 4h4v16h-4", "M10 8l-4 4 4 4", "M6 12h10"],
 	signature: ["M4 17c3-6 5-9 6-7s-2 7 0 7 3-5 5-5 1 4 3 4 2-1 2-1", "M4 21h16"],
 	download: ["M12 4v11", "M7 10l5 5 5-5", "M5 20h14"],
+	code: ["M8 7l-5 5 5 5", "M16 7l5 5-5 5", "M13.5 4l-3 16"],
+	file: ["M6 3h8l4 4v14H6z", "M14 3v4h4"],
+	folder: ["M3 6.5A1.5 1.5 0 0 1 4.5 5H9l2 2.5h8.5A1.5 1.5 0 0 1 21 9v9.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5z"],
+	history: ["M3.5 12a8.5 8.5 0 1 0 2.5-6", "M3 4v4h4", "M12 8v4.5l3 2"],
+	branch: ["M7 4v12", "M7 16a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z", "M17 4a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z", "M17 9c0 5-10 4-10 7"],
+	change: ["M12 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6z", "M12 15a3 3 0 1 0 0 6 3 3 0 0 0 0-6z", "M12 9v6"],
 };
 
 const filled = (name: IconName) => name === "grip";

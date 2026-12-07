@@ -15,6 +15,7 @@ import { loadAccount } from "./lib/client.ts";
 import { returnToFor } from "./lib/signin.ts";
 
 const ExtensionPage = () => import("./views/ExtensionPage.vue");
+const CodeView = () => import("./views/CodeView.vue");
 
 /**
  * Repository pages beyond the overview come from extensions: one generic mount takes every
@@ -43,6 +44,16 @@ export const routes: RouteRecordRaw[] = [
 				path: "commit/:sha([0-9a-f]{40,64})/signature",
 				name: "commit-signature",
 				component: () => import("./views/CommitSignatureView.vue"),
+			},
+			// The code spine: files at a ref, the history, and one change with its diff.
+			{ path: "-/tree/:rest(.*)*", name: "code-tree", component: CodeView },
+			{ path: "-/blob/:rest(.*)*", name: "code-blob", component: CodeView },
+			{ path: "-/changes", name: "changes", component: () => import("./views/ChangesView.vue") },
+			{
+				path: "-/change/:sha([0-9a-f]{7,64})",
+				name: "change",
+				component: () => import("./views/ChangeView.vue"),
+				props: true,
 			},
 			// Every extension page, generically: the extension's id, then its page's route.
 			{ path: "-/x/:ext/:rest(.*)*", name: "extension", component: ExtensionPage },

@@ -1,0 +1,298 @@
+/**
+ * The sandbox's sample code: a small repository with a few commits (two written by Jujutsu,
+ * with change ids, and one plain Git commit), two branches and a tag, served the way the
+ * gateway serves `…/code/…` from the Git host's browsing API.
+ */
+
+import { createTwoFilesPatch } from "diff";
+import type { Blob, Commit, CommitDetail, CommitPage, RefHead, Resolved, TreeEntry, TreeListing } from "../code.ts";
+
+type Files = Record<string, string>;
+
+interface SampleCommit {
+	commit: Commit;
+	files: Files;
+}
+
+const sha = (seed: string): string => {
+	let h1 = 0x811c9dc5;
+	let out = "";
+	for (let round = 0; out.length < 40; round++) {
+		for (const char of `${seed}:${round}`) {
+			h1 ^= char.charCodeAt(0);
+			h1 = Math.imul(h1, 0x01000193) >>> 0;
+		}
+		out += h1.toString(16).padStart(8, "0");
+	}
+	return out.slice(0, 40);
+};
+
+const README_1 = `# api
+
+The sample service the sandbox browses.
+
+\`\`\`sh
+cargo run
+\`\`\`
+`;
+
+const README_2 = `${README_1}
+## Layout
+
+- \`src/main.rs\` starts the server.
+- \`src/lib.rs\` holds the routes.
+- \`docs/\` explains how to run it.
+`;
+
+const MAIN_1 = `fn main() {
+    println!("listening on 127.0.0.1:8080");
+}
+`;
+
+const MAIN_2 = `use api::routes;
+
+fn main() {
+    let addr = "127.0.0.1:8080";
+    println!("listening on {addr}");
+    for route in routes() {
+        println!("  {route}");
+    }
+}
+`;
+
+const LIB_2 = `/// The routes the service answers.
+pub fn routes() -> Vec<&'static str> {
+    vec!["GET /health", "GET /orgs", "POST /orgs"]
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn lists_routes() {
+        assert_eq!(super::routes().len(), 3);
+    }
+}
+`;
+
+const CARGO = `[package]
+name = "api"
+version = "0.1.0"
+edition = "2024"
+`;
+
+const GUIDE = `# Running the service
+
+Start it with \`cargo run\`, then ask it for its health:
+
+\`\`\`sh
+curl http://127.0.0.1:8080/health
+\`\`\`
+`;
+
+/** A time `days` (and an hour) before the sandbox started, so the history reads as recent. */
+const at = (days: number) => new Date(Date.now() - 3_600_000 - days * 86_400_000).toISOString();
+
+const person = { author: "Alice", author_email: "alice@devnet.test", committer: "Alice" };
+
+const make = (
+	seed: string,
+	parent: string | null,
+	days: number,
+	subject: string,
+	body: string,
+	change: string | null,
+	files: Files,
+): SampleCommit => ({
+	commit: {
+		sha: sha(seed),
+		parents: parent ? [parent] : [],
+		...person,
+		author_date: at(days),
+		commit_date: at(days),
+		subject,
+		body,
+		trailers: [],
+		change_id: change,
+	},
+	files,
+});
+
+const first = make("first", null, 3, "Start the service", "", "zxqkwvmlnrtpsoyuzxqkwvmlnrtpsoyu", {
+	"Cargo.toml": CARGO,
+	"README.md": README_1,
+	"src/main.rs": MAIN_1,
+});
+const second = make(
+	"second",
+	first.commit.sha,
+	2,
+	"List the routes at start-up",
+	"The routes move to src/lib.rs, so tests can reach them.",
+	"kmnwpxrsvtlyzoqukmnwpxrsvtlyzoqu",
+	{ ...first.files, "src/main.rs": MAIN_2, "src/lib.rs": LIB_2 },
+);
+const third = make("third", second.commit.sha, 0, "Document the layout", "", null, {
+	...second.files,
+	"README.md": README_2,
+	"docs/guide.md": GUIDE,
+});
+
+/** Newest first. */
+const COMMITS: SampleCommit[] = [third, second, first];
+const BRANCHES: RefHead[] = [
+	{ name: "feature/routes", sha: second.commit.sha },
+	{ name: "main", sha: third.commit.sha },
+];
+const TAGS: RefHead[] = [{ name: "v0.1.0", sha: first.commit.sha }];
+
+export class CodeMissing extends Error {}
+
+const bySha = (rev: string): SampleCommit => {
+	const named = [...BRANCHES, ...TAGS].find((r) => r.name === rev);
+	const full = named?.sha ?? rev;
+	const found = COMMITS.find((c) => c.commit.sha === full || (rev.length >= 7 && c.commit.sha.startsWith(rev)));
+	if (!found) throw new CodeMissing(`unknown revision ${rev}`);
+	return found;
+};
+
+/** The commits reachable from `tip`, newest first. */
+const history = (tip: SampleCommit): SampleCommit[] => {
+	const out: SampleCommit[] = [];
+	let current: SampleCommit | undefined = tip;
+	while (current) {
+		out.push(current);
+		const parent: string | undefined = current.commit.parents[0];
+		current = parent ? COMMITS.find((c) => c.commit.sha === parent) : undefined;
+	}
+	return out;
+};
+
+const listDir = (files: Files, dir: string): TreeEntry[] | null => {
+	const prefix = dir ? `${dir}/` : "";
+	const dirs = new Set<string>();
+	const blobs: TreeEntry[] = [];
+	let found = dir === "";
+	for (const [path, contents] of Object.entries(files)) {
+		if (!path.startsWith(prefix)) continue;
+		found = true;
+		const rest = path.slice(prefix.length);
+		const slash = rest.indexOf("/");
+		if (slash >= 0) dirs.add(rest.slice(0, slash));
+		else blobs.push({ name: rest, type: "blob", mode: "100644", size: contents.length, sha: sha(`${path}:${contents}`) });
+	}
+	if (!found) return null;
+	const trees: TreeEntry[] = [...dirs].sort().map((name) => ({ name, type: "tree", mode: "040000", size: -1, sha: sha(`${prefix}${name}`) }));
+	return [...trees, ...blobs.sort((a, b) => (a.name < b.name ? -1 : 1))];
+};
+
+const touches = (c: SampleCommit, path: string): boolean => {
+	const parent = c.commit.parents[0] ? bySha(c.commit.parents[0]).files : {};
+	const keys = new Set([...Object.keys(c.files), ...Object.keys(parent)]);
+	return [...keys].some((key) => (key === path || key.startsWith(`${path}/`)) && c.files[key] !== parent[key]);
+};
+
+const patchOf = (c: SampleCommit): CommitDetail => {
+	const parent = c.commit.parents[0] ? bySha(c.commit.parents[0]).files : {};
+	const paths = [...new Set([...Object.keys(parent), ...Object.keys(c.files)])].sort();
+	let patch = "";
+	const stats: CommitDetail["stats"] = [];
+	for (const path of paths) {
+		const before = parent[path];
+		const after = c.files[path];
+		if (before === after) continue;
+		const body = createTwoFilesPatch(
+			before === undefined ? "/dev/null" : `a/${path}`,
+			after === undefined ? "/dev/null" : `b/${path}`,
+			before ?? "",
+			after ?? "",
+			"",
+			"",
+		).split("\n").slice(1).join("\n");
+		let header = `diff --git a/${path} b/${path}\n`;
+		if (before === undefined) header += "new file mode 100644\n";
+		if (after === undefined) header += "deleted file mode 100644\n";
+		patch += header + body.replace(/\t$/gm, "");
+		const lines = body.split("\n");
+		stats.push({
+			path,
+			additions: lines.filter((l) => l.startsWith("+") && !l.startsWith("+++")).length,
+			deletions: lines.filter((l) => l.startsWith("-") && !l.startsWith("---")).length,
+		});
+	}
+	return { commit: c.commit, stats, patch };
+};
+
+/**
+ * Answers `…/code/<rest>?<query>` for the sample repository, or throws [`CodeMissing`] for
+ * what the Git host would answer 404.
+ */
+export const answerCode = (rest: string[], query: URLSearchParams): unknown => {
+	const [kind, ...tail] = rest;
+	switch (kind) {
+		case "refs": {
+			if (tail.length === 0) return { head: { name: "main", sha: third.commit.sha } };
+			const list = tail[0] === "branches" ? BRANCHES : tail[0] === "tags" ? TAGS : null;
+			if (!list) throw new CodeMissing(`refs/${tail[0]}`);
+			const q = (query.get("q") ?? "").toLowerCase();
+			return { refs: list.filter((r) => r.name.toLowerCase().includes(q)), more: false };
+		}
+		case "resolve": {
+			if (tail.length === 0) return { ref: "main", sha: third.commit.sha, path: "", kind: "branch" } satisfies Resolved;
+			for (let i = tail.length; i >= 1; i--) {
+				const name = tail.slice(0, i).join("/");
+				const branch = BRANCHES.find((r) => r.name === name);
+				const tag = TAGS.find((r) => r.name === name);
+				const found = branch ?? tag;
+				if (found) {
+					return { ref: name, sha: found.sha, path: tail.slice(i).join("/"), kind: branch ? "branch" : "tag" } satisfies Resolved;
+				}
+			}
+			const commit = bySha(tail[0] ?? "");
+			return { ref: tail[0] ?? "", sha: commit.commit.sha, path: tail.slice(1).join("/"), kind: "commit" } satisfies Resolved;
+		}
+		case "tree": {
+			const c = bySha(tail[0] ?? "");
+			const path = tail.slice(1).join("/");
+			const entries = listDir(c.files, path);
+			if (!entries) throw new CodeMissing(`tree ${path}`);
+			const readme = entries.find((e) => e.type === "blob" && /^readme(\.md|\.markdown|\.txt)?$/i.test(e.name));
+			const latest = history(c).find((h) => path === "" || touches(h, path));
+			return {
+				ref: tail[0] ?? "",
+				sha: c.commit.sha,
+				path,
+				entries,
+				commit: latest?.commit,
+				readme: readme ? { name: readme.name, contents: c.files[path ? `${path}/${readme.name}` : readme.name] ?? "" } : undefined,
+			} satisfies TreeListing;
+		}
+		case "blob": {
+			const c = bySha(tail[0] ?? "");
+			const path = tail.slice(1).join("/");
+			const contents = c.files[path];
+			if (contents === undefined) throw new CodeMissing(`blob ${path}`);
+			if (query.has("raw")) return contents;
+			return { ref: tail[0] ?? "", sha: c.commit.sha, path, name: path.split("/").at(-1) ?? path, size: contents.length, contents } satisfies Blob;
+		}
+		case "commits": {
+			const tip = bySha(query.get("ref") || "main");
+			const path = query.get("path") ?? "";
+			const skip = Number(query.get("skip") ?? 0);
+			const n = Math.min(Number(query.get("n") ?? 35), 200);
+			const all = history(tip).filter((c) => !path || touches(c, path));
+			return {
+				ref: query.get("ref") ?? "main",
+				sha: tip.commit.sha,
+				commits: all.slice(skip, skip + n).map((c) => c.commit),
+				more: all.length > skip + n,
+			} satisfies CommitPage;
+		}
+		case "commit":
+			return patchOf(bySha(tail[0] ?? ""));
+		default:
+			throw new CodeMissing(`code/${rest.join("/")}`);
+	}
+};
+
+/** The sample commits' ids, newest first, for tests. */
+export const SAMPLE_COMMITS = COMMITS.map((c) => c.commit);

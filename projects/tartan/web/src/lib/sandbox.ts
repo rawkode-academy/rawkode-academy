@@ -8,6 +8,7 @@
  * call needing a right the caller lacks gets 403. People are DIDs shown by handle.
  */
 
+import { answerCode, CodeMissing } from "./sandbox/code.ts";
 import {
 	ExtensionFailure,
 	type InstallSpec,
@@ -325,6 +326,20 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 		checkSlug(repo);
 		const repoEntry = orgEntry.repos.get(repo);
 		if (!repoEntry) throw new Refusal(404, `repository ${org}/${repo} not found`);
+		if (extSeg === "code") {
+			try {
+				const answer = answerCode(parts.slice(5), url.searchParams);
+				return typeof answer === "string"
+					? new Response(answer, { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } })
+					: json(200, answer);
+			} catch (error) {
+				// The Git host's errors are plain text.
+				if (error instanceof CodeMissing) {
+					return new Response(error.message, { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
+				}
+				throw error;
+			}
+		}
 		if (extSeg === "signatures") return json(200, repoEntry.branches);
 		if (extSeg === "config" && extension === "status") return json(200, repoEntry.config);
 		if (extSeg === "commits" && extension !== undefined && call === "signature") {

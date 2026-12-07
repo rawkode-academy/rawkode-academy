@@ -1,0 +1,205 @@
+/**
+ * A repository's code as the gateway serves it at `/-/api/orgs/{org}/repos/{repo}/code/…`: the
+ * Git host's browsing API (walgit `web/API.md`), read as the caller, with each commit's
+ * Jujutsu change id where the commit records one.
+ *
+ * Page addresses follow the Git host's rule: `<ref>/<path>` has no delimiter, so the forge
+ * resolves it (`resolve`) and every later read names the commit it resolved to.
+ */
+
+/** A branch or tag and the commit it points at. */
+export interface RefHead {
+	name: string;
+	sha: string;
+}
+
+/** `GET …/code/refs`: the default branch, or null while the repository is empty. */
+export interface Refs {
+	head: RefHead | null;
+}
+
+/** `GET …/code/refs/{branches,tags}`: one page of names, sorted. */
+export interface RefPage {
+	refs: RefHead[];
+	more: boolean;
+}
+
+/** `GET …/code/resolve/{rest}`: where a page address points. */
+export interface Resolved {
+	ref: string;
+	sha: string;
+	path: string;
+	kind: "branch" | "tag" | "commit";
+}
+
+/** A commit, with its Jujutsu change id when it records one. */
+export interface Commit {
+	sha: string;
+	parents: string[];
+	author: string;
+	author_email: string;
+	author_date: string;
+	committer: string;
+	commit_date: string;
+	subject: string;
+	body: string;
+	trailers: { key: string; value: string }[];
+	change_id?: string | null;
+}
+
+export interface TreeEntry {
+	name: string;
+	type: "tree" | "blob" | "commit";
+	mode: string;
+	size: number;
+	sha: string;
+}
+
+/** `GET …/code/tree/{sha}/{path}`: one directory. */
+export interface TreeListing {
+	ref: string;
+	sha: string;
+	path: string;
+	entries: TreeEntry[];
+	commit?: Commit;
+	readme?: { name: string; contents: string };
+}
+
+/** `GET …/code/blob/{sha}/{path}`: one file; exactly one of contents, binary or too_large. */
+export interface Blob {
+	ref: string;
+	sha: string;
+	path: string;
+	name: string;
+	size: number;
+	contents?: string;
+	binary?: boolean;
+	too_large?: boolean;
+}
+
+/** `GET …/code/commits`: one page of history, newest first. */
+export interface CommitPage {
+	ref: string;
+	sha: string;
+	commits: Commit[];
+	more: boolean;
+}
+
+/** `GET …/code/commit/{rev}`: a commit, its numstat and its patch against its first parent. */
+export interface CommitDetail {
+	commit: Commit;
+	stats: { path: string; additions: number; deletions: number }[];
+	patch: string;
+}
+
+/** Encodes a slash-separated path segment by segment. */
+export const encodePath = (path: string): string =>
+	path.split("/").filter((s) => s.length > 0).map(encodeURIComponent).join("/");
+
+/** Whether `text` is a full commit id. */
+export const isFullSha = (text: string): boolean => /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(text);
+
+/** A commit's short id. */
+export const shortSha = (sha: string): string => sha.slice(0, 8);
+
+/**
+ * A change id's shortest display: Jujutsu shows the first 8 of its reverse-hex letters, and
+ * so does the forge.
+ */
+export const shortChange = (id: string): string => id.slice(0, 8);
+
+/** The parent directory of a path (`""` for a top-level entry). */
+export const parentOf = (path: string): string => {
+	const at = path.lastIndexOf("/");
+	return at < 0 ? "" : path.slice(0, at);
+};
+
+/** A path's last segment. */
+export const baseName = (path: string): string => path.slice(path.lastIndexOf("/") + 1);
+
+/** The breadcrumb of a path: each ancestor directory, then the path itself. */
+export const crumbs = (path: string): { name: string; path: string }[] => {
+	const parts = path.split("/").filter((s) => s.length > 0);
+	return parts.map((name, i) => ({ name, path: parts.slice(0, i + 1).join("/") }));
+};
+
+/** A file's size, for people. */
+export const formatBytes = (size: number): string => {
+	if (size < 1024) return `${size} B`;
+	if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+	return `${(size / 1024 / 1024).toFixed(1)} MB`;
+};
+
+/** A commit's message as written: subject, then body. */
+export const messageOf = (commit: Commit): string => (commit.body ? `${commit.subject}\n\n${commit.body}` : commit.subject);
+
+/** Groups commits by the local day they were committed, newest first, keeping their order. */
+export const byDay = (commits: Commit[]): { day: string; commits: Commit[] }[] => {
+	const groups: { day: string; commits: Commit[] }[] = [];
+	for (const commit of commits) {
+		const date = new Date(commit.commit_date);
+		const day = Number.isNaN(date.getTime())
+			? "Unknown date"
+			: date.toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" });
+		const last = groups.at(-1);
+		if (last?.day === day) last.commits.push(commit);
+		else groups.push({ day, commits: [commit] });
+	}
+	return groups;
+};
+
+/** The tree paths of a directory's entries, as Pierre's file tree takes them: directories end in `/`. */
+export const treePaths = (dir: string, entries: TreeEntry[]): string[] =>
+	entries.map((entry) => {
+		const path = dir ? `${dir}/${entry.name}` : entry.name;
+		return entry.type === "tree" ? `${path}/` : path;
+	});
+
+/** A changed file's status, as the file tree shows it. */
+export type ChangeStatus = "added" | "deleted" | "modified" | "renamed";
+
+/** What kind of change a parsed diff is, for the file tree's status column. */
+export const statusOf = (type: string): ChangeStatus => {
+	switch (type) {
+		case "new":
+			return "added";
+		case "deleted":
+			return "deleted";
+		case "rename-pure":
+		case "rename-changed":
+			return "renamed";
+		default:
+			return "modified";
+	}
+};
+
+/** An extension's note on a line of a diff. */
+export interface DiffNote {
+	path: string;
+	line: number;
+	text: string;
+	tone?: string;
+}
+
+/** The notes on one file, as Pierre's diff annotations on its new side. */
+export const annotationsFor = (path: string, notes: readonly DiffNote[]) =>
+	notes
+		.filter((note) => note.path === path)
+		.map((note) => ({ side: "additions" as const, lineNumber: note.line, metadata: note }));
+
+/** Every directory above the given paths, as the file tree names them (`src/`, `src/lib/`). */
+export const ancestorDirs = (paths: readonly string[]): string[] => {
+	const dirs = new Set<string>();
+	for (const path of paths) {
+		const parts = path.split("/").filter(Boolean);
+		for (let i = 1; i < parts.length; i++) dirs.add(`${parts.slice(0, i).join("/")}/`);
+	}
+	return [...dirs].sort();
+};
+
+/** Totals of a commit's numstat; binary files count as changed but add no lines. */
+export const totals = (stats: CommitDetail["stats"]) => ({
+	files: stats.length,
+	additions: stats.reduce((sum, s) => sum + Math.max(0, s.additions), 0),
+	deletions: stats.reduce((sum, s) => sum + Math.max(0, s.deletions), 0),
+});

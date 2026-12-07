@@ -118,6 +118,20 @@ const styles = {
 					<Icon name="repo" :size="15" /> Overview
 				</RouterLink>
 				<RouterLink
+					:to="{ name: 'code-tree', params: { org: props.org, repo: props.repo, rest: [] } }"
+					:class="tabStyles.tab"
+					:aria-current="route.name === 'code-tree' || route.name === 'code-blob' ? 'page' : undefined"
+				>
+					<Icon name="code" :size="15" /> Code
+				</RouterLink>
+				<RouterLink
+					:to="{ name: 'changes', params: { org: props.org, repo: props.repo } }"
+					:class="tabStyles.tab"
+					:aria-current="route.name === 'changes' || route.name === 'change' ? 'page' : undefined"
+				>
+					<Icon name="history" :size="15" /> Changes
+				</RouterLink>
+				<RouterLink
 					v-for="tab in tabs"
 					:key="`${tab.extension}/${tab.id}`"
 					:to="tabPath(tab)"
