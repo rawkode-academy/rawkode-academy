@@ -590,22 +590,14 @@ async fn participants_on_a_private_forge(forge: &Forge) {
     );
     assert_eq!(get(&joining, As::Cookie(&erin), "/-/api/tree").await, 403);
 
-    // Her tokens only read: a write scope is refused, and a read token holds no participate.
-    let (status, refusal, _) = call(
-        &joining,
-        As::Cookie(&carol),
-        reqwest::Method::POST,
-        "/-/api/tokens",
-        Some(json!({"name": "ci", "scopes": ["read", "write"], "expires_in_days": 1})),
-    )
-    .await;
-    assert_eq!(status, 403, "{refusal}");
+    // Her tokens only read: whatever scopes she asks for, a token acts with read and nothing more,
+    // so participation stays with her own sessions.
     let (status, made, _) = call(
         &joining,
         As::Cookie(&carol),
         reqwest::Method::POST,
         "/-/api/tokens",
-        Some(json!({"name": "reader", "scopes": ["read"], "expires_in_days": 1})),
+        Some(json!({"name": "ci", "scopes": ["read", "write"], "expires_in_days": 1})),
     )
     .await;
     assert_eq!(status, 201, "{made}");
