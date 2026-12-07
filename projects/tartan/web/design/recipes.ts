@@ -155,6 +155,16 @@ export const dialog = defineSlotRecipe({
 					"&[data-state=closed]": { animation: "fadeOut" },
 				},
 			},
+			// Near the top, where the eye already is: the command palette.
+			top: {
+				positioner: { alignItems: "flex-start", justifyContent: "center", p: { base: "2", sm: "4" }, pt: { base: "2", sm: "12vh" } },
+				content: {
+					w: "full",
+					borderRadius: "xl",
+					"&[data-state=open]": { animation: "dialogIn" },
+					"&[data-state=closed]": { animation: "fadeOut" },
+				},
+			},
 			right: {
 				positioner: { justifyContent: "flex-end" },
 				content: {

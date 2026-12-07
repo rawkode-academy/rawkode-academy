@@ -875,7 +875,7 @@ Tartan demo is running, with every person from tartan-devnet (nothing leaves thi
   Signatures      main is signed by @alice.test; release/1.0 has a commit signed by @bob.test,
                   whom the signing rule does not allow
   Gateway API     $gateway/-/api   (Authorization: Bearer <a token from Settings, Access tokens>)
-  Clone           git clone http://127.0.0.1:9200/acme/api.git
+  Clone           git clone $web/acme/api.git
   Push            git -c "http.extraHeader=Authorization: Bearer $git_token" push origin main
   Sign as alice   XDG_CONFIG_HOME=$state/people/alice/config XDG_STATE_HOME=$state/people/alice/state \\
                   XDG_CACHE_HOME=$state/people/alice/cache TT_CREDENTIAL_STORE=file \\
@@ -918,7 +918,7 @@ EOF
                   (signing also needs the server to grant the granular scope
                   repo:academy.rawkode.tartan.signature?action=create)
   Gateway API     $gateway/-/api   (Authorization: Bearer <a token from Settings, Access tokens>)
-  Clone           git clone http://127.0.0.1:9200/acme/api.git
+  Clone           git clone $web/acme/api.git
   Logs            $state/logs
 
 Press Ctrl-C to stop everything.

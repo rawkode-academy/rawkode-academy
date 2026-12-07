@@ -40,6 +40,8 @@ pub enum Resource {
     Node,
     /// `-/extensions`: a repository's installations.
     Extensions,
+    /// `-/contributions`: the UI its installations contribute.
+    Contributions,
     /// `-/extensions/<extension>/<call>/<name>`: a tool, render or action call.
     ExtensionCall {
         /// The installation's extension id.
@@ -137,6 +139,7 @@ fn parse_resource(raw: &[&str]) -> Option<Resource> {
     let parts: Vec<&str> = decoded.iter().map(String::as_str).collect();
     Some(match parts.as_slice() {
         ["extensions"] => Resource::Extensions,
+        ["contributions"] => Resource::Contributions,
         [
             "extensions",
             extension,
@@ -249,18 +252,30 @@ async fn dispatch(
     let Some(target) = parse(uri.path(), uri.query()) else {
         return ApiError::NotFound(uri.path().to_owned()).into_response();
     };
-    let result = handle(&state, &caller, &method, &headers, target, query, body).await;
+    let result = handle(
+        &state,
+        &caller,
+        &method,
+        &headers,
+        uri.query(),
+        target,
+        query,
+        body,
+    )
+    .await;
     match result {
         Ok(response) => response,
         Err(error) => error.into_response(),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle(
     state: &GatewayState,
     caller: &RequestPrincipal,
     method: &Method,
     headers: &axum::http::HeaderMap,
+    raw_query: Option<&str>,
     target: TreeTarget,
     query: TreeQuery,
     body: Bytes,
@@ -301,6 +316,12 @@ async fn handle(
         (Resource::Extensions, true) => crate::extension_routes::list_on_repo(state, &repo)
             .await
             .map(IntoResponse::into_response),
+        (Resource::Contributions, true) => {
+            let principal = caller.0.as_ref().ok_or(ApiError::Unauthorized)?;
+            crate::extension_routes::contributions_on_repo(state, principal, &repo)
+                .await
+                .map(IntoResponse::into_response)
+        }
         (Resource::ExtensionCall { .. }, true) => Err(method_not_allowed()),
         (
             Resource::ExtensionCall {
@@ -547,6 +568,12 @@ mod tests {
             parse("/-/api/tree/notes/-/commits/abc/signature/recheck", None).expect("parses");
         assert_eq!(recheck.resource, Resource::Recheck("abc".to_owned()));
         assert_eq!(
+            parse("/-/api/tree/a/b/-/contributions", None)
+                .expect("parses")
+                .resource,
+            Resource::Contributions
+        );
+        assert_eq!(
             parse("/-/api/tree/a/-/config/status", None)
                 .expect("parses")
                 .resource,
@@ -563,6 +590,19 @@ mod tests {
                 .expect("parses")
                 .resource,
             Resource::Code("tree/main/src/lib.rs".to_owned())
+        );
+        assert_eq!(
+            parse("/-/api/tree/a/-/code/blob/main/a%20b.md", None)
+                .expect("parses")
+                .resource,
+            Resource::Code("blob/main/a b.md".to_owned()),
+            "decoded, as the browsing reader encodes each segment again"
+        );
+        assert_eq!(
+            parse("/-/api/tree/a/-/code", None)
+                .expect("parses")
+                .resource,
+            Resource::Code(String::new())
         );
         assert_eq!(parse("/-/api/tree/a/-/extensions/x/delete/y", None), None);
         assert_eq!(parse("/-/api/tree/a/-/signatures/more", None), None);

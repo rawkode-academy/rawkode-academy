@@ -78,7 +78,7 @@ pub use crate::services::{
     install_services,
 };
 pub use crate::slug::{NodePath, NodePathError, PATH_MAX, Slug, SlugError};
-pub use crate::ui_check::check_person_nodes;
+pub use crate::ui_check::{check_action_result, check_document, check_person_nodes, safe_link};
 pub use crate::walgit::{RefEvent, WalgitClient, verify_signature};
 
 use rivetkit::Registry;

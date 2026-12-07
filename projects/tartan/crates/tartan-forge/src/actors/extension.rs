@@ -1508,7 +1508,7 @@ mod tests {
             version: "1.0.0".into(),
             digest: "d".into(),
             config: "{}".into(),
-            org_id: "org".into(),
+            parent_id: "org".into(),
             repo_id: "repo".into(),
             path: "acme/web".into(),
         }

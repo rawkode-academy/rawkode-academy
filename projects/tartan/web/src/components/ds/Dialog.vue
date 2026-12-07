@@ -17,7 +17,7 @@ const props = withDefaults(
 		title: string;
 		description?: string;
 		size?: "sm" | "md" | "lg" | "xl";
-		placement?: "center" | "right";
+		placement?: "center" | "right" | "top";
 		/** Keep it open on a click outside: for a form with unsaved input. */
 		persistent?: boolean;
 		hideTitle?: boolean;

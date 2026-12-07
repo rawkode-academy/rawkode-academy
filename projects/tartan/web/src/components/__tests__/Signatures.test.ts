@@ -94,7 +94,7 @@ test("an owner may check an unverifiable result again", async () => {
 	const again = wrapper.findAll("button").find((b) => b.text().includes("Check again"))!;
 	await again.trigger("click");
 	await settle();
-	expect(calls).toContain(`POST /-/api/orgs/acme/repos/api/commits/${MAIN}/signature/recheck`);
+	expect(calls).toContain(`POST /-/api/tree/acme/api/-/commits/${MAIN}/signature/recheck`);
 	expect(wrapper.text()).toContain("Checking signatures…");
 });
 

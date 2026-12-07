@@ -1,7 +1,7 @@
 /**
  * A typed client for the Tartan gateway's HTTP API, the sign-in routes the page itself calls,
  * and the extensions installed on repositories: the UI they contribute, and their renders,
- * actions and tools at `POST /-/api/orgs/{org}/repos/{repo}/extensions/{extension}/{call}/{name}`.
+ * actions and tools at `POST /-/api/tree/{group}/{repo}/-/extensions/{extension}/{call}/{name}`.
  * The client names no extension: what to call comes from the contributions listing.
  *
  * Requests carry the browser's session cookie (`credentials: "same-origin"`) and never an

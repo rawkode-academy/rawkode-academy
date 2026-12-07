@@ -4,15 +4,15 @@
 //! only from the configuration committed in repositories; there is no publish or install route.
 
 use axum::Json;
-use axum::extract::{Extension, Path, State};
-use axum::routing::{get, post};
+use axum::extract::State;
+use axum::routing::get;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tartan_extensions::contributions::{Right, SlotKind, SlotScope};
 use tartan_extensions::{Contributes, SLOT_CATALOGUE};
 use tartan_forge::{
     Act, Badges, CallReply, CallTool, InstallationInfo, InstallationQuery, ListInstallations,
-    ListPackages, PackageInfo, PackageQuery, Render, RepoInfo, ViewContext, ViewEntity,
+    ListPackages, NodeInfo, PackageInfo, PackageQuery, Render, ViewContext, ViewEntity,
     extension_handle, forge_handle, repo_handle,
 };
 
@@ -20,20 +20,10 @@ use crate::ApiError;
 use crate::access::Principal;
 use crate::gateway::GatewayState;
 
-/// The extension routes, relative to `/-/api`. A repository's installations are tree resources
-/// (`/-/api/tree/<repo path>/-/extensions/…`, see `tree_routes`).
+/// The extension routes, relative to `/-/api`. A repository's installations, contributions and
+/// calls are tree resources (`/-/api/tree/<repo path>/-/…`, see `tree_routes`).
 pub(crate) fn routes() -> axum::Router<GatewayState> {
-    axum::Router::new()
-        .route("/packages", get(list_packages))
-        .route("/orgs/{org}/repos/{repo}/extensions", get(list_on_repo))
-        .route(
-            "/orgs/{org}/repos/{repo}/contributions",
-            get(contributions_on_repo),
-        )
-        .route(
-            "/orgs/{org}/repos/{repo}/extensions/{extension}/{call}/{name}",
-            post(call_on_repo),
-        )
+    axum::Router::new().route("/packages", get(list_packages))
 }
 
 async fn list_packages(
@@ -167,7 +157,7 @@ fn body<T: for<'de> Deserialize<'de>>(input: Value, call: &str) -> Result<T, Api
 
 /// Calls an installation: `call` is `tools`, `render` or `actions`, and `name` the tool, the
 /// contribution (page or slot contribution) or the action.
-async fn call_extension(
+pub(crate) async fn call_extension(
     state: &GatewayState,
     repo: &NodeInfo,
     extension: &str,
@@ -345,13 +335,12 @@ pub(crate) struct CommandView {
     right: Right,
 }
 
-async fn contributions_on_repo(
-    State(state): State<GatewayState>,
-    Extension(caller): Extension<RequestPrincipal>,
-    Path((org, repo)): Path<(String, String)>,
+/// `GET …/-/contributions`: the UI the repository's installations contribute.
+pub(crate) async fn contributions_on_repo(
+    state: &GatewayState,
+    principal: &Principal,
+    repo: &NodeInfo,
 ) -> Result<Json<ContributionsView>, ApiError> {
-    let principal = caller.0.ok_or(ApiError::Unauthorized)?;
-    let repo = resolve_repo(&state.client, &org, &repo).await?;
     let installations = repo_handle(&state.client, &repo.id, repo.pool.clone())?
         .send(ListInstallations {})
         .await?;

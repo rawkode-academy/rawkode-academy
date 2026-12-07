@@ -390,7 +390,7 @@ fn header(response: &reqwest::Response, name: &str) -> String {
 /// through its manifest alone; the host lists them and renders them with the context their
 /// slots provide (spec: extension-contributions).
 async fn contributions_need_no_web_change(forge: &Forge) {
-    let (status, view) = forge.get("/-/api/orgs/acme/repos/api/contributions").await;
+    let (status, view) = forge.get("/-/api/tree/acme/api/-/contributions").await;
     assert_eq!(status, 200, "{view}");
     let fixture: Vec<&Value> = view["contributions"]
         .as_array()
@@ -425,7 +425,7 @@ async fn contributions_need_no_web_change(forge: &Forge) {
     assert_eq!(view["commands"][0]["id"], "ping");
     assert_eq!(view["commands"][0]["action"], "ping");
 
-    let base = format!("/-/api/orgs/acme/repos/api/extensions/{FIXTURE}");
+    let base = format!("/-/api/tree/acme/api/-/extensions/{FIXTURE}");
     let kv = |doc: &Value| -> std::collections::BTreeMap<String, Value> {
         doc["root"]["children"][1]["items"]
             .as_array()

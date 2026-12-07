@@ -30,6 +30,9 @@ import Button from "./ds/Button.vue";
 import IconButton from "./ds/IconButton.vue";
 import { ancestry, joinPath, nodeLocation, orgParam } from "../lib/paths.ts";
 import TreeNav from "./TreeNav.vue";
+import CommandPalette from "./CommandPalette.vue";
+import Kbd from "./ds/Kbd.vue";
+import { openPalette } from "../lib/command-palette.ts";
 
 const route = useRoute();
 const router = useRouter();
@@ -160,6 +163,27 @@ const styles = {
 	current: css({ color: "fg.default", fontWeight: "medium" }),
 	sep: css({ color: "fg.subtle", opacity: 0.6, "[data-crumb]:first-child > &": { display: { lg: "none" } } }),
 	spacer: css({ flex: 1 }),
+	// The command palette's trigger: a search field's look, centred in the spare room.
+	find: css({
+		display: "inline-flex",
+		alignItems: "center",
+		gap: "2",
+		h: "8",
+		px: "2.5",
+		w: { base: "auto", md: "72" },
+		flexShrink: 0,
+		borderWidth: "1px",
+		borderColor: "border.default",
+		borderRadius: "md",
+		bg: "bg.subtle",
+		color: "fg.subtle",
+		fontSize: "md",
+		cursor: "pointer",
+		_hover: { borderColor: "border.strong", color: "fg.muted" },
+		focusRing: "outside",
+	}),
+	findLabel: css({ display: { base: "none", md: "inline" }, flex: 1, minW: 0, textAlign: "left", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }),
+	findKeys: css({ display: { base: "none", md: "inline-flex" } }),
 	main: css({ px: { base: "4", md: "8" }, py: { base: "5", md: "8" }, minW: 0, w: "full", flex: 1 }),
 	sidebar: css({
 		position: "fixed",
@@ -326,6 +350,20 @@ const cardStyles = card();
 						</span>
 					</nav>
 					<span :class="styles.spacer" />
+					<button
+						v-if="showTree"
+						type="button"
+						:class="styles.find"
+						aria-label="Search or jump to"
+						aria-haspopup="dialog"
+						aria-keyshortcuts="Control+K Meta+K"
+						data-testid="palette-trigger"
+						@click="openPalette('search')"
+					>
+						<Icon name="search" :size="15" />
+						<span :class="styles.findLabel">Search or jump to…</span>
+						<span :class="styles.findKeys" aria-hidden="true"><Kbd :keys="['Mod', 'K']" /></span>
+					</button>
 					<RouterLink
 						v-if="settings.sandbox"
 						:to="{ name: 'settings' }"
@@ -381,5 +419,6 @@ const cardStyles = card();
 			</main>
 		</div>
 	</div>
+	<CommandPalette v-if="showTree" />
 	<Toaster />
 </template>

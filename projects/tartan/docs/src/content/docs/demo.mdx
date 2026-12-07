@@ -76,7 +76,7 @@ The devnet keeps everything in memory: its signature records do not survive a re
 The configuration is the repository's own: clone it, change a board or a property, and push again to see the forge apply it. A configuration that does not evaluate (for example a board whose columns are not one of Issues' select properties) is refused, and the repository keeps what it had.
 
 ```sh
-git clone http://127.0.0.1:9200/acme/api.git && cd api
+git clone http://127.0.0.1:4321/acme/api.git && cd api
 CUE_REGISTRY=127.0.0.1:8080+insecure cue export
 git -c "http.extraHeader=Authorization: Bearer dev-git-host-token" push origin main
 ```

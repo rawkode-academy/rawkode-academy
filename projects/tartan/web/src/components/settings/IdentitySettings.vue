@@ -190,7 +190,7 @@ const styles = {
 							required
 						/>
 					</Field>
-					<input type="hidden" name="return_to" value="/#/-/settings" />
+					<input type="hidden" name="return_to" value="/-/settings" />
 				</div>
 				<div :class="panel.footer">
 					<p :class="panel.note">You'll be sent to your server to approve the link.</p>

@@ -1,4 +1,4 @@
-//! Browsing a repository's code: `/-/api/orgs/{org}/repos/{repo}/code/…` reads the Git host's
+//! Browsing a repository's code: `/-/api/tree/<repo path>/-/code/…` reads the Git host's
 //! browsing API (walgit `web/API.md`) for the repository's location, as the forge's own client,
 //! after the caller passed the forge's read check like every other `GET`.
 //!
@@ -107,38 +107,9 @@ fn location(node: &NodeInfo) -> Result<(String, String), ApiError> {
         })
 }
 
-/// `GET …/code`: the repository's default branch, as the Git host's `refs` answers it.
-async fn summary(
-    state: State<GatewayState>,
-    Path((org, repo)): Path<(String, String)>,
-    headers: HeaderMap,
-) -> Result<Response, ApiError> {
-    browse(
-        state,
-        Path((org, repo, "refs".to_owned())),
-        RawQuery(None),
-        headers,
-    )
-    .await
-}
-
-async fn browse(
-    State(state): State<GatewayState>,
-    Path((org, repo, rest)): Path<(String, String, String)>,
-    RawQuery(query): RawQuery,
-    headers: HeaderMap,
-) -> Result<Response, ApiError> {
-    let rest = rest.trim_matches('/').to_owned();
-    if !allowed(&rest) {
-        return Err(ApiError::NotFound(format!("code/{rest}")));
-    }
-    let node = resolve_repo(&state, &org, &repo).await?;
-    browse_node(&node, &rest, query.as_deref(), &headers).await
-}
-
-/// Answers one browsing request for a resolved repository node. Shared by every route that
-/// names a repository, so a path-addressed route (nested groups) can mount the same reader.
-/// `rest` must already have passed [`allowed`].
+/// Answers one browsing request for a resolved repository node: the tree resource
+/// `-/code/<rest>`, where an empty `rest` is `refs` (the default branch). `rest` must already
+/// have passed [`allowed`].
 pub(crate) async fn browse_node(
     state: &GatewayState,
     node: &NodeInfo,

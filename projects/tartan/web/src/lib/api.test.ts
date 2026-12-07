@@ -20,13 +20,13 @@ describe("requests", () => {
 		const { calls, fetch } = stub(201, { id: "o1", slug: "acme", pool: null });
 		const client = createClient({ fetch, baseUrl: "http://gw/" });
 		await client.createOrg("acme");
-		expect(calls[0]!.url).toBe("http://gw/-/api/orgs");
+		expect(calls[0]!.url).toBe("http://gw/-/api/tree");
 		expect(calls[0]!.init.method).toBe("POST");
 		expect(calls[0]!.init.credentials).toBe("same-origin");
 		const headers = calls[0]!.init.headers as Record<string, string>;
 		expect(headers.authorization).toBeUndefined();
 		expect(headers["content-type"]).toBe("application/json");
-		expect(JSON.parse(String(calls[0]!.init.body))).toEqual({ slug: "acme" });
+		expect(JSON.parse(String(calls[0]!.init.body))).toEqual({ kind: "group", slug: "acme" });
 	});
 
 	test("asks for many people in one request", async () => {
@@ -55,25 +55,25 @@ describe("requests", () => {
 			"commitSignature",
 			(c: ReturnType<typeof createClient>) => c.commitSignature("acme", "api", "abc"),
 			"GET",
-			"/-/api/orgs/acme/repos/api/commits/abc/signature",
+			"/-/api/tree/acme/api/-/commits/abc/signature",
 		],
 		[
 			"recheckSignature",
 			(c: ReturnType<typeof createClient>) => c.recheckSignature("acme", "api", "abc"),
 			"POST",
-			"/-/api/orgs/acme/repos/api/commits/abc/signature/recheck",
+			"/-/api/tree/acme/api/-/commits/abc/signature/recheck",
 		],
 		[
 			"branchSignatures",
 			(c: ReturnType<typeof createClient>) => c.branchSignatures("acme", "api"),
 			"GET",
-			"/-/api/orgs/acme/repos/api/signatures",
+			"/-/api/tree/acme/api/-/signatures",
 		],
 		[
 			"configStatus",
 			(c: ReturnType<typeof createClient>) => c.configStatus("acme", "api"),
 			"GET",
-			"/-/api/orgs/acme/repos/api/config/status",
+			"/-/api/tree/acme/api/-/config/status",
 		],
 	])("%s", async (_name, call, method, path) => {
 		const { calls, fetch } = stub(200, {});
@@ -83,16 +83,16 @@ describe("requests", () => {
 	});
 
 	test.each([
-		["listOrgs", (c: ReturnType<typeof createClient>) => c.listOrgs(), "GET", "/-/api/orgs"],
-		["getOrg", (c: ReturnType<typeof createClient>) => c.getOrg("acme"), "GET", "/-/api/orgs/acme"],
-		["listRepos", (c: ReturnType<typeof createClient>) => c.listRepos("acme"), "GET", "/-/api/orgs/acme/repos"],
-		["createRepo", (c: ReturnType<typeof createClient>) => c.createRepo("acme", "api"), "POST", "/-/api/orgs/acme/repos"],
-		["getRepo", (c: ReturnType<typeof createClient>) => c.getRepo("acme", "api"), "GET", "/-/api/orgs/acme/repos/api"],
+		["listOrgs", (c: ReturnType<typeof createClient>) => c.listOrgs(), "GET", "/-/api/tree"],
+		["getOrg", (c: ReturnType<typeof createClient>) => c.getOrg("acme"), "GET", "/-/api/tree/acme"],
+		["listRepos", (c: ReturnType<typeof createClient>) => c.listRepos("acme"), "GET", "/-/api/tree/acme"],
+		["createRepo", (c: ReturnType<typeof createClient>) => c.createRepo("acme", "api"), "POST", "/-/api/tree/acme"],
+		["getRepo", (c: ReturnType<typeof createClient>) => c.getRepo("acme", "api"), "GET", "/-/api/tree/acme/api"],
 		[
 			"listExtensions",
 			(c: ReturnType<typeof createClient>) => c.listExtensions("acme", "api"),
 			"GET",
-			"/-/api/orgs/acme/repos/api/extensions",
+			"/-/api/tree/acme/api/-/extensions",
 		],
 	])("%s", async (_name, call, method, path) => {
 		const { calls, fetch } = stub(200, {});
@@ -109,10 +109,10 @@ describe("requests", () => {
 		await client.act("acme", "api", "x.y", "ping", { payload: {} });
 		await client.contributions("acme", "api");
 		expect(calls.map((c) => `${c.init.method} ${c.url}`)).toEqual([
-			"POST /-/api/orgs/acme/repos/api/extensions/x.y/tools/move",
-			"POST /-/api/orgs/acme/repos/api/extensions/x.y/render/board",
-			"POST /-/api/orgs/acme/repos/api/extensions/x.y/actions/ping",
-			"GET /-/api/orgs/acme/repos/api/contributions",
+			"POST /-/api/tree/acme/api/-/extensions/x.y/tools/move",
+			"POST /-/api/tree/acme/api/-/extensions/x.y/render/board",
+			"POST /-/api/tree/acme/api/-/extensions/x.y/actions/ping",
+			"GET /-/api/tree/acme/api/-/contributions",
 		]);
 		expect(JSON.parse(String(calls[1]!.init.body))).toEqual({ route: "triage" });
 	});
@@ -131,7 +131,7 @@ describe("requests", () => {
 	test("encodes path segments", async () => {
 		const { calls, fetch } = stub(200, {});
 		await createClient({ fetch }).call("a b", "c/d", "x.y", "tools", "n?", {});
-		expect(calls[0]!.url).toBe("/-/api/orgs/a%20b/repos/c%2Fd/extensions/x.y/tools/n%3F");
+		expect(calls[0]!.url).toBe("/-/api/tree/a%20b/c%2Fd/-/extensions/x.y/tools/n%3F");
 	});
 });
 

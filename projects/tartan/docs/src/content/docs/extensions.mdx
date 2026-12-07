@@ -116,7 +116,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
   localhost:8080/-/api/tree/acme/api/-/extensions/issues.tartan.rawkode.academy/tools/list -d '{}'
 ```
 
-`GET /-/api/orgs/<org>/repos/<repo>/extensions` lists a repository's installations. Besides `tools/<tool>` there are `render/<contribution>` and `actions/<action>` (see below). Extension errors map to statuses: `denied` 403, `not_found` 404, `invalid` 400, `conflict` 409, `unavailable` 503.
+`GET /-/api/tree/<repository path>/-/extensions` lists a repository's installations. Besides `tools/<tool>` there are `render/<contribution>` and `actions/<action>` (see below). Extension errors map to statuses: `denied` 403, `not_found` 404, `invalid` 400, `conflict` 409, `unavailable` 503.
 
 ## UI contributions
 
@@ -155,7 +155,7 @@ When a package is registered the forge checks that every slot is in the catalogu
 
 ### What the web asks for
 
-`GET /-/api/orgs/<org>/repos/<repo>/contributions` merges the contributions of the repository's installations, leaving out those whose `right` the caller lacks:
+`GET /-/api/tree/<repository path>/-/contributions` merges the contributions of the repository's installations, leaving out those whose `right` the caller lacks:
 
 ```json
 {

@@ -1,6 +1,6 @@
 /**
  * The UI a repository's extensions contribute (spec: extension-contributions), as
- * `GET /-/api/orgs/{org}/repos/{repo}/contributions` lists it, and the per-repository registry
+ * `GET /-/api/tree/{repo path}/-/contributions` lists it, and the per-repository registry
  * every view reads it from. The web knows slots, never extensions: what it shows is this data.
  *
  * Pages live under one generic mount, `/:org/:repo/-/x/:extension/<page route>`. A `repo.tab`

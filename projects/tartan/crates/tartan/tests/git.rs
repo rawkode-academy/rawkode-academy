@@ -396,7 +396,7 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         let base = base.clone();
         async move {
             let response = http
-                .get(format!("{base}/-/api/orgs/acme/repos/api/code/{path}"))
+                .get(format!("{base}/-/api/tree/acme/platform/api/-/code/{path}"))
                 .bearer_auth(token())
                 .send()
                 .await
@@ -624,6 +624,62 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     assert_eq!(status, 200, "{none}");
     assert_eq!(json(&none)["sides"], 0, "{none}");
     push(":refs/heads/jj").await;
+
+    // A group is not a repository: its `.git` URL answers 404, as does an unknown path.
+    for path in ["acme/platform", "acme/nope", "acme/platform/api/more"] {
+        let status = http
+            .get(format!(
+                "{base}/{path}.git/info/refs?service=git-upload-pack"
+            ))
+            .header("authorization", format!("Bearer {GIT_HOST_TOKEN}"))
+            .send()
+            .await
+            .expect("answers")
+            .status();
+        assert_eq!(status.as_u16(), 404, "{path}");
+    }
+
+    // A large push streams through the gateway: 50 MB that does not compress.
+    let mut bytes = vec![0_u8; 50 * 1024 * 1024];
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    for chunk in bytes.chunks_mut(8) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        chunk.copy_from_slice(&state.to_le_bytes()[..chunk.len()]);
+    }
+    run(&work, "git", &["checkout", "--quiet", "-b", "large"]).await;
+    std::fs::write(work.join("large.bin"), &bytes).expect("write");
+    drop(bytes);
+    run(&work, "git", &["add", "large.bin"]).await;
+    run(&work, "git", &["commit", "--quiet", "-m", "large"]).await;
+    let large = run(&work, "git", &["rev-parse", "HEAD"]).await;
+    push("large").await;
+    run(&work, "git", &["checkout", "--quiet", "main"]).await;
+    let large_clone = dir.join("large-clone");
+    run(
+        dir,
+        "git",
+        &[
+            "clone",
+            "--quiet",
+            "--branch",
+            "large",
+            &clone_url,
+            large_clone.to_str().expect("utf-8"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        run(&large_clone, "git", &["rev-parse", "HEAD"]).await,
+        large
+    );
+    assert_eq!(
+        std::fs::metadata(large_clone.join("large.bin"))
+            .expect("the large file")
+            .len(),
+        50 * 1024 * 1024
+    );
 
     // Clone from a second walgit host with an empty cache: the bucket is the repository.
     let reader_port = free_port();

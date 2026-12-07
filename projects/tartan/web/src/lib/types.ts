@@ -48,7 +48,7 @@ export interface OrgSummary {
 	slug: string;
 }
 
-/** An org and where its actor runs (`POST /-/api/orgs`, `GET /-/api/orgs/{org}`). */
+/** A top-level group and where its actor runs (`POST /-/api/tree`, `GET /-/api/tree/{org}`). */
 export interface OrgStatus {
 	id: string;
 	slug: string;
@@ -56,7 +56,7 @@ export interface OrgStatus {
 	pool: string | null;
 }
 
-/** A repository in its org's list (`GET /-/api/orgs/{org}/repos`). */
+/** A repository in its group's listing (`GET /-/api/tree/{org}`). */
 export interface RepoSummary {
 	slug: string;
 	/** `org/repo`. */
@@ -64,7 +64,7 @@ export interface RepoSummary {
 	clone_url: string;
 }
 
-/** A repository as the org knows it (`POST /-/api/orgs/{org}/repos`). */
+/** A repository as the views read it (`POST /-/api/tree/{org}`); `org_*` name its group. */
 export interface RepoInfo {
 	id: string;
 	org_id: string;
@@ -74,7 +74,7 @@ export interface RepoInfo {
 	clone_url: string;
 }
 
-/** A repository and where its actor runs (`GET /-/api/orgs/{org}/repos/{repo}`). */
+/** A repository and where its actor runs (`GET /-/api/tree/{org}/{repo}`). */
 export interface RepoView extends RepoInfo {
 	hosted_in: string | null;
 }

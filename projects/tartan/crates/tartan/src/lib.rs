@@ -3,7 +3,7 @@
 //! - `/-/api/…`: the forge API (the tree of groups and repositories, placements, subscribers, packages, listing
 //!   and calling a repository's extensions, and the caller's own account), behind
 //!   [`access::authenticate`].
-//! - `/-/api/orgs/{org}/repos/{repo}/code/…`: the repository's files, history and diffs, read
+//! - `/-/api/tree/<repo path>/-/code/…`: the repository's files, history and diffs, read
 //!   from the Git host's browsing API ([`code_routes`]).
 //! - `/-/auth/…`: ATProto OAuth sign-in ([`auth`]), and `tt`'s client metadata and CLI
 //!   hand-off ([`cli_auth`]).
