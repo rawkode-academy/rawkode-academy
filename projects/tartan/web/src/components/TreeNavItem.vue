@@ -19,7 +19,7 @@ const current = computed(() => props.active === props.node.path);
 const within = computed(() => props.active.startsWith(`${props.node.path}/`));
 
 const styles = {
-	row: css({ display: "flex", alignItems: "center", gap: "1", borderRadius: "md", _hover: { bg: "bg.subtle" } }),
+	row: css({ display: "flex", alignItems: "center", gap: "1", minH: "8", borderRadius: "md", _hover: { bg: "bg.hover" } }),
 	toggle: css({
 		display: "inline-grid",
 		placeItems: "center",
@@ -47,7 +47,7 @@ const styles = {
 		borderRadius: "sm",
 		focusRing: "outside",
 	}),
-	current: css({ bg: "accent.subtle", color: "accent.fg", fontWeight: "semibold" }),
+	current: css({ bg: "bg.active", fontWeight: "medium", "& a": { color: "fg.default" }, "& svg": { color: "accent.fg" } }),
 	within: css({ fontWeight: "medium" }),
 	icon: css({ color: "fg.subtle", flexShrink: 0 }),
 	name: css({ flex: 1, minW: 0, overflow: "hidden", textOverflow: "ellipsis" }),
@@ -57,8 +57,7 @@ const styles = {
 		borderRadius: "full",
 		fontSize: "xs",
 		fontVariantNumeric: "tabular-nums",
-		bg: "bg.muted",
-		color: "fg.muted",
+		color: "fg.subtle",
 	}),
 	none: css({ bg: "transparent", color: "fg.subtle" }),
 	children: css({ display: "grid", gap: "0.5" }),

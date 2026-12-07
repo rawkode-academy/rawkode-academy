@@ -10,10 +10,10 @@ const styles = {
 		alignItems: "flex-end",
 		justifyContent: "space-between",
 		gap: "4",
-		mb: "6",
+		mb: "8",
 	}),
-	title: css({ fontSize: "3xl", fontWeight: "semibold", letterSpacing: "-0.02em" }),
-	description: css({ color: "fg.muted", mt: "1", maxW: "2xl" }),
+	title: css({ fontSize: "3xl", fontWeight: "semibold", letterSpacing: "-0.025em", lineHeight: "1.15" }),
+	description: css({ color: "fg.muted", mt: "2", maxW: "2xl", fontSize: "lg", textWrap: "pretty" }),
 	actions: css({ display: "flex", gap: "2", alignItems: "center", flexWrap: "wrap" }),
 };
 </script>

@@ -13,15 +13,15 @@ import { RECIPES, SLOT_RECIPES } from "./design/recipes.ts";
 // ---------------------------------------------------------------------------------------------
 // Scales
 
-/** The type scale: 11/12/13 (base)/14/16/20/24 px, each with its line height. Nothing below 11. */
+/** The type scale: 11/12/14 (base)/15/17/21/26 px, each with its line height. Nothing below 11. */
 const TYPE = {
 	xs: ["11px", "16px"],
 	sm: ["12px", "16px"],
-	md: ["13px", "20px"],
-	lg: ["14px", "20px"],
-	xl: ["16px", "24px"],
-	"2xl": ["20px", "28px"],
-	"3xl": ["24px", "32px"],
+	md: ["14px", "20px"],
+	lg: ["15px", "22px"],
+	xl: ["17px", "24px"],
+	"2xl": ["21px", "28px"],
+	"3xl": ["26px", "32px"],
 } as const;
 
 /**
@@ -225,6 +225,16 @@ const field = defineRecipe({
 		},
 		"&[aria-invalid=true], &:user-invalid": { borderColor: "danger.solid" },
 		_disabled: { opacity: 0.6, cursor: "not-allowed" },
+		// A native select drawn like the other fields, with its own chevron.
+		"&:is(select)": {
+			appearance: "none",
+			pr: "8",
+			cursor: "pointer",
+			backgroundImage:
+				"url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23948A7F' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 9l4-4 4 4M8 15l4 4 4-4'/%3E%3C/svg%3E\")",
+			backgroundRepeat: "no-repeat",
+			backgroundPosition: "right 0.6rem center",
+		},
 	},
 	variants: {
 		multiline: {
@@ -505,7 +515,7 @@ const avatar = defineRecipe({
 		size: {
 			xs: { w: "5", h: "5", fontSize: "xs", borderWidth: "0" },
 			sm: { w: "6", h: "6", fontSize: "xs" },
-			md: { w: "8", h: "8", fontSize: "md" },
+			md: { w: "8", h: "8", fontSize: "sm" },
 			lg: { w: "10", h: "10", fontSize: "lg" },
 			xl: { w: "16", h: "16", fontSize: "2xl" },
 		},
@@ -545,7 +555,7 @@ const card = defineSlotRecipe({
 			bg: "bg.surface",
 			borderWidth: "1px",
 			borderColor: "border.default",
-			borderRadius: "lg",
+			borderRadius: "xl",
 			boxShadow: "xs",
 			overflow: "hidden",
 		},
@@ -554,15 +564,15 @@ const card = defineSlotRecipe({
 			alignItems: "center",
 			justifyContent: "space-between",
 			gap: "3",
-			px: "4",
-			minH: "11",
-			py: "2",
+			px: "5",
+			minH: "12",
+			py: "2.5",
 			borderBottomWidth: "1px",
-			borderColor: "border.default",
+			borderColor: "border.subtle",
 			bg: "bg.surface",
 		},
-		title: { fontSize: "lg", fontWeight: "semibold", color: "fg.default" },
-		body: { p: "4" },
+		title: { display: "inline-flex", alignItems: "center", gap: "2", fontSize: "md", fontWeight: "semibold", color: "fg.default", letterSpacing: "-0.005em" },
+		body: { p: "5" },
 	},
 });
 
@@ -605,6 +615,12 @@ export default defineConfig({
 			colorScheme: "light",
 		},
 		"code, kbd, pre, samp": { fontFamily: "mono", fontFeatureSettings: "normal" },
+		// Native checkboxes, radios and ranges in the accent, for any not yet on the components.
+		"input[type=checkbox], input[type=radio], input[type=range], progress": { accentColor: "var(--colors-accent-solid)" },
+		"input[type=checkbox], input[type=radio]": { w: "4", h: "4", cursor: "pointer" },
+		"h1, h2, h3": { textWrap: "balance" },
+		"::-webkit-scrollbar": { w: "10px", h: "10px" },
+		"::-webkit-scrollbar-thumb": { bg: "border.strong", borderRadius: "full", border: "3px solid transparent", backgroundClip: "content-box" },
 		// Numbers that line up: times, counts and anything marked numeric.
 		"time, [data-numeric], td": { fontVariantNumeric: "tabular-nums" },
 		".sr-only": { srOnly: true },
@@ -695,13 +711,18 @@ export default defineConfig({
 			semanticTokens: {
 				colors: {
 					bg: {
-						canvas: { value: { base: "#FAF8F5", _dark: "#161412" } },
-						surface: { value: { base: "#FFFFFF", _dark: "#1E1B18" } },
-						subtle: { value: { base: "#F3EFE9", _dark: "#272320" } },
+						canvas: { value: { base: "#FBFAF8", _dark: "#131211" } },
+						surface: { value: { base: "#FFFFFF", _dark: "#1A1816" } },
+						subtle: { value: { base: "#F4F1EC", _dark: "#22201D" } },
 						muted: { value: { base: "#E8E2D9", _dark: "#332E2A" } },
 						// Board lanes sit below cards; cards are raised above them in both themes.
 						lane: { value: { base: "#F3EFE9", _dark: "#1B1816" } },
 						raised: { value: { base: "#FFFFFF", _dark: "#24201D" } },
+						// The app's sidebar, a step below the canvas.
+						sidebar: { value: { base: "#F5F2ED", _dark: "#171514" } },
+						// A row or item under the pointer, and the current one.
+						hover: { value: { base: "rgb(60 45 30 / 0.05)", _dark: "rgb(255 245 230 / 0.05)" } },
+						active: { value: { base: "rgb(60 45 30 / 0.08)", _dark: "rgb(255 245 230 / 0.08)" } },
 						// Behind a dialog or sheet.
 						scrim: { value: { base: "rgb(31 27 23 / 0.32)", _dark: "rgb(0 0 0 / 0.6)" } },
 					},
@@ -713,8 +734,10 @@ export default defineConfig({
 						subtle: { value: { base: "#726960", _dark: "#948A7F" } },
 					},
 					border: {
-						default: { value: { base: "#E4DED5", _dark: "#2F2A26" } },
-						strong: { value: { base: "#CFC6BA", _dark: "#48413B" } },
+						default: { value: { base: "#E9E4DC", _dark: "#2B2724" } },
+						// Dividers between rows inside a surface: quieter than a surface's edge.
+						subtle: { value: { base: "#F0ECE6", _dark: "#24211E" } },
+						strong: { value: { base: "#D6CEC3", _dark: "#433C36" } },
 					},
 					focus: { value: { base: "#1F6B4F", _dark: "#4FB38A" } },
 					accent: {

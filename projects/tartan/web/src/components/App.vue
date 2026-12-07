@@ -26,6 +26,8 @@ import Icon, { type IconName } from "./ui/Icon.vue";
 import Logo from "./ui/Logo.vue";
 import ProblemAlert from "./ui/ProblemAlert.vue";
 import Toaster from "./ds/Toaster.vue";
+import Button from "./ds/Button.vue";
+import IconButton from "./ds/IconButton.vue";
 import { ancestry, joinPath, nodeLocation, orgParam } from "../lib/paths.ts";
 import TreeNav from "./TreeNav.vue";
 
@@ -102,113 +104,121 @@ const styles = {
 		borderRadius: "md",
 		_focus: { top: "2", boxShadow: "md" },
 	}),
+	// The sett stripe: the forge's signature along the top of the window.
+	stripe: css({ position: "fixed", insetInline: 0, top: 0, h: "2px", zIndex: "header", backgroundImage: "token(gradients.sett)" }),
+	shell: css({ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", minH: "100dvh" }),
+	withTree: css({ lg: { gridTemplateColumns: "16.5rem minmax(0, 1fr)" } }),
+	column: css({ display: "flex", flexDirection: "column", minW: 0 }),
 	header: css({
 		position: "sticky",
 		top: 0,
-		zIndex: 20,
-		bg: "bg.surface/85",
-		backdropFilter: "saturate(1.4) blur(10px)",
-		// The sett stripe: the forge's signature under its header.
-		_after: { content: "''", display: "block", h: "2px", backgroundImage: "token(gradients.sett)" },
+		zIndex: "header",
+		bg: "bg.canvas/85",
+		backdropFilter: "saturate(1.4) blur(12px)",
+		borderBottomWidth: "1px",
+		borderColor: "border.subtle",
+		pt: "2px",
 	}),
-	bar: css({
-		display: "flex",
-		alignItems: "center",
-		gap: "3",
-		h: "12",
-		px: { base: "4", md: "6" },
-		mx: "auto",
-	}),
+	bar: css({ display: "flex", alignItems: "center", gap: "1.5", h: "12", px: { base: "3", md: "6" } }),
 	brand: css({
 		display: "inline-flex",
 		alignItems: "center",
-		gap: "2",
+		gap: "2.5",
 		fontWeight: "semibold",
 		fontSize: "lg",
-		letterSpacing: "-0.01em",
+		letterSpacing: "-0.015em",
 		borderRadius: "md",
+		px: "1.5",
+		py: "1",
 		focusRing: "outside",
+		_hover: { bg: "bg.hover" },
 	}),
+	mobileBrand: css({ lg: { display: "none" } }),
 	crumbs: css({
 		display: "flex",
 		alignItems: "center",
-		gap: "1",
+		gap: "0.5",
 		minW: 0,
 		flexShrink: 1,
 		overflow: "hidden",
 		color: "fg.muted",
-		// On a narrow window only the page's own node is named.
+		fontSize: "md",
 		"& > [data-crumb]:not(:last-child)": { display: { base: "none", md: "inline-flex" } },
 		"& a": {
-			px: "1.5",
+			px: "2",
 			py: "1",
 			borderRadius: "md",
 			minW: 0,
 			whiteSpace: "nowrap",
 			overflow: "hidden",
 			textOverflow: "ellipsis",
-			_hover: { bg: "bg.subtle", color: "fg.default" },
+			_hover: { bg: "bg.hover", color: "fg.default" },
 			focusRing: "outside",
 		},
 	}),
-	crumb: css({ display: "inline-flex", alignItems: "center", gap: "1", minW: 0 }),
+	crumb: css({ display: "inline-flex", alignItems: "center", gap: "0.5", minW: 0 }),
 	current: css({ color: "fg.default", fontWeight: "medium" }),
-	sep: css({ color: "fg.subtle" }),
+	sep: css({ color: "fg.subtle", opacity: 0.6, "[data-crumb]:first-child > &": { display: { lg: "none" } } }),
 	spacer: css({ flex: 1 }),
-	main: css({ px: { base: "4", md: "6" }, py: { base: "5", md: "8" }, minW: 0, w: "full" }),
-	shell: css({ display: "grid", gridTemplateColumns: "minmax(0, 1fr)" }),
-	withTree: css({ lg: { gridTemplateColumns: "16rem minmax(0, 1fr)" } }),
+	main: css({ px: { base: "4", md: "8" }, py: { base: "5", md: "8" }, minW: 0, w: "full", flex: 1 }),
 	sidebar: css({
-		// A drawer over a narrow page.
 		position: "fixed",
 		insetBlock: 0,
 		left: 0,
-		zIndex: 40,
+		zIndex: "modal",
 		w: "min(18rem, 85vw)",
-		bg: "bg.surface",
-		boxShadow: "lg",
+		bg: "bg.sidebar",
+		boxShadow: "dialog",
 		transform: "translateX(-100%)",
 		visibility: "hidden",
 		transitionProperty: "transform, visibility",
 		transitionDuration: "normal",
 		transitionTimingFunction: "default",
-		overflowY: "auto",
+		display: "flex",
+		flexDirection: "column",
 		overscrollBehavior: "contain",
-		px: "3",
-		py: "4",
 		"&[data-open=true]": { transform: "none", visibility: "visible" },
-		// Beside a wide page, unless collapsed.
 		lg: {
 			position: "sticky",
-			top: "12",
+			top: 0,
 			zIndex: "auto",
 			alignSelf: "start",
 			w: "auto",
-			h: "calc(100dvh - token(sizes.12))",
-			bg: "transparent",
+			h: "100dvh",
 			boxShadow: "none",
 			transform: "none",
 			visibility: "visible",
 			transition: "none",
-			py: "6",
 			borderRightWidth: "1px",
 			borderColor: "border.default",
 			"&[data-collapsed=true]": { display: "none" },
 		},
 	}),
-	scrim: css({
-		position: "fixed",
-		inset: 0,
-		zIndex: 39,
-		bg: "black/40",
-		lg: { display: "none" },
+	sideTop: css({ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "2", px: "3", pt: "3.5", pb: "2" }),
+	sideNav: css({ display: "grid", gap: "0.5", px: "3", pb: "3", borderBottomWidth: "1px", borderColor: "border.subtle" }),
+	sideLink: css({
+		display: "flex",
+		alignItems: "center",
+		gap: "2.5",
+		h: "8",
+		px: "2",
+		borderRadius: "md",
+		color: "fg.muted",
+		fontWeight: "medium",
+		focusRing: "inside",
+		_hover: { bg: "bg.hover", color: "fg.default" },
+		"&[aria-current=page]": { bg: "bg.active", color: "fg.default" },
 	}),
-	drawerHead: css({ display: { base: "flex", lg: "none" }, alignItems: "center", justifyContent: "space-between", mb: "3", fontWeight: "semibold" }),
+	sideCount: css({ ml: "auto", minW: "5", h: "5", px: "1.5", borderRadius: "full", bg: "accent.solid", color: "accent.contrast", fontSize: "xs", fontWeight: "semibold", display: "inline-grid", placeItems: "center" }),
+	tree: css({ flex: 1, minH: 0, overflowY: "auto", px: "3", py: "3" }),
+	sideFoot: css({ display: "flex", alignItems: "center", gap: "1", px: "3", py: "2.5", borderTopWidth: "1px", borderColor: "border.subtle" }),
+	scrim: css({ position: "fixed", inset: 0, zIndex: "overlay", bg: "bg.scrim", lg: { display: "none" } }),
+	closeDrawer: css({ lg: { display: "none" } }),
 	inbox: css({ position: "relative" }),
 	unread: css({
 		position: "absolute",
-		top: "0",
-		right: "0",
+		top: "0.5",
+		right: "0.5",
 		minW: "4",
 		h: "4",
 		px: "1",
@@ -216,25 +226,28 @@ const styles = {
 		bg: "accent.solid",
 		color: "accent.contrast",
 		fontSize: "xs",
+		lineHeight: "16px",
 		fontWeight: "semibold",
 		textAlign: "center",
+		boxShadow: "0 0 0 2px var(--colors-bg-canvas)",
 	}),
 	hideSm: css({ display: { base: "none", sm: "inline" } }),
 	hideMobile: css({ display: { base: "none", md: "inline-flex" } }),
+	hideWide: css({ lg: { display: "none !important" } }),
 	notice: css({
 		display: "flex",
 		alignItems: "center",
 		gap: "2",
-		px: { base: "4", md: "6" },
+		px: { base: "4", md: "8" },
 		py: "2",
 		fontSize: "md",
 		bg: "warning.subtle",
 		color: "warning.fg",
-		borderBottomWidth: "1px",
+		borderTopWidth: "1px",
 		borderColor: "warning.border",
 	}),
 	private: css({ maxW: "xl", mx: "auto", mt: "12" }),
-	privateBody: css({ display: "grid", gap: "4", textAlign: "center", justifyItems: "center" }),
+	privateBody: css({ display: "grid", gap: "4", textAlign: "center", justifyItems: "center", py: "6" }),
 	privateTitle: css({ fontSize: "xl", fontWeight: "semibold" }),
 };
 const cardStyles = card();
@@ -242,118 +255,131 @@ const cardStyles = card();
 
 <template>
 	<a href="#main" :class="styles.skip">Skip to content</a>
-	<header :class="styles.header">
-		<div :class="styles.bar">
-			<button
-				v-if="showTree"
-				type="button"
-				:class="button({ variant: 'ghost', size: 'sm' })"
-				:aria-label="sidebarLabel"
-				:title="sidebarLabel"
-				:aria-expanded="shell.drawer || !shell.collapsed"
-				aria-controls="sidebar"
-				data-testid="sidebar-toggle"
-				@click="toggleSidebar"
-			>
-				<Icon name="sidebar" />
-			</button>
-			<RouterLink to="/" :class="styles.brand" aria-label="Tartan home">
-				<Logo :size="24" />
-				<span :class="styles.hideSm">Tartan</span>
-			</RouterLink>
-			<nav v-if="crumbs.length" :class="styles.crumbs" aria-label="Breadcrumb" data-testid="breadcrumbs">
-				<span v-for="(crumb, i) in crumbs" :key="crumb.path" data-crumb :class="styles.crumb">
-					<Icon name="chevron-right" :size="14" :class="styles.sep" />
-					<RouterLink
-						:to="nodeLocation(crumb.path)"
-						:class="i === crumbs.length - 1 && styles.current"
-						:aria-current="i === crumbs.length - 1 && route.name === 'node' ? 'page' : undefined"
-					>{{ crumb.slug }}</RouterLink>
-				</span>
-			</nav>
-			<span :class="styles.spacer" />
-			<RouterLink
-				v-if="settings.sandbox"
-				:to="{ name: 'settings' }"
-				:class="[badge({ tone: 'warning' }), styles.hideMobile]"
-				title="Requests are answered by sample data in this browser. Turn it off in Settings."
-			>
-				<Icon name="sandbox" :size="12" /> Sandbox
-			</RouterLink>
-			<button
-				type="button"
-				:class="button({ variant: 'ghost', size: 'sm' })"
-				:aria-label="`${theme.label}. Switch theme`"
-				:title="theme.label"
-				@click="nextTheme"
-			>
-				<Icon :name="theme.icon" />
-			</button>
-			<RouterLink
-				v-if="showInbox"
-				:to="{ name: 'inbox' }"
-				:class="[button({ variant: 'ghost', size: 'sm' }), styles.inbox]"
-				:aria-label="inbox.unread ? `Inbox, ${inbox.unread} unread` : 'Inbox'"
-				title="Inbox"
-				data-testid="inbox-link"
-			>
-				<Icon name="inbox" />
-				<span v-if="inbox.unread" :class="styles.unread" data-testid="unread-count">{{ unreadLabel }}</span>
-			</RouterLink>
-			<RouterLink
-				v-if="!showPrivate"
-				:to="{ name: 'settings' }"
-				:class="button({ variant: 'ghost', size: 'sm' })"
-				aria-label="Settings"
-				title="Settings"
-			>
-				<Icon name="settings" />
-			</RouterLink>
-			<AccountMenu v-if="!showPrivate" />
-		</div>
-		<div v-if="isParticipant && !showPrivate" :class="styles.notice" role="note" data-participant-notice>
-			<Icon name="issue-open" :size="14" /> {{ PARTICIPANT_MESSAGE }}
-		</div>
-		<div v-else-if="isReadOnly && !showPrivate" :class="styles.notice" role="note" data-read-only-notice>
-			<Icon name="lock" :size="14" /> {{ READ_ONLY_MESSAGE }}
-		</div>
-	</header>
+	<div :class="styles.stripe" aria-hidden="true" />
 	<div :class="[styles.shell, showTree && !shell.collapsed && styles.withTree]">
-	<div v-if="showTree && shell.drawer" :class="styles.scrim" aria-hidden="true" data-testid="sidebar-scrim" @click="shell.drawer = false" />
-	<aside
-		v-if="showTree"
-		id="sidebar"
-		ref="sidebar"
-		:class="styles.sidebar"
-		:data-open="shell.drawer"
-		:data-collapsed="shell.collapsed"
-		aria-label="Groups and repositories"
-	>
-		<div :class="styles.drawerHead">
-			<span>Groups and repositories</span>
-			<button type="button" :class="button({ variant: 'ghost', size: 'sm' })" aria-label="Close the sidebar" @click="shell.drawer = false">
-				<Icon name="x" />
-			</button>
-		</div>
-		<TreeNav />
-	</aside>
-	<main id="main" tabindex="-1" :class="styles.main">
-		<section v-if="showPrivate" :class="[cardStyles.root, styles.private]" data-private-forge>
-			<div :class="[cardStyles.body, styles.privateBody]">
-				<Icon name="lock" :size="28" />
-				<p :class="styles.privateTitle">This forge is private; ask an owner for access.</p>
-				<p>
-					You are signed in as
-					<strong>{{ signedIn ? describeMe(signedIn) : "" }}</strong>.
-				</p>
-				<button type="button" :class="button()" @click="leave">
-					<Icon name="logout" :size="14" /> Sign out
-				</button>
+		<div v-if="showTree && shell.drawer" :class="styles.scrim" aria-hidden="true" data-testid="sidebar-scrim" @click="shell.drawer = false" />
+		<aside
+			v-if="showTree"
+			id="sidebar"
+			ref="sidebar"
+			:class="styles.sidebar"
+			:data-open="shell.drawer"
+			:data-collapsed="shell.collapsed"
+			aria-label="Groups and repositories"
+		>
+			<div :class="styles.sideTop">
+				<RouterLink to="/" :class="styles.brand" aria-label="Tartan home">
+					<Logo :size="22" />
+					<span>Tartan</span>
+				</RouterLink>
+				<span :class="styles.closeDrawer">
+					<IconButton icon="x" label="Close the sidebar" no-tooltip @click="shell.drawer = false" />
+				</span>
 			</div>
-		</section>
-		<ProblemAlert v-else-if="showError" :error="account.error" title="Could not tell who you are" @retry="loadAccount(true)" />
-		<RouterView v-else />
-	</main>
+			<nav :class="styles.sideNav" aria-label="Forge">
+				<RouterLink to="/" :class="styles.sideLink" :aria-current="route.name === 'orgs' ? 'page' : undefined">
+					<Icon name="org" :size="16" /> Groups
+				</RouterLink>
+				<RouterLink v-if="showInbox" :to="{ name: 'inbox' }" :class="styles.sideLink" :aria-current="route.name === 'inbox' ? 'page' : undefined">
+					<Icon name="inbox" :size="16" /> Inbox
+					<span v-if="inbox.unread" :class="styles.sideCount">{{ unreadLabel }}</span>
+				</RouterLink>
+				<RouterLink :to="{ name: 'settings' }" :class="styles.sideLink" :aria-current="route.name === 'settings' ? 'page' : undefined">
+					<Icon name="settings" :size="16" /> Settings
+				</RouterLink>
+			</nav>
+			<div :class="styles.tree"><TreeNav /></div>
+			<div v-if="settings.sandbox" :class="styles.sideFoot">
+				<RouterLink
+					:to="{ name: 'settings' }"
+					:class="badge({ tone: 'warning' })"
+					title="Requests are answered by sample data in this browser. Turn it off in Settings."
+				>
+					<Icon name="sandbox" :size="12" /> Sandbox data
+				</RouterLink>
+			</div>
+		</aside>
+		<div :class="styles.column">
+			<header :class="styles.header">
+				<div :class="styles.bar">
+					<IconButton
+						v-if="showTree"
+						icon="sidebar"
+						:label="sidebarLabel"
+						:aria-expanded="shell.drawer || !shell.collapsed"
+						aria-controls="sidebar"
+						data-testid="sidebar-toggle"
+						@click="toggleSidebar"
+					/>
+					<RouterLink to="/" :class="[styles.brand, showTree && !shell.collapsed && styles.mobileBrand]" aria-label="Tartan home">
+						<Logo :size="22" />
+						<span :class="styles.hideSm">Tartan</span>
+					</RouterLink>
+					<nav v-if="crumbs.length" :class="styles.crumbs" aria-label="Breadcrumb" data-testid="breadcrumbs">
+						<span v-for="(crumb, i) in crumbs" :key="crumb.path" data-crumb :class="styles.crumb">
+							<Icon name="chevron-right" :size="14" :class="styles.sep" />
+							<RouterLink
+								:to="nodeLocation(crumb.path)"
+								:class="i === crumbs.length - 1 && styles.current"
+								:aria-current="i === crumbs.length - 1 && route.name === 'node' ? 'page' : undefined"
+							>{{ crumb.slug }}</RouterLink>
+						</span>
+					</nav>
+					<span :class="styles.spacer" />
+					<RouterLink
+						v-if="settings.sandbox"
+						:to="{ name: 'settings' }"
+						:class="[badge({ tone: 'warning' }), styles.hideMobile, showTree && styles.hideWide]"
+						title="Requests are answered by sample data in this browser. Turn it off in Settings."
+					>
+						<Icon name="sandbox" :size="12" /> Sandbox
+					</RouterLink>
+					<IconButton :icon="theme.icon" :label="`${theme.label}. Switch theme`" @click="nextTheme" />
+					<RouterLink
+						v-if="showInbox"
+						:to="{ name: 'inbox' }"
+						:class="[button({ variant: 'ghost', size: 'sm', iconOnly: true }), styles.inbox]"
+						:aria-label="inbox.unread ? `Inbox, ${inbox.unread} unread` : 'Inbox'"
+						title="Inbox"
+						data-testid="inbox-link"
+					>
+						<Icon name="inbox" />
+						<span v-if="inbox.unread" :class="styles.unread" data-testid="unread-count">{{ unreadLabel }}</span>
+					</RouterLink>
+					<RouterLink
+						v-if="!showPrivate"
+						:to="{ name: 'settings' }"
+						:class="[button({ variant: 'ghost', size: 'sm', iconOnly: true }), showTree && styles.hideWide]"
+						aria-label="Settings"
+						title="Settings"
+					>
+						<Icon name="settings" />
+					</RouterLink>
+					<AccountMenu v-if="!showPrivate" />
+				</div>
+				<div v-if="isParticipant && !showPrivate" :class="styles.notice" role="note" data-participant-notice>
+					<Icon name="issue-open" :size="14" /> {{ PARTICIPANT_MESSAGE }}
+				</div>
+				<div v-else-if="isReadOnly && !showPrivate" :class="styles.notice" role="note" data-read-only-notice>
+					<Icon name="lock" :size="14" /> {{ READ_ONLY_MESSAGE }}
+				</div>
+			</header>
+			<main id="main" tabindex="-1" :class="styles.main">
+				<section v-if="showPrivate" :class="[cardStyles.root, styles.private]" data-private-forge>
+					<div :class="[cardStyles.body, styles.privateBody]">
+						<Icon name="lock" :size="28" />
+						<p :class="styles.privateTitle">This forge is private; ask an owner for access.</p>
+						<p>
+							You are signed in as
+							<strong>{{ signedIn ? describeMe(signedIn) : "" }}</strong>.
+						</p>
+						<Button icon="logout" @click="leave">Sign out</Button>
+					</div>
+				</section>
+				<ProblemAlert v-else-if="showError" :error="account.error" title="Could not tell who you are" @retry="loadAccount(true)" />
+				<RouterView v-else />
+			</main>
+		</div>
 	</div>
 	<Toaster />
 </template>

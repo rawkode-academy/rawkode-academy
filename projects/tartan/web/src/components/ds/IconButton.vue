@@ -27,12 +27,14 @@ const props = withDefaults(
 	}>(),
 	{ variant: "ghost", size: "sm", type: "button", pressed: undefined },
 );
+defineOptions({ inheritAttrs: false });
 const iconSize = computed(() => (props.size === "xs" ? 14 : props.size === "lg" ? 18 : 16));
 </script>
 
 <template>
 	<Tooltip :content="props.label" :shortcut="props.shortcut" :disabled="props.noTooltip">
 		<button
+			v-bind="$attrs"
 			:type="props.type"
 			:class="button({ variant: props.variant, size: props.size, iconOnly: true })"
 			:aria-label="props.label"

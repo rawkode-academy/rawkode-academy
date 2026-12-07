@@ -64,17 +64,18 @@ const go = async () => {
 
 const styles = {
 	root: css({ display: "grid", gap: "3", alignContent: "start" }),
-	tree: css({ display: "grid", gap: "0.5", fontSize: "sm" }),
+	tree: css({ display: "grid", gap: "px", fontSize: "md" }),
 	heading: css({
 		display: "flex",
 		justifyContent: "space-between",
 		alignItems: "center",
 		fontSize: "xs",
 		fontWeight: "semibold",
-		color: "fg.muted",
+		color: "fg.subtle",
 		textTransform: "uppercase",
-		letterSpacing: "0.04em",
+		letterSpacing: "0.06em",
 		px: "2",
+		pt: "1",
 	}),
 	count: css({ fontVariantNumeric: "tabular-nums", textTransform: "none", letterSpacing: "normal", fontWeight: "normal" }),
 	matches: css({
@@ -103,6 +104,7 @@ const styles = {
 		focusRing: "outside",
 	}),
 	muted: css({ color: "fg.muted", fontSize: "sm", px: "2" }),
+	jump: css({ bg: "bg.surface", pl: "8", backgroundImage: "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23948A7F' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z'/%3E%3Cpath d='M20 20l-4-4'/%3E%3C/svg%3E\")", backgroundRepeat: "no-repeat", backgroundPosition: "0.65rem center" }),
 };
 </script>
 
@@ -111,9 +113,9 @@ const styles = {
 		<form role="search" @submit.prevent="go">
 			<input
 				v-model="jump"
-				:class="field()"
+				:class="[field({ size: 'sm' }), styles.jump]"
 				type="search"
-				placeholder="Jump to a path, or a/b/c"
+				placeholder="Jump to…"
 				aria-label="Jump to a group or repository by its path or an abbreviation of it"
 				aria-controls="tree-nav-matches"
 				autocomplete="off"

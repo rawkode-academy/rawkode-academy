@@ -10,6 +10,7 @@ import { describeMe, signedIn } from "../lib/account.ts";
 import { signOut } from "../lib/client.ts";
 import { notify } from "../lib/toast.ts";
 import Icon from "./ui/Icon.vue";
+import Avatar from "./ds/Avatar.vue";
 import Id from "./ui/Id.vue";
 
 const router = useRouter();
@@ -51,7 +52,7 @@ const styles = {
 <template>
 	<details v-if="signedIn" :class="styles.root" data-account-menu>
 		<summary :class="[button({ variant: 'ghost', size: 'sm' }), styles.summary]" aria-label="Account">
-			<Icon name="user" :size="14" />
+			<Avatar :name="describeMe(signedIn).replace(/^@/, '')" size="sm" />
 			<span :class="styles.wideOnly">{{ describeMe(signedIn) }}</span>
 			<span v-if="signedIn.owner" :class="[badge({ tone: 'accent' }), styles.wideOnly]" data-owner-badge>owner</span>
 		</summary>
