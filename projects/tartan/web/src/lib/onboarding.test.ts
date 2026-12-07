@@ -31,10 +31,10 @@ test("the push uses the Git host token and the registry", () => {
 	expect(cueRegistry("https://forge.example.com")).toBe("forge.example.com");
 });
 
-test("without a Git host token the push uses the person's own Git credentials", () => {
+test("without a Git host token the push uses the person's own access token", () => {
 	const text = pushCommands({ cloneUrl: "https://git.example.com/acme/api.git", repo: "api", registry: "r", gitToken: "" });
-	expect(text).toContain("\ngit push origin HEAD:main\n");
-	expect(text).not.toContain("Authorization");
+	expect(text).toContain('git -c http.extraHeader="Authorization: Bearer $TARTAN_TOKEN" push origin HEAD:main\n');
+	expect(text).toContain("Settings, Access tokens");
 });
 
 // With CUE_BIN and CUE_REGISTRY pointing at a registry serving the types, Issues and Kanban

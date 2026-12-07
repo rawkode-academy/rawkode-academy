@@ -90,6 +90,10 @@ impl GitHost for WalgitClient {
         format!("{}/{owner}/{name}.git", self.base_url)
     }
 
+    fn forwarding_token(&self) -> Option<String> {
+        self.token.clone()
+    }
+
     async fn list_dir(
         &self,
         owner: &str,

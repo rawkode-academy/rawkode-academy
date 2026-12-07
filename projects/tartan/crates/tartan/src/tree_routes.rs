@@ -191,18 +191,29 @@ pub fn repos_allow(repos: &[String], target: &TreeTarget, reading: bool) -> bool
     }
     let node_read = target.resource == Resource::Node && reading;
     repos.iter().any(|entry| {
-        let (prefix, wildcard) = match entry.strip_suffix("/*") {
-            Some(prefix) => (prefix, true),
-            None => (entry.as_str(), false),
-        };
-        let listed: Vec<&str> = prefix.split('/').collect();
-        let covered = if wildcard {
-            segments.len() > listed.len() && segments.starts_with(&listed)
-        } else {
-            segments == listed
-        };
-        covered || (node_read && listed.starts_with(&segments))
+        let listed = entry.strip_suffix("/*").unwrap_or(entry);
+        let listed: Vec<&str> = listed.split('/').collect();
+        entry_covers(entry, &segments) || (node_read && listed.starts_with(&segments))
     })
+}
+
+/// Whether a token limited to `repos` may reach the repository at `segments`: a listed path,
+/// or one below a listed `<group>/*`.
+pub fn repos_cover(repos: &[String], segments: &[&str]) -> bool {
+    !segments.is_empty() && repos.iter().any(|entry| entry_covers(entry, segments))
+}
+
+fn entry_covers(entry: &str, segments: &[&str]) -> bool {
+    let (prefix, wildcard) = match entry.strip_suffix("/*") {
+        Some(prefix) => (prefix, true),
+        None => (entry, false),
+    };
+    let listed: Vec<&str> = prefix.split('/').collect();
+    if wildcard {
+        segments.len() > listed.len() && segments.starts_with(&listed)
+    } else {
+        segments == listed
+    }
 }
 
 #[derive(Debug, Deserialize)]

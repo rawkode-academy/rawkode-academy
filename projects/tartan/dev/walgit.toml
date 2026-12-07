@@ -16,6 +16,8 @@ anonymous_read = true
 tokens = [
   { principal = "tartan", token_env = "TARTAN_GIT_HOST_TOKEN", write = true, admin = true },
 ]
+# The forge forwards people's pushes with its own token and names them in X-Walgit-Principal.
+trusted_forwarders = ["tartan"]
 
 [store]
 backend = "s3"

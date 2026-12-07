@@ -126,6 +126,7 @@ mode = "off"
 mode = "token"
 anonymous_read = true
 tokens = [{{ principal = "tartan", token = "{GIT_HOST_TOKEN}", write = true, admin = true }}]
+trusted_forwarders = ["tartan"]
 
 [store]
 backend = "s3"
@@ -313,8 +314,34 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     .await;
     let clone_url = repo["clone_url"].as_str().expect("clone url").to_owned();
     assert_eq!(clone_url, format!("{base}/acme/platform/api.git"));
-    // walgit takes the token up front as a bearer header; it never challenges for one.
-    let auth = format!("http.extraHeader=Authorization: Bearer {GIT_HOST_TOKEN}");
+    // People push with their Tartan token; the gateway forwards with the forge's Git host
+    // token and names them, so the Git host records who pushed.
+    let auth = format!("http.extraHeader=Authorization: Bearer {}", token());
+    let me: Value = http
+        .get(format!("{base}/-/api/me"))
+        .bearer_auth(token())
+        .send()
+        .await
+        .expect("answers")
+        .json()
+        .await
+        .expect("json");
+    let account = me["account"].as_str().expect("an account").to_owned();
+    // A credential that looks like a Tartan token but is not one is challenged, so Git asks.
+    let refused = http
+        .get(format!("{clone_url}/info/refs?service=git-receive-pack"))
+        .basic_auth("git", Some("tartan_pat_not-a-real-token"))
+        .send()
+        .await
+        .expect("answers");
+    assert_eq!(refused.status().as_u16(), 401);
+    assert!(
+        refused
+            .headers()
+            .get("www-authenticate")
+            .is_some_and(|v| v.to_str().unwrap_or_default().starts_with("Basic")),
+        "Git is asked for credentials"
+    );
     let push = |refspec: &'static str| {
         let auth = auth.clone();
         let url = clone_url.clone();
@@ -727,6 +754,13 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     );
     assert!(
         recorded.iter().any(|e| e["data"]["new"] == second.as_str()),
+        "{all}"
+    );
+    // Pushes made with a Tartan token are attributed to its account.
+    assert!(
+        recorded
+            .iter()
+            .all(|e| e["data"]["pusher"] == account.as_str()),
         "{all}"
     );
 

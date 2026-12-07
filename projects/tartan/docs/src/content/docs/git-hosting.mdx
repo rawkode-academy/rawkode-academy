@@ -9,11 +9,23 @@ sidebar:
 
 ## Clone and push
 
-Creating a repository through the forge creates it on walgit, as `tartan/<repository id>`, and returns its clone URL, `<TARTAN_PUBLIC_URL>/<path>.git`. The gateway forwards Git requests at that URL to walgit (see [Groups and repositories](/tree/)). Pushes need the Git host token, sent as a bearer header:
+Creating a repository through the forge creates it on walgit, as `tartan/<repository id>`, and returns its clone URL, `<TARTAN_PUBLIC_URL>/<path>.git`. The gateway forwards Git requests at that URL to walgit (see [Groups and repositories](/tree/)).
+
+Push with your own access token (Settings, Access tokens; it needs `write`), as a bearer header or as the password Git asks for:
 
 ```sh
-git -c http.extraHeader="Authorization: Bearer $GIT_TOKEN" push http://127.0.0.1:8080/acme/api.git main
+git -c http.extraHeader="Authorization: Bearer $TARTAN_TOKEN" push http://127.0.0.1:8080/acme/api.git main
 ```
+
+The gateway checks the token: pushing needs write on the forge, fetching needs read, and a token limited to some repositories reaches only those. It then forwards the request with the forge's own Git host token and names your account in `X-Walgit-Principal`, so walgit records you as the pusher: every `push.accepted` and `ref.updated` event, and the repository's Activity, carry your account. walgit must trust the forge's token to name people, with its principal in `server.auth.trusted_forwarders`:
+
+```toml
+[server.auth]
+tokens = [{ principal = "tartan", token_env = "TARTAN_GIT_HOST_TOKEN", write = true, admin = true }]
+trusted_forwarders = ["tartan"]
+```
+
+A wrong Tartan credential is answered 401 with a Basic challenge, so Git asks again. Any other credential, such as the Git host token itself, is forwarded unchanged; pushes made with it are recorded as the Git host token's principal, not a person.
 
 Anonymous reads are allowed.
 

@@ -175,6 +175,51 @@ impl Access {
         matches_any(&self.config.owners, references)
     }
 
+    /// The principal an authenticated credential gives: the account's rights, narrowed to a
+    /// token's scopes.
+    pub(crate) fn principal(&self, authenticated: Authenticated) -> Principal {
+        let account_rights = self.rights_of(&authenticated.references);
+        let owner = self.is_owner(&authenticated.references);
+        let (kind, rights) = match authenticated.credential {
+            Credential::Session { id, kind } => {
+                (PrincipalKind::Session { id, kind }, account_rights)
+            }
+            Credential::Token { id, scopes, repos } => (
+                PrincipalKind::Token { id, repos },
+                account_rights.within(&scopes),
+            ),
+        };
+        Principal {
+            account: authenticated.account,
+            name: authenticated.name,
+            did: authenticated.did,
+            references: authenticated.references,
+            kind,
+            rights,
+            owner,
+        }
+    }
+
+    /// The principal of a bearer secret: an access token or a CLI session. `Ok(None)` when it
+    /// is neither, or names no live credential.
+    pub(crate) async fn bearer_principal(
+        &self,
+        client: &Client,
+        secret: &str,
+    ) -> Result<Option<Principal>, ApiError> {
+        let kind = if secret.starts_with(TOKEN_PREFIX) {
+            CredentialKind::Token
+        } else if secret.starts_with(CLI_SESSION_PREFIX) {
+            CredentialKind::CliSession
+        } else {
+            return Ok(None);
+        };
+        Ok(self
+            .lookup(client, secret, kind)
+            .await?
+            .map(|authenticated| self.principal(authenticated)))
+    }
+
     /// Looks up a presented secret, through the per-process cache.
     pub(crate) async fn lookup(
         &self,
@@ -520,28 +565,7 @@ pub async fn authenticate(
             None => (None, false),
         },
     };
-    let principal = found.map(|authenticated| {
-        let account_rights = access.rights_of(&authenticated.references);
-        let owner = access.is_owner(&authenticated.references);
-        let (kind, rights) = match authenticated.credential {
-            Credential::Session { id, kind } => {
-                (PrincipalKind::Session { id, kind }, account_rights)
-            }
-            Credential::Token { id, scopes, repos } => (
-                PrincipalKind::Token { id, repos },
-                account_rights.within(&scopes),
-            ),
-        };
-        Principal {
-            account: authenticated.account,
-            name: authenticated.name,
-            did: authenticated.did,
-            references: authenticated.references,
-            kind,
-            rights,
-            owner,
-        }
-    });
+    let principal = found.map(|authenticated| access.principal(authenticated));
 
     let path = request
         .extensions()

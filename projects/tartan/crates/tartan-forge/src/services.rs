@@ -22,6 +22,12 @@ pub trait GitHost: Send + Sync {
     /// instead ([`Services::clone_url`]); this one keeps working for remotes made before.
     fn clone_url(&self, owner: &str, name: &str) -> String;
 
+    /// The credential the forge itself holds for the Git host, which the gateway presents when
+    /// it forwards a push on a person's behalf (the Git host trusts it to name the pusher).
+    fn forwarding_token(&self) -> Option<String> {
+        None
+    }
+
     /// The entries of directory `path` (`""` for the root) in commit `rev` of `owner/name`, or
     /// `None` if there is no such directory.
     async fn list_dir(
@@ -244,6 +250,11 @@ pub fn install_services(services: Services) -> Result<()> {
 /// to: `<TARTAN_GIT_HOST_URL>/<owner>/<name>.git`.
 pub fn git_host_url(owner: &str, name: &str) -> Result<String> {
     Ok(services()?.git_host.clone_url(owner, name))
+}
+
+/// The forge's own Git host credential (see [`GitHost::forwarding_token`]).
+pub fn git_host_forwarding_token() -> Result<Option<String>> {
+    Ok(services()?.git_host.forwarding_token())
 }
 
 /// Reads the Git host's browsing API for the location `owner/name` (see [`GitHost::browse`]).

@@ -111,7 +111,7 @@ Each gateway process caches the answer for a session or token for 30 seconds. Si
 
 - `tt admin token create --owner <reference>` makes an access token for an owner without a browser, through the Rivet engine. It is the way in when the sign-in provider is down. A `sub` or DID reference that no account holds yet gets a new account, which that person's first sign-in or link then finds.
 - Anyone who can reach the Rivet engine with `RIVET_TOKEN` can create tokens for owners. The engine endpoint and `RIVET_TOKEN` are admin credentials: keep them private.
-- Holders of the Git host token can push to every repository. Pushes are not attributed to a person; signatures are what tell who vouched for a commit.
+- People push with their own access tokens, and the forge records their account as the pusher ([Git hosting](/git-hosting/#clone-and-push)). Holders of the Git host token can still push to every repository, unattributed. Signatures, not pushes, tell who vouched for a commit.
 
 ## Development sign-in
 

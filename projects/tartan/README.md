@@ -22,8 +22,9 @@ browser ──► tartan gateway ──► actors on Rivet, each with its own SQ
   actor's outbox delivers events matching a subscriber's pattern (`repo.*`, `ref.>`, `>`) to the subscriber actor,
   in order per source and at least once; subscribers deduplicate on `(source, seq)`.
 - **Git is walgit's job.** Tartan creates repositories through walgit's API and turns walgit's ref events into
-  `push.accepted` and `ref.updated` events on the repository actor. Git clients send their token up front:
-  `git -c http.extraHeader="Authorization: Bearer <token>" push …`. Locally walgit's event bridge wakes on a 1 s
+  `push.accepted` and `ref.updated` events on the repository actor. People push with their Tartan access token:
+  `git -c http.extraHeader="Authorization: Bearer <token>" push …`; the gateway checks it and forwards the push with
+  the forge's own walgit token, naming the account so walgit records who pushed. Locally walgit's event bridge wakes on a 1 s
   sweep; in production, point the object store's bucket notifications at walgit's `/_events/notify`.
 - **Extensions.** Packages arrive as CUE modules that the deployment configuration lists and the forge syncs into its
   own registry. Extensions are installed and configured only by the CUE package `tartan` committed at a repository's

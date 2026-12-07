@@ -90,6 +90,7 @@ mode = "off"
 mode = "token"
 anonymous_read = true
 tokens = [{{ principal = "tartan", token = "{GIT_HOST_TOKEN}", write = true, admin = true }}]
+trusted_forwarders = ["tartan"]
 
 [store]
 backend = "s3"
