@@ -22,6 +22,9 @@ let _t = tasks
 // The forge's tests start actors on a local Rivet engine (scripts/rivet-engine.sh).
 let _engine = "RIVET_ENGINE_BINARY_PATH=\"$(scripts/rivet-engine.sh)\" "
 
+// On a failed run, the engine's warnings and the runner's disk, which the test output lacks.
+let _engineLogs = "df -h . \"${RIVETKIT_STORAGE_PATH:-$HOME}\"; grep -hE 'level=(warn|error)' \"${RIVETKIT_STORAGE_PATH:-$HOME}\"/.rivetkit/var/logs/rivet-engine/*-stdout.log | grep -v 'Envoy connection closed' | cut -c1-400 | tail -n 200"
+
 // Debug info fills the runner's disk across the workspace, the extensions and walgit.
 let _env = {
 	CARGO_TERM_COLOR:         "always"
@@ -53,7 +56,7 @@ tasks: {
 		description: "Formatting, lints and tests for the workspace"
 		env:         _env
 		command:     "bash"
-		args:        ["-euo", "pipefail", "-c", "cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && " + _engine + "cargo test --locked"]
+		args:        ["-euo", "pipefail", "-c", "cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && { " + _engine + "cargo test --locked || { " + _engineLogs + "; exit 1; }; }"]
 		inputs:      _rust
 	}
 
