@@ -1,0 +1,27 @@
+# Formal models
+
+[Quint](https://quint-lang.org) models of the parts of Kist where a design
+mistake would be a security bug and where interleavings are easy to get
+wrong. Each models the Rust code it names, plus an attacker.
+
+| Spec | Models | Safety properties |
+|---|---|---|
+| `membership.qnt` | `membership`, `rotation`, `Engine::share`/`unshare`/`sweep`, `view` acceptance | the authority stays owner; nobody outside a vault holds its current key; every accepted write comes from a current writer; a sweep leaves no expired grant |
+| `pairing.qnt` | `pairing` sponsor/joiner FSMs, a network attacker who may hold a leaked ticket | only approved keys are certified; the user only ever approves the joiner's keys; an enrolled joiner holds a certificate for its own keys; no account keys on the wire |
+| `rollback.qnt` | `view::build` freshness rules, a host serving any subset of records and any epoch at or above the accepted one | accepted state only moves forward; the accepted record exists |
+
+Each spec also has a check that must fail, so a passing run is not vacuous:
+`membershipWithoutDemotionRotation` drops key rotation on demotion and the
+checker finds a demoted writer whose writes are still accepted;
+`pairingCompletes` and `witnessNoProgress` show pairing completes and items
+advance.
+
+```sh
+npm i -g @informalsystems/quint
+scripts/quint.sh            # simulation, 10k traces per property
+quint verify specs/membership.qnt --main=membership --invariant=safety --max-steps=8   # bounded model checking, needs Java
+```
+
+Everything else (parsers, crypto round-trips, the item chain rules, the
+CLI's input handling) is covered by property tests (`proptest`) and fuzz
+targets (`fuzz/`).
