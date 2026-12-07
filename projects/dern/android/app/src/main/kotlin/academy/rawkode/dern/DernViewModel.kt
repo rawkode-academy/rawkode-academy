@@ -1,0 +1,230 @@
+package academy.rawkode.dern
+
+import android.app.Application
+import android.os.Build
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import academy.rawkode.dern.core.AccountInfo
+import academy.rawkode.dern.core.DernClient
+import academy.rawkode.dern.core.DernException
+import academy.rawkode.dern.core.DeviceStatus
+import academy.rawkode.dern.core.DeviceSummary
+import academy.rawkode.dern.core.ItemDetail
+import academy.rawkode.dern.core.ItemSummary
+import academy.rawkode.dern.core.SetupListener
+import academy.rawkode.dern.core.VaultSummary
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import java.io.File
+
+/** Where the app is. */
+sealed interface Screen {
+    data object Loading : Screen
+    data object Welcome : Screen
+    data class SetupForm(val recover: Boolean) : Screen
+    data object SettingUp : Screen
+    data object Locked : Screen
+    data object Vaults : Screen
+    data class Items(val vault: VaultSummary) : Screen
+    data class Item(val vault: VaultSummary, val name: String) : Screen
+    data object Account : Screen
+}
+
+/** What the user sees while the device is being set up. */
+data class SetupProgress(
+    val message: String = "Resolving your account…",
+    val signInUrl: String? = null,
+    val ticket: String? = null,
+    val pairingCode: String? = null,
+)
+
+/** Holds the Dern client and the state of every screen. */
+class DernViewModel(application: Application) : AndroidViewModel(application) {
+    private val client = DernClient(File(application.filesDir, "dern").path)
+
+    var screen by mutableStateOf<Screen>(Screen.Loading)
+        private set
+    var busy by mutableStateOf(false)
+        private set
+    var error by mutableStateOf<String?>(null)
+        private set
+    var progress by mutableStateOf(SetupProgress())
+        private set
+    var account by mutableStateOf<AccountInfo?>(null)
+        private set
+    var vaults by mutableStateOf<List<VaultSummary>>(emptyList())
+        private set
+    var items by mutableStateOf<List<ItemSummary>>(emptyList())
+        private set
+    var item by mutableStateOf<ItemDetail?>(null)
+        private set
+    var anchor by mutableStateOf<String?>(null)
+        private set
+    var devices by mutableStateOf<List<DeviceSummary>>(emptyList())
+        private set
+
+    private var setupJob: Job? = null
+
+    val defaultDeviceName: String = Build.MODEL ?: "android"
+
+    init {
+        viewModelScope.launch {
+            screen = when (client.status()) {
+                DeviceStatus.NOT_SET_UP -> Screen.Welcome
+                DeviceStatus.LOCKED -> Screen.Locked
+                DeviceStatus.UNLOCKED -> Screen.Vaults
+            }
+        }
+    }
+
+    fun dismissError() {
+        error = null
+    }
+
+    fun startSetup(recover: Boolean) {
+        error = null
+        screen = Screen.SetupForm(recover)
+    }
+
+    fun pair(handle: String, deviceName: String, passphrase: String) =
+        setUp { client.pair(handle, deviceName, passphrase, listener) }
+
+    fun recover(handle: String, kit: String, deviceName: String, passphrase: String) =
+        setUp { client.recover(handle, kit, deviceName, passphrase, listener) }
+
+    fun cancelSetup() {
+        setupJob?.cancel()
+        setupJob = null
+        screen = Screen.Welcome
+    }
+
+    fun unlock(passphrase: String) = launchAction {
+        account = client.unlock(passphrase)
+        showVaults()
+    }
+
+    fun lock() {
+        viewModelScope.launch {
+            client.lock()
+            account = null
+            vaults = emptyList()
+            items = emptyList()
+            item = null
+            anchor = null
+            devices = emptyList()
+            if (screen != Screen.Welcome && screen !is Screen.SetupForm && screen != Screen.SettingUp) {
+                screen = Screen.Locked
+            }
+        }
+    }
+
+    fun refreshVaults() = launchAction { vaults = client.vaults() }
+
+    fun openVault(vault: VaultSummary) = launchAction {
+        items = emptyList()
+        screen = Screen.Items(vault)
+        items = client.items(vault.reference)
+    }
+
+    fun openItem(vault: VaultSummary, name: String) = launchAction {
+        item = null
+        screen = Screen.Item(vault, name)
+        item = client.item(vault.reference, name)
+    }
+
+    fun openAccount() = launchAction {
+        screen = Screen.Account
+        account = client.account()
+        anchor = client.trustAnchor()
+        devices = client.devices()
+    }
+
+    /** Goes up one level; returns false at the top. */
+    fun back(): Boolean {
+        when (val s = screen) {
+            is Screen.Item -> screen = Screen.Items(s.vault)
+            is Screen.Items, Screen.Account -> screen = Screen.Vaults
+            is Screen.SetupForm -> screen = Screen.Welcome
+            Screen.SettingUp -> cancelSetup()
+            else -> return false
+        }
+        return true
+    }
+
+    private suspend fun showVaults() {
+        screen = Screen.Vaults
+        vaults = client.vaults()
+    }
+
+    private val listener = object : SetupListener {
+        override fun openSignIn(url: String) = onMain {
+            progress = progress.copy(message = "Approve Dern in your browser.", signInUrl = url)
+        }
+
+        override fun showTicket(ticket: String) = onMain {
+            progress = progress.copy(
+                message = "Signed in. Now enrol this phone from a device that is already set up.",
+                ticket = ticket,
+            )
+        }
+
+        override fun showPairingCode(code: String) = onMain {
+            progress = progress.copy(
+                message = "Check the code matches on the other device, then approve it there.",
+                pairingCode = code,
+            )
+        }
+    }
+
+    private fun onMain(block: () -> Unit) {
+        viewModelScope.launch(Dispatchers.Main) { block() }
+    }
+
+    private fun setUp(action: suspend () -> AccountInfo) {
+        error = null
+        progress = SetupProgress()
+        screen = Screen.SettingUp
+        setupJob = viewModelScope.launch {
+            try {
+                account = action()
+                showVaults()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = messageOf(e)
+                screen = Screen.Welcome
+            }
+        }
+    }
+
+    private fun launchAction(action: suspend () -> Unit) {
+        viewModelScope.launch {
+            busy = true
+            error = null
+            try {
+                action()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = messageOf(e)
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    override fun onCleared() {
+        client.close()
+        super.onCleared()
+    }
+
+    private fun messageOf(e: Exception): String = when (e) {
+        is DernException.Failed -> e.message.removePrefix("message=")
+        else -> e.message ?: e.toString()
+    }
+}
