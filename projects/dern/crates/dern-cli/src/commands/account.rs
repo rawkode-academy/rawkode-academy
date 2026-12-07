@@ -1,4 +1,4 @@
-//! `dern init`, `dern recover` and `dern anchor`.
+//! `dern init`, `dern recover`, `dern anchor` and `dern kit`.
 
 use std::path::Path;
 
@@ -8,6 +8,7 @@ use dern_core::engine::{Engine, PERSONAL_SKEY};
 use dern_core::fsm::StateMachine as _;
 use dern_core::nsid;
 use dern_core::ports::SystemClock;
+use dern_core::recovery::RecoveryKit;
 use dern_core::vault::VaultRef;
 use dern_cue::core_types;
 use dern_store::SessionConfig;
@@ -54,7 +55,41 @@ async fn pull_into(ctx: &Ctx, engine: &DernEngine, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Creates account keys, sets up this device and the working copy.
+/// How many times `init` asks for the kit back before giving up.
+const KIT_CONFIRM_ATTEMPTS: usize = 3;
+
+/// Shows the new recovery kit and waits until the user types its last group
+/// back. Nothing has been published yet, so giving up loses nothing.
+fn show_and_confirm_kit(kit: &RecoveryKit) -> Result<()> {
+    use std::io::{BufRead as _, Write as _};
+    let shown = kit.display();
+    println!("Recovery kit. Write it down and keep it offline: it is shown once,");
+    println!("and you need it to add devices, revoke devices and recover.");
+    println!("  {}", shown.as_str());
+    println!();
+    let last = &shown[shown.len() - 4..];
+    let stdin = std::io::stdin();
+    for _ in 0..KIT_CONFIRM_ATTEMPTS {
+        eprint!("To confirm you saved it, type the last group of the kit: ");
+        std::io::stderr().flush()?;
+        let mut line = zeroize::Zeroizing::new(String::new());
+        if stdin.lock().read_line(&mut line)? == 0 {
+            break;
+        }
+        if line.trim().eq_ignore_ascii_case(last) {
+            return Ok(());
+        }
+        eprintln!("That does not match the kit.");
+    }
+    bail!(
+        "the recovery kit was not confirmed, so nothing was set up; run `dern init` again \
+         for a new kit"
+    )
+}
+
+/// Creates account keys, sets up this device and the working copy. Refuses
+/// an account that already uses Dern, and publishes nothing until the user
+/// has confirmed the recovery kit.
 pub async fn init(
     ctx: &Ctx,
     login: &LoginArgs,
@@ -70,8 +105,13 @@ pub async fn init(
     }
     let session = SessionConfig::from(login);
     let net = ctx.network(&session).await?;
+    DernEngine::ensure_new_account(&net).await?;
+
+    let kit = RecoveryKit::generate();
+    show_and_confirm_kit(&kit)?;
     let store = ctx.store(&contents).await?;
-    let (engine, kit) = Engine::init_account(net, store, SystemClock, device_name).await?;
+    let engine = Engine::init_account_with_kit(net, store, SystemClock, &kit, device_name).await?;
+    drop(kit);
     let engine = wire(engine);
 
     let me = engine.identity();
@@ -83,13 +123,6 @@ pub async fn init(
     contents.identity = Some(me.clone());
     contents.session = Some(session);
     ring.save(&contents)?;
-
-    // Shown before anything else can fail: it cannot be shown again.
-    println!("Recovery kit. Write it down and keep it offline: it is shown once,");
-    println!("and you need it to add devices, revoke devices and recover.");
-    println!("  {}", kit.display().as_str());
-    println!();
-    drop(kit);
 
     let module = core_types::module_with(&types).expect("validated above");
     engine.put_config(&personal(&me.did)?, module, None).await?;
@@ -137,5 +170,16 @@ pub async fn recover(ctx: &Ctx, login: &LoginArgs, device_name: &str, dir: &Path
 pub async fn anchor(ctx: &Ctx) -> Result<i32> {
     let (engine, _) = ctx.engine().await?;
     println!("{}", engine.trust_anchor().await?);
+    Ok(0)
+}
+
+/// Checks a recovery kit (`DERN_RECOVERY_KIT`, or asked for) against this
+/// account's published root, without using it for anything.
+pub async fn kit_verify(ctx: &Ctx) -> Result<i32> {
+    let (engine, _) = ctx.engine().await?;
+    let kit = context::recovery_kit()?;
+    engine.verify_kit(&kit).await?;
+    drop(kit);
+    println!("This recovery kit belongs to {}.", engine.identity().did);
     Ok(0)
 }

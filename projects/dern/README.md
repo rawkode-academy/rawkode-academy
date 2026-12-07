@@ -117,6 +117,19 @@ kit is needed for exactly the operations that change which devices you trust:
 the account keys, checks them against your published root, enrols the new
 device and opens every vault through the envelopes wrapped to the account key.
 
+`dern init` is only for an account that has never used Dern. It first fetches
+the account's records and refuses if a root, device or revocation is already
+published, because a new root would cut off every device, pinned fingerprint
+and the old kit. On another device use `dern device join`; if every device is
+lost, use `dern recover`. This check guards against mistakes, not a hostile
+PDS: one that hides the records can make an account look new, but devices that
+pinned the old root will then refuse the new one.
+
+The kit is shown before anything is published, and `init` does not finish
+until you type its last group back. If you give up, nothing was written, and
+the next `dern init` makes a new kit. `dern kit verify` checks a kit against
+the published root at any time.
+
 ### Trust model
 
 Dern treats everything a PDS returns as untrusted. The rules below are what
@@ -236,7 +249,9 @@ the schemas can't be published for DNS lexicon resolution.
 cargo build --release
 export DERN_PDS=https://bsky.social DERN_HANDLE=you.bsky.social DERN_APP_PASSWORD=...
 
-dern init --device-name laptop --dir ~/dern   # prints your recovery kit and trust anchor
+dern init --device-name laptop --dir ~/dern   # new accounts only: shows your recovery kit,
+                                              # asks for its last group, prints your trust anchor
+dern kit verify                               # checks a kit (DERN_RECOVERY_KIT, or asked for)
 dern item set Personal github -t '#Login' -f username=you -f password=-
 dern item get Personal github --field password
 dern types                                    # the built-in core types

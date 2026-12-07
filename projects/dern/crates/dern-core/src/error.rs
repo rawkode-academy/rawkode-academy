@@ -24,6 +24,16 @@ pub enum Error {
     /// The caller is not allowed to perform the operation.
     #[error("not authorized: {0}")]
     NotAuthorized(String),
+    /// `init` found an account that already has Dern keys. Publishing a new
+    /// root over them would cut off every device and the existing kit.
+    #[error(
+        "{did} already uses Dern. On a new device run `dern device join`; \
+         if you lost all devices run `dern recover`"
+    )]
+    AccountExists {
+        /// The account that is already set up.
+        did: String,
+    },
     /// A requested object does not exist.
     #[error("not found: {0}")]
     NotFound(String),
