@@ -1,0 +1,44 @@
+# walgit inside the Tartan container: the Git host the forge fronts. Repositories live in the
+# forge's S3 bucket under git/, and ref events are posted to the gateway's webhook.
+#
+# tartan-container fills in the rest from the forge's own variables: the bucket, endpoint and
+# region from TARTAN_S3_*, the webhook secret from TARTAN_WEBHOOK_SECRET and the forge's token
+# from TARTAN_GIT_HOST_TOKEN. Any key can still be set with WALGIT__SECTION__KEY.
+
+[server]
+# Only the gateway talks to walgit; run it as its own container (tartan-container walgit) with
+# WALGIT__SERVER__LISTEN=0.0.0.0:9200 to split them.
+listen = "127.0.0.1:9200"
+public_url = "http://127.0.0.1:9200"
+# Tartan creates repositories; a push to an unknown one is refused.
+auto_create_on_push = false
+
+[server.tls]
+mode = "off"
+
+[server.auth]
+mode = "token"
+anonymous_read = true
+tokens = [
+  { principal = "tartan", token_env = "TARTAN_GIT_HOST_TOKEN", write = true, admin = true },
+]
+# The forge forwards people's pushes with its own token and names them in X-Walgit-Principal.
+trusted_forwarders = ["tartan"]
+
+[store]
+backend = "s3"
+prefix = "git"
+
+[store.s3]
+access_key_env = "TARTAN_S3_ACCESS_KEY"
+secret_key_env = "TARTAN_S3_SECRET_KEY"
+force_path_style = true
+
+[cache]
+dir = "/var/lib/tartan/walgit-cache"
+max_bytes = "5GiB"
+
+[events]
+webhook_url = "http://127.0.0.1:8080/-/hooks/git-host"
+# Without bucket notifications to POST /_events/notify, the sweep is what publishes ref events.
+sweep_interval = "2s"

@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# The Tartan container's entrypoint.
+#
+#   tartan-container all       walgit and the forge side by side (the default)
+#   tartan-container gateway   only the forge (gateway, actors and Rivet engine); walgit runs
+#                              elsewhere, at TARTAN_GIT_HOST_URL
+#   tartan-container walgit    only walgit, which posts ref events to WALGIT__EVENTS__WEBHOOK_URL
+#   tartan-container <cmd>     anything else runs as is, such as `tt admin oauth keygen`
+#
+# walgit reads the forge's own variables: its bucket, endpoint and region from TARTAN_S3_*, its
+# webhook secret from TARTAN_WEBHOOK_SECRET and its token for the forge from TARTAN_GIT_HOST_TOKEN.
+# When both run here, a secret or token left unset is generated for this run, since nothing
+# outside the container needs it.
+set -euo pipefail
+
+mode="${1:-all}"
+
+walgit_env() {
+	export WALGIT__STORE__BUCKET="${WALGIT__STORE__BUCKET:-${TARTAN_S3_BUCKET:-}}"
+	export WALGIT__STORE__S3__ENDPOINT="${WALGIT__STORE__S3__ENDPOINT:-${TARTAN_S3_ENDPOINT:-}}"
+	export WALGIT__STORE__S3__REGION="${WALGIT__STORE__S3__REGION:-${TARTAN_S3_REGION:-us-east-1}}"
+	export WALGIT__EVENTS__WEBHOOK_SECRET="${WALGIT__EVENTS__WEBHOOK_SECRET:-${TARTAN_WEBHOOK_SECRET:-}}"
+	for name in WALGIT__STORE__BUCKET WALGIT__STORE__S3__ENDPOINT WALGIT__EVENTS__WEBHOOK_SECRET \
+		TARTAN_GIT_HOST_TOKEN TARTAN_S3_ACCESS_KEY TARTAN_S3_SECRET_KEY; do
+		[[ -n "${!name:-}" ]] || fail "$name is not set"
+	done
+	mkdir -p "${WALGIT__CACHE__DIR:-/var/lib/tartan/walgit-cache}"
+}
+
+forge_env() {
+	if [[ -n "${TARTAN_CONFIG:-}" && ! -e "$TARTAN_CONFIG" ]]; then
+		fail "TARTAN_CONFIG is $TARTAN_CONFIG, which does not exist; mount the deployment configuration (package forge) there"
+	fi
+	mkdir -p "${TARTAN_STATE_DIR:-/var/lib/tartan/state}"
+}
+
+fail() {
+	echo "tartan-container: $*" >&2
+	exit 64
+}
+
+secret() { od -An -tx1 -N32 /dev/urandom | tr -d ' \n'; }
+
+case "$mode" in
+walgit)
+	walgit_env
+	exec walgit-server
+	;;
+gateway)
+	forge_env
+	exec tartan
+	;;
+all)
+	if [[ -z "${TARTAN_GIT_HOST_TOKEN:-}" ]]; then
+		TARTAN_GIT_HOST_TOKEN="$(secret)"
+		export TARTAN_GIT_HOST_TOKEN
+	fi
+	if [[ -z "${TARTAN_WEBHOOK_SECRET:-}" ]]; then
+		TARTAN_WEBHOOK_SECRET="$(secret)"
+		export TARTAN_WEBHOOK_SECRET
+	fi
+	walgit_env
+	forge_env
+
+	pids=()
+	signalled=""
+	stop() {
+		trap - TERM INT
+		kill -TERM "${pids[@]}" 2>/dev/null || true
+	}
+	trap 'signalled=1; stop' TERM INT
+
+	walgit-server &
+	pids+=($!)
+	tartan &
+	pids+=($!)
+
+	# Whichever stops first stops the other, and the container exits with its status so an
+	# orchestrator restarts the pair; a signal stops both and exits cleanly once they have.
+	status=0
+	wait -n "${pids[@]}" || status=$?
+	stop
+	wait "${pids[@]}" 2>/dev/null || true
+	[[ -n "$signalled" ]] && status=0
+	exit "$status"
+	;;
+*)
+	exec "$@"
+	;;
+esac

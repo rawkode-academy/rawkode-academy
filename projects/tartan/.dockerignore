@@ -1,0 +1,14 @@
+# Build outputs and local state never go into the build context.
+**/target
+**/node_modules
+.dev
+.git
+.github
+.claude
+.direnv
+web/dist
+web/.astro
+web/styled-system
+docs
+openspec
+web/src/lib/sandbox/ext

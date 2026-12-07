@@ -1,0 +1,176 @@
+# Tartan's checks (projects/tartan): formatting, lints and tests for the workspace and each
+# extension, the web interface (with its sandbox's extensions built from source), the
+# documentation site, and the end-to-end suite (scripts/e2e.sh).
+
+name: tartan-checks
+on:
+  pull_request:
+    paths:
+      - .github/workflows/tartan-checks.yml
+      - projects/tartan/**
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/tartan-checks.yml
+      - projects/tartan/**
+  workflow_dispatch: {}
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: always
+  # Debug info fills the runner's disk across the workspace, the extensions and walgit.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+defaults:
+  run:
+    working-directory: projects/tartan
+jobs:
+  rust:
+    name: rust
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # Installs the toolchain rust-toolchain.toml pins, with rustfmt and clippy.
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: projects/tartan
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+  extensions:
+    name: extension (${{ matrix.extension }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        extension: [issues, kanban, fixture]
+    defaults:
+      run:
+        working-directory: projects/tartan/extensions/${{ matrix.extension }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: projects/tartan/extensions/${{ matrix.extension }}
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+  web:
+    name: web
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # The development shell (flake.nix) has node, jq and wasm-tools for the sandbox's extensions.
+      - name: Install Nix
+        uses: DeterminateSystems/determinate-nix-action@v3
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            projects/tartan/extensions/issues
+            projects/tartan/extensions/kanban
+            projects/tartan/extensions/fixture
+      - name: Check, test and build
+        run: |
+          nix develop --command bash -euo pipefail -c '
+            rustup target add wasm32-unknown-unknown
+            cd web
+            npm ci --no-audit --no-fund
+            scripts/sandbox-extensions.sh
+            npm run check
+            npm test
+            npm run build
+          '
+
+  docs:
+    name: docs
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: projects/tartan/docs
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: projects/tartan/docs/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+      - run: npm run lint:docs
+
+  e2e:
+    name: e2e
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # The development shell has cue, rclone, rustfs, jq, wasm-tools, protoc and the CNCF
+      # distribution registry, and sets REGISTRY_BIN and CUE_BIN.
+      - name: Install Nix
+        uses: DeterminateSystems/determinate-nix-action@v3
+      - name: Read the walgit revision
+        id: walgit
+        run: echo "rev=$(cat dev/walgit-rev)" >> "$GITHUB_OUTPUT"
+      - name: Cache walgit
+        id: walgit-cache
+        uses: actions/cache@v5
+        with:
+          path: ~/.local/bin/walgit-server
+          key: walgit-server-${{ runner.os }}-${{ runner.arch }}-${{ steps.walgit.outputs.rev }}
+      - name: Build walgit
+        if: steps.walgit-cache.outputs.cache-hit != 'true'
+        env:
+          REV: ${{ steps.walgit.outputs.rev }}
+        run: |
+          shell="$PWD"
+          git init -q "$RUNNER_TEMP/walgit"
+          cd "$RUNNER_TEMP/walgit"
+          git fetch -q --depth 1 https://github.com/tobi/walgit "$REV"
+          git checkout -q FETCH_HEAD
+          nix develop "$shell" --command \
+            cargo build --release --locked -p walgit-cli --bin walgit-server
+          install -D -m 0755 target/release/walgit-server ~/.local/bin/walgit-server
+          cd / && rm -rf "$RUNNER_TEMP/walgit"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            projects/tartan
+            projects/tartan/extensions/issues
+            projects/tartan/extensions/kanban
+            projects/tartan/extensions/fixture
+      - name: Cache the Rivet engine
+        uses: actions/cache@v5
+        with:
+          path: projects/tartan/.dev/bin
+          key: rivet-engine-${{ hashFiles('projects/tartan/scripts/rivet-engine.sh') }}
+      - name: Run scripts/e2e.sh
+        run: |
+          nix develop --command bash -euo pipefail -c '
+            rustup target add wasm32-unknown-unknown
+            WALGIT_BIN="$HOME/.local/bin/walgit-server" scripts/e2e.sh
+          '
