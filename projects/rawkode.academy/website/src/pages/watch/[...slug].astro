@@ -347,7 +347,7 @@ if (shouldMountLiveGate) {
 }
 
 {
-	const cacheTiming = (Astro.locals as unknown as Record<symbol, unknown>)[
+	const cacheTiming = (Astro.locals as Record<symbol, unknown>)[
 		Symbol.for("rawkode.contentCache.timing")
 	] as { generationMs: number; collectionsMs: number } | undefined;
 	if (cacheTiming) {
