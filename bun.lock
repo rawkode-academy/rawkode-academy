@@ -1321,7 +1321,7 @@
     "projects/rawkode.dev": {
       "name": "rawkode-dev",
       "dependencies": {
-        "@alteran-social/astro": "0.10.3",
+        "@alteran-social/astro": "0.10.4",
         "@astrojs/cloudflare": "13.6.0",
         "@fontsource-variable/archivo": "5.3.0",
         "@pandacss/dev": "1.11.1",
@@ -1449,7 +1449,7 @@
   "packages": {
     "@adobe/css-tools": ["@adobe/css-tools@4.5.0", "", {}, "sha512-6OzddxPio9UiWTCemp4N8cYLV2ZN1ncRnV1cVGtve7dhPOtRkleRyx32GQCYSwDYgaHU3USMm84tNsvKzRCa1Q=="],
 
-    "@alteran-social/astro": ["@alteran-social/astro@0.10.3", "", { "dependencies": { "@atproto/api": "^0.33.1", "@atproto/crypto": "^0.5.9", "@atproto/lex-cbor": "^0.1.11", "@atproto/lex-data": "^0.1.11", "@atproto/space": "^0.1.0", "@atproto/star": "^0.1.0", "@atproto/syntax": "^0.8.0", "@cloudflare/workers-types": "^4.20260511.1", "@did-plc/lib": "^0.0.4", "@iconify-json/simple-icons": "^1.2.82", "@ipld/car": "^5.4.6", "@ipld/dag-cbor": "^9.2.7", "@noble/hashes": "^2.2.0", "astro": "^6.3.3", "astro-icon": "^1.1.5", "dotenv": "^17.4.2", "drizzle-orm": "^0.44.7", "get-port": "^7.2.0", "hono": "^4.12.18", "jose": "^5.10.0", "multiformats": "^13.4.2", "uint8arrays": "^5.1.1" }, "peerDependencies": { "typescript": "^5" } }, "sha512-67MAckiPTCe8jhASItU+AE2buTX+RtorKGYf/LK6QRg7uRmtA6DT2Iyb+oIEVkqyNeBLZXr+4WBrQWp3AO54Hw=="],
+    "@alteran-social/astro": ["@alteran-social/astro@0.10.4", "", { "dependencies": { "@atproto/api": "^0.33.1", "@atproto/crypto": "^0.5.9", "@atproto/lex-cbor": "^0.1.11", "@atproto/lex-data": "^0.1.11", "@atproto/space": "^0.1.0", "@atproto/star": "^0.1.0", "@atproto/syntax": "^0.8.0", "@cloudflare/workers-types": "^4.20260511.1", "@did-plc/lib": "^0.0.4", "@iconify-json/simple-icons": "^1.2.82", "@ipld/car": "^5.4.6", "@ipld/dag-cbor": "^9.2.7", "@noble/hashes": "^2.2.0", "astro": "^6.3.3", "astro-icon": "^1.1.5", "dotenv": "^17.4.2", "drizzle-orm": "^0.44.7", "get-port": "^7.2.0", "hono": "^4.12.18", "jose": "^5.10.0", "multiformats": "^13.4.2", "uint8arrays": "^5.1.1" }, "peerDependencies": { "typescript": "^5" } }, "sha512-S65ZxaCwXpmXJYQndzerABRFyV9d/5Q3QBZ0FlybsDNozoMFKTIYOU+2t2Sp+nhwOZOIEHmrL9M4ktTMR3PTlA=="],
 
     "@antfu/install-pkg": ["@antfu/install-pkg@1.1.0", "", { "dependencies": { "package-manager-detector": "^1.3.0", "tinyexec": "^1.0.1" } }, "sha512-MGQsmw10ZyI+EJo45CdSER4zEb+p31LpDAFp2Z3gkSd1yqVZGi0Ebx++YTEMonJy4oChEMLsxZ64j8FH6sSqtQ=="],
 
