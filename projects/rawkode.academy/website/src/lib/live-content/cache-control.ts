@@ -260,13 +260,8 @@ export async function setContentCache(
 	}
 	// Articles are compiled into the deployment: never stale, never scheduled.
 	const behindList = [...behind].filter(isLiveCollection);
-	const timingStart = now();
-	let generationMs = 0;
 	const [generation, loaded] = await Promise.all([
-		readGeneration(env.CONTENT_CACHE).then((state) => {
-			generationMs = now() - timingStart;
-			return state;
-		}),
+		readGeneration(env.CONTENT_CACHE),
 		Promise.all(
 			behindList.map((c) =>
 				loadCollection(c).then(
@@ -276,13 +271,6 @@ export async function setContentCache(
 			),
 		),
 	]);
-	const collectionsMs = now() - timingStart;
-	const timingTarget = astro.locals as Record<symbol, unknown> | undefined;
-	if (timingTarget)
-		timingTarget[Symbol.for("rawkode.contentCache.timing")] = {
-			generationMs,
-			collectionsMs,
-		};
 	const listedSet = new Set<string>(listed);
 	const computed = computeContentCache(input, {
 		now: t,
