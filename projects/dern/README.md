@@ -311,8 +311,13 @@ which defaults to `~/.dern`.
 ```sh
 cargo test --workspace     # unit, scenario and property tests on in-memory ports and iroh loopback
 scripts/quint.sh           # Quint models of membership, pairing and rollback (see specs/)
-cd fuzz && cargo +nightly fuzz run view   # also: parsers, pairing, bundle, items
+scripts/fuzz.sh 120 view   # also: parsers, pairing, bundle, items; all by default
 ```
+
+Dern lives in `projects/dern` of the Rawkode Academy monorepo. `nix develop`
+there gives Rust, Go, Node and the other tools, and the same checks run as
+cuenv tasks (`cuenv task test`, `cuenv task quint` and so on; see
+[AGENTS.md](AGENTS.md)).
 
 Testing is layered:
 
@@ -339,6 +344,9 @@ spaces, from `@atproto/dev-env`. Node 24 or later is required.
 DERN_DEVNET=$PWD/devnet/devnet.json cargo test -p dern-atproto --test devnet -- --nocapture
 cargo build -p dern && scripts/e2e.sh devnet/devnet.json
 ```
+
+`scripts/devnet.sh` (`cuenv task devnet`) does all of this, restarting the
+devnet between the tests and the walkthrough.
 
 `scripts/e2e.sh` drives the CLI through the full story on those PDSes:
 
