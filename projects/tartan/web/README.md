@@ -59,8 +59,13 @@ Sandbox mode (Settings, or `tartan.settings.v1` `{"sandbox": true}` in `localSto
 the gateway's API in the browser. Extensions run for real: `src/lib/sandbox/ext/` holds Issues,
 Kanban and the fixture as wasm components transpiled by jco, which `src/lib/sandbox/host.ts`
 runs against SQLite in memory (sql.js) with the forge's rules (read-only calls for readers,
-events delivered after a call, badges). Regenerate the files after changing an extension:
+events delivered after a call, badges). Those files are built, not committed: generate them
+before running the sandbox or the tests, and again after changing an extension:
 
 ```sh
 ./scripts/sandbox-extensions.sh   # needs cargo (wasm32-unknown-unknown), jq, wasm-tools and npm
 ```
+
+With `TARTAN_EXTENSION_PACKAGES` naming a directory of already built packages (`issues`,
+`kanban` and `fixture`, as `scripts/build-extension.sh` writes them or as published to the
+module registry), the script only transpiles them.

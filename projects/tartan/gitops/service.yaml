@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: tartan
+  labels:
+    app.kubernetes.io/name: tartan
+spec:
+  selector:
+    app.kubernetes.io/name: tartan
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

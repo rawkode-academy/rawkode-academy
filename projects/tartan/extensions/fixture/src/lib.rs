@@ -29,8 +29,8 @@ impl Guest for Fixture {
     }
 
     fn on_event(event: Event) -> Result<(), Error> {
-        let data: Value = serde_json::from_str(&event.data)
-            .map_err(|error| Error::Invalid(error.to_string()))?;
+        let data: Value =
+            serde_json::from_str(&event.data).map_err(|error| Error::Invalid(error.to_string()))?;
         if data["ref_name"] == "refs/heads/fail" {
             return Err(Error::Internal("refs/heads/fail always fails".to_owned()));
         }
@@ -132,12 +132,19 @@ impl Guest for Fixture {
         if name != "seen" {
             return Err(Error::NotFound(format!("tool {name}")));
         }
-        let rows = sql::exec("SELECT source, seq, type FROM seen ORDER BY source, seq", &[])?;
+        let rows = sql::exec(
+            "SELECT source, seq, type FROM seen ORDER BY source, seq",
+            &[],
+        )?;
         let seen: Vec<Value> = rows
             .values
             .iter()
             .map(|row| match row.as_slice() {
-                [SqlValue::Text(source), SqlValue::Integer(seq), SqlValue::Text(kind)] => {
+                [
+                    SqlValue::Text(source),
+                    SqlValue::Integer(seq),
+                    SqlValue::Text(kind),
+                ] => {
                     json!({ "source": source, "seq": seq, "type": kind })
                 }
                 _ => Value::Null,

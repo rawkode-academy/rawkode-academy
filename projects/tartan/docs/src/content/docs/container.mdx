@@ -1,0 +1,101 @@
+---
+title: Container image
+description: Running the forge from its container image, with the environment and volumes it needs.
+sidebar:
+  order: 2.6
+---
+
+Every change to Tartan that reaches `main` publishes an image for `linux/amd64` and `linux/arm64` to `ghcr.io/rawkode-academy/tartan`, tagged `latest` and with the full commit SHA. Deploy the SHA tag, so a deployment names exactly what it runs.
+
+The same workflow publishes the first-party CUE modules a deployment lists, `tartan.rawkode.academy/types`, Issues and Kanban (with their WebAssembly components), to `ghcr.io/rawkode-academy/tartan/modules`, each version once (`scripts/publish-modules.sh`). Point the deployment's `sources` there:
+
+```cue
+sources: "tartan.rawkode.academy": "ghcr.io/rawkode-academy/tartan/modules"
+```
+
+The image holds the gateway (`tartan`), which also serves the web interface (`TARTAN_WEB_DIR`) and starts the Rivet engine it ships with, `tt` for operator tasks, and walgit, the Git host. By default one container runs walgit and the forge side by side; everything the browser, `git` and `cue` reach is on port 8080.
+
+## Running it
+
+The forge needs an S3-compatible bucket (Cloudflare R2, AWS S3, RustFS, MinIO), a deployment configuration (see [Deploying](/deploying/)) and an HTTPS origin in front of port 8080:
+
+```sh
+docker run -d --name tartan -p 8080:8080 \
+	-v tartan-data:/var/lib/tartan \
+	-v ./forge.cue:/etc/tartan/forge.cue:ro \
+	-v ./oauth-keys.json:/etc/tartan/oauth-keys.json:ro \
+	-e TARTAN_PUBLIC_URL=https://code.example.com \
+	-e TARTAN_TRUSTED_PROXIES=10.0.0.0/8 \
+	-e TARTAN_OAUTH_KEYS_FILE=/etc/tartan/oauth-keys.json \
+	-e TARTAN_S3_ENDPOINT=https://<account>.r2.cloudflarestorage.com \
+	-e TARTAN_S3_BUCKET=tartan \
+	-e TARTAN_S3_REGION=auto \
+	-e TARTAN_S3_ACCESS_KEY=… -e TARTAN_S3_SECRET_KEY=… \
+	ghcr.io/rawkode-academy/tartan:<commit>
+```
+
+The process runs as the user `tartan` (uid 10001), so mounted files must be readable by it, and the OAuth key file must be mode 0600 or narrower. Make the key file once with the image itself:
+
+```sh
+docker run --rm ghcr.io/rawkode-academy/tartan:<commit> tt admin oauth keygen > oauth-keys.json
+chmod 600 oauth-keys.json
+```
+
+## Environment
+
+The image sets these, and they rarely need changing:
+
+| Variable | Default in the image |
+| --- | --- |
+| `TARTAN_LISTEN` | `0.0.0.0:8080` |
+| `CUE_REGISTRY` | `127.0.0.1:8080+insecure`, the forge's own registry |
+| `TARTAN_WEB_DIR` | `/usr/share/tartan/web`, the built web interface |
+| `TARTAN_CONFIG` | `/etc/tartan/forge.cue`; the container refuses to start when it is missing |
+| `TARTAN_STATE_DIR` | `/var/lib/tartan/state`, the disposable Git object cache |
+| `TARTAN_GIT_HOST_URL` | `http://127.0.0.1:9200`, walgit in the same container |
+| `RIVET_ENGINE_BINARY_PATH` | `/usr/local/bin/rivet-engine`, which the forge starts |
+| `RIVETKIT_STORAGE_PATH` | `/var/lib/tartan`: the engine keeps its data in `/var/lib/tartan/.rivetkit` |
+| `WALGIT_CONFIG` | `/usr/share/tartan/walgit.toml` |
+| `RUST_LOG` | `info` |
+
+You set these:
+
+| Variable | Meaning |
+| --- | --- |
+| `TARTAN_PUBLIC_URL` | required: the HTTPS origin people use, which proxies everything to port 8080 |
+| `TARTAN_S3_ENDPOINT`, `TARTAN_S3_BUCKET`, `TARTAN_S3_REGION` | required: the bucket for Git objects (under `git/`), the CUE registry and extension packages (under `tartan/`); walgit uses the same bucket |
+| `TARTAN_S3_ACCESS_KEY`, `TARTAN_S3_SECRET_KEY` | required: its credentials |
+| `TARTAN_OIDC_<ID>_CLIENT_SECRET` | each confidential OpenID provider's client secret ([Deploying](/deploying/#sign-in-providers)) |
+| `TARTAN_OAUTH_KEYS_FILE` | optional: the key file for linking ATProto accounts |
+| `TARTAN_TRUSTED_PROXIES` | the CIDRs of your reverse proxy, whose `X-Forwarded-For` gives the client's address |
+| `TARTAN_JETSTREAM_URL` | optional: see [Deploying](/deploying/#identity-and-sign-in) |
+| `TARTAN_GIT_HOST_TOKEN`, `TARTAN_WEBHOOK_SECRET` | optional when walgit runs in the same container: left unset, each is generated at startup, since only the two processes use them |
+
+Any walgit setting can be changed with `WALGIT__SECTION__KEY`, such as `WALGIT__CACHE__MAX_BYTES=20GiB`.
+
+## Volumes
+
+Mount a persistent volume at `/var/lib/tartan`. It holds the Rivet engine's data, which is the forge's database: accounts, the group and repository tree, issues, boards and every other actor's state. Losing it loses all of that, so back it up. Beside it are the Git caches of the forge (`state/`) and walgit (`walgit-cache/`), which can be deleted at any time. Git objects, the CUE registry and extension packages live in the bucket.
+
+The engine is a single node, so run one replica.
+
+## Operator commands
+
+`tt` reaches the forge's Rivet engine inside the container:
+
+```sh
+docker exec tartan tt admin token create --owner <reference> --name ops \
+	--scopes read,write,admin --expires-in-days 30
+```
+
+## Running walgit separately
+
+`tartan-container gateway` runs only the forge, and `tartan-container walgit` only walgit, both from the same image. Then set `TARTAN_GIT_HOST_URL` on the forge to walgit's address, and on walgit `WALGIT__SERVER__LISTEN=0.0.0.0:9200`, `WALGIT__SERVER__PUBLIC_URL` to its own address and `WALGIT__EVENTS__WEBHOOK_URL` to the forge's `/-/hooks/git-host`. Both need the same `TARTAN_GIT_HOST_TOKEN`, `TARTAN_WEBHOOK_SECRET` and `TARTAN_S3_*`. Keep walgit off the public network: only the forge talks to it.
+
+## Building the image
+
+```sh
+docker build -t tartan projects/tartan
+```
+
+The build compiles the forge, builds the extensions and the web interface (whose sandbox runs them), compiles walgit at the revision in `dev/walgit-rev` (the one the end-to-end tests use) and downloads the Rivet engine matching the `rivetkit` crate, checked against its pinned SHA-512.

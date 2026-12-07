@@ -1267,9 +1267,20 @@ async fn signatures_are_verified_and_the_rule_gates_configuration() {
             )
         })
         .collect();
-    // Sent in pushes of 250 updates each.
+    // Sent in pushes of 250 updates each. The burst can outrun the engine's storage on a slow
+    // disk ("volume writes are ahead of the tablet's apply"); the hook then answers 503 and,
+    // like the Git host, the test delivers the push again.
     for batch in events.chunks(250) {
-        assert_eq!(world.forge.hook(&Value::Array(batch.to_vec())).await, 204);
+        let batch = Value::Array(batch.to_vec());
+        let mut status = world.forge.hook(&batch).await;
+        for _ in 0..20 {
+            if status != 503 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            status = world.forge.hook(&batch).await;
+        }
+        assert_eq!(status, 204);
     }
     let (status, info) = world.forge.get("/-/api/tree/acme/tags").await;
     assert_eq!(status, 200, "{info}");

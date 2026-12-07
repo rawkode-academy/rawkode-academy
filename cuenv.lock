@@ -18,6 +18,12 @@ flake = "."
 digest = "sha256:e0edb09211430341ac6af83b7e923a3df8ff3aeeb1a7cab50578d062d8c10d66"
 lockfile = "flake.lock"
 
+[runtimes."infrastructure/tartan"]
+type = "nix"
+flake = "."
+digest = "sha256:e0edb09211430341ac6af83b7e923a3df8ff3aeeb1a7cab50578d062d8c10d66"
+lockfile = "flake.lock"
+
 [runtimes."packages/design-system"]
 type = "nix"
 flake = "."
@@ -419,6 +425,12 @@ type = "nix"
 flake = "."
 digest = "sha256:e0edb09211430341ac6af83b7e923a3df8ff3aeeb1a7cab50578d062d8c10d66"
 lockfile = "flake.lock"
+
+[runtimes."projects/tartan"]
+type = "nix"
+flake = "."
+digest = "sha256:2b74ff1af7f116eb8f4c7fbd05b470328508fdf61b65da707f7d0c61d1a629d9"
+lockfile = "projects/tartan/flake.lock"
 
 [vcs.cuenv-skills]
 url = "https://github.com/cuenv/cuenv.git"
