@@ -165,6 +165,7 @@ tasks: {
 		deploy: schema.#Task & {
 			description: "Create or update the Worker Preview for this pull request"
 			hermetic:    false
+			env: GITHUB_REF_NAME: schema.#EnvPassthrough
 			script:      "bun x wrangler preview --name \"pr-${GITHUB_REF_NAME%%/*}\" --json"
 			dependsOn: [_t.build, _t.previews.migrate]
 			inputs: _previewInputs
@@ -175,6 +176,7 @@ tasks: {
 		delete: schema.#Task & {
 			description: "Delete the Worker Preview for a closed pull request"
 			hermetic:    false
+			env: GITHUB_REF_NAME: schema.#EnvPassthrough
 			script:      "bun x wrangler preview delete --name \"pr-${GITHUB_REF_NAME%%/*}\" --skip-confirmation"
 		}
 	}
