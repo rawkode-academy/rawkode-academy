@@ -1,0 +1,54 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.91"
+repository = "https://github.com/rawkode/kist"
+
+[workspace.dependencies]
+kist-core = { path = "crates/kist-core" }
+kist-atproto = { path = "crates/kist-atproto" }
+kist-store = { path = "crates/kist-store" }
+kist-p2p = { path = "crates/kist-p2p" }
+
+anyhow = "1"
+argon2 = "0.5"
+async-trait = "0.1"
+base64 = "0.22"
+bs58 = "0.5"
+chacha20poly1305 = "0.10"
+clap = { version = "4", features = ["derive", "env"] }
+ml-dsa = { version = "0.1.2", features = ["zeroize"] }
+hkdf = "0.12"
+hmac = "0.12"
+x-wing = { version = "0.1.1", features = ["getrandom", "zeroize"] }
+iroh = "1.6"
+p256 = { version = "0.13", features = ["ecdsa"] }
+rand = "0.8"
+rpassword = "7"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "fs", "io-util", "time"] }
+turso = { version = "=0.9.0-pre.8", default-features = false, features = ["pure-rust-crypto"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+# `expect` is only used on invariants that cannot fail (fixed-size HKDF
+# outputs, in-memory AEAD, serializing owned structs); documenting each as a
+# panic would be noise.
+missing_panics_doc = "allow"
