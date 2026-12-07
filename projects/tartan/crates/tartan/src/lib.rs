@@ -1,6 +1,6 @@
 //! The Tartan forge's HTTP gateway, its CUE registry and the module sync that fills it.
 //!
-//! - `/-/api/…`: the forge API (orgs, repositories, placements, subscribers, packages, listing
+//! - `/-/api/…`: the forge API (the tree of groups and repositories, placements, subscribers, packages, listing
 //!   and calling a repository's extensions, and the caller's own account), behind
 //!   [`access::authenticate`].
 //! - `/-/auth/…`: ATProto OAuth sign-in ([`auth`]), and `tt`'s client metadata and CLI
@@ -31,6 +31,7 @@ pub mod settings;
 mod signature_routes;
 pub mod sync;
 mod tree;
+pub mod tree_routes;
 
 pub use crate::access::{Access, AccessConfig, Principal, Rights};
 pub use crate::api_error::ApiError;

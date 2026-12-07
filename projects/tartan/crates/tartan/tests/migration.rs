@@ -189,16 +189,22 @@ async fn an_org_based_forge_becomes_a_tree() {
 
     // The orgs are top-level groups with the same ids; the repository keeps its id, its Git
     // host location and its clone path.
-    let (status, orgs) = forge.get("/-/api/orgs").await;
+    let (status, top) = forge.get("/-/api/tree").await;
     assert_eq!(status, 200);
-    assert_eq!(orgs, json!([{"slug": "acme"}, {"slug": "beta"}]));
-    let (status, acme) = forge.get("/-/api/orgs/acme").await;
+    assert_eq!(
+        top,
+        json!({"children": [
+            {"kind": "group", "slug": "acme", "path": "acme"},
+            {"kind": "group", "slug": "beta", "path": "beta"},
+        ]})
+    );
+    let (status, acme) = forge.get("/-/api/tree/acme").await;
     assert_eq!(status, 200, "{acme}");
     assert_eq!(acme["id"], org_id);
-    let (status, beta) = forge.get("/-/api/orgs/beta").await;
+    let (status, beta) = forge.get("/-/api/tree/beta").await;
     assert_eq!(status, 200, "{beta}");
     assert_eq!(beta["id"], pending_org_id);
-    let (status, repo) = forge.get("/-/api/orgs/acme/repos/api").await;
+    let (status, repo) = forge.get("/-/api/tree/acme/api").await;
     assert_eq!(status, 200, "{repo}");
     assert_eq!(repo["id"], repo_id);
     assert_eq!(repo["path"], "acme/api");

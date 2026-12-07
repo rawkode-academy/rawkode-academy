@@ -274,11 +274,141 @@ async fn forge_end_to_end() {
     actors.shutdown().await;
 }
 
+/// The scenarios of spec forge-tree: nested groups, a top-level repository, names shared across
+/// kinds, a repository holding nothing, paths too long, and listings.
+async fn the_tree_nests(forge: &Forge, git_host: &FakeGitHost) {
+    let created = |status: u16, body: &serde_json::Value| assert_eq!(status, 201, "{body}");
+    let (status, platform) = forge
+        .post(
+            "/-/api/tree/acme",
+            json!({"kind": "group", "slug": "platform"}),
+        )
+        .await;
+    created(status, &platform);
+    assert_eq!(platform["path"], "acme/platform");
+    let (status, api) = forge
+        .post(
+            "/-/api/tree/acme/platform",
+            json!({"kind": "repo", "slug": "api"}),
+        )
+        .await;
+    created(status, &api);
+    assert_eq!(
+        api["clone_url"],
+        format!("{}/acme/platform/api.git", forge.base),
+        "a nested repository is cloned at its path"
+    );
+    let location = api["git_location"].as_str().expect("location").to_owned();
+    assert!(
+        git_host
+            .created
+            .lock()
+            .expect("never poisoned")
+            .contains(&location),
+        "the Git host has the repository before the forge reports it"
+    );
+    let (status, notes) = forge
+        .post("/-/api/tree", json!({"kind": "repo", "slug": "notes"}))
+        .await;
+    created(status, &notes);
+    assert_eq!(notes["clone_url"], format!("{}/notes.git", forge.base));
+
+    let (status, node) = forge.get("/-/api/tree/acme/platform/api").await;
+    assert_eq!((status, node["kind"].clone()), (200, json!("repo")));
+    let (status, node) = forge.get("/-/api/tree/notes").await;
+    assert_eq!((status, node["kind"].clone()), (200, json!("repo")));
+    let (status, node) = forge.get("/-/api/tree/acme/platform").await;
+    assert_eq!((status, node["kind"].clone()), (200, json!("group")));
+    assert_eq!(
+        node["children"],
+        json!([{"kind": "repo", "slug": "api", "path": "acme/platform/api", "clone_url": api["clone_url"]}])
+    );
+
+    // A group and a repository with one name.
+    let (status, body) = forge
+        .post("/-/api/tree", json!({"kind": "repo", "slug": "acme"}))
+        .await;
+    assert_eq!(status, 409, "{body}");
+    // A repository holds nothing.
+    let (status, body) = forge
+        .post(
+            "/-/api/tree/acme/platform/api",
+            json!({"kind": "group", "slug": "more"}),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    // Below a repository, outside `/-/`, and in an unknown group.
+    let (status, _) = forge.get("/-/api/tree/acme/platform/api/more").await;
+    assert_eq!(status, 404);
+    let (status, _) = forge
+        .post(
+            "/-/api/tree/acme/nope",
+            json!({"kind": "repo", "slug": "x"}),
+        )
+        .await;
+    assert_eq!(status, 404);
+    let (status, _) = forge.get("/-/api/tree/acme/platform/-/extensions").await;
+    assert_eq!(status, 404, "a group has no repository resources");
+    let (status, _) = forge.get("/-/api/tree/acme%2Fplatform").await;
+    assert_eq!(status, 404, "an encoded slash is not a separator");
+
+    // A path too long: 15 groups of 64 bytes below `acme` make a 979-byte path, and a 45-byte
+    // slug in it would make 1025.
+    let mut parent = String::from("acme");
+    for depth in 0..14 {
+        let slug = format!("{depth:02}{}", "d".repeat(62));
+        let (status, body) = forge
+            .post(
+                &format!("/-/api/tree/{parent}"),
+                json!({"kind": "group", "slug": slug}),
+            )
+            .await;
+        created(status, &body);
+        parent = format!("{parent}/{slug}");
+    }
+    let (status, body) = forge
+        .post(
+            &format!("/-/api/tree/{parent}"),
+            json!({"kind": "group", "slug": "x".repeat(64)}),
+        )
+        .await;
+    created(status, &body);
+    parent = format!("{parent}/{}", "x".repeat(64));
+    let len = 1024 - parent.len();
+    assert_eq!(len, 45);
+    let (status, body) = forge
+        .post(
+            &format!("/-/api/tree/{parent}"),
+            json!({"kind": "repo", "slug": "y".repeat(len)}),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+
+    // `?flat=1` lists every path.
+    let (status, flat) = forge.get("/-/api/tree?flat=1").await;
+    assert_eq!(status, 200);
+    let paths: Vec<&str> = flat["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .filter_map(|node| node["path"].as_str())
+        .collect();
+    for wanted in [
+        "acme",
+        "acme/api",
+        "acme/platform",
+        "acme/platform/api",
+        "notes",
+    ] {
+        assert!(paths.contains(&wanted), "{wanted} in {paths:?}");
+    }
+}
+
 async fn the_api_requires_a_credential(forge: &Forge) {
     let status = forge
         .http
-        .post(format!("{}/-/api/orgs", forge.base))
-        .json(&json!({"slug": "acme"}))
+        .post(format!("{}/-/api/tree", forge.base))
+        .json(&json!({"kind": "group", "slug": "acme"}))
         .send()
         .await
         .expect("answers")
@@ -286,7 +416,7 @@ async fn the_api_requires_a_credential(forge: &Forge) {
         .as_u16();
     assert_eq!(status, 401);
     let (status, _) = forge
-        .post("/-/api/orgs", json!({"slug": "Not Valid"}))
+        .post("/-/api/tree", json!({"kind": "group", "slug": "Not Valid"}))
         .await;
     assert_eq!(status, 400);
 }
@@ -302,14 +432,19 @@ async fn orgs_and_repositories_emit_events(forge: &Forge, git_host: &FakeGitHost
         .await;
     assert_eq!(status, 204);
 
-    let (status, org) = forge.post("/-/api/orgs", json!({"slug": "acme"})).await;
+    let (status, org) = forge
+        .post("/-/api/tree", json!({"kind": "group", "slug": "acme"}))
+        .await;
     assert_eq!(status, 201, "{org}");
-    let (status, again) = forge.post("/-/api/orgs", json!({"slug": "acme"})).await;
+    assert_eq!(org["kind"], "group");
+    let (status, again) = forge
+        .post("/-/api/tree", json!({"kind": "group", "slug": "acme"}))
+        .await;
     assert_eq!(status, 201);
-    assert_eq!(org["id"], again["id"], "creating an org is idempotent");
+    assert_eq!(org["id"], again["id"], "creating a group is idempotent");
 
     let (status, repo) = forge
-        .post("/-/api/orgs/acme/repos", json!({"slug": "api"}))
+        .post("/-/api/tree/acme", json!({"kind": "repo", "slug": "api"}))
         .await;
     assert_eq!(status, 201, "{repo}");
     assert_eq!(repo["clone_url"], format!("{}/acme/api.git", forge.base));
@@ -328,20 +463,26 @@ async fn orgs_and_repositories_emit_events(forge: &Forge, git_host: &FakeGitHost
             .contains(&location)
     );
 
-    let (status, _) = forge.get("/-/api/orgs/acme/repos/nope").await;
+    let (status, _) = forge.get("/-/api/tree/acme/nope").await;
     assert_eq!(status, 404);
 
-    let (status, orgs) = forge.get("/-/api/orgs").await;
-    assert_eq!(status, 200);
-    assert_eq!(orgs, json!([{"slug": "acme"}]));
-    let (status, repos) = forge.get("/-/api/orgs/acme/repos").await;
+    let (status, top) = forge.get("/-/api/tree").await;
     assert_eq!(status, 200);
     assert_eq!(
-        repos,
-        json!([{"slug": "api", "path": "acme/api", "clone_url": format!("{}/acme/api.git", forge.base)}])
+        top,
+        json!({"children": [{"kind": "group", "slug": "acme", "path": "acme"}]})
     );
-    let (status, _) = forge.get("/-/api/orgs/nope/repos").await;
+    let (status, acme) = forge.get("/-/api/tree/acme").await;
+    assert_eq!(status, 200);
+    assert_eq!(acme["kind"], "group");
+    assert_eq!(
+        acme["children"],
+        json!([{"kind": "repo", "slug": "api", "path": "acme/api", "clone_url": format!("{}/acme/api.git", forge.base)}])
+    );
+    let (status, _) = forge.get("/-/api/tree/nope").await;
     assert_eq!(status, 404);
+
+    the_tree_nests(forge, git_host).await;
 
     let wanted = ["group.created", "group.ready", "repo.created", "repo.ready"];
     let events = forge
@@ -474,10 +615,12 @@ async fn placement_puts_actors_in_their_pool(forge: &Forge, dedicated_pool: &str
         .await;
     assert_eq!(status, 400, "{body}");
 
-    let (status, org) = forge.post("/-/api/orgs", json!({"slug": "big"})).await;
+    let (status, org) = forge
+        .post("/-/api/tree", json!({"kind": "group", "slug": "big"}))
+        .await;
     assert_eq!(status, 201, "{org}");
     assert_eq!(org["pool"], dedicated_pool);
-    let (status, org_status) = forge.get("/-/api/orgs/big").await;
+    let (status, org_status) = forge.get("/-/api/tree/big").await;
     assert_eq!(status, 200, "{org_status}");
     assert_eq!(
         org_status["pool"], dedicated_pool,
@@ -485,17 +628,20 @@ async fn placement_puts_actors_in_their_pool(forge: &Forge, dedicated_pool: &str
     );
 
     let (status, repo) = forge
-        .post("/-/api/orgs/big/repos", json!({"slug": "monorepo"}))
+        .post(
+            "/-/api/tree/big",
+            json!({"kind": "repo", "slug": "monorepo"}),
+        )
         .await;
     assert_eq!(status, 201, "{repo}");
-    let (status, view) = forge.get("/-/api/orgs/big/repos/monorepo").await;
+    let (status, view) = forge.get("/-/api/tree/big/monorepo").await;
     assert_eq!(status, 200, "{view}");
     assert_eq!(
         view["hosted_in"], dedicated_pool,
         "its repositories follow the org"
     );
 
-    let (status, acme) = forge.get("/-/api/orgs/acme").await;
+    let (status, acme) = forge.get("/-/api/tree/acme").await;
     assert_eq!(status, 200);
     assert_ne!(
         acme["pool"], dedicated_pool,

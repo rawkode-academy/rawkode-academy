@@ -476,7 +476,7 @@ async fn cli_hand_off(forge: &Forge) {
     assert_eq!(who["rights"], json!([]));
     assert_eq!(who["kind"], "cli");
     let response = browser()
-        .get(format!("{base}/-/api/orgs"))
+        .get(format!("{base}/-/api/tree"))
         .bearer_auth(secret)
         .send()
         .await

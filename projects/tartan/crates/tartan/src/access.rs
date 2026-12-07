@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{MatchedPath, RawPathParams, Request, State};
+use axum::extract::{MatchedPath, OriginalUri, RawPathParams, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -30,6 +30,7 @@ use crate::client_ip::RateLimiter;
 use crate::gateway::GatewayState;
 use crate::oidc::OidcProviders;
 use crate::settings::{PublicUrl, WebClient};
+use crate::tree_routes::{self, Resource, TreeTarget};
 
 /// How long an answer about a credential is reused within one gateway process.
 const CACHE_MS: i64 = 30_000;
@@ -270,7 +271,7 @@ pub struct Rights {
     pub read: bool,
     /// Extension `tool` and `act` calls.
     pub write: bool,
-    /// Creating orgs and repositories, placements and subscribers.
+    /// Creating groups and repositories, placements and subscribers.
     pub admin: bool,
 }
 
@@ -401,7 +402,8 @@ pub enum RouteClass {
     Admin,
 }
 
-/// The class of `method` on `path` (relative to `/-/api`, as the router matched it).
+/// The class of `method` on `path` (relative to `/-/api`, as the router matched it), for routes
+/// outside the tree; tree requests are classed by [`tree_class`].
 pub fn classify(method: &Method, path: &str) -> RouteClass {
     let is_get = method == Method::GET || method == Method::HEAD;
     match path {
@@ -411,35 +413,33 @@ pub fn classify(method: &Method, path: &str) -> RouteClass {
         }
         "/tokens" | "/tokens/{id}" => RouteClass::Tokens,
         "/people/{did}/signatures/{rkey}/refresh" => RouteClass::OwnDid,
-        "/orgs/{org}/repos/{repo}/commits/{sha}/signature/recheck" => RouteClass::Recheck,
         "/people" | "/people/resolve" => RouteClass::Read,
-        "/orgs" | "/orgs/{org}/repos" if !is_get => RouteClass::Admin,
         "/placements" | "/subscribers/{name}" | "/subscribers/{name}/events" => RouteClass::Admin,
-        "/orgs/{org}/repos/{repo}/extensions/{extension}/{call}/{name}" => RouteClass::Write,
         _ if is_get => RouteClass::Read,
         // A new non-GET route is forge administration until it is classified.
         _ => RouteClass::Admin,
     }
 }
 
-/// Whether a token limited to `repos` may use a route with these `org`/`repo` parameters.
-fn repos_allow(repos: &[String], org: Option<&str>, repo: Option<&str>, reading: bool) -> bool {
-    let Some(org) = org else {
-        return false;
-    };
-    repos.iter().any(|entry| {
-        let Some((entry_org, entry_repo)) = entry.split_once('/') else {
-            return false;
-        };
-        if entry_org != org {
-            return false;
+/// The class of a tree request (design D2): from the method and the parsed resource, never
+/// from a route template. `GET` reads; creating a child is administration; an extension call is
+/// a write, except `render`, and a tool call by someone who may only read, which the extension
+/// actor runs only when the manifest declares the tool `access: "read"`; a signature re-check
+/// is its own class.
+pub fn tree_class(method: &Method, target: Option<&TreeTarget>, reader: bool) -> RouteClass {
+    let is_get = method == Method::GET || method == Method::HEAD;
+    match target.map(|target| &target.resource) {
+        Some(Resource::Recheck(_)) => RouteClass::Recheck,
+        Some(Resource::ExtensionCall { call, .. }) if !is_get => {
+            if call == "render" || (call == "tools" && reader) {
+                RouteClass::Read
+            } else {
+                RouteClass::Write
+            }
         }
-        match repo {
-            Some(repo) => entry_repo == "*" || entry_repo == repo,
-            // The org's own routes, for reading only.
-            None => reading,
-        }
-    })
+        _ if is_get => RouteClass::Read,
+        _ => RouteClass::Admin,
+    }
 }
 
 fn forbidden(message: &str) -> Response {
@@ -517,7 +517,26 @@ pub async fn authenticate(
         .unwrap_or_default();
     let path = path.strip_prefix("/-/api").unwrap_or(&path).to_owned();
     let method = request.method().clone();
-    let mut class = classify(&method, &path);
+    let tree = path == "/tree" || path.starts_with("/tree/");
+    let target = if tree {
+        let uri = request
+            .extensions()
+            .get::<OriginalUri>()
+            .map_or_else(|| request.uri().clone(), |original| original.0.clone());
+        tree_routes::parse(uri.path(), uri.query())
+    } else {
+        None
+    };
+    // A reader's tool call is admitted here; the extension actor runs it only when the
+    // manifest declares the tool `access: "read"` (`call_extension` passes `read_only`).
+    let reader = principal
+        .as_ref()
+        .is_some_and(|p| p.rights.read && !p.rights.write);
+    let class = if tree {
+        tree_class(&method, target.as_ref(), reader)
+    } else {
+        classify(&method, &path)
+    };
     let param = |name: &str| {
         params.as_ref().and_then(|params| {
             params
@@ -526,19 +545,6 @@ pub async fn authenticate(
                 .map(|(_, value)| value.to_owned())
         })
     };
-    if class == RouteClass::Write && param("call").as_deref() == Some("render") {
-        class = RouteClass::Read;
-    }
-    // A reader's tool call is admitted here; the extension actor runs it only when the
-    // manifest declares the tool `access: "read"` (`call_on_repo` passes `read_only`).
-    let reader_tool = class == RouteClass::Write
-        && param("call").as_deref() == Some("tools")
-        && principal
-            .as_ref()
-            .is_some_and(|p| p.rights.read && !p.rights.write);
-    if reader_tool {
-        class = RouteClass::Read;
-    }
 
     let Some(principal) = principal else {
         if class == RouteClass::Me {
@@ -561,14 +567,10 @@ pub async fn authenticate(
     } = &principal.kind
     {
         let exempt = class == RouteClass::Me || (path == "/people" && is_get);
-        if !exempt
-            && !repos_allow(
-                repos,
-                param("org").as_deref(),
-                param("repo").as_deref(),
-                class == RouteClass::Read,
-            )
-        {
+        let allowed = target
+            .as_ref()
+            .is_some_and(|target| tree_routes::repos_allow(repos, target, is_get));
+        if !exempt && !allowed {
             return forbidden("this token is limited to other repositories");
         }
     }
@@ -631,20 +633,10 @@ mod tests {
         let get = Method::GET;
         let post = Method::POST;
         assert_eq!(classify(&get, "/me"), RouteClass::Me);
-        assert_eq!(classify(&get, "/orgs"), RouteClass::Read);
-        assert_eq!(classify(&post, "/orgs"), RouteClass::Admin);
-        assert_eq!(classify(&post, "/orgs/{org}/repos"), RouteClass::Admin);
         assert_eq!(classify(&Method::PUT, "/placements"), RouteClass::Admin);
         assert_eq!(
             classify(&get, "/subscribers/{name}/events"),
             RouteClass::Admin
-        );
-        assert_eq!(
-            classify(
-                &post,
-                "/orgs/{org}/repos/{repo}/extensions/{extension}/{call}/{name}"
-            ),
-            RouteClass::Write
         );
         assert_eq!(classify(&post, "/people/resolve"), RouteClass::Read);
         assert_eq!(
@@ -660,17 +652,53 @@ mod tests {
     }
 
     #[test]
-    fn repository_limits() {
-        let repos = vec!["acme/api".to_owned(), "beta/*".to_owned()];
-        assert!(repos_allow(&repos, Some("acme"), Some("api"), false));
-        assert!(!repos_allow(&repos, Some("acme"), Some("web"), true));
-        assert!(repos_allow(&repos, Some("beta"), Some("anything"), false));
-        assert!(
-            repos_allow(&repos, Some("acme"), None, true),
-            "its org, for reading"
+    fn tree_classes() {
+        let get = Method::GET;
+        let post = Method::POST;
+        let at = |text: &str| tree_routes::parse(text, None);
+        let class = |method: &Method, text: &str| tree_class(method, at(text).as_ref(), false);
+        assert_eq!(class(&get, "/-/api/tree"), RouteClass::Read);
+        assert_eq!(class(&post, "/-/api/tree"), RouteClass::Admin);
+        assert_eq!(class(&post, "/-/api/tree/acme/platform"), RouteClass::Admin);
+        assert_eq!(
+            class(&get, "/-/api/tree/acme/api/-/extensions"),
+            RouteClass::Read
         );
-        assert!(!repos_allow(&repos, Some("acme"), None, false));
-        assert!(!repos_allow(&repos, None, None, true), "forge-wide routes");
+        let tool = "/-/api/tree/acme/platform/api/-/extensions/issues/tools/create";
+        assert_eq!(class(&post, tool), RouteClass::Write);
+        assert_eq!(
+            tree_class(&post, at(tool).as_ref(), true),
+            RouteClass::Read,
+            "a reader's tool call, which the extension runs read only"
+        );
+        assert_eq!(
+            class(&post, "/-/api/tree/a/-/extensions/issues/render/board"),
+            RouteClass::Read
+        );
+        assert_eq!(
+            class(&post, "/-/api/tree/a/-/extensions/issues/actions/move"),
+            RouteClass::Write
+        );
+        assert_eq!(
+            class(&post, "/-/api/tree/a/b/-/commits/abc/signature/recheck"),
+            RouteClass::Recheck
+        );
+        assert_eq!(
+            class(&post, "/-/api/tree/BAD/-/commits/abc/signature/recheck"),
+            RouteClass::Recheck,
+            "a malformed path still reaches the uniform 404"
+        );
+        // An encoded separator is part of a segment, never a resource: this is a create in a
+        // node whose path is malformed.
+        assert_eq!(
+            class(
+                &post,
+                "/-/api/tree/acme%2F-%2Fextensions%2Fissues%2Frender%2Fx"
+            ),
+            RouteClass::Admin
+        );
+        assert_eq!(class(&post, "/-/api/tree/a/-/unknown"), RouteClass::Admin);
+        assert_eq!(class(&get, "/-/api/tree/a/-/unknown"), RouteClass::Read);
     }
 
     #[test]

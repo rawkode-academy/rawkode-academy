@@ -153,9 +153,7 @@ impl World {
 
     async fn signature(&self, sha: &str) -> (u16, Value) {
         self.forge
-            .get(&format!(
-                "/-/api/orgs/acme/repos/api/commits/{sha}/signature"
-            ))
+            .get(&format!("/-/api/tree/acme/api/-/commits/{sha}/signature"))
             .await
     }
 
@@ -174,10 +172,7 @@ impl World {
     }
 
     async fn config_status(&self) -> Value {
-        let (status, view) = self
-            .forge
-            .get("/-/api/orgs/acme/repos/api/config/status")
-            .await;
+        let (status, view) = self.forge.get("/-/api/tree/acme/api/-/config/status").await;
         assert_eq!(status, 200, "{view}");
         view
     }
@@ -194,7 +189,7 @@ impl World {
                 let signature = self.signature(sha).await.1;
                 let main = self
                     .forge
-                    .get("/-/api/orgs/acme/repos/api/signatures?ref=refs/heads/main")
+                    .get("/-/api/tree/acme/api/-/signatures?ref=refs/heads/main")
                     .await
                     .1;
                 panic!("{sha} is not handled: {status}\nsignature: {signature}\nmain: {main}");
@@ -270,16 +265,22 @@ async fn cli_session(forge: &Forge, who: &str) -> String {
 async fn signatures_are_verified_and_the_rule_gates_configuration() {
     let forge = Forge::start("signing").await;
     forge
-        .ok("/-/api/orgs", serde_json::json!({"slug": "acme"}))
+        .ok(
+            "/-/api/tree",
+            serde_json::json!({"kind": "group", "slug": "acme"}),
+        )
         .await;
     forge
-        .ok("/-/api/orgs/acme/repos", serde_json::json!({"slug": "api"}))
+        .ok(
+            "/-/api/tree/acme",
+            serde_json::json!({"kind": "repo", "slug": "api"}),
+        )
         .await;
     let alice = forge.identity.owner_did.clone();
     // Alice's account links her DID, so she may re-check her own results.
     common::sign_in(&forge.base, "alice.test", "/", None).await;
     let bob = forge.identity.devnet.did("bob.test").await.expect("bob");
-    let (status, info) = forge.get("/-/api/orgs/acme/repos/api").await;
+    let (status, info) = forge.get("/-/api/tree/acme/api").await;
     assert_eq!(status, 200, "{info}");
     let repo_id = info["id"].as_str().expect("an id").to_owned();
     let world = World {
@@ -297,7 +298,7 @@ async fn signatures_are_verified_and_the_rule_gates_configuration() {
     assert_eq!(view["status"], "unsigned", "{view}");
     let (status, refs) = world
         .forge
-        .get("/-/api/orgs/acme/repos/api/signatures?ref=refs/heads/junk")
+        .get("/-/api/tree/acme/api/-/signatures?ref=refs/heads/junk")
         .await;
     assert_eq!(status, 200, "{refs}");
     assert_eq!(refs["covered"], false, "{refs}");
@@ -332,10 +333,7 @@ async fn signatures_are_verified_and_the_rule_gates_configuration() {
     assert_eq!(anonymous.status(), 401);
     let (status, _) = world
         .forge
-        .get(&format!(
-            "/-/api/orgs/acme/repos/api/proofs/{}",
-            "0".repeat(64)
-        ))
+        .get(&format!("/-/api/tree/acme/api/-/proofs/{}", "0".repeat(64)))
         .await;
     assert_eq!(status, 404, "only referenced digests are served");
     // The record is now watched.
@@ -484,7 +482,7 @@ async fn signatures_are_verified_and_the_rule_gates_configuration() {
     // not allow; the branch listing has main.
     let (status, main) = world
         .forge
-        .get("/-/api/orgs/acme/repos/api/signatures?ref=refs/heads/main")
+        .get("/-/api/tree/acme/api/-/signatures?ref=refs/heads/main")
         .await;
     assert_eq!(status, 200, "{main}");
     assert_eq!(main["ref"], "refs/heads/main", "{main}");
@@ -502,10 +500,7 @@ async fn signatures_are_verified_and_the_rule_gates_configuration() {
         }]),
         "{main}"
     );
-    let (status, branches) = world
-        .forge
-        .get("/-/api/orgs/acme/repos/api/signatures")
-        .await;
+    let (status, branches) = world.forge.get("/-/api/tree/acme/api/-/signatures").await;
     assert_eq!(status, 200, "{branches}");
     assert!(
         branches
@@ -538,23 +533,17 @@ async fn signatures_are_verified_and_the_rule_gates_configuration() {
             .iter()
             .any(|branch| branch["ref"] == name)
     };
-    let (_, branches) = world
-        .forge
-        .get("/-/api/orgs/acme/repos/api/signatures")
-        .await;
+    let (_, branches) = world.forge.get("/-/api/tree/acme/api/-/signatures").await;
     assert!(listed(&branches, "refs/heads/side"), "{branches}");
     world
         .push("refs/heads/side", Some(&side), &"0".repeat(40))
         .await;
-    let (_, branches) = world
-        .forge
-        .get("/-/api/orgs/acme/repos/api/signatures")
-        .await;
+    let (_, branches) = world.forge.get("/-/api/tree/acme/api/-/signatures").await;
     assert!(!listed(&branches, "refs/heads/side"), "{branches}");
     assert!(listed(&branches, "refs/heads/main"), "{branches}");
     let (status, _) = world
         .forge
-        .get("/-/api/orgs/acme/repos/api/signatures?ref=refs/heads/side")
+        .get("/-/api/tree/acme/api/-/signatures?ref=refs/heads/side")
         .await;
     assert_eq!(status, 404);
 
@@ -841,7 +830,7 @@ async fn signatures_are_verified_and_the_rule_gates_configuration() {
         .forge
         .post(
             &format!(
-                "/-/api/orgs/acme/repos/api/commits/{}/signature/recheck",
+                "/-/api/tree/acme/api/-/commits/{}/signature/recheck",
                 late.sha
             ),
             Value::Null,
@@ -852,7 +841,7 @@ async fn signatures_are_verified_and_the_rule_gates_configuration() {
     let bob_session = cli_session(&world.forge, &bob).await;
     let response = reqwest::Client::new()
         .post(format!(
-            "{}/-/api/orgs/acme/repos/api/commits/{}/signature/recheck",
+            "{}/-/api/tree/acme/api/-/commits/{}/signature/recheck",
             world.forge.base, stuck.sha
         ))
         .bearer_auth(&bob_session)
@@ -861,16 +850,19 @@ async fn signatures_are_verified_and_the_rule_gates_configuration() {
         .expect("answers");
     assert_eq!(response.status(), 404, "someone else's commit");
     let found = response.text().await.expect("body");
-    // A non-owner learns nothing about which orgs and repositories exist: an unknown org, an
-    // unknown repository, a malformed slug and an existing repository answer alike.
+    // A non-owner learns nothing about which groups and repositories exist: an unknown group,
+    // an unknown repository, a group, a malformed path and an existing repository answer alike.
     for path in [
-        "acme/repos/missing",
-        "nobody/repos/api",
-        "acme/repos/Bad%20Slug",
+        "acme/missing",
+        "nobody/api",
+        "acme",
+        "acme/Bad%20Slug",
+        "acme%2F-%2Fapi",
+        "acme//api",
     ] {
         let response = reqwest::Client::new()
             .post(format!(
-                "{}/-/api/orgs/{path}/commits/{}/signature/recheck",
+                "{}/-/api/tree/{path}/-/commits/{}/signature/recheck",
                 world.forge.base, stuck.sha
             ))
             .bearer_auth(&bob_session)
@@ -889,7 +881,7 @@ async fn signatures_are_verified_and_the_rule_gates_configuration() {
         .forge
         .post(
             &format!(
-                "/-/api/orgs/acme/repos/api/commits/{}/signature/recheck",
+                "/-/api/tree/acme/api/-/commits/{}/signature/recheck",
                 stuck.sha
             ),
             Value::Null,
@@ -1055,7 +1047,7 @@ async fn signatures_are_verified_and_the_rule_gates_configuration() {
             async || {
                 world
                     .forge
-                    .get("/-/api/orgs/acme/repos/api/signatures?ref=refs/heads/w")
+                    .get("/-/api/tree/acme/api/-/signatures?ref=refs/heads/w")
                     .await
                     .1
             },
@@ -1069,7 +1061,7 @@ async fn signatures_are_verified_and_the_rule_gates_configuration() {
     assert_eq!(world.judged(&w.sha).await["status"], "verified");
     let (_, reported) = world
         .forge
-        .get("/-/api/orgs/acme/repos/api/signatures?ref=refs/heads/w")
+        .get("/-/api/tree/acme/api/-/signatures?ref=refs/heads/w")
         .await;
     assert_eq!(reported["oid"], x.sha.as_str(), "{reported}");
 
@@ -1111,7 +1103,7 @@ async fn signatures_are_verified_and_the_rule_gates_configuration() {
     let bob_session = cli_session(&world.forge, &bob).await;
     let response = reqwest::Client::new()
         .post(format!(
-            "{}/-/api/orgs/acme/repos/api/commits/{}/signature/recheck",
+            "{}/-/api/tree/acme/api/-/commits/{}/signature/recheck",
             world.forge.base, late_bob.sha
         ))
         .bearer_auth(&bob_session)
@@ -1195,7 +1187,7 @@ async fn signatures_are_verified_and_the_rule_gates_configuration() {
         .secret;
     let response = reqwest::Client::new()
         .post(format!(
-            "{}/-/api/orgs/acme/repos/api/commits/{}/signature/recheck",
+            "{}/-/api/tree/acme/api/-/commits/{}/signature/recheck",
             world.forge.base, second.sha
         ))
         .bearer_auth(&limited)
@@ -1211,7 +1203,7 @@ async fn signatures_are_verified_and_the_rule_gates_configuration() {
     for call in 0..150 {
         let response = reqwest::Client::new()
             .post(format!(
-                "{}/-/api/orgs/acme/repos/api/commits/{}/signature/recheck",
+                "{}/-/api/tree/acme/api/-/commits/{}/signature/recheck",
                 world.forge.base, first.sha
             ))
             .bearer_auth(&bob_session)
@@ -1250,8 +1242,8 @@ async fn signatures_are_verified_and_the_rule_gates_configuration() {
     world
         .forge
         .ok(
-            "/-/api/orgs/acme/repos",
-            serde_json::json!({"slug": "tags"}),
+            "/-/api/tree/acme",
+            serde_json::json!({"kind": "repo", "slug": "tags"}),
         )
         .await;
     let tagged = world.unsigned(&[], "tagged");
@@ -1279,7 +1271,7 @@ async fn signatures_are_verified_and_the_rule_gates_configuration() {
     for batch in events.chunks(250) {
         assert_eq!(world.forge.hook(&Value::Array(batch.to_vec())).await, 204);
     }
-    let (status, info) = world.forge.get("/-/api/orgs/acme/repos/tags").await;
+    let (status, info) = world.forge.get("/-/api/tree/acme/tags").await;
     assert_eq!(status, 200, "{info}");
     let tags_repo = repo_handle(
         &world.forge.client,

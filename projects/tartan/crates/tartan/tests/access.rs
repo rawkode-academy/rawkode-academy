@@ -94,21 +94,24 @@ async fn rights_by_read_mode() {
         )
         .await;
 
-    // The owner sets up an org and a repository with her token.
-    assert_eq!(
-        forge.post("/-/api/orgs", json!({"slug": "acme"})).await.0,
-        201
-    );
+    // The owner sets up a group and repositories with their token.
     assert_eq!(
         forge
-            .post("/-/api/orgs/acme/repos", json!({"slug": "api"}))
+            .post("/-/api/tree", json!({"kind": "group", "slug": "acme"}))
             .await
             .0,
         201
     );
     assert_eq!(
         forge
-            .post("/-/api/orgs/acme/repos", json!({"slug": "web"}))
+            .post("/-/api/tree/acme", json!({"kind": "repo", "slug": "api"}))
+            .await
+            .0,
+        201
+    );
+    assert_eq!(
+        forge
+            .post("/-/api/tree/acme", json!({"kind": "repo", "slug": "web"}))
             .await
             .0,
         201
@@ -119,7 +122,7 @@ async fn rights_by_read_mode() {
     let carol = sign_in(&private, "carol.test", "/", None).await.session();
 
     // Anonymous: 401 everywhere but /me.
-    assert_eq!(get(&private, As::Nobody, "/-/api/orgs").await, 401);
+    assert_eq!(get(&private, As::Nobody, "/-/api/tree").await, 401);
     let (status, me, _) = call(
         &private,
         As::Nobody,
@@ -131,13 +134,13 @@ async fn rights_by_read_mode() {
     assert_eq!((status, me["anonymous"].clone()), (200, json!(true)));
 
     // Owners read, write and administer.
-    assert_eq!(get(&private, As::Cookie(&alice), "/-/api/orgs").await, 200);
+    assert_eq!(get(&private, As::Cookie(&alice), "/-/api/tree").await, 200);
     assert_eq!(
         post(
             &private,
             As::Cookie(&alice),
-            "/-/api/orgs",
-            json!({"slug": "beta"})
+            "/-/api/tree",
+            json!({"kind": "group", "slug": "beta"})
         )
         .await,
         201
@@ -145,8 +148,8 @@ async fn rights_by_read_mode() {
 
     // readers absent ("owners"): a signed-in non-owner gets 403 everywhere but /me.
     for path in [
-        "/-/api/orgs",
-        "/-/api/orgs/acme/repos",
+        "/-/api/tree",
+        "/-/api/tree/acme",
         "/-/api/packages",
         "/-/api/tokens",
     ] {
@@ -156,8 +159,8 @@ async fn rights_by_read_mode() {
         post(
             &private,
             As::Cookie(&bob),
-            "/-/api/orgs",
-            json!({"slug": "x"})
+            "/-/api/tree",
+            json!({"kind": "group", "slug": "x"})
         )
         .await,
         403
@@ -179,19 +182,22 @@ async fn rights_by_read_mode() {
     );
 
     // readers "signed_in": every signed-in person reads, and only reads.
+    assert_eq!(get(&open, As::Cookie(&bob), "/-/api/tree/acme").await, 200);
+    assert_eq!(get(&open, As::Cookie(&carol), "/-/api/tree").await, 200);
     assert_eq!(
-        get(&open, As::Cookie(&bob), "/-/api/orgs/acme/repos").await,
-        200
-    );
-    assert_eq!(get(&open, As::Cookie(&carol), "/-/api/orgs").await, 200);
-    assert_eq!(
-        post(&open, As::Cookie(&bob), "/-/api/orgs", json!({"slug": "x"})).await,
+        post(
+            &open,
+            As::Cookie(&bob),
+            "/-/api/tree",
+            json!({"kind": "group", "slug": "x"})
+        )
+        .await,
         403
     );
     // An extension action always writes, so a reader's is refused at the gateway. A reader's
     // tool call reaches the installation, which runs only tools declared `access: "read"`
     // (tested with Issues and Kanban installed in tests/kanban.rs); here none is installed.
-    let act = "/-/api/orgs/acme/repos/api/extensions/issues.tartan.rawkode.academy/actions/close";
+    let act = "/-/api/tree/acme/api/-/extensions/issues.tartan.rawkode.academy/actions/close";
     let (status, refusal, _) = call(
         &open,
         As::Cookie(&bob),
@@ -202,7 +208,7 @@ async fn rights_by_read_mode() {
     .await;
     assert_eq!(status, 403);
     assert!(refusal.to_string().contains("read-only"), "{refusal}");
-    let tool = "/-/api/orgs/acme/repos/api/extensions/issues.tartan.rawkode.academy/tools/create";
+    let tool = "/-/api/tree/acme/api/-/extensions/issues.tartan.rawkode.academy/tools/create";
     let (status, refusal, _) = call(
         &open,
         As::Cookie(&bob),
@@ -223,8 +229,8 @@ async fn rights_by_read_mode() {
     assert_eq!(me["rights"], json!(["read"]));
 
     // A reader list: only the listed DID reads.
-    assert_eq!(get(&listed, As::Cookie(&bob), "/-/api/orgs").await, 200);
-    assert_eq!(get(&listed, As::Cookie(&carol), "/-/api/orgs").await, 403);
+    assert_eq!(get(&listed, As::Cookie(&bob), "/-/api/tree").await, 200);
+    assert_eq!(get(&listed, As::Cookie(&carol), "/-/api/tree").await, 403);
 
     // A CLI session has its person's rights and needs no Origin.
     let cli = cli_session(&forge, &forge.identity.owner).await;
@@ -232,25 +238,25 @@ async fn rights_by_read_mode() {
         post(
             &private,
             As::Bearer(&cli),
-            "/-/api/orgs",
-            json!({"slug": "gamma"})
+            "/-/api/tree",
+            json!({"kind": "group", "slug": "gamma"})
         )
         .await,
         201
     );
     let bob_cli = cli_session(&forge, &bob_did).await;
     assert_eq!(
-        get(&private, As::Bearer(&bob_cli), "/-/api/orgs").await,
+        get(&private, As::Bearer(&bob_cli), "/-/api/tree").await,
         403
     );
-    assert_eq!(get(&open, As::Bearer(&bob_cli), "/-/api/orgs").await, 200);
+    assert_eq!(get(&open, As::Bearer(&bob_cli), "/-/api/tree").await, 200);
 
     // Cookie writes need the forge's own Origin: a cross-site form is refused.
     let (status, text, _) = call(
         &private,
         As::CookieNoOrigin(&alice),
         reqwest::Method::POST,
-        "/-/api/orgs",
+        "/-/api/tree",
         Some(json!({"slug": "delta"})),
     )
     .await;
@@ -270,15 +276,15 @@ async fn rights_by_read_mode() {
     let write_token = made["secret"].as_str().expect("secret").to_owned();
     let write_id = made["token"]["id"].as_str().expect("id").to_owned();
     assert_eq!(
-        get(&private, As::Bearer(&write_token), "/-/api/orgs").await,
+        get(&private, As::Bearer(&write_token), "/-/api/tree").await,
         200
     );
     assert_eq!(
         post(
             &private,
             As::Bearer(&write_token),
-            "/-/api/orgs",
-            json!({"slug": "eps"})
+            "/-/api/tree",
+            json!({"kind": "group", "slug": "eps"})
         )
         .await,
         403
@@ -317,7 +323,7 @@ async fn rights_by_read_mode() {
     .await;
     assert_eq!(status, 204);
     assert_eq!(
-        get(&private, As::Both(&write_token, &alice), "/-/api/orgs").await,
+        get(&private, As::Both(&write_token, &alice), "/-/api/tree").await,
         401
     );
     assert_eq!(
@@ -336,13 +342,13 @@ async fn rights_by_read_mode() {
     .await;
     assert_eq!(status, 201, "{made}");
     let bob_token = made["secret"].as_str().expect("secret").to_owned();
-    assert_eq!(get(&open, As::Bearer(&bob_token), "/-/api/orgs").await, 200);
+    assert_eq!(get(&open, As::Bearer(&bob_token), "/-/api/tree").await, 200);
     assert_eq!(
         post(
             &open,
             As::Bearer(&bob_token),
-            "/-/api/orgs",
-            json!({"slug": "zeta"})
+            "/-/api/tree",
+            json!({"kind": "group", "slug": "zeta"})
         )
         .await,
         403
@@ -360,23 +366,23 @@ async fn rights_by_read_mode() {
     assert_eq!(status, 201, "{made}");
     let limited = made["secret"].as_str().expect("secret").to_owned();
     assert_eq!(
-        get(&private, As::Bearer(&limited), "/-/api/orgs/acme/repos/api").await,
+        get(&private, As::Bearer(&limited), "/-/api/tree/acme/api").await,
         200
     );
     assert_eq!(
-        get(&private, As::Bearer(&limited), "/-/api/orgs/acme").await,
+        get(&private, As::Bearer(&limited), "/-/api/tree/acme").await,
         200
     );
     assert_eq!(
-        get(&private, As::Bearer(&limited), "/-/api/orgs/acme/repos/web").await,
+        get(&private, As::Bearer(&limited), "/-/api/tree/acme/web").await,
         403
     );
     assert_eq!(
         post(
             &private,
             As::Bearer(&limited),
-            "/-/api/orgs",
-            json!({"slug": "eta"})
+            "/-/api/tree",
+            json!({"kind": "group", "slug": "eta"})
         )
         .await,
         403
@@ -400,6 +406,86 @@ async fn rights_by_read_mode() {
         403
     );
     assert_eq!(get(&private, As::Bearer(&limited), "/-/api/me").await, 200);
+    assert_eq!(
+        get(&private, As::Bearer(&limited), "/-/api/tree").await,
+        403,
+        "the top level is not addressed to a listed repository"
+    );
+    assert_eq!(
+        get(&private, As::Bearer(&limited), "/-/api/tree?flat=1").await,
+        403
+    );
+    // An encoded separator does not reach the listed repository's resources.
+    assert_eq!(
+        get(
+            &private,
+            As::Bearer(&limited),
+            "/-/api/tree/acme%2Fapi%2F-%2Fextensions"
+        )
+        .await,
+        403
+    );
+
+    // A group-limited token reaches every repository at any depth below its group.
+    for (parent, kind, slug) in [
+        ("/-/api/tree/acme", "group", "platform"),
+        ("/-/api/tree/acme/platform", "group", "tools"),
+        ("/-/api/tree/acme/platform/tools", "repo", "lint"),
+    ] {
+        assert_eq!(
+            forge
+                .post(parent, json!({"kind": kind, "slug": slug}))
+                .await
+                .0,
+            201,
+            "{parent} {slug}"
+        );
+    }
+    let (status, made, _) = call(
+        &private,
+        As::Cookie(&alice),
+        reqwest::Method::POST,
+        "/-/api/tokens",
+        Some(json!({"name": "platform", "scopes": ["read"], "repos": ["acme/platform/*"], "expires_in_days": 7})),
+    )
+    .await;
+    assert_eq!(status, 201, "{made}");
+    let platform = made["secret"].as_str().expect("secret").to_owned();
+    assert_eq!(
+        get(
+            &private,
+            As::Bearer(&platform),
+            "/-/api/tree/acme/platform/tools/lint/-/extensions"
+        )
+        .await,
+        200
+    );
+    assert_eq!(
+        get(
+            &private,
+            As::Bearer(&platform),
+            "/-/api/tree/acme/api/-/extensions"
+        )
+        .await,
+        403
+    );
+    // Malformed repository limits are refused.
+    for repos in [
+        json!(["acme/*/api"]),
+        json!(["*"]),
+        json!(["Acme/api"]),
+        json!(["acme//api"]),
+    ] {
+        let (status, body, _) = call(
+            &private,
+            As::Cookie(&alice),
+            reqwest::Method::POST,
+            "/-/api/tokens",
+            Some(json!({"name": "bad", "scopes": ["read"], "repos": repos, "expires_in_days": 7})),
+        )
+        .await;
+        assert_eq!(status, 400, "{repos}: {body}");
+    }
 
     // Sessions: list with the current one marked, end the current one.
     let (status, sessions, _) = call(

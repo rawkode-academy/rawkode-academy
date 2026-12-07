@@ -393,14 +393,14 @@ async fn sign_in_sign_push_and_protect_main() {
     forge
         .call(
             reqwest::Method::POST,
-            "/-/api/orgs",
+            "/-/api/tree",
             Some(json!({"slug": "acme"})),
         )
         .await;
     let repo = forge
         .call(
             reqwest::Method::POST,
-            "/-/api/orgs/acme/repos",
+            "/-/api/tree/acme",
             Some(json!({"slug": "api"})),
         )
         .await;
@@ -526,7 +526,7 @@ async fn sign_in_sign_push_and_protect_main() {
     let main = forge
         .call(
             reqwest::Method::GET,
-            "/-/api/orgs/acme/repos/api/signatures?ref=refs/heads/main",
+            "/-/api/tree/acme/api/-/signatures?ref=refs/heads/main",
             None,
         )
         .await;
@@ -535,7 +535,7 @@ async fn sign_in_sign_push_and_protect_main() {
     let status = forge
         .call(
             reqwest::Method::GET,
-            "/-/api/orgs/acme/repos/api/config/status",
+            "/-/api/tree/acme/api/-/config/status",
             None,
         )
         .await;

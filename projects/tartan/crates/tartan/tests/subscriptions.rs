@@ -27,7 +27,7 @@ fn install(ids: &[&str]) -> String {
 
 /// The `seen` tool of `extension` on `acme/<repo>`.
 fn seen_tool(repo: &str, extension: &str) -> String {
-    format!("/-/api/orgs/acme/repos/{repo}/extensions/{extension}/tools/seen")
+    format!("/-/api/tree/acme/{repo}/-/extensions/{extension}/tools/seen")
 }
 
 /// What `seen` returned: its rows.
@@ -49,10 +49,12 @@ async fn an_extension_receives_its_scope_and_emits_its_own() {
         .put("/-/api/subscribers/config", json!({"pattern": "config.*"}))
         .await;
     assert_eq!(status, 204);
-    forge.ok("/-/api/orgs", json!({"slug": "acme"})).await;
+    forge
+        .ok("/-/api/tree", json!({"kind": "group", "slug": "acme"}))
+        .await;
     for repo in ["api", "other"] {
         forge
-            .ok("/-/api/orgs/acme/repos", json!({"slug": repo}))
+            .ok("/-/api/tree/acme", json!({"kind": "repo", "slug": repo}))
             .await;
     }
     // The listener is the fixture under another id: it subscribes to what the fixture emits and
@@ -159,7 +161,7 @@ async fn an_extension_receives_its_scope_and_emits_its_own() {
 async fn call_seen(forge: &Forge, repo: &str) -> (u16, Value) {
     forge
         .post(
-            &format!("/-/api/orgs/acme/repos/api/extensions/{LISTENER}/tools/call"),
+            &format!("/-/api/tree/acme/api/-/extensions/{LISTENER}/tools/call"),
             json!({"extension": FIXTURE, "repo": repo, "tool": "seen", "args": {}}),
         )
         .await
@@ -168,7 +170,7 @@ async fn call_seen(forge: &Forge, repo: &str) -> (u16, Value) {
 /// With the fixture and the listener on `acme/api` and the fixture on `acme/other`.
 async fn calls_stay_in_the_callers_repository(forge: &Forge) {
     let id = |repo: &'static str| async move {
-        let (status, info) = forge.get(&format!("/-/api/orgs/acme/repos/{repo}")).await;
+        let (status, info) = forge.get(&format!("/-/api/tree/acme/{repo}")).await;
         assert_eq!(status, 200, "{info}");
         info["id"].as_str().expect("an id").to_owned()
     };
@@ -241,7 +243,7 @@ async fn another_extension_on_the_repository_receives_its_events(forge: &Forge) 
             &["tartan.fixture@0.1.0", "tartan.listener@0.1.0"],
         )
         .await;
-    let (_, installations) = forge.get("/-/api/orgs/acme/repos/api/extensions").await;
+    let (_, installations) = forge.get("/-/api/tree/acme/api/-/extensions").await;
     let fixture_source = installations
         .as_array()
         .and_then(|list| list.iter().find(|i| i["extension_id"] == FIXTURE))

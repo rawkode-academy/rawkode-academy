@@ -41,7 +41,7 @@ impl Tree {
             .cloned()
     }
 
-    fn remember(&self, node: &NodeInfo) {
+    pub(crate) fn remember(&self, node: &NodeInfo) {
         self.nodes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -89,18 +89,6 @@ impl Tree {
         match self.resolve(client, path).await? {
             Some(node) if node.kind == NodeKind::Repo => Ok(node),
             _ => Err(ApiError::NotFound(format!("repository {path}"))),
-        }
-    }
-
-    /// The group at `path`, or 404.
-    pub(crate) async fn group(
-        &self,
-        client: &Client,
-        path: &NodePath,
-    ) -> Result<NodeInfo, ApiError> {
-        match self.resolve(client, path).await? {
-            Some(node) if node.kind == NodeKind::Group => Ok(node),
-            _ => Err(ApiError::NotFound(format!("group {path}"))),
         }
     }
 }

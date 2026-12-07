@@ -288,15 +288,30 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         .await
         .expect("answers");
     assert_eq!(subscribed.status().as_u16(), 204);
-    api(&http, &base, "/-/api/orgs", json!({"slug": "acme"})).await;
+    // A nested repository: clone URLs and Git reads go by its path at any depth.
+    api(
+        &http,
+        &base,
+        "/-/api/tree",
+        json!({"kind": "group", "slug": "acme"}),
+    )
+    .await;
+    api(
+        &http,
+        &base,
+        "/-/api/tree/acme",
+        json!({"kind": "group", "slug": "platform"}),
+    )
+    .await;
     let repo = api(
         &http,
         &base,
-        "/-/api/orgs/acme/repos",
-        json!({"slug": "api"}),
+        "/-/api/tree/acme/platform",
+        json!({"kind": "repo", "slug": "api"}),
     )
     .await;
     let clone_url = repo["clone_url"].as_str().expect("clone url").to_owned();
+    assert_eq!(clone_url, format!("{base}/acme/platform/api.git"));
     // walgit takes the token up front as a bearer header; it never challenges for one.
     let auth = format!("http.extraHeader=Authorization: Bearer {GIT_HOST_TOKEN}");
     let push = |refspec: &'static str| {
@@ -345,6 +360,62 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     assert_eq!(run(&clone, "git", &["rev-parse", "HEAD"]).await, second);
     let readme = std::fs::read_to_string(clone.join("README.md")).expect("read");
     assert_eq!(readme, "two\n");
+
+    // A group is not a repository: its `.git` URL answers 404, as does an unknown path.
+    for path in ["acme/platform", "acme/nope", "acme/platform/api/more"] {
+        let status = http
+            .get(format!(
+                "{base}/{path}.git/info/refs?service=git-upload-pack"
+            ))
+            .header("authorization", format!("Bearer {GIT_HOST_TOKEN}"))
+            .send()
+            .await
+            .expect("answers")
+            .status();
+        assert_eq!(status.as_u16(), 404, "{path}");
+    }
+
+    // A large push streams through the gateway: 50 MB that does not compress.
+    let mut bytes = vec![0_u8; 50 * 1024 * 1024];
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    for chunk in bytes.chunks_mut(8) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        chunk.copy_from_slice(&state.to_le_bytes()[..chunk.len()]);
+    }
+    run(&work, "git", &["checkout", "--quiet", "-b", "large"]).await;
+    std::fs::write(work.join("large.bin"), &bytes).expect("write");
+    drop(bytes);
+    run(&work, "git", &["add", "large.bin"]).await;
+    run(&work, "git", &["commit", "--quiet", "-m", "large"]).await;
+    let large = run(&work, "git", &["rev-parse", "HEAD"]).await;
+    push("large").await;
+    run(&work, "git", &["checkout", "--quiet", "main"]).await;
+    let large_clone = dir.join("large-clone");
+    run(
+        dir,
+        "git",
+        &[
+            "clone",
+            "--quiet",
+            "--branch",
+            "large",
+            &clone_url,
+            large_clone.to_str().expect("utf-8"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        run(&large_clone, "git", &["rev-parse", "HEAD"]).await,
+        large
+    );
+    assert_eq!(
+        std::fs::metadata(large_clone.join("large.bin"))
+            .expect("the large file")
+            .len(),
+        50 * 1024 * 1024
+    );
 
     // Clone from a second walgit host with an empty cache: the bucket is the repository.
     let reader_port = free_port();
@@ -399,7 +470,7 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
                 (text("action"), text("ref_name"), text("new"))
             })
             .collect();
-        if updates.len() >= 4 {
+        if updates.len() >= 5 {
             break updates;
         }
         assert!(
@@ -429,6 +500,11 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
                 second.clone()
             ),
             ("delete".to_owned(), "refs/heads/topic".to_owned(), zero),
+            (
+                "create".to_owned(),
+                "refs/heads/large".to_owned(),
+                large.clone()
+            ),
         ]
     );
 
@@ -496,7 +572,7 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     let start = Instant::now();
     loop {
         let listed: Value = http
-            .get(format!("{base}/-/api/orgs/acme/repos/api/extensions"))
+            .get(format!("{base}/-/api/tree/acme/platform/api/-/extensions"))
             .bearer_auth(token())
             .send()
             .await
@@ -516,7 +592,7 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     let created = api(
         &http,
         &base,
-        "/-/api/orgs/acme/repos/api/extensions/issues.tartan.rawkode.academy/tools/create",
+        "/-/api/tree/acme/platform/api/-/extensions/issues.tartan.rawkode.academy/tools/create",
         json!({"title": "Installed by Git", "properties": {"estimate": 2}}),
     )
     .await;

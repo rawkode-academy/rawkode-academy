@@ -1431,12 +1431,11 @@ impl Forge {
         self.seq.fetch_add(1, Ordering::SeqCst)
     }
 
-    /// The Git host location of the repository at `path` (`org/repo`), learned from the forge
+    /// The Git host location of the repository at `path`, learned from the forge
     /// and recorded as an alias in the fake Git host; `None` for a repository the forge does not
     /// have.
     pub async fn location(&self, path: &str) -> Option<String> {
-        let (org, repo) = path.split_once('/')?;
-        let (status, view) = self.get(&format!("/-/api/orgs/{org}/repos/{repo}")).await;
+        let (status, view) = self.get(&format!("/-/api/tree/{path}")).await;
         if status != 200 {
             return None;
         }
@@ -1472,10 +1471,9 @@ impl Forge {
             .as_u16()
     }
 
-    /// The installations on repository `path` (`org/repo`), as `id@version`.
+    /// The installations on the repository at `path`, as `id@version`.
     pub async fn installed(&self, path: &str) -> Vec<String> {
-        let (org, repo) = path.split_once('/').expect("org/repo");
-        let route = format!("/-/api/orgs/{org}/repos/{repo}/extensions");
+        let route = format!("/-/api/tree/{path}/-/extensions");
         let (status, list) = self.get(&route).await;
         assert_eq!(status, 200, "{list}");
         list.as_array()

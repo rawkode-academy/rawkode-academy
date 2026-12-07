@@ -141,7 +141,8 @@ pub struct TokenCreateArgs {
     /// Comma-separated scopes: read, write, admin.
     #[arg(long, value_delimiter = ',')]
     pub scopes: Vec<String>,
-    /// Comma-separated `org/repo` or `org/*` entries to limit the token to.
+    /// Comma-separated repository paths (`acme/platform/api`) or group prefixes
+    /// (`acme/platform/*`) to limit the token to.
     #[arg(long, value_delimiter = ',')]
     pub repos: Option<Vec<String>>,
     /// Lifetime in days (1 to 365).
@@ -271,7 +272,7 @@ pub struct RevokeArgs {
 pub struct RecheckArgs {
     /// The commit.
     pub commit: String,
-    /// The repository on the forge, as `org/repo`.
+    /// The repository's path on the forge, such as `acme/platform/api`.
     #[arg(long)]
     pub repo: String,
     /// The forge (default: `TT_FORGE`, then the default forge).

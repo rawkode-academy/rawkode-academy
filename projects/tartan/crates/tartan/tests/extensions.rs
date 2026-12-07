@@ -119,10 +119,12 @@ async fn extensions_come_from_modules_and_pushed_configuration() {
         .put("/-/api/subscribers/audit", json!({"pattern": ">"}))
         .await;
     assert_eq!(status, 204);
-    forge.ok("/-/api/orgs", json!({"slug": "acme"})).await;
+    forge
+        .ok("/-/api/tree", json!({"kind": "group", "slug": "acme"}))
+        .await;
     for repo in ["api", "other"] {
         forge
-            .ok("/-/api/orgs/acme/repos", json!({"slug": repo}))
+            .ok("/-/api/tree/acme", json!({"kind": "repo", "slug": repo}))
             .await;
     }
 
@@ -286,7 +288,7 @@ async fn modules_are_synced_and_their_packages_registered(
     assert_eq!(status, 405);
     let (status, _) = forge
         .post(
-            "/-/api/orgs/acme/repos/api/extensions",
+            "/-/api/tree/acme/api/-/extensions",
             json!({"package": FIXTURE, "version": "0.1.0"}),
         )
         .await;
@@ -392,32 +394,32 @@ async fn configuration_installs_and_configures(forge: &Forge) {
     forge
         .until_installed("acme/api", &["tartan.fixture@0.1.0"])
         .await;
-    let tools = format!("/-/api/orgs/acme/repos/api/extensions/{FIXTURE}/tools");
+    let tools = format!("/-/api/tree/acme/api/-/extensions/{FIXTURE}/tools");
     let seen = forge.ok(&format!("{tools}/seen"), json!({})).await;
     assert!(seen["seen"].is_array(), "{seen}");
     let (status, _) = forge.post(&format!("{tools}/nope"), json!({})).await;
     assert_eq!(status, 404);
     let (status, _) = forge
         .post(
-            &format!("/-/api/orgs/acme/repos/api/extensions/{FIXTURE}/render/page"),
+            &format!("/-/api/tree/acme/api/-/extensions/{FIXTURE}/render/page"),
             json!({}),
         )
         .await;
     assert_eq!(status, 404);
     let (status, _) = forge
         .post(
-            &format!("/-/api/orgs/acme/repos/other/extensions/{FIXTURE}/tools/seen"),
+            &format!("/-/api/tree/acme/other/-/extensions/{FIXTURE}/tools/seen"),
             json!({}),
         )
         .await;
     assert_eq!(status, 404, "the other repository has no fixture");
     let (status, _) = forge
         .post(
-            &format!("/-/api/orgs/acme/extensions/{FIXTURE}/tools/seen"),
+            &format!("/-/api/tree/acme/-/extensions/{FIXTURE}/tools/seen"),
             json!({}),
         )
         .await;
-    assert_eq!(status, 404, "there are no org installations");
+    assert_eq!(status, 404, "a group has no installations");
 
     // A push to another branch applies nothing.
     forge

@@ -18,7 +18,6 @@ use super::accounts::{account_for_owner, credential_facts};
 use super::secrets::{random_secret, sha256};
 use super::sessions::live_session;
 use super::{DAY_MS, Identity, SOURCE, is_display_text};
-use crate::Slug;
 use crate::event_log::append;
 use crate::services::services;
 use crate::sql::{
@@ -98,12 +97,12 @@ fn validate(request: TokenRequest) -> Result<Validated, TokenRefusal> {
     })
 }
 
-/// Whether `entry` is `org/repo` or `org/*`.
+/// Whether `entry` is a repository path (`acme/platform/api`, or a top-level `notes`) or a
+/// group prefix (`acme/platform/*`, at any depth); `org/repo` and `org/*` entries from before
+/// groups have the same form.
 fn valid_repo_entry(entry: &str) -> bool {
-    let Some((org, repo)) = entry.split_once('/') else {
-        return false;
-    };
-    org.parse::<Slug>().is_ok() && (repo == "*" || repo.parse::<Slug>().is_ok())
+    let path = entry.strip_suffix("/*").unwrap_or(entry);
+    path.parse::<crate::NodePath>().is_ok()
 }
 
 const TOKEN_COLUMNS: &str = "id, account, name, scopes, repos, created_at, expires_at, last_used_at, \
@@ -503,11 +502,11 @@ mod tests {
         }));
         for repos in [
             vec![],
-            vec!["acme".to_owned()],
             vec!["acme/".to_owned()],
             vec!["Acme/api".to_owned()],
-            vec!["acme/api/x".to_owned()],
+            vec!["acme/*/x".to_owned()],
             vec!["*/api".to_owned()],
+            vec!["*".to_owned()],
             vec!["acme/api".to_owned(), "acme/api".to_owned()],
         ] {
             assert!(
@@ -524,7 +523,13 @@ mod tests {
     fn repository_entries() {
         assert!(valid_repo_entry("acme/api"));
         assert!(valid_repo_entry("acme/*"));
-        assert!(!valid_repo_entry("acme"));
+        assert!(valid_repo_entry("notes"), "a top-level repository");
+        assert!(valid_repo_entry("acme/platform/api"));
+        assert!(valid_repo_entry("acme/platform/*"));
         assert!(!valid_repo_entry("acme/a*"));
+        assert!(!valid_repo_entry("*"));
+        assert!(!valid_repo_entry("acme/*/api"));
+        assert!(!valid_repo_entry("acme//api"));
+        assert!(!valid_repo_entry("Acme/api"));
     }
 }

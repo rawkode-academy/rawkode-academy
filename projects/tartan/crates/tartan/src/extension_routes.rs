@@ -4,8 +4,8 @@
 //! repositories; there is no publish or install route.
 
 use axum::Json;
-use axum::extract::{Extension, Path, State};
-use axum::routing::{get, post};
+use axum::extract::State;
+use axum::routing::get;
 use serde_json::Value;
 use tartan_forge::{
     Act, CallReply, CallTool, InstallationInfo, InstallationQuery, ListInstallations, ListPackages,
@@ -13,18 +13,13 @@ use tartan_forge::{
 };
 
 use crate::ApiError;
-use crate::access::{Principal, RequestPrincipal};
-use crate::gateway::{GatewayState, resolve_repo};
+use crate::access::Principal;
+use crate::gateway::GatewayState;
 
-/// The extension routes, relative to `/-/api`.
+/// The extension routes, relative to `/-/api`. A repository's installations are tree resources
+/// (`/-/api/tree/<repo path>/-/extensions/…`, see `tree_routes`).
 pub(crate) fn routes() -> axum::Router<GatewayState> {
-    axum::Router::new()
-        .route("/packages", get(list_packages))
-        .route("/orgs/{org}/repos/{repo}/extensions", get(list_on_repo))
-        .route(
-            "/orgs/{org}/repos/{repo}/extensions/{extension}/{call}/{name}",
-            post(call_on_repo),
-        )
+    axum::Router::new().route("/packages", get(list_packages))
 }
 
 async fn list_packages(
@@ -35,11 +30,11 @@ async fn list_packages(
     ))
 }
 
-async fn list_on_repo(
-    State(state): State<GatewayState>,
-    Path((org, repo)): Path<(String, String)>,
+/// `GET …/-/extensions`: the repository's installations.
+pub(crate) async fn list_on_repo(
+    state: &GatewayState,
+    repo: &NodeInfo,
 ) -> Result<Json<Vec<InstallationInfo>>, ApiError> {
-    let repo = resolve_repo(&state, &org, &repo).await?;
     Ok(Json(
         repo_handle(&state.client, &repo.id, repo.pool.clone())?
             .send(ListInstallations {})
@@ -47,20 +42,9 @@ async fn list_on_repo(
     ))
 }
 
-async fn call_on_repo(
-    State(state): State<GatewayState>,
-    Extension(caller): Extension<RequestPrincipal>,
-    Path((org, repo, extension, call, name)): Path<(String, String, String, String, String)>,
-    Json(input): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
-    let principal = caller.0.ok_or(ApiError::Unauthorized)?;
-    let repo = resolve_repo(&state, &org, &repo).await?;
-    call_extension(&state, &repo, &extension, &call, name, input, &principal).await
-}
-
 /// Calls an installation: `call` is `tools`, `render` or `actions`, and `name` the tool, slot
 /// or action.
-async fn call_extension(
+pub(crate) async fn call_extension(
     state: &GatewayState,
     repo: &NodeInfo,
     extension: &str,

@@ -374,10 +374,18 @@ async fn recheck_signature(ctx: &Ctx, args: RecheckArgs) -> Result<i32> {
     };
     let forge = Forge::new(ctx, &origin)?;
     forge.require_credential()?;
-    let Some((org, repo)) = args.repo.split_once('/') else {
-        bail!("--repo is <org>/<repo>");
-    };
-    let path = format!("/-/api/orgs/{org}/repos/{repo}/commits/{sha}/signature/recheck");
+    let repo = args.repo.trim_matches('/');
+    let valid = !repo.is_empty()
+        && repo.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        });
+    if !valid {
+        bail!("--repo is the repository's path on the forge, such as acme/platform/api");
+    }
+    let path = format!("/-/api/tree/{repo}/-/commits/{sha}/signature/recheck");
     match forge.send(Method::POST, &path, None).await {
         Ok(_) => {
             println!("{origin} is checking {sha} again.");

@@ -1,36 +1,20 @@
 //! Signature results, proof bundles, re-checks and configuration status (design D8, D11, D15).
+//! These are repository resources of the tree API (`/-/api/tree/<repo path>/-/…`); the tree
+//! dispatcher resolves the repository and calls the functions here.
 
-use axum::extract::{Path, Query, State};
+use axum::Json;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Extension, Json, Router};
 use object_store::ObjectStoreExt;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use tartan_forge::{
-    BranchSignatures, ConfigStatusQuery, ProofReferenced, RecheckOutcome, RecheckSignature,
-    RefSignatures, SignatureQuery, repo_handle,
+    BranchSignatures, ConfigStatusQuery, NodeInfo, ProofReferenced, RecheckOutcome,
+    RecheckSignature, RefSignatures, SignatureQuery, repo_handle,
 };
 
 use crate::ApiError;
-use crate::access::RequestPrincipal;
-use crate::gateway::{GatewayState, resolve_repo};
-
-pub(crate) fn routes() -> Router<GatewayState> {
-    Router::new()
-        .route(
-            "/orgs/{org}/repos/{repo}/commits/{sha}/signature",
-            get(signature),
-        )
-        .route(
-            "/orgs/{org}/repos/{repo}/commits/{sha}/signature/recheck",
-            post(recheck),
-        )
-        .route("/orgs/{org}/repos/{repo}/proofs/{sha256}", get(proof))
-        .route("/orgs/{org}/repos/{repo}/signatures", get(ref_signatures))
-        .route("/orgs/{org}/repos/{repo}/config/status", get(config_status))
-}
+use crate::access::Principal;
+use crate::gateway::GatewayState;
 
 /// Whether `text` is a full hex object id.
 fn check_oid(text: &str) -> Result<String, ApiError> {
@@ -45,38 +29,38 @@ fn check_oid(text: &str) -> Result<String, ApiError> {
 }
 
 /// Adds the proof download URL to a stored result.
-fn with_proof_url(org: &str, repo: &str, mut view: Value) -> Value {
+fn with_proof_url(repo: &NodeInfo, mut view: Value) -> Value {
     if let Some(sha) = view.get("proof_sha256").and_then(Value::as_str) {
-        view["proof_url"] = json!(format!("/-/api/orgs/{org}/repos/{repo}/proofs/{sha}"));
+        view["proof_url"] = json!(format!("/-/api/tree/{}/-/proofs/{sha}", repo.path));
     }
     view
 }
 
-async fn signature(
-    State(state): State<GatewayState>,
-    Path((org, repo, sha)): Path<(String, String, String)>,
+pub(crate) async fn signature(
+    state: &GatewayState,
+    repo: &NodeInfo,
+    sha: &str,
 ) -> Result<Json<Value>, ApiError> {
-    let oid = check_oid(&sha)?;
-    let info = resolve_repo(&state, &org, &repo).await?;
-    let view = repo_handle(&state.client, &info.id, info.pool)?
+    let oid = check_oid(sha)?;
+    let view = repo_handle(&state.client, &repo.id, repo.pool.clone())?
         .send(SignatureQuery { oid: oid.clone() })
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("no signature result for {oid}")))?;
-    Ok(Json(with_proof_url(&org, &repo, view)))
+    Ok(Json(with_proof_url(repo, view)))
 }
 
 /// `POST …/commits/{sha}/signature/recheck`: an owner (`write`) re-queues an `unverifiable`
 /// or unchecked result; anyone else may re-check only a result stored with their own DID, and
 /// their call is counted by the per-DID `self` rate limit.
-async fn recheck(
-    State(state): State<GatewayState>,
-    Extension(caller): Extension<RequestPrincipal>,
-    Path((org, repo, sha)): Path<(String, String, String)>,
+pub(crate) async fn recheck(
+    state: &GatewayState,
+    principal: &Principal,
+    repo: Result<NodeInfo, ApiError>,
+    sha: &str,
 ) -> Result<Json<Value>, ApiError> {
-    let principal = caller.0.as_ref().ok_or(ApiError::Unauthorized)?;
     let owner = principal.owner && principal.rights.write;
     if owner {
-        return requeue(&state, &org, &repo, &sha, None).await;
+        return requeue(state, &repo?, sha, None).await;
     }
     let not_found =
         || ApiError::NotFound(format!("no unverifiable result signed by you for {sha}"));
@@ -93,10 +77,13 @@ async fn recheck(
             retry_after,
         })?;
     // Anyone who signs in may call this route, including people who may not read the forge, so
-    // every way of not finding their result (an unknown org or repository, a malformed slug or
+    // every way of not finding their result (an unknown group or repository, a malformed path or
     // object id, or no result of theirs) gets the same answer: it reveals nothing about which
-    // orgs and repositories exist.
-    match requeue(&state, &org, &repo, &sha, Some(did)).await {
+    // groups and repositories exist.
+    let Ok(repo) = repo else {
+        return Err(not_found());
+    };
+    match requeue(state, &repo, sha, Some(did)).await {
         Err(ApiError::NotFound(_) | ApiError::BadRequest(_)) => Err(not_found()),
         other => other,
     }
@@ -104,14 +91,12 @@ async fn recheck(
 
 async fn requeue(
     state: &GatewayState,
-    org: &str,
-    repo: &str,
+    repo: &NodeInfo,
     sha: &str,
     signer: Option<String>,
 ) -> Result<Json<Value>, ApiError> {
     let oid = check_oid(sha)?;
-    let info = resolve_repo(state, org, repo).await?;
-    let outcome = repo_handle(&state.client, &info.id, info.pool)?
+    let outcome = repo_handle(&state.client, &repo.id, repo.pool.clone())?
         .send(RecheckSignature {
             oid: oid.clone(),
             signer,
@@ -130,9 +115,10 @@ async fn requeue(
     }
 }
 
-async fn proof(
-    State(state): State<GatewayState>,
-    Path((org, repo, sha256)): Path<(String, String, String)>,
+pub(crate) async fn proof(
+    state: &GatewayState,
+    repo: &NodeInfo,
+    sha256: &str,
 ) -> Result<Response, ApiError> {
     let valid = sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit());
     if !valid {
@@ -141,13 +127,12 @@ async fn proof(
         )));
     }
     let sha256 = sha256.to_ascii_lowercase();
-    let info = resolve_repo(&state, &org, &repo).await?;
-    let referenced = repo_handle(&state.client, &info.id, info.pool)?
+    let referenced = repo_handle(&state.client, &repo.id, repo.pool.clone())?
         .send(ProofReferenced {
             sha256: sha256.clone(),
         })
         .await?;
-    let missing = || ApiError::NotFound(format!("proof bundle {sha256} in {org}/{repo}"));
+    let missing = || ApiError::NotFound(format!("proof bundle {sha256} in {}", repo.path));
     if !referenced {
         return Err(missing());
     }
@@ -163,27 +148,20 @@ async fn proof(
     Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
 }
 
-#[derive(Debug, Deserialize)]
-struct RefQuery {
-    #[serde(rename = "ref")]
-    ref_name: Option<String>,
-}
-
 /// `GET …/signatures?ref=<ref>` answers one ref (404 when it was never checked); without
 /// `ref`, it lists every branch head (design D15, *Answer shapes the web UI reads*).
-async fn ref_signatures(
-    State(state): State<GatewayState>,
-    Path((org, repo)): Path<(String, String)>,
-    Query(query): Query<RefQuery>,
+pub(crate) async fn ref_signatures(
+    state: &GatewayState,
+    repo: &NodeInfo,
+    ref_name: Option<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let info = resolve_repo(&state, &org, &repo).await?;
-    let handle = repo_handle(&state.client, &info.id, info.pool)?;
-    let Some(ref_name) = query.ref_name else {
+    let handle = repo_handle(&state.client, &repo.id, repo.pool.clone())?;
+    let Some(ref_name) = ref_name else {
         let branches = handle.send(BranchSignatures {}).await?;
         return Ok(Json(Value::Array(
             branches
                 .into_iter()
-                .map(|view| with_proof_url(&org, &repo, view))
+                .map(|view| with_proof_url(repo, view))
                 .collect(),
         )));
     };
@@ -198,15 +176,14 @@ async fn ref_signatures(
         })
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("no signature check of {ref_name}")))?;
-    Ok(Json(with_proof_url(&org, &repo, view)))
+    Ok(Json(with_proof_url(repo, view)))
 }
 
-async fn config_status(
-    State(state): State<GatewayState>,
-    Path((org, repo)): Path<(String, String)>,
+pub(crate) async fn config_status(
+    state: &GatewayState,
+    repo: &NodeInfo,
 ) -> Result<Json<Value>, ApiError> {
-    let info = resolve_repo(&state, &org, &repo).await?;
-    let status = repo_handle(&state.client, &info.id, info.pool)?
+    let status = repo_handle(&state.client, &repo.id, repo.pool.clone())?
         .send(ConfigStatusQuery {})
         .await?;
     Ok(Json(status))

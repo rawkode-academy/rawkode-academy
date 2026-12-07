@@ -15,9 +15,12 @@ pub enum ApiError {
     /// The caller may not do this.
     #[error("{0}")]
     Forbidden(String),
-    /// The named org, repository, package or installation does not exist.
+    /// The named group, repository, package or installation does not exist.
     #[error("{0} not found")]
     NotFound(String),
+    /// The resource does not answer this method.
+    #[error("method not allowed")]
+    MethodNotAllowed,
     /// The request conflicts with what exists.
     #[error("{0}")]
     Conflict(String),
@@ -54,6 +57,7 @@ impl IntoResponse for ApiError {
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::Extension { kind, .. } => match kind.as_str() {
                 "denied" => StatusCode::FORBIDDEN,
                 "not_found" => StatusCode::NOT_FOUND,
