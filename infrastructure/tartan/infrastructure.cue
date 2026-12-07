@@ -6,6 +6,10 @@ import (
 	"github.com/cuenv/cuenv/schema"
 	"registry.terraform.io/cloudflare/cloudflare:cloudflare_provider"
 	"registry.terraform.io/infisical/infisical:infisical_provider"
+	"registry.terraform.io/hashicorp/tls:tls_provider"
+	"registry.terraform.io/iwarapter/jwks:jwks_provider"
+	private_key "registry.terraform.io/hashicorp/tls/resources/tls_private_key"
+	jwks_from_key "registry.terraform.io/iwarapter/jwks/data/jwks_from_key"
 	account_token "registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_account_token"
 	r2_bucket "registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_r2_bucket"
 	r2_managed_domain "registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_r2_managed_domain"
@@ -13,12 +17,14 @@ import (
 	permission_groups "registry.terraform.io/cloudflare/cloudflare/data/cloudflare_account_api_token_permission_groups_list"
 )
 
-// Tartan's object store (projects/tartan): a private R2 bucket holding Git
-// objects (git/), the forge's CUE registry and extension packages (tartan/).
-// No r2.dev URL and no custom domain: only the forge reaches it, with one API
-// token scoped to this bucket alone. Its S3 credentials are written to
-// Infisical, where the cluster's ExternalSecret reads them
-// (projects/tartan/gitops/external-secret.yaml).
+// Tartan's secrets (projects/tartan), written to Infisical, where the
+// cluster's ExternalSecret reads them (projects/tartan/gitops/external-secret.yaml):
+//
+// - a private R2 bucket holding Git objects (git/), the forge's CUE registry
+//   and extension packages (tartan/). No r2.dev URL and no custom domain: only
+//   the forge reaches it, with one API token scoped to this bucket alone.
+// - the forge's ES256 key for linking ATProto accounts, as the private JWKS
+//   TARTAN_OAUTH_KEYS_FILE holds.
 //
 // infrastructure/bootstrap creates the Infisical folder and lets this
 // project's apply write it. Merging creates the bucket and the token.
@@ -58,16 +64,18 @@ infrastructure: {
 		region:   "auto"
 		endpoint: "https://0aeb879de8e3cdde5fb3d413025222ce.r2.cloudflarestorage.com"
 		// Used by plans and state commands: this key can't write.
-		accessKeyId: _readOnly & {secretName: "CUENV_STATE_ACCESS_KEY_ID"}
+		accessKeyId:     _readOnly & {secretName: "CUENV_STATE_ACCESS_KEY_ID"}
 		secretAccessKey: _readOnly & {secretName: "CUENV_STATE_SECRET_ACCESS_KEY"}
 		context: apply: {
-			accessKeyId: _readWrite & {secretName: "CUENV_STATE_ACCESS_KEY_ID"}
+			accessKeyId:     _readWrite & {secretName: "CUENV_STATE_ACCESS_KEY_ID"}
 			secretAccessKey: _readWrite & {secretName: "CUENV_STATE_SECRET_ACCESS_KEY"}
 		}
 	}
 
 	providers: {
 		cloudflare: cloudflare_provider.#Provider
+		tls:        tls_provider.#Provider
+		jwks:       jwks_provider.#Provider
 		infisical: infisical_provider.#Provider & {
 			configuration: {
 				host: "https://app.infisical.com"
@@ -83,6 +91,15 @@ infrastructure: {
 	}
 
 	data: {
+		// The key as a private JWK (it keeps `d`).
+		oauth_jwk: jwks_from_key.#DataSource & {
+			configuration: {
+				key: infrastructure.resources.oauth_key.outputs.private_key_pem
+				kid: infrastructure.resources.oauth_key.outputs.id
+				alg: "ES256"
+				use: "sig"
+			}
+		}
 		for k, n in _permissionNames {
 			(k): permission_groups.#DataSource & {
 				configuration: {
@@ -140,6 +157,22 @@ infrastructure: {
 			configuration: _tartanSecret & {
 				name:  "TARTAN_S3_SECRET_KEY"
 				value: schema.#Sha256 & {of: infrastructure.resources.token.outputs.value}
+			}
+		}
+
+		// ATProto authorization servers verify the forge's client assertions
+		// with this key. Replacing it ends every signing session made
+		// through the forge.
+		oauth_key: private_key.#Resource & {
+			configuration: {
+				algorithm:   "ECDSA"
+				ecdsa_curve: "P256"
+			}
+		}
+		oauth_keys: infisical_secret.#Resource & {
+			configuration: _tartanSecret & {
+				name:  "TARTAN_OAUTH_KEYS"
+				value: schema.#Format & {parts: ["{\"keys\":[", infrastructure.data.oauth_jwk.outputs.jwks, "]}"]}
 			}
 		}
 	}

@@ -19,10 +19,18 @@ on:
     - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_account_token/*.cue
     - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_r2_bucket/*.cue
     - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_r2_managed_domain/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/tls/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/tls/resources/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/tls/resources/tls_private_key/*.cue
     - cue.mod/gen/registry.terraform.io/infisical/*.cue
     - cue.mod/gen/registry.terraform.io/infisical/infisical/*.cue
     - cue.mod/gen/registry.terraform.io/infisical/infisical/resources/*.cue
     - cue.mod/gen/registry.terraform.io/infisical/infisical/resources/infisical_secret/*.cue
+    - cue.mod/gen/registry.terraform.io/iwarapter/*.cue
+    - cue.mod/gen/registry.terraform.io/iwarapter/jwks/*.cue
+    - cue.mod/gen/registry.terraform.io/iwarapter/jwks/data/*.cue
+    - cue.mod/gen/registry.terraform.io/iwarapter/jwks/data/jwks_from_key/*.cue
     - cuenv.lock
     - env.cue
     - infrastructure/*.cue
