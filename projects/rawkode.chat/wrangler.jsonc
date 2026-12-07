@@ -1,0 +1,17 @@
+{
+	"name": "rawkode-chat",
+	"compatibility_date": "2026-12-01",
+	"workers_dev": false,
+	"preview_urls": false,
+	"routes": [{ "pattern": "rawkode.chat", "custom_domain": true }],
+	// dist/ is assembled by deploy.ts from the site shell and Waddle's
+	// published library build.
+	"assets": {
+		"directory": "dist",
+		"not_found_handling": "single-page-application"
+	},
+	"observability": {
+		"traces": { "enabled": true, "destinations": ["grafana-traces"] },
+		"logs": { "enabled": true, "destinations": ["grafana-logs"] }
+	}
+}
