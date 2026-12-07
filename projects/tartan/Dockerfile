@@ -15,10 +15,10 @@ ARG DEBIAN_RELEASE=trixie
 ARG RUST_VERSION=1.98.1
 ARG NODE_VERSION=22
 
-# ---- Rust toolchain, with protoc for walgit's protobuf build and jq for extension packages ----
+# ---- Rust toolchain: protoc and the well-known types for walgit, jq for extension packages ----
 FROM docker.io/library/rust:${RUST_VERSION}-${DEBIAN_RELEASE} AS rust
 RUN apt-get update \
-	&& apt-get install -y --no-install-recommends jq protobuf-compiler \
+	&& apt-get install -y --no-install-recommends jq libprotobuf-dev protobuf-compiler \
 	&& rm -rf /var/lib/apt/lists/*
 
 # ---- The first-party extensions and the fixture, as packages (scripts/build-extension.sh) ------
