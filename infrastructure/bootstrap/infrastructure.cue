@@ -29,12 +29,14 @@ import (
 //   as. Its login only works from an apply workflow on main, in the
 //   `infrastructure` GitHub environment, so only a reviewed merge applies.
 //   It reads the github-read-write Cloudflare token (CLOUDFLARE_ROOT_TOKEN)
-//   and the state bucket credentials.
+//   and the state bucket credentials, and reads the secrets in
+//   _infrastructureReadSecrets.
 // - github-read-only, the identity infrastructure plans on pull requests log
 //   in as, in the `infrastructure-plan` GitHub environment. It reads
 //   /infrastructure/github-read-only: a Cloudflare token and a state key
 //   that can only read. It also reads the project folders the collector's
-//   infrastructure writes BASIN_SQL_TOKEN into, which its plan refreshes.
+//   infrastructure writes BASIN_SQL_TOKEN into, which its plan refreshes,
+//   and the secrets in _infrastructureReadSecrets.
 // - github-actions, the identity deploys on main log in as, in the
 //   `production` GitHub environment. It reads project secrets only.
 //
@@ -73,6 +75,11 @@ _basinWritePaths: [_projectSecretPaths.collector, _projectSecretPaths.mcp, _proj
 // Every folder a project's infrastructure writes secrets into: an apply writes
 // them, a plan reads them.
 _infrastructureWritePaths: list.Concat([_basinWritePaths, [_projectSecretPaths.collab]])
+// Secrets a project's infrastructure reads but never writes, granted one by
+// name so nothing else in their folders is readable: rawkode.dev's
+// REPO_KEM_KEY, which infrastructure/rawkode-dev copies into the Secrets
+// Store. Both infrastructure identities read them; deploys don't.
+_infrastructureReadSecrets: [{path: "/projects/rawkode-dev", name: "REPO_KEM_KEY"}]
 
 _github: {
 	issuer:     "https://token.actions.githubusercontent.com"
@@ -113,6 +120,7 @@ _permissionNames: {
 	accountAPITokensRead: "Account API Tokens Read"
 	massURLRedirectsRead: "Mass URL Redirects Read"
 	dynamicURLRedirectsRead: "Dynamic URL Redirects Read"
+	secretsStoreRead: "Secrets Store Read"
 }
 
 // Permission group IDs by name, read from Cloudflare.
@@ -257,6 +265,15 @@ infrastructure: {
 							secretPath: "$eq":  path
 						})
 					},
+					for secret in _infrastructureReadSecrets {
+						subject: "secrets"
+						action: ["describeSecret", "readValue"]
+						conditions: json.Marshal({
+							environment: "$eq": _infisical.environment
+							secretPath: "$eq":  secret.path
+							secretName: "$eq":  secret.name
+						})
+					},
 				]
 			}
 		}
@@ -314,6 +331,15 @@ infrastructure: {
 						conditions: json.Marshal({
 							environment: "$eq": _infisical.environment
 							secretPath: "$eq":  path
+						})
+					},
+					for secret in _infrastructureReadSecrets {
+						subject: "secrets"
+						action: ["describeSecret", "readValue"]
+						conditions: json.Marshal({
+							environment: "$eq": _infisical.environment
+							secretPath: "$eq":  secret.path
+							secretName: "$eq":  secret.name
 						})
 					},
 				]
@@ -639,6 +665,7 @@ infrastructure: {
 						{id: _permissions.accountAPITokensRead},
 						{id: _permissions.massURLRedirectsRead},
 						{id: _permissions.dynamicURLRedirectsRead},
+						{id: _permissions.secretsStoreRead},
 					]
 				}]
 			}
