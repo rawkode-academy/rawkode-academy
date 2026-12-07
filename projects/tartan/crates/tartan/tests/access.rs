@@ -541,5 +541,82 @@ async fn rights_by_read_mode() {
     );
     assert_eq!(forge.hook(&json!([])).await, 204);
 
+    participants_on_a_private_forge(&forge).await;
     forge.stop().await;
+}
+
+/// Participants (spec forge-access): on a private forge (`readers` left at `"owners"`), carol,
+/// listed in `participants`, reads and holds `participate`, but creates no group, and her tokens
+/// only read; erin, listed nowhere, is still refused.
+async fn participants_on_a_private_forge(forge: &Forge) {
+    let carol_did = forge
+        .identity
+        .devnet
+        .did("carol.test")
+        .await
+        .expect("carol");
+    let joining = forge
+        .gateway_participating(
+            Readers::Owners,
+            Readers::Listed(vec![carol_did.parse().expect("a DID")]),
+        )
+        .await;
+    let carol = sign_in(&joining, "carol.test", "/", None).await.session();
+    let erin = sign_in(&joining, "erin.test", "/", None).await.session();
+
+    let (_, me, _) = call(
+        &joining,
+        As::Cookie(&carol),
+        reqwest::Method::GET,
+        "/-/api/me",
+        None,
+    )
+    .await;
+    assert_eq!(me["rights"], json!(["read", "participate"]), "{me}");
+    assert_eq!(get(&joining, As::Cookie(&carol), "/-/api/tree").await, 200);
+    assert_eq!(
+        get(&joining, As::Cookie(&carol), "/-/api/tree/acme/api").await,
+        200
+    );
+    assert_eq!(
+        post(
+            &joining,
+            As::Cookie(&carol),
+            "/-/api/tree",
+            json!({"kind": "group", "slug": "carols"})
+        )
+        .await,
+        403
+    );
+    assert_eq!(get(&joining, As::Cookie(&erin), "/-/api/tree").await, 403);
+
+    // Her tokens only read: a write scope is refused, and a read token holds no participate.
+    let (status, refusal, _) = call(
+        &joining,
+        As::Cookie(&carol),
+        reqwest::Method::POST,
+        "/-/api/tokens",
+        Some(json!({"name": "ci", "scopes": ["read", "write"], "expires_in_days": 1})),
+    )
+    .await;
+    assert_eq!(status, 403, "{refusal}");
+    let (status, made, _) = call(
+        &joining,
+        As::Cookie(&carol),
+        reqwest::Method::POST,
+        "/-/api/tokens",
+        Some(json!({"name": "reader", "scopes": ["read"], "expires_in_days": 1})),
+    )
+    .await;
+    assert_eq!(status, 201, "{made}");
+    let token = made["secret"].as_str().expect("secret").to_owned();
+    let (_, me, _) = call(
+        &joining,
+        As::Bearer(&token),
+        reqwest::Method::GET,
+        "/-/api/me",
+        None,
+    )
+    .await;
+    assert_eq!(me["rights"], json!(["read"]), "{me}");
 }

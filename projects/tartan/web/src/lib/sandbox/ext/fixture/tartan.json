@@ -99,6 +99,43 @@
 				"action": "ping",
 				"icon": "beaker"
 			}
+		],
+		"tools": [
+			{
+				"name": "call",
+				"description": "Calls another installation's tool on this repository (tests the calls import).",
+				"access": "participate",
+				"input": {
+					"type": "object",
+					"required": [
+						"extension",
+						"tool"
+					],
+					"properties": {
+						"extension": {
+							"type": "string"
+						},
+						"repo": {
+							"type": "string"
+						},
+						"tool": {
+							"type": "string"
+						},
+						"args": {
+							"type": "object"
+						}
+					}
+				}
+			},
+			{
+				"name": "seen",
+				"description": "The events this installation received, in order.",
+				"access": "write",
+				"input": {
+					"type": "object",
+					"properties": {}
+				}
+			}
 		]
 	}
 }

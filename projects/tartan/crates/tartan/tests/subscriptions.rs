@@ -188,6 +188,60 @@ async fn calls_stay_in_the_callers_repository(forge: &Forge) {
     );
 }
 
+/// A participant may call the listener's `call` (declared `participate`), but the call it makes
+/// for them runs at their level: the fixture's `seen` is declared `write`, so the nested call is
+/// refused with `denied` (spec forge-access, design D4).
+async fn a_participants_call_stays_within_participate(forge: &Forge) {
+    use tartan_config::deployment::Readers;
+    let carol_did = forge
+        .identity
+        .devnet
+        .did("carol.test")
+        .await
+        .expect("carol");
+    let joining = forge
+        .gateway_participating(
+            Readers::Owners,
+            Readers::Listed(vec![carol_did.parse().expect("a DID")]),
+        )
+        .await;
+    let carol = common::sign_in(&joining, "carol.test", "/", None)
+        .await
+        .session();
+    let (status, info) = forge.get("/-/api/tree/acme/api").await;
+    assert_eq!(status, 200, "{info}");
+    let api = info["id"].as_str().expect("an id").to_owned();
+    let response = common::browser()
+        .post(format!(
+            "{joining}/-/api/tree/acme/api/-/extensions/{LISTENER}/tools/call"
+        ))
+        .header("cookie", format!("tartan_session={carol}"))
+        .header("origin", &joining)
+        .json(&json!({"extension": FIXTURE, "repo": api, "tool": "seen", "args": {}}))
+        .send()
+        .await
+        .expect("answers");
+    let status = response.status().as_u16();
+    let refusal: Value = response.json().await.unwrap_or_default();
+    assert_eq!(status, 403, "{refusal}");
+    assert!(
+        refusal
+            .to_string()
+            .contains("participants may call only participate tools"),
+        "{refusal}"
+    );
+    // Her own call of `seen` is refused the same way, before it reaches the fixture.
+    let response = common::browser()
+        .post(format!("{joining}{}", seen_tool("api", FIXTURE)))
+        .header("cookie", format!("tartan_session={carol}"))
+        .header("origin", &joining)
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("answers");
+    assert_eq!(response.status().as_u16(), 403);
+}
+
 async fn another_extension_on_the_repository_receives_its_events(forge: &Forge) {
     // The fixture on another repository emits events of its own.
     forge
@@ -267,6 +321,7 @@ async fn another_extension_on_the_repository_receives_its_events(forge: &Forge) 
         )
         .await;
     calls_stay_in_the_callers_repository(forge).await;
+    a_participants_call_stays_within_participate(forge).await;
 
     let heard = rows(&heard["heard"]);
     assert!(
