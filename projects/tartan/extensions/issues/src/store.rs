@@ -1,4 +1,4 @@
-//! The `issues` table (`migrations/`). Reads also run in the
+//! The `issues` and `comments` tables (`migrations/`). Reads also run in the
 //! read-only render; writes only from tools and the tab's action.
 
 use tartan_ext::sql::{self, params, Row, Value};
@@ -7,7 +7,7 @@ use tartan_ext::{effects, host};
 
 use tartan_ext::serde_json::{self, Map};
 
-use crate::issue::{Author, Change, Filter, Issue, NewIssue, State};
+use crate::issue::{Author, Change, Comment, Filter, Issue, NewIssue, State};
 
 const COLUMNS: &str =
 	"number, title, body, project, state, author_kind, author_id, on_behalf_of, created_at, updated_at, closed_at, properties, version";
@@ -243,4 +243,66 @@ pub fn apply(number: u32, change: &Change) -> Result<Option<(Issue, bool)>, Erro
 	};
 	emit_snapshot("issue.updated", &updated)?;
 	Ok(Some((updated, true)))
+}
+
+fn comment_row(row: &Row) -> Option<Comment> {
+	Some(Comment {
+		id: u32::try_from(row.int("id")?).ok()?,
+		number: u32::try_from(row.int("number")?).ok()?,
+		body: row.text("body")?.to_string(),
+		author: Author {
+			kind: row.text("author_kind")?.to_string(),
+			id: row.text("author_id")?.to_string(),
+			on_behalf_of: row.text("on_behalf_of").map(str::to_string),
+		},
+		created_at: time(row, "created_at").unwrap_or(0),
+	})
+}
+
+/// Adds a comment to issue `number`, which the caller has found, and emits
+/// `x.issues.tartan.rawkode.academy.comment.created` without its body.
+pub fn comment(number: u32, body: &str, author: &Author) -> Result<Comment, Error> {
+	let at = host::now_ms();
+	sql::execute(
+		"INSERT INTO comments (number, body, author_kind, author_id, on_behalf_of, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+		&params![
+			number,
+			body,
+			author.kind.as_str(),
+			author.id.as_str(),
+			author.on_behalf_of.as_deref(),
+			at
+		],
+	)?;
+	let id = sql::first("SELECT MAX(id) AS id FROM comments WHERE number = ?", &params![number])?
+		.and_then(|r| r.int("id"))
+		.and_then(|id| u32::try_from(id).ok())
+		.ok_or_else(|| Error::internal("no comment id"))?;
+	let created = Comment {
+		id,
+		number,
+		body: body.to_string(),
+		author: author.clone(),
+		created_at: at,
+	};
+	effects::emit(
+		"comment.created",
+		None,
+		&serde_json::json!({
+			"id": created.id,
+			"number": number,
+			"author": { "kind": author.kind, "id": author.id },
+			"created_at": at,
+		}),
+	)?;
+	Ok(created)
+}
+
+/// Issue `number`'s comments, oldest first, at most `limit`.
+pub fn comments(number: u32, limit: u32) -> Result<Vec<Comment>, Error> {
+	let rows = sql::query(
+		"SELECT id, number, body, author_kind, author_id, on_behalf_of, created_at FROM comments WHERE number = ? ORDER BY id LIMIT ?",
+		&params![number, limit],
+	)?;
+	Ok(rows.iter().filter_map(comment_row).collect())
 }

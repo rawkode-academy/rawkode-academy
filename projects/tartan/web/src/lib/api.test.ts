@@ -285,7 +285,7 @@ describe("against the sandbox gateway", () => {
 
 	test("lists the installed extensions' contributions", async () => {
 		const { contributions, rights } = await client().contributions("acme", "api");
-		expect(rights).toEqual(["read", "write", "admin"]);
+		expect(rights).toEqual(["read", "participate", "write", "admin"]);
 		const tabs = contributions.filter((c) => c.slot === "repo.tab");
 		expect(tabs.map((t) => [t.extension, t.title, t.badge])).toEqual([
 			[ISSUES, "Issues", 6],

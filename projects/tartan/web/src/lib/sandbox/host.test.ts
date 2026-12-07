@@ -5,7 +5,7 @@
  */
 import { describe, expect, test } from "vitest";
 import { createClient } from "../api.ts";
-import { createSandboxFetch, sampleReader, sampleState } from "../sandbox.ts";
+import { createSandboxFetch, sampleParticipant, sampleReader, sampleState } from "../sandbox.ts";
 
 const ISSUES = "issues.tartan.rawkode.academy";
 const KANBAN = "kanban.tartan.rawkode.academy";
@@ -13,6 +13,12 @@ const KANBAN = "kanban.tartan.rawkode.academy";
 const reader = () => {
 	const state = sampleState();
 	state.me = sampleReader();
+	return createClient({ fetch: createSandboxFetch({ state }) });
+};
+
+const participant = () => {
+	const state = sampleState();
+	state.me = sampleParticipant();
 	return createClient({ fetch: createSandboxFetch({ state }) });
 };
 
@@ -34,6 +40,28 @@ describe("the extension host", () => {
 		await expect(c.tool("acme", "api", ISSUES, "create", { title: "x" }, undefined, "read")).rejects.toMatchObject({
 			status: 403,
 		});
+	});
+
+	test("a participant opens issues and comments, but sets no properties and closes nothing", async () => {
+		const c = participant();
+		const { issue } = await c.tool<{ issue: { number: number } }>("acme", "api", ISSUES, "create", { title: "Broken link" });
+		await c.tool("acme", "api", ISSUES, "comment", { number: issue.number, body: "Still broken" });
+		const got = await c.tool<{ comments: { body: string; author: { id: string } }[] }>("acme", "api", ISSUES, "get", {
+			number: issue.number,
+		});
+		expect(got.comments.map((comment) => comment.body)).toEqual(["Still broken"]);
+		await expect(
+			c.tool("acme", "api", ISSUES, "create", { title: "Typed", properties: { status: "doing" } }),
+		).rejects.toMatchObject({ status: 403 });
+		await expect(c.tool("acme", "api", ISSUES, "close", { number: issue.number })).rejects.toMatchObject({
+			status: 403,
+			message: expect.stringContaining("participants may call only participate tools"),
+		});
+		await expect(c.act("acme", "api", ISSUES, "close", { payload: { number: issue.number } })).rejects.toMatchObject({
+			status: 403,
+		});
+		await expect(c.tool("acme", "api", ISSUES, "comment", { number: issue.number, body: "x" }, undefined, "read")).resolves.toBeTruthy();
+		await expect(reader().tool("acme", "api", ISSUES, "comment", { number: 1, body: "x" })).rejects.toMatchObject({ status: 403 });
 	});
 
 	test("delivers an extension's events to its subscribers after the call", async () => {

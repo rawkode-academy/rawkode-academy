@@ -60,7 +60,7 @@ export const sampleOwner = (): SignedInMe => ({
 	identities: sampleIdentities("alice"),
 	owner: true,
 	kind: "browser",
-	rights: ["read", "write", "admin"],
+	rights: ["read", "participate", "write", "admin"],
 	dev_identity: true,
 });
 
@@ -74,6 +74,19 @@ export const sampleReader = (): SignedInMe => ({
 	owner: false,
 	kind: "browser",
 	rights: ["read"],
+	dev_identity: true,
+});
+
+/** A signed-in person the forge's `participants` admits: reads, opens issues and comments. */
+export const sampleParticipant = (): SignedInMe => ({
+	account: SAMPLE_ACCOUNTS.bob,
+	name: "Bob",
+	did: SAMPLE_PEOPLE.bob,
+	handle: "bob.test",
+	identities: sampleIdentities("bob"),
+	owner: false,
+	kind: "browser",
+	rights: ["read", "participate"],
 	dev_identity: true,
 });
 

@@ -117,7 +117,7 @@ export interface PropertyDef {
 // Identity: the caller, people, sessions and access tokens
 
 /** A right on the forge (design D4): what a caller may do. */
-export type Right = "read" | "write" | "admin";
+export type Right = "read" | "participate" | "write" | "admin";
 
 /** One identity of an account (`GET /-/api/me`'s `identities`). */
 export type AccountIdentity =

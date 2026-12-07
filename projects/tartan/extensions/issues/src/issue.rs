@@ -68,6 +68,40 @@ pub struct Author {
 	pub on_behalf_of: Option<String>,
 }
 
+/// What the caller may do: `participate` opens issues and comments; `write` also sets
+/// properties, edits, closes and reopens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Access {
+	pub participate: bool,
+	pub write: bool,
+}
+
+impl Access {
+	/// From a call's rights: write implies participate.
+	pub fn of(rights: &[String]) -> Access {
+		let write = rights.iter().any(|r| r == "write");
+		Access {
+			write,
+			participate: write || rights.iter().any(|r| r == "participate"),
+		}
+	}
+}
+
+/// A comment's limit, in characters.
+pub const COMMENT_MAX_CHARS: usize = 20_000;
+/// An issue page shows at most this many comments, oldest first.
+pub const COMMENTS_SHOWN: u32 = 500;
+
+/// A comment on an issue: `id` counts up across the repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Comment {
+	pub id: u32,
+	pub number: u32,
+	pub body: String,
+	pub author: Author,
+	pub created_at: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Issue {
 	pub number: u32,
@@ -491,6 +525,34 @@ pub fn new_issue(args: &Value, defs: &[PropertyDef]) -> Result<NewIssue, Error> 
 	})
 }
 
+/// A comment's text: trimmed at the end, never empty.
+pub fn comment_body(args: &Value) -> Result<String, Error> {
+	let body = match &args["body"] {
+		Value::String(s) => s.trim_end(),
+		Value::Null => "",
+		_ => return Err(Error::invalid("body is a string")),
+	};
+	if body.trim().is_empty() {
+		return Err(Error::invalid("a comment needs text"));
+	}
+	if body.chars().count() > COMMENT_MAX_CHARS {
+		return Err(Error::invalid(format!(
+			"a comment is limited to {COMMENT_MAX_CHARS} characters"
+		)));
+	}
+	Ok(body.to_string())
+}
+
+/// Refuses property values from a caller who may not write: participants open issues with
+/// a title and a body only.
+pub fn properties_allowed(new: &NewIssue, access: Access) -> Result<(), Error> {
+	if new.properties.is_empty() || access.write {
+		Ok(())
+	} else {
+		Err(Error::denied("only those who may write set an issue's properties"))
+	}
+}
+
 /// `update` arguments; what is absent stays as it is.
 pub fn change_args(args: &Value, defs: &[PropertyDef]) -> Result<Change, Error> {
 	let state = match &args["state"] {
@@ -689,6 +751,17 @@ pub fn issue_json(i: &Issue, with_body: bool, defs: &[PropertyDef]) -> Value {
 	v
 }
 
+/// A comment as a tool returns it.
+pub fn comment_json(c: &Comment) -> Value {
+	json!({
+		"id": c.id,
+		"number": c.number,
+		"body": c.body,
+		"author": author_json(&c.author),
+		"createdAt": c.created_at,
+	})
+}
+
 /// `YYYY-MM-DD` (UTC) of a Unix time in milliseconds.
 pub fn date(ms: u64) -> String {
 	// Howard Hinnant's civil_from_days.
@@ -878,12 +951,12 @@ pub fn search_arg(args: &Value) -> Result<Option<String>, Error> {
 }
 
 /// The `issues` page (`repo.tab` Issues): a filter bar (state with counts, a search of titles
-/// and numbers, the project, and a link to the new-issue page for those who may write) and the
+/// and numbers, the project, and a link to the new-issue page for those who may open issues) and the
 /// issues as a list `query` over the `list` tool, which the web pages through itself: state,
 /// title and number, when updated, by whom, project and properties as chips the web colours
 /// from the property definitions `list` returns. `counts` are `(open, closed)` of the project
 /// shown; `projects` are those issues are filed against.
-pub fn list_doc(counts: (i64, i64), view: &ListView, projects: &[String], can_write: bool) -> Value {
+pub fn list_doc(counts: (i64, i64), view: &ListView, projects: &[String], can_open: bool) -> Value {
 	let (open, closed) = counts;
 	let state = view.state();
 	let state_counts = [open, closed, open + closed];
@@ -921,14 +994,14 @@ pub fn list_doc(counts: (i64, i64), view: &ListView, projects: &[String], can_wr
 		});
 	}
 	let new_issue = || ui::link_button("New issue", NEW_PAGE_ROUTE, Some("plus"), true);
-	let end = if can_write { vec![new_issue()] } else { Vec::new() };
+	let end = if can_open { vec![new_issue()] } else { Vec::new() };
 	let bar = ui::filter_bar_with(&filters, true, end);
 	if open + closed == 0 && view.project.is_none() {
 		let mut children = vec![ui::empty(
 			"No issues yet",
 			Some("Issues track work with the typed properties this repository configures."),
 		)];
-		if can_write {
+		if can_open {
 			children.push(ui::row(vec![new_issue()]));
 		}
 		return ui::doc(ui::stack(children));
@@ -1018,8 +1091,10 @@ fn back_link() -> ui::Node {
 /// The route of the new-issue page.
 pub const NEW_PAGE_ROUTE: &str = "new";
 
-/// The `new` page: the form that opens an issue.
-pub fn new_doc(defs: &[PropertyDef]) -> Value {
+/// The `new` page: the form that opens an issue, with the properties only for those who may
+/// write.
+pub fn new_doc(defs: &[PropertyDef], access: Access) -> Value {
+	let defs = if access.write { defs } else { &[] };
 	ui::doc(ui::stack(vec![
 		back_link(),
 		ui::heading("New issue", 2),
@@ -1029,8 +1104,10 @@ pub fn new_doc(defs: &[PropertyDef]) -> Value {
 
 /// The `issue` page: one issue, its properties in a `propertyEditor` and its
 /// body in a `markdownEditor`, both bound to the `update` action for those
-/// who may write, and a button to close or reopen it.
-pub fn issue_doc(i: &Issue, defs: &[PropertyDef], can_write: bool) -> Value {
+/// who may write, and a button to close or reopen it; then its comments, oldest first, and a
+/// form to comment for those who may participate.
+pub fn issue_doc(i: &Issue, comments: &[Comment], defs: &[PropertyDef], access: Access) -> Value {
+	let can_write = access.write;
 	let target = json!({ "number": i.number });
 	let mut meta = vec![
 		state_badge(i.state),
@@ -1070,7 +1147,35 @@ pub fn issue_doc(i: &Issue, defs: &[PropertyDef], can_write: bool) -> Value {
 	if !defs.is_empty() {
 		children.push(properties);
 	}
+	children.push(comments_section(i.number, comments, access));
 	ui::doc(ui::stack(children))
+}
+
+/// The comments under an issue and, for those who may participate, the form that adds one.
+fn comments_section(number: u32, comments: &[Comment], access: Access) -> ui::Node {
+	let mut items: Vec<ui::Node> = comments
+		.iter()
+		.map(|c| {
+			ui::card(vec![
+				ui::row(vec![
+					author_node(&c.author),
+					ui::text_toned(format!("commented {}", date(c.created_at)), Tone::Muted),
+				]),
+				ui::markdown(c.body.clone()),
+			])
+		})
+		.collect();
+	if items.is_empty() {
+		items.push(ui::text_toned("No comments yet.", Tone::Muted));
+	}
+	if access.participate {
+		items.push(ui::form(
+			vec![ui::textarea("body", Some("Comment (Markdown)"), true)],
+			"Comment",
+			ui::action(COMMENT_ACTION, Some(json!({ "number": number })), None),
+		));
+	}
+	ui::section(&format!("Comments ({})", comments.len()), items)
 }
 
 /// The action that changes an issue from its page.
@@ -1079,6 +1184,16 @@ pub const UPDATE_ACTION: &str = "update";
 pub const CLOSE_ACTION: &str = "close";
 /// The action that reopens an issue.
 pub const REOPEN_ACTION: &str = "reopen";
+/// The action that comments on an issue.
+pub const COMMENT_ACTION: &str = "comment";
+
+/// A comment's result: a toast and the issue rendered again.
+pub fn commented_result(number: u32) -> Value {
+	ui::result::and(
+		ui::result::toast(Tone::Success, &format!("Commented on #{number}")),
+		ui::result::invalidate(&["issue"]),
+	)
+}
 
 /// The create action's result: a toast, the list rendered again, and the new issue's page.
 pub fn created_result(issue: &Issue) -> Value {
@@ -1110,6 +1225,11 @@ pub fn refused_result(message: &str) -> Value {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	const WRITER: Access = Access {
+		participate: true,
+		write: true,
+	};
 
 	fn author() -> Author {
 		Author {
@@ -1358,7 +1478,7 @@ mod tests {
 			Some(2),
 			"no projects"
 		);
-		let form = &new_doc(&[])["root"]["children"][2]["children"][0];
+		let form = &new_doc(&[], Access::default())["root"]["children"][2]["children"][0];
 		assert_eq!(form["t"], "form");
 		assert_eq!(form["submit"]["action"]["id"], CREATE_ACTION);
 		assert_eq!(form["fields"][0]["name"], FORM_TITLE);
@@ -1630,7 +1750,7 @@ mod tests {
 			.as_object()
 			.unwrap()
 			.clone();
-		let doc = issue_doc(&i, &defs, true);
+		let doc = issue_doc(&i, &[], &defs, WRITER);
 		let children = doc["root"]["children"].as_array().unwrap();
 		assert_eq!(children[0], back_link());
 		let head = &children[1];
@@ -1654,11 +1774,65 @@ mod tests {
 			json!({ "id": "update", "payload": { "number": 5 } })
 		);
 
-		let read = issue_doc(&i, &defs, false);
+		let read = issue_doc(&i, &[], &defs, Access::default());
 		let children = read["root"]["children"].as_array().unwrap();
 		assert_eq!(children[1]["t"], "heading", "no close button");
 		assert_eq!(children[4]["readOnly"], true);
 		assert_eq!(children[5]["readOnly"], true);
 		assert!(children[5].get("onChange").is_none());
+	}
+
+	#[test]
+	fn participants_comment_and_open_issues_without_properties() {
+		let rights = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+		assert_eq!(Access::of(&rights(&["read"])), Access::default());
+		assert_eq!(
+			Access::of(&rights(&["read", "participate"])),
+			Access {
+				participate: true,
+				write: false
+			}
+		);
+		assert_eq!(Access::of(&rights(&["read", "write"])), WRITER);
+
+		assert_eq!(comment_body(&json!({ "body": "  looks good \n" })).unwrap(), "  looks good");
+		assert!(matches!(comment_body(&json!({ "body": " \n " })), Err(Error::Invalid(_))));
+		assert!(matches!(comment_body(&json!({})), Err(Error::Invalid(_))));
+		let long = "x".repeat(COMMENT_MAX_CHARS + 1);
+		assert!(matches!(comment_body(&json!({ "body": long })), Err(Error::Invalid(_))));
+
+		let defs = property_defs(&json!({ "properties": { "priority": { "kind": "select", "options": ["p1"] } } }));
+		let plain = new_issue(&json!({ "title": "Bug" }), &defs).unwrap();
+		let participant = Access {
+			participate: true,
+			write: false,
+		};
+		assert!(properties_allowed(&plain, participant).is_ok());
+		let typed = new_issue(&json!({ "title": "Bug", "properties": { "priority": "p1" } }), &defs).unwrap();
+		assert!(matches!(properties_allowed(&typed, participant), Err(Error::Denied(_))));
+		assert!(properties_allowed(&typed, WRITER).is_ok());
+		let form = &new_doc(&defs, participant)["root"]["children"][2]["children"][0];
+		assert_eq!(form["fields"].as_array().map(Vec::len), Some(2), "title and body only");
+
+		let i = issue(3, State::Open);
+		let comment = Comment {
+			id: 1,
+			number: 3,
+			body: "**same here**".into(),
+			author: author(),
+			created_at: 1_762_128_000_000,
+		};
+		let doc = issue_doc(&i, std::slice::from_ref(&comment), &[], participant);
+		let children = doc["root"]["children"].as_array().unwrap();
+		assert_eq!(children[1]["t"], "heading", "no close button");
+		let section = children.last().unwrap();
+		assert_eq!(section["title"], "Comments (1)");
+		assert_eq!(section["children"][0]["children"][1]["md"], "**same here**");
+		assert_eq!(section["children"][1]["submit"]["action"]["id"], COMMENT_ACTION);
+		assert_eq!(section["children"][1]["submit"]["action"]["payload"]["number"], 3);
+		let read = issue_doc(&i, &[], &[], Access::default());
+		let section = read["root"]["children"].as_array().unwrap().last().unwrap().clone();
+		assert_eq!(section["children"].as_array().map(Vec::len), Some(1), "no form for readers");
+		assert_eq!(comment_json(&comment)["author"]["id"], "usr_dev");
 	}
 }

@@ -56,24 +56,31 @@ module and the extension agree.
 | Name                         | Right | What it does                                                                                   |
 | ---------------------------- | ----- | ---------------------------------------------------------------------------------------------- |
 | `repo.tab` `issues-tab`      | read  | opens page `issues` (route ``): counts, a state filter, a `query` over `list`, a "New issue" form |
-| `repo.page` `issue-page`     | read  | opens page `issue` (route `:number`): `propertyEditor` and `markdownEditor` bound to `update`   |
-| action `create`              | write | the form's `_title`, `_body` and one field per property; invalidates `issues`                    |
+| `repo.page` `issue-page`     | read  | opens page `issue` (route `:number`): `propertyEditor` and `markdownEditor` bound to `update`, then the comments |
+| `repo.page` `new-issue-page` | participate | opens page `new`: the form that opens an issue                                     |
+| action `create`              | participate | the form's `_title`, `_body` and, for writers, one field per property; invalidates `issues` |
+| action `comment`             | participate | the issue page's comment form; invalidates `issue`                                   |
 | actions `update` `close` `reopen` | write | the tools of the same name; invalidate `issues` and `issue`                               |
 | badge `open`                 | read  | the open count, beside the tab                                                                 |
 | tool `list`                  | read  | `state` (`open` by default, `closed`, `all`), `limit` 1–100 (30), `before`; no bodies           |
-| tool `get`                   | read  | one issue by `number`, with its body                                                           |
+| tool `get`                   | read  | one issue by `number`, with its body and its `comments`, oldest first                          |
 | tool `properties`            | read  | the repository's properties, as configured                                                     |
-| tool `create`                | write | `title`, `body` (Markdown), `project`, `properties`; the caller authors                         |
+| tool `create`                | participate | `title`, `body` (Markdown), `project`, `properties` (writers only); the caller authors    |
+| tool `comment`               | participate | `number`, `body` (Markdown, not empty), `project`; the caller authors                    |
 | tool `update`                | write | title, body, `properties` and `state` in one write; `expectedVersion`                          |
 | tool `close`                 | write | closes an issue; `changed: false` when it already was closed                                   |
 | tool `reopen`                | write | reopens an issue; `changed: false` when it already was open                                    |
 
 Every write emits `x.issues.tartan.rawkode.academy.issue.created` or `.updated` with the issue's number, title, project, state,
 stored `properties`, version and update time (not its body), so another extension keeps a copy by keeping the highest
-version.
+version. A comment emits `x.issues.tartan.rawkode.academy.comment.created` with its id, the issue's number, its author and
+time (not its text).
+
+A forge's participants (`participants` in its deployment configuration) hold `participate`: they open issues and
+comment, but `create` refuses their property values with `denied`, and they cannot edit, close or reopen.
 
 Layout: `src/issue.rs` (argument checks, typed values, JSON shapes and UI documents; pure), `src/store.rs` (the `issues`
-table), `src/lib.rs` (the hooks), `migrations/`, `cue/` (the module's CUE), `protocol.md`, `tartan.json`.
+and `comments` tables), `src/lib.rs` (the hooks), `migrations/`, `cue/` (the module's CUE), `protocol.md`, `tartan.json`.
 
 ```sh
 cargo test --manifest-path extensions/issues/Cargo.toml

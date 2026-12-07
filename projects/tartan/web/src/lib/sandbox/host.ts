@@ -17,7 +17,7 @@ import type { Right } from "../types.ts";
 
 interface ToolDecl {
 	name: string;
-	access?: "read" | "write";
+	access?: "read" | "participate" | "write";
 }
 interface PageDecl {
 	id: string;
@@ -248,7 +248,7 @@ interface Installation {
 	exports: Exports;
 	settings: string;
 	/** Calls into this installation, innermost last: whether each is read-only, and its effects. */
-	stack: { readOnly: boolean; effects: { kind: string; subject?: unknown; data: string }[] }[];
+	stack: { readOnly: boolean; rights: string[]; effects: { kind: string; subject?: unknown; data: string }[] }[];
 	kv: Map<string, Uint8Array>;
 }
 
@@ -258,9 +258,20 @@ export interface Caller {
 	rights: Right[];
 }
 
-const RIGHTS: Right[] = ["read", "write", "admin"];
+const RIGHTS: Right[] = ["read", "participate", "write", "admin"];
 const rank = (right: Right) => RIGHTS.indexOf(right);
 const holds = (rights: Right[], right: Right) => rights.includes(right);
+/** The level a call runs at (the forge's `Right::level`): write, else participate, else read. */
+const levelOf = (rights: readonly string[]): Right =>
+	rights.includes("write") ? "write" : rights.includes("participate") ? "participate" : "read";
+/** A tool's declared access; missing or unknown is `write`. */
+const accessOf = (tool: ToolDecl | undefined): Right =>
+	tool?.access === "read" || tool?.access === "participate" ? tool.access : "write";
+/** Why a tool beyond the caller's level is refused, as the forge words it. */
+const beyond = (extension: string, tool: string, declared: Right, level: Right) =>
+	level === "participate"
+		? `${extension} ${tool} is declared access ${declared}: participants may call only participate tools; only forge owners can make other changes`
+		: `read-only: ${extension} ${tool} changes data; only forge owners can make changes until membership exists`;
 
 /** A slot's least right (design D1): `settings.repo` needs `admin`. */
 const leastRight = (slot: string): Right => (slot === "settings.repo" ? "admin" : "read");
@@ -445,15 +456,16 @@ export class RepositoryHost {
 					if (!allowed.includes(tool)) {
 						throw witError("denied", `${installation.id} may not call ${extension}/${tool}`);
 					}
-					const readOnly = current()?.readOnly ?? false;
+					const rights = current()?.rights ?? RIGHTS;
+					const level = levelOf(rights);
 					const target = this.installations.find((i) => i.id === extension);
 					if (!target) throw witError("not-found", `extension ${extension}`);
-					const access = target.manifest.contributes?.tools?.find((t) => t.name === tool)?.access;
-					if (readOnly && access !== "read") throw witError("denied", "read-only");
+					const declared = accessOf(target.manifest.contributes?.tools?.find((t) => t.name === tool));
+					if (rank(declared) > rank(level)) throw witError("denied", beyond(extension, tool, declared, level));
 					try {
 						const viewer = current() && this.viewer;
-						return this.run(target, readOnly, () =>
-							target.exports.callTool(tool, args, this.context(viewer ?? undefined, [])));
+						return this.run(target, level === "read", () =>
+							target.exports.callTool(tool, args, this.context(viewer ?? undefined, rights)), rights);
 					} catch (error) {
 						const failed = fromThrown(error);
 						throw witError(failed.kind, failed.message);
@@ -479,8 +491,8 @@ export class RepositoryHost {
 	}
 
 	/** Runs an export of `installation`; applies its effects when it returns. */
-	private run<T>(installation: Installation, readOnly: boolean, body: () => T): T {
-		installation.stack.push({ readOnly, effects: [] });
+	private run<T>(installation: Installation, readOnly: boolean, body: () => T, rights: string[] = readOnly ? ["read"] : RIGHTS): T {
+		installation.stack.push({ readOnly, rights, effects: [] });
 		this.depth += 1;
 		let result: T;
 		try {
@@ -574,15 +586,18 @@ export class RepositoryHost {
 	// -------------------------------------------------------------------------------------------
 	// The gateway's extension routes
 
-	/** `POST …/extensions/{extension}/tools/{tool}`: readers run read tools only, read-only. */
+	/** `POST …/extensions/{extension}/tools/{tool}`: a tool runs when its declared access is
+	 * within the caller's level; readers run read tools only, read-only, and participants also
+	 * participate tools. */
 	tool(extension: string, name: string, args: unknown, caller: Caller): unknown {
 		const installation = this.find(extension);
-		const access = installation.manifest.contributes?.tools?.find((t) => t.name === name)?.access;
-		const readOnly = !holds(caller.rights, "write");
-		if (readOnly && access !== "read") throw failure("denied", `${name} needs the write right`);
+		const declared = accessOf(installation.manifest.contributes?.tools?.find((t) => t.name === name));
+		const level = levelOf(caller.rights);
+		if (rank(declared) > rank(level)) throw failure("denied", beyond(extension, name, declared, level));
+		const rights = RIGHTS.filter((r) => holds(caller.rights, r));
 		return this.as(caller, (viewer) =>
-			JSON.parse(this.run(installation, readOnly, () =>
-				installation.exports.callTool(name, JSON.stringify(args ?? {}), this.context(viewer, []))
+			JSON.parse(this.run(installation, level === "read", () =>
+				installation.exports.callTool(name, JSON.stringify(args ?? {}), this.context(viewer, rights)), rights
 			)) as unknown
 		);
 	}

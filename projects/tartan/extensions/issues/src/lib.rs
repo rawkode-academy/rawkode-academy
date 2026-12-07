@@ -5,7 +5,7 @@
 //! name to that path and refuses a project with the extension switched off.
 //!
 //! - tools (`issues_<name>` over MCP): `list`, `get`, `properties`, `create`,
-//!   `update`, `close`, `reopen`, also exported to other extensions as
+//!   `update`, `close`, `reopen`, `comment`, also exported to other extensions as
 //!   `issues.tartan.rawkode.academy/issues@1`;
 //! - typed properties from the repository's configuration
 //!   (`settings.properties`, typed with `tartan.rawkode.academy/types` through Issues' CUE
@@ -18,7 +18,12 @@
 //!   `create`); `issue` (route `:number`, opened by the `repo.page`
 //!   contribution `issue-page`) shows one issue with a `propertyEditor` and a
 //!   `markdownEditor` bound to the action `update`, and a close or reopen
-//!   button (actions `close`, `reopen`).
+//!   button (actions `close`, `reopen`), then its comments and a form to add one
+//!   (action `comment`);
+//! - rights: `list`, `get` and `properties` read; `create` and `comment` (tools
+//!   and actions) need `participate`, so a forge's participants open issues
+//!   and comment, though `create` refuses their property values; the rest need
+//!   `write`.
 //!
 //! It needs no permission: everything lives in its own SQLite, one database
 //! per repository (`storage.scope: "repo"`), and the author of an issue is
@@ -29,9 +34,9 @@ pub mod store;
 
 use serde_json::{json, Value};
 use tartan_ext::serde_json;
-use tartan_ext::{export, has_right, parse_json, route_param, Actor, Error, Extension, Json, SlotContext};
+use tartan_ext::{export, parse_json, route_param, Actor, Error, Extension, Json, SlotContext};
 
-use issue::{Change, Issue, PropertyDef, State, CREATE_ACTION};
+use issue::{Access, Change, Issue, PropertyDef, State, COMMENTS_SHOWN, CREATE_ACTION};
 
 fn not_found(number: u32) -> Error {
 	Error::not_found(format!("issue #{number}"))
@@ -63,8 +68,10 @@ fn state_change(state: State) -> Change {
 	}
 }
 
-/// A tool call; `actor` is the caller.
-pub fn tool(name: &str, args: &Value, actor: Option<&Actor>) -> Result<Value, Error> {
+/// A tool call; `actor` is the caller and `access` what it may do. The host has already
+/// checked each tool's declared `access`; `create` also refuses property values from those
+/// who may only participate.
+pub fn tool(name: &str, args: &Value, actor: Option<&Actor>, access: Access) -> Result<Value, Error> {
 	let defs = defs();
 	match name {
 		"list" => {
@@ -87,10 +94,18 @@ pub fn tool(name: &str, args: &Value, actor: Option<&Actor>) -> Result<Value, Er
 				"nextBefore": next_before,
 			}))
 		}
-		"get" => Ok(json!({ "issue": issue::issue_json(&scoped(args)?, true, &defs) })),
+		"get" => {
+			let found = scoped(args)?;
+			let comments = store::comments(found.number, COMMENTS_SHOWN)?;
+			Ok(json!({
+				"issue": issue::issue_json(&found, true, &defs),
+				"comments": comments.iter().map(issue::comment_json).collect::<Vec<_>>(),
+			}))
+		}
 		"properties" => Ok(json!({ "properties": issue::defs_json(&defs) })),
 		"create" => {
 			let new = issue::new_issue(args, &defs)?;
+			issue::properties_allowed(&new, access)?;
 			let project = issue::project_arg(args)?;
 			let created = store::create(&new, project.as_deref(), &issue::author_of(actor)?)?;
 			Ok(json!({ "issue": issue::issue_json(&created, true, &defs) }))
@@ -98,6 +113,12 @@ pub fn tool(name: &str, args: &Value, actor: Option<&Actor>) -> Result<Value, Er
 		"update" => change(args, &issue::change_args(args, &defs)?, &defs),
 		"close" => change(args, &state_change(State::Closed), &defs),
 		"reopen" => change(args, &state_change(State::Open), &defs),
+		"comment" => {
+			let body = issue::comment_body(args)?;
+			let found = scoped(args)?;
+			let comment = store::comment(found.number, &body, &issue::author_of(actor)?)?;
+			Ok(json!({ "comment": issue::comment_json(&comment) }))
+		}
 		_ => Err(Error::not_found(format!("tool {name}"))),
 	}
 }
@@ -107,22 +128,23 @@ struct Issues;
 impl Extension for Issues {
 	fn render(renderer: String, ctx: SlotContext, props: Json) -> Result<Json, Error> {
 		let props = parse_json(&props)?;
-		let can_write = has_right(&ctx, "write");
+		let access = Access::of(&ctx.rights);
 		match renderer.as_str() {
 			"issues" => {
 				let view = issue::ListView::from_props(&props);
 				let counts = store::counts(view.project.as_deref())?;
 				let projects = store::projects()?;
-				Ok(issue::list_doc(counts, &view, &projects, can_write).to_string())
+				Ok(issue::list_doc(counts, &view, &projects, access.participate).to_string())
 			}
-			"new" => Ok(issue::new_doc(&defs()).to_string()),
+			"new" => Ok(issue::new_doc(&defs(), access).to_string()),
 			"issue" => {
 				let number = route_param(&ctx, "number")
 					.and_then(|n| n.parse::<u32>().ok())
 					.map(Value::from)
 					.unwrap_or_else(|| props["number"].clone());
 				let found = scoped(&json!({ "number": number }))?;
-				Ok(issue::issue_doc(&found, &defs(), can_write).to_string())
+				let comments = store::comments(found.number, COMMENTS_SHOWN)?;
+				Ok(issue::issue_doc(&found, &comments, &defs(), access).to_string())
 			}
 			_ => Err(Error::not_found(format!("renderer {renderer}"))),
 		}
@@ -135,9 +157,12 @@ impl Extension for Issues {
 
 	fn on_action(action: String, payload: Json, ctx: SlotContext) -> Result<Json, Error> {
 		let payload = parse_json(&payload)?;
+		let access = Access::of(&ctx.rights);
 		if action == CREATE_ACTION {
-			let defs = defs();
-			let parsed = issue::form_args(&payload, &defs).and_then(|args| issue::new_issue(&args, &defs));
+			let all = defs();
+			// The form shows properties only to those who may write; others' fields are ignored.
+			let defs = if access.write { all.as_slice() } else { &[] };
+			let parsed = issue::form_args(&payload, defs).and_then(|args| issue::new_issue(&args, defs));
 			let new = match parsed {
 				Ok(new) => new,
 				Err(Error::Invalid(message)) => return Ok(issue::refused_result(&message).to_string()),
@@ -146,13 +171,23 @@ impl Extension for Issues {
 			let created = store::create(&new, None, &issue::author_of(ctx.viewer.as_ref())?)?;
 			return Ok(issue::created_result(&created).to_string());
 		}
+		if action == issue::COMMENT_ACTION {
+			return match tool(&action, &payload, ctx.viewer.as_ref(), access) {
+				Ok(result) => {
+					let number = result["comment"]["number"].as_u64().unwrap_or_default() as u32;
+					Ok(issue::commented_result(number).to_string())
+				}
+				Err(Error::Invalid(message)) => Ok(issue::refused_result(&message).to_string()),
+				Err(e) => Err(e),
+			};
+		}
 		if !matches!(
 			action.as_str(),
 			issue::UPDATE_ACTION | issue::CLOSE_ACTION | issue::REOPEN_ACTION
 		) {
 			return Err(Error::not_found(format!("action {action}")));
 		}
-		match tool(&action, &payload, ctx.viewer.as_ref()) {
+		match tool(&action, &payload, ctx.viewer.as_ref(), access) {
 			Ok(result) => {
 				let number = result["issue"]["number"].as_u64().unwrap_or_default() as u32;
 				Ok(issue::changed_result(number, result["changed"] == true).to_string())
@@ -163,7 +198,8 @@ impl Extension for Issues {
 	}
 
 	fn call_tool(name: String, args: Json, ctx: SlotContext) -> Result<Json, Error> {
-		Ok(tool(&name, &parse_json(&args)?, ctx.viewer.as_ref())?.to_string())
+		let access = Access::of(&ctx.rights);
+		Ok(tool(&name, &parse_json(&args)?, ctx.viewer.as_ref(), access)?.to_string())
 	}
 }
 
