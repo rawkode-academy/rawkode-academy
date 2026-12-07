@@ -23,6 +23,8 @@
             jq
             curl
             wasm-tools
+            # The CUE evaluator's bridge is built with Go.
+            go
             # Builds walgit (WALGIT_BIN), which needs protoc.
             protobuf
             # The CNCF distribution `registry` binary (REGISTRY_BIN).
