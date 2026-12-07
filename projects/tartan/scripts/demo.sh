@@ -864,10 +864,10 @@ if $devnet_mode; then
 
 Tartan demo is running, with every person from tartan-devnet (nothing leaves this machine).
 
-  Web interface   $web/#/acme/api   (the sidebar shows the tree, with open issues rolled up)
-  Nested group    $web/#/acme/platform
-  Triage board    $web/#/acme/api/-/boards/triage
-  Web app board   $web/#/acme/api/-/boards/web
+  Web interface   $web/acme/api   (the sidebar shows the tree, with open issues rolled up)
+  Nested group    $web/acme/platform
+  Triage board    $web/acme/api/-/boards/triage
+  Web app board   $web/acme/api/-/boards/web
   Sign in as      alice (the owner); carol, a participant who may open issues and comment; or
                   bob, dave or erin to see read-only access, with "Continue with Devnet"; the
                   devnet approves at once, with no password. Link your @<name>.test ATProto
@@ -893,7 +893,7 @@ else
 
 Tartan demo is running against the real ATProto network, owned by $owner.
 
-  Web interface   $web/#/acme/api
+  Web interface   $web/acme/api
   Sign in as      alice, with "Continue with Devnet", then link $owner (or its handle) in
                   Settings
 EOF

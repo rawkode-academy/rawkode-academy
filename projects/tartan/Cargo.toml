@@ -58,7 +58,7 @@ rivetkit-client = "=3.0.6"
 serde_ipld_dagcbor = "=0.6.4"
 tokio-tungstenite = { version = "=0.30.0", features = ["rustls-tls-webpki-roots"] }
 toml = "=1.2.1"
-tower-http = { version = "=0.6.11", features = ["catch-panic"] }
+tower-http = { version = "=0.6.11", features = ["catch-panic", "fs"] }
 webbrowser = "=1.2.6"
 tartan-atproto = { path = "crates/tartan-atproto" }
 tartan-identity-api = { path = "crates/tartan-identity-api" }

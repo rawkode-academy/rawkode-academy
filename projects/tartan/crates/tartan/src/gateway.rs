@@ -35,6 +35,8 @@ pub struct GatewayState {
     pub registry: RegistryStore,
     /// The tree's nodes found so far.
     pub tree: Arc<crate::tree::Tree>,
+    /// The built web interface to serve (`TARTAN_WEB_DIR`), if this gateway serves it.
+    pub web_dir: Option<Arc<std::path::Path>>,
 }
 
 /// The gateway's routes.
@@ -63,11 +65,24 @@ pub fn router(state: GatewayState) -> Router {
         .route("/-/health", get(|| async { "ok" }))
         .merge(registry)
         // `<path>.git/…`: Git smart HTTP for the repository at `<path>` (design D3). axum cannot
-        // match a wildcard before a suffix, so the fallback matches; it never sees `/-/` or
-        // `/v2/`, which the routes above own.
-        .fallback(crate::git_proxy::git_smart_http)
+        // match a wildcard before a suffix, so the fallback matches, then serves the web
+        // interface when this gateway has one.
+        .fallback(fallback)
         .layer(tower_http::catch_panic::CatchPanicLayer::new())
         .with_state(state)
+}
+
+/// Git smart HTTP for a repository path; else the web interface, when served here; else 404.
+async fn fallback(
+    State(state): State<GatewayState>,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    match &state.web_dir {
+        Some(dir) if !crate::git_proxy::is_git_path(request.uri().path()) => {
+            crate::web::serve(dir, request).await
+        }
+        _ => crate::git_proxy::git_smart_http(State(state), request).await,
+    }
 }
 
 /// Creates a child of the group `parent` (the root when `None`), mapping a taken slug to 409.

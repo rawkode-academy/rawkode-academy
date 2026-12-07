@@ -37,6 +37,7 @@ mod signature_routes;
 pub mod sync;
 mod tree;
 pub mod tree_routes;
+mod web;
 
 pub use crate::access::{Access, AccessConfig, Principal, Rights};
 pub use crate::api_error::ApiError;

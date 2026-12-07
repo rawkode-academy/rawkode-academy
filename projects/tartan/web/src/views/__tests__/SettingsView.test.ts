@@ -79,7 +79,7 @@ test("the account card shows the provider identity and the linked ATProto accoun
 	await settle();
 	const form = wrapper.find("[data-link-form]");
 	expect(form.attributes("action")).toBe("/-/auth/atproto/link");
-	expect(form.find("input[name=return_to]").element.getAttribute("value")).toBe("/#/-/settings");
+	expect(form.find("input[name=return_to]").element.getAttribute("value")).toBe("/-/settings");
 	expect(wrapper.find("[data-link-first]").exists()).toBe(true);
 });
 

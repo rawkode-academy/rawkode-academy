@@ -326,6 +326,7 @@ async fn sign_in_sign_push_and_protect_main() {
         webhook_secret: Arc::from(WEBHOOK_SECRET.as_bytes()),
         registry,
         tree: Arc::default(),
+        web_dir: None,
     };
     common::serve(listener, router(state));
 

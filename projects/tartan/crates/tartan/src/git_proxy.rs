@@ -61,6 +61,11 @@ fn endpoint(suffix: &str) -> Option<Method> {
 
 /// Splits `/<path>.git/<endpoint>` into the repository's path and the endpoint. Paths under
 /// `/-/` and `/v2/` belong to the forge's own routes and are never a repository.
+/// Whether `uri_path` is one of Git's smart HTTP endpoints for some repository path.
+pub(crate) fn is_git_path(uri_path: &str) -> bool {
+    parse(uri_path).is_some()
+}
+
 fn parse(uri_path: &str) -> Option<(NodePath, &str)> {
     let rest = uri_path.strip_prefix('/')?;
     if rest.starts_with("-/") || rest.starts_with("v2/") {
@@ -161,7 +166,7 @@ async fn person(
     Ok(Some(principal.account))
 }
 
-/// The gateway's fallback: Git smart HTTP for a repository path, else 404.
+/// Git smart HTTP for a repository path, else 404.
 pub(crate) async fn git_smart_http(
     State(state): State<GatewayState>,
     request: Request,

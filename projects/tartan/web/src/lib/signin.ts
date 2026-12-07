@@ -1,6 +1,6 @@
 /**
  * The sign-in page's words (design D1, *Failures*). A failed sign-in lands on
- * `/#/-/sign-in?problem=<code>` with, for some codes, an `outcome` id. Only fixed-list values
+ * `/-/sign-in?problem=<code>` with, for some codes, an `outcome` id. Only fixed-list values
  * come from the URL: the code and, for `account_inactive`, a known status. Hosts and server
  * messages come only from `POST /-/auth/outcome`, which answers only the browser that ran the
  * flow, so a crafted link can never put its own text on the page.
@@ -164,7 +164,7 @@ export const problemText = (
 
 /**
  * `return_to` as the forge accepts it (design D15): a path on this origin such as
- * `/#/acme/api/issues`, starting with exactly one `/`, not `//` or `/\`, without control
+ * `/acme/api/-/issues`, starting with exactly one `/`, not `//` or `/\`, without control
  * characters. Anything else is `/`.
  */
 export const safeReturnTo = (value: unknown): string => {
@@ -180,5 +180,5 @@ export const safeReturnTo = (value: unknown): string => {
 	}
 };
 
-/** The `return_to` for a page of this app: its hash route. */
-export const returnToFor = (fullPath: string): string => `/#${fullPath}`;
+/** The `return_to` for a page of this app: its path, query and hash. */
+export const returnToFor = (fullPath: string): string => fullPath;

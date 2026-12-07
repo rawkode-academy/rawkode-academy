@@ -121,7 +121,7 @@ ATProto network), the Rivet engine, the gateway and the web interface, then seed
 with typed properties, Kanban with two boards, Fixture (which fills every UI slot an extension can contribute to) and a
 signing rule, commits signed with `tt` by the devnet's `@alice.test` (the owner) and `@bob.test`, and a dozen issues.
 `acme/platform/gateway` gets a small service whose configuration installs the three extensions too.
-Open the printed address (`http://127.0.0.1:4321/#/acme/api` when that port is free) and sign in as `@alice.test`,
+Open the printed address (`http://127.0.0.1:4321/acme/api` when that port is free) and sign in as `@alice.test`,
 as `@carol.test`, a participant who may open issues and comment, or as `@bob.test` for read-only access; the devnet approves at once. Nothing leaves the machine. Ctrl-C stops
 everything. State lives in `.dev/demo`; each run starts fresh, and `--keep` reuses the previous one.
 `scripts/demo.sh --owner <your DID>` runs against the real ATProto network with you as the owner. See `docs/` (Demo).

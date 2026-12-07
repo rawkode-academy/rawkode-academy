@@ -66,7 +66,7 @@ async fn up_to_callback(
     let started = start_link(base, session, handle, return_to, None).await;
     assert_eq!(started.status, 303, "{started:?}");
     assert!(
-        !started.location.contains("/#/-/"),
+        !started.location.contains("/-/settings") && !started.location.contains("/-/sign-in"),
         "link failed: {started:?}"
     );
     let pre_auth = started.cookies["tartan_oauth"].clone();
@@ -88,7 +88,7 @@ async fn up_to_oidc_callback(
     let started = start_sign_in(base, user, return_to, None).await;
     assert_eq!(started.status, 303, "{started:?}");
     assert!(
-        !started.location.contains("/#/-/sign-in"),
+        !started.location.contains("/-/sign-in"),
         "login failed: {started:?}"
     );
     let pre_auth = started.cookies["tartan_oauth"].clone();
@@ -179,9 +179,9 @@ async fn sign_in_end_to_end() {
 
     // A sign-in with the provider, back to where it started. Alice's account is the one her
     // owner reference named; it has no ATProto identity yet.
-    let signed = sign_in_oidc(&base, "alice", "/#/acme/api/issues", None).await;
+    let signed = sign_in_oidc(&base, "alice", "/acme/api/-/issues", None).await;
     assert_eq!(signed.status, 303, "{signed:?}");
-    assert_eq!(signed.location, format!("{base}/#/acme/api/issues"));
+    assert_eq!(signed.location, format!("{base}/acme/api/-/issues"));
     assert_eq!(
         signed.cookies.get("tartan_oauth").map(String::as_str),
         Some("")
@@ -208,7 +208,7 @@ async fn sign_in_end_to_end() {
     // Linking her ATProto account, asking only for atproto, back to the settings page.
     let linked = link(&base, &session, "alice.test", "/").await;
     assert_eq!(linked.status, 303, "{linked:?}");
-    assert_eq!(linked.location, format!("{base}/#/-/settings"));
+    assert_eq!(linked.location, format!("{base}/-/settings"));
     assert_eq!(
         linked.cookies.get("tartan_oauth").map(String::as_str),
         Some("")
@@ -418,8 +418,8 @@ async fn development_clients(forge: &Forge) {
     let localhost = forge
         .gateway_with(Readers::default(), Vec::new(), |_| WebClient::Localhost)
         .await;
-    let signed = sign_in(&localhost, "alice.test", "/#/x", None).await;
-    assert_eq!(signed.location, format!("{localhost}/#/x"));
+    let signed = sign_in(&localhost, "alice.test", "/x", None).await;
+    assert_eq!(signed.location, format!("{localhost}/x"));
     assert_eq!(
         me(&localhost, &signed.session()).await.1["did"],
         json!(alice)
@@ -686,7 +686,7 @@ async fn login_failures(forge: &Forge) {
     assert_eq!(details["error"], json!("invalid_client_metadata"));
     let fine = link(base, &session, "alice.test", "/").await;
     assert_eq!(fine.status, 303);
-    assert_eq!(fine.location, format!("{base}/#/-/settings"));
+    assert_eq!(fine.location, format!("{base}/-/settings"));
 }
 
 async fn account_status(forge: &Forge) {
@@ -771,18 +771,18 @@ async fn capacity(forge: &Forge) {
     // return_to, while another forwarded client behind the same proxy still signs in.
     for _ in 0..20 {
         let started = start_sign_in(&proxied, "carol.test", "/", Some("203.0.113.1")).await;
-        assert!(!started.location.contains("/#/-/sign-in"), "{started:?}");
+        assert!(!started.location.contains("/-/sign-in"), "{started:?}");
     }
-    let refused = start_sign_in(&proxied, "carol.test", "/#/x", Some("203.0.113.1")).await;
+    let refused = start_sign_in(&proxied, "carol.test", "/x", Some("203.0.113.1")).await;
     let query = assert_problem(&refused.location, "rate_limited");
-    assert_eq!(query.get("return_to").map(String::as_str), Some("/#/x"));
+    assert_eq!(query.get("return_to").map(String::as_str), Some("/x"));
     assert!(refused.retry_after.is_some());
     sign_in(&proxied, "carol.test", "/", None).await;
     let other = start_sign_in(&proxied, "carol.test", "/", Some("203.0.113.2")).await;
-    assert!(!other.location.contains("/#/-/sign-in"), "{other:?}");
+    assert!(!other.location.contains("/-/sign-in"), "{other:?}");
     // The direct gateway trusts no proxy: the spoofed header does not put it in that bucket.
     let spoofed = start_sign_in(direct, "carol.test", "/", Some("203.0.113.1")).await;
-    assert!(!spoofed.location.contains("/#/-/sign-in"), "{spoofed:?}");
+    assert!(!spoofed.location.contains("/-/sign-in"), "{spoofed:?}");
 
     // The forge-wide cap.
     let identity = identity_handle(&forge.client).expect("identity");
@@ -886,8 +886,8 @@ async fn return_to_values(forge: &Forge) {
     for (given, expected) in [
         ("//evil.example/", "/"),
         ("/\\evil.example", "/"),
-        ("/#/acme/api/issues", "/#/acme/api/issues"),
-        ("/#/acme/api/issues?x=1", "/#/acme/api/issues?x=1"),
+        ("/acme/api/-/issues", "/acme/api/-/issues"),
+        ("/acme/api/-/issues?x=1", "/acme/api/-/issues?x=1"),
     ] {
         let signed = sign_in(base, "alice.test", given, None).await;
         assert_eq!(signed.location, format!("{base}{expected}"), "{given}");

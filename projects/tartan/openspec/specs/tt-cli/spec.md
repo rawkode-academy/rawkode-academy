@@ -32,7 +32,7 @@ The workspace SHALL build a `tt` binary (crate `crates/tt`, AGPL-3.0-or-later) a
 - **THEN** it is refused, the code is consumed, and no session is created
 
 ### Requirement: The CLI approval page
-The web UI SHALL show the approval at `/#/-/cli-login`, naming the person by handle and the device name `tt` sent, sending a person who is not signed in to sign in first and back. Approval SHALL be `POST /-/auth/cli/approve` from a session, Origin-checked, and SHALL redirect only to `http://127.0.0.1:<port>` on the requested port.
+The web UI SHALL show the approval at `/-/cli-login`, naming the person by handle and the device name `tt` sent, sending a person who is not signed in to sign in first and back. Approval SHALL be `POST /-/auth/cli/approve` from a session, Origin-checked, and SHALL redirect only to `http://127.0.0.1:<port>` on the requested port.
 
 #### Scenario: Not signed in
 - **WHEN** a person opens the approval link without a forge session

@@ -15,9 +15,9 @@ When it is ready it prints the addresses and who to sign in as. The script choos
 
 | What | Where |
 | --- | --- |
-| Web interface | `http://127.0.0.1:4321/#/acme/api` |
-| Triage board | `http://127.0.0.1:4321/#/acme/api/-/boards/triage` |
-| Web app board | `http://127.0.0.1:4321/#/acme/api/-/boards/web` |
+| Web interface | `http://127.0.0.1:4321/acme/api` |
+| Triage board | `http://127.0.0.1:4321/acme/api/-/boards/triage` |
+| Web app board | `http://127.0.0.1:4321/acme/api/-/boards/web` |
 | Gateway API | `http://127.0.0.1:8080/-/api`, with an [access token](/tokens/) |
 | Identity network | `http://127.0.0.1:9400`: the devnet's PLC directory, PDS, authorization server and Jetstream |
 | Git | `http://127.0.0.1:9200/acme/api.git`; pushes send `Authorization: Bearer dev-git-host-token` |
@@ -34,7 +34,7 @@ Press Ctrl-C to stop every process it started. The credentials are for developme
 | Rivet engine | `127.0.0.1:6420` | started by the forge for its actors |
 | Tartan gateway | `127.0.0.1:8080` | the API, and the forge's own CUE registry |
 | tartan-devnet | `127.0.0.1:9400` | the development identity network: five people, their PDS and its authorization server |
-| Web interface | `127.0.0.1:4321`, or the port the script chose | the Astro dev server, forwarding `/-/` and `/v2/` to the gateway |
+| Web interface | `127.0.0.1:4321`, or the port the script chose | the Astro dev server, forwarding the gateway's paths (`/-/api/`, `/-/auth/`, `/v2`, `<path>.git/…`) to the gateway |
 
 The script builds Issues, Kanban and Fixture as modules with `scripts/build-extension.sh` and publishes them, with `tartan.rawkode.academy/types`, to the source registry. The forge's [deployment configuration](/deploying/#the-deployment-configuration) lists the four modules, so at startup the forge copies them into its own registry and registers the extension packages inside them. The forge runs with `CUE_REGISTRY=127.0.0.1:8080+insecure`: every configuration's imports resolve through the forge itself.
 

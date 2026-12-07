@@ -7,7 +7,8 @@
 //! | --- | --- |
 //! | `CUE_REGISTRY` | required: the forge's own registry (its gateway), which every evaluation resolves modules through |
 //! | `TARTAN_CONFIG` | required: the deployment configuration (package `forge`), listing `owners` |
-//! | `TARTAN_PUBLIC_URL` | required: the browser-facing origin serving the web UI and proxying `/-/` and `/v2/` |
+//! | `TARTAN_PUBLIC_URL` | required: the browser-facing origin serving the web UI and proxying the gateway's paths to it |
+//! | `TARTAN_WEB_DIR` | optional: the built web UI (`web/dist`) for the gateway to serve itself, `index.html` for every app route |
 //! | `TARTAN_OAUTH_KEYS_FILE` | required: the web client's private ES256 JWKS, mode 0600 |
 //! | `TARTAN_STATE_DIR` | local state; default `$XDG_STATE_HOME/tartan`, else `$HOME/.local/state/tartan` |
 //! | `TARTAN_JETSTREAM_URL` | Jetstream's `/subscribe`; empty disables it |
@@ -190,6 +191,7 @@ async fn main() -> Result<()> {
         webhook_secret: Arc::from(webhook_secret.into_bytes()),
         registry: registry.clone(),
         tree: Arc::default(),
+        web_dir: settings.web_dir.as_deref().map(Arc::from),
     };
     // Jetstream turns identity, account and signature-record events into re-checks (design
     // D10); an empty TARTAN_JETSTREAM_URL disables it, leaving the 6-hourly sweep.

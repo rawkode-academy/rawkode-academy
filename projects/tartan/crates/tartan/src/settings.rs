@@ -304,6 +304,9 @@ pub struct Settings {
     pub trusted_proxies: Vec<IpNet>,
     /// Where the forge keeps its disposable local state.
     pub state_dir: PathBuf,
+    /// The built web interface the gateway serves (`TARTAN_WEB_DIR`); `None` when something
+    /// else serves it.
+    pub web_dir: Option<PathBuf>,
 }
 
 /// Reads and checks the environment through `env` (`None` for an unset variable).
@@ -416,6 +419,7 @@ pub fn from_env(
     let trusted_proxies =
         parse_trusted_proxies(&env("TARTAN_TRUSTED_PROXIES").unwrap_or_default())?;
     let state_dir = state_dir(env)?;
+    let web_dir = web_dir(env)?;
     Ok(Settings {
         dev_identity,
         dev_resolver,
@@ -424,7 +428,25 @@ pub fn from_env(
         jetstream_url,
         trusted_proxies,
         state_dir,
+        web_dir,
     })
+}
+
+/// `TARTAN_WEB_DIR`, the web interface's build (`web/dist`), which must hold `index.html`.
+fn web_dir(env: &dyn Fn(&str) -> Option<String>) -> Result<Option<PathBuf>, String> {
+    let Some(dir) = env("TARTAN_WEB_DIR").filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let dir = PathBuf::from(dir);
+    if dir.join("index.html").is_file() {
+        Ok(Some(dir))
+    } else {
+        Err(format!(
+            "TARTAN_WEB_DIR is {}, which has no index.html; build the web interface \
+             (npm --prefix web run build) and point it at web/dist",
+            dir.display()
+        ))
+    }
 }
 
 /// `TARTAN_STATE_DIR`, else `$XDG_STATE_HOME/tartan`, else `$HOME/.local/state/tartan`, created

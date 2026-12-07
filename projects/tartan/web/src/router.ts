@@ -1,7 +1,8 @@
 /**
- * Routes, in the URL hash so the static build works from any file server and deep links
- * survive reloads without server rewrites. Every group and repository is at its path in the
+ * Routes, as clean URLs in history mode. Every group and repository is at its path in the
  * tree (`/acme/platform/api`), and a repository's pages follow `/-/` (`/acme/platform/api/-/tree`).
+ * Whatever serves the web answers every app route with `index.html` (see `lib/app-routes.ts`),
+ * and links from the hash router's days (`/#/acme/api`) are rewritten before the first route.
  * Slugs never start with `-`, so the forge's own pages (`/-/settings`, `/-/inbox`, `/-/sign-in`,
  * `/-/cli-login`) cannot collide with a node, and `/-/` always ends a node's path.
  *
@@ -10,10 +11,10 @@
  * for. There is no public view: anonymous callers get 401 on all of `/-/api`.
  */
 
-import { createRouter, createWebHashHistory, type Router, type RouteRecordRaw } from "vue-router";
+import { createRouter, createWebHistory, type Router, type RouteRecordRaw } from "vue-router";
 import { account } from "./lib/account.ts";
 import { loadAccount } from "./lib/client.ts";
-import { orgParam } from "./lib/paths.ts";
+import { legacyHashPath, orgParam } from "./lib/paths.ts";
 import { returnToFor } from "./lib/signin.ts";
 
 const ExtensionPage = () => import("./views/ExtensionPage.vue");
@@ -101,8 +102,14 @@ export const guard = (router: Router): void => {
 	});
 };
 
+// A link from the hash router (`/#/acme/api/-/issues`) becomes its clean URL, in place.
+if (typeof window !== "undefined") {
+	const legacy = legacyHashPath(window.location.hash);
+	if (legacy) window.history.replaceState(window.history.state, "", legacy);
+}
+
 export const router = createRouter({
-	history: createWebHashHistory(),
+	history: createWebHistory(),
 	routes,
 	scrollBehavior: (_to, _from, saved) => saved ?? { top: 0 },
 });

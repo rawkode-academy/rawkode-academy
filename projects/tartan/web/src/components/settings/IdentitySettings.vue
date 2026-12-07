@@ -165,7 +165,7 @@ const styles = {
 							spellcheck="false"
 							required
 						/>
-						<input type="hidden" name="return_to" value="/#/-/settings" />
+						<input type="hidden" name="return_to" value="/-/settings" />
 						<button type="submit" :class="button({ variant: 'solid', size: 'md' })">Link</button>
 					</form>
 				</template>

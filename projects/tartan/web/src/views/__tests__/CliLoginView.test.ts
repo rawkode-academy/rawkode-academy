@@ -46,7 +46,7 @@ test("a signed-out visit goes to sign-in and comes back to the approval", async 
 	gateway(state);
 	const { router } = await mountAt(path);
 	expect(router.currentRoute.value.name).toBe("sign-in");
-	expect(router.currentRoute.value.query.return_to).toBe(`/#${path}`);
+	expect(router.currentRoute.value.query.return_to).toBe(path);
 });
 
 test("an incomplete link offers nothing to approve", async () => {

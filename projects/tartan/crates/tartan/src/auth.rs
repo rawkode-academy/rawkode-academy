@@ -8,7 +8,7 @@
 //! signed-in account's ATProto identity. Development forges can instead be ATProto's
 //! `http://localhost` public client ([`WebClient::Localhost`]).
 //!
-//! Every failure answers 303 to the sign-in page (`/#/-/sign-in?problem=<code>`) or, for a
+//! Every failure answers 303 to the sign-in page (`/-/sign-in?problem=<code>`) or, for a
 //! link, the settings page, with only fixed-list values in the URL; hosts and server messages
 //! go to an outcome record only the browser that ran the flow can read once.
 
@@ -203,8 +203,8 @@ pub(crate) enum Page {
 impl Page {
     fn route(self) -> &'static str {
         match self {
-            Self::SignIn => "/#/-/sign-in",
-            Self::Settings => "/#/-/settings",
+            Self::SignIn => "/-/sign-in",
+            Self::Settings => "/-/settings",
         }
     }
 }
@@ -463,7 +463,7 @@ async fn link(State(state): State<GatewayState>, request: Request) -> Response {
         },
     };
     let return_to = match valid_return_to(&form.return_to).as_str() {
-        "/" => "/#/-/settings".to_owned(),
+        "/" => "/-/settings".to_owned(),
         other => other.to_owned(),
     };
     let Some(account) = account else {
@@ -790,7 +790,7 @@ async fn callback(
             &state,
             &client_ip,
             Failure::new("expired"),
-            "/#/-/settings",
+            "/-/settings",
             true,
             Page::Settings,
         )
@@ -1121,11 +1121,13 @@ mod tests {
 
     #[test]
     fn return_to_values() {
-        assert_eq!(valid_return_to("/#/acme/api/issues"), "/#/acme/api/issues");
+        assert_eq!(valid_return_to("/acme/api/-/issues"), "/acme/api/-/issues");
         assert_eq!(
-            valid_return_to("/#/acme/api/issues?x=1"),
-            "/#/acme/api/issues?x=1"
+            valid_return_to("/acme/api/-/issues?x=1"),
+            "/acme/api/-/issues?x=1"
         );
+        // A link from before clean URLs: the web rewrites it once it loads.
+        assert_eq!(valid_return_to("/#/acme/api/issues"), "/#/acme/api/issues");
         for bad in [
             "//evil.example/",
             "/\\evil.example",

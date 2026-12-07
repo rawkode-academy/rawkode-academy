@@ -59,8 +59,9 @@ describe("problem messages", () => {
 
 describe("return_to", () => {
 	test.each([
+		["/acme/api/-/issues", "/acme/api/-/issues"],
+		["/acme/api/-/issues?x=1", "/acme/api/-/issues?x=1"],
 		["/#/acme/api/-/issues", "/#/acme/api/-/issues"],
-		["/#/acme/api/-/issues?x=1", "/#/acme/api/-/issues?x=1"],
 		["/", "/"],
 		["//evil.example/", "/"],
 		["/\\evil.example", "/"],
@@ -73,7 +74,7 @@ describe("return_to", () => {
 		expect(safeReturnTo(value)).toBe(expected);
 	});
 
-	test("a page's return_to is its hash route", () => {
-		expect(returnToFor("/acme/api/-/issues?x=1")).toBe("/#/acme/api/-/issues?x=1");
+	test("a page's return_to is its clean URL", () => {
+		expect(returnToFor("/acme/api/-/issues?x=1")).toBe("/acme/api/-/issues?x=1");
 	});
 });

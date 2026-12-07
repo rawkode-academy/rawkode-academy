@@ -257,6 +257,7 @@ async fn forge_end_to_end() {
         webhook_secret: Arc::from(WEBHOOK_SECRET),
         registry: RegistryStore::new(store),
         tree: Arc::default(),
+        web_dir: None,
     };
     common::serve(listener, router(state));
     let minted = common::admin_token(actors.client(), &identity.owner, common::all_scopes()).await;

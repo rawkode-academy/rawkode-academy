@@ -1,6 +1,6 @@
 /**
  * Where things are in the web: every group and repository at its path in the tree
- * (`#/acme/platform/api`), and a repository's pages after `/-/` (`#/acme/platform/api/-/tree`).
+ * (`/acme/platform/api`), and a repository's pages after `/-/` (`/acme/platform/api/-/tree`).
  * Slugs never start with `-`, so `/-/` can only end a node's path.
  *
  * The router's repository routes take `org`, the repository's parent group path as segments
@@ -11,6 +11,12 @@
 import type { RouteLocationRaw, RouteParamsGeneric } from "vue-router";
 
 const segments = (path: string) => path.split("/").filter(Boolean);
+
+/**
+ * The clean URL for a link from the hash router (`#/acme/api/-/issues?x=1` is
+ * `/acme/api/-/issues?x=1`), or null when `hash` is not one (an in-page anchor such as `#usage`).
+ */
+export const legacyHashPath = (hash: string): string | null => (hash.startsWith("#/") ? hash.slice(1) : null);
 
 /** `org` and `repo` joined into the repository's path. */
 export const joinPath = (org: string, repo: string): string => [...segments(org), ...segments(repo)].join("/");

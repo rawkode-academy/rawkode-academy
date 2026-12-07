@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { jumpMatches } from "./paths.ts";
+import { jumpMatches, legacyHashPath } from "./paths.ts";
 
 describe("jumpMatches", () => {
 	const paths = ["acme", "acme/api", "oss", "oss/devtools", "oss/devtools/editors", "oss/docs/examples"];
@@ -14,5 +14,17 @@ describe("jumpMatches", () => {
 	test("slashes around and case are ignored, and nothing typed matches nothing", () => {
 		expect(jumpMatches("/ACME/", paths)).toEqual(["acme", "acme/api"]);
 		expect(jumpMatches("  ", paths)).toEqual([]);
+	});
+});
+
+describe("legacyHashPath", () => {
+	test.each([
+		["#/acme/api/-/issues?x=1", "/acme/api/-/issues?x=1"],
+		["#/-/design", "/-/design"],
+		["#/", "/"],
+		["#usage", null],
+		["", null],
+	])("%o is %o", (hash, path) => {
+		expect(legacyHashPath(hash)).toBe(path);
 	});
 });

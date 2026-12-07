@@ -6,7 +6,7 @@ Signing in to the forge with an ATProto identity through ATProto OAuth, and the 
 ## Requirements
 
 ### Requirement: The forge publishes confidential client metadata
-The forge SHALL serve its OAuth client metadata at `<TARTAN_PUBLIC_URL>/-/auth/client-metadata.json` (its `client_id`), where `TARTAN_PUBLIC_URL` is the browser-facing origin serving the web UI and proxying `/-/` to the gateway, with `application_type` `web`, the callback `/-/auth/callback` as its only redirect URI, `response_types` `["code"]`, `grant_types` `["authorization_code"]`, `dpop_bound_access_tokens` true, `private_key_jwt` with ES256, and `jwks_uri` `/-/auth/jwks.json`.
+The forge SHALL serve its OAuth client metadata at `<TARTAN_PUBLIC_URL>/-/auth/client-metadata.json` (its `client_id`), where `TARTAN_PUBLIC_URL` is the browser-facing origin serving the web UI and proxying the gateway's paths (`/-/api/`, `/-/auth/`) to the gateway, with `application_type` `web`, the callback `/-/auth/callback` as its only redirect URI, `response_types` `["code"]`, `grant_types` `["authorization_code"]`, `dpop_bound_access_tokens` true, `private_key_jwt` with ES256, and `jwks_uri` `/-/auth/jwks.json`.
 
 #### Scenario: Metadata matches its URL
 - **WHEN** an authorization server fetches the `client_id` URL
@@ -86,7 +86,7 @@ Before creating a session, the callback SHALL refresh the DID's account status f
 Problem redirects SHALL carry only the problem code, a known account status, an outcome id and the validated `return_to`, never a host or a server's text. The forge SHALL keep hosts and server messages for at most 10 minutes, bound to an outcome cookie set with the redirect, and SHALL reveal them once through `POST /-/auth/outcome`, only to that browser. Any other browser SHALL see the generic message for the code.
 
 #### Scenario: Crafted problem link
-- **WHEN** someone opens `/#/-/sign-in?problem=account_inactive&status=deactivated&host=evil.example&error_description=…`
+- **WHEN** someone opens `/-/sign-in?problem=account_inactive&status=deactivated&host=evil.example&error_description=…`
 - **THEN** the page shows the fixed text for a deactivated account and nothing from `host` or `error_description`
 
 #### Scenario: Details for the browser that ran the flow
@@ -145,19 +145,19 @@ A successful sign-in SHALL set an HttpOnly, SameSite=Lax cookie (`__Host-tartan_
 - **THEN** a request with it is treated as anonymous
 
 ### Requirement: Sign-in returns to where it started
-The sign-in page SHALL take a `return_to` path on `TARTAN_PUBLIC_URL`, including a fragment route such as `/#/acme/api/issues`. The callback SHALL redirect there only when it starts with a single `/`, not `//` or `/\`, has no control characters and parses as a path-absolute reference; otherwise it SHALL redirect to `/`.
+The sign-in page SHALL take a `return_to` path on `TARTAN_PUBLIC_URL`, such as `/acme/api/-/issues`. The callback SHALL redirect there only when it starts with a single `/`, not `//` or `/\`, has no control characters and parses as a path-absolute reference; otherwise it SHALL redirect to `/`.
 
 #### Scenario: Open redirect
 - **WHEN** a sign-in starts with `return_to=//evil.example/` or `return_to=/\evil.example`
 - **THEN** the callback redirects to `/`
 
 #### Scenario: Fragment route with a query
-- **WHEN** a sign-in started from `/#/acme/api/issues?x=1` fails
-- **THEN** the problem redirect carries `return_to` percent-encoded, and "try again" returns to `/#/acme/api/issues?x=1`
+- **WHEN** a sign-in started from `/acme/api/-/issues?x=1` fails
+- **THEN** the problem redirect carries `return_to` percent-encoded, and "try again" returns to `/acme/api/-/issues?x=1`
 
 #### Scenario: Back to the page in development
-- **WHEN** a person signs in from `/#/acme/api/issues` in the web UI of a development forge and then creates an issue
-- **THEN** the browser lands on `/#/acme/api/issues` and the issue creation is accepted, because its `Origin` is `TARTAN_PUBLIC_URL`
+- **WHEN** a person signs in from `/acme/api/-/issues` in the web UI of a development forge and then creates an issue
+- **THEN** the browser lands on `/acme/api/-/issues` and the issue creation is accepted, because its `Origin` is `TARTAN_PUBLIC_URL`
 
 ### Requirement: Signing out ends the session
 `POST /-/auth/logout` SHALL delete the session and clear the cookie. A person SHALL be able to list their own sessions and end any of them at `/-/api/sessions`.

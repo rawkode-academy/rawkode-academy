@@ -533,11 +533,11 @@ impl Finished {
     }
 }
 
-/// The decoded query of a `/#/-/sign-in?…` or `/#/-/settings?…` location.
+/// The decoded query of a `/-/sign-in?…` or `/-/settings?…` location.
 pub fn problem_query(location: &str) -> HashMap<String, String> {
     let query = location
-        .split_once("/#/-/sign-in?")
-        .or_else(|| location.split_once("/#/-/settings?"))
+        .split_once("/-/sign-in?")
+        .or_else(|| location.split_once("/-/settings?"))
         .map(|(_, q)| q)
         .unwrap_or_default();
     reqwest::Url::parse(&format!("http://x/?{query}"))
@@ -1196,6 +1196,7 @@ impl Forge {
             webhook_secret: Arc::from(WEBHOOK_SECRET),
             registry: registry.clone(),
             tree: Arc::default(),
+            web_dir: None,
         };
         serve(listener, router(state));
         let token = admin_token(&client, &identity.owner, all_scopes()).await;
@@ -1273,6 +1274,7 @@ impl Forge {
             webhook_secret: Arc::from(WEBHOOK_SECRET),
             registry: self.registry.clone(),
             tree: Arc::default(),
+            web_dir: None,
         };
         serve(listener, router(state));
         base

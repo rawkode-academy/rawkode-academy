@@ -276,6 +276,7 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         webhook_secret: Arc::from(WEBHOOK_SECRET.as_bytes()),
         registry: registry.clone(),
         tree: Arc::default(),
+        web_dir: None,
     };
     common::serve(listener, router(state));
     let minted = common::admin_token(&client, &identity.owner, common::all_scopes()).await;

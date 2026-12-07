@@ -231,10 +231,7 @@ impl Answer<'_> {
                 session,
                 approve,
             } => {
-                let query = url
-                    .split_once("/#/-/cli-login?")
-                    .expect("an approval URL")
-                    .1;
+                let query = url.split_once("/-/cli-login?").expect("an approval URL").1;
                 let pairs: std::collections::HashMap<String, String> =
                     reqwest::Url::parse(&format!("http://x/?{query}"))
                         .expect("query")

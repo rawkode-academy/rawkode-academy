@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * A node of the tree at its path (`#/acme/platform` or `#/acme/platform/api`): the tree API says
+ * A node of the tree at its path (`/acme/platform` or `/acme/platform/api`): the tree API says
  * whether it is a group, shown with its children, or a repository, shown with its overview.
  */
 import { computed } from "vue";

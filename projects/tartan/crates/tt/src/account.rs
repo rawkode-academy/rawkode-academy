@@ -77,7 +77,7 @@ pub async fn login(ctx: &Ctx, args: LoginArgs) -> Result<i32> {
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let device = device_name();
     let url = format!(
-        "{origin}/#/-/cli-login?port={}&state={state_value}&challenge={challenge}&device={}",
+        "{origin}/-/cli-login?port={}&state={state_value}&challenge={challenge}&device={}",
         listener.port(),
         percent(&device)
     );
@@ -135,7 +135,7 @@ pub async fn login(ctx: &Ctx, args: LoginArgs) -> Result<i32> {
     }
     let Some(did) = me.did.clone() else {
         println!(
-            "No ATProto account is linked to this forge account, so signing is not set up. Link              one in the forge's settings ({origin}/#/-/settings), then run `tt sign --login`."
+            "No ATProto account is linked to this forge account, so signing is not set up. Link              one in the forge's settings ({origin}/-/settings), then run `tt sign --login`."
         );
         return Ok(0);
     };

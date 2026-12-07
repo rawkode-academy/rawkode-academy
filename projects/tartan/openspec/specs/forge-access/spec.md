@@ -127,7 +127,7 @@ The forge SHALL refuse sessions and tokens of a DID whose verified account statu
 - **THEN** their status stays active
 
 ### Requirement: Session writes come from the forge's own pages
-A request authenticated by the session cookie with a method other than `GET` or `HEAD` SHALL be refused with 403 unless its `Origin` header is the origin of `TARTAN_PUBLIC_URL`, the browser-facing origin that serves the web UI and proxies `/-/` to the gateway. Requests authenticated by a bearer token SHALL not need it.
+A request authenticated by the session cookie with a method other than `GET` or `HEAD` SHALL be refused with 403 unless its `Origin` header is the origin of `TARTAN_PUBLIC_URL`, the browser-facing origin that serves the web UI and proxies the gateway's paths to the gateway. Requests authenticated by a bearer token SHALL not need it.
 
 #### Scenario: Cross-site form
 - **WHEN** another site posts a form to `/-/api/orgs` with the person's cookie
