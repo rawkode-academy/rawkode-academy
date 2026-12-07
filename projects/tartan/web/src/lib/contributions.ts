@@ -245,9 +245,9 @@ export const basePath = (
 	repo: string,
 	extension: string,
 ): string => {
-	const root = `/${encodeURIComponent(org)}/${encodeURIComponent(repo)}`;
+	const root = `/${[...org.split("/").filter(Boolean), repo].map(encodeURIComponent).join("/")}/-`;
 	const alias = aliases(all).get(extension);
-	return alias ? `${root}/${alias}` : `${root}/-/x/${encodeURIComponent(extension)}`;
+	return alias ? `${root}/${alias}` : `${root}/x/${encodeURIComponent(extension)}`;
 };
 
 /** The path a page contribution opens at, when its route needs no parameter. */

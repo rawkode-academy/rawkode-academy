@@ -66,7 +66,7 @@ test("a pending head shows its check, naming the signer it waits for", async () 
 test("the commit signature view shows the verified signer apart from the claimed author", async () => {
 	gateway();
 	setAccount(sampleReader());
-	const { wrapper } = await mountAt(`/acme/api/commit/${MAIN}/signature`);
+	const { wrapper } = await mountAt(`/acme/api/-/commit/${MAIN}/signature`);
 	const text = wrapper.text();
 	expect(text).toContain("Signed by @alice.test");
 	expect(text).toContain("Verified signer");
@@ -85,7 +85,7 @@ test("an owner may check an unverifiable result again", async () => {
 	repo.commits.set(MAIN, { ...result, status: "unverifiable", detail: "the PDS did not answer", annotations: ["a note"] });
 	const { calls } = gateway(state);
 	setAccount(sampleOwner());
-	const { wrapper } = await mountAt(`/acme/api/commit/${MAIN}/signature`);
+	const { wrapper } = await mountAt(`/acme/api/-/commit/${MAIN}/signature`);
 	expect(wrapper.find("[data-detail]").text()).toBe("the PDS did not answer");
 	expect(wrapper.find("[data-annotations]").text()).toBe("a note");
 	const again = wrapper.findAll("button").find((b) => b.text().includes("Check again"))!;
@@ -105,7 +105,7 @@ test("a deferred commit shows as not checked, even with only its status and deta
 	} as unknown as StoredSignature);
 	gateway(state);
 	setAccount(sampleOwner());
-	const { wrapper } = await mountAt(`/acme/api/commit/${MAIN}/signature`);
+	const { wrapper } = await mountAt(`/acme/api/-/commit/${MAIN}/signature`);
 	expect(wrapper.find("[data-detail]").text()).toBe("more than 64 signers in one update");
 	expect(wrapper.text()).toContain("Claimed author");
 	expect(wrapper.find("[data-annotations]").exists()).toBe(false);
@@ -114,7 +114,7 @@ test("a deferred commit shows as not checked, even with only its status and deta
 test("a board with lanes by a person labels them by handle", async () => {
 	gateway();
 	setAccount(sampleOwner());
-	const { wrapper } = await mountAt("/acme/api/boards/people");
+	const { wrapper } = await mountAt("/acme/api/-/boards/people");
 	const lanes = wrapper.findAll("button[aria-expanded]").map((b) => b.text());
 	expect(lanes.some((l) => l.includes("@alice.test"))).toBe(true);
 	expect(lanes.some((l) => l.includes("@carol.test"))).toBe(true);

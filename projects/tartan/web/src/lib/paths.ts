@@ -1,0 +1,49 @@
+/**
+ * Where things are in the web: every group and repository at its path in the tree
+ * (`#/acme/platform/api`), and a repository's pages after `/-/` (`#/acme/platform/api/-/tree`).
+ * Slugs never start with `-`, so `/-/` can only end a node's path.
+ *
+ * The router's repository routes take `org`, the repository's parent group path as segments
+ * (none for a top-level repository), and `repo`, its slug. The views keep `org` as one string
+ * (`acme/platform`), which [`repoParams`] splits.
+ */
+
+import type { RouteLocationRaw, RouteParamsGeneric } from "vue-router";
+
+const segments = (path: string) => path.split("/").filter(Boolean);
+
+/** `org` and `repo` joined into the repository's path. */
+export const joinPath = (org: string, repo: string): string => [...segments(org), ...segments(repo)].join("/");
+
+/** The params of a repository route, from the parent group path and the slug. */
+export const repoParams = (org: string, repo: string): { org: string[]; repo: string } => ({
+	org: segments(org),
+	repo,
+});
+
+/** A repository route's parent group path, as one string (empty at the top level). */
+export const orgParam = (params: RouteParamsGeneric): string => {
+	const org = params.org;
+	return Array.isArray(org) ? org.join("/") : typeof org === "string" ? org : "";
+};
+
+/** Splits a node path into its parent group path and its slug. */
+export const splitPath = (path: string): { org: string; repo: string } => {
+	const parts = segments(path);
+	return { org: parts.slice(0, -1).join("/"), repo: parts.at(-1) ?? "" };
+};
+
+/** A group or repository, at its path; the empty path is the top level. */
+export const nodeLocation = (path: string): RouteLocationRaw => {
+	const parts = segments(path);
+	return parts.length === 0 ? { name: "orgs" } : { name: "node", params: { path: parts } };
+};
+
+/** A repository's overview. */
+export const repoLocation = (org: string, repo: string): RouteLocationRaw => nodeLocation(joinPath(org, repo));
+
+/** The ancestors of a path, outermost first, each with its slug and path. */
+export const ancestry = (path: string): { slug: string; path: string }[] => {
+	const parts = segments(path);
+	return parts.map((slug, i) => ({ slug, path: parts.slice(0, i + 1).join("/") }));
+};

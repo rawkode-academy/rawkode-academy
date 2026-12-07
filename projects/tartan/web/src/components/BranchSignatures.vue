@@ -19,6 +19,7 @@ import Icon from "./ui/Icon.vue";
 import Id from "./ui/Id.vue";
 import ProblemAlert from "./ui/ProblemAlert.vue";
 import SignatureBadge from "./SignatureBadge.vue";
+import { repoParams } from "../lib/paths.ts";
 
 const props = defineProps<{ org: string; repo: string }>();
 
@@ -102,7 +103,7 @@ const styles = {
 					<span :class="styles.ref">{{ branchName(branch.ref) }}</span>
 					<SignatureBadge :result="branch" />
 					<RouterLink
-						:to="{ name: 'commit-signature', params: { org: props.org, repo: props.repo, sha: branch.oid } }"
+						:to="{ name: 'commit-signature', params: { ...repoParams(props.org, props.repo), sha: branch.oid } }"
 						:class="styles.link"
 					><Id :value="branch.oid" :chars="12" :copy="false" muted /></RouterLink>
 				</li>

@@ -62,7 +62,7 @@ test.each([
 
 test("return_to survives try again and goes into the form", async () => {
 	anonymous();
-	const returnTo = "/#/acme/api/issues?x=1";
+	const returnTo = "/#/acme/api/-/issues?x=1";
 	const { wrapper, router } = await mountAt(`/-/sign-in?${query({ problem: "expired", return_to: returnTo })}`);
 	expect(wrapper.find("input[name=return_to]").element.getAttribute("value")).toBe(returnTo);
 	await wrapper.find("[data-problem] button").trigger("click");
@@ -97,9 +97,9 @@ test("the development shortcut shows only on a dev-identity forge", async () => 
 
 test("an anonymous visit to a page goes to sign-in with return_to", async () => {
 	anonymous();
-	const { router } = await mountAt("/acme/api/issues?x=1");
+	const { router } = await mountAt("/acme/api/-/issues?x=1");
 	expect(router.currentRoute.value.name).toBe("sign-in");
-	expect(router.currentRoute.value.query.return_to).toBe("/#/acme/api/issues?x=1");
+	expect(router.currentRoute.value.query.return_to).toBe("/#/acme/api/-/issues?x=1");
 });
 
 test("each provider is a form posting its id", async () => {

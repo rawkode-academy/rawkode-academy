@@ -4,7 +4,43 @@
  * (see `contributions.ts` and `tartan-ui.ts`).
  */
 
-/** An org in the forge's list of orgs (`GET /-/api/orgs`). */
+/** A child in a tree listing (`GET /-/api/tree[/<path>]`). */
+export interface TreeChild {
+	kind: "group" | "repo";
+	slug: string;
+	path: string;
+	/** A repository's clone URL. */
+	clone_url?: string;
+}
+
+/** A repository node (`GET` and `POST /-/api/tree/<path>`). */
+export interface TreeRepo {
+	kind: "repo";
+	id: string;
+	slug: string;
+	path: string;
+	parent_id: string;
+	pool: string | null;
+	clone_url: string;
+	git_location: string;
+	hosted_in?: string | null;
+}
+
+/** A node of the tree (`GET /-/api/tree/<path>`): a group lists its children. */
+export type TreeNode =
+	| (TreeRepo & { hosted_in?: string | null })
+	| {
+			kind: "group";
+			id: string;
+			slug: string;
+			path: string;
+			parent_id: string;
+			pool: string | null;
+			hosted_in?: string | null;
+			children?: TreeChild[];
+	  };
+
+/** A top-level group, as the views call it until they route by path. */
 export interface OrgSummary {
 	slug: string;
 }

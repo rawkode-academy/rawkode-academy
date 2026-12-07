@@ -9,7 +9,7 @@ test("a person the forge does not admit sees only the private-forge page, with n
 	const state = sampleState();
 	state.me = { ...sampleReader(), rights: [] };
 	const { calls } = gateway(state);
-	const { wrapper } = await mountAt("/acme/api/issues", App);
+	const { wrapper } = await mountAt("/acme/api/-/issues", App);
 	const page = wrapper.find("[data-private-forge]");
 	expect(page.text()).toContain("This forge is private; ask an owner for access.");
 	expect(page.text()).toContain("@bob.test");

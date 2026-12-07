@@ -4,6 +4,7 @@ import { RouterLink } from "vue-router";
 import { css } from "styled-system/css";
 import type { RefLabel } from "../../lib/code.ts";
 import Icon from "../ui/Icon.vue";
+import { repoParams } from "../../lib/paths.ts";
 
 defineProps<{ labels: readonly RefLabel[]; org: string; repo: string }>();
 
@@ -31,7 +32,7 @@ const styles = {
 		<RouterLink
 			v-for="label in labels"
 			:key="`${label.kind}:${label.name}`"
-			:to="{ name: 'changes', params: { org, repo }, query: { ref: label.name } }"
+			:to="{ name: 'changes', params: { ...repoParams(org, repo) }, query: { ref: label.name } }"
 			:class="styles.chip"
 			:title="label.kind === 'branch' ? `Bookmark ${label.name}` : `Tag ${label.name}`"
 			data-testid="ref-label"

@@ -19,6 +19,7 @@ import { client } from "../lib/client.ts";
 import { byFile, highlight } from "../lib/code.ts";
 import { useRepo } from "../lib/repo-context.ts";
 import { useResource } from "../lib/resource.ts";
+import { repoParams } from "../lib/paths.ts";
 
 /** Paths shown before "Show all". */
 const PATHS = 12;
@@ -55,7 +56,7 @@ const submit = () => {
 const switchRef = (name: string) => void router.push({ query: { ...route.query, ref: name } });
 const blobLink = (path: string, line?: number) => ({
 	name: "code-blob",
-	params: { org: org.value, repo: repo.value, rest: [at.data.value?.sha ?? "", ...path.split("/")] },
+	params: { ...repoParams(org.value, repo.value), rest: [at.data.value?.sha ?? "", ...path.split("/")] },
 	query: line ? { L: String(line) } : {},
 });
 const headName = computed(() => refName.value || at.data.value?.ref || "");

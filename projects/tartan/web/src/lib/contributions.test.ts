@@ -65,7 +65,7 @@ describe("aliases", () => {
 		expect([...aliases(all)]).toEqual([["a.ext", "tickets"]]);
 		expect(resolveAlias(all, "tickets")).toBe("a.ext");
 		expect(resolveAlias(all, "settings")).toBeNull();
-		expect(basePath(all, "acme", "api", "a.ext")).toBe("/acme/api/tickets");
+		expect(basePath(all, "acme", "api", "a.ext")).toBe("/acme/api/-/tickets");
 		expect(basePath(all, "acme", "api", "b.ext")).toBe("/acme/api/-/x/b.ext");
 	});
 
@@ -111,7 +111,7 @@ describe("routes", () => {
 
 	test("a tab opens its page's fixed path", () => {
 		const [a, b] = tabs(listing());
-		expect(pagePath("/acme/api/tickets", a!)).toBe("/acme/api/tickets");
+		expect(pagePath("/acme/api/-/tickets", a!)).toBe("/acme/api/-/tickets");
 		expect(pagePath("/acme/api/-/x/b.ext", b!)).toBe("/acme/api/-/x/b.ext");
 		expect(pagePath("/base", entry({ extension: "x", id: "p", slot: "repo.tab", page: { id: "p", route: "all/:x?", title: "" } }))).toBe(
 			"/base/all",
@@ -121,7 +121,7 @@ describe("routes", () => {
 
 describe("entity links", () => {
 	test("an entity links to the page showing its kind, whichever extension contributes it", () => {
-		expect(entityPath(listing(), "acme", "api", "ticket", "7")).toBe("/acme/api/tickets/7");
+		expect(entityPath(listing(), "acme", "api", "ticket", "7")).toBe("/acme/api/-/tickets/7");
 		expect(entityPath(listing(), "acme", "api", "issue", "7")).toBeNull();
 		expect(entityPath(listing(), "acme", "api", "new", "7")).toBeNull();
 	});
@@ -131,16 +131,16 @@ describe("links", () => {
 	test.each([
 		["https://example.com/a", { href: "https://example.com/a" }],
 		["/acme/api", { to: "/acme/api" }],
-		["7", { to: "/acme/api/tickets/7" }],
-		["7?tab=x#c", { to: "/acme/api/tickets/7?tab=x#c" }],
-		["../boards/triage", { to: "/acme/api/boards/triage" }],
+		["7", { to: "/acme/api/-/tickets/7" }],
+		["7?tab=x#c", { to: "/acme/api/-/tickets/7?tab=x#c" }],
+		["../boards/triage", { to: "/acme/api/-/boards/triage" }],
 		["javascript:alert(1)", null],
 		["//evil.example/x", null],
 		["data:text/html,x", null],
 		["mailto:a@b", null],
 		["", null],
 	])("%j", (href, resolved) => {
-		expect(resolveHref(href, "/acme/api/tickets")).toEqual(resolved);
+		expect(resolveHref(href, "/acme/api/-/tickets")).toEqual(resolved);
 	});
 });
 

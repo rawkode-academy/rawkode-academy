@@ -37,6 +37,9 @@ export const isPrivate = computed(() => signedIn.value !== null && signedIn.valu
 /** Can read but not write: the page hides write controls and says why. */
 export const isReadOnly = computed(() => hasRight("read") && !hasRight("write"));
 
+/** A participant: reads, opens issues and comments, and makes no other change. */
+export const isParticipant = computed(() => hasRight("participate") && !hasRight("write"));
+
 /** Whether the forge runs its development identity network. */
 export const devIdentity = computed(() => account.me?.dev_identity ?? false);
 

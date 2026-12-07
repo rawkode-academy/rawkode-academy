@@ -24,6 +24,7 @@ import MissingNotice from "../ui/MissingNotice.vue";
 import ProblemAlert from "../ui/ProblemAlert.vue";
 import Skeleton from "../ui/Skeleton.vue";
 import UiRenderer from "./UiRenderer.vue";
+import { repoLocation } from "../../lib/paths.ts";
 
 const props = defineProps<{
 	org: string;
@@ -235,7 +236,7 @@ const styles = {
 	<MissingNotice
 		v-if="props.page && isNotFound(error)"
 		:what="`${props.org}/${props.repo}/${props.view?.route ?? ''}`"
-		:back="{ name: 'repo', params: { org: props.org, repo: props.repo } }"
+		:back="repoLocation(props.org, props.repo)"
 		:back-label="`Back to ${props.repo}`"
 	/>
 	<ProblemAlert v-else-if="error" :error="error" :compact="!props.page" @retry="load()" />

@@ -108,8 +108,28 @@ export interface SandboxRepo {
 	config: ConfigStatus;
 }
 
+/** A group of the sandbox's tree: its subgroups and repositories, by slug. */
+export interface SandboxGroup {
+	id: string;
+	groups: Map<string, SandboxGroup>;
+	repos: Map<string, SandboxRepo>;
+}
+
+/** A repository with nothing in it yet. */
+const emptyRepo = (slug: string): SandboxRepo => ({
+	slug,
+	installs: [],
+	seed: [],
+	events: [],
+	branches: [],
+	commits: new Map(),
+	config: { applied: null, pending: null },
+});
+
 export interface SandboxState {
-	orgs: Map<string, { id: string; repos: Map<string, SandboxRepo> }>;
+	/** The top-level groups (`orgs`) and repositories (`repos`). */
+	orgs: Map<string, SandboxGroup>;
+	repos: Map<string, SandboxRepo>;
 	/** The caller, as `GET /-/api/me` answers. */
 	me: Me;
 	/** What `GET /-/api/people` knows, by DID. */
@@ -157,7 +177,7 @@ type Input = Record<string, unknown>;
 
 /** The repository's running installations, started (and seeded) on first use. */
 const hostOf = (repo: SandboxRepo, org: string, repoId: string): Promise<RepositoryHost> =>
-	repo.host ??= startRepository(repoId, `${org}/${repo.slug}`, repo.installs, repo.seed, repo.events);
+	repo.host ??= startRepository(repoId, org ? `${org}/${repo.slug}` : repo.slug, repo.installs, repo.seed, repo.events);
 
 // ---------------------------------------------------------------------------------------------
 // Routing
@@ -300,11 +320,14 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 	const route = async (method: string, path: string, url: URL, body: Input): Promise<Response> => {
 		const answered = account(method, path, url, body);
 		if (answered) return answered;
-		const parts = path.replace(/^\/-\/api\/?/, "").split("/").filter(Boolean).map(
-			decodeURIComponent,
-		);
-		const [orgsSeg, org, reposSeg, repo, extSeg, extension, call, name] = parts;
-		if (orgsSeg !== "orgs") return problem(404, `${path} not found`);
+		// The tree API: `/-/api/tree/<path>`, and a repository's resources after `/-/`, over the
+		// sandbox's tree of groups and repositories.
+		const raw = path.replace(/^\/-\/api\/?/, "").split("/").filter(Boolean);
+		if (raw[0] !== "tree") return problem(404, `${path} not found`);
+		const separator = raw.indexOf("-", 1);
+		const node = (separator < 0 ? raw.slice(1) : raw.slice(1, separator)).map(decodeURIComponent);
+		const resource = separator < 0 ? [] : raw.slice(separator + 1).map(decodeURIComponent);
+		const [extSeg, extension, call, name] = resource;
 		// `render` and a reader's tool calls are read routes (the forge then runs only read tools).
 		const me = needs(
 			method === "GET" || (extSeg === "extensions" && (call === "render" || call === "tools"))
@@ -313,57 +336,94 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 				? "write"
 				: "admin",
 		);
-		if (org === undefined) {
-			if (method === "GET") return json(200, [...state.orgs.keys()].sort().map((slug) => ({ slug })));
-			const slug = checkSlug(body.slug);
-			let entry = state.orgs.get(slug);
-			if (!entry) {
-				entry = { id: newId("org"), repos: new Map() };
-				state.orgs.set(slug, entry);
-			}
-			return json(201, { id: entry.id, slug, pool: null });
+		// Walks the path: every segment but the last names a group.
+		const root: SandboxGroup = { id: "root", groups: state.orgs, repos: state.repos };
+		let group = root;
+		const walked: string[] = [];
+		for (const slug of node.slice(0, -1)) {
+			checkSlug(slug);
+			walked.push(slug);
+			const next = group.groups.get(slug);
+			if (!next) throw new Refusal(404, `${walked.join("/")} not found`);
+			group = next;
 		}
-		checkSlug(org);
-		const orgEntry = state.orgs.get(org);
-		if (!orgEntry) throw new Refusal(404, `org ${org} not found`);
-		if (reposSeg === undefined) return json(200, { id: orgEntry.id, slug: org, pool: null });
-		if (reposSeg !== "repos") return problem(404, `${path} not found`);
-		const cloneUrl = (slug: string) => `http://127.0.0.1:9200/${org}/${slug}.git`;
-		if (repo === undefined) {
-			if (method === "GET") {
-				return json(
-					200,
-					[...orgEntry.repos.keys()].sort().map((slug) => ({
-						slug,
-						path: `${org}/${slug}`,
-						clone_url: cloneUrl(slug),
-					})),
-				);
-			}
+		const last = node.at(-1);
+		if (last !== undefined) checkSlug(last);
+		const pathOf = (slug: string) => [...walked, slug].join("/");
+		const cloneUrl = (path: string) => `http://127.0.0.1:9200/${path}.git`;
+		const childrenOf = (of: SandboxGroup, base: string[]) => [
+			...[...of.groups.keys()].sort().map((slug) => ({ kind: "group", slug, path: [...base, slug].join("/") })),
+			...[...of.repos.keys()].sort().map((slug) => ({
+				kind: "repo",
+				slug,
+				path: [...base, slug].join("/"),
+				clone_url: cloneUrl([...base, slug].join("/")),
+			})),
+		];
+		const repoNode = (parent: SandboxGroup, slug: string) => ({
+			kind: "repo",
+			id: `${parent.id}/${slug}`,
+			slug,
+			path: pathOf(slug),
+			parent_id: parent.id,
+			pool: null,
+			clone_url: cloneUrl(pathOf(slug)),
+			git_location: pathOf(slug),
+		});
+		const create = (parent: SandboxGroup, base: string[]) => {
 			const slug = checkSlug(body.slug);
-			if (!orgEntry.repos.has(slug)) {
-				orgEntry.repos.set(slug, {
-					slug,
-					installs: [],
-					seed: [],
-					events: [],
-					branches: [],
-					commits: new Map(),
-					config: { applied: null, pending: null },
+			const path = [...base, slug].join("/");
+			if (parent.groups.has(slug) || parent.repos.has(slug)) throw new Refusal(409, `${path} already exists`);
+			if (body.kind === "group") {
+				const made: SandboxGroup = { id: newId("grp"), groups: new Map(), repos: new Map() };
+				parent.groups.set(slug, made);
+				return json(201, { kind: "group", id: made.id, slug, path, parent_id: parent.id, pool: null });
+			}
+			if (body.kind !== "repo") throw new Refusal(400, "kind is group or repo");
+			parent.repos.set(slug, emptyRepo(slug));
+			return json(201, { kind: "repo", id: `${parent.id}/${slug}`, slug, path, parent_id: parent.id, pool: null, clone_url: cloneUrl(path), git_location: path });
+		};
+		if (last === undefined) {
+			if (separator >= 0) return problem(404, `${path} not found`);
+			if (method === "GET" && url.searchParams.get("flat") === "1") {
+				const nodes: { kind: string; path: string }[] = [];
+				const walk = (of: SandboxGroup, base: string[]) => {
+					for (const child of childrenOf(of, base)) {
+						nodes.push({ kind: child.kind, path: child.path });
+						const sub = of.groups.get(child.slug);
+						if (child.kind === "group" && sub) walk(sub, [...base, child.slug]);
+					}
+				};
+				walk(root, []);
+				return json(200, { nodes: nodes.sort((a, b) => a.path.localeCompare(b.path)) });
+			}
+			if (method === "GET") return json(200, { children: childrenOf(root, []) });
+			return create(root, []);
+		}
+		const subgroup = group.groups.get(last);
+		if (subgroup) {
+			if (separator >= 0) return problem(404, `${pathOf(last)} is a group`);
+			const base = [...walked, last];
+			if (method === "GET") {
+				return json(200, {
+					kind: "group",
+					id: subgroup.id,
+					slug: last,
+					path: pathOf(last),
+					parent_id: group.id,
+					pool: null,
+					hosted_in: null,
+					children: childrenOf(subgroup, base),
 				});
 			}
-			return json(201, {
-				id: `${orgEntry.id}/${slug}`,
-				org_id: orgEntry.id,
-				org_slug: org,
-				slug,
-				pool: null,
-				clone_url: cloneUrl(slug),
-			});
+			return create(subgroup, base);
 		}
-		checkSlug(repo);
-		const repoEntry = orgEntry.repos.get(repo);
-		if (!repoEntry) throw new Refusal(404, `repository ${org}/${repo} not found`);
+		const repoEntry = group.repos.get(last);
+		if (!repoEntry) throw new Refusal(404, `${pathOf(last)} not found`);
+		if (method === "POST" && separator < 0) throw new Refusal(400, `${pathOf(last)} is a repository`);
+		const org = walked.join("/");
+		const repo = last;
+		const orgEntry = group;
 		if (extSeg === "code") {
 			try {
 				const answer = answerCode(resource.slice(1), url.searchParams);
@@ -397,17 +457,7 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 			}
 			return json(200, result);
 		}
-		if (extSeg === undefined) {
-			return json(200, {
-				id: `${orgEntry.id}/${repo}`,
-				org_id: orgEntry.id,
-				org_slug: org,
-				slug: repo,
-				pool: null,
-				clone_url: cloneUrl(repo),
-				hosted_in: null,
-			});
-		}
+		if (extSeg === undefined) return json(200, { ...repoNode(orgEntry, repo), hosted_in: null });
 		const caller = { account: me.account, rights: me.rights };
 		if (extSeg === "contributions" && method === "GET") {
 			return json(200, (await hostOf(repoEntry, org, `${orgEntry.id}/${repo}`)).contributions(caller));
@@ -627,7 +677,18 @@ export const sampleState = (): SandboxState => {
 	const repos = new Map<string, SandboxRepo>([["api", repo]]);
 	const now = Date.now();
 	return {
-		orgs: new Map([["acme", { id: "org-acme", repos }]]),
+		// acme holds the sample repository and a nested group, acme/platform, with an empty one.
+		orgs: new Map([
+			[
+				"acme",
+				{
+					id: "org-acme",
+					repos,
+					groups: new Map([["platform", { id: "grp-platform", groups: new Map(), repos: new Map([["web", emptyRepo("web")]]) }]]),
+				},
+			],
+		]),
+		repos: new Map(),
 		me: sampleOwner(),
 		people: new Map<string, PersonInfo>([
 			[SAMPLE_PEOPLE.alice, { handle: "alice.test", status: "active" }],

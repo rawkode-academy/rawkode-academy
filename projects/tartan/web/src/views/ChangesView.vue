@@ -21,6 +21,7 @@ import { useRefLabels } from "../lib/ref-labels.ts";
 import { useRepo } from "../lib/repo-context.ts";
 import { useResource } from "../lib/resource.ts";
 import { absoluteTime, relativeTime } from "../lib/time.ts";
+import { repoParams } from "../lib/paths.ts";
 
 /** Commits per page. */
 const PAGE = 35;
@@ -75,12 +76,12 @@ const older = async () => {
 
 const groups = computed(() => byDay(commits.value));
 const switchRef = (name: string) => void router.push({ query: { ...route.query, ref: name } });
-const commitLink = (sha: string) => ({ name: "change", params: { org: org.value, repo: repo.value, sha } });
+const commitLink = (sha: string) => ({ name: "change", params: { ...repoParams(org.value, repo.value), sha } });
 const browseLink = (sha: string) => ({
 	name: path.value ? "code-blob" : "code-tree",
-	params: { org: org.value, repo: repo.value, rest: [sha, ...path.value.split("/").filter(Boolean)] },
+	params: { ...repoParams(org.value, repo.value), rest: [sha, ...path.value.split("/").filter(Boolean)] },
 });
-const treeAt = (sha: string) => ({ name: "code-tree", params: { org: org.value, repo: repo.value, rest: [sha] } });
+const treeAt = (sha: string) => ({ name: "code-tree", params: { ...repoParams(org.value, repo.value), rest: [sha] } });
 const empty = computed(() => head.data.value?.head === null);
 
 const cardStyles = card();

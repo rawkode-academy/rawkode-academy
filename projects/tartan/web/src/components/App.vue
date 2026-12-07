@@ -3,15 +3,17 @@
  * The application shell: the header with breadcrumbs, theme, settings and the account menu,
  * and the routed view. A signed-in person the forge does not admit sees only the private-forge
  * page (design D15), which makes no request beyond `GET /-/api/me`; a reader sees the
- * read-only notice under the header. The inbox button shows the unread count, read when the
+ * read-only notice under the header, and a participant what they may do. Beside the page, the
+ * sidebar shows the tree of groups and repositories, and the breadcrumbs name the page's node
+ * by its path. The inbox button shows the unread count, read when the
  * person is known, on each navigation, and every minute.
  */
 import { computed, onBeforeUnmount, watch } from "vue";
 import { RouterLink, RouterView, useRoute, useRouter } from "vue-router";
 import { css } from "styled-system/css";
 import { badge, button, card } from "styled-system/recipes";
-import { account, describeMe, isPrivate, isReadOnly, signedIn } from "../lib/account.ts";
-import { READ_ONLY_MESSAGE } from "../lib/api.ts";
+import { account, describeMe, isParticipant, isPrivate, isReadOnly, signedIn } from "../lib/account.ts";
+import { PARTICIPANT_MESSAGE, READ_ONLY_MESSAGE } from "../lib/api.ts";
 import { client, loadAccount, signOut } from "../lib/client.ts";
 import { layout } from "../lib/layout.ts";
 import { inbox } from "../lib/notifications.ts";
@@ -22,6 +24,8 @@ import Icon, { type IconName } from "./ui/Icon.vue";
 import Logo from "./ui/Logo.vue";
 import ProblemAlert from "./ui/ProblemAlert.vue";
 import Toasts from "./ui/Toasts.vue";
+import { ancestry, joinPath, nodeLocation, orgParam } from "../lib/paths.ts";
+import TreeNav from "./TreeNav.vue";
 
 const route = useRoute();
 const router = useRouter();
@@ -35,9 +39,15 @@ const leave = async () => {
 	await router.push({ name: "sign-in" });
 };
 
-const org = computed(() => (typeof route.params.org === "string" ? route.params.org : undefined));
-const repo = computed(() => (typeof route.params.repo === "string" ? route.params.repo : undefined));
+/** The node the page shows, as breadcrumbs: each group above it, then the node itself. */
+const crumbs = computed(() => {
+	if (route.name === "node") return ancestry(([] as string[]).concat(route.params.path ?? []).join("/"));
+	if (typeof route.params.repo === "string") return ancestry(joinPath(orgParam(route.params), route.params.repo));
+	return [];
+});
 const wide = computed(() => layout.wide);
+/** The sidebar: everywhere a person who reads the forge browses it. */
+const showTree = computed(() => !showPrivate.value && !open.value && !showError.value && Boolean(signedIn.value));
 
 const themes: { value: ThemePreference; icon: IconName; label: string }[] = [
 	{ value: "system", icon: "monitor", label: "System theme" },
@@ -125,7 +135,20 @@ const styles = {
 	current: css({ color: "fg.default", fontWeight: "medium" }),
 	sep: css({ color: "fg.subtle" }),
 	spacer: css({ flex: 1 }),
-	main: css({ mx: "auto", px: { base: "4", md: "6" }, py: { base: "6", md: "8" } }),
+	main: css({ mx: "auto", px: { base: "4", md: "6" }, py: { base: "6", md: "8" }, minW: 0, w: "full" }),
+	shell: css({ display: { base: "block", lg: "grid" }, gridTemplateColumns: "15rem minmax(0, 1fr)" }),
+	sidebar: css({
+		display: { base: "none", lg: "block" },
+		position: "sticky",
+		top: "12",
+		alignSelf: "start",
+		maxH: "calc(100vh - token(sizes.12))",
+		overflowY: "auto",
+		px: "3",
+		py: "6",
+		borderRightWidth: "1px",
+		borderColor: "border.default",
+	}),
 	narrow: css({ maxW: "6xl" }),
 	wideMain: css({ maxW: "none" }),
 	inbox: css({ position: "relative" }),
@@ -171,19 +194,14 @@ const cardStyles = card();
 				<Logo :size="24" />
 				<span :class="styles.hideSm">Tartan</span>
 			</RouterLink>
-			<nav v-if="org" :class="styles.crumbs" aria-label="Breadcrumb">
-				<Icon name="chevron-right" :size="14" :class="styles.sep" />
-				<RouterLink
-					:to="{ name: 'org', params: { org } }"
-					:class="!repo && styles.current"
-					:aria-current="!repo ? 'page' : undefined"
-				>{{ org }}</RouterLink>
-				<template v-if="repo">
+			<nav v-if="crumbs.length" :class="styles.crumbs" aria-label="Breadcrumb" data-testid="breadcrumbs">
+				<template v-for="(crumb, i) in crumbs" :key="crumb.path">
 					<Icon name="chevron-right" :size="14" :class="styles.sep" />
 					<RouterLink
-						:to="{ name: 'repo', params: { org, repo } }"
-						:class="styles.current"
-					>{{ repo }}</RouterLink>
+						:to="nodeLocation(crumb.path)"
+						:class="i === crumbs.length - 1 && styles.current"
+						:aria-current="i === crumbs.length - 1 && route.name === 'node' ? 'page' : undefined"
+					>{{ crumb.slug }}</RouterLink>
 				</template>
 			</nav>
 			<span :class="styles.spacer" />
@@ -226,10 +244,17 @@ const cardStyles = card();
 			</RouterLink>
 			<AccountMenu v-if="!showPrivate" />
 		</div>
-		<div v-if="isReadOnly && !showPrivate" :class="styles.notice" role="note" data-read-only-notice>
+		<div v-if="isParticipant && !showPrivate" :class="styles.notice" role="note" data-participant-notice>
+			<Icon name="issue-open" :size="14" /> {{ PARTICIPANT_MESSAGE }}
+		</div>
+		<div v-else-if="isReadOnly && !showPrivate" :class="styles.notice" role="note" data-read-only-notice>
 			<Icon name="lock" :size="14" /> {{ READ_ONLY_MESSAGE }}
 		</div>
 	</header>
+	<div :class="showTree ? styles.shell : undefined">
+	<aside v-if="showTree" :class="styles.sidebar">
+		<TreeNav />
+	</aside>
 	<main id="main" tabindex="-1" :class="[styles.main, wide ? styles.wideMain : styles.narrow]">
 		<section v-if="showPrivate" :class="[cardStyles.root, styles.private]" data-private-forge>
 			<div :class="[cardStyles.body, styles.privateBody]">
@@ -247,5 +272,6 @@ const cardStyles = card();
 		<ProblemAlert v-else-if="showError" :error="account.error" title="Could not tell who you are" @retry="loadAccount(true)" />
 		<RouterView v-else />
 	</main>
+	</div>
 	<Toasts />
 </template>

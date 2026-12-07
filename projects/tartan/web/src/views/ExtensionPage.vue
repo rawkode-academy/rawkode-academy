@@ -18,6 +18,7 @@ import { entityPanels, matchPage, pageEntity, resolveAlias } from "../lib/contri
 import { layout } from "../lib/layout.ts";
 import { useRepo } from "../lib/repo-context.ts";
 import type { UiDocument, UiNode } from "../lib/tartan-ui.ts";
+import { joinPath, repoLocation } from "../lib/paths.ts";
 
 const { org, repo } = useRepo();
 const route = useRoute();
@@ -70,8 +71,8 @@ const styles = {
 	<Skeleton v-else-if="!all" :rows="4" />
 	<MissingNotice
 		v-else-if="!match"
-		:what="`${org}/${repo}/${route.params.alias ?? `-/x/${route.params.ext}`}${rest ? `/${rest}` : ''}`"
-		:back="{ name: 'repo', params: { org, repo } }"
+		:what="`${joinPath(org, repo)}/-/${route.params.alias ?? `x/${route.params.ext}`}${rest ? `/${rest}` : ''}`"
+		:back="repoLocation(org, repo)"
 		:back-label="`Back to ${repo}`"
 	/>
 	<div v-else-if="hasPanels" :class="styles.grid">

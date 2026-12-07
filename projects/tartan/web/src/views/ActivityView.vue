@@ -19,6 +19,7 @@ import { client } from "../lib/client.ts";
 import { useRepo } from "../lib/repo-context.ts";
 import { useResource } from "../lib/resource.ts";
 import { absoluteTime, relativeTime } from "../lib/time.ts";
+import { repoParams } from "../lib/paths.ts";
 
 /** Events per page. */
 const PAGE = 30;
@@ -66,8 +67,8 @@ const groups = computed(() => {
 	return out;
 });
 
-const changeLink = (sha: string) => ({ name: "change", params: { org: org.value, repo: repo.value, sha } });
-const refLink = (ref: string) => ({ name: "changes", params: { org: org.value, repo: repo.value }, query: { ref } });
+const changeLink = (sha: string) => ({ name: "change", params: { ...repoParams(org.value, repo.value), sha } });
+const refLink = (ref: string) => ({ name: "changes", params: { ...repoParams(org.value, repo.value) }, query: { ref } });
 
 // Static classes, so Panda extracts each one.
 const toneClass: Record<ActivityTone, string> = {

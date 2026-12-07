@@ -9,6 +9,7 @@ import Icon from "../components/ui/Icon.vue";
 import MissingNotice from "../components/ui/MissingNotice.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import CommandMenu from "../components/ext/CommandMenu.vue";
+import RepoOverview from "./RepoOverview.vue";
 import { isNotFound } from "../lib/api.ts";
 import { client, registry } from "../lib/client.ts";
 import { basePath, type Contribution, pagePath, resolveAlias, tabs as tabsOf } from "../lib/contributions.ts";
@@ -16,8 +17,10 @@ import { iconFor } from "../lib/icons.ts";
 import { repoContextKey } from "../lib/repo-context.ts";
 import { useResource } from "../lib/resource.ts";
 import { settings } from "../lib/settings.ts";
+import { ancestry, joinPath, nodeLocation, repoLocation, repoParams } from "../lib/paths.ts";
 
-const props = defineProps<{ org: string; repo: string }>();
+/** `overview`: show the repository's overview (its path's own page) instead of a routed page. */
+const props = defineProps<{ org: string; repo: string; overview?: boolean }>();
 const route = useRoute();
 
 const org = computed(() => props.org);
@@ -89,17 +92,19 @@ const styles = {
 <template>
 	<MissingNotice
 		v-if="isNotFound(info.error.value)"
-		:what="`${props.org}/${props.repo}`"
-		:back="{ name: 'org', params: { org: props.org } }"
-		:back-label="`Back to ${props.org}`"
+		:what="joinPath(props.org, props.repo)"
+		:back="nodeLocation(props.org)"
+		:back-label="props.org ? `Back to ${props.org}` : 'All groups'"
 	/>
 	<ProblemAlert v-else-if="info.error.value" :error="info.error.value" @retry="info.reload()" />
 	<template v-else>
 		<div :class="styles.head">
 			<div :class="styles.titleRow">
 				<h1 :class="styles.title">
-					<RouterLink :to="{ name: 'org', params: { org: props.org } }" :class="styles.orgPart">{{ props.org }}</RouterLink>
-					<span :class="styles.orgPart" aria-hidden="true">/</span>
+					<template v-for="group in ancestry(props.org)" :key="group.path">
+						<RouterLink :to="nodeLocation(group.path)" :class="styles.orgPart">{{ group.slug }}</RouterLink>
+						<span :class="styles.orgPart" aria-hidden="true">/</span>
+					</template>
 					<span>{{ props.repo }}</span>
 				</h1>
 				<span v-if="info.data.value?.hosted_in" :class="badge()">pool {{ info.data.value.hosted_in }}</span>
@@ -111,28 +116,28 @@ const styles = {
 			<div :class="styles.tabRow">
 			<nav :class="[tabStyles.list, styles.tabs]" aria-label="Repository">
 				<RouterLink
-					:to="{ name: 'repo', params: { org: props.org, repo: props.repo } }"
+					:to="repoLocation(props.org, props.repo)"
 					:class="tabStyles.tab"
-					:aria-current="route.name === 'repo' ? 'page' : undefined"
+					:aria-current="props.overview ? 'page' : undefined"
 				>
 					<Icon name="repo" :size="15" /> Overview
 				</RouterLink>
 				<RouterLink
-					:to="{ name: 'code-tree', params: { org: props.org, repo: props.repo, rest: [] } }"
+					:to="{ name: 'code-tree', params: { ...repoParams(props.org, props.repo), rest: [] } }"
 					:class="tabStyles.tab"
 					:aria-current="route.name === 'code-tree' || route.name === 'code-blob' || route.name === 'code-search' ? 'page' : undefined"
 				>
 					<Icon name="code" :size="15" /> Code
 				</RouterLink>
 				<RouterLink
-					:to="{ name: 'changes', params: { org: props.org, repo: props.repo } }"
+					:to="{ name: 'changes', params: { ...repoParams(props.org, props.repo) } }"
 					:class="tabStyles.tab"
 					:aria-current="route.name === 'changes' || route.name === 'change' ? 'page' : undefined"
 				>
 					<Icon name="history" :size="15" /> Changes
 				</RouterLink>
 				<RouterLink
-					:to="{ name: 'activity', params: { org: props.org, repo: props.repo } }"
+					:to="{ name: 'activity', params: { ...repoParams(props.org, props.repo) } }"
 					:class="tabStyles.tab"
 					:aria-current="route.name === 'activity' ? 'page' : undefined"
 				>
@@ -152,6 +157,7 @@ const styles = {
 			<CommandMenu :org="props.org" :repo="props.repo" />
 			</div>
 		</div>
-		<RouterView />
+		<RepoOverview v-if="props.overview" />
+		<RouterView v-else />
 	</template>
 </template>

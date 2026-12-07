@@ -37,6 +37,7 @@ test("each reason reads as a sentence to the recipient", () => {
 
 test("only two-segment repository paths link into the web's repository pages", () => {
 	expect(repoOf(notification("named", "x", {}))).toEqual({ org: "acme", repo: "api" });
-	expect(repoOf(notification("named", "x", {}, "acme/platform/api"))).toBeUndefined();
+	expect(repoOf(notification("named", "x", {}, "acme/platform/api"))).toEqual({ org: "acme/platform", repo: "api" });
+	expect(repoOf(notification("named", "x", {}, "tools"))).toEqual({ org: "", repo: "tools" });
 	expect(repoOf(notification("named", "x", {}, null))).toBeUndefined();
 });

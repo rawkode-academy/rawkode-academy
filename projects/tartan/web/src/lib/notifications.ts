@@ -97,12 +97,12 @@ export const explain = (notification: Notification): NotificationLine => {
 };
 
 /**
- * Where the web shows a notification's repository: its group and name, when the path has the
- * two segments the web's routes take.
+ * Where the web shows a notification's repository: its parent group path (empty for a
+ * top-level repository) and its slug, which `repoParams` turns into route params.
  */
 export const repoOf = (notification: Notification): { org: string; repo: string } | undefined => {
-	const parts = notification.repo_path?.split("/") ?? [];
-	return parts.length === 2 ? { org: parts[0]!, repo: parts[1]! } : undefined;
+	const parts = notification.repo_path?.split("/").filter(Boolean) ?? [];
+	return parts.length > 0 ? { org: parts.slice(0, -1).join("/"), repo: parts.at(-1)! } : undefined;
 };
 
 /** The unread count the header shows, kept fresh by the inbox and a slow poll. */

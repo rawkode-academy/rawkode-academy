@@ -36,6 +36,7 @@ import { globMatches } from "../lib/glob.ts";
 import { useRepo } from "../lib/repo-context.ts";
 import { useResource } from "../lib/resource.ts";
 import { relativeTime } from "../lib/time.ts";
+import { repoParams } from "../lib/paths.ts";
 
 const { org, repo, contributions } = useRepo();
 const RENDERER = "file.renderer:";
@@ -99,7 +100,7 @@ const refName = computed(() => page.data.value?.at.ref ?? "");
 const here = computed(() => page.data.value?.at.path ?? "");
 const link = (kind: "tree" | "blob", path: string) => ({
 	name: kind === "tree" ? "code-tree" : "code-blob",
-	params: { org: org.value, repo: repo.value, rest: [refName.value, ...path.split("/").filter(Boolean)] },
+	params: { ...repoParams(org.value, repo.value), rest: [refName.value, ...path.split("/").filter(Boolean)] },
 });
 const selected = computed(() => {
 	const path = here.value;
@@ -123,7 +124,7 @@ const open = (path: string) => {
 const switchRef = (name: string) => {
 	void router.push({
 		name: mode.value === "blob" ? "code-blob" : "code-tree",
-		params: { org: org.value, repo: repo.value, rest: [name, ...here.value.split("/").filter(Boolean)] },
+		params: { ...repoParams(org.value, repo.value), rest: [name, ...here.value.split("/").filter(Boolean)] },
 	});
 };
 
@@ -158,11 +159,11 @@ const rawUrl = computed(() => {
 });
 const historyLink = computed(() => ({
 	name: "changes",
-	params: { org: org.value, repo: repo.value },
+	params: { ...repoParams(org.value, repo.value) },
 	query: { ref: refName.value, ...(here.value ? { path: here.value } : {}) },
 }));
-const searchLink = computed(() => ({ name: "code-search", params: { org: org.value, repo: repo.value }, query: { ref: refName.value } }));
-const commitLink = (sha: string) => ({ name: "change", params: { org: org.value, repo: repo.value, sha } });
+const searchLink = computed(() => ({ name: "code-search", params: { ...repoParams(org.value, repo.value) }, query: { ref: refName.value } }));
+const commitLink = (sha: string) => ({ name: "change", params: { ...repoParams(org.value, repo.value), sha } });
 
 const cardStyles = card();
 const styles = {

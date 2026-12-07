@@ -280,7 +280,7 @@ describe("against the sandbox gateway", () => {
 	test("refuses an invalid slug and an unknown org", async () => {
 		const c = client();
 		await expect(c.createOrg("Bad_Slug")).rejects.toMatchObject({ status: 400 });
-		await expect(c.getOrg("missing")).rejects.toMatchObject({ status: 404, message: "org missing not found" });
+		await expect(c.getOrg("missing")).rejects.toMatchObject({ status: 404, message: "missing not found" });
 	});
 
 	test("lists the installed extensions' contributions", async () => {

@@ -18,6 +18,7 @@ import Skeleton from "../components/ui/Skeleton.vue";
 import type { ActivityTone } from "../lib/activity.ts";
 import { client } from "../lib/client.ts";
 import { explain, inbox, repoOf, type Notification } from "../lib/notifications.ts";
+import { repoLocation, repoParams } from "../lib/paths.ts";
 import { useResource } from "../lib/resource.ts";
 import { absoluteTime, relativeTime } from "../lib/time.ts";
 
@@ -74,9 +75,9 @@ const rows = computed(() =>
 		const where = repoOf(item);
 		const line = explain(item);
 		const target = where && line.sha
-			? { name: "change", params: { ...where, sha: line.sha } }
+			? { name: "change", params: { ...repoParams(where.org, where.repo), sha: line.sha } }
 			: where
-				? { name: "activity", params: where }
+				? { name: "activity", params: repoParams(where.org, where.repo) }
 				: undefined;
 		return { item, line, where, target };
 	}),
@@ -163,7 +164,7 @@ const styles = {
 					</span>
 					<span v-if="line.detail" :class="styles.where">{{ line.detail }}</span>
 					<span v-if="item.repo_path" :class="styles.where">
-						<RouterLink v-if="where" :to="{ name: 'repo', params: where }" :class="styles.link">{{ item.repo_path }}</RouterLink>
+						<RouterLink v-if="where" :to="repoLocation(where.org, where.repo)" :class="styles.link">{{ item.repo_path }}</RouterLink>
 						<span v-else>{{ item.repo_path }}</span>
 					</span>
 				</div>

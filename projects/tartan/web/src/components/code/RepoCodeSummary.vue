@@ -16,6 +16,7 @@ import { client } from "../../lib/client.ts";
 import { shortChange, type CommitPage, type RefHead, type TreeListing } from "../../lib/code.ts";
 import { useResource } from "../../lib/resource.ts";
 import { absoluteTime, relativeTime } from "../../lib/time.ts";
+import { repoParams } from "../../lib/paths.ts";
 
 const props = defineProps<{ org: string; repo: string }>();
 const emit = defineEmits<{ code: [hasCode: boolean] }>();
@@ -54,7 +55,7 @@ const summary = useResource<Summary | null>(
 
 const route = (name: string, extra: Record<string, unknown> = {}) => ({
 	name,
-	params: { org: props.org, repo: props.repo, ...extra },
+	params: { ...repoParams(props.org, props.repo), ...extra },
 });
 const changeLink = (sha: string) => route("change", { sha });
 const codeLink = computed(() => route("code-tree", { rest: summary.data.value ? [summary.data.value.head.name] : [] }));

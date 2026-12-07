@@ -1,8 +1,9 @@
 /**
  * Routes, in the URL hash so the static build works from any file server and deep links
- * survive reloads without server rewrites. Org and repository slugs never start with `-`,
- * so the forge's own pages (`/-/settings`, `/-/inbox`, `/-/sign-in`, `/-/cli-login`) cannot collide with
- * an org.
+ * survive reloads without server rewrites. Every group and repository is at its path in the
+ * tree (`/acme/platform/api`), and a repository's pages follow `/-/` (`/acme/platform/api/-/tree`).
+ * Slugs never start with `-`, so the forge's own pages (`/-/settings`, `/-/inbox`, `/-/sign-in`,
+ * `/-/cli-login`) cannot collide with a node, and `/-/` always ends a node's path.
  *
  * Every page but sign-in needs to know who the caller is: the guard reads `GET /-/api/me`
  * once and sends an anonymous visitor to sign in, with `return_to` naming the page they asked
@@ -12,16 +13,23 @@
 import { createRouter, createWebHashHistory, type Router, type RouteRecordRaw } from "vue-router";
 import { account } from "./lib/account.ts";
 import { loadAccount } from "./lib/client.ts";
+import { orgParam } from "./lib/paths.ts";
 import { returnToFor } from "./lib/signin.ts";
 
 const ExtensionPage = () => import("./views/ExtensionPage.vue");
 const CodeView = () => import("./views/CodeView.vue");
 
+/** A path segment that is a slug: anything but one starting with `-`. */
+const SLUG = "[^/-][^/]*";
+
 /**
- * Repository pages beyond the overview come from extensions: one generic mount takes every
- * page an extension contributes (`/:org/:repo/-/x/<extension>/<route>`), and each tab is also
- * reachable under an alias from its title (`/:org/:repo/issues/7`), resolved from the
- * repository's contributions rather than from any extension the web knows.
+ * A node (`/:path+`) is a group or a repository, which `NodeView` learns from the tree API: a
+ * group's page lists its children, a repository's is its overview. Repository pages beyond the
+ * overview are under `/-/`, where `org` is the parent group path (zero or more segments) and
+ * `repo` the slug. Extensions add the rest: one generic mount takes every page an extension
+ * contributes (`/-/x/<extension>/<route>`), and each tab is also reachable under an alias from
+ * its title (`/-/issues/7`), resolved from the repository's contributions rather than from any
+ * extension the web knows.
  */
 export const routes: RouteRecordRaw[] = [
 	{ path: "/", name: "orgs", component: () => import("./views/OrgsView.vue") },
@@ -34,35 +42,40 @@ export const routes: RouteRecordRaw[] = [
 		meta: { public: true },
 	},
 	{ path: "/-/cli-login", name: "cli-login", component: () => import("./views/CliLoginView.vue") },
-	{ path: "/:org", name: "org", component: () => import("./views/OrgView.vue"), props: true },
 	{
-		path: "/:org/:repo",
+		path: `/:org(${SLUG})*/:repo(${SLUG})/-`,
 		component: () => import("./views/RepoLayout.vue"),
-		props: (route) => ({ org: route.params.org, repo: route.params.repo }),
+		props: (route) => ({ org: orgParam(route.params), repo: route.params.repo }),
 		children: [
-			{ path: "", name: "repo", component: () => import("./views/RepoOverview.vue") },
 			{
 				path: "commit/:sha([0-9a-f]{40,64})/signature",
 				name: "commit-signature",
 				component: () => import("./views/CommitSignatureView.vue"),
 			},
 			// The code spine: files at a ref, the history, and one change with its diff.
-			{ path: "-/tree/:rest(.*)*", name: "code-tree", component: CodeView },
-			{ path: "-/blob/:rest(.*)*", name: "code-blob", component: CodeView },
-			{ path: "-/search", name: "code-search", component: () => import("./views/SearchView.vue") },
-			{ path: "-/activity", name: "activity", component: () => import("./views/ActivityView.vue") },
-			{ path: "-/changes", name: "changes", component: () => import("./views/ChangesView.vue") },
+			{ path: "tree/:rest(.*)*", name: "code-tree", component: CodeView },
+			{ path: "blob/:rest(.*)*", name: "code-blob", component: CodeView },
+			{ path: "search", name: "code-search", component: () => import("./views/SearchView.vue") },
+			{ path: "activity", name: "activity", component: () => import("./views/ActivityView.vue") },
+			{ path: "changes", name: "changes", component: () => import("./views/ChangesView.vue") },
 			{
-				path: "-/change/:sha([0-9a-f]{7,64})",
+				path: "change/:sha([0-9a-f]{7,64})",
 				name: "change",
 				component: () => import("./views/ChangeView.vue"),
 				props: true,
 			},
 			// Every extension page, generically: the extension's id, then its page's route.
-			{ path: "-/x/:ext/:rest(.*)*", name: "extension", component: ExtensionPage },
+			{ path: "x/:ext/:rest(.*)*", name: "extension", component: ExtensionPage },
 			// A tab's alias (`issues`, `boards`): the extension whose tab has that title.
 			{ path: ":alias/:rest(.*)*", name: "extension-alias", component: ExtensionPage },
 		],
+	},
+	// A group or a repository's overview, by its path.
+	{
+		path: `/:path(${SLUG})+`,
+		name: "node",
+		component: () => import("./views/NodeView.vue"),
+		props: (route) => ({ path: ([] as string[]).concat(route.params.path ?? []).join("/") }),
 	},
 	{ path: "/:rest(.*)*", name: "not-found", component: () => import("./views/NotFoundView.vue") },
 ];

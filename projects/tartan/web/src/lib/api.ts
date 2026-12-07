@@ -35,6 +35,9 @@ import type {
 	RefSignature,
 	RepoInfo,
 	RepoSummary,
+	TreeChild,
+	TreeNode,
+	TreeRepo,
 	RepoView,
 	Right,
 	SessionInfo,
@@ -44,6 +47,9 @@ import type {
 
 /** What a write refused for lack of a right says (design D15, *Read-only presentation*). */
 export const READ_ONLY_MESSAGE = "Read-only: only forge owners can make changes until membership exists.";
+/** What a participant is told: they take part, and owners make the other changes. */
+export const PARTICIPANT_MESSAGE =
+	"You can open issues and comment; only forge owners can make other changes until membership exists.";
 
 /** The most DIDs one `GET /-/api/people` asks about. */
 export const PEOPLE_BATCH = 100;
@@ -170,7 +176,21 @@ export const createClient = (options: ClientOptions) => {
 		return parsed as T;
 	};
 
-	const repoPath = (org: string, repo: string) => `/-/api/orgs/${segment(org)}/repos/${segment(repo)}`;
+	/** A node's path in the tree API, each segment encoded: `org` is the repository's parent
+	 * group path (`acme/platform`, or empty for a top-level repository). */
+	const treePath = (path: string) =>
+		["/-/api/tree", ...path.split("/").filter(Boolean).map(segment)].join("/");
+	/** A repository's node in the tree API; its resources follow `/-/` (see [`repoPath`]). */
+	const nodePath = (org: string, repo: string) => `${treePath(org)}/${segment(repo)}`;
+	const repoPath = (org: string, repo: string) => `${nodePath(org, repo)}/-`;
+
+	/** A group's children (the top level's with an empty path), from the tree API. */
+	const children = async (org: string, signal?: AbortSignal) =>
+		(await request<{ children?: TreeChild[] }>("GET", treePath(org), undefined, signal)).children ?? [];
+
+	/** A repository node as the views read it: its top-level group is its org. */
+	const asRepo = <T extends RepoInfo>(node: TreeRepo, org: string): T =>
+		({ ...node, org_id: node.parent_id, org_slug: org }) as unknown as T;
 
 	/** Calls an extension installed on a repository: tools and actions need `write`. */
 	const call = <T>(
@@ -361,16 +381,38 @@ export const createClient = (options: ClientOptions) => {
 			request<RefSignature[]>("GET", `${repoPath(org, repo)}/signatures`, undefined, signal),
 		configStatus: (org: string, repo: string, signal?: AbortSignal) =>
 			request<ConfigStatus>("GET", `${repoPath(org, repo)}/config/status`, undefined, signal),
-		listOrgs: (signal?: AbortSignal) => request<OrgSummary[]>("GET", "/-/api/orgs", undefined, signal),
-		createOrg: (slug: string) => request<OrgStatus>("POST", "/-/api/orgs", { slug }, undefined, "admin"),
+		/** A node by its path: a group with its children, or a repository. */
+		node: (path: string, signal?: AbortSignal) => request<TreeNode>("GET", treePath(path), undefined, signal),
+		/** A group's children; the empty path lists the top level. */
+		children,
+		/** Every group and repository's path and kind (`GET /-/api/tree?flat=1`). */
+		allNodes: async (signal?: AbortSignal) =>
+			(await request<{ nodes?: { kind: "group" | "repo"; path: string }[] }>("GET", "/-/api/tree?flat=1", undefined, signal))
+				.nodes ?? [],
+		/** Creates a group or repository in the group at `parent` (empty: the top level). */
+		createChild: (parent: string, kind: "group" | "repo", slug: string) =>
+			request<TreeNode>("POST", treePath(parent), { kind, slug }, undefined, "admin"),
+		/** The top-level groups. */
+		listOrgs: async (signal?: AbortSignal): Promise<OrgSummary[]> =>
+			((await request<{ children?: TreeChild[] }>("GET", "/-/api/tree", undefined, signal)).children ?? [])
+				.filter((child) => child.kind === "group")
+				.map(({ slug }) => ({ slug })),
+		createOrg: (slug: string) =>
+			request<OrgStatus>("POST", "/-/api/tree", { kind: "group", slug }, undefined, "admin"),
 		getOrg: (org: string, signal?: AbortSignal) =>
-			request<OrgStatus>("GET", `/-/api/orgs/${segment(org)}`, undefined, signal),
-		listRepos: (org: string, signal?: AbortSignal) =>
-			request<RepoSummary[]>("GET", `/-/api/orgs/${segment(org)}/repos`, undefined, signal),
-		createRepo: (org: string, slug: string) =>
-			request<RepoInfo>("POST", `/-/api/orgs/${segment(org)}/repos`, { slug }, undefined, "admin"),
-		getRepo: (org: string, repo: string, signal?: AbortSignal) =>
-			request<RepoView>("GET", repoPath(org, repo), undefined, signal),
+			request<OrgStatus>("GET", treePath(org), undefined, signal),
+		/** The repositories of a top-level group. */
+		listRepos: async (org: string, signal?: AbortSignal): Promise<RepoSummary[]> =>
+			(await children(org, signal))
+				.filter((child) => child.kind === "repo")
+				.map(({ slug, path, clone_url }) => ({ slug, path, clone_url: clone_url ?? "" })),
+		createRepo: async (org: string, slug: string) =>
+			asRepo<RepoInfo>(
+				await request<TreeRepo>("POST", treePath(org), { kind: "repo", slug }, undefined, "admin"),
+				org,
+			),
+		getRepo: async (org: string, repo: string, signal?: AbortSignal) =>
+			asRepo<RepoView>(await request<TreeRepo>("GET", nodePath(org, repo), undefined, signal), org),
 		listExtensions: (org: string, repo: string, signal?: AbortSignal) =>
 			request<Installation[]>("GET", `${repoPath(org, repo)}/extensions`, undefined, signal),
 		/** The UI the repository's enabled installations contribute, for this caller. */

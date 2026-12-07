@@ -29,6 +29,7 @@ import { useRepo } from "../lib/repo-context.ts";
 import { useRefLabels } from "../lib/ref-labels.ts";
 import { useResource } from "../lib/resource.ts";
 import { absoluteTime, relativeTime } from "../lib/time.ts";
+import { repoParams } from "../lib/paths.ts";
 
 const props = defineProps<{ sha: string }>();
 const { org, repo } = useRepo();
@@ -108,7 +109,7 @@ const revisionLabel = (sha: string) => {
 	const at = position(sha);
 	return at >= 0 ? `revision ${at + 1}` : shortSha(sha);
 };
-const revisionLink = (sha: string) => ({ name: "change", params: { org: org.value, repo: repo.value, sha } });
+const revisionLink = (sha: string) => ({ name: "change", params: { ...repoParams(org.value, repo.value), sha } });
 const compareLink = (sha: string) => ({ ...revisionLink(props.sha), query: { since: sha } });
 const parentLink = computed(() => revisionLink(props.sha));
 /** What a `change.panel` contribution is told: the commit, and the change (its change id, else the commit). */
@@ -134,9 +135,9 @@ const jump = (path: string) => {
 	document.getElementById(`diff-${path}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
 };
 
-const commitLink = (sha: string) => ({ name: "change", params: { org: org.value, repo: repo.value, sha } });
-const browse = computed(() => ({ name: "code-tree", params: { org: org.value, repo: repo.value, rest: [props.sha] } }));
-const signature = computed(() => ({ name: "commit-signature", params: { org: org.value, repo: repo.value, sha: props.sha } }));
+const commitLink = (sha: string) => ({ name: "change", params: { ...repoParams(org.value, repo.value), sha } });
+const browse = computed(() => ({ name: "code-tree", params: { ...repoParams(org.value, repo.value), rest: [props.sha] } }));
+const signature = computed(() => ({ name: "commit-signature", params: { ...repoParams(org.value, repo.value), sha: props.sha } }));
 
 const cardStyles = card();
 const styles = {
@@ -210,7 +211,7 @@ const styles = {
 	<MissingNotice
 		v-if="isNotFound(detail.error.value)"
 		:what="`change ${props.sha.slice(0, 12)}`"
-		:back="{ name: 'changes', params: { org, repo } }"
+		:back="{ name: 'changes', params: { ...repoParams(org, repo) } }"
 		back-label="Back to changes"
 	/>
 	<ProblemAlert v-else-if="detail.error.value" :error="detail.error.value" @retry="detail.reload()" />
