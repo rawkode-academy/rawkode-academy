@@ -256,6 +256,7 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         clock: clock.clone(),
         owners: identity.owners(),
         readers: tartan_config::deployment::Readers::default(),
+        participants: Default::default(),
         resolver: identity.resolver.clone(),
         identity_limits: tartan_forge::IdentityLimits::default(),
         objects: store,

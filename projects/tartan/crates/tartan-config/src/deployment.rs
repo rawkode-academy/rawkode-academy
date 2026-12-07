@@ -15,6 +15,7 @@
 //! }
 //! owners: ["google:sub:1029384756"]
 //! readers: "owners"
+//! participants: "signed_in"
 //! ```
 //!
 //! `modules` lists the CUE module versions the forge makes available, each a fully qualified
@@ -28,8 +29,10 @@
 //! file. `owners` lists the forge's administrators as identity references ([`IdentityRef`]): at
 //! least one, each distinct, each naming a configured provider or a DID. `readers` says who else
 //! may read: `"owners"` (the default when it is absent: nobody else), `"signed_in"` (anyone who
-//! signs in) or a list of distinct identity references. Both change only when the forge
-//! restarts with a new configuration.
+//! signs in) or a list of distinct identity references. `participants` says, in the same form,
+//! who else may participate: read, and call the tools and actions extensions declare
+//! `participate`, such as opening an issue or commenting (default `"owners"`: nobody else). All
+//! three change only when the forge restarts with a new configuration.
 //!
 //! The package is evaluated natively, with no registry: it is the operator's file, not a
 //! repository's, and imports nothing but CUE's standard library. CUE's evaluator in the forge
@@ -37,7 +40,8 @@
 //! evaluated in an otherwise empty module made for it (see [`OUTSIDE_MODULE`]); unlike a
 //! repository's configuration, the deployment's is never resolved through a registry, so that
 //! module changes nothing `cue export` of the file gives. A configuration that does not evaluate,
-//! has a key other than `modules`, `sources`, `auth`, `owners` and `readers`, lists a module that
+//! has a key other than `modules`, `sources`, `auth`, `owners`, `readers` and `participants`,
+//! lists a module that
 //! is not fully qualified or names no source for it, lists no owner, or lists an invalid or
 //! repeated identity reference, or one naming a provider it does not configure, is refused, and
 //! the forge does not start.
@@ -69,6 +73,8 @@ pub struct Deployment {
     pub owners: Vec<IdentityRef>,
     /// Who other than the owners may read.
     pub readers: Readers,
+    /// Who other than the owners may participate (and so also read).
+    pub participants: Readers,
 }
 
 /// An OpenID Connect provider people sign in with (`auth: oidc: <id>: {…}`).
@@ -99,7 +105,8 @@ pub fn oidc_secret_variable(id: &str) -> String {
     )
 }
 
-/// Who other than the forge's owners may read.
+/// Who other than the forge's owners may read, or participate (`participants` uses the same
+/// form).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Readers {
     /// Nobody else: other people who sign in see that the forge is private (`"owners"`).
@@ -437,9 +444,22 @@ pub fn parse(value: Value) -> Result<Deployment, DeploymentError> {
             ));
         }
     };
+    deployment.participants = match root.remove("participants") {
+        None => Readers::Owners,
+        Some(Value::String(mode)) if mode == "owners" => Readers::Owners,
+        Some(Value::String(mode)) if mode == "signed_in" => Readers::SignedIn,
+        Some(Value::Array(participants)) => {
+            Readers::Listed(references(&deployment, "participants", participants)?)
+        }
+        Some(other) => {
+            return invalid(format!(
+                "participants is {other}: it is \"owners\" (the default), \"signed_in\" or a list of identity references"
+            ));
+        }
+    };
     if let Some(key) = root.keys().next() {
         return invalid(format!(
-            "{key:?} is not a setting: the package {PACKAGE} has modules, sources, auth, owners and readers"
+            "{key:?} is not a setting: the package {PACKAGE} has modules, sources, auth, owners, readers and participants"
         ));
     }
     Ok(deployment)
@@ -764,6 +784,34 @@ owners: ["did:web:rawkode.dev", "google:email:Ada@Example.com", "google:sub:1029
     }
 
     #[test]
+    fn reads_who_may_participate() {
+        let participants = |value: Value| {
+            parse(json!({"owners": [OWNER], "participants": value}))
+                .map(|deployment| deployment.participants)
+                .map_err(|error| error.to_string())
+        };
+        assert_eq!(
+            parse(json!({"owners": [OWNER]}))
+                .expect("valid")
+                .participants,
+            Readers::Owners,
+            "the default: an upgraded forge stays closed"
+        );
+        assert_eq!(participants(json!("signed_in")), Ok(Readers::SignedIn));
+        assert_eq!(
+            participants(json!(["did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"])),
+            Ok(Readers::Listed(vec!["did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"
+                .parse()
+                .expect("a reference")]))
+        );
+        let anyone = participants(json!("anyone")).expect_err("refused");
+        assert!(anyone.contains("participants is \"anyone\""), "{anyone}");
+        let twice = participants(json!(["did:web:rawkode.dev", "did:web:rawkode.dev"]))
+            .expect_err("refused");
+        assert!(twice.contains("participants[1]"), "{twice}");
+    }
+
+    #[test]
     fn reads_who_may_read() {
         let readers = |value: Value| {
             parse(json!({"owners": [OWNER], "readers": value}))
@@ -825,7 +873,7 @@ owners: ["did:web:rawkode.dev", "google:email:Ada@Example.com", "google:sub:1029
         let unknown = refused(json!({"owners": [OWNER], "registry": "ghcr.io"}));
         assert!(
             unknown.contains("\"registry\" is not a setting")
-                && unknown.contains("modules, sources, auth, owners and readers"),
+                && unknown.contains("modules, sources, auth, owners, readers and participants"),
             "{unknown}"
         );
         let sources = json!({"github.com/rawkode": "ghcr.io/rawkode"});

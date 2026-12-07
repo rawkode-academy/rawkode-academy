@@ -126,6 +126,8 @@ pub struct Services {
     pub owners: Vec<IdentityRef>,
     /// The deployment configuration's `readers`.
     pub readers: Readers,
+    /// The deployment configuration's `participants`, who also read.
+    pub participants: Readers,
     /// The identity resolver, over the fetch-safe client (design D9).
     pub resolver: VerifyingResolver,
     /// The caps the identity actor enforces.
@@ -174,9 +176,11 @@ impl Services {
     }
 
     /// Whether an account with these canonical references may read: an owner, or one the
-    /// `readers` setting admits.
+    /// `readers` or `participants` setting admits.
     pub fn can_read<S: AsRef<str>>(&self, references: &[S]) -> bool {
-        self.is_owner(references) || self.readers.admits(references)
+        self.is_owner(references)
+            || self.readers.admits(references)
+            || self.participants.admits(references)
     }
 
     /// The DIDs listed in `owners`, which the identity actor watches.

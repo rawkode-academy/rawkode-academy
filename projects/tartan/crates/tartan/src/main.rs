@@ -102,6 +102,7 @@ async fn main() -> Result<()> {
         "deployment configuration read"
     );
     log_read_mode(&deployment.readers);
+    tracing::info!("{}", settings::participation_mode_line(&deployment.participants));
     log_owners(&resolver, &deployment);
 
     let listen: SocketAddr = env_or("TARTAN_LISTEN", "127.0.0.1:8080")
@@ -143,6 +144,7 @@ async fn main() -> Result<()> {
         clock: Arc::new(SystemClock),
         owners: deployment.owners.clone(),
         readers: deployment.readers.clone(),
+        participants: deployment.participants.clone(),
         resolver: resolver.clone(),
         identity_limits: tartan_forge::IdentityLimits::default(),
         objects: store,
@@ -178,6 +180,7 @@ async fn main() -> Result<()> {
             resolver,
             owners: deployment.owners.clone(),
             readers: deployment.readers.clone(),
+            participants: deployment.participants.clone(),
             trusted_proxies: settings.trusted_proxies.clone(),
             clock: Arc::new(SystemClock),
         })),

@@ -218,6 +218,7 @@ async fn forge_end_to_end() {
         clock: Arc::new(SystemClock),
         owners: identity.owners(),
         readers: tartan_config::deployment::Readers::default(),
+        participants: Default::default(),
         resolver: identity.resolver.clone(),
         identity_limits: tartan_forge::IdentityLimits::default(),
         objects: store.clone(),

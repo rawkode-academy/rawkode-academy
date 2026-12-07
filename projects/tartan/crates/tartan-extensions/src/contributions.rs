@@ -21,6 +21,9 @@ pub const SLOT_CATALOGUE: &str = "tartan-slots@1";
 pub enum Right {
     /// Reading: `GET` routes, renders and read tools.
     Read,
+    /// Participating: the tools and actions an extension declares `participate`, such as
+    /// opening an issue or commenting. Participants and owners hold it.
+    Participate,
     /// Changing data: tools and actions.
     Write,
     /// Administering the forge.
@@ -32,6 +35,7 @@ impl Right {
     pub fn as_str(self) -> &'static str {
         match self {
             Right::Read => "read",
+            Right::Participate => "participate",
             Right::Write => "write",
             Right::Admin => "admin",
         }
@@ -41,9 +45,33 @@ impl Right {
     pub fn parse(name: &str) -> Option<Right> {
         match name {
             "read" => Some(Right::Read),
+            "participate" => Some(Right::Participate),
             "write" => Some(Right::Write),
             "admin" => Some(Right::Admin),
             _ => None,
+        }
+    }
+
+    /// The access level of a caller holding `names`, for tool calls: `write`, else
+    /// `participate`, else `read`.
+    pub fn level<S: AsRef<str>>(names: &[S]) -> Right {
+        let held = Right::set(names);
+        if held.contains(&Right::Write) {
+            Right::Write
+        } else if held.contains(&Right::Participate) {
+            Right::Participate
+        } else {
+            Right::Read
+        }
+    }
+
+    /// A tool's declared `access` in its manifest entry: `read`, `participate` or `write`;
+    /// missing or unknown is `write`.
+    pub fn tool_access(tool: &Value) -> Right {
+        match tool["access"].as_str() {
+            Some("read") => Right::Read,
+            Some("participate") => Right::Participate,
+            _ => Right::Write,
         }
     }
 
@@ -352,7 +380,7 @@ fn write() -> Right {
 pub struct ActionDecl {
     /// The action's id.
     pub id: String,
-    /// The right a principal needs to run it: `write` or `admin`.
+    /// The right a principal needs to run it: `participate`, `write` or `admin`.
     #[serde(default = "write")]
     pub right: Right,
     /// The payload's JSON Schema, or `{"$ref": "#/tools/<tool>/input"}` for a tool's input;
@@ -551,7 +579,7 @@ impl Contributes {
             }
             if action.right == Right::Read {
                 return Err(at(
-                    "actions change data: their right is write or admin".to_owned()
+                    "actions change data: their right is participate, write or admin".to_owned()
                 ));
             }
             for id in &action.invalidates {

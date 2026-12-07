@@ -403,6 +403,7 @@ async fn identity_actor() {
             owner.did.parse::<IdentityRef>().expect("a DID reference"),
         ],
         readers: Readers::default(),
+        participants: Readers::default(),
         resolver,
         identity_limits: tartan_forge::IdentityLimits::default(),
         objects: store,

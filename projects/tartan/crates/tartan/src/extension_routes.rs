@@ -56,15 +56,74 @@ pub(crate) async fn list_on_repo(
     ))
 }
 
-async fn call_on_repo(
-    State(state): State<GatewayState>,
-    Extension(caller): Extension<RequestPrincipal>,
-    Path((org, repo, extension, call, name)): Path<(String, String, String, String, String)>,
-    Json(input): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
-    let principal = caller.0.ok_or(ApiError::Unauthorized)?;
-    let repo = resolve_repo(&state.client, &org, &repo).await?;
-    call_extension(&state, &repo, &extension, &call, name, input, &principal).await
+/// The access an installation's manifest declares for the tool or action `name`: a tool's
+/// `access`, an action's `right`; `None` when the manifest declares no such tool or action (the
+/// extension actor then refuses the call). Manifests are read once per `id@version`, which
+/// never changes.
+async fn declared_access(
+    state: &GatewayState,
+    installation: &InstallationInfo,
+    call: &str,
+    name: &str,
+) -> Result<Option<Right>, ApiError> {
+    let key = format!("{}@{}", installation.extension_id, installation.version);
+    let cached = state
+        .access
+        .manifests
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .cloned();
+    let manifest = match cached {
+        Some(manifest) => manifest,
+        None => {
+            let Some(package) = forge_handle(&state.client)?
+                .send(PackageQuery {
+                    id: installation.extension_id.clone(),
+                    version: installation.version.clone(),
+                })
+                .await?
+            else {
+                return Ok(None);
+            };
+            let manifest = std::sync::Arc::new(package.manifest);
+            state
+                .access
+                .manifests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key, manifest.clone());
+            manifest
+        }
+    };
+    Ok(match call {
+        "tools" => manifest["contributes"]["tools"]
+            .as_array()
+            .and_then(|tools| tools.iter().find(|tool| tool["name"] == name))
+            .map(Right::tool_access),
+        _ => Contributes::parse(manifest.get("contributes"))
+            .ok()
+            .and_then(|contributes| contributes.action(name).map(|action| action.right)),
+    })
+}
+
+/// Takes one `participate` call from the caller's budget and the forge-wide one (spec
+/// forge-access, *Participation is rate-limited*); owners are never limited.
+fn limit_participation(state: &GatewayState, principal: &Principal) -> Result<(), ApiError> {
+    let limited = |retry_after| ApiError::TooManyRequests {
+        message: "too many issues and comments for now; try again later".to_owned(),
+        retry_after,
+    };
+    state
+        .access
+        .participation
+        .take(&principal.account)
+        .map_err(limited)?;
+    state
+        .access
+        .participation_total
+        .take("forge")
+        .map_err(limited)
 }
 
 /// The body of a `render` call: the props, and where the view is shown.
@@ -117,9 +176,9 @@ async fn call_extension(
     input: Value,
     principal: &Principal,
 ) -> Result<Json<Value>, ApiError> {
-    // Someone who may read but not write may call only the tools a manifest declares
-    // `access: "read"`, run read-only (design D4, *Rights*).
-    let read_only = !principal.rights.write;
+    // The extension actor runs a tool only when its declared access is within the caller's
+    // rights: someone who may only read calls `read` tools, run read-only, and a participant
+    // also `participate` tools (design D4, *Rights*).
     let viewer = principal.caller();
     let rights: Vec<String> = principal
         .rights
@@ -133,6 +192,13 @@ async fn call_extension(
         })
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("extension {extension} on {}", repo.path)))?;
+    let participant = principal.rights.participate && !principal.rights.write;
+    if participant && matches!(call, "tools" | "actions") {
+        let declared = declared_access(state, &installation, call, &name).await?;
+        if declared == Some(Right::Participate) {
+            limit_participation(state, principal)?;
+        }
+    }
     let handle = extension_handle(
         &state.client,
         &installation.installation_id,
@@ -145,7 +211,7 @@ async fn call_extension(
                     tool: name,
                     args: input,
                     viewer,
-                    read_only,
+                    rights,
                 })
                 .await?
         }

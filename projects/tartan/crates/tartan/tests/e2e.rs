@@ -307,6 +307,7 @@ async fn sign_in_sign_push_and_protect_main() {
         clock: clock.clone(),
         owners: identity.owners(),
         readers: Readers::default(),
+        participants: Default::default(),
         resolver: identity.resolver.clone(),
         identity_limits: IdentityLimits::default(),
         objects: store,

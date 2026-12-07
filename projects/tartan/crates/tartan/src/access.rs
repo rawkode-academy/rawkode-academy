@@ -50,6 +50,8 @@ pub struct AccessConfig {
     pub owners: Vec<IdentityRef>,
     /// The deployment configuration's readers.
     pub readers: Readers,
+    /// The deployment configuration's participants, who also read.
+    pub participants: Readers,
     /// Reverse proxies whose `X-Forwarded-For` gives the client address.
     pub trusted_proxies: Vec<IpNet>,
     /// The forge's clock.
@@ -71,6 +73,15 @@ pub struct Access {
     /// `self` calls that insert a row or make the forge fetch, per principal account (design
     /// D4, *Route classes*): 600 an hour, bursts of 100.
     pub(crate) self_calls: RateLimiter,
+    /// A participant's calls of `participate` tools and actions, per account: 120 an hour,
+    /// bursts of 10 (spec forge-access, *Participation is rate-limited*).
+    pub(crate) participation: RateLimiter,
+    /// Every participant's `participate` calls together, forge-wide: 3,600 an hour, bursts of
+    /// 200, so many accounts cannot flood the forge either.
+    pub(crate) participation_total: RateLimiter,
+    /// Registered manifests by `id@version`, which never change, for a tool's or action's
+    /// declared access.
+    pub(crate) manifests: Mutex<HashMap<String, Arc<serde_json::Value>>>,
     /// DIDs whose background lookup is running, so each has at most one in flight.
     pub(crate) lookups: Mutex<std::collections::HashSet<String>>,
 }
@@ -86,7 +97,10 @@ impl Access {
             people_lookups: RateLimiter::new(200, 500, clock.clone()),
             resolves: RateLimiter::new(30, 2_000, clock.clone()),
             cli_tokens: RateLimiter::new(10, 6_000, clock.clone()),
-            self_calls: RateLimiter::new(100, 6_000, clock),
+            self_calls: RateLimiter::new(100, 6_000, clock.clone()),
+            participation: RateLimiter::new(10, 30_000, clock.clone()),
+            participation_total: RateLimiter::new(200, 1_000, clock),
+            manifests: Mutex::new(HashMap::new()),
             lookups: Mutex::new(std::collections::HashSet::new()),
         }
     }
@@ -140,11 +154,16 @@ impl Access {
     pub fn rights_of<S: AsRef<str>>(&self, references: &[S]) -> Rights {
         if self.is_owner(references) {
             Rights::ALL
+        } else if self.config.participants.admits(references) {
+            Rights {
+                read: true,
+                participate: true,
+                ..Rights::NONE
+            }
         } else if self.config.readers.admits(references) {
             Rights {
                 read: true,
-                write: false,
-                admin: false,
+                ..Rights::NONE
             }
         } else {
             Rights::NONE
@@ -269,6 +288,8 @@ pub(crate) fn cookie_value<'h>(headers: &'h HeaderMap, name: &str) -> Option<&'h
 pub struct Rights {
     /// `GET` routes and extension `render` calls.
     pub read: bool,
+    /// Calls of the tools and actions extensions declare `participate`.
+    pub participate: bool,
     /// Extension `tool` and `act` calls.
     pub write: bool,
     /// Creating groups and repositories, placements and subscribers.
@@ -279,12 +300,14 @@ impl Rights {
     /// Every right: an owner.
     pub const ALL: Rights = Rights {
         read: true,
+        participate: true,
         write: true,
         admin: true,
     };
     /// No right: a signed-in person the forge does not let read.
     pub const NONE: Rights = Rights {
         read: false,
+        participate: false,
         write: false,
         admin: false,
     };
@@ -293,6 +316,7 @@ impl Rights {
     pub fn names(self) -> Vec<&'static str> {
         [
             (self.read, "read"),
+            (self.participate, "participate"),
             (self.write, "write"),
             (self.admin, "admin"),
         ]
@@ -301,9 +325,13 @@ impl Rights {
         .collect()
     }
 
+    /// The rights of a token with `scopes` acting for an account with these rights. Only an
+    /// owner's token with `write` participates: a participant's token is a reader's, so
+    /// participation stays with the person's own sessions (spec forge-access).
     fn within(self, scopes: &[TokenScope]) -> Rights {
         Rights {
             read: self.read && scopes.contains(&TokenScope::Read),
+            participate: self.write && self.participate && scopes.contains(&TokenScope::Write),
             write: self.write && scopes.contains(&TokenScope::Write),
             admin: self.admin && scopes.contains(&TokenScope::Admin),
         }
@@ -423,15 +451,20 @@ pub fn classify(method: &Method, path: &str) -> RouteClass {
 
 /// The class of a tree request (design D2): from the method and the parsed resource, never
 /// from a route template. `GET` reads; creating a child is administration; an extension call is
-/// a write, except `render`, and a tool call by someone who may only read, which the extension
-/// actor runs only when the manifest declares the tool `access: "read"`; a signature re-check
-/// is its own class.
-pub fn tree_class(method: &Method, target: Option<&TreeTarget>, reader: bool) -> RouteClass {
+/// a write, except `render`; a tool call by someone who may read but not write, and an action
+/// by a participant, are admitted as reads, because the extension actor checks the tool's
+/// declared access and the action's right against the caller's rights; a signature re-check is
+/// its own class.
+pub fn tree_class(method: &Method, target: Option<&TreeTarget>, rights: Rights) -> RouteClass {
     let is_get = method == Method::GET || method == Method::HEAD;
+    let limited = rights.read && !rights.write;
     match target.map(|target| &target.resource) {
         Some(Resource::Recheck(_)) => RouteClass::Recheck,
         Some(Resource::ExtensionCall { call, .. }) if !is_get => {
-            if call == "render" || (call == "tools" && reader) {
+            let admitted = call == "render"
+                || (call == "tools" && limited)
+                || (call == "actions" && limited && rights.participate);
+            if admitted {
                 RouteClass::Read
             } else {
                 RouteClass::Write
@@ -527,13 +560,11 @@ pub async fn authenticate(
     } else {
         None
     };
-    // A reader's tool call is admitted here; the extension actor runs it only when the
-    // manifest declares the tool `access: "read"` (`call_extension` passes `read_only`).
-    let reader = principal
-        .as_ref()
-        .is_some_and(|p| p.rights.read && !p.rights.write);
+    // A reader's or participant's tool call is admitted here; the extension actor runs it only
+    // when the manifest declares the tool's access within the caller's rights.
+    let rights = principal.as_ref().map_or(Rights::NONE, |p| p.rights);
     let class = if tree {
-        tree_class(&method, target.as_ref(), reader)
+        tree_class(&method, target.as_ref(), rights)
     } else {
         classify(&method, &path)
     };
@@ -594,6 +625,9 @@ pub async fn authenticate(
         let message = match class {
             RouteClass::Sessions | RouteClass::Tokens if principal.session_id().is_none() => {
                 "only a browser or CLI session may do this, not an access token"
+            }
+            RouteClass::Write | RouteClass::Admin if rights.participate => {
+                "participants may open issues and comment; only forge owners can make other changes"
             }
             RouteClass::Write | RouteClass::Admin if rights.read => {
                 "read-only: only forge owners can make changes until membership exists"
@@ -656,7 +690,16 @@ mod tests {
         let get = Method::GET;
         let post = Method::POST;
         let at = |text: &str| tree_routes::parse(text, None);
-        let class = |method: &Method, text: &str| tree_class(method, at(text).as_ref(), false);
+        let owner = Rights::ALL;
+        let reader = Rights {
+            read: true,
+            ..Rights::NONE
+        };
+        let participant = Rights {
+            participate: true,
+            ..reader
+        };
+        let class = |method: &Method, text: &str| tree_class(method, at(text).as_ref(), owner);
         assert_eq!(class(&get, "/-/api/tree"), RouteClass::Read);
         assert_eq!(class(&post, "/-/api/tree"), RouteClass::Admin);
         assert_eq!(class(&post, "/-/api/tree/acme/platform"), RouteClass::Admin);
@@ -667,9 +710,16 @@ mod tests {
         let tool = "/-/api/tree/acme/platform/api/-/extensions/issues/tools/create";
         assert_eq!(class(&post, tool), RouteClass::Write);
         assert_eq!(
-            tree_class(&post, at(tool).as_ref(), true),
+            tree_class(&post, at(tool).as_ref(), reader),
             RouteClass::Read,
             "a reader's tool call, which the extension runs read only"
+        );
+        let act = "/-/api/tree/a/-/extensions/issues/actions/create";
+        assert_eq!(tree_class(&post, at(act).as_ref(), reader), RouteClass::Write);
+        assert_eq!(
+            tree_class(&post, at(act).as_ref(), participant),
+            RouteClass::Read,
+            "a participant's action, which the extension checks against its declared right"
         );
         assert_eq!(
             class(&post, "/-/api/tree/a/-/extensions/issues/render/board"),
@@ -711,9 +761,22 @@ mod tests {
             reader.within(&[TokenScope::Read, TokenScope::Write, TokenScope::Admin]),
             reader
         );
+        let participant = Rights {
+            participate: true,
+            ..reader
+        };
+        assert_eq!(
+            participant.within(&[TokenScope::Read, TokenScope::Write]),
+            reader,
+            "a participant's token only reads"
+        );
+        assert_eq!(
+            Rights::ALL.within(&[TokenScope::Read, TokenScope::Write]).names(),
+            vec!["read", "participate", "write"]
+        );
         assert_eq!(
             Rights::ALL.within(&[TokenScope::Write]).names(),
-            vec!["write"]
+            vec!["participate", "write"]
         );
     }
 

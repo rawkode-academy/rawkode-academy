@@ -256,17 +256,20 @@ impl IdentityWorld {
         self.access_client(
             base,
             readers,
+            Readers::Owners,
             clock,
             proxies,
             WebClient::Confidential(self.keyset.clone()),
         )
     }
 
-    /// The gateway's access state with `client` as its web sign-in client.
+    /// The gateway's access state with `client` as its web sign-in client, admitting `readers`
+    /// and `participants`.
     pub fn access_client(
         &self,
         base: &str,
         readers: Readers,
+        participants: Readers,
         clock: Arc<dyn Clock>,
         proxies: Vec<ipnet::IpNet>,
         client: WebClient,
@@ -278,6 +281,7 @@ impl IdentityWorld {
             resolver: self.resolver.clone(),
             owners: self.owners(),
             readers,
+            participants,
             trusted_proxies: proxies,
             clock,
         }))
@@ -1175,6 +1179,7 @@ impl Forge {
             clock: clock.clone(),
             owners: identity.owners(),
             readers: readers.clone(),
+            participants: Default::default(),
             resolver: identity.resolver.clone(),
             identity_limits,
             objects: store.clone(),
@@ -1224,10 +1229,30 @@ impl Forge {
             .await
     }
 
+    /// Starts another gateway over the same actors admitting `readers` and `participants`.
+    pub async fn gateway_participating(&self, readers: Readers, participants: Readers) -> String {
+        let keyset = self.identity.keyset.clone();
+        self.gateway_full(readers, participants, Vec::new(), move |_| {
+            WebClient::Confidential(keyset)
+        })
+        .await
+    }
+
     /// Starts another gateway whose web sign-in client `client` builds from its origin.
     pub async fn gateway_with(
         &self,
         readers: Readers,
+        proxies: Vec<ipnet::IpNet>,
+        client: impl FnOnce(&str) -> WebClient,
+    ) -> String {
+        self.gateway_full(readers, Readers::Owners, proxies, client)
+            .await
+    }
+
+    async fn gateway_full(
+        &self,
+        readers: Readers,
+        participants: Readers,
         proxies: Vec<ipnet::IpNet>,
         client: impl FnOnce(&str) -> WebClient,
     ) -> String {
@@ -1240,6 +1265,7 @@ impl Forge {
             access: self.identity.access_client(
                 &base,
                 readers,
+                participants,
                 self.clock.clone(),
                 proxies,
                 client(&base),

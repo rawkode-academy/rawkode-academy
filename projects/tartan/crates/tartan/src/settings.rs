@@ -260,10 +260,27 @@ pub fn read_mode_line(readers: &tartan_config::deployment::Readers) -> String {
                             a private-forge page)"
             .to_owned(),
         Readers::SignedIn => "readers: signed_in (anyone who can sign in with a configured \
-                              provider can read every org and repository)"
+                              provider can read every group and repository)"
             .to_owned(),
         Readers::Listed(listed) => format!(
             "readers: {} listed identities (owners and these people can read)",
+            listed.len()
+        ),
+    }
+}
+
+/// The startup log line naming who may participate.
+pub fn participation_mode_line(participants: &tartan_config::deployment::Readers) -> String {
+    use tartan_config::deployment::Readers;
+    match participants {
+        Readers::Owners => "participants: owners (only owners participate; other people cannot \
+                            open issues or comment)"
+            .to_owned(),
+        Readers::SignedIn => "participants: signed_in (anyone who can sign in may read, open \
+                              issues and comment)"
+            .to_owned(),
+        Readers::Listed(listed) => format!(
+            "participants: {} listed identities (these people may read, open issues and comment)",
             listed.len()
         ),
     }

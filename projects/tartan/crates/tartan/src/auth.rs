@@ -1187,6 +1187,7 @@ mod tests {
             resolver,
             owners: Vec::new(),
             readers: Default::default(),
+            participants: Default::default(),
             trusted_proxies: Vec::new(),
             clock: Arc::new(tartan_forge::SystemClock),
         });
