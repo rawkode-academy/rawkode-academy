@@ -17,17 +17,62 @@ as() { # as <home> <account> dern args...
   DERN_HOME="$WORK/$home" DERN_PDS=$(acct "$who" pds) DERN_HANDLE=$(acct "$who" handle) \
     DERN_APP_PASSWORD=$(acct "$who" password) "$DERN" "$@"
 }
+init_as() { # init_as <home> <account> <transcript> init-args...: types the kit's last group back
+  local home=$1 who=$2 out=$3 fifo line kit="" wr status
+  shift 3
+  fifo=$(mktemp -u)
+  mkfifo "$fifo"
+  exec {wr}<>"$fifo"
+  : >"$out"
+  set +e
+  as "$home" "$who" init "$@" <"$fifo" 2>&1 | while IFS= read -r line; do
+    printf '%s\n' "$line" | tee -a "$out"
+    if [[ -z $kit && $line =~ (DERN-[0-9a-f-]+) ]]; then
+      kit=${BASH_REMATCH[1]}
+      printf '%s\n' "${kit##*-}" >&"$wr"
+    fi
+  done
+  status=${PIPESTATUS[0]}
+  set -e
+  exec {wr}>&-
+  rm -f "$fifo"
+  return "$status"
+}
 step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 fail() {
   echo "FAIL: $*"
   exit 1
 }
 
+step "alice: init does not finish until the recovery kit is confirmed"
+if as alice-laptop alice init --device-name laptop --dir "$WORK/alice-config" </dev/null; then
+  fail "init finished without confirming the kit"
+fi
+echo "unconfirmed init refused"
+
 step "alice: init with a few core types and a working copy"
-as alice-laptop alice init --device-name laptop --dir "$WORK/alice-config" \
-  --core-types Login,Secret,Env,Database | tee "$WORK/init.txt"
+init_as alice-laptop alice "$WORK/init.txt" --device-name laptop --dir "$WORK/alice-config" \
+  --core-types Login,Secret,Env,Database
 KIT=$(grep -o 'DERN-[0-9a-f-]*' "$WORK/init.txt")
 ls "$WORK/alice-config/personal"
+ANCHOR=$(as alice-laptop alice anchor)
+
+step "alice: a second init on another device is refused and changes nothing"
+if as alice-desktop alice init --device-name desktop --dir "$WORK/alice-desktop" \
+  </dev/null 2>"$WORK/reinit.txt"; then
+  fail "a second init was accepted"
+fi
+cat "$WORK/reinit.txt"
+grep -q 'dern device join' "$WORK/reinit.txt" || fail "refusal does not name dern device join"
+grep -q 'dern recover' "$WORK/reinit.txt" || fail "refusal does not name dern recover"
+if grep -q 'DERN-' "$WORK/reinit.txt"; then fail "a refused init showed a kit"; fi
+[ "$(as alice-laptop alice anchor)" = "$ANCHOR" ] || fail "the trust anchor changed"
+
+step "alice: the kit verifies; another one does not"
+DERN_RECOVERY_KIT="$KIT" as alice-laptop alice kit verify
+if DERN_RECOVERY_KIT="DERN-$(printf '0%.0s' $(seq 1 64))" as alice-laptop alice kit verify 2>/dev/null; then
+  fail "a wrong kit verified"
+fi
 
 step "alice: typed items, validated by CUE"
 as alice-laptop alice item set Personal github -t '#Login' -f username=alice -f password=hunter2
@@ -83,7 +128,7 @@ fi
 echo "DERN_* variables are not passed on"
 
 step "bob: init on another PDS; alice confirms his fingerprint and shares"
-as bob-laptop bob init --device-name laptop --dir "$WORK/bob-config" > /dev/null
+init_as bob-laptop bob "$WORK/bob-init.txt" --device-name laptop --dir "$WORK/bob-config" >/dev/null
 echo y | as alice-laptop alice vault share api-prod "$(acct bob did)" --role writer
 as bob-laptop bob vault join "$TEAM"
 as bob-laptop bob item get "$TEAM" stripe --field value
@@ -91,7 +136,8 @@ as bob-laptop bob item set "$TEAM" sentry -f value=dsn-from-bob
 as alice-laptop alice item list api-prod
 
 step "alice: share one item with carol for 15 seconds"
-as carol-laptop carol init --device-name laptop --dir "$WORK/carol-config" --core-types none > /dev/null
+init_as carol-laptop carol "$WORK/carol-init.txt" --device-name laptop --dir "$WORK/carol-config" \
+  --core-types none >/dev/null
 SHARED=$(as alice-laptop alice item share Personal github "$(acct carol did)" --ttl 15s --yes | tail -1 | tr -d ' ')
 as carol-laptop carol vault join "$SHARED"
 as carol-laptop carol item get "$SHARED" github --field password

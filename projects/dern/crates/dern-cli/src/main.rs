@@ -38,8 +38,9 @@ pub struct LoginArgs {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Create Dern keys for an account, set up this device and a working
-    /// copy of the vault config.
+    /// Create Dern keys for a new account, set up this device and a working
+    /// copy of the vault config. Refuses an account that already uses Dern,
+    /// and asks for the last group of the new recovery kit before finishing.
     Init {
         #[command(flatten)]
         login: LoginArgs,
@@ -83,6 +84,9 @@ enum Command {
     },
     /// List the built-in core types.
     Types,
+    /// Recovery kit checks.
+    #[command(subcommand)]
+    Kit(KitCommand),
     /// Show this account's trust anchor, for machines and for others to
     /// check before sharing with you.
     Anchor,
@@ -113,6 +117,14 @@ enum Command {
     Machine(commands::machine::MachineCommand),
 }
 
+/// Recovery kit subcommands.
+#[derive(Subcommand)]
+enum KitCommand {
+    /// Check that a recovery kit (`DERN_RECOVERY_KIT`, or asked for) belongs
+    /// to this account.
+    Verify,
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -132,6 +144,7 @@ async fn main() {
         Command::Pull { dir, force } => commands::config::pull(&ctx, dir.as_deref(), force).await,
         Command::Push { dir } => commands::config::push(&ctx, dir.as_deref()).await,
         Command::Types => commands::config::types(),
+        Command::Kit(KitCommand::Verify) => commands::account::kit_verify(&ctx).await,
         Command::Anchor => commands::account::anchor(&ctx).await,
         Command::Device(cmd) => commands::device::run(&ctx, cmd).await,
         Command::Vault(cmd) => commands::vault::run(&ctx, cmd).await,

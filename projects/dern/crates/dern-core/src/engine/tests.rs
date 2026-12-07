@@ -8,7 +8,7 @@ use crate::pairing::{
     SponsorContext, SponsorEffect, SponsorEvent,
 };
 use crate::ports::memory::{MemoryClient, MemoryNetwork, MemoryTrust};
-use crate::ports::{Clock, Publisher as _, SystemClock, VaultTransport as _};
+use crate::ports::{Clock, Directory as _, Publisher as _, SystemClock, VaultTransport as _};
 
 type TestEngine = Engine<MemoryClient, MemoryTrust, SystemClock>;
 
@@ -1053,4 +1053,81 @@ async fn writers_cannot_choose_env_variable_names() {
     )
     .unwrap();
     assert!(env.is_empty(), "{env:?}");
+}
+
+#[tokio::test]
+async fn init_refuses_an_account_that_already_uses_dern() {
+    let net = MemoryNetwork::new();
+    let (alice, kit) = account(&net, "did:alice").await;
+    let anchor = alice.trust_anchor().await.unwrap();
+    let records = |net: &MemoryNetwork| {
+        let net = net.clone();
+        async move {
+            net.client("did:alice", "did:alice.test")
+                .account_records("did:alice")
+                .await
+                .unwrap()
+        }
+    };
+    let before = records(&net).await;
+
+    // A second `init`, from a fresh device, is refused and writes nothing.
+    let again = Engine::init_account(
+        net.client("did:alice", "did:alice.test"),
+        MemoryTrust::default(),
+        SystemClock,
+        "desktop",
+    )
+    .await;
+    assert!(
+        matches!(&again, Err(Error::AccountExists { did }) if did == "did:alice"),
+        "second init was not refused"
+    );
+    let message = again.err().unwrap().to_string();
+    assert!(message.contains("dern device join") && message.contains("dern recover"));
+    let after = records(&net).await;
+    assert_eq!(
+        after.root.map(|r| r.root_key),
+        before.root.map(|r| r.root_key)
+    );
+    assert_eq!(after.devices.len(), before.devices.len());
+    assert_eq!(alice.trust_anchor().await.unwrap(), anchor);
+
+    // Even with the old kit, `init` does not republish.
+    assert!(matches!(
+        Engine::init_account_with_kit(
+            net.client("did:alice", "did:alice.test"),
+            MemoryTrust::default(),
+            SystemClock,
+            &kit,
+            "desktop",
+        )
+        .await,
+        Err(Error::AccountExists { .. })
+    ));
+
+    // A leftover device or revocation without a root still counts as in use.
+    net.tamper_account("did:alice", |recs| recs.root = None);
+    assert!(matches!(
+        Engine::<MemoryClient, MemoryTrust, SystemClock>::ensure_new_account(
+            &net.client("did:alice", "did:alice.test")
+        )
+        .await,
+        Err(Error::AccountExists { .. })
+    ));
+
+    // A fresh account is still accepted.
+    Engine::<MemoryClient, MemoryTrust, SystemClock>::ensure_new_account(
+        &net.client("did:bob", "did:bob.test"),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn verify_kit_accepts_only_this_accounts_kit() {
+    let net = MemoryNetwork::new();
+    let (alice, kit) = account(&net, "did:alice").await;
+    alice.verify_kit(&kit).await.unwrap();
+    assert!(alice.verify_kit(&RecoveryKit::generate()).await.is_err());
 }

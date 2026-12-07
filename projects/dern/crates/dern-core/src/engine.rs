@@ -141,10 +141,8 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
     // ─── Accounts ───────────────────────────────────────────────────────────
 
-    /// Creates a brand-new account on this network: a recovery kit, the
-    /// account keys derived from it, this device's certificate and the
-    /// personal vault. The account keys are dropped before returning: only
-    /// the kit can bring them back.
+    /// Creates a brand-new account on this network with a fresh recovery
+    /// kit. See [`Engine::init_account_with_kit`].
     pub async fn init_account(
         net: N,
         trust: T,
@@ -152,6 +150,43 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         device_name: &str,
     ) -> Result<(Self, RecoveryKit)> {
         let kit = RecoveryKit::generate();
+        let engine = Self::init_account_with_kit(net, trust, clock, &kit, device_name).await?;
+        Ok((engine, kit))
+    }
+
+    /// Fails with [`Error::AccountExists`] if `net`'s account already
+    /// publishes a root, a device or a revocation. Run it before showing a
+    /// new recovery kit, so that nothing is shown or written for an account
+    /// that is already set up.
+    ///
+    /// This guards against mistakes, not attackers: a PDS that hides the
+    /// records can still make an account look new, but then the old devices
+    /// will refuse the new root because they pinned the old one.
+    pub async fn ensure_new_account(net: &N) -> Result<()> {
+        let did = net.did();
+        let records = net.account_records(did).await?;
+        if records.root.is_some() || !records.devices.is_empty() || !records.revocations.is_empty()
+        {
+            return Err(Error::AccountExists {
+                did: did.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Creates a brand-new account on this network from `kit`: the account
+    /// keys derived from it, this device's certificate and the personal
+    /// vault. Refuses an account that already has Dern records (see
+    /// [`Engine::ensure_new_account`]). The account keys are dropped before
+    /// returning: only the kit can bring them back.
+    pub async fn init_account_with_kit(
+        net: N,
+        trust: T,
+        clock: C,
+        kit: &RecoveryKit,
+        device_name: &str,
+    ) -> Result<Self> {
+        Self::ensure_new_account(&net).await?;
         let account = kit.account_keys();
         let device = DeviceKeys::generate();
         let did = net.did().to_owned();
@@ -182,7 +217,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         engine
             .create_vault("Personal", SpacePolicy::Personal, Some(PERSONAL_SKEY))
             .await?;
-        Ok((engine, kit))
+        Ok(engine)
     }
 
     /// Enrols a new device from a recovery kit: derives the account keys,
@@ -305,6 +340,12 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         );
         self.net.publish_device(&cert).await?;
         Ok(cert)
+    }
+
+    /// Checks that `kit` belongs to this account, against its verified,
+    /// published root.
+    pub async fn verify_kit(&self, kit: &RecoveryKit) -> Result<()> {
+        self.check_account_keys(&kit.account_keys()).await
     }
 
     async fn check_account_keys(&self, account: &AccountKeys) -> Result<()> {
