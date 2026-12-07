@@ -127,7 +127,7 @@ const styles = {
 		w: "2.5",
 		h: "2.5",
 		flexShrink: 0,
-		borderRadius: "full",
+		borderRadius: "xs",
 		borderWidth: "2px",
 		borderColor: "var(--dot, token(colors.fg.subtle))",
 		bg: "var(--dot, transparent)",

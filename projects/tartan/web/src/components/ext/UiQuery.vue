@@ -281,7 +281,7 @@ const styles = {
 		h: "6",
 		px: "2",
 		flexShrink: 0,
-		borderRadius: "full",
+		borderRadius: "sm",
 		borderWidth: "1px",
 		borderColor: "border.default",
 		bg: "bg.surface",

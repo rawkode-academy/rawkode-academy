@@ -8,7 +8,7 @@ import type { Option } from "./types.ts";
 const props = defineProps<{ option: Option; compact?: boolean }>();
 const styles = {
 	row: css({ display: "inline-flex", alignItems: "center", gap: "2", minW: "0" }),
-	dot: css({ w: "2.5", h: "2.5", borderRadius: "full", flexShrink: 0 }),
+	dot: css({ w: "2.5", h: "2.5", borderRadius: "xs", flexShrink: 0 }),
 	text: css({ display: "flex", flexDirection: "column", minW: "0" }),
 	label: css({ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }),
 	description: css({ fontSize: "sm", color: "fg.muted", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }),

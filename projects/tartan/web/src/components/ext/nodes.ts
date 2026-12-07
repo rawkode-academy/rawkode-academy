@@ -136,7 +136,7 @@ const styles = {
 		gap: "1.5",
 		h: "8",
 		px: "3",
-		borderRadius: "full",
+		borderRadius: "sm",
 		borderWidth: "1px",
 		borderColor: "transparent",
 		color: "fg.muted",

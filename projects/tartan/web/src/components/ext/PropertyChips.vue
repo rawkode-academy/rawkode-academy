@@ -94,7 +94,7 @@ const styles = {
 		h: "6",
 		maxW: "56",
 		px: "2",
-		borderRadius: "full",
+		borderRadius: "sm",
 		borderWidth: "1px",
 		borderColor: "border.default",
 		bg: "bg.surface",
@@ -105,7 +105,7 @@ const styles = {
 		overflow: "hidden",
 		"[data-board-card] &": { bg: "bg.raised" },
 	}),
-	dot: css({ w: "2", h: "2", flexShrink: 0, borderRadius: "full", bg: "var(--hue)" }),
+	dot: css({ w: "2", h: "2", flexShrink: 0, borderRadius: "xs", bg: "var(--hue)" }),
 	icon: css({ flexShrink: 0, color: "fg.subtle" }),
 	text: css({ overflow: "hidden", textOverflow: "ellipsis", minW: 0 }),
 };

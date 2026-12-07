@@ -225,7 +225,7 @@ const styles = {
 	dot: css({
 		w: "2",
 		h: "2",
-		borderRadius: "full",
+		borderRadius: "xs",
 		bg: "fg.subtle",
 		"&[data-live=true]": { bg: "success.solid", boxShadow: "0 0 0 3px token(colors.success.subtle)" },
 	}),

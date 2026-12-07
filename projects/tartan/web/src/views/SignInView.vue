@@ -15,6 +15,7 @@ import { useRoute, useRouter } from "vue-router";
 import { css } from "styled-system/css";
 import { Alert, Avatar, Button } from "../components/ds";
 import Logo from "../components/ui/Logo.vue";
+import Tartan from "../components/ds/Tartan.vue";
 import { describeMe, devIdentity, signedIn } from "../lib/account.ts";
 import { client, loadAccount } from "../lib/client.ts";
 import { type OutcomeDetails, problemText, safeReturnTo } from "../lib/signin.ts";
@@ -85,7 +86,7 @@ const styles = {
 		boxShadow: "lg",
 		overflow: "hidden",
 	}),
-	stripe: css({ h: "1", backgroundImage: "token(gradients.sett)" }),
+	stripe: css({ h: "16", borderBottomWidth: "1px", borderColor: "border.default" }),
 	inner: css({ display: "grid", gap: "6", px: { base: "5", sm: "8" }, pt: { base: "7", sm: "9" }, pb: { base: "6", sm: "8" } }),
 	brand: css({ display: "grid", justifyItems: "center", gap: "4", textAlign: "center" }),
 	mark: css({
@@ -120,6 +121,7 @@ const styles = {
 	}),
 	placeholder: css({ h: "10", borderRadius: "md", bg: "bg.subtle", borderWidth: "1px", borderColor: "border.default", animation: "pulse" }),
 	retry: css({ mt: "2.5" }),
+	markLift: css({ mt: "-16", bg: "bg.surface", boxShadow: "md", position: "relative" }),
 	foot: css({ fontSize: "sm", color: "fg.subtle", textAlign: "center", textWrap: "pretty", px: "4" }),
 };
 </script>
@@ -128,10 +130,10 @@ const styles = {
 	<div :class="styles.page">
 		<div :class="styles.box">
 			<section :class="styles.card" aria-labelledby="sign-in-title">
-				<div :class="styles.stripe" aria-hidden="true" />
+				<Tartan :class="styles.stripe" />
 				<div :class="styles.inner">
 					<div :class="styles.brand">
-						<span :class="styles.mark"><Logo :size="32" /></span>
+						<span :class="[styles.mark, styles.markLift]"><Logo :size="32" /></span>
 						<div>
 							<h1 id="sign-in-title" :class="styles.title">Sign in to Tartan</h1>
 							<p :class="styles.tagline">Issues, boards and signed commits for your forge.</p>

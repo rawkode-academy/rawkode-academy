@@ -29,7 +29,9 @@ import {
 	MenuItem,
 	MenuLabel,
 	MenuSeparator,
+	PalettePicker,
 	Picker,
+	Tartan,
 	Popover,
 	RadioGroup,
 	Select,
@@ -224,6 +226,7 @@ const styles = {
 			<a v-for="[id, label] in SECTIONS" :key="id" :href="`#${id}`" @click.prevent="jump(id)">{{ label }}</a>
 		</nav>
 		<div>
+			<Tartan :class="css({ h: '28', borderRadius: 'xl', mb: '6', borderWidth: '1px', borderColor: 'border.default' })" />
 			<header :class="styles.hero">
 				<div>
 					<div :class="styles.eyebrow">Sett · Tartan's design system</div>
@@ -246,6 +249,12 @@ const styles = {
 					</button>
 				</div>
 			</header>
+
+			<section :class="styles.section" style="padding-top: 1.5rem">
+				<h2 :class="styles.h2">Palette</h2>
+				<p :class="styles.sectionLead">Every token follows the palette. Rosé Pine is the default; each has a light and a dark mode.</p>
+				<PalettePicker v-model="settings.palette" />
+			</section>
 
 			<!-- Foundations -->
 			<section id="foundations" :class="styles.section">

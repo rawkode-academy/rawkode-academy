@@ -6,7 +6,7 @@ import Icon from "../ui/Icon.vue";
 import type { IconName, LabelHue, Tone } from "./types.ts";
 
 const props = defineProps<{ tone?: Tone | "muted" | "accent"; hue?: LabelHue; icon?: IconName; dot?: boolean }>();
-const dotStyle = css({ w: "1.5", h: "1.5", borderRadius: "full", bg: "currentColor", flexShrink: 0 });
+const dotStyle = css({ w: "1.5", h: "1.5", borderRadius: "xs", bg: "currentColor", flexShrink: 0 });
 </script>
 
 <template>

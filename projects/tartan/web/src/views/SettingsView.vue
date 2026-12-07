@@ -9,7 +9,7 @@
 import { computed, ref } from "vue";
 import { css } from "styled-system/css";
 import { field, segmented } from "styled-system/recipes";
-import { Field, IconButton, Input, Switch } from "../components/ds";
+import { Field, IconButton, Input, PalettePicker, Switch } from "../components/ds";
 import IdentitySettings from "../components/settings/IdentitySettings.vue";
 import { panel } from "../components/settings/panel.ts";
 import SessionSettings from "../components/settings/SessionSettings.vue";
@@ -51,6 +51,7 @@ const stepTheme = (event: KeyboardEvent) => {
 
 const seg = segmented();
 const styles = {
+	stackRow: css({ display: "grid", gap: "3" }),
 	page: css({ maxW: "6xl" }),
 	inline: css({ display: "flex", gap: "2", alignItems: "center", flexWrap: "wrap" }),
 	row: css({
@@ -156,6 +157,14 @@ const styles = {
 								<Icon :name="t.icon" :size="14" /> {{ t.label }}
 							</button>
 						</div>
+					</div>
+					<div :class="panel.divider" />
+					<div :class="styles.stackRow">
+						<div :class="styles.rowText">
+							<span id="palette-label" :class="panel.label">Palette</span>
+							<span :class="panel.help">Colours for every page, in light and dark. Rosé Pine unless you choose another.</span>
+						</div>
+						<PalettePicker v-model="settings.palette" label="Palette" data-testid="palette-picker" />
 					</div>
 					<div :class="panel.divider" />
 					<div :class="styles.row">

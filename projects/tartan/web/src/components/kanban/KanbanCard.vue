@@ -103,7 +103,7 @@ const styles = {
 		gap: "1.5",
 		h: "6",
 		px: "2",
-		borderRadius: "full",
+		borderRadius: "sm",
 		borderWidth: "1px",
 		borderColor: "border.default",
 		bg: "bg.raised",
@@ -112,7 +112,7 @@ const styles = {
 		fontWeight: "medium",
 		whiteSpace: "nowrap",
 	}),
-	dot: css({ w: "2", h: "2", flexShrink: 0, borderRadius: "full", bg: "var(--hue)" }),
+	dot: css({ w: "2", h: "2", flexShrink: 0, borderRadius: "xs", bg: "var(--hue)" }),
 	fields: css({ display: "flex", flexWrap: "wrap", gap: "2", fontSize: "sm", color: "fg.muted" }),
 	title: css({ flex: 1, minW: 0, fontWeight: "medium", fontSize: "md", lineHeight: "snug", color: "fg.default", wordBreak: "break-word", textWrap: "pretty" }),
 	link: css({

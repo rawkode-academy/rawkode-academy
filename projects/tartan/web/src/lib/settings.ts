@@ -7,6 +7,7 @@
  */
 
 import { reactive, watch } from "vue";
+import { DEFAULT_PALETTE, PALETTES, type PaletteId } from "./palettes.ts";
 
 export type ThemePreference = "system" | "light" | "dark";
 
@@ -17,6 +18,8 @@ export interface Settings {
 	 */
 	gitToken: string;
 	theme: ThemePreference;
+	/** The colour palette: Rosé Pine unless chosen otherwise (see palettes.ts). */
+	palette: PaletteId;
 	/**
 	 * The gateway's address as `cue` on this machine reaches it. Empty means the
 	 * address the dev server forwards to, or this page's origin.
@@ -36,6 +39,7 @@ const KEY = "tartan.settings.v1";
 export const defaultSettings = (): Settings => ({
 	gitToken: DEV_GIT_TOKEN,
 	theme: "system",
+	palette: DEFAULT_PALETTE,
 	gatewayAddress: "",
 	sandbox: false,
 	pollSeconds: 4,
@@ -52,6 +56,7 @@ const load = (): Settings => {
 			theme: stored.theme === "light" || stored.theme === "dark" || stored.theme === "system"
 				? stored.theme
 				: defaults.theme,
+			palette: PALETTES.some((p) => p.id === stored.palette) ? stored.palette! : defaults.palette,
 			gatewayAddress: typeof stored.gatewayAddress === "string"
 				? stored.gatewayAddress
 				: defaults.gatewayAddress,

@@ -6,6 +6,7 @@ import { css } from "styled-system/css";
 import { tabs as tabsRecipe } from "styled-system/recipes";
 import { Badge, Button, Popover } from "../components/ds/index.ts";
 import CopyButton from "../components/ui/CopyButton.vue";
+import Avatar from "../components/ds/Avatar.vue";
 import Icon from "../components/ui/Icon.vue";
 import MissingNotice from "../components/ui/MissingNotice.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
@@ -135,7 +136,7 @@ const styles = {
 		px: "1.5",
 		display: "inline-grid",
 		placeItems: "center",
-		borderRadius: "full",
+		borderRadius: "sm",
 		bg: "bg.muted",
 		color: "fg.muted",
 		fontSize: "xs",
@@ -157,7 +158,7 @@ const styles = {
 	<template v-else>
 		<header :class="styles.head">
 			<div :class="styles.titleRow">
-				<span :class="styles.mark" aria-hidden="true"><Icon name="repo" :size="18" /></span>
+				<Avatar :name="joinPath(props.org, props.repo)" shape="square" size="lg" />
 				<h1 :class="styles.title">
 					<template v-for="group in ancestry(props.org)" :key="group.path">
 						<RouterLink :to="nodeLocation(group.path)" :class="styles.orgPart">{{ group.slug }}</RouterLink>

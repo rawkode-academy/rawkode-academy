@@ -7,6 +7,7 @@ import type { App } from "vue";
 import { watch } from "vue";
 import { loadAccount, onUnauthorized } from "./lib/client.ts";
 import { resetPeople } from "./lib/people.ts";
+import { applyPalette } from "./lib/palettes.ts";
 import { applyTheme, settings } from "./lib/settings.ts";
 import { returnToFor } from "./lib/signin.ts";
 import { router } from "./router.ts";
@@ -21,6 +22,7 @@ export default (app: App): void => {
 	});
 	if (typeof window !== "undefined") {
 		watch(() => settings.theme, (theme) => applyTheme(theme), { immediate: true });
+		watch(() => settings.palette, (palette) => applyPalette(palette), { immediate: true });
 		globalThis.matchMedia?.("(prefers-color-scheme: dark)").addEventListener(
 			"change",
 			() => applyTheme(),

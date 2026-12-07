@@ -668,11 +668,13 @@ export default defineConfig({
 							"linear-gradient(90deg, {colors.dye.loden} 0 46%, {colors.dye.madder} 46% 54%, {colors.dye.loden} 54% 88%, {colors.dye.ochre} 88% 92%, {colors.dye.loden} 92% 100%)",
 					},
 				},
+				// Square-cut, like a woven block: small radii throughout, round only for people.
 				radii: {
-					sm: { value: "4px" },
-					md: { value: "6px" },
-					lg: { value: "8px" },
-					xl: { value: "12px" },
+					xs: { value: "2px" },
+					sm: { value: "3px" },
+					md: { value: "4px" },
+					lg: { value: "6px" },
+					xl: { value: "8px" },
 					full: { value: "9999px" },
 				},
 				/** Stacking layers, lowest first. Nothing else sets a z-index above `sticky`. */

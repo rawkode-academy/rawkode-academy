@@ -135,7 +135,7 @@ const styles = {
 		w: "1.5",
 		h: "1.5",
 		mt: "-0.75",
-		borderRadius: "full",
+		borderRadius: "xs",
 		bg: "accent.solid",
 	}),
 	tile: css({
