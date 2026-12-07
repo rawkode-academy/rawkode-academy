@@ -7,15 +7,12 @@ import "@rawkodeacademy/design-system/styles.css";
 
 type Props = OpenGraphProps;
 
-// Get user ID for PostHog identification (links browser sessions to server-side events)
-const userId = Astro.locals.user?.id;
-
 const headProps = Astro.props;
 ---
 
 <!DOCTYPE html>
 <html lang="en">
-	<DefaultHead {...headProps} userId={userId}>
+	<DefaultHead {...headProps}>
 		<slot name="extra-head" slot="extra-head" />
 	</DefaultHead>
 

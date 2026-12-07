@@ -13,7 +13,7 @@ export const LINKS_TABLE = `(
 		FROM ${LABELLED_LINKS_TABLE}
 	) AS links`;
 
-// Match the collector's PostHog event naming, including its missing-source fallback.
+// Match the collector's `<source>.<type>` event naming, including its missing-source fallback.
 export const ARCHIVE_EVENT =
 	"concat(coalesce(nullif(event_source, ''), 'unknown'), '.', event_type)";
 

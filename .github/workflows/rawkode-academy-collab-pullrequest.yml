@@ -21,6 +21,8 @@ on:
     - projects/collab.rawkode.academy/package-lock.json/**
     - projects/collab.rawkode.academy/package.json
     - projects/collab.rawkode.academy/package.json/**
+    - projects/collab.rawkode.academy/secrets.env
+    - projects/collab.rawkode.academy/secrets.env/**
     - projects/collab.rawkode.academy/src/**
     - projects/collab.rawkode.academy/test/**
     - projects/collab.rawkode.academy/tsconfig.json

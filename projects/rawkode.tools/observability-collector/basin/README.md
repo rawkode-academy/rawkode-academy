@@ -1,6 +1,6 @@
 # Analytics lake (Cloudflare Basin)
 
-First-party product analytics, replacing PostHog. Events land in Apache
+First-party product analytics, which replaced PostHog. Events land in Apache
 Iceberg tables in the `analytics` namespace of the R2 bucket `rawkode-analytics`,
 and are queried with Basin SQL (or DuckDB, Spark, anything that reads Iceberg).
 
@@ -16,10 +16,10 @@ removed after replacement coverage and reliable delivery are demonstrated.
 | Typed tables and reporting | Event-family tables and replayable backfills support the existing traffic, growth, video, authentication and game reporting. |
 | Operational telemetry | Logs, metrics, exceptions and tail events have a verified replacement destination and retention policy. |
 | Production validation | Fourteen consecutive healthy days: accepted-to-archive checks, ID-based reconciliation, deduplication, identity/funnel checks, and outage recovery. |
-| Retirement | Stop PostHog delivery behind a rollback switch, preserve required history, then remove SDKs, secrets, bindings, cookies and obsolete docs. |
+| Retirement | Done 1 December 2026: PostHog delivery, SDK, secrets and bindings removed; history preserved in `events_archive`. Rolling back is a revert of that change. |
 
 Cutover is gated by evidence, not the merge date. The current count-only
-reconciliation is insufficient to approve retiring PostHog by itself.
+reconciliation was insufficient to approve retiring PostHog by itself.
 
 ### Progress recorded 13 November 2026
 
@@ -37,15 +37,14 @@ reconciliation is insufficient to approve retiring PostHog by itself.
 
 ## Delivery operations
 
-The collector persists a separate pending entry for Basin, PostHog and configured
+The collector persists a separate pending entry for Basin and configured
 Grafana delivery before acknowledging an event. New CloudEvents use 16 fixed
 buffer shards; legacy array buffers are adopted atomically on their next alarm.
 Every destination is acknowledged independently. HTTP failures and timeouts
 retain work, with exponential retry and individual retries after batch failure.
 After 12 failed attempts, records move to retained failed storage; they are never
 silently discarded. This is at-least-once delivery: the archive and typed-table
-queries must deduplicate CloudEvents by `(source, id)` before cutover. PostHog
-receives a stable `$insert_id` derived from these fields.
+queries must deduplicate CloudEvents by `(source, id)`.
 
 Structured `analytics.delivery.status`, `.retry` and `.failed` logs provide
 per-destination counters and retry/failed signals. The collector's internal RPC
@@ -60,12 +59,12 @@ before declaring this stage validated in production.
 ```
 services (CloudEvents) ─ /track ─► observability-collector ─► stream analytics_events
                                          │                      │
-                                         └─► PostHog, Grafana   ├─ archive.sql ─► analytics.events_archive
-                                             (until cutover)    └─ typed.sql ───► analytics.short_links, …
+                                         └─► Grafana            ├─ archive.sql ─► analytics.events_archive
+                                                                └─ typed.sql ───► analytics.short_links, …
 ```
 
 - Every event is a CloudEvent. The collector sends it to the stream whole, as
-  `{ value: event }`, and to PostHog under `<source>.<type>`.
+  `{ value: event }`.
 - Request context (`referrer`, `country`, `continent`, `asn`) travels as
   CloudEvents extension attributes. A `useragent` extension is reduced to
   `device` and `browser`; the raw string is never stored.
@@ -152,21 +151,12 @@ it locally with `INFISICAL_CLIENT_ID` and `INFISICAL_CLIENT_SECRET` set. A
 deployed Worker without the token shows "not configured" on
 `/internal/analytics`.
 
-## Dual-run and cutover
+## PostHog retirement
 
-`reconcile.ts` compares daily CloudEvent counts from `analytics.events_archive`
-with PostHog events written by the collector (`$lib = observability-collector`
-and `cloudevents_id` present). It reconstructs PostHog names as
-`<event_source>.<event_type>`, groups by `event_time` in UTC, and skips the
-partial first day using the archive's earliest `__ingest_ts`.
-
-```sh
-cuenv task reconcile -e production   # DAYS=14 to widen the window (1–90)
-```
-
-Counts must agree within 5% (with an absolute slack of two events per day).
-Missing Basin days fail the check. Browser CloudEvents are included once ingestion is deployed; browser SDK-only
-PostHog events, OTLP logs and metrics are outside this comparison; a clean result does not validate browser migration.
+The collector no longer delivers to PostHog, and the website no longer loads
+its SDK. `reconcile.ts`, which compared the archive with PostHog, was removed
+with it. On its first alarm after the change, each buffer drops whatever was
+still queued for PostHog.
 
 The internal website dashboard queries CloudEvents in `events_archive` for
 server event totals, sign-in events, newsletter submissions and video engagement.
@@ -178,11 +168,6 @@ excludes bots. Events stored before labelling are labelled at query time from
 the signals they kept (host, the old user-agent verdict, device and browser);
 hosting networks, client hints and webdriver weren't stored, so older events
 from those bots still count as people.
-
-Cut over after browser ingestion is migrated and two weeks of clean reconciliation: remove the PostHog
-component, the `posthog?.capture` call in `capture()` and the PostHog flush in
-`src/durable-objects/data-buffer.ts`. PostHog history is already in
-`events_archive` (below).
 
 ### PostHog history in `events_archive`
 

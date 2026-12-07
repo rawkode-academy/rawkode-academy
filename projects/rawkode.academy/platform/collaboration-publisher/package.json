@@ -1,0 +1,18 @@
+{
+  "name": "collaboration-publisher",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "bun test",
+    "deploy": "bun x wrangler deploy",
+    "deploy:dry-run": "bun x wrangler deploy --dry-run --outdir dist"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250426.0",
+    "@types/bun": "^1.4.4",
+    "miniflare": "4.20260529.0",
+    "typescript": "^5.9.3",
+    "wrangler": "^4.13.2"
+  }
+}

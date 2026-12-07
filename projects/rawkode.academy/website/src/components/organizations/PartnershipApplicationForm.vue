@@ -136,7 +136,7 @@ import {
 	ref,
 	useId,
 } from "vue";
-import { capture } from "@/lib/analytics/track";
+import { track } from "@/lib/analytics/track";
 import {
 	type ApplicationPath,
 	applicationPathLabels,
@@ -268,7 +268,7 @@ onBeforeUnmount(() => {
 const capturePartnershipEvent = (
 	event: "enquiry_form_started" | "enquiry_form_submitted",
 ) => {
-	capture(event, {
+	track(event, {
 		form: "partnership_enquiry",
 		path: window.location.pathname,
 		route: path.value,

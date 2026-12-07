@@ -78,7 +78,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { academyShell, button } from "@rawkodeacademy/design-system";
-import { capture } from "@/lib/analytics/track";
+import { track } from "@/lib/analytics/track";
 import {
 	type ColorScheme,
 	type ColorSchemePreference,
@@ -86,7 +86,7 @@ import {
 	toggleColorScheme,
 } from "../../lib/theme";
 
-const trackEvent = capture;
+const trackEvent = track;
 
 interface Props {
 	showLabel?: boolean;

@@ -43,13 +43,13 @@
 
 <script setup lang="ts">
 import { computed, watch } from "vue";
-import { capture } from "@/lib/analytics/track";
+import { track } from "@/lib/analytics/track";
 import type { DimensionKey } from "@/lib/explorer/dimensions";
 import type { ExplorerFilters } from "@/lib/explorer/presets";
 import MultiSelectFilter from "./MultiSelectFilter.vue";
 
 // Track analytics events client-side
-const trackEvent = capture;
+const trackEvent = track;
 
 interface Props {
 	filters: ExplorerFilters;

@@ -2553,7 +2553,6 @@
       "projects/rawkode.academy/website/src/components/newsletter/NewsletterWidget.vue",
       "projects/rawkode.academy/website/src/components/organizations/ContactFallback.astro",
       "projects/rawkode.academy/website/src/components/organizations/PartnershipApplicationForm.vue",
-      "projects/rawkode.academy/website/src/components/posthog/index.astro",
       "projects/rawkode.academy/website/src/components/read/ArticleByline.astro",
       "projects/rawkode.academy/website/src/components/read/ArticleGridItem.astro",
       "projects/rawkode.academy/website/src/components/read/ArticleHeader.astro",

@@ -1,6 +1,6 @@
 // Each destination owns its acknowledgement. External I/O never runs in a
 // storage transaction; deleting only the selected keys preserves concurrent adds.
-export const DESTINATIONS = ["basin", "posthog", "grafana"] as const;
+export const DESTINATIONS = ["basin", "grafana"] as const;
 export type Destination = (typeof DESTINATIONS)[number];
 const BATCH_SIZE = 25;
 const MAX_ATTEMPTS = 12;
@@ -80,6 +80,35 @@ export class DeliveryQueue<T> {
 				await this.write(txn, payload, destinations);
 			}
 			await txn.delete(key);
+		});
+	}
+
+	/**
+	 * Drops everything queued for a destination that no longer exists, once.
+	 * Pending and failed entries would otherwise sit in storage forever.
+	 */
+	async retire(destination: string) {
+		const marker = `delivery/retired/${destination}`;
+		if (await this.storage.get(marker)) return;
+		for (const state of ["pending", "failed"]) {
+			for (;;) {
+				const keys = [
+					...(
+						await this.storage.list({
+							prefix: `delivery/${state}/${destination}/`,
+							limit: 128,
+						})
+					).keys(),
+				];
+				if (!keys.length) break;
+				await this.storage.transaction(async (txn) => {
+					for (const key of keys) await txn.delete(key);
+				});
+			}
+		}
+		await this.storage.transaction(async (txn) => {
+			await txn.delete(statsKey(destination as Destination));
+			await txn.put(marker, Date.now());
 		});
 	}
 
@@ -255,8 +284,3 @@ export const DELIVERY_BUFFER_NAMES = [
 	"buffer-tail",
 	...EVENT_BUFFER_NAMES,
 ];
-
-/** Unambiguous encoding of the CloudEvent uniqueness pair. */
-export function cloudEventInsertId(source: string, id: string): string {
-	return JSON.stringify([source, id]);
-}

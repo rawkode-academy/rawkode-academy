@@ -10,7 +10,7 @@ export const formatTimestamp = (ms: number): string => {
 export const STATE_LABEL: Record<string, string> = {
 	in_review: "In review",
 	changes_requested: "Changes requested",
-	approved: "Signed off",
+	approved: "Approved",
 	scheduled: "Scheduled",
 	published: "Published",
 };

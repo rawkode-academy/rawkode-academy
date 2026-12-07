@@ -79,6 +79,8 @@ const designSystem = {
 };
 let calls = [];
 let respond;
+// Analytics events the form emits, for the test that is currently running.
+let trackedEvents = [];
 const action = async (payload) => {
 	calls.push(payload);
 	return new Promise((resolveResponse) => {
@@ -90,6 +92,9 @@ const mocks = {
 	"astro:actions": {
 		actions: { signupForCourseUpdates: action, partnership: { apply: action } },
 		isInputError: (error) => Boolean(error.fields),
+	},
+	"@/lib/analytics/track": {
+		track: (event, properties) => trackedEvents.push({ event, properties }),
 	},
 	"@/lib/analytics/attribution": {
 		getSessionCampaignAttribution: () => ({ campaign: "test" }),
@@ -338,12 +343,7 @@ for (const fixture of fixtures) {
 	test(`${fixture.file}: hydration restores validation, mocked action, errors and retry`, async () => {
 		calls = [];
 		const capturedEvents = [];
-		if (fixture.partnership) {
-			window.posthog = {
-				capture: (event, properties) =>
-					capturedEvents.push({ event, properties }),
-			};
-		}
+		trackedEvents = capturedEvents;
 		const view = await hydrate(fixture);
 		try {
 			const { host } = view;
@@ -477,7 +477,6 @@ for (const fixture of fixtures) {
 			);
 		} finally {
 			view.close();
-			if (fixture.partnership) delete window.posthog;
 		}
 	});
 }
@@ -485,9 +484,7 @@ for (const fixture of fixtures) {
 test("partnership email fallback keeps the form and offers a prefilled email", async () => {
 	calls = [];
 	const capturedEvents = [];
-	window.posthog = {
-		capture: (event) => capturedEvents.push(event),
-	};
+	trackedEvents = capturedEvents;
 	const fixture = fixtures.find((item) => item.partnership);
 	const view = await hydrate(fixture);
 	try {
@@ -520,10 +517,12 @@ test("partnership email fallback keeps the form and offers a prefilled email", a
 		);
 		assert(fallback);
 		assert.match(decodeURIComponent(fallback.href), /Test Company/);
-		assert.deepEqual(capturedEvents, ["enquiry_form_started"]);
+		assert.deepEqual(
+			capturedEvents.map(({ event }) => event),
+			["enquiry_form_started"],
+		);
 	} finally {
 		view.close();
-		delete window.posthog;
 	}
 });
 

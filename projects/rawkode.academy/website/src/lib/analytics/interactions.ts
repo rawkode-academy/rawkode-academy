@@ -1,4 +1,4 @@
-// Browser signals PostHog's SDK collected on its own: clicks, dead and rage
+// Browser signals collected automatically: clicks, dead and rage
 // clicks, page leave and uncaught exceptions. They go to Basin only, through
 // track(); none of them carry input values, form contents or query strings.
 

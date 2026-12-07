@@ -76,4 +76,4 @@ op run -- bunx wrangler deploy
 
 ## Analytics
 
-This site uses Grafana Faro SDK v2 for frontend observability and the `@rawkode.tools/observability-collector` service for server-side events. All events are sent to PostHog via OTLP.
+This site uses Grafana Faro SDK v2 for frontend observability and the `@rawkode.tools/observability-collector` service for server-side events. Product analytics events are sent to Cloudflare Basin through the collector, and observability data goes to Grafana.

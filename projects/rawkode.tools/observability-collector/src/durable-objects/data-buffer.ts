@@ -2,7 +2,6 @@ import { DurableObject } from "cloudflare:workers";
 import type { EventsStream, ExceptionData } from "../index";
 import {
 	DeliveryQueue,
-	cloudEventInsertId,
 	type Destination,
 } from "../delivery-queue";
 
@@ -77,7 +76,7 @@ interface StoredTailEvent {
 	timestamp: number;
 }
 
-// OTLP Log types for PostHog /i/v1/logs endpoint
+// OTLP log types
 interface OTLPAttribute {
 	key: string;
 	value: { stringValue: string };
@@ -120,8 +119,6 @@ function getWorkerName(source: string | undefined): string {
 
 export interface Env {
 	EVENTS?: EventsStream;
-	POSTHOG_PROJECT_TOKEN: SecretsStoreSecret;
-	POSTHOG_HOST: string;
 	GRAFANA_OTLP_TOKEN?: SecretsStoreSecret;
 	GRAFANA_OTLP_HOST?: string;
 	GRAFANA_INSTANCE_ID?: string;
@@ -142,7 +139,6 @@ export class DataBuffer extends DurableObject<Env> {
 	private destinations(kind: Delivery["kind"]): Destination[] {
 		return [
 			...(kind === "event" ? ["basin" as const] : []),
-			"posthog",
 			...(this.env.GRAFANA_OTLP_TOKEN && this.env.GRAFANA_OTLP_HOST
 				? ["grafana" as const]
 				: []),
@@ -203,13 +199,14 @@ export class DataBuffer extends DurableObject<Env> {
 		return this.queue().status();
 	}
 	async replayFailed(destination: Destination) {
-		if (!["basin", "posthog", "grafana"].includes(destination))
+		if (!["basin", "grafana"].includes(destination))
 			throw new Error("Invalid destination");
 		await this.queue().replay(destination);
 	}
 
 	async alarm(): Promise<void> {
 		const queue = this.queue();
+		await queue.retire("posthog");
 		await queue.migrate<StoredEvent>("events", (value) => ({
 			payload: { kind: "event", value },
 			destinations: this.destinations("event"),
@@ -251,11 +248,6 @@ export class DataBuffer extends DurableObject<Env> {
 				await this.env.EVENTS.send(
 					events.map((item) => ({ value: item.event })),
 				);
-			} else if (destination === "posthog") {
-				if (logs.length) await this.flushLogsToPostHog(logs);
-				if (tails.length) await this.flushTailEventsAsOTLP(tails);
-				if (events.length || metrics.length || exceptions.length)
-					await this.flushEventsToPostHog(events, metrics, exceptions);
 			} else {
 				if (!this.env.GRAFANA_OTLP_TOKEN || !this.env.GRAFANA_OTLP_HOST)
 					throw new Error("Grafana is not configured");
@@ -266,289 +258,6 @@ export class DataBuffer extends DurableObject<Env> {
 			}
 		});
 		console.log("analytics.delivery.status", await queue.status());
-	}
-
-	private async flushTailEventsAsOTLP(
-		tailEvents: StoredTailEvent[],
-	): Promise<void> {
-		if (tailEvents.length === 0) return;
-
-		const token = await this.env.POSTHOG_PROJECT_TOKEN.get();
-
-		// Group tail events by worker name for efficient batching
-		const eventsByWorker = new Map<string, StoredTailEvent[]>();
-		for (const event of tailEvents) {
-			const workerName = event.trace.scriptName ?? "unknown";
-			const existing = eventsByWorker.get(workerName) ?? [];
-			existing.push(event);
-			eventsByWorker.set(workerName, existing);
-		}
-
-		// Build OTLP request with resourceLogs per worker
-		const resourceLogs: OTLPExportLogsServiceRequest["resourceLogs"] = [];
-
-		for (const [workerName, events] of eventsByWorker) {
-			const logRecords: OTLPLogRecord[] = [];
-
-			for (const stored of events) {
-				const trace = stored.trace;
-
-				// Convert each console log to an OTLP LogRecord
-				for (const log of trace.logs) {
-					const severity = LOG_LEVEL_TO_SEVERITY[log.level] ?? {
-						number: 9,
-						text: "INFO",
-					};
-					// Properly serialize objects in log messages
-					const message = log.message
-						.map((part) =>
-							typeof part === "object" ? JSON.stringify(part) : String(part),
-						)
-						.join(" ");
-
-					logRecords.push({
-						timeUnixNano: (log.timestamp * 1_000_000).toString(),
-						severityNumber: severity.number,
-						severityText: severity.text,
-						body: { stringValue: message },
-						attributes: [
-							{ key: "worker.name", value: { stringValue: workerName } },
-							{ key: "worker.outcome", value: { stringValue: trace.outcome } },
-							...(trace.request?.url
-								? [
-										{
-											key: "http.url",
-											value: { stringValue: trace.request.url },
-										},
-									]
-								: []),
-							...(trace.request?.method
-								? [
-										{
-											key: "http.method",
-											value: { stringValue: trace.request.method },
-										},
-									]
-								: []),
-							...(trace.request?.colo
-								? [
-										{
-											key: "cloudflare.colo",
-											value: { stringValue: trace.request.colo },
-										},
-									]
-								: []),
-						],
-					});
-				}
-
-				// Convert exceptions to error logs
-				for (const exc of trace.exceptions) {
-					logRecords.push({
-						timeUnixNano: (exc.timestamp * 1_000_000).toString(),
-						severityNumber: 17, // ERROR
-						severityText: "ERROR",
-						body: { stringValue: `${exc.name}: ${exc.message}` },
-						attributes: [
-							{ key: "worker.name", value: { stringValue: workerName } },
-							{ key: "worker.outcome", value: { stringValue: trace.outcome } },
-							{ key: "exception.type", value: { stringValue: exc.name } },
-							{ key: "exception.message", value: { stringValue: exc.message } },
-						],
-					});
-				}
-			}
-
-			if (logRecords.length > 0) {
-				resourceLogs.push({
-					resource: {
-						attributes: [
-							{ key: "service.name", value: { stringValue: workerName } },
-							{
-								key: "service.namespace",
-								value: { stringValue: "cloudflare-workers" },
-							},
-						],
-					},
-					scopeLogs: [
-						{
-							scope: { name: "observability-collector" },
-							logRecords,
-						},
-					],
-				});
-			}
-		}
-
-		if (resourceLogs.length === 0) return;
-
-		const otlpRequest: OTLPExportLogsServiceRequest = { resourceLogs };
-
-		const response = await fetch(`${this.env.POSTHOG_HOST}/i/v1/logs`, {
-			method: "POST",
-			signal: AbortSignal.timeout(15_000),
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: `Bearer ${token}`,
-			},
-			body: JSON.stringify(otlpRequest),
-		});
-
-		if (!response.ok)
-			throw new Error(`Destination rejected delivery (${response.status})`);
-	}
-
-	private async flushLogsToPostHog(logs: StoredLog[]): Promise<void> {
-		// PostHog accepts OTLP logs at /i/v1/logs
-		// We need to forward each log batch
-		const token = await this.env.POSTHOG_PROJECT_TOKEN.get();
-
-		for (const log of logs) {
-			const body = Uint8Array.from(atob(log.body), (c) => c.charCodeAt(0));
-
-			const response = await fetch(`${this.env.POSTHOG_HOST}/i/v1/logs`, {
-				method: "POST",
-				signal: AbortSignal.timeout(15_000),
-				headers: {
-					"Content-Type": log.contentType,
-					Authorization: `Bearer ${token}`,
-				},
-				body: body,
-			});
-
-			if (!response.ok)
-				throw new Error(`Destination rejected delivery (${response.status})`);
-		}
-	}
-
-	private async flushEventsToPostHog(
-		events: StoredEvent[],
-		metrics: StoredMetric[],
-		exceptions: ExceptionData[],
-	): Promise<void> {
-		const token = await this.env.POSTHOG_PROJECT_TOKEN.get();
-		const batch: {
-			type: "capture";
-			distinct_id: string;
-			event: string;
-			properties: Record<string, unknown>;
-			timestamp: string;
-		}[] = [];
-		const capture = (input: {
-			distinctId: string;
-			event: string;
-			properties: Record<string, unknown>;
-			timestamp: Date;
-		}) => {
-			batch.push({
-				type: "capture",
-				distinct_id: input.distinctId,
-				event: input.event,
-				properties: { ...input.properties, $geoip_disable: true },
-				timestamp: input.timestamp.toISOString(),
-			});
-		};
-
-		// Process CloudEvents
-		for (const stored of events) {
-			const event = stored.event;
-			const properties: Record<string, unknown> = {
-				$lib: "observability-collector",
-				cloudevents_specversion: event.specversion,
-				cloudevents_id: event.id,
-				cloudevents_source: event.source,
-			};
-
-			if (event.subject) {
-				properties.cloudevents_subject = event.subject;
-			}
-
-			if (event.datacontenttype) {
-				properties.cloudevents_datacontenttype = event.datacontenttype;
-			}
-
-			for (const [key, value] of Object.entries(event)) {
-				if (!CORE_ATTRIBUTES.has(key)) properties[key] = value;
-			}
-
-			// Include event data as properties (prefixed to avoid collisions)
-			if (event.data && typeof event.data === "object") {
-				const data = event.data as Record<string, unknown>;
-				for (const [key, value] of Object.entries(data)) {
-					properties[`data.${key}`] = value;
-				}
-			}
-
-			properties.$insert_id = cloudEventInsertId(event.source, event.id);
-
-			// Determine distinct_id
-			let distinctId = "anonymous";
-			if (event.data && typeof event.data === "object") {
-				const data = event.data as Record<string, unknown>;
-				if (typeof data.userId === "string") {
-					distinctId = data.userId;
-				} else if (typeof data.user_id === "string") {
-					distinctId = data.user_id;
-				} else if (typeof data.sessionId === "string") {
-					distinctId = data.sessionId;
-				} else if (typeof data.distinct_id === "string") {
-					distinctId = data.distinct_id;
-				}
-			}
-
-			// Use actual Worker name as prefix for event type
-			const workerName = getWorkerName(event.source);
-			const eventName = `${workerName}.${event.type}`;
-
-			capture({
-				distinctId,
-				event: eventName,
-				properties,
-				timestamp: event.time ? new Date(event.time) : new Date(),
-			});
-		}
-
-		// Process metrics as events
-		for (const metric of metrics) {
-			capture({
-				distinctId:
-					metric.attributes.userId || metric.attributes.sessionId || "system",
-				event: "$metric",
-				properties: {
-					$lib: "observability-collector",
-					metric_name: metric.name,
-					metric_value: metric.value,
-					...metric.attributes,
-				},
-				timestamp: new Date(metric.timestamp),
-			});
-		}
-
-		// Process exceptions
-		for (const exception of exceptions) {
-			capture({
-				distinctId: exception.distinctId || "anonymous",
-				event: "$exception",
-				properties: {
-					$lib: "observability-collector",
-					$exception_message: exception.message,
-					$exception_stack_trace_raw: exception.stack,
-					$exception_type: exception.name,
-					...exception.properties,
-				},
-				timestamp: new Date(exception.timestamp),
-			});
-		}
-
-		// A batch is acknowledged only after the server accepts it.
-		const response = await fetch(`${this.env.POSTHOG_HOST}/batch/`, {
-			method: "POST",
-			signal: AbortSignal.timeout(15_000),
-			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({ api_key: token, batch }),
-		});
-		if (!response.ok)
-			throw new Error(`PostHog batch rejected (${response.status})`);
 	}
 
 	// Grafana OTLP flush methods

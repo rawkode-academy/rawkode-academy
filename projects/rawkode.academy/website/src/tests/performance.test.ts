@@ -10,26 +10,13 @@ const readProjectFile = (relativePath: string): string =>
 	readFileSync(resolve(PROJECT_ROOT, relativePath), "utf-8");
 
 describe("Core Web Vitals Guardrails", () => {
-	it("loads PostHog lazily after idle time", () => {
-		const source = readProjectFile("src/components/posthog/index.astro");
-
-		expect(source).toContain("requestIdleCallback");
-		expect(source).toContain("respect_dnt: true");
-		expect(source).not.toContain('type="text/partytown"');
-	});
-
-	it("emits explicit canonical PostHog pageviews without consent hooks", () => {
-		const source = readProjectFile("src/components/posthog/index.astro");
+	it("keeps analytics first-party, with no consent banner", () => {
+		const source = readProjectFile("src/components/analytics/index.astro");
 		const globals = readProjectFile("src/types/global.d.ts");
 
-		expect(source).toContain("capture_pageview: false");
-		expect(source).toContain('window.posthog.capture("page_view"');
-		expect(source).toContain("path: location.pathname");
-		expect(source).toContain("title: document.title");
-		expect(source).toContain("url: location.href");
-		expect(source).toContain('referrer: document.referrer || ""');
-		expect(source).not.toContain("enablePostHog");
-		expect(globals).not.toContain("enablePostHog");
+		expect(source).toContain("track(\"page_view\"");
+		expect(source).not.toContain("posthog");
+		expect(globals).not.toContain("posthog");
 		expect(globals).not.toContain("enableGrafanaFaro");
 		expect(
 			existsSync(resolve(PROJECT_ROOT, "src/components/consent/banner.astro")),
@@ -70,7 +57,7 @@ describe("Core Web Vitals Guardrails", () => {
 		);
 	});
 
-	it("keeps Partytown disabled for PostHog crash mitigation", () => {
+	it("keeps Partytown disabled", () => {
 		const source = readProjectFile("astro.config.mts");
 
 		expect(source).not.toContain("partytown(");

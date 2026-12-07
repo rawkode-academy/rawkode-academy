@@ -40,10 +40,10 @@ const scriptEnd = page.indexOf("</script>", scriptStart);
 if (scriptStart === -1 || scriptEnd === -1) {
 	throw new Error("Partnership page script is missing");
 }
-// The script imports capture(); the test passes the mock in its place.
+// The script imports track(); the test passes the mock in its place.
 const script = page
 	.slice(scriptStart + "<script>".length, scriptEnd)
-	.replace(/^\s*import \{ capture \} from "@\/lib\/analytics\/track";$/m, "");
+	.replace(/^\s*import \{ track \} from "@\/lib\/analytics\/track";$/m, "");
 if (script.includes("import ")) {
 	throw new Error("Partnership page script has an import the test can't run");
 }
@@ -52,7 +52,7 @@ const { outputText } = ts.transpileModule(script, {
 });
 
 let browser: Window;
-let capture: ReturnType<typeof vi.fn>;
+let track: ReturnType<typeof vi.fn>;
 let scheduled: FrameRequestCallback | undefined;
 let heroBottom: number;
 let enquiryTop: number;
@@ -74,7 +74,7 @@ beforeEach(() => {
 		url: "https://academy.test/organizations/partnerships",
 	});
 	browser.innerHeight = 600;
-	capture = vi.fn();
+	track = vi.fn();
 	heroBottom = -20;
 	enquiryTop = 5000;
 	positions = offers.map(() => ({ top: 2000, height: 1600 }));
@@ -108,10 +108,10 @@ beforeEach(() => {
 		scheduled = callback;
 		return setImmediate(() => {});
 	};
-	new Function("document", "window", "capture", outputText)(
+	new Function("document", "window", "track", outputText)(
 		browser.document,
 		browser,
-		capture,
+		track,
 	);
 });
 
@@ -130,7 +130,7 @@ describe("partnership pinned enquiry", () => {
 		expect(link().href).toContain("route=Partnership#enquiry-form");
 		link().addEventListener("click", (event) => event.preventDefault());
 		link().click();
-		expect(capture).toHaveBeenCalledWith(
+		expect(track).toHaveBeenCalledWith(
 			"cta_clicked",
 			expect.objectContaining({
 				cta: "ask_about_a_partnership",

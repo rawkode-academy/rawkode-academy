@@ -1,9 +1,9 @@
 /**
  * Centralized logging utility with environment-aware configuration.
- * Integrates with PostHog for production error tracking.
+ * Reports errors to first-party analytics when PUBLIC_CAPTURE_ERRORS is set.
  */
 
-import { capture } from "@/lib/analytics/track";
+import { track } from "@/lib/analytics/track";
 
 type LogLevel = "debug" | "info" | "warn" | "error";
 
@@ -14,7 +14,7 @@ interface LogContext {
 interface LoggerConfig {
 	minLevel: LogLevel;
 	enableConsole: boolean;
-	enablePostHog: boolean;
+	enableErrorCapture: boolean;
 }
 
 const LOG_LEVELS: Record<LogLevel, number> = {
@@ -39,7 +39,7 @@ function getConfig(): LoggerConfig {
 	return {
 		minLevel: isProd ? "warn" : "debug",
 		enableConsole: isDev || typeof window === "undefined",
-		enablePostHog: captureErrors,
+		enableErrorCapture: captureErrors,
 	};
 }
 
@@ -51,7 +51,7 @@ function formatMessage(scope: string | null, message: string): string {
 	return scope ? `[${scope}] ${message}` : message;
 }
 
-function logToPostHog(
+function logErrorEvent(
 	level: LogLevel,
 	message: string,
 	error?: unknown,
@@ -61,7 +61,7 @@ function logToPostHog(
 
 	if (level === "error" && error) {
 		const errorObj = error instanceof Error ? error : new Error(String(error));
-		capture("$exception", {
+		track("$exception", {
 			$exception_message: errorObj.message,
 			$exception_stack_trace_raw: errorObj.stack,
 			$exception_type: errorObj.name,
@@ -117,8 +117,8 @@ function createLogFunction(
 			}
 		}
 
-		if (config.enablePostHog) {
-			logToPostHog(level, formattedMessage, error, ctx);
+		if (config.enableErrorCapture) {
+			logErrorEvent(level, formattedMessage, error, ctx);
 		}
 	};
 }
