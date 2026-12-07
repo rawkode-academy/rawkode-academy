@@ -22,7 +22,7 @@ Alteran is the npm package `@alteran-social/astro`, declared in `package.json`. 
 
 ## Production
 
-`wrangler.jsonc` is the source of truth for the `rawkode-dev` Worker, its bindings, and its every-minute Cron Trigger, which drives Alteran's `scheduled()` handler for ATProto Spaces retries and maintenance. Pushes to `main` run `verify`, which runs `migrate` and `deploy` first, through `.github/workflows/rawkode-dev-default.yml`. Pull requests only build.
+`wrangler.jsonc` is the source of truth for the `rawkode-dev` Worker, its bindings, and its every-minute Cron Trigger, which drives Alteran's `scheduled()` handler for ATProto Spaces retries and maintenance. Pushes to `main` run `verify`, which runs `migrate` and `deploy` first, through `.github/workflows/rawkode-dev-default.yml`. Pull requests get an infrastructure plan, not a build.
 
 - `infrastructure.cue` generates the key behind `did:web:rawkode.dev#atproto_kem` (32 bytes from `random_id`) and stores it as `rawkode-dev-repo-kem-key` in the account's Cloudflare Secrets Store. Pull requests get a plan comment and pushes to `main` apply, through the generated `rawkode-dev-infrastructure-*` workflows. The cuenv state in the `cuenv-state` R2 bucket is the only readable copy of the key.
 - `wrangler.jsonc` binds that secret as `REPO_KEM_KEY` through `secrets_store_secrets`. It is the P-256 private scalar as 64 hex characters. Replacing it rotates that key and invalidates in-flight ATProto Spaces credentials.

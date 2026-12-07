@@ -10,8 +10,10 @@ name: "rawkode-dev"
 
 let _t = tasks
 
-// infrastructure.cue reads its state credentials from Infisical, so plan and
-// apply jobs log in to it.
+// infrastructure.cue reads its state credentials from Infisical, so this
+// project's jobs log in to it. A pull request job can't (the identities only
+// trust main and the infrastructure-plan environment), so there is no
+// pullRequest pipeline: pull requests get the infrastructure plan instead.
 _ciInfisicalInfrastructure: true
 
 let _buildInputs = [
@@ -50,12 +52,6 @@ ci: pipelines: {
 			manual:        true
 		}
 		tasks: [_t.verify]
-	}
-
-	// Pull requests run without credentials, so they only build.
-	pullRequest: {
-		when: pullRequest: true
-		tasks: [_t.build]
 	}
 }
 
