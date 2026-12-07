@@ -13,18 +13,64 @@ use crate::{Error, Result};
 /// Ciphertext sizes plaintexts are padded up to, so that sizes leak little.
 const PAD_BUCKETS: [usize; 5] = [256, 1024, 4096, 16_384, 65_536];
 
-/// What an item holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ItemKind {
-    /// A website login.
-    Login,
-    /// A single secret value.
-    Secret,
-    /// Free text.
-    Note,
-    /// Environment variables, one per field, for `kist run` and bundles.
-    Env,
+/// An item's type: the name of a CUE definition in the vault's config, such
+/// as `#Passport`, or one of Kist's reserved internal types.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ItemType(String);
+
+impl ItemType {
+    /// The vault's CUE config module (hidden from listings).
+    pub const CONFIG: &'static str = "kist.config";
+    /// A link to an item shared through its own vault.
+    pub const LINK: &'static str = "kist.link";
+    /// Environment variables for `kist run` and machine bundles, when the
+    /// vault's config does not define `env` itself.
+    pub const ENV: &'static str = "#Env";
+
+    /// Parses a user-supplied type: a CUE definition name (`#Name`).
+    pub fn parse(s: &str) -> Result<Self> {
+        let name = s
+            .strip_prefix('#')
+            .ok_or_else(|| Error::malformed("item type", "must look like #Name"))?;
+        let mut chars = name.chars();
+        let valid = chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if valid {
+            Ok(Self(s.to_owned()))
+        } else {
+            Err(Error::malformed(
+                "item type",
+                format!("{s:?} is not a CUE definition name"),
+            ))
+        }
+    }
+
+    /// An internal type.
+    #[must_use]
+    pub fn internal(name: &'static str) -> Self {
+        Self(name.to_owned())
+    }
+
+    /// The type as written.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether this is a reserved internal type.
+    #[must_use]
+    pub fn is_internal(&self) -> bool {
+        self.0.starts_with("kist.")
+    }
+}
+
+impl std::fmt::Display for ItemType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// The decrypted content of an item version.
@@ -33,8 +79,8 @@ pub enum ItemKind {
 pub struct ItemPlaintext {
     /// Display name, unique within a vault.
     pub name: String,
-    /// What the item holds.
-    pub kind: ItemKind,
+    /// The item's type.
+    pub kind: ItemType,
     /// Named fields such as `username`, `password` or env var names.
     pub fields: BTreeMap<String, String>,
     /// Free-text notes.
@@ -167,7 +213,7 @@ mod tests {
     fn plaintext() -> ItemPlaintext {
         ItemPlaintext {
             name: "github".into(),
-            kind: ItemKind::Login,
+            kind: ItemType::parse("#Login").unwrap(),
             fields: BTreeMap::from([("password".into(), "hunter2".into())]),
             notes: None,
             deleted: false,
