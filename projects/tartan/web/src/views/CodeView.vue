@@ -12,6 +12,8 @@ import { button, card } from "styled-system/recipes";
 import CodeFile from "../components/code/CodeFile.vue";
 import CodeTree from "../components/code/CodeTree.vue";
 import RefPicker from "../components/code/RefPicker.vue";
+import ExtSlot from "../components/ext/ExtSlot.vue";
+import ExtView from "../components/ext/ExtView.vue";
 import MarkdownView from "../components/issues/MarkdownView.vue";
 import EmptyState from "../components/ui/EmptyState.vue";
 import Icon from "../components/ui/Icon.vue";
@@ -29,11 +31,14 @@ import {
 	type Resolved,
 	type TreeListing,
 } from "../lib/code.ts";
+import type { ViewContext } from "../lib/contributions.ts";
+import { globMatches } from "../lib/glob.ts";
 import { useRepo } from "../lib/repo-context.ts";
 import { useResource } from "../lib/resource.ts";
 import { relativeTime } from "../lib/time.ts";
 
-const { org, repo } = useRepo();
+const { org, repo, contributions } = useRepo();
+const RENDERER = "file.renderer:";
 const route = useRoute();
 const router = useRouter();
 
@@ -127,7 +132,26 @@ const selectLine = (line: number) => {
 };
 
 const isMarkdown = computed(() => /\.(md|markdown)$/i.test(page.data.value?.blob?.name ?? ""));
-const preview = ref(true);
+
+/** Extensions' renderers for this file: `file.renderer:<glob>` contributions whose glob matches. */
+const renderers = computed(() => {
+	const blob = page.data.value?.blob;
+	if (!blob || blob.contents === undefined) return [];
+	return (contributions.value?.contributions ?? []).filter(
+		(c) => c.slot.startsWith(RENDERER) && globMatches(c.slot.slice(RENDERER.length), blob.path),
+	);
+});
+/** The ways to view the file: each renderer, a Markdown preview, and the source. */
+const viewers = computed(() => [
+	...renderers.value.map((c) => ({ key: `${c.extension}/${c.id}`, label: c.title ?? c.extensionName, contribution: c })),
+	...(isMarkdown.value ? [{ key: "preview", label: "Preview", contribution: undefined }] : []),
+	{ key: "code", label: "Code", contribution: undefined },
+]);
+const chosen = ref<string | null>(null);
+watch(() => page.data.value?.blob?.path, () => (chosen.value = null));
+const viewer = computed(() => viewers.value.find((v) => v.key === chosen.value) ?? viewers.value[0]!);
+/** What a file's renderers and decorators are told the page shows. */
+const fileView = computed<ViewContext>(() => ({ ref: page.data.value?.at.sha, path: page.data.value?.blob?.path }));
 const rawUrl = computed(() => {
 	const value = page.data.value;
 	return value?.blob ? client.code.rawUrl(org.value, repo.value, value.at.sha, value.blob.path) : "";
@@ -303,15 +327,23 @@ const styles = {
 				<div :class="styles.readme"><MarkdownView :source="page.data.value.listing.readme.contents" /></div>
 			</section>
 
+			<ExtSlot v-if="page.data.value.blob" :org="org" :repo="repo" slot="file.decorator" :view="fileView" />
 			<section v-if="page.data.value.blob" :class="cardStyles.root" :aria-label="page.data.value.blob.name">
 				<div :class="styles.fileHead">
 					<Icon name="file" :size="15" />
 					<span :class="styles.name">{{ page.data.value.blob.name }}</span>
 					<span :class="styles.when">{{ formatBytes(page.data.value.blob.size) }}</span>
 					<span :class="styles.spacer" />
-					<div v-if="isMarkdown && page.data.value.blob.contents !== undefined" :class="styles.segmented" role="group" aria-label="View">
-						<button type="button" :aria-pressed="preview" @click="preview = true">Preview</button>
-						<button type="button" :aria-pressed="!preview" @click="preview = false">Code</button>
+					<div v-if="viewers.length > 1 && page.data.value.blob.contents !== undefined" :class="styles.segmented" role="group" aria-label="View">
+						<button
+							v-for="option in viewers"
+							:key="option.key"
+							type="button"
+							:aria-pressed="viewer.key === option.key"
+							@click="chosen = option.key"
+						>
+							{{ option.label }}
+						</button>
 					</div>
 					<a v-if="page.data.value.blob.contents !== undefined" :href="rawUrl" :class="button({ variant: 'ghost', size: 'sm' })" target="_blank" rel="noopener">Raw</a>
 				</div>
@@ -319,7 +351,10 @@ const styles = {
 				<p v-else-if="page.data.value.blob.too_large" :class="styles.notice">
 					This file is too large to show ({{ formatBytes(page.data.value.blob.size) }}).
 				</p>
-				<div v-else-if="isMarkdown && preview" :class="styles.readme">
+				<div v-else-if="viewer.contribution" :class="styles.readme" data-testid="file-renderer">
+					<ExtView :org="org" :repo="repo" :contribution="viewer.contribution" :view="fileView" />
+				</div>
+				<div v-else-if="viewer.key === 'preview'" :class="styles.readme">
 					<MarkdownView :source="page.data.value.blob.contents ?? ''" />
 				</div>
 				<CodeFile

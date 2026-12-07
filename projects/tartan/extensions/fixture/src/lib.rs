@@ -70,6 +70,9 @@ impl Guest for Fixture {
         let title = match renderer.as_str() {
             "home" => "Fixture",
             "panel" => "Fixture panel",
+            "file" => "Fixture file view",
+            "decorator" => "Fixture decorator",
+            "change" => "Fixture change panel",
             "settings" => "Fixture settings",
             _ => return Err(Error::NotFound(format!("renderer {renderer}"))),
         };

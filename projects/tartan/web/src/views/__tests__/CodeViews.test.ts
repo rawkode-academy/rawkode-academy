@@ -110,3 +110,33 @@ test("a plain Git commit asks for no revisions", async () => {
 	expect(calls.some((call) => call.includes("/code/revisions/"))).toBe(false);
 	expect(wrapper.find("[data-testid=revision]").exists()).toBe(false);
 });
+
+test("an extension's file renderer shows matching files, beside the source, under its decorators", async () => {
+	gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt("/acme/api/-/blob/main/Cargo.toml");
+	await settleUntil(() => wrapper.find("[data-testid=file-renderer]").text().includes("Fixture file view"));
+	expect(wrapper.find("[data-testid=file-renderer]").text()).toContain("Cargo.toml");
+	await settleUntil(() => wrapper.find("[data-slot='file.decorator']").text().includes("Fixture decorator"));
+	const code = wrapper.findAll("[aria-label=View] button").find((b) => b.text() === "Code");
+	await code!.trigger("click");
+	await settleUntil(() => wrapper.find("[data-testid=code-file]").exists());
+	expect(wrapper.find("[data-testid=file-renderer]").exists()).toBe(false);
+});
+
+test("a file no renderer matches shows its source, still decorated", async () => {
+	gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt("/acme/api/-/blob/main/src/main.rs");
+	await settleUntil(() => wrapper.find("[data-testid=code-file]").exists());
+	expect(wrapper.find("[aria-label=View]").exists()).toBe(false);
+	await settleUntil(() => wrapper.find("[data-slot='file.decorator']").text().includes("src/main.rs"));
+});
+
+test("a change panel is told the change", async () => {
+	gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt(`/acme/api/-/change/${middle!.sha}`);
+	await settleUntil(() => wrapper.find("[data-slot='change.panel']").text().includes("Fixture change panel"));
+	expect(wrapper.find("[data-slot='change.panel']").text()).toContain(`change:${middle!.change_id}`);
+});

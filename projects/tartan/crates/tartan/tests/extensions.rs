@@ -412,6 +412,9 @@ async fn contributions_need_no_web_change(forge: &Forge) {
         vec![
             ("fixture", "repo.tab"),
             ("issue-panel", "entity.panel:issue"),
+            ("toml-view", "file.renderer:*.toml"),
+            ("file-note", "file.decorator"),
+            ("change-panel", "change.panel"),
             ("settings", "settings.repo"),
         ]
     );
@@ -466,6 +469,43 @@ async fn contributions_need_no_web_change(forge: &Forge) {
         .post(&format!("{base}/render/issue-panel"), json!({}))
         .await;
     assert_eq!(status, 400, "an entity panel needs its entity");
+
+    // The code pages' slots: a file renderer sees only the files its glob matches, a decorator
+    // every file, and a change panel the change.
+    let file = forge
+        .ok(
+            &format!("{base}/render/toml-view"),
+            json!({"ref": "0123abcd", "path": "crates/api/Cargo.toml"}),
+        )
+        .await;
+    assert_eq!(kv(&file)["slot"], "file.renderer:*.toml");
+    assert_eq!(kv(&file)["ref"], "0123abcd");
+    assert_eq!(kv(&file)["path"], "crates/api/Cargo.toml");
+    let (status, _) = forge
+        .post(
+            &format!("{base}/render/toml-view"),
+            json!({"ref": "0123abcd", "path": "README.md"}),
+        )
+        .await;
+    assert_eq!(status, 404, "the glob does not match README.md");
+    let note = forge
+        .ok(
+            &format!("{base}/render/file-note"),
+            json!({"ref": "0123abcd", "path": "README.md"}),
+        )
+        .await;
+    assert_eq!(kv(&note)["path"], "README.md");
+    let change = forge
+        .ok(
+            &format!("{base}/render/change-panel"),
+            json!({"ref": "0123abcd", "entity": {"kind": "change", "id": "zzzzyyyyxxxxwwwwvvvvuuuuttttssss"}}),
+        )
+        .await;
+    assert_eq!(kv(&change)["entity"], "change:zzzzyyyyxxxxwwwwvvvvuuuuttttssss");
+    let (status, _) = forge
+        .post(&format!("{base}/render/change-panel"), json!({"ref": "0123abcd"}))
+        .await;
+    assert_eq!(status, 400, "a change panel needs its change");
     let (status, _) = forge
         .post(&format!("{base}/render/fixture"), json!({"board": "x"}))
         .await;

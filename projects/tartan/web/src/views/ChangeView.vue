@@ -95,6 +95,11 @@ const revisionLabel = (sha: string) => {
 const revisionLink = (sha: string) => ({ name: "change", params: { org: org.value, repo: repo.value, sha } });
 const compareLink = (sha: string) => ({ ...revisionLink(props.sha), query: { since: sha } });
 const parentLink = computed(() => revisionLink(props.sha));
+/** What a `change.panel` contribution is told: the commit, and the change (its change id, else the commit). */
+const changeView = computed(() => ({
+	ref: props.sha,
+	entity: { kind: "change", id: changeId.value ?? props.sha },
+}));
 const paths = computed(() => files.value.map((file) => file.name));
 const status = computed(() => files.value.map((file) => ({ path: file.name, status: statusOf(file.type) })));
 const expanded = computed(() => ancestorDirs(paths.value));
@@ -286,7 +291,7 @@ const styles = {
 		</div>
 
 		<div :class="styles.panels">
-			<ExtSlot :org="org" :repo="repo" slot="change.panel" :view="{ ref: props.sha }" />
+			<ExtSlot :org="org" :repo="repo" slot="change.panel" :view="changeView" />
 		</div>
 	</template>
 </template>

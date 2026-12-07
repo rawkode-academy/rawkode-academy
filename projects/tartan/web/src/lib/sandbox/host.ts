@@ -8,6 +8,7 @@
  * comes from the packages' manifests.
  */
 
+import { globMatches } from "../glob.ts";
 import type { Database, SqlJsStatic, SqlValue } from "sql.js";
 import type { Right } from "../types.ts";
 
@@ -48,6 +49,8 @@ interface CommandDecl {
 	icon?: string;
 	right?: Right;
 }
+
+const RENDERER = "file.renderer:";
 
 /** The parts of a `tartan.json` the host reads. */
 export interface Manifest {
@@ -612,14 +615,28 @@ export class RepositoryHost {
 			if (!route) throw failure("not_found", `page ${target.contribution} has no route ${JSON.stringify(body.route ?? "")}`);
 			extra.route = route;
 		}
-		if (target.slot.startsWith("entity.panel:")) {
-			const kind = target.slot.slice("entity.panel:".length);
+		// As the forge's `view_context`: a slot's context fields are required, an entity must be
+		// the slot's kind, and a file renderer sees only the files its glob matches.
+		const kind = target.slot.startsWith("entity.panel:")
+			? target.slot.slice("entity.panel:".length)
+			: target.slot === "change.panel"
+				? "change"
+				: null;
+		if (kind !== null) {
 			if (!body.entity || body.entity.kind !== kind) throw failure("invalid", `${target.slot} needs an entity of kind ${kind}`);
 			extra.entity = body.entity;
 		}
 		if (target.slot.startsWith("file.") || target.slot === "change.panel") {
-			if (body.ref) extra.gitRef = body.ref;
-			if (body.path) extra.path = body.path;
+			if (!body.ref) throw failure("invalid", `${target.slot} needs the view's ref`);
+			extra.gitRef = body.ref;
+		}
+		if (target.slot.startsWith("file.")) {
+			if (!body.path) throw failure("invalid", `${target.slot} needs the view's path`);
+			const glob = target.slot.startsWith(RENDERER) ? target.slot.slice(RENDERER.length) : null;
+			if (glob !== null && !globMatches(glob, body.path)) {
+				throw failure("not_found", `${target.contribution} does not render ${JSON.stringify(body.path)}`);
+			}
+			extra.path = body.path;
 		}
 		return extra;
 	}

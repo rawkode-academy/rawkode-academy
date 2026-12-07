@@ -48,6 +48,25 @@
 				"right": "read"
 			},
 			{
+				"slot": "file.renderer:*.toml",
+				"id": "toml-view",
+				"render": "file",
+				"title": "Fixture view",
+				"right": "read"
+			},
+			{
+				"slot": "file.decorator",
+				"id": "file-note",
+				"render": "decorator",
+				"right": "read"
+			},
+			{
+				"slot": "change.panel",
+				"id": "change-panel",
+				"render": "change",
+				"right": "read"
+			},
+			{
 				"slot": "settings.repo",
 				"id": "settings",
 				"right": "admin"
