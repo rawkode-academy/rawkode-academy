@@ -33,6 +33,8 @@ on:
     - projects/dern/scripts/devnet.sh/**
     - projects/dern/scripts/e2e.sh
     - projects/dern/scripts/e2e.sh/**
+    - projects/dern/scripts/oauth-e2e.mjs
+    - projects/dern/scripts/oauth-e2e.mjs/**
   pull_request:
     branches:
     - main
@@ -63,6 +65,8 @@ on:
     - projects/dern/scripts/devnet.sh/**
     - projects/dern/scripts/e2e.sh
     - projects/dern/scripts/e2e.sh/**
+    - projects/dern/scripts/oauth-e2e.mjs
+    - projects/dern/scripts/oauth-e2e.mjs/**
   workflow_dispatch: {}
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}

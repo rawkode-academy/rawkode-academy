@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Starts a fresh devnet, runs the devnet integration tests, then restarts it
-# and runs the end-to-end CLI walkthrough (scripts/e2e.sh needs a fresh one).
+# and runs the end-to-end CLI walkthrough (scripts/e2e.sh needs a fresh one)
+# and the OAuth sign-in check (scripts/oauth-e2e.mjs) on the same devnet.
 # Usage: scripts/devnet.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -38,3 +39,15 @@ stop_devnet
 start_devnet
 cargo build -p dern
 scripts/e2e.sh devnet/devnet.json
+
+# The OAuth check approves sign-in in a headless Chromium: the one named by
+# DERN_CHROMIUM, one on PATH, or Playwright's own.
+if [ -z "${DERN_CHROMIUM:-}" ]; then
+  DERN_CHROMIUM=$(command -v chromium || command -v chromium-browser || command -v google-chrome || true)
+fi
+if [ -n "$DERN_CHROMIUM" ]; then
+  export DERN_CHROMIUM
+else
+  (cd devnet && npx playwright install chromium)
+fi
+node scripts/oauth-e2e.mjs devnet/devnet.json
