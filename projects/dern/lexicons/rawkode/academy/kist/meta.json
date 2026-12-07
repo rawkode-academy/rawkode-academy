@@ -97,6 +97,11 @@
             "writer",
             "owner"
           ]
+        },
+        "expiresAt": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Unix seconds after which an owner's sweep removes this member and rotates the key. Absent for grants that do not expire."
         }
       }
     }
