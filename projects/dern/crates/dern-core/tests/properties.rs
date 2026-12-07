@@ -1,0 +1,400 @@
+//! Property tests for Dern's core: encodings, parsers, cryptography, item
+//! records, the membership log and the device lifecycle.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use dern_core::cert::{self, AccountRecords, VerifiedAccount};
+use dern_core::crypto::{KemKey, MlDsaKey, Opener as _, Signer as _, SymmetricKey};
+use dern_core::device::{DeviceEvent, DeviceState};
+use dern_core::encoding::{Bytes, Transcript, b64, unb64};
+use dern_core::fsm::StateMachine as _;
+use dern_core::item::{self, ItemPlaintext, ItemType, SealItem};
+use dern_core::keys::{AccountKeys, DeviceId, DeviceKeys, DeviceKind};
+use dern_core::membership::{self, MembershipLog, NewEntry, Role};
+use dern_core::records::AuthorRef;
+use dern_core::recovery::RecoveryKit;
+use dern_core::schema;
+use dern_core::vault::{VaultKey, VaultRef};
+use proptest::prelude::*;
+
+fn config(cases: u32) -> ProptestConfig {
+    ProptestConfig {
+        cases,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    }
+}
+
+fn vault() -> VaultRef {
+    VaultRef::parse("at:space/did:plc:alice/rawkode.academy.dern.vault/team").unwrap()
+}
+
+fn plaintext() -> impl Strategy<Value = ItemPlaintext> {
+    (
+        "[a-z][a-z0-9_-]{0,20}",
+        "#[A-Z][A-Za-z0-9]{0,12}",
+        prop::collection::btree_map("[a-z]{1,8}", any::<String>(), 0..6),
+        prop::option::of(any::<String>()),
+        any::<bool>(),
+    )
+        .prop_map(|(name, kind, fields, notes, flag)| ItemPlaintext {
+            name,
+            kind: ItemType::parse(&kind).unwrap(),
+            fields,
+            notes,
+            deleted: false,
+            needs_rotation: flag,
+        })
+}
+
+proptest! {
+    #![proptest_config(config(256))]
+
+    // ── Encodings and parsers ───────────────────────────────────────────
+
+    #[test]
+    fn base64_round_trips(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
+        prop_assert_eq!(unb64(&b64(&bytes)).unwrap(), bytes);
+    }
+
+    #[test]
+    fn base64_never_panics(s in ".*") {
+        let _ = unb64(&s);
+    }
+
+    /// Different field sequences never produce the same transcript, so a
+    /// signature over one cannot be replayed as another.
+    #[test]
+    fn transcripts_are_injective(
+        a in prop::collection::vec(("[a-z.]{0,6}", prop::collection::vec(any::<u8>(), 0..12)), 0..5),
+        b in prop::collection::vec(("[a-z.]{0,6}", prop::collection::vec(any::<u8>(), 0..12)), 0..5),
+    ) {
+        let enc = |fields: &[(String, Vec<u8>)]| {
+            let mut t = Transcript::new("dern/test");
+            for (l, v) in fields {
+                t.append(l, v);
+            }
+            t.as_bytes().to_vec()
+        };
+        if a != b {
+            prop_assert_ne!(enc(&a), enc(&b));
+        }
+    }
+
+    #[test]
+    fn vault_refs_parse_or_fail_cleanly(s in ".*") {
+        if let Ok(v) = VaultRef::parse(&s) {
+            prop_assert_eq!(VaultRef::parse(v.as_str()).unwrap(), v.clone());
+            prop_assert!(v.authority().starts_with("did:"));
+        }
+    }
+
+    #[test]
+    fn valid_vault_refs_round_trip(did in "did:(plc|web):[a-z0-9]{4,24}", skey in "[a-z0-9]{1,16}") {
+        let s = format!("at:space/{did}/rawkode.academy.dern.vault/{skey}");
+        let v = VaultRef::parse(&s).unwrap();
+        prop_assert_eq!(v.as_str(), s.as_str());
+        prop_assert_eq!(v.authority(), did.as_str());
+        prop_assert_eq!(v.skey(), skey.as_str());
+    }
+
+    #[test]
+    fn item_types_are_cue_definitions(s in ".*") {
+        if let Ok(t) = ItemType::parse(&s) {
+            prop_assert!(t.as_str().starts_with('#'));
+            prop_assert!(t.as_str()[1..].chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+            prop_assert!(!t.is_internal());
+        }
+    }
+
+    /// No module path can escape the evaluation sandbox.
+    #[test]
+    fn module_paths_stay_inside_the_sandbox(s in "[a-zA-Z0-9_./\\\\:-]{0,40}") {
+        if schema::validate_module_path(&s).is_ok() {
+            prop_assert!(!s.starts_with('/') && !s.starts_with('\\'));
+            prop_assert!(!s.contains('\\') && !s.contains(':'));
+            for part in s.split('/') {
+                prop_assert!(!part.is_empty());
+                prop_assert!(!part.starts_with('.'), "{}", s);
+            }
+            prop_assert!(std::path::Path::new(&s).extension().is_some_and(|e| e == "cue"));
+        }
+    }
+
+    #[test]
+    fn recovery_kits_parse_or_fail_cleanly(s in ".*") {
+        let _ = RecoveryKit::parse(&s);
+    }
+
+    // ── Cryptography ────────────────────────────────────────────────────
+
+    #[test]
+    fn symmetric_round_trip_and_tamper(
+        pt in prop::collection::vec(any::<u8>(), 0..256),
+        aad in prop::collection::vec(any::<u8>(), 0..32),
+        flip in any::<prop::sample::Index>(),
+    ) {
+        let key = SymmetricKey::generate();
+        let (nonce, ct) = key.seal(&aad, &pt);
+        prop_assert_eq!(key.open("t", &nonce, &aad, ct.as_slice()).unwrap(), pt);
+        let mut bad = ct.as_slice().to_vec();
+        let i = flip.index(bad.len());
+        bad[i] ^= 1;
+        prop_assert!(key.open("t", &nonce, &aad, &bad).is_err());
+        let mut wrong_aad = aad.clone();
+        wrong_aad.push(0);
+        prop_assert!(key.open("t", &nonce, &wrong_aad, ct.as_slice()).is_err());
+    }
+
+    #[test]
+    fn item_padding_hides_length_within_a_bucket(a in 0usize..64, b in 0usize..64) {
+        let seal = |n: usize| {
+            let pt = ItemPlaintext {
+                name: "x".into(),
+                kind: ItemType::parse("#Secret").unwrap(),
+                fields: BTreeMap::from([("value".to_owned(), "a".repeat(n))]),
+                notes: None,
+                deleted: false,
+                needs_rotation: false,
+            };
+            let key = VaultKey::generate();
+            let signer = MlDsaKey::from_seed(&[1; 32]);
+            let rec = item::seal(
+                &SealItem {
+                    vault: &vault(),
+                    item_id: "i",
+                    epoch: 1,
+                    key: &key,
+                    version: 1,
+                    prev: None,
+                    author: &AuthorRef { did: "did:plc:alice".into(), device: DeviceId("d".into()) },
+                },
+                &signer,
+                &pt,
+            )
+            .unwrap();
+            rec.ct.as_slice().len()
+        };
+        // Everything this small lands in the smallest bucket.
+        prop_assert_eq!(seal(a), seal(b));
+    }
+}
+
+proptest! {
+    // Post-quantum operations are slow in debug builds; fewer cases.
+    #![proptest_config(config(24))]
+
+    #[test]
+    fn kem_round_trip(pt in prop::collection::vec(any::<u8>(), 0..256), info in "[a-z/]{0,16}") {
+        let k = KemKey::generate();
+        let sealed = k.public_key().seal(info.as_bytes(), b"aad", &pt).unwrap();
+        prop_assert_eq!(k.open("t", info.as_bytes(), b"aad", &sealed).unwrap(), pt);
+        prop_assert!(k.open("t", b"other", b"aad", &sealed).is_err());
+        prop_assert!(KemKey::generate().open("t", info.as_bytes(), b"aad", &sealed).is_err());
+    }
+
+    #[test]
+    fn signatures_bind_the_message(msg in prop::collection::vec(any::<u8>(), 0..128), seed in any::<[u8; 32]>()) {
+        let k = MlDsaKey::from_seed(&seed);
+        let sig = k.sign(&msg);
+        let vk = k.verifying_key();
+        prop_assert!(vk.verify("t", &msg, &sig).is_ok());
+        let mut other = msg.clone();
+        other.push(1);
+        prop_assert!(vk.verify("t", &other, &sig).is_err());
+        prop_assert_eq!(MlDsaKey::from_seed(&seed).verifying_key(), vk);
+    }
+
+    #[test]
+    fn recovery_kits_round_trip_to_the_same_account(_n in 0u8..4) {
+        let kit = RecoveryKit::generate();
+        let shown = kit.display();
+        let noisy = shown.to_lowercase().replace('-', " ");
+        let again = RecoveryKit::parse(&noisy).unwrap();
+        prop_assert_eq!(
+            again.account_keys().root().verifying_key(),
+            kit.account_keys().root().verifying_key()
+        );
+    }
+
+    /// Items round-trip, and any change to the stored record is caught.
+    #[test]
+    fn items_round_trip_and_detect_tampering(pt in plaintext(), version in 1u64..1000, flip in any::<prop::sample::Index>()) {
+        let key = VaultKey::generate();
+        let signer = MlDsaKey::from_seed(&[3; 32]);
+        let author = AuthorRef { did: "did:plc:alice".into(), device: DeviceId("d".into()) };
+        let rec = item::seal(
+            &SealItem { vault: &vault(), item_id: "item", epoch: 2, key: &key, version, prev: (version > 1).then_some([9; 32]), author: &author },
+            &signer,
+            &pt,
+        )
+        .unwrap();
+        item::verify(&rec, &signer.verifying_key()).unwrap();
+        prop_assert_eq!(item::open(&rec, &key).unwrap(), pt);
+
+        let mut bad = rec.clone();
+        let mut ct = bad.ct.as_slice().to_vec();
+        let i = flip.index(ct.len());
+        ct[i] ^= 0x80;
+        bad.ct = Bytes(ct);
+        prop_assert!(item::verify(&bad, &signer.verifying_key()).is_err());
+        let mut bumped = rec.clone();
+        bumped.version += 1;
+        prop_assert!(item::verify(&bumped, &signer.verifying_key()).is_err());
+        prop_assert!(item::open(&rec, &VaultKey::generate()).is_err());
+    }
+}
+
+// ── State machines and logs ─────────────────────────────────────────────
+
+#[derive(Debug, Clone)]
+enum Ev {
+    Init,
+    Begin,
+    Paired,
+    Failed,
+    Revoked,
+}
+
+fn event(e: &Ev) -> DeviceEvent {
+    let device = DeviceId("d".into());
+    match e {
+        Ev::Init => DeviceEvent::InitAccount {
+            did: "did:plc:a".into(),
+            device,
+        },
+        Ev::Begin => DeviceEvent::BeginPairing,
+        Ev::Paired => DeviceEvent::Paired {
+            did: "did:plc:a".into(),
+            device,
+        },
+        Ev::Failed => DeviceEvent::PairingFailed,
+        Ev::Revoked => DeviceEvent::Revoked,
+    }
+}
+
+proptest! {
+    #![proptest_config(config(512))]
+
+    /// Any event sequence is handled without panicking, and revocation is
+    /// final: no event brings a revoked device back.
+    #[test]
+    fn device_lifecycle_revocation_is_final(
+        events in prop::collection::vec(prop_oneof![
+            Just(Ev::Init), Just(Ev::Begin), Just(Ev::Paired), Just(Ev::Failed), Just(Ev::Revoked)
+        ], 0..20)
+    ) {
+        let mut state = DeviceState::Fresh;
+        let mut revoked = false;
+        for e in &events {
+            if let Ok((next, _)) = state.clone().handle(event(e)) {
+                state = next;
+            }
+            let is_revoked = matches!(state, DeviceState::Revoked { .. });
+            revoked |= is_revoked;
+            if revoked {
+                prop_assert!(is_revoked, "left the revoked state");
+                prop_assert!(state.require_active().is_err());
+            }
+        }
+    }
+}
+
+/// One account with one device, verified.
+fn account(did: &str, seed: u8) -> (DeviceKeys, VerifiedAccount) {
+    let acct = AccountKeys::generate();
+    let device = DeviceKeys::import(&[seed; 64]).unwrap();
+    let records = AccountRecords {
+        root: Some(cert::sign_root(did, &acct, 1)),
+        devices: vec![cert::certify_device(
+            did,
+            acct.root(),
+            &device.public(),
+            "d",
+            DeviceKind::Full,
+            1,
+        )],
+        revocations: vec![],
+    };
+    let verified = VerifiedAccount::verify(did, &records, None, &BTreeSet::new()).unwrap();
+    (device, verified)
+}
+
+#[derive(Debug, Clone)]
+enum Op {
+    Share(usize, Role),
+    Remove(usize),
+}
+
+proptest! {
+    #![proptest_config(config(32))]
+
+    /// A log built by the authority verifies to the same head whatever order
+    /// the host returns the entries in, and with junk mixed in.
+    #[test]
+    fn membership_log_is_order_independent(
+        ops in prop::collection::vec(prop_oneof![
+            (0usize..2, prop_oneof![Just(Role::Reader), Just(Role::Writer), Just(Role::Owner)]).prop_map(|(i, r)| Op::Share(i, r)),
+            (0usize..2).prop_map(Op::Remove),
+        ], 0..8),
+        shuffle in any::<prop::sample::Index>(),
+        junk in any::<bool>(),
+    ) {
+        let v = vault();
+        let (alice_dev, alice) = account("did:plc:alice", 1);
+        let (bob_dev, bob) = account("did:plc:bob", 2);
+        let others = ["did:plc:bob", "did:plc:carol"];
+        let accounts = BTreeMap::from([("did:plc:alice".to_owned(), alice), ("did:plc:bob".to_owned(), bob)]);
+        let author = AuthorRef { did: "did:plc:alice".into(), device: alice_dev.id() };
+
+        let mut members = BTreeMap::from([("did:plc:alice".to_owned(), Role::Owner)]);
+        let mut epoch = 1;
+        let mut key = VaultKey::generate();
+        let mut entries = vec![membership::sign_entry(
+            NewEntry { vault: &v, seq: 0, epoch, key: &key, name: "Team", members: members.clone(), expiries: BTreeMap::new(), prev: None, author: &author },
+            alice_dev.signer(),
+        )];
+        for op in &ops {
+            let weakened = match op {
+                Op::Share(i, r) => members.insert(others[*i].to_owned(), *r).is_some_and(|old| old > *r),
+                Op::Remove(i) => members.remove(others[*i]).is_some(),
+            };
+            if weakened {
+                epoch += 1;
+                key = VaultKey::generate();
+            }
+            let prev = entries.last().unwrap();
+            let e = membership::sign_entry(
+                NewEntry { vault: &v, seq: prev.seq + 1, epoch, key: &key, name: "Team", members: members.clone(), expiries: BTreeMap::new(), prev: Some(prev), author: &author },
+                alice_dev.signer(),
+            );
+            entries.push(e);
+        }
+        let expected = entries.last().unwrap().digest();
+
+        let mut tagged: Vec<(String, _)> = entries.iter().cloned().map(|e| ("did:plc:alice".to_owned(), e)).collect();
+        // Junk only from someone who may not append: a non-owner.
+        let junk = junk && members.get("did:plc:bob") != Some(&Role::Owner);
+        if junk {
+            // Bob, not an owner, signs an entry promoting himself.
+            let head = entries.last().unwrap();
+            let mut m = members.clone();
+            m.insert("did:plc:bob".into(), Role::Owner);
+            let forged = membership::sign_entry(
+                NewEntry { vault: &v, seq: head.seq + 1, epoch, key: &key, name: "Team", members: m, expiries: BTreeMap::new(), prev: Some(head), author: &AuthorRef { did: "did:plc:bob".into(), device: bob_dev.id() } },
+                bob_dev.signer(),
+            );
+            tagged.push(("did:plc:bob".to_owned(), forged));
+        }
+        let k = shuffle.index(tagged.len());
+        tagged.rotate_left(k);
+        tagged.reverse();
+
+        let mut warnings = Vec::new();
+        let log = MembershipLog::verify(&v, tagged, &accounts, None, &mut warnings).unwrap();
+        prop_assert_eq!(log.head().digest(), expected);
+        prop_assert_eq!(log.epoch(), epoch);
+        prop_assert_eq!(log.members(), members);
+        prop_assert_eq!(junk, !warnings.is_empty());
+    }
+}

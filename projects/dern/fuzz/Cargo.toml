@@ -1,5 +1,5 @@
 [package]
-name = "kist-fuzz"
+name = "dern-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2024"
@@ -10,7 +10,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-kist-core = { path = "../crates/kist-core" }
+dern-core = { path = "../crates/dern-core" }
 serde_json = "1"
 tokio = { version = "1", features = ["rt"] }
 

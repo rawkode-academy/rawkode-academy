@@ -217,6 +217,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "dern-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64",
+ "chacha20poly1305",
+ "hkdf",
+ "hmac",
+ "ml-dsa",
+ "rand",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "x-wing",
+ "zeroize",
+]
+
+[[package]]
+name = "dern-fuzz"
+version = "0.0.0"
+dependencies = [
+ "dern-core",
+ "libfuzzer-sys",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -355,35 +384,6 @@ checksum = "01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd"
 dependencies = [
  "crypto-common 0.2.2",
  "rand_core 0.10.1",
-]
-
-[[package]]
-name = "kist-core"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64",
- "chacha20poly1305",
- "hkdf",
- "hmac",
- "ml-dsa",
- "rand",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "x-wing",
- "zeroize",
-]
-
-[[package]]
-name = "kist-fuzz"
-version = "0.0.0"
-dependencies = [
- "kist-core",
- "libfuzzer-sys",
- "serde_json",
- "tokio",
 ]
 
 [[package]]

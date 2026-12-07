@@ -52,7 +52,7 @@ jobs:
       - run: |
           (cd devnet && npm start > devnet.log 2>&1 &)
           for i in $(seq 1 60); do test -f devnet/devnet.json && break; sleep 2; done
-          KIST_DEVNET=$PWD/devnet/devnet.json cargo test -p kist-atproto --test devnet -- --nocapture
+          DERN_DEVNET=$PWD/devnet/devnet.json cargo test -p dern-atproto --test devnet -- --nocapture
           (cd devnet && pkill -f devnet.mjs || true; rm -f devnet.json; npm start > devnet.log 2>&1 &)
           for i in $(seq 1 60); do test -f devnet/devnet.json && break; sleep 2; done
-          cargo build -p kist && scripts/e2e.sh devnet/devnet.json
+          cargo build -p dern && scripts/e2e.sh devnet/devnet.json

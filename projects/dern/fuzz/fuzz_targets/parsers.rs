@@ -1,15 +1,15 @@
 //! Every parser of untrusted text: what users paste and what PDSes return.
 #![no_main]
 
-use kist_core::bundle::{MachinePublic, TrustAnchor};
-use kist_core::encoding::unb64;
-use kist_core::item::ItemType;
-use kist_core::records::{
+use dern_core::bundle::{MachinePublic, TrustAnchor};
+use dern_core::encoding::unb64;
+use dern_core::item::ItemType;
+use dern_core::records::{
     DeviceRecord, EnvelopeRecord, ItemRecord, MetaRecord, RawRecord, RevocationRecord, RootRecord,
 };
-use kist_core::recovery::RecoveryKit;
-use kist_core::schema;
-use kist_core::vault::VaultRef;
+use dern_core::recovery::RecoveryKit;
+use dern_core::schema;
+use dern_core::vault::VaultRef;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {

@@ -1,0 +1,32 @@
+[package]
+name = "dern"
+description = "Dern: a post-quantum, end-to-end encrypted password and secrets manager on atproto spaces."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "dern"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+clap.workspace = true
+dern-atproto.workspace = true
+dern-core.workspace = true
+dern-cue.workspace = true
+dern-p2p.workspace = true
+dern-store.workspace = true
+rpassword.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,1192 @@
+//! The application service: Dern's use cases, written against the [`ports`].
+//!
+//! The engine owns no IO of its own. It reads untrusted records through
+//! [`VaultTransport`] and [`Directory`], turns them into verified state with
+//! [`view::build`], and writes new records through [`VaultTransport`] and
+//! [`Publisher`]. Multi-step changes are driven through state machines
+//! ([`Rotation`]).
+//!
+//! [`ports`]: crate::ports
+//! [`Directory`]: crate::ports::Directory
+//! [`Publisher`]: crate::ports::Publisher
+//! [`VaultTransport`]: crate::ports::VaultTransport
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use crate::bundle::{self, Bundle, MachinePublic, SealBundle, TrustAnchor};
+use crate::cert::{self, VerifiedAccount};
+use crate::fsm::StateMachine as _;
+use crate::item::{self, ItemPlaintext, ItemType, SealItem};
+use crate::keys::{AccountKeys, DeviceId, DeviceKeys, DeviceKind, DevicePublic, LocalIdentity};
+use crate::membership::{self, NewEntry, Role};
+use crate::nsid;
+use crate::ports::{Clock, Network, SpacePolicy, TrustStore};
+use crate::records::{AuthorRef, DeviceRecord, ItemRecord, RawRecord, RootRecord, to_value};
+use crate::recovery::RecoveryKit;
+use crate::rotation::{Rotation, RotationEffect, RotationEvent};
+use crate::schema::{self, ConfigModule, Evaluated, Evaluator, ItemData, PassThrough};
+use crate::vault::{self, Recipient, VaultKey, VaultRef};
+use crate::view::{self, VaultView, ViewContext};
+use crate::{Error, Result};
+
+/// Space key of every account's personal vault.
+pub const PERSONAL_SKEY: &str = "personal";
+/// Name of the hidden item holding a vault's config module.
+pub const CONFIG_ITEM: &str = ".dern/config";
+
+/// Dern's use cases for one signed-in device.
+pub struct Engine<N, T, C> {
+    net: N,
+    trust: T,
+    clock: C,
+    me: LocalIdentity,
+    evaluator: Arc<dyn Evaluator>,
+}
+
+/// A vault's config module and the version it was read at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultConfig {
+    /// The module's files.
+    pub module: ConfigModule,
+    /// Item version of the config, for optimistic concurrency on push.
+    pub version: u64,
+}
+
+/// A resolved item: its vault, record and evaluated value.
+#[derive(Debug, Clone)]
+pub struct ResolvedItem {
+    /// The vault the item actually lives in (differs from the one asked
+    /// about when the item is a shared link).
+    pub vault: VaultRef,
+    /// The decrypted item.
+    pub plaintext: ItemPlaintext,
+    /// The item unified with its type, derived fields included.
+    pub value: serde_json::Value,
+    /// Version of the item.
+    pub version: u64,
+}
+
+/// What [`Engine::revoke_device`] did.
+#[derive(Debug, Default)]
+pub struct RevokeOutcome {
+    /// Vaults rotated to a new key.
+    pub rotated: Vec<VaultRef>,
+    /// Vaults that could not be rotated, with the reason. They stay readable
+    /// by the revoked device until rotated.
+    pub failed: Vec<(VaultRef, String)>,
+}
+
+/// Fields for a new or updated item.
+#[derive(Debug, Clone)]
+pub struct ItemInput {
+    /// Item name.
+    pub name: String,
+    /// Item type.
+    pub kind: ItemType,
+    /// Fields.
+    pub fields: BTreeMap<String, String>,
+    /// Notes.
+    pub notes: Option<String>,
+}
+
+impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
+    /// Creates an engine for an enrolled device.
+    pub fn new(net: N, trust: T, clock: C, me: LocalIdentity) -> Self {
+        Self {
+            net,
+            trust,
+            clock,
+            me,
+            evaluator: Arc::new(PassThrough),
+        }
+    }
+
+    /// Uses `evaluator` to validate and evaluate vaults that have a config.
+    #[must_use]
+    pub fn with_evaluator(mut self, evaluator: Arc<dyn Evaluator>) -> Self {
+        self.evaluator = evaluator;
+        self
+    }
+
+    /// This device's identity.
+    pub fn identity(&self) -> &LocalIdentity {
+        &self.me
+    }
+
+    /// The network adapter.
+    pub fn network(&self) -> &N {
+        &self.net
+    }
+
+    /// The trust store.
+    pub fn trust(&self) -> &T {
+        &self.trust
+    }
+
+    fn author(&self) -> AuthorRef {
+        AuthorRef {
+            did: self.me.did.clone(),
+            device: self.me.device.id(),
+        }
+    }
+
+    fn record<R: serde::Serialize>(collection: &str, rkey: String, value: &R) -> RawRecord {
+        RawRecord {
+            collection: collection.into(),
+            rkey,
+            value: to_value(value),
+        }
+    }
+
+    // ─── Accounts ───────────────────────────────────────────────────────────
+
+    /// Creates a brand-new account on this network: a recovery kit, the
+    /// account keys derived from it, this device's certificate and the
+    /// personal vault. The account keys are dropped before returning: only
+    /// the kit can bring them back.
+    pub async fn init_account(
+        net: N,
+        trust: T,
+        clock: C,
+        device_name: &str,
+    ) -> Result<(Self, RecoveryKit)> {
+        let kit = RecoveryKit::generate();
+        let account = kit.account_keys();
+        let device = DeviceKeys::generate();
+        let did = net.did().to_owned();
+        let now = clock.now();
+        let root = cert::sign_root(&did, &account, now);
+        let cert = cert::certify_device(
+            &did,
+            account.root(),
+            &device.public(),
+            device_name,
+            DeviceKind::Full,
+            now,
+        );
+        net.publish_root(&root).await?;
+        net.publish_device(&cert).await?;
+        trust
+            .pin_root(&did, &account.root().verifying_key())
+            .await?;
+        drop(account);
+        let me = LocalIdentity {
+            did,
+            device,
+            kind: DeviceKind::Full,
+            name: device_name.into(),
+            account: None,
+        };
+        let engine = Self::new(net, trust, clock, me);
+        engine
+            .create_vault("Personal", SpacePolicy::Personal, Some(PERSONAL_SKEY))
+            .await?;
+        Ok((engine, kit))
+    }
+
+    /// Enrols a new device from a recovery kit: derives the account keys,
+    /// checks them against the published root, certifies this device, and
+    /// opens every vault through the envelopes wrapped to the account key,
+    /// wrapping their current keys to this device. The account keys are
+    /// dropped before returning. Returns the engine and any vaults that could
+    /// not be repaired, with the reason.
+    pub async fn recover(
+        net: N,
+        trust: T,
+        clock: C,
+        kit: &RecoveryKit,
+        device_name: &str,
+    ) -> Result<(Self, Vec<(VaultRef, String)>)> {
+        let account = kit.account_keys();
+        let did = net.did().to_owned();
+        let published = net.account_records(&did).await?;
+        let pinned = trust.pinned_root(&did).await?;
+        let remembered = trust.revocations(&did).await?;
+        let verified = VerifiedAccount::verify(&did, &published, pinned.as_ref(), &remembered)?;
+        if verified.root != account.root().verifying_key() {
+            return Err(Error::Protocol(
+                "this recovery kit does not belong to this account".into(),
+            ));
+        }
+        trust.pin_root(&did, &verified.root).await?;
+        let device = DeviceKeys::generate();
+        let cert = cert::certify_device(
+            &did,
+            account.root(),
+            &device.public(),
+            device_name,
+            DeviceKind::Full,
+            clock.now(),
+        );
+        net.publish_device(&cert).await?;
+        let me = LocalIdentity {
+            did,
+            device,
+            kind: DeviceKind::Full,
+            name: device_name.into(),
+            account: Some(account),
+        };
+        let mut engine = Self::new(net, trust, clock, me);
+        let mut failed = Vec::new();
+        for vault in engine.list_vaults().await? {
+            if let Err(e) = engine.open_vault(&vault).await {
+                failed.push((vault, e.to_string()));
+            }
+        }
+        engine.me.account = None;
+        Ok((engine, failed))
+    }
+
+    /// Fetches, verifies and pins (on first use) an account.
+    /// Revocations seen once stay in force even if the PDS later hides them.
+    pub async fn verified_account(&self, did: &str) -> Result<VerifiedAccount> {
+        let records = self.net.account_records(did).await?;
+        let pinned = self.trust.pinned_root(did).await?;
+        let remembered = self.trust.revocations(did).await?;
+        let account = VerifiedAccount::verify(did, &records, pinned.as_ref(), &remembered)?;
+        if pinned.is_none() {
+            self.trust.pin_root(did, &account.root).await?;
+        }
+        if account.revoked != remembered {
+            self.trust
+                .remember_revocations(did, &account.revoked)
+                .await?;
+        }
+        Ok(account)
+    }
+
+    /// This account's root record and this device's certificate.
+    pub async fn my_records(&self) -> Result<(RootRecord, DeviceRecord)> {
+        let records = self.net.account_records(&self.me.did).await?;
+        let root = records
+            .root
+            .ok_or_else(|| Error::NotFound("own root record".into()))?;
+        let id = self.me.device.id();
+        let cert = records
+            .devices
+            .into_iter()
+            .find(|d| d.device_id == id)
+            .ok_or_else(|| Error::NotFound("own device certificate".into()))?;
+        Ok((root, cert))
+    }
+
+    /// The trust anchor machines should be configured with for this account.
+    pub async fn trust_anchor(&self) -> Result<TrustAnchor> {
+        let (root, _) = self.my_records().await?;
+        Ok(TrustAnchor::for_root(
+            &self.me.did,
+            root.root_key.as_slice(),
+        ))
+    }
+
+    /// Lists this account's certified devices.
+    pub async fn devices(&self) -> Result<VerifiedAccount> {
+        self.verified_account(&self.me.did).await
+    }
+
+    /// Certifies a device directly, without pairing. Used for machines whose
+    /// public keys were handed over out of band.
+    pub async fn certify(
+        &self,
+        account: &AccountKeys,
+        device: &DevicePublic,
+        name: &str,
+        kind: DeviceKind,
+    ) -> Result<DeviceRecord> {
+        self.check_account_keys(account).await?;
+        let cert = cert::certify_device(
+            &self.me.did,
+            account.root(),
+            device,
+            name,
+            kind,
+            self.clock.now(),
+        );
+        self.net.publish_device(&cert).await?;
+        Ok(cert)
+    }
+
+    async fn check_account_keys(&self, account: &AccountKeys) -> Result<()> {
+        let published = self.verified_account(&self.me.did).await?;
+        if published.root != account.root().verifying_key() {
+            return Err(Error::Protocol(
+                "this recovery kit does not belong to this account".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Revokes a device, then rotates every vault it could read that this
+    /// account owns, flagging their items for rotation. A vault that fails
+    /// does not stop the others; failures are returned with their reason.
+    pub async fn revoke_device(
+        &self,
+        account: &AccountKeys,
+        device: &DeviceId,
+    ) -> Result<RevokeOutcome> {
+        if *device == self.me.device.id() {
+            return Err(Error::Protocol("a device cannot revoke itself".into()));
+        }
+        self.check_account_keys(account).await?;
+        let rec = cert::revoke_device(&self.me.did, account.root(), device, self.clock.now());
+        self.net.publish_revocation(&rec).await?;
+        self.trust
+            .remember_revocations(&self.me.did, &BTreeSet::from([device.clone()]))
+            .await?;
+        let mut outcome = RevokeOutcome::default();
+        for vault in self.list_vaults().await? {
+            let result = async {
+                let view = self.open_vault(&vault).await?;
+                if view.vault.authority() == self.me.did
+                    && view.log.members().get(&self.me.did) == Some(&Role::Owner)
+                {
+                    self.run_rotation(&view, vec![], true).await.map(Some)
+                } else {
+                    Ok(None)
+                }
+            }
+            .await;
+            match result {
+                Ok(Some(_)) => outcome.rotated.push(vault),
+                Ok(None) => {}
+                Err(e) => outcome.failed.push((vault, e.to_string())),
+            }
+        }
+        Ok(outcome)
+    }
+
+    async fn accounts(
+        &self,
+        dids: &[String],
+        warnings: &mut Vec<String>,
+    ) -> Result<BTreeMap<String, VerifiedAccount>> {
+        let mut out = BTreeMap::new();
+        for did in dids {
+            match self.verified_account(did).await {
+                Ok(a) => {
+                    out.insert(did.clone(), a);
+                }
+                Err(e @ Error::RootKeyChanged { .. }) => return Err(e),
+                Err(e) if *did == self.me.did => return Err(e),
+                Err(e) => warnings.push(format!("account {did}: {e}")),
+            }
+        }
+        Ok(out)
+    }
+
+    // ─── Vaults ─────────────────────────────────────────────────────────────
+
+    /// Lists the vaults this account can see.
+    pub async fn list_vaults(&self) -> Result<Vec<VaultRef>> {
+        let mut vaults = self.net.list_vaults().await?;
+        vaults.extend(self.trust.known_vaults().await?);
+        vaults.sort();
+        vaults.dedup();
+        Ok(vaults)
+    }
+
+    /// Creates a vault with this account as authority and sole owner.
+    pub async fn create_vault(
+        &self,
+        name: &str,
+        policy: SpacePolicy,
+        skey: Option<&str>,
+    ) -> Result<VaultRef> {
+        let vault = self.net.create_vault(skey, policy).await?;
+        let key = VaultKey::generate();
+        self.wrap_to_members(&vault, 1, &key, std::slice::from_ref(&self.me.did))
+            .await?;
+        let entry = membership::sign_entry(
+            NewEntry {
+                vault: &vault,
+                seq: 0,
+                epoch: 1,
+                key: &key,
+                name,
+                members: BTreeMap::from([(self.me.did.clone(), Role::Owner)]),
+                expiries: BTreeMap::new(),
+                prev: None,
+                author: &self.author(),
+            },
+            self.me.device.signer(),
+        );
+        self.net
+            .put_record(
+                &vault,
+                &Self::record(nsid::META, crate::records::MetaRecord::rkey_for(0), &entry),
+            )
+            .await?;
+        Ok(vault)
+    }
+
+    /// Syncs and verifies a vault, persisting high-water marks. Falls back to
+    /// the cached snapshot when the network is unreachable.
+    pub async fn open_vault(&self, vault: &VaultRef) -> Result<VaultView> {
+        let mut warnings = Vec::new();
+        let snapshot = match self.net.snapshot(vault).await {
+            Ok(s) => {
+                self.trust.cache_snapshot(&s).await?;
+                s
+            }
+            Err(e @ Error::Port { .. }) => {
+                warnings.push(format!("offline, using cached copy: {e}"));
+                self.trust.cached_snapshot(vault).await?.ok_or(e)?
+            }
+            Err(e) => return Err(e),
+        };
+        let accounts = self
+            .accounts(&view::involved_dids(&snapshot), &mut warnings)
+            .await?;
+        let item_hw = self.trust.item_high_water(vault).await?;
+        let meta_hw = self.trust.meta_high_water(vault).await?;
+        let mut view = view::build(
+            &snapshot,
+            &ViewContext {
+                me: &self.me,
+                accounts: &accounts,
+                item_high_water: &item_hw,
+                meta_high_water: meta_hw,
+            },
+        )?;
+        view.warnings.splice(0..0, warnings);
+        self.trust.remember_vault(vault).await?;
+        self.trust
+            .set_item_high_water(vault, &view.high_water(&item_hw))
+            .await?;
+        let head = view.log.head();
+        self.trust
+            .set_meta_high_water(vault, (head.seq, head.digest()))
+            .await?;
+        self.repair_envelopes(&mut view, accounts).await;
+        Ok(view)
+    }
+
+    /// Wraps the current key to certified devices that lack an envelope:
+    /// this account's own devices always, and every member's devices if this
+    /// account is an owner. Members are taken from the verified log, never
+    /// from unverified records. Failures become warnings: a reader may not be
+    /// allowed to write at all.
+    async fn repair_envelopes(
+        &self,
+        view: &mut VaultView,
+        mut accounts: BTreeMap<String, VerifiedAccount>,
+    ) {
+        let epoch = view.epoch();
+        let Ok(key) = view.current_key().cloned() else {
+            return;
+        };
+        let members = view.log.members();
+        let owner = members.get(&self.me.did) == Some(&Role::Owner);
+        let mut warnings = Vec::new();
+        for did in members.keys() {
+            if !(*did == self.me.did || owner) {
+                continue;
+            }
+            if !accounts.contains_key(did) {
+                match self.verified_account(did).await {
+                    Ok(a) => {
+                        accounts.insert(did.clone(), a);
+                    }
+                    Err(e) => {
+                        warnings.push(format!("account {did}: {e}"));
+                        continue;
+                    }
+                }
+            }
+            for (id, device) in &accounts[did].devices {
+                if view.has_envelope(epoch, did, Some(&id.0)) {
+                    continue;
+                }
+                match self
+                    .put_envelope(&view.vault, epoch, &key, did, Some(&device.public))
+                    .await
+                {
+                    Ok(()) => view
+                        .envelopes
+                        .push((epoch, did.clone(), Some(id.0.clone()))),
+                    Err(e) => warnings.push(format!("could not wrap the key to {did}/{id}: {e}")),
+                }
+            }
+        }
+        view.warnings.extend(warnings);
+    }
+
+    async fn put_envelope(
+        &self,
+        vault: &VaultRef,
+        epoch: u64,
+        key: &VaultKey,
+        did: &str,
+        device: Option<&DevicePublic>,
+    ) -> Result<()> {
+        let account_key;
+        let (device_id, kem) = if let Some(d) = device {
+            (Some(&d.id), &d.kem)
+        } else {
+            account_key = self.verified_account(did).await?.account_key;
+            (None, &account_key)
+        };
+        let env = vault::wrap_key(
+            vault,
+            epoch,
+            key,
+            &Recipient {
+                did,
+                device: device_id,
+                kem,
+            },
+            &self.author(),
+            self.me.device.signer(),
+        )?;
+        let rkey = crate::records::EnvelopeRecord::rkey_for(epoch, did, device_id);
+        self.net
+            .put_record(vault, &Self::record(nsid::ENVELOPE, rkey, &env))
+            .await
+    }
+
+    async fn wrap_to_members(
+        &self,
+        vault: &VaultRef,
+        epoch: u64,
+        key: &VaultKey,
+        members: &[String],
+    ) -> Result<()> {
+        for did in members {
+            let account = self.verified_account(did).await?;
+            for device in account.devices.values() {
+                self.put_envelope(vault, epoch, key, did, Some(&device.public))
+                    .await?;
+            }
+            self.put_envelope(vault, epoch, key, did, None).await?;
+        }
+        Ok(())
+    }
+
+    /// Makes sure a newly enrolled device of this account has the current key
+    /// of every vault this device can open. Returns how many vaults it can
+    /// now open.
+    pub async fn wrap_for_new_device(&self, device: &DevicePublic) -> Result<usize> {
+        let mut count = 0;
+        for vault in self.list_vaults().await? {
+            let view = self.open_vault(&vault).await?;
+            if !view.has_envelope(view.epoch(), &self.me.did, Some(&device.id.0)) {
+                self.put_envelope(
+                    &vault,
+                    view.epoch(),
+                    view.current_key()?,
+                    &self.me.did,
+                    Some(device),
+                )
+                .await?;
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    // ─── Items ──────────────────────────────────────────────────────────────
+
+    async fn write_version(
+        &self,
+        view: &VaultView,
+        item_id: &str,
+        plaintext: &ItemPlaintext,
+    ) -> Result<ItemRecord> {
+        let my_role = view.log.members().get(&self.me.did).copied();
+        if !my_role.is_some_and(Role::can_write) {
+            return Err(Error::NotAuthorized(format!(
+                "{} may not write to this vault",
+                self.me.did
+            )));
+        }
+        let (version, prev) = match view.latest.get(item_id) {
+            Some(cur) => (next_version(cur.record.version)?, Some(cur.record.digest())),
+            None => (1, None),
+        };
+        let rec = item::seal(
+            &SealItem {
+                vault: &view.vault,
+                item_id,
+                epoch: view.epoch(),
+                key: view.current_key()?,
+                version,
+                prev,
+                author: &self.author(),
+            },
+            self.me.device.signer(),
+            plaintext,
+        )?;
+        self.net
+            .put_record(
+                &view.vault,
+                &Self::record(nsid::ITEM, ItemRecord::rkey_for(item_id, version), &rec),
+            )
+            .await?;
+        Ok(rec)
+    }
+
+    /// Items handed to the evaluator: live, user-visible items.
+    fn item_data(view: &VaultView) -> BTreeMap<String, ItemData> {
+        view.items()
+            .into_iter()
+            .filter(|(_, i)| !i.plaintext.kind.is_internal())
+            .map(|(name, i)| {
+                (
+                    name.to_owned(),
+                    ItemData {
+                        kind: i.plaintext.kind.clone(),
+                        fields: i.plaintext.fields.clone(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// The vault's config module, if it has one.
+    #[must_use]
+    pub fn config_of(view: &VaultView) -> Option<VaultConfig> {
+        view.latest
+            .values()
+            .find(|i| !i.plaintext.deleted && i.plaintext.kind.as_str() == ItemType::CONFIG)
+            .map(|i| VaultConfig {
+                module: i.plaintext.fields.clone(),
+                version: i.record.version,
+            })
+    }
+
+    fn evaluate_view(
+        &self,
+        view: &VaultView,
+        items: &BTreeMap<String, ItemData>,
+    ) -> Result<Evaluated> {
+        match Self::config_of(view) {
+            Some(cfg) => {
+                schema::validate_module(&cfg.module)?;
+                self.evaluator.evaluate(&cfg.module, items)
+            }
+            None => PassThrough.evaluate(&ConfigModule::new(), items),
+        }
+    }
+
+    /// Evaluates every item of a vault against its config.
+    pub async fn evaluate(&self, vault: &VaultRef) -> Result<Evaluated> {
+        let view = self.open_vault(vault).await?;
+        self.evaluate_view(&view, &Self::item_data(&view))
+    }
+
+    /// Reads a vault's config module.
+    pub async fn config(&self, vault: &VaultRef) -> Result<Option<VaultConfig>> {
+        Ok(Self::config_of(&self.open_vault(vault).await?))
+    }
+
+    /// Replaces a vault's config module. `base` is the version it was pulled
+    /// at; if someone pushed since, this fails rather than overwriting. The
+    /// new module must accept every existing item.
+    pub async fn put_config(
+        &self,
+        vault: &VaultRef,
+        module: ConfigModule,
+        base: Option<u64>,
+    ) -> Result<u64> {
+        schema::validate_module(&module)?;
+        let view = self.open_vault(vault).await?;
+        if view.log.members().get(&self.me.did) != Some(&Role::Owner) {
+            return Err(Error::NotAuthorized(
+                "only owners can change a vault's config".into(),
+            ));
+        }
+        let current = Self::config_of(&view);
+        if current.as_ref().map(|c| c.version) != base {
+            return Err(Error::Protocol(format!(
+                "config of {} changed since it was pulled (now v{}); pull first",
+                view.name,
+                current.map_or(0, |c| c.version)
+            )));
+        }
+        if current.as_ref().is_some_and(|c| c.module == module) {
+            return Ok(base.unwrap_or_default());
+        }
+        self.evaluator.evaluate(&module, &Self::item_data(&view))?;
+        let item_id = view
+            .latest
+            .values()
+            .find(|i| i.plaintext.kind.as_str() == ItemType::CONFIG)
+            .map_or_else(item::new_item_id, |i| i.record.item_id.clone());
+        let plaintext = ItemPlaintext {
+            name: CONFIG_ITEM.into(),
+            kind: ItemType::internal(ItemType::CONFIG),
+            fields: module,
+            notes: None,
+            deleted: false,
+            needs_rotation: false,
+        };
+        Ok(self
+            .write_version(&view, &item_id, &plaintext)
+            .await?
+            .version)
+    }
+
+    /// Creates or updates an item by name, validating it against the vault's
+    /// config. Writing to a shared item's link writes to the shared copy.
+    pub async fn put_item(&self, vault: &VaultRef, input: ItemInput) -> Result<ItemRecord> {
+        if input.name.starts_with('.') || input.kind.is_internal() {
+            return Err(Error::Protocol(
+                "item names starting with '.' and dern.* types are reserved".into(),
+            ));
+        }
+        let view = self.open_vault(vault).await?;
+        if let Some(link) = view.items().get(input.name.as_str())
+            && let Some((target, name)) = trusted_link(&view, link)?
+        {
+            let mut input = input;
+            input.name = name;
+            return self.put_item_direct(&target, input).await;
+        }
+        self.put_item_in(&view, input).await
+    }
+
+    /// Writes an item into a link's target vault, never following further
+    /// links.
+    async fn put_item_direct(&self, vault: &VaultRef, input: ItemInput) -> Result<ItemRecord> {
+        let view = self.open_vault(vault).await?;
+        if view
+            .items()
+            .get(input.name.as_str())
+            .is_some_and(|i| i.plaintext.kind.as_str() == ItemType::LINK)
+        {
+            return Err(Error::Protocol("links do not chain".into()));
+        }
+        self.put_item_in(&view, input).await
+    }
+
+    async fn put_item_in(&self, view: &VaultView, input: ItemInput) -> Result<ItemRecord> {
+        let mut items = Self::item_data(view);
+        items.insert(
+            input.name.clone(),
+            ItemData {
+                kind: input.kind.clone(),
+                fields: input.fields.clone(),
+            },
+        );
+        self.evaluate_view(view, &items)?;
+        let item_id = view
+            .items()
+            .get(input.name.as_str())
+            .map_or_else(item::new_item_id, |i| i.record.item_id.clone());
+        let plaintext = ItemPlaintext {
+            name: input.name,
+            kind: input.kind,
+            fields: input.fields,
+            notes: input.notes,
+            deleted: false,
+            needs_rotation: false,
+        };
+        self.write_version(view, &item_id, &plaintext).await
+    }
+
+    /// Reads an item, following a shared link, evaluated against its config.
+    pub async fn get_item(&self, vault: &VaultRef, name: &str) -> Result<ResolvedItem> {
+        let view = self.open_vault(vault).await?;
+        let item = view.item(name)?;
+        if let Some((target, target_item)) = trusted_link(&view, item)? {
+            let view = self.open_vault(&target).await?;
+            let item = view.item(&target_item)?;
+            if item.plaintext.kind.as_str() == ItemType::LINK {
+                return Err(Error::Protocol("links do not chain".into()));
+            }
+            return self.resolve(&view, &target_item, item);
+        }
+        self.resolve(&view, name, item)
+    }
+
+    fn resolve(&self, view: &VaultView, name: &str, item: &view::ViewItem) -> Result<ResolvedItem> {
+        let evaluated = self.evaluate_view(view, &Self::item_data(view))?;
+        Ok(ResolvedItem {
+            vault: view.vault.clone(),
+            value: evaluated.items.get(name).cloned().unwrap_or_default(),
+            plaintext: item.plaintext.clone(),
+            version: item.record.version,
+        })
+    }
+
+    /// Deletes an item by writing a tombstone version. Deleting a link
+    /// removes only the link.
+    pub async fn delete_item(&self, vault: &VaultRef, name: &str) -> Result<()> {
+        let view = self.open_vault(vault).await?;
+        let cur = view.item(name)?;
+        let mut tomb = cur.plaintext.clone();
+        tomb.deleted = true;
+        tomb.fields.clear();
+        tomb.notes = None;
+        self.write_version(&view, &cur.record.item_id, &tomb)
+            .await
+            .map(|_| ())
+    }
+
+    /// The vault's environment: its config's `env` if it defines one,
+    /// otherwise the fields of every `#Env` item, later names winning.
+    pub async fn env(&self, vault: &VaultRef) -> Result<BTreeMap<String, String>> {
+        let view = self.open_vault(vault).await?;
+        let evaluated = self.evaluate_view(&view, &Self::item_data(&view))?;
+        if let Some(env) = evaluated.env {
+            return Ok(env);
+        }
+        Ok(view
+            .items()
+            .values()
+            .filter(|i| i.plaintext.kind.as_str() == ItemType::ENV)
+            .flat_map(|i| i.plaintext.fields.clone())
+            .collect())
+    }
+
+    /// Shares one item: moves it into a new single-item vault shared with
+    /// `did`, and leaves a link in its place. Returns the new vault.
+    pub async fn share_item(
+        &self,
+        vault: &VaultRef,
+        name: &str,
+        did: &str,
+        role: Role,
+        expires_at: Option<u64>,
+    ) -> Result<VaultRef> {
+        let view = self.open_vault(vault).await?;
+        let item = view.item(name)?;
+        if let Some((target, _)) = trusted_link(&view, item)? {
+            self.share(&target, did, role, expires_at).await?;
+            return Ok(target);
+        }
+        if item.plaintext.kind.is_internal() {
+            return Err(Error::Protocol(format!("{name} cannot be shared")));
+        }
+        let share = self
+            .create_vault(&format!("{}/{name}", view.name), SpacePolicy::Members, None)
+            .await?;
+        if let Some(cfg) = Self::config_of(&view) {
+            self.put_config(&share, cfg.module, None).await?;
+        }
+        let plaintext = item.plaintext.clone();
+        self.put_item(
+            &share,
+            ItemInput {
+                name: plaintext.name.clone(),
+                kind: plaintext.kind.clone(),
+                fields: plaintext.fields.clone(),
+                notes: plaintext.notes.clone(),
+            },
+        )
+        .await?;
+        self.share(&share, did, role, expires_at).await?;
+        let link = ItemPlaintext {
+            name: name.into(),
+            kind: ItemType::internal(ItemType::LINK),
+            fields: BTreeMap::from([
+                ("vault".to_owned(), share.as_str().to_owned()),
+                ("item".to_owned(), name.to_owned()),
+            ]),
+            notes: None,
+            deleted: false,
+            needs_rotation: false,
+        };
+        self.write_version(&view, &item.record.item_id, &link)
+            .await?;
+        Ok(share)
+    }
+
+    // ─── Membership ─────────────────────────────────────────────────────────
+
+    fn require_authority_owner(&self, view: &VaultView) -> Result<()> {
+        if view.vault.authority() != self.me.did
+            || view.log.members().get(&self.me.did) != Some(&Role::Owner)
+        {
+            return Err(Error::NotAuthorized(
+                "only the vault's authority can change membership".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn append_entry(
+        &self,
+        view: &VaultView,
+        epoch: u64,
+        key: &VaultKey,
+        members: BTreeMap<String, Role>,
+        expiries: BTreeMap<String, u64>,
+    ) -> Result<()> {
+        let head = view.log.head();
+        let seq = head.seq + 1;
+        let entry = membership::sign_entry(
+            NewEntry {
+                vault: &view.vault,
+                seq,
+                epoch,
+                key,
+                name: &view.name,
+                members,
+                expiries,
+                prev: Some(head),
+                author: &self.author(),
+            },
+            self.me.device.signer(),
+        );
+        self.net
+            .put_record(
+                &view.vault,
+                &Self::record(
+                    nsid::META,
+                    crate::records::MetaRecord::rkey_for(seq),
+                    &entry,
+                ),
+            )
+            .await
+    }
+
+    /// Shares a vault with another account, optionally until `expires_at`
+    /// (Unix seconds). Expiry takes effect when an owner runs [`Self::sweep`].
+    pub async fn share(
+        &self,
+        vault: &VaultRef,
+        did: &str,
+        role: Role,
+        expires_at: Option<u64>,
+    ) -> Result<()> {
+        let view = self.open_vault(vault).await?;
+        self.require_authority_owner(&view)?;
+        if did == self.me.did {
+            return Err(Error::Protocol(
+                "the authority cannot change its own grant".into(),
+            ));
+        }
+        self.verified_account(did).await?;
+        let mut members = view.log.members();
+        let previous = members.insert(did.into(), role);
+        let mut expiries = view.log.expiries();
+        match expires_at {
+            Some(at) if at <= self.clock.now() => {
+                return Err(Error::Protocol("expiry is in the past".into()));
+            }
+            Some(at) => expiries.insert(did.into(), at),
+            None => expiries.remove(did),
+        };
+        self.net
+            .put_members(vault, &BTreeMap::from([(did.to_owned(), role)]))
+            .await?;
+        // A demotion takes effect only with a new key: the old one would let
+        // the member keep writing as before.
+        if previous.is_some_and(|p| p > role) {
+            self.run_rotation_to(&view, members, expiries, vec![], false)
+                .await?;
+            return Ok(());
+        }
+        self.wrap_to_members(vault, view.epoch(), view.current_key()?, &[did.to_owned()])
+            .await?;
+        self.append_entry(&view, view.epoch(), view.current_key()?, members, expiries)
+            .await
+    }
+
+    /// Removes every member whose grant has expired and rotates the key, if
+    /// anyone was removed. Returns the removed accounts.
+    pub async fn sweep(&self, vault: &VaultRef) -> Result<Vec<String>> {
+        let view = self.open_vault(vault).await?;
+        let expired = view.log.expired(self.clock.now());
+        if expired.is_empty() {
+            return Ok(expired);
+        }
+        self.require_authority_owner(&view)?;
+        self.run_rotation(&view, expired.clone(), false).await?;
+        Ok(expired)
+    }
+
+    /// Removes an account from a vault and rotates its key. Returns the new
+    /// epoch.
+    pub async fn unshare(&self, vault: &VaultRef, did: &str) -> Result<u64> {
+        let view = self.open_vault(vault).await?;
+        self.require_authority_owner(&view)?;
+        if did == self.me.did {
+            return Err(Error::Protocol("the authority cannot remove itself".into()));
+        }
+        if !view.log.members().contains_key(did) {
+            return Err(Error::NotFound(format!("{did} is not a member")));
+        }
+        self.run_rotation(&view, vec![did.to_owned()], false).await
+    }
+
+    /// Rotates a vault's key without changing membership.
+    pub async fn rotate(&self, vault: &VaultRef) -> Result<u64> {
+        let view = self.open_vault(vault).await?;
+        self.require_authority_owner(&view)?;
+        self.run_rotation(&view, vec![], false).await
+    }
+
+    async fn run_rotation(
+        &self,
+        view: &VaultView,
+        removed: Vec<String>,
+        compromised: bool,
+    ) -> Result<u64> {
+        self.run_rotation_to(
+            view,
+            view.log.members(),
+            view.log.expiries(),
+            removed,
+            compromised,
+        )
+        .await
+    }
+
+    /// Rotates to a new epoch whose members are `members` minus `removed`.
+    async fn run_rotation_to(
+        &self,
+        view: &VaultView,
+        members: BTreeMap<String, Role>,
+        expiries: BTreeMap<String, u64>,
+        removed: Vec<String>,
+        compromised: bool,
+    ) -> Result<u64> {
+        let mut machine = Rotation::plan(
+            view.vault.clone(),
+            view.epoch(),
+            members,
+            expiries,
+            removed,
+            compromised,
+        );
+        let mut event = RotationEvent::Start;
+        loop {
+            let (next, effects) = machine.handle(event)?;
+            machine = next;
+            for effect in effects {
+                self.apply_rotation(view, effect).await?;
+            }
+            if let Rotation::Done { epoch } = machine {
+                return Ok(epoch);
+            }
+            event = RotationEvent::Applied;
+        }
+    }
+
+    async fn apply_rotation(&self, view: &VaultView, effect: RotationEffect) -> Result<()> {
+        match effect {
+            RotationEffect::RevokeSpaceAccess { vault, dids } => {
+                if !dids.is_empty() {
+                    self.net.remove_members(&vault, &dids).await?;
+                }
+                Ok(())
+            }
+            RotationEffect::WrapKeys {
+                vault,
+                epoch,
+                key,
+                members,
+            } => self.wrap_to_members(&vault, epoch, &key, &members).await,
+            RotationEffect::Reencrypt {
+                vault,
+                epoch,
+                key,
+                flag_items,
+            } => {
+                for cur in view.latest.values() {
+                    let mut plaintext = cur.plaintext.clone();
+                    plaintext.needs_rotation |=
+                        flag_items && !plaintext.deleted && !plaintext.kind.is_internal();
+                    let rec = item::seal(
+                        &SealItem {
+                            vault: &vault,
+                            item_id: &cur.record.item_id,
+                            epoch,
+                            key: &key,
+                            version: next_version(cur.record.version)?,
+                            prev: Some(cur.record.digest()),
+                            author: &self.author(),
+                        },
+                        self.me.device.signer(),
+                        &plaintext,
+                    )?;
+                    let rkey = ItemRecord::rkey_for(&rec.item_id, rec.version);
+                    self.net
+                        .put_record(&vault, &Self::record(nsid::ITEM, rkey, &rec))
+                        .await?;
+                }
+                Ok(())
+            }
+            RotationEffect::Activate {
+                epoch,
+                key,
+                members,
+                expiries,
+                ..
+            } => {
+                self.append_entry(view, epoch, &key, members, expiries)
+                    .await
+            }
+        }
+    }
+
+    // ─── Machines ───────────────────────────────────────────────────────────
+
+    /// Seals a vault's `env` items into a bundle for one machine.
+    pub async fn seal_bundle(
+        &self,
+        vault: &VaultRef,
+        machine: &MachinePublic,
+        ttl: u64,
+    ) -> Result<Bundle> {
+        let env = self.env(vault).await?;
+        let view = self.open_vault(vault).await?;
+        let (root, cert) = self.my_records().await?;
+        bundle::seal(&SealBundle {
+            vault: vault.as_str(),
+            epoch: view.epoch(),
+            env: &env,
+            issuer: &self.me,
+            issuer_root: &root,
+            issuer_device: &cert,
+            recipient: machine,
+            now: self.clock.now(),
+            ttl,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+/// If `item` is a link to a shared item, its vault and item name.
+fn link_target(item: &ItemPlaintext) -> Option<(VaultRef, String)> {
+    if item.kind.as_str() != ItemType::LINK {
+        return None;
+    }
+    let vault = VaultRef::parse(item.fields.get("vault")?).ok()?;
+    Some((vault, item.fields.get("item")?.clone()))
+}
+
+/// A link's target, if `item` is a link that may be followed: written by an
+/// owner of this vault, pointing into a vault that owner is the authority of.
+/// Anyone else's link would let a writer redirect reads and writes of an item
+/// into a vault they control.
+fn trusted_link(view: &VaultView, item: &view::ViewItem) -> Result<Option<(VaultRef, String)>> {
+    let Some((target, name)) = link_target(&item.plaintext) else {
+        if item.plaintext.kind.as_str() == ItemType::LINK {
+            return Err(Error::malformed("link", "missing vault or item"));
+        }
+        return Ok(None);
+    };
+    let author = &item.record.author.did;
+    if view.log.role_during(author, item.record.epoch) != Some(Role::Owner)
+        || target.authority() != author
+    {
+        return Err(Error::NotAuthorized(format!(
+            "link {} was not written by the owner of its target",
+            item.plaintext.name
+        )));
+    }
+    Ok(Some((target, name)))
+}
+
+/// The version after `v`, refusing to grow past [`view::MAX_VERSION`].
+fn next_version(v: u64) -> Result<u64> {
+    v.checked_add(1)
+        .filter(|n| *n <= view::MAX_VERSION)
+        .ok_or_else(|| Error::Protocol("item version limit reached".into()))
+}

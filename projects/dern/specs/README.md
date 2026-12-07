@@ -1,6 +1,6 @@
 # Formal models
 
-[Quint](https://quint-lang.org) models of the parts of Kist where a design
+[Quint](https://quint-lang.org) models of the parts of Dern where a design
 mistake would be a security bug and where interleavings are easy to get
 wrong. Each models the Rust code it names, plus an attacker.
 

@@ -1,9 +1,9 @@
 // -*- mode: Bluespec; -*-
 /**
- * Kist vault membership, key epochs and time-limited grants.
+ * Dern vault membership, key epochs and time-limited grants.
  *
- * Models `kist_core::membership`, `kist_core::rotation` and the sharing
- * use cases in `kist_core::engine`: the authority shares, demotes, removes
+ * Models `dern_core::membership`, `dern_core::rotation` and the sharing
+ * use cases in `dern_core::engine`: the authority shares, demotes, removes
  * and sweeps expired members; every account keeps every key it was ever
  * given; and anyone may write an item version under any key they hold, as a
  * malicious client would. Readers accept a version only if it is under the
@@ -17,7 +17,7 @@
  * Set ROTATE_ON_DEMOTION to false to see why demotion must rotate the key.
  */
 module membershipSpec {
-  // Whether lowering a member's role rotates the key, as Kist does.
+  // Whether lowering a member's role rotates the key, as Dern does.
   const ROTATE_ON_DEMOTION: bool
 
   type Role = Reader | Writer | Owner
@@ -189,7 +189,7 @@ module membershipSpec {
   }
 }
 
-// Kist as built.
+// Dern as built.
 module membership {
   import membershipSpec(ROTATE_ON_DEMOTION = true).*
 }

@@ -1,0 +1,145 @@
+//! `dern`: the command-line client.
+
+mod commands;
+mod context;
+
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+
+/// Dern: a post-quantum, end-to-end encrypted password and secrets manager
+/// that syncs and shares through atproto spaces.
+#[derive(Parser)]
+#[command(name = "dern", version, about)]
+struct Cli {
+    /// State directory.
+    #[arg(long, env = "DERN_HOME", global = true)]
+    home: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+/// How to sign in to the account's PDS.
+#[derive(Args, Clone)]
+pub struct LoginArgs {
+    /// PDS base URL.
+    #[arg(long, env = "DERN_PDS")]
+    pub pds: String,
+    /// Handle or DID.
+    #[arg(long, env = "DERN_HANDLE")]
+    pub handle: String,
+    /// App password.
+    #[arg(long, env = "DERN_APP_PASSWORD", hide_env_values = true)]
+    pub password: String,
+    /// PLC directory URL.
+    #[arg(long, env = "DERN_PLC", default_value = "https://plc.directory")]
+    pub plc: String,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Create Dern keys for an account, set up this device and a working
+    /// copy of the vault config.
+    Init {
+        #[command(flatten)]
+        login: LoginArgs,
+        /// Name of this device.
+        #[arg(long, default_value = "cli")]
+        device_name: String,
+        /// Working copy directory for vault config.
+        #[arg(long, default_value = "dern")]
+        dir: PathBuf,
+        /// Core types to start with: `all`, `none`, or a comma-separated list
+        /// such as `Login,ApiKey,Passport`.
+        #[arg(long, default_value = "all")]
+        core_types: String,
+    },
+    /// Set up this device from the recovery kit (`DERN_RECOVERY_KIT`, or
+    /// asked for).
+    Recover {
+        #[command(flatten)]
+        login: LoginArgs,
+        /// Name of this device.
+        #[arg(long, default_value = "cli")]
+        device_name: String,
+        /// Working copy directory for vault config.
+        #[arg(long, default_value = "dern")]
+        dir: PathBuf,
+    },
+    /// Fetch vault config into the working copy.
+    Pull {
+        /// Working copy (default: the one from `dern init`).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Overwrite local edits.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Publish edited vault config from the working copy.
+    Push {
+        /// Working copy (default: the one from `dern init`).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// List the built-in core types.
+    Types,
+    /// Show this account's trust anchor, for machines and for others to
+    /// check before sharing with you.
+    Anchor,
+    /// Manage devices.
+    #[command(subcommand)]
+    Device(commands::device::DeviceCommand),
+    /// Manage vaults and their members.
+    #[command(subcommand)]
+    Vault(commands::vault::VaultCommand),
+    /// Manage items in a vault.
+    #[command(subcommand)]
+    Item(commands::item::ItemCommand),
+    /// Run a command with a vault's environment.
+    Run {
+        /// Vault name or reference.
+        #[arg(long)]
+        vault: String,
+        /// Command and arguments.
+        #[arg(trailing_var_arg = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Deliver secrets to machines.
+    #[command(subcommand)]
+    Machine(commands::machine::MachineCommand),
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    let ctx = context::Ctx::new(cli.home);
+    let result = match cli.command {
+        Command::Init {
+            login,
+            device_name,
+            dir,
+            core_types,
+        } => commands::account::init(&ctx, &login, &device_name, &dir, &core_types).await,
+        Command::Recover {
+            login,
+            device_name,
+            dir,
+        } => commands::account::recover(&ctx, &login, &device_name, &dir).await,
+        Command::Pull { dir, force } => commands::config::pull(&ctx, dir.as_deref(), force).await,
+        Command::Push { dir } => commands::config::push(&ctx, dir.as_deref()).await,
+        Command::Types => commands::config::types(),
+        Command::Anchor => commands::account::anchor(&ctx).await,
+        Command::Device(cmd) => commands::device::run(&ctx, cmd).await,
+        Command::Vault(cmd) => commands::vault::run(&ctx, cmd).await,
+        Command::Item(cmd) => commands::item::run(&ctx, cmd).await,
+        Command::Run { vault, command } => commands::item::exec(&ctx, &vault, &command).await,
+        Command::Machine(cmd) => commands::machine::run(&ctx, cmd).await,
+    };
+    match result {
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            std::process::exit(1);
+        }
+    }
+}

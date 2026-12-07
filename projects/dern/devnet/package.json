@@ -1,8 +1,8 @@
 {
-  "name": "kist-devnet",
+  "name": "dern-devnet",
   "private": true,
   "type": "module",
-  "description": "Local PLC directory and two PDSes with spaces, for Kist integration tests.",
+  "description": "Local PLC directory and two PDSes with spaces, for Dern integration tests.",
   "engines": { "node": ">=24" },
   "scripts": { "start": "node devnet.mjs" },
   "dependencies": { "@atproto/dev-env": "0.8.3" }

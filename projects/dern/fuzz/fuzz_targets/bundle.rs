@@ -4,8 +4,8 @@
 
 use std::sync::OnceLock;
 
-use kist_core::bundle::{self, Bundle, ReplayGuard, TrustAnchor};
-use kist_core::keys::{AccountKeys, DeviceKeys};
+use dern_core::bundle::{self, Bundle, ReplayGuard, TrustAnchor};
+use dern_core::keys::{AccountKeys, DeviceKeys};
 use libfuzzer_sys::fuzz_target;
 
 fn machine() -> &'static (DeviceKeys, TrustAnchor) {

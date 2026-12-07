@@ -1,4 +1,4 @@
-// Local atproto network for Kist integration tests: a PLC directory and two
+// Local atproto network for Dern integration tests: a PLC directory and two
 // PDSes with spaces enabled, plus one account on each. Writes connection
 // details to devnet.json and keeps running until killed.
 import { writeFileSync } from 'node:fs'
