@@ -286,7 +286,7 @@ async fn recovery_kit_restores_access_on_a_new_device() {
     )
     .await
     .unwrap();
-    assert!(failed.is_empty());
+    assert_eq!(failed, []);
     assert!(restored.identity().account.is_none());
     let view = restored.open_vault(&v).await.unwrap();
     assert_eq!(
@@ -358,7 +358,7 @@ async fn revoked_devices_lose_access_to_new_epochs() {
         .await
         .unwrap();
     assert_eq!(outcome.rotated.len(), 1);
-    assert!(outcome.failed.is_empty());
+    assert_eq!(outcome.failed, []);
     assert!(thief.open_vault(&v).await.is_err());
     let view = alice.open_vault(&v).await.unwrap();
     assert_eq!(view.epoch(), 2);
