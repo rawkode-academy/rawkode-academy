@@ -15,6 +15,10 @@ on:
     - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/*.cue
     - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/*.cue
     - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_secrets_store_secret/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/random/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/random/resources/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/random/resources/random_id/*.cue
     - cuenv.lock
     - env.cue
     - infrastructure/*.cue
