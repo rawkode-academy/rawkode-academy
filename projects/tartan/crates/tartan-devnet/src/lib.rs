@@ -51,7 +51,7 @@ mod server;
 mod tarpit;
 mod util;
 
-pub use oidc::OIDC_CLIENT_SECRET;
+pub use oidc::{OIDC_CLIENT_SECRET, PUBLIC_CLIENT_PREFIX};
 pub use tarpit::{TarpitCounts, TarpitInfo};
 
 /// The people every devnet has, whatever its seed: `alice.test` is the owner in `dev.sh` and

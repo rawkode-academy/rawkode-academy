@@ -47,8 +47,27 @@ People sign in with any OpenID Connect provider listed under `auth: oidc:`. Each
 | `client_id` | the forge's client id at the provider |
 | `name` | the button's label on the sign-in page (the id when left out) |
 | `scopes` | the scopes asked for, default `["openid", "email", "profile"]` |
+| `public` | `true` when the forge is a public client of the provider, with no client secret (default `false`) |
 
-Register the forge at the provider as a confidential web client with the redirect URI `<TARTAN_PUBLIC_URL>/-/auth/oidc/callback`, and give the forge its client secret in `TARTAN_OIDC_<ID>_CLIENT_SECRET` (the id upper-cased, `-` as `_`: `TARTAN_OIDC_GOOGLE_CLIENT_SECRET`). The forge refuses to start when a listed provider has no secret. It uses the authorization code flow with PKCE, `state` and `nonce`, verifies the ID token, and keeps no provider tokens.
+Register the forge at the provider as a confidential web client with the redirect URI `<TARTAN_PUBLIC_URL>/-/auth/oidc/callback`, and give the forge its client secret in `TARTAN_OIDC_<ID>_CLIENT_SECRET` (the id upper-cased, `-` as `_`: `TARTAN_OIDC_GOOGLE_CLIENT_SECRET`). The forge refuses to start when a listed provider has no secret. For a provider that registers the forge as a public client (token endpoint authentication `none`), set `public: true` and no secret: PKCE alone then proves the code exchange, and the forge refuses to start if the secret variable is set anyway. Either way it uses the authorization code flow with PKCE, `state` and `nonce`, verifies the ID token, and keeps no provider tokens. It accepts ID tokens signed with the asymmetric algorithms (RS, PS, ES256, ES384 or EdDSA) that the provider's discovery document lists, and never HMAC or `none`; a provider that lists none of those cannot sign anyone in.
+
+The `issuer` must be exactly the `issuer` of the provider's discovery document, including any trailing `/`, or every sign-in fails with `server_unreachable`.
+
+#### Rawkode Academy
+
+[Rawkode Academy's identity service](https://id.rawkode.academy/.well-known/openid-configuration) is a standard OpenID provider (Better Auth's OAuth provider). It signs people in with GitHub and registers its clients as public PKCE clients, so the forge needs no secret:
+
+```cue
+auth: oidc: "rawkode-academy": {
+	issuer:    "https://id.rawkode.academy"
+	client_id: "tartan"
+	name:      "Rawkode Academy"
+	public:    true
+}
+owners: ["rawkode-academy:sub:<your user id>"]
+```
+
+The client id and its redirect URIs, `<TARTAN_PUBLIC_URL>/-/auth/oidc/callback` for each forge (for example `http://localhost:8080/-/auth/oidc/callback` for a local one), are registered by the identity service's maintainers in a migration of its `oauth_application` table, like its other clients. Its ID tokens carry `sub` (the person's Rawkode Academy user id), `name`, `email` with `email_verified`, and `preferred_username`. GitHub often keeps people's emails private, so prefer a `sub` reference for owners. To find yours, list the provider with `readers: "owners"` and any owner, sign in once, and read your `subject` under `identities` in `GET /-/api/me` (open `<TARTAN_PUBLIC_URL>/-/api/me` in the same browser); then put `rawkode-academy:sub:<id>` in `owners` and restart the forge.
 
 Each person is a forge account (`acct_…`), created at their first sign-in. Once signed in, they can link one [ATProto](https://atproto.com) account in Settings: the forge then counts its DID as theirs, and they sign commits with `tt` as that DID. Linking needs `TARTAN_OAUTH_KEYS_FILE` (below); without it, people still sign in, but cannot link.
 

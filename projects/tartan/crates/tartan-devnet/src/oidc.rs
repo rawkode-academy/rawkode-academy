@@ -11,7 +11,9 @@
 //! - `POST /oidc/token`: checks the client secret ([`OIDC_CLIENT_SECRET`], basic or post),
 //!   the redirect URI and the PKCE verifier, and answers an ID token carrying the nonce.
 //!
-//! Any client id is accepted, with the one shared secret: it is a development provider.
+//! Any client id is accepted, with the one shared secret: it is a development provider. A
+//! client id starting with [`PUBLIC_CLIENT_PREFIX`] is a public client instead: it sends its
+//! `client_id` in the form and no secret, and PKCE alone proves the exchange.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -32,6 +34,9 @@ use crate::{SEEDED_HANDLES, Shared};
 
 /// The client secret every client of the development provider uses.
 pub const OIDC_CLIENT_SECRET: &str = "devnet-oidc-secret";
+
+/// Client ids starting with this are public clients, which authenticate with no secret.
+pub const PUBLIC_CLIENT_PREFIX: &str = "public-";
 
 /// The path the provider is served under.
 pub(crate) const PREFIX: &str = "/oidc";
@@ -92,7 +97,7 @@ pub(crate) async fn discovery(State(shared): State<Arc<Shared>>) -> Response {
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": ["ES256"],
         "scopes_supported": ["openid", "email", "profile"],
-        "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
+        "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
         "code_challenge_methods_supported": ["S256"],
         "claims_supported": ["sub", "name", "preferred_username", "email", "email_verified"],
     }))
@@ -249,7 +254,8 @@ fn token_error(error: &str, description: &str) -> Response {
         .into_response()
 }
 
-/// The client id and secret of a token request: HTTP Basic, else the form.
+/// The client id and secret of a token request: HTTP Basic, else the form. A public client's
+/// secret is empty.
 fn client_credentials(headers: &HeaderMap, form: &[(String, String)]) -> Option<(String, String)> {
     if let Some(basic) = headers
         .get(header::AUTHORIZATION)
@@ -268,7 +274,7 @@ fn client_credentials(headers: &HeaderMap, form: &[(String, String)]) -> Option<
     }
     Some((
         first(form, "client_id")?.to_owned(),
-        first(form, "client_secret")?.to_owned(),
+        first(form, "client_secret").unwrap_or_default().to_owned(),
     ))
 }
 
@@ -286,7 +292,12 @@ pub(crate) async fn token(
     let Some((client_id, secret)) = client_credentials(&headers, &form) else {
         return token_error("invalid_client", "no client credentials");
     };
-    if secret != OIDC_CLIENT_SECRET {
+    let authenticated = if client_id.starts_with(PUBLIC_CLIENT_PREFIX) {
+        secret.is_empty()
+    } else {
+        secret == OIDC_CLIENT_SECRET
+    };
+    if !authenticated {
         return token_error("invalid_client", "wrong client secret");
     }
     if first(&form, "grant_type") != Some("authorization_code") {

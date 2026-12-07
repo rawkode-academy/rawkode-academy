@@ -11,6 +11,8 @@ Each person on a forge is a **forge account**, with an id such as `acct_01jdzx3v
 
 The sign-in page shows a button for each provider in the deployment configuration's `auth: oidc:`. The forge sends you to the provider, which confirms who you are; the forge never sees your password. It uses the authorization code flow with PKCE, `state` and `nonce`, verifies the ID token the provider signed, and keeps no provider tokens: it gives your browser its own session cookie instead.
 
+The forge can be a confidential client of a provider (with a client secret) or a public one (`public: true`, PKCE alone), and accepts ID tokens signed only with an asymmetric algorithm the provider lists. [Rawkode Academy's identity service](/deploying/#rawkode-academy) is configured as a public client.
+
 The forge records the provider's `sub` claim for your account, your name from the `name` (or `preferred_username`) claim, and your email only when the provider says it is verified. A later sign-in with the same provider and subject finds the same account and updates the name and email.
 
 Sessions last 30 days, or 7 days without use. Signing out ends the session. Settings lists your browser and `tt` sessions with their device names, and you can end any of them there.
@@ -113,7 +115,7 @@ Each gateway process caches the answer for a session or token for 30 seconds. Si
 
 ## Development sign-in
 
-`tartan-devnet` serves a development OpenID provider at `<devnet>/oidc`, with the client secret `devnet-oidc-secret` and any client id. Its authorize page lists the seeded people (alice, bob, carol, dave and erin, each `<name>@devnet.test`); a `login_hint` signs that person in at once. List it like any provider:
+`tartan-devnet` serves a development OpenID provider at `<devnet>/oidc`, with the client secret `devnet-oidc-secret` and any client id. A client id starting with `public-` is a public client instead, which sends no secret: use it with `public: true` to try a public-client setup such as Rawkode Academy's. Its authorize page lists the seeded people (alice, bob, carol, dave and erin, each `<name>@devnet.test`); a `login_hint` signs that person in at once. List it like any provider:
 
 ```cue
 auth: oidc: devnet: {issuer: "http://127.0.0.1:9400/oidc", client_id: "tartan-dev", name: "Devnet"}

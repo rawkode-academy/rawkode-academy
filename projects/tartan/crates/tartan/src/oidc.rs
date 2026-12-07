@@ -2,8 +2,10 @@
 //! configuration lists, starting a sign-in, and the callback that verifies the ID token and
 //! creates the forge session.
 //!
-//! The forge is a confidential client of each provider (`client_secret_basic`), uses the
-//! authorization code flow with PKCE (S256), `state` and `nonce`, and binds every pending
+//! The forge is a confidential client of each provider (`client_secret_basic`), or a public
+//! client of one listed with `public: true` (no secret: PKCE alone proves the exchange). It uses
+//! the authorization code flow with PKCE (S256), `state` and `nonce`, accepts ID tokens signed
+//! only with an asymmetric algorithm the provider's discovery document lists, and binds every pending
 //! sign-in to the browser that started it with the same pre-auth cookie as an ATProto link.
 //! It keeps no provider tokens: the access token is dropped once the ID token is verified.
 
@@ -16,7 +18,8 @@ use axum::extract::{FromRequest as _, Query, Request, State};
 use axum::http::{HeaderMap, header};
 use axum::response::{IntoResponse, Response};
 use openidconnect::core::{
-    CoreAuthenticationFlow, CoreClient, CoreGenderClaim, CoreProviderMetadata,
+    CoreAuthenticationFlow, CoreClient, CoreGenderClaim, CoreJwsSigningAlgorithm,
+    CoreProviderMetadata,
 };
 use openidconnect::{
     AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointMaybeSet, EndpointNotSet,
@@ -59,7 +62,8 @@ type DiscoveredClient = CoreClient<
 /// One configured provider.
 struct Provider {
     config: OidcProvider,
-    secret: String,
+    /// The client secret; `None` for a public client.
+    secret: Option<String>,
     discovered: Mutex<Option<(CoreProviderMetadata, std::time::Instant)>>,
 }
 
@@ -85,8 +89,9 @@ pub struct ListedProvider {
 }
 
 impl OidcProviders {
-    /// The providers of `configured`, with the client secret of each from `secrets`. Fails
-    /// naming the variable when a provider has no secret.
+    /// The providers of `configured`, with the client secret of each confidential one from
+    /// `secrets`. Fails naming the variable when a confidential provider has no secret, or a
+    /// public one has one (it would never be sent, so setting it is a mistake).
     pub fn new(
         configured: &BTreeMap<String, OidcProvider>,
         secrets: &dyn Fn(&str) -> Option<String>,
@@ -94,11 +99,22 @@ impl OidcProviders {
         let mut providers = BTreeMap::new();
         for (id, config) in configured {
             let variable = tartan_config::deployment::oidc_secret_variable(id);
-            let secret = secrets(&variable)
-                .filter(|secret| !secret.is_empty())
-                .ok_or_else(|| {
-                    format!("{variable} must hold the client secret of OpenID provider {id:?}")
-                })?;
+            let secret = secrets(&variable).filter(|secret| !secret.is_empty());
+            let secret = match (config.public, secret) {
+                (false, None) => {
+                    return Err(format!(
+                        "{variable} must hold the client secret of OpenID provider {id:?}"
+                    ));
+                }
+                (false, Some(secret)) => Some(secret),
+                (true, None) => None,
+                (true, Some(_)) => {
+                    return Err(format!(
+                        "OpenID provider {id:?} is a public client (public: true), so it has no \
+                         client secret: unset {variable}"
+                    ));
+                }
+            };
             providers.insert(
                 id.clone(),
                 Provider {
@@ -187,14 +203,48 @@ impl OidcProviders {
             }
         };
         let redirect = RedirectUrl::new(redirect.to_owned()).map_err(|_| unreachable())?;
+        let algorithms = id_token_algorithms(&metadata);
+        if algorithms.is_empty() {
+            tracing::warn!(
+                provider = id,
+                "the provider lists no asymmetric ID token signing algorithm"
+            );
+            return Err(Failure::new("client_rejected").host(&provider.config.issuer));
+        }
         let client = CoreClient::from_provider_metadata(
-            metadata,
+            metadata.set_id_token_signing_alg_values_supported(algorithms),
             ClientId::new(provider.config.client_id.clone()),
-            Some(ClientSecret::new(provider.secret.clone())),
+            provider.secret.clone().map(ClientSecret::new),
         )
         .set_redirect_uri(redirect);
         Ok((client, &provider.config))
     }
+}
+
+/// The ID token signing algorithms the forge accepts from a provider: those its discovery
+/// document lists that are asymmetric. An HMAC algorithm would make the client secret a signing
+/// key (and a public client has none), and `none` signs nothing.
+fn id_token_algorithms(metadata: &CoreProviderMetadata) -> Vec<CoreJwsSigningAlgorithm> {
+    use CoreJwsSigningAlgorithm as Alg;
+    metadata
+        .id_token_signing_alg_values_supported()
+        .iter()
+        .filter(|alg| {
+            matches!(
+                alg,
+                Alg::RsaSsaPkcs1V15Sha256
+                    | Alg::RsaSsaPkcs1V15Sha384
+                    | Alg::RsaSsaPkcs1V15Sha512
+                    | Alg::RsaSsaPssSha256
+                    | Alg::RsaSsaPssSha384
+                    | Alg::RsaSsaPssSha512
+                    | Alg::EcdsaP256Sha256
+                    | Alg::EcdsaP384Sha384
+                    | Alg::EdDsa
+            )
+        })
+        .cloned()
+        .collect()
 }
 
 /// Whether `issuer` names a loopback host.
@@ -557,22 +607,34 @@ async fn exchange(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tartan_devnet::{Devnet, DevnetConfig, OIDC_CLIENT_SECRET};
+    use tartan_devnet::{Devnet, DevnetConfig, OIDC_CLIENT_SECRET, PUBLIC_CLIENT_PREFIX};
 
     const REDIRECT: &str = "http://127.0.0.1:9/-/auth/oidc/callback";
 
-    fn providers(issuer: &str) -> OidcProviders {
-        let configured = BTreeMap::from([(
+    /// Rawkode Academy's discovery document (`https://id.rawkode.academy`), as served on
+    /// 2026-12-07: Better Auth's OAuth provider, with public PKCE clients and RS256 or EdDSA ID
+    /// tokens.
+    const RAWKODE_ACADEMY: &str =
+        include_str!("testdata/rawkode-academy-openid-configuration.json");
+
+    fn provider(issuer: &str, client_id: &str, public: bool) -> BTreeMap<String, OidcProvider> {
+        BTreeMap::from([(
             "devnet".to_owned(),
             OidcProvider {
                 issuer: issuer.to_owned(),
-                client_id: "tartan-test".to_owned(),
+                client_id: client_id.to_owned(),
                 name: "Devnet".to_owned(),
                 scopes: vec!["openid".into(), "email".into(), "profile".into()],
+                public,
             },
-        )]);
-        OidcProviders::new(&configured, &|_| Some(OIDC_CLIENT_SECRET.to_owned()))
-            .expect("providers")
+        )])
+    }
+
+    fn providers(issuer: &str) -> OidcProviders {
+        OidcProviders::new(&provider(issuer, "tartan-test", false), &|_| {
+            Some(OIDC_CLIENT_SECRET.to_owned())
+        })
+        .expect("providers")
     }
 
     /// Starts a sign-in as `user` and answers the code and the stored request.
@@ -672,9 +734,93 @@ mod tests {
                 client_id: "forge".into(),
                 name: "Corp".into(),
                 scopes: vec!["openid".into()],
+                public: false,
             },
         )]);
         let error = OidcProviders::new(&configured, &|_| None).expect_err("no secret");
         assert!(error.contains("TARTAN_OIDC_CORP_CLIENT_SECRET"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn signs_in_as_a_public_client() {
+        let devnet = Devnet::start(DevnetConfig::default())
+            .await
+            .expect("devnet");
+        let public_id = format!("{PUBLIC_CLIENT_PREFIX}tartan");
+        let public = Arc::new(
+            OidcProviders::new(&provider(&devnet.oidc_issuer(), &public_id, true), &|_| {
+                None
+            })
+            .expect("a public client needs no secret"),
+        );
+        let (code, stored) = authorize(&public, "carol").await;
+        let verified = exchange(&public, "devnet", REDIRECT, code, stored)
+            .await
+            .expect("verified with PKCE alone");
+        assert_eq!(verified.subject, "carol");
+        assert_eq!(verified.email.as_deref(), Some("carol@devnet.test"));
+
+        // The devnet refuses a confidential client that sends no secret, so the exchange
+        // above really went without one.
+        let unauthenticated = Arc::new(
+            OidcProviders::new(&provider(&devnet.oidc_issuer(), "tartan", true), &|_| None)
+                .expect("providers"),
+        );
+        let (code, stored) = authorize(&unauthenticated, "carol").await;
+        let failure = exchange(&unauthenticated, "devnet", REDIRECT, code, stored)
+            .await
+            .err()
+            .expect("no secret");
+        assert_eq!(failure.code, "client_rejected");
+
+        let error = OidcProviders::new(&provider(&devnet.oidc_issuer(), &public_id, true), &|_| {
+            Some("a secret".into())
+        })
+        .expect_err("a public client with a secret");
+        assert!(
+            error.contains("unset TARTAN_OIDC_DEVNET_CLIENT_SECRET"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn reads_rawkode_academy_discovery() {
+        let metadata: CoreProviderMetadata =
+            serde_json::from_str(RAWKODE_ACADEMY).expect("the discovery document parses");
+        assert_eq!(metadata.issuer().as_str(), "https://id.rawkode.academy");
+        assert_eq!(
+            metadata.token_endpoint().map(|url| url.as_str()),
+            Some("https://id.rawkode.academy/auth/oauth2/token")
+        );
+        assert_eq!(
+            id_token_algorithms(&metadata),
+            [
+                CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
+                CoreJwsSigningAlgorithm::EdDsa
+            ]
+        );
+        let public = metadata
+            .token_endpoint_auth_methods_supported()
+            .is_some_and(|methods| methods.iter().any(|method| method.as_ref() == "none"));
+        assert!(public, "it takes public clients");
+    }
+
+    #[test]
+    fn accepts_only_asymmetric_id_token_algorithms() {
+        let mut document: serde_json::Value = serde_json::from_str(RAWKODE_ACADEMY).expect("json");
+        document["id_token_signing_alg_values_supported"] =
+            json!(["HS256", "none", "ES256", "PS256"]);
+        let metadata: CoreProviderMetadata =
+            serde_json::from_value(document.clone()).expect("parses");
+        assert_eq!(
+            id_token_algorithms(&metadata),
+            [
+                CoreJwsSigningAlgorithm::EcdsaP256Sha256,
+                CoreJwsSigningAlgorithm::RsaSsaPssSha256
+            ]
+        );
+        document["id_token_signing_alg_values_supported"] = json!(["HS256"]);
+        let metadata: CoreProviderMetadata = serde_json::from_value(document).expect("parses");
+        assert!(id_token_algorithms(&metadata).is_empty());
     }
 }

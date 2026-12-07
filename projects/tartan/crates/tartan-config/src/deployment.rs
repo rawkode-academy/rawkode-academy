@@ -82,6 +82,9 @@ pub struct OidcProvider {
     pub name: String,
     /// The scopes asked for; always includes `openid`.
     pub scopes: Vec<String>,
+    /// Whether the forge is a public client of the provider (`public: true`): it proves the
+    /// code exchange with PKCE alone and has no client secret.
+    pub public: bool,
 }
 
 /// The scopes asked for when a provider lists none.
@@ -528,9 +531,14 @@ fn oidc_provider(id: &str, value: Value) -> Result<OidcProvider, DeploymentError
         }
         Some(other) => return invalid(format!("scopes is {other}, not a list")),
     };
+    let public = match fields.remove("public") {
+        None => false,
+        Some(Value::Bool(public)) => public,
+        Some(other) => return invalid(format!("public is {other}, not true or false")),
+    };
     if let Some(key) = fields.keys().next() {
         return invalid(format!(
-            "{key} is not a setting: a provider has issuer, client_id, name and scopes (its secret is {})",
+            "{key} is not a setting: a provider has issuer, client_id, name, scopes and public (its secret is {})",
             oidc_secret_variable(id)
         ));
     }
@@ -539,6 +547,7 @@ fn oidc_provider(id: &str, value: Value) -> Result<OidcProvider, DeploymentError
         client_id,
         name,
         scopes,
+        public,
     })
 }
 
@@ -676,6 +685,7 @@ owners: ["did:web:rawkode.dev", "google:email:Ada@Example.com", "google:sub:1029
                 client_id: "1234.apps.googleusercontent.com".into(),
                 name: "Google".into(),
                 scopes: vec!["openid".into(), "email".into(), "profile".into()],
+                public: false,
             }
         );
         assert_eq!(deployment.readers, Readers::Owners, "the default");
@@ -870,6 +880,14 @@ owners: ["did:web:rawkode.dev", "google:email:Ada@Example.com", "google:sub:1029
         .expect("valid");
         assert_eq!(corp.oidc["corp"].name, "corp", "the id names it by default");
         assert_eq!(corp.oidc["corp"].scopes, ["openid", "email", "groups"]);
+        assert!(!corp.oidc["corp"].public, "confidential by default");
+        let academy = parsed(json!({
+            "issuer": "https://id.rawkode.academy",
+            "client_id": "tartan",
+            "public": true,
+        }))
+        .expect("a public client");
+        assert!(academy.oidc["corp"].public);
         assert!(
             parsed(json!({"issuer": "http://127.0.0.1:9400/oidc", "client_id": "x"})).is_ok(),
             "plain http on loopback"
@@ -895,6 +913,10 @@ owners: ["did:web:rawkode.dev", "google:email:Ada@Example.com", "google:sub:1029
             (
                 json!({"issuer": "https://id.example.com", "client_id": "x", "scopes": [""]}),
                 "is not a scope",
+            ),
+            (
+                json!({"issuer": "https://id.example.com", "client_id": "x", "public": "yes"}),
+                "public is \"yes\", not true or false",
             ),
         ] {
             let error = parsed(provider).expect_err("refused");
