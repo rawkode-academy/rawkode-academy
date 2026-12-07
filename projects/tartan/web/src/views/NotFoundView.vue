@@ -1,11 +1,18 @@
 <script setup lang="ts">
-import { RouterLink } from "vue-router";
-import { button } from "styled-system/recipes";
+import { css } from "styled-system/css";
+import { Button } from "../components/ds";
 import EmptyState from "../components/ui/EmptyState.vue";
+
+const page = css({ display: "grid", placeItems: "center", minH: "calc(100dvh - 14rem)", py: "8" });
+const box = css({ w: "full", maxW: "xl" });
 </script>
 
 <template>
-	<EmptyState icon="search" title="Page not found" description="Nothing lives at this address.">
-		<RouterLink to="/" :class="button({ variant: 'solid' })">Go to orgs</RouterLink>
-	</EmptyState>
+	<div :class="page">
+		<div :class="box">
+			<EmptyState icon="search" title="Page not found" description="Nothing lives at this address. It may have moved, or the link may be mistyped.">
+				<Button to="/" variant="solid" icon="arrow-left">All groups</Button>
+			</EmptyState>
+		</div>
+	</div>
 </template>

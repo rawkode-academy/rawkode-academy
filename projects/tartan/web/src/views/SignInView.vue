@@ -13,8 +13,7 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { css } from "styled-system/css";
-import { button, card } from "styled-system/recipes";
-import Icon from "../components/ui/Icon.vue";
+import { Alert, Avatar, Button } from "../components/ds";
 import Logo from "../components/ui/Logo.vue";
 import { describeMe, devIdentity, signedIn } from "../lib/account.ts";
 import { client, loadAccount } from "../lib/client.ts";
@@ -74,60 +73,88 @@ const devProvider = computed(() => providers.value?.providers.find((p) => p.id =
 
 const tryAgain = () => router.replace({ name: "sign-in", query: { return_to: returnTo.value } });
 
-const cardStyles = card();
 const styles = {
-	page: css({ display: "grid", placeItems: "center", minH: "60vh" }),
-	box: css({ w: "full", maxW: "md" }),
-	head: css({ display: "flex", alignItems: "center", gap: "3", mb: "4" }),
-	title: css({ fontSize: "2xl", fontWeight: "semibold" }),
-	body: css({ display: "grid", gap: "4" }),
-	providers: css({ display: "grid", gap: "2" }),
-	help: css({ fontSize: "md", color: "fg.muted", textWrap: "pretty" }),
-	problem: css({
-		display: "grid",
-		gap: "1",
+	page: css({ display: "grid", placeItems: "center", minH: "calc(100dvh - 12rem)", py: { base: "4", md: "10" } }),
+	box: css({ w: "full", maxW: "26rem", display: "grid", gap: "5" }),
+	card: css({
+		position: "relative",
+		bg: "bg.surface",
 		borderWidth: "1px",
-		borderColor: "warning.border",
-		bg: "warning.subtle",
-		borderRadius: "lg",
-		p: "3",
+		borderColor: "border.default",
+		borderRadius: "xl",
+		boxShadow: "lg",
+		overflow: "hidden",
 	}),
-	problemTitle: css({ fontWeight: "semibold", color: "warning.fg" }),
-	server: css({ fontFamily: "mono", fontSize: "sm", wordBreak: "break-word", color: "fg.muted" }),
-	dev: css({ borderTopWidth: "1px", borderColor: "border.default", pt: "4", display: "grid", gap: "2" }),
+	stripe: css({ h: "1", backgroundImage: "token(gradients.sett)" }),
+	inner: css({ display: "grid", gap: "6", px: { base: "5", sm: "8" }, pt: { base: "7", sm: "9" }, pb: { base: "6", sm: "8" } }),
+	brand: css({ display: "grid", justifyItems: "center", gap: "4", textAlign: "center" }),
+	mark: css({
+		display: "grid",
+		placeItems: "center",
+		w: "14",
+		h: "14",
+		borderRadius: "xl",
+		bg: "bg.subtle",
+		borderWidth: "1px",
+		borderColor: "border.default",
+		boxShadow: "xs",
+	}),
+	title: css({ fontSize: "2xl", fontWeight: "semibold", letterSpacing: "-0.02em" }),
+	tagline: css({ fontSize: "md", color: "fg.muted", mt: "1" }),
+	providers: css({ display: "grid", gap: "3" }),
+	help: css({ fontSize: "sm", color: "fg.muted", textWrap: "pretty", textAlign: "center", "& code": { fontSize: "xs" } }),
+	signedIn: css({ display: "grid", gap: "4", justifyItems: "center", textAlign: "center" }),
+	who: css({ display: "flex", alignItems: "center", gap: "2.5", fontSize: "md", color: "fg.muted" }),
+	server: css({ fontFamily: "mono", fontSize: "sm", wordBreak: "break-word", mt: "1" }),
+	dev: css({ display: "grid", gap: "3" }),
+	or: css({
+		display: "flex",
+		alignItems: "center",
+		gap: "3",
+		fontSize: "xs",
+		color: "fg.subtle",
+		textTransform: "uppercase",
+		letterSpacing: "0.06em",
+		_before: { content: '""', flex: 1, h: "1px", bg: "border.default" },
+		_after: { content: '""', flex: 1, h: "1px", bg: "border.default" },
+	}),
+	placeholder: css({ h: "10", borderRadius: "md", bg: "bg.subtle", borderWidth: "1px", borderColor: "border.default", animation: "pulse" }),
+	retry: css({ mt: "2.5" }),
+	foot: css({ fontSize: "sm", color: "fg.subtle", textAlign: "center", textWrap: "pretty", px: "4" }),
 };
 </script>
 
 <template>
 	<div :class="styles.page">
 		<div :class="styles.box">
-			<div :class="styles.head">
-				<Logo :size="32" />
-				<h1 :class="styles.title">Sign in to Tartan</h1>
-			</div>
-			<section :class="cardStyles.root">
-				<div :class="[cardStyles.body, styles.body]">
-					<div v-if="text" :class="styles.problem" role="alert" data-problem>
-						<div :class="styles.problemTitle">{{ text.title }}</div>
-						<div>{{ text.body }}</div>
-						<div v-if="text.server" :class="styles.server" data-server-text>{{ text.server }}</div>
+			<section :class="styles.card" aria-labelledby="sign-in-title">
+				<div :class="styles.stripe" aria-hidden="true" />
+				<div :class="styles.inner">
+					<div :class="styles.brand">
+						<span :class="styles.mark"><Logo :size="32" /></span>
 						<div>
-							<button type="button" :class="button({ size: 'sm' })" @click="tryAgain">
-								<Icon name="refresh" :size="14" /> Try again
-							</button>
+							<h1 id="sign-in-title" :class="styles.title">Sign in to Tartan</h1>
+							<p :class="styles.tagline">Issues, boards and signed commits for your forge.</p>
 						</div>
 					</div>
 
-					<template v-if="signedIn && !text">
-						<p :class="styles.help">
-							You are signed in as <strong>{{ describeMe(signedIn) }}</strong>.
+					<Alert v-if="text" tone="warning" :title="text.title" role="alert" data-problem>
+						<div>{{ text.body }}</div>
+						<div v-if="text.server" :class="styles.server" data-server-text>{{ text.server }}</div>
+						<div :class="styles.retry"><Button size="sm" icon="refresh" @click="tryAgain">Try again</Button></div>
+					</Alert>
+
+					<div v-if="signedIn && !text" :class="styles.signedIn">
+						<p :class="styles.who">
+							<Avatar :name="describeMe(signedIn)" size="sm" />
+							<span>You are signed in as <strong>{{ describeMe(signedIn) }}</strong>.</span>
 						</p>
-						<a :href="returnTo" :class="button({ variant: 'solid' })">Continue</a>
-					</template>
+						<Button :href="returnTo" variant="solid" size="lg" icon-end="chevron-right" full>Continue</Button>
+					</div>
 
 					<div v-else :class="styles.providers" data-providers>
 						<form
-							v-for="provider in providers?.providers ?? []"
+							v-for="(provider, i) in providers?.providers ?? []"
 							:key="provider.id"
 							method="post"
 							action="/-/auth/login"
@@ -135,25 +162,19 @@ const styles = {
 						>
 							<input type="hidden" name="provider" :value="provider.id" />
 							<input type="hidden" name="return_to" :value="returnTo" />
-							<button type="submit" :class="button({ variant: 'solid' })" style="width: 100%">
-								<Icon name="user" :size="14" /> Continue with {{ provider.name }}
-							</button>
+							<Button type="submit" :variant="i === 0 ? 'solid' : 'outline'" size="lg" icon="user" full>
+								Continue with {{ provider.name }}
+							</Button>
 						</form>
-						<div v-if="providersFailed" :class="styles.problem" role="alert" data-providers-failed>
-							<div :class="styles.problemTitle">We couldn't load sign-in options.</div>
-							<div>
-								<button type="button" :class="button({ size: 'sm' })" @click="loadProviders">
-									<Icon name="refresh" :size="14" /> Try again
-								</button>
-							</div>
-						</div>
+						<div v-if="!providers && !providersFailed" :class="styles.placeholder" aria-busy="true" aria-label="Loading sign-in options" />
+						<Alert v-if="providersFailed" tone="danger" title="We couldn't load sign-in options." data-providers-failed>
+							<template #actions>
+								<Button size="sm" icon="refresh" @click="loadProviders">Try again</Button>
+							</template>
+						</Alert>
 						<p v-else-if="providers && providers.providers.length === 0" :class="styles.help" data-no-providers>
 							This forge has no sign-in provider configured. Ask its operator to add one under
 							<code>auth: oidc:</code> in the deployment configuration.
-						</p>
-						<p v-else-if="providers" :class="styles.help">
-							Your provider confirms who you are; the forge never sees your password. Once signed in,
-							you can link your Atmosphere account in Settings to sign commits.
 						</p>
 					</div>
 
@@ -164,14 +185,19 @@ const styles = {
 						:class="styles.dev"
 						data-dev-sign-in
 					>
+						<div :class="styles.or">Development</div>
 						<p :class="styles.help">This forge runs its development identity network.</p>
 						<input type="hidden" name="provider" :value="devProvider.id" />
 						<input type="hidden" name="login_hint" value="alice" />
 						<input type="hidden" name="return_to" :value="returnTo" />
-						<button type="submit" :class="button()">Sign in as alice</button>
+						<Button type="submit" size="lg" full>Sign in as alice</Button>
 					</form>
 				</div>
 			</section>
+			<p v-if="providers && providers.providers.length > 0 && !(signedIn && !text)" :class="styles.foot">
+				Your provider confirms who you are; the forge never sees your password. Once signed in,
+				you can link your Atmosphere account in Settings to sign commits.
+			</p>
 		</div>
 	</div>
 </template>

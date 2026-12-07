@@ -2,9 +2,9 @@
 /** A one-field form for naming a new org or repository, checked against the forge's slug rule. */
 import { computed, nextTick, onMounted, ref, useId } from "vue";
 import { css } from "styled-system/css";
-import { button, field } from "styled-system/recipes";
+import { field } from "styled-system/recipes";
 import { slugProblem } from "../lib/slug.ts";
-import Icon from "./ui/Icon.vue";
+import { Button } from "./ds";
 import ProblemAlert from "./ui/ProblemAlert.vue";
 
 const props = defineProps<{
@@ -12,6 +12,8 @@ const props = defineProps<{
 	placeholder: string;
 	submit: string;
 	create: (slug: string) => Promise<unknown>;
+	/** Where the new node goes, shown before the name, such as `acme/`. */
+	prefix?: string;
 }>();
 const emit = defineEmits<{ cancel: [] }>();
 
@@ -44,28 +46,59 @@ const onSubmit = async () => {
 
 const styles = {
 	form: css({
-		display: "grid",
-		gap: "3",
-		p: "4",
 		bg: "bg.surface",
 		borderWidth: "1px",
 		borderColor: "border.default",
-		borderRadius: "lg",
-		boxShadow: "xs",
+		borderRadius: "xl",
+		boxShadow: "sm",
+		overflow: "hidden",
 	}),
-	row: css({ display: "flex", gap: "2", flexWrap: { base: "wrap", sm: "nowrap" }, alignItems: "flex-start" }),
-	label: css({ fontWeight: "medium", fontSize: "md" }),
-	hint: css({ fontSize: "sm", color: "fg.muted", mt: "1" }),
-	err: css({ fontSize: "sm", color: "danger.fg", mt: "1" }),
-	grow: css({ flex: "1", minW: "48" }),
+	body: css({ display: "grid", gap: "2", p: { base: "4", sm: "5" } }),
+	label: css({ fontWeight: "medium", fontSize: "md", color: "fg.default" }),
+	control: css({
+		display: "flex",
+		alignItems: "stretch",
+		w: "full",
+		"&:has([data-prefix]) input": { borderTopLeftRadius: "0", borderBottomLeftRadius: "0" },
+	}),
+	prefix: css({
+		display: "inline-flex",
+		alignItems: "center",
+		px: "3",
+		fontFamily: "mono",
+		fontSize: "sm",
+		color: "fg.muted",
+		bg: "bg.subtle",
+		borderWidth: "1px",
+		borderRightWidth: "0",
+		borderColor: "border.default",
+		borderLeftRadius: "md",
+		whiteSpace: "nowrap",
+		maxW: "50%",
+		overflow: "hidden",
+		textOverflow: "ellipsis",
+	}),
+	hint: css({ fontSize: "sm", color: "fg.muted" }),
+	err: css({ fontSize: "sm", color: "danger.fg" }),
+	footer: css({
+		display: "flex",
+		justifyContent: "flex-end",
+		gap: "2",
+		px: { base: "4", sm: "5" },
+		py: "3",
+		borderTopWidth: "1px",
+		borderColor: "border.subtle",
+		bg: "bg.subtle",
+	}),
 };
 </script>
 
 <template>
 	<form :class="styles.form" novalidate @submit.prevent="onSubmit" @keydown.esc="emit('cancel')">
-		<label :for="id" :class="styles.label">{{ props.label }}</label>
-		<div :class="styles.row">
-			<div :class="styles.grow">
+		<div :class="styles.body">
+			<label :for="id" :class="styles.label">{{ props.label }}</label>
+			<div :class="styles.control">
+				<span v-if="props.prefix" :class="styles.prefix" data-prefix aria-hidden="true">{{ props.prefix }}</span>
 				<input
 					:id="id"
 					ref="input"
@@ -73,21 +106,20 @@ const styles = {
 					:class="field({ mono: true })"
 					:placeholder="props.placeholder"
 					autocomplete="off"
+					autocapitalize="off"
 					spellcheck="false"
 					:aria-invalid="touched && !!problem"
 					:aria-describedby="`${id}-hint`"
 					@blur="touched = slug.length > 0"
 				/>
-				<p v-if="touched && problem" :id="`${id}-hint`" :class="styles.err">{{ problem }}</p>
-				<p v-else :id="`${id}-hint`" :class="styles.hint">
-					Lowercase letters, digits and -, up to 64 characters.
-				</p>
 			</div>
-			<button type="submit" :class="button({ variant: 'solid' })" :disabled="busy">
-				<Icon name="plus" /> {{ busy ? "Creating…" : props.submit }}
-			</button>
-			<button type="button" :class="button({ variant: 'ghost' })" @click="emit('cancel')">Cancel</button>
+			<p v-if="touched && problem" :id="`${id}-hint`" :class="styles.err" role="alert">{{ problem }}</p>
+			<p v-else :id="`${id}-hint`" :class="styles.hint">Lowercase letters, digits and -, up to 64 characters.</p>
+			<ProblemAlert v-if="error" :error="error" compact no-retry />
 		</div>
-		<ProblemAlert v-if="error" :error="error" compact no-retry />
+		<div :class="styles.footer">
+			<Button variant="ghost" @click="emit('cancel')">Cancel</Button>
+			<Button type="submit" variant="solid" icon="plus" :loading="busy">{{ props.submit }}</Button>
+		</div>
 	</form>
 </template>

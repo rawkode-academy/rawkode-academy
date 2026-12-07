@@ -3,7 +3,7 @@
 import { computed, ref } from "vue";
 import { RouterLink, useRouter } from "vue-router";
 import { css } from "styled-system/css";
-import { badge, button } from "styled-system/recipes";
+import { Avatar, Badge, Button } from "../components/ds";
 import CreateSlugForm from "../components/CreateSlugForm.vue";
 import CopyButton from "../components/ui/CopyButton.vue";
 import EmptyState from "../components/ui/EmptyState.vue";
@@ -33,72 +33,109 @@ const create = async (slug: string) => {
 	await router.push(nodeLocation(made.path));
 };
 
+const repos = computed(() => children.value.filter((c) => c.kind === "repo").length);
+const groups = computed(() => children.value.length - repos.value);
+const summary = computed(() =>
+	[
+		groups.value ? `${groups.value} ${groups.value === 1 ? "group" : "groups"}` : null,
+		repos.value ? `${repos.value} ${repos.value === 1 ? "repository" : "repositories"}` : null,
+	].filter(Boolean).join(", "),
+);
+
 const styles = {
 	list: css({
 		bg: "bg.surface",
 		borderWidth: "1px",
 		borderColor: "border.default",
-		borderRadius: "lg",
+		borderRadius: "xl",
+		boxShadow: "xs",
 		overflow: "hidden",
-		"& > li + li": { borderTopWidth: "1px", borderColor: "border.default" },
 	}),
-	row: css({
+	listHead: css({
 		display: "flex",
 		alignItems: "center",
+		justifyContent: "space-between",
 		gap: "3",
-		px: "4",
-		py: "3",
-		flexWrap: { base: "wrap", md: "nowrap" },
-		_hover: { bg: "bg.subtle" },
+		px: { base: "4", md: "5" },
+		h: "10",
+		borderBottomWidth: "1px",
+		borderColor: "border.subtle",
+		bg: "bg.subtle",
+		fontSize: "sm",
+		color: "fg.muted",
+		fontWeight: "medium",
 	}),
-	link: css({
-		display: "inline-flex",
+	rows: css({ "& > li + li": { borderTopWidth: "1px", borderColor: "border.subtle" } }),
+	row: css({
+		position: "relative",
+		display: "flex",
 		alignItems: "center",
-		gap: "2",
+		columnGap: "3.5",
+		rowGap: "2",
+		px: { base: "4", md: "5" },
+		py: "3",
+		flexWrap: { base: "nowrap", sm: "wrap", md: "nowrap" },
+		transitionProperty: "background-color",
+		transitionDuration: "fast",
+		_hover: { bg: "bg.hover" },
+	}),
+	main: css({ display: "grid", gap: "0.5", minW: 0, flex: "1 1 10rem" }),
+	link: css({
 		fontWeight: "semibold",
 		color: "fg.default",
 		borderRadius: "sm",
-		_hover: { color: "accent.fg", textDecoration: "underline" },
+		w: "fit-content",
 		focusRing: "outside",
+		// The whole row opens the node; the copy button sits above this.
+		_after: { content: '""', position: "absolute", inset: 0 },
+		_hover: { textDecoration: "underline" },
 	}),
-	icon: css({ color: "fg.subtle" }),
 	kind: css({ color: "fg.muted", fontSize: "sm" }),
-	clone: css({ ml: { md: "auto" }, display: "flex", alignItems: "center", gap: "1", minW: 0, maxW: "full" }),
+	end: css({ display: "flex", alignItems: "center", gap: "3", minW: 0, maxW: "full", flex: { base: "0 0 auto", sm: "1 1 100%", md: "0 1 auto" }, pl: { sm: "11", md: "0" } }),
+	clone: css({
+		position: "relative",
+		zIndex: 1,
+		display: { base: "none", sm: "flex" },
+		alignItems: "center",
+		gap: "1",
+		minW: 0,
+		ml: { md: "auto" },
+	}),
 	url: css({
 		fontFamily: "mono",
 		fontSize: "sm",
 		color: "fg.muted",
 		bg: "bg.subtle",
+		borderWidth: "1px",
+		borderColor: "border.subtle",
 		px: "2",
-		py: "1",
+		py: "0.5",
 		borderRadius: "md",
 		overflow: "hidden",
 		textOverflow: "ellipsis",
 		whiteSpace: "nowrap",
+		maxW: "22rem",
 	}),
-	create: css({ mb: "6" }),
-	eyebrow: css({ display: "flex", gap: "2", alignItems: "center", mb: "2", color: "fg.muted", fontSize: "sm" }),
-	actions: css({ display: "flex", gap: "2", flexWrap: "wrap" }),
+	chevron: css({ color: "fg.subtle", flexShrink: 0, display: { base: "none", md: "block" } }),
+	create: css({ mb: "6", maxW: "2xl" }),
+	eyebrow: css({ display: "flex", gap: "2", alignItems: "center", mb: "0.5", color: "fg.muted", fontSize: "sm" }),
 };
 </script>
 
 <template>
 	<PageHeader :title="props.node.slug" :description="`Groups and repositories in ${props.path}.`">
+		<template #leading>
+			<Avatar :name="props.node.slug" shape="square" size="xl" />
+		</template>
 		<template #eyebrow>
 			<div :class="styles.eyebrow">
 				<Icon name="org" :size="14" /> Group
-				<span v-if="props.node.hosted_in" :class="badge()">pool {{ props.node.hosted_in }}</span>
+				<Badge v-if="props.node.hosted_in" tone="neutral">pool {{ props.node.hosted_in }}</Badge>
 			</div>
 		</template>
 		<template v-if="hasRight('admin')" #actions>
-			<div :class="styles.actions">
-				<button type="button" :class="button({ variant: 'outline' })" :aria-expanded="creating === 'group'" @click="toggle('group')">
-					<Icon name="org" /> New group
-				</button>
-				<button type="button" :class="button({ variant: 'solid' })" :aria-expanded="creating === 'repo'" @click="toggle('repo')">
-					<Icon name="plus" /> New repository
-				</button>
-			</div>
+			<Button icon="org" :aria-expanded="creating === 'group'" @click="toggle('group')">New group</Button>
+			<Button variant="solid" icon="plus" :aria-expanded="creating === 'repo'" @click="toggle('repo')">New repository</Button>
 		</template>
 	</PageHeader>
 
@@ -108,6 +145,7 @@ const styles = {
 			:label="creating === 'group' ? 'Group name' : 'Repository name'"
 			:placeholder="creating === 'group' ? 'platform' : 'api'"
 			:submit="creating === 'group' ? 'Create group' : 'Create repository'"
+			:prefix="`${props.path}/`"
 			:create="create"
 			@cancel="creating = null"
 		/>
@@ -119,25 +157,33 @@ const styles = {
 		title="Nothing here yet"
 		description="A group holds repositories and other groups. A repository's committed tartan.cue decides which extensions it runs."
 	>
-		<button v-if="hasRight('admin')" type="button" :class="button({ variant: 'solid' })" @click="creating = 'repo'">
-			<Icon name="plus" /> Create a repository
-		</button>
+		<Button v-if="hasRight('admin')" variant="solid" icon="plus" @click="creating = 'repo'">Create a repository</Button>
 	</EmptyState>
-	<ul v-else :class="styles.list" role="list" data-testid="group-children">
-		<li v-for="child in children" :key="child.path" :class="styles.row">
-			<RouterLink :to="nodeLocation(child.path)" :class="styles.link">
-				<Icon :name="child.kind === 'group' ? 'org' : 'repo'" :class="styles.icon" /> {{ child.slug }}
-			</RouterLink>
-			<span :class="styles.kind">{{ child.kind === "group" ? "Group" : "Repository" }}</span>
-			<span
-				v-if="child.open_issues !== undefined"
-				:class="badge({ tone: child.open_issues > 0 ? 'accent' : 'muted' })"
-				:data-testid="`open-issues-${child.path}`"
-			>{{ child.open_issues }} open {{ child.open_issues === 1 ? "issue" : "issues" }}</span>
-			<div v-if="child.clone_url" :class="styles.clone">
-				<code :class="styles.url" :title="child.clone_url">{{ child.clone_url }}</code>
-				<CopyButton :text="child.clone_url" :label="`Copy the clone URL of ${child.path}`" />
-			</div>
-		</li>
-	</ul>
+	<div v-else :class="styles.list">
+		<div :class="styles.listHead">
+			<span>{{ summary }}</span>
+			<span v-if="props.node.open_issues !== undefined">{{ props.node.open_issues }} open {{ props.node.open_issues === 1 ? "issue" : "issues" }} in all</span>
+		</div>
+		<ul :class="styles.rows" role="list" data-testid="group-children">
+			<li v-for="child in children" :key="child.path" :class="styles.row">
+				<Avatar :name="child.slug" shape="square" size="md" />
+				<div :class="styles.main">
+					<RouterLink :to="nodeLocation(child.path)" :class="styles.link">{{ child.slug }}</RouterLink>
+					<span :class="styles.kind">{{ child.kind === "group" ? "Group" : "Repository" }}</span>
+				</div>
+				<div :class="styles.end">
+					<div v-if="child.clone_url" :class="styles.clone">
+						<code :class="styles.url" :title="child.clone_url">{{ child.clone_url }}</code>
+						<CopyButton :text="child.clone_url" :label="`Copy the clone URL of ${child.path}`" />
+					</div>
+					<Badge
+						v-if="child.open_issues !== undefined"
+						:tone="child.open_issues > 0 ? 'accent' : 'muted'"
+						:data-testid="`open-issues-${child.path}`"
+					>{{ child.open_issues }} open {{ child.open_issues === 1 ? "issue" : "issues" }}</Badge>
+					<Icon name="chevron-right" :class="styles.chevron" />
+				</div>
+			</li>
+		</ul>
+	</div>
 </template>

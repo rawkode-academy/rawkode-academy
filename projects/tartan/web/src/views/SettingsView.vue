@@ -8,12 +8,15 @@
  */
 import { computed, ref } from "vue";
 import { css } from "styled-system/css";
-import { badge, button, card, field } from "styled-system/recipes";
+import { field, segmented } from "styled-system/recipes";
+import { Field, IconButton, Input, Switch } from "../components/ds";
 import IdentitySettings from "../components/settings/IdentitySettings.vue";
+import { panel } from "../components/settings/panel.ts";
 import SessionSettings from "../components/settings/SessionSettings.vue";
+import SettingsSection from "../components/settings/SettingsSection.vue";
 import SigningSettings from "../components/settings/SigningSettings.vue";
 import TokenSettings from "../components/settings/TokenSettings.vue";
-import Icon from "../components/ui/Icon.vue";
+import Icon, { type IconName } from "../components/ui/Icon.vue";
 import PageHeader from "../components/ui/PageHeader.vue";
 import {
 	cueRegistry,
@@ -28,125 +31,162 @@ const showGitToken = ref(false);
 
 const origin = computed(() => gatewayOrigin());
 const registry = computed(() => cueRegistry(origin.value));
-const themes: { value: ThemePreference; label: string }[] = [
-	{ value: "system", label: "System" },
-	{ value: "light", label: "Light" },
-	{ value: "dark", label: "Dark" },
+const themes: { value: ThemePreference; label: string; icon: IconName }[] = [
+	{ value: "system", label: "System", icon: "monitor" },
+	{ value: "light", label: "Light", icon: "sun" },
+	{ value: "dark", label: "Dark", icon: "moon" },
 ];
 
-const cardStyles = card();
+/** Arrow keys move between the theme options, as in any radio group. */
+const stepTheme = (event: KeyboardEvent) => {
+	const delta = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 0;
+	if (!delta) return;
+	event.preventDefault();
+	const at = themes.findIndex((t) => t.value === settings.theme);
+	const next = themes[(at + delta + themes.length) % themes.length]!;
+	settings.theme = next.value;
+	const group = (event.currentTarget as HTMLElement | null);
+	(group?.querySelector(`[data-theme-option="${next.value}"]`) as HTMLElement | null)?.focus();
+};
+
+const seg = segmented();
 const styles = {
-	stack: css({ display: "grid", gap: "4", maxW: "3xl" }),
-	row: css({ display: "grid", gap: "1.5" }),
-	label: css({ fontSize: "md", fontWeight: "semibold" }),
-	help: css({ fontSize: "sm", color: "fg.muted", textWrap: "pretty", "& code": { bg: "bg.subtle", px: "1", borderRadius: "sm" } }),
-	inline: css({ display: "flex", gap: "2", alignItems: "center" }),
-	body: css({ display: "grid", gap: "5" }),
-	result: css({ display: "flex", alignItems: "center", gap: "2", fontSize: "md", color: "success.fg" }),
-	radios: css({ display: "flex", gap: "2", flexWrap: "wrap" }),
-	radio: css({
-		display: "inline-flex",
-		alignItems: "center",
-		gap: "2",
-		h: "9",
-		px: "3",
-		borderWidth: "1px",
-		borderColor: "border.default",
-		borderRadius: "md",
-		cursor: "pointer",
-		_hover: { borderColor: "border.strong" },
-		"&:has(input:checked)": { borderColor: "accent.solid", bg: "accent.subtle" },
-		focusRing: "within",
+	page: css({ maxW: "6xl" }),
+	inline: css({ display: "flex", gap: "2", alignItems: "center", flexWrap: "wrap" }),
+	row: css({
+		display: "flex",
+		alignItems: { base: "flex-start", sm: "center" },
+		justifyContent: "space-between",
+		flexDirection: { base: "column", sm: "row" },
+		gap: "3",
 	}),
-	check: css({ display: "flex", gap: "3", alignItems: "flex-start", cursor: "pointer", "& input": { mt: "1" } }),
-	number: css({ w: "24 !important" }),
+	rowText: css({ display: "grid", gap: "0.5", minW: 0, flex: 1 }),
+	number: css({ w: "24", flexShrink: 0, fontVariantNumeric: "tabular-nums" }),
+	code: css({ "& code": { fontSize: "xs" } }),
 };
 </script>
 
 <template>
-	<PageHeader title="Settings" description="Your account, tokens, signing and sessions, and this browser's preferences." />
-	<div :class="styles.stack">
+	<div :class="styles.page">
+		<PageHeader title="Settings" description="Your account, tokens, signing and sessions, and this browser's preferences." />
+
 		<IdentitySettings />
 		<TokenSettings />
 		<SigningSettings />
 		<SessionSettings />
-		<section :class="cardStyles.root" aria-labelledby="gw-title">
-			<div :class="cardStyles.header"><h2 id="gw-title" :class="cardStyles.title">This browser</h2></div>
-			<div :class="[cardStyles.body, styles.body]">
-				<div :class="styles.row">
-					<label for="address" :class="styles.label">Gateway address for <code>cue</code></label>
-					<input
-						id="address"
-						v-model.trim="settings.gatewayAddress"
-						:class="field({ mono: true })"
-						:placeholder="origin"
-						spellcheck="false"
-						aria-describedby="address-help"
-					/>
-					<p id="address-help" :class="styles.help">
-						Where <code>cue</code> on your machine reaches this forge's registry. The setup steps use
-						<code>CUE_REGISTRY={{ registry }}</code>.
-					</p>
-				</div>
-				<div v-if="gitTokenEnabled()" :class="styles.row" data-git-token>
-					<label for="git-token" :class="styles.label">Git host token</label>
-					<div :class="styles.inline">
-						<input
-							id="git-token"
-							v-model.trim="settings.gitToken"
-							:type="showGitToken ? 'text' : 'password'"
-							:class="field({ mono: true })"
-							autocomplete="off"
-							spellcheck="false"
-							aria-describedby="git-token-help"
-						/>
-						<button
-							type="button"
-							:class="button({ variant: 'ghost', size: 'md' })"
-							:aria-label="showGitToken ? 'Hide the Git host token' : 'Show the Git host token'"
-							:aria-pressed="showGitToken"
-							@click="showGitToken = !showGitToken"
-						>
-							<Icon :name="showGitToken ? 'eye-off' : 'eye'" />
-						</button>
-					</div>
-					<p id="git-token-help" :class="styles.help">
-						Shown in the <code>git push</code> command of a repository's setup steps; the Git host checks it, not
-						the gateway. <code>scripts/dev.sh</code> configures <code>{{ DEV_GIT_TOKEN }}</code>.
-					</p>
-				</div>
-			</div>
-		</section>
 
-		<section :class="cardStyles.root" aria-labelledby="ui-title">
-			<div :class="cardStyles.header"><h2 id="ui-title" :class="cardStyles.title">Interface</h2></div>
-			<div :class="[cardStyles.body, styles.body]">
-				<fieldset :class="styles.row">
-					<legend :class="styles.label">Theme</legend>
-					<div :class="styles.radios">
-						<label v-for="t in themes" :key="t.value" :class="styles.radio">
-							<input v-model="settings.theme" type="radio" name="theme" :value="t.value" /> {{ t.label }}
-						</label>
+		<SettingsSection
+			id="gw-title"
+			title="This browser"
+			description="Where the command line tools on your machine reach this forge. Kept in this browser only."
+		>
+			<div :class="panel.root">
+				<div :class="panel.body">
+					<Field label="Gateway address for cue" id="address">
+						<template #label>Gateway address for <code>cue</code></template>
+						<input
+							id="address"
+							v-model.trim="settings.gatewayAddress"
+							:class="field({ mono: true })"
+							:placeholder="origin"
+							spellcheck="false"
+							aria-describedby="address-help"
+						/>
+						<template #help>
+							<span :class="styles.code">
+								Where <code>cue</code> on your machine reaches this forge's registry. The setup steps use
+								<code>CUE_REGISTRY={{ registry }}</code>.
+							</span>
+						</template>
+					</Field>
+					<div v-if="gitTokenEnabled()" data-git-token>
+						<Field label="Git host token" id="git-token">
+<template #default="f">
+							<Input
+								v-bind="f"
+								v-model.trim="settings.gitToken"
+								:type="showGitToken ? 'text' : 'password'"
+								mono
+								autocomplete="off"
+							>
+								<template #end>
+									<IconButton
+										:icon="showGitToken ? 'eye-off' : 'eye'"
+										:label="showGitToken ? 'Hide the Git host token' : 'Show the Git host token'"
+										:pressed="showGitToken"
+										variant="ghost"
+										size="xs"
+										@click="showGitToken = !showGitToken"
+									/>
+								</template>
+							</Input>
+							</template>
+<template #help>
+								<span :class="styles.code">
+									Shown in the <code>git push</code> command of a repository's setup steps; the Git host checks it,
+									not the gateway. <code>scripts/dev.sh</code> configures <code>{{ DEV_GIT_TOKEN }}</code>.
+								</span>
+							</template>
+						</Field>
 					</div>
-				</fieldset>
-				<div :class="styles.row">
-					<label for="poll" :class="styles.label">Board refresh, in seconds</label>
-					<input id="poll" v-model.number="settings.pollSeconds" type="number" min="1" max="60" :class="[field(), styles.number]" />
-					<p :class="styles.help">Boards update from Issues' events, which arrive a moment after a change.</p>
 				</div>
-				<label :class="styles.check">
-					<input v-model="settings.sandbox" type="checkbox" aria-describedby="sandbox-help" />
-					<span>
-						<span :class="styles.label">Sandbox</span>
-						<span v-if="settings.sandbox" :class="badge({ tone: 'warning' })" style="margin-left: 8px">on</span>
-						<p id="sandbox-help" :class="styles.help">
-							Answer every request from sample data in this browser instead of the gateway: an org
-							<code>acme</code> with a repository <code>api</code> that has Issues and Kanban. Changes last until the
-							page reloads.
-						</p>
-					</span>
-				</label>
 			</div>
-		</section>
+		</SettingsSection>
+
+		<SettingsSection id="ui-title" title="Interface" description="How the forge looks and behaves in this browser.">
+			<div :class="panel.root">
+				<div :class="panel.body">
+					<div :class="styles.row">
+						<div :class="styles.rowText">
+							<span id="theme-label" :class="panel.label">Theme</span>
+							<span :class="panel.help">System follows your device's light or dark setting.</span>
+						</div>
+						<div :class="seg.root" role="radiogroup" aria-labelledby="theme-label" @keydown="stepTheme">
+							<button
+								v-for="t in themes"
+								:key="t.value"
+								type="button"
+								role="radio"
+								:class="seg.item"
+								:aria-checked="settings.theme === t.value"
+								:tabindex="settings.theme === t.value ? 0 : -1"
+								:data-theme-option="t.value"
+								@click="settings.theme = t.value"
+							>
+								<Icon :name="t.icon" :size="14" /> {{ t.label }}
+							</button>
+						</div>
+					</div>
+					<div :class="panel.divider" />
+					<div :class="styles.row">
+						<div :class="styles.rowText">
+							<label for="poll" :class="panel.label">Board refresh, in seconds</label>
+							<span id="poll-help" :class="panel.help">Boards update from Issues' events, which arrive a moment after a change.</span>
+						</div>
+						<input
+							id="poll"
+							v-model.number="settings.pollSeconds"
+							type="number"
+							min="1"
+							max="60"
+							aria-describedby="poll-help"
+							:class="[field(), styles.number]"
+						/>
+					</div>
+					<div :class="panel.divider" />
+					<div :class="styles.row">
+						<div :class="styles.rowText">
+							<label for="sandbox" :class="panel.label">Sandbox</label>
+							<span id="sandbox-help" :class="[panel.help, styles.code]">
+								Answer every request from sample data in this browser instead of the gateway: an org
+								<code>acme</code> with a repository <code>api</code> that has Issues and Kanban. Changes last until the
+								page reloads.
+							</span>
+						</div>
+						<Switch id="sandbox" v-model="settings.sandbox" />
+					</div>
+				</div>
+			</div>
+		</SettingsSection>
 	</div>
 </template>

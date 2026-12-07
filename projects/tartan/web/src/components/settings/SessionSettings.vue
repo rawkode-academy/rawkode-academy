@@ -5,7 +5,10 @@
  */
 import { useRouter } from "vue-router";
 import { css } from "styled-system/css";
-import { badge, button, card } from "styled-system/recipes";
+import { Badge, Button } from "../ds";
+import Icon from "../ui/Icon.vue";
+import { panel } from "./panel.ts";
+import SettingsSection from "./SettingsSection.vue";
 import { setAccount } from "../../lib/account.ts";
 import { client } from "../../lib/client.ts";
 import { useResource } from "../../lib/resource.ts";
@@ -34,45 +37,43 @@ const end = async (session: SessionInfo) => {
 	}
 };
 
-const cardStyles = card();
 const styles = {
-	list: css({ display: "grid", gap: "2" }),
-	item: css({
-		display: "flex",
-		alignItems: "center",
-		gap: "3",
-		flexWrap: "wrap",
-		borderWidth: "1px",
-		borderColor: "border.default",
-		borderRadius: "md",
-		px: "3",
-		py: "2",
-	}),
-	device: css({ fontWeight: "medium", flex: 1, minW: "32" }),
-	meta: css({ fontSize: "sm", color: "fg.muted" }),
-	help: css({ fontSize: "sm", color: "fg.muted" }),
+	pad: css({ p: { base: "4", sm: "5" } }),
+	device: css({ fontWeight: "semibold" }),
 };
 </script>
 
 <template>
-	<section :class="cardStyles.root" aria-labelledby="sessions-title">
-		<div :class="cardStyles.header"><h2 id="sessions-title" :class="cardStyles.title">Sessions</h2></div>
-		<div :class="cardStyles.body">
-			<ProblemAlert v-if="sessions.error.value" :error="sessions.error.value" compact @retry="sessions.reload()" />
-			<Skeleton v-else-if="!sessions.data.value" :rows="2" />
-			<p v-else-if="sessions.data.value.length === 0" :class="styles.help">No sessions.</p>
-			<ul v-else :class="styles.list" role="list" data-session-list>
-				<li v-for="session in sessions.data.value" :key="session.id" :class="styles.item">
-					<span :class="badge({ tone: session.kind === 'cli' ? 'accent' : 'neutral' })">{{ session.kind === "cli" ? "tt (CLI)" : "Browser" }}</span>
-					<span :class="styles.device">{{ session.device ?? "Unknown device" }}</span>
-					<span v-if="session.current" :class="badge({ tone: 'success' })">this browser</span>
-					<span :class="styles.meta" :title="absoluteTime(session.created_at)">signed in {{ relativeTime(session.created_at) }}</span>
-					<span :class="styles.meta" :title="absoluteTime(session.last_used_at)">used {{ relativeTime(session.last_used_at) }}</span>
-					<button type="button" :class="button({ size: 'xs', variant: 'danger' })" @click="end(session)">
+	<SettingsSection
+		id="sessions-title"
+		title="Sessions"
+		description="Browsers and tt command lines signed in as you. End any you don't recognise."
+	>
+		<div :class="panel.root">
+			<div v-if="sessions.error.value" :class="styles.pad">
+				<ProblemAlert :error="sessions.error.value" compact @retry="sessions.reload()" />
+			</div>
+			<div v-else-if="!sessions.data.value" :class="styles.pad"><Skeleton :rows="2" /></div>
+			<p v-else-if="sessions.data.value.length === 0" :class="panel.empty">No sessions.</p>
+			<ul v-else :class="panel.rows" role="list" data-session-list>
+				<li v-for="session in sessions.data.value" :key="session.id" :class="panel.row">
+					<span :class="panel.tile"><Icon :name="session.kind === 'cli' ? 'terminal' : 'monitor'" :size="16" /></span>
+					<div :class="panel.main">
+						<span :class="panel.primary">
+							<span :class="styles.device">{{ session.device ?? "Unknown device" }}</span>
+							<Badge v-if="session.current" tone="success" dot>this browser</Badge>
+						</span>
+						<span :class="panel.meta">
+							<span>{{ session.kind === "cli" ? "tt (CLI)" : "Browser" }}</span>
+							<span :class="panel.wide" :title="absoluteTime(session.created_at)">signed in {{ relativeTime(session.created_at) }}</span>
+							<span :title="absoluteTime(session.last_used_at)">used {{ relativeTime(session.last_used_at) }}</span>
+						</span>
+					</div>
+					<Button size="sm" :variant="session.current ? 'outline' : 'danger'" :icon="session.current ? 'logout' : undefined" @click="end(session)">
 						{{ session.current ? "Sign out" : "End" }}
-					</button>
+					</Button>
 				</li>
 			</ul>
 		</div>
-	</section>
+	</SettingsSection>
 </template>

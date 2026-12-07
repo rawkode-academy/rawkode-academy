@@ -9,7 +9,8 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { css } from "styled-system/css";
-import { badge, button, card, field } from "styled-system/recipes";
+import { field } from "styled-system/recipes";
+import { Alert, Avatar, Badge, Button, Field } from "../ds";
 import { client, loadAccount } from "../../lib/client.ts";
 import { signedIn } from "../../lib/account.ts";
 import { type OutcomeDetails, problemText } from "../../lib/signin.ts";
@@ -17,6 +18,8 @@ import { notify } from "../../lib/toast.ts";
 import type { AccountIdentity, AuthProviders } from "../../lib/types.ts";
 import Icon from "../ui/Icon.vue";
 import Id from "../ui/Id.vue";
+import { panel } from "./panel.ts";
+import SettingsSection from "./SettingsSection.vue";
 
 const route = useRoute();
 const router = useRouter();
@@ -81,96 +84,122 @@ const unlink = async () => {
 	}
 };
 
-const cardStyles = card();
+const linkedName = computed(() => (atproto.value?.handle ? `@${atproto.value.handle}` : atproto.value?.did ?? ""));
+
 const styles = {
-	body: css({ display: "grid", gap: "4" }),
-	row: css({ display: "grid", gap: "1.5" }),
-	label: css({ fontSize: "md", fontWeight: "semibold" }),
-	help: css({ fontSize: "md", color: "fg.muted", textWrap: "pretty" }),
+	profile: css({ display: "flex", alignItems: "center", gap: "4", minW: 0 }),
+	name: css({ fontSize: "xl", fontWeight: "semibold", letterSpacing: "-0.01em" }),
 	mono: css({ fontSize: "sm", minW: 0 }),
-	identity: css({ display: "flex", alignItems: "center", gap: "2", flexWrap: "wrap" }),
-	inline: css({ display: "flex", gap: "2", alignItems: "center" }),
-	problem: css({
-		display: "grid",
-		gap: "1",
-		borderWidth: "1px",
-		borderColor: "warning.border",
-		bg: "warning.subtle",
-		borderRadius: "lg",
-		p: "3",
+	server: css({ fontFamily: "mono", fontSize: "sm", wordBreak: "break-word", mt: "1" }),
+	heading: css({
+		px: { base: "4", sm: "5" },
+		pt: "4",
+		pb: "1",
+		fontSize: "xs",
+		fontWeight: "semibold",
+		color: "fg.subtle",
+		textTransform: "uppercase",
+		letterSpacing: "0.06em",
 	}),
-	problemTitle: css({ fontWeight: "semibold", color: "warning.fg" }),
-	server: css({ fontFamily: "mono", fontSize: "sm", wordBreak: "break-word", color: "fg.muted" }),
+	link: css({ display: "flex", gap: "2", alignItems: "flex-start", flexWrap: { base: "wrap", sm: "nowrap" } }),
+	grow: css({ flex: "1 1 14rem", minW: 0 }),
+	code: css({ "& code": { fontSize: "xs" } }),
 };
 </script>
 
 <template>
-	<section v-if="signedIn" :class="cardStyles.root" aria-labelledby="identity-title">
-		<div :class="cardStyles.header"><h2 id="identity-title" :class="cardStyles.title">Account</h2></div>
-		<div :class="[cardStyles.body, styles.body]" data-identities>
-			<div v-if="text" :class="styles.problem" role="alert" data-problem>
-				<div :class="styles.problemTitle">{{ text.title }}</div>
-				<div>{{ text.body }}</div>
-				<div v-if="text.server" :class="styles.server" data-server-text>{{ text.server }}</div>
-				<div>
-					<button type="button" :class="button({ size: 'sm' })" @click="dismiss">Dismiss</button>
-				</div>
+	<SettingsSection
+		v-if="signedIn"
+		id="identity-title"
+		title="Account"
+		description="Who you are on this forge, how you sign in, and the ATProto account you sign commits with."
+	>
+		<div :class="panel.root" data-identities>
+			<div v-if="text" :class="panel.body">
+				<Alert tone="warning" :title="text.title" role="alert" data-problem>
+					<div>{{ text.body }}</div>
+					<div v-if="text.server" :class="styles.server" data-server-text>{{ text.server }}</div>
+					<template #actions>
+						<Button size="sm" @click="dismiss">Dismiss</Button>
+					</template>
+				</Alert>
 			</div>
 
-			<div :class="styles.row">
-				<div :class="styles.label">{{ signedIn.name || "Your account" }}</div>
-				<div :class="styles.mono"><Id :value="signedIn.account" muted /></div>
-			</div>
-
-			<div :class="styles.row">
-				<div :class="styles.label">Signs in with</div>
-				<div v-for="identity in oidc" :key="`${identity.provider}:${identity.subject}`" :class="styles.identity" data-oidc-identity>
-					<span :class="badge()">{{ providerName(identity.provider) }}</span>
-					<span>{{ identity.email ?? identity.subject }}</span>
-				</div>
-				<p v-if="oidc.length === 0" :class="styles.help">An access token or operator path made this account.</p>
-			</div>
-
-			<div :class="styles.row">
-				<div :class="styles.label">ATProto account</div>
-				<template v-if="atproto">
-					<div :class="styles.identity" data-atproto-identity>
-						<strong>{{ atproto.handle ? `@${atproto.handle}` : atproto.did }}</strong>
-						<span v-if="atproto.status !== 'active'" :class="badge({ tone: 'warning' })">{{ atproto.status }}</span>
+			<div :class="panel.body">
+				<div :class="styles.profile">
+					<Avatar :name="signedIn.name || signedIn.handle || signedIn.account" size="lg" />
+					<div :class="panel.main">
+						<div :class="styles.name">{{ signedIn.name || "Your account" }}</div>
+						<div :class="styles.mono"><Id :value="signedIn.account" muted /></div>
 					</div>
-					<div :class="styles.mono"><Id :value="atproto.did" muted /></div>
-					<p :class="styles.help">
+				</div>
+			</div>
+
+			<div :class="panel.divider" />
+			<div :class="styles.heading">Signs in with</div>
+			<ul :class="panel.rows" role="list">
+				<li v-for="identity in oidc" :key="`${identity.provider}:${identity.subject}`" :class="panel.row" data-oidc-identity>
+					<span :class="panel.tile"><Icon name="user" :size="16" /></span>
+					<div :class="panel.main">
+						<span :class="panel.primary">{{ identity.email ?? identity.subject }}</span>
+						<span :class="panel.meta"><span>via {{ providerName(identity.provider) }}</span></span>
+					</div>
+				</li>
+				<li v-if="oidc.length === 0" :class="panel.row">
+					<p :class="panel.help">An access token or operator path made this account.</p>
+				</li>
+			</ul>
+
+			<div :class="panel.divider" />
+			<div :class="styles.heading">ATProto account</div>
+			<template v-if="atproto">
+				<div :class="panel.row" data-atproto-identity>
+					<Avatar :name="atproto.handle ?? atproto.did" size="md" />
+					<div :class="panel.main">
+						<span :class="panel.primary">
+							<strong>{{ linkedName }}</strong>
+							<Badge v-if="atproto.status !== 'active'" tone="warning">{{ atproto.status }}</Badge>
+						</span>
+						<span :class="styles.mono"><Id :value="atproto.did" muted /></span>
+					</div>
+				</div>
+				<div :class="panel.footer">
+					<p :class="[panel.note, styles.code]">
 						Commits you sign with <code>tt</code> are records in this account's repository. Unlinking keeps
 						them, but the forge no longer counts this DID as you.
 					</p>
-					<div>
-						<button type="button" :class="button({ size: 'sm' })" :disabled="busy" data-unlink @click="unlink">
-							<Icon name="logout" :size="14" /> Unlink
-						</button>
-					</div>
-				</template>
-				<template v-else-if="canLink">
-					<p :class="styles.help">
+					<Button size="sm" variant="danger" icon="logout" :loading="busy" data-unlink @click="unlink">Unlink</Button>
+				</div>
+			</template>
+			<form v-else-if="canLink" method="post" action="/-/auth/atproto/link" data-link-form>
+				<div :class="panel.body">
+					<p :class="[panel.text, styles.code]">
 						Link your Atmosphere account, such as a Bluesky handle, to sign commits and tags with
 						<code>tt</code>. You approve the link at your own server; the forge never sees your password.
 					</p>
-					<form method="post" action="/-/auth/atproto/link" :class="styles.inline" data-link-form>
+					<Field label="Handle or DID" v-slot="f">
 						<input
+							:id="f.id"
 							v-model="handle"
 							name="handle"
 							:class="field()"
 							placeholder="alice.bsky.social"
-							aria-label="Handle or DID"
 							autocapitalize="off"
+							autocomplete="off"
 							spellcheck="false"
 							required
 						/>
-						<input type="hidden" name="return_to" value="/-/settings" />
-						<button type="submit" :class="button({ variant: 'solid', size: 'md' })">Link</button>
-					</form>
-				</template>
-				<p v-else :class="styles.help">This forge is not set up to link ATProto accounts.</p>
+					</Field>
+					<input type="hidden" name="return_to" value="/#/-/settings" />
+				</div>
+				<div :class="panel.footer">
+					<p :class="panel.note">You'll be sent to your server to approve the link.</p>
+					<Button type="submit" variant="solid" size="sm" icon="link">Link</Button>
+				</div>
+			</form>
+			<div v-else :class="panel.body">
+				<p :class="panel.help">This forge is not set up to link ATProto accounts.</p>
 			</div>
 		</div>
-	</section>
+	</SettingsSection>
 </template>

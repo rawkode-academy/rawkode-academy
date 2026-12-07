@@ -3,7 +3,8 @@
 import { ref } from "vue";
 import { RouterLink, useRouter } from "vue-router";
 import { css } from "styled-system/css";
-import { avatar, button, card, stepNumber } from "styled-system/recipes";
+import { card, stepNumber } from "styled-system/recipes";
+import { Avatar, Button } from "../components/ds";
 import CreateSlugForm from "../components/CreateSlugForm.vue";
 import EmptyState from "../components/ui/EmptyState.vue";
 import Icon from "../components/ui/Icon.vue";
@@ -33,41 +34,53 @@ const cardStyles = card();
 const styles = {
 	grid: css({
 		display: "grid",
-		gridTemplateColumns: { base: "1fr", sm: "repeat(2, 1fr)", lg: "repeat(3, 1fr)" },
+		gridTemplateColumns: { base: "minmax(0, 1fr)", sm: "repeat(2, minmax(0, 1fr))", xl: "repeat(3, minmax(0, 1fr))", "2xl": "repeat(4, minmax(0, 1fr))" },
 		gap: "3",
 	}),
 	tile: css({
 		display: "flex",
 		alignItems: "center",
-		gap: "3",
-		p: "4",
+		gap: "3.5",
+		h: "full",
+		px: "4",
+		py: "4",
 		bg: "bg.surface",
 		borderWidth: "1px",
 		borderColor: "border.default",
-		borderRadius: "lg",
+		borderRadius: "xl",
 		boxShadow: "xs",
-		transitionProperty: "border-color, background-color",
+		transitionProperty: "border-color, box-shadow, transform",
 		transitionDuration: "fast",
 		transitionTimingFunction: "default",
-		_hover: { borderColor: "border.strong", bg: "bg.subtle" },
+		_hover: { borderColor: "border.strong", boxShadow: "sm", "& [data-chevron]": { color: "fg.default", transform: "translateX(2px)" } },
 		focusRing: "outside",
 	}),
-	name: css({ fontWeight: "semibold", fontSize: "lg" }),
-	sub: css({ color: "fg.muted", fontSize: "sm" }),
-	chevron: css({ ml: "auto", color: "fg.subtle" }),
-	create: css({ mb: "6" }),
+	text: css({ display: "grid", gap: "0.5", minW: 0, flex: 1 }),
+	name: css({ fontWeight: "semibold", fontSize: "lg", color: "fg.default", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }),
+	sub: css({
+		display: "flex",
+		flexWrap: "wrap",
+		alignItems: "center",
+		columnGap: "1.5",
+		color: "fg.muted",
+		fontSize: "sm",
+		"& > * + *::before": { content: '"·"', mr: "1.5", color: "fg.subtle" },
+	}),
+	chevron: css({ color: "fg.subtle", flexShrink: 0, transitionProperty: "transform, color", transitionDuration: "fast" }),
+	create: css({ mb: "6", maxW: "2xl" }),
+	section: css({ display: "flex", alignItems: "center", gap: "2", mb: "3", fontSize: "sm", fontWeight: "medium", color: "fg.muted" }),
 	intro: css({
 		display: "grid",
-		gridTemplateColumns: { base: "1fr", md: "2fr 1fr" },
+		gridTemplateColumns: { base: "minmax(0, 1fr)", lg: "3fr 2fr" },
 		gap: "4",
-		mb: "8",
+		alignItems: "stretch",
 	}),
 	steps: css({
 		display: "grid",
-		gap: "3",
-		counterReset: "step",
-		"& li": { display: "flex", gap: "3", color: "fg.muted" },
+		gap: "4",
+		"& li": { display: "flex", gap: "3", color: "fg.muted", fontSize: "md" },
 		"& b": { color: "fg.default", fontWeight: "medium" },
+		"& code": { fontSize: "sm" },
 	}),
 };
 </script>
@@ -78,15 +91,15 @@ const styles = {
 		description="The top of the forge's tree: groups hold repositories and other groups. Repositories configure their own extensions in committed CUE."
 	>
 		<template #actions>
-			<button
+			<Button
 				v-if="hasRight('admin')"
-				type="button"
-				:class="button({ variant: 'solid' })"
+				variant="solid"
+				icon="plus"
 				:aria-expanded="creating"
 				@click="creating = !creating"
 			>
-				<Icon name="plus" /> New group
-			</button>
+				New group
+			</Button>
 		</template>
 	</PageHeader>
 
@@ -109,9 +122,7 @@ const styles = {
 				title="Nothing here yet"
 				description="Create a group, add a repository to it, then push a tartan.cue that installs Issues and Kanban."
 			>
-				<button v-if="hasRight('admin')" type="button" :class="button({ variant: 'solid' })" @click="creating = true">
-					<Icon name="plus" /> Create your first group
-				</button>
+				<Button v-if="hasRight('admin')" variant="solid" icon="plus" @click="creating = true">Create your first group</Button>
 			</EmptyState>
 			<section :class="cardStyles.root" aria-labelledby="how-title">
 				<div :class="cardStyles.header"><h2 id="how-title" :class="cardStyles.title">How it fits together</h2></div>
@@ -122,18 +133,27 @@ const styles = {
 				</ol>
 			</section>
 		</div>
-		<ul v-else :class="styles.grid" role="list">
-			<li v-for="org in orgs.data.value" :key="org.path">
-				<RouterLink :to="nodeLocation(org.path)" :class="styles.tile">
-					<span :class="avatar({ shape: 'square', size: 'lg' })" aria-hidden="true">{{ org.slug.slice(0, 2) }}</span>
-					<span>
-						<span :class="styles.name">{{ org.slug }}</span>
-						<br />
-						<span :class="styles.sub">{{ org.kind === "group" ? "Group" : "Repository" }}</span>
-					</span>
-					<Icon name="chevron-right" :class="styles.chevron" />
-				</RouterLink>
-			</li>
-		</ul>
+		<template v-else>
+			<div :class="styles.section">
+				{{ orgs.data.value.length === 1 ? "1 item" : `${orgs.data.value.length} items` }}
+			</div>
+			<ul :class="styles.grid" role="list">
+				<li v-for="org in orgs.data.value" :key="org.path">
+					<RouterLink :to="nodeLocation(org.path)" :class="styles.tile">
+						<Avatar :name="org.slug" shape="square" size="lg" />
+						<span :class="styles.text">
+							<span :class="styles.name">{{ org.slug }}</span>
+							<span :class="styles.sub">
+								<span>{{ org.kind === "group" ? "Group" : "Repository" }}</span>
+								<span v-if="org.open_issues !== undefined">
+									{{ org.open_issues }} open {{ org.open_issues === 1 ? "issue" : "issues" }}
+								</span>
+							</span>
+						</span>
+						<Icon name="chevron-right" :class="styles.chevron" data-chevron />
+					</RouterLink>
+				</li>
+			</ul>
+		</template>
 	</template>
 </template>

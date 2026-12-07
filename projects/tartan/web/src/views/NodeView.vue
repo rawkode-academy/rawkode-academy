@@ -34,5 +34,5 @@ const place = computed(() => splitPath(props.path));
 	<ProblemAlert v-else-if="node.error.value" :error="node.error.value" @retry="node.reload()" />
 	<GroupView v-else-if="current?.kind === 'group'" :path="props.path" :node="current" @changed="node.reload()" />
 	<RepoLayout v-else-if="current?.kind === 'repo'" :org="place.org" :repo="place.repo" overview />
-	<Skeleton v-else :rows="3" />
+	<Skeleton v-else :rows="3" variant="page" />
 </template>

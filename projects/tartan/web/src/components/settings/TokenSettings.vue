@@ -7,7 +7,8 @@
  */
 import { computed, reactive, ref, useId } from "vue";
 import { css } from "styled-system/css";
-import { badge, button, card, field } from "styled-system/recipes";
+import { field } from "styled-system/recipes";
+import { Alert, Badge, Button, Checkbox, Field, Input } from "../ds";
 import { hasRight } from "../../lib/account.ts";
 import { client } from "../../lib/client.ts";
 import { useResource } from "../../lib/resource.ts";
@@ -17,6 +18,8 @@ import { notify } from "../../lib/toast.ts";
 import type { NewToken, Right } from "../../lib/types.ts";
 import CopyButton from "../ui/CopyButton.vue";
 import Icon from "../ui/Icon.vue";
+import { panel } from "./panel.ts";
+import SettingsSection from "./SettingsSection.vue";
 import ProblemAlert from "../ui/ProblemAlert.vue";
 import Skeleton from "../ui/Skeleton.vue";
 
@@ -70,112 +73,159 @@ const revoke = async (tokenId: string, name: string) => {
 
 const live = computed(() => (tokens.data.value ?? []).filter((t) => t.revoked_at === null));
 
-const cardStyles = card();
+const toggleScope = (scope: Right, on: boolean | "indeterminate") => {
+	draft.scopes = on === true ? [...new Set([...draft.scopes, scope])] : draft.scopes.filter((s) => s !== scope);
+};
+const scopeHelp: Partial<Record<Right, string>> = {
+	read: "Clone and read",
+	write: "Push, file and edit",
+	admin: "Create and configure",
+};
+
 const styles = {
-	body: css({ display: "grid", gap: "4" }),
-	row: css({ display: "grid", gap: "1.5" }),
-	label: css({ fontSize: "md", fontWeight: "semibold" }),
-	help: css({ fontSize: "sm", color: "fg.muted", textWrap: "pretty" }),
-	scopes: css({ display: "flex", gap: "3", flexWrap: "wrap", fontSize: "md" }),
-	inline: css({ display: "flex", gap: "2", alignItems: "center", flexWrap: "wrap" }),
-	list: css({ display: "grid", gap: "2" }),
-	item: css({
-		display: "flex",
-		alignItems: "center",
-		gap: "3",
-		flexWrap: "wrap",
+	grid: css({ display: "grid", gap: "5", gridTemplateColumns: { base: "minmax(0, 1fr)", md: "minmax(0, 1fr) 10rem" } }),
+	full: css({ gridColumn: "1 / -1" }),
+	scopes: css({ display: "flex", gap: { base: "3", sm: "6" }, flexWrap: "wrap" }),
+	legend: css({ fontSize: "md", fontWeight: "medium", color: "fg.default", mb: "2" }),
+	secret: css({ display: "flex", alignItems: "center", gap: "2", mt: "2", minW: 0 }),
+	code: css({
+		flex: 1,
+		minW: 0,
+		fontFamily: "mono",
+		fontSize: "sm",
+		wordBreak: "break-all",
+		bg: "bg.surface",
 		borderWidth: "1px",
 		borderColor: "border.default",
+		px: "2.5",
+		py: "1.5",
 		borderRadius: "md",
-		px: "3",
-		py: "2",
+		color: "fg.default",
 	}),
-	name: css({ fontWeight: "medium", flex: 1, minW: "32" }),
-	meta: css({ fontSize: "sm", color: "fg.muted" }),
-	secret: css({
-		display: "grid",
-		gap: "2",
-		borderWidth: "1px",
-		borderColor: "success.border",
-		bg: "success.subtle",
-		borderRadius: "lg",
-		p: "3",
+	inlineCode: css({ "& code": { fontSize: "xs" } }),
+	listHead: css({
+		display: "flex",
+		alignItems: "center",
+		justifyContent: "space-between",
+		px: { base: "4", sm: "5" },
+		py: "3",
+		borderBottomWidth: "1px",
+		borderColor: "border.subtle",
+		fontSize: "md",
+		fontWeight: "semibold",
 	}),
-	code: css({ fontFamily: "mono", fontSize: "md", wordBreak: "break-all", bg: "bg.surface", p: "2", borderRadius: "md" }),
-	number: css({ w: "24 !important" }),
+	pad: css({ p: { base: "4", sm: "5" } }),
+	name: css({ fontWeight: "semibold" }),
 };
 </script>
 
 <template>
-	<section :class="cardStyles.root" aria-labelledby="tokens-title">
-		<div :class="cardStyles.header"><h2 id="tokens-title" :class="cardStyles.title">Access tokens</h2></div>
-		<div :class="[cardStyles.body, styles.body]">
-			<p :class="styles.help">
-				For scripts, CI and agents: send one as <code>Authorization: Bearer …</code>, or use it with
-				<code>tt login --with-token</code>. A token acts for you, with at most your rights.
-			</p>
-
-			<div v-if="created" :class="styles.secret" role="dialog" aria-label="New token" data-token-secret>
-				<strong>{{ created.token.name }} was created.</strong>
-				<div :class="styles.inline">
+	<SettingsSection
+		id="tokens-title"
+		title="Access tokens"
+		description="For scripts, CI and agents. A token acts for you, with at most your rights."
+	>
+		<div v-if="created" role="dialog" aria-label="New token" data-token-secret>
+			<Alert tone="success" :title="`${created.token.name} was created.`">
+				<div :class="styles.secret">
 					<code :class="styles.code">{{ created.secret }}</code>
 					<CopyButton :text="created.secret" label="Copy the token" />
 				</div>
-				<p :class="styles.help">
+				<p :class="[panel.help]" style="margin-top: 8px">
 					Copy it now: this is the only time it is shown, and it cannot be retrieved later. The forge
 					keeps only its hash.
 				</p>
-				<div>
-					<button type="button" :class="button({ size: 'sm' })" @click="closeSecret">Done</button>
-				</div>
-			</div>
+				<template #actions>
+					<Button size="sm" @click="closeSecret">Done</Button>
+				</template>
+			</Alert>
+		</div>
 
-			<form :class="styles.body" @submit.prevent="create">
-				<div :class="styles.row">
-					<label :for="`${id}-name`" :class="styles.label">Name</label>
-					<input :id="`${id}-name`" v-model="draft.name" :class="field()" required maxlength="100" placeholder="ci" />
-				</div>
-				<fieldset :class="styles.row">
-					<legend :class="styles.label">Scopes</legend>
-					<div :class="styles.scopes" data-scopes>
-						<label v-for="scope in offered" :key="scope">
-							<input v-model="draft.scopes" type="checkbox" :value="scope" /> {{ scope }}
-						</label>
+		<form :class="panel.root" @submit.prevent="create">
+			<div :class="panel.body">
+				<p :class="[panel.text, styles.inlineCode]">
+					Send one as <code>Authorization: Bearer …</code>, or use it with <code>tt login --with-token</code>.
+				</p>
+				<div :class="styles.grid">
+					<Field label="Name" :id="`${id}-name`" required v-slot="f">
+						<Input v-bind="f" v-model="draft.name" :maxlength="100" placeholder="ci" />
+					</Field>
+					<Field label="Expires after, in days" :id="`${id}-days`" v-slot="f">
+						<input
+							:id="f.id"
+							v-model.number="draft.days"
+							type="number"
+							min="1"
+							max="365"
+							:class="field()"
+						/>
+					</Field>
+					<fieldset :class="styles.full">
+						<legend :class="styles.legend">Scopes</legend>
+						<div :class="styles.scopes" data-scopes>
+							<Checkbox
+								v-for="scope in offered"
+								:key="scope"
+								name="scopes"
+								:value="scope"
+								:label="scope"
+								:description="scopeHelp[scope]"
+								:model-value="draft.scopes.includes(scope)"
+								@update:model-value="toggleScope(scope, $event)"
+							/>
+						</div>
+						<p v-if="!hasRight('write')" :class="panel.help" style="margin-top: 8px">
+							You may only read on this forge, so a token can only read too.
+						</p>
+					</fieldset>
+					<div :class="styles.full">
+						<Field label="Repositories" :id="`${id}-repos`" optional>
+<template #default="f">
+							<Input v-bind="f" v-model="draft.repos" mono placeholder="acme/api, acme/*" />
+							</template>
+<template #help>
+								<span :class="styles.inlineCode">Limit it to <code>org/repo</code> or <code>org/*</code>; empty means every repository.</span>
+							</template>
+						</Field>
 					</div>
-					<p v-if="!hasRight('write')" :class="styles.help">
-						You may only read on this forge, so a token can only read too.
-					</p>
-				</fieldset>
-				<div :class="styles.row">
-					<label :for="`${id}-repos`" :class="styles.label">Repositories (optional)</label>
-					<input :id="`${id}-repos`" v-model="draft.repos" :class="field({ mono: true })" placeholder="acme/api, acme/*" />
-					<p :class="styles.help">Limit it to <code>org/repo</code> or <code>org/*</code>; empty means every repository.</p>
-				</div>
-				<div :class="styles.row">
-					<label :for="`${id}-days`" :class="styles.label">Expires after, in days</label>
-					<input :id="`${id}-days`" v-model.number="draft.days" type="number" min="1" max="365" :class="[field(), styles.number]" />
 				</div>
 				<ProblemAlert v-if="createError" :error="createError" compact no-retry />
-				<div>
-					<button type="submit" :class="button({ variant: 'solid', size: 'sm' })" :disabled="creating || draft.scopes.length === 0">
-						<Icon name="key" :size="14" /> {{ creating ? "Creating…" : "Create token" }}
-					</button>
-				</div>
-			</form>
+			</div>
+			<div :class="panel.footer">
+				<p :class="panel.note">The secret is shown once, right after you create it.</p>
+				<Button type="submit" variant="solid" size="sm" icon="key" :loading="creating" :disabled="draft.scopes.length === 0">
+					{{ creating ? "Creating…" : "Create token" }}
+				</Button>
+			</div>
+		</form>
 
-			<ProblemAlert v-if="tokens.error.value" :error="tokens.error.value" compact @retry="tokens.reload()" />
-			<Skeleton v-else-if="!tokens.data.value" :rows="2" />
-			<p v-else-if="live.length === 0" :class="styles.help">No tokens.</p>
-			<ul v-else :class="styles.list" role="list" data-token-list>
-				<li v-for="token in live" :key="token.id" :class="styles.item">
-					<span :class="styles.name">{{ token.name }}</span>
-					<span v-for="scope in token.scopes" :key="scope" :class="badge()">{{ scope }}</span>
-					<span v-if="token.repos" :class="styles.meta">{{ token.repos.join(", ") }}</span>
-					<span :class="styles.meta" :title="absoluteTime(token.expires_at)">expires {{ relativeTime(token.expires_at) }}</span>
-					<span :class="styles.meta">{{ token.last_used_at ? `used ${relativeTime(token.last_used_at)}` : "never used" }}</span>
-					<button type="button" :class="button({ size: 'xs', variant: 'danger' })" @click="revoke(token.id, token.name)">Revoke</button>
+		<div :class="panel.root">
+			<div :class="styles.listHead">
+				<span>Your tokens</span>
+				<Badge v-if="tokens.data.value" tone="neutral">{{ live.length }}</Badge>
+			</div>
+			<div v-if="tokens.error.value" :class="styles.pad">
+				<ProblemAlert :error="tokens.error.value" compact @retry="tokens.reload()" />
+			</div>
+			<div v-else-if="!tokens.data.value" :class="styles.pad"><Skeleton :rows="2" /></div>
+			<p v-else-if="live.length === 0" :class="panel.empty">No tokens.</p>
+			<ul v-else :class="panel.rows" role="list" data-token-list>
+				<li v-for="token in live" :key="token.id" :class="panel.row">
+					<span :class="panel.tile"><Icon name="key" :size="16" /></span>
+					<div :class="panel.main">
+						<span :class="panel.primary">
+							<span :class="styles.name">{{ token.name }}</span>
+							<Badge v-for="scope in token.scopes" :key="scope" tone="neutral">{{ scope }}</Badge>
+						</span>
+						<span :class="panel.meta">
+							<span v-if="token.repos">{{ token.repos.join(", ") }}</span>
+							<span :title="absoluteTime(token.expires_at)">expires {{ relativeTime(token.expires_at) }}</span>
+							<span :class="panel.wide">{{ token.last_used_at ? `used ${relativeTime(token.last_used_at)}` : "never used" }}</span>
+						</span>
+					</div>
+					<Button size="sm" variant="danger" @click="revoke(token.id, token.name)">Revoke</Button>
 				</li>
 			</ul>
 		</div>
-	</section>
+	</SettingsSection>
 </template>

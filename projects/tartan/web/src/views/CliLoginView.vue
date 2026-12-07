@@ -9,9 +9,9 @@
 import { computed, ref } from "vue";
 import { useRoute } from "vue-router";
 import { css } from "styled-system/css";
-import { button, card } from "styled-system/recipes";
+import { Alert, Button } from "../components/ds";
 import Icon from "../components/ui/Icon.vue";
-import PageHeader from "../components/ui/PageHeader.vue";
+import Logo from "../components/ui/Logo.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import { describeMe, signedIn } from "../lib/account.ts";
 import { client } from "../lib/client.ts";
@@ -62,40 +62,90 @@ const cancel = () => {
 	navigation.assign(`http://127.0.0.1:${port.value}/forge?${query}`);
 };
 
-const cardStyles = card();
 const styles = {
-	box: css({ maxW: "xl" }),
-	body: css({ display: "grid", gap: "4" }),
-	question: css({ fontSize: "xl", textWrap: "pretty" }),
-	help: css({ fontSize: "md", color: "fg.muted", textWrap: "pretty" }),
-	actions: css({ display: "flex", gap: "2" }),
+	page: css({ display: "grid", placeItems: "center", minH: "calc(100dvh - 12rem)", py: { base: "4", md: "10" } }),
+	card: css({
+		w: "full",
+		maxW: "30rem",
+		bg: "bg.surface",
+		borderWidth: "1px",
+		borderColor: "border.default",
+		borderRadius: "xl",
+		boxShadow: "lg",
+		overflow: "hidden",
+	}),
+	stripe: css({ h: "1", backgroundImage: "token(gradients.sett)" }),
+	inner: css({ display: "grid", gap: "5", px: { base: "5", sm: "8" }, pt: { base: "7", sm: "8" }, pb: { base: "6", sm: "8" } }),
+	pair: css({ display: "flex", alignItems: "center", justifyContent: "center", gap: "3", color: "fg.subtle" }),
+	tile: css({
+		display: "grid",
+		placeItems: "center",
+		w: "12",
+		h: "12",
+		borderRadius: "xl",
+		bg: "bg.subtle",
+		borderWidth: "1px",
+		borderColor: "border.default",
+		color: "fg.default",
+		boxShadow: "xs",
+	}),
+	heading: css({ textAlign: "center", display: "grid", gap: "1" }),
+	title: css({ fontSize: "2xl", fontWeight: "semibold", letterSpacing: "-0.02em" }),
+	question: css({ fontSize: "md", color: "fg.muted", textWrap: "pretty", "& strong": { color: "fg.default" } }),
+	facts: css({
+		display: "grid",
+		borderWidth: "1px",
+		borderColor: "border.default",
+		borderRadius: "lg",
+		bg: "bg.subtle",
+		"& > div": { display: "flex", justifyContent: "space-between", gap: "3", px: "3.5", py: "2.5", fontSize: "md" },
+		"& > div + div": { borderTopWidth: "1px", borderColor: "border.subtle" },
+		"& dt": { color: "fg.muted" },
+		"& dd": { fontWeight: "medium", textAlign: "right", overflowWrap: "anywhere", minW: 0 },
+	}),
+	help: css({ fontSize: "sm", color: "fg.muted", textWrap: "pretty", "& code": { fontSize: "xs" } }),
+	actions: css({ display: "flex", flexDirection: "row-reverse", gap: "2", "& > *": { flex: 1 } }),
 };
 </script>
 
 <template>
-	<PageHeader title="Approve tt" description="Let the tt command line act as you on this forge." />
-	<section :class="[cardStyles.root, styles.box]">
-		<div :class="[cardStyles.body, styles.body]">
-			<template v-if="valid">
-				<p :class="styles.question" data-question>
-					Allow <code>tt</code> on <strong>{{ device }}</strong> to act as <strong>{{ who }}</strong> on
-					{{ forge }}?
-				</p>
-				<p :class="styles.help">
-					It gets a session of its own, listed under Settings, which you can end at any time. Only approve
-					a request you started with <code>tt login</code>.
-				</p>
-				<ProblemAlert v-if="error" :error="error" compact no-retry />
-				<div :class="styles.actions">
-					<button type="button" :class="button({ variant: 'solid' })" :disabled="busy" @click="approve">
-						<Icon name="check" :size="14" /> Approve
-					</button>
-					<button type="button" :class="button()" :disabled="busy" @click="cancel">Cancel</button>
+	<div :class="styles.page">
+		<section :class="styles.card" aria-labelledby="cli-title">
+			<div :class="styles.stripe" aria-hidden="true" />
+			<div :class="styles.inner">
+				<div :class="styles.pair" aria-hidden="true">
+					<span :class="styles.tile"><Icon name="terminal" :size="22" /></span>
+					<Icon name="move" :size="16" />
+					<span :class="styles.tile"><Logo :size="28" /></span>
 				</div>
-			</template>
-			<p v-else role="alert" :class="styles.help">
-				This approval link is incomplete. Run <code>tt login</code> again and open the address it prints.
-			</p>
-		</div>
-	</section>
+				<div :class="styles.heading">
+					<h1 id="cli-title" :class="styles.title">Approve tt</h1>
+					<p v-if="valid" :class="styles.question" data-question>
+						Allow <code>tt</code> on <strong>{{ device }}</strong> to act as <strong>{{ who }}</strong> on
+						{{ forge }}?
+					</p>
+					<p v-else :class="styles.question">Let the tt command line act as you on this forge.</p>
+				</div>
+				<template v-if="valid">
+					<dl :class="styles.facts">
+						<div><dt>Device</dt><dd>{{ device }}</dd></div>
+						<div><dt>Account</dt><dd>{{ who }}</dd></div>
+						<div><dt>Forge</dt><dd>{{ forge }}</dd></div>
+					</dl>
+					<p :class="styles.help">
+						It gets a session of its own, listed under Settings, which you can end at any time. Only approve
+						a request you started with <code>tt login</code>.
+					</p>
+					<ProblemAlert v-if="error" :error="error" compact no-retry />
+					<div :class="styles.actions">
+						<Button variant="solid" size="lg" icon="check" :loading="busy" @click="approve">Approve</Button>
+						<Button size="lg" :disabled="busy" @click="cancel">Cancel</Button>
+					</div>
+				</template>
+				<Alert v-else tone="danger" title="This approval link is incomplete" role="alert">
+					Run <code>tt login</code> again and open the address it prints.
+				</Alert>
+			</div>
+		</section>
+	</div>
 </template>
