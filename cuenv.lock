@@ -42,6 +42,12 @@ flake = "."
 digest = "sha256:465ab0a8e06f1fab84ab9fdd1494211ae21b6888dd6c01dfb24d861926fb76d7"
 lockfile = "projects/collab.rawkode.academy/flake.lock"
 
+[runtimes."projects/dern"]
+type = "nix"
+flake = "."
+digest = "sha256:5f5e243338c794b077823db2655e50dfc3950ad670b7b994c6d13c99a6d048bf"
+lockfile = "projects/dern/flake.lock"
+
 [runtimes."projects/klustered.dev"]
 type = "nix"
 flake = "."
