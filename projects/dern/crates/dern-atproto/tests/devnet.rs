@@ -114,12 +114,20 @@ async fn full_flow_against_real_pdses() {
         alice_did
     );
     alice
+        .confirm_account(&bob.trust_anchor().await.expect("bob's anchor"))
+        .await
+        .expect("alice confirms bob");
+    alice
         .share(&team, &bob_did, Role::Writer, None)
         .await
         .expect("share");
     eprintln!("shared");
 
-    let bob_view = bob.open_vault(&team).await.expect("bob opens team");
+    let alice_anchor = alice.trust_anchor().await.expect("alice's anchor");
+    let bob_view = bob
+        .join_vault(&team, Some(&alice_anchor))
+        .await
+        .expect("bob joins team");
     assert_eq!(
         bob_view.item("aws").unwrap().plaintext.fields["value"],
         "root"

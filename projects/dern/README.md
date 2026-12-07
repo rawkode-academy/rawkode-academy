@@ -135,10 +135,17 @@ the published root at any time.
 Dern treats everything a PDS returns as untrusted. The rules below are what
 `view::build` enforces; `tests/` and `specs/` check them.
 
-- **Accounts.** The root key (ML-DSA-65) certifies devices. Root keys are
-  pinned on first use and a change is refused. The first time you share with
-  someone, Dern shows their fingerprint to check against their `dern anchor`.
-  Revocations are remembered, so a PDS that later hides one changes nothing.
+- **Accounts.** The root key (ML-DSA-65) certifies devices. A root key is
+  pinned only once you confirm its fingerprint against the other person's
+  `dern anchor`, and a pinned key that changes is refused. Sharing asks you to
+  confirm the recipient; joining asks you to confirm the vault's authority
+  (or takes `--trust <did>#<fingerprint>`). Answering no pins nothing. A vault
+  whose authority you have not confirmed does not open, keys are never
+  wrapped to an unconfirmed account, and other members are verified but not
+  pinned, so `dern vault members` marks them unconfirmed. A new or recovered
+  device starts with only its own account confirmed. Revocations of a
+  confirmed account are remembered, so a PDS that later hides one changes
+  nothing.
 - **Membership.** Membership is a hash-chained log. Entry 0 is signed by the
   space authority; every later entry by an owner from the entry before it.
   Entries are read only from their author's repo. Invalid ones are dropped
@@ -267,7 +274,7 @@ dern item set api-prod db -t '#Database' -f user=app -f password=- -f host=db -f
 dern run --vault api-prod -- ./server
 
 dern vault share api-prod alice.example.com --role writer --ttl 30d
-dern vault join at:space/did:plc:.../rawkode.academy.dern.vault/...    # on alice's side
+dern vault join at:space/did:plc:.../rawkode.academy.dern.vault/... --trust did:plc:...#<fingerprint>    # on alice's side
 dern vault sweep                              # removes expired grants, rotating keys
 dern vault unshare api-prod alice.example.com # rotates the key
 dern item share Personal netflix bob.example.com --ttl 7d                # one item
@@ -329,7 +336,8 @@ cargo build -p dern && scripts/e2e.sh devnet/devnet.json
    copy; a derived field.
 3. A team vault with `env` defined in CUE, and `dern run`, which does not
    pass the passphrase on.
-4. Sharing with an account on the other PDS after a fingerprint check.
+4. Sharing with an account on the other PDS after a fingerprint check, and
+   joining only with the owner's fingerprint.
 5. Sharing one item for 15 seconds, then sweeping it away.
 6. Pairing a second device over iroh with the kit and the code.
 7. A machine bundle, and a refused replay of an older one.
@@ -352,6 +360,9 @@ clippy and those API guidelines, so this setup follows that.
   OAuth with a `rawkode.academy.dern.vault` space scope.
 - **Joining shared vaults.** Readers find a shared vault with `dern vault join
   <ref>`. A space only appears in `listSpaces` once you have written to it.
+  A new or recovered device has to join other people's vaults again, and an
+  owner rotating from one has to confirm members again (re-run `dern vault
+  share` with the same role).
 - **Expiry needs a sweep.** A grant ends when an owner runs `dern vault
   sweep`, not at the instant it expires. Readers' clients do not enforce it.
 - **Resuming rotation.** If the process dies mid-rotation, the state machine

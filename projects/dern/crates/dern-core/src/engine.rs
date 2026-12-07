@@ -273,22 +273,65 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Ok((engine, failed))
     }
 
-    /// Fetches, verifies and pins (on first use) an account.
-    /// Revocations seen once stay in force even if the PDS later hides them.
+    /// Fetches and verifies an account against its pinned root, if any.
+    /// Never pins: an account becomes trusted only through
+    /// [`Self::confirm_account`] or [`Self::join_vault`], after the user has
+    /// checked its fingerprint. Revocations seen once for a confirmed account
+    /// stay in force even if the PDS later hides them.
     pub async fn verified_account(&self, did: &str) -> Result<VerifiedAccount> {
         let records = self.net.account_records(did).await?;
         let pinned = self.trust.pinned_root(did).await?;
         let remembered = self.trust.revocations(did).await?;
         let account = VerifiedAccount::verify(did, &records, pinned.as_ref(), &remembered)?;
-        if pinned.is_none() {
-            self.trust.pin_root(did, &account.root).await?;
-        }
-        if account.revoked != remembered {
+        if pinned.is_some() && account.revoked != remembered {
             self.trust
                 .remember_revocations(did, &account.revoked)
                 .await?;
         }
         Ok(account)
+    }
+
+    /// Whether this device has pinned `did`'s root key, that is, whether
+    /// the user confirmed its fingerprint.
+    pub async fn is_confirmed(&self, did: &str) -> Result<bool> {
+        Ok(self.trust.pinned_root(did).await?.is_some())
+    }
+
+    /// The trust anchor an account publishes now, for the user to compare
+    /// out of band. Verifies the records but pins nothing.
+    pub async fn published_anchor(&self, did: &str) -> Result<TrustAnchor> {
+        let account = self.verified_account(did).await?;
+        Ok(TrustAnchor::for_root(did, account.root.as_slice()))
+    }
+
+    /// Pins an account once the user has confirmed its fingerprint. Fails,
+    /// and pins nothing, if the published root does not match `anchor`.
+    pub async fn confirm_account(&self, anchor: &TrustAnchor) -> Result<VerifiedAccount> {
+        let account = self.verified_account(&anchor.did).await?;
+        if TrustAnchor::for_root(&anchor.did, account.root.as_slice()) != *anchor {
+            return Err(Error::NotAuthorized(format!(
+                "the root key {} publishes does not match the confirmed fingerprint",
+                anchor.did
+            )));
+        }
+        if !self.is_confirmed(&anchor.did).await? {
+            self.trust.pin_root(&anchor.did, &account.root).await?;
+            self.trust
+                .remember_revocations(&anchor.did, &account.revoked)
+                .await?;
+        }
+        Ok(account)
+    }
+
+    /// Verifies an account that keys will be wrapped to: it must be this
+    /// account or one the user confirmed.
+    async fn confirmed_account(&self, did: &str) -> Result<VerifiedAccount> {
+        if did != self.me.did && !self.is_confirmed(did).await? {
+            return Err(Error::NotAuthorized(format!(
+                "{did} has not been confirmed; check its fingerprint first"
+            )));
+        }
+        self.verified_account(did).await
     }
 
     /// This account's root record and this device's certificate.
@@ -464,6 +507,13 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     /// Syncs and verifies a vault, persisting high-water marks. Falls back to
     /// the cached snapshot when the network is unreachable.
     pub async fn open_vault(&self, vault: &VaultRef) -> Result<VaultView> {
+        let authority = vault.authority();
+        if authority != self.me.did && !self.is_confirmed(authority).await? {
+            return Err(Error::NotAuthorized(format!(
+                "the authority of {vault}, {authority}, has not been confirmed; \
+                 join it with their fingerprint first"
+            )));
+        }
         let mut warnings = Vec::new();
         let snapshot = match self.net.snapshot(vault).await {
             Ok(s) => {
@@ -503,6 +553,33 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Ok(view)
     }
 
+    /// Joins a vault shared with this account. Unless its authority is
+    /// already confirmed, `trust` must name the authority and the root key
+    /// fingerprint the user checked out of band; the authority is pinned only
+    /// if it matches.
+    pub async fn join_vault(
+        &self,
+        vault: &VaultRef,
+        trust: Option<&TrustAnchor>,
+    ) -> Result<VaultView> {
+        let authority = vault.authority();
+        if authority != self.me.did && !self.is_confirmed(authority).await? {
+            let anchor = trust.ok_or_else(|| {
+                Error::NotAuthorized(format!(
+                    "{authority} has not been confirmed; pass their fingerprint to join"
+                ))
+            })?;
+            if anchor.did != authority {
+                return Err(Error::NotAuthorized(format!(
+                    "the fingerprint is for {}, but {vault} belongs to {authority}",
+                    anchor.did
+                )));
+            }
+            self.confirm_account(anchor).await?;
+        }
+        self.open_vault(vault).await
+    }
+
     /// Wraps the current key to certified devices that lack an envelope:
     /// this account's own devices always, and every member's devices if this
     /// account is an owner. Members are taken from the verified log, never
@@ -522,6 +599,12 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let mut warnings = Vec::new();
         for did in members.keys() {
             if !(*did == self.me.did || owner) {
+                continue;
+            }
+            if *did != self.me.did && !matches!(self.is_confirmed(did).await, Ok(true)) {
+                warnings.push(format!(
+                    "not wrapping the key to {did}: their fingerprint has not been confirmed"
+                ));
                 continue;
             }
             if !accounts.contains_key(did) {
@@ -565,7 +648,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let (device_id, kem) = if let Some(d) = device {
             (Some(&d.id), &d.kem)
         } else {
-            account_key = self.verified_account(did).await?.account_key;
+            account_key = self.confirmed_account(did).await?.account_key;
             (None, &account_key)
         };
         let env = vault::wrap_key(
@@ -594,7 +677,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         members: &[String],
     ) -> Result<()> {
         for did in members {
-            let account = self.verified_account(did).await?;
+            let account = self.confirmed_account(did).await?;
             for device in account.devices.values() {
                 self.put_envelope(vault, epoch, key, did, Some(&device.public))
                     .await?;
@@ -1009,7 +1092,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 "the authority cannot change its own grant".into(),
             ));
         }
-        self.verified_account(did).await?;
+        self.confirmed_account(did).await?;
         let mut members = view.log.members();
         let previous = members.insert(did.into(), role);
         let mut expiries = view.log.expiries();
@@ -1095,6 +1178,11 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         removed: Vec<String>,
         compromised: bool,
     ) -> Result<u64> {
+        // Check every recipient before writing anything, so an unconfirmed
+        // member stops the rotation instead of leaving it half done.
+        for did in members.keys().filter(|d| !removed.contains(d)) {
+            self.confirmed_account(did).await?;
+        }
         let mut machine = Rotation::plan(
             view.vault.clone(),
             view.epoch(),

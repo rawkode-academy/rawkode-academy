@@ -8,7 +8,8 @@ use dern_core::ports::{Clock as _, SpacePolicy, SystemClock};
 use dern_core::vault::VaultRef;
 
 use crate::context::{
-    Ctx, DernEngine, confirm_account, parse_duration, resolve_account, resolve_vault,
+    Ctx, DernEngine, authority_anchor, confirm_account, parse_duration, print_join,
+    resolve_account, resolve_vault,
 };
 
 /// Vault subcommands.
@@ -24,10 +25,15 @@ pub enum VaultCommand {
     },
     /// List vaults this device can open.
     List,
-    /// Open a vault someone shared with you, by its reference.
+    /// Open a vault someone shared with you, by its reference. The first
+    /// time, its owner's fingerprint must be confirmed.
     Join {
         /// `at:space/...` reference from the owner.
         vault: String,
+        /// The owner's `<did>#<fingerprint>` from `dern anchor`, checked out
+        /// of band. Without it, the fingerprint is shown and you are asked.
+        #[arg(long)]
+        trust: Option<String>,
     },
     /// Show a vault's members.
     Members {
@@ -97,8 +103,10 @@ pub async fn run(ctx: &Ctx, cmd: VaultCommand) -> Result<i32> {
                 }
             }
         }
-        VaultCommand::Join { vault } => {
-            let view = engine.open_vault(&VaultRef::parse(&vault)?).await?;
+        VaultCommand::Join { vault, trust } => {
+            let vault = VaultRef::parse(&vault)?;
+            let anchor = authority_anchor(&engine, &vault, trust.as_deref()).await?;
+            let view = engine.join_vault(&vault, anchor.as_ref()).await?;
             println!("Joined {:?} ({} item(s)).", view.name, view.items().len());
         }
         VaultCommand::Members { vault } => {
@@ -115,7 +123,13 @@ pub async fn run(ctx: &Ctx, cmd: VaultCommand) -> Result<i32> {
                         format!("  (for {}s more)", at - now)
                     }
                 });
-                println!("{did}  {}{until}", role.as_str());
+                let unconfirmed =
+                    if engine.is_confirmed(&did).await? || did == engine.identity().did {
+                        ""
+                    } else {
+                        "  (fingerprint not confirmed)"
+                    };
+                println!("{did}  {}{until}{unconfirmed}", role.as_str());
             }
         }
         VaultCommand::Share {
@@ -135,7 +149,7 @@ pub async fn run(ctx: &Ctx, cmd: VaultCommand) -> Result<i32> {
             engine
                 .share(&vault, &did, Role::parse(&role)?, expires)
                 .await?;
-            println!("Shared with {did}. Send them this reference to join:\n  {vault}");
+            print_join(&engine, &format!("Shared with {did}."), &vault).await?;
             if expires.is_some() {
                 println!("Access ends at the first `dern vault sweep` after it expires.");
             }

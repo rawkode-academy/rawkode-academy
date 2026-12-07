@@ -130,7 +130,11 @@ echo "DERN_* variables are not passed on"
 step "bob: init on another PDS; alice confirms his fingerprint and shares"
 init_as bob-laptop bob "$WORK/bob-init.txt" --device-name laptop --dir "$WORK/bob-config" >/dev/null
 echo y | as alice-laptop alice vault share api-prod "$(acct bob did)" --role writer
-as bob-laptop bob vault join "$TEAM"
+ALICE_ANCHOR=$(as alice-laptop alice anchor)
+if as bob-laptop bob vault join "$TEAM" </dev/null 2>/dev/null; then
+  fail "bob joined without confirming alice's fingerprint"
+fi
+as bob-laptop bob vault join "$TEAM" --trust "$ALICE_ANCHOR"
 as bob-laptop bob item get "$TEAM" stripe --field value
 as bob-laptop bob item set "$TEAM" sentry -f value=dsn-from-bob
 as alice-laptop alice item list api-prod
@@ -139,7 +143,7 @@ step "alice: share one item with carol for 15 seconds"
 init_as carol-laptop carol "$WORK/carol-init.txt" --device-name laptop --dir "$WORK/carol-config" \
   --core-types none >/dev/null
 SHARED=$(as alice-laptop alice item share Personal github "$(acct carol did)" --ttl 15s --yes | tail -1 | tr -d ' ')
-as carol-laptop carol vault join "$SHARED"
+as carol-laptop carol vault join "$SHARED" --trust "$ALICE_ANCHOR"
 as carol-laptop carol item get "$SHARED" github --field password
 as alice-laptop alice item list Personal
 as alice-laptop alice item get Personal github --field password

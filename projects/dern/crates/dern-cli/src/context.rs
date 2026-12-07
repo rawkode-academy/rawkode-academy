@@ -202,24 +202,58 @@ pub async fn resolve_account(engine: &DernEngine, arg: &str) -> Result<String> {
 }
 
 /// Shows who an account is and, the first time, asks the user to confirm
-/// its fingerprint out of band. Later the pinned key is enforced.
+/// its fingerprint out of band. The root key is pinned only after a yes;
+/// later the pinned key is enforced.
 pub async fn confirm_account(engine: &DernEngine, did: &str, yes: bool) -> Result<()> {
-    let first_time = dern_core::ports::TrustStore::pinned_root(engine.trust(), did)
-        .await?
-        .is_none();
-    let account = engine.verified_account(did).await?;
-    let anchor = TrustAnchor::for_root(did, account.root.as_slice());
-    if !first_time {
+    if engine.is_confirmed(did).await? {
+        engine.verified_account(did).await?;
         return Ok(());
     }
+    let anchor = engine.published_anchor(did).await?;
     eprintln!("First time sharing with {did}.");
     eprintln!("Fingerprint: {}", anchor.fingerprint);
     eprintln!("Ask them to run `dern anchor` and check it matches.");
-    if yes || confirm("Does it match?")? {
-        Ok(())
-    } else {
-        bail!("not confirmed")
+    if !(yes || confirm("Does it match?")?) {
+        bail!("not confirmed; nothing was pinned");
     }
+    engine.confirm_account(&anchor).await?;
+    Ok(())
+}
+
+/// Confirms a vault's authority before joining: by the `--trust` anchor if
+/// given, or else by showing its fingerprint and asking. Returns the anchor
+/// to join with, or `None` if the authority is already confirmed.
+pub async fn authority_anchor(
+    engine: &DernEngine,
+    vault: &VaultRef,
+    trust: Option<&str>,
+) -> Result<Option<TrustAnchor>> {
+    let authority = vault.authority();
+    if let Some(trust) = trust {
+        return Ok(Some(TrustAnchor::parse(trust)?));
+    }
+    if authority == engine.identity().did || engine.is_confirmed(authority).await? {
+        return Ok(None);
+    }
+    let anchor = engine.published_anchor(authority).await?;
+    eprintln!("This vault belongs to {authority}.");
+    eprintln!("Fingerprint: {}", anchor.fingerprint);
+    eprintln!("Ask them to run `dern anchor` and check it matches.");
+    if !confirm("Does it match?")? {
+        bail!("not confirmed; nothing was pinned");
+    }
+    Ok(Some(anchor))
+}
+
+/// Tells the sharer how the recipient joins: with this account's anchor,
+/// then the reference on the last line, for scripts.
+pub async fn print_join(engine: &DernEngine, shared: &str, vault: &VaultRef) -> Result<()> {
+    println!(
+        "{shared} They join with `--trust {}`.",
+        engine.trust_anchor().await?
+    );
+    println!("Send them this reference to join:\n  {vault}");
+    Ok(())
 }
 
 /// Asks a yes/no question on the terminal.
