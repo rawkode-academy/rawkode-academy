@@ -11,7 +11,7 @@
 		"deploy": "wrangler deploy"
 	},
 	"dependencies": {
-		"@alteran-social/astro": "0.10.3",
+		"@alteran-social/astro": "0.10.4",
 		"@astrojs/cloudflare": "13.6.0",
 		"@fontsource-variable/archivo": "5.3.0",
 		"@pandacss/dev": "1.11.1",
