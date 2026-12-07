@@ -10,7 +10,7 @@ use tartan_config::deployment::{IdentityRef, Readers};
 
 use crate::Extensions;
 use crate::clock::Clock;
-use crate::git_objects::SearchResult;
+use crate::git_objects::{Conflicts, JjCommit, SearchResult};
 
 /// The service that hosts Git repositories: storage, the wire protocol and ref events.
 #[async_trait]
@@ -80,16 +80,23 @@ pub trait GitHost: Send + Sync {
         anyhow::bail!("this Git host has no browsing API")
     }
 
-    /// The Jujutsu change id of each of `commits` in `owner/name` that records one, keyed by
-    /// commit id. A host that cannot read commits finds none.
-    async fn change_ids(
+    /// What Jujutsu recorded in each of `commits` in `owner/name` (change id, conflict), keyed
+    /// by commit id; commits Jujutsu did not write are left out. A host that cannot read
+    /// commits finds none.
+    async fn jj_commits(
         &self,
         owner: &str,
         name: &str,
         commits: &[String],
-    ) -> Result<HashMap<String, String>> {
+    ) -> Result<HashMap<String, JjCommit>> {
         let _ = (owner, name, commits);
         Ok(HashMap::new())
+    }
+
+    /// The unresolved conflict Jujutsu recorded in `commit` of `owner/name`, path by path.
+    async fn conflicts(&self, owner: &str, name: &str, commit: &str) -> Result<Conflicts> {
+        let _ = (owner, name, commit);
+        anyhow::bail!("this Git host cannot read commits")
     }
 
     /// The paths of `commit` in `owner/name` containing `query`, and the lines of its text
@@ -253,14 +260,20 @@ pub async fn git_host_browse(
         .await
 }
 
-/// The Jujutsu change ids of `commits` in the Git host location `owner/name` (see
-/// [`GitHost::change_ids`]).
-pub async fn git_host_change_ids(
+/// What Jujutsu recorded in `commits` in the Git host location `owner/name` (see
+/// [`GitHost::jj_commits`]).
+pub async fn git_host_jj_commits(
     owner: &str,
     name: &str,
     commits: &[String],
-) -> Result<HashMap<String, String>> {
-    services()?.git_host.change_ids(owner, name, commits).await
+) -> Result<HashMap<String, JjCommit>> {
+    services()?.git_host.jj_commits(owner, name, commits).await
+}
+
+/// The unresolved conflict of `commit` in the Git host location `owner/name` (see
+/// [`GitHost::conflicts`]).
+pub async fn git_host_conflicts(owner: &str, name: &str, commit: &str) -> Result<Conflicts> {
+    services()?.git_host.conflicts(owner, name, commit).await
 }
 
 /// The installed services.

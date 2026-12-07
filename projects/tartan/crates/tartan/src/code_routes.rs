@@ -14,8 +14,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use tartan_forge::{
-    BrowseReply, ChangeRevisions, NodeInfo, ObjectNotServed, git_host_browse, git_host_change_ids,
-    git_host_search, is_change_id, repo_handle,
+    BrowseReply, ChangeRevisions, NodeInfo, ObjectNotServed, git_host_browse, git_host_conflicts,
+    git_host_jj_commits, git_host_search, is_change_id, repo_handle,
 };
 
 use crate::ApiError;
@@ -42,6 +42,8 @@ pub(crate) fn allowed(rest: &str) -> bool {
         "revisions" => matches!(tail.as_slice(), [change] if is_change_id(change)),
         // Answered by the forge from its object cache: a commit's paths and text, searched.
         "search" => matches!(tail.as_slice(), [sha] if is_full_sha(sha)),
+        // Answered by the forge from its object cache: the conflict Jujutsu recorded.
+        "conflicts" => matches!(tail.as_slice(), [sha] if is_full_sha(sha)),
         _ => false,
     }
 }
@@ -153,6 +155,15 @@ pub(crate) async fn browse_node(
         return Ok(Json(json!({ "change_id": change, "revisions": revisions })).into_response());
     }
     let (owner, name) = location(node)?;
+    if let Some(sha) = rest.strip_prefix("conflicts/") {
+        let found = git_host_conflicts(&owner, &name, sha)
+            .await
+            .map_err(|error| match error.downcast_ref::<ObjectNotServed>() {
+                Some(_) => ApiError::NotFound(format!("commit {sha}")),
+                None => ApiError::Unavailable(error),
+            })?;
+        return Ok(Json(found).into_response());
+    }
     if let Some(sha) = rest.strip_prefix("search/") {
         let q = search_query(query)?;
         let found = git_host_search(&owner, &name, sha, &q)
@@ -178,7 +189,7 @@ pub(crate) async fn browse_node(
     .map_err(ApiError::Unavailable)?;
     let first = rest.split('/').next().unwrap_or_default();
     if reply.status == 200 && matches!(first, "commits" | "commit") {
-        return with_change_ids(&owner, &name, first, reply).await;
+        return with_jj(&owner, &name, first, reply).await;
     }
     Ok(respond(reply, None))
 }
@@ -213,7 +224,9 @@ fn commits_of<'a>(kind: &str, body: &'a mut Value) -> Vec<&'a mut Value> {
     }
 }
 
-async fn with_change_ids(
+/// Adds what Jujutsu recorded to each commit: `change_id` (null for a plain Git commit) and
+/// `conflicted`.
+async fn with_jj(
     owner: &str,
     name: &str,
     kind: &str,
@@ -229,23 +242,28 @@ async fn with_change_ids(
         .collect();
     // Change ids are an addition: a failure to read them leaves the commits as the host
     // listed them.
-    let ids = match git_host_change_ids(owner, name, &shas).await {
-        Ok(ids) => ids,
+    let found = match git_host_jj_commits(owner, name, &shas).await {
+        Ok(found) => found,
         Err(error) => {
             tracing::warn!(%owner, %name, error = %format!("{error:#}"), "could not read change ids");
             Default::default()
         }
     };
     for commit in commits_of(kind, &mut body) {
-        let id = commit
+        let info = commit
             .get("sha")
             .and_then(Value::as_str)
-            .and_then(|sha| ids.get(sha))
-            .cloned();
+            .and_then(|sha| found.get(sha))
+            .cloned()
+            .unwrap_or_default();
         if let Some(object) = commit.as_object_mut() {
             object.insert(
                 "change_id".to_owned(),
-                id.map_or(Value::Null, Value::String),
+                info.change_id.map_or(Value::Null, Value::String),
+            );
+            object.insert(
+                "conflicted".to_owned(),
+                Value::Bool(info.conflict_sides > 0),
             );
         }
     }
@@ -301,6 +319,7 @@ mod tests {
             "commit/abc123",
             "revisions/zzzzyyyyxxxxwwwwvvvvuuuuttttssss",
             "search/0123456789abcdef0123456789abcdef01234567",
+            "conflicts/0123456789abcdef0123456789abcdef01234567",
         ] {
             assert!(allowed(rest), "{rest}");
         }
@@ -322,6 +341,8 @@ mod tests {
             "revisions/zzzzyyyyxxxxwwwwvvvvuuuuttttssss/x",
             "search",
             "search/main",
+            "conflicts/main",
+            "conflicts/abc123",
             "search/0123456789ABCDEF0123456789abcdef01234567",
         ] {
             assert!(!allowed(rest), "{rest}");

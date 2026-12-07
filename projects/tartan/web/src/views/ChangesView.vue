@@ -8,6 +8,7 @@ import { computed, ref, watch } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 import { css } from "styled-system/css";
 import { button, card } from "styled-system/recipes";
+import RefLabels from "../components/code/RefLabels.vue";
 import RefPicker from "../components/code/RefPicker.vue";
 import EmptyState from "../components/ui/EmptyState.vue";
 import Icon from "../components/ui/Icon.vue";
@@ -16,6 +17,7 @@ import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import Skeleton from "../components/ui/Skeleton.vue";
 import { client } from "../lib/client.ts";
 import { byDay, shortChange, type Commit } from "../lib/code.ts";
+import { useRefLabels } from "../lib/ref-labels.ts";
 import { useRepo } from "../lib/repo-context.ts";
 import { useResource } from "../lib/resource.ts";
 import { absoluteTime, relativeTime } from "../lib/time.ts";
@@ -26,6 +28,7 @@ const PAGE = 35;
 const { org, repo } = useRepo();
 const route = useRoute();
 const router = useRouter();
+const labelsAt = useRefLabels(org, repo);
 
 const path = computed(() => (typeof route.query.path === "string" ? route.query.path : ""));
 const head = useResource((signal) => client.code.refs(org.value, repo.value, signal), [org, repo]);
@@ -101,6 +104,8 @@ const styles = {
 	text: css({ minW: 0, display: "grid", gap: "0.5" }),
 	subject: css({ fontWeight: "medium", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", _hover: { textDecoration: "underline" } }),
 	meta: css({ fontSize: "sm", color: "fg.muted" }),
+	line: css({ display: "flex", alignItems: "center", gap: "2", minW: 0 }),
+	conflicted: css({ display: "inline-flex", alignItems: "center", gap: "1", flexShrink: 0, fontSize: "xs", fontWeight: "medium", color: "danger.fg" }),
 	actions: css({ display: "flex", alignItems: "center", gap: "1" }),
 	more: css({ display: "flex", justifyContent: "center", mt: "4" }),
 };
@@ -127,7 +132,13 @@ const styles = {
 						<span v-if="commit.change_id" :class="styles.change" :title="`Change ${commit.change_id}`">{{ shortChange(commit.change_id) }}</span>
 						<span v-else :class="styles.noChange" title="A Git commit with no change id">–</span>
 						<div :class="styles.text">
-							<RouterLink :to="commitLink(commit.sha)" :class="styles.subject">{{ commit.subject || "(no description)" }}</RouterLink>
+							<span :class="styles.line">
+								<RouterLink :to="commitLink(commit.sha)" :class="styles.subject">{{ commit.subject || "(no description)" }}</RouterLink>
+								<RefLabels :labels="labelsAt(commit.sha)" :org="org" :repo="repo" />
+								<span v-if="commit.conflicted" :class="styles.conflicted" data-testid="conflicted" title="Jujutsu recorded an unresolved conflict in this change">
+									<Icon name="alert" :size="12" /> conflict
+								</span>
+							</span>
 							<span :class="styles.meta" :title="absoluteTime(Date.parse(commit.commit_date))">
 								{{ commit.author }} · {{ relativeTime(Date.parse(commit.commit_date)) }}
 							</span>

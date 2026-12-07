@@ -3,6 +3,9 @@ import { describe, expect, it } from "vitest";
 import {
 	ancestorDirs,
 	byFile,
+	conflictSides,
+	isConflictBookkeeping,
+	labelsBySha,
 	highlight,
 	smartCase,
 	annotationsFor,
@@ -160,4 +163,40 @@ it("smartCase and byFile", () => {
 		["a", 2],
 		["b", 1],
 	]);
+});
+
+it("conflictSides diffs each side against the base it started from", () => {
+	const term = (text: string | null) => (text === null ? null : { oid: text, mode: "100644", text });
+	const sides = conflictSides({ path: "a.txt", sides: [term("one\n"), term("base\n"), null], bases: [term("base\n"), term("base\n")] });
+	expect(sides.map((s) => [s.side, s.patch.includes("+one"), s.patch === "", s.deleted])).toEqual([
+		[1, true, false, false],
+		[2, false, true, false],
+		[3, false, false, true],
+	]);
+	const binary = conflictSides({ path: "b.bin", sides: [{ oid: "x", mode: "100644", text: null }, term("y")], bases: [term("z")] });
+	expect(binary[0]!.readable).toBe(false);
+});
+
+it("labelsBySha puts branches before tags, each sorted", () => {
+	const labels = labelsBySha(
+		[
+			{ name: "zeta", sha: "a" },
+			{ name: "alpha", sha: "a" },
+		],
+		[{ name: "v1", sha: "a" }, { name: "v0", sha: "b" }],
+	);
+	expect(labels.get("a")).toEqual([
+		{ name: "alpha", kind: "branch" },
+		{ name: "zeta", kind: "branch" },
+		{ name: "v1", kind: "tag" },
+	]);
+	expect(labels.get("b")).toEqual([{ name: "v0", kind: "tag" }]);
+});
+
+it("isConflictBookkeeping names only Jujutsu's conflict directories and note", () => {
+	expect(isConflictBookkeeping(".jjconflict-base-0/README.md")).toBe(true);
+	expect(isConflictBookkeeping(".jjconflict-side-12/a/b.rs")).toBe(true);
+	expect(isConflictBookkeeping("JJ-CONFLICT-README")).toBe(true);
+	expect(isConflictBookkeeping("src/.jjconflict-side-0/x")).toBe(false);
+	expect(isConflictBookkeeping(".jjconflict-other/x")).toBe(false);
 });

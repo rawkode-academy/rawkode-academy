@@ -47,7 +47,47 @@ export interface Commit {
 	body: string;
 	trailers: { key: string; value: string }[];
 	change_id?: string | null;
+	/** Whether Jujutsu recorded an unresolved conflict in it. */
+	conflicted?: boolean;
 }
+
+/** One side or base of a conflicted file; `null` where that term has no file. */
+export interface ConflictTerm {
+	oid: string;
+	mode: string;
+	/** Its text; null when it is binary or too large to show. */
+	text: string | null;
+}
+
+/** A file Jujutsu left conflicted: its sides, and the base between each pair of them. */
+export interface ConflictPath {
+	path: string;
+	sides: (ConflictTerm | null)[];
+	bases: (ConflictTerm | null)[];
+}
+
+/** `GET …/code/conflicts/<sha>`: a commit's unresolved conflict, file by file. */
+export interface Conflicts {
+	sha: string;
+	/** How many sides; 0 when the commit has no conflict. */
+	sides: number;
+	paths: ConflictPath[];
+	truncated: boolean;
+}
+
+/**
+ * What each side of a conflicted file did, as Jujutsu shows it: side `i` against the base it
+ * started from (the first side against the first base, every later side against the base
+ * before it). `patch` is empty when the side made no change; `readable` is false when a term
+ * is binary or too large.
+ */
+export const conflictSides = (conflict: ConflictPath): { side: number; patch: string; readable: boolean; deleted: boolean }[] =>
+	conflict.sides.map((side, i) => {
+		const base = conflict.bases[i === 0 ? 0 : i - 1] ?? null;
+		const readable = (side === null || side.text !== null) && (base === null || base.text !== null);
+		const patch = readable ? filePatch(conflict.path, base?.text ?? undefined, side?.text ?? undefined) : "";
+		return { side: i + 1, patch, readable, deleted: side === null };
+	});
 
 export interface TreeEntry {
 	name: string;
@@ -164,6 +204,27 @@ export const byFile = (matches: readonly SearchMatch[]): { path: string; matches
 	return groups;
 };
 
+/** A branch (a Jujutsu bookmark) or tag at a commit. */
+export interface RefLabel {
+	name: string;
+	kind: "branch" | "tag";
+}
+
+/** The branches and tags at each commit, branches first, each list sorted by name. */
+export const labelsBySha = (branches: readonly RefHead[], tags: readonly RefHead[]): Map<string, RefLabel[]> => {
+	const out = new Map<string, RefLabel[]>();
+	const add = (heads: readonly RefHead[], kind: RefLabel["kind"]) => {
+		for (const head of [...heads].sort((a, b) => (a.name < b.name ? -1 : 1))) {
+			const list = out.get(head.sha) ?? [];
+			list.push({ name: head.name, kind });
+			out.set(head.sha, list);
+		}
+	};
+	add(branches, "branch");
+	add(tags, "tag");
+	return out;
+};
+
 /** Encodes a slash-separated path segment by segment. */
 export const encodePath = (path: string): string =>
 	path.split("/").filter((s) => s.length > 0).map(encodeURIComponent).join("/");
@@ -270,6 +331,14 @@ export const ancestorDirs = (paths: readonly string[]): string[] => {
 };
 
 /** Totals of a commit's numstat; binary files count as changed but add no lines. */
+/**
+ * Whether `path` is Jujutsu's bookkeeping in the Git tree of a conflicted commit: the
+ * `.jjconflict-*` directories that keep the conflict's trees reachable, and the note beside
+ * them. A Git diff of such a commit shows its first side plus these.
+ */
+export const isConflictBookkeeping = (path: string): boolean =>
+	/^\.jjconflict-(base|side)-\d+(\/|$)/.test(path) || path === "JJ-CONFLICT-README";
+
 export const totals = (stats: CommitDetail["stats"]) => ({
 	files: stats.length,
 	additions: stats.reduce((sum, s) => sum + Math.max(0, s.additions), 0),

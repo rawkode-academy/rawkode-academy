@@ -464,3 +464,144 @@ fn searches_a_commits_paths_and_text_files() {
     assert_eq!(capped.matches.len(), 1);
     assert!(capped.truncated);
 }
+
+#[test]
+fn a_conflicts_paths_are_those_its_terms_leave_unresolved() {
+    fn at(path: &str) -> Option<&str> {
+        Some(path)
+    }
+    // side, base, side
+    assert!(unresolved_terms(&[at("one"), at("base"), at("two")]));
+    assert!(
+        !unresolved_terms(&[at("one"), at("base"), at("base")]),
+        "only one side changed"
+    );
+    assert!(
+        !unresolved_terms(&[at("same"), at("base"), at("same")]),
+        "both made the same change"
+    );
+    assert!(
+        !unresolved_terms(&[at("new"), None, None]),
+        "added on one side only"
+    );
+    assert!(
+        unresolved_terms(&[at("one"), None, at("two")]),
+        "added differently on both"
+    );
+    // Four-way: every base cancels but two different sides remain.
+    assert!(unresolved_terms(&[
+        at("a"),
+        at("b"),
+        at("b"),
+        at("c"),
+        at("d")
+    ]));
+    assert!(!unresolved_terms(&[
+        at("a"),
+        at("b"),
+        at("b"),
+        at("c"),
+        at("c")
+    ]));
+}
+
+fn unresolved_terms(terms: &[Option<&str>]) -> bool {
+    jj::unresolved(terms)
+}
+
+#[test]
+fn reads_the_conflict_jujutsu_recorded_in_a_commit() {
+    let source = Source::new();
+    let work = source.path.join("conflict");
+    std::fs::create_dir_all(&work).expect("mkdir");
+    git(&work, &["init", "-q", "-b", "main"]);
+    let tree = |files: &[(&str, &str)]| {
+        for entry in std::fs::read_dir(&work).expect("list") {
+            let entry = entry.expect("entry");
+            if entry.file_name() != ".git" {
+                std::fs::remove_file(entry.path()).expect("remove");
+            }
+        }
+        for (name, text) in files {
+            std::fs::write(work.join(name), text).expect("write");
+        }
+        git(&work, &["add", "-A"]);
+        git(&work, &["write-tree"])
+    };
+    let base = tree(&[("a.txt", "base\n"), ("same.txt", "same\n")]);
+    let one = tree(&[
+        ("a.txt", "one\n"),
+        ("same.txt", "same\n"),
+        ("new.txt", "new\n"),
+    ]);
+    let two = tree(&[("a.txt", "two\n"), ("same.txt", "same\n")]);
+    let listing = format!(
+        "040000 tree {one}\t.jjconflict-side-0\n040000 tree {base}\t.jjconflict-base-0\n040000 tree {two}\t.jjconflict-side-1\n"
+    );
+    std::fs::write(source.path.join("listing"), listing).expect("write");
+    // `git mktree` reads its listing from stdin.
+    let visible = Command::new("git")
+        .current_dir(&work)
+        .args(["mktree"])
+        .stdin(std::fs::File::open(source.path.join("listing")).expect("open"))
+        .output()
+        .expect("mktree");
+    let visible = String::from_utf8(visible.stdout)
+        .expect("utf-8")
+        .trim()
+        .to_owned();
+    let raw = format!(
+        "tree {visible}\nauthor A <a@example.com> 1700000000 +0000\ncommitter A <a@example.com> 1700000000 +0000\njj:trees {one} {base} {two}\nchange-id zyxwvutsrqponmlkzyxwvutsrqponmlk\n\nconflicted\n"
+    );
+    std::fs::write(source.path.join("commit"), raw).expect("write");
+    let commit = git(
+        &work,
+        &[
+            "hash-object",
+            "-t",
+            "commit",
+            "-w",
+            "--literally",
+            source.path.join("commit").to_str().expect("utf-8"),
+        ],
+    );
+    git(&work, &["update-ref", "refs/heads/main", &commit]);
+    git(
+        &work,
+        &["push", "-q", &source.url(), "main:refs/keep/conflict"],
+    );
+    let (_dir, cache) = cache();
+
+    let info = cache
+        .jj_commits(
+            "acme/api",
+            &source.url(),
+            None,
+            std::slice::from_ref(&commit),
+        )
+        .expect("read");
+    assert_eq!(
+        info.get(&commit),
+        Some(&JjCommit {
+            change_id: Some("zyxwvutsrqponmlkzyxwvutsrqponmlk".to_owned()),
+            conflict_sides: 2,
+        })
+    );
+
+    let conflicts = cache
+        .conflicts("acme/api", &source.url(), None, &commit)
+        .expect("conflicts");
+    assert_eq!(conflicts.sides, 2);
+    let paths: Vec<&str> = conflicts.paths.iter().map(|p| p.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        ["a.txt"],
+        "same.txt agrees and new.txt is one side's"
+    );
+    let a = &conflicts.paths[0];
+    let text = |term: &Option<ConflictTerm>| term.as_ref().and_then(|t| t.text.clone());
+    assert_eq!(text(&a.sides[0]).as_deref(), Some("one\n"));
+    assert_eq!(text(&a.sides[1]).as_deref(), Some("two\n"));
+    assert_eq!(text(&a.bases[0]).as_deref(), Some("base\n"));
+    assert_eq!(a.sides[0].as_ref().map(|t| t.mode.as_str()), Some("100644"));
+}

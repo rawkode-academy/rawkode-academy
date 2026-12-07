@@ -41,7 +41,8 @@ export type IconName =
 	| "folder"
 	| "history"
 	| "branch"
-	| "change";
+	| "change"
+	| "tag";
 
 const props = defineProps<{ name: IconName; size?: number; label?: string }>();
 
@@ -105,6 +106,7 @@ const paths: Record<IconName, string[]> = {
 	history: ["M3.5 12a8.5 8.5 0 1 0 2.5-6", "M3 4v4h4", "M12 8v4.5l3 2"],
 	branch: ["M7 4v12", "M7 16a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z", "M17 4a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z", "M17 9c0 5-10 4-10 7"],
 	change: ["M12 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6z", "M12 15a3 3 0 1 0 0 6 3 3 0 0 0 0-6z", "M12 9v6"],
+	tag: ["M3 12V4a1 1 0 0 1 1-1h8l9 9-9 9z", "M8 7.5a.5.5 0 1 0 0 1 .5.5 0 0 0 0-1z"],
 };
 
 const filled = (name: IconName) => name === "grip";

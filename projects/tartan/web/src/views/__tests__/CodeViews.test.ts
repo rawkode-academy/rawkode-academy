@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 import { setAccount } from "../../lib/account.ts";
 import { sampleOwner } from "../../lib/sandbox.ts";
-import { SAMPLE_COMMITS, SAMPLE_EARLIER_REVISION } from "../../lib/sandbox/code.ts";
+import { SAMPLE_COMMITS, SAMPLE_CONFLICTED, SAMPLE_EARLIER_REVISION } from "../../lib/sandbox/code.ts";
 import { gateway, mountAt, settleUntil } from "../../test-utils.ts";
 
 const [tip, middle] = SAMPLE_COMMITS;
@@ -190,4 +190,51 @@ test("Activity lists the repository's events newest first, a page at a time", as
 	expect(rows.at(-1)!.text()).toContain("Repository created");
 	expect(calls).toContain("GET /-/api/tree/acme/api/-/activity");
 	expect(wrapper.find("nav[aria-label=Repository] [aria-current=page]").text()).toContain("Activity");
+});
+
+test("a change with a Jujutsu conflict shows what each side did to the base", async () => {
+	const { calls } = gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt(`/acme/api/-/change/${SAMPLE_CONFLICTED.sha}`);
+	await settleUntil(() => wrapper.findAll("[data-testid=conflict-file]").length === 1);
+	expect(wrapper.find("[data-testid=conflicted]").text()).toContain("Conflicted");
+	expect(calls).toContain(`GET /-/api/tree/acme/api/-/code/conflicts/${SAMPLE_CONFLICTED.sha}`);
+	const file = wrapper.find("[data-testid=conflict-file]");
+	expect(file.attributes("aria-label")).toBe("README.md");
+	expect(file.findAll("[data-testid=conflict-side]").map((s) => s.text())).toEqual(["Side 1", "Side 2"]);
+	expect(wrapper.text()).toContain("1 file has an unresolved 2-sided conflict");
+});
+
+test("a change without a conflict never asks for one", async () => {
+	const { calls } = gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt(`/acme/api/-/change/${middle!.sha}`);
+	await settleUntil(() => wrapper.findAll("[data-testid=diff-file]").length === 2);
+	expect(wrapper.find("[data-testid=conflicted]").exists()).toBe(false);
+	expect(calls.some((c) => c.includes("/code/conflicts/"))).toBe(false);
+});
+
+test("changes carry their bookmarks and tags", async () => {
+	gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt("/acme/api/-/changes");
+	await settleUntil(() => wrapper.findAll("[data-testid=ref-label]").length >= 3);
+	const rows = wrapper.findAll("[data-testid=change-row]");
+	const labels = (i: number) => rows[i]!.findAll("[data-testid=ref-label]").map((l) => l.text());
+	expect(labels(0)).toEqual(["main"]);
+	expect(labels(1)).toEqual(["feature/routes"]);
+	expect(labels(2)).toEqual(["v0.1.0"]);
+	expect(rows[0]!.find("[data-testid=ref-label]").attributes("href")).toBe("/acme/api/-/changes?ref=main");
+});
+
+test("a conflicted change's diff leaves out Jujutsu's bookkeeping", async () => {
+	gateway();
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt(`/acme/api/-/change/${SAMPLE_CONFLICTED.sha}`);
+	await settleUntil(() => wrapper.findAll("[data-testid=conflict-file]").length === 1);
+	// The only diffs are the conflict's own, one per side.
+	const diffs = wrapper.findAll("[data-testid=diff-file]").map((f) => f.attributes("aria-label"));
+	expect(diffs).toEqual(["README.md", "README.md"]);
+	expect(wrapper.text()).not.toContain(".jjconflict");
+	expect(wrapper.text()).toContain("Side 1: 0 files changed");
 });

@@ -351,16 +351,16 @@ impl GitCache {
         Ok(result)
     }
 
-    /// The Jujutsu change id of each of `commits` in the repository at `url` that records one
-    /// (its `change-id` header), keyed by commit id. Commits without the header are left out.
-    /// Blocking: call it from a blocking task.
-    pub fn change_ids(
+    /// What Jujutsu recorded in each of `commits` in the repository at `url` (its change id,
+    /// and whether it holds a conflict), keyed by commit id. Commits Jujutsu did not write are
+    /// left out. Blocking: call it from a blocking task.
+    pub fn jj_commits(
         &self,
         key: &str,
         url: &str,
         token: Option<&str>,
         commits: &[String],
-    ) -> Result<HashMap<String, String>> {
+    ) -> Result<HashMap<String, JjCommit>> {
         let path = self.path(key)?;
         let lock = repository_lock(&path);
         let found = {
@@ -377,14 +377,37 @@ impl GitCache {
                 if kind != gix::object::Kind::Commit {
                     continue;
                 }
-                if let Some(change) = change_id_header(&bytes) {
-                    found.insert(id.to_string(), change);
+                let info = jj::jj_commit(&bytes);
+                if info != JjCommit::default() {
+                    found.insert(id.to_string(), info);
                 }
             }
             found
         };
         self.prune(&path);
         Ok(found)
+    }
+
+    /// The unresolved conflict Jujutsu recorded in `commit` of the repository at `url`, path
+    /// by path; no paths for a commit without one. Blocking: call it from a blocking task.
+    pub fn conflicts(
+        &self,
+        key: &str,
+        url: &str,
+        token: Option<&str>,
+        commit: &str,
+    ) -> Result<Conflicts> {
+        let path = self.path(key)?;
+        let lock = repository_lock(&path);
+        let result = {
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut repo = self.open(&path)?;
+            let id = parse_oid(commit)?;
+            self.ensure(&mut repo, url, token, &[id])?;
+            jj::conflicts_of(&repo, id)?
+        };
+        self.prune(&path);
+        Ok(result)
     }
 
     /// Removes least-recently-used cache repositories, other than `keep`, while the cache is
@@ -784,6 +807,9 @@ impl MemoryObjects {
         Ok(false)
     }
 }
+
+mod jj;
+pub use jj::{ConflictPath, ConflictTerm, Conflicts, JjCommit};
 
 #[cfg(test)]
 mod tests;

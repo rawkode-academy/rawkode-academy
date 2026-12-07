@@ -501,6 +501,100 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
     assert_eq!(revisions, vec![jj_commit.clone(), jj_rewritten.clone()]);
     let (status, _) = code("revisions/abc".to_owned()).await;
     assert_eq!(status, 404);
+
+    // A commit Jujutsu wrote with an unresolved conflict names the conflict's trees (side,
+    // base, side) in a `jj:trees` header; its Git tree holds them under `.jjconflict-*`.
+    let blob = |name: &'static str, text: &'static str| {
+        let file = dir.join(name);
+        let work = work.clone();
+        async move {
+            std::fs::write(&file, text).expect("write");
+            run(
+                &work,
+                "git",
+                &["hash-object", "-w", file.to_str().expect("utf-8")],
+            )
+            .await
+        }
+    };
+    let tree_of = |entries: Vec<(String, String)>| {
+        let work = work.clone();
+        async move {
+            run(&work, "git", &["read-tree", "--empty"]).await;
+            for (path, oid) in &entries {
+                let info = format!("100644,{oid},{path}");
+                run(
+                    &work,
+                    "git",
+                    &["update-index", "--add", "--cacheinfo", &info],
+                )
+                .await;
+            }
+            run(&work, "git", &["write-tree"]).await
+        }
+    };
+    let base_tree = tree_of(vec![(
+        "README.md".to_owned(),
+        blob("c-base", "base\n").await,
+    )])
+    .await;
+    let side_one = tree_of(vec![("README.md".to_owned(), blob("c-one", "one\n").await)]).await;
+    let side_two = tree_of(vec![("README.md".to_owned(), blob("c-two", "two\n").await)]).await;
+    run(&work, "git", &["read-tree", "--empty"]).await;
+    for (prefix, tree) in [
+        (".jjconflict-side-0/", &side_one),
+        (".jjconflict-base-0/", &base_tree),
+        (".jjconflict-side-1/", &side_two),
+    ] {
+        run(
+            &work,
+            "git",
+            &["read-tree", &format!("--prefix={prefix}"), tree],
+        )
+        .await;
+    }
+    let visible = run(&work, "git", &["write-tree"]).await;
+    run(&work, "git", &["read-tree", "HEAD"]).await;
+    let parent = run(&work, "git", &["rev-parse", "HEAD"]).await;
+    let conflicted = format!(
+        "tree {visible}\nparent {parent}\nauthor Alice <alice@example.com> 1700000000 +0000\n\
+         committer Alice <alice@example.com> 1700000000 +0000\n\
+         jj:trees {side_one} {base_tree} {side_two}\n\
+         change-id yyyyyyyyxxxxwwwwvvvvuuuuttttssss\n\nconflicted\n"
+    );
+    std::fs::write(dir.join("jj-conflict"), &conflicted).expect("write");
+    let jj_conflict = run(
+        &work,
+        "git",
+        &[
+            "hash-object",
+            "-t",
+            "commit",
+            "-w",
+            "--literally",
+            dir.join("jj-conflict").to_str().expect("utf-8"),
+        ],
+    )
+    .await;
+    run(&work, "git", &["update-ref", "refs/heads/jj", &jj_conflict]).await;
+    push("+refs/heads/jj:refs/heads/jj").await;
+    let (status, detail) = code(format!("commit/{jj_conflict}")).await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(json(&detail)["commit"]["conflicted"], true, "{detail}");
+    let (status, plain) = code(format!("commit/{second}")).await;
+    assert_eq!(status, 200, "{plain}");
+    assert_eq!(json(&plain)["commit"]["conflicted"], false, "{plain}");
+    let (status, found) = code(format!("conflicts/{jj_conflict}")).await;
+    assert_eq!(status, 200, "{found}");
+    let found = json(&found);
+    assert_eq!(found["sides"], 2, "{found}");
+    assert_eq!(found["paths"][0]["path"], "README.md", "{found}");
+    assert_eq!(found["paths"][0]["sides"][0]["text"], "one\n", "{found}");
+    assert_eq!(found["paths"][0]["sides"][1]["text"], "two\n", "{found}");
+    assert_eq!(found["paths"][0]["bases"][0]["text"], "base\n", "{found}");
+    let (status, none) = code(format!("conflicts/{second}")).await;
+    assert_eq!(status, 200, "{none}");
+    assert_eq!(json(&none)["sides"], 0, "{none}");
     push(":refs/heads/jj").await;
 
     // Clone from a second walgit host with an empty cache: the bucket is the repository.

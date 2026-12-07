@@ -5,13 +5,15 @@
  */
 
 import type { ActivityEvent, ActivityPage } from "../activity.ts";
-import { filePatch, smartCase, type Blob, type Commit, type CommitDetail, type CommitPage, type RefHead, type Resolved, type Revisions, type SearchResult, type TreeEntry, type TreeListing } from "../code.ts";
+import { filePatch, smartCase, type Blob, type Commit, type CommitDetail, type CommitPage, type RefHead, type Resolved, type Conflicts, type Revisions, type SearchResult, type TreeEntry, type TreeListing } from "../code.ts";
 
 type Files = Record<string, string>;
 
 interface SampleCommit {
 	commit: Commit;
 	files: Files;
+	/** The sides and bases of an unresolved conflict Jujutsu recorded, by path. */
+	conflict?: Record<string, { sides: (string | null)[]; bases: (string | null)[] }>;
 }
 
 const sha = (seed: string): string => {
@@ -113,6 +115,7 @@ const make = (
 		body,
 		trailers: [],
 		change_id: change,
+		conflicted: false,
 	},
 	files,
 });
@@ -151,10 +154,31 @@ const third = make("third", second.commit.sha, 0, "Document the layout", "", nul
 	"docs/guide.md": GUIDE,
 });
 
+/**
+ * A change rebased onto `third` that Jujutsu could not merge cleanly: both it and `third`
+ * rewrote the README's layout section. On no branch.
+ */
+const conflicted: SampleCommit = {
+	// Its Git tree is the first side plus the conflict's trees under `.jjconflict-*`.
+	...make("conflicted", third.commit.sha, 0.2, "Describe the routes", "", "qpvuntsrzqpvuntsrzqpvuntsrzqpvun", {
+		...third.files,
+		".jjconflict-base-0/README.md": README_1,
+		".jjconflict-side-0/README.md": README_2,
+		".jjconflict-side-1/README.md": README_2.replace("- `src/lib.rs` holds the routes.", "- `src/lib.rs` lists the routes: health and orgs."),
+	}),
+	conflict: {
+		"README.md": {
+			sides: [README_2, README_2.replace("- `src/lib.rs` holds the routes.", "- `src/lib.rs` lists the routes: health and orgs.")],
+			bases: [README_1],
+		},
+	},
+};
+conflicted.commit.conflicted = true;
+
 /** Newest first. */
 const COMMITS: SampleCommit[] = [third, second, first];
 /** Every commit the sandbox knows, including revisions on no branch. */
-const ALL: SampleCommit[] = [...COMMITS, secondEarlier];
+const ALL: SampleCommit[] = [...COMMITS, secondEarlier, conflicted];
 const BRANCHES: RefHead[] = [
 	{ name: "feature/routes", sha: second.commit.sha },
 	{ name: "main", sha: third.commit.sha },
@@ -302,6 +326,17 @@ export const answerCode = (rest: string[], query: URLSearchParams): unknown => {
 				.map((c, i) => ({ sha: c.commit.sha, seq: i + 1, ref_name: "refs/heads/feature/routes", seen_at: Date.parse(c.commit.commit_date) }));
 			return { change_id: change, revisions } satisfies Revisions;
 		}
+		case "conflicts": {
+			const c = bySha(tail[0] ?? "");
+			if (c.commit.sha !== tail[0]) throw new CodeMissing(`conflicts/${tail[0]}`);
+			const term = (text: string | null) => (text === null ? null : { oid: sha(text), mode: "100644", text });
+			const paths = Object.entries(c.conflict ?? {}).map(([path, terms]) => ({
+				path,
+				sides: terms.sides.map(term),
+				bases: terms.bases.map(term),
+			}));
+			return { sha: c.commit.sha, sides: paths.length ? 2 : 0, paths, truncated: false } satisfies Conflicts;
+		}
 		case "search": {
 			const c = bySha(tail[0] ?? "");
 			if (c.commit.sha !== tail[0]) throw new CodeMissing(`search/${tail[0]}`);
@@ -330,6 +365,9 @@ export const answerCode = (rest: string[], query: URLSearchParams): unknown => {
 
 /** The sample commits' ids, newest first, for tests. */
 export const SAMPLE_COMMITS = COMMITS.map((c) => c.commit);
+
+/** The sample commit holding an unresolved conflict, for tests. */
+export const SAMPLE_CONFLICTED = conflicted.commit;
 
 /** The earlier revision of the second sample commit's change, for tests. */
 export const SAMPLE_EARLIER_REVISION = secondEarlier.commit;

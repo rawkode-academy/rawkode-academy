@@ -38,3 +38,13 @@ A push carries a Jujutsu change's current commit, not its history, so the forge 
 `code/search/<commit>?q=<query>` searches one commit, named by its full id. The forge reads the commit from its own copy of the repository's objects, so search needs nothing from the Git host beyond the objects it already serves. It answers the paths that contain the query (every path, for an empty query) and the lines that contain it, each cut at 300 characters. Matching is case-insensitive unless the query has an upper-case letter. Binary files and files over 1 MiB are skipped, and a search stops after 200 matching lines, 20,000 paths or 64 MiB of file contents, saying it was cut short. A query is at most 200 characters.
 
 The web app's Search page (`<repo>/-/search`, also linked from the Code page) resolves a branch, tag or commit first, then searches the commit it resolved to; each matching line links to that line in the file.
+
+## Jujutsu conflicts
+
+Jujutsu can record a conflict in a commit instead of stopping. Such a commit names the conflict's trees in a `jj:trees` header (a side, then a base and a side for each further side) and keeps them reachable under `.jjconflict-base-*` and `.jjconflict-side-*` directories in its Git tree, beside the first side's files. The forge reads the header: every commit it lists carries `conflicted`, and `code/conflicts/<commit>` (a full id) answers the conflict file by file, with each side's and base's text (up to 256 KiB, UTF-8). A path is conflicted when its terms do not simplify to one value: a base equal to a side cancels with it, and sides that all agree resolve, as Jujutsu decides. At most 200 paths are listed.
+
+The web app marks conflicted changes in the history, and a conflicted change's page shows what each side changed from its base, then the first side's diff against the parent without the `.jjconflict-*` bookkeeping.
+
+## Bookmarks
+
+Jujutsu pushes bookmarks as Git branches. The history and each change's page show the branches (as bookmarks) and tags that point at a change, each linking to its history.

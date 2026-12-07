@@ -10,7 +10,9 @@ use sha2::Sha256;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::git_objects::{GitCache, ObjectNotServed, SearchLimits, SearchResult, Walk};
+use crate::git_objects::{
+    Conflicts, GitCache, JjCommit, ObjectNotServed, SearchLimits, SearchResult, Walk,
+};
 use crate::{BrowseReply, GitHost};
 
 /// A walgit server reached over HTTP.
@@ -258,12 +260,12 @@ impl GitHost for WalgitClient {
         })
     }
 
-    async fn change_ids(
+    async fn jj_commits(
         &self,
         owner: &str,
         name: &str,
         commits: &[String],
-    ) -> Result<HashMap<String, String>> {
+    ) -> Result<HashMap<String, JjCommit>> {
         if commits.is_empty() {
             return Ok(HashMap::new());
         }
@@ -271,9 +273,17 @@ impl GitHost for WalgitClient {
         let (key, url) = (format!("{owner}/{name}"), self.clone_url(owner, name));
         let (token, commits) = (self.token.clone(), commits.to_vec());
         tokio::task::spawn_blocking(move || {
-            cache.change_ids(&key, &url, token.as_deref(), &commits)
+            cache.jj_commits(&key, &url, token.as_deref(), &commits)
         })
         .await?
+    }
+
+    async fn conflicts(&self, owner: &str, name: &str, commit: &str) -> Result<Conflicts> {
+        let cache = self.cache()?;
+        let (key, url) = (format!("{owner}/{name}"), self.clone_url(owner, name));
+        let (token, commit) = (self.token.clone(), commit.to_owned());
+        tokio::task::spawn_blocking(move || cache.conflicts(&key, &url, token.as_deref(), &commit))
+            .await?
     }
 
     async fn search(

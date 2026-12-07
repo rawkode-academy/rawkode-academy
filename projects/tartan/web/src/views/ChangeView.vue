@@ -12,6 +12,8 @@ import { RouterLink, useRoute } from "vue-router";
 import { css } from "styled-system/css";
 import { button, card } from "styled-system/recipes";
 import CodeDiff from "../components/code/CodeDiff.vue";
+import ConflictView from "../components/code/ConflictView.vue";
+import RefLabels from "../components/code/RefLabels.vue";
 import CodeTree from "../components/code/CodeTree.vue";
 import ExtSlot from "../components/ext/ExtSlot.vue";
 import Icon from "../components/ui/Icon.vue";
@@ -21,14 +23,16 @@ import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import Skeleton from "../components/ui/Skeleton.vue";
 import { isNotFound } from "../lib/api.ts";
 import { client } from "../lib/client.ts";
-import { ancestorDirs, shortChange, shortSha, statusOf, totals, type Revision } from "../lib/code.ts";
+import { ancestorDirs, isConflictBookkeeping, shortChange, shortSha, statusOf, totals, type Revision } from "../lib/code.ts";
 import { interdiff } from "../lib/interdiff.ts";
 import { useRepo } from "../lib/repo-context.ts";
+import { useRefLabels } from "../lib/ref-labels.ts";
 import { useResource } from "../lib/resource.ts";
 import { absoluteTime, relativeTime } from "../lib/time.ts";
 
 const props = defineProps<{ sha: string }>();
 const { org, repo } = useRepo();
+const labelsAt = useRefLabels(org, repo);
 
 const detail = useResource(
 	(signal) => client.code.commit(org.value, repo.value, props.sha, signal),
@@ -36,6 +40,15 @@ const detail = useResource(
 );
 
 const route = useRoute();
+/** The conflict Jujutsu recorded in this commit, read only when the commit says it has one. */
+const conflicts = useResource(
+	async (signal) => {
+		const commit = detail.data.value?.commit;
+		if (!commit?.conflicted) return null;
+		return client.code.conflicts(org.value, repo.value, commit.sha, signal);
+	},
+	[org, repo, () => detail.data.value?.commit.sha],
+);
 const changeId = computed(() => detail.data.value?.commit.change_id ?? null);
 
 /** The change's recorded revisions; none for a plain Git commit or when the forge can't say. */
@@ -83,10 +96,13 @@ const parse = (patch: string | undefined, key: string): FileDiffMetadata[] => {
 		return [];
 	}
 };
+const conflicted = computed(() => detail.data.value?.commit.conflicted === true);
+/** Its files; a conflicted commit's Jujutsu bookkeeping is left out, so what remains is its first side. */
 const files = computed<FileDiffMetadata[]>(() =>
-	since.value
+	(since.value
 		? parse(compared.data.value?.patch, `${since.value}..${props.sha}`)
-		: parse(detail.data.value?.patch, props.sha),
+		: parse(detail.data.value?.patch, props.sha)
+	).filter((file) => !conflicted.value || !isConflictBookkeeping(file.name)),
 );
 const revisionLabel = (sha: string) => {
 	const at = position(sha);
@@ -103,7 +119,9 @@ const changeView = computed(() => ({
 const paths = computed(() => files.value.map((file) => file.name));
 const status = computed(() => files.value.map((file) => ({ path: file.name, status: statusOf(file.type) })));
 const expanded = computed(() => ancestorDirs(paths.value));
-const sum = computed(() => totals(detail.data.value?.stats ?? []));
+const sum = computed(() =>
+	totals((detail.data.value?.stats ?? []).filter((stat) => !conflicted.value || !isConflictBookkeeping(stat.path))),
+);
 
 const STYLE_KEY = "tartan.diffStyle";
 const diffStyle = ref<"split" | "unified">(
@@ -172,6 +190,18 @@ const styles = {
 	}),
 	revisionName: css({ fontWeight: "medium", minW: "24", _hover: { textDecoration: "underline" } }),
 	notice: css({ display: "flex", alignItems: "center", gap: "2", fontSize: "md", color: "fg.muted" }),
+	conflicted: css({
+		display: "inline-flex",
+		alignItems: "center",
+		gap: "1",
+		px: "2",
+		py: "0.5",
+		borderRadius: "sm",
+		fontSize: "sm",
+		fontWeight: "medium",
+		color: "danger.fg",
+		bg: "danger.subtle",
+	}),
 	compareLink: css({ fontSize: "sm", color: "accent.fg", fontWeight: "medium", _hover: { textDecoration: "underline" } }),
 };
 </script>
@@ -196,6 +226,10 @@ const styles = {
 				</template>
 				<span :class="styles.label">Commit</span>
 				<Id :value="detail.data.value.commit.sha" :chars="12" />
+				<RefLabels :labels="labelsAt(detail.data.value.commit.sha)" :org="org" :repo="repo" />
+				<span v-if="detail.data.value.commit.conflicted" :class="styles.conflicted" data-testid="conflicted">
+					<Icon name="alert" :size="13" /> Conflicted
+				</span>
 				<template v-for="parent in detail.data.value.commit.parents" :key="parent">
 					<span :class="styles.label">Parent</span>
 					<RouterLink :to="commitLink(parent)"><Id :value="parent" :chars="8" :copy="false" muted /></RouterLink>
@@ -253,6 +287,12 @@ const styles = {
 			</div>
 		</section>
 
+		<template v-if="!since && detail.data.value.commit.conflicted">
+			<ProblemAlert v-if="conflicts.error.value" :error="conflicts.error.value" compact @retry="conflicts.reload()" />
+			<Skeleton v-else-if="!conflicts.data.value" :rows="3" />
+			<ConflictView v-else-if="conflicts.data.value.paths.length" :conflicts="conflicts.data.value" :diff-style="diffStyle" />
+		</template>
+
 		<div v-if="since" :class="styles.bar">
 			<span :class="styles.stat" data-testid="interdiff-summary">
 				Changes since {{ revisionLabel(since) }}, in the files either revision touches:
@@ -267,7 +307,7 @@ const styles = {
 		</div>
 		<div v-else :class="styles.bar">
 			<span :class="styles.stat">
-				{{ sum.files }} {{ sum.files === 1 ? "file" : "files" }} changed,
+				<template v-if="conflicted">Side 1: </template>{{ sum.files }} {{ sum.files === 1 ? "file" : "files" }} changed,
 				<span :class="styles.add">+{{ sum.additions }}</span>
 				<span :class="styles.del">−{{ sum.deletions }}</span>
 			</span>
