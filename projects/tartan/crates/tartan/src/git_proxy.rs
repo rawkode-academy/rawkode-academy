@@ -261,6 +261,7 @@ pub(crate) async fn git_smart_http(
 mod tests {
     use super::{is_push, parse, presented_secret};
     use axum::http::{HeaderMap, HeaderValue, header};
+    use base64::Engine as _;
 
     #[test]
     fn git_credentials_are_read_from_basic_or_bearer() {
@@ -272,9 +273,11 @@ mod tests {
             );
             presented_secret(&headers)
         };
-        // `x-access-token:tartan_pat_abc`
+        // Encoded here rather than written out, so no literal Basic header is committed.
+        let basic =
+            base64::engine::general_purpose::STANDARD.encode("x-access-token:tartan_pat_abc");
         assert_eq!(
-            with("Basic eC1hY2Nlc3MtdG9rZW46dGFydGFuX3BhdF9hYmM=").as_deref(),
+            with(&format!("Basic {basic}")).as_deref(),
             Some("tartan_pat_abc")
         );
         assert_eq!(
