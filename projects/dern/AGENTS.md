@@ -27,7 +27,7 @@ is sans-IO and the other crates are adapters for its ports.
 | `crates/dern-cli` | The `dern` binary (package name `dern`); one module per command group in `src/commands/`. |
 | `lexicons/` | atproto lexicons for `rawkode.academy.dern.*` records. Keep in sync with `dern-core` record types. |
 | `specs/` | Quint models of membership, pairing and rollback, each with an attacker. |
-| `fuzz/` | `cargo-fuzz` targets: `parsers`, `pairing`, `bundle`, `view`. |
+| `fuzz/` | `cargo-fuzz` targets: `parsers`, `pairing`, `bundle`, `view`, `items`. |
 | `devnet/` | Local PLC plus two PDSes with spaces (`@atproto/dev-env`, Node 24+). |
 | `scripts/` | `quint.sh` (model checks) and `e2e.sh` (CLI walkthrough on the devnet). |
 
@@ -50,7 +50,7 @@ slower layers:
 
 ```sh
 scripts/quint.sh 10000                         # needs: npm i -g @informalsystems/quint
-cd fuzz && cargo +nightly fuzz run view -- -max_total_time=120   # or parsers, pairing, bundle
+cd fuzz && cargo +nightly fuzz run view -- -max_total_time=120   # or parsers, pairing, bundle, items
 ```
 
 Devnet integration and the end-to-end CLI walkthrough:

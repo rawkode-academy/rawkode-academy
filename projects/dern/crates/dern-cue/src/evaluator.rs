@@ -82,28 +82,38 @@ fn cue_string(s: &str) -> String {
 
 /// Renders item values as CUE. Names and values are always string
 /// literals ([`cue_string`]), so they cannot inject interpolations or code.
-fn items_source(items: &BTreeMap<String, ItemData>) -> String {
+/// The type is the only reference, and it is rebuilt here as `#` plus an
+/// identifier checked by
+/// [`dern_core::item::ItemType::definition`], never copied as text.
+fn items_source(items: &BTreeMap<String, ItemData>) -> Result<String> {
     let mut src = format!("package {PACKAGE}\n\nitems: {{\n");
     for (name, item) in items {
         if item.kind.is_internal() {
             continue;
         }
+        let definition = item.kind.definition().ok_or_else(|| {
+            Error::malformed(
+                "item type",
+                format!(
+                    "{name}: {:?} is not a CUE definition name",
+                    item.kind.as_str()
+                ),
+            )
+        })?;
         let fields: Vec<String> = item
             .fields
             .iter()
             .map(|(k, v)| format!("{}: {}", cue_string(k), cue_string(v)))
             .collect();
-        // ItemType::parse admits only `#Identifier`, so the type is safe to splice.
         let _ = writeln!(
             src,
-            "\t{}: {} & {{{}}}",
+            "\t{}: #{definition} & {{{}}}",
             cue_string(name),
-            item.kind.as_str(),
             fields.join(", ")
         );
     }
     src.push_str("}\n");
-    src
+    Ok(src)
 }
 
 /// cuengine exports non-concrete values (a required field that was never
@@ -140,7 +150,7 @@ impl Evaluator for CueEvaluator {
         for (path, contents) in module {
             write_file(dir.path(), path, contents)?;
         }
-        write_file(dir.path(), ITEMS_FILE, &items_source(items))?;
+        write_file(dir.path(), ITEMS_FILE, &items_source(items)?)?;
 
         let options = cuengine::ModuleEvalOptions {
             package_name: Some(PACKAGE.to_owned()),

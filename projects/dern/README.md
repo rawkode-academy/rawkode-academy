@@ -149,6 +149,11 @@ Dern treats everything a PDS returns as untrusted. The rules below are what
     does), and is below 2⁴⁸, so nobody can jump an item to the limit;
   - its device is unrevoked, or it is exactly the version this device
     already accepted.
+- **Item types.** An item's type must be a CUE definition name (`#Name`) or
+  one of Dern's internal types, checked whenever an item is read, not only
+  when it is typed. An item with any other type is dropped with a warning,
+  so a writer cannot use the type to inject CUE (into `env`, say). Item
+  names and fields reach CUE only as string literals.
 - **Config and links.** Only owners' config versions count. A shared item's
   link is followed only if an owner wrote it and it points into a vault that
   owner is the authority of, and links never chain.
@@ -265,7 +270,7 @@ which defaults to `~/.dern`.
 ```sh
 cargo test --workspace     # unit, scenario and property tests on in-memory ports and iroh loopback
 scripts/quint.sh           # Quint models of membership, pairing and rollback (see specs/)
-cd fuzz && cargo +nightly fuzz run view   # also: parsers, pairing, bundle
+cd fuzz && cargo +nightly fuzz run view   # also: parsers, pairing, bundle, items
 ```
 
 Testing is layered:
@@ -279,8 +284,9 @@ Testing is layered:
   independence of the membership log, the device lifecycle, CUE escaping, and
   a host serving any subset of a vault's records.
 - **Fuzzing** (`cargo-fuzz`, `fuzz/`) drives the parsers, the pairing state
-  machines, bundle opening, and `view::build` over a real vault whose records
-  are dropped, moved, renumbered and corrupted.
+  machines, bundle opening, `view::build` over a real vault whose records
+  are dropped, moved, renumbered and corrupted, and CUE evaluation of items
+  a malicious writer chose.
 - **Models** (Quint, `specs/`) check the protocols where interleavings
   matter. Each has a deliberately broken variant or witness that must fail.
 

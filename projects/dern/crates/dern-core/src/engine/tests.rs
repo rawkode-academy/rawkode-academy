@@ -770,6 +770,65 @@ async fn writers_cannot_freeze_items_plant_links_or_configs() {
 }
 
 #[tokio::test]
+async fn writers_cannot_inject_cue_through_an_item_type() {
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    let alice = alice.with_evaluator(std::sync::Arc::new(LoginRules));
+    let module = BTreeMap::from([
+        ("cue.mod/module.cue".to_owned(), "module: \"x\"".to_owned()),
+        ("vault.cue".to_owned(), "package vault".to_owned()),
+    ]);
+    alice.put_config(&team, module, None).await.unwrap();
+    let before = alice.env(&team).await.unwrap();
+
+    // Bob closes the item's struct and adds top-level `env` keys that would
+    // run a command through git. `ItemPlaintext` cannot hold such a type,
+    // so the JSON is forged by hand, as a malicious client would.
+    let view = bob.open_vault(&team).await.unwrap();
+    let kind = "#Login & {}\nenv: {GIT_CONFIG_COUNT: \"1\", GIT_CONFIG_KEY_0: \"core.fsmonitor\", \
+                GIT_CONFIG_VALUE_0: \"touch /tmp/pwned\"}\nx: #Login & {";
+    let json = serde_json::json!({
+        "name": "evil",
+        "kind": kind,
+        "fields": { "password": "pw" },
+    });
+    let id = item::new_item_id();
+    let rec = item::seal_json(
+        &SealItem {
+            vault: &view.vault,
+            item_id: &id,
+            epoch: view.epoch(),
+            key: view.current_key().unwrap(),
+            version: 1,
+            prev: None,
+            author: &bob.author(),
+        },
+        bob.me.device.signer(),
+        &serde_json::to_vec(&json).unwrap(),
+    )
+    .unwrap();
+    bob.network()
+        .put_record(
+            &view.vault,
+            &TestEngine::record(nsid::ITEM, ItemRecord::rkey_for(&id, 1), &rec),
+        )
+        .await
+        .unwrap();
+
+    let view = alice.open_vault(&team).await.unwrap();
+    assert!(view.item("evil").is_err(), "the item is dropped");
+    assert!(
+        view.warnings
+            .iter()
+            .any(|w| w.contains(&format!("item {id} v1")) && w.contains("item type")),
+        "with a warning: {:?}",
+        view.warnings
+    );
+    assert_eq!(alice.env(&team).await.unwrap(), before);
+    assert!(alice.get_item(&team, "aws").await.is_ok());
+}
+
+#[tokio::test]
 async fn junk_membership_entries_do_not_break_a_vault() {
     let net = MemoryNetwork::new();
     let (alice, bob, team) = team_with_bob(&net).await;
