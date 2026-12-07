@@ -3,7 +3,7 @@
 	"id": "issues.tartan.rawkode.academy",
 	"name": "Issues",
 	"description": "Per-repository issues and comments with typed properties (tartan.rawkode.academy/types), optionally filed against a project; every write emits the issue as x.issues.tartan.rawkode.academy.issue.created or .updated, so other extensions can build on them",
-	"version": "0.8.0",
+	"version": "0.9.0",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"storage": {
@@ -64,7 +64,7 @@
 			{
 				"id": "create",
 				"right": "participate",
-				"description": "Open an issue from the new-issue page's form: _title, _body and, for those who may write, one field per property.",
+				"description": "Open an issue from the new-issue page's composer: _title, _body and, for those who may write, the typed values under properties (or, from a plain form, one field per property).",
 				"input": {
 					"type": "object",
 					"required": [

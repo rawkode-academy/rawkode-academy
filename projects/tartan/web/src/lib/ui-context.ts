@@ -8,6 +8,12 @@ import { inject, type InjectionKey } from "vue";
 import type { Contribution, ResolvedLink, ViewContext } from "./contributions.ts";
 import type { ActionResult, UiAction } from "./tartan-ui.ts";
 
+/** How an action's result is applied. */
+export interface RunOptions {
+	/** Whether to go where the result says (default true). */
+	follow?: boolean;
+}
+
 export interface UiContext {
 	org: string;
 	repo: string;
@@ -25,7 +31,7 @@ export interface UiContext {
 	 * Runs an action with `payload` and applies its result; null when the person cancelled.
 	 * Rejects (after a toast) when it failed.
 	 */
-	run: (action: UiAction, payload: Record<string, unknown>) => Promise<ActionResult | null>;
+	run: (action: UiAction, payload: Record<string, unknown>, options?: RunOptions) => Promise<ActionResult | null>;
 	/** Renders the contribution again with `props` merged over its current props. */
 	rerender: (props: Record<string, unknown>) => void;
 	/** Calls a read tool of the extension. */

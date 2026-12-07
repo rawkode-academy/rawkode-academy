@@ -6,7 +6,7 @@
  */
 
 import { type Component, type PropType, defineComponent, h, type VNode } from "vue";
-import { RouterLink } from "vue-router";
+import { RouterLink, useRouter } from "vue-router";
 import { css, cx } from "styled-system/css";
 import { badge, button, card, chip } from "styled-system/recipes";
 import MarkdownView from "../issues/MarkdownView.vue";
@@ -15,6 +15,7 @@ import CodeBlock from "../ui/CodeBlock.vue";
 import EmptyState from "../ui/EmptyState.vue";
 import Icon from "../ui/Icon.vue";
 import { iconFor } from "../../lib/icons.ts";
+import { openPageDialog, useShortcut } from "../../lib/page-dialog.ts";
 import { useUiContext } from "../../lib/ui-context.ts";
 import {
 	type Cell,
@@ -30,10 +31,13 @@ import UiButton from "./UiButton.vue";
 import UiDiff from "./UiDiff.vue";
 import UiField from "./UiField.vue";
 import UiFilterBar from "./UiFilterBar.vue";
+import UiCompose from "./UiCompose.vue";
 import UiForm from "./UiForm.vue";
+import UiHeading from "./UiHeading.vue";
 import UiMarkdownEditor from "./UiMarkdownEditor.vue";
 import UiPropertyEditor from "./UiPropertyEditor.vue";
 import UiQuery from "./UiQuery.vue";
+import UiSplit from "./UiSplit.vue";
 import UiTimeline from "./UiTimeline.vue";
 
 /** A node's text colour by tone. */
@@ -117,13 +121,23 @@ const styles = {
 	section: css({ display: "grid", gap: "3", scrollMarginTop: "20" }),
 	sectionTitle: css({ fontSize: "lg", fontWeight: "semibold", letterSpacing: "-0.01em" }),
 	divider: css({ borderColor: "border.default", my: "1" }),
-	h2: css({ fontSize: "2xl", fontWeight: "semibold", letterSpacing: "-0.02em", textWrap: "balance" }),
-	h3: css({ fontSize: "lg", fontWeight: "semibold" }),
-	h4: css({ fontSize: "md", fontWeight: "semibold", color: "fg.muted" }),
-	headingRow: css({ display: "flex", alignItems: "baseline", gap: "2", flexWrap: "wrap", minW: 0 }),
-	subtitle: css({ color: "fg.muted", fontSize: "md", fontWeight: "normal", letterSpacing: "normal" }),
 	nav: css({ display: "flex", gap: "1.5", flexWrap: "wrap" }),
 	navNote: css({ fontFamily: "mono", fontSize: "xs", color: "fg.subtle" }),
+	linkKey: css({
+		ml: "1",
+		px: "1",
+		minW: "4",
+		h: "4",
+		display: "inline-grid",
+		placeItems: "center",
+		borderRadius: "sm",
+		borderWidth: "1px",
+		borderColor: "currentColor",
+		fontFamily: "mono",
+		fontSize: "xs",
+		lineHeight: 1,
+		opacity: 0.65,
+	}),
 	plainLink: css({
 		display: "inline-flex",
 		alignItems: "center",
@@ -237,13 +251,28 @@ export const anchorOf = (title: string): string =>
 
 /**
  * A link: underlined text, or with `variant` a button (`primary` for the view's main action).
- * A text link with an icon is a quiet navigation link (`← All issues`).
+ * A text link with an icon is a quiet navigation link (`← All issues`). With `dialog` a page of
+ * the web opens in a dialog over this one (a click with a modifier still opens the page), and
+ * `shortcut` follows the link from the keyboard.
  */
 const UiLink = defineComponent({
 	name: "Ui-link",
 	props: { node: { type: Object as PropType<NodeOf<"link">>, required: true } },
 	setup(props) {
 		const context = useUiContext();
+		const router = useRouter();
+		const follow = () => {
+			const target = context.link(props.node.href);
+			if (!target || !("to" in target)) return;
+			if (props.node.dialog) openPageDialog(target.to, props.node.text);
+			else void router.push(target.to);
+		};
+		useShortcut(() => props.node.shortcut, follow);
+		const onClick = (event: MouseEvent) => {
+			if (!props.node.dialog || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+			event.preventDefault();
+			follow();
+		};
 		return () => {
 			const n = props.node;
 			const target = context.link(n.href);
@@ -257,8 +286,26 @@ const UiLink = defineComponent({
 					: n.icon
 					? styles.plainLink
 					: styles.link;
-			const content = () => [n.icon ? h(Icon, { name: iconFor(n.icon), size: variant === "text" ? 14 : 16 }) : null, " ", n.text];
-			if ("to" in target) return h(RouterLink, { to: target.to, class: look }, content);
+			const content = () => [
+				n.icon ? h(Icon, { name: iconFor(n.icon), size: variant === "text" ? 14 : 16 }) : null,
+				" ",
+				n.text,
+				n.shortcut && variant !== "text" ? h("kbd", { class: styles.linkKey, "aria-hidden": "true" }, n.shortcut.toUpperCase()) : null,
+			];
+			if ("to" in target) {
+				return h(
+					RouterLink,
+					{
+						to: target.to,
+						class: look,
+						title: n.shortcut ? `${n.text} (${n.shortcut.toUpperCase()})` : undefined,
+						"aria-keyshortcuts": n.shortcut,
+						"aria-haspopup": n.dialog ? "dialog" : undefined,
+						onClick,
+					},
+					content,
+				);
+			}
 			return h("a", { href: target.href, class: look, target: "_blank", rel: "noopener noreferrer" }, [
 				...content(),
 				" ",
@@ -318,12 +365,7 @@ export const renderers = (): Record<NodeType, Component> => (table ??= {
 			...children(n.children),
 		])),
 	divider: node("divider", () => h("hr", { class: styles.divider })),
-	heading: node("heading", (n) => {
-		const level = n.level === 3 || n.level === 4 ? n.level : 2;
-		const heading = h(`h${level}`, { class: styles[`h${level}`] }, n.text);
-		if (!n.subtitle) return heading;
-		return h("div", { class: styles.headingRow }, [heading, h("span", { class: styles.subtitle }, n.subtitle)]);
-	}),
+	heading: UiHeading,
 	text: node("text", (n) =>
 		h("p", { class: cx(styles.text, n.mono && styles.mono, n.tone && isTone(n.tone) && toneText[n.tone]) }, n.text)),
 	label: node("label", (n) => h("span", { class: styles.label }, n.text)),
@@ -366,4 +408,6 @@ export const renderers = (): Record<NodeType, Component> => (table ??= {
 	timeline: UiTimeline,
 	filterBar: UiFilterBar,
 	nav: UiNav,
+	split: UiSplit,
+	compose: UiCompose,
 });

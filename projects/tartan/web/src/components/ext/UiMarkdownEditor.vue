@@ -1,94 +1,177 @@
 <script setup lang="ts">
 /**
- * A `markdownEditor`: the Markdown rendered, with an editor for those who may run its `onSave`;
- * saving posts `{…onSave.payload, <name>: <text>}` (design D5). Background refreshes wait
- * while it is being edited.
+ * A `markdownEditor`. As a `document` (the default) it is the Markdown rendered, edited in
+ * place by those who may run its `onSave`: press the text (or Edit) to write, Ctrl or Cmd +
+ * Enter or Save to post `{…onSave.payload, <name>: <text>}`, Esc to leave it as it was. The
+ * saved text shows at once and background refreshes wait while it is being edited. As a
+ * `composer` it is always an editor for something new (a comment), which empties once posted.
  */
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { css } from "styled-system/css";
-import { button, card, kbd } from "styled-system/recipes";
+import { signedIn } from "../../lib/account.ts";
+import { personLabel } from "../../lib/people.ts";
 import type { NodeOf } from "../../lib/tartan-ui.ts";
 import { useUiContext } from "../../lib/ui-context.ts";
-import MarkdownEditor from "../issues/MarkdownEditor.vue";
+import { Avatar, Button, Kbd, MarkdownEditor } from "../ds";
 import MarkdownView from "../issues/MarkdownView.vue";
 import Icon from "../ui/Icon.vue";
 
 const props = defineProps<{ node: NodeOf<"markdownEditor"> }>();
 const context = useUiContext();
 
+const composer = computed(() => props.node.variant === "composer");
 const editable = computed(() => !props.node.readOnly && !!props.node.onSave && context.may(props.node.onSave.id));
 const editing = ref(false);
-const draft = ref(props.node.value);
+const draft = ref(composer.value ? "" : props.node.value);
+/** Text saved here that the document does not show yet. */
+const saved = ref<string | null>(null);
 const saving = ref(false);
+const shown = computed(() => saved.value ?? props.node.value);
 let release: (() => void) | undefined;
 
 watch(() => props.node.value, (value) => {
-	if (!editing.value) draft.value = value;
+	saved.value = null;
+	if (!editing.value && !composer.value) draft.value = value;
 });
-watch(editing, (on) => {
-	if (on) release = context.hold();
-	else {
+// A composer holds refreshes while something is written in it.
+const busy = computed(() => editing.value || (composer.value && draft.value.trim() !== ""));
+watch(busy, (on) => {
+	if (on && !release) release = context.hold();
+	if (!on) {
 		release?.();
 		release = undefined;
 	}
 });
 onBeforeUnmount(() => release?.());
 
-const start = () => {
-	draft.value = props.node.value;
+const start = (event?: MouseEvent) => {
+	if (!editable.value || editing.value) return;
+	// A link in the text is followed, not edited.
+	if (event && (event.target as HTMLElement | null)?.closest("a, button, input")) return;
+	draft.value = shown.value;
 	editing.value = true;
+};
+const cancel = () => {
+	editing.value = false;
+	draft.value = shown.value;
 };
 const save = async () => {
 	const action = props.node.onSave;
 	if (!action || saving.value) return;
-	if (draft.value === props.node.value) {
+	const text = draft.value;
+	if (composer.value && text.trim() === "") return;
+	if (!composer.value && text === shown.value) {
 		editing.value = false;
 		return;
 	}
 	saving.value = true;
-	try {
-		await context.run(action, { ...action.payload, [props.node.name]: draft.value });
+	if (!composer.value) {
+		saved.value = text;
 		editing.value = false;
+	}
+	try {
+		await context.run(action, { ...action.payload, [props.node.name]: text });
+		if (composer.value) draft.value = "";
 	} catch {
-		// Shown as a toast; the draft stays.
+		// Shown as a toast; the text comes back to the editor.
+		if (!composer.value) {
+			saved.value = null;
+			draft.value = text;
+			editing.value = true;
+		}
 	} finally {
 		saving.value = false;
 	}
 };
-const onKeydown = (event: KeyboardEvent) => {
-	if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
-		event.preventDefault();
-		void save();
-	}
-	if (event.key === "Escape") editing.value = false;
-};
 
-const cardStyles = card();
+const me = computed(() => signedIn.value?.account ?? "");
+const label = computed(() => props.node.label ?? props.node.name);
+
 const styles = {
-	body: css({ display: "grid", gap: "3" }),
+	doc: css({
+		position: "relative",
+		borderRadius: "lg",
+		mx: "-3",
+		px: "3",
+		py: "2",
+		transition: "background-color 120ms, box-shadow 120ms",
+		"&[data-editable=true]": {
+			cursor: "text",
+			_hover: { bg: "bg.subtle" },
+			"&:hover [data-edit-button]": { opacity: 1 },
+		},
+	}),
+	editButton: css({ position: "absolute", top: "1.5", right: "1.5", opacity: 0, transition: "opacity 120ms", _focusVisible: { opacity: 1 } }),
+	placeholder: css({ color: "fg.subtle", fontStyle: "italic" }),
+	editor: css({ display: "grid", gap: "2" }),
 	actions: css({ display: "flex", alignItems: "center", gap: "2", justifyContent: "flex-end", flexWrap: "wrap" }),
-	hint: css({ mr: "auto", fontSize: "sm", color: "fg.subtle" }),
+	hint: css({ mr: "auto", display: "inline-flex", alignItems: "center", gap: "1", fontSize: "sm", color: "fg.subtle" }),
+	composer: css({ display: "grid", gridTemplateColumns: "auto minmax(0, 1fr)", gap: "3", alignItems: "start" }),
+	composerBox: css({ display: "grid", gap: "2" }),
 };
 </script>
 
 <template>
-	<section :class="cardStyles.root" :aria-label="props.node.label ?? props.node.name">
-		<div :class="cardStyles.header">
-			<h3 :class="cardStyles.title">{{ props.node.label ?? props.node.name }}</h3>
-			<button v-if="editable && !editing" type="button" :class="button({ size: 'xs', variant: 'ghost' })" @click="start">Edit</button>
+	<div v-if="composer && editable" :class="styles.composer" data-composer>
+		<Avatar :name="me ? personLabel(me) : '?'" size="md" />
+		<div :class="styles.composerBox">
+			<MarkdownEditor
+				v-model="draft"
+				:label="label"
+				:placeholder="props.node.placeholder ?? 'Write something…'"
+				:maxlength="props.node.maxLength"
+				:rows="3"
+				:max-rows="20"
+				@submit="save"
+			/>
+			<div :class="styles.actions">
+				<span :class="styles.hint"><Kbd :keys="['Ctrl', 'Enter']" /> to send</span>
+				<Button variant="solid" size="sm" :loading="saving" :disabled="draft.trim() === ''" @click="save">
+					{{ props.node.submitText ?? "Save" }}
+				</Button>
+			</div>
 		</div>
-		<div :class="[cardStyles.body, styles.body]" @keydown="onKeydown">
-			<template v-if="editing">
-				<MarkdownEditor v-model="draft" :max-length="props.node.maxLength" :placeholder="props.node.placeholder" :rows="10" />
-				<div :class="styles.actions">
-					<span :class="styles.hint"><kbd :class="kbd()">Ctrl</kbd> <kbd :class="kbd()">Enter</kbd> saves</span>
-					<button type="button" :class="button({ variant: 'ghost', size: 'sm' })" @click="editing = false">Cancel</button>
-					<button type="button" :class="button({ variant: 'solid', size: 'sm' })" :disabled="saving" @click="save">
-						<Icon name="check" :size="14" /> {{ saving ? "Saving…" : "Save" }}
-					</button>
-				</div>
-			</template>
-			<MarkdownView v-else :source="props.node.value" :empty="props.node.placeholder ?? 'Nothing written yet.'" />
+	</div>
+	<template v-else-if="!composer">
+		<div v-if="editing" :class="styles.editor" :aria-label="label">
+			<MarkdownEditor
+				v-model="draft"
+				:label="label"
+				:placeholder="props.node.placeholder ?? 'Write in Markdown…'"
+				:maxlength="props.node.maxLength"
+				:rows="8"
+				:max-rows="30"
+				autofocus
+				@submit="save"
+				@cancel="cancel"
+			/>
+			<div :class="styles.actions">
+				<span :class="styles.hint"><Kbd :keys="['Ctrl', 'Enter']" /> saves · <Kbd :keys="['Esc']" /> cancels</span>
+				<Button variant="ghost" size="sm" @click="cancel">Cancel</Button>
+				<Button variant="solid" size="sm" :loading="saving" @click="save">{{ props.node.submitText ?? "Save" }}</Button>
+			</div>
 		</div>
-	</section>
+		<section
+			v-else
+			:class="styles.doc"
+			:aria-label="label"
+			:data-editable="editable"
+			:data-markdown-document="props.node.name"
+			@click="start"
+		>
+			<Button
+				v-if="editable"
+				variant="ghost"
+				size="xs"
+				:class="styles.editButton"
+				data-edit-button
+				:aria-label="`Edit ${label.toLowerCase()}`"
+				@click.stop="start()"
+			>
+				<Icon name="pencil" :size="14" /> Edit
+			</Button>
+			<MarkdownView v-if="shown.trim()" :source="shown" />
+			<p v-else :class="styles.placeholder">{{ editable ? `Add ${label.toLowerCase()}…` : props.node.placeholder ?? "Nothing written yet." }}</p>
+		</section>
+	</template>
 </template>

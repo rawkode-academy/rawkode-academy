@@ -15,6 +15,7 @@ import { useUiContext } from "../../lib/ui-context.ts";
 import PropertyEditor from "../issues/PropertyEditor.vue";
 import PropertyValueView from "../issues/PropertyValueView.vue";
 import Icon from "../ui/Icon.vue";
+import UiPropertySidebar from "./UiPropertySidebar.vue";
 
 const props = defineProps<{ node: NodeOf<"propertyEditor"> }>();
 const context = useUiContext();
@@ -110,7 +111,8 @@ const styles = {
 </script>
 
 <template>
-	<section :class="cardStyles.root" aria-label="Properties" @keydown="onKeydown">
+	<UiPropertySidebar v-if="props.node.layout === 'sidebar'" :node="props.node" />
+	<section v-else :class="cardStyles.root" aria-label="Properties" @keydown="onKeydown">
 		<div :class="cardStyles.header"><h3 :class="cardStyles.title">Properties</h3></div>
 		<div :class="cardStyles.body">
 			<p v-if="props.node.defs.length === 0" :class="styles.none">No properties defined.</p>

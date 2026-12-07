@@ -64,7 +64,13 @@ export type IconName =
 	| "trash"
 	| "filter"
 	| "calendar"
-	| "mention";
+	| "mention"
+	| "comment"
+	| "hash"
+	| "text"
+	| "toggle"
+	| "money"
+	| "circle-dashed";
 
 const props = defineProps<{ name: IconName; size?: number; label?: string }>();
 
@@ -151,6 +157,12 @@ const paths: Record<IconName, string[]> = {
 	"calendar": ["M4 6h16v14H4z","M4 10h16","M8 3v4","M16 3v4"],
 	"mention": ["M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z","M16 12v1.5a2.5 2.5 0 0 0 5 0V12a9 9 0 1 0-3.5 7.1"],
 	tag: ["M3 12V4a1 1 0 0 1 1-1h8l9 9-9 9z", "M8 7.5a.5.5 0 1 0 0 1 .5.5 0 0 0 0-1z"],
+	comment: ["M4 5h16v11H9l-5 4z"],
+	hash: ["M5 9h15", "M4 15h15", "M10 4L8 20", "M16 4l-2 16"],
+	text: ["M5 6h14", "M5 12h14", "M5 18h9"],
+	toggle: ["M8 7h8a5 5 0 0 1 0 10H8A5 5 0 0 1 8 7z", "M16 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4z"],
+	money: ["M12 3v18", "M16.5 7.5C16 6 14.3 5 12 5c-2.8 0-4.5 1.4-4.5 3.3 0 4.2 9 2.3 9 6.6 0 1.9-1.8 3.1-4.5 3.1-2.5 0-4.3-1.1-4.8-2.8"],
+	"circle-dashed": ["M12 3a9 9 0 0 1 3.4.7", "M19.4 6.6a9 9 0 0 1 1.6 4", "M20.3 15.5a9 9 0 0 1-2.4 3.3", "M14.5 20.7a9 9 0 0 1-5 0", "M6.1 18.8a9 9 0 0 1-2.4-3.3", "M3 10.6a9 9 0 0 1 1.6-4", "M8.6 3.7A9 9 0 0 1 12 3"],
 };
 
 const filled = (name: IconName) => name === "grip" || name === "more";

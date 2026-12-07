@@ -17,7 +17,7 @@ module: "example.com/acme-api"
 language: version: "v0.14.1"
 deps: {
 	"tartan.rawkode.academy/types@v0":                     v: "v0.2.0"
-	"tartan.rawkode.academy/issues@v0": v: "v0.8.0"
+	"tartan.rawkode.academy/issues@v0": v: "v0.9.0"
 }
 ```
 
@@ -82,9 +82,9 @@ An issue is `{number, title, project, state, author, createdAt, updatedAt, close
 
 ## Views
 
-Issues contributes the page `issues`, opened by a `repo.tab` with the open count as its badge: the counts, a state filter, the issues as a `query` over the `list` tool (the web pages through it), and a link to the page `new`, whose form opens an issue (action `create`). The page `issue` (route `:number`) shows one issue with a property editor and a Markdown editor for its body, both bound to the `update` action, and a button to close or reopen it; readers see them read-only. Under them come the issue's comments, oldest first, and a form that adds one (action `comment`).
+Issues contributes the page `issues`, opened by a `repo.tab` with the open count as its badge: the counts, a state filter, the issues as a `query` over the `list` tool (the web pages through it), and a **New issue** button (or the key `c`) that opens the page `new` in a dialog over the list. There a title, a Markdown description and a pill per property make the issue (action `create`); Ctrl or Cmd + Enter submits, and **Create more** keeps the dialog open for the next one. The page `issue` (route `:number`) shows one issue: its title and description, each edited in place, and a button to close or reopen it; beside them its properties, each picked in a popover (searchable options, people, dates, amounts) and saved as soon as it changes, the new value showing at once. All of these run the `update` action; readers see them read-only. Under the description comes the issue's activity, oldest first (opened, comments, closed), and a composer that adds a comment (action `comment`).
 
-The forge's participants (`participants` in [the deployment configuration](/deploying/#owners-readers-and-participants)) may open issues and comment: `create` and `comment`, as tools and as actions, are declared `participate`. A participant's new issue has a title and a body only, since `create` refuses their property values with `denied`, and the form they see has no property fields. Editing, closing and reopening stay `write`. See [UI contributions](/extensions/#ui-contributions).
+The forge's participants (`participants` in [the deployment configuration](/deploying/#owners-readers-and-participants)) may open issues and comment: `create` and `comment`, as tools and as actions, are declared `participate`. A participant's new issue has a title and a body only, since `create` refuses their property values with `denied`, and the composer they see has no property pickers. Editing, closing and reopening stay `write`. See [UI contributions](/extensions/#ui-contributions).
 
 ## Events
 

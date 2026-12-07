@@ -497,6 +497,125 @@ pub fn markdown_editor(name: &str, value: &str, label: Option<&str>, on_save: Op
 	)
 }
 
+/// A [`heading`] edited in place: saving posts `on_save` with
+/// `{…on_save.payload, <name>: <text>}`. Without `on_save` it is a heading.
+pub fn heading_editable(
+	text: &str,
+	level: u8,
+	subtitle: Option<&str>,
+	name: &str,
+	max_length: Option<u32>,
+	on_save: Option<Value>,
+) -> Node {
+	let editable = on_save.is_some();
+	node(
+		"heading",
+		vec![
+			("text", json!(text)),
+			("level", json!(level.clamp(2, 4))),
+			("subtitle", json!(subtitle)),
+			("name", if editable { json!(name) } else { Value::Null }),
+			("maxLength", if editable { json!(max_length) } else { Value::Null }),
+			("onSave", on_save.unwrap_or(Value::Null)),
+		],
+	)
+}
+
+/// A [`link`] or [`link_button`] that opens its page (of the same extension)
+/// in a dialog over the current one, and follows `shortcut` (`c`), a key
+/// pressed while no field has focus.
+pub fn in_dialog(mut link: Node, shortcut: Option<&str>) -> Node {
+	if let Some(map) = link.as_object_mut() {
+		map.insert("dialog".to_string(), json!(true));
+		if let Some(key) = shortcut {
+			map.insert("shortcut".to_string(), json!(key));
+		}
+	}
+	link
+}
+
+/// A [`property_editor`] laid out for a page's aside: one row per property,
+/// each edited on its own and saved as soon as it changes.
+pub fn property_sidebar(defs: Vec<Value>, values: Value, on_change: Option<Value>) -> Node {
+	let mut editor = property_editor(defs, values, on_change);
+	editor["layout"] = json!("sidebar");
+	editor
+}
+
+/// A Markdown editor for writing something new (a comment): always open, it
+/// posts `on_save` with `{…on_save.payload, <name>: <text>}` from a button
+/// reading `submit_text`, and empties once that succeeds.
+pub fn markdown_composer(name: &str, placeholder: Option<&str>, submit_text: &str, on_save: Value) -> Node {
+	node(
+		"markdownEditor",
+		vec![
+			("name", json!(name)),
+			("value", json!("")),
+			("placeholder", json!(placeholder)),
+			("variant", json!("composer")),
+			("submitText", json!(submit_text)),
+			("onSave", on_save),
+		],
+	)
+}
+
+/// A page's content beside a narrower aside, which moves under it on narrow
+/// screens.
+pub fn split(main: Vec<Node>, aside: Vec<Node>) -> Node {
+	node(
+		"split",
+		vec![
+			("main", Value::Array(main)),
+			("aside", if aside.is_empty() { Value::Null } else { Value::Array(aside) }),
+		],
+	)
+}
+
+/// A field of a [`compose`]: its name, placeholder and most characters.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ComposeField<'a> {
+	pub name: &'a str,
+	pub placeholder: Option<&'a str>,
+	pub max_length: Option<u32>,
+}
+
+impl ComposeField<'_> {
+	fn json(&self) -> Value {
+		node_fields(vec![
+			("name", json!(self.name)),
+			("placeholder", json!(self.placeholder)),
+			("maxLength", json!(self.max_length)),
+		])
+	}
+}
+
+/// Writing a new entity: a title, an optional Markdown body and pickers for
+/// `defs` starting at `values`. Submitting posts `action` with
+/// `{…payload, <title>: <text>, <body>: <text>, properties: {…}}` (only those
+/// changed from `values`); `more` labels a toggle that keeps the composer open for
+/// another.
+pub fn compose(
+	title: ComposeField,
+	body: Option<ComposeField>,
+	defs: Vec<Value>,
+	values: Value,
+	submit_text: &str,
+	action: Value,
+	more: Option<&str>,
+) -> Node {
+	node(
+		"compose",
+		vec![
+			("title", title.json()),
+			("body", body.map_or(Value::Null, |b| b.json())),
+			("defs", if defs.is_empty() { Value::Null } else { Value::Array(defs) }),
+			("values", if values.as_object().is_some_and(|v| !v.is_empty()) { values } else { Value::Null }),
+			("submit", json!({ "text": submit_text, "action": action })),
+			("more", json!(more)),
+		],
+	)
+}
+
 /// A change's diff, which the web renders from Git itself, with annotations
 /// `(path, line, text)` beside their lines.
 pub fn diff(git_ref: &str, path: Option<&str>, annotations: &[(&str, u32, &str)]) -> Node {
@@ -603,11 +722,19 @@ pub fn query_list(
 
 /// One entry of a [`timeline`]: when (Unix ms), who (an account id or DID),
 /// what.
+///
+/// Optional (`..Default::default()`): `tone`, `icon` (of the web's set),
+/// `body` (a node under the line) and `comment`, which shows the entry as the
+/// actor's words: `body` in a bubble under who and when.
+#[derive(Clone, Debug, Default)]
 pub struct Moment {
 	pub time: u64,
 	pub actor: Option<String>,
 	pub text: String,
 	pub tone: Option<Tone>,
+	pub icon: Option<String>,
+	pub body: Option<Node>,
+	pub comment: bool,
 }
 
 /// Entries in time order.
@@ -627,6 +754,9 @@ pub fn timeline(items: Vec<Moment>) -> Node {
 				("actor", actor),
 				("text", json!(m.text)),
 				("tone", json!(m.tone.map(Tone::as_str))),
+				("icon", json!(m.icon)),
+				("body", m.body.unwrap_or(Value::Null)),
+				("variant", if m.comment { json!("comment") } else { Value::Null }),
 			])
 		})
 		.collect();
@@ -945,7 +1075,37 @@ mod tests {
 					Some("issues/{number}"),
 					None,
 				),
-				timeline(vec![Moment { time: 1, actor: Some("acct_01jdzx3v6q8k9m2n4p5r7s8t9w".into()), text: "opened".into(), tone: Some(Tone::Muted) }]),
+				timeline(vec![
+					Moment { time: 1, actor: Some("acct_01jdzx3v6q8k9m2n4p5r7s8t9w".into()), text: "opened".into(), tone: Some(Tone::Muted), ..Default::default() },
+					Moment {
+						time: 2,
+						actor: Some("did:plc:ewvi7nxzyoun6zhxrhs64oiz".into()),
+						text: "commented".into(),
+						icon: Some("comment".into()),
+						body: Some(markdown("Looks good")),
+						comment: true,
+						..Default::default()
+					},
+				]),
+				split(
+					vec![heading_editable("Crash on push", 2, Some("#1"), "title", Some(200), Some(action("update", Some(json!({ "number": 1 })), None)))],
+					vec![property_sidebar(
+						vec![json!({ "name": "status", "kind": "select", "options": ["todo", "done"] })],
+						json!({ "status": "todo" }),
+						Some(action("update", Some(json!({ "number": 1 })), None)),
+					)],
+				),
+				markdown_composer("body", Some("Leave a comment"), "Comment", action("comment", Some(json!({ "number": 1 })), None)),
+				in_dialog(link_button("New issue", "new", Some("plus"), true), Some("c")),
+				compose(
+					ComposeField { name: "title", placeholder: Some("Issue title"), max_length: Some(200) },
+					Some(ComposeField { name: "body", placeholder: Some("Add a description…"), max_length: Some(20000) }),
+					vec![json!({ "name": "status", "kind": "select", "options": ["todo", "done"] })],
+					json!({ "status": "todo" }),
+					"Create issue",
+					action("create", None, None),
+					Some("Create more"),
+				),
 				filter_bar(&[Filter { name: "state", label: Some("State"), kind: "select", options: &[("open", "Open")], value: Some(json!("open")), ..Default::default() }]),
 				filter_bar_with(
 					&[

@@ -3,9 +3,10 @@
  * An extension's page, mounted generically: `/:org/:repo/-/x/:ext/<page route>`, or under the
  * extension's tab alias (`/:org/:repo/issues/7`). The page is the extension's page contribution
  * whose route matches what follows its base; its parameters go to the render. A page that shows
- * an entity (see `pageEntity`) gets that entity's panels beside it, from every extension.
+ * an entity (see `pageEntity`) gets that entity's panels beside it, from every extension, or at
+ * the end of its document's aside when the document is a `split`.
  */
-import { computed, nextTick } from "vue";
+import { computed, defineComponent, h, nextTick, provide, ref } from "vue";
 import { useRoute } from "vue-router";
 import { css } from "styled-system/css";
 import ExtSlot from "../components/ext/ExtSlot.vue";
@@ -15,6 +16,7 @@ import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import Skeleton from "../components/ui/Skeleton.vue";
 import { registry } from "../lib/client.ts";
 import { entityPanels, matchPage, pageEntity, resolveAlias } from "../lib/contributions.ts";
+import { pagePanelsKey } from "../lib/page-panels.ts";
 import { useRepo } from "../lib/repo-context.ts";
 import type { UiDocument } from "../lib/tartan-ui.ts";
 import { joinPath, repoLocation } from "../lib/paths.ts";
@@ -37,7 +39,21 @@ const view = computed(() => ({ route: rest.value }));
 const panelView = computed(() => (entity.value ? { entity: entity.value } : undefined));
 const hasPanels = computed(() => !!entity.value && entityPanels(all.value, entity.value.kind).length > 0);
 
+// A document laid out as a `split` shows the entity's panels in its own aside.
+const split = ref(false);
+provide(
+	pagePanelsKey,
+	defineComponent({
+		name: "PagePanels",
+		setup: () => () =>
+			hasPanels.value && entity.value
+				? h(ExtSlot, { org: org.value, repo: repo.value, slot: `entity.panel:${entity.value.kind}`, view: panelView.value })
+				: null,
+	}),
+);
+
 const onDoc = (doc: UiDocument | undefined) => {
+	split.value = doc?.root.t === "split";
 	// A link to a section (`#new-issue`) scrolls once the document is there.
 	if (doc && route.hash) void nextTick(() => document.getElementById(route.hash.slice(1))?.scrollIntoView());
 };
@@ -66,7 +82,7 @@ const styles = {
 		:back="repoLocation(org, repo)"
 		:back-label="`Back to ${repo}`"
 	/>
-	<div v-else-if="hasPanels" :class="styles.grid">
+	<div v-else-if="hasPanels && !split" :class="styles.grid">
 		<ExtView :org="org" :repo="repo" :contribution="match.contribution" :view="view" page @doc="onDoc" />
 		<aside :class="styles.aside" aria-label="Panels">
 			<ExtSlot :org="org" :repo="repo" :slot="`entity.panel:${entity!.kind}`" :view="panelView" />

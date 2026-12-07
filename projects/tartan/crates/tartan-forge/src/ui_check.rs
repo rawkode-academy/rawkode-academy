@@ -74,6 +74,8 @@ pub const NODE_TYPES: &[&str] = &[
     "timeline",
     "filterBar",
     "nav",
+    "split",
+    "compose",
 ];
 
 /// The tones, frozen.

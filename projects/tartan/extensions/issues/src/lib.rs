@@ -136,7 +136,7 @@ impl Extension for Issues {
 				let projects = store::projects()?;
 				Ok(issue::list_doc(counts, &view, &projects, access.participate).to_string())
 			}
-			"new" => Ok(issue::new_doc(&defs(), access).to_string()),
+			"new" => Ok(issue::new_doc(&defs(), access, props["dialog"] == true).to_string()),
 			"issue" => {
 				let number = route_param(&ctx, "number")
 					.and_then(|n| n.parse::<u32>().ok())

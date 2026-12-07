@@ -616,8 +616,9 @@ pub const FORM_TITLE: &str = "_title";
 /// The form's input for the body.
 pub const FORM_BODY: &str = "_body";
 
-/// The `create` arguments of the tab's form: `_title`, `_body` and one input
-/// per property, named after it. An empty input is not set, so the
+/// The `create` arguments of the new-issue page's composer: `_title`, `_body` and the typed
+/// values under `properties`, or, as a plain form posts them, one input per property named
+/// after it. An empty input is not set, so the
 /// property's default shows. A checkbox or a multi-select is always a value,
 /// so a default can be turned off or emptied.
 pub fn form_args(payload: &Value, defs: &[PropertyDef]) -> Result<Value, Error> {
@@ -632,6 +633,17 @@ pub fn form_args(payload: &Value, defs: &[PropertyDef]) -> Result<Value, Error> 
 			_ => continue,
 		};
 		properties.insert(def.name.clone(), value);
+	}
+	// The composer posts typed values under `properties`, only those changed from the defaults.
+	if let Some(given) = payload["properties"].as_object() {
+		for def in defs {
+			match given.get(&def.name) {
+				Some(Value::Null) | None => {}
+				Some(value) => {
+					properties.insert(def.name.clone(), value.clone());
+				}
+			}
+		}
 	}
 	Ok(json!({
 		"title": payload[FORM_TITLE],
@@ -803,64 +815,36 @@ fn author_node(a: &Author) -> ui::Node {
 /// The action id of the tab's form.
 pub const CREATE_ACTION: &str = "create";
 
-/// The form that opens an issue from the tab.
-pub fn create_form(defs: &[PropertyDef]) -> ui::Node {
-	let mut inputs = vec![
-		ui::input(FORM_TITLE, Some("Title"), true),
-		ui::textarea(FORM_BODY, Some("Description (Markdown)"), false),
-	];
-	for def in defs.iter().filter(|d| d.kind.is_some()).take(FORM_PROPERTIES_MAX) {
-		let name = def.name.as_str();
-		let label = def.title();
-		let choices = || {
-			def.options
-				.iter()
-				.take(PROPERTY_OPTIONS_SHOWN)
-				.map(|o| json!({ "value": o, "label": def.option_title(o) }))
-		};
-		let typed = |input_type: &str| {
-			let mut input = ui::input(name, Some(label), false);
-			input["inputType"] = json!(input_type);
-			input
-		};
-		inputs.push(match def.kind {
-			Some(Kind::Select) => {
-				let mut options = vec![json!({ "value": "", "label": "—" })];
-				options.extend(choices());
-				json!({
-					"t": "select",
-					"name": name,
-					"label": label,
-					"options": options,
-					"value": def.default.as_ref().and_then(Value::as_str).unwrap_or(""),
-				})
-			}
-			Some(Kind::MultiSelect) => json!({
-				"t": "select",
-				"multiple": true,
-				"name": name,
-				"label": label,
-				"options": choices().collect::<Vec<_>>(),
-				"value": def.default.clone().unwrap_or_else(|| json!([])),
-			}),
-			Some(Kind::Boolean) => json!({
-				"t": "checkbox",
-				"name": name,
-				"label": label,
-				"value": def.default.as_ref().and_then(Value::as_bool).unwrap_or(false),
-			}),
-			Some(Kind::LongText) => ui::textarea(name, Some(&format!("{label} (Markdown)")), false),
-			Some(Kind::Number) => typed("number"),
-			Some(Kind::Date) => typed("date"),
-			Some(Kind::Url) => typed("url"),
-			Some(Kind::Money) => {
-				let currency = def.currency.as_deref().unwrap_or_default();
-				ui::input(name, Some(&format!("{label} ({currency})")), false)
-			}
-			_ => ui::input(name, Some(label), false),
-		});
-	}
-	ui::form(inputs, "Open issue", ui::action(CREATE_ACTION, None, None))
+/// The composer that opens an issue: a title, a Markdown description and a picker per
+/// property (those of `defs` with a known kind), starting at the properties' defaults.
+pub fn create_composer(defs: &[PropertyDef]) -> ui::Node {
+	let shown: Vec<PropertyDef> = defs
+		.iter()
+		.filter(|d| d.kind.is_some())
+		.take(FORM_PROPERTIES_MAX)
+		.cloned()
+		.collect();
+	let defaults: Map<String, Value> = shown
+		.iter()
+		.filter_map(|d| d.default.clone().map(|v| (d.name.clone(), v)))
+		.collect();
+	ui::compose(
+		ui::ComposeField {
+			name: FORM_TITLE,
+			placeholder: Some("Issue title"),
+			max_length: Some(TITLE_MAX_CHARS as u32),
+		},
+		Some(ui::ComposeField {
+			name: FORM_BODY,
+			placeholder: Some("Add a description\u{2026} (Markdown)"),
+			max_length: Some(BODY_MAX_CHARS as u32),
+		}),
+		defs_json(&shown).as_array().cloned().unwrap_or_default(),
+		Value::Object(defaults),
+		"Create issue",
+		ui::action(CREATE_ACTION, None, None),
+		Some("Create more"),
+	)
 }
 
 /// A property's value as text: options by their titles, money in its currency.
@@ -995,7 +979,7 @@ pub fn list_doc(counts: (i64, i64), view: &ListView, projects: &[String], can_op
 			..Default::default()
 		});
 	}
-	let new_issue = || ui::link_button("New issue", NEW_PAGE_ROUTE, Some("plus"), true);
+	let new_issue = || ui::in_dialog(ui::link_button("New issue", NEW_PAGE_ROUTE, Some("plus"), true), Some("c"));
 	let end = if can_open { vec![new_issue()] } else { Vec::new() };
 	let bar = ui::filter_bar_with(&filters, true, end);
 	if open + closed == 0 && view.project.is_none() {
@@ -1093,24 +1077,97 @@ fn back_link() -> ui::Node {
 /// The route of the new-issue page.
 pub const NEW_PAGE_ROUTE: &str = "new";
 
-/// The `new` page: the form that opens an issue, with the properties only for those who may
-/// write.
-pub fn new_doc(defs: &[PropertyDef], access: Access) -> Value {
+/// The `new` page: the composer that opens an issue, with the properties only for those who
+/// may write. Shown in a dialog (the list's New issue button, prop `dialog`), it leaves out
+/// the link back to the list.
+pub fn new_doc(defs: &[PropertyDef], access: Access, in_dialog: bool) -> Value {
 	let defs = if access.write { defs } else { &[] };
-	ui::doc(ui::stack(vec![
-		back_link(),
-		ui::heading("New issue", 2),
-		ui::card(vec![create_form(defs)]),
-	]))
+	let composer = create_composer(defs);
+	if in_dialog {
+		return ui::doc(composer);
+	}
+	ui::doc(ui::stack(vec![back_link(), composer]))
 }
 
-/// The `issue` page: one issue, its properties in a `propertyEditor` and its
-/// body in a `markdownEditor`, both bound to the `update` action for those
-/// who may write, and a button to close or reopen it; then its comments, oldest first, and a
-/// form to comment for those who may participate.
+/// Who did something, for a timeline: the person (an agent's or another's call as the person
+/// it acts for), and words to add after the verb, such as `(agent)`. An author stored before
+/// authors were people has no person; their id is named in the words instead.
+fn timeline_actor(a: &Author) -> (Option<String>, String) {
+	match (a.kind.as_str(), &a.on_behalf_of) {
+		("agent", Some(user)) if is_person(user) => (Some(user.clone()), " (agent)".to_string()),
+		(_, Some(user)) if is_person(user) => (Some(user.clone()), format!(" via {}", a.id)),
+		_ if is_person(&a.id) => (Some(a.id.clone()), String::new()),
+		_ => (None, format!(" by {}", a.id)),
+	}
+}
+
+/// The issue's activity, oldest first: when it was opened, its comments and, for a closed
+/// issue, when it was closed.
+fn activity(i: &Issue, comments: &[Comment]) -> ui::Node {
+	let (actor, by) = timeline_actor(&i.author);
+	let mut moments = vec![ui::Moment {
+		time: i.created_at,
+		actor,
+		text: format!("opened this issue{by}"),
+		tone: Some(Tone::Success),
+		icon: Some("issue-opened".into()),
+		..Default::default()
+	}];
+	for c in comments {
+		let (actor, by) = timeline_actor(&c.author);
+		moments.push(ui::Moment {
+			time: c.created_at,
+			actor,
+			text: format!("commented{by}"),
+			icon: Some("comment".into()),
+			body: Some(ui::markdown(c.body.clone())),
+			comment: true,
+			..Default::default()
+		});
+	}
+	if let (State::Closed, Some(at)) = (i.state, i.closed_at) {
+		moments.push(ui::Moment {
+			time: at,
+			text: "Closed this issue".to_string(),
+			tone: Some(Tone::Muted),
+			icon: Some("issue-closed".into()),
+			..Default::default()
+		});
+	}
+	moments.sort_by_key(|m| m.time);
+	ui::timeline(moments)
+}
+
+/// The `issue` page: the issue's title (edited in place), who opened it and when, its
+/// description (edited in place) and its activity with a composer for a comment, beside its
+/// properties, each edited on its own. Editing is for those who may write, the composer for
+/// those who may participate.
 pub fn issue_doc(i: &Issue, comments: &[Comment], defs: &[PropertyDef], access: Access) -> Value {
 	let can_write = access.write;
 	let target = json!({ "number": i.number });
+	let update = can_write.then(|| ui::action(UPDATE_ACTION, Some(target.clone()), None));
+	let title = ui::heading_editable(
+		&i.title,
+		2,
+		Some(&format!("#{}", i.number)),
+		"title",
+		Some(TITLE_MAX_CHARS as u32),
+		update.clone(),
+	);
+	let head = if can_write {
+		let (text, action, tone) = match i.state {
+			State::Open => ("Close issue", CLOSE_ACTION, Tone::Neutral),
+			State::Closed => ("Reopen issue", REOPEN_ACTION, Tone::Success),
+		};
+		let mut head = ui::row(vec![
+			title,
+			ui::button(text, ui::action(action, Some(target.clone()), None), Some(tone)),
+		]);
+		head["align"] = json!("between");
+		head
+	} else {
+		title
+	};
 	let mut meta = vec![
 		state_badge(i.state),
 		author_node(&i.author),
@@ -1119,65 +1176,33 @@ pub fn issue_doc(i: &Issue, comments: &[Comment], defs: &[PropertyDef], access: 
 	if let Some(project) = &i.project {
 		meta.push(ui::badge(project.clone(), Tone::Neutral));
 	}
-	let update = can_write.then(|| ui::action(UPDATE_ACTION, Some(target.clone()), None));
-	let mut properties = ui::property_editor(
-		defs_json(defs).as_array().cloned().unwrap_or_default(),
-		Value::Object(shown_properties(&i.properties, defs)),
-		update.clone(),
-	);
-	let mut body = ui::markdown_editor("body", &i.body, Some("Description"), update);
-	if !can_write {
-		properties["readOnly"] = json!(true);
-		body["readOnly"] = json!(true);
-	}
-	let title = ui::heading_subtitled(&i.title, 2, &format!("#{}", i.number));
-	let head = if can_write {
-		let (text, action, tone) = match i.state {
-			State::Open => ("Close issue", CLOSE_ACTION, Tone::Danger),
-			State::Closed => ("Reopen issue", REOPEN_ACTION, Tone::Success),
-		};
-		let mut head = ui::row(vec![
-			title,
-			ui::button(text, ui::action(action, Some(target), None), Some(tone)),
-		]);
-		head["align"] = json!("between");
-		head
-	} else {
-		title
-	};
-	let mut children = vec![back_link(), head, ui::row(meta), ui::divider(), body];
-	if !defs.is_empty() {
-		children.push(properties);
-	}
-	children.push(comments_section(i.number, comments, access));
-	ui::doc(ui::stack(children))
-}
-
-/// The comments under an issue and, for those who may participate, the form that adds one.
-fn comments_section(number: u32, comments: &[Comment], access: Access) -> ui::Node {
-	let mut items: Vec<ui::Node> = comments
-		.iter()
-		.map(|c| {
-			ui::card(vec![
-				ui::row(vec![
-					author_node(&c.author),
-					ui::text_toned(format!("commented {}", date(c.created_at)), Tone::Muted),
-				]),
-				ui::markdown(c.body.clone()),
-			])
-		})
-		.collect();
-	if items.is_empty() {
-		items.push(ui::text_toned("No comments yet.", Tone::Muted));
-	}
+	let mut body = ui::markdown_editor("body", &i.body, Some("Description"), update.clone());
+	body["placeholder"] = json!("No description provided.");
+	let mut main = vec![back_link(), head, ui::row(meta), body, ui::section("Activity", vec![activity(i, comments)])];
 	if access.participate {
-		items.push(ui::form(
-			vec![ui::textarea("body", Some("Comment (Markdown)"), true)],
+		main.push(ui::markdown_composer(
+			"body",
+			Some("Leave a comment\u{2026}"),
 			"Comment",
-			ui::action(COMMENT_ACTION, Some(json!({ "number": number })), None),
+			ui::action(COMMENT_ACTION, Some(target), None),
 		));
 	}
-	ui::section(&format!("Comments ({})", comments.len()), items)
+	let mut aside = Vec::new();
+	if !defs.is_empty() {
+		let mut properties = ui::property_sidebar(
+			defs_json(defs).as_array().cloned().unwrap_or_default(),
+			Value::Object(shown_properties(&i.properties, defs)),
+			update,
+		);
+		if !can_write {
+			properties["readOnly"] = json!(true);
+		}
+		aside.push(properties);
+	}
+	if !can_write {
+		main[3]["readOnly"] = json!(true);
+	}
+	ui::doc(ui::split(main, aside))
 }
 
 /// The action that changes an issue from its page.
@@ -1453,6 +1478,8 @@ mod tests {
 		assert_eq!(bar["filters"][1]["name"], SEARCH_FILTER);
 		assert_eq!(bar["filters"][2]["placeholder"], "All projects");
 		assert_eq!(bar["end"][0]["href"], NEW_PAGE_ROUTE);
+		assert_eq!(bar["end"][0]["dialog"], true, "the composer opens over the list");
+		assert_eq!(bar["end"][0]["shortcut"], "c");
 		let list = &children[1];
 		assert_eq!(list["t"], "query");
 		assert_eq!(list["layout"], "list");
@@ -1480,10 +1507,16 @@ mod tests {
 			Some(2),
 			"no projects"
 		);
-		let form = &new_doc(&[], Access::default())["root"]["children"][2]["children"][0];
-		assert_eq!(form["t"], "form");
-		assert_eq!(form["submit"]["action"]["id"], CREATE_ACTION);
-		assert_eq!(form["fields"][0]["name"], FORM_TITLE);
+		let page = new_doc(&[], Access::default(), false);
+		assert_eq!(page["root"]["children"][0], back_link());
+		let composer = &page["root"]["children"][1];
+		assert_eq!(composer["t"], "compose");
+		assert_eq!(composer["submit"]["action"]["id"], CREATE_ACTION);
+		assert_eq!(composer["title"]["name"], FORM_TITLE);
+		assert_eq!(composer["body"]["name"], FORM_BODY);
+		assert_eq!(composer["more"], "Create more");
+		let dialog = new_doc(&[], Access::default(), true);
+		assert_eq!(dialog["root"]["t"], "compose", "no link back in a dialog");
 	}
 
 	#[test]
@@ -1606,6 +1639,18 @@ mod tests {
 		assert!(args["properties"].get("note").is_none());
 		assert!(new_issue(&args, &defs()).is_ok());
 		assert!(form_args(&json!({ "estimate": "x" }), &defs()).is_err());
+
+		// The composer's typed values, over the plain form's.
+		let args = form_args(
+			&json!({
+				"_title": "Crash",
+				"properties": { "status": "done", "estimate": 3, "notes": null, "unknown": 1 },
+			}),
+			&defs(),
+		)
+		.unwrap();
+		assert_eq!(args["properties"], json!({ "status": "done", "estimate": 3 }));
+		assert!(new_issue(&args, &defs()).is_ok());
 	}
 
 	#[test]
@@ -1684,30 +1729,16 @@ mod tests {
 			"size": { "kind": "number" },
 			"tags": { "kind": "multiselect", "options": ["a", "b"], "labels": { "b": "Bee" }, "default": ["a"] },
 		}}));
-		let form = create_form(&defs);
-		let input = |name: &str| {
-			form["fields"]
-				.as_array()
-				.unwrap()
-				.iter()
-				.find(|f| f["name"] == name)
-				.unwrap()
-				.clone()
-		};
-		assert_eq!(input("budget")["label"], "budget (GBP)");
-		assert_eq!(input("due")["inputType"], "date");
-		assert_eq!(input("flag")["t"], "checkbox");
-		assert_eq!(input("flag")["value"], true);
-		assert_eq!(input("link")["inputType"], "url");
-		assert_eq!(input("notes")["t"], "textarea");
-		assert_eq!(input("owner")["t"], "input");
-		assert_eq!(input("size")["inputType"], "number");
-		assert_eq!(input("tags")["multiple"], true);
-		assert_eq!(
-			input("tags")["options"][1],
-			json!({ "value": "b", "label": "Bee" })
-		);
-		assert_eq!(input("tags")["value"], json!(["a"]));
+		let composer = create_composer(&defs);
+		let shown: Vec<&str> = composer["defs"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter_map(|d| d["name"].as_str())
+			.collect();
+		assert_eq!(shown, ["budget", "due", "flag", "link", "notes", "owner", "size", "tags"]);
+		assert_eq!(composer["defs"][7]["labels"], json!({ "b": "Bee" }));
+		assert_eq!(composer["values"], json!({ "flag": true, "tags": ["a"] }), "the defaults");
 		let args = form_args(
 			&json!({
 				"_title": "t",
@@ -1753,22 +1784,28 @@ mod tests {
 			.unwrap()
 			.clone();
 		let doc = issue_doc(&i, &[], &defs, WRITER);
-		let children = doc["root"]["children"].as_array().unwrap();
+		let split = &doc["root"];
+		assert_eq!(split["t"], "split");
+		let children = split["main"].as_array().unwrap();
 		assert_eq!(children[0], back_link());
 		let head = &children[1];
-		assert_eq!(head["children"][0]["text"], "Issue 5");
-		assert_eq!(head["children"][0]["subtitle"], "#5");
+		let title = &head["children"][0];
+		assert_eq!(title["text"], "Issue 5");
+		assert_eq!(title["subtitle"], "#5");
+		assert_eq!(title["name"], "title", "the title is edited in place");
+		assert_eq!(title["onSave"], json!({ "id": "update", "payload": { "number": 5 } }));
 		assert_eq!(head["children"][1]["action"]["id"], CLOSE_ACTION);
 		let facts = &children[2]["children"];
 		assert_eq!(facts[0]["text"], "Open");
 		assert_eq!(facts[1]["t"], "text", "a legacy author id shows as text");
-		let body = &children[4];
+		let body = &children[3];
 		assert_eq!(body["t"], "markdownEditor");
 		assert_eq!(body["name"], "body");
 		assert_eq!(body["value"], "# Steps\n\n1. push");
 		assert_eq!(body["onSave"]["id"], "update");
-		let editor = &children[5];
+		let editor = &split["aside"][0];
 		assert_eq!(editor["t"], "propertyEditor");
+		assert_eq!(editor["layout"], "sidebar");
 		assert_eq!(editor["values"]["notes"], "- a");
 		assert_eq!(editor["defs"][0]["name"], "notes");
 		assert_eq!(
@@ -1777,11 +1814,14 @@ mod tests {
 		);
 
 		let read = issue_doc(&i, &[], &defs, Access::default());
-		let children = read["root"]["children"].as_array().unwrap();
+		let children = read["root"]["main"].as_array().unwrap();
 		assert_eq!(children[1]["t"], "heading", "no close button");
-		assert_eq!(children[4]["readOnly"], true);
-		assert_eq!(children[5]["readOnly"], true);
-		assert!(children[5].get("onChange").is_none());
+		assert!(children[1].get("onSave").is_none(), "nor an editable title");
+		assert_eq!(children[3]["readOnly"], true);
+		let editor = &read["root"]["aside"][0];
+		assert_eq!(editor["readOnly"], true);
+		assert!(editor.get("onChange").is_none());
+		assert_eq!(children.last().unwrap()["t"], "section", "no composer for readers");
 	}
 
 	#[test]
@@ -1830,12 +1870,8 @@ mod tests {
 			Err(Error::Denied(_))
 		));
 		assert!(properties_allowed(&typed, WRITER).is_ok());
-		let form = &new_doc(&defs, participant)["root"]["children"][2]["children"][0];
-		assert_eq!(
-			form["fields"].as_array().map(Vec::len),
-			Some(2),
-			"title and body only"
-		);
+		let composer = &new_doc(&defs, participant, false)["root"]["children"][1];
+		assert!(composer.get("defs").is_none(), "title and body only");
 
 		let i = issue(3, State::Open);
 		let comment = Comment {
@@ -1845,25 +1881,29 @@ mod tests {
 			author: author(),
 			created_at: 1_762_128_000_000,
 		};
-		let doc = issue_doc(&i, std::slice::from_ref(&comment), &[], participant);
-		let children = doc["root"]["children"].as_array().unwrap();
-		assert_eq!(children[1]["t"], "heading", "no close button");
-		let section = children.last().unwrap();
-		assert_eq!(section["title"], "Comments (1)");
-		assert_eq!(section["children"][0]["children"][1]["md"], "**same here**");
-		assert_eq!(section["children"][1]["submit"]["action"]["id"], COMMENT_ACTION);
-		assert_eq!(section["children"][1]["submit"]["action"]["payload"]["number"], 3);
+		let mut closed = issue(3, State::Closed);
+		closed.closed_at = Some(1_762_200_000_000);
+		let doc = issue_doc(&closed, std::slice::from_ref(&comment), &[], participant);
+		let main = doc["root"]["main"].as_array().unwrap();
+		assert_eq!(main[1]["t"], "heading", "no close button");
+		assert!(doc["root"].get("aside").is_none(), "no properties");
+		let activity = &main[4];
+		assert_eq!(activity["title"], "Activity");
+		let items = activity["children"][0]["items"].as_array().unwrap();
+		assert_eq!(items.len(), 3);
+		assert_eq!(items[0]["text"], "opened this issue by usr_dev");
+		assert_eq!(items[1]["variant"], "comment");
+		assert_eq!(items[1]["body"]["md"], "**same here**");
+		assert_eq!(items[2]["icon"], "issue-closed");
+		let composer = &main[5];
+		assert_eq!(composer["variant"], "composer");
+		assert_eq!(composer["onSave"]["id"], COMMENT_ACTION);
+		assert_eq!(composer["onSave"]["payload"]["number"], 3);
 		let read = issue_doc(&i, &[], &[], Access::default());
-		let section = read["root"]["children"]
-			.as_array()
-			.unwrap()
-			.last()
-			.unwrap()
-			.clone();
 		assert_eq!(
-			section["children"].as_array().map(Vec::len),
-			Some(1),
-			"no form for readers"
+			read["root"]["main"].as_array().map(Vec::len),
+			Some(5),
+			"no composer for readers"
 		);
 		assert_eq!(comment_json(&comment)["author"]["id"], "usr_dev");
 	}

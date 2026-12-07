@@ -46,6 +46,8 @@ export interface ApplyOptions {
 	replace?: (doc: NonNullable<ActionResult["render"]>) => void;
 	/** The extension's base page, which a relative `navigate` resolves against. */
 	base?: string;
+	/** Whether to go where the result says (default true); false keeps a composer open for another. */
+	follow?: boolean;
 }
 
 /**
@@ -61,7 +63,7 @@ export const applyResult = (
 	if (result.render && options.replace) options.replace(result.render);
 	if (result.invalidate?.length) invalidate(options.extension, result.invalidate);
 	const target = result.navigate ? navigateTarget(result.navigate, options.base) : null;
-	if (target) void options.router?.push(target);
+	if (target && options.follow !== false) void options.router?.push(target);
 };
 
 /** Who runs an action: the client's `act`, bound to a repository. */

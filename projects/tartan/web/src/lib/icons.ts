@@ -45,6 +45,8 @@ const KNOWN: Record<string, IconName> = {
 	"git-branch": "repo",
 	organization: "org",
 	copy: "copy",
+	comment: "comment",
+	"comment-discussion": "comment",
 };
 
 export const iconFor = (name: string | null | undefined): IconName => (name && KNOWN[name]) || "puzzle";

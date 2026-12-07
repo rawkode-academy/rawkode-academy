@@ -33,13 +33,15 @@ const props = defineProps<{
 	view?: ViewContext;
 	/** How a page that is missing says so; panels and widgets show an error instead. */
 	page?: boolean;
+	/** The props of the first render (a page shown in a dialog gets `{dialog: true}`). */
+	initialProps?: Record<string, unknown>;
 }>();
 const emit = defineEmits<{ doc: [doc: UiDocument | undefined] }>();
 const router = useRouter();
 
 const doc = shallowRef<UiDocument>();
 const error = shallowRef<unknown>();
-const renderProps = ref<Record<string, unknown>>({});
+const renderProps = ref<Record<string, unknown>>({ ...props.initialProps });
 const holds = ref(0);
 const updatedAt = ref<number | null>(null);
 let controller: AbortController | undefined;
@@ -74,7 +76,7 @@ const load = async ({ quiet = false } = {}) => {
 watch(
 	() => [props.org, props.repo, props.contribution.extension, props.contribution.render, JSON.stringify(view.value), settings.sandbox],
 	() => {
-		renderProps.value = {};
+		renderProps.value = { ...props.initialProps };
 		doc.value = undefined;
 		void load();
 	},
@@ -112,14 +114,14 @@ const context: UiContext = {
 		return renderProps.value;
 	},
 	may: (action) => mayRun(all.value, props.contribution.extension, action),
-	run: async (action, payload) => {
+	run: async (action, payload, options) => {
 		try {
 			const result = await runAction(
 				(extension, id, body) => client.act(props.org, props.repo, extension, id, body),
 				props.contribution.extension,
 				action,
 				{ ...view.value, payload, contribution: props.contribution.render },
-				{ router, replace: (next) => (doc.value = next), base: context.base },
+				{ router, replace: (next) => (doc.value = next), base: context.base, follow: options?.follow },
 			);
 			// Badges may have changed.
 			void registry.refresh(props.org, props.repo);

@@ -35,14 +35,34 @@ export interface GridNode { t: "grid"; children: UiNode[]; cols?: number }
 export interface CardNode { t: "card"; children: UiNode[]; title?: string }
 export interface SectionNode { t: "section"; title: string; children: UiNode[] }
 export interface DividerNode { t: "divider" }
-export interface HeadingNode { t: "heading"; text: string; level?: 2 | 3 | 4; subtitle?: string }
+export interface HeadingNode {
+	t: "heading";
+	text: string;
+	level?: 2 | 3 | 4;
+	subtitle?: string;
+	/** With `onSave`: the field the edited text is posted as. */
+	name?: string;
+	maxLength?: number;
+	/** Makes the heading editable in place. */
+	onSave?: UiAction;
+}
 export interface TextNode { t: "text"; text: string; tone?: Tone; mono?: boolean }
 export interface LabelNode { t: "label"; text: string }
 export interface BadgeNode { t: "badge"; text: string; tone?: Tone }
 export interface EmptyNode { t: "empty"; text: string; body?: string }
 export interface MarkdownNode { t: "markdown"; md: string }
 export interface CodeNode { t: "code"; text: string; lang?: string }
-export interface LinkNode { t: "link"; text: string; href: string; icon?: string; variant?: "text" | "button" | "primary" }
+export interface LinkNode {
+	t: "link";
+	text: string;
+	href: string;
+	icon?: string;
+	variant?: "text" | "button" | "primary";
+	/** Opens the linked page of the same extension in a dialog over this one. */
+	dialog?: boolean;
+	/** A key that follows the link while no field has focus. */
+	shortcut?: string;
+}
 export interface PersonNode { t: "person"; account?: string; did?: string }
 export interface StatNode { t: "stat"; label: string; value: number; tone?: Tone }
 export interface KvNode { t: "kv"; items: { k: string; v: Cell }[] }
@@ -109,6 +129,8 @@ export interface PropertyEditorNode {
 	values: Record<string, PropertyValue>;
 	onChange?: UiAction;
 	readOnly?: boolean;
+	/** `panel` (default): saved together; `sidebar`: one row per property, each saved as it changes. */
+	layout?: "panel" | "sidebar";
 }
 export interface MarkdownEditorNode {
 	t: "markdownEditor";
@@ -119,6 +141,9 @@ export interface MarkdownEditorNode {
 	maxLength?: number;
 	onSave?: UiAction;
 	readOnly?: boolean;
+	/** `document` (default): rendered, edited in place; `composer`: always an editor, emptied once saved. */
+	variant?: "document" | "composer";
+	submitText?: string;
 }
 export interface DiffNode {
 	t: "diff";
@@ -160,7 +185,16 @@ export interface QueryNode {
 export interface PersonRef { account?: string; did?: string }
 export interface TimelineNode {
 	t: "timeline";
-	items: { time: number; actor?: PersonRef; text: string; body?: UiNode; tone?: Tone }[];
+	items: {
+		time: number;
+		actor?: PersonRef;
+		text: string;
+		body?: UiNode;
+		tone?: Tone;
+		icon?: string;
+		/** `comment`: the actor's words, `body` in a bubble under who and when. */
+		variant?: "event" | "comment";
+	}[];
 }
 export interface FilterBarNode {
 	t: "filterBar";
@@ -180,6 +214,19 @@ export interface NavNode {
 	t: "nav";
 	label?: string;
 	items: { text: string; href: string; icon?: string; note?: string; current?: boolean }[];
+}
+
+export interface SplitNode { t: "split"; main: UiNode[]; aside?: UiNode[] }
+export interface ComposeField { name: string; placeholder?: string; maxLength?: number }
+export interface ComposeNode {
+	t: "compose";
+	title: ComposeField;
+	body?: ComposeField;
+	defs?: PropertyDef[];
+	values?: Record<string, PropertyValue>;
+	submit: { text: string; action: UiAction };
+	/** Labels a toggle that keeps the composer open and empty after a submit. */
+	more?: string;
 }
 
 export type UiNode =
@@ -216,7 +263,9 @@ export type UiNode =
 	| QueryNode
 	| TimelineNode
 	| FilterBarNode
-	| NavNode;
+	| NavNode
+	| SplitNode
+	| ComposeNode;
 
 export type NodeType = UiNode["t"];
 export type NodeOf<T extends NodeType> = Extract<UiNode, { t: T }>;
@@ -260,6 +309,8 @@ const NODE_TYPE_SET = {
 	timeline: 1,
 	filterBar: 1,
 	nav: 1,
+	split: 1,
+	compose: 1,
 } satisfies Record<NodeType, 1>;
 export const NODE_TYPES = Object.keys(NODE_TYPE_SET) as NodeType[];
 

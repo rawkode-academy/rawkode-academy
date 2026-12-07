@@ -55,11 +55,11 @@ module and the extension agree.
 
 | Name                         | Right | What it does                                                                                   |
 | ---------------------------- | ----- | ---------------------------------------------------------------------------------------------- |
-| `repo.tab` `issues-tab`      | read  | opens page `issues` (route ``): counts, a state filter, a `query` over `list`, a "New issue" form |
-| `repo.page` `issue-page`     | read  | opens page `issue` (route `:number`): `propertyEditor` and `markdownEditor` bound to `update`, then the comments |
-| `repo.page` `new-issue-page` | participate | opens page `new`: the form that opens an issue                                     |
-| action `create`              | participate | the form's `_title`, `_body` and, for writers, one field per property; invalidates `issues` |
-| action `comment`             | participate | the issue page's comment form; invalidates `issue`                                   |
+| `repo.tab` `issues-tab`      | read  | opens page `issues` (route ``): counts, a state filter, a `query` over `list`, a "New issue" button that opens page `new` in a dialog (key `c`) |
+| `repo.page` `issue-page`     | read  | opens page `issue` (route `:number`), a `split`: the title (`heading` edited in place) and description (`markdownEditor`) bound to `update`, the activity as a `timeline` and a comment composer; beside them the properties (`propertyEditor`, layout `sidebar`, each saved as it changes) |
+| `repo.page` `new-issue-page` | participate | opens page `new`: a `compose` node (title, description, property pickers, "Create more"); prop `dialog` leaves out the link back |
+| action `create`              | participate | the composer's `_title`, `_body` and, for writers, `properties` (a plain form's one field per property also works); invalidates `issues` |
+| action `comment`             | participate | the issue page's comment composer; invalidates `issue`                              |
 | actions `update` `close` `reopen` | write | the tools of the same name; invalidate `issues` and `issue`                               |
 | badge `open`                 | read  | the open count, beside the tab                                                                 |
 | tool `list`                  | read  | `state` (`open` by default, `closed`, `all`), `limit` 1–100 (30), `before`; no bodies           |

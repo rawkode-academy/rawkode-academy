@@ -401,7 +401,25 @@
 				"subtitle": {
 					"type": "string",
 					"description": "Muted text beside the heading."
+				},
+				"name": {
+					"$ref": "#/$defs/fieldName",
+					"description": "With onSave: the field the edited text is posted as."
+				},
+				"maxLength": {
+					"type": "integer",
+					"minimum": 1,
+					"maximum": 10000
+				},
+				"onSave": {
+					"$ref": "#/$defs/action",
+					"description": "Makes the heading editable in place (one line): saving posts onSave with {\u2026onSave.payload, <name>: <text>}. Needs name."
 				}
+			},
+			"dependentRequired": {
+				"onSave": [
+					"name"
+				]
 			}
 		},
 		"text": {
@@ -546,6 +564,15 @@
 						"primary"
 					],
 					"description": "text (default), or a link shown as a button or the primary button."
+				},
+				"dialog": {
+					"type": "boolean",
+					"description": "Opens the linked page of the same extension in a dialog over the current page instead of going to it; the address is still the page's, so it opens in a new tab as a page. An action result's navigate closes the dialog."
+				},
+				"shortcut": {
+					"type": "string",
+					"pattern": "^[a-z0-9]$",
+					"description": "A key that follows the link while the page shows it and no field has focus (c for a New button)."
 				}
 			}
 		},
@@ -1102,9 +1129,16 @@
 				},
 				"readOnly": {
 					"type": "boolean"
+				},
+				"layout": {
+					"enum": [
+						"panel",
+						"sidebar"
+					],
+					"description": "panel (default): every property's control in a card, saved together. sidebar: one compact row per property, each edited in a popover and saved on its own as soon as it changes, the new value shown at once."
 				}
 			},
-			"description": "Typed properties; changing one posts onChange with {\u2026onChange.payload, properties: {<name>: <value>}} (null clears)."
+			"description": "Typed properties; saving posts onChange with {\u2026onChange.payload, properties: {<name>: <value>}} holding the changed ones (null clears)."
 		},
 		"markdownEditor": {
 			"type": "object",
@@ -1140,6 +1174,18 @@
 				},
 				"readOnly": {
 					"type": "boolean"
+				},
+				"variant": {
+					"enum": [
+						"document",
+						"composer"
+					],
+					"description": "document (default): the Markdown rendered, edited in place. composer: always an editor, for writing something new (a comment); it empties once onSave succeeds."
+				},
+				"submitText": {
+					"type": "string",
+					"maxLength": 40,
+					"description": "The composer's button (default Save)."
 				}
 			},
 			"description": "Markdown shown rendered, with an editor; saving posts onSave with {\u2026onSave.payload, <name>: <text>}."
@@ -1361,6 +1407,16 @@
 							},
 							"tone": {
 								"$ref": "#/$defs/tone"
+							},
+							"icon": {
+								"$ref": "#/$defs/icon"
+							},
+							"variant": {
+								"enum": [
+									"event",
+									"comment"
+								],
+								"description": "event (default): a line in the timeline. comment: the actor's words, the body shown in a bubble under who and when."
 							}
 						}
 					}
@@ -1509,6 +1565,119 @@
 			},
 			"description": "Links between views of the extension, shown as pills; the current one is marked."
 		},
+		"split": {
+			"type": "object",
+			"required": [
+				"t",
+				"main"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "split"
+				},
+				"main": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/node"
+					}
+				},
+				"aside": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/node"
+					}
+				}
+			},
+			"description": "A page's content beside a narrower aside (details, properties); the aside moves under the content on narrow screens. On an entity's page the host adds the entity's panels to the aside."
+		},
+		"compose": {
+			"type": "object",
+			"required": [
+				"t",
+				"title",
+				"submit"
+			],
+			"additionalProperties": false,
+			"properties": {
+				"t": {
+					"const": "compose"
+				},
+				"title": {
+					"type": "object",
+					"required": [
+						"name"
+					],
+					"additionalProperties": false,
+					"properties": {
+						"name": {
+							"$ref": "#/$defs/fieldName"
+						},
+						"placeholder": {
+							"type": "string",
+							"maxLength": 200
+						},
+						"maxLength": {
+							"type": "integer",
+							"minimum": 1
+						}
+					}
+				},
+				"body": {
+					"type": "object",
+					"required": [
+						"name"
+					],
+					"additionalProperties": false,
+					"properties": {
+						"name": {
+							"$ref": "#/$defs/fieldName"
+						},
+						"placeholder": {
+							"type": "string",
+							"maxLength": 200
+						},
+						"maxLength": {
+							"type": "integer",
+							"minimum": 1
+						}
+					}
+				},
+				"defs": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/propertyDef"
+					},
+					"description": "Properties set while writing, each as a compact picker."
+				},
+				"values": {
+					"type": "object",
+					"description": "The properties' starting values (their defaults)."
+				},
+				"submit": {
+					"type": "object",
+					"required": [
+						"text",
+						"action"
+					],
+					"additionalProperties": false,
+					"properties": {
+						"text": {
+							"type": "string"
+						},
+						"action": {
+							"$ref": "#/$defs/action"
+						}
+					}
+				},
+				"more": {
+					"type": "string",
+					"maxLength": 60,
+					"description": "Offers a toggle with this label (Create more) that keeps the composer open and empty after a submit instead of following the result's navigate."
+				}
+			},
+			"description": "Writing a new entity (an issue): a title, a Markdown body and property pickers. Submitting posts submit.action with {\u2026payload, <title.name>: <text>, <body.name>: <text>, properties: {<name>: <value>}} (only those changed from values)."
+		},
 		"node": {
 			"oneOf": [
 				{
@@ -1612,6 +1781,12 @@
 				},
 				{
 					"$ref": "#/$defs/nav"
+				},
+				{
+					"$ref": "#/$defs/split"
+				},
+				{
+					"$ref": "#/$defs/compose"
 				}
 			],
 			"description": "A tartan-ui@2 node, by its t."

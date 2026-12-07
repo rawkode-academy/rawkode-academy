@@ -9,6 +9,7 @@ import Icon from "../components/ui/Icon.vue";
 import MissingNotice from "../components/ui/MissingNotice.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import CommandMenu from "../components/ext/CommandMenu.vue";
+import PageDialog from "../components/ext/PageDialog.vue";
 import RepoOverview from "./RepoOverview.vue";
 import { isNotFound } from "../lib/api.ts";
 import { client, registry } from "../lib/client.ts";
@@ -160,5 +161,6 @@ const styles = {
 		</div>
 		<RepoOverview v-if="props.overview" />
 		<RouterView v-else />
+		<PageDialog />
 	</template>
 </template>
