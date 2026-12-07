@@ -29,6 +29,8 @@ interface BuildWatchVideoSeoTextOptions {
 	chapters?: ChapterLike[];
 	fetchImpl?: typeof fetch;
 	timeoutMs?: number;
+	/** A transcript lookup the caller started earlier (see loadTranscriptSeoState). */
+	transcript?: Promise<WatchVideoSeoTextState | undefined>;
 }
 
 const TRANSCRIPT_PREVIEW_HEADING = "Transcript Preview";
@@ -102,13 +104,16 @@ function buildSummaryState(
 	};
 }
 
-export async function buildWatchVideoSeoText({
-	captionUrl,
-	description,
-	chapters = [],
-	fetchImpl = fetch,
-	timeoutMs = DEFAULT_CAPTION_FETCH_TIMEOUT_MS,
-}: BuildWatchVideoSeoTextOptions): Promise<WatchVideoSeoTextState> {
+/**
+ * Fetch the English captions and turn them into the transcript state. Resolves
+ * to undefined when the file is missing, empty or slow (never rejects), so a
+ * page can start it early and await it where the SEO text is built.
+ */
+export async function loadTranscriptSeoState(
+	captionUrl: string,
+	fetchImpl: typeof fetch = fetch,
+	timeoutMs: number = DEFAULT_CAPTION_FETCH_TIMEOUT_MS,
+): Promise<WatchVideoSeoTextState | undefined> {
 	const abortController = new AbortController();
 	const timeoutId = setTimeout(() => {
 		abortController.abort();
@@ -148,6 +153,18 @@ export async function buildWatchVideoSeoText({
 	} finally {
 		clearTimeout(timeoutId);
 	}
+	return undefined;
+}
 
-	return buildSummaryState(description, chapters);
+export async function buildWatchVideoSeoText({
+	captionUrl,
+	description,
+	chapters = [],
+	fetchImpl = fetch,
+	timeoutMs = DEFAULT_CAPTION_FETCH_TIMEOUT_MS,
+	transcript,
+}: BuildWatchVideoSeoTextOptions): Promise<WatchVideoSeoTextState> {
+	const transcriptState = await (transcript ??
+		loadTranscriptSeoState(captionUrl, fetchImpl, timeoutMs));
+	return transcriptState ?? buildSummaryState(description, chapters);
 }

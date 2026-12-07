@@ -32,7 +32,10 @@ import LiveDot from "@/components/ui/LiveDot.vue";
 import Page from "@/wrappers/page.astro";
 import { resolveTechnologyIconUrl } from "@/utils/resolve-technology-icon";
 import { normalizeTechnologyReferences } from "@/utils/normalize-technology-refs";
-import { buildWatchVideoSeoText } from "@/utils/watch-video-seo";
+import {
+	buildWatchVideoSeoText,
+	loadTranscriptSeoState,
+} from "@/utils/watch-video-seo";
 import { getVideoThumbnailJpegUrl, getVideoThumbnailResizedUrl, getVideoThumbnailUrl } from "@/lib/video-thumbnail";
 import { hasTranscodedVodAssets } from "@/lib/content";
 import { buildVideoClips, type VideoClip } from "@/lib/video-clips";
@@ -106,6 +109,10 @@ const castPromise = prefetch(
 		creditedEntries(["guest"]),
 	]),
 );
+// The captions file feeds the server-rendered transcript text; it used to be
+// fetched after everything else, adding a full round trip before the first byte.
+const rawCaptionUrl = `https://content.rawkode.academy/videos/${video.data.id}/captions/en.vtt`;
+const transcriptPromise = prefetch(loadTranscriptSeoState(rawCaptionUrl));
 const technologiesPromise = prefetch(
 	optionalContent(getCollection("technologies"), []),
 );
@@ -249,7 +256,6 @@ const posterUrl = isR2Thumbnail
 	? getVideoThumbnailResizedUrl(video.data.id, 960)
 	: thumbnailUrl;
 const rawStreamUrl = `https://content.rawkode.academy/videos/${video.data.id}/stream.m3u8`;
-const rawCaptionUrl = `https://content.rawkode.academy/videos/${video.data.id}/captions/en.vtt`;
 const streamUrl = hasVodAssets ? rawStreamUrl : undefined;
 const embedUrl =
 	!hasVodAssets && video.data.youtubeId
@@ -389,6 +395,7 @@ const watchVideoSeoText = await buildWatchVideoSeoText({
 	captionUrl: rawCaptionUrl,
 	description: processedDescription,
 	chapters: chapterSource,
+	transcript: transcriptPromise,
 });
 const captionUrl =
 	watchVideoSeoText.textSource === "transcript" ? rawCaptionUrl : undefined;
