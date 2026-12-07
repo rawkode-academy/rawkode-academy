@@ -27,4 +27,4 @@ pub use driver::{JoinerHooks, SponsorHooks, drive_joiner, drive_sponsor};
 pub use ticket::{JoinerListener, PairingTicket, RelayChoice, connect_to_joiner};
 
 /// ALPN of the Dern pairing protocol.
-pub const ALPN: &[u8] = b"rawkode.academy/dern/pair/1";
+pub const ALPN: &[u8] = b"academy.rawkode.dern/pair/1";

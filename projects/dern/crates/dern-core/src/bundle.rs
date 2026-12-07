@@ -377,7 +377,7 @@ mod tests {
         let recipient = MachinePublic::decode(&MachinePublic::of(&machine).encode()).unwrap();
         let env = BTreeMap::from([("DATABASE_URL".to_owned(), "postgres://x".to_owned())]);
         let b = seal(&SealBundle {
-            vault: "at:space/did:alice/rawkode.academy.dern.vault/prod",
+            vault: "at:space/did:alice/academy.rawkode.dern.vault/prod",
             epoch: 1,
             env: &env,
             issuer: &issuer,
@@ -416,7 +416,7 @@ mod tests {
         };
         assert!(open(&b, &machine, &anchor, &newer, 120).is_err(), "older");
         let elsewhere = ReplayGuard {
-            vault: Some("at:space/did:alice/rawkode.academy.dern.vault/dev".into()),
+            vault: Some("at:space/did:alice/academy.rawkode.dern.vault/dev".into()),
             issued_at: 0,
         };
         assert!(

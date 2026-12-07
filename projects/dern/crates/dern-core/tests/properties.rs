@@ -26,7 +26,7 @@ fn config(cases: u32) -> ProptestConfig {
 }
 
 fn vault() -> VaultRef {
-    VaultRef::parse("at:space/did:plc:alice/rawkode.academy.dern.vault/team").unwrap()
+    VaultRef::parse("at:space/did:plc:alice/academy.rawkode.dern.vault/team").unwrap()
 }
 
 fn plaintext() -> impl Strategy<Value = ItemPlaintext> {
@@ -91,7 +91,7 @@ proptest! {
 
     #[test]
     fn valid_vault_refs_round_trip(did in "did:(plc|web):[a-z0-9]{4,24}", skey in "[a-z0-9]{1,16}") {
-        let s = format!("at:space/{did}/rawkode.academy.dern.vault/{skey}");
+        let s = format!("at:space/{did}/academy.rawkode.dern.vault/{skey}");
         let v = VaultRef::parse(&s).unwrap();
         prop_assert_eq!(v.as_str(), s.as_str());
         prop_assert_eq!(v.authority(), did.as_str());

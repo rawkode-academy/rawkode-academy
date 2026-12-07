@@ -282,7 +282,7 @@ mod tests {
     #[test]
     fn items_round_trip_padded_and_reject_tampering() {
         let device = DeviceKeys::generate();
-        let vault = VaultRef::parse("at:space/did:a/rawkode.academy.dern.vault/x").unwrap();
+        let vault = VaultRef::parse("at:space/did:a/academy.rawkode.dern.vault/x").unwrap();
         let key = VaultKey::generate();
         let author = AuthorRef {
             did: "did:a".into(),

@@ -294,7 +294,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("dern.db");
         let key = SymmetricKey::generate();
-        let vault = VaultRef::parse("at:space/did:a/rawkode.academy.dern.vault/v").unwrap();
+        let vault = VaultRef::parse("at:space/did:a/academy.rawkode.dern.vault/v").unwrap();
         let root = MlDsaKey::generate().verifying_key();
         {
             let store = TursoTrustStore::open(&path, &key).await.unwrap();

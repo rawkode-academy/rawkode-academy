@@ -305,10 +305,10 @@ mod tests {
         /// directory is one safe path component.
         #[test]
         fn directory_names_are_always_safe(name in ".*", skey in "[a-z0-9]{1,13}") {
-            let v = VaultRef::parse(&format!("at:space/did:a/rawkode.academy.dern.vault/{skey}")).unwrap();
+            let v = VaultRef::parse(&format!("at:space/did:a/academy.rawkode.dern.vault/{skey}")).unwrap();
             let taken = BTreeMap::from([(
                 dir_name(&name, &v, &BTreeMap::new()),
-                Entry { vault: VaultRef::parse("at:space/did:b/rawkode.academy.dern.vault/x").unwrap(), version: None, digest: String::new() },
+                Entry { vault: VaultRef::parse("at:space/did:b/academy.rawkode.dern.vault/x").unwrap(), version: None, digest: String::new() },
             )]);
             for d in [dir_name(&name, &v, &BTreeMap::new()), dir_name(&name, &v, &taken)] {
                 prop_assert!(!d.is_empty());
@@ -320,8 +320,8 @@ mod tests {
 
     #[test]
     fn directory_names_are_safe_and_unique() {
-        let v1 = VaultRef::parse("at:space/did:a/rawkode.academy.dern.vault/one").unwrap();
-        let v2 = VaultRef::parse("at:space/did:a/rawkode.academy.dern.vault/two").unwrap();
+        let v1 = VaultRef::parse("at:space/did:a/academy.rawkode.dern.vault/one").unwrap();
+        let v2 = VaultRef::parse("at:space/did:a/academy.rawkode.dern.vault/two").unwrap();
         let mut taken = BTreeMap::new();
         assert_eq!(dir_name("API / Prod!", &v1, &taken), "api-prod");
         assert_eq!(dir_name("../..", &v1, &taken), "vault");
