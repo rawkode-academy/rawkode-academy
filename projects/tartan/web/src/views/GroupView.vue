@@ -129,6 +129,11 @@ const styles = {
 				<Icon :name="child.kind === 'group' ? 'org' : 'repo'" :class="styles.icon" /> {{ child.slug }}
 			</RouterLink>
 			<span :class="styles.kind">{{ child.kind === "group" ? "Group" : "Repository" }}</span>
+			<span
+				v-if="child.open_issues !== undefined"
+				:class="badge({ tone: child.open_issues > 0 ? 'accent' : 'muted' })"
+				:data-testid="`open-issues-${child.path}`"
+			>{{ child.open_issues }} open {{ child.open_issues === 1 ? "issue" : "issues" }}</span>
 			<div v-if="child.clone_url" :class="styles.clone">
 				<code :class="styles.url" :title="child.clone_url">{{ child.clone_url }}</code>
 				<CopyButton :text="child.clone_url" :label="`Copy the clone URL of ${child.path}`" />

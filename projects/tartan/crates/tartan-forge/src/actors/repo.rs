@@ -24,6 +24,7 @@ use crate::actors::signing::{
 use crate::actors::{apply_schema, key_id, table_exists};
 use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, ReadRecentEvents, append, read, read_recent};
 use crate::outbox::{Flush, FlushTree, Outbox, SubscriberSource};
+use crate::rollup::{self, ChildCount, PushOpenIssues, ROLLUP_SCHEMA, ReportOpenIssues};
 use crate::services::services;
 use crate::sql::{param_integer, param_text, text};
 use crate::{Envelope, NodePath, RefEvent};
@@ -84,6 +85,9 @@ pub struct RepoStatus {
     pub git_location: String,
     /// The Rivet pool hosting the actor.
     pub pool: Option<String>,
+    /// The open issues of the repository's installations.
+    #[serde(default)]
+    pub open_issues: u64,
 }
 
 /// Where a repository is: in the tree, and on the Git host.
@@ -182,6 +186,8 @@ crate::actors::action_set!(
         ReadRecentEvents,
         Flush,
         FlushTree,
+        ReportOpenIssues,
+        PushOpenIssues,
         Verify,
         SignatureQuery,
         RefSignatures,
@@ -208,6 +214,7 @@ impl Actor for Repo {
         apply_schema(ctx.sql(), INSTALLATIONS_SCHEMA).await?;
         apply_schema(ctx.sql(), SIGNING_SCHEMA).await?;
         apply_schema(ctx.sql(), REVISIONS_SCHEMA).await?;
+        apply_schema(ctx.sql(), ROLLUP_SCHEMA).await?;
         let id = key_id(ctx.key())?;
         let outbox = Outbox::new(format!("repo:{id}"));
         outbox.set_repo(id.clone());
@@ -238,11 +245,62 @@ impl Actor for Repo {
         });
         // A configuration recorded but not applied before the actor stopped is applied now.
         self.reconcile_later(&ctx);
+        // A repository not counted yet asks its installations for their counts; one counted
+        // reports a total its parent may not have yet.
+        self.push_open_issues_later(&ctx);
         Ok(())
     }
 }
 
 impl Repo {
+    /// Reports the repository's open-issue total to its group in the background, retrying on
+    /// failure. Before the first count, it asks each installation to report its own.
+    fn push_open_issues_later(self: &Arc<Self>, ctx: &Ctx<Self>) {
+        let (repo, ctx) = (Arc::clone(self), ctx.clone());
+        ctx.clone().wait_until(async move {
+            if let Err(error) = repo.push_open_issues(&ctx).await {
+                tracing::warn!(repo = %repo.id, %error, "could not report open issues; retrying");
+                rollup::schedule_retry(&ctx, &repo.id).await;
+            }
+        });
+    }
+
+    async fn push_open_issues(&self, ctx: &Ctx<Self>) -> Result<()> {
+        let client = ctx.client()?;
+        if !rollup::counted(ctx.sql()).await? {
+            for installation in installations::list(ctx).await? {
+                client
+                    .get_typed::<crate::Extension>(
+                        crate::actors::EXTENSION,
+                        [installation.installation_id.as_str()],
+                        rivetkit::client::GetOptions::default(),
+                    )?
+                    .send(PushOpenIssues {})
+                    .await?;
+            }
+            // Every installation has been asked; their reports arrive as they count.
+            rollup::record(ctx.sql(), Vec::new()).await?;
+        }
+        let Some(report) = rollup::pending(ctx.sql(), &self.id).await? else {
+            return Ok(());
+        };
+        let version = report.version;
+        // Before its identity is recorded a repository has no group to report to; Init or
+        // Adopt starts it again.
+        let Ok(node) = self.node(ctx).await else {
+            return Ok(());
+        };
+        client
+            .get_typed::<crate::Group>(
+                crate::actors::GROUP,
+                [node.parent_id.as_str()],
+                rivetkit::client::GetOptions::default(),
+            )?
+            .send(report)
+            .await?;
+        rollup::mark_reported(ctx.sql(), version).await
+    }
+
     pub(crate) fn source(&self) -> String {
         format!("repo:{}", self.id)
     }
@@ -327,6 +385,7 @@ impl Handler<Init> for Repo {
             )
             .await?;
         self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+        self.push_open_issues_later(&ctx);
         Ok(())
     }
 }
@@ -379,7 +438,10 @@ impl Handler<Adopt> for Repo {
                     timeout: None,
                 },
             )
-            .await
+            .await?;
+        // A migrated repository is counted from its installations' own records.
+        self.push_open_issues_later(&ctx);
+        Ok(())
     }
 }
 
@@ -537,6 +599,7 @@ impl Handler<RepoStatusQuery> for Repo {
             parent_id: node.parent_id,
             path: node.path,
             pool: ctx.inner().client_pool_name().map(str::to_owned),
+            open_issues: rollup::total(ctx.sql()).await?.count,
         })
     }
 }
@@ -821,5 +884,30 @@ impl Handler<ReadRecentEvents> for Repo {
 impl Handler<Flush> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Flush) -> Result<()> {
         self.outbox.flush(&ctx, SubscriberSource::Forge).await
+    }
+}
+
+impl Handler<ReportOpenIssues> for Repo {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReportOpenIssues) -> Result<()> {
+        let changed = rollup::record(
+            ctx.sql(),
+            vec![ChildCount {
+                child: action.child,
+                count: action.count,
+                version: action.version,
+            }],
+        )
+        .await?;
+        if changed {
+            self.push_open_issues_later(&ctx);
+        }
+        Ok(())
+    }
+}
+
+impl Handler<PushOpenIssues> for Repo {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: PushOpenIssues) -> Result<()> {
+        self.push_open_issues_later(&ctx);
+        Ok(())
     }
 }

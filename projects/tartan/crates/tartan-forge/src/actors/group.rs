@@ -10,7 +10,7 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use rivetkit::prelude::*;
-use rivetkit::{Handler, action};
+use rivetkit::{Handler, TypedClientExt, action};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -18,6 +18,7 @@ use crate::actors::repo::{Adopt as AdoptRepo, Init as InitRepo};
 use crate::actors::{apply_schema, key_id, table_exists};
 use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, append, read};
 use crate::outbox::{Flush, Outbox, SubscriberSource};
+use crate::rollup::{self, ChildCount, PushOpenIssues, ROLLUP_SCHEMA, ReportOpenIssues};
 use crate::services::services;
 use crate::sql::{integer, optional_text, param_optional_text, param_text, text};
 use crate::{
@@ -105,6 +106,9 @@ pub struct NodeInfo {
     pub clone_url: Option<String>,
     /// A repository's location on the Git host, `owner/name`.
     pub git_location: Option<String>,
+    /// The open issues in the node and below it, as its parent last heard; filled in listings.
+    #[serde(default)]
+    pub open_issues: u64,
 }
 
 impl NodeInfo {
@@ -127,6 +131,9 @@ pub struct GroupStatus {
     pub path: NodePath,
     /// The Rivet pool hosting the actor.
     pub pool: Option<String>,
+    /// The open issues in the group and below it.
+    #[serde(default)]
+    pub open_issues: u64,
 }
 
 /// Records the group's identity. Sent by its parent, or by the forge actor for the root;
@@ -302,6 +309,8 @@ crate::actors::action_set!(
         AdoptChild,
         ReadEvents,
         Flush,
+        ReportOpenIssues,
+        PushOpenIssues,
     ]
 );
 
@@ -316,6 +325,7 @@ impl Actor for Group {
     async fn create(ctx: &Ctx<Self>) -> Result<Self> {
         apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
         apply_schema(ctx.sql(), SCHEMA).await?;
+        apply_schema(ctx.sql(), ROLLUP_SCHEMA).await?;
         let id = key_id(ctx.key())?;
         let outbox = Outbox::new(group_source(&id));
         Ok(Self { outbox, id })
@@ -323,6 +333,8 @@ impl Actor for Group {
 
     async fn on_start(self: Arc<Self>, ctx: Ctx<Self>) -> Result<()> {
         self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+        // A total its parent may not have yet is reported again.
+        self.push_open_issues_later(&ctx);
         Ok(())
     }
 }
@@ -339,6 +351,41 @@ struct ChildRow {
 }
 
 impl Group {
+    /// Reports the group's open-issue total to its parent in the background, retrying on
+    /// failure. The root has no parent: its total is the forge's.
+    fn push_open_issues_later(self: &Arc<Self>, ctx: &Ctx<Self>) {
+        let (group, ctx) = (Arc::clone(self), ctx.clone());
+        ctx.clone().wait_until(async move {
+            if let Err(error) = group.push_open_issues(&ctx).await {
+                tracing::warn!(group = %group.id, %error, "could not report open issues; retrying");
+                rollup::schedule_retry(&ctx, &group.id).await;
+            }
+        });
+    }
+
+    async fn push_open_issues(&self, ctx: &Ctx<Self>) -> Result<()> {
+        let Some(report) = rollup::pending(ctx.sql(), &self.id).await? else {
+            return Ok(());
+        };
+        let version = report.version;
+        // Before its identity is recorded a group has no parent to report to; InitGroup or
+        // Adopt starts it again.
+        let Ok((parent, _)) = self.identity(ctx).await else {
+            return Ok(());
+        };
+        if let Some(parent) = parent {
+            ctx.client()?
+                .get_typed::<Group>(
+                    crate::actors::GROUP,
+                    [parent.as_str()],
+                    rivetkit::client::GetOptions::default(),
+                )?
+                .send(report)
+                .await?;
+        }
+        rollup::mark_reported(ctx.sql(), version).await
+    }
+
     fn source(&self) -> String {
         group_source(&self.id)
     }
@@ -415,6 +462,7 @@ impl Group {
             pool: optional_text(row, 2)?,
             clone_url,
             git_location: optional_text(row, 3)?,
+            open_issues: 0,
         })
     }
 
@@ -584,6 +632,7 @@ impl Handler<InitGroup> for Group {
             )
             .await?;
         self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+        self.push_open_issues_later(&ctx);
         Ok(())
     }
 }
@@ -667,10 +716,15 @@ impl Handler<ListChildren> for Group {
                 None,
             )
             .await?;
+        let counts = rollup::children(ctx.sql()).await?;
         result
             .rows
             .iter()
-            .map(|row| self.child_info(&own, text(row, 4)?.parse()?, row))
+            .map(|row| {
+                let mut info = self.child_info(&own, text(row, 4)?.parse()?, row)?;
+                info.open_issues = counts.get(&info.id).copied().unwrap_or(0);
+                Ok(info)
+            })
             .collect()
     }
 }
@@ -687,6 +741,7 @@ impl Handler<GroupStatusQuery> for Group {
             parent_id,
             path,
             pool: ctx.inner().client_pool_name().map(str::to_owned),
+            open_issues: rollup::total(ctx.sql()).await?.count,
         })
     }
 }
@@ -808,6 +863,7 @@ impl Handler<Adopt> for Group {
             });
         }
         self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+        self.push_open_issues_later(&ctx);
         Ok(locations)
     }
 }
@@ -826,6 +882,7 @@ impl Handler<AdoptChild> for Group {
             pool: action.pool.clone(),
             clone_url: None,
             git_location: None,
+            open_issues: 0,
         };
         let source = self.source();
         ctx.sql()
@@ -880,5 +937,30 @@ impl Handler<ReadEvents> for Group {
 impl Handler<Flush> for Group {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Flush) -> Result<()> {
         self.outbox.flush(&ctx, SubscriberSource::Forge).await
+    }
+}
+
+impl Handler<ReportOpenIssues> for Group {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ReportOpenIssues) -> Result<()> {
+        let changed = rollup::record(
+            ctx.sql(),
+            vec![ChildCount {
+                child: action.child,
+                count: action.count,
+                version: action.version,
+            }],
+        )
+        .await?;
+        if changed {
+            self.push_open_issues_later(&ctx);
+        }
+        Ok(())
+    }
+}
+
+impl Handler<PushOpenIssues> for Group {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: PushOpenIssues) -> Result<()> {
+        self.push_open_issues_later(&ctx);
+        Ok(())
     }
 }

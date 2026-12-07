@@ -23,6 +23,7 @@ mod extensions;
 mod git_objects;
 mod outbox;
 pub mod proof_cache;
+mod rollup;
 mod services;
 mod slug;
 mod sql;
@@ -70,6 +71,7 @@ pub use crate::git_objects::{
     Walk,
 };
 pub use crate::outbox::{Flush, FlushTree};
+pub use crate::rollup::{PushOpenIssues, ReportOpenIssues};
 pub use crate::services::{
     BrowseReply, GitHost, IdentityLimits, Services, git_host_browse, git_host_conflicts,
     git_host_forwarding_token, git_host_jj_commits, git_host_search, git_host_url,

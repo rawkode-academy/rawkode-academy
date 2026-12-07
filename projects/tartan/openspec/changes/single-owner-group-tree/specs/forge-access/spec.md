@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Participants are set in the deployment configuration
-The deployment configuration's `participants` SHALL decide which non-owners may participate: `"owners"` (the default) admits none, `"signed_in"` admits every signed-in person, and a list admits those DIDs. A participant SHALL also read, whatever `readers` says. Participating SHALL be limited to calls of tools whose manifest declares `access: "participate"`, which the forge SHALL run with the participant as the viewer and actor. A participant SHALL NOT create, change or place groups or repositories, install or configure extensions, call a tool declared `access: "write"`, or create access tokens beyond a reader's `read` tokens. At startup the forge SHALL log the participation mode in force.
+The deployment configuration's `participants` SHALL decide which non-owners may participate: `"owners"` (the default) admits none, `"signed_in"` admits every signed-in person, and a list admits the accounts those identity references name. A participant SHALL also read, whatever `readers` says. At startup the forge SHALL log the participation mode in force.
 
 #### Scenario: Upgraded forge stays closed
 - **WHEN** a forge starts with a configuration that has `owners` but no `participants`
@@ -15,6 +15,13 @@ The deployment configuration's `participants` SHALL decide which non-owners may 
 - **WHEN** `participants` is `"signed_in"` and a signed-in non-owner calls Issues' `comment` tool on an issue
 - **THEN** the comment is added with that person as its author
 
+### Requirement: Participants only call participate tools
+Participating SHALL be limited to calls of tools and actions whose manifest declares `access: "participate"`, which the forge SHALL run with the participant as the viewer and actor. A participant SHALL NOT create, change or place groups or repositories, install or configure extensions, or call a tool declared `access: "write"`, and an access token a participant creates SHALL act with `read` only.
+
+#### Scenario: Participant's token
+- **WHEN** a participant creates a token with the `write` scope and calls Issues' `create` with it
+- **THEN** the forge answers 403, because the token reads only
+
 #### Scenario: Visitor closes an issue
 - **WHEN** a participant calls Issues' `close` tool, declared `access: "write"`
 - **THEN** the forge answers 403 and nothing changes
@@ -23,16 +30,16 @@ The deployment configuration's `participants` SHALL decide which non-owners may 
 - **WHEN** a participant calls `POST /-/api/tree {"kind": "repo", "slug": "mine"}`
 - **THEN** the forge answers 403 and nothing is created
 
-#### Scenario: Listed participants
-- **WHEN** `participants` is `["did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"]` and another signed-in non-owner calls `create`
-- **THEN** the forge answers 403
-
 #### Scenario: Participant reads a private forge
 - **WHEN** `readers` is `"owners"`, `participants` is `"signed_in"`, and a signed-in non-owner lists the tree
 - **THEN** the tree is returned
 
+#### Scenario: Listed participants
+- **WHEN** `participants` is `["devnet:sub:carol"]` and another signed-in non-owner calls `create`
+- **THEN** the forge answers 403
+
 ### Requirement: Participation is rate-limited
-Participant calls of `participate` tools SHALL be rate-limited per DID, and a call beyond the limit SHALL answer 429 with `Retry-After` without reaching the extension. Owners SHALL NOT be limited.
+Participant calls of `participate` tools SHALL be rate-limited per account and across the forge, and a call beyond the limit SHALL answer 429 with `Retry-After` without reaching the extension. Owners SHALL NOT be limited.
 
 #### Scenario: Flood of issues
 - **WHEN** a participant sends more `create` calls at once than the burst allows

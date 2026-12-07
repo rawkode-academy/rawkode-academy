@@ -5,7 +5,7 @@ sidebar:
   order: 2.2
 ---
 
-`scripts/demo.sh` runs the whole forge on one machine with its development identity network, seeds it with an org, a repository, its configuration, a dozen issues and signed commits, and starts the [web interface](/web/). It needs the same tools as [Running locally](/running-locally/#what-you-need), `tt` built with `dev-identity` included.
+`scripts/demo.sh` runs the whole forge on one machine with its development identity network, seeds it with a tree of groups and repositories, a repository's configuration, a dozen issues and signed commits, and starts the [web interface](/web/). It needs the same tools as [Running locally](/running-locally/#what-you-need), `tt` built with `dev-identity` included.
 
 ```sh
 WALGIT_BIN=/path/to/walgit REGISTRY_BIN=/path/to/registry CUE_BIN=/path/to/cue scripts/demo.sh
@@ -40,7 +40,7 @@ The script builds Issues and Kanban as modules with `scripts/build-extension.sh`
 
 ## What it seeds
 
-- Org `acme` and repository `acme/api`.
+- A small tree: the top-level repository `handbook`, the group `acme` with the repository `acme/api`, and the group `acme/platform` with the repository `acme/platform/gateway`. The sidebar shows it, with `acme/api`'s open issues counted on `acme` and in the total.
 - A configuration pushed with `git push` through walgit, as a person would: `cue.mod/module.cue` depends on the types, Issues and Kanban modules, and `tartan.cue` installs both extensions through their `#Extension`s. Before pushing, the script evaluates it with plain `cue export` against the forge's registry, which is exactly what the forge applies.
 - Issues' properties, one of each [property type](/property-types/) the demo uses: `status` (a select with labels), `priority` (select), `assignee` (person), `estimate` (number), `due` (date), `notes` (Markdown long text), `link` (URL), `budget` (money in GBP) and `labels` (multi-select).
 - Two [Kanban](/kanban/) boards: **Triage**, with columns by status, lanes by priority and groups by project; and **Web app**, the `web` project's board, with some of the status columns, lanes by label and groups by assignee.

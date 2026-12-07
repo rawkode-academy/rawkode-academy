@@ -237,6 +237,8 @@ async fn boards_from_a_repository_configuration_importing_the_modules() {
             .await;
     }
 
+    open_issue_counts(&forge, &issues_tool).await;
+
     let kanban = |tool: &str| {
         format!("/-/api/tree/acme/api/-/extensions/kanban.tartan.rawkode.academy/tools/{tool}")
     };
@@ -587,6 +589,8 @@ extensions: "kanban.tartan.rawkode.academy": kanban.#Extension & {
         )
         .await;
     assert_eq!(status, 400, "the payload misses column: {refused}");
+    // Moving issue 1 to the closed column closed it, and the counts follow.
+    open_issue_counts(&forge, &issues_tool).await;
     let issue_page = forge
         .ok(
             &render("issues.tartan.rawkode.academy", "issue"),
@@ -600,6 +604,48 @@ extensions: "kanban.tartan.rawkode.academy": kanban.#Extension & {
 
     participants(&forge, &issues_tool).await;
     forge.stop().await;
+}
+
+/// Open-issue counts (spec tree-navigation, *Open-issue counts*): the repository, its group and
+/// the top level each reach the number of issues Issues lists as open.
+async fn open_issue_counts(forge: &Forge, issues_tool: &dyn Fn(&str) -> String) {
+    let listed = forge
+        .ok(&issues_tool("list"), json!({"state": "open", "limit": 100}))
+        .await;
+    let open = listed["issues"]
+        .as_array()
+        .map(Vec::len)
+        .expect("issues are listed");
+    let open = json!(open);
+    let child = |view: &Value, slug: &str| {
+        view["children"]
+            .as_array()
+            .and_then(|children| children.iter().find(|child| child["slug"] == slug))
+            .map(|child| child["open_issues"].clone())
+            .unwrap_or(Value::Null)
+    };
+    forge
+        .until(
+            &format!("{open} open issues rolled up"),
+            async || {
+                let (_, repo) = forge.get("/-/api/tree/acme/api").await;
+                let (_, group) = forge.get("/-/api/tree/acme").await;
+                let (_, top) = forge.get("/-/api/tree").await;
+                json!({
+                    "repo": repo["open_issues"],
+                    "in_group": child(&group, "api"),
+                    "group": group["open_issues"],
+                    "at_top": child(&top, "acme"),
+                    "total": top["open_issues"],
+                })
+            },
+            |seen| {
+                ["repo", "in_group", "group", "at_top", "total"]
+                    .iter()
+                    .all(|key| seen[*key] == open)
+            },
+        )
+        .await;
 }
 
 /// Participants (spec forge-access, *Participants*): on a private forge, carol, listed in

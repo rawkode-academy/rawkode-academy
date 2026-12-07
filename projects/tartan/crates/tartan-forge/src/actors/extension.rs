@@ -6,7 +6,7 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use rivetkit::prelude::*;
-use rivetkit::{BindParam, ColumnValue, Handler, SqliteDb, action};
+use rivetkit::{BindParam, ColumnValue, Handler, SqliteDb, TypedClientExt, action};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tartan_extensions::contributions::{
@@ -24,6 +24,7 @@ use crate::actors::{apply_schema, key_id};
 use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, append, read};
 use crate::extensions::Loaded;
 use crate::outbox::{Flush, Outbox, SubscriberSource};
+use crate::rollup::{self, ChildCount, PushOpenIssues, ROLLUP_SCHEMA};
 use crate::services::services;
 use crate::sql::{param_text, text};
 
@@ -346,6 +347,7 @@ impl Actor for Extension {
         Timer,
         ReadEvents,
         Flush,
+        PushOpenIssues,
     );
     type Events = ();
     type ConnParams = ();
@@ -354,6 +356,7 @@ impl Actor for Extension {
     async fn create(ctx: &Ctx<Self>) -> Result<Self> {
         apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
         apply_schema(ctx.sql(), SCHEMA).await?;
+        apply_schema(ctx.sql(), ROLLUP_SCHEMA).await?;
         let id = key_id(ctx.key())?;
         let outbox = Outbox::new(format!("extension:{id}"));
         let repo = ctx
@@ -372,6 +375,7 @@ impl Actor for Extension {
 
     async fn on_start(self: Arc<Self>, ctx: Ctx<Self>) -> Result<()> {
         self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+        push_open_issues_later(&ctx, &self.id);
         Ok(())
     }
 }
@@ -541,13 +545,25 @@ impl Extension {
             return Ok(());
         }
         let source = self.outbox_source();
-        ctx.sql()
+        // Issue snapshots update the open-issue count with the events that carry them. Before
+        // the first count the whole log is counted instead, these events included.
+        let counted = rollup::counted(ctx.sql()).await?;
+        let snapshots: Vec<ChildCount> = emitted
+            .iter()
+            .filter_map(|(kind, data)| issue_count(&spec.extension_id, kind, &data["data"]))
+            .collect();
+        let count_now = !counted || !snapshots.is_empty();
+        let changed = ctx
+            .sql()
             .transaction(
                 move |tx| async move {
                     for (kind, data) in emitted {
                         append(&tx, &source, &kind, data).await?;
                     }
-                    Ok(())
+                    if counted && !snapshots.is_empty() {
+                        return rollup::record_in(&tx, &snapshots).await;
+                    }
+                    Ok(false)
                 },
                 SqliteTransactionOptions {
                     name: Some("emit"),
@@ -556,6 +572,9 @@ impl Extension {
             )
             .await?;
         self.outbox.flush_later(ctx, SubscriberSource::Forge);
+        if changed || (count_now && !counted) {
+            push_open_issues_later(ctx, &self.id);
+        }
         Ok(())
     }
 
@@ -620,6 +639,9 @@ impl Handler<Init> for Extension {
                 ]),
             )
             .await?;
+        // An enabled installation's issues count again, and its repository may only now know it.
+        rollup::set_active(ctx.sql(), true).await?;
+        push_open_issues_later(&ctx, &self.id);
         Ok(())
     }
 }
@@ -630,8 +652,123 @@ impl Handler<Disable> for Extension {
         ctx.sql()
             .execute("UPDATE _tartan_installation SET disabled = 1", None)
             .await?;
+        // A removed installation's issues no longer count toward its repository.
+        if !rollup::counted(ctx.sql()).await?
+            && let Some(spec) = self.spec(&ctx).await?
+        {
+            count_from_log(&ctx, &self.id, &spec.extension_id).await?;
+        }
+        if rollup::set_active(ctx.sql(), false).await? {
+            push_open_issues_later(&ctx, &self.id);
+        }
         Ok(())
     }
+}
+
+impl Handler<PushOpenIssues> for Extension {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: PushOpenIssues) -> Result<()> {
+        push_open_issues_later(&ctx, &self.id);
+        Ok(())
+    }
+}
+
+/// The open-issue row an extension event carries, if it is an issue snapshot: `issue.created`
+/// or `issue.updated` with the issue's `number`, `state` and `version`. `kind` is the event
+/// type, with or without the extension's `x.<extension id>.` prefix.
+fn issue_count(extension_id: &str, kind: &str, data: &Value) -> Option<ChildCount> {
+    let own = kind
+        .strip_prefix("x.")
+        .and_then(|rest| rest.strip_prefix(extension_id))
+        .and_then(|rest| rest.strip_prefix('.'))
+        .unwrap_or(kind);
+    if own != "issue.created" && own != "issue.updated" {
+        return None;
+    }
+    let number = match &data["number"] {
+        Value::Number(number) => number.to_string(),
+        Value::String(number) => number.clone(),
+        _ => return None,
+    };
+    let open = match data["state"].as_str()? {
+        "open" => 1,
+        _ => 0,
+    };
+    Some(ChildCount {
+        child: number,
+        count: open,
+        version: data["version"].as_u64()?,
+    })
+}
+
+/// Counts an installation's open issues from its whole event log: the first count, for an
+/// installation that has issues from before counts were kept.
+async fn count_from_log(ctx: &Ctx<Extension>, id: &str, extension_id: &str) -> Result<()> {
+    let source = format!("extension:{id}");
+    let mut rows = std::collections::BTreeMap::<String, ChildCount>::new();
+    let mut after = 0;
+    loop {
+        let events = read(ctx.sql(), &source, after, crate::event_log::READ_LIMIT).await?;
+        let Some(last) = events.last().map(|event| event.seq) else {
+            break;
+        };
+        for event in &events {
+            if let Some(row) = issue_count(extension_id, &event.kind, &event.data["data"]) {
+                let newer = rows
+                    .get(&row.child)
+                    .is_none_or(|known| row.version > known.version);
+                if newer {
+                    rows.insert(row.child.clone(), row);
+                }
+            }
+        }
+        after = last;
+    }
+    rollup::record(ctx.sql(), rows.into_values().collect()).await?;
+    Ok(())
+}
+
+/// Reports the installation's open-issue total to its repository in the background, counting
+/// the log first if it was never counted, and retrying on failure.
+fn push_open_issues_later(ctx: &Ctx<Extension>, id: &str) {
+    let (ctx, id) = (ctx.clone(), id.to_owned());
+    ctx.clone().wait_until(async move {
+        if let Err(error) = push_open_issues(&ctx, &id).await {
+            tracing::warn!(installation = %id, %error, "could not report open issues; retrying");
+            rollup::schedule_retry(&ctx, &id).await;
+        }
+    });
+}
+
+async fn push_open_issues(ctx: &Ctx<Extension>, id: &str) -> Result<()> {
+    let installation = ctx
+        .sql()
+        .query(
+            "SELECT extension_id, repo_id FROM _tartan_installation",
+            None,
+        )
+        .await?;
+    // An installation not yet initialized has nothing to count and no repository; Init
+    // starts it again.
+    let Some(row) = installation.rows.first() else {
+        return Ok(());
+    };
+    let (extension_id, repo_id) = (text(row, 0)?, text(row, 1)?);
+    if !rollup::counted(ctx.sql()).await? {
+        count_from_log(ctx, id, &extension_id).await?;
+    }
+    let Some(report) = rollup::pending(ctx.sql(), id).await? else {
+        return Ok(());
+    };
+    let version = report.version;
+    ctx.client()?
+        .get_typed::<crate::Repo>(
+            crate::actors::REPO,
+            [repo_id.as_str()],
+            rivetkit::client::GetOptions::default(),
+        )?
+        .send(report)
+        .await?;
+    rollup::mark_reported(ctx.sql(), version).await
 }
 
 /// The resolver's mode, for `person` nodes.
@@ -1503,5 +1640,20 @@ mod tests {
         assert!(!valid_event_kind("Issue.created"));
         assert!(!valid_event_kind("issue..created"));
         assert!(!valid_event_kind(""));
+    }
+
+    #[test]
+    fn issue_snapshots_carry_an_open_count() {
+        let ext = "issues.tartan.rawkode.academy";
+        let open = json!({"number": 3, "state": "open", "version": 2});
+        let row = issue_count(ext, "issue.created", &open).expect("a snapshot");
+        assert_eq!((row.child.as_str(), row.count, row.version), ("3", 1, 2));
+        let closed = json!({"number": 3, "state": "closed", "version": 5});
+        let row = issue_count(ext, &format!("x.{ext}.issue.updated"), &closed).expect("a snapshot");
+        assert_eq!((row.count, row.version), (0, 5));
+        assert!(issue_count(ext, "issue.commented", &open).is_none());
+        assert!(
+            issue_count(ext, "issue.created", &json!({"number": 1, "state": "open"})).is_none()
+        );
     }
 }

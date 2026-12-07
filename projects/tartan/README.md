@@ -12,12 +12,15 @@ git CLI ──► walgit ──► object store (packs, WAL, CAS manifest)
                │ ref events (signed webhook, at least once)
                ▼
 browser ──► tartan gateway ──► actors on Rivet, each with its own SQLite
-                                 forge ─ org ─ repo        subscribers
-                                   │      │     │              ▲
-                                   └──────┴─────┴── outbox ────┘  (events, in order per source)
+                                 forge ─ group ─ repo      subscribers
+                                   │      │       │            ▲
+                                   └──────┴───────┴─ outbox ───┘  (events, in order per source)
 ```
 
-- **Tiers are actors.** `forge` (one per forge id), `org` and `repo` actors each own a Rivet SQLite database.
+- **Tiers are actors.** `forge` (one per forge id), group and `repo` actors each own a Rivet SQLite database. The
+  forge holds one tree: groups hold groups and repositories to any depth, and every node is addressed by its path
+  (`acme/platform/api`) under `/-/api/tree/<path>`, with a repository's resources after `/-/`. Each node keeps its
+  open-issue count, rolled up from its children.
 - **Everything is an event.** Every change appends an event to the changing actor's log in the same transaction. Each
   actor's outbox delivers events matching a subscriber's pattern (`repo.*`, `ref.>`, `>`) to the subscriber actor,
   in order per source and at least once; subscribers deduplicate on `(source, seq)`.
@@ -31,25 +34,26 @@ browser ──► tartan gateway ──► actors on Rivet, each with its own SQ
   root, applied on each push to `main`; `…/extensions/<id>/tools/<tool>`,
   `…/render/<contribution>` and `…/actions/<action>` call an installation, as the signed-in person or token.
   Extensions declare the UI they contribute (pages, slots of the forge's slot catalogue, actions, commands) in their
-  manifest; `GET …/repos/<repo>/contributions` lists it for the caller, and views are `tartan-ui@2` documents
+  manifest; `GET /-/api/tree/<path>/-/contributions` lists it for the caller, and views are `tartan-ui@2` documents
   (`sdk/tartan-ui.schema.json`).
 - **Identity.** People sign in with ATProto OAuth and are identified by DID; the deployment configuration's
-  `owners` administer the forge and `readers` decides who else may read. Scripts use access tokens
+  `owners` administer the forge, `readers` decides who else may read, and `participants` who may also open
+  issues and comment. Scripts use access tokens
   (`tt token create`, or `tt admin token create` for an owner). Commits are signed with `tt` as records in the
   signer's own ATProto repository, and the forge verifies them against a repository's signing rule.
 - **Docs and specs.** `docs/` is the Nimbus documentation site; `openspec/` holds the specs and changes.
-- **Placement.** The forge actor maps `org/<org>` or `repo/<org>/<repo>` to a Rivet pool. New actors for that target
-  are created in the pool, so a large org or repository runs on its own machines while staying part of the forge.
+- **Placement.** The forge actor maps `group/<path>` or `repo/<path>` to a Rivet pool. New actors for that target
+  are created in the pool, so a large group or repository runs on its own machines while staying part of the forge.
 
 ## Goals
 
 ### Goal 1: the forge core
 
-1. Forge, org and repo actors with their own SQLite, created through the HTTP API. **Done.**
+1. Forge, group and repo actors with their own SQLite, in a tree of any depth created through the HTTP API. **Done.**
 2. Every change is an event; subscribers receive matching events in order per source, at least once. **Done.**
 3. Ref events from the Git host become forge events exactly once per `(seq, ref)`, behind a signed webhook. **Done**
    against walgit's documented event contract.
-4. Placement puts an org's and a repository's actors in a named pool. **Done.**
+4. Placement puts a group's and a repository's actors in a named pool. **Done.**
 5. `git clone`, `fetch` and `push` through walgit on RustFS, with the real webhook, and a clone from a second walgit
    host with an empty cache. **Done.**
 
@@ -75,7 +79,8 @@ Extensions are WebAssembly components of the `tartan:ext@0.2.0` world (`wit/tart
    `permissions.calls` names it. A manifest's `requires` names extensions the same configuration must install.
 
 Not yet: gates (walgit has no pre-receive hook to call them from), `notify` and why-notes (refused as
-`unavailable`), and org and repository membership (until then only owners make changes).
+`unavailable`), and group and repository membership (until then only owners make changes, and participants open issues and
+comment).
 
 ### First-party extensions
 
@@ -87,8 +92,8 @@ Not yet: gates (walgit has no pre-receive hook to call them from), `notify` and 
 
 ### Goal 3: the web frontend
 
-Astro, Vue single-file components and Panda CSS against the gateway's API (`web/`). **Done:** orgs and
-repositories, a repository's configuration steps, issues with every property type, and Kanban boards with drag and
+Astro, Vue single-file components and Panda CSS against the gateway's API (`web/`). **Done:** the tree of
+groups and repositories by path, with a sidebar, open-issue counts and a jump field, a repository's configuration steps, issues with every property type, and Kanban boards with drag and
 drop.
 
 ## Layout
@@ -111,11 +116,11 @@ WALGIT_BIN=/path/to/walgit REGISTRY_BIN=/path/to/registry CUE_BIN=/path/to/cue s
 ```
 
 Starts RustFS, walgit, a source CUE registry with the types, Issues and Kanban modules, tartan-devnet (a local
-ATProto network), the Rivet engine, the gateway and the web interface, then seeds org `acme` and repository
-`acme/api`: a configuration pushed with `git` that installs Issues with typed properties, Kanban with two boards and a
+ATProto network), the Rivet engine, the gateway and the web interface, then seeds a small tree (`handbook`,
+`acme/api` and `acme/platform/gateway`) and, in `acme/api`, a configuration pushed with `git` that installs Issues with typed properties, Kanban with two boards and a
 signing rule, commits signed with `tt` by the devnet's `@alice.test` (the owner) and `@bob.test`, and a dozen issues.
 Open the printed address (`http://127.0.0.1:4321/#/acme/api` when that port is free) and sign in as `@alice.test`,
-or as `@bob.test` for read-only access; the devnet approves at once. Nothing leaves the machine. Ctrl-C stops
+as `@carol.test`, a participant who may open issues and comment, or as `@bob.test` for read-only access; the devnet approves at once. Nothing leaves the machine. Ctrl-C stops
 everything. State lives in `.dev/demo`; each run starts fresh, and `--keep` reuses the previous one.
 `scripts/demo.sh --owner <your DID>` runs against the real ATProto network with you as the owner. See `docs/` (Demo).
 

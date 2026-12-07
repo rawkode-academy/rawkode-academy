@@ -351,14 +351,41 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 		if (last !== undefined) checkSlug(last);
 		const pathOf = (slug: string) => [...walked, slug].join("/");
 		const cloneUrl = (path: string) => `http://127.0.0.1:9200/${path}.git`;
-		const childrenOf = (of: SandboxGroup, base: string[]) => [
-			...[...of.groups.keys()].sort().map((slug) => ({ kind: "group", slug, path: [...base, slug].join("/") })),
-			...[...of.repos.keys()].sort().map((slug) => ({
-				kind: "repo",
-				slug,
-				path: [...base, slug].join("/"),
-				clone_url: cloneUrl([...base, slug].join("/")),
-			})),
+		// Open issues as the forge rolls them up: a repository's from its installations' issue
+		// snapshots (starting them), a group's summed over everything under it.
+		const repoOpen = async (of: SandboxGroup, base: string[], slug: string): Promise<number> => {
+			const entry = of.repos.get(slug);
+			if (!entry || entry.installs.length === 0) return 0;
+			try {
+				return (await hostOf(entry, base.join("/"), `${of.id}/${slug}`)).openIssues;
+			} catch {
+				return 0;
+			}
+		};
+		const groupOpen = async (of: SandboxGroup, base: string[]): Promise<number> => {
+			let open = 0;
+			for (const slug of of.repos.keys()) open += await repoOpen(of, base, slug);
+			for (const [slug, sub] of of.groups) open += await groupOpen(sub, [...base, slug]);
+			return open;
+		};
+		const childrenOf = async (of: SandboxGroup, base: string[]) => [
+			...(await Promise.all(
+				[...of.groups.keys()].sort().map(async (slug) => ({
+					kind: "group",
+					slug,
+					path: [...base, slug].join("/"),
+					open_issues: await groupOpen(of.groups.get(slug)!, [...base, slug]),
+				})),
+			)),
+			...(await Promise.all(
+				[...of.repos.keys()].sort().map(async (slug) => ({
+					kind: "repo",
+					slug,
+					path: [...base, slug].join("/"),
+					clone_url: cloneUrl([...base, slug].join("/")),
+					open_issues: await repoOpen(of, base, slug),
+				})),
+			)),
 		];
 		const repoNode = (parent: SandboxGroup, slug: string) => ({
 			kind: "repo",
@@ -388,16 +415,18 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 			if (method === "GET" && url.searchParams.get("flat") === "1") {
 				const nodes: { kind: string; path: string }[] = [];
 				const walk = (of: SandboxGroup, base: string[]) => {
-					for (const child of childrenOf(of, base)) {
-						nodes.push({ kind: child.kind, path: child.path });
-						const sub = of.groups.get(child.slug);
-						if (child.kind === "group" && sub) walk(sub, [...base, child.slug]);
+					for (const slug of of.groups.keys()) {
+						nodes.push({ kind: "group", path: [...base, slug].join("/") });
+						walk(of.groups.get(slug)!, [...base, slug]);
 					}
+					for (const slug of of.repos.keys()) nodes.push({ kind: "repo", path: [...base, slug].join("/") });
 				};
 				walk(root, []);
 				return json(200, { nodes: nodes.sort((a, b) => a.path.localeCompare(b.path)) });
 			}
-			if (method === "GET") return json(200, { children: childrenOf(root, []) });
+			if (method === "GET") {
+				return json(200, { children: await childrenOf(root, []), open_issues: await groupOpen(root, []) });
+			}
 			return create(root, []);
 		}
 		const subgroup = group.groups.get(last);
@@ -413,7 +442,8 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 					parent_id: group.id,
 					pool: null,
 					hosted_in: null,
-					children: childrenOf(subgroup, base),
+					open_issues: await groupOpen(subgroup, base),
+					children: await childrenOf(subgroup, base),
 				});
 			}
 			return create(subgroup, base);
@@ -457,7 +487,9 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 			}
 			return json(200, result);
 		}
-		if (extSeg === undefined) return json(200, { ...repoNode(orgEntry, repo), hosted_in: null });
+		if (extSeg === undefined) {
+			return json(200, { ...repoNode(orgEntry, repo), hosted_in: null, open_issues: await repoOpen(orgEntry, walked, repo) });
+		}
 		const caller = { account: me.account, rights: me.rights };
 		if (extSeg === "contributions" && method === "GET") {
 			return json(200, (await hostOf(repoEntry, org, `${orgEntry.id}/${repo}`)).contributions(caller));

@@ -47,3 +47,22 @@ export const ancestry = (path: string): { slug: string; path: string }[] => {
 	const parts = segments(path);
 	return parts.map((slug, i) => ({ slug, path: parts.slice(0, i + 1).join("/") }));
 };
+
+/**
+ * The paths the jump field offers for `query`, best first: the path itself, paths starting with
+ * it, then paths it abbreviates, where each of its segments starts the path's segment at the
+ * same place (`o/d/e` abbreviates `oss/devtools/editors`).
+ */
+export const jumpMatches = (query: string, paths: readonly string[], limit = 8): string[] => {
+	const wanted = segments(query.toLowerCase()).join("/");
+	if (!wanted) return [];
+	const parts = wanted.split("/");
+	const abbreviates = (path: string) => {
+		const own = path.split("/");
+		return own.length === parts.length && parts.every((part, i) => own[i]!.startsWith(part));
+	};
+	const exact = paths.filter((path) => path === wanted);
+	const started = paths.filter((path) => path !== wanted && path.startsWith(wanted));
+	const abbreviated = paths.filter((path) => !path.startsWith(wanted) && abbreviates(path));
+	return [...exact, ...started, ...abbreviated].slice(0, limit);
+};

@@ -27,7 +27,7 @@ A group or repository slug SHALL be 1 to 64 lowercase letters, digits and `-`, a
 - **THEN** the API answers 400 and nothing is created
 
 ### Requirement: The tree API is addressed by path
-`GET /-/api/tree` SHALL list the top level and `GET /-/api/tree/<path>` SHALL answer the node at `<path>`: a group with its children, or a repository with its clone URL. A listing SHALL give each child's kind, slug and open-issue count. `POST /-/api/tree` and `POST /-/api/tree/<group path>` SHALL create a group or repository, given `{"kind": "group" | "repo", "slug": …}`, in the top level or that group. A repository's resources SHALL be at `/-/api/tree/<repo path>/-/<resource>`. An unknown path, or a path that continues below a repository outside `/-/`, SHALL be answered 404.
+`GET /-/api/tree` SHALL list the top level and `GET /-/api/tree/<path>` SHALL answer the node at `<path>`: a group with its children, or a repository with its clone URL. A listing SHALL give each child's kind, slug and open-issue count. A repository's resources SHALL be at `/-/api/tree/<repo path>/-/<resource>`. An unknown path, or a path that continues below a repository outside `/-/`, SHALL be answered 404.
 
 #### Scenario: Listing the top level
 - **WHEN** an owner calls `GET /-/api/tree` on a forge with the group `acme` and the repository `notes`
@@ -46,7 +46,7 @@ A group or repository slug SHALL be 1 to 64 lowercase letters, digits and `-`, a
 - **THEN** the API answers 404
 
 ### Requirement: Creating a group or repository is idempotent
-Creating a group, or a repository, under a parent SHALL return the existing node of that kind when its slug is already taken, and SHALL create the repository on the Git host before the forge reports it. A retry after a failure SHALL find the same node.
+`POST /-/api/tree` and `POST /-/api/tree/<group path>` SHALL create a group or repository, given `{"kind": "group" | "repo", "slug": …}`, in the top level or that group. Creating a group, or a repository, under a parent SHALL return the existing node of that kind when its slug is already taken, and SHALL create the repository on the Git host before the forge reports it. A retry after a failure SHALL find the same node.
 
 #### Scenario: Group created twice
 - **WHEN** `POST /-/api/tree {"kind": "group", "slug": "acme"}` is sent twice

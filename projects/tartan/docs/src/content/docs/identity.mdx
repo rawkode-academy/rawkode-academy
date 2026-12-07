@@ -82,7 +82,7 @@ readers: "owners"                       // the default: only owners read
 ```
 
 - With the default `"owners"`, the forge is private: other people can sign in, but they see a page saying the forge is private and are asked to contact an owner.
-- `"signed_in"` lets anyone who can sign in with a listed provider read every org, repository, issue and proof bundle. Membership of orgs and repositories does not exist yet, so this is all or nothing.
+- `"signed_in"` lets anyone who can sign in with a listed provider read every group, repository, issue and proof bundle. Membership of groups and repositories does not exist yet, so this is all or nothing.
 - A list admits the people named.
 
 Prefer `sub` references: an email can be reassigned at a provider. Owners and readers change only when the forge restarts with a new configuration. At startup the forge logs the read mode in force and each owner reference.
@@ -92,7 +92,8 @@ Prefer `sub` references: an email can be reassigned at a provider. Owners and re
 | Caller | May |
 | --- | --- |
 | Anonymous | Nothing: every `/-/api` route but `GET /-/api/me` answers 401, and the web UI sends you to sign in. There is no public read-only view yet. |
-| An owner | Read, write (extension tools and actions) and administer (orgs, repositories, placements, subscribers). |
+| An owner | Read, write (extension tools and actions) and administer (groups, repositories, placements, subscribers). |
+| A participant | Read, and call the extension tools and actions declared `participate`, such as opening issues and commenting, within a rate limit ([Deploying](/deploying/#owners-readers-and-participants)). The web UI shows them the controls they may use and says so. |
 | A reader | Read only. The web UI hides its write controls and says so. |
 | Anyone else signed in | Nothing but `GET /-/api/me`, their own sessions and identities, and their own signature records. |
 | An access token | Its scopes, within the rights its account has now, and only on its repositories when it is limited to some (see [Access tokens](/tokens/)). |

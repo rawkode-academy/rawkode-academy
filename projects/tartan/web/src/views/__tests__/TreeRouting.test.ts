@@ -131,15 +131,14 @@ describe("the sidebar tree", () => {
 		expect(calls.filter((c) => c === "GET /-/api/tree/acme")).toHaveLength(1);
 	});
 
-	test("the jump field goes to a path", async () => {
+	test("the jump field goes to a path, or to the match of an abbreviation", async () => {
 		as(sampleOwner());
 		const { wrapper, router } = await mountAt("/", App);
-		const jump = wrapper.find("[data-testid=tree-jump]");
+		const jump = wrapper.find<HTMLInputElement>("[data-testid=tree-jump]");
 		await jump.trigger("focus");
-		await settleUntil(() => wrapper.findAll("#tree-nav-paths option").length > 0);
-		expect(wrapper.findAll("#tree-nav-paths option").map((o) => o.attributes("value"))).toEqual([
-			"acme",
-			"acme/api",
+		await jump.setValue("acme/p");
+		await settleUntil(() => wrapper.findAll("#tree-nav-matches button").length > 0);
+		expect(wrapper.findAll("#tree-nav-matches button").map((b) => b.text())).toEqual([
 			"acme/platform",
 			"acme/platform/web",
 		]);
@@ -147,7 +146,29 @@ describe("the sidebar tree", () => {
 		await jump.element.form!.dispatchEvent(new Event("submit"));
 		await settleUntil(() => router.currentRoute.value.fullPath === "/acme/platform");
 		expect(router.currentRoute.value.fullPath).toBe("/acme/platform");
+
+		await jump.setValue("a/p/w");
+		await settleUntil(() => wrapper.find("[data-testid='tree-match-acme/platform/web']").exists());
+		await wrapper.find("[data-testid='tree-match-acme/platform/web']").trigger("click");
+		await settleUntil(() => router.currentRoute.value.fullPath === "/acme/platform/web");
+		expect(router.currentRoute.value.fullPath).toBe("/acme/platform/web");
 	});
+
+	test("rows show open issues rolled up, and the heading the total", async () => {
+		as(sampleOwner());
+		const { wrapper } = await mountAt("/acme", App);
+		await settleUntil(() => wrapper.find("[data-testid='tree-toggle-acme']").exists(), 20_000);
+		await wrapper.find("[data-testid='tree-toggle-acme']").trigger("click");
+		await settleUntil(() => wrapper.find("[data-testid='tree-count-acme/api']").exists(), 20_000);
+		const count = (path: string) => Number(wrapper.find(`[data-testid='tree-count-${path}']`).text());
+		const api = count("acme/api");
+		expect(api).toBeGreaterThan(0);
+		expect(count("acme/platform")).toBe(0);
+		expect(count("acme")).toBe(api);
+		expect(wrapper.find("[data-testid=tree-total]").text()).toBe(`${api} open`);
+		await settleUntil(() => wrapper.find("[data-testid='open-issues-acme/api']").exists());
+		expect(wrapper.find("[data-testid='open-issues-acme/api']").text()).toBe(`${api} open issues`);
+	}, 30_000);
 });
 
 test("a participant sees what they may do instead of the read-only notice", async () => {

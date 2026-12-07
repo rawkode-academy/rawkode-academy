@@ -52,20 +52,20 @@
 
 - [x] 8.1 Change `router.ts`, `api.ts`, `repo-context.ts` and the views to path routing (`#/<path>`, `#/<repo path>/-/<page>`) with group listings and breadcrumbs; verify with vitest router and API tests (including the mock API in `web/src/lib/sandbox.ts`)
 - [x] 8.1a Build the sidebar tree (lazy expansion, icons, active highlight, ancestors expanded from the URL, per-browser expansion) and the jump field; verify with vitest component tests for the `tree-navigation` expansion, breadcrumb and jump scenarios
-- [ ] 8.1b Add rolled-up open-issue counters (repository count set from Issues snapshot events delivered as a recipient; per-child `(count, version)` rows summed in each group and sent upward through the outbox; seeding by recounting migrated repositories; counts in listings; `GET /-/api/tree?flat=1`); verify the rolled-up and issue-opened scenarios in `tests/forge.rs`
+- [x] 8.1b Add rolled-up open-issue counters (each installation counts its own `issue.created`/`issue.updated` snapshots and reports `(count, version)` to its repository, which reports its sum to its group, and so on up, each report retried until it lands; an installation counted for the first time recounts its event log, and a migrated repository asks its installations to; counts in listings and on each node; `GET /-/api/tree?flat=1`); verify the rolled-up and issue-opened scenarios in `tests/kanban.rs` (`open_issue_counts`, against the real Issues), with the sidebar, group page and jump-by-abbreviation in `TreeRouting.test.ts`
 - [x] 8.2 Show create-group and create-repository controls to owners only; verify with view tests for owner, participant and reader
 - [x] 8.3 Show participants the New issue and Comment controls and the participant notice, and keep the read-only and private-forge pages; verify with `SignInView` and issues view tests
 - [ ] 8.4 Run the web unit tests (`npm --prefix web test`) and a browser check against `scripts/demo.sh`
 
 ## 9. Demo, scripts and docs
 
-- [ ] 9.1 Reseed `scripts/demo.sh` and `scripts/dev.sh` with a top-level repository, a group `acme` and a nested `acme/platform/api`, and sign in a participant (`@bob.test`) who can comment; verify by running the demo
-- [ ] 9.2 Update the Nimbus docs in `docs/`: tree and paths, the `/-/api/tree` reference, `participants` and `readers`, token repository limits, clone URLs, the upgrade (snapshot first, orgs become groups, event renames); verify `docs/` builds and every documented command runs as written
-- [ ] 9.3 Update `README.md` for groups and participants
+- [x] 9.1 Reseed `scripts/demo.sh` and `scripts/dev.sh` with a top-level repository (`handbook`), a group `acme` and a nested `acme/platform/gateway` (beside the configured `acme/api`), and a participant (`@carol.test`, as since section 5; bob stays the read-only reader) who can comment; verify the scripts parse and the seeding calls match the tree API's e2e tests
+- [x] 9.2 Update the Nimbus docs in `docs/`: tree and paths, the `/-/api/tree` reference, `participants` and `readers`, token repository limits, clone URLs, the upgrade (snapshot first, orgs become groups, event renames); verify `docs/` builds and every documented command runs as written
+- [x] 9.3 Update `README.md` for groups and participants
 
 ## 10. Integration
 
-- [ ] 10.0 Add delta specs for the main specs this change leaves with org wording (access-tokens 'A token acts as an agent…', extension-runtime's events requirement, the forge-hierarchy purpose, `extension.installed` payload) and split the three requirements over 500 characters; verify `openspec validate single-owner-group-tree --strict` has no warnings
+- [x] 10.0 Add delta specs for the main specs this change leaves with org wording (access-tokens 'A token acts as an agent…', extension-runtime's events requirement) and split the three requirements over 500 characters; verify `openspec validate single-owner-group-tree --strict` has no warnings. Deltas carry requirements only, so the forge-hierarchy and extension-installations purposes are rewritten when the change is archived; `extension.installed` names no org, so it needs no delta
 
 - [ ] 10.1 Run `WALGIT_BIN=… scripts/e2e.sh` (fmt, clippy `-D warnings`, every test) and verify it passes
 

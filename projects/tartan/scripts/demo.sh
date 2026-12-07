@@ -19,9 +19,12 @@
 # is a `dev-identity` build with TARTAN_DEV_IDENTITY=1, so ATProto identities and signature
 # records come from tartan-devnet too. Its owner is the devnet's alice (`devnet:sub:alice`) and
 # `readers` is "signed_in", so any devnet person can sign in and read (sign in as bob to see
-# read-only access), and carol is a participant, who may also open issues and comment. Each person links their @<name>.test ATProto account in Settings.
+# read-only access), and carol is a participant, who may also open issues and comment. Each
+# person links their @<name>.test ATProto account in Settings.
 #
-# The demo creates group acme and repository acme/api and pushes a configuration with git through
+# The demo creates a tree: a top-level repository handbook, a group acme holding the repository
+# acme/api and a group acme/platform with the repository acme/platform/gateway. It pushes a
+# configuration to acme/api with git through
 # walgit: a cue.mod/module.cue depending on the modules, and a tartan.cue installing Issues with
 # typed properties, Kanban with two boards, and a signing rule that main and release/* must be
 # signed by @alice.test. alice and bob are signed in to `tt` without a browser, each with their
@@ -486,11 +489,14 @@ tt_login() {
 }
 
 seed() {
-	step "Creating group acme and repository acme/api"
+	step "Creating the tree: handbook, acme, acme/api, acme/platform and acme/platform/gateway"
 	# The first calls after a start can find the actors still warming up; wait_for retries.
 	wait_for "group acme" "$state/logs/tartan.log" api POST /-/api/tree '{"kind":"group","slug":"acme"}'
 	wait_for "repository acme/api" "$state/logs/tartan.log" \
 		api POST /-/api/tree/acme '{"kind":"repo","slug":"api"}'
+	api POST /-/api/tree '{"kind":"repo","slug":"handbook"}' >/dev/null
+	api POST /-/api/tree/acme '{"kind":"group","slug":"platform"}' >/dev/null
+	api POST /-/api/tree/acme/platform '{"kind":"repo","slug":"gateway"}' >/dev/null
 	local clone_url
 	clone_url="$(api GET /-/api/tree/acme/api | jq -r .clone_url)"
 	# The forge's ref and signing events, kept for anyone who reads them with the token.
@@ -740,12 +746,14 @@ if $devnet_mode; then
 
 Tartan demo is running, with every person from tartan-devnet (nothing leaves this machine).
 
-  Web interface   $web/#/acme/api
+  Web interface   $web/#/acme/api   (the sidebar shows the tree, with open issues rolled up)
+  Nested group    $web/#/acme/platform
   Triage board    $web/#/acme/api/-/boards/triage
   Web app board   $web/#/acme/api/-/boards/web
-  Sign in as      alice (the owner), or bob, carol, dave or erin to see read-only access, with
-                  "Continue with Devnet"; the devnet approves at once, with no password. Link
-                  your @<name>.test ATProto account in Settings to be shown by handle
+  Sign in as      alice (the owner); carol, a participant who may open issues and comment; or
+                  bob, dave or erin to see read-only access, with "Continue with Devnet"; the
+                  devnet approves at once, with no password. Link your @<name>.test ATProto
+                  account in Settings to be shown by handle
   Signatures      main is signed by @alice.test; release/1.0 has a commit signed by @bob.test,
                   whom the signing rule does not allow
   Gateway API     $gateway/-/api   (Authorization: Bearer <a token from Settings, Access tokens>)

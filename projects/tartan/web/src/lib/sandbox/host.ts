@@ -341,8 +341,32 @@ export class RepositoryHost {
 	/** Events emitted during a call, delivered once the outermost call returns. */
 	private readonly pending: { kind: string; data: string; source: string }[] = [];
 	private depth = 0;
+	/** Each installation's issues as their snapshot events left them: open, and at which version. */
+	private readonly issues = new Map<string, { open: boolean; version: number }>();
 
 	constructor(readonly repoId: string, readonly path: string) {}
+
+	/** The open issues of the repository's installations, as the forge counts them from
+	 * `issue.created` and `issue.updated` snapshot events. */
+	get openIssues(): number {
+		let open = 0;
+		for (const issue of this.issues.values()) if (issue.open) open += 1;
+		return open;
+	}
+
+	private countIssue(installationId: string, kind: string, data: string): void {
+		if (kind !== "issue.created" && kind !== "issue.updated") return;
+		try {
+			const snapshot = JSON.parse(data) as { number?: unknown; state?: unknown; version?: unknown };
+			if (typeof snapshot.number !== "number" || typeof snapshot.version !== "number") return;
+			const key = `${installationId}#${snapshot.number}`;
+			const known = this.issues.get(key);
+			if (known && known.version >= snapshot.version) return;
+			this.issues.set(key, { open: snapshot.state === "open", version: snapshot.version });
+		} catch {
+			// Not JSON: not a snapshot.
+		}
+	}
 
 	/** Installs a package: applies its migrations and calls `init`. */
 	async install(spec: InstallSpec): Promise<void> {
@@ -505,6 +529,7 @@ export class RepositoryHost {
 		const { effects } = installation.stack.pop()!;
 		for (const effect of effects) {
 			if (!/^[a-z0-9_-]+(\.[a-z0-9_-]+)*$/.test(effect.kind)) continue;
+			this.countIssue(installation.installationId, effect.kind, effect.data);
 			this.pending.push({
 				kind: `x.${installation.id}.${effect.kind}`,
 				source: `extension:${installation.installationId}`,

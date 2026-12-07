@@ -6,8 +6,11 @@
 # The forge is built with the `dev-identity` feature and runs with TARTAN_DEV_IDENTITY=1, so
 # identity (sign-in through the devnet's OpenID provider, DIDs, handles, linking and signature
 # records) comes from tartan-devnet and nothing reaches the public network. Its only owner is
-# the devnet's alice (`devnet:sub:alice`), and `readers` keeps its private default, so signing
-# in as anyone else shows the private-forge page.
+# the devnet's alice (`devnet:sub:alice`), carol (`devnet:sub:carol`) is a participant, who may
+# read, open issues and comment, and `readers` keeps its private default, so signing in as
+# anyone else shows the private-forge page. Once the forge answers, the script creates a small
+# tree: the top-level repository handbook, the group acme with acme/api, and the group
+# acme/platform with acme/platform/gateway (creating one that exists changes nothing).
 #
 # This script does not start the web interface. TARTAN_PUBLIC_URL is http://127.0.0.1:4321, so
 # run the Astro dev server on exactly that port (`npm --prefix web run dev`); sign-in works only
@@ -143,8 +146,11 @@ done
 	echo "	name:      \"Devnet\""
 	echo "}"
 	echo
-	echo "// The devnet's alice. readers keeps its default: only owners read."
+	echo "// The devnet's alice. readers keeps its default: only owners and participants read."
 	echo "owners: [\"$owner\"]"
+	echo
+	echo "// The devnet's carol may also open issues and comment."
+	echo "participants: [\"devnet:sub:carol\"]"
 	echo
 	echo "sources: {"
 	echo "	\"tartan.rawkode.academy\": \"$source_registry\""
@@ -176,14 +182,27 @@ for _ in $(seq 120); do
 done
 (umask 077 && echo "$token" >"$state/token")
 
+# A small tree to browse: a top-level repository, a group and a nested group.
+create() {
+	curl -fsS -o /dev/null -H "authorization: Bearer $token" -H 'content-type: application/json' \
+		-d "{\"kind\":\"$2\",\"slug\":\"$3\"}" "$gateway/-/api/tree$1" ||
+		echo "could not create $3 in ${1:-the top level}" >&2
+}
+create "" repo handbook
+create "" group acme
+create /acme repo api
+create /acme group platform
+create /acme/platform repo gateway
+
 cat <<EOF
 
 Tartan is running, with development identity from tartan-devnet ($devnet).
 
   Web interface   run \`npm --prefix web run dev\` and open $TARTAN_PUBLIC_URL
                   (the dev server must get port $web_port: TARTAN_PUBLIC_URL names that origin)
-  Sign in as      alice with Devnet, the owner (link @alice.test in Settings to sign);
-                  other devnet people see a private forge
+  Sign in as      alice with Devnet, the owner (link @alice.test in Settings to sign), or
+                  carol, a participant; other devnet people see a private forge
+  Tree            handbook, acme/api and acme/platform/gateway
   Gateway API     $gateway/-/api   (Authorization: Bearer \$(cat $state/token))
   Logs            $state/logs
 

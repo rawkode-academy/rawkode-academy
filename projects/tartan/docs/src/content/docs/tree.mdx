@@ -13,9 +13,9 @@ A slug is 1 to 64 lowercase letters, digits and `-`, and does not start or end w
 
 | Request | Answer |
 | --- | --- |
-| `GET /-/api/tree` | the top level: `{"children": [{"kind", "slug", "path"}, …]}`, with each repository's `clone_url` |
+| `GET /-/api/tree` | the top level: `{"children": [{"kind", "slug", "path", "open_issues"}, …], "open_issues"}`, with each repository's `clone_url` |
 | `GET /-/api/tree?flat=1` | every node: `{"nodes": [{"kind", "path"}, …]}` |
-| `GET /-/api/tree/<path>` | the group, with its `children`, or the repository, with its `clone_url` |
+| `GET /-/api/tree/<path>` | the group, with its `children`, or the repository, with its `clone_url`; each with its `open_issues` |
 | `POST /-/api/tree` | creates a top-level group or repository from `{"kind": "group" \| "repo", "slug": …}` |
 | `POST /-/api/tree/<group path>` | creates a group or repository in that group |
 
@@ -43,6 +43,14 @@ A repository's resources follow its path after `/-/`, which no path contains bec
 | `GET …/-/config/status` | the applied configuration and what a pending one waits on |
 | `GET …/-/activity[?before=<seq>&n=<count>]` | its event log, newest first, `{ events, more }` (see [Events](/events/#activity)) |
 | `GET …/-/code/<rest>` | its files, history and diffs, read from the Git host: `refs`, `tree/…`, `blob/…`, `commits`, `commit/<rev>`, and from the forge `revisions/<change id>` and `search/<sha>?q=` |
+
+## Open-issue counts
+
+Every listing gives each child's `open_issues`: a repository's open issues, and a group's summed over every repository below it; the top level gives the forge's total. A repository counts its installations' issues from the snapshot events they emit, `issue.created` and `issue.updated` with the issue's `number`, `state` and `version`, so any extension that emits them, such as [Issues](/issues/), is counted, and a removed installation's issues stop counting. Each node keeps one row per child, a count and its version, and reports its sum to its parent whenever it changes; a report that fails is retried, and an older report never replaces a newer one, so counts converge, usually within seconds. An installation from before counts were kept is counted from its event log the first time its actor starts.
+
+## Who may read and change the tree
+
+Owners create groups and repositories. Readers (the deployment's `readers`) read every listing and repository; participants (`participants`) read too, and may also open issues and comment through the tools Issues declares `participate`, but change nothing in the tree. An access token limited to some repositories reads only those and the groups above them. See [Deploying](/deploying/#owners-readers-and-participants) and [Access tokens](/tokens/).
 
 ## Clone URLs
 

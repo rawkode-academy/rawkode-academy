@@ -50,6 +50,17 @@ const styles = {
 	current: css({ bg: "accent.subtle", color: "accent.fg", fontWeight: "semibold" }),
 	within: css({ fontWeight: "medium" }),
 	icon: css({ color: "fg.subtle", flexShrink: 0 }),
+	name: css({ flex: 1, minW: 0, overflow: "hidden", textOverflow: "ellipsis" }),
+	count: css({
+		flexShrink: 0,
+		px: "1.5",
+		borderRadius: "full",
+		fontSize: "xs",
+		fontVariantNumeric: "tabular-nums",
+		bg: "bg.muted",
+		color: "fg.muted",
+	}),
+	none: css({ bg: "transparent", color: "fg.subtle" }),
 	children: css({ display: "grid", gap: "0.5" }),
 	muted: css({ color: "fg.muted", fontSize: "xs", py: "1" }),
 };
@@ -76,7 +87,13 @@ const styles = {
 				:data-testid="`tree-link-${props.node.path}`"
 			>
 				<Icon :name="group ? 'org' : 'repo'" :size="14" :class="styles.icon" />
-				{{ props.node.slug }}
+				<span :class="styles.name">{{ props.node.slug }}</span>
+				<span
+					v-if="props.node.open_issues !== undefined"
+					:class="[styles.count, props.node.open_issues === 0 && styles.none]"
+					:title="`${props.node.open_issues} open ${props.node.open_issues === 1 ? 'issue' : 'issues'}`"
+					:data-testid="`tree-count-${props.node.path}`"
+				>{{ props.node.open_issues }}</span>
 			</RouterLink>
 		</div>
 		<ul v-if="expanded && listing" :class="styles.children" role="group">

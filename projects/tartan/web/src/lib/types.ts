@@ -11,6 +11,8 @@ export interface TreeChild {
 	path: string;
 	/** A repository's clone URL. */
 	clone_url?: string;
+	/** Open issues in the node and below it. */
+	open_issues?: number;
 }
 
 /** A repository node (`GET` and `POST /-/api/tree/<path>`). */
@@ -28,7 +30,7 @@ export interface TreeRepo {
 
 /** A node of the tree (`GET /-/api/tree/<path>`): a group lists its children. */
 export type TreeNode =
-	| (TreeRepo & { hosted_in?: string | null })
+	| (TreeRepo & { hosted_in?: string | null; open_issues?: number })
 	| {
 			kind: "group";
 			id: string;
@@ -37,6 +39,7 @@ export type TreeNode =
 			parent_id: string;
 			pool: string | null;
 			hosted_in?: string | null;
+			open_issues?: number;
 			children?: TreeChild[];
 	  };
 
