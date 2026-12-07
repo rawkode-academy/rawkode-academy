@@ -1,0 +1,23 @@
+[package]
+name = "kist-cue"
+description = "CUE types, interpolation and the push/pull working copy for Kist, via cuengine."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cuengine.workspace = true
+kist-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tokio.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
