@@ -31,7 +31,7 @@ mkdir -p "$bridge/release" "$jni"
 	CGO_ENABLED=1 GOOS=android GOARCH=arm64 \
 		CC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android$api-clang" \
 		go build -trimpath -buildmode=c-shared \
-		-ldflags="-s -w -extldflags='-Wl,-soname,libcue_bridge_android.so -Wl,-z,max-page-size=16384'" \
+		-ldflags="-s -w -extldflags '-Wl,-soname,libcue_bridge_android.so -Wl,-z,max-page-size=16384'" \
 		-o "$bridge/libcue_bridge_android.so" bridge.go
 )
 printf '!<arch>\n' >"$bridge/release/libcue_bridge.a"
