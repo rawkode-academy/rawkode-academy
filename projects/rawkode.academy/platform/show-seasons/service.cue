@@ -4,8 +4,8 @@ import gen "github.com/rawkode-academy/rawkode-academy/projects/rawkode.academy/
 
 // Show seasons: a show's seasons and their scheduled episodes (date, time and
 // the watch, replay and lab links as they become known). Other services attach
-// to a season by id, e.g. supporters credited on a season. Rows are seeded by
-// migration until there is a write-model.
+// to a season by id, e.g. supporters credited on a season. Migrations carry
+// schema only; rows are imported after deploy.
 _service: gen.#PlatformService & {
 	serviceName:       "show-seasons"
 	servicePrefix:     "platform"
