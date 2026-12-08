@@ -87,8 +87,8 @@ module certsSpec {
       if (acc.keys().contains(c.dev) or rv.contains(c.dev) or not(c.sigOk)) acc
       else if (c.issuer == root)
         acc.put(c.dev, { dev: c.dev, issuer: c.issuer, key: c.key, kind: c.kind })
-      else if (c.issuer != c.dev and acc.keys().contains(c.issuer))
-        if (acc.get(c.issuer).kind == Full)
+      else if (c.issuer != c.dev and found.keys().contains(c.issuer))
+        if (found.get(c.issuer).kind == Full)
           acc.put(c.dev, { dev: c.dev, issuer: c.issuer, key: c.key, kind: c.kind })
         else
           acc
