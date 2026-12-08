@@ -1,0 +1,379 @@
+import { describe, expect, it } from "vitest";
+import fs from "node:fs";
+import path from "node:path";
+import { chacha20poly1305, xchacha20poly1305 } from "@noble/ciphers/chacha.js";
+import { expand as hkdfExpand, extract as hkdfExtract } from "@noble/hashes/hkdf.js";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { ml_kem768_x25519 } from "@noble/post-quantum/hybrid.js";
+import {
+  DernTranscript,
+  NmhClientSession,
+  PendingNmhClientHandshake,
+  base64StdDecode,
+  base64StdEncode,
+  concatBytes,
+  kemDemOpen,
+  kemDemSeal,
+  randomBytes
+} from "../src/native/crypto.js";
+import { NmhClient, decodeNmhFrame, encodeNmhFrame } from "../src/native/nmh.js";
+import type { NativePortLike } from "../src/shared/browserApi.js";
+import {
+  AgentProtocolError,
+  MAX_NMH_FRAME_BYTES,
+  type AgentRequest,
+  type AgentResponse,
+  type NmhWireMessage
+} from "../src/shared/protocol.js";
+
+function hexToBytes(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i += 1) {
+    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * Pure-TS mirror of `dern_agent::nmh::NmhServerSession` (`crates/dern-agent/src/nmh.rs`)
+ * used to verify full handshake, SAS derivation, frame sequence monotonicity, and AEAD AAD.
+ */
+class MockAgentNmhServer {
+  readonly origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop/";
+  readonly sessionId = "0123456789abcdef0123456789abcdef";
+  c2sKey!: Uint8Array;
+  s2cKey!: Uint8Array;
+  sasCode!: string;
+  paired: boolean;
+  recvSeq = 1n;
+  sendSeq = 1n;
+
+  constructor(requirePairing = true) {
+    this.paired = !requirePairing;
+  }
+
+  acceptHello(hello: NmhWireMessage): NmhWireMessage {
+    if (hello.type !== "hello") throw new Error("expected hello");
+    const clientNonce = base64StdDecode(hello.client_nonce_b64);
+    const clientKemPub = base64StdDecode(hello.client_kem_pub_b64);
+    const serverNonce = randomBytes(32);
+    const sessionSecret = randomBytes(32);
+
+    const aad = new DernTranscript("dern/v1/nmh-handshake-aad")
+      .appendU64("version", 1)
+      .appendStr("origin", this.origin)
+      .appendStr("session_id", this.sessionId)
+      .append("client_nonce", clientNonce)
+      .append("server_nonce", serverNonce)
+      .toBytes();
+
+    const payload = new TextEncoder().encode(
+      JSON.stringify({
+        session_secret_b64: base64StdEncode(sessionSecret),
+        server_nonce_b64: base64StdEncode(serverNonce)
+      })
+    );
+    const { enc, ct } = kemDemSeal(
+      clientKemPub,
+      new TextEncoder().encode("dern/v1/nmh-handshake"),
+      aad,
+      payload
+    );
+
+    const salt = concatBytes(clientNonce, serverNonce);
+    const prk = hkdfExtract(sha256, sessionSecret, salt);
+    const c2sInfo = new DernTranscript("dern/v1/nmh-c2s")
+      .appendStr("session_id", this.sessionId)
+      .appendStr("origin", this.origin)
+      .toBytes();
+    const s2cInfo = new DernTranscript("dern/v1/nmh-s2c")
+      .appendStr("session_id", this.sessionId)
+      .appendStr("origin", this.origin)
+      .toBytes();
+    const sasInfo = new DernTranscript("dern/v1/nmh-sas")
+      .appendStr("session_id", this.sessionId)
+      .appendStr("origin", this.origin)
+      .toBytes();
+
+    this.c2sKey = hkdfExpand(sha256, prk, c2sInfo, 32);
+    this.s2cKey = hkdfExpand(sha256, prk, s2cInfo, 32);
+    const sasBytes = hkdfExpand(sha256, prk, sasInfo, 4);
+    const sasNum = new DataView(sasBytes.buffer, sasBytes.byteOffset, 4).getUint32(0, false) % 1_000_000;
+    this.sasCode = String(sasNum).padStart(6, "0");
+
+    return {
+      type: "serverHello",
+      version: 1,
+      session_id: this.sessionId,
+      server_nonce_b64: base64StdEncode(serverNonce),
+      kem_enc_b64: base64StdEncode(enc),
+      kem_ct_b64: base64StdEncode(ct),
+      pairing_required: !this.paired
+    };
+  }
+
+  openRequest(msg: NmhWireMessage): AgentRequest {
+    if (msg.type !== "encrypted") throw new Error("expected encrypted");
+    if (BigInt(msg.seq) !== this.recvSeq) throw new Error("seq mismatch");
+    const aad = new DernTranscript("dern/v1/nmh-frame")
+      .appendU64("version", 1)
+      .appendStr("session_id", this.sessionId)
+      .appendStr("origin", this.origin)
+      .appendStr("dir", "c2s")
+      .appendU64("seq", this.recvSeq)
+      .toBytes();
+    const plain = xchacha20poly1305(
+      this.c2sKey,
+      base64StdDecode(msg.nonce_b64),
+      aad
+    ).decrypt(base64StdDecode(msg.ct_b64));
+    this.recvSeq += 1n;
+    return JSON.parse(new TextDecoder().decode(plain)) as AgentRequest;
+  }
+
+  sealResponse(resp: AgentResponse): NmhWireMessage {
+    const seq = this.sendSeq;
+    const aad = new DernTranscript("dern/v1/nmh-frame")
+      .appendU64("version", 1)
+      .appendStr("session_id", this.sessionId)
+      .appendStr("origin", this.origin)
+      .appendStr("dir", "s2c")
+      .appendU64("seq", seq)
+      .toBytes();
+    const nonce = randomBytes(24);
+    const ct = xchacha20poly1305(this.s2cKey, nonce, aad).encrypt(
+      new TextEncoder().encode(JSON.stringify(resp))
+    );
+    this.sendSeq += 1n;
+    return {
+      type: "encrypted",
+      session_id: this.sessionId,
+      seq: Number(seq),
+      nonce_b64: base64StdEncode(nonce),
+      ct_b64: base64StdEncode(ct)
+    };
+  }
+}
+
+describe("NMH Crypto, X-Wing draft-06 KAT & Framing", () => {
+  it("matches all 3 X-Wing draft-06 KAT vectors from dern-core byte-for-byte", () => {
+    const katPath = path.resolve(
+      import.meta.dirname,
+      "../../../crates/dern-core/tests/kat/x-wing-draft-06.json"
+    );
+    const vectors = JSON.parse(fs.readFileSync(katPath, "utf8")) as Array<{
+      sk: string;
+      pk: string;
+      ct: string;
+      ss: string;
+    }>;
+    expect(vectors).toHaveLength(3);
+    for (const v of vectors) {
+      const sk = hexToBytes(v.sk);
+      const { publicKey } = ml_kem768_x25519.keygen(sk);
+      expect(bytesToHex(publicKey)).toBe(v.pk);
+      const ss = ml_kem768_x25519.decapsulate(hexToBytes(v.ct), sk);
+      expect(bytesToHex(ss)).toBe(v.ss);
+    }
+  });
+
+  it("matches dern-core Transcript ambiguity prevention and exact pinned KEM-DEM KAT ciphertext", () => {
+    const t1 = new DernTranscript("d").appendStr("x", "ab").appendStr("y", "c").toBytes();
+    const t2 = new DernTranscript("d").appendStr("x", "a").appendStr("y", "bc").toBytes();
+    expect(bytesToHex(sha256(t1))).not.toBe(bytesToHex(sha256(t2)));
+
+    const sk = new Uint8Array(32).fill(0x11);
+    const eseed = new Uint8Array(64).fill(0x22);
+    const { publicKey } = ml_kem768_x25519.keygen(sk);
+    const { cipherText: katEnc, sharedSecret: katShared } = ml_kem768_x25519.encapsulate(
+      publicKey,
+      eseed
+    );
+    expect(bytesToHex(sha256(katEnc))).toBe(
+      "b4b222334a17b0e6d4d7ee5af139d472312aa7530a9ce1dac17890ba5fe7f02b"
+    );
+
+    const info = new TextEncoder().encode("dern/kat/info");
+    const aad = new TextEncoder().encode("dern/kat/aad");
+    const pt = new TextEncoder().encode("dern known-answer plaintext");
+    const demPrk = hkdfExtract(sha256, katShared, katEnc);
+    const demKey = hkdfExpand(
+      sha256,
+      demPrk,
+      concatBytes(new TextEncoder().encode("dern/v1/kem-dem"), info),
+      32
+    );
+    const pinnedCt = chacha20poly1305(demKey, new Uint8Array(12), aad).encrypt(pt);
+    expect(bytesToHex(pinnedCt)).toBe(
+      "1f861e03ca36f35edc88f9655f3a8056bacc717ec76aeb8c112eaf75e78bfd4e2887592e6591a9a1d4af11"
+    );
+
+    // Decrypt the pinned Rust ciphertext using kemDemOpen
+    const openedPinned = kemDemOpen(sk, info, aad, katEnc, pinnedCt);
+    expect(new TextDecoder().decode(openedPinned)).toBe("dern known-answer plaintext");
+
+    const sealed = kemDemSeal(publicKey, info, aad, pt);
+    expect(sealed.enc.length).toBe(1120);
+    const opened = kemDemOpen(sk, info, aad, sealed.enc, sealed.ct);
+    expect(new TextDecoder().decode(opened)).toBe("dern known-answer plaintext");
+    expect(() => kemDemOpen(sk, info, new TextEncoder().encode("wrong-aad"), sealed.enc, sealed.ct)).toThrow();
+  });
+
+  it("encodes and decodes 4-byte LE Native Messaging frames bounded to 1 MiB", () => {
+    const msg: NmhWireMessage = {
+      type: "hello",
+      version: 1,
+      origin: "chrome-extension://abcdefghijklmnopabcdefghijklmnop/",
+      client_nonce_b64: "AAAA",
+      client_kem_pub_b64: "BBBB"
+    };
+    const frame = encodeNmhFrame(msg);
+    const view = new DataView(frame.buffer, frame.byteOffset, 4);
+    expect(view.getUint32(0, true)).toBe(frame.length - 4);
+
+    // Partial frame returns null
+    expect(decodeNmhFrame(frame.subarray(0, 3))).toBeNull();
+    expect(decodeNmhFrame(frame.subarray(0, frame.length - 1))).toBeNull();
+
+    const decoded = decodeNmhFrame(frame);
+    expect(decoded?.message).toEqual(msg);
+    expect(decoded?.bytesRead).toBe(frame.length);
+
+    // Reject 0-byte and > 1 MiB frames
+    const zeroLen = new Uint8Array(4);
+    expect(() => decodeNmhFrame(zeroLen)).toThrow(/exceeds|bounds/i);
+    const oversized = new Uint8Array(4);
+    new DataView(oversized.buffer).setUint32(0, MAX_NMH_FRAME_BYTES + 1, true);
+    expect(() => decodeNmhFrame(oversized)).toThrow(/exceeds/i);
+  });
+
+  it("completes X-Wing handshake, derives identical 6-digit SAS, and rejects tampered/replayed frames", () => {
+    const origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop/";
+    const server = new MockAgentNmhServer(true);
+    const { pending, hello } = PendingNmhClientHandshake.initiate(origin);
+    expect(hello.type).toBe("hello");
+    if (hello.type === "hello") {
+      expect(base64StdDecode(hello.client_kem_pub_b64).length).toBe(1216);
+      expect(base64StdDecode(hello.client_nonce_b64).length).toBe(32);
+    }
+
+    const serverHello = server.acceptHello(hello);
+    const session = pending.complete(serverHello);
+    expect(session.sasCode).toMatch(/^\d{6}$/);
+    expect(session.sasCode).toBe(server.sasCode);
+    expect(session.pairingRequired).toBe(true);
+
+    // Encrypted request -> server decrypts
+    const req1 = session.sealRequest({ op: "listVaults" });
+    expect(JSON.stringify(req1)).not.toContain("listVaults");
+    expect(server.openRequest(req1)).toEqual({ op: "listVaults" });
+
+    // Encrypted response -> client decrypts
+    const resp1 = server.sealResponse({ status: "vaults", vaults: [] });
+    expect(session.openResponse(resp1)).toEqual({ status: "vaults", vaults: [] });
+
+    // Replay or out-of-order response rejected
+    expect(() => session.openResponse(resp1)).toThrow(AgentProtocolError);
+
+    // Tampered ciphertext rejected
+    const resp2 = server.sealResponse({ status: "ok" });
+    if (resp2.type === "encrypted") {
+      const ct = base64StdDecode(resp2.ct_b64);
+      ct[0] = (ct[0] ?? 0) ^ 0xff;
+      resp2.ct_b64 = base64StdEncode(ct);
+    }
+    expect(() => session.openResponse(resp2)).toThrow(/authentication failed/i);
+
+    session.zeroize();
+    expect(() => session.sealRequest({ op: "status" })).toThrow(/closed/i);
+  });
+
+  it("serializes concurrent NmhClient requests cleanly without sequence desync and syncs lock state", async () => {
+    const server = new MockAgentNmhServer(false);
+    let unlocked = true;
+    const msgListeners = new Set<(m: unknown) => void>();
+    const discListeners = new Set<() => void>();
+
+    const mockPort: NativePortLike = {
+      name: "academy.rawkode.dern",
+      postMessage(raw) {
+        const msg = raw as NmhWireMessage;
+        queueMicrotask(() => {
+          let reply: NmhWireMessage;
+          if (msg.type === "hello") {
+            reply = server.acceptHello(msg);
+          } else if (msg.type === "encrypted") {
+            const req = server.openRequest(msg);
+            if (req.op === "status") {
+              reply = server.sealResponse({
+                status: "status",
+                unlocked,
+                activeDid: unlocked ? "did:plc:alice" : null,
+                activeLabel: unlocked ? "Personal" : null,
+                profileCount: 1,
+                idleTtlSecs: 900,
+                idleRemainingSecs: unlocked ? 850 : null,
+                lastLockReason: unlocked ? null : "manual",
+                pairedNmhSessions: 1,
+                socketPath: "/tmp/dern.sock",
+                version: "0.1.0"
+              });
+            } else if (req.op === "lock") {
+              unlocked = false;
+              reply = server.sealResponse({ status: "ok" });
+            } else if (!unlocked) {
+              reply = server.sealResponse({
+                status: "error",
+                code: "locked",
+                message: "agent is locked"
+              });
+            } else {
+              reply = server.sealResponse({ status: "vaults", vaults: [] });
+            }
+          } else {
+            reply = { type: "error", code: "protocol", message: "unexpected" };
+          }
+          for (const cb of msgListeners) cb(reply);
+        });
+      },
+      disconnect() {
+        for (const cb of discListeners) cb();
+      },
+      onMessage: {
+        addListener: (cb) => msgListeners.add(cb),
+        removeListener: (cb) => msgListeners.delete(cb)
+      },
+      onDisconnect: {
+        addListener: (cb) => discListeners.add(cb),
+        removeListener: (cb) => discListeners.delete(cb)
+      }
+    };
+
+    const client = new NmhClient({
+      portFactory: () => mockPort,
+      originResolver: () => server.origin
+    });
+    const st = await client.connect();
+    expect(st.connected).toBe(true);
+    expect(st.paired).toBe(true);
+    expect(st.agentStatus?.unlocked).toBe(true);
+
+    // Fire parallel calls: serial queue ensures strict 1..N monotonic sequences
+    const [r1, r2, r3] = await Promise.all([
+      client.call({ op: "listVaults" }),
+      client.call({ op: "status" }),
+      client.call({ op: "listVaults" })
+    ]);
+    expect(r1.status).toBe("vaults");
+    expect(r2.status).toBe("status");
+    expect(r3.status).toBe("vaults");
+
+    await client.call({ op: "lock" });
+    expect(client.getState().agentStatus?.unlocked).toBe(false);
+    await expect(client.call({ op: "listVaults" })).rejects.toThrow(/locked/i);
+  });
+});

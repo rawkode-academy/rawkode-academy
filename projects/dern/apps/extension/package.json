@@ -1,0 +1,30 @@
+{
+  "name": "@rawkode-academy/dern-extension",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Dern post-quantum E2E-encrypted Manifest V3 browser extension",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "node scripts/build.mjs",
+    "check": "npm run typecheck && npm run test && npm run build"
+  },
+  "dependencies": {
+    "@noble/ciphers": "^2.5.0",
+    "@noble/curves": "^2.5.0",
+    "@noble/hashes": "^2.5.0",
+    "@noble/post-quantum": "^0.8.0",
+    "psl": "^1.15.0"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.3.10",
+    "@types/jsdom": "^30.0.0",
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.28.2",
+    "jsdom": "^26.1.0",
+    "typescript": "^5.9.3",
+    "vite": "^7.3.1",
+    "vitest": "^4.1.0"
+  }
+}

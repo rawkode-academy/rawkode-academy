@@ -1,0 +1,9 @@
+{
+  "name": "academy.rawkode.dern",
+  "description": "Dern Password Manager Native Messaging Host (E2E post-quantum encrypted bridge to dern-agent)",
+  "path": "/usr/local/bin/dern-nmh",
+  "type": "stdio",
+  "allowed_extensions": [
+    "dern@rawkode.academy"
+  ]
+}

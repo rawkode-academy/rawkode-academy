@@ -1,0 +1,26 @@
+# Dern Browser Extension (Manifest V3)
+
+Post-quantum end-to-end encrypted Manifest V3 browser extension for Chrome, Edge, Firefox, and Safari, backed by `dern-agent` over `academy.rawkode.dern` (`dern-nmh`).
+
+## Security Invariants
+
+- **Zero Secrets in Browser Storage:** `chrome.storage` holds only non-secret UI preferences (`autoCopyTotp`, `showInlineIcons`, `defaultVault`) and non-secret pairing status (`sessionId`, `origin`, `paired`). Vault keys, passphrases, passwords, TOTP secrets, private keys, and decrypted vault items are never written to `chrome.storage`, `localStorage`, `sessionStorage`, or `IndexedDB`.
+- **Post-Quantum E2E Native Messaging:** Establishes an ephemeral **X-Wing** (`ML-KEM-768` + `X25519`, draft-06) + **HKDF-SHA256** + **XChaCha20-Poly1305** channel with `dern-agent` via `dern-nmh`, bound to the extension origin and verified by a 6-digit SAS pairing code.
+- **Strict Origin & PSL Isolation:** Enforces `https://` (or explicit `http://localhost` for local dev), `psl`-compliant eTLD+1 matching across all 5 `UrlMatchMode` variants (`domain`, `host`, `exact`, `startsWith`, `never`), RFC 3492 Punycode / mixed-script homoglyph detection, and per-frame `MessageSender.url` isolation for `<iframe>`s.
+- **Computed Visibility & Closed Shadow DOM:** Re-checks computed `display`, `visibility`, `opacity`, viewport bounding box, and `overflow: hidden` clipping immediately prior to autofill, gates all fills strictly on trusted user gestures, and mounts all UI inside `attachShadow({ mode: "closed" })`.
+- **WebAuthn Passkeys (`UV=1`) + Hardware Fallback:** Bridges `navigator.credentials.create()` and `navigator.credentials.get()` cleanly from `MAIN` world (`document_start`) through `dern-nmh` -> `dern-agent`, enforcing `excludeCredentials` / `allowCredentials` and offering a one-click **Use hardware / device passkey** fallback to the original browser `navigator.credentials`.
+
+## Build & Test
+
+```sh
+npm install
+npm run typecheck
+npm test
+npm run build
+```
+
+Build outputs:
+- `dist/chrome/` — Chrome / Edge / Safari MV3 bundle (`background.service_worker`)
+- `dist/firefox/` — Firefox MV3 bundle (`background.scripts`, `gecko.id: "dern@rawkode.academy"`)
+
+Native Messaging host manifest templates live in `native-manifests/`.

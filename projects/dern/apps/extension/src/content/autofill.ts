@@ -1,0 +1,576 @@
+import { generatePassword } from "../shared/passwordGen.js";
+import { parseStrictPageOrigin } from "../shared/origin.js";
+import type {
+  ExtensionMatchSummary,
+  ItemDetail,
+  PendingSavePreview,
+  TotpResult
+} from "../shared/protocol.js";
+import { ClosedShadowUi } from "./shadowUi.js";
+import { isElementFillableAndVisible, type FillableElement } from "./visibility.js";
+
+export type ClassifiedFieldKind =
+  | "username"
+  | "password"
+  | "newPassword"
+  | "confirmPassword"
+  | "totp"
+  | "ccName"
+  | "ccNumber"
+  | "ccExp"
+  | "ccExpMonth"
+  | "ccExpYear"
+  | "ccCsc"
+  | "idFirstName"
+  | "idMiddleName"
+  | "idLastName"
+  | "idFullName"
+  | "idEmail"
+  | "idPhone"
+  | "idStreet"
+  | "idCity"
+  | "idRegion"
+  | "idPostalCode"
+  | "idCountry"
+  | "idCompany"
+  | "idBirthDate";
+
+export interface ClassifiedField {
+  element: FillableElement;
+  kind: ClassifiedFieldKind;
+}
+
+export interface AutofillBridge {
+  getFrameMatches(
+    pageUrl: string,
+    includeCardsAndIdentities: boolean
+  ): Promise<{
+    locked: boolean;
+    pairingRequired: boolean;
+    origin: string | null;
+    idnWarning: string | null;
+    matches: ExtensionMatchSummary[];
+  }>;
+  getItemForFill(vault: string, itemId: string, pageUrl: string): Promise<ItemDetail>;
+  getTotpForFill(vault: string, itemId: string, pageUrl: string): Promise<TotpResult>;
+  getPrefs(): Promise<{ autoCopyTotp: boolean; showInlineIcons: boolean }>;
+  stageCredentialSave(pageUrl: string, username: string, password: string): Promise<void>;
+  getPendingSave(pageUrl: string): Promise<PendingSavePreview | null>;
+  commitPendingSave(
+    pageUrl: string,
+    targetVault: string,
+    mode: "update" | "create",
+    customName?: string
+  ): Promise<void>;
+  dismissPendingSave(): Promise<void>;
+  copyToClipboard?(text: string): Promise<void>;
+}
+
+function getFieldHints(el: FillableElement): string {
+  const parts = [
+    el.getAttribute("autocomplete") ?? "",
+    el.getAttribute("name") ?? "",
+    el.getAttribute("id") ?? "",
+    el.getAttribute("placeholder") ?? "",
+    el.getAttribute("aria-label") ?? ""
+  ];
+  return parts.join(" ").toLowerCase();
+}
+
+export function classifyField(el: FillableElement): ClassifiedFieldKind | null {
+  const tag = el.tagName.toUpperCase();
+  const type = tag === "INPUT" ? (el as HTMLInputElement).type.toLowerCase() : tag.toLowerCase();
+  if (type === "hidden" || type === "submit" || type === "button" || type === "checkbox" || type === "radio") {
+    return null;
+  }
+
+  const ac = (el.getAttribute("autocomplete") ?? "").trim().toLowerCase().split(/\s+/).pop() ?? "";
+  const hints = getFieldHints(el);
+
+  // Explicit autocomplete tokens take highest precedence
+  if (ac === "one-time-code") return "totp";
+  if (ac === "current-password") return "password";
+  if (ac === "new-password") return "newPassword";
+  if (ac === "username") return "username";
+  if (ac === "cc-name") return "ccName";
+  if (ac === "cc-number") return "ccNumber";
+  if (ac === "cc-exp") return "ccExp";
+  if (ac === "cc-exp-month") return "ccExpMonth";
+  if (ac === "cc-exp-year") return "ccExpYear";
+  if (ac === "cc-csc") return "ccCsc";
+  if (ac === "given-name") return "idFirstName";
+  if (ac === "additional-name") return "idMiddleName";
+  if (ac === "family-name") return "idLastName";
+  if (ac === "name") return "idFullName";
+  if (ac === "email") return "idEmail";
+  if (ac === "tel") return "idPhone";
+  if (ac === "street-address" || ac === "address-line1") return "idStreet";
+  if (ac === "address-level2") return "idCity";
+  if (ac === "address-level1") return "idRegion";
+  if (ac === "postal-code") return "idPostalCode";
+  if (ac === "country" || ac === "country-name") return "idCountry";
+  if (ac === "organization") return "idCompany";
+  if (ac === "bday") return "idBirthDate";
+
+  if (type === "password") {
+    if (/(confirm|retype|repeat|verify)[_-]?(pass|pw)/.test(hints)) return "confirmPassword";
+    if (/(new|create|signup|register)[_-]?(pass|pw)/.test(hints)) return "newPassword";
+    return "password";
+  }
+
+  if (/(totp|2fa|mfa|otp|one[-_ ]?time[-_ ]?code|auth[-_ ]?code|verification[-_ ]?code)/.test(hints)) {
+    return "totp";
+  }
+  if (/(card[-_ ]?number|cc[-_ ]?num|pan\b)/.test(hints)) return "ccNumber";
+  if (/(cvc|cvv|csc|security[-_ ]?code)/.test(hints)) return "ccCsc";
+  if (/(exp[-_ ]?month|cc[-_ ]?month)/.test(hints)) return "ccExpMonth";
+  if (/(exp[-_ ]?year|cc[-_ ]?year)/.test(hints)) return "ccExpYear";
+  if (/(expir|mm\/yy|cc[-_ ]?exp)/.test(hints)) return "ccExp";
+  if (/(card[-_ ]?holder|name[-_ ]?on[-_ ]?card|cc[-_ ]?name)/.test(hints)) return "ccName";
+
+  if (type === "email") return "username";
+  if (type === "tel") return "idPhone";
+  if (/(user(name)?|login|account|email|handle|identifier)/.test(hints)) return "username";
+  if (/(first[-_ ]?name|fname|given[-_ ]?name)/.test(hints)) return "idFirstName";
+  if (/(last[-_ ]?name|lname|surname|family[-_ ]?name)/.test(hints)) return "idLastName";
+  if (/(postal|zip[-_ ]?code)/.test(hints)) return "idPostalCode";
+  if (/(street|address)/.test(hints)) return "idStreet";
+  if (/(city|locality)/.test(hints)) return "idCity";
+  if (/(state|province|region)/.test(hints)) return "idRegion";
+  if (/(country)/.test(hints)) return "idCountry";
+  if (/(company|organization)/.test(hints)) return "idCompany";
+
+  return null;
+}
+
+export function setControlValueSafely(
+  el: FillableElement,
+  value: string,
+  win: Window
+): void {
+  const tag = el.tagName.toUpperCase();
+  if (tag === "SELECT") {
+    const sel = el as HTMLSelectElement;
+    const match = Array.from(sel.options).find(
+      (opt) => opt.value === value || opt.textContent?.trim() === value
+    );
+    if (match) {
+      sel.value = match.value;
+    } else {
+      sel.value = value;
+    }
+  } else {
+    const proto =
+      tag === "TEXTAREA"
+        ? (win as unknown as { HTMLTextAreaElement?: typeof HTMLTextAreaElement }).HTMLTextAreaElement?.prototype
+        : (win as unknown as { HTMLInputElement?: typeof HTMLInputElement }).HTMLInputElement?.prototype;
+    const setter = proto ? Object.getOwnPropertyDescriptor(proto, "value")?.set : undefined;
+    if (setter) {
+      setter.call(el, value);
+    } else {
+      el.value = value;
+    }
+  }
+  const EventCtor = (win as unknown as { Event?: typeof Event }).Event ?? Event;
+  el.dispatchEvent(new EventCtor("input", { bubbles: true, composed: true }));
+  el.dispatchEvent(new EventCtor("change", { bubbles: true }));
+}
+
+function parseExpiry(expiry: string): { mm: string; yy: string; yyyy: string } | null {
+  const m = /^(\d{2})\/(\d{2}|\d{4})$/.exec(expiry.trim());
+  if (!m || !m[1] || !m[2]) return null;
+  const mm = m[1];
+  const yy = m[2].length === 4 ? m[2].slice(2) : m[2];
+  const yyyy = m[2].length === 4 ? m[2] : `20${m[2]}`;
+  return { mm, yy, yyyy };
+}
+
+export class AutofillController {
+  private readonly doc: Document;
+  private readonly win: Window;
+  private readonly ui: ClosedShadowUi;
+  private readonly bridge: AutofillBridge;
+  private activeAnchor: FillableElement | null = null;
+  private boundForms = new WeakSet<HTMLFormElement>();
+  private boundInputs = new WeakSet<Element>();
+  private lastEditedCredentials = new Map<Document | Element, { username: string; password: string }>();
+
+  constructor(doc: Document, win: Window, ui: ClosedShadowUi, bridge: AutofillBridge) {
+    this.doc = doc;
+    this.win = win;
+    this.ui = ui;
+    this.bridge = bridge;
+  }
+
+  /**
+   * Scans form inputs in the current frame ONLY. Never touches cross-origin
+   * frames, and NEVER injects credentials automatically on load!
+   */
+  scanFrame(): ClassifiedField[] {
+    const pageUrl = this.win.location?.href ?? "";
+    if (!parseStrictPageOrigin(pageUrl)) {
+      this.ui.destroyAll();
+      return [];
+    }
+
+    const controls = Array.from(this.doc.querySelectorAll("input, select, textarea"));
+    const classified: ClassifiedField[] = [];
+    for (const raw of controls) {
+      const el = raw as FillableElement;
+      const kind = classifyField(el);
+      if (!kind) continue;
+      classified.push({ element: el, kind });
+      this.bindElementListeners(el);
+    }
+
+    const forms = Array.from(this.doc.querySelectorAll("form"));
+    for (const form of forms) {
+      this.bindFormSubmitListener(form);
+    }
+
+    return classified;
+  }
+
+  private getScopeElements(anchor: FillableElement): FillableElement[] {
+    const form = anchor.form;
+    if (form) {
+      return Array.from(form.querySelectorAll("input, select, textarea")) as FillableElement[];
+    }
+    return Array.from(this.doc.querySelectorAll("input, select, textarea")) as FillableElement[];
+  }
+
+  private bindElementListeners(el: FillableElement): void {
+    if (this.boundInputs.has(el)) return;
+    this.boundInputs.add(el);
+
+    el.addEventListener("focus", () => {
+      void this.handleFieldFocus(el);
+    });
+    el.addEventListener("input", () => {
+      this.trackCredentialInput(el);
+    });
+  }
+
+  private trackCredentialInput(el: FillableElement): void {
+    const kind = classifyField(el);
+    if (kind !== "password" && kind !== "newPassword" && kind !== "username") return;
+    const scope = this.getScopeElements(el);
+    let username = "";
+    let password = "";
+    for (const ctrl of scope) {
+      const k = classifyField(ctrl);
+      if ((k === "username" || k === "idEmail") && !username && ctrl.value.trim()) {
+        username = ctrl.value.trim();
+      }
+      if ((k === "password" || k === "newPassword") && !password && ctrl.value) {
+        password = ctrl.value;
+      }
+    }
+    if (password.length > 0) {
+      const key = el.form ?? this.doc.body;
+      this.lastEditedCredentials.set(key, { username, password });
+    }
+  }
+
+  private bindFormSubmitListener(form: HTMLFormElement): void {
+    if (this.boundForms.has(form)) return;
+    this.boundForms.add(form);
+
+    form.addEventListener("submit", () => {
+      void this.handleCredentialSubmission(form);
+    });
+  }
+
+  async handleCredentialSubmission(container: HTMLFormElement | Document): Promise<void> {
+    const pageUrl = this.win.location?.href ?? "";
+    if (!parseStrictPageOrigin(pageUrl)) return;
+
+    const controls = Array.from(container.querySelectorAll("input")) as HTMLInputElement[];
+    let username = "";
+    let password = "";
+    for (const ctrl of controls) {
+      const k = classifyField(ctrl);
+      if ((k === "username" || k === "idEmail") && !username && ctrl.value.trim()) {
+        username = ctrl.value.trim();
+      }
+      if ((k === "password" || k === "newPassword") && !password && ctrl.value) {
+        password = ctrl.value;
+      }
+    }
+    if (!password) {
+      const tracked = this.lastEditedCredentials.get(container);
+      if (tracked) {
+        username = username || tracked.username;
+        password = tracked.password;
+      }
+    }
+    if (!password) return;
+
+    await this.bridge.stageCredentialSave(pageUrl, username, password);
+    const preview = await this.bridge.getPendingSave(pageUrl);
+    if (preview) {
+      this.ui.showSaveBanner({
+        preview,
+        onSave: (choice) => {
+          void this.bridge
+            .commitPendingSave(pageUrl, choice.targetVault, choice.mode, choice.customName)
+            .then(() => {
+              this.ui.showToast("Saved login to Dern");
+            })
+            .catch((err) => {
+              this.ui.showToast(`Save failed: ${err instanceof Error ? err.message : String(err)}`);
+            });
+        },
+        onDismiss: () => {
+          void this.bridge.dismissPendingSave().catch(() => undefined);
+        }
+      });
+    }
+  }
+
+  async handleFieldFocus(el: FillableElement): Promise<void> {
+    const pageUrl = this.win.location?.href ?? "";
+    if (!parseStrictPageOrigin(pageUrl)) return;
+    if (!isElementFillableAndVisible(el, this.win)) {
+      this.ui.hideFieldIcon();
+      return;
+    }
+    const prefs = await this.bridge.getPrefs().catch(() => ({ autoCopyTotp: true, showInlineIcons: true }));
+    if (!prefs.showInlineIcons) {
+      this.ui.hideFieldIcon();
+      return;
+    }
+
+    this.activeAnchor = el;
+    this.ui.showFieldIcon(el, (anchorEl) => {
+      void this.openSuggestionsForAnchor(anchorEl as FillableElement);
+    });
+  }
+
+  async openSuggestionsForAnchor(anchor: FillableElement): Promise<void> {
+    const pageUrl = this.win.location?.href ?? "";
+    const parsed = parseStrictPageOrigin(pageUrl);
+    if (!parsed) return;
+    if (!isElementFillableAndVisible(anchor, this.win)) return;
+
+    const kind = classifyField(anchor);
+    const includeCardsAndIdentities = Boolean(
+      kind && (kind.startsWith("cc") || kind.startsWith("id"))
+    );
+    const showGenerator = kind === "newPassword" || kind === "confirmPassword";
+
+    const res = await this.bridge.getFrameMatches(pageUrl, includeCardsAndIdentities);
+    this.ui.showDropdown({
+      anchor,
+      origin: res.origin ?? parsed.origin,
+      locked: res.locked,
+      pairingRequired: res.pairingRequired,
+      idnWarning: res.idnWarning,
+      matches: res.matches,
+      showGenerator,
+      callbacks: {
+        generatePassword: () => generatePassword(),
+        onSelectItem: (summary) => {
+          void this.fillFromUserSelection(anchor, summary);
+        },
+        onUseGeneratedPassword: (pw) => {
+          this.fillGeneratedPassword(anchor, pw);
+        }
+      }
+    });
+  }
+
+  fillGeneratedPassword(anchor: FillableElement, password: string): number {
+    const pageUrl = this.win.location?.href ?? "";
+    if (!parseStrictPageOrigin(pageUrl)) return 0;
+
+    let filledCount = 0;
+    const scope = this.getScopeElements(anchor);
+    for (const ctrl of scope) {
+      const k = classifyField(ctrl);
+      if (k === "newPassword" || k === "confirmPassword" || ctrl === anchor) {
+        if (isElementFillableAndVisible(ctrl, this.win)) {
+          setControlValueSafely(ctrl, password, this.win);
+          filledCount += 1;
+        }
+      }
+    }
+    this.trackCredentialInput(anchor);
+    return filledCount;
+  }
+
+  async fillFromUserSelection(
+    anchor: FillableElement,
+    summary: ExtensionMatchSummary
+  ): Promise<{ filledFields: string[]; totpCopied: boolean }> {
+    const pageUrl = this.win.location?.href ?? "";
+    if (!parseStrictPageOrigin(pageUrl)) {
+      throw new Error("Refused to autofill on non-HTTPS / invalid origin");
+    }
+    const item = await this.bridge.getItemForFill(summary.vault, summary.itemId, pageUrl);
+    return this.performFillWithItem(anchor, item);
+  }
+
+  async performFillWithItem(
+    anchor: FillableElement | null,
+    item: ItemDetail,
+    preloadedTotp?: TotpResult | null
+  ): Promise<{ filledFields: string[]; totpCopied: boolean }> {
+    const pageUrl = this.win.location?.href ?? "";
+    if (!parseStrictPageOrigin(pageUrl)) {
+      throw new Error("Refused to autofill on invalid origin");
+    }
+
+    const scope = anchor
+      ? this.getScopeElements(anchor)
+      : (Array.from(this.doc.querySelectorAll("input, select, textarea")) as FillableElement[]);
+
+    const filledFields: string[] = [];
+    let hasVisibleTotpInput = false;
+
+    for (const ctrl of scope) {
+      const k = classifyField(ctrl);
+      if (!k) continue;
+      if (k === "totp" && isElementFillableAndVisible(ctrl, this.win)) {
+        hasVisibleTotpInput = true;
+      }
+    }
+
+    let liveTotp: TotpResult | null = preloadedTotp ?? null;
+    const itemHasTotp = Boolean(
+      item.fields.totp?.trim() ||
+        item.sections.some((sec) => sec.fields.some((f) => f.kind === "totp" && f.value.trim()))
+    );
+
+    if (item.kind === "#Login" && itemHasTotp && !liveTotp) {
+      try {
+        liveTotp = await this.bridge.getTotpForFill(item.vault, item.itemId, pageUrl);
+      } catch {
+        liveTotp = null;
+      }
+    }
+
+    for (const ctrl of scope) {
+      const k = classifyField(ctrl);
+      if (!k) continue;
+      // CRITICAL: Re-check computed visibility immediately before writing any value!
+      if (!isElementFillableAndVisible(ctrl, this.win)) {
+        continue;
+      }
+
+      if (item.kind === "#Login") {
+        if (k === "username" || k === "idEmail") {
+          const val = item.fields.username ?? item.fields.email ?? "";
+          if (val) {
+            setControlValueSafely(ctrl, val, this.win);
+            filledFields.push(k);
+          }
+        } else if (k === "password" || k === "newPassword") {
+          const val = item.fields.password ?? "";
+          if (val) {
+            setControlValueSafely(ctrl, val, this.win);
+            filledFields.push(k);
+          }
+        } else if (k === "totp" && liveTotp?.code) {
+          setControlValueSafely(ctrl, liveTotp.code, this.win);
+          filledFields.push("totp");
+        }
+      } else if (item.kind === "#CreditCard") {
+        const exp = item.fields.expiry ? parseExpiry(item.fields.expiry) : null;
+        if (k === "ccName" && item.fields.holder) {
+          setControlValueSafely(ctrl, item.fields.holder, this.win);
+          filledFields.push("ccName");
+        } else if (k === "ccNumber" && item.fields.number) {
+          setControlValueSafely(ctrl, item.fields.number, this.win);
+          filledFields.push("ccNumber");
+        } else if (k === "ccCsc" && item.fields.cvc) {
+          setControlValueSafely(ctrl, item.fields.cvc, this.win);
+          filledFields.push("ccCsc");
+        } else if (k === "ccExp" && item.fields.expiry) {
+          setControlValueSafely(ctrl, item.fields.expiry, this.win);
+          filledFields.push("ccExp");
+        } else if (k === "ccExpMonth" && exp) {
+          setControlValueSafely(ctrl, exp.mm, this.win);
+          filledFields.push("ccExpMonth");
+        } else if (k === "ccExpYear" && exp) {
+          const maxLen = ctrl.getAttribute("maxlength");
+          const yearVal = maxLen === "2" ? exp.yy : exp.yyyy;
+          setControlValueSafely(ctrl, yearVal, this.win);
+          filledFields.push("ccExpYear");
+        }
+      } else if (item.kind === "#Identity") {
+        const full = [item.fields.firstName, item.fields.middleName, item.fields.lastName]
+          .filter(Boolean)
+          .join(" ");
+        const map: Partial<Record<ClassifiedFieldKind, string | undefined>> = {
+          idFirstName: item.fields.firstName,
+          idMiddleName: item.fields.middleName,
+          idLastName: item.fields.lastName,
+          idFullName: full || undefined,
+          idEmail: item.fields.email,
+          username: item.fields.username ?? item.fields.email,
+          idPhone: item.fields.phone,
+          idStreet: item.fields.street,
+          idCity: item.fields.city,
+          idRegion: item.fields.region,
+          idPostalCode: item.fields.postalCode,
+          idCountry: item.fields.country,
+          idCompany: item.fields.company,
+          idBirthDate: item.fields.birthDate
+        };
+        const val = map[k];
+        if (val) {
+          setControlValueSafely(ctrl, val, this.win);
+          filledFields.push(k);
+        }
+      }
+    }
+
+    let totpCopied = false;
+    if (item.kind === "#Login" && liveTotp?.code && !hasVisibleTotpInput) {
+      const prefs = await this.bridge.getPrefs().catch(() => ({ autoCopyTotp: true, showInlineIcons: true }));
+      if (prefs.autoCopyTotp) {
+        try {
+          if (this.bridge.copyToClipboard) {
+            await this.bridge.copyToClipboard(liveTotp.code);
+          } else if (this.win.navigator?.clipboard?.writeText) {
+            await this.win.navigator.clipboard.writeText(liveTotp.code);
+          }
+          totpCopied = true;
+          this.ui.showToast(`TOTP copied (${liveTotp.remaining}s remaining)`);
+        } catch {
+          totpCopied = false;
+        }
+      }
+    }
+
+    return { filledFields, totpCopied };
+  }
+
+  async checkAndPromptPendingSaveOnLoad(): Promise<void> {
+    const pageUrl = this.win.location?.href ?? "";
+    if (!parseStrictPageOrigin(pageUrl)) return;
+    const preview = await this.bridge.getPendingSave(pageUrl).catch(() => null);
+    if (!preview) return;
+    this.ui.showSaveBanner({
+      preview,
+      onSave: (choice) => {
+        void this.bridge
+          .commitPendingSave(pageUrl, choice.targetVault, choice.mode, choice.customName)
+          .then(() => {
+            this.ui.showToast("Saved login to Dern");
+          })
+          .catch((err) => {
+            this.ui.showToast(`Save failed: ${err instanceof Error ? err.message : String(err)}`);
+          });
+      },
+      onDismiss: () => {
+        void this.bridge.dismissPendingSave().catch(() => undefined);
+      }
+    });
+  }
+
+  getActiveAnchor(): FillableElement | null {
+    return this.activeAnchor;
+  }
+}
