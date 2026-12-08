@@ -221,6 +221,7 @@ function harness({
 		"@/components/breadcrumb/Breadcrumb.astro": { default: empty },
 		"@/components/content/RichText.astro": { default: empty },
 		"@/components/show/SubscribeLinks.astro": { default: empty },
+		"@/components/show/KlusteredSeason.astro": { default: empty },
 		"@/components/newsletter/NewsletterCTA.astro": { default: empty },
 		"@/components/html/video-metadata.astro": { default: empty },
 		"@/components/video/VideoProgressBar.vue": { default: empty },
