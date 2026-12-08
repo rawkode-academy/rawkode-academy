@@ -2,13 +2,14 @@
 /**
  * Dern device pairing (`dern_core::pairing`) against a network attacker.
  *
- * The joiner shows a ticket (address + pairing secret). The sponsor, an
- * enrolled full device (vouching with its own key, or with the recovery kit
- * entered), certifies the
- * joiner's keys once its user has compared the 8-digit code on both
- * screens. The attacker controls the network: it can drop, replay and
- * reorder anything, and if the ticket leaked (a photographed QR code) it can
- * also forge MACed messages, including a Hello with its own keys.
+ * One device shows a ticket (the pairing secret) and the other scans it;
+ * they meet in a mailbox on their PDS. The sponsor, an enrolled full device
+ * (vouching with its own key, or with the recovery kit entered), certifies
+ * the joiner's keys once its user has compared the 8-digit code on both
+ * screens. The attacker controls the network, the PDS included: it can drop,
+ * replay and reorder anything, and if the ticket leaked (a photographed QR
+ * code) it can also forge MACed messages, including a Hello with its own
+ * keys.
  *
  * Codes are modelled as injective in (hello, challenge nonce): the real code
  * is 8 digits, so this abstracts away a 1-in-10^8 guess, which the nonce

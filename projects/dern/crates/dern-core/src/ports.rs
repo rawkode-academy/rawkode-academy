@@ -13,6 +13,7 @@ use crate::cert::AccountRecords;
 use crate::crypto::VerifyingKey;
 use crate::keys::DeviceId;
 use crate::membership::Role;
+use crate::pairing::PairingPost;
 use crate::records::{DeviceRecord, RawRecord, RevocationRecord, RootRecord};
 use crate::vault::VaultRef;
 
@@ -100,6 +101,26 @@ pub trait VaultTransport: Send + Sync {
     async fn put_record(&self, vault: &VaultRef, record: &RawRecord) -> Result<()>;
     /// Fetches every writer's records.
     async fn snapshot(&self, vault: &VaultRef) -> Result<VaultSnapshot>;
+}
+
+/// A private mailbox on the signed-in account's PDS through which two of its
+/// devices pair. Each session has its own, named by
+/// [`crate::pairing::PairingSecret::session_id`]. The PDS is untrusted here
+/// as everywhere: it can drop, delay, replay or reorder posts, and only the
+/// messages' MACs are trusted.
+#[async_trait]
+pub trait PairingMailbox: Send + Sync {
+    /// Creates the session's mailbox, or opens it if the other device
+    /// already did.
+    async fn open_session(&self, session: &str) -> Result<()>;
+    /// Leaves a message in the mailbox.
+    async fn post(&self, session: &str, post: &PairingPost) -> Result<()>;
+    /// Every message in the mailbox, in no particular order. Posts that do
+    /// not parse are left out.
+    async fn posts(&self, session: &str) -> Result<Vec<PairingPost>>;
+    /// Deletes the mailbox and everything in it. Deleting one that is gone
+    /// succeeds.
+    async fn close_session(&self, session: &str) -> Result<()>;
 }
 
 /// The newest version of an item this device has accepted.

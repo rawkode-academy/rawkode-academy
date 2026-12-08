@@ -7,10 +7,13 @@
 //! while every device above it is unrevoked, so the welcome carries the
 //! sponsor's own chain for the joiner to check.
 //!
-//! The joiner shows a ticket containing its transport address and a random
-//! 256-bit pairing secret. The secret never crosses the network: it keys an
-//! HMAC-SHA256 over every message, so nobody without the ticket can take part.
-//! iroh only moves bytes, so its classical Ed25519 identities don't matter.
+//! One device shows a ticket holding a random 256-bit pairing secret, and the
+//! other scans or pastes it; either side can show it. The devices then meet
+//! in a private mailbox on their account's PDS, named by a value derived
+//! from the secret ([`PairingSecret::session_id`]). The secret never crosses
+//! the network: it keys an HMAC-SHA256 over every message, so neither the
+//! PDS nor anyone else without the ticket can take part. The PDS only moves
+//! messages, and the account keys never travel.
 //!
 //! The ticket can leak (a photographed QR code, shell history), so the user
 //! also compares an 8-digit code on both screens. The code mixes in a random
@@ -98,6 +101,48 @@ pub enum PairingMessage {
     },
 }
 
+/// Which side of a pairing a device is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PairingRole {
+    /// The new device.
+    Joiner,
+    /// The enrolled device that certifies it.
+    Sponsor,
+}
+
+impl PairingRole {
+    /// The other side.
+    #[must_use]
+    pub fn peer(self) -> Self {
+        match self {
+            Self::Joiner => Self::Sponsor,
+            Self::Sponsor => Self::Joiner,
+        }
+    }
+
+    /// Lower-case name, as stored.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Joiner => "joiner",
+            Self::Sponsor => "sponsor",
+        }
+    }
+}
+
+/// One pairing message as left in the session's mailbox. Everything here
+/// is untrusted: only the message's MAC is.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingPost {
+    /// The side that says it sent it.
+    pub from: PairingRole,
+    /// Position among that side's messages, from 0.
+    pub seq: u32,
+    /// The message.
+    pub message: PairingMessage,
+}
+
 /// The secret shared through the ticket.
 #[derive(Clone)]
 pub struct PairingSecret(Zeroizing<[u8; 32]>);
@@ -119,6 +164,17 @@ impl PairingSecret {
     #[must_use]
     pub fn expose(&self) -> &[u8; 32] {
         &self.0
+    }
+
+    /// Names the session's mailbox without revealing the secret: 32 hex
+    /// digits, derived from the secret.
+    #[must_use]
+    pub fn session_id(&self) -> String {
+        let hk = Hkdf::<Sha256>::new(None, self.0.as_ref());
+        let mut id = [0u8; 16];
+        hk.expand(b"dern/v1/pairing-session", &mut id)
+            .expect("valid length");
+        crate::encoding::hex(&id)
     }
 
     fn mac_key(&self) -> Zeroizing<[u8; 32]> {

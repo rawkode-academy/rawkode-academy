@@ -13,7 +13,7 @@ repository = "https://github.com/rawkode-academy/rawkode-academy"
 dern-core = { path = "crates/dern-core" }
 dern-atproto = { path = "crates/dern-atproto" }
 dern-store = { path = "crates/dern-store" }
-dern-p2p = { path = "crates/dern-p2p" }
+dern-pairing = { path = "crates/dern-pairing" }
 dern-cue = { path = "crates/dern-cue" }
 dern-mobile = { path = "crates/dern-mobile" }
 
@@ -34,8 +34,8 @@ hmac = "0.12"
 x-wing = { version = "=0.1.1", features = ["getrandom", "zeroize"] }
 # Transitive through x-wing; listed so dern-core can pin it exactly.
 ml-kem = { version = "=0.3.4", default-features = false }
-iroh = "1.6"
 p256 = { version = "0.14", features = ["ecdsa", "getrandom"] }
+qrcode = { version = "0.15", default-features = false }
 proptest = "1"
 rand = "0.8"
 rpassword = "7"
