@@ -527,8 +527,25 @@ private fun VaultRow(vault: VaultSummary, onClick: () -> Unit) {
 
 @Composable
 private fun Items(vm: DernViewModel, vault: VaultSummary) {
-    val list = vm.items
+    var query by rememberSaveable(vault.reference) { mutableStateOf("") }
+    val q = query.trim().lowercase()
+    val list = if (q.isEmpty()) {
+        vm.items
+    } else {
+        vm.items.filter { it.name.lowercase().contains(q) || it.kind.lowercase().contains(q) }
+    }
     LazyColumn(Modifier.fillMaxSize()) {
+        if (vm.items.size > 5) {
+            item {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    label = { Text("Search") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                )
+            }
+        }
         if (vault.warnings.isNotEmpty()) {
             item {
                 Card(Modifier.fillMaxWidth().padding(12.dp)) {
@@ -540,7 +557,7 @@ private fun Items(vm: DernViewModel, vault: VaultSummary) {
             }
         }
         if (list.isEmpty() && !vm.busy) {
-            item { Text("No items.", modifier = Modifier.padding(24.dp)) }
+            item { Text(if (q.isEmpty()) "No items." else "Nothing matches.", modifier = Modifier.padding(24.dp)) }
         }
         items(list, key = { it.name }) { entry -> ItemRow(entry) { vm.openItem(vault, entry.name) } }
     }
@@ -579,7 +596,13 @@ private fun ItemScreen(item: ItemDetail?) {
                 )
             }
         }
-        item.fields.forEach { field -> FieldRow(field.key, field.value) }
+        item.fields.forEach { field ->
+            if (field.key == "totp") {
+                TotpRow(field.value) { context, code -> copy(context, "One-time code", code, sensitive = true) }
+            } else {
+                FieldRow(field.key, field.value)
+            }
+        }
         item.notes?.takeIf { it.isNotBlank() }?.let { notes ->
             Text("Notes", style = MaterialTheme.typography.labelLarge)
             SelectionContainer { Text(notes) }

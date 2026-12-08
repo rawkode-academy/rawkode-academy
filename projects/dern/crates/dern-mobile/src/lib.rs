@@ -39,11 +39,13 @@ use tokio::sync::Mutex;
 mod autofill;
 mod items;
 mod sponsor;
+mod totp;
 mod vaults;
 
 pub use autofill::{LoginEntry, SaveTarget, autofill_matches, autofill_save_target};
 pub use items::{FieldSpec, ItemInput, ItemTypeInfo};
 pub use sponsor::SponsorListener;
+pub use totp::{TotpCode, totp_now};
 pub use vaults::{AccountCheck, MemberInfo, ShareInvite};
 
 uniffi::setup_scaffolding!();
