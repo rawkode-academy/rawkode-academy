@@ -1,6 +1,6 @@
 [package]
-name = "dern-p2p"
-description = "iroh transport for Dern device pairing."
+name = "dern-pairing"
+description = "Drivers and transports for Dern device pairing."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,12 +10,8 @@ repository.workspace = true
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
-iroh.workspace = true
 dern-core.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 
 [lints]
 workspace = true

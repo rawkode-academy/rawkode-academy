@@ -2,7 +2,7 @@
 //!
 //! A state machine is a pure value: it takes an event and returns its next
 //! state plus the effects a driver must carry out. It never performs IO.
-//! Drivers (the engine, the iroh pairing transport, the CLI) execute the
+//! Drivers (the engine, the pairing drivers, the CLI) execute the
 //! effects and feed results back as events. This keeps every protocol
 //! testable without a network and lets a driver persist a machine between
 //! steps.

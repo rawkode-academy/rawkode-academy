@@ -5,11 +5,12 @@
 //! The crate is sans-IO. Everything that touches the network, the disk or the
 //! clock is a trait in [`ports`], implemented by adapter crates:
 //!
-//! * `dern-atproto` implements [`ports::Directory`] and [`ports::VaultTransport`]
-//!   against a PDS.
+//! * `dern-atproto` implements [`ports::Directory`], [`ports::VaultTransport`]
+//!   and [`ports::PairingMailbox`] against a PDS.
 //! * `dern-store` implements [`ports::TrustStore`] on an encrypted Turso
 //!   database.
-//! * `dern-p2p` carries the [`pairing`] state machines over iroh.
+//! * `dern-pairing` drives the [`pairing`] state machines through a
+//!   [`ports::PairingMailbox`].
 //!
 //! Every multi-step protocol is a [`fsm::StateMachine`]: device pairing
 //! ([`pairing`]), key rotation ([`rotation`]) and the local device lifecycle

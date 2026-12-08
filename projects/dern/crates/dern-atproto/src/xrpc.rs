@@ -147,7 +147,8 @@ pub(crate) fn parse(nsid: &str, res: Response) -> Result<Value> {
     if message.contains("Bad token scope") {
         detail.push_str(
             " (atproto spaces refuse app passwords: sign in with OAuth, \
-             or with the account password on a test network)",
+             or with the account password on a test network; if you signed \
+             in before Dern last widened its scopes, run `dern login` again)",
         );
     }
     Err(match (status.as_u16(), code.as_str()) {

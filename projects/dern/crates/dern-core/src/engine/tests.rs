@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use super::*;
 use crate::pairing::{
-    Joiner, JoinerContext, JoinerEffect, JoinerEvent, PairingMessage, PairingSecret, Sponsor,
-    SponsorContext, SponsorEffect, SponsorEvent,
+    Certifier, Joiner, JoinerContext, JoinerEffect, JoinerEvent, PairingMessage, PairingSecret,
+    Sponsor, SponsorContext, SponsorEffect, SponsorEvent,
 };
 use crate::ports::memory::{MemoryClient, MemoryNetwork, MemoryTrust};
 use crate::ports::{Clock, Directory as _, Publisher as _, SystemClock, VaultTransport as _};
@@ -194,35 +194,31 @@ async fn writers_cannot_change_membership_and_readers_cannot_write() {
     ));
 }
 
-#[tokio::test]
-async fn pairing_enrolls_a_device_that_can_open_vaults() {
-    let net = MemoryNetwork::new();
-    let (alice, kit) = account(&net, "did:alice").await;
-    let v = personal("did:alice");
-    alice.put_item(&v, login("github", "pw")).await.unwrap();
-    assert!(
-        alice.identity().account.is_none(),
-        "no device keeps the account keys"
-    );
-
+/// Pairs a new full device named `name` through `sponsor`, carrying the
+/// messages between the two state machines by hand, and returns its
+/// identity.
+async fn pair(
+    sponsor_engine: &TestEngine,
+    certifier: Certifier,
+    root: RootRecord,
+    name: &str,
+) -> Result<LocalIdentity> {
     let secret = PairingSecret::generate();
-    let (root, _) = alice.my_records().await.unwrap();
     let sponsor = Sponsor::new(SponsorContext {
         secret: secret.clone(),
-        did: "did:alice".into(),
-        account: kit.account_keys(),
+        did: sponsor_engine.identity().did.clone(),
+        certifier,
         root,
         now: 1,
     });
     let joiner = Joiner::new(JoinerContext {
         secret,
         keys: DeviceKeys::generate(),
-        name: "phone".into(),
+        name: name.into(),
         kind: DeviceKind::Full,
     });
 
-    // Drive both machines, carrying messages between them by hand.
-    let (mut joiner, fx) = joiner.handle(JoinerEvent::Begin).unwrap();
+    let (mut joiner, fx) = joiner.handle(JoinerEvent::Begin)?;
     let mut to_sponsor: Vec<PairingMessage> = fx
         .into_iter()
         .filter_map(|e| match e {
@@ -235,17 +231,17 @@ async fn pairing_enrolls_a_device_that_can_open_vaults() {
     while !sponsor.is_terminal() {
         let mut to_joiner = vec![];
         for msg in to_sponsor.drain(..) {
-            let (s, fx) = sponsor.handle(SponsorEvent::Received(msg)).unwrap();
+            let (s, fx) = sponsor.handle(SponsorEvent::Received(msg))?;
             sponsor = s;
             for e in fx {
                 match e {
                     SponsorEffect::AskApproval(_) => {
-                        let (s, fx2) = sponsor.handle(SponsorEvent::Approved).unwrap();
+                        let (s, fx2) = sponsor.handle(SponsorEvent::Approved)?;
                         sponsor = s;
                         for e2 in fx2 {
                             match e2 {
                                 SponsorEffect::PublishDevice(c) => {
-                                    alice.network().publish_device(&c).await.unwrap();
+                                    sponsor_engine.network().publish_device(&c).await?;
                                 }
                                 SponsorEffect::Send(m) => to_joiner.push(m),
                                 _ => {}
@@ -253,15 +249,18 @@ async fn pairing_enrolls_a_device_that_can_open_vaults() {
                         }
                     }
                     SponsorEffect::WrapVaultKeys(device) => {
-                        assert_eq!(alice.wrap_for_new_device(&device).await.unwrap(), 1);
+                        sponsor_engine.wrap_for_new_device(&device).await?;
                     }
                     SponsorEffect::Send(m) => to_joiner.push(m),
                     SponsorEffect::PublishDevice(_) => {}
                 }
             }
         }
+        if to_joiner.is_empty() && to_sponsor.is_empty() && !sponsor.is_terminal() {
+            return Err(Error::Protocol("pairing stalled".into()));
+        }
         for msg in to_joiner {
-            let (j, fx) = joiner.handle(JoinerEvent::Received(msg)).unwrap();
+            let (j, fx) = joiner.handle(JoinerEvent::Received(msg))?;
             joiner = j;
             for e in fx {
                 match e {
@@ -272,18 +271,324 @@ async fn pairing_enrolls_a_device_that_can_open_vaults() {
             }
         }
     }
+    identity.ok_or_else(|| Error::Protocol("joiner did not enrol".into()))
+}
 
-    let phone = Engine::new(
-        net.client("did:alice", "did:alice.test"),
+fn engine_for(net: &MemoryNetwork, identity: LocalIdentity) -> TestEngine {
+    let did = identity.did.clone();
+    Engine::new(
+        net.client(&did, &format!("{did}.test")),
         MemoryTrust::default(),
         SystemClock,
-        identity.unwrap(),
+        identity,
+    )
+}
+
+#[tokio::test]
+async fn pairing_enrolls_a_device_that_can_open_vaults() {
+    let net = MemoryNetwork::new();
+    let (alice, kit) = account(&net, "did:alice").await;
+    let v = personal("did:alice");
+    alice.put_item(&v, login("github", "pw")).await.unwrap();
+    assert!(
+        alice.identity().account.is_none(),
+        "no device keeps the account keys"
     );
+
+    let (root, _) = alice.my_records().await.unwrap();
+    let identity = pair(&alice, Certifier::Root(kit.account_keys()), root, "phone")
+        .await
+        .unwrap();
+    let phone = engine_for(&net, identity);
     let view = phone.open_vault(&v).await.unwrap();
     assert_eq!(
         view.item("github").unwrap().plaintext.fields["password"],
         "pw"
     );
+}
+
+#[tokio::test]
+async fn devices_vouch_for_new_devices_without_the_kit() {
+    let net = MemoryNetwork::new();
+    let (laptop, _kit) = account(&net, "did:alice").await;
+    let (bob, _) = account(&net, "did:bob").await;
+    introduce(&laptop, &bob).await;
+    let v = personal("did:alice");
+    laptop.put_item(&v, login("github", "pw")).await.unwrap();
+    let team = laptop
+        .create_vault("Team", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    laptop
+        .share(&team, "did:bob", Role::Writer, None)
+        .await
+        .unwrap();
+
+    // The laptop vouches for a phone, and the phone for a tablet.
+    let (root, certifier) = laptop.vouching_certifier().await.unwrap();
+    let phone = engine_for(&net, pair(&laptop, certifier, root, "phone").await.unwrap());
+    assert_eq!(
+        phone
+            .open_vault(&v)
+            .await
+            .unwrap()
+            .item("github")
+            .unwrap()
+            .plaintext
+            .fields["password"],
+        "pw"
+    );
+    let (root, certifier) = phone.vouching_certifier().await.unwrap();
+    let tablet = engine_for(&net, pair(&phone, certifier, root, "tablet").await.unwrap());
+    assert!(tablet.open_vault(&v).await.is_ok());
+    let (_, chain) = tablet.my_chain().await.unwrap();
+    assert_eq!(chain.len(), 3, "tablet, phone, laptop");
+    let devices = laptop.devices().await.unwrap();
+    assert_eq!(
+        devices.devices[&tablet.identity().device.id()].issuer,
+        Some(phone.identity().device.id())
+    );
+
+    // Other accounts accept items a vouched device writes.
+    tablet
+        .put_item(&team, login("aws", "from-tablet"))
+        .await
+        .unwrap_or_else(|e| panic!("tablet writes: {e}"));
+    introduce(&bob, &tablet).await;
+    let seen = bob.open_vault(&team).await.unwrap();
+    assert_eq!(
+        seen.item("aws").unwrap().plaintext.fields["password"],
+        "from-tablet"
+    );
+
+    // A vouched device issues bundles that machines accept.
+    laptop
+        .put_item(&team, env_item("app", &[("TOKEN", "t0k")]))
+        .await
+        .unwrap();
+    let machine = DeviceKeys::generate();
+    let sealed = tablet
+        .seal_bundle(&team, &MachinePublic::of(&machine), 60)
+        .await
+        .unwrap();
+    assert_eq!(sealed.issuer_chain.len(), 2);
+    let anchor = tablet.trust_anchor().await.unwrap();
+    let (env, _) = bundle::open(
+        &sealed,
+        &machine,
+        &anchor,
+        &bundle::ReplayGuard::default(),
+        SystemClock.now(),
+    )
+    .unwrap();
+    assert_eq!(env["TOKEN"], "t0k");
+    // Without the chain, the machine cannot tell who vouched for the tablet.
+    let mut unchained = sealed.clone();
+    unchained.issuer_chain.clear();
+    assert!(
+        bundle::open(
+            &unchained,
+            &machine,
+            &anchor,
+            &bundle::ReplayGuard::default(),
+            SystemClock.now()
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn revoking_a_device_revokes_every_device_it_vouched_for() {
+    let net = MemoryNetwork::new();
+    let (laptop, kit) = account(&net, "did:alice").await;
+    let v = personal("did:alice");
+    laptop.put_item(&v, login("github", "pw")).await.unwrap();
+    let (root, certifier) = laptop.vouching_certifier().await.unwrap();
+    let phone = engine_for(&net, pair(&laptop, certifier, root, "phone").await.unwrap());
+    let (root, certifier) = phone.vouching_certifier().await.unwrap();
+    let tablet = engine_for(&net, pair(&phone, certifier, root, "tablet").await.unwrap());
+    let phone_id = phone.identity().device.id();
+    let tablet_id = tablet.identity().device.id();
+
+    // The tablet cannot revoke the phone that vouched for it: that would
+    // revoke the tablet too.
+    assert!(
+        tablet
+            .revoke_device(&kit.account_keys(), &phone_id)
+            .await
+            .is_err()
+    );
+
+    let outcome = laptop
+        .revoke_device(&kit.account_keys(), &phone_id)
+        .await
+        .unwrap();
+    assert_eq!(outcome.failed, []);
+    let devices = laptop.devices().await.unwrap();
+    assert!(!devices.devices.contains_key(&phone_id));
+    assert!(!devices.devices.contains_key(&tablet_id));
+    assert!(devices.revoked.contains(&tablet_id));
+    assert!(tablet.open_vault(&v).await.is_err());
+    assert!(phone.open_vault(&v).await.is_err());
+    let view = laptop.open_vault(&v).await.unwrap();
+    assert_eq!(view.epoch(), 2);
+    assert!(
+        !view.has_envelope(view.epoch(), "did:alice", Some(&tablet_id.0)),
+        "the new key is not wrapped to a device below a revoked one"
+    );
+    // Neither can vouch any more.
+    assert!(tablet.vouching_certifier().await.is_err());
+    assert!(phone.vouching_certifier().await.is_err());
+}
+
+#[tokio::test]
+async fn a_stolen_device_cannot_add_devices_once_revoked() {
+    let net = MemoryNetwork::new();
+    let (laptop, kit) = account(&net, "did:alice").await;
+    let v = personal("did:alice");
+    laptop.put_item(&v, login("github", "pw")).await.unwrap();
+    let (root, certifier) = laptop.vouching_certifier().await.unwrap();
+    let phone = engine_for(&net, pair(&laptop, certifier, root, "phone").await.unwrap());
+    let stolen = phone.identity().device.clone();
+    laptop
+        .revoke_device(&kit.account_keys(), &stolen.id())
+        .await
+        .unwrap();
+
+    // The thief signs a certificate with the stolen key, backdated, and the
+    // host publishes it.
+    let evil = DeviceKeys::generate();
+    let cert = cert::vouch_for_device(
+        "did:alice",
+        &stolen,
+        &evil.public(),
+        "evil",
+        DeviceKind::Full,
+        0,
+    );
+    laptop.network().publish_device(&cert).await.unwrap();
+    let devices = laptop.devices().await.unwrap();
+    assert!(!devices.devices.contains_key(&evil.id()));
+    let thief = device_of(&net, "did:alice", &evil, "evil");
+    assert!(thief.open_vault(&v).await.is_err());
+    // Even if the host hides the revocation, this device remembers it.
+    net.tamper_account("did:alice", |recs| recs.revocations.clear());
+    assert!(
+        !laptop
+            .devices()
+            .await
+            .unwrap()
+            .devices
+            .contains_key(&evil.id())
+    );
+}
+
+#[tokio::test]
+async fn forged_vouches_are_ignored() {
+    let net = MemoryNetwork::new();
+    let (laptop, kit) = account(&net, "did:alice").await;
+    let laptop_keys = laptop.identity().device.clone();
+
+    // Vouched for by a machine: machines cannot add devices.
+    let machine = DeviceKeys::generate();
+    laptop
+        .certify(
+            &kit.account_keys(),
+            &machine.public(),
+            "ci",
+            DeviceKind::Machine,
+        )
+        .await
+        .unwrap();
+    let dev_a = DeviceKeys::generate();
+    let by_machine = cert::vouch_for_device(
+        "did:alice",
+        &machine,
+        &dev_a.public(),
+        "a",
+        DeviceKind::Full,
+        1,
+    );
+    // Vouched for by a device the account never certified.
+    let stranger = DeviceKeys::generate();
+    let dev_b = DeviceKeys::generate();
+    let by_stranger = cert::vouch_for_device(
+        "did:alice",
+        &stranger,
+        &dev_b.public(),
+        "b",
+        DeviceKind::Full,
+        1,
+    );
+    // Claims the laptop as issuer but is signed by another key.
+    let dev_c = DeviceKeys::generate();
+    let mut wrong_sig = cert::vouch_for_device(
+        "did:alice",
+        &stranger,
+        &dev_c.public(),
+        "c",
+        DeviceKind::Full,
+        1,
+    );
+    wrong_sig.issuer = Some(laptop_keys.id());
+    // A real vouch whose details the host changed.
+    let dev_d = DeviceKeys::generate();
+    let mut altered = cert::vouch_for_device(
+        "did:alice",
+        &laptop_keys,
+        &dev_d.public(),
+        "d",
+        DeviceKind::Machine,
+        1,
+    );
+    altered.kind = DeviceKind::Full;
+    // A root-style transcript signed by a device.
+    let dev_e = DeviceKeys::generate();
+    let mut unmarked = cert::vouch_for_device(
+        "did:alice",
+        &laptop_keys,
+        &dev_e.public(),
+        "e",
+        DeviceKind::Full,
+        1,
+    );
+    unmarked.issuer = None;
+    // Two devices vouching for each other, with no path to the root.
+    let (dev_f, dev_g) = (DeviceKeys::generate(), DeviceKeys::generate());
+    let f_by_g = cert::vouch_for_device(
+        "did:alice",
+        &dev_g,
+        &dev_f.public(),
+        "f",
+        DeviceKind::Full,
+        1,
+    );
+    let g_by_f = cert::vouch_for_device(
+        "did:alice",
+        &dev_f,
+        &dev_g.public(),
+        "g",
+        DeviceKind::Full,
+        1,
+    );
+
+    for cert in [
+        &by_machine,
+        &by_stranger,
+        &wrong_sig,
+        &altered,
+        &unmarked,
+        &f_by_g,
+        &g_by_f,
+    ] {
+        laptop.network().publish_device(cert).await.unwrap();
+    }
+    let devices = laptop.devices().await.unwrap();
+    for keys in [&dev_a, &dev_b, &dev_c, &dev_d, &dev_e, &dev_f, &dev_g] {
+        assert!(!devices.devices.contains_key(&keys.id()));
+        assert!(!devices.revoked_devices.contains_key(&keys.id()));
+    }
+    assert_eq!(devices.devices.len(), 2, "laptop and machine");
 }
 
 #[tokio::test]

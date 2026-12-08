@@ -422,3 +422,66 @@ proptest! {
         prop_assert_eq!(junk, !warnings.is_empty());
     }
 }
+
+proptest! {
+    #![proptest_config(config(16))]
+
+    /// Devices vouch for devices in a random tree, some of them machines,
+    /// and the root revokes a random set; the records arrive in any order.
+    /// A device counts exactly when every device on its path to the root is
+    /// a full, unrevoked device (itself unrevoked too), and every other
+    /// certified device is listed as revoked.
+    #[test]
+    fn a_device_counts_iff_its_vouch_chain_is_unrevoked(
+        parents in prop::collection::vec(any::<prop::sample::Index>(), 1..7),
+        machines in prop::collection::vec(any::<bool>(), 7),
+        revoke in prop::collection::vec(any::<bool>(), 7),
+        shuffle in any::<prop::sample::Index>(),
+    ) {
+        let did = "did:plc:alice";
+        let acct = AccountKeys::generate();
+        let n = parents.len() + 1;
+        let keys: Vec<DeviceKeys> = (0..n).map(|i| DeviceKeys::import(&[u8::try_from(i).unwrap() + 1; 64]).unwrap()).collect();
+        let kind = |i: usize| if i > 0 && machines[i] { DeviceKind::Machine } else { DeviceKind::Full };
+        // Device 0 is root-certified; device i is vouched for by an earlier one.
+        let parent: Vec<Option<usize>> = std::iter::once(None)
+            .chain(parents.iter().enumerate().map(|(i, p)| Some(p.index(i + 1))))
+            .collect();
+        let mut devices: Vec<_> = (0..n)
+            .map(|i| match parent[i] {
+                None => cert::certify_device(did, acct.root(), &keys[i].public(), "d", kind(i), 1),
+                Some(p) => cert::vouch_for_device(did, &keys[p], &keys[i].public(), "d", kind(i), 1),
+            })
+            .collect();
+        devices.rotate_left(shuffle.index(n));
+        let revocations = (0..n)
+            .filter(|i| revoke[*i])
+            .map(|i| cert::revoke_device(did, acct.root(), &keys[i].id(), 2))
+            .collect();
+        let records = AccountRecords { root: Some(cert::sign_root(did, &acct, 1)), devices, revocations };
+        let verified = VerifiedAccount::verify(did, &records, None, &BTreeSet::new()).unwrap();
+
+        for i in 0..n {
+            let mut ok = !revoke[i];
+            let mut at = i;
+            while let Some(p) = parent[at] {
+                ok &= !revoke[p] && kind(p) == DeviceKind::Full;
+                at = p;
+            }
+            let id = keys[i].id();
+            let certified = verified.devices.contains_key(&id) || verified.revoked_devices.contains_key(&id);
+            prop_assert_eq!(verified.devices.contains_key(&id), ok, "device {}", i);
+            if !ok && certified {
+                prop_assert!(verified.revoked.contains(&id));
+            }
+            if ok {
+                prop_assert_eq!(verified.chain(&records, &id).len(), {
+                    let mut d = 0;
+                    let mut at = i;
+                    while let Some(p) = parent[at] { d += 1; at = p; }
+                    d
+                });
+            }
+        }
+    }
+}

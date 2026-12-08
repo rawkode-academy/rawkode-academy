@@ -1,0 +1,105 @@
+//! Adding a device from the phone: the phone vouches for it.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use dern_core::keys::DevicePublic;
+use dern_core::pairing::{PairingRole, PendingDevice, Sponsor, SponsorContext};
+use dern_core::ports::{Clock as _, Publisher as _, SystemClock};
+use dern_core::records::DeviceRecord;
+use dern_pairing::{MailboxChannel, PairingTicket, SponsorHooks, drive_sponsor};
+
+use crate::{DernClient, DernError, DeviceSummary, MobileEngine, Result};
+
+/// What the app shows while the phone adds another device. Called from
+/// Rust's threads.
+#[uniffi::export(with_foreign)]
+pub trait SponsorListener: Send + Sync {
+    /// Show this pairing ticket as a QR code for the new device to scan, or
+    /// for its user to paste into `dern device join --ticket -`.
+    fn show_ticket(&self, ticket: String);
+    /// The new device's name, kind and pairing code. Block until the user
+    /// has compared the code with the one on the new device; return
+    /// whether they approve. Called on a thread that may block.
+    fn approve(&self, name: String, kind: String, code: String) -> bool;
+}
+
+struct PhoneSponsor<'a> {
+    engine: &'a MobileEngine,
+    listener: Arc<dyn SponsorListener>,
+}
+
+#[async_trait]
+impl SponsorHooks for PhoneSponsor<'_> {
+    async fn approve(&self, device: &PendingDevice) -> bool {
+        let listener = Arc::clone(&self.listener);
+        let (name, kind, code) = (
+            device.name.clone(),
+            device.kind.as_str().to_owned(),
+            device.sas.clone(),
+        );
+        tokio::task::spawn_blocking(move || listener.approve(name, kind, code))
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn publish_device(&self, cert: &DeviceRecord) -> dern_core::Result<()> {
+        self.engine.network().publish_device(cert).await
+    }
+
+    async fn wrap_vault_keys(&self, device: &DevicePublic) -> dern_core::Result<()> {
+        self.engine.wrap_for_new_device(device).await.map(|_| ())
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl DernClient {
+    /// Adds a device to this account, vouched for by this phone, so no
+    /// recovery kit is needed. Uses `ticket` if the user scanned one from
+    /// the new device (`dern device join` shows one), or else shows a
+    /// ticket for the new device to use. Revoking this phone later also
+    /// revokes the device it added.
+    pub async fn add_device(
+        &self,
+        ticket: Option<String>,
+        listener: Arc<dyn SponsorListener>,
+    ) -> Result<DeviceSummary> {
+        let engine = self.engine().await?;
+        let ticket = if let Some(t) = ticket {
+            PairingTicket::decode(&t)?
+        } else {
+            let t = PairingTicket::generate();
+            listener.show_ticket(t.encode());
+            t
+        };
+        let (root, certifier) = engine.vouching_certifier().await?;
+        let machine = Sponsor::new(SponsorContext {
+            secret: ticket.secret.clone(),
+            did: engine.identity().did.clone(),
+            certifier,
+            root,
+            now: SystemClock.now(),
+        });
+        let mut channel =
+            MailboxChannel::open(engine.network(), &ticket.secret, PairingRole::Sponsor).await?;
+        let outcome = drive_sponsor(
+            machine,
+            &mut channel,
+            &PhoneSponsor {
+                engine: &engine,
+                listener,
+            },
+        )
+        .await;
+        if outcome.is_err() {
+            let _ = channel.close().await;
+        }
+        let device = outcome.map_err(DernError::from)?;
+        Ok(DeviceSummary {
+            id: device.public.id.to_string(),
+            name: device.name,
+            kind: device.kind.as_str().to_owned(),
+            this_device: false,
+        })
+    }
+}

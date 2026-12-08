@@ -1,0 +1,30 @@
+{
+  "lexicon": 1,
+  "id": "academy.rawkode.dern.pairingMessage",
+  "description": "Dern. Byte fields are unpadded base64url strings; MACs cover a length-prefixed transcript, never the JSON.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "description": "One pairing message in a pairing space. Record key is `<from>-<seq>`.",
+      "key": "any",
+      "record": {
+        "type": "object",
+        "required": ["from", "seq", "message"],
+        "properties": {
+          "from": {
+            "type": "string",
+            "knownValues": ["joiner", "sponsor"]
+          },
+          "seq": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "message": {
+            "type": "unknown",
+            "description": "A pairing message (hello, challenge, welcome, ack or reject), tagged by its `type` field and authenticated with an HMAC keyed by the pairing secret."
+          }
+        }
+      }
+    }
+  }
+}

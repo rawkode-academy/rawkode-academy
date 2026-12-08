@@ -1,8 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- The PDS, the PLC directory and iroh's relays for pairing. -->
+    <!-- The PDS (which also carries pairing) and the PLC directory. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Scanning pairing QR codes. Asked for only when the user scans. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
 
     <application
         android:name=".DernApplication"

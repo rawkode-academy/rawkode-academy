@@ -7,13 +7,14 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 
 use super::{
-    Directory, ItemMark, Publisher, RepoSnapshot, SpacePolicy, TrustStore, VaultSnapshot,
-    VaultTransport,
+    Directory, ItemMark, PairingMailbox, Publisher, RepoSnapshot, SpacePolicy, TrustStore,
+    VaultSnapshot, VaultTransport,
 };
 use crate::cert::AccountRecords;
 use crate::crypto::VerifyingKey;
 use crate::membership::Role;
 use crate::nsid;
+use crate::pairing::PairingPost;
 use crate::records::{DeviceRecord, RawRecord, RevocationRecord, RootRecord};
 use crate::vault::VaultRef;
 use crate::{Error, Result};
@@ -33,6 +34,8 @@ struct World {
     spaces: BTreeMap<VaultRef, Space>,
     next_skey: u64,
     leaky: bool,
+    /// Pairing mailboxes by (account, session).
+    pairing: BTreeMap<(String, String), Vec<PairingPost>>,
 }
 
 /// A shared in-memory network of accounts and spaces.
@@ -82,6 +85,22 @@ impl MemoryNetwork {
         }
     }
 
+    /// Mutates a pairing mailbox in place, as a malicious PDS might.
+    pub fn tamper_pairing(&self, did: &str, session: &str, f: impl FnOnce(&mut Vec<PairingPost>)) {
+        let mut w = self.world.lock().expect("lock");
+        if let Some(posts) = w.pairing.get_mut(&(did.to_owned(), session.to_owned())) {
+            f(posts);
+        }
+    }
+
+    /// Whether a pairing mailbox still exists.
+    #[must_use]
+    pub fn has_pairing_session(&self, did: &str, session: &str) -> bool {
+        let w = self.world.lock().expect("lock");
+        w.pairing
+            .contains_key(&(did.to_owned(), session.to_owned()))
+    }
+
     /// Mutates an account's published records, as a malicious PDS might.
     pub fn tamper_account(&self, did: &str, f: impl FnOnce(&mut AccountRecords)) {
         let mut w = self.world.lock().expect("lock");
@@ -99,6 +118,42 @@ pub struct MemoryClient {
 impl MemoryClient {
     fn with<T>(&self, f: impl FnOnce(&mut World) -> T) -> T {
         f(&mut self.net.world.lock().expect("lock"))
+    }
+}
+
+#[async_trait]
+impl PairingMailbox for MemoryClient {
+    async fn open_session(&self, session: &str) -> Result<()> {
+        self.with(|w| {
+            w.pairing
+                .entry((self.did.clone(), session.to_owned()))
+                .or_default();
+        });
+        Ok(())
+    }
+
+    async fn post(&self, session: &str, post: &PairingPost) -> Result<()> {
+        self.with(|w| {
+            w.pairing
+                .get_mut(&(self.did.clone(), session.to_owned()))
+                .ok_or_else(|| Error::NotFound(format!("pairing session {session}")))?
+                .push(post.clone());
+            Ok(())
+        })
+    }
+
+    async fn posts(&self, session: &str) -> Result<Vec<PairingPost>> {
+        self.with(|w| {
+            w.pairing
+                .get(&(self.did.clone(), session.to_owned()))
+                .cloned()
+                .ok_or_else(|| Error::NotFound(format!("pairing session {session}")))
+        })
+    }
+
+    async fn close_session(&self, session: &str) -> Result<()> {
+        self.with(|w| w.pairing.remove(&(self.did.clone(), session.to_owned())));
+        Ok(())
     }
 }
 

@@ -17,11 +17,14 @@ import academy.rawkode.dern.core.ItemInput
 import academy.rawkode.dern.core.ItemTypeInfo
 import academy.rawkode.dern.core.ItemSummary
 import academy.rawkode.dern.core.SetupListener
+import academy.rawkode.dern.core.SponsorListener
 import academy.rawkode.dern.core.VaultSummary
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 
 /** Where the app is. */
 sealed interface Screen {
@@ -37,7 +40,19 @@ sealed interface Screen {
     data class EditItem(val vault: VaultSummary, val name: String?) : Screen
     data class Members(val vault: VaultSummary) : Screen
     data object Account : Screen
+    data object AddDevice : Screen
 }
+
+/** A new device waiting for the user to compare codes. */
+data class Approval(val name: String, val kind: String, val code: String)
+
+/** Where adding another device from this phone has got to. */
+data class AddDeviceState(
+    val running: Boolean = false,
+    val ticket: String? = null,
+    val approval: Approval? = null,
+    val added: DeviceSummary? = null,
+)
 
 /** What the user sees while the device is being set up. */
 data class SetupProgress(
@@ -77,7 +92,14 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     var devices by mutableStateOf<List<DeviceSummary>>(emptyList())
         private set
 
+    var addDevice by mutableStateOf(AddDeviceState())
+        private set
+
     private var setupJob: Job? = null
+    private var addJob: Job? = null
+
+    @Volatile
+    private var decision: CompletableDeferred<Boolean>? = null
 
     val defaultDeviceName: String = Build.MODEL ?: "android"
 
@@ -100,8 +122,9 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
         screen = Screen.SetupForm(recover)
     }
 
-    fun pair(handle: String, deviceName: String, passphrase: String) =
-        setUp { client.pair(handle, deviceName, passphrase, listener) }
+    /** Pairs this phone; [ticket] is one scanned from an enrolled device, else the phone shows one. */
+    fun pair(handle: String, deviceName: String, passphrase: String, ticket: String?) =
+        setUp { client.pair(handle, deviceName, passphrase, ticket, listener) }
 
     fun recover(handle: String, kit: String, deviceName: String, passphrase: String) =
         setUp { client.recover(handle, kit, deviceName, passphrase, listener) }
@@ -198,6 +221,43 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
         devices = client.devices()
     }
 
+    fun startAddDevice() {
+        error = null
+        addDevice = AddDeviceState()
+        screen = Screen.AddDevice
+    }
+
+    /** Adds a device; [ticket] is one scanned from it, else this phone shows one. */
+    fun addDevice(ticket: String?) {
+        error = null
+        addDevice = AddDeviceState(running = true)
+        addJob = viewModelScope.launch {
+            try {
+                val added = client.addDevice(ticket, sponsorListener)
+                addDevice = AddDeviceState(added = added)
+                devices = client.devices()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = messageOf(e)
+                addDevice = AddDeviceState()
+            }
+        }
+    }
+
+    /** The user's answer after comparing codes. */
+    fun decide(approve: Boolean) {
+        addDevice = addDevice.copy(approval = null)
+        decision?.complete(approve)
+    }
+
+    private fun cancelAddDevice() {
+        decision?.complete(false)
+        addJob?.cancel()
+        addJob = null
+        addDevice = AddDeviceState()
+    }
+
     /** Goes up one level; returns false at the top. */
     fun back(): Boolean {
         when (val s = screen) {
@@ -206,6 +266,10 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
             is Screen.EditItem ->
                 screen = if (s.name != null) Screen.Item(s.vault, s.name) else Screen.Items(s.vault)
             is Screen.Items, Screen.Account -> screen = Screen.Vaults
+            Screen.AddDevice -> {
+                cancelAddDevice()
+                screen = Screen.Account
+            }
             is Screen.SetupForm -> screen = Screen.Welcome
             Screen.SettingUp -> cancelSetup()
             else -> return false
@@ -225,7 +289,7 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
 
         override fun showTicket(ticket: String) = onMain {
             progress = progress.copy(
-                message = "Signed in. Now enrol this phone from a device that is already set up.",
+                message = "Signed in. Now add this phone from a device that is already set up.",
                 ticket = ticket,
             )
         }
@@ -235,6 +299,20 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
                 message = "Check the code matches on the other device, then approve it there.",
                 pairingCode = code,
             )
+        }
+    }
+
+    private val sponsorListener = object : SponsorListener {
+        override fun showTicket(ticket: String) = onMain {
+            addDevice = addDevice.copy(ticket = ticket)
+        }
+
+        // Called on a Rust thread that may block, never the main thread.
+        override fun approve(name: String, kind: String, code: String): Boolean {
+            val answer = CompletableDeferred<Boolean>()
+            decision = answer
+            onMain { addDevice = addDevice.copy(approval = Approval(name, kind, code)) }
+            return runBlocking { answer.await() }
         }
     }
 

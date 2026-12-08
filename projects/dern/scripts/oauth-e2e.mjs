@@ -70,15 +70,16 @@ async function consent(url, approve) {
 
 // Runs dern; approves the first sign-in link it prints and answers the
 // recovery kit confirmation.
-function dern(args, { approve = true, input } = {}) {
+function dern(args, { approve = true, input, home, onOutput } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { env })
+    const child = spawn(bin, args, { env: home ? { ...env, DERN_HOME: join(work, home) } : env })
     let out = ''
     let linked = false
     let kit = false
     const seen = (chunk) => {
       process.stdout.write(chunk)
       out += chunk
+      onOutput?.(out)
       const link = out.match(/(https?:\/\/\S+\/oauth\/authorize\?\S+)/)
       if (link && !linked) {
         linked = true
@@ -131,6 +132,23 @@ try {
   step('dern login signs in again')
   await ok(['login'])
   await ok(['vault', 'list'])
+
+  step('a second device pairs through the PDS with OAuth tokens')
+  let shown
+  const ticket = new Promise((res) => {
+    shown = res
+  })
+  const joining = ok(['device', 'join', '--name', 'phone'], {
+    home: 'phone',
+    onOutput: (out) => {
+      const t = out.match(/dernpair:[A-Za-z0-9_-]+/)
+      if (t) shown(t[0])
+    },
+  })
+  await ok(['device', 'add', '-'], { input: `${await ticket}\ny\n` })
+  await joining
+  const read = await ok(['item', 'get', 'Personal', 'api', '--field', 'value'], { home: 'phone' })
+  if (!read.includes('s3cret')) throw new Error('the paired device cannot read')
 
   console.log('\n\x1b[1m== all good\x1b[0m')
 } finally {

@@ -23,7 +23,7 @@ is sans-IO and the other crates are adapters for its ports.
 | `crates/dern-core` | Domain model, crypto, records, state machines (`pairing`, `rotation`, `device`), ports (`ports.rs`, in-memory adapters in `ports/memory.rs`), the `Engine` and `view::build`. No IO. Scenario tests in `src/engine/tests.rs`, property tests in `tests/properties.rs`. |
 | `crates/dern-atproto` | PDS sessions (OAuth with DPoP in `oauth.rs`; account password for the devnet), DID resolution, spaces transport (`Directory`, `Publisher`, `VaultTransport`). `tests/devnet.rs` runs only with `DERN_DEVNET`. |
 | `crates/dern-store` | Passphrase-protected keyring and the Turso `TrustStore`. |
-| `crates/dern-p2p` | iroh `PairingChannel` and pairing drivers. |
+| `crates/dern-pairing` | Pairing tickets, `PairingChannel` (a mailbox on the PDS, or in memory) and the pairing drivers. |
 | `crates/dern-cue` | CUE `Evaluator`, core types, the pull/push working copy. |
 | `crates/dern-mobile` | The client behind the Android app, bound with UniFFI (`DernClient`). Evaluates items with cuengine, whose Go bridge it links as a shared library on Android (`build.rs`). The only crate allowed generated unsafe code (UniFFI's scaffolding); it denies its own. |
 | `android/` | Kotlin and Compose app over `dern-mobile`. `scripts/android.sh` builds the APK; the hand-written `.github/workflows/dern-android.yml` runs it on GitHub's Ubuntu runners, which carry the SDK and NDK. |
@@ -122,7 +122,7 @@ looks), else one from `npx playwright install chromium`. The devnet uses npm and
 
 - Conventional Commits. Types in use: `feat`, `fix`, `test`, `ci`, `docs`,
   `chore`. The scope is `dern/` plus the crate without its `dern-` prefix
-  (`dern/core`, `dern/cli`, `dern/atproto`, `dern/store`, `dern/p2p`,
+  (`dern/core`, `dern/cli`, `dern/atproto`, `dern/store`, `dern/pairing`,
   `dern/cue`, `dern/mobile`; `dern/android` for the app), or `dern` alone. Mark breaking changes with `!`.
 - Subject in the imperative, lower case, no trailing full stop. Bodies, when
   needed, explain what changed and why, in prose or short bullets.

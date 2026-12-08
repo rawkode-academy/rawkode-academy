@@ -11,7 +11,8 @@
 //! a check that the token's subject is the account that was asked for and
 //! that its PDS names the issuing authorization server.
 //!
-//! The scopes ask only for Dern's own public records and Dern vaults. The
+//! The scopes ask only for Dern's own public records, Dern vaults and the
+//! account's own pairing mailboxes (`authority` defaults to the user). The
 //! space collections are listed explicitly, so issuing a token never depends
 //! on resolving the `academy.rawkode.dern.vault` lexicon.
 
@@ -48,7 +49,8 @@ pub fn scope() -> String {
     format!(
         "atproto repo:{root} repo:{device} repo:{revocation} \
          space:{space}?authority=*&collection={envelope}&collection={item}\
-         &collection={meta}&manage=create&manage=update",
+         &collection={meta}&manage=create&manage=update \
+         space:{pairing}?collection={pairing_message}&manage=create&manage=delete",
         root = nsid::ROOT,
         device = nsid::DEVICE,
         revocation = nsid::REVOCATION,
@@ -56,6 +58,8 @@ pub fn scope() -> String {
         envelope = nsid::ENVELOPE,
         item = nsid::ITEM,
         meta = nsid::META,
+        pairing = nsid::PAIRING_SPACE,
+        pairing_message = nsid::PAIRING_MESSAGE,
     )
 }
 
@@ -687,6 +691,10 @@ mod tests {
         assert!(s.contains("repo:academy.rawkode.dern.root"));
         assert!(s.contains("space:academy.rawkode.dern.vault?authority=*"));
         assert!(s.contains("manage=create&manage=update"));
+        assert!(s.contains(
+            "space:academy.rawkode.dern.pairing?collection=academy.rawkode.dern.pairingMessage\
+             &manage=create&manage=delete"
+        ));
         assert!(!s.contains("transition:"), "no blanket grants");
     }
 

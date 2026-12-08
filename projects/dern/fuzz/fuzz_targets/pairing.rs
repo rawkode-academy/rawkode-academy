@@ -7,8 +7,8 @@ use dern_core::cert;
 use dern_core::fsm::StateMachine as _;
 use dern_core::keys::{AccountKeys, DeviceKeys, DeviceKind};
 use dern_core::pairing::{
-    Joiner, JoinerContext, JoinerEffect, JoinerEvent, PairingMessage, PairingSecret, Sponsor,
-    SponsorContext, SponsorEffect, SponsorEvent,
+    Certifier, Joiner, JoinerContext, JoinerEffect, JoinerEvent, PairingMessage, PairingSecret,
+    Sponsor, SponsorContext, SponsorEffect, SponsorEvent,
 };
 use dern_core::records::RootRecord;
 use libfuzzer_sys::fuzz_target;
@@ -30,7 +30,7 @@ fuzz_target!(|data: &[u8]| {
     let mut sponsor = Sponsor::new(SponsorContext {
         secret: secret.clone(),
         did: "did:plc:alice".into(),
-        account: account.clone(),
+        certifier: Certifier::Root(account.clone()),
         root: root.clone(),
         now: 2,
     });

@@ -3,7 +3,8 @@
 //! [`DernClient`] is what the Android app calls, through bindings that `UniFFI`
 //! generates. It does what the CLI does for a device that joins an existing
 //! account: sign in with OAuth, enrol by pairing with an enrolled device or
-//! by entering the recovery kit, then read vaults and items.
+//! by entering the recovery kit, then read vaults and items. It can also add
+//! other devices, vouching for them itself.
 //!
 //! Items are validated against their vault's CUE config with `cuengine`,
 //! as in the CLI. On Android its Go bridge is a shared library of its own,
@@ -22,22 +23,24 @@ use dern_core::device::{DeviceEvent, DeviceState};
 use dern_core::engine::Engine;
 use dern_core::fsm::StateMachine as _;
 use dern_core::keys::{DeviceKeys, DeviceKind, LocalIdentity};
-use dern_core::pairing::{Joiner, JoinerContext};
+use dern_core::pairing::{Joiner, JoinerContext, PairingRole};
 use dern_core::ports::{Publisher as _, SystemClock, TrustStore as _};
 use dern_core::records::RootRecord;
 use dern_core::recovery::RecoveryKit;
 use dern_core::vault::VaultRef;
 use dern_cue::CueEvaluator;
-use dern_p2p::{JoinerHooks, JoinerListener, RelayChoice, drive_joiner};
+use dern_pairing::{JoinerHooks, MailboxChannel, PairingTicket, drive_joiner};
 use dern_store::{
     Keyring, KeyringContents, OAuthSession, PassphraseProtector, SessionConfig, TursoTrustStore,
 };
 use tokio::sync::Mutex;
 
 mod items;
+mod sponsor;
 mod vaults;
 
 pub use items::{FieldSpec, ItemInput, ItemTypeInfo};
+pub use sponsor::SponsorListener;
 pub use vaults::{AccountCheck, MemberInfo, ShareInvite};
 
 uniffi::setup_scaffolding!();
@@ -180,8 +183,9 @@ pub struct DeviceSummary {
 pub trait SetupListener: Send + Sync {
     /// Open this link in a browser so the user can approve the sign-in.
     fn open_sign_in(&self, url: String);
-    /// Show this pairing ticket; the user runs
-    /// `dern device add <ticket>` on an enrolled device.
+    /// Show this pairing ticket as a QR code (and as text to copy). An
+    /// enrolled device scans it, or its user runs `dern device add -` and
+    /// pastes it.
     fn show_ticket(&self, ticket: String);
     /// Show the pairing code to compare with the other device.
     fn show_pairing_code(&self, code: String);
@@ -241,16 +245,19 @@ impl DernClient {
     }
 
     /// Sets this device up by pairing: signs in to `handle`'s PDS with
-    /// OAuth, shows a ticket for an enrolled device to run
-    /// `dern device add` with, and waits to be enrolled. The keyring is
-    /// sealed with `passphrase`.
+    /// OAuth, then uses `ticket` if the user scanned one from an enrolled
+    /// device (`dern device add` shows one), or else shows a ticket for an
+    /// enrolled device to scan, and waits to be enrolled. The two devices
+    /// meet through the PDS. The keyring is sealed with `passphrase`.
     pub async fn pair(
         &self,
         handle: String,
         device_name: String,
         passphrase: String,
+        ticket: Option<String>,
         listener: Arc<dyn SetupListener>,
     ) -> Result<AccountInfo> {
+        let ticket = ticket.as_deref().map(PairingTicket::decode).transpose()?;
         let (ring, mut contents) = self.fresh_keyring(&passphrase)?;
         let net = sign_in(&handle, listener.as_ref()).await?;
         let did = net.did().to_owned();
@@ -260,10 +267,13 @@ impl DernClient {
         ring.save(&contents)?;
 
         let outcome = async {
-            let pairing = JoinerListener::bind(RelayChoice::Public).await?;
-            listener.show_ticket(pairing.ticket().encode());
+            let ticket = ticket.unwrap_or_else(|| {
+                let t = PairingTicket::generate();
+                listener.show_ticket(t.encode());
+                t
+            });
             let machine = Joiner::new(JoinerContext {
-                secret: pairing.ticket().secret.clone(),
+                secret: ticket.secret.clone(),
                 keys: DeviceKeys::generate(),
                 name: device_name,
                 kind: DeviceKind::Full,
@@ -273,12 +283,12 @@ impl DernClient {
                 expected_did: &did,
                 listener: listener.as_ref(),
             };
-            let result = async {
-                let mut channel = pairing.accept().await?;
-                drive_joiner(machine, &mut channel, &hooks).await
+            let mut channel =
+                MailboxChannel::open(&net, &ticket.secret, PairingRole::Joiner).await?;
+            let result = drive_joiner(machine, &mut channel, &hooks).await;
+            if result.is_err() {
+                let _ = channel.close().await;
             }
-            .await;
-            pairing.close().await;
             result
         }
         .await;

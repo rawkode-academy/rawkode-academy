@@ -18,5 +18,10 @@ pub const ENVELOPE: &str = "academy.rawkode.dern.envelope";
 pub const META: &str = "academy.rawkode.dern.meta";
 /// Space record: one version of an encrypted item.
 pub const ITEM: &str = "academy.rawkode.dern.item";
+/// Space type of a pairing session: a private mailbox, keyed by the
+/// session id, that two of an account's devices use to pair.
+pub const PAIRING_SPACE: &str = "academy.rawkode.dern.pairing";
+/// Space record: one pairing message.
+pub const PAIRING_MESSAGE: &str = "academy.rawkode.dern.pairingMessage";
 /// Bundle format identifier for machine deliveries.
 pub const BUNDLE: &str = "academy.rawkode.dern.bundle";

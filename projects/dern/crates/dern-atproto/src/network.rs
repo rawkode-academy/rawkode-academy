@@ -7,8 +7,9 @@ use async_trait::async_trait;
 use dern_core::cert::AccountRecords;
 use dern_core::membership::Role;
 use dern_core::nsid;
+use dern_core::pairing::PairingPost;
 use dern_core::ports::{
-    Directory, Publisher, RepoSnapshot, SpacePolicy, VaultSnapshot, VaultTransport,
+    Directory, PairingMailbox, Publisher, RepoSnapshot, SpacePolicy, VaultSnapshot, VaultTransport,
 };
 use dern_core::records::{DeviceRecord, RawRecord, RevocationRecord, RootRecord, to_value};
 use dern_core::vault::VaultRef;
@@ -99,7 +100,7 @@ impl AtprotoNetwork {
     /// session (own repo) or by a space credential (anyone else's).
     async fn list_space_records(
         &self,
-        vault: &VaultRef,
+        space: &str,
         repo: &str,
         credential: Option<&str>,
     ) -> Result<Vec<RawRecord>> {
@@ -111,7 +112,7 @@ impl AtprotoNetwork {
         let mut out = Vec::new();
         let mut cursor = String::new();
         loop {
-            let mut params = vec![("space", vault.as_str()), ("repo", repo), ("limit", "1000")];
+            let mut params = vec![("space", space), ("repo", repo), ("limit", "1000")];
             if !cursor.is_empty() {
                 params.push(("cursor", &cursor));
             }
@@ -332,7 +333,7 @@ impl VaultTransport for AtprotoNetwork {
         let mut repos = vec![RepoSnapshot {
             did: me.clone(),
             records: self
-                .list_space_records(vault, &me, None)
+                .list_space_records(vault.as_str(), &me, None)
                 .await
                 .or_else(|e| match e {
                     Error::NotFound(_) => Ok(vec![]),
@@ -347,7 +348,9 @@ impl VaultTransport for AtprotoNetwork {
             Ok(cred) => {
                 for writer in self.writers(vault, &cred).await? {
                     if writer != me {
-                        let records = self.list_space_records(vault, &writer, Some(&cred)).await?;
+                        let records = self
+                            .list_space_records(vault.as_str(), &writer, Some(&cred))
+                            .await?;
                         repos.push(RepoSnapshot {
                             did: writer,
                             records,
@@ -363,5 +366,81 @@ impl VaultTransport for AtprotoNetwork {
             vault: vault.clone(),
             repos,
         })
+    }
+}
+
+impl AtprotoNetwork {
+    fn pairing_space(&self, session: &str) -> String {
+        format!(
+            "at:space/{}/{}/{session}",
+            self.session.did(),
+            nsid::PAIRING_SPACE
+        )
+    }
+}
+
+#[async_trait]
+impl PairingMailbox for AtprotoNetwork {
+    async fn open_session(&self, session: &str) -> Result<()> {
+        let body = json!({
+            "spaceType": nsid::PAIRING_SPACE,
+            "skey": session,
+            "policy": { "$type": "com.atproto.personalspace.policy" },
+        });
+        match self
+            .session
+            .procedure("com.atproto.space.createSpace", &body)
+            .await
+        {
+            Ok(_) => Ok(()),
+            // The other device got there first.
+            Err(Error::Protocol(detail)) if detail.contains("SpaceAlreadyExists") => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn post(&self, session: &str, post: &PairingPost) -> Result<()> {
+        let mut record =
+            serde_json::to_value(post).map_err(|e| Error::malformed("pairing message", e))?;
+        record["$type"] = json!(nsid::PAIRING_MESSAGE);
+        self.session
+            .procedure(
+                "com.atproto.space.putRecord",
+                &json!({
+                    "space": self.pairing_space(session),
+                    "repo": self.session.did(),
+                    "collection": nsid::PAIRING_MESSAGE,
+                    "rkey": format!("{}-{}", post.from.as_str(), post.seq),
+                    "record": record,
+                    "validate": false,
+                }),
+            )
+            .await
+            .map(|_| ())
+    }
+
+    async fn posts(&self, session: &str) -> Result<Vec<PairingPost>> {
+        let me = self.session.did().to_owned();
+        Ok(self
+            .list_space_records(&self.pairing_space(session), &me, None)
+            .await?
+            .into_iter()
+            .filter(|r| r.collection == nsid::PAIRING_MESSAGE)
+            .filter_map(|r| serde_json::from_value(r.value).ok())
+            .collect())
+    }
+
+    async fn close_session(&self, session: &str) -> Result<()> {
+        match self
+            .session
+            .procedure(
+                "com.atproto.space.deleteSpace",
+                &json!({ "space": self.pairing_space(session) }),
+            )
+            .await
+        {
+            Ok(_) | Err(Error::NotFound(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 }
