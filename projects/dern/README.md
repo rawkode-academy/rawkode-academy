@@ -383,7 +383,9 @@ already set up with the CLI. It is a Kotlin and Compose UI over
 - adds other devices from the Account screen, vouching for them itself;
 - seals its keyring with its own passphrase, kept out of backups and device
   transfers, and locks after five minutes in the background;
-- lists vaults and items, and shows or copies fields. Screenshots are
+- lists vaults and items (with search), and shows or copies fields. A
+  login's `totp` field (an `otpauth://totp/` URI or a base32 secret) shows
+  its current one-time code. Screenshots are
   blocked, and copied secrets are marked sensitive and cleared after a minute.
 - creates, edits and deletes items. The editor offers the vault's item
   types with their fields, masks secret fields and generates passwords.
