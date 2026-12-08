@@ -70,6 +70,12 @@ impl Ctx {
         ))
     }
 
+    /// Deletes the trust store before this device is set up: one left by an
+    /// abandoned attempt is sealed under a key that was never saved.
+    pub fn discard_store(&self) -> Result<()> {
+        Ok(TursoTrustStore::discard(&self.home.join("dern.db"))?)
+    }
+
     /// Opens the encrypted Turso store.
     pub async fn store(&self, contents: &KeyringContents) -> Result<TursoTrustStore> {
         std::fs::create_dir_all(&self.home)?;
