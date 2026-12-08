@@ -6,6 +6,20 @@ set -euo pipefail
 DEVNET=${1:?devnet.json}
 DERN=${DERN_BIN:-$PWD/target/debug/dern}
 WORK=$(mktemp -d)
+dump_logs() {
+  local rc=$?
+  jobs -p | xargs -r kill 2>/dev/null || true
+  echo "=== e2e.sh failed (rc=$rc) ===" >&2
+  for f in join.txt add.txt revoke.txt reinit.txt init.txt; do
+    if [ -s "$WORK/$f" ]; then
+      echo "--- $f ---" >&2
+      cat "$WORK/$f" >&2
+    fi
+  done
+  rm -rf "$WORK"
+  exit "$rc"
+}
+trap dump_logs ERR
 export DERN_PASSPHRASE="correct horse battery staple"
 DERN_PLC=$(jq -r .plc "$DEVNET")
 export DERN_PLC

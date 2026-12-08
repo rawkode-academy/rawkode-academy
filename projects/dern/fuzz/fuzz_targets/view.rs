@@ -212,9 +212,13 @@ fuzz_target!(|data: &[u8]| {
     // Owner precedence on colliding item names: if any live item with name `nm`
     // was written by an Owner, `v.items().get(nm)` must be Owner-authored.
     let resolved = v.items();
+    assert_eq!(resolved.len(), v.active_items().len());
     for (name, winner) in &resolved {
+        assert!(winner.plaintext.is_active());
+        assert!(!winner.plaintext.kind.is_internal());
         let has_owner = v.latest.values().any(|i| {
-            !i.plaintext.deleted
+            i.plaintext.is_active()
+                && !i.plaintext.kind.is_internal()
                 && i.plaintext.name == *name
                 && v.log.role_during(&i.record.author.did, i.record.epoch) == Some(Role::Owner)
         });
@@ -225,6 +229,28 @@ fuzz_target!(|data: &[u8]| {
                 Some(Role::Owner),
                 "non-owner item shadowed owner item {name:?}"
             );
+        }
+    }
+
+    // History versions are strictly non-decreasing and conflicts sit at winner's version.
+    for (id, item) in &v.latest {
+        let versions = v.item_versions(id);
+        for pair in versions.windows(2) {
+            let a = (
+                pair[0].record.version,
+                pair[0].record.epoch,
+                pair[0].record.digest(),
+            );
+            let b = (
+                pair[1].record.version,
+                pair[1].record.epoch,
+                pair[1].record.digest(),
+            );
+            assert!(a <= b, "unsorted history for {id}");
+        }
+        for c in v.item_conflicts(id) {
+            assert_eq!(c.record.version, item.record.version);
+            assert_ne!(c.record.digest(), item.record.digest());
         }
     }
 });

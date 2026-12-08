@@ -3,10 +3,11 @@
 #![no_main]
 
 use dern_core::crypto::SymmetricKey;
+use dern_core::device::DeviceState;
 use dern_core::encoding::unb64;
 use dern_store::{
-    DeviceKeyProtector, KeyProtector, PassphraseProtector, derive_column_key, open_column_blob,
-    open_keyring_bytes, seal_column_blob,
+    AccountProfile, DeviceKeyProtector, KeyProtector, KeyringContents, PassphraseProtector,
+    derive_column_key, open_column_blob, open_keyring_bytes, seal_column_blob,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -43,33 +44,43 @@ fuzz_target!(|data: &[u8]| {
     let col_key = derive_column_key(&db_key);
     let wrong_col_key = derive_column_key(&SymmetricKey::from_bytes([0x5A; 32]));
 
-    match mode % 4 {
+    match mode % 5 {
         0 => {
             // Arbitrary sealed column blobs must never panic and must fail auth.
-            let table = if mode & 4 == 0 {
-                "snapshots"
-            } else {
-                "rotation_plans"
+            let table = match (mode >> 3) % 5 {
+                0 => "snapshots",
+                1 => "rotation_plans",
+                2 => "item_index",
+                3 => "write_outbox",
+                _ => "sync_cursors",
             };
+            let schema_ver = if mode & 4 == 0 { 3 } else { 2 };
             let row_key = String::from_utf8_lossy(&rest[..rest.len().min(64)]);
-            let _ = open_column_blob(&col_key, table, &row_key, 2, rest);
+            let _ = open_column_blob(&col_key, table, &row_key, schema_ver, rest);
         }
         1 => {
-            // Round-trip + AAD binding + bitflip tamper checks for column AEAD.
-            let table = match mode % 8 {
-                1 => "snapshots",
-                5 => "accounts",
-                _ => "rotation_plans",
+            // Round-trip + AAD binding + bitflip tamper checks for column AEAD across v2/v3 tables.
+            let table = match mode % 6 {
+                0 => "snapshots",
+                1 => "accounts",
+                2 => "rotation_plans",
+                3 => "item_index",
+                4 => "write_outbox",
+                _ => "sync_cursors",
             };
+            let schema_ver = 3;
             let row_key = "at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/academy.rawkode.dern.vault/v";
-            let sealed = seal_column_blob(&col_key, table, row_key, 2, rest);
-            let opened = open_column_blob(&col_key, table, row_key, 2, &sealed).unwrap();
+            let sealed = seal_column_blob(&col_key, table, row_key, schema_ver, rest);
+            let opened = open_column_blob(&col_key, table, row_key, schema_ver, &sealed).unwrap();
             assert_eq!(opened.as_slice(), rest);
 
             // Wrong key, table, row_key, or schema_version must reject.
-            assert!(open_column_blob(&wrong_col_key, table, row_key, 2, &sealed).is_err());
-            assert!(open_column_blob(&col_key, "other_table", row_key, 2, &sealed).is_err());
-            assert!(open_column_blob(&col_key, table, "other-row", 2, &sealed).is_err());
+            assert!(open_column_blob(&wrong_col_key, table, row_key, schema_ver, &sealed).is_err());
+            assert!(
+                open_column_blob(&col_key, "other_table", row_key, schema_ver, &sealed).is_err()
+            );
+            assert!(open_column_blob(&col_key, table, "other-row", schema_ver, &sealed).is_err());
+            assert!(open_column_blob(&col_key, table, row_key, 2, &sealed).is_err());
             assert!(open_column_blob(&col_key, table, row_key, 1, &sealed).is_err());
 
             // Bitflipping any byte in nonce or ciphertext/tag must reject.
@@ -77,17 +88,36 @@ fuzz_target!(|data: &[u8]| {
                 let mut tampered = sealed;
                 let idx = usize::from(mode) % tampered.len();
                 tampered[idx] ^= 0x01;
-                assert!(open_column_blob(&col_key, table, row_key, 2, &tampered).is_err());
+                assert!(open_column_blob(&col_key, table, row_key, schema_ver, &tampered).is_err());
             }
         }
         2 => {
-            // Keyring wire/AAD decode & round-trip with DeviceKeyProtector.
+            // Keyring wire/AAD decode & round-trip with DeviceKeyProtector (v3 rejects v1/v2 downgrade).
             let prot = DeviceKeyProtector::new([0x11; 32]);
             let _ = open_keyring_bytes(rest, &prot);
             let sealed = prot.seal(rest).unwrap();
             let opened = prot.open(&sealed).unwrap();
             assert_eq!(opened.as_slice(), rest);
             assert!(prot.open_version(1, &sealed).is_err());
+            assert!(prot.open_version(2, &sealed).is_err());
+        }
+        3 => {
+            // Multi-account AccountProfile add/switch/remove invariants.
+            let mut contents = KeyringContents::fresh();
+            if let Ok(s) = std::str::from_utf8(rest) {
+                let mut parts = s.split('\n');
+                let label = parts.next().unwrap_or("");
+                let did = parts.next().unwrap_or("");
+                let profile = AccountProfile::new(label, did, None, DeviceState::Fresh, None);
+                if contents.add_profile(profile).is_ok() {
+                    assert!(contents.active_profile().is_some());
+                    assert_eq!(contents.active_did.as_deref(), Some(did));
+                    contents.switch_profile(did).unwrap();
+                    assert!(contents.remove_profile(did).is_some());
+                    assert!(contents.profiles().is_empty());
+                    assert_eq!(contents.active_did, None);
+                }
+            }
         }
         _ => {
             // Keyring wire/AAD decode with PassphraseProtector (bounded Argon2 cost).

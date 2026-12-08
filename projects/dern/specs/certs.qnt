@@ -318,10 +318,14 @@ module certsSpec {
   // First-valid-wins duplicate resolution: `verifyChain` rejects a leaf whose
   // key conflicts with an earlier valid certificate for the same device_id.
   val duplicateKeyMismatchRejected =
+    val hasPhone = resolved.keys().contains("phone")
     val conflict =
-      if (resolved.keys().contains("phone")) resolved.get("phone").key == 2
+      if (hasPhone) resolved.get("phone").key == 2
       else false
-    val leaf = { dev: "phone", issuer: activeRoot, key: 1, kind: Full, sigOk: true }
+    val leafIssuer =
+      if (hasPhone) resolved.get("phone").issuer
+      else activeRoot
+    val leaf = { dev: "phone", issuer: leafIssuer, key: 1, kind: Full, sigOk: true }
     conflict implies not(verifyChain(activeRoot, certs, leaf, effectiveRevoked))
 
   // A SignedCrl carrying `effectiveRevoked` prevents offline `verifyChain`

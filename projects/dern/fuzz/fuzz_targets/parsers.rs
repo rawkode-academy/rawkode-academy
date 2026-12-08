@@ -9,8 +9,8 @@ use dern_core::env_policy;
 use dern_core::item::ItemType;
 use dern_core::keys::LocalIdentity;
 use dern_core::records::{
-    DeviceRecord, EnvelopeRecord, ItemRecord, MetaRecord, RawRecord, RecoveryRecord,
-    RevocationRecord, RootRecord, RootRotationRecord,
+    BlobRecord, DeviceRecord, EnvelopeRecord, InviteRecord, ItemRecord, MetaRecord, RawRecord,
+    RecoveryRecord, RevocationRecord, RootRecord, RootRotationRecord,
 };
 use dern_core::recovery::{RecoveryKit, SecretKey};
 use dern_core::schema::{self, ConfigModule};
@@ -179,6 +179,8 @@ fuzz_target!(|data: &[u8]| {
             let _ = raw.parse::<ItemRecord>().map(|i| i.digest());
             let _ = raw.parse::<RecoveryRecord>();
             let _ = raw.parse::<RootRotationRecord>();
+            let _ = raw.parse::<BlobRecord>();
+            let _ = raw.parse::<InviteRecord>();
             let _ = serde_json::from_value::<SignedCrl>(value);
         }
     }

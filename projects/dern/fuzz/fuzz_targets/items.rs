@@ -51,17 +51,34 @@ fuzz_target!(|data: &[u8]| {
     };
     let kind = plaintext.kind.as_str();
     assert!(
-        matches!(kind, ItemType::CONFIG | ItemType::LINK | ItemType::CONTACTS)
-            || plaintext.kind.definition().is_some(),
+        matches!(
+            kind,
+            ItemType::CONFIG
+                | ItemType::LINK
+                | ItemType::CONTACTS
+                | ItemType::INDEX
+                | ItemType::INVITE
+        ) || plaintext.kind.definition().is_some(),
         "accepted type {kind:?}"
     );
-    let items = BTreeMap::from([(
-        plaintext.name.clone(),
-        ItemData {
-            kind: plaintext.kind.clone(),
-            fields: plaintext.fields.clone(),
-        },
-    )]);
+    assert!(!(plaintext.is_trashed() && plaintext.is_active()));
+    if plaintext.deleted {
+        assert!(!plaintext.is_active());
+        assert!(!plaintext.is_trashed());
+    }
+    let _ = plaintext.has_totp();
+
+    let rich_items = BTreeMap::from([(plaintext.name.clone(), plaintext.clone())]);
+    if let Ok(out) =
+        CueEvaluator.evaluate_plaintext(module(), &rich_items, &EvaluateOptions::default())
+    {
+        assert_eq!(
+            out.env,
+            Some(BTreeMap::from([("FIXED".to_owned(), "fixed".to_owned())]))
+        );
+    }
+
+    let items = BTreeMap::from([(plaintext.name.clone(), CueEvaluator::item_data(&plaintext))]);
     if let Ok(out) = CueEvaluator.evaluate(module(), &items) {
         assert_eq!(
             out.env,
@@ -71,7 +88,17 @@ fuzz_target!(|data: &[u8]| {
 
     // Exercise quarantine isolation against a protected owner item and verify
     // high-entropy canary secrets are scrubbed from both errors and warnings.
-    if !matches!(plaintext.name.as_str(), "owner_fixed" | "canary_bad_db") {
+    // Skip fuzzed inputs that already contain the canary prefix in public
+    // identifiers (such as `kind` or `name`) or custom fields so CUE error
+    // diagnostics about those public identifiers do not mimic a secret leak.
+    if !matches!(plaintext.name.as_str(), "owner_fixed" | "canary_bad_db")
+        && !plaintext.name.contains(CANARY_PREFIX)
+        && !plaintext.kind.as_str().contains(CANARY_PREFIX)
+        && !plaintext
+            .fields
+            .iter()
+            .any(|(k, v)| k.contains(CANARY_PREFIX) || v.contains(CANARY_PREFIX))
+    {
         let mut iso_items = items;
         iso_items.insert(
             "owner_fixed".into(),
