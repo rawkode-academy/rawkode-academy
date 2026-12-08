@@ -7,8 +7,10 @@ import ApprovalPanel from "../../components/ApprovalPanel.vue";
 import DeliverCut from "../../components/DeliverCut.vue";
 import PublishPanel from "../../components/PublishPanel.vue";
 import ReviewPlayer from "../../components/ReviewPlayer.vue";
+import { diffCuts, mapToLater } from "../../lib/diff.ts";
+import { decodeFingerprint } from "../../lib/fingerprint.ts";
 import { changesIn, cutLabel, selectCut } from "../../lib/cuts.ts";
-import { DraftsNotConfigured, playUrl } from "../../lib/drafts.ts";
+import { DraftsNotConfigured, fingerprintKey, playUrl, readFingerprint } from "../../lib/drafts.ts";
 import { gql } from "../../lib/gateway.ts";
 import { REVIEW, type ReviewData } from "../../lib/queries.ts";
 import { scopeFor, sees } from "../../lib/scope.ts";
@@ -24,6 +26,25 @@ const frozen = scope.readOnly;
 const cut = selectCut(review.versions, Astro.url.searchParams.get("cut"));
 const current = review.versions.find((v) => v.current);
 const changes = cut ? changesIn(review.versions, cut.version) : undefined;
+
+// What changed on screen: the two cuts' fingerprints, made by the staff browser at upload.
+const fingerprintOf = async (version: number, stored: boolean) => {
+	if (!stored) return null;
+	try {
+		const bytes = await readFingerprint(env, fingerprintKey(review.id, version));
+		return bytes && decodeFingerprint(bytes);
+	} catch {
+		return null;
+	}
+};
+const [earlier, later] = changes ? await Promise.all([fingerprintOf(changes.before.version, !!changes.before.storageKey), fingerprintOf(changes.after.version, !!changes.after.storageKey)]) : [null, null];
+const diff = earlier && later ? diffCuts(earlier, later) : null;
+const fixed = (changes?.fixed ?? []).map((c) => ({
+	id: c.comment.id,
+	body: c.comment.body,
+	timestampMs: c.comment.timestampMs,
+	afterMs: diff && c.comment.timestampMs !== null ? mapToLater(diff, c.comment.timestampMs) : c.comment.timestampMs,
+}));
 
 // A stored cut plays from a URL signed for minutes; a legacy cut from its URL.
 let source: { url: string; expiresAt: string | null } | null = null;
@@ -78,7 +99,9 @@ if (cut?.storageKey) {
 					reviewId={review.id}
 					before={changes.before.version}
 					after={changes.after.version}
-					fixed={changes.fixed}
+					segments={diff?.segments ?? null}
+					unchanged={diff?.similarity ?? null}
+					fixed={fixed}
 					stillOpen={changes.stillOpen}
 					durationDeltaMs={changes.durationDeltaMs}
 					comparable={changes.comparable}
