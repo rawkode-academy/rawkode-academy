@@ -37,6 +37,9 @@ export const draftKey = (reviewId: string, version: number) => {
 	return `reviews/${reviewId}/v${version}.mp4`;
 };
 
+/** A cut's sound fingerprint (see audio-fingerprint.ts): reviews/<reviewId>/v<version>.afp. */
+export const audioFingerprintKey = (reviewId: string, version: number) => draftKey(reviewId, version).replace(/\.mp4$/, ".afp");
+
 /** A cut's fingerprint (see fingerprint.ts), beside the cut: reviews/<reviewId>/v<version>.fp. */
 export const fingerprintKey = (reviewId: string, version: number) => draftKey(reviewId, version).replace(/\.mp4$/, ".fp");
 

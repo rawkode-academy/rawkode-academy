@@ -7,8 +7,8 @@ RUN apt-get update \
 	&& rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY src/lib/fingerprint.ts src/lib/fingerprint.ts
-COPY fingerprinter/extract.ts fingerprinter/job.ts fingerprinter/
+COPY src/lib/fingerprint.ts src/lib/audio-fingerprint.ts src/lib/
+COPY fingerprinter/extract.ts fingerprinter/extract-audio.ts fingerprinter/job.ts fingerprinter/
 
 USER node
 CMD ["node", "fingerprinter/job.ts"]

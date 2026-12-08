@@ -50,12 +50,15 @@ const LABEL: Record<Segment["kind"], string> = {
 	edited: "Edited on screen",
 	replaced: "Replaced",
 	changed: "Changed",
+	sound: "Sound changed",
 	removed: "Cut from the video",
 	added: "New in this cut",
 };
 
 const steps = computed(() => (props.segments ?? []).filter((s) => s.kind !== "same"));
 const timeline = computed(() => props.segments ?? []);
+/** Whether the sound was compared: a "sound" stretch can only come from that. */
+const hasSound = computed(() => timeline.value.some((s) => s.kind === "sound"));
 const range = (r: [number, number]) => (r[0] === r[1] ? null : `${formatTimestamp(r[0])}–${formatTimestamp(r[1])}`);
 
 const opened = ref(false);
@@ -381,7 +384,7 @@ const moved = (s: Segment) => (Math.abs(s.after[0] - s.before[0]) < 1000 ? null 
 		</h2>
 
 		<template v-if="segments">
-			<p v-if="steps.length === 0" class="muted">Nothing on screen changed between these cuts.</p>
+			<p v-if="steps.length === 0" class="muted">Nothing on screen{{ hasSound ? " or in the sound" : "" }} changed between these cuts.</p>
 			<ol v-else class="timeline">
 				<li v-for="(s, i) in timeline" :key="i" :class="['seg', s.kind]">
 					<span class="kind">{{ LABEL[s.kind] }}</span>
@@ -465,7 +468,7 @@ h3 { font-family: var(--fonts-academy-display); font-size: 0.9375rem; margin: 1.
 .seg.same { color: var(--colors-academy-text-muted); font-size: 0.8125rem; }
 .seg.removed { border-left-color: var(--colors-academy-status-rust); }
 .seg.added { border-left-color: var(--colors-academy-status-moss, #2e7d32); }
-.seg.replaced, .seg.edited, .seg.changed { border-left-color: var(--colors-academy-accent); }
+.seg.replaced, .seg.edited, .seg.changed, .seg.sound { border-left-color: var(--colors-academy-accent); }
 .kind { font-weight: 700; }
 .seg.same .kind { font-weight: 400; }
 .where { font-family: var(--fonts-academy-mono); font-size: 0.8125rem; overflow-wrap: anywhere; }
