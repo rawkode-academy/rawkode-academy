@@ -51,9 +51,9 @@ fn fixture() -> &'static Fixture {
                     "d",
                 )
             };
-            let (alice, _) = init("did:alice").await.unwrap();
-            let (bob, _) = init("did:bob").await.unwrap();
-            let (carol, _) = init("did:carol").await.unwrap();
+            let (alice, _) = init("did:plc:alice").await.unwrap();
+            let (bob, _) = init("did:plc:bob").await.unwrap();
+            let (carol, _) = init("did:plc:carol").await.unwrap();
             for other in [&bob, &carol] {
                 alice
                     .confirm_account(&other.trust_anchor().await.unwrap())
@@ -71,23 +71,23 @@ fn fixture() -> &'static Fixture {
                 .unwrap();
             alice.put_item(&team, secret("aws", "1")).await.unwrap();
             alice
-                .share(&team, "did:bob", Role::Writer, None)
+                .share(&team, "did:plc:bob", Role::Writer, None)
                 .await
                 .unwrap();
             alice
-                .share(&team, "did:carol", Role::Reader, None)
+                .share(&team, "did:plc:carol", Role::Reader, None)
                 .await
                 .unwrap();
             bob.put_item(&team, secret("aws", "2")).await.unwrap();
             bob.put_item(&team, secret("gcp", "1")).await.unwrap();
             alice
-                .share(&team, "did:bob", Role::Reader, None)
+                .share(&team, "did:plc:bob", Role::Reader, None)
                 .await
                 .unwrap();
             alice.put_item(&team, secret("aws", "3")).await.unwrap();
             let view = alice.open_vault(&team).await.unwrap();
             let mut accounts = BTreeMap::new();
-            for did in ["did:alice", "did:bob", "did:carol"] {
+            for did in ["did:plc:alice", "did:plc:bob", "did:plc:carol"] {
                 accounts.insert(did.to_owned(), alice.verified_account(did).await.unwrap());
             }
             let head = view.log.head();
@@ -182,6 +182,7 @@ fuzz_target!(|data: &[u8]| {
     for (id, item) in &v.latest {
         if let Some(mark) = f.marks.get(id) {
             assert!(item.record.version >= mark.version, "rolled back {id}");
+            assert!(item.record.epoch >= mark.epoch, "epoch rolled back {id}");
         }
         let role = v
             .log

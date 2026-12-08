@@ -29,6 +29,7 @@ pub mod crypto;
 pub mod device;
 pub mod encoding;
 pub mod engine;
+pub mod env_policy;
 pub mod error;
 pub mod fsm;
 pub mod item;

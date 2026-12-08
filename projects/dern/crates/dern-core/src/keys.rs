@@ -10,7 +10,7 @@
 //! recovery). Devices hold their own device keys and nothing else.
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::crypto::{KemKey, KemPublicKey, MlDsaKey, Opener, Sealed, Signer, VerifyingKey};
 use crate::encoding::{Bytes, hex, sha256};
@@ -122,8 +122,8 @@ impl DeviceKeys {
     #[must_use]
     pub fn export(&self) -> Zeroizing<Vec<u8>> {
         let mut out = Zeroizing::new(Vec::with_capacity(64));
-        out.extend_from_slice(&self.sign.to_seed());
-        out.extend_from_slice(&self.kem.to_secret());
+        out.extend_from_slice(self.sign.to_seed().as_ref());
+        out.extend_from_slice(self.kem.to_secret().as_ref());
         out
     }
 
@@ -133,9 +133,13 @@ impl DeviceKeys {
             .split_at_checked(32)
             .filter(|(_, k)| k.len() == 32)
             .ok_or_else(|| Error::malformed("device keys", "expected 64 bytes"))?;
+        let mut sign_seed = Zeroizing::new([0u8; 32]);
+        sign_seed.copy_from_slice(sign);
+        let mut kem_secret = Zeroizing::new([0u8; 32]);
+        kem_secret.copy_from_slice(kem);
         Ok(Self {
-            sign: MlDsaKey::from_seed(sign.try_into().expect("32 bytes")),
-            kem: KemKey::from_secret(kem.try_into().expect("32 bytes")),
+            sign: MlDsaKey::from_seed(&sign_seed),
+            kem: KemKey::from_secret(*kem_secret),
         })
     }
 
@@ -146,7 +150,7 @@ impl DeviceKeys {
         info: &[u8],
         aad: &[u8],
         sealed: &Sealed,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Zeroizing<Vec<u8>>> {
         self.kem.open(what, info, aad, sealed)
     }
 }
@@ -190,8 +194,8 @@ impl AccountKeys {
     #[must_use]
     pub fn export(&self) -> Zeroizing<Vec<u8>> {
         let mut out = Zeroizing::new(Vec::with_capacity(64));
-        out.extend_from_slice(&self.root.to_seed());
-        out.extend_from_slice(&self.account.to_secret());
+        out.extend_from_slice(self.root.to_seed().as_ref());
+        out.extend_from_slice(self.account.to_secret().as_ref());
         out
     }
 
@@ -200,13 +204,13 @@ impl AccountKeys {
         if bytes.len() != 64 {
             return Err(Error::malformed("account keys", "expected 64 bytes"));
         }
-        let mut seed = [0u8; 32];
+        let mut seed = Zeroizing::new([0u8; 32]);
         seed.copy_from_slice(&bytes[..32]);
-        let mut secret = [0u8; 32];
+        let mut secret = Zeroizing::new([0u8; 32]);
         secret.copy_from_slice(&bytes[32..]);
         Ok(Self {
             root: MlDsaKey::from_seed(&seed),
-            account: KemKey::from_secret(secret),
+            account: KemKey::from_secret(*secret),
         })
     }
 }
@@ -243,6 +247,16 @@ struct LocalIdentityWire {
     account: Option<Bytes>,
 }
 
+impl Drop for LocalIdentityWire {
+    fn drop(&mut self) {
+        self.device_sign.0.zeroize();
+        self.device_kem.0.zeroize();
+        if let Some(account) = &mut self.account {
+            account.0.zeroize();
+        }
+    }
+}
+
 impl LocalIdentity {
     /// Serializes the identity, secrets included.
     #[must_use]
@@ -251,8 +265,8 @@ impl LocalIdentity {
             did: self.did.clone(),
             kind: self.kind,
             name: self.name.clone(),
-            device_sign: Bytes::from(self.device.sign.to_seed()),
-            device_kem: Bytes::from(self.device.kem.to_secret()),
+            device_sign: Bytes::from(*self.device.sign.to_seed()),
+            device_kem: Bytes::from(*self.device.kem.to_secret()),
             account: self.account.as_ref().map(|a| Bytes(a.export().to_vec())),
         };
         Zeroizing::new(serde_json::to_vec(&wire).expect("identity serializes"))
@@ -262,16 +276,19 @@ impl LocalIdentity {
     pub fn from_secret_json(bytes: &[u8]) -> Result<Self> {
         let wire: LocalIdentityWire =
             serde_json::from_slice(bytes).map_err(|e| Error::malformed("identity", e))?;
+        let device_sign = Zeroizing::new(wire.device_sign.to_array("device sign key")?);
+        let device_kem = Zeroizing::new(wire.device_kem.to_array("device kem key")?);
         Ok(Self {
-            did: wire.did,
+            did: wire.did.clone(),
             kind: wire.kind,
-            name: wire.name,
+            name: wire.name.clone(),
             device: DeviceKeys {
-                sign: MlDsaKey::from_seed(&wire.device_sign.to_array("device sign key")?),
-                kem: KemKey::from_secret(wire.device_kem.to_array("device kem key")?),
+                sign: MlDsaKey::from_seed(&device_sign),
+                kem: KemKey::from_secret(*device_kem),
             },
             account: wire
                 .account
+                .as_ref()
                 .map(|a| AccountKeys::import(a.as_slice()))
                 .transpose()?,
         })

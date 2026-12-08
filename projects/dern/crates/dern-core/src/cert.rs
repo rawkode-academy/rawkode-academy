@@ -9,6 +9,20 @@ use crate::keys::{AccountKeys, DeviceId, DeviceKeys, DeviceKind, DevicePublic};
 use crate::records::{DeviceRecord, RevocationRecord, RootRecord, types};
 use crate::{Error, Result};
 
+/// Maximum device name length in Unicode scalar values.
+pub const MAX_DEVICE_NAME_LEN: usize = 128;
+
+/// Checks that a device name fits within [`MAX_DEVICE_NAME_LEN`] characters.
+pub fn validate_device_name(name: &str) -> Result<()> {
+    if name.chars().count() > MAX_DEVICE_NAME_LEN {
+        return Err(Error::malformed(
+            "device name",
+            format!("must be at most {MAX_DEVICE_NAME_LEN} characters"),
+        ));
+    }
+    Ok(())
+}
+
 /// Builds and signs an account's root record.
 #[must_use]
 pub fn sign_root(did: &str, account: &AccountKeys, now: u64) -> RootRecord {
@@ -24,7 +38,6 @@ pub fn sign_root(did: &str, account: &AccountKeys, now: u64) -> RootRecord {
 }
 
 /// Certifies a device with the account's root key.
-#[must_use]
 pub fn certify_device(
     did: &str,
     root: &dyn Signer,
@@ -32,7 +45,8 @@ pub fn certify_device(
     name: &str,
     kind: DeviceKind,
     now: u64,
-) -> DeviceRecord {
+) -> Result<DeviceRecord> {
+    validate_device_name(name)?;
     let mut rec = DeviceRecord {
         ty: types::DEVICE.into(),
         device_id: device.id.clone(),
@@ -45,14 +59,13 @@ pub fn certify_device(
         sig: Bytes::default(),
     };
     rec.sig = root.sign(rec.transcript(did).as_bytes());
-    rec
+    Ok(rec)
 }
 
 /// Certifies a device with an enrolled full device's own key, so adding a
 /// device does not need the recovery kit. The certificate counts only while
 /// the issuer itself is certified and unrevoked, so revoking a device also
 /// revokes every device it vouched for.
-#[must_use]
 pub fn vouch_for_device(
     did: &str,
     issuer: &DeviceKeys,
@@ -60,7 +73,8 @@ pub fn vouch_for_device(
     name: &str,
     kind: DeviceKind,
     now: u64,
-) -> DeviceRecord {
+) -> Result<DeviceRecord> {
+    validate_device_name(name)?;
     let mut rec = DeviceRecord {
         ty: types::DEVICE.into(),
         device_id: device.id.clone(),
@@ -73,7 +87,7 @@ pub fn vouch_for_device(
         sig: Bytes::default(),
     };
     rec.sig = issuer.signer().sign(rec.transcript(did).as_bytes());
-    rec
+    Ok(rec)
 }
 
 /// Revokes a device with the account's root key.
@@ -349,6 +363,7 @@ pub fn verify_device(did: &str, root: &VerifyingKey, rec: &DeviceRecord) -> Resu
 
 /// The keys and details a certificate names, checked against its id.
 fn device_of(rec: &DeviceRecord) -> Result<VerifiedDevice> {
+    validate_device_name(&rec.name)?;
     let public = DevicePublic {
         id: rec.device_id.clone(),
         sign: VerifyingKey::from_bytes(&rec.sign_key)?,
@@ -379,28 +394,31 @@ mod tests {
         let laptop = DeviceKeys::generate();
         let phone = DeviceKeys::generate();
         let records = AccountRecords {
-            root: Some(sign_root("did:x", &account, 1)),
+            root: Some(sign_root("did:plc:x", &account, 1)),
             devices: vec![
                 certify_device(
-                    "did:x",
+                    "did:plc:x",
                     account.root(),
                     &laptop.public(),
                     "laptop",
                     DeviceKind::Full,
                     1,
-                ),
+                )
+                .unwrap(),
                 certify_device(
-                    "did:x",
+                    "did:plc:x",
                     account.root(),
                     &phone.public(),
                     "phone",
                     DeviceKind::Full,
                     1,
-                ),
+                )
+                .unwrap(),
             ],
-            revocations: vec![revoke_device("did:x", account.root(), &phone.id(), 2)],
+            revocations: vec![revoke_device("did:plc:x", account.root(), &phone.id(), 2)],
         };
-        let verified = VerifiedAccount::verify("did:x", &records, None, &BTreeSet::new()).unwrap();
+        let verified =
+            VerifiedAccount::verify("did:plc:x", &records, None, &BTreeSet::new()).unwrap();
         assert!(verified.device(&laptop.id()).is_ok());
         assert!(matches!(
             verified.device(&phone.id()),
@@ -414,28 +432,73 @@ mod tests {
         let attacker = AccountKeys::generate();
         let device = DeviceKeys::generate();
         let mut records = AccountRecords {
-            root: Some(sign_root("did:x", &account, 1)),
-            devices: vec![certify_device(
-                "did:x",
-                attacker.root(),
-                &device.public(),
-                "evil",
-                DeviceKind::Full,
-                1,
-            )],
+            root: Some(sign_root("did:plc:x", &account, 1)),
+            devices: vec![
+                certify_device(
+                    "did:plc:x",
+                    attacker.root(),
+                    &device.public(),
+                    "evil",
+                    DeviceKind::Full,
+                    1,
+                )
+                .unwrap(),
+            ],
             revocations: vec![],
         };
-        let verified = VerifiedAccount::verify("did:x", &records, None, &BTreeSet::new()).unwrap();
+        let verified =
+            VerifiedAccount::verify("did:plc:x", &records, None, &BTreeSet::new()).unwrap();
         assert!(
             verified.devices.is_empty(),
             "forged certificate must be dropped"
         );
 
         let pinned = account.root().verifying_key();
-        records.root = Some(sign_root("did:x", &attacker, 2));
+        records.root = Some(sign_root("did:plc:x", &attacker, 2));
         assert!(matches!(
-            VerifiedAccount::verify("did:x", &records, Some(&pinned), &BTreeSet::new()),
+            VerifiedAccount::verify("did:plc:x", &records, Some(&pinned), &BTreeSet::new()),
             Err(Error::RootKeyChanged { .. })
         ));
+    }
+
+    #[test]
+    fn rejects_overlong_device_names() {
+        let account = AccountKeys::generate();
+        let device = DeviceKeys::generate();
+        let max = "a".repeat(128);
+        let too_long = "a".repeat(129);
+        assert!(
+            certify_device(
+                "did:plc:x",
+                account.root(),
+                &device.public(),
+                &max,
+                DeviceKind::Full,
+                1,
+            )
+            .is_ok()
+        );
+        assert!(
+            certify_device(
+                "did:plc:x",
+                account.root(),
+                &device.public(),
+                &too_long,
+                DeviceKind::Full,
+                1,
+            )
+            .is_err()
+        );
+        assert!(
+            vouch_for_device(
+                "did:plc:x",
+                &device,
+                &device.public(),
+                &too_long,
+                DeviceKind::Full,
+                1,
+            )
+            .is_err()
+        );
     }
 }

@@ -1,0 +1,153 @@
+{
+  "lexicon": 1,
+  "id": "academy.rawkode.dern.bundle",
+  "description": "Dern. Byte fields are unpadded base64url strings; signatures cover a length-prefixed transcript, never the JSON.",
+  "defs": {
+    "main": {
+      "type": "object",
+      "description": "An environment sealed and signed for one machine's keys, verified offline against a pinned trust anchor.",
+      "required": [
+        "vault",
+        "epoch",
+        "issuedAt",
+        "expiresAt",
+        "recipient",
+        "issuerDid",
+        "issuerRoot",
+        "issuerDevice",
+        "enc",
+        "ct",
+        "sig"
+      ],
+      "properties": {
+        "vault": {
+          "type": "string",
+          "format": "at-uri"
+        },
+        "epoch": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "issuedAt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "expiresAt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "recipient": {
+          "type": "string",
+          "description": "Recipient machine device id."
+        },
+        "issuerDid": {
+          "type": "string",
+          "format": "did"
+        },
+        "issuerRoot": {
+          "type": "ref",
+          "ref": "#root"
+        },
+        "issuerDevice": {
+          "type": "ref",
+          "ref": "#device"
+        },
+        "issuerChain": {
+          "type": "array",
+          "description": "Certificates above the issuing device when vouched for by another device.",
+          "items": {
+            "type": "ref",
+            "ref": "#device"
+          }
+        },
+        "enc": {
+          "type": "string",
+          "description": "X-Wing ciphertext. Unpadded base64url."
+        },
+        "ct": {
+          "type": "string",
+          "description": "ChaCha20-Poly1305 ciphertext of the JSON environment map. Unpadded base64url."
+        },
+        "sig": {
+          "type": "string",
+          "description": "Issuing device ML-DSA-65 signature over the bundle transcript. Unpadded base64url."
+        }
+      }
+    },
+    "root": {
+      "type": "object",
+      "required": [
+        "rootKey",
+        "accountKey",
+        "createdAt",
+        "sig"
+      ],
+      "properties": {
+        "rootKey": {
+          "type": "string",
+          "description": "ML-DSA-65 public key. Unpadded base64url."
+        },
+        "accountKey": {
+          "type": "string",
+          "description": "X-Wing public key. Unpadded base64url."
+        },
+        "createdAt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sig": {
+          "type": "string",
+          "description": "ML-DSA-65 signature by the root key. Unpadded base64url."
+        }
+      }
+    },
+    "device": {
+      "type": "object",
+      "required": [
+        "deviceId",
+        "name",
+        "kind",
+        "signKey",
+        "kemKey",
+        "createdAt",
+        "sig"
+      ],
+      "properties": {
+        "deviceId": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "kind": {
+          "type": "string",
+          "knownValues": [
+            "full",
+            "machine"
+          ]
+        },
+        "signKey": {
+          "type": "string",
+          "description": "ML-DSA-65 public key. Unpadded base64url."
+        },
+        "kemKey": {
+          "type": "string",
+          "description": "X-Wing public key. Unpadded base64url."
+        },
+        "createdAt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "issuer": {
+          "type": "string",
+          "description": "Device id of the full device that vouched for this one. Absent when the root key signed it."
+        },
+        "sig": {
+          "type": "string",
+          "description": "Signature by the root key or issuing device. Unpadded base64url."
+        }
+      }
+    }
+  }
+}

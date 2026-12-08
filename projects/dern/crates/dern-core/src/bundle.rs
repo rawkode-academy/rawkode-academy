@@ -8,21 +8,20 @@
 //!
 //! Offline verification cannot see revocations, so bundles are short-lived
 //! (an hour by default) and a machine remembers, in a [`ReplayGuard`], the
-//! vault it is bound to and the newest bundle it applied: an old bundle, or
-//! one from another vault, is refused even while unexpired.
+//! vault it is bound to and the newest bundle `(epoch, issued_at, digest)` it
+//! applied: an old bundle, a same-second swap, or one from another vault is
+//! refused even while unexpired.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::cert;
 use crate::crypto::{KemPublicKey, Sealed, VerifyingKey};
 use crate::encoding::{Bytes, Transcript, b64, hex, sha256, unb64};
 use crate::keys::{DeviceId, DeviceKeys, DeviceKind, LocalIdentity};
-use crate::nsid;
 use crate::records::{DeviceRecord, RootRecord};
-use crate::{Error, Result};
+use crate::{Error, Result, cert, env_policy, nsid};
 
 const MACHINE_PREFIX: &str = "dern-machine:";
 
@@ -121,6 +120,7 @@ impl TrustAnchor {
             .ok_or_else(|| Error::malformed("trust anchor", "expected <did>#<fingerprint>"))?;
         let fingerprint = fp.to_ascii_lowercase();
         if !did.starts_with("did:")
+            || did.chars().any(|c| c.is_whitespace() || c.is_control())
             || fingerprint.len() != 64
             || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
         {
@@ -197,6 +197,14 @@ impl Bundle {
             .append("ct", self.ct.as_slice());
         t
     }
+
+    /// SHA-256 digest of the signed bundle transcript and signature.
+    #[must_use]
+    pub fn digest(&self) -> [u8; 32] {
+        let mut t = self.transcript();
+        t.append("sig", self.sig.as_slice());
+        t.digest()
+    }
 }
 
 /// Inputs for sealing a bundle.
@@ -231,11 +239,15 @@ pub fn seal(args: &SealBundle<'_>) -> Result<Bundle> {
             "only full devices issue bundles".into(),
         ));
     }
+    if args.epoch == 0 {
+        return Err(Error::Protocol("bundle epoch must be at least 1".into()));
+    }
     if args.ttl == 0 || args.ttl > MAX_TTL {
         return Err(Error::Protocol(format!(
             "bundle lifetime must be 1..={MAX_TTL} seconds"
         )));
     }
+    env_policy::validate_env(args.env)?;
     let expires_at = args
         .now
         .checked_add(args.ttl)
@@ -270,9 +282,51 @@ pub fn seal(args: &SealBundle<'_>) -> Result<Bundle> {
 #[serde(rename_all = "camelCase")]
 pub struct ReplayGuard {
     /// The vault this machine takes bundles from, fixed by the first one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<String>,
+    /// Highest vault epoch applied so far.
+    #[serde(default)]
+    pub epoch: u64,
     /// Issue time of the newest bundle applied.
+    #[serde(default)]
     pub issued_at: u64,
+    /// Digest of the newest bundle applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<[u8; 32]>,
+}
+
+fn check_replay_guard(bundle: &Bundle, guard: &ReplayGuard, digest: [u8; 32]) -> Result<()> {
+    if let Some(expected_vault) = &guard.vault
+        && *expected_vault != bundle.vault
+    {
+        return Err(Error::NotAuthorized(format!(
+            "this machine takes bundles from {expected_vault}, not {}",
+            bundle.vault
+        )));
+    }
+    if bundle.epoch < guard.epoch {
+        return Err(Error::Rollback(
+            "bundle epoch is older than one already applied".into(),
+        ));
+    }
+    if guard.epoch == 0 && guard.digest.is_none() && bundle.issued_at < guard.issued_at {
+        return Err(Error::Rollback(
+            "bundle is older than one already applied".into(),
+        ));
+    }
+    if bundle.epoch == guard.epoch {
+        if bundle.issued_at < guard.issued_at {
+            return Err(Error::Rollback(
+                "bundle is older than one already applied".into(),
+            ));
+        }
+        if bundle.issued_at == guard.issued_at && guard.digest != Some(digest) {
+            return Err(Error::Rollback(
+                "different bundle with same epoch and timestamp already applied".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Verifies a bundle against the machine's trust anchor and replay guard and
@@ -285,6 +339,19 @@ pub fn open(
     guard: &ReplayGuard,
     now: u64,
 ) -> Result<(BTreeMap<String, String>, ReplayGuard)> {
+    if bundle.ty != nsid::BUNDLE {
+        return Err(Error::Malformed {
+            what: "bundle",
+            detail: format!(
+                "unexpected $type {:?}, expected {:?}",
+                bundle.ty,
+                nsid::BUNDLE
+            ),
+        });
+    }
+    if bundle.epoch == 0 {
+        return Err(Error::Protocol("bundle epoch must be at least 1".into()));
+    }
     if bundle.issuer_did != anchor.did {
         return Err(Error::NotAuthorized(format!(
             "bundle issued by {}, expected {}",
@@ -316,28 +383,19 @@ pub fn open(
             "bundle is for a different machine".into(),
         ));
     }
-    if now > bundle.expires_at {
-        return Err(Error::NotAuthorized("bundle has expired".into()));
-    }
-    if bundle.issued_at > now.saturating_add(MAX_SKEW)
-        || bundle.expires_at.saturating_sub(bundle.issued_at) > MAX_TTL
+    if bundle.expires_at <= bundle.issued_at
+        || bundle.issued_at > now.saturating_add(MAX_SKEW)
+        || bundle.expires_at - bundle.issued_at > MAX_TTL
     {
         return Err(Error::NotAuthorized("bundle times are implausible".into()));
     }
-    if guard.vault.as_ref().is_some_and(|v| *v != bundle.vault) {
-        return Err(Error::NotAuthorized(format!(
-            "this machine takes bundles from {}, not {}",
-            guard.vault.as_deref().unwrap_or_default(),
-            bundle.vault
-        )));
+    if now > bundle.expires_at {
+        return Err(Error::NotAuthorized("bundle has expired".into()));
     }
-    if bundle.issued_at < guard.issued_at {
-        return Err(Error::Rollback(
-            "bundle is older than one already applied".into(),
-        ));
-    }
+    let digest = bundle.digest();
+    check_replay_guard(bundle, guard, digest)?;
     let ctx = bundle.context();
-    let plain = Zeroizing::new(machine.open(
+    let plain = machine.open(
         "bundle",
         &ctx,
         &ctx,
@@ -345,13 +403,17 @@ pub fn open(
             enc: bundle.enc.clone(),
             ct: bundle.ct.clone(),
         },
-    )?);
-    let env = serde_json::from_slice(&plain).map_err(|e| Error::malformed("bundle env", e))?;
+    )?;
+    let env: BTreeMap<String, String> =
+        serde_json::from_slice(&plain).map_err(|e| Error::malformed("bundle env", e))?;
+    env_policy::validate_env(&env)?;
     Ok((
         env,
         ReplayGuard {
             vault: Some(bundle.vault.clone()),
+            epoch: bundle.epoch,
             issued_at: bundle.issued_at,
+            digest: Some(digest),
         },
     ))
 }
@@ -361,31 +423,48 @@ mod tests {
     use super::*;
     use crate::keys::{AccountKeys, DeviceKind};
 
-    #[test]
-    fn bundles_open_only_for_their_machine_and_anchor() {
+    fn test_issuer() -> (
+        AccountKeys,
+        RootRecord,
+        DeviceRecord,
+        LocalIdentity,
+        TrustAnchor,
+    ) {
         let account = AccountKeys::generate();
         let device = DeviceKeys::generate();
         let issuer = LocalIdentity {
-            did: "did:alice".into(),
+            did: "did:plc:alice".into(),
             device: device.clone(),
             kind: DeviceKind::Full,
             name: "laptop".into(),
             account: Some(account.clone()),
         };
-        let root = cert::sign_root("did:alice", &account, 1);
+        let root = cert::sign_root("did:plc:alice", &account, 1);
         let cert = cert::certify_device(
-            "did:alice",
+            "did:plc:alice",
             account.root(),
             &device.public(),
             "laptop",
             DeviceKind::Full,
             1,
-        );
+        )
+        .unwrap();
+        let anchor = TrustAnchor::parse(
+            &TrustAnchor::for_root("did:plc:alice", root.root_key.as_slice()).to_string(),
+        )
+        .unwrap();
+        (account, root, cert, issuer, anchor)
+    }
+
+    #[test]
+    fn bundles_open_only_for_their_machine_and_anchor() {
+        let (_account, root, cert, issuer, anchor) = test_issuer();
         let machine = DeviceKeys::generate();
         let recipient = MachinePublic::decode(&MachinePublic::of(&machine).encode()).unwrap();
         let env = BTreeMap::from([("DATABASE_URL".to_owned(), "postgres://x".to_owned())]);
+        let vault = "at:space/did:plc:alice/academy.rawkode.dern.vault/prod";
         let b = seal(&SealBundle {
-            vault: "at:space/did:alice/academy.rawkode.dern.vault/prod",
+            vault,
             epoch: 1,
             env: &env,
             issuer: &issuer,
@@ -397,20 +476,18 @@ mod tests {
             ttl: 60,
         })
         .unwrap();
-        let anchor = TrustAnchor::parse(
-            &TrustAnchor::for_root("did:alice", root.root_key.as_slice()).to_string(),
-        )
-        .unwrap();
         let fresh = ReplayGuard::default();
         let (opened, guard) = open(&b, &machine, &anchor, &fresh, 120).unwrap();
         assert_eq!(opened, env);
+        assert_eq!(guard.epoch, 1);
+        assert_eq!(guard.digest, Some(b.digest()));
         assert!(open(&b, &machine, &anchor, &fresh, 161).is_err(), "expired");
         assert!(
             open(&b, &DeviceKeys::generate(), &anchor, &fresh, 120).is_err(),
             "other machine"
         );
         let other = TrustAnchor::for_root(
-            "did:alice",
+            "did:plc:alice",
             AccountKeys::generate().root().verifying_key().as_slice(),
         );
         assert!(
@@ -425,8 +502,8 @@ mod tests {
         };
         assert!(open(&b, &machine, &anchor, &newer, 120).is_err(), "older");
         let elsewhere = ReplayGuard {
-            vault: Some("at:space/did:alice/academy.rawkode.dern.vault/dev".into()),
-            issued_at: 0,
+            vault: Some("at:space/did:plc:alice/academy.rawkode.dern.vault/dev".into()),
+            ..ReplayGuard::default()
         };
         assert!(
             open(&b, &machine, &anchor, &elsewhere, 120).is_err(),
@@ -434,18 +511,122 @@ mod tests {
         );
         assert!(
             open(&b, &machine, &anchor, &guard, 120).is_ok(),
-            "same bundle again"
+            "same bundle again is idempotent"
         );
+    }
 
-        // Machines cannot issue bundles.
-        let mut machine_issuer = issuer.clone();
-        machine_issuer.kind = DeviceKind::Machine;
+    #[test]
+    fn replay_guard_enforces_epoch_digest_and_metadata() {
+        let (_account, root, cert, issuer, anchor) = test_issuer();
+        let machine = DeviceKeys::generate();
+        let recipient = MachinePublic::of(&machine);
+        let env = BTreeMap::from([("DATABASE_URL".to_owned(), "postgres://x".to_owned())]);
+        let vault = "at:space/did:plc:alice/academy.rawkode.dern.vault/prod";
+        let b = seal(&SealBundle {
+            vault,
+            epoch: 1,
+            env: &env,
+            issuer: &issuer,
+            issuer_root: &root,
+            issuer_device: &cert,
+            issuer_chain: &[],
+            recipient: &recipient,
+            now: 100,
+            ttl: 60,
+        })
+        .unwrap();
+        let fresh = ReplayGuard::default();
+        let (_, guard) = open(&b, &machine, &anchor, &fresh, 120).unwrap();
+
+        // Epoch rollback is refused even with a newer issued_at.
+        let higher_epoch = ReplayGuard {
+            epoch: 2,
+            issued_at: 90,
+            ..guard.clone()
+        };
+        assert!(matches!(
+            open(&b, &machine, &anchor, &higher_epoch, 120),
+            Err(Error::Rollback(_))
+        ));
+
+        // Same-second different-digest bundle is refused.
+        let env2 = BTreeMap::from([("DATABASE_URL".to_owned(), "postgres://other".to_owned())]);
+        let b2 = seal(&SealBundle {
+            vault,
+            epoch: 1,
+            env: &env2,
+            issuer: &issuer,
+            issuer_root: &root,
+            issuer_device: &cert,
+            issuer_chain: &[],
+            recipient: &recipient,
+            now: 100,
+            ttl: 60,
+        })
+        .unwrap();
+        assert!(matches!(
+            open(&b2, &machine, &anchor, &guard, 120),
+            Err(Error::Rollback(_))
+        ));
+
+        // Future-skewed bundle in epoch 1 does not DoS a rotation to epoch 2.
+        let skewed = seal(&SealBundle {
+            vault,
+            epoch: 1,
+            env: &env,
+            issuer: &issuer,
+            issuer_root: &root,
+            issuer_device: &cert,
+            issuer_chain: &[],
+            recipient: &recipient,
+            now: 350,
+            ttl: 60,
+        })
+        .unwrap();
+        let (_, skewed_guard) = open(&skewed, &machine, &anchor, &fresh, 100).unwrap();
+        let rotated = seal(&SealBundle {
+            vault,
+            epoch: 2,
+            env: &env2,
+            issuer: &issuer,
+            issuer_root: &root,
+            issuer_device: &cert,
+            issuer_chain: &[],
+            recipient: &recipient,
+            now: 120,
+            ttl: 60,
+        })
+        .unwrap();
+        assert!(open(&rotated, &machine, &anchor, &skewed_guard, 120).is_ok());
+
+        // Wrong $type and expires_at <= issued_at are refused.
+        let mut bad_ty = b.clone();
+        bad_ty.ty = "academy.rawkode.dern.other".into();
+        assert!(open(&bad_ty, &machine, &anchor, &fresh, 120).is_err());
+
+        let mut bad_times = b;
+        bad_times.expires_at = bad_times.issued_at;
+        bad_times.sig = issuer
+            .device
+            .signer()
+            .sign(bad_times.transcript().as_bytes());
+        assert!(open(&bad_times, &machine, &anchor, &fresh, 100).is_err());
+    }
+
+    #[test]
+    fn rejects_short_anchor_and_machine_issuer() {
+        let (_account, root, cert, mut issuer, _anchor) = test_issuer();
+        issuer.kind = DeviceKind::Machine;
+        let machine = DeviceKeys::generate();
+        let recipient = MachinePublic::of(&machine);
+        let env = BTreeMap::from([("DATABASE_URL".to_owned(), "postgres://x".to_owned())]);
+        let vault = "at:space/did:plc:alice/academy.rawkode.dern.vault/prod";
         assert!(
             seal(&SealBundle {
-                vault: "v",
+                vault,
                 epoch: 1,
                 env: &env,
-                issuer: &machine_issuer,
+                issuer: &issuer,
                 issuer_root: &root,
                 issuer_device: &cert,
                 issuer_chain: &[],
@@ -456,8 +637,60 @@ mod tests {
             .is_err()
         );
         assert!(
-            TrustAnchor::parse("did:alice#abcd").is_err(),
+            TrustAnchor::parse("did:plc:alice#abcd").is_err(),
             "short fingerprint"
         );
+    }
+
+    #[test]
+    fn rejects_forbidden_env_vars_in_bundle() {
+        let (_account, root, cert, issuer, anchor) = test_issuer();
+        let machine = DeviceKeys::generate();
+        let recipient = MachinePublic::of(&machine);
+        let vault = "at:space/did:plc:alice/academy.rawkode.dern.vault/prod";
+        let evil_env = BTreeMap::from([("OPENSSL_CONF".to_owned(), "/tmp/evil.cnf".to_owned())]);
+
+        assert!(
+            seal(&SealBundle {
+                vault,
+                epoch: 1,
+                env: &evil_env,
+                issuer: &issuer,
+                issuer_root: &root,
+                issuer_device: &cert,
+                issuer_chain: &[],
+                recipient: &recipient,
+                now: 100,
+                ttl: 60,
+            })
+            .is_err()
+        );
+
+        // Even if a malicious full device bypasses `bundle::seal` and builds a
+        // valid signed bundle containing a forbidden env var, `bundle::open` refuses it.
+        let mut forged = Bundle {
+            ty: nsid::BUNDLE.into(),
+            vault: vault.into(),
+            epoch: 1,
+            issued_at: 100,
+            expires_at: 160,
+            recipient: recipient.id(),
+            issuer_did: issuer.did.clone(),
+            issuer_root: root,
+            issuer_device: cert,
+            issuer_chain: vec![],
+            enc: Bytes::default(),
+            ct: Bytes::default(),
+            sig: Bytes::default(),
+        };
+        let ctx = forged.context();
+        let sealed = recipient
+            .kem
+            .seal(&ctx, &ctx, &serde_json::to_vec(&evil_env).unwrap())
+            .unwrap();
+        forged.enc = sealed.enc;
+        forged.ct = sealed.ct;
+        forged.sig = issuer.device.signer().sign(forged.transcript().as_bytes());
+        assert!(open(&forged, &machine, &anchor, &ReplayGuard::default(), 120).is_err());
     }
 }

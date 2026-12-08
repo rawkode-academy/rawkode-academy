@@ -28,7 +28,8 @@
             "type": "string"
           },
           "epoch": {
-            "type": "integer"
+            "type": "integer",
+            "minimum": 1
           },
           "version": {
             "type": "integer",

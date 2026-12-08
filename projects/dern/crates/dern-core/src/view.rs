@@ -18,10 +18,11 @@
 //!    accepted exactly that version); config items only from owners;
 //! 5. refuses any item older than one this device has already accepted.
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use crate::cert::{VerifiedAccount, VerifiedDevice};
-use crate::item::{self, ItemPlaintext, ItemType};
+use crate::item::{self, CONFIG_ITEM_ID, ItemPlaintext, ItemType};
 use crate::keys::LocalIdentity;
 use crate::membership::{MembershipLog, Role};
 use crate::nsid;
@@ -79,14 +80,62 @@ impl VaultView {
         })
     }
 
+    fn is_owner_authored(&self, item: &ViewItem) -> bool {
+        self.log
+            .role_during(&item.record.author.did, item.record.epoch)
+            == Some(Role::Owner)
+    }
+
+    fn outranks(&self, candidate: &ViewItem, existing: &ViewItem) -> bool {
+        (
+            self.is_owner_authored(candidate),
+            Reverse(candidate.record.item_id.as_str()),
+        ) > (
+            self.is_owner_authored(existing),
+            Reverse(existing.record.item_id.as_str()),
+        )
+    }
+
     /// Live (not deleted) items by name, the config excluded.
+    ///
+    /// On name collisions, owner-authored items beat writer-authored ones,
+    /// breaking ties by lowest `item_id`.
     #[must_use]
     pub fn items(&self) -> BTreeMap<&str, &ViewItem> {
-        self.latest
+        let mut chosen: BTreeMap<&str, &ViewItem> = BTreeMap::new();
+        for item in self
+            .latest
             .values()
             .filter(|i| !i.plaintext.deleted && i.plaintext.kind.as_str() != ItemType::CONFIG)
-            .map(|i| (i.plaintext.name.as_str(), i))
-            .collect()
+        {
+            let name = item.plaintext.name.as_str();
+            if chosen
+                .get(name)
+                .is_none_or(|existing| self.outranks(item, existing))
+            {
+                chosen.insert(name, item);
+            }
+        }
+        chosen
+    }
+
+    /// Finds the active vault config item, preferring the canonical
+    /// [`CONFIG_ITEM_ID`] and then owner-authored / lowest `item_id`.
+    #[must_use]
+    pub fn config_item(&self) -> Option<&ViewItem> {
+        self.latest
+            .values()
+            .filter(|i| {
+                !i.plaintext.deleted
+                    && i.plaintext.kind.as_str() == ItemType::CONFIG
+                    && self.is_owner_authored(i)
+            })
+            .max_by_key(|i| {
+                (
+                    i.record.item_id == CONFIG_ITEM_ID,
+                    Reverse(i.record.item_id.as_str()),
+                )
+            })
     }
 
     /// Finds a live item by name.
@@ -271,12 +320,13 @@ fn open_envelopes(
             None
         };
         match opened {
-            // A revoked device's key could be anyone's now, so its envelope
-            // counts only if the key opens what the log encrypted under it.
-            Some(Ok(k)) if !active && !log.encrypted_under(env.epoch, &k) => {
+            // Verify the unwrapped key matches the membership log's encrypted
+            // vault name for ALL envelopes, not only revoked ones, so a rogue
+            // member cannot plant a bogus key first.
+            Some(Ok(k)) if !log.encrypted_under(env.epoch, &k) => {
                 warnings.push(format!(
-                    "envelope for epoch {} from a revoked device does not match the log",
-                    env.epoch
+                    "envelope for epoch {} from {} does not match the log",
+                    env.epoch, env.author.did
                 ));
             }
             Some(Ok(k)) => {
@@ -354,6 +404,13 @@ fn resolve_item(
     sorted.sort_by_key(|a| (a.rec.version, a.digest));
     for a in sorted {
         let owner = log.role_during(&a.rec.author.did, a.rec.epoch) == Some(Role::Owner);
+        if a.rec.item_id == CONFIG_ITEM_ID && !owner {
+            warnings.push(format!(
+                "config from non-owner {} ignored",
+                a.rec.author.did
+            ));
+            continue;
+        }
         let seen = mark.is_some_and(|m| m.version == a.rec.version && m.digest == a.digest);
         let ok = seen
             || match (a.rec.version, &a.rec.prev) {
@@ -382,19 +439,38 @@ fn resolve_item(
             a.active || mark.is_some_and(|m| m.version == a.rec.version && m.digest == a.digest)
         })
         .collect();
-    live.sort_by_key(|a| std::cmp::Reverse((a.rec.version, a.digest)));
+    live.sort_by_key(|a| Reverse((a.rec.version, a.digest)));
     for a in live {
         let Some(key) = keys.get(&a.rec.epoch) else {
             continue;
         };
+        let is_owner = log.role_during(&a.rec.author.did, a.rec.epoch) == Some(Role::Owner);
         match item::open(a.rec, key) {
             Ok(plaintext) => {
-                if plaintext.kind.as_str() == ItemType::CONFIG
-                    && log.role_during(&a.rec.author.did, a.rec.epoch) != Some(Role::Owner)
-                {
+                if plaintext.kind.as_str() == ItemType::CONFIG && !is_owner {
                     warnings.push(format!(
                         "config from non-owner {} ignored",
                         a.rec.author.did
+                    ));
+                    continue;
+                }
+                if a.rec.item_id == CONFIG_ITEM_ID
+                    && !plaintext.deleted
+                    && plaintext.kind.as_str() != ItemType::CONFIG
+                {
+                    warnings.push(format!(
+                        "reserved config id {} has unexpected type {}",
+                        a.rec.item_id, plaintext.kind
+                    ));
+                    continue;
+                }
+                if plaintext.name.starts_with('.')
+                    && plaintext.kind.as_str() != ItemType::CONFIG
+                    && !is_owner
+                {
+                    warnings.push(format!(
+                        "item {} from non-owner {} uses reserved '.' name",
+                        a.rec.item_id, a.rec.author.did
                     ));
                     continue;
                 }
@@ -413,6 +489,34 @@ fn resolve_item(
         }
     }
     None
+}
+
+fn check_collisions(latest: &BTreeMap<String, ViewItem>, warnings: &mut Vec<String>) {
+    let mut name_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut config_count = 0usize;
+    for item in latest.values() {
+        if item.plaintext.deleted {
+            continue;
+        }
+        if item.plaintext.kind.as_str() == ItemType::CONFIG {
+            config_count += 1;
+        } else {
+            *name_counts.entry(item.plaintext.name.as_str()).or_default() += 1;
+        }
+    }
+    for (name, count) in name_counts {
+        if count > 1 {
+            warnings.push(format!(
+                "multiple live items ({count}) share the name {name:?}; \
+                 preferring owner-authored then lowest item id"
+            ));
+        }
+    }
+    if config_count > 1 {
+        warnings.push(format!(
+            "multiple live config items ({config_count}) exist; preferring canonical config item"
+        ));
+    }
 }
 
 /// Builds a verified view of a vault. See the module docs for the rules.
@@ -458,6 +562,7 @@ pub fn build(snapshot: &VaultSnapshot, ctx: &ViewContext<'_>) -> Result<VaultVie
             latest.insert((*id).to_owned(), item);
         }
     }
+    check_collisions(&latest, &mut warnings);
 
     for (id, mark) in ctx.item_high_water {
         // A missing item is withheld or not yet re-encrypted. Hiding is
@@ -469,17 +574,18 @@ pub fn build(snapshot: &VaultSnapshot, ctx: &ViewContext<'_>) -> Result<VaultVie
         };
         let (version, epoch, digest) = (cur.record.version, cur.record.epoch, cur.record.digest());
         let older = version < mark.version;
+        let epoch_rollback = epoch < mark.epoch;
         // At the same version, a different record is acceptable only if it
         // is a re-encryption into a newer epoch, or the deterministic winner
         // of a concurrent write (the higher digest).
         let replaced = version == mark.version
             && digest != mark.digest
-            && epoch <= mark.epoch
+            && epoch == mark.epoch
             && digest < mark.digest;
-        if older || replaced {
+        if older || epoch_rollback || replaced {
             return Err(Error::Rollback(format!(
-                "item {id} went back from v{} to v{version}",
-                mark.version
+                "item {id} went back from v{} (epoch {}) to v{version} (epoch {epoch})",
+                mark.version, mark.epoch
             )));
         }
     }

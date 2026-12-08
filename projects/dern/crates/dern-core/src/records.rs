@@ -138,13 +138,14 @@ impl RevocationRecord {
 
 /// A vault member and their role.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Member {
     /// Member account.
     pub did: String,
     /// What the member may do.
     pub role: Role,
     /// Unix seconds after which owners remove the member and rotate the key.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "expires_at")]
     pub expires_at: Option<u64>,
 }
 
@@ -168,6 +169,7 @@ pub struct MetaRecord {
     /// Vault name ciphertext.
     pub name_ct: Bytes,
     /// Digest of the previous entry, absent for `seq = 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prev: Option<Bytes>,
     /// Signing device.
     pub author: AuthorRef,
@@ -240,6 +242,7 @@ pub struct EnvelopeRecord {
     /// Recipient account.
     pub recipient_did: String,
     /// Recipient device, or absent for the recipient's account key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipient_device: Option<DeviceId>,
     /// X-Wing ciphertext.
     pub enc: Bytes,
@@ -316,6 +319,7 @@ pub struct ItemRecord {
     /// Version, from 1.
     pub version: u64,
     /// Digest of the previous version, absent for version 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prev: Option<Bytes>,
     /// XChaCha20-Poly1305 nonce.
     pub nonce: Bytes,

@@ -85,12 +85,22 @@ proptest! {
     fn vault_refs_parse_or_fail_cleanly(s in ".*") {
         if let Ok(v) = VaultRef::parse(&s) {
             prop_assert_eq!(VaultRef::parse(v.as_str()).unwrap(), v.clone());
-            prop_assert!(v.authority().starts_with("did:"));
+            prop_assert!(
+                v.authority().starts_with("did:plc:") || v.authority().starts_with("did:web:")
+            );
+            prop_assert!(!v.skey().contains(".."));
         }
     }
 
     #[test]
-    fn valid_vault_refs_round_trip(did in "did:(plc|web):[a-z0-9]{4,24}", skey in "[a-z0-9]{1,16}") {
+    fn valid_vault_refs_round_trip(
+        did in prop_oneof![
+            "did:plc:[a-z0-9]{4,24}",
+            "did:web:[a-z0-9]{1,12}\\.[a-z]{2,6}",
+            "did:web:[a-z0-9]{1,12}\\.[a-z]{2,6}%3A8443",
+        ],
+        skey in "[a-z0-9][a-z0-9_-]{0,15}",
+    ) {
         let s = format!("at:space/{did}/academy.rawkode.dern.vault/{skey}");
         let v = VaultRef::parse(&s).unwrap();
         prop_assert_eq!(v.as_str(), s.as_str());
@@ -126,16 +136,49 @@ proptest! {
 
     /// No module path can escape the evaluation sandbox.
     #[test]
-    fn module_paths_stay_inside_the_sandbox(s in "[a-zA-Z0-9_./\\\\:-]{0,40}") {
+    fn module_paths_stay_inside_the_sandbox(
+        s in prop_oneof![
+            "[a-zA-Z0-9_./\\\\:-]{0,40}",
+            "cue\\.mod/[a-zA-Z0-9_./-]{0,20}",
+        ]
+    ) {
+        prop_assert!(schema::validate_module_path("cue.mod/module.cue").is_ok());
+        prop_assert!(schema::validate_module_path("cue.mod/sum.cue").is_ok());
         if schema::validate_module_path(&s).is_ok() {
             prop_assert!(!s.starts_with('/') && !s.starts_with('\\'));
             prop_assert!(!s.contains('\\') && !s.contains(':'));
             for part in s.split('/') {
                 prop_assert!(!part.is_empty());
                 prop_assert!(!part.starts_with('.'), "{}", s);
+                prop_assert!(!part.ends_with('.') && !part.ends_with(' '), "{}", s);
+            }
+            if s.split('/').next().is_some_and(|p| p.eq_ignore_ascii_case("cue.mod")) {
+                prop_assert!(
+                    matches!(s.as_str(), "cue.mod/module.cue" | "cue.mod/sum.cue"),
+                    "unexpected cue.mod path: {s}"
+                );
             }
             prop_assert!(std::path::Path::new(&s).extension().is_some_and(|e| e == "cue"));
         }
+    }
+
+    #[test]
+    fn env_policy_is_case_insensitive_and_blocks_nul(
+        name in prop_oneof![
+            "[oO][pP][eE][nN][sS][sS][lL]_[a-zA-Z0-9_]{1,8}",
+            "[lL][dD]_[a-zA-Z0-9_]{1,8}",
+            "[dD][eE][rR][nN]_[a-zA-Z0-9_]{1,8}",
+            "[pP][aA][tT][hH]",
+            "[a-zA-Z0-9_=-]{0,16}",
+        ],
+        val in "[a-zA-Z0-9_]*\\x00[a-zA-Z0-9_]*",
+    ) {
+        let lower = name.to_ascii_lowercase();
+        prop_assert_eq!(
+            dern_core::env_policy::is_forbidden(&name),
+            dern_core::env_policy::is_forbidden(&lower)
+        );
+        prop_assert!(dern_core::env_policy::validate_value("API_KEY", &val).is_err());
     }
 
     #[test]
@@ -153,7 +196,8 @@ proptest! {
     ) {
         let key = SymmetricKey::generate();
         let (nonce, ct) = key.seal(&aad, &pt);
-        prop_assert_eq!(key.open("t", &nonce, &aad, ct.as_slice()).unwrap(), pt);
+        let opened = key.open("t", &nonce, &aad, ct.as_slice()).unwrap();
+        prop_assert_eq!(opened.as_slice(), pt.as_slice());
         let mut bad = ct.as_slice().to_vec();
         let i = flip.index(bad.len());
         bad[i] ^= 1;
@@ -205,7 +249,8 @@ proptest! {
     fn kem_round_trip(pt in prop::collection::vec(any::<u8>(), 0..256), info in "[a-z/]{0,16}") {
         let k = KemKey::generate();
         let sealed = k.public_key().seal(info.as_bytes(), b"aad", &pt).unwrap();
-        prop_assert_eq!(k.open("t", info.as_bytes(), b"aad", &sealed).unwrap(), pt);
+        let opened = k.open("t", info.as_bytes(), b"aad", &sealed).unwrap();
+        prop_assert_eq!(opened.as_slice(), pt.as_slice());
         prop_assert!(k.open("t", b"other", b"aad", &sealed).is_err());
         prop_assert!(KemKey::generate().open("t", info.as_bytes(), b"aad", &sealed).is_err());
     }
@@ -323,14 +368,10 @@ fn account(did: &str, seed: u8) -> (DeviceKeys, VerifiedAccount) {
     let device = DeviceKeys::import(&[seed; 64]).unwrap();
     let records = AccountRecords {
         root: Some(cert::sign_root(did, &acct, 1)),
-        devices: vec![cert::certify_device(
-            did,
-            acct.root(),
-            &device.public(),
-            "d",
-            DeviceKind::Full,
-            1,
-        )],
+        devices: vec![
+            cert::certify_device(did, acct.root(), &device.public(), "d", DeviceKind::Full, 1)
+                .unwrap(),
+        ],
         revocations: vec![],
     };
     let verified = VerifiedAccount::verify(did, &records, None, &BTreeSet::new()).unwrap();
@@ -449,8 +490,8 @@ proptest! {
             .collect();
         let mut devices: Vec<_> = (0..n)
             .map(|i| match parent[i] {
-                None => cert::certify_device(did, acct.root(), &keys[i].public(), "d", kind(i), 1),
-                Some(p) => cert::vouch_for_device(did, &keys[p], &keys[i].public(), "d", kind(i), 1),
+                None => cert::certify_device(did, acct.root(), &keys[i].public(), "d", kind(i), 1).unwrap(),
+                Some(p) => cert::vouch_for_device(did, &keys[p], &keys[i].public(), "d", kind(i), 1).unwrap(),
             })
             .collect();
         devices.rotate_left(shuffle.index(n));
@@ -483,5 +524,33 @@ proptest! {
                 });
             }
         }
+    }
+}
+
+proptest! {
+    #![proptest_config(config(64))]
+
+    /// Pairing messages bind sender role and sequence number in AEAD AAD.
+    #[test]
+    fn pairing_messages_bind_role_and_seq(
+        reason in ".*",
+        seq in 0u32..100,
+        other_seq in 0u32..100,
+        joiner_sender in any::<bool>(),
+    ) {
+        use dern_core::pairing::{PairingPayload, PairingRole, PairingSecret};
+
+        let secret = PairingSecret::generate();
+        let role = if joiner_sender { PairingRole::Joiner } else { PairingRole::Sponsor };
+        let other_role = if joiner_sender { PairingRole::Sponsor } else { PairingRole::Joiner };
+        let msg = secret.seal_message(role, seq, &PairingPayload::Reject { reason: reason.clone() });
+        let opened = secret.open_message(role, seq, &msg).unwrap();
+        let is_expected = matches!(opened, PairingPayload::Reject { reason: r } if r == reason);
+        prop_assert!(is_expected);
+        prop_assert!(secret.open_message(other_role, seq, &msg).is_err());
+        if other_seq != seq {
+            prop_assert!(secret.open_message(role, other_seq, &msg).is_err());
+        }
+        prop_assert!(PairingSecret::generate().open_message(role, seq, &msg).is_err());
     }
 }

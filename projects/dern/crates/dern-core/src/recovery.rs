@@ -46,12 +46,12 @@ impl RecoveryKit {
         if cleaned.len() != 64 || !cleaned.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(Error::malformed("recovery kit", "expected 64 hex digits"));
         }
-        let mut key = [0u8; 32];
+        let mut key = Zeroizing::new([0u8; 32]);
         for (i, byte) in key.iter_mut().enumerate() {
             *byte = u8::from_str_radix(&cleaned[i * 2..i * 2 + 2], 16)
                 .map_err(|e| Error::malformed("recovery kit", e))?;
         }
-        Ok(Self(SymmetricKey::from_bytes(key)))
+        Ok(Self(SymmetricKey::from_bytes(*key)))
     }
 
     /// Derives the account keys for this kit.

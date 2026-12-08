@@ -276,7 +276,9 @@ impl MembershipLog {
             &aad,
             head.name_ct.as_slice(),
         )?;
-        String::from_utf8(raw).map_err(|e| Error::malformed("vault name", e))
+        std::str::from_utf8(&raw)
+            .map(str::to_owned)
+            .map_err(|e| Error::malformed("vault name", e))
     }
 }
 
@@ -522,14 +524,10 @@ mod tests {
         let device = DeviceKeys::generate();
         let records = AccountRecords {
             root: Some(sign_root(did, &keys, 0)),
-            devices: vec![certify_device(
-                did,
-                keys.root(),
-                &device.public(),
-                "d",
-                DeviceKind::Full,
-                0,
-            )],
+            devices: vec![
+                certify_device(did, keys.root(), &device.public(), "d", DeviceKind::Full, 0)
+                    .unwrap(),
+            ],
             revocations: vec![],
         };
         Party {
@@ -555,9 +553,9 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)] // one scenario, read top to bottom
     fn enforces_owner_signatures_chain_and_rotation_on_removal() {
-        let alice = party("did:alice");
-        let bob = party("did:bob");
-        let vault = VaultRef::parse("at:space/did:alice/academy.rawkode.dern.vault/v").unwrap();
+        let alice = party("did:plc:alice");
+        let bob = party("did:plc:bob");
+        let vault = VaultRef::parse("at:space/did:plc:alice/academy.rawkode.dern.vault/v").unwrap();
         let accounts = BTreeMap::from([
             (alice.did.clone(), alice.account.clone()),
             (bob.did.clone(), bob.account.clone()),
@@ -595,11 +593,11 @@ mod tests {
             },
             alice.device.signer(),
         );
-        let tag = |e: &MetaRecord| ("did:alice".to_owned(), e.clone());
+        let tag = |e: &MetaRecord| ("did:plc:alice".to_owned(), e.clone());
         let mut w = Vec::new();
         let log = MembershipLog::verify(&vault, vec![tag(&e1), tag(&e0)], &accounts, None, &mut w)
             .unwrap();
-        assert_eq!(log.members().get("did:bob"), Some(&Role::Writer));
+        assert_eq!(log.members().get("did:plc:bob"), Some(&Role::Writer));
         assert_eq!(log.name(&key).unwrap(), "team");
 
         // Removing bob without rotating the epoch is dropped.
@@ -654,7 +652,7 @@ mod tests {
             matches!(
                 MembershipLog::verify(
                     &vault,
-                    vec![tag(&e0), tag(&e1), ("did:bob".to_owned(), coup)],
+                    vec![tag(&e0), tag(&e1), ("did:plc:bob".to_owned(), coup)],
                     &accounts,
                     None,
                     &mut w
@@ -669,8 +667,8 @@ mod tests {
 
     #[test]
     fn drops_entries_with_duplicate_or_unsorted_members() {
-        let alice = party("did:alice");
-        let vault = VaultRef::parse("at:space/did:alice/academy.rawkode.dern.vault/v").unwrap();
+        let alice = party("did:plc:alice");
+        let vault = VaultRef::parse("at:space/did:plc:alice/academy.rawkode.dern.vault/v").unwrap();
         let accounts = BTreeMap::from([(alice.did.clone(), alice.account.clone())]);
         let key = VaultKey::generate();
         let a = author(&alice);
@@ -696,13 +694,13 @@ mod tests {
             Some(&e0),
             BTreeMap::from([
                 (alice.did.clone(), Role::Owner),
-                ("did:bob".to_owned(), Role::Writer),
+                ("did:plc:bob".to_owned(), Role::Writer),
             ]),
         );
         // Bob listed twice: lookups would see Writer and listings Reader.
         let mut twice = honest.clone();
         twice.members.push(Member {
-            did: "did:bob".into(),
+            did: "did:plc:bob".into(),
             role: Role::Reader,
             expires_at: None,
         });
@@ -711,7 +709,7 @@ mod tests {
         unsorted.members.reverse();
         unsorted.sig = alice.device.signer().sign(unsorted.transcript().as_bytes());
 
-        let tag = |e: &MetaRecord| ("did:alice".to_owned(), e.clone());
+        let tag = |e: &MetaRecord| ("did:plc:alice".to_owned(), e.clone());
         for bad in [twice, unsorted] {
             let mut w = Vec::new();
             let log =

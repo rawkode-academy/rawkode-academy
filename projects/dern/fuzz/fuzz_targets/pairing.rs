@@ -36,6 +36,7 @@ fuzz_target!(|data: &[u8]| {
     });
     let mut joiner = Joiner::new(JoinerContext {
         secret,
+        expected_did: "did:plc:alice".into(),
         keys: device.clone(),
         name: "phone".into(),
         kind: DeviceKind::Full,
@@ -52,49 +53,100 @@ fuzz_target!(|data: &[u8]| {
         })
         .collect();
 
-    let mut approved = false;
+    let mut sponsor_approved = false;
+    let mut joiner_approved = false;
     for chunk in data.split(|b| *b == 0xff) {
         let Some((&op, body)) = chunk.split_first() else {
             continue;
         };
         let fuzzed = serde_json::from_slice::<PairingMessage>(body).ok();
-        let (to_sponsor, event) = match op % 5 {
-            0 => (true, Some(SponsorEvent::Approved)),
-            1 => (true, Some(SponsorEvent::Rejected)),
-            2 => (
-                true,
-                queue.pop().or(fuzzed.clone()).map(SponsorEvent::Received),
-            ),
-            3 => (true, fuzzed.map(SponsorEvent::Received)),
-            _ => (false, None),
-        };
-        if to_sponsor {
-            let Some(event) = event else { continue };
-            approved |= matches!(event, SponsorEvent::Approved);
-            match sponsor.clone().handle(event) {
-                Ok((s, fx)) => {
+        match op % 6 {
+            0 => {
+                if let Ok((s, fx)) = sponsor.clone().handle(SponsorEvent::Approved) {
+                    sponsor_approved = true;
                     sponsor = s;
                     for e in fx {
                         match e {
                             SponsorEffect::PublishDevice(_) => {
-                                assert!(approved, "certified without approval");
+                                assert!(sponsor_approved, "certified without approval");
                             }
                             SponsorEffect::Send(m) => queue.push(m),
                             _ => {}
                         }
                     }
                 }
-                Err(_) => {}
             }
-        } else if let Some(m) = serde_json::from_slice::<PairingMessage>(body)
-            .ok()
-            .or(queue.pop())
-        {
-            if let Ok((j, fx)) = joiner.clone().handle(JoinerEvent::Received(m)) {
-                joiner = j;
-                for e in fx {
-                    if let JoinerEffect::Send(m) = e {
-                        queue.push(m);
+            1 => {
+                if let Ok((s, fx)) = sponsor.clone().handle(SponsorEvent::Rejected) {
+                    sponsor = s;
+                    for e in fx {
+                        match e {
+                            SponsorEffect::PublishDevice(_) => {
+                                panic!("certified on reject");
+                            }
+                            SponsorEffect::Send(m) => queue.push(m),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            2 | 3 => {
+                let msg = if op % 6 == 2 {
+                    queue.pop().or(fuzzed)
+                } else {
+                    fuzzed
+                };
+                if let Some(m) = msg
+                    && let Ok((s, fx)) = sponsor.clone().handle(SponsorEvent::Received(m))
+                {
+                    sponsor = s;
+                    for e in fx {
+                        match e {
+                            SponsorEffect::PublishDevice(_) => {
+                                assert!(sponsor_approved, "certified without approval");
+                            }
+                            SponsorEffect::Send(m) => queue.push(m),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            4 => {
+                let approve = body.first().is_some_and(|b| b & 1 == 0);
+                let ev = if approve {
+                    JoinerEvent::Approved
+                } else {
+                    JoinerEvent::Rejected
+                };
+                if let Ok((j, fx)) = joiner.clone().handle(ev) {
+                    joiner_approved |= approve;
+                    joiner = j;
+                    for e in fx {
+                        match e {
+                            JoinerEffect::Send(m) => queue.push(m),
+                            JoinerEffect::StoreIdentity(id, _) => {
+                                assert!(joiner_approved, "stored identity without approval");
+                                assert_eq!(id.did, "did:plc:alice");
+                            }
+                            JoinerEffect::AskApproval(_) => {}
+                        }
+                    }
+                }
+            }
+            _ => {
+                if let Some(m) = fuzzed.or_else(|| queue.pop())
+                    && let Ok((j, fx)) = joiner.clone().handle(JoinerEvent::Received(m))
+                {
+                    joiner = j;
+                    for e in fx {
+                        match e {
+                            JoinerEffect::Send(m) => queue.push(m),
+                            JoinerEffect::StoreIdentity(id, _) => {
+                                assert!(joiner_approved, "stored identity without approval");
+                                assert_eq!(id.did, "did:plc:alice");
+                            }
+                            JoinerEffect::AskApproval(_) => {}
+                        }
                     }
                 }
             }

@@ -65,10 +65,10 @@ impl SymmetricKey {
     #[must_use]
     pub fn derive(&self, context: &[u8]) -> Self {
         let hk = Hkdf::<Sha256>::new(None, &self.0);
-        let mut out = [0u8; 32];
-        hk.expand(context, &mut out)
+        let mut out = Zeroizing::new([0u8; 32]);
+        hk.expand(context, out.as_mut())
             .expect("32 bytes is a valid HKDF length");
-        Self(out)
+        Self(*out)
     }
 
     /// Encrypts with XChaCha20-Poly1305 under a random nonce. Returns
@@ -95,10 +95,11 @@ impl SymmetricKey {
         nonce: &Bytes,
         aad: &[u8],
         ct: &[u8],
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Zeroizing<Vec<u8>>> {
         let nonce: [u8; 24] = nonce.to_array("nonce")?;
         XChaCha20Poly1305::new((&self.0).into())
             .decrypt(XNonce::from_slice(&nonce), Payload { msg: ct, aad })
+            .map(Zeroizing::new)
             .map_err(|_| Error::Decrypt(what))
     }
 }
@@ -192,8 +193,8 @@ impl MlDsaKey {
 
     /// Exports the 32-byte seed. Handle with care.
     #[must_use]
-    pub fn to_seed(&self) -> [u8; 32] {
-        *self.seed
+    pub fn to_seed(&self) -> Zeroizing<[u8; 32]> {
+        self.seed.clone()
     }
 }
 
@@ -272,6 +273,7 @@ impl KemPublicKey {
         let ek = x_wing::EncapsulationKey::try_from(self.0.as_slice())
             .map_err(|_| Error::malformed("X-Wing public key", "invalid"))?;
         let (enc, shared) = ek.encapsulate();
+        let shared = Zeroizing::new(shared);
         Ok(seal_to(
             enc.as_slice(),
             shared.as_slice(),
@@ -316,8 +318,13 @@ pub trait Opener: Send + Sync {
     /// The public half of the key.
     fn public_key(&self) -> KemPublicKey;
     /// Opens a [`Sealed`] box, naming `what` in errors.
-    fn open(&self, what: &'static str, info: &[u8], aad: &[u8], sealed: &Sealed)
-    -> Result<Vec<u8>>;
+    fn open(
+        &self,
+        what: &'static str,
+        info: &[u8],
+        aad: &[u8],
+        sealed: &Sealed,
+    ) -> Result<Zeroizing<Vec<u8>>>;
 }
 
 /// An in-memory X-Wing key pair, stored as its 32-byte seed.
@@ -343,8 +350,8 @@ impl KemKey {
 
     /// Exports the 32-byte seed. Handle with care.
     #[must_use]
-    pub fn to_secret(&self) -> [u8; 32] {
-        *self.seed
+    pub fn to_secret(&self) -> Zeroizing<[u8; 32]> {
+        self.seed.clone()
     }
 
     fn decapsulation_key(&self) -> x_wing::DecapsulationKey {
@@ -368,11 +375,12 @@ impl Opener for KemKey {
         info: &[u8],
         aad: &[u8],
         sealed: &Sealed,
-    ) -> Result<Vec<u8>> {
-        let shared = self
-            .decapsulation_key()
-            .decapsulate_slice(sealed.enc.as_slice())
-            .map_err(|_| Error::Decrypt(what))?;
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let shared = Zeroizing::new(
+            self.decapsulation_key()
+                .decapsulate_slice(sealed.enc.as_slice())
+                .map_err(|_| Error::Decrypt(what))?,
+        );
         let key = dem_key(shared.as_slice(), sealed.enc.as_slice(), info);
         ChaCha20Poly1305::new(key.as_ref().into())
             .decrypt(
@@ -382,6 +390,7 @@ impl Opener for KemKey {
                     aad,
                 },
             )
+            .map(Zeroizing::new)
             .map_err(|_| Error::Decrypt(what))
     }
 }
@@ -400,7 +409,10 @@ mod tests {
     fn kem_dem_round_trip_and_context_binding() {
         let key = KemKey::generate();
         let sealed = key.public_key().seal(b"info", b"aad", b"secret").unwrap();
-        assert_eq!(key.open("t", b"info", b"aad", &sealed).unwrap(), b"secret");
+        assert_eq!(
+            key.open("t", b"info", b"aad", &sealed).unwrap().as_slice(),
+            b"secret"
+        );
         assert!(key.open("t", b"other", b"aad", &sealed).is_err());
         assert!(key.open("t", b"info", b"other", &sealed).is_err());
         assert!(
@@ -414,7 +426,7 @@ mod tests {
     fn kem_key_restores_from_seed() {
         let key = KemKey::generate();
         assert_eq!(
-            KemKey::from_secret(key.to_secret()).public_key(),
+            KemKey::from_secret(*key.to_secret()).public_key(),
             key.public_key()
         );
     }
@@ -424,7 +436,9 @@ mod tests {
         let key = SymmetricKey::generate();
         let (nonce, mut ct) = key.seal(b"aad", b"hello");
         assert_eq!(
-            key.open("t", &nonce, b"aad", ct.as_slice()).unwrap(),
+            key.open("t", &nonce, b"aad", ct.as_slice())
+                .unwrap()
+                .as_slice(),
             b"hello"
         );
         ct.0[0] ^= 1;
@@ -467,7 +481,8 @@ mod tests {
         );
         assert_eq!(
             key.open("kat", b"dern/kat/info", b"dern/kat/aad", &sealed)
-                .unwrap(),
+                .unwrap()
+                .as_slice(),
             b"dern known-answer plaintext"
         );
     }

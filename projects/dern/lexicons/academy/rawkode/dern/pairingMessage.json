@@ -1,7 +1,7 @@
 {
   "lexicon": 1,
   "id": "academy.rawkode.dern.pairingMessage",
-  "description": "Dern. Byte fields are unpadded base64url strings; MACs cover a length-prefixed transcript, never the JSON.",
+  "description": "Dern. Byte fields are unpadded base64url strings; pairing messages are AEAD-encrypted and authenticated with a key derived from the pairing secret.",
   "defs": {
     "main": {
       "type": "record",
@@ -20,9 +20,24 @@
             "minimum": 0
           },
           "message": {
-            "type": "unknown",
-            "description": "A pairing message (hello, challenge, welcome, ack or reject), tagged by its `type` field and authenticated with an HMAC keyed by the pairing secret."
+            "type": "ref",
+            "ref": "#encryptedMessage",
+            "description": "Encrypted pairing payload (hello, challenge, welcome, ack or reject), authenticated with XChaCha20-Poly1305 and AAD binding session id, sender role and sequence."
           }
+        }
+      }
+    },
+    "encryptedMessage": {
+      "type": "object",
+      "required": ["nonce", "ct"],
+      "properties": {
+        "nonce": {
+          "type": "string",
+          "description": "XChaCha20-Poly1305 nonce. Unpadded base64url."
+        },
+        "ct": {
+          "type": "string",
+          "description": "AEAD ciphertext of the pairing payload. Unpadded base64url."
         }
       }
     }

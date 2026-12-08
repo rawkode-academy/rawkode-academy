@@ -221,17 +221,17 @@ mod tests {
 
     #[test]
     fn steps_through_rotation_in_order() {
-        let vault = VaultRef::parse("at:space/did:a/academy.rawkode.dern.vault/v").unwrap();
+        let vault = VaultRef::parse("at:space/did:plc:a/academy.rawkode.dern.vault/v").unwrap();
         let members = BTreeMap::from([
-            ("did:a".to_owned(), Role::Owner),
-            ("did:b".to_owned(), Role::Writer),
+            ("did:plc:a".to_owned(), Role::Owner),
+            ("did:plc:b".to_owned(), Role::Writer),
         ]);
         let rot = Rotation::plan(
             vault,
             1,
             members,
             BTreeMap::new(),
-            vec!["did:b".into()],
+            vec!["did:plc:b".into()],
             false,
         );
         let (rot, effects) = fsm::run(
@@ -251,7 +251,7 @@ mod tests {
             .map(|e| match e {
                 RotationEffect::RevokeSpaceAccess { .. } => "revoke",
                 RotationEffect::WrapKeys { members, .. } => {
-                    assert_eq!(members, &["did:a".to_owned()]);
+                    assert_eq!(members, &["did:plc:a".to_owned()]);
                     "wrap"
                 }
                 RotationEffect::Reencrypt { flag_items, .. } => {

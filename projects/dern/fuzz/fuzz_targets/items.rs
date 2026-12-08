@@ -33,10 +33,10 @@ fuzz_target!(|data: &[u8]| {
         "accepted type {kind:?}"
     );
     let items = BTreeMap::from([(
-        plaintext.name,
+        plaintext.name.clone(),
         ItemData {
-            kind: plaintext.kind,
-            fields: plaintext.fields,
+            kind: plaintext.kind.clone(),
+            fields: plaintext.fields.clone(),
         },
     )]);
     if let Ok(out) = CueEvaluator.evaluate(module(), &items) {
