@@ -2,11 +2,12 @@
 import { env } from "cloudflare:workers";
 import { academyLayout } from "@rawkodeacademy/design-system";
 import Base from "../../layouts/Base.astro";
+import CompareCuts from "../../components/CompareCuts.vue";
 import ApprovalPanel from "../../components/ApprovalPanel.vue";
 import DeliverCut from "../../components/DeliverCut.vue";
 import PublishPanel from "../../components/PublishPanel.vue";
 import ReviewPlayer from "../../components/ReviewPlayer.vue";
-import { cutLabel, selectCut } from "../../lib/cuts.ts";
+import { changesIn, cutLabel, selectCut } from "../../lib/cuts.ts";
 import { DraftsNotConfigured, playUrl } from "../../lib/drafts.ts";
 import { gql } from "../../lib/gateway.ts";
 import { REVIEW, type ReviewData } from "../../lib/queries.ts";
@@ -22,6 +23,7 @@ if (!review || !sees(scope, review.collaborator.organizationId)) return new Resp
 const frozen = scope.readOnly;
 const cut = selectCut(review.versions, Astro.url.searchParams.get("cut"));
 const current = review.versions.find((v) => v.current);
+const changes = cut ? changesIn(review.versions, cut.version) : undefined;
 
 // A stored cut plays from a URL signed for minutes; a legacy cut from its URL.
 let source: { url: string; expiresAt: string | null } | null = null;
@@ -68,6 +70,18 @@ if (cut?.storageKey) {
 					canApprove={review.canApprove && !frozen}
 					partnerName={review.collaborator.name}
 					readOnly={frozen}
+				/>
+			)}
+			{changes && (
+				<CompareCuts
+					client:load
+					reviewId={review.id}
+					before={changes.before.version}
+					after={changes.after.version}
+					fixed={changes.fixed}
+					stillOpen={changes.stillOpen}
+					durationDeltaMs={changes.durationDeltaMs}
+					comparable={changes.comparable}
 				/>
 			)}
 			{cut && (
