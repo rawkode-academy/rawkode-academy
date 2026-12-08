@@ -28,6 +28,9 @@ fails membershiplog.qnt membershipLogAsBefore noForkAccepted 8
 fails membershiplog.qnt membershipLogAsBefore freshDeviceSeesHead 8
 holds pairing.qnt pairing safety 12
 fails pairing.qnt pairingCompletes notEnrolled 12
+holds certs.qnt certs safety 10
+fails certs.qnt certsWithoutCascade theftContained 10
+fails certs.qnt certs noDeepChain 10
 holds rollback.qnt rollback safety 20
 fails rollback.qnt rollback witnessNoProgress 20
 echo "all specs ok"

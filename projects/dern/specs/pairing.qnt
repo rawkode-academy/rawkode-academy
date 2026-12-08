@@ -3,7 +3,8 @@
  * Dern device pairing (`dern_core::pairing`) against a network attacker.
  *
  * The joiner shows a ticket (address + pairing secret). The sponsor, an
- * enrolled device whose user entered the recovery kit, certifies the
+ * enrolled full device (vouching with its own key, or with the recovery kit
+ * entered), certifies the
  * joiner's keys once its user has compared the 8-digit code on both
  * screens. The attacker controls the network: it can drop, replay and
  * reorder anything, and if the ticket leaked (a photographed QR code) it can
