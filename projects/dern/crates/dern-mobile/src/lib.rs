@@ -33,8 +33,8 @@ use dern_core::view::VaultView;
 use dern_cue::CueEvaluator;
 use dern_pairing::{JoinerHooks, MailboxChannel, PairingTicket, drive_joiner};
 use dern_store::{
-    AnyProtector, DeviceKeyProtector, Keyring, KeyringContents, OAuthSession, PassphraseProtector,
-    SessionConfig, TursoTrustStore, sealed_scheme,
+    AccountProfile, AnyProtector, DeviceKeyProtector, Keyring, KeyringContents, OAuthSession,
+    PassphraseProtector, SessionConfig, TursoTrustStore, sealed_scheme,
 };
 use futures_util::future::join_all;
 use tokio::sync::Mutex;
@@ -42,9 +42,15 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod autofill;
 mod items;
+mod passkeys;
 mod sponsor;
 mod totp;
 mod vaults;
+
+pub use passkeys::{
+    PasskeyAssertionParams, PasskeyAssertionResult, PasskeyCreateParams, PasskeyCreatedResult,
+    PasskeySummary,
+};
 
 pub use autofill::{LoginEntry, SaveTarget, autofill_matches, autofill_save_target};
 pub use items::{FieldSpec, ItemInput, ItemTypeInfo};
@@ -179,6 +185,51 @@ pub struct AccountInfo {
     pub device_id: String,
     /// This device's name.
     pub device_name: String,
+}
+
+/// One account profile enrolled in this device's keyring.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AccountProfileSummary {
+    /// Human-readable label (such as `"Personal"` or `"Work"`).
+    pub label: String,
+    /// Account DID (`did:plc:...` or `did:web:...`).
+    pub did: String,
+    /// Handle or login identifier from the stored PDS session, if known.
+    pub handle: Option<String>,
+    /// Enrolled device identifier on this account, if set up.
+    pub device_id: Option<String>,
+    /// Enrolled device name on this account, if set up.
+    pub device_name: Option<String>,
+    /// Whether this profile is currently active.
+    pub active: bool,
+}
+
+/// Search hit from the encrypted local item index.
+#[allow(clippy::struct_excessive_bools)] // flat UniFFI record matching IndexedItemMeta booleans
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SearchItemSummary {
+    /// Vault `at:space/...` reference holding this item.
+    pub vault: String,
+    /// Stable item identifier.
+    pub item_id: String,
+    /// Item display name.
+    pub name: String,
+    /// Item type, such as `#Login` or `#Passkey`.
+    pub kind: String,
+    /// User-defined tags.
+    pub tags: Vec<String>,
+    /// Associated URLs / `androidapp://` identifiers.
+    pub urls: Vec<String>,
+    /// Whether the item is pinned as a favourite.
+    pub favorite: bool,
+    /// Whether the item is archived.
+    pub archived: bool,
+    /// Whether the item is in Trash.
+    pub trashed: bool,
+    /// Whether the item holds a TOTP secret.
+    pub has_totp: bool,
+    /// Last modification timestamp in Unix seconds.
+    pub updated_at: u64,
 }
 
 /// A vault this device can open.
@@ -404,12 +455,25 @@ impl DernClient {
         let path = self.keyring_path();
         let protector = current_protection.protector()?;
         let new_oauth = from_grant(&grant);
+        let did_for_ring = did.clone();
         let contents = tokio::task::spawn_blocking(move || {
             Keyring::new(&path, protector).update(|contents| {
+                contents.sync_active_profile();
+                if let Some(profile) = contents.profiles.get_mut(&did_for_ring) {
+                    let session = profile.session.as_mut().ok_or_else(|| {
+                        dern_core::Error::Protocol("keyring has no PDS session".into())
+                    })?;
+                    session.oauth = Some(new_oauth);
+                    if contents.active_did.as_deref() == Some(did_for_ring.as_str()) {
+                        contents.sync_active_profile();
+                    }
+                    return Ok(contents.clone());
+                }
                 let session = contents.session.as_mut().ok_or_else(|| {
                     dern_core::Error::Protocol("keyring has no PDS session".into())
                 })?;
                 session.oauth = Some(new_oauth);
+                contents.sync_active_profile();
                 Ok(contents.clone())
             })
         })
@@ -482,8 +546,14 @@ impl DernClient {
         let protection = Zeroizing::new(protection);
         let ticket = ticket.as_deref().map(PairingTicket::decode).transpose()?;
         let (_, mut contents) = self.fresh_keyring(&protection)?;
+        let fresh_device = contents.profiles().is_empty() && contents.identity.is_none();
         let net = sign_in(&handle, listener.as_ref()).await?;
         let did = net.did().to_owned();
+        if contents.profile(&did).is_some_and(|p| p.identity.is_some()) {
+            return Err(DernError::new(
+                "this account is already set up on this device",
+            ));
+        }
         if let Some(t) = &ticket
             && let Some(hint) = &t.did_hint
             && hint != &did
@@ -495,8 +565,8 @@ impl DernClient {
         let store = self.store(&contents).await?;
         let session = session_config(&net, &handle).await;
 
-        contents.state = contents.state.handle(DeviceEvent::BeginPairing)?.0;
-        {
+        if fresh_device {
+            contents.state = contents.state.handle(DeviceEvent::BeginPairing)?.0;
             let path = self.keyring_path();
             let protector = protection.protector()?;
             let to_save = contents.clone();
@@ -547,7 +617,7 @@ impl DernClient {
                 self.activate(loaded, protection).await
             }
             Err(e) => {
-                if !hooks.committed.load(Ordering::Acquire) {
+                if fresh_device && !hooks.committed.load(Ordering::Acquire) {
                     let path = self.keyring_path();
                     if let Ok(protector) = protection.protector()
                         && let Ok(next_state) = contents.state.handle(DeviceEvent::PairingFailed)
@@ -580,22 +650,35 @@ impl DernClient {
         let kit = RecoveryKit::parse(&recovery_kit)?;
         drop(recovery_kit);
         let (_, mut contents) = self.fresh_keyring(&protection)?;
+        let fresh_device = contents.profiles().is_empty() && contents.identity.is_none();
         let net = sign_in(&handle, listener.as_ref()).await?;
+        let did = net.did().to_owned();
+        if contents.profile(&did).is_some_and(|p| p.identity.is_some()) {
+            return Err(DernError::new(
+                "this account is already set up on this device",
+            ));
+        }
         let session = session_config(&net, &handle).await;
         let store = self.store(&contents).await?;
         let (engine, _failed) =
             Engine::recover(net, store, SystemClock, &kit, &device_name).await?;
         drop(kit);
         let me = engine.identity().clone();
-        contents.state = contents
-            .state
+        let next_state = DeviceState::Fresh
             .handle(DeviceEvent::InitAccount {
                 did: me.did.clone(),
                 device: me.device.id(),
             })?
             .0;
-        contents.identity = Some(me);
-        contents.session = Some(session);
+        let label = default_profile_label(Some(&session), fresh_device);
+        contents.add_profile(AccountProfile::new(
+            label,
+            me.did.clone(),
+            Some(me),
+            next_state,
+            Some(session),
+        ))?;
+        contents.switch_profile(&did)?;
         {
             let path = self.keyring_path();
             let protector = protection.protector()?;
@@ -613,6 +696,94 @@ impl DernClient {
         let guard = self.unlocked.lock().await;
         let unlocked = guard.as_ref().ok_or_else(locked)?;
         Ok(account_info(unlocked.engine.identity()))
+    }
+
+    /// Lists all account profiles enrolled in this device's keyring.
+    pub async fn list_accounts(&self) -> Result<Vec<AccountProfileSummary>> {
+        let guard = self.unlocked.lock().await;
+        let unlocked = guard.as_ref().ok_or_else(locked)?;
+        let mut contents = unlocked.contents.clone();
+        contents.sync_active_profile();
+        let active_did = contents.active_did.as_deref();
+        Ok(contents
+            .profiles()
+            .values()
+            .map(|p| AccountProfileSummary {
+                label: p.label.clone(),
+                did: p.did.clone(),
+                handle: p
+                    .session
+                    .as_ref()
+                    .map(|s| s.identifier.clone())
+                    .filter(|h| !h.is_empty()),
+                device_id: p.identity.as_ref().map(|i| i.device.id().to_string()),
+                device_name: p.identity.as_ref().map(|i| i.name.clone()),
+                active: active_did == Some(p.did.as_str()),
+            })
+            .collect())
+    }
+
+    /// Switches the active account profile to `did`, persisting the change in
+    /// the keyring and rebuilding the active engine.
+    pub async fn switch_account(&self, did: String) -> Result<AccountInfo> {
+        {
+            let guard = self.unlocked.lock().await;
+            if guard.is_none() {
+                return Err(locked());
+            }
+        }
+        let current_protection = self
+            .protection
+            .lock()
+            .map_err(|_| DernError::new("protection lock poisoned"))?
+            .clone()
+            .ok_or_else(locked)?;
+        let path = self.keyring_path();
+        let protector = current_protection.protector()?;
+        let updated = tokio::task::spawn_blocking(move || {
+            Keyring::new(&path, protector).update(|contents| {
+                contents.sync_active_profile();
+                contents.switch_profile(&did)?;
+                contents.state.require_active()?;
+                if contents.identity.is_none() {
+                    return Err(dern_core::Error::Protocol(
+                        "account profile has no device identity".into(),
+                    ));
+                }
+                if contents.session.is_none() {
+                    return Err(dern_core::Error::Protocol(
+                        "account profile has no PDS session".into(),
+                    ));
+                }
+                Ok(contents.clone())
+            })
+        })
+        .await
+        .map_err(|e| DernError::new(format!("keyring update task failed: {e}")))??;
+        self.activate(updated, current_protection).await
+    }
+
+    /// Searches the encrypted local Turso item index across all synced vaults
+    /// by case-insensitive substring (`name`, `kind`, `tags`, `urls`).
+    pub async fn search_items(&self, query: String) -> Result<Vec<SearchItemSummary>> {
+        let engine = self.engine().await?;
+        let hits = engine.search_items(None, &query, false, false).await?;
+        Ok(hits
+            .into_iter()
+            .map(|m| SearchItemSummary {
+                vault: m.vault.to_string(),
+                item_id: m.item_id.clone(),
+                name: m.name.clone(),
+                kind: m.kind.as_str().to_owned(),
+                tags: m.tags.clone(),
+                urls: m.urls.clone(),
+                favorite: m.favorite,
+                archived: m.archived,
+                trashed: m.trashed,
+                has_totp: m.has_totp,
+                updated_at: m.updated_at,
+            })
+            .collect())
     }
 
     /// This account's trust anchor, for others to check before sharing.
@@ -713,24 +884,25 @@ impl DernClient {
         Ok(Keyring::new(self.keyring_path(), protection.protector()?))
     }
 
-    /// The keyring for a device being set up. A keyring left in `Pairing`
-    /// by an abandoned attempt is reset to `Fresh`; one with an identity is
-    /// refused.
+    /// The keyring for a device being set up. When no profile has been
+    /// enrolled yet, resets an abandoned `Pairing` state to `Fresh` and
+    /// discards any stale unkeyed store. When existing profiles are present,
+    /// preserves the shared database key and existing accounts.
     fn fresh_keyring(
         &self,
         protection: &Protection,
     ) -> Result<(Keyring<AnyProtector>, KeyringContents)> {
         let ring = self.keyring(protection)?;
         let mut contents = ring.load()?;
-        if contents.identity.is_some() {
-            return Err(DernError::new("this device is already set up"));
+        contents.sync_active_profile();
+        if contents.profiles().is_empty() && contents.identity.is_none() {
+            if contents.state == DeviceState::Pairing {
+                contents.state = contents.state.handle(DeviceEvent::PairingFailed)?.0;
+            }
+            // A trust store from an abandoned attempt may be sealed under a key
+            // that was never saved: start this one with an empty store.
+            TursoTrustStore::discard(&self.home.join("dern.db"))?;
         }
-        if contents.state == DeviceState::Pairing {
-            contents.state = contents.state.handle(DeviceEvent::PairingFailed)?.0;
-        }
-        // A trust store from an abandoned attempt may be sealed under a key
-        // that was never saved: start this one with an empty store.
-        TursoTrustStore::discard(&self.home.join("dern.db"))?;
         Ok((ring, contents))
     }
 
@@ -741,9 +913,10 @@ impl DernClient {
     /// Builds the engine for an enrolled keyring and keeps it.
     async fn activate(
         &self,
-        contents: KeyringContents,
+        mut contents: KeyringContents,
         protection: Zeroizing<Protection>,
     ) -> Result<AccountInfo> {
+        contents.sync_active_profile();
         contents.state.require_active()?;
         let identity = contents
             .identity
@@ -814,8 +987,15 @@ impl DernClient {
                     .map_err(|e| dern_core::Error::port("keyring", e.to_string()))?;
                 tokio::task::spawn_blocking(move || {
                     Keyring::new(&path, protector).update(|contents| {
+                        contents.sync_active_profile();
                         if let Some(stored) =
                             contents.session.as_mut().and_then(|s| s.oauth.as_mut())
+                            && stored.did == grant.did
+                        {
+                            *stored = from_grant(&grant);
+                        } else if let Some(profile) = contents.profiles.get_mut(&grant.did)
+                            && let Some(stored) =
+                                profile.session.as_mut().and_then(|s| s.oauth.as_mut())
                             && stored.did == grant.did
                         {
                             *stored = from_grant(&grant);
@@ -897,6 +1077,22 @@ fn account_info(identity: &LocalIdentity) -> AccountInfo {
         device_id: identity.device.id().to_string(),
         device_name: identity.name.clone(),
     }
+}
+
+fn default_profile_label(session: Option<&SessionConfig>, is_first: bool) -> String {
+    session
+        .map(|s| s.identifier.as_str())
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || {
+                if is_first {
+                    "Personal".to_owned()
+                } else {
+                    "Account".to_owned()
+                }
+            },
+            str::to_owned,
+        )
 }
 
 /// Signs in to `handle`'s PDS with OAuth, through a loopback redirect that
@@ -987,17 +1183,33 @@ impl JoinerHooks for JoinerUi<'_> {
         let session = self.session.clone();
         tokio::task::spawn_blocking(move || {
             Keyring::new(&path, protector).update(|contents| {
-                let next_state = contents
-                    .state
-                    .clone()
+                contents.sync_active_profile();
+                if contents
+                    .profile(&id.did)
+                    .is_some_and(|p| p.identity.is_some())
+                {
+                    return Err(dern_core::Error::Protocol(
+                        "this account is already set up on this device".into(),
+                    ));
+                }
+                let next_state = DeviceState::Fresh
+                    .handle(DeviceEvent::BeginPairing)?
+                    .0
                     .handle(DeviceEvent::Paired {
                         did: id.did.clone(),
                         device: id.device.id(),
                     })?
                     .0;
-                contents.state = next_state;
-                contents.identity = Some(id);
-                contents.session = Some(session);
+                let did = id.did.clone();
+                let label = default_profile_label(Some(&session), contents.profiles().is_empty());
+                contents.add_profile(AccountProfile::new(
+                    label,
+                    did.clone(),
+                    Some(id),
+                    next_state,
+                    Some(session),
+                ))?;
+                contents.switch_profile(&did)?;
                 Ok(())
             })
         })
@@ -1248,6 +1460,143 @@ mod tests {
 
         let e3 = DernError::from(dern_core::Error::NotAuthorized("other".into()));
         assert!(matches!(e3, DernError::Failed { .. }));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // end-to-end multi-account keyring + Turso search scenario
+    async fn multi_account_list_switch_and_turso_search_items_work() {
+        use dern_core::item::{ItemType, new_item_id};
+        use dern_core::ports::IndexedItemMeta;
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = DernClient::new(dir.path().to_string_lossy().into_owned());
+        let make_profile = |label: &str, did: &str, handle: &str| {
+            let device = DeviceKeys::generate();
+            let state = DeviceState::Fresh
+                .handle(DeviceEvent::InitAccount {
+                    did: did.into(),
+                    device: device.id(),
+                })
+                .unwrap()
+                .0;
+            let identity = LocalIdentity {
+                did: did.into(),
+                device,
+                kind: DeviceKind::Full,
+                name: format!("{label}-phone"),
+                account: None,
+            };
+            let session = SessionConfig {
+                pds: "https://pds.example".into(),
+                identifier: handle.into(),
+                password: String::new(),
+                plc: PLC.into(),
+                oauth: Some(OAuthSession {
+                    did: did.into(),
+                    pds: "https://pds.example".into(),
+                    issuer: "https://pds.example".into(),
+                    token_endpoint: "https://pds.example/oauth/token".into(),
+                    revocation_endpoint: None,
+                    client_id: "http://localhost".into(),
+                    dpop_key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE".into(),
+                    refresh_token: format!("rt-{label}"),
+                    access_token: None,
+                    expires_at: None,
+                }),
+            };
+            AccountProfile::new(label, did, Some(identity), state, Some(session))
+        };
+
+        let alice_did = "did:plc:aliceaaaaaaaaaaaaaaaaaaa";
+        let bob_did = "did:plc:bobbbbbbbbbbbbbbbbbbbbbb";
+        let mut contents = client.keyring(&pass("pass")).unwrap().load().unwrap();
+        contents
+            .add_profile(make_profile("Personal", alice_did, "alice.test"))
+            .unwrap();
+        contents
+            .add_profile(make_profile("Work", bob_did, "bob.test"))
+            .unwrap();
+
+        let vault = VaultRef::parse(&format!(
+            "at:space/{alice_did}/{}/personal",
+            dern_core::nsid::VAULT_SPACE
+        ))
+        .unwrap();
+        {
+            let store = client.store(&contents).await.unwrap();
+            let active_item = IndexedItemMeta {
+                vault: vault.clone(),
+                item_id: new_item_id(),
+                name: "GitHub Deploy".into(),
+                kind: ItemType::parse("#Login").unwrap(),
+                tags: vec!["infra".into()],
+                urls: vec!["https://github.com/login".into()],
+                favorite: true,
+                archived: false,
+                trashed: false,
+                has_totp: true,
+                updated_at: 100,
+            };
+            let archived_item = IndexedItemMeta {
+                vault: vault.clone(),
+                item_id: new_item_id(),
+                name: "GitHub Legacy".into(),
+                kind: ItemType::parse("#Login").unwrap(),
+                tags: vec!["old".into()],
+                urls: vec![],
+                favorite: false,
+                archived: true,
+                trashed: false,
+                has_totp: false,
+                updated_at: 90,
+            };
+            store
+                .upsert_item_index(&vault, &[active_item, archived_item])
+                .await
+                .unwrap();
+        }
+        client
+            .keyring(&pass("pass"))
+            .unwrap()
+            .save(&contents)
+            .unwrap();
+
+        let unlocked = client.unlock(pass("pass")).await.unwrap();
+        assert_eq!(unlocked.did, alice_did);
+
+        let profiles = client.list_accounts().await.unwrap();
+        assert_eq!(profiles.len(), 2);
+        let alice_prof = profiles.iter().find(|p| p.did == alice_did).unwrap();
+        let bob_prof = profiles.iter().find(|p| p.did == bob_did).unwrap();
+        assert!(alice_prof.active);
+        assert!(!bob_prof.active);
+        assert_eq!(alice_prof.handle.as_deref(), Some("alice.test"));
+        assert_eq!(bob_prof.label, "Work");
+
+        // Search backed by Turso `search_item_index` returns active hits only.
+        let hits = client.search_items("github".into()).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "GitHub Deploy");
+        assert!(hits[0].favorite);
+        assert!(hits[0].has_totp);
+        assert_eq!(client.search_items("infra".into()).await.unwrap().len(), 1);
+
+        // Switching to missing DID fails without losing current active session.
+        assert!(
+            client
+                .switch_account("did:plc:missing".into())
+                .await
+                .is_err()
+        );
+        assert_eq!(client.account().await.unwrap().did, alice_did);
+
+        // Switching to Bob persists active profile and updates client identity.
+        let switched = client.switch_account(bob_did.into()).await.unwrap();
+        assert_eq!(switched.did, bob_did);
+        assert_eq!(client.account().await.unwrap().did, bob_did);
+        let after = client.list_accounts().await.unwrap();
+        assert!(after.iter().find(|p| p.did == bob_did).unwrap().active);
+        assert!(!after.iter().find(|p| p.did == alice_did).unwrap().active);
     }
 
     fn pass(p: &str) -> Protection {
