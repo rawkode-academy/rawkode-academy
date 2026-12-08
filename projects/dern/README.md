@@ -359,13 +359,15 @@ already set up with the CLI. It is a Kotlin and Compose UI over
 - lists vaults and items, and shows or copies fields. Screenshots are
   blocked, and copied secrets are marked sensitive and cleared after a minute.
 
-It is read-only: it cannot create, edit, share or delete anything. Writes
-must satisfy the vault's CUE config, and cuengine's Go bridge does not build
-for Android yet, so the app runs without the evaluator and keeps to reading.
-Items show their stored fields, not fields derived by their type.
+Items are evaluated against their vault's CUE config, as in the CLI, so
+they show the fields their type derives. Go cannot build the static archive
+that cuengine normally links for Android, so `scripts/android.sh` builds
+cuengine's Go bridge as a shared library, `libcue_bridge_android.so`, which
+`dern-mobile` links and the APK ships. The app is still read-only: it cannot
+create, edit, share or delete anything yet.
 
 `scripts/android.sh` builds a debug APK (arm64 only). It needs the Android
-SDK and NDK, `cargo-ndk`, JDK 17 and Gradle 8.14. The `dern-android`
+SDK and NDK, Go 1.25, `jq`, `cargo-ndk`, JDK 17 and Gradle 8.14. The `dern-android`
 workflow builds it on every change to the crates it uses and uploads it as
 the `dern-android-debug-apk` artifact. Debug builds are signed with a
 throwaway key, so uninstall the app before installing a newer build.

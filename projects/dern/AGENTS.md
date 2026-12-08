@@ -25,7 +25,7 @@ is sans-IO and the other crates are adapters for its ports.
 | `crates/dern-store` | Passphrase-protected keyring and the Turso `TrustStore`. |
 | `crates/dern-p2p` | iroh `PairingChannel` and pairing drivers. |
 | `crates/dern-cue` | CUE `Evaluator`, core types, the pull/push working copy. |
-| `crates/dern-mobile` | The client behind the Android app, bound with UniFFI (`DernClient`). Read-only, without the CUE evaluator. The only crate allowed generated unsafe code (UniFFI's scaffolding); it denies its own. |
+| `crates/dern-mobile` | The client behind the Android app, bound with UniFFI (`DernClient`). Evaluates items with cuengine, whose Go bridge it links as a shared library on Android (`build.rs`). The only crate allowed generated unsafe code (UniFFI's scaffolding); it denies its own. |
 | `android/` | Kotlin and Compose app over `dern-mobile`. `scripts/android.sh` builds the APK; the hand-written `.github/workflows/dern-android.yml` runs it on GitHub's Ubuntu runners, which carry the SDK and NDK. |
 | `crates/dern-cli` | The `dern` binary (package name `dern`); one module per command group in `src/commands/`. |
 | `lexicons/` | atproto lexicons for `academy.rawkode.dern.*` records and the vault space type. Keep in sync with `dern-core` record types; republish with `scripts/publish-lexicons.sh` when they change. |
