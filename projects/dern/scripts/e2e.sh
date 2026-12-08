@@ -152,7 +152,7 @@ as alice-laptop alice vault sweep
 if as carol-laptop carol item get "$SHARED" github 2>/dev/null; then fail "carol kept access"; fi
 echo "carol's grant expired and was swept"
 
-step "alice: pair a second device over iroh (needs the kit and the code)"
+step "alice: pair a second device over iroh (the laptop vouches; no kit)"
 as alice-phone alice device join --name phone --local > "$WORK/join.txt" 2>&1 &
 JOIN_PID=$!
 for _ in $(seq 1 50); do
@@ -161,17 +161,18 @@ for _ in $(seq 1 50); do
 done
 TICKET=$(grep -o 'dernpair:[A-Za-z0-9_-]*' "$WORK/join.txt")
 if DERN_RECOVERY_KIT="DERN-$(printf '0%.0s' $(seq 1 64))" \
-  as alice-laptop alice device add - --local <<<"$TICKET" 2>/dev/null; then
+  as alice-laptop alice device add - --kit --local <<<"$TICKET" 2>/dev/null; then
   fail "a wrong kit was accepted"
 fi
 {
   echo "$TICKET"
   echo y
-} | DERN_RECOVERY_KIT="$KIT" as alice-laptop alice device add - --local
+} | as alice-laptop alice device add - --local
 wait $JOIN_PID
 grep -v dernpair "$WORK/join.txt"
 as alice-phone alice item get Personal db --field url
 as alice-laptop alice device list
+as alice-laptop alice device list | grep phone | grep -q 'added by' || fail "the phone was not vouched for"
 PHONE=$(as alice-laptop alice device list | grep phone | cut -d' ' -f1)
 
 step "machine: keygen, bundle, run, replay"

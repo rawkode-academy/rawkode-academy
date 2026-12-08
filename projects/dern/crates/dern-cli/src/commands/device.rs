@@ -9,7 +9,9 @@ use dern_core::crypto::VerifyingKey;
 use dern_core::device::DeviceEvent;
 use dern_core::fsm::StateMachine as _;
 use dern_core::keys::{DeviceId, DeviceKeys, DeviceKind, DevicePublic, LocalIdentity};
-use dern_core::pairing::{Joiner, JoinerContext, PendingDevice, Sponsor, SponsorContext};
+use dern_core::pairing::{
+    Certifier, Joiner, JoinerContext, PendingDevice, Sponsor, SponsorContext,
+};
 use dern_core::ports::{Clock as _, Publisher as _, SystemClock, TrustStore as _};
 use dern_core::records::{DeviceRecord, RootRecord};
 use dern_p2p::{
@@ -47,12 +49,17 @@ pub enum DeviceCommand {
         #[arg(long)]
         local: bool,
     },
-    /// On an ENROLLED device: enroll the device that showed a ticket. Needs
-    /// the recovery kit.
+    /// On an ENROLLED device: enroll the device that showed a ticket. This
+    /// device vouches for it, so no recovery kit is needed; revoking this
+    /// device later also revokes the new one.
     Add {
         /// The `dernpair:` ticket the new device printed, or `-` to read it
         /// from stdin (keeps it out of shell history).
         ticket: String,
+        /// Certify with the root key from the recovery kit instead, so the
+        /// new device does not depend on this one.
+        #[arg(long)]
+        kit: bool,
         /// Approve a machine without asking. People's devices are always
         /// confirmed by comparing the pairing code.
         #[arg(long)]
@@ -63,8 +70,8 @@ pub enum DeviceCommand {
     },
     /// List this account's devices.
     List,
-    /// Revoke a device and rotate every vault this account owns. Needs the
-    /// recovery kit.
+    /// Revoke a device, and every device it added, and rotate every vault
+    /// this account owns. Needs the recovery kit.
     Revoke {
         /// Device id from `dern device list`.
         id: String,
@@ -80,7 +87,12 @@ pub async fn run(ctx: &Ctx, cmd: DeviceCommand) -> Result<i32> {
             kind,
             local,
         } => join(ctx, &login, &name, kind, relay(local)).await,
-        DeviceCommand::Add { ticket, yes, local } => add(ctx, &ticket, yes, relay(local)).await,
+        DeviceCommand::Add {
+            ticket,
+            kit,
+            yes,
+            local,
+        } => add(ctx, &ticket, kit, yes, relay(local)).await,
         DeviceCommand::List => list(ctx).await,
         DeviceCommand::Revoke { id } => revoke(ctx, &id).await,
     }
@@ -229,7 +241,7 @@ impl SponsorHooks for SponsorUi<'_> {
     }
 }
 
-async fn add(ctx: &Ctx, ticket: &str, yes: bool, relay: RelayChoice) -> Result<i32> {
+async fn add(ctx: &Ctx, ticket: &str, kit: bool, yes: bool, relay: RelayChoice) -> Result<i32> {
     let ticket = if ticket == "-" {
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;
@@ -239,19 +251,27 @@ async fn add(ctx: &Ctx, ticket: &str, yes: bool, relay: RelayChoice) -> Result<i
     };
     let ticket = PairingTicket::decode(&ticket)?;
     let (engine, _) = ctx.engine().await?;
-    let (root, _) = engine.my_records().await?;
-    let account = context::account_keys()?;
-    if account.root().verifying_key().as_slice() != root.root_key.as_slice() {
-        bail!(
-            "this recovery kit does not belong to {}",
-            engine.identity().did
-        );
-    }
+    let (root, certifier) = if kit {
+        let (root, _) = engine.my_records().await?;
+        let account = context::account_keys()?;
+        if account.root().verifying_key().as_slice() != root.root_key.as_slice() {
+            bail!(
+                "this recovery kit does not belong to {}",
+                engine.identity().did
+            );
+        }
+        (root, Certifier::Root(account))
+    } else {
+        engine
+            .vouching_certifier()
+            .await
+            .context("this device cannot vouch for others; pass --kit to use the recovery kit")?
+    };
     let me = engine.identity();
     let machine = Sponsor::new(SponsorContext {
         secret: ticket.secret.clone(),
         did: me.did.clone(),
-        account,
+        certifier,
         root,
         now: SystemClock.now(),
     });
@@ -279,7 +299,12 @@ async fn list(ctx: &Ctx) -> Result<i32> {
     let me = engine.identity().device.id();
     for (id, d) in &account.devices {
         let marker = if *id == me { "  (this device)" } else { "" };
-        println!("{id}  {:<8} {}{marker}", d.kind.as_str(), d.name);
+        let added = d
+            .issuer
+            .as_ref()
+            .map(|i| format!("  (added by {i})"))
+            .unwrap_or_default();
+        println!("{id}  {:<8} {}{marker}{added}", d.kind.as_str(), d.name);
     }
     for id in &account.revoked {
         println!("{id}  revoked");
@@ -290,9 +315,16 @@ async fn list(ctx: &Ctx) -> Result<i32> {
 async fn revoke(ctx: &Ctx, id: &str) -> Result<i32> {
     let (engine, _) = ctx.engine().await?;
     let account = context::account_keys()?;
+    let before = engine.devices().await?;
     let outcome = engine.revoke_device(&account, &DeviceId(id.into())).await?;
     drop(account);
     println!("Revoked {id}. Rotated {} vault(s).", outcome.rotated.len());
+    let after = engine.devices().await?;
+    for (other, d) in &before.devices {
+        if other.0 != id && !after.devices.contains_key(other) {
+            println!("Also revoked {other} ({}), which it added.", d.name);
+        }
+    }
     println!("Items in them are flagged: rotate those secrets at their source.");
     for (vault, why) in &outcome.failed {
         eprintln!("warning: {vault} was not rotated ({why}); run `dern vault rotate` on it");
