@@ -61,6 +61,8 @@ dependencies {
     // Unlocking with a fingerprint or the screen lock.
     implementation(libs.androidx.biometric)
     implementation(libs.androidx.fragment)
+    // Suggestions shown in the keyboard (Android 11 and later).
+    implementation(libs.androidx.autofill)
     // Pairing QR codes: drawing them, and scanning with the camera.
     implementation(libs.zxing.core)
     implementation(libs.zxing.embedded)

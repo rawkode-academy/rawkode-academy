@@ -3,12 +3,20 @@ package academy.rawkode.dern.autofill
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.IconButton
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.text.input.VisualTransformation
+import academy.rawkode.dern.ui.ItemAvatar
+import academy.rawkode.dern.ui.Sheet
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -20,9 +28,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -50,6 +56,7 @@ import kotlinx.coroutines.launch
 /** Saves a login that the user typed into another app or page. */
 class AutofillSaveActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         val client = (application as DernApplication).client
@@ -58,9 +65,7 @@ class AutofillSaveActivity : FragmentActivity() {
         val password = intent.getStringExtra(EXTRA_PASSWORD).orEmpty()
         setContent {
             DernTheme {
-                Surface(Modifier.fillMaxSize()) {
-                    SaveFlow(client, target.name, target.url, username, password, onDone = ::finish)
-                }
+                SaveFlow(client, target.name, target.url, username, password, onDone = ::finish)
             }
         }
     }
@@ -91,6 +96,7 @@ private fun SaveFlow(
     var password by remember { mutableStateOf(typedPassword) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var showPassword by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) { unlocked = client.status() == DeviceStatus.UNLOCKED }
     LaunchedEffect(unlocked) {
@@ -106,43 +112,65 @@ private fun SaveFlow(
         }
     }
 
-    Column(
-        Modifier
-            .fillMaxSize()
-            .imePadding()
-            .verticalScroll(rememberScrollState())
-            .padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
-        Text("Save to Dern", style = MaterialTheme.typography.headlineSmall)
+    Sheet(onDismiss = onDone) {
         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         when (unlocked) {
-            null -> CircularProgressIndicator()
-            false -> Unlock(client, onDone) { unlocked = true }
+            null -> CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
+            false -> Unlock(client, "To save this login") { unlocked = true }
             true -> {
                 val list = vaults
                 if (list == null) {
-                    CircularProgressIndicator()
-                    return@Column
+                    CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
+                    return@Sheet
                 }
-                VaultPicker(list, vault) { vault = it }
-                OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(username, { username = it }, label = { Text("Username") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(
-                    password,
-                    { password = it },
-                    label = { Text("Password") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    ItemAvatar(name.ifBlank { suggestedName })
+                    Spacer(Modifier.width(16.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("Save to Dern?", style = MaterialTheme.typography.titleLarge)
+                        Text(
+                            url,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                Column(
+                    Modifier
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    VaultPicker(list, vault) { vault = it }
+                    OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(username, { username = it }, label = { Text("Username") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(
+                        password,
+                        { password = it },
+                        label = { Text("Password") },
+                        singleLine = true,
+                        visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showPassword = !showPassword }) {
+                                Icon(
+                                    if (showPassword) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                    contentDescription = if (showPassword) "Hide" else "Show",
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        "Saving under a name the vault already has updates that item.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End),
                     modifier = Modifier.fillMaxWidth(),
-                )
-                Text(url, style = MaterialTheme.typography.bodySmall)
-                Text(
-                    "Saving under a name the vault already has updates that item.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    OutlinedButton(onClick = onDone) { Text("Not now") }
+                ) {
+                    TextButton(onClick = onDone) { Text("Not now") }
                     Button(
                         enabled = !busy && vault != null && name.isNotBlank() && password.isNotEmpty(),
                         onClick = {
@@ -188,8 +216,8 @@ private fun VaultPicker(vaults: List<VaultSummary>, selected: VaultSummary?, onP
         Text("You cannot write to any vault.")
         return
     }
-    Row {
-        Text("Vault", modifier = Modifier.padding(top = 12.dp, end = 12.dp))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("Vault", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(end = 12.dp))
         TextButton(onClick = { open = true }) {
             Text(selected?.name ?: "Choose")
             Icon(Icons.Filled.ArrowDropDown, contentDescription = "Choose a vault")

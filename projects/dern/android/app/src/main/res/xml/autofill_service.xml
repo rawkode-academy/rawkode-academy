@@ -1,11 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
+  supportsInlineSuggestions: on Android 11 and later, Dern's suggestions
+  show in the keyboard (Gboard, SwiftKey and others) instead of a dropdown.
+
   Browsers that only reach autofill services through compatibility mode.
   Chrome and Firefox also talk to autofill services directly once the user
   picks "Autofill using another service" in their settings.
 -->
 <autofill-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:settingsActivity="academy.rawkode.dern.MainActivity">
+    android:settingsActivity="academy.rawkode.dern.MainActivity"
+    android:supportsInlineSuggestions="true">
     <compatibility-package android:name="com.android.chrome" android:maxLongVersionCode="10000000000" />
     <compatibility-package android:name="com.chrome.beta" android:maxLongVersionCode="10000000000" />
     <compatibility-package android:name="com.brave.browser" android:maxLongVersionCode="10000000000" />
