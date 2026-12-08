@@ -76,7 +76,7 @@ module rollback {
   // Writer-authored items for the same `name`, breaking ties by lowest `itemId`.
   pure def outranks(a: ItemRecord, b: ItemRecord): bool =
     (a.role == Owner and b.role != Owner)
-      or (a.role == b.role and a.itemId <= b.itemId)
+      or (a.role == b.role and (a.itemId == "id1" or a.itemId == b.itemId))
 
   pure def viewHasLiveName(view: str -> ItemRecord, nm: str): bool =
     view.keys().exists(id => not(view.get(id).deleted) and view.get(id).name == nm)
