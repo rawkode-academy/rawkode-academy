@@ -331,8 +331,8 @@ export const mapToLater = (diff: CutDiff, beforeMs: number): number | null => {
 };
 
 /** A second's sound differs when its band levels are, on average, this many dB apart (a level or tone change)... */
-const SOUND_MEAN_DB = 4;
-/** ...or when any one band is this far apart (a hum removed, a click or a beep added). A 48 kbps re-encode of the same sound stays under both. */
+const SOUND_MEAN_DB = 5;
+/** ...or when any one band is this far apart (a hum removed, a click or a beep added). A 64 kbps re-encode of real speech peaks near 4 dB mean and 6 dB in one band, so it stays under both. */
 const SOUND_BAND_DB = 24;
 /** Sound changes with no more than this many matching seconds between them are one change. */
 const SOUND_MERGE_S = 2;
