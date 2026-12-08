@@ -31,7 +31,8 @@ use dern_core::vault::VaultRef;
 use dern_cue::CueEvaluator;
 use dern_pairing::{JoinerHooks, MailboxChannel, PairingTicket, drive_joiner};
 use dern_store::{
-    Keyring, KeyringContents, OAuthSession, PassphraseProtector, SessionConfig, TursoTrustStore,
+    AnyProtector, DeviceKeyProtector, Keyring, KeyringContents, OAuthSession, PassphraseProtector,
+    SessionConfig, TursoTrustStore, sealed_scheme,
 };
 use tokio::sync::Mutex;
 
@@ -87,10 +88,55 @@ type Result<T> = std::result::Result<T, DernError>;
 pub enum DeviceStatus {
     /// Nothing is stored: pair or recover to set the device up.
     NotSetUp,
-    /// A keyring is stored: unlock it with the passphrase.
+    /// A keyring is stored: unlock it (see [`DernClient::unlock_method`]).
     Locked,
     /// Unlocked and ready.
     Unlocked,
+}
+
+/// What seals this phone's keyring.
+#[derive(Clone, uniffi::Enum)]
+pub enum Protection {
+    /// A passphrase the user types, stretched with Argon2id.
+    Passphrase {
+        /// The passphrase.
+        passphrase: String,
+    },
+    /// A random 32-byte key the app keeps wrapped by the Android Keystore,
+    /// released only after a biometric or screen-lock check.
+    DeviceKey {
+        /// The key.
+        key: Vec<u8>,
+    },
+}
+
+impl Protection {
+    fn protector(&self) -> Result<AnyProtector> {
+        match self {
+            Self::Passphrase { passphrase } if passphrase.is_empty() => {
+                Err(DernError::new("an empty passphrase is not allowed"))
+            }
+            Self::Passphrase { passphrase } => Ok(AnyProtector::Passphrase(
+                PassphraseProtector::new(passphrase.clone()),
+            )),
+            Self::DeviceKey { key } => {
+                let key: [u8; 32] = key
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| DernError::new("the device key must be 32 bytes"))?;
+                Ok(AnyProtector::DeviceKey(DeviceKeyProtector::new(key)))
+            }
+        }
+    }
+}
+
+/// How the stored keyring is sealed, so the app asks for the right thing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum UnlockMethod {
+    /// Type the passphrase.
+    Passphrase,
+    /// Unwrap the device key from the Keystore.
+    DeviceKey,
 }
 
 /// The account and device the app is unlocked as.
@@ -201,6 +247,9 @@ struct Unlocked {
 pub struct DernClient {
     home: PathBuf,
     unlocked: Mutex<Option<Unlocked>>,
+    /// How the keyring is sealed while unlocked, read by the OAuth grant
+    /// sink each time a refresh token rotates.
+    protection: Arc<std::sync::Mutex<Option<Protection>>>,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -213,6 +262,7 @@ impl DernClient {
         Arc::new(Self {
             home: PathBuf::from(home),
             unlocked: Mutex::new(None),
+            protection: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -227,38 +277,65 @@ impl DernClient {
         }
     }
 
-    /// Opens the keyring with `passphrase` and resumes the PDS session.
-    pub async fn unlock(&self, passphrase: String) -> Result<AccountInfo> {
-        let ring = self.keyring(&passphrase)?;
+    /// How the stored keyring is sealed, or `None` before setup.
+    pub fn unlock_method(&self) -> Result<Option<UnlockMethod>> {
+        Ok(match sealed_scheme(&self.keyring_path())?.as_deref() {
+            None => None,
+            Some(s) if s.starts_with("device-key") => Some(UnlockMethod::DeviceKey),
+            Some(_) => Some(UnlockMethod::Passphrase),
+        })
+    }
+
+    /// Opens the keyring with `protection` and resumes the PDS session.
+    pub async fn unlock(&self, protection: Protection) -> Result<AccountInfo> {
+        let ring = self.keyring(&protection)?;
         let contents = ring.load()?;
         if contents.identity.is_none() {
             return Err(DernError::new(
                 "this device is not set up yet; pair it or recover it first",
             ));
         }
-        self.activate(contents, &passphrase).await
+        self.activate(contents, protection).await
+    }
+
+    /// Seals the keyring with `protection` from now on, for example to move
+    /// from a passphrase to a Keystore-held key. Needs the app unlocked.
+    pub async fn change_protection(&self, protection: Protection) -> Result<()> {
+        let guard = self.unlocked.lock().await;
+        guard.as_ref().ok_or_else(locked)?;
+        let current = self
+            .protection
+            .lock()
+            .expect("lock")
+            .clone()
+            .ok_or_else(locked)?;
+        let contents = self.keyring(&current)?.load()?;
+        self.keyring(&protection)?.save(&contents)?;
+        *self.protection.lock().expect("lock") = Some(protection);
+        Ok(())
     }
 
     /// Forgets the unlocked keys. The keyring stays on disk.
     pub async fn lock(&self) {
         *self.unlocked.lock().await = None;
+        *self.protection.lock().expect("lock") = None;
     }
 
     /// Sets this device up by pairing: signs in to `handle`'s PDS with
     /// OAuth, then uses `ticket` if the user scanned one from an enrolled
     /// device (`dern device add` shows one), or else shows a ticket for an
     /// enrolled device to scan, and waits to be enrolled. The two devices
-    /// meet through the PDS. The keyring is sealed with `passphrase`.
+    /// meet through the PDS. The keyring is sealed with `protection`.
     pub async fn pair(
         &self,
         handle: String,
         device_name: String,
-        passphrase: String,
+        protection: Protection,
         ticket: Option<String>,
         listener: Arc<dyn SetupListener>,
     ) -> Result<AccountInfo> {
         let ticket = ticket.as_deref().map(PairingTicket::decode).transpose()?;
-        let (ring, mut contents) = self.fresh_keyring(&passphrase)?;
+        let (ring, mut contents) = self.fresh_keyring(&protection)?;
         let net = sign_in(&handle, listener.as_ref()).await?;
         let did = net.did().to_owned();
         let store = self.store(&contents).await?;
@@ -306,7 +383,7 @@ impl DernClient {
                 contents.session = Some(session_config(&net, &handle).await);
                 ring.save(&contents)?;
                 drop(store);
-                self.activate(contents, &passphrase).await
+                self.activate(contents, protection).await
             }
             Err(e) => {
                 contents.state = contents.state.handle(DeviceEvent::PairingFailed)?.0;
@@ -318,18 +395,18 @@ impl DernClient {
 
     /// Sets this device up from the recovery kit: signs in to `handle`'s
     /// PDS with OAuth and certifies a new device with the kit. The keyring
-    /// is sealed with `passphrase`.
+    /// is sealed with `protection`.
     pub async fn recover(
         &self,
         handle: String,
         recovery_kit: String,
         device_name: String,
-        passphrase: String,
+        protection: Protection,
         listener: Arc<dyn SetupListener>,
     ) -> Result<AccountInfo> {
         let kit = RecoveryKit::parse(&recovery_kit)?;
         drop(recovery_kit);
-        let (ring, mut contents) = self.fresh_keyring(&passphrase)?;
+        let (ring, mut contents) = self.fresh_keyring(&protection)?;
         let net = sign_in(&handle, listener.as_ref()).await?;
         let session = session_config(&net, &handle).await;
         let store = self.store(&contents).await?;
@@ -348,7 +425,7 @@ impl DernClient {
         contents.session = Some(session);
         ring.save(&contents)?;
         drop(engine);
-        self.activate(contents, &passphrase).await
+        self.activate(contents, protection).await
     }
 
     /// The account and device the app is unlocked as.
@@ -431,14 +508,8 @@ impl DernClient {
         self.home.join("keyring.json")
     }
 
-    fn keyring(&self, passphrase: &str) -> Result<Keyring<PassphraseProtector>> {
-        if passphrase.is_empty() {
-            return Err(DernError::new("an empty passphrase is not allowed"));
-        }
-        Ok(Keyring::new(
-            self.keyring_path(),
-            PassphraseProtector::new(passphrase),
-        ))
+    fn keyring(&self, protection: &Protection) -> Result<Keyring<AnyProtector>> {
+        Ok(Keyring::new(self.keyring_path(), protection.protector()?))
     }
 
     /// The keyring for a device being set up. A keyring left in `Pairing`
@@ -446,9 +517,9 @@ impl DernClient {
     /// refused.
     fn fresh_keyring(
         &self,
-        passphrase: &str,
-    ) -> Result<(Keyring<PassphraseProtector>, KeyringContents)> {
-        let ring = self.keyring(passphrase)?;
+        protection: &Protection,
+    ) -> Result<(Keyring<AnyProtector>, KeyringContents)> {
+        let ring = self.keyring(protection)?;
         let mut contents = ring.load()?;
         if contents.identity.is_some() {
             return Err(DernError::new("this device is already set up"));
@@ -465,7 +536,11 @@ impl DernClient {
     }
 
     /// Builds the engine for an enrolled keyring and keeps it.
-    async fn activate(&self, contents: KeyringContents, passphrase: &str) -> Result<AccountInfo> {
+    async fn activate(
+        &self,
+        contents: KeyringContents,
+        protection: Protection,
+    ) -> Result<AccountInfo> {
         contents.state.require_active()?;
         let identity = contents
             .identity
@@ -475,7 +550,8 @@ impl DernClient {
             .session
             .clone()
             .ok_or_else(|| DernError::new("keyring has no PDS session"))?;
-        let net = self.network(&session, passphrase).await?;
+        *self.protection.lock().expect("lock") = Some(protection);
+        let net = self.network(&session).await?;
         if net.did() != identity.did {
             return Err(DernError::new(
                 "the PDS session is for a different account than this device",
@@ -499,29 +575,32 @@ impl DernClient {
 
     /// Resumes the stored session. Rotated OAuth refresh tokens are written
     /// back to the keyring at once, as the CLI does.
-    async fn network(&self, session: &SessionConfig, passphrase: &str) -> Result<AtprotoNetwork> {
+    async fn network(&self, session: &SessionConfig) -> Result<AtprotoNetwork> {
         let o = session.oauth.as_ref().ok_or_else(|| {
             DernError::new("the app signs in with OAuth only; set the device up again")
         })?;
-        let s = Session::oauth(
-            Xrpc::new(),
-            to_grant(o),
-            None,
-            Some(self.grant_sink(passphrase)),
-        )
-        .await
-        .map_err(|e| DernError::new(format!("resuming the OAuth session: {e}")))?;
+        let s = Session::oauth(Xrpc::new(), to_grant(o), None, Some(self.grant_sink()))
+            .await
+            .map_err(|e| DernError::new(format!("resuming the OAuth session: {e}")))?;
         Ok(AtprotoNetwork::new(
             s,
             Arc::new(PlcResolver::new(&session.plc)),
         ))
     }
 
-    fn grant_sink(&self, passphrase: &str) -> GrantSink {
+    /// Saves rotated grants under whatever protects the keyring now, so a
+    /// change of protection never strands a single-use refresh token.
+    fn grant_sink(&self) -> GrantSink {
         let path = self.keyring_path();
-        let passphrase = passphrase.to_owned();
+        let protection = Arc::clone(&self.protection);
         Arc::new(move |grant: &OAuthGrant| {
-            let ring = Keyring::new(&path, PassphraseProtector::new(passphrase.clone()));
+            let Some(current) = protection.lock().expect("lock").clone() else {
+                return;
+            };
+            let Ok(protector) = current.protector() else {
+                return;
+            };
+            let ring = Keyring::new(&path, protector);
             let Ok(mut contents) = ring.load() else {
                 return;
             };
@@ -703,27 +782,65 @@ mod tests {
         let client = DernClient::new(dir.path().to_string_lossy().into_owned());
         assert_eq!(client.status().await, DeviceStatus::NotSetUp);
         assert!(client.vaults().await.is_err());
-        assert!(client.unlock("pass".into()).await.is_err());
+        assert!(client.unlock(pass("pass")).await.is_err());
+        assert_eq!(client.unlock_method().unwrap(), None);
     }
 
     #[tokio::test]
     async fn empty_passphrases_are_refused() {
         let dir = tempfile::tempdir().unwrap();
         let client = DernClient::new(dir.path().to_string_lossy().into_owned());
-        assert!(client.unlock(String::new()).await.is_err());
+        assert!(client.unlock(pass("")).await.is_err());
+        assert!(
+            client
+                .unlock(Protection::DeviceKey { key: vec![1; 31] })
+                .await
+                .is_err(),
+            "device keys are 32 bytes"
+        );
     }
 
     #[tokio::test]
     async fn an_abandoned_pairing_is_reset() {
         let dir = tempfile::tempdir().unwrap();
         let client = DernClient::new(dir.path().to_string_lossy().into_owned());
-        let ring = client.keyring("pass").unwrap();
+        let ring = client.keyring(&pass("pass")).unwrap();
         let mut contents = ring.load().unwrap();
         contents.state = contents.state.handle(DeviceEvent::BeginPairing).unwrap().0;
         ring.save(&contents).unwrap();
         assert_eq!(client.status().await, DeviceStatus::Locked);
-        let (_, contents) = client.fresh_keyring("pass").unwrap();
+        assert_eq!(
+            client.unlock_method().unwrap(),
+            Some(UnlockMethod::Passphrase)
+        );
+        let (_, contents) = client.fresh_keyring(&pass("pass")).unwrap();
         assert_eq!(contents.state, DeviceState::Fresh);
-        assert!(client.fresh_keyring("wrong").is_err());
+        assert!(client.fresh_keyring(&pass("wrong")).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_keystore_key_seals_the_keyring() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = DernClient::new(dir.path().to_string_lossy().into_owned());
+        let key = Protection::DeviceKey { key: vec![9; 32] };
+        let ring = client.keyring(&key).unwrap();
+        ring.save(&ring.load().unwrap()).unwrap();
+        assert_eq!(
+            client.unlock_method().unwrap(),
+            Some(UnlockMethod::DeviceKey)
+        );
+        assert!(client.fresh_keyring(&key).is_ok());
+        assert!(
+            client
+                .fresh_keyring(&Protection::DeviceKey { key: vec![8; 32] })
+                .is_err()
+        );
+        assert!(client.fresh_keyring(&pass("pass")).is_err());
+    }
+
+    fn pass(p: &str) -> Protection {
+        Protection::Passphrase {
+            passphrase: p.into(),
+        }
     }
 }
