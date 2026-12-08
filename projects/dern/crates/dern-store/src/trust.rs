@@ -9,27 +9,55 @@
 //! storage-engine bug exposed raw SQLite pages or swapped rows between keys,
 //! records remain confidential and authenticated.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 use async_trait::async_trait;
 use dern_core::cert::AccountRecords;
 use dern_core::crypto::{SymmetricKey, VerifyingKey};
 use dern_core::encoding::{Bytes, Transcript, hex};
 use dern_core::keys::DeviceId;
-use dern_core::ports::{ItemMark, TrustStore, VaultSnapshot};
+use dern_core::ports::{
+    IndexedItemMeta, ItemIndexFilter, ItemMark, PendingWrite, SyncCursor, TrustStore, VaultSnapshot,
+};
 use dern_core::rotation::Rotation;
 use dern_core::vault::VaultRef;
 use dern_core::{Error, Result};
+use serde::Serialize;
 use turso::Value;
 use turso::transaction::TransactionBehavior;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const LEGACY_SCHEMA_VERSION: i64 = 1;
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_V2_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const BUSY_TIMEOUT_MS: u64 = 5000;
 const COL_KEY_CONTEXT: &[u8] = b"dern/v2/turso-col";
 const NONCE_LEN: usize = 24;
+
+const SCHEMA_V3_ONLY_TABLES: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS item_index (
+      vault TEXT NOT NULL, item_id TEXT NOT NULL,
+      updated_at INTEGER NOT NULL, blob BLOB NOT NULL,
+      PRIMARY KEY (vault, item_id)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_item_index_vault_updated ON item_index (vault, updated_at DESC)",
+    "CREATE TABLE IF NOT EXISTS write_outbox (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      id TEXT NOT NULL UNIQUE,
+      vault TEXT NOT NULL,
+      item_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      blob BLOB NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_write_outbox_vault_seq ON write_outbox (vault, seq ASC)",
+    "CREATE TABLE IF NOT EXISTS sync_cursors (
+      vault TEXT NOT NULL, repo_did TEXT NOT NULL, blob BLOB NOT NULL,
+      PRIMARY KEY (vault, repo_did)
+    )",
+];
 
 const SCHEMA_V2_TABLES: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS pins (did TEXT PRIMARY KEY, root_key BLOB NOT NULL)",
@@ -140,8 +168,12 @@ pub fn open_column_blob(
     col_key.open("trust store column", &nonce, &aad, ct)
 }
 
+fn composite_row_key(a: &str, b: &str) -> String {
+    format!("{}:{}:{}", a.len(), a, b)
+}
+
 fn item_mark_row_key(vault: &str, item: &str) -> String {
-    format!("{}:{}:{}", vault.len(), vault, item)
+    composite_row_key(vault, item)
 }
 
 fn known_vault_tag(col_key: &SymmetricKey, vault: &str) -> String {
@@ -193,6 +225,78 @@ fn unpack_meta_head(plain: &[u8], sql_seq: u64) -> Result<[u8; 32]> {
         .map_err(|_| Error::Decrypt("trust store meta head"))
 }
 
+fn seal_json_blob<T: Serialize>(
+    col_key: &SymmetricKey,
+    table: &str,
+    row_key: &str,
+    what: &'static str,
+    value: &T,
+) -> Result<Vec<u8>> {
+    let plain = Zeroizing::new(serde_json::to_vec(value).map_err(|e| Error::malformed(what, e))?);
+    Ok(seal_column_blob(
+        col_key,
+        table,
+        row_key,
+        SCHEMA_VERSION,
+        &plain,
+    ))
+}
+
+fn open_item_index_row(
+    col_key: &SymmetricKey,
+    vault: &str,
+    item_id: &str,
+    sql_updated_at: u64,
+    sealed: &[u8],
+) -> Result<IndexedItemMeta> {
+    let row_key = composite_row_key(vault, item_id);
+    let plain = open_column_blob(col_key, "item_index", &row_key, SCHEMA_VERSION, sealed)?;
+    let meta: IndexedItemMeta =
+        serde_json::from_slice(&plain).map_err(|e| Error::malformed("item index", e))?;
+    if meta.vault.as_str() != vault || meta.item_id != item_id || meta.updated_at != sql_updated_at
+    {
+        return Err(Error::Decrypt("trust store item index"));
+    }
+    Ok(meta)
+}
+
+fn open_outbox_row(
+    col_key: &SymmetricKey,
+    sql_id: &str,
+    sql_vault: &str,
+    sql_item_id: &str,
+    sql_created_at: u64,
+    sealed: &[u8],
+) -> Result<PendingWrite> {
+    let plain = open_column_blob(col_key, "write_outbox", sql_id, SCHEMA_VERSION, sealed)?;
+    let entry: PendingWrite =
+        serde_json::from_slice(&plain).map_err(|e| Error::malformed("write outbox", e))?;
+    if entry.id != sql_id
+        || entry.vault.as_str() != sql_vault
+        || entry.item_id != sql_item_id
+        || entry.created_at != sql_created_at
+    {
+        return Err(Error::Decrypt("trust store write outbox"));
+    }
+    Ok(entry)
+}
+
+fn open_sync_cursor_row(
+    col_key: &SymmetricKey,
+    vault: &str,
+    repo_did: &str,
+    sealed: &[u8],
+) -> Result<SyncCursor> {
+    let row_key = composite_row_key(vault, repo_did);
+    let plain = open_column_blob(col_key, "sync_cursors", &row_key, SCHEMA_VERSION, sealed)?;
+    let cursor: SyncCursor =
+        serde_json::from_slice(&plain).map_err(|e| Error::malformed("sync cursor", e))?;
+    if cursor.vault.as_str() != vault || cursor.repo_did != repo_did {
+        return Err(Error::Decrypt("trust store sync cursor"));
+    }
+    Ok(cursor)
+}
+
 async fn rows_with(
     conn: &turso::Connection,
     sql: &str,
@@ -214,10 +318,10 @@ async fn exec_with(conn: &turso::Connection, sql: &str, params: Vec<Value>) -> R
     conn.execute(sql, params).await.map(|_| ()).map_err(db_err)
 }
 
-async fn create_v2_schema(conn: &turso::Connection) -> Result<()> {
+async fn create_v3_schema(conn: &turso::Connection) -> Result<()> {
     let tx = conn.unchecked_transaction().await.map_err(db_err)?;
     let res = async {
-        for stmt in SCHEMA_V2_TABLES {
+        for stmt in SCHEMA_V2_TABLES.iter().chain(SCHEMA_V3_ONLY_TABLES.iter()) {
             exec_with(conn, stmt, vec![]).await?;
         }
         conn.pragma_update("user_version", SCHEMA_VERSION)
@@ -358,7 +462,7 @@ async fn migrate_v1_cache_tables(conn: &turso::Connection, col_key: &SymmetricKe
     Ok(())
 }
 
-async fn migrate_v1_to_v2(conn: &turso::Connection, col_key: &SymmetricKey) -> Result<()> {
+async fn migrate_v1_to_v3(conn: &turso::Connection, col_key: &SymmetricKey) -> Result<()> {
     let tx = conn.unchecked_transaction().await.map_err(db_err)?;
     let res = async {
         for stmt in [
@@ -397,6 +501,9 @@ async fn migrate_v1_to_v2(conn: &turso::Connection, col_key: &SymmetricKey) -> R
         ] {
             exec_with(conn, stmt, vec![]).await?;
         }
+        for stmt in SCHEMA_V3_ONLY_TABLES {
+            exec_with(conn, stmt, vec![]).await?;
+        }
         conn.pragma_update("user_version", SCHEMA_VERSION)
             .await
             .map_err(db_err)?;
@@ -412,12 +519,205 @@ async fn migrate_v1_to_v2(conn: &turso::Connection, col_key: &SymmetricKey) -> R
     }
 }
 
+async fn reseal_single_key_table(
+    conn: &turso::Connection,
+    col_key: &SymmetricKey,
+    table: &str,
+    key_col: &str,
+    blob_col: &str,
+) -> Result<()> {
+    let select_sql = format!("SELECT {key_col}, {blob_col} FROM {table}");
+    let update_sql = format!("UPDATE {table} SET {blob_col} = ?1 WHERE {key_col} = ?2");
+    for r in rows_with(conn, &select_sql, vec![]).await? {
+        let key = as_text(&r[0])?;
+        let plain = open_column_blob(col_key, table, &key, SCHEMA_V2_VERSION, &as_blob(&r[1])?)?;
+        if table == "pins" {
+            VerifyingKey::from_bytes(&Bytes(plain.to_vec()))?;
+        } else if table == "known_vaults" {
+            let s = std::str::from_utf8(&plain).map_err(|e| Error::malformed("known vault", e))?;
+            VaultRef::parse(s)?;
+        }
+        let resealed = seal_column_blob(col_key, table, &key, SCHEMA_VERSION, &plain);
+        exec_with(conn, &update_sql, vec![Value::Blob(resealed), text(&key)]).await?;
+    }
+    Ok(())
+}
+
+async fn reseal_v2_tables(conn: &turso::Connection, col_key: &SymmetricKey) -> Result<()> {
+    for (table, key_col, blob_col) in [
+        ("pins", "did", "root_key"),
+        ("revocations", "did", "body"),
+        ("snapshots", "vault", "body"),
+        ("known_vaults", "vault_tag", "vault"),
+        ("accounts", "did", "body"),
+        ("rotation_plans", "vault", "plan"),
+    ] {
+        reseal_single_key_table(conn, col_key, table, key_col, blob_col).await?;
+    }
+
+    for r in rows_with(
+        conn,
+        "SELECT vault, item, version, epoch, digest FROM item_marks",
+        vec![],
+    )
+    .await?
+    {
+        let vault = as_text(&r[0])?;
+        let item = as_text(&r[1])?;
+        let version = as_int(&r[2])?;
+        let epoch = as_int(&r[3])?;
+        let row_key = item_mark_row_key(&vault, &item);
+        let plain = open_column_blob(
+            col_key,
+            "item_marks",
+            &row_key,
+            SCHEMA_V2_VERSION,
+            &as_blob(&r[4])?,
+        )?;
+        let _ = unpack_item_mark(&plain, version, epoch)?;
+        let resealed = seal_column_blob(col_key, "item_marks", &row_key, SCHEMA_VERSION, &plain);
+        exec_with(
+            conn,
+            "UPDATE item_marks SET digest = ?1 WHERE vault = ?2 AND item = ?3",
+            vec![Value::Blob(resealed), text(&vault), text(&item)],
+        )
+        .await?;
+    }
+
+    for r in rows_with(conn, "SELECT vault, seq, digest FROM meta_heads", vec![]).await? {
+        let vault = as_text(&r[0])?;
+        let seq = as_int(&r[1])?;
+        let plain = open_column_blob(
+            col_key,
+            "meta_heads",
+            &vault,
+            SCHEMA_V2_VERSION,
+            &as_blob(&r[2])?,
+        )?;
+        let _ = unpack_meta_head(&plain, seq)?;
+        let resealed = seal_column_blob(col_key, "meta_heads", &vault, SCHEMA_VERSION, &plain);
+        exec_with(
+            conn,
+            "UPDATE meta_heads SET digest = ?1 WHERE vault = ?2",
+            vec![Value::Blob(resealed), text(&vault)],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn migrate_v2_to_v3(conn: &turso::Connection, col_key: &SymmetricKey) -> Result<()> {
+    let tx = conn.unchecked_transaction().await.map_err(db_err)?;
+    let res = async {
+        exec_with(
+            conn,
+            "CREATE TABLE IF NOT EXISTS rotation_plans (vault TEXT PRIMARY KEY, plan BLOB NOT NULL)",
+            vec![],
+        )
+        .await?;
+        reseal_v2_tables(conn, col_key).await?;
+        for stmt in SCHEMA_V3_ONLY_TABLES {
+            exec_with(conn, stmt, vec![]).await?;
+        }
+        conn.pragma_update("user_version", SCHEMA_VERSION)
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+    .await;
+    match res {
+        Ok(()) => tx.commit().await.map_err(db_err),
+        Err(e) => {
+            let _ = tx.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedIndexEntry {
+    meta: IndexedItemMeta,
+    name_sort: String,
+    name_search: String,
+    kind_search: String,
+    tags_search: Vec<String>,
+    urls_search: Vec<String>,
+}
+
+impl CachedIndexEntry {
+    fn from_meta(meta: IndexedItemMeta) -> Self {
+        let name_sort = meta.name.to_lowercase();
+        let name_search = meta.name.to_ascii_lowercase();
+        let kind_search = meta.kind.as_str().to_ascii_lowercase();
+        let tags_search = meta.tags.iter().map(|t| t.to_ascii_lowercase()).collect();
+        let urls_search = meta.urls.iter().map(|u| u.to_ascii_lowercase()).collect();
+        Self {
+            meta,
+            name_sort,
+            name_search,
+            kind_search,
+            tags_search,
+            urls_search,
+        }
+    }
+}
+
+impl Zeroize for CachedIndexEntry {
+    fn zeroize(&mut self) {
+        self.meta.zeroize();
+        self.name_sort.zeroize();
+        self.name_search.zeroize();
+        self.kind_search.zeroize();
+        for t in &mut self.tags_search {
+            t.zeroize();
+        }
+        self.tags_search.clear();
+        for u in &mut self.urls_search {
+            u.zeroize();
+        }
+        self.urls_search.clear();
+    }
+}
+
+impl Drop for CachedIndexEntry {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for CachedIndexEntry {}
+
+async fn load_verified_index(
+    conn: &turso::Connection,
+    col_key: &SymmetricKey,
+) -> Result<BTreeMap<(String, String), CachedIndexEntry>> {
+    let rows = rows_with(
+        conn,
+        "SELECT vault, item_id, updated_at, blob FROM item_index",
+        vec![],
+    )
+    .await?;
+    let mut entries = BTreeMap::new();
+    for r in &rows {
+        let vault = as_text(&r[0])?;
+        let item_id = as_text(&r[1])?;
+        let updated_at = as_int(&r[2])?;
+        let blob = as_blob(&r[3])?;
+        let meta = open_item_index_row(col_key, &vault, &item_id, updated_at, &blob)?;
+        entries.insert((vault, item_id), CachedIndexEntry::from_meta(meta));
+    }
+    Ok(entries)
+}
+
 /// A [`TrustStore`] backed by Turso, encrypted with AEGIS-256 and application-layer
 /// XChaCha20-Poly1305 column AEAD.
 pub struct TursoTrustStore {
     path: PathBuf,
     conn: turso::Connection,
     col_key: SymmetricKey,
+    // In-memory decrypted index cache verified against Turso column AEAD on
+    // open/reload and maintained atomically after committed index updates.
+    index_cache: RwLock<BTreeMap<(String, String), CachedIndexEntry>>,
     // One statement or transaction at a time: the engine may sync several
     // vaults at once, and they share this connection.
     busy: futures_util::lock::Mutex<()>,
@@ -427,8 +727,8 @@ pub struct TursoTrustStore {
 
 impl TursoTrustStore {
     /// Opens (or creates) the database at `path`, encrypted under `key`,
-    /// migrating legacy schema v1 databases to v2 column AEAD atomically inside
-    /// a transaction.
+    /// migrating legacy schema v1 and v2 databases to v3 column AEAD atomically
+    /// inside a transaction.
     pub async fn open(path: &Path, key: &SymmetricKey) -> Result<Self> {
         let path_str = path
             .to_str()
@@ -472,8 +772,9 @@ impl TursoTrustStore {
         };
 
         match user_version {
-            0 => create_v2_schema(&conn).await?,
-            LEGACY_SCHEMA_VERSION => migrate_v1_to_v2(&conn, &col_key).await?,
+            0 => create_v3_schema(&conn).await?,
+            LEGACY_SCHEMA_VERSION => migrate_v1_to_v3(&conn, &col_key).await?,
+            SCHEMA_V2_VERSION => migrate_v2_to_v3(&conn, &col_key).await?,
             SCHEMA_VERSION => {}
             other if other < 0 => {
                 return Err(Error::malformed(
@@ -487,15 +788,26 @@ impl TursoTrustStore {
                 )));
             }
         }
+        let entries = load_verified_index(&conn, &col_key).await?;
         harden_db_files(path)?;
 
         Ok(Self {
             path: path.to_path_buf(),
             conn,
             col_key,
+            index_cache: RwLock::new(entries),
             busy: futures_util::lock::Mutex::new(()),
             _db: db,
         })
+    }
+
+    /// Re-reads and AEAD-verifies all `item_index` rows from disk, refreshing
+    /// the in-memory search cache.
+    pub async fn reload_item_index(&self) -> Result<()> {
+        let _busy = self.busy.lock().await;
+        let entries = load_verified_index(&self.conn, &self.col_key).await?;
+        *self.index_cache.write().expect("item index cache lock") = entries;
+        Ok(())
     }
 
     /// Deletes the database at `path`, its write-ahead log, and any rollback
@@ -1162,6 +1474,341 @@ impl TrustStore for TursoTrustStore {
     async fn clear_rotation(&self, vault: &VaultRef) -> Result<()> {
         self.clear_rotation_inner(vault).await
     }
+
+    async fn upsert_item_index(&self, vault: &VaultRef, items: &[IndexedItemMeta]) -> Result<()> {
+        let mut prepared = Vec::new();
+        let mut keep = BTreeSet::new();
+        for item in items {
+            if &item.vault != vault {
+                continue;
+            }
+            let sql_updated_at = int(item.updated_at)?;
+            let row_key = composite_row_key(vault.as_str(), &item.item_id);
+            let sealed = seal_json_blob(&self.col_key, "item_index", &row_key, "item index", item)?;
+            keep.insert(item.item_id.clone());
+            prepared.push((item.clone(), sql_updated_at, sealed));
+        }
+
+        let _busy = self.busy.lock().await;
+        let tx = self.conn.unchecked_transaction().await.map_err(db_err)?;
+        let res = async {
+            if keep.is_empty() {
+                exec_with(
+                    &self.conn,
+                    "DELETE FROM item_index WHERE vault = ?1",
+                    vec![text(vault.as_str())],
+                )
+                .await?;
+            } else {
+                let existing = rows_with(
+                    &self.conn,
+                    "SELECT item_id FROM item_index WHERE vault = ?1",
+                    vec![text(vault.as_str())],
+                )
+                .await?;
+                let mut stale = Vec::new();
+                for row in &existing {
+                    let id = as_text(&row[0])?;
+                    if !keep.contains(&id) {
+                        stale.push(id);
+                    }
+                }
+                if !stale.is_empty() {
+                    let mut del_stmt = self
+                        .conn
+                        .prepare("DELETE FROM item_index WHERE vault = ?1 AND item_id = ?2")
+                        .await
+                        .map_err(db_err)?;
+                    for id in stale {
+                        del_stmt
+                            .execute(vec![text(vault.as_str()), text(&id)])
+                            .await
+                            .map_err(db_err)?;
+                    }
+                }
+                let mut upsert_stmt = self
+                    .conn
+                    .prepare(
+                        "INSERT INTO item_index (vault, item_id, updated_at, blob)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT (vault, item_id) DO UPDATE
+                         SET updated_at = excluded.updated_at, blob = excluded.blob",
+                    )
+                    .await
+                    .map_err(db_err)?;
+                for (meta, sql_updated_at, sealed) in &prepared {
+                    upsert_stmt
+                        .execute(vec![
+                            text(vault.as_str()),
+                            text(&meta.item_id),
+                            sql_updated_at.clone(),
+                            Value::Blob(sealed.clone()),
+                        ])
+                        .await
+                        .map_err(db_err)?;
+                }
+            }
+            Ok(())
+        }
+        .await;
+        match res {
+            Ok(()) => {
+                tx.commit().await.map_err(db_err)?;
+                harden_db_files(&self.path)?;
+                let mut cache = self.index_cache.write().expect("item index cache lock");
+                cache.retain(|(v, _), _| v != vault.as_str());
+                for (meta, _, _) in prepared {
+                    cache.insert(
+                        (vault.as_str().to_owned(), meta.item_id.clone()),
+                        CachedIndexEntry::from_meta(meta),
+                    );
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn remove_item_index(&self, vault: &VaultRef, item_id: &str) -> Result<()> {
+        let _busy = self.busy.lock().await;
+        exec_with(
+            &self.conn,
+            "DELETE FROM item_index WHERE vault = ?1 AND item_id = ?2",
+            vec![text(vault.as_str()), text(item_id)],
+        )
+        .await?;
+        harden_db_files(&self.path)?;
+        self.index_cache
+            .write()
+            .expect("item index cache lock")
+            .remove(&(vault.as_str().to_owned(), item_id.to_owned()));
+        Ok(())
+    }
+
+    async fn query_item_index(&self, filter: &ItemIndexFilter) -> Result<Vec<IndexedItemMeta>> {
+        let url_needle = filter
+            .url_host
+            .as_deref()
+            .map(|h| h.trim().to_ascii_lowercase());
+        let cache = self.index_cache.read().expect("item index cache lock");
+        let mut matched: Vec<&CachedIndexEntry> = cache
+            .values()
+            .filter(|entry| {
+                let m = &entry.meta;
+                filter.vault.as_ref().is_none_or(|v| &m.vault == v)
+                    && filter
+                        .kind
+                        .as_ref()
+                        .is_none_or(|k| m.kind.as_str() == k.as_str())
+                    && filter
+                        .tag
+                        .as_ref()
+                        .is_none_or(|t| m.tags.iter().any(|mt| mt.eq_ignore_ascii_case(t)))
+                    && url_needle.as_deref().is_none_or(|needle| {
+                        entry
+                            .urls_search
+                            .iter()
+                            .any(|u| needle.is_empty() || u.contains(needle))
+                    })
+                    && filter.favorite.is_none_or(|f| m.favorite == f)
+                    && (filter.include_archived || !m.archived)
+                    && (filter.include_trashed || !m.trashed)
+                    && filter.has_totp.is_none_or(|t| m.has_totp == t)
+            })
+            .collect();
+        matched.sort_by(|a, b| {
+            (Reverse(a.meta.favorite), &a.name_sort, &a.meta.item_id).cmp(&(
+                Reverse(b.meta.favorite),
+                &b.name_sort,
+                &b.meta.item_id,
+            ))
+        });
+        Ok(matched.into_iter().map(|e| e.meta.clone()).collect())
+    }
+
+    async fn search_item_index(
+        &self,
+        vault: Option<&VaultRef>,
+        query: &str,
+        include_archived: bool,
+        include_trashed: bool,
+    ) -> Result<Vec<IndexedItemMeta>> {
+        let needle = query.trim().to_ascii_lowercase();
+        let cache = self.index_cache.read().expect("item index cache lock");
+        let mut matched: Vec<&CachedIndexEntry> = cache
+            .values()
+            .filter(|entry| {
+                let m = &entry.meta;
+                vault.is_none_or(|v| &m.vault == v)
+                    && (include_archived || !m.archived)
+                    && (include_trashed || !m.trashed)
+                    && (needle.is_empty()
+                        || entry.name_search.contains(&needle)
+                        || entry.kind_search.contains(&needle)
+                        || entry.tags_search.iter().any(|t| t.contains(&needle))
+                        || entry.urls_search.iter().any(|u| u.contains(&needle)))
+            })
+            .collect();
+        matched.sort_by(|a, b| {
+            (Reverse(a.meta.favorite), &a.name_sort, &a.meta.item_id).cmp(&(
+                Reverse(b.meta.favorite),
+                &b.name_sort,
+                &b.meta.item_id,
+            ))
+        });
+        Ok(matched.into_iter().map(|e| e.meta.clone()).collect())
+    }
+
+    async fn enqueue_write(&self, entry: &PendingWrite) -> Result<()> {
+        let sql_created_at = int(entry.created_at)?;
+        let sealed = seal_json_blob(
+            &self.col_key,
+            "write_outbox",
+            &entry.id,
+            "write outbox",
+            entry,
+        )?;
+        self.exec(
+            "INSERT INTO write_outbox (id, vault, item_id, created_at, blob)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (id) DO UPDATE
+             SET vault = excluded.vault,
+                 item_id = excluded.item_id,
+                 created_at = excluded.created_at,
+                 blob = excluded.blob",
+            vec![
+                text(&entry.id),
+                text(entry.vault.as_str()),
+                text(&entry.item_id),
+                sql_created_at,
+                Value::Blob(sealed),
+            ],
+        )
+        .await
+    }
+
+    async fn pending_writes(&self, vault: Option<&VaultRef>) -> Result<Vec<PendingWrite>> {
+        let rows = match vault {
+            Some(v) => {
+                self.rows(
+                    "SELECT id, vault, item_id, created_at, blob
+                     FROM write_outbox WHERE vault = ?1 ORDER BY seq ASC",
+                    vec![text(v.as_str())],
+                )
+                .await?
+            }
+            None => {
+                self.rows(
+                    "SELECT id, vault, item_id, created_at, blob
+                     FROM write_outbox ORDER BY seq ASC",
+                    vec![],
+                )
+                .await?
+            }
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let id = as_text(&r[0])?;
+            let row_vault = as_text(&r[1])?;
+            let item_id = as_text(&r[2])?;
+            let created_at = as_int(&r[3])?;
+            let blob = as_blob(&r[4])?;
+            let entry =
+                open_outbox_row(&self.col_key, &id, &row_vault, &item_id, created_at, &blob)?;
+            if !entry.synced {
+                out.push(entry);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn mark_write_synced(&self, id: &str) -> Result<()> {
+        let _busy = self.busy.lock().await;
+        let tx = self.conn.unchecked_transaction().await.map_err(db_err)?;
+        let res = async {
+            let rows = rows_with(
+                &self.conn,
+                "SELECT vault, item_id, created_at, blob FROM write_outbox WHERE id = ?1",
+                vec![text(id)],
+            )
+            .await?;
+            let Some(row) = rows.first() else {
+                return Ok(());
+            };
+            let vault = as_text(&row[0])?;
+            let item_id = as_text(&row[1])?;
+            let created_at = as_int(&row[2])?;
+            let blob = as_blob(&row[3])?;
+            let mut entry =
+                open_outbox_row(&self.col_key, id, &vault, &item_id, created_at, &blob)?;
+            entry.synced = true;
+            entry.conflict = None;
+            let resealed =
+                seal_json_blob(&self.col_key, "write_outbox", id, "write outbox", &entry)?;
+            exec_with(
+                &self.conn,
+                "UPDATE write_outbox SET blob = ?1 WHERE id = ?2",
+                vec![Value::Blob(resealed), text(id)],
+            )
+            .await
+        }
+        .await;
+        match res {
+            Ok(()) => {
+                tx.commit().await.map_err(db_err)?;
+                harden_db_files(&self.path)?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn drop_pending_write(&self, id: &str) -> Result<()> {
+        self.exec("DELETE FROM write_outbox WHERE id = ?1", vec![text(id)])
+            .await
+    }
+
+    async fn save_sync_cursor(&self, cursor: &SyncCursor) -> Result<()> {
+        let row_key = composite_row_key(cursor.vault.as_str(), &cursor.repo_did);
+        let sealed = seal_json_blob(
+            &self.col_key,
+            "sync_cursors",
+            &row_key,
+            "sync cursor",
+            cursor,
+        )?;
+        self.exec(
+            "INSERT INTO sync_cursors (vault, repo_did, blob)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT (vault, repo_did) DO UPDATE SET blob = excluded.blob",
+            vec![
+                text(cursor.vault.as_str()),
+                text(&cursor.repo_did),
+                Value::Blob(sealed),
+            ],
+        )
+        .await
+    }
+
+    async fn sync_cursor(&self, vault: &VaultRef, repo_did: &str) -> Result<Option<SyncCursor>> {
+        let rows = self
+            .rows(
+                "SELECT blob FROM sync_cursors WHERE vault = ?1 AND repo_did = ?2",
+                vec![text(vault.as_str()), text(repo_did)],
+            )
+            .await?;
+        rows.first()
+            .map(|r| {
+                open_sync_cursor_row(&self.col_key, vault.as_str(), repo_did, &as_blob(&r[0])?)
+            })
+            .transpose()
+    }
 }
 
 #[cfg(test)]
@@ -1405,11 +2052,14 @@ mod tests {
                 .any(|w| w == b"at:space")
         );
 
-        assert!(open_column_blob(&store.col_key, "accounts", "did:a", 2, &snap_blob).is_err());
-        assert!(open_column_blob(&store.col_key, "snapshots", "did:b", 2, &snap_blob).is_err());
-        assert!(
-            open_column_blob(&store.col_key, "snapshots", vault.as_str(), 1, &snap_blob).is_err()
-        );
+        for (table, row_key, ver) in [
+            ("accounts", "did:a", SCHEMA_VERSION),
+            ("snapshots", "did:b", SCHEMA_VERSION),
+            ("snapshots", vault.as_str(), SCHEMA_V2_VERSION),
+            ("snapshots", vault.as_str(), 1),
+        ] {
+            assert!(open_column_blob(&store.col_key, table, row_key, ver, &snap_blob).is_err());
+        }
     }
 
     #[tokio::test]
@@ -2182,5 +2832,818 @@ mod tests {
         );
         reopened.clear_rotation(&vault).await.unwrap();
         assert!(reopened.pending_rotation(&vault).await.unwrap().is_none());
+    }
+
+    #[derive(Default, Clone, Copy)]
+    enum IndexState {
+        #[default]
+        Active,
+        Archived,
+        Trashed,
+    }
+
+    #[derive(Default, Clone, Copy)]
+    struct IndexFlags {
+        favorite: bool,
+        state: IndexState,
+        has_totp: bool,
+    }
+
+    fn make_indexed_meta(vault: &VaultRef, i: usize, flags: IndexFlags) -> IndexedItemMeta {
+        use dern_core::item::ItemType;
+        IndexedItemMeta {
+            vault: vault.clone(),
+            item_id: format!("item-{i:04}"),
+            name: format!("Service Entry {i:04}"),
+            kind: ItemType::parse(if i.is_multiple_of(3) {
+                "#Login"
+            } else if i % 3 == 1 {
+                "#Database"
+            } else {
+                "#Secret"
+            })
+            .unwrap(),
+            tags: vec![
+                if i.is_multiple_of(2) {
+                    "work".into()
+                } else {
+                    "personal".into()
+                },
+                format!("bucket-{}", i % 10),
+            ],
+            urls: vec![format!("https://app-{i:04}.example.internal/login")],
+            favorite: flags.favorite,
+            archived: matches!(flags.state, IndexState::Archived),
+            trashed: matches!(flags.state, IndexState::Trashed),
+            has_totp: flags.has_totp,
+            updated_at: 1_700_000_000 + u64::try_from(i).unwrap(),
+        }
+    }
+
+    fn test_vault(suffix: &str) -> VaultRef {
+        VaultRef::parse(&format!(
+            "at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/academy.rawkode.dern.vault/{suffix}"
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn item_index_5000_items_encrypted_and_sub_10ms_search() {
+        use dern_core::ports::memory::MemoryTrust;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index5k.db");
+        let key = SymmetricKey::generate();
+        let vault_a = test_vault("va");
+        let vault_b = test_vault("vb");
+
+        let items: Vec<IndexedItemMeta> = (0..5_000usize)
+            .map(|i| {
+                let state = if i == 4_900 {
+                    IndexState::Archived
+                } else if i == 4_901 {
+                    IndexState::Trashed
+                } else {
+                    IndexState::Active
+                };
+                make_indexed_meta(
+                    &vault_a,
+                    i,
+                    IndexFlags {
+                        favorite: i == 4_242,
+                        state,
+                        has_totp: i.is_multiple_of(5),
+                    },
+                )
+            })
+            .collect();
+
+        let mem = MemoryTrust::default();
+        mem.upsert_item_index(&vault_a, &items).await.unwrap();
+
+        let store = TursoTrustStore::open(&path, &key).await.unwrap();
+        store.upsert_item_index(&vault_a, &items).await.unwrap();
+        store
+            .upsert_item_index(
+                &vault_b,
+                &[make_indexed_meta(
+                    &vault_b,
+                    9_999,
+                    IndexFlags {
+                        favorite: true,
+                        has_totp: true,
+                        ..Default::default()
+                    },
+                )],
+            )
+            .await
+            .unwrap();
+
+        let sample_blob = cell_blob(
+            &store.conn,
+            "SELECT blob FROM item_index WHERE vault = ?1 AND item_id = 'item-4242'",
+            vault_a.as_str(),
+        )
+        .await;
+        assert!(!sample_blob.windows(13).any(|w| w == b"Service Entry"));
+        assert!(!sample_blob.windows(16).any(|w| w == b"example.internal"));
+        let raw_db = std::fs::read(&path).unwrap();
+        assert!(!raw_db.windows(13).any(|w| w == b"Service Entry"));
+        assert!(!raw_db.windows(16).any(|w| w == b"example.internal"));
+
+        let mem_hits = mem
+            .search_item_index(Some(&vault_a), "4242", false, false)
+            .await
+            .unwrap();
+        assert_eq!(mem_hits.len(), 1);
+        assert_eq!(mem_hits[0].item_id, "item-4242");
+
+        let t_turso = Instant::now();
+        let turso_hits = store
+            .search_item_index(Some(&vault_a), "app-4242.example", false, false)
+            .await
+            .unwrap();
+        let turso_elapsed = t_turso.elapsed();
+        assert_eq!(turso_hits.len(), 1);
+        assert_eq!(turso_hits[0].item_id, "item-4242");
+        assert!(
+            turso_elapsed.as_millis() < 10,
+            "TursoTrustStore 5k search took {turso_elapsed:?}"
+        );
+
+        let t_query = Instant::now();
+        let query_hits = store
+            .query_item_index(&ItemIndexFilter {
+                vault: Some(vault_a.clone()),
+                url_host: Some("app-4242.example.internal".into()),
+                favorite: Some(true),
+                has_totp: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let query_elapsed = t_query.elapsed();
+        assert_eq!(query_hits.len(), 1);
+        assert_eq!(query_hits[0].item_id, "item-4242");
+        assert!(
+            query_elapsed.as_millis() < 10,
+            "TursoTrustStore 5k query took {query_elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn item_index_filters_and_reconciles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index_filter.db");
+        let key = SymmetricKey::generate();
+        let vault_a = test_vault("va");
+
+        let items = vec![
+            make_indexed_meta(&vault_a, 1, IndexFlags::default()),
+            make_indexed_meta(&vault_a, 2, IndexFlags::default()),
+            make_indexed_meta(
+                &vault_a,
+                3,
+                IndexFlags {
+                    state: IndexState::Archived,
+                    ..Default::default()
+                },
+            ),
+            make_indexed_meta(
+                &vault_a,
+                4,
+                IndexFlags {
+                    state: IndexState::Trashed,
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        let store = TursoTrustStore::open(&path, &key).await.unwrap();
+        store.upsert_item_index(&vault_a, &items).await.unwrap();
+
+        for (needle, inc_arch, inc_trash, expected) in [
+            ("0003", false, false, 0usize),
+            ("0003", true, false, 1),
+            ("0004", false, false, 0),
+            ("0004", false, true, 1),
+        ] {
+            assert_eq!(
+                store
+                    .search_item_index(Some(&vault_a), needle, inc_arch, inc_trash)
+                    .await
+                    .unwrap()
+                    .len(),
+                expected
+            );
+        }
+
+        store
+            .remove_item_index(&vault_a, "item-0001")
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .search_item_index(Some(&vault_a), "item-0001", true, true)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+        store
+            .upsert_item_index(&vault_a, &items[1..3])
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .query_item_index(&ItemIndexFilter {
+                    vault: Some(vault_a.clone()),
+                    include_archived: true,
+                    include_trashed: true,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn item_index_rejects_aead_and_sql_tampering() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index_tamper.db");
+        let key = SymmetricKey::generate();
+        let vault_a = test_vault("va");
+        let vault_b = test_vault("vb");
+
+        let store = TursoTrustStore::open(&path, &key).await.unwrap();
+        store
+            .upsert_item_index(
+                &vault_a,
+                &[make_indexed_meta(&vault_a, 2, IndexFlags::default())],
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_item_index(
+                &vault_b,
+                &[make_indexed_meta(&vault_b, 9, IndexFlags::default())],
+            )
+            .await
+            .unwrap();
+
+        // SQL integer tampering on updated_at fails reload.
+        exec_with(
+            &store.conn,
+            "UPDATE item_index SET updated_at = 123 WHERE vault = ?1 AND item_id = 'item-0002'",
+            vec![text(vault_a.as_str())],
+        )
+        .await
+        .unwrap();
+        assert!(store.reload_item_index().await.is_err());
+
+        // Row swap across vaults fails AAD on reload.
+        let mut blob_b = cell_blob(
+            &store.conn,
+            "SELECT blob FROM item_index WHERE vault = ?1 AND item_id = 'item-0009'",
+            vault_b.as_str(),
+        )
+        .await;
+        exec_with(
+            &store.conn,
+            "UPDATE item_index SET updated_at = ?1, blob = ?2 WHERE vault = ?3 AND item_id = 'item-0002'",
+            vec![
+                int(1_700_000_002).unwrap(),
+                Value::Blob(blob_b.clone()),
+                text(vault_a.as_str()),
+            ],
+        )
+        .await
+        .unwrap();
+        assert!(store.reload_item_index().await.is_err());
+
+        // Bitflip on vault_b blob fails reopen.
+        exec_with(
+            &store.conn,
+            "DELETE FROM item_index WHERE vault = ?1 AND item_id = 'item-0002'",
+            vec![text(vault_a.as_str())],
+        )
+        .await
+        .unwrap();
+        *blob_b.last_mut().unwrap() ^= 0x01;
+        exec_with(
+            &store.conn,
+            "UPDATE item_index SET blob = ?1 WHERE vault = ?2 AND item_id = 'item-0009'",
+            vec![Value::Blob(blob_b), text(vault_b.as_str())],
+        )
+        .await
+        .unwrap();
+        drop(store);
+        assert!(TursoTrustStore::open(&path, &key).await.is_err());
+    }
+
+    fn make_pending_write(
+        id: &str,
+        vault: &VaultRef,
+        item_id: &str,
+        op: dern_core::ports::OfflineWriteOp,
+        created_at: u64,
+    ) -> PendingWrite {
+        PendingWrite {
+            id: id.into(),
+            vault: vault.clone(),
+            item_id: item_id.into(),
+            op,
+            base_version: Some(3),
+            base_digest: Some([0x22; 32]),
+            created_at,
+            synced: false,
+            conflict: None,
+        }
+    }
+
+    fn write_ids(xs: &[PendingWrite]) -> Vec<&str> {
+        xs.iter().map(|w| w.id.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn write_outbox_persists_fifo_conflict_updates_sync_and_tamper_detection() {
+        use dern_core::item::{ItemPlaintext, ItemType};
+        use dern_core::ports::OfflineWriteOp;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outbox.db");
+        let key = SymmetricKey::generate();
+        let vault_a = test_vault("va");
+        let vault_b = test_vault("vb");
+        let store = TursoTrustStore::open(&path, &key).await.unwrap();
+
+        let mut pt = ItemPlaintext::new("secret-bank", ItemType::parse("#Login").unwrap());
+        pt.fields
+            .insert("password".into(), "super-offline-secret-pw".into());
+
+        let w1 = make_pending_write("w-1", &vault_a, "i-1", OfflineWriteOp::Upsert(pt), 100);
+        let w2 = make_pending_write("w-2", &vault_b, "i-2", OfflineWriteOp::Trash, 101);
+        let w3 = make_pending_write("w-3", &vault_a, "i-3", OfflineWriteOp::Restore, 102);
+
+        store.enqueue_write(&w1).await.unwrap();
+        store.enqueue_write(&w2).await.unwrap();
+        store.enqueue_write(&w3).await.unwrap();
+
+        let outbox_blob = cell_blob(
+            &store.conn,
+            "SELECT blob FROM write_outbox WHERE id = ?1",
+            "w-1",
+        )
+        .await;
+        assert!(
+            !outbox_blob
+                .windows(23)
+                .any(|w| w == b"super-offline-secret-pw")
+        );
+
+        assert_eq!(
+            write_ids(&store.pending_writes(None).await.unwrap()),
+            vec!["w-1", "w-2", "w-3"]
+        );
+        assert_eq!(
+            write_ids(&store.pending_writes(Some(&vault_a)).await.unwrap()),
+            vec!["w-1", "w-3"]
+        );
+
+        let mut w1_conflict = w1.clone();
+        w1_conflict.conflict = Some("swapRecord mismatch".into());
+        store.enqueue_write(&w1_conflict).await.unwrap();
+        let after_conflict = store.pending_writes(None).await.unwrap();
+        assert_eq!(write_ids(&after_conflict), vec!["w-1", "w-2", "w-3"]);
+        assert_eq!(
+            after_conflict[0].conflict.as_deref(),
+            Some("swapRecord mismatch")
+        );
+
+        store.mark_write_synced("w-2").await.unwrap();
+        assert_eq!(
+            write_ids(&store.pending_writes(None).await.unwrap()),
+            vec!["w-1", "w-3"]
+        );
+        store.drop_pending_write("w-3").await.unwrap();
+        assert_eq!(store.pending_writes(None).await.unwrap().len(), 1);
+
+        // Tampering SQL created_at or swapping rows fails AEAD / consistency check.
+        exec_with(
+            &store.conn,
+            "UPDATE write_outbox SET created_at = 999 WHERE id = ?1",
+            vec![text("w-1")],
+        )
+        .await
+        .unwrap();
+        assert!(store.pending_writes(None).await.is_err());
+
+        let w2_blob = cell_blob(
+            &store.conn,
+            "SELECT blob FROM write_outbox WHERE id = ?1",
+            "w-2",
+        )
+        .await;
+        exec_with(
+            &store.conn,
+            "UPDATE write_outbox SET created_at = 100, blob = ?1 WHERE id = ?2",
+            vec![Value::Blob(w2_blob), text("w-1")],
+        )
+        .await
+        .unwrap();
+        assert!(store.pending_writes(None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn sync_cursors_round_trip_and_reject_tampering() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cursors.db");
+        let key = SymmetricKey::generate();
+        let vault_a = test_vault("va");
+        let store = TursoTrustStore::open(&path, &key).await.unwrap();
+
+        assert!(
+            store
+                .sync_cursor(&vault_a, "did:a")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let c1 = SyncCursor {
+            vault: vault_a.clone(),
+            repo_did: "did:a".into(),
+            rev: Some("rev-10".into()),
+            last_rkeys: BTreeMap::from([("academy.rawkode.dern.item".into(), "3lzy9".into())]),
+            updated_at: 500,
+        };
+        let c2 = SyncCursor {
+            vault: vault_a.clone(),
+            repo_did: "did:b".into(),
+            rev: Some("rev-20".into()),
+            last_rkeys: BTreeMap::new(),
+            updated_at: 501,
+        };
+        store.save_sync_cursor(&c1).await.unwrap();
+        store.save_sync_cursor(&c2).await.unwrap();
+        assert_eq!(
+            store.sync_cursor(&vault_a, "did:a").await.unwrap(),
+            Some(c1)
+        );
+        assert_eq!(
+            store.sync_cursor(&vault_a, "did:b").await.unwrap(),
+            Some(c2)
+        );
+
+        let blob_b = rows_with(
+            &store.conn,
+            "SELECT blob FROM sync_cursors WHERE vault = ?1 AND repo_did = ?2",
+            vec![text(vault_a.as_str()), text("did:b")],
+        )
+        .await
+        .unwrap()[0][0]
+            .clone();
+        exec_with(
+            &store.conn,
+            "UPDATE sync_cursors SET blob = ?1 WHERE vault = ?2 AND repo_did = ?3",
+            vec![blob_b, text(vault_a.as_str()), text("did:a")],
+        )
+        .await
+        .unwrap();
+        assert!(store.sync_cursor(&vault_a, "did:a").await.is_err());
+    }
+
+    async fn seed_v2_trust_rows(
+        conn: &turso::Connection,
+        col_key: &SymmetricKey,
+        vault: &VaultRef,
+        root_vk: &VerifyingKey,
+    ) {
+        let pin = seal_column_blob(
+            col_key,
+            "pins",
+            "did:a",
+            SCHEMA_V2_VERSION,
+            root_vk.as_slice(),
+        );
+        exec_with(
+            conn,
+            "INSERT INTO pins (did, root_key) VALUES (?1, ?2)",
+            vec![text("did:a"), Value::Blob(pin)],
+        )
+        .await
+        .unwrap();
+
+        let mark_rk = item_mark_row_key(vault.as_str(), "item-v2");
+        let mark_blob = seal_column_blob(
+            col_key,
+            "item_marks",
+            &mark_rk,
+            SCHEMA_V2_VERSION,
+            &pack_item_mark(7, 3, &[0x42; 32]),
+        );
+        exec_with(
+            conn,
+            "INSERT INTO item_marks (vault, item, version, epoch, digest) VALUES (?1, ?2, 7, 3, ?3)",
+            vec![
+                text(vault.as_str()),
+                text("item-v2"),
+                Value::Blob(mark_blob),
+            ],
+        )
+        .await
+        .unwrap();
+
+        let meta_blob = seal_column_blob(
+            col_key,
+            "meta_heads",
+            vault.as_str(),
+            SCHEMA_V2_VERSION,
+            &pack_meta_head(12, &[0x66; 32]),
+        );
+        exec_with(
+            conn,
+            "INSERT INTO meta_heads (vault, seq, digest) VALUES (?1, 12, ?2)",
+            vec![text(vault.as_str()), Value::Blob(meta_blob)],
+        )
+        .await
+        .unwrap();
+
+        let revs = serde_json::to_vec(&BTreeSet::from([DeviceId("dev-v2".into())])).unwrap();
+        let rev_blob = seal_column_blob(col_key, "revocations", "did:a", SCHEMA_V2_VERSION, &revs);
+        exec_with(
+            conn,
+            "INSERT INTO revocations (did, body) VALUES (?1, ?2)",
+            vec![text("did:a"), Value::Blob(rev_blob)],
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn seed_v2_cache_rows(
+        conn: &turso::Connection,
+        col_key: &SymmetricKey,
+        vault: &VaultRef,
+        snapshot: &VaultSnapshot,
+        acct_records: &AccountRecords,
+    ) {
+        let snap_blob = seal_column_blob(
+            col_key,
+            "snapshots",
+            vault.as_str(),
+            SCHEMA_V2_VERSION,
+            &serde_json::to_vec(snapshot).unwrap(),
+        );
+        exec_with(
+            conn,
+            "INSERT INTO snapshots (vault, body) VALUES (?1, ?2)",
+            vec![text(vault.as_str()), Value::Blob(snap_blob)],
+        )
+        .await
+        .unwrap();
+
+        let tag = known_vault_tag(col_key, vault.as_str());
+        let kv_blob = seal_column_blob(
+            col_key,
+            "known_vaults",
+            &tag,
+            SCHEMA_V2_VERSION,
+            vault.as_str().as_bytes(),
+        );
+        exec_with(
+            conn,
+            "INSERT INTO known_vaults (vault_tag, vault) VALUES (?1, ?2)",
+            vec![text(&tag), Value::Blob(kv_blob)],
+        )
+        .await
+        .unwrap();
+
+        let acct_blob = seal_column_blob(
+            col_key,
+            "accounts",
+            "did:a",
+            SCHEMA_V2_VERSION,
+            &serde_json::to_vec(acct_records).unwrap(),
+        );
+        exec_with(
+            conn,
+            "INSERT INTO accounts (did, body) VALUES (?1, ?2)",
+            vec![text("did:a"), Value::Blob(acct_blob)],
+        )
+        .await
+        .unwrap();
+
+        let rot_blob = seal_column_blob(
+            col_key,
+            "rotation_plans",
+            vault.as_str(),
+            SCHEMA_V2_VERSION,
+            b"v2-rot-plan",
+        );
+        exec_with(
+            conn,
+            "INSERT INTO rotation_plans (vault, plan) VALUES (?1, ?2)",
+            vec![text(vault.as_str()), Value::Blob(rot_blob)],
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn seed_v2_db(
+        path: &Path,
+        key: &SymmetricKey,
+        vault: &VaultRef,
+        root_vk: &VerifyingKey,
+        snapshot: &VaultSnapshot,
+        acct_records: &AccountRecords,
+    ) {
+        let col_key = derive_column_key(key);
+        let hexkey = Zeroizing::new(hex(key.expose()));
+        let db = turso::Builder::new_local(path.to_str().unwrap())
+            .experimental_encryption(true)
+            .with_encryption(turso::EncryptionOpts {
+                cipher: "aegis256".into(),
+                hexkey: (*hexkey).clone(),
+            })
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        for stmt in SCHEMA_V2_TABLES {
+            exec_with(&conn, stmt, vec![]).await.unwrap();
+        }
+        seed_v2_trust_rows(&conn, &col_key, vault, root_vk).await;
+        seed_v2_cache_rows(&conn, &col_key, vault, snapshot, acct_records).await;
+        conn.pragma_update("user_version", SCHEMA_V2_VERSION)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn migrates_v2_database_to_v3_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v2_to_v3.db");
+        let key = SymmetricKey::generate();
+        let vault = test_vault("v");
+        let account = AccountKeys::generate();
+        let root_vk = account.root().verifying_key();
+        let snapshot = VaultSnapshot {
+            vault: vault.clone(),
+            repos: vec![dern_core::ports::RepoSnapshot {
+                did: "did:a".into(),
+                records: vec![],
+                rev: Some("rev-v2".into()),
+            }],
+        };
+        let acct_records = AccountRecords {
+            root: Some(sign_root("did:a", &account, 99)),
+            devices: vec![],
+            revocations: vec![],
+            root_rotations: vec![],
+        };
+
+        seed_v2_db(&path, &key, &vault, &root_vk, &snapshot, &acct_records).await;
+
+        let store = TursoTrustStore::open(&path, &key).await.unwrap();
+        let uv_rows = rows_with(&store.conn, "PRAGMA user_version", vec![])
+            .await
+            .unwrap();
+        assert_eq!(uv_rows[0][0], Value::Integer(SCHEMA_VERSION));
+
+        assert_eq!(store.pinned_root("did:a").await.unwrap(), Some(root_vk));
+        assert_eq!(
+            store.item_high_water(&vault).await.unwrap()["item-v2"],
+            ItemMark {
+                version: 7,
+                epoch: 3,
+                digest: [0x42; 32],
+            }
+        );
+        assert_eq!(
+            store.meta_high_water(&vault).await.unwrap(),
+            Some((12, [0x66; 32]))
+        );
+        assert_eq!(
+            store.revocations("did:a").await.unwrap(),
+            BTreeSet::from([DeviceId("dev-v2".into())])
+        );
+        assert_eq!(store.cached_snapshot(&vault).await.unwrap(), Some(snapshot));
+        assert_eq!(store.known_vaults().await.unwrap(), vec![vault.clone()]);
+        assert_eq!(
+            store.cached_account("did:a").await.unwrap().unwrap().root,
+            acct_records.root
+        );
+        assert_eq!(
+            store
+                .pending_rotation_bytes(&vault)
+                .await
+                .unwrap()
+                .as_ref()
+                .map(|z| z.as_slice()),
+            Some(b"v2-rot-plan".as_slice())
+        );
+
+        let pin_blob = cell_blob(
+            &store.conn,
+            "SELECT root_key FROM pins WHERE did = ?1",
+            "did:a",
+        )
+        .await;
+        assert!(
+            open_column_blob(
+                &store.col_key,
+                "pins",
+                "did:a",
+                SCHEMA_V2_VERSION,
+                &pin_blob
+            )
+            .is_err()
+        );
+
+        store
+            .upsert_item_index(
+                &vault,
+                &[make_indexed_meta(&vault, 1, IndexFlags::default())],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .search_item_index(Some(&vault), "0001", false, false)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_v2_migration_rolls_back_leaving_v2_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_path = dir.path().join("bad_v2.db");
+        let key = SymmetricKey::generate();
+        let vault = test_vault("v");
+        let account = AccountKeys::generate();
+        let root_vk = account.root().verifying_key();
+        let snapshot = VaultSnapshot {
+            vault: vault.clone(),
+            repos: vec![],
+        };
+        let acct_records = AccountRecords {
+            root: Some(sign_root("did:a", &account, 99)),
+            devices: vec![],
+            revocations: vec![],
+            root_rotations: vec![],
+        };
+
+        seed_v2_db(&bad_path, &key, &vault, &root_vk, &snapshot, &acct_records).await;
+        {
+            let hexkey = Zeroizing::new(hex(key.expose()));
+            let db = turso::Builder::new_local(bad_path.to_str().unwrap())
+                .experimental_encryption(true)
+                .with_encryption(turso::EncryptionOpts {
+                    cipher: "aegis256".into(),
+                    hexkey: (*hexkey).clone(),
+                })
+                .build()
+                .await
+                .unwrap();
+            let conn = db.connect().unwrap();
+            exec_with(
+                &conn,
+                "UPDATE rotation_plans SET plan = ?1 WHERE vault = ?2",
+                vec![Value::Blob(vec![0xff; 64]), text(vault.as_str())],
+            )
+            .await
+            .unwrap();
+        }
+        assert!(TursoTrustStore::open(&bad_path, &key).await.is_err());
+
+        let hexkey = Zeroizing::new(hex(key.expose()));
+        let db = turso::Builder::new_local(bad_path.to_str().unwrap())
+            .experimental_encryption(true)
+            .with_encryption(turso::EncryptionOpts {
+                cipher: "aegis256".into(),
+                hexkey: (*hexkey).clone(),
+            })
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        let uv = rows_with(&conn, "PRAGMA user_version", vec![])
+            .await
+            .unwrap();
+        assert_eq!(uv[0][0], Value::Integer(SCHEMA_V2_VERSION));
+        let col_key = derive_column_key(&key);
+        let original_pin =
+            cell_blob(&conn, "SELECT root_key FROM pins WHERE did = ?1", "did:a").await;
+        assert_eq!(
+            open_column_blob(&col_key, "pins", "did:a", SCHEMA_V2_VERSION, &original_pin)
+                .unwrap()
+                .as_slice(),
+            root_vk.as_slice()
+        );
     }
 }
