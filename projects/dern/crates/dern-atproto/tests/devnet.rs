@@ -25,7 +25,7 @@ type DevEngine = Engine<AtprotoNetwork, MemoryTrust, SystemClock>;
 async fn network(devnet: &serde_json::Value, who: &str) -> AtprotoNetwork {
     let a = &devnet["accounts"][who];
     let session = Session::login(
-        Xrpc::new(),
+        Xrpc::new().with_insecure_local(true),
         a["pds"].as_str().unwrap(),
         a["handle"].as_str().unwrap(),
         a["password"].as_str().unwrap(),
@@ -34,7 +34,7 @@ async fn network(devnet: &serde_json::Value, who: &str) -> AtprotoNetwork {
     .unwrap();
     AtprotoNetwork::new(
         session,
-        Arc::new(PlcResolver::new(devnet["plc"].as_str().unwrap())),
+        Arc::new(PlcResolver::new(devnet["plc"].as_str().unwrap()).with_insecure_local(true)),
     )
 }
 

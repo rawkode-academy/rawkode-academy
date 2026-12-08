@@ -18,6 +18,7 @@ use p256::ecdsa::{Signature, SigningKey};
 use p256::elliptic_curve::Generate as _;
 use reqwest::header::{HeaderMap, HeaderValue};
 use tokio::sync::Mutex;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::identity::DidResolver;
 use crate::xrpc::Session;
@@ -27,7 +28,7 @@ const SIGNATURE_PARAMS: &str =
 /// Renew credentials this long before they expire.
 const RENEW_MARGIN: Duration = Duration::from_mins(1);
 
-#[derive(Clone)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 struct Cached {
     credential: String,
     expires_at: u64,
@@ -85,28 +86,40 @@ impl SpaceCredentials {
         did_key(&self.key)
     }
 
-    /// Returns a valid credential for `vault`, obtaining one if needed.
+    /// Evicts any cached credential for `vault` (for example after HTTP 401).
+    pub async fn invalidate(&self, vault: &VaultRef) {
+        self.cache.lock().await.remove(vault);
+    }
+
+    /// Returns a valid credential for `vault`, obtaining one if needed without
+    /// holding the cache lock across network calls.
     pub async fn credential(
         &self,
         session: &Session,
         resolver: &dyn DidResolver,
         vault: &VaultRef,
     ) -> Result<String> {
-        let mut cache = self.cache.lock().await;
-        if let Some(c) = cache.get(vault)
-            && c.expires_at > now() + RENEW_MARGIN.as_secs()
+        let cutoff = now().saturating_add(RENEW_MARGIN.as_secs());
         {
-            return Ok(c.credential.clone());
+            let mut cache = self.cache.lock().await;
+            cache.retain(|_, c| c.expires_at > cutoff);
+            if let Some(c) = cache.get(vault) {
+                return Ok(c.credential.clone());
+            }
         }
+
         let delegation = session
             .query(
                 "com.atproto.space.getDelegationToken",
                 &[("space", vault.as_str())],
             )
             .await?;
-        let token = delegation["token"]
-            .as_str()
-            .ok_or_else(|| Error::malformed("getDelegationToken", "missing token"))?;
+        let token = Zeroizing::new(
+            delegation["token"]
+                .as_str()
+                .ok_or_else(|| Error::malformed("getDelegationToken", "missing token"))?
+                .to_owned(),
+        );
         let host = resolver.pds_endpoint(vault.authority()).await?;
         let res = session
             .xrpc()
@@ -116,45 +129,57 @@ impl SpaceCredentials {
                 &serde_json::json!({
                     "space": vault.as_str(),
                     "credentialKey": self.key_id(),
-                    "delegationToken": token,
+                    "delegationToken": token.as_str(),
                 }),
                 HeaderMap::new(),
             )
             .await?;
         let credential = res["credential"]
             .as_str()
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| Error::malformed("authorizeSpaceSync", "missing credential"))?
             .to_owned();
-        let cached = Cached {
-            expires_at: jwt_exp(&credential),
-            credential: credential.clone(),
-        };
-        cache.insert(vault.clone(), cached);
+        let expires_at = jwt_exp(&credential);
+
+        let insert_cutoff = now().saturating_add(RENEW_MARGIN.as_secs());
+        let mut cache = self.cache.lock().await;
+        cache.retain(|_, c| c.expires_at > insert_cutoff);
+        if expires_at > insert_cutoff {
+            cache.insert(
+                vault.clone(),
+                Cached {
+                    credential: credential.clone(),
+                    expires_at,
+                },
+            );
+        }
         Ok(credential)
     }
 
     /// Headers for a request authorized by `credential`, addressed to the
     /// account `audience`: the repo owner for repo reads, the space
     /// authority for writer listings.
-    #[must_use]
-    pub fn headers(&self, credential: &str, audience: &str) -> HeaderMap {
+    pub fn headers(&self, credential: &str, audience: &str) -> Result<HeaderMap> {
         let authorization = format!("Atproto-Space-Credential {credential}");
         let base = format!(
             "\"authorization\": {authorization}\n\"atproto-space-audience\": {audience}\n\"@signature-params\": {SIGNATURE_PARAMS}"
         );
         let sig: Signature = self.key.sign(base.as_bytes());
         let mut h = HeaderMap::new();
-        let mut put = |k: &'static str, v: String| {
-            h.insert(k, HeaderValue::from_str(&v).expect("ascii header"));
+        let mut put = |k: &'static str, v: String| -> Result<()> {
+            let val = HeaderValue::from_str(&v)
+                .map_err(|e| Error::malformed("space credential header", e))?;
+            h.insert(k, val);
+            Ok(())
         };
-        put("authorization", authorization);
-        put("atproto-space-audience", audience.to_owned());
-        put("signature-input", format!("sig={SIGNATURE_PARAMS}"));
+        put("authorization", authorization)?;
+        put("atproto-space-audience", audience.to_owned())?;
+        put("signature-input", format!("sig={SIGNATURE_PARAMS}"))?;
         put(
             "signature",
             format!("sig=:{}:", STANDARD.encode(sig.to_bytes())),
-        );
-        h
+        )?;
+        Ok(h)
     }
 }
 
@@ -172,5 +197,41 @@ mod tests {
     fn reads_jwt_expiry() {
         let payload = URL_SAFE_NO_PAD.encode(br#"{"exp":1234}"#);
         assert_eq!(jwt_exp(&format!("h.{payload}.s")), 1234);
+    }
+
+    #[test]
+    fn headers_reject_crlf_injection_instead_of_panicking() {
+        let creds = SpaceCredentials::new();
+        assert!(
+            creds
+                .headers("tok\r\nEvil: 1", "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa")
+                .is_err()
+        );
+        assert!(creds.headers("tok", "did:plc:a\nEvil: 1").is_err());
+        let ok = creds
+            .headers("tok", "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa")
+            .unwrap();
+        assert!(ok.contains_key("signature"));
+    }
+
+    #[tokio::test]
+    async fn cache_evicts_expired_and_invalidates() {
+        let creds = SpaceCredentials::new();
+        let vault = VaultRef::parse(
+            "at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/academy.rawkode.dern.vault/team",
+        )
+        .unwrap();
+        {
+            let mut cache = creds.cache.lock().await;
+            cache.insert(
+                vault.clone(),
+                Cached {
+                    credential: "expired".into(),
+                    expires_at: 1,
+                },
+            );
+        }
+        creds.invalidate(&vault).await;
+        assert!(!creds.cache.lock().await.contains_key(&vault));
     }
 }
