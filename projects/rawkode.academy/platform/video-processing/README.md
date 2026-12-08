@@ -42,9 +42,10 @@ A container is at most 4 vCPU, 12 GiB and 20 GB of disk (`standard-4`, used for 
   `original.mkv` and deleted once uploaded; a Matroska source is copied inside the bucket.
 - One ffmpeg decodes the source once and splits it into every rendition. HLS segments are uploaded and deleted as they finish, so
   the disk holds seconds of output, not hours.
-- A queue consumer cannot wait on a multi-hour container. The queue message only starts the job; the Durable Object looks at it
-  every 30 seconds with an alarm, learns the outcome from the container's own report, and starts the container again (up to
-  3 times in all) if it vanished without reporting. A job that runs for 12 hours is failed.
+- A queue consumer cannot wait on a multi-hour container. The queue message only starts the job; the Durable Object watches it
+  from an alarm that waits on the container (up to 10 minutes, then the next alarm takes over). That wait is also what keeps
+  the object alive: an idle Durable Object is evicted within seconds and takes its container with it. The outcome comes from the
+  container's own report; one that vanished without reporting is started again (up to 3 times in all). A job that runs for 12 hours is failed.
 
 ## Running a job
 

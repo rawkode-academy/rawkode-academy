@@ -1,6 +1,6 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { buildTranscodeStatus, GATEWAY_HOST, parseRequest, permissionsFor, resolveSpec, transcodeStatusKey, type JobKind, type JobSpec, type Permissions, type ProcessingRequest } from "./contracts.ts";
-import { decide, MAX_ATTEMPTS, POLL_SECONDS, type JobState } from "./controller.ts";
+import { decide, MAX_ATTEMPTS, WATCH_MS, type JobState } from "./controller.ts";
 import { handleGateway, type BucketLike, type JobReport } from "./gateway.ts";
 
 // The Worker entry: a queue consumer and an RPC surface to start jobs, a Durable
@@ -52,7 +52,7 @@ abstract class JobObject extends DurableObject<Env> {
 		await this.ctx.storage.put("job", state);
 		if (spec.kind === "transcode") await this.writeStatus(spec, "running");
 		await this.launch(state);
-		await this.ctx.storage.setAlarm(Date.now() + POLL_SECONDS * 1000);
+		await this.ctx.storage.setAlarm(Date.now() + 1000);
 		return state;
 	}
 
@@ -78,13 +78,15 @@ abstract class JobObject extends DurableObject<Env> {
 			case "none":
 				return;
 			case "wait":
-				await this.ctx.storage.setAlarm(Date.now() + POLL_SECONDS * 1000);
+				// Holding the alarm open on the container is what keeps this object (and so the container) alive.
+				await Promise.race([container.monitor().catch(() => undefined), new Promise((resolve) => setTimeout(resolve, WATCH_MS))]);
+				await this.ctx.storage.setAlarm(Date.now() + 1000);
 				return;
 			case "restart":
 				console.warn(`${state.spec.jobId}: the container exited without finishing (attempt ${state.attempts} of ${MAX_ATTEMPTS}); starting it again`);
 				await this.launch(state);
 				await this.ctx.storage.put("job", state);
-				await this.ctx.storage.setAlarm(Date.now() + POLL_SECONDS * 1000);
+				await this.ctx.storage.setAlarm(Date.now() + 1000);
 				return;
 			case "complete":
 				await this.settle(state, "complete");

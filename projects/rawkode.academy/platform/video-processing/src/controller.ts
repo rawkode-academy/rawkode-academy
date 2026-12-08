@@ -4,8 +4,13 @@ import type { JobReport } from "./gateway.ts";
 // What to do about one job each time its Durable Object wakes. Pure, so it runs
 // in plain Node tests; worker.ts does what it says.
 
-/** How often a running job is looked at. The container reports its own outcome, so this only notices one that died. */
-export const POLL_SECONDS = 30;
+/**
+ * How long one alarm holds the Durable Object open watching its container. A Durable Object with nothing in
+ * flight is evicted within seconds, and a container it started goes with it, so something must always be in
+ * flight: the alarm waits on the container (up to this long, well inside an alarm's wall-time limit), then
+ * sets the next alarm and looks again.
+ */
+export const WATCH_MS = 10 * 60 * 1000;
 
 /** A container that exits without reporting is started again this many times in all. */
 export const MAX_ATTEMPTS = 3;
