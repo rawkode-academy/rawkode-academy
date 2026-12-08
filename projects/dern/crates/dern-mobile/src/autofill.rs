@@ -242,13 +242,13 @@ mod tests {
     #[test]
     fn lookalike_and_parent_domains_do_not_match() {
         let m = |d: &str| names(&autofill_matches(all(), Some(d.into()), None));
-        assert!(m("notgithub.com").is_empty());
+        assert_eq!(m("notgithub.com"), Vec::<String>::new());
         assert_eq!(m("github.com.evil.example"), ["evil"]);
         assert!(
             m("google.com").is_empty(),
             "a parent domain is not offered a subdomain's login"
         );
-        assert!(m("evil.example").is_empty());
+        assert_eq!(m("evil.example"), Vec::<String>::new());
         assert!(
             m("example.com").is_empty(),
             "a bare TLD never matches by suffix"
@@ -259,7 +259,7 @@ mod tests {
     fn apps_match_only_their_own_package() {
         let m = |p: &str| names(&autofill_matches(all(), None, Some(p.into())));
         assert_eq!(m("com.example.bank"), ["app"]);
-        assert!(m("com.example").is_empty());
+        assert_eq!(m("com.example"), Vec::<String>::new());
         assert!(
             m("com.github.android").is_empty(),
             "packages are never mapped to websites"
@@ -278,8 +278,14 @@ mod tests {
 
     #[test]
     fn nothing_matches_without_a_target() {
-        assert!(autofill_matches(all(), None, None).is_empty());
-        assert!(autofill_matches(all(), Some(" ".into()), Some(String::new())).is_empty());
+        assert_eq!(
+            autofill_matches(all(), None, None),
+            Vec::<LoginEntry>::new()
+        );
+        assert_eq!(
+            autofill_matches(all(), Some(" ".into()), Some(String::new())),
+            Vec::<LoginEntry>::new()
+        );
     }
 
     #[test]
