@@ -177,6 +177,7 @@ function harness({
 			(await Promise.all(refs.map((r) => getEntry(r, options)))).filter(
 				Boolean,
 			),
+		optionalContent: (load, fallback) => load.catch(() => fallback),
 		getAllSeries: async () => [],
 		renderEntry: async () => ({ html: "", headings: [] }),
 		sameId: (a, b) => idOf(a) !== undefined && idOf(a) === idOf(b),
@@ -221,6 +222,7 @@ function harness({
 		"@/components/breadcrumb/Breadcrumb.astro": { default: empty },
 		"@/components/content/RichText.astro": { default: empty },
 		"@/components/show/SubscribeLinks.astro": { default: empty },
+		"@/components/show/ShowSeason.astro": { default: empty },
 		"@/components/newsletter/NewsletterCTA.astro": { default: empty },
 		"@/components/html/video-metadata.astro": { default: empty },
 		"@/components/video/VideoProgressBar.vue": { default: empty },

@@ -15,6 +15,7 @@ import {
 	mapNews,
 	mapPerson,
 	mapShow,
+	mapShowSeason,
 	mapSupporter,
 	mapTechnology,
 	mapTestimonial,
@@ -51,6 +52,7 @@ const SOURCE: Record<LiveCollectionName, ListSource> = {
 	courseModules: "courses",
 	learningPaths: "learningPaths",
 	supporters: "supporters",
+	showSeasons: "showSeasons",
 };
 
 export interface LoadedCollection<C extends CollectionName> {
@@ -170,6 +172,10 @@ function mapRows<C extends LiveCollectionName>(
 			return valid.map((r) =>
 				entry("supporters", r.id, mapSupporter(r)),
 			) as ContentEntry<C>[];
+		case "showSeasons":
+			return valid.map((r) =>
+				entry("showSeasons", r.id, mapShowSeason(r)),
+			) as ContentEntry<C>[];
 	}
 }
 
@@ -218,7 +224,9 @@ export async function loadCollection<C extends LiveCollectionName>(
 	// standing first).
 	const rows = mapRows(collection, cached.value, t);
 	const entries =
-		collection === "supporters" ? rows : sortLikeContentFiles(rows);
+		collection === "supporters" || collection === "showSeasons"
+			? rows
+			: sortLikeContentFiles(rows);
 	const publishTimes: number[] = [];
 	for (const entry of entries) {
 		const at = publicationDate(collection, entry.data)?.getTime();

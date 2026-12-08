@@ -22,6 +22,7 @@ import {
 	mapNews,
 	mapPerson,
 	mapShow,
+	mapShowSeason,
 	mapSupporter,
 	mapTechnology,
 	mapTestimonial,
@@ -112,6 +113,8 @@ export function buildManifest(
 		put("learningPaths", r.id, r, mapLearningPath(r));
 	for (const r of rows("supporters"))
 		put("supporters", r.id, r, mapSupporter(r));
+	for (const r of rows("showSeasons"))
+		put("showSeasons", r.id, r, mapShowSeason(r));
 	for (const course of rows("courses")) {
 		const { modules, ...rest } = course;
 		put("courses", course.id, rest, mapCourse(course));
@@ -188,6 +191,7 @@ export function diffManifests(
  */
 export const OPTIONAL_SOURCES: ReadonlySet<ListSource> = new Set([
 	"supporters",
+	"showSeasons",
 ]);
 
 /** Fetch every collection fresh from the gateway (no caches). */

@@ -19,6 +19,7 @@ export const COLLECTIONS = [
 	"courseModules",
 	"learningPaths",
 	"supporters",
+	"showSeasons",
 ] as const;
 
 export type CollectionName = (typeof COLLECTIONS)[number];
@@ -434,6 +435,27 @@ export interface SupporterData {
 	websiteUrl: string;
 	logoUrl?: string | undefined;
 	technologies: Reference<"technologies">[];
+	/** Show seasons the supporter is credited on; empty means site-wide only. */
+	seasons: Reference<"showSeasons">[];
+}
+
+/** An episode scheduled in a show season. Times are ISO-8601 UTC. */
+export interface ShowSeasonEpisodeData {
+	id: string;
+	number: number;
+	startsAt: Date;
+	endsAt: Date;
+	watchUrl?: string | undefined;
+	replayUrl?: string | undefined;
+	labUrl?: string | undefined;
+}
+
+/** A season of a show with its scheduled episodes (ordered by number). */
+export interface ShowSeasonData {
+	show: Reference<"shows">;
+	number: number;
+	name: string;
+	episodes: ShowSeasonEpisodeData[];
 }
 
 export interface CollectionDataMap {
@@ -450,6 +472,7 @@ export interface CollectionDataMap {
 	courseModules: CourseModuleData;
 	learningPaths: LearningPathData;
 	supporters: SupporterData;
+	showSeasons: ShowSeasonData;
 }
 
 export interface CacheHint {
