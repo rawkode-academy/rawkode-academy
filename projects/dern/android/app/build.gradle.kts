@@ -58,6 +58,9 @@ dependencies {
     implementation(libs.compose.material.icons)
     implementation(libs.compose.ui.tooling.preview)
     implementation(libs.kotlinx.coroutines.android)
+    // Unlocking with a fingerprint or the screen lock.
+    implementation(libs.androidx.biometric)
+    implementation(libs.androidx.fragment)
     // Pairing QR codes: drawing them, and scanning with the camera.
     implementation(libs.zxing.core)
     implementation(libs.zxing.embedded)

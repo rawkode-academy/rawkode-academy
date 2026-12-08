@@ -32,7 +32,7 @@ Dern uses no classical signatures, and only hybrid key exchange.
 | Signatures (root, devices, every record) | ML-DSA-65 (FIPS 204), context `dern/v1` |
 | Key encapsulation (envelopes, pairing, bundles) | X-Wing: ML-KEM-768 + X25519 (draft-06), then HKDF-SHA256 and ChaCha20-Poly1305 |
 | Item and vault-name encryption | XChaCha20-Poly1305 with 256-bit keys derived by HKDF-SHA256 |
-| Local keyring | Argon2id (64 MiB, t=3), then XChaCha20-Poly1305 |
+| Local keyring | Argon2id (64 MiB, t=3), then XChaCha20-Poly1305; or, on Android, a random key wrapped by the Keystore (AES-256-GCM), then XChaCha20-Poly1305 |
 | Local database | Turso native encryption, AEGIS-256 |
 | Pairing authentication | HMAC-SHA256 keyed by a 256-bit secret carried in the ticket |
 
@@ -80,7 +80,7 @@ machines, and ports (traits). The other crates are adapters.
 | `TrustStore` | Pinned roots, remembered revocations, rollback high-water marks, offline cache | `TursoTrustStore`, `MemoryTrust` |
 | `Evaluator` | Validates items against a vault's types and evaluates derived fields and `env` | `CueEvaluator`, `PassThrough` |
 | `Clock` | Time | `SystemClock` |
-| `KeyProtector` | Seals the keyring at rest | `PassphraseProtector` |
+| `KeyProtector` | Seals the keyring at rest | `PassphraseProtector`, `DeviceKeyProtector` |
 | `PairingMailbox` | A private space on your PDS where two of your devices leave pairing messages | `AtprotoNetwork`, `MemoryClient` |
 | `PairingChannel` | Moves pairing messages | `MailboxChannel`, `MemoryChannel` |
 | `SponsorHooks`, `JoinerHooks` | What pairing effects do (prompt, publish, persist) | CLI, tests |
@@ -381,8 +381,17 @@ already set up with the CLI. It is a Kotlin and Compose UI over
   showing one for an enrolled device to scan, then comparing the pairing
   code; or with the recovery kit;
 - adds other devices from the Account screen, vouching for them itself;
-- seals its keyring with its own passphrase, kept out of backups and device
-  transfers, and locks after five minutes in the background;
+- seals its keyring with a random key wrapped by an Android Keystore key
+  (in StrongBox where the phone has one), so it unlocks with the fingerprint
+  or the screen lock. Each use of the Keystore key needs a fresh check, and
+  it only works while the phone is unlocked. Dern's own keys are
+  post-quantum, which the secure hardware does not support, so the Keystore
+  guards the key that seals them rather than holding them itself. A phone
+  without a screen lock uses a passphrase instead, and the Account screen
+  switches between the two. Removing the screen lock destroys the Keystore
+  key, and the phone must then be set up again. The keyring is kept out of
+  backups and device transfers, and the app locks after five minutes in the
+  background;
 - lists vaults and items, and shows or copies fields. Screenshots are
   blocked, and copied secrets are marked sensitive and cleared after a minute.
 - creates, edits and deletes items. The editor offers the vault's item

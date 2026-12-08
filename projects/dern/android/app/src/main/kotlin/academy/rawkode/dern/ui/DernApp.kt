@@ -84,6 +84,7 @@ import androidx.compose.ui.unit.sp
 import academy.rawkode.dern.DernViewModel
 import academy.rawkode.dern.Screen
 import academy.rawkode.dern.core.DeviceSummary
+import academy.rawkode.dern.core.UnlockMethod
 import academy.rawkode.dern.core.ItemDetail
 import academy.rawkode.dern.core.ItemSummary
 import academy.rawkode.dern.core.VaultSummary
@@ -316,9 +317,13 @@ private fun SetupForm(vm: DernViewModel, recover: Boolean) {
     var confirm by remember { mutableStateOf("") }
     var ticket by remember { mutableStateOf<String?>(null) }
     val scan = rememberTicketScanner { ticket = it }
+    // With a fingerprint or screen lock, the Keystore seals the keys and no
+    // passphrase is needed.
+    val keystore = remember { vm.keystoreAvailable }
     val mismatch = confirm.isNotEmpty() && confirm != passphrase
-    val ready = handle.isNotBlank() && deviceName.isNotBlank() && passphrase.length >= 8 &&
-        passphrase == confirm && (!recover || kit.isNotBlank())
+    val ready = handle.isNotBlank() && deviceName.isNotBlank() &&
+        (keystore || (passphrase.length >= 8 && passphrase == confirm)) &&
+        (!recover || kit.isNotBlank())
     Form {
         OutlinedTextField(
             value = handle,
@@ -352,20 +357,30 @@ private fun SetupForm(vm: DernViewModel, recover: Boolean) {
         } else {
             Text("Code scanned. Sign in to pair.", style = MaterialTheme.typography.bodyMedium)
         }
-        SecretField(passphrase, { passphrase = it }, "New passphrase for this phone")
-        SecretField(confirm, { confirm = it }, "Passphrase again", isError = mismatch)
-        Text(
-            "The passphrase seals this phone's keys. It never leaves the phone, " +
-                "and at least eight characters are needed.",
-            style = MaterialTheme.typography.bodySmall,
-        )
+        if (keystore) {
+            Text(
+                "You'll unlock Dern with your fingerprint or screen lock. A key in this " +
+                    "phone's secure hardware seals Dern's keys and never leaves it.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        } else {
+            SecretField(passphrase, { passphrase = it }, "New passphrase for this phone")
+            SecretField(confirm, { confirm = it }, "Passphrase again", isError = mismatch)
+            Text(
+                "The passphrase seals this phone's keys. It never leaves the phone, " +
+                    "and at least eight characters are needed. Set a screen lock to use " +
+                    "your fingerprint instead.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
         Button(
             enabled = ready,
             onClick = {
+                val secret = if (keystore) null else passphrase
                 if (recover) {
-                    vm.recover(handle, kit, deviceName, passphrase)
+                    vm.recover(handle, kit, deviceName, secret)
                 } else {
-                    vm.pair(handle, deviceName, passphrase, ticket)
+                    vm.pair(handle, deviceName, secret, ticket)
                 }
             },
             modifier = Modifier.fillMaxWidth(),
@@ -444,6 +459,21 @@ private fun SettingUp(vm: DernViewModel) {
 
 @Composable
 private fun Locked(vm: DernViewModel) {
+    if (vm.unlockMethod == UnlockMethod.DEVICE_KEY) {
+        // Ask straight away; the button is for after a cancelled prompt.
+        LaunchedEffect(Unit) { vm.unlockWithKeys() }
+        Form {
+            Spacer(Modifier.height(48.dp))
+            Icon(Icons.Filled.Lock, contentDescription = null, modifier = Modifier.size(48.dp))
+            Text("Dern is locked", style = MaterialTheme.typography.headlineSmall)
+            Button(
+                enabled = !vm.busy,
+                onClick = vm::unlockWithKeys,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Unlock") }
+        }
+        return
+    }
     var passphrase by remember { mutableStateOf("") }
     val submit = { if (passphrase.isNotEmpty()) vm.unlock(passphrase) }
     Form {
@@ -613,6 +643,55 @@ private fun Account(vm: DernViewModel) {
         Button(onClick = vm::startAddDevice, modifier = Modifier.fillMaxWidth()) {
             Text("Add a device")
         }
+        UnlockSettings(vm)
+    }
+}
+
+/** Switches between the passphrase and the fingerprint or screen lock. */
+@Composable
+private fun UnlockSettings(vm: DernViewModel) {
+    Text("Unlocking", style = MaterialTheme.typography.titleMedium)
+    when (vm.unlockMethod) {
+        UnlockMethod.DEVICE_KEY -> {
+            var choosing by remember { mutableStateOf(false) }
+            var passphrase by remember { mutableStateOf("") }
+            var confirm by remember { mutableStateOf("") }
+            Text("With your fingerprint or screen lock.", style = MaterialTheme.typography.bodyMedium)
+            if (!choosing) {
+                OutlinedButton(onClick = { choosing = true }, modifier = Modifier.fillMaxWidth()) {
+                    Text("Use a passphrase instead")
+                }
+            } else {
+                SecretField(passphrase, { passphrase = it }, "New passphrase for this phone")
+                SecretField(
+                    confirm,
+                    { confirm = it },
+                    "Passphrase again",
+                    isError = confirm.isNotEmpty() && confirm != passphrase,
+                )
+                Button(
+                    enabled = passphrase.length >= 8 && passphrase == confirm && !vm.busy,
+                    onClick = {
+                        vm.usePassphrase(passphrase)
+                        choosing = false
+                        passphrase = ""
+                        confirm = ""
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Use this passphrase") }
+            }
+        }
+        UnlockMethod.PASSPHRASE -> {
+            Text("With a passphrase.", style = MaterialTheme.typography.bodyMedium)
+            if (vm.keystoreAvailable) {
+                OutlinedButton(
+                    enabled = !vm.busy,
+                    onClick = vm::useKeystore,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Use fingerprint or screen lock instead") }
+            }
+        }
+        null -> {}
     }
 }
 
