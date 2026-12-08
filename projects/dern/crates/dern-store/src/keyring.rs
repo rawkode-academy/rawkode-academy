@@ -87,6 +87,98 @@ impl KeyProtector for PassphraseProtector {
     }
 }
 
+/// Protection by a 32-byte key that something outside Dern keeps, such as
+/// a key wrapped by the Android Keystore and released only after a
+/// biometric check. No stretching: the key is already random.
+pub struct DeviceKeyProtector {
+    key: SymmetricKey,
+}
+
+impl DeviceKeyProtector {
+    /// Uses the given key.
+    #[must_use]
+    pub fn new(key: [u8; 32]) -> Self {
+        Self {
+            key: SymmetricKey::from_bytes(key),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct KeyEnvelope {
+    nonce: Bytes,
+    ct: Bytes,
+}
+
+impl KeyProtector for DeviceKeyProtector {
+    fn scheme(&self) -> &'static str {
+        "device-key-xchacha20poly1305"
+    }
+
+    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        let (nonce, ct) = self.key.seal(b"dern/v1/keyring", plaintext);
+        Ok(serde_json::to_vec(&KeyEnvelope { nonce, ct }).expect("serializes"))
+    }
+
+    fn open(&self, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        let env: KeyEnvelope =
+            serde_json::from_slice(sealed).map_err(|e| Error::malformed("keyring", e))?;
+        self.key
+            .open(
+                "keyring (wrong device key?)",
+                &env.nonce,
+                b"dern/v1/keyring",
+                env.ct.as_slice(),
+            )
+            .map(Zeroizing::new)
+    }
+}
+
+/// Either protector, chosen at run time.
+pub enum AnyProtector {
+    /// A passphrase.
+    Passphrase(PassphraseProtector),
+    /// A key kept outside Dern.
+    DeviceKey(DeviceKeyProtector),
+}
+
+impl KeyProtector for AnyProtector {
+    fn scheme(&self) -> &'static str {
+        match self {
+            Self::Passphrase(p) => p.scheme(),
+            Self::DeviceKey(p) => p.scheme(),
+        }
+    }
+
+    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        match self {
+            Self::Passphrase(p) => p.seal(plaintext),
+            Self::DeviceKey(p) => p.seal(plaintext),
+        }
+    }
+
+    fn open(&self, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        match self {
+            Self::Passphrase(p) => p.open(sealed),
+            Self::DeviceKey(p) => p.open(sealed),
+        }
+    }
+}
+
+/// The scheme a keyring file is sealed with, or `None` if there is no file,
+/// so a client can ask for the right secret.
+pub fn sealed_scheme(path: &Path) -> Result<Option<String>> {
+    match std::fs::read(path) {
+        Ok(raw) => {
+            let file: FileWire =
+                serde_json::from_slice(&raw).map_err(|e| Error::malformed("keyring", e))?;
+            Ok(Some(file.scheme))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::port("keyring", e)),
+    }
+}
+
 /// What the keyring holds.
 #[derive(Clone)]
 pub struct KeyringContents {
@@ -264,6 +356,38 @@ impl<P: KeyProtector> Keyring<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_key_keyring_opens_only_with_its_key_and_can_switch_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyring.json");
+        assert_eq!(sealed_scheme(&path).unwrap(), None);
+        let ring = Keyring::new(
+            &path,
+            AnyProtector::DeviceKey(DeviceKeyProtector::new([7; 32])),
+        );
+        let contents = ring.load().unwrap();
+        ring.save(&contents).unwrap();
+        assert_eq!(
+            sealed_scheme(&path).unwrap().as_deref(),
+            Some("device-key-xchacha20poly1305")
+        );
+        assert_eq!(
+            ring.load().unwrap().db_key.expose(),
+            contents.db_key.expose()
+        );
+        let wrong = Keyring::new(&path, DeviceKeyProtector::new([8; 32]));
+        assert!(wrong.load().is_err());
+        let passphrase = Keyring::new(&path, PassphraseProtector::new("pw"));
+        assert!(passphrase.load().is_err(), "the scheme must match");
+        // Re-sealing under a passphrase replaces the device key.
+        passphrase.save(&contents).unwrap();
+        assert!(ring.load().is_err());
+        assert_eq!(
+            passphrase.load().unwrap().db_key.expose(),
+            contents.db_key.expose()
+        );
+    }
     use dern_core::keys::{AccountKeys, DeviceKeys, DeviceKind};
 
     #[test]
