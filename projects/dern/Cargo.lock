@@ -1137,6 +1137,7 @@ dependencies = [
  "async-trait",
  "dern-atproto",
  "dern-core",
+ "dern-cue",
  "dern-p2p",
  "dern-store",
  "reqwest 0.12.28",

@@ -20,7 +20,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
-import java.io.File
 
 /** Where the app is. */
 sealed interface Screen {
@@ -45,7 +44,7 @@ data class SetupProgress(
 
 /** Holds the Dern client and the state of every screen. */
 class DernViewModel(application: Application) : AndroidViewModel(application) {
-    private val client = DernClient(File(application.filesDir, "dern").path)
+    private val client = (application as DernApplication).client
 
     var screen by mutableStateOf<Screen>(Screen.Loading)
         private set

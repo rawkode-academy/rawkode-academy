@@ -5,10 +5,10 @@
 //! account: sign in with OAuth, enrol by pairing with an enrolled device or
 //! by entering the recovery kit, then read vaults and items.
 //!
-//! It is read-only after enrolment. Writing items needs the vault's CUE
-//! config to validate them, and the CUE evaluator (a Go library) does not
-//! build for Android yet, so the app cannot write anything a config would
-//! refuse.
+//! Items are validated against their vault's CUE config with `cuengine`,
+//! as in the CLI. On Android its Go bridge is a shared library of its own,
+//! `libcue_bridge_android.so`, because Go cannot build a static archive for
+//! Android; `build.rs` links it and `scripts/android.sh` builds it.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,6 +27,7 @@ use dern_core::ports::{Publisher as _, SystemClock, TrustStore as _};
 use dern_core::records::RootRecord;
 use dern_core::recovery::RecoveryKit;
 use dern_core::vault::VaultRef;
+use dern_cue::CueEvaluator;
 use dern_p2p::{JoinerHooks, JoinerListener, RelayChoice, drive_joiner};
 use dern_store::{
     Keyring, KeyringContents, OAuthSession, PassphraseProtector, SessionConfig, TursoTrustStore,
@@ -35,7 +36,7 @@ use tokio::sync::Mutex;
 
 uniffi::setup_scaffolding!();
 
-/// The engine the app runs: no CUE evaluator, see the crate docs.
+/// The engine the app runs, with the CUE evaluator.
 type MobileEngine = Engine<AtprotoNetwork, TursoTrustStore, SystemClock>;
 
 /// How long the app waits for the user to approve the sign-in.
@@ -475,7 +476,9 @@ impl DernClient {
         }
         let store = self.store(&contents).await?;
         let info = account_info(&identity);
-        let engine = Arc::new(Engine::new(net, store, SystemClock, identity));
+        let engine = Arc::new(
+            Engine::new(net, store, SystemClock, identity).with_evaluator(Arc::new(CueEvaluator)),
+        );
         *self.unlocked.lock().await = Some(Unlocked { engine, contents });
         Ok(info)
     }
