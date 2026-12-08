@@ -78,10 +78,10 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     var screen by mutableStateOf<Screen>(Screen.Loading)
         private set
     var busy by mutableStateOf(false)
+        private set
 
     /** True while vaults sync in the background behind what is on screen. */
     var syncing by mutableStateOf(false)
-        private set
         private set
     var error by mutableStateOf<String?>(null)
         private set
