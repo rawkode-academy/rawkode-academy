@@ -52,7 +52,7 @@ ci: pipelines: {
 			defaultBranch: true
 			manual:        true
 		}
-		tasks: [_t.deploy]
+		tasks: [_t.deploy, _t.fingerprinterDeploy]
 	}
 
 	// Pull requests run the checks and tests; there is no fictional preview.
@@ -92,10 +92,10 @@ tasks: {
 		}
 	}
 
-	// The fingerprint dispatcher (fingerprinter/): a queue consumer Worker that runs
-	// the collab-fingerprint-job Cloud Run job for each new cut. Pull requests only
-	// bundle it. Deploying it is a separate, ordered step (see fingerprinter/README.md):
-	// the queue, the R2 notification, the job and its permissions must exist first.
+	// The fingerprinter (fingerprinter/): a queue consumer Worker that fingerprints
+	// each new cut in a Cloudflare Container. Pull requests only bundle it and
+	// build its image; main deploys it after the portal, creating its queues and
+	// the R2 notification first if they are missing.
 	fingerprinterDryRun: schema.#Task & {
 		command: "sh"
 		args: ["-c", _npm + "npm run fingerprinter:dry-run --workspaces=false"]

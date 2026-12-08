@@ -1,8 +1,8 @@
 import { encodeFingerprint } from "../src/lib/fingerprint.ts";
 import { extractFingerprint } from "./extract.ts";
 
-// The Cloud Run job: fingerprint one cut and store the result. The dispatcher
-// (dispatch.ts) hands it two short-lived signed URLs, one to read the cut and
+// The container entry point: fingerprint one cut and store the result. The dispatcher
+// (dispatch.ts) hands it, in its environment, two short-lived signed URLs, one to read the cut and
 // one to write its fingerprint, so the job holds no bucket credentials.
 //
 //   FINGERPRINT_SOURCE_URL  signed GET of reviews/<review>/v<N>.mp4
