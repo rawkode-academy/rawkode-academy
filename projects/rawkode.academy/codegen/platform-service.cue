@@ -466,7 +466,9 @@ import (
 			d1_databases: [for db in _bindings.d1Databases {
 				binding:       db.binding
 				database_name: db.databaseName
-				database_id:   db.databaseId
+				if db.databaseId != _|_ {
+					database_id: db.databaseId
+				}
 				if db.migrationsDir != _|_ {
 					migrations_dir: db.migrationsDir
 				}
@@ -542,7 +544,9 @@ import (
 	_d1WithMigrations: [for db in _bindings.d1Databases {
 		binding:       db.binding
 		database_name: db.databaseName
-		database_id:   db.databaseId
+		if db.databaseId != _|_ {
+			database_id: db.databaseId
+		}
 		// Auto-inject migrations_dir for DB binding
 		if db.binding == "DB" {
 			migrations_dir: db.migrationsDir | *"../data-model/migrations"
@@ -726,7 +730,9 @@ import (
 #D1DatabaseBinding: {
 	binding!:       string
 	databaseName!:  string
-	databaseId!:    string
+	// Omit for databases provisioned as code: wrangler resolves the id from
+	// databaseName when deploying and migrating.
+	databaseId?:    string
 	migrationsDir?: string
 }
 
