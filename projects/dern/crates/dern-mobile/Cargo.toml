@@ -23,15 +23,19 @@ bindgen = ["uniffi/cli"]
 
 [dependencies]
 async-trait.workspace = true
+data-encoding.workspace = true
 dern-atproto.workspace = true
 dern-core.workspace = true
 dern-cue.workspace = true
 dern-pairing.workspace = true
 dern-store.workspace = true
+hmac.workspace = true
 rand.workspace = true
 # Android has no root store that rustls-native-certs can read, so the app
 # also trusts the Mozilla roots that webpki-roots carries.
 serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
 reqwest = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 thiserror.workspace = true
 url.workspace = true

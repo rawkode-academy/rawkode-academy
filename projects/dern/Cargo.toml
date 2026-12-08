@@ -31,6 +31,8 @@ clap = { version = "4", features = ["derive", "env"] }
 ml-dsa = { version = "=0.1.2", features = ["zeroize"] }
 hkdf = "0.12"
 hmac = "0.12"
+sha1 = "0.10"
+data-encoding = "2"
 x-wing = { version = "=0.1.1", features = ["getrandom", "zeroize"] }
 # Transitive through x-wing; listed so dern-core can pin it exactly.
 ml-kem = { version = "=0.3.4", default-features = false }
