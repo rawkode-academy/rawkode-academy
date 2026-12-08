@@ -17,6 +17,7 @@ on:
     - projects/collab.rawkode.academy/astro.config.mjs/**
     - projects/collab.rawkode.academy/env.cue
     - projects/collab.rawkode.academy/env.cue/**
+    - projects/collab.rawkode.academy/fingerprinter/**
     - projects/collab.rawkode.academy/flake.lock
     - projects/collab.rawkode.academy/flake.lock/**
     - projects/collab.rawkode.academy/flake.nix
