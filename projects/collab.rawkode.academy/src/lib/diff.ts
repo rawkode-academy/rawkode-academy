@@ -11,7 +11,7 @@ import { COLS, FRAME_BYTES, ROWS, type Fingerprint } from "./fingerprint.ts";
 // moment of the old cut to the new one, which is what lets a comment pinned at
 // 21:04 in cut 1 open cut 2 where that moment now is.
 
-export type SegmentKind = "same" | "edited" | "replaced" | "removed" | "added";
+export type SegmentKind = "same" | "edited" | "replaced" | "removed" | "added" | "changed";
 
 export interface Segment {
 	kind: SegmentKind;
@@ -44,6 +44,8 @@ const CELL_DELTA = 40;
 const CELL_COUNT = 3;
 /** Same-looking seconds sandwiched between changes, up to this many, are folded into them. */
 const BRIDGE = 1;
+/** Changes with no more than this much unchanged video between them are shown as one change. */
+const MERGE_GAP_STEPS = 3;
 
 const MATCH = 4;
 const MISMATCH = -4;
@@ -289,10 +291,27 @@ export const diffCuts = (earlier: Fingerprint, later: Fingerprint): CutDiff => {
 		s = end;
 	}
 
+	// A real screen recording flickers: changes a few seconds apart are one edit to a viewer.
+	const merged: Segment[] = [];
+	for (let k = 0; k < segments.length; k++) {
+		const segment = segments[k]!;
+		const last = merged.at(-1);
+		const gap = merged.at(-2);
+		if (segment.kind !== "same" && last?.kind === "same" && gap && gap.kind !== "same" && last.before[1] - last.before[0] <= MERGE_GAP_STEPS * earlier.intervalMs) {
+			merged.pop();
+			const first = merged.pop()!;
+			const before: [number, number] = [first.before[0], segment.before[1]];
+			const after: [number, number] = [first.after[0], segment.after[1]];
+			const kind: SegmentKind =
+				before[0] === before[1] ? "added" : after[0] === after[1] ? "removed" : first.kind === segment.kind && first.kind !== "replaced" ? first.kind : first.kind === "edited" && segment.kind === "edited" ? "edited" : "changed";
+			merged.push({ kind, before, after });
+		} else merged.push(segment);
+	}
+
 	return {
-		segments,
+		segments: merged,
 		similarity: Math.max(n, m) === 0 ? 1 : matched / Math.max(n, m),
-		changed: segments.filter((x) => x.kind !== "same"),
+		changed: merged.filter((x) => x.kind !== "same"),
 	};
 };
 

@@ -105,7 +105,7 @@ if (cut?.storageKey) {
 					unchanged={diff?.similarity ?? null}
 					fixed={fixed}
 					stillOpen={changes.stillOpen}
-					durationDeltaMs={changes.durationDeltaMs}
+					durationDeltaMs={changes.durationDeltaMs ?? (earlier && later ? later.count * later.intervalMs - earlier.count * earlier.intervalMs : null)}
 					comparable={changes.comparable}
 					missing={missing}
 					canAnalyse={scope.canTriage && !frozen}

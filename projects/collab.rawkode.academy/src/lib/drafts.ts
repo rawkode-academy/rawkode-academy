@@ -79,10 +79,16 @@ export const playUrl = async (env: DraftsEnv, key: string, now = new Date()): Pr
 });
 
 /** A write URL for one object's key. The upload must send the Content-Type it was signed for (video/mp4 for a cut). */
-export const uploadUrl = async (env: DraftsEnv, key: string, now = new Date(), contentType = CUT_CONTENT_TYPE): Promise<SignedUrl & { headers: Record<string, string> }> => ({
-	url: await sign(env, "write", "PUT", key, UPLOAD_SECONDS, now, { "content-type": contentType }),
-	expiresAt: new Date(now.getTime() + UPLOAD_SECONDS * 1000).toISOString(),
+export const uploadUrl = async (env: DraftsEnv, key: string, now = new Date(), contentType = CUT_CONTENT_TYPE, seconds = UPLOAD_SECONDS): Promise<SignedUrl & { headers: Record<string, string> }> => ({
+	url: await sign(env, "write", "PUT", key, seconds, now, { "content-type": contentType }),
+	expiresAt: new Date(now.getTime() + seconds * 1000).toISOString(),
 	headers: { "Content-Type": contentType },
+});
+
+/** A read URL that outlives the player's, for a job that streams a whole cut. */
+export const readUrl = async (env: DraftsEnv, key: string, seconds: number, now = new Date()): Promise<SignedUrl> => ({
+	url: await sign(env, "read", "GET", key, seconds, now),
+	expiresAt: new Date(now.getTime() + seconds * 1000).toISOString(),
 });
 
 /** A cut's fingerprint bytes, or null when the cut has none (delivered before fingerprints, or undecodable in the browser). */

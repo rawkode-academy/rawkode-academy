@@ -12,6 +12,8 @@ export interface PresignInput {
 	secretAccessKey: string;
 	expiresInSeconds: number;
 	now: Date;
+	/** Temporary credentials (R2 temp-access-credentials) carry a session token, signed into the URL. */
+	sessionToken?: string;
 	/** Headers the request must send exactly, such as content-type on an upload. */
 	signedHeaders?: Record<string, string>;
 }
@@ -50,6 +52,7 @@ export async function presign(input: PresignInput): Promise<string> {
 		["X-Amz-Expires", String(input.expiresInSeconds)],
 		["X-Amz-SignedHeaders", signedHeaders],
 	];
+	if (input.sessionToken) query.push(["X-Amz-Security-Token", input.sessionToken]);
 	const canonicalQuery = query
 		.map(([k, v]) => [uriEncode(k), uriEncode(v)] as const)
 		.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))

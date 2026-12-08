@@ -10,7 +10,12 @@
     "check": "wrangler types && astro check",
     "test": "node --experimental-transform-types --test test/*.test.ts",
     "build": "astro build",
-    "deploy": "wrangler deploy"
+    "deploy": "wrangler deploy",
+    "fingerprinter:dry-run": "wrangler deploy -c fingerprinter/wrangler.jsonc --dry-run",
+    "fingerprinter:deploy": "wrangler deploy -c fingerprinter/wrangler.jsonc --secrets-file secrets.env",
+    "fingerprinter:queues": "wrangler queues create collab-fingerprinter && wrangler queues create collab-fingerprinter-dlq",
+    "fingerprinter:notify": "wrangler r2 bucket notification create rawkode-academy-review-drafts --event-type object-create --queue collab-fingerprinter --prefix reviews/ --suffix .mp4",
+    "fingerprinter:image": "docker build -f fingerprinter/Dockerfile -t europe-west2-docker.pkg.dev/rawkode-academy-production/rawkode-academy/platform/collab-fingerprint-job:latest ."
   },
   "overrides": {
     "workerd": "1.20261031.1"

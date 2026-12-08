@@ -45,6 +45,7 @@ const LABEL: Record<Segment["kind"], string> = {
 	same: "Unchanged",
 	edited: "Edited on screen",
 	replaced: "Replaced",
+	changed: "Changed",
 	removed: "Cut from the video",
 	added: "New in this cut",
 };
@@ -364,7 +365,7 @@ h3 { font-family: var(--fonts-academy-display); font-size: 0.9375rem; margin: 1.
 .seg.same { color: var(--colors-academy-text-muted); font-size: 0.8125rem; }
 .seg.removed { border-left-color: var(--colors-academy-status-rust); }
 .seg.added { border-left-color: var(--colors-academy-status-moss, #2e7d32); }
-.seg.replaced, .seg.edited { border-left-color: var(--colors-academy-accent); }
+.seg.replaced, .seg.edited, .seg.changed { border-left-color: var(--colors-academy-accent); }
 .kind { font-weight: 700; }
 .seg.same .kind { font-weight: 400; }
 .where { font-family: var(--fonts-academy-mono); font-size: 0.8125rem; overflow-wrap: anywhere; }
