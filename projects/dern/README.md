@@ -110,12 +110,23 @@ account's root key (which certifies and revokes devices) and account key
 (which receives a copy of every vault key) are derived from it with
 HKDF-SHA256. No device stores them, and pairing never sends them.
 
-So a stolen laptop holds only its own device keys. Once revoked, it cannot
-certify a new device, revoke yours, or read any epoch after the rotation. The
-kit is needed for exactly the operations that change which devices you trust:
-`dern device add`, `dern device revoke` and `dern recover`. Recovery derives
-the account keys, checks them against your published root, enrols the new
-device and opens every vault through the envelopes wrapped to the account key.
+So a stolen laptop holds only its own device keys. Only the root key
+revokes, so a stolen device cannot revoke yours. The kit is needed for
+`dern device revoke` and `dern recover`. Recovery derives the account keys,
+checks them against your published root, enrols the new device and opens
+every vault through the envelopes wrapped to the account key.
+
+Adding a device does not need the kit. Any enrolled full device can vouch
+for a new one: it signs the new device's certificate with its own key and
+sends the certificates above it, so the joiner can check the chain back to
+the root it was told to trust. A certificate counts only while its issuer
+counts, and machines never vouch. Revoking a device therefore also revokes
+every device it added, directly or through others, whenever those were
+signed, so a stolen device cannot keep adding devices once it is revoked.
+`dern device revoke` lists what went with it, and refuses to revoke the
+device that added the one you are using (revoke it from another device).
+`dern device add --kit` certifies with the root key instead, giving a device
+that survives the revocation of any other.
 
 `dern init` is only for an account that has never used Dern. It first fetches
 the account's records and refuses if a root, device or revocation is already
@@ -293,9 +304,9 @@ dern vault sweep                              # removes expired grants, rotating
 dern vault unshare api-prod alice.example.com # rotates the key
 dern item share Personal netflix bob.example.com --ttl 7d                # one item
 
-# New device: shows a ticket. Existing device: enter the kit, compare codes.
+# New device: shows a ticket. Existing full device: compare codes.
 dern device join --name phone
-dern device add -                             # reads the ticket from stdin
+dern device add -                             # reads the ticket from stdin; --kit to use the kit
 dern device list
 dern device revoke <id>                       # needs the kit
 dern login                                    # approve Dern again when the session ends
@@ -412,7 +423,7 @@ devnet between the tests and the walkthrough.
 4. Sharing with an account on the other PDS after a fingerprint check, and
    joining only with the owner's fingerprint.
 5. Sharing one item for 15 seconds, then sweeping it away.
-6. Pairing a second device over iroh with the kit and the code.
+6. Pairing a second device over iroh: the laptop vouches for it, no kit.
 7. A machine bundle, and a refused replay of an older one.
 8. Revoking the phone, and removing the other account.
 9. Recovery on a fresh device from the kit.
@@ -445,6 +456,8 @@ clippy and those API guidelines, so this setup follows that.
   can't resume; run `dern vault rotate`. A write that races a rotation, made
   under the old epoch after re-encryption, is lost.
 - **Revocation scope.** Revoking a device rotates only the vaults you own.
+  It also revokes the devices it added; re-add any you still want from a
+  device that stays.
   Owners of vaults shared with you must rotate those themselves. Machines
   cannot see revocations at all, hence short bundle lifetimes.
 - **CUE registry imports** need the module cache or network at evaluation
