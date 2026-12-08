@@ -62,9 +62,13 @@ enum Command {
         /// such as `Login,ApiKey,Passport`.
         #[arg(long, default_value = "all")]
         core_types: String,
+        /// Use Two-Secret Key Derivation (2SKD: Master Password + Secret Key
+        /// `DERN-A1-...`) instead of a printed legacy recovery kit.
+        #[arg(long = "2skd")]
+        two_skd: bool,
     },
     /// Set up this device from the recovery kit (`DERN_RECOVERY_KIT`, or
-    /// asked for).
+    /// asked for), or from 2SKD (`--2skd`).
     Recover {
         #[command(flatten)]
         login: LoginArgs,
@@ -74,6 +78,9 @@ enum Command {
         /// Working copy directory for vault config.
         #[arg(long, default_value = "dern")]
         dir: PathBuf,
+        /// Recover using 2SKD (`DERN_MASTER_PASSWORD` + `DERN_SECRET_KEY`).
+        #[arg(long = "2skd")]
+        two_skd: bool,
     },
     /// Sign this device in to its PDS again, for example when the OAuth
     /// session has ended (they last two weeks).
@@ -83,6 +90,8 @@ enum Command {
     },
     /// Change the passphrase protecting this device's keyring.
     Passwd,
+    /// Rotate the 2SKD Master Password without changing the Secret Key or vault keys.
+    PasswdMaster,
     /// Fetch vault config into the working copy.
     Pull {
         /// Working copy (default: the one from `dern init`).
@@ -100,9 +109,12 @@ enum Command {
     },
     /// List the built-in core types.
     Types,
-    /// Recovery kit checks.
+    /// Recovery kit and Emergency Kit PDF commands.
     #[command(subcommand)]
     Kit(KitCommand),
+    /// Manage synced confirmed contacts stored in your Personal vault.
+    #[command(subcommand)]
+    Contacts(ContactsCommand),
     /// Show this account's trust anchor, for machines and for others to
     /// check before sharing with you.
     Anchor,
@@ -139,6 +151,24 @@ enum KitCommand {
     /// Check that a recovery kit (`DERN_RECOVERY_KIT`, or asked for) belongs
     /// to this account.
     Verify,
+    /// Export a printable Emergency Kit PDF containing your 2SKD Secret Key QR code.
+    Pdf {
+        /// Output PDF path.
+        #[arg(long)]
+        out: PathBuf,
+        /// Account handle to display on the Emergency Kit.
+        #[arg(long)]
+        handle: Option<String>,
+    },
+}
+
+/// Synced contacts subcommands.
+#[derive(Subcommand)]
+enum ContactsCommand {
+    /// List confirmed contacts synced in your Personal vault.
+    List,
+    /// Sync your Personal vault and auto-import verified contacts into this device's trust store.
+    Sync,
 }
 
 fn disable_core_dumps() {
@@ -183,18 +213,26 @@ async fn async_main() -> ExitCode {
             device_name,
             dir,
             core_types,
-        } => commands::account::init(&ctx, &login, &device_name, &dir, &core_types).await,
+            two_skd,
+        } => commands::account::init(&ctx, &login, &device_name, &dir, &core_types, two_skd).await,
         Command::Recover {
             login,
             device_name,
             dir,
-        } => commands::account::recover(&ctx, &login, &device_name, &dir).await,
+            two_skd,
+        } => commands::account::recover(&ctx, &login, &device_name, &dir, two_skd).await,
         Command::Login { login } => commands::account::login(&ctx, &login).await,
         Command::Passwd => commands::account::passwd(&ctx),
+        Command::PasswdMaster => commands::account::passwd_master(&ctx).await,
         Command::Pull { dir, force } => commands::config::pull(&ctx, dir.as_deref(), force).await,
         Command::Push { dir } => commands::config::push(&ctx, dir.as_deref()).await,
         Command::Types => commands::config::types(),
         Command::Kit(KitCommand::Verify) => commands::account::kit_verify(&ctx).await,
+        Command::Kit(KitCommand::Pdf { out, handle }) => {
+            commands::account::kit_pdf(&ctx, &out, handle.as_deref()).await
+        }
+        Command::Contacts(ContactsCommand::List) => commands::account::contacts_list(&ctx).await,
+        Command::Contacts(ContactsCommand::Sync) => commands::account::contacts_sync(&ctx).await,
         Command::Anchor => commands::account::anchor(&ctx).await,
         Command::Device(cmd) => commands::device::run(&ctx, cmd).await,
         Command::Vault(cmd) => commands::vault::run(&ctx, cmd).await,
@@ -219,8 +257,10 @@ async fn async_main() -> ExitCode {
 mod tests {
     use clap::Parser as _;
 
-    use super::{Cli, Command, disable_core_dumps};
+    use super::{Cli, Command, ContactsCommand, KitCommand, disable_core_dumps};
+    use crate::commands::device::DeviceCommand;
     use crate::commands::machine::MachineCommand;
+    use crate::commands::vault::VaultCommand;
 
     #[cfg(unix)]
     #[test]
@@ -237,10 +277,77 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn cli_flags_match_security_hardening() {
         assert!(matches!(
             Cli::try_parse_from(["dern", "passwd"]).unwrap().command,
             Command::Passwd
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "passwd-master"])
+                .unwrap()
+                .command,
+            Command::PasswdMaster
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "init", "--handle", "a.test", "--2skd"])
+                .unwrap()
+                .command,
+            Command::Init { two_skd: true, .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "recover", "--handle", "a.test", "--2skd"])
+                .unwrap()
+                .command,
+            Command::Recover { two_skd: true, .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "kit", "pdf", "--out", "kit.pdf"])
+                .unwrap()
+                .command,
+            Command::Kit(KitCommand::Pdf { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "contacts", "sync"])
+                .unwrap()
+                .command,
+            Command::Contacts(ContactsCommand::Sync)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dern",
+                "device",
+                "rotate-root",
+                "--2skd",
+                "--rotate-secret-key"
+            ])
+            .unwrap()
+            .command,
+            Command::Device(DeviceCommand::RotateRoot {
+                two_skd: true,
+                rotate_secret_key: true
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "vault", "sweep", "--auto"])
+                .unwrap()
+                .command,
+            Command::Vault(VaultCommand::Sweep { auto: true, .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dern",
+                "vault",
+                "join",
+                "at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/academy.rawkode.dern.vault/team",
+                "--dns-trust"
+            ])
+            .unwrap()
+            .command,
+            Command::Vault(VaultCommand::Join {
+                dns_trust: true,
+                ..
+            })
         ));
         assert!(
             Cli::try_parse_from(["dern", "device", "add", "--yes"]).is_err(),
@@ -256,6 +363,10 @@ mod tests {
             "bundle.json",
             "--trust",
             "did:plc:alice#0000",
+            "--crl",
+            "crl.json",
+            "--allow-issuer",
+            "dev1",
             "--vault",
             "at:space/did:plc:alice/academy.rawkode.dern.vault/prod",
             "--",
@@ -264,7 +375,17 @@ mod tests {
         .unwrap();
         assert!(matches!(
             parsed.command,
-            Command::Machine(MachineCommand::Run { vault: Some(_), .. })
+            Command::Machine(MachineCommand::Run {
+                vault: Some(_),
+                crl: Some(_),
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "machine", "crl", "--out", "crl.json"])
+                .unwrap()
+                .command,
+            Command::Machine(MachineCommand::Crl { .. })
         ));
     }
 }

@@ -8,14 +8,14 @@ use anyhow::{Context as _, Result, bail};
 use dern_atproto::oauth::{self, GrantSink, Loopback, OAuthGrant};
 use dern_atproto::{
     AtprotoNetwork, DidResolver as _, PlcResolver, Session, Xrpc, is_loopback_http,
-    resolve_identity,
+    resolve_dns_anchor, resolve_identity,
 };
 use dern_core::bundle::TrustAnchor;
 use dern_core::engine::Engine;
 use dern_core::env_policy::is_dern_var;
 use dern_core::keys::AccountKeys;
 use dern_core::ports::SystemClock;
-use dern_core::recovery::RecoveryKit;
+use dern_core::recovery::{RecoveryKit, SecretKey};
 use dern_core::vault::VaultRef;
 use dern_cue::{CueEvaluator, Workspace};
 use dern_store::{
@@ -346,6 +346,83 @@ pub fn account_keys() -> Result<AccountKeys> {
     Ok(recovery_kit()?.account_keys())
 }
 
+/// Reads the 2SKD Secret Key from `DERN_SECRET_KEY`, or asks for it.
+pub fn secret_key() -> Result<SecretKey> {
+    let raw = Zeroizing::new(match std::env::var("DERN_SECRET_KEY") {
+        Ok(k) => k,
+        Err(_) => rpassword::prompt_password("Secret key (DERN-A1-...): ")
+            .context("reading secret key")?,
+    });
+    Ok(SecretKey::parse(&raw)?)
+}
+
+/// Reads the 2SKD Master Password from `DERN_MASTER_PASSWORD`, or asks for it.
+/// When `confirm_new` is `true` and prompting interactively, prompts twice.
+pub fn master_password(confirm_new: bool, prompt: &str) -> Result<Zeroizing<String>> {
+    let pw = Zeroizing::new(if let Ok(p) = std::env::var("DERN_MASTER_PASSWORD") {
+        p
+    } else {
+        let p =
+            Zeroizing::new(rpassword::prompt_password(prompt).context("reading master password")?);
+        if confirm_new {
+            let confirm = Zeroizing::new(
+                rpassword::prompt_password("Confirm Master Password: ")
+                    .context("reading master password confirmation")?,
+            );
+            if *p != *confirm {
+                bail!("master passwords do not match");
+            }
+        }
+        (*p).clone()
+    });
+    if pw.is_empty() {
+        bail!("an empty master password is not allowed");
+    }
+    Ok(pw)
+}
+
+/// Reads a new 2SKD Master Password from `DERN_NEW_MASTER_PASSWORD`, or prompts twice.
+pub fn new_master_password() -> Result<Zeroizing<String>> {
+    let pw = Zeroizing::new(if let Ok(p) = std::env::var("DERN_NEW_MASTER_PASSWORD") {
+        p
+    } else {
+        let p = Zeroizing::new(
+            rpassword::prompt_password("New Master Password: ")
+                .context("reading new master password")?,
+        );
+        if p.is_empty() {
+            bail!("an empty master password is not allowed");
+        }
+        let confirm = Zeroizing::new(
+            rpassword::prompt_password("Confirm new Master Password: ")
+                .context("reading master password confirmation")?,
+        );
+        if *p != *confirm {
+            bail!("master passwords do not match");
+        }
+        (*p).clone()
+    });
+    if pw.is_empty() {
+        bail!("an empty master password is not allowed");
+    }
+    Ok(pw)
+}
+
+/// Creates a private file (`0600` on Unix) refusing symlinks and overwriting.
+pub fn write_private_new(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(contents)?;
+    f.sync_all()
+}
+
 fn to_grant(o: &OAuthSession) -> OAuthGrant {
     OAuthGrant {
         did: o.did.clone(),
@@ -497,12 +574,70 @@ pub async fn resolve_account(engine: &DernEngine, arg: &str) -> Result<String> {
     Ok(dern_core::ports::Directory::resolve_handle(engine.network(), arg).await?)
 }
 
+/// Checks `_dern.<handle>` TXT records for an out-of-band root anchor
+/// matching `did` and its published anchor.
+pub async fn check_dns_anchor(
+    engine: &DernEngine,
+    did: &str,
+    handle_hint: Option<&str>,
+) -> Result<Option<(String, TrustAnchor)>> {
+    let mut handles = Vec::new();
+    if let Some(h) = handle_hint
+        && !h.starts_with("did:")
+    {
+        handles.push(h.trim_start_matches('@').to_owned());
+    } else if let Ok(resolved) = engine.network().resolver().handles(did).await {
+        handles.extend(resolved);
+    }
+    let xrpc = Xrpc::new();
+    for handle in handles {
+        if let Some(dns_anchor) = resolve_dns_anchor(&xrpc, &handle).await? {
+            if dns_anchor.did != did {
+                bail!(
+                    "_dern.{} DNS TXT anchor names {}, expected {}",
+                    sanitize_terminal(&handle),
+                    sanitize_terminal(&dns_anchor.did),
+                    sanitize_terminal(did)
+                );
+            }
+            let published = engine.published_anchor(did).await?;
+            if dns_anchor != published {
+                bail!(
+                    "_dern.{} DNS TXT anchor ({}) does not match published root ({})",
+                    sanitize_terminal(&handle),
+                    dns_anchor,
+                    published
+                );
+            }
+            return Ok(Some((handle, dns_anchor)));
+        }
+    }
+    Ok(None)
+}
+
 /// Shows who an account is and, the first time, asks the user to confirm
-/// its fingerprint out of band. The root key is pinned only after a yes;
-/// later the pinned key is enforced.
-pub async fn confirm_account(engine: &DernEngine, did: &str, yes: bool) -> Result<()> {
+/// its fingerprint out of band. When `dns_trust` is `true`, checks
+/// `_dern.<handle>` TXT records first and fails closed on mismatch.
+pub async fn confirm_account_with_dns(
+    engine: &DernEngine,
+    did: &str,
+    handle_hint: Option<&str>,
+    yes: bool,
+    dns_trust: bool,
+) -> Result<()> {
     if engine.is_confirmed(did).await? {
         engine.verified_account(did).await?;
+        return Ok(());
+    }
+    if dns_trust
+        && let Some((handle, dns_anchor)) = check_dns_anchor(engine, did, handle_hint).await?
+    {
+        eprintln!(
+            "Verified {} via _dern.{} DNS TXT anchor.",
+            sanitize_terminal(did),
+            sanitize_terminal(&handle)
+        );
+        engine.confirm_account(&dns_anchor).await?;
         return Ok(());
     }
     let anchor = engine.published_anchor(did).await?;
@@ -516,13 +651,13 @@ pub async fn confirm_account(engine: &DernEngine, did: &str, yes: bool) -> Resul
     Ok(())
 }
 
-/// Confirms a vault's authority before joining: by the `--trust` anchor if
-/// given (always validated against pinned roots even if already confirmed),
-/// or else by showing its fingerprint and asking.
-pub async fn authority_anchor(
+/// Confirms a vault's authority before joining: by `--trust`, by `--dns-trust`
+/// (`_dern.<handle>` TXT lookup), or else by showing its fingerprint and asking.
+pub async fn authority_anchor_with_dns(
     engine: &DernEngine,
     vault: &VaultRef,
     trust: Option<&str>,
+    dns_trust: bool,
 ) -> Result<Option<TrustAnchor>> {
     let authority = vault.authority();
     if let Some(trust) = trust {
@@ -538,6 +673,16 @@ pub async fn authority_anchor(
     }
     if authority == engine.identity().did || engine.is_confirmed(authority).await? {
         return Ok(None);
+    }
+    if dns_trust
+        && let Some((handle, dns_anchor)) = check_dns_anchor(engine, authority, None).await?
+    {
+        eprintln!(
+            "Verified {} via _dern.{} DNS TXT anchor.",
+            sanitize_terminal(authority),
+            sanitize_terminal(&handle)
+        );
+        return Ok(Some(dns_anchor));
     }
     let anchor = engine.published_anchor(authority).await?;
     eprintln!("This vault belongs to {}.", sanitize_terminal(authority));

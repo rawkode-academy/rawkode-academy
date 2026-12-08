@@ -14,7 +14,7 @@ use dern_core::ports::{Clock as _, SystemClock};
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::context::{
-    Ctx, confirm_account, parse_duration, print_join, print_warnings, resolve_account,
+    Ctx, confirm_account_with_dns, parse_duration, print_join, print_warnings, resolve_account,
     resolve_vault, sanitize_terminal, sanitize_terminal_keep_newlines,
 };
 
@@ -82,6 +82,10 @@ pub enum ItemCommand {
         /// Skip the fingerprint check for an account not seen before.
         #[arg(long)]
         yes: bool,
+        /// Verify the recipient's root anchor against `_dern.<handle>` DNS TXT
+        /// records before prompting.
+        #[arg(long)]
+        dns_trust: bool,
     },
 }
 
@@ -215,8 +219,19 @@ pub async fn run(ctx: &Ctx, cmd: ItemCommand) -> Result<i32> {
             role,
             ttl,
             yes,
+            dns_trust,
         } => {
-            share_item(&engine, &vault, &name, &account, &role, ttl.as_deref(), yes).await?;
+            share_item(
+                &engine,
+                &vault,
+                &name,
+                &account,
+                &role,
+                ttl.as_deref(),
+                yes,
+                dns_trust,
+            )
+            .await?;
         }
     }
     Ok(0)
@@ -342,6 +357,7 @@ async fn list_items(engine: &crate::context::DernEngine, vault: &str) -> Result<
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn share_item(
     engine: &crate::context::DernEngine,
     vault: &str,
@@ -350,10 +366,11 @@ async fn share_item(
     role: &str,
     ttl: Option<&str>,
     yes: bool,
+    dns_trust: bool,
 ) -> Result<()> {
     let vault = resolve_vault(engine, vault).await?;
     let did = resolve_account(engine, account).await?;
-    confirm_account(engine, &did, yes).await?;
+    confirm_account_with_dns(engine, &did, Some(account), yes, dns_trust).await?;
     let expires = ttl
         .map(parse_duration)
         .transpose()?

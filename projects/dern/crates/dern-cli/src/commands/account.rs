@@ -62,7 +62,7 @@ const KIT_CONFIRM_ATTEMPTS: usize = 3;
 
 /// Shows the new recovery kit and waits until the user types its last group
 /// back. Nothing has been published yet, so giving up loses nothing.
-fn show_and_confirm_kit(kit: &RecoveryKit) -> Result<()> {
+pub(crate) fn show_and_confirm_kit(kit: &RecoveryKit) -> Result<()> {
     use std::io::{BufRead as _, Write as _};
     let shown = kit.display();
     println!("Recovery kit. Write it down and keep it offline: it is shown once,");
@@ -91,13 +91,14 @@ fn show_and_confirm_kit(kit: &RecoveryKit) -> Result<()> {
 
 /// Creates account keys, sets up this device and the working copy. Refuses
 /// an account that already uses Dern, and publishes nothing until the user
-/// has confirmed the recovery kit.
+/// has confirmed the recovery kit (or created the 2SKD Secret Key + Master Password).
 pub async fn init(
     ctx: &Ctx,
     login: &LoginArgs,
     device_name: &str,
     dir: &Path,
     core_types_arg: &str,
+    two_skd: bool,
 ) -> Result<i32> {
     let types = selected_types(core_types_arg)?;
     let ring = ctx.setup_keyring()?;
@@ -109,11 +110,22 @@ pub async fn init(
     let net = ctx.sign_in(login).await?;
     DernEngine::ensure_new_account(&net).await?;
 
-    let kit = RecoveryKit::generate();
-    show_and_confirm_kit(&kit)?;
     let store = ctx.store(&contents).await?;
-    let engine = Engine::init_account_with_kit(net, store, SystemClock, &kit, device_name).await?;
-    drop(kit);
+    let db_key = contents.db_key.clone();
+    let engine = if two_skd {
+        let master_pw = context::master_password(true, "Master Password: ")?;
+        let (engine, secret_key) =
+            Engine::init_account_2skd(net, store, SystemClock, &master_pw, device_name).await?;
+        let sk_display = secret_key.display();
+        println!("Secret Key (DERN-A1). Save this offline or run `dern kit pdf --out kit.pdf`:");
+        println!("  {}", sk_display.as_str());
+        println!();
+        engine
+    } else {
+        let kit = RecoveryKit::generate();
+        show_and_confirm_kit(&kit)?;
+        Engine::init_account_with_kit(net, store, SystemClock, &kit, device_name).await?
+    };
     let engine = wire(engine);
 
     let me = engine.identity().clone();
@@ -128,6 +140,7 @@ pub async fn init(
             did: me.did.clone(),
             device: me.device.id(),
         })?;
+        c.db_key = db_key;
         c.state = state;
         c.identity = Some(me.clone());
         c.session = Some(session);
@@ -150,19 +163,33 @@ pub async fn init(
     Ok(0)
 }
 
-/// Sets up this device from a recovery kit.
-pub async fn recover(ctx: &Ctx, login: &LoginArgs, device_name: &str, dir: &Path) -> Result<i32> {
+/// Sets up this device from a recovery kit or 2SKD (`--2skd`).
+pub async fn recover(
+    ctx: &Ctx,
+    login: &LoginArgs,
+    device_name: &str,
+    dir: &Path,
+    two_skd: bool,
+) -> Result<i32> {
     let ring = ctx.setup_keyring()?;
     let contents = ring.load()?;
     if contents.identity.is_some() {
         bail!("this device is already set up ({})", ring.path().display());
     }
     ctx.discard_store()?;
-    let kit = context::recovery_kit()?;
-    let net = ctx.sign_in(login).await?;
-    let store = ctx.store(&contents).await?;
-    let (engine, failed) = Engine::recover(net, store, SystemClock, &kit, device_name).await?;
-    drop(kit);
+    let (engine, failed) = if two_skd {
+        let master_pw = context::master_password(false, "Master Password: ")?;
+        let sk = context::secret_key()?;
+        let net = ctx.sign_in(login).await?;
+        let store = ctx.store(&contents).await?;
+        Engine::recover_2skd(net, store, SystemClock, &master_pw, &sk, device_name).await?
+    } else {
+        let kit = context::recovery_kit()?;
+        let net = ctx.sign_in(login).await?;
+        let store = ctx.store(&contents).await?;
+        Engine::recover(net, store, SystemClock, &kit, device_name).await?
+    };
+    let db_key = contents.db_key.clone();
     let engine = wire(engine);
     let me = engine.identity().clone();
     let session = Ctx::session_config(engine.network(), login).await;
@@ -176,6 +203,7 @@ pub async fn recover(ctx: &Ctx, login: &LoginArgs, device_name: &str, dir: &Path
             did: me.did.clone(),
             device: me.device.id(),
         })?;
+        c.db_key = db_key;
         c.state = state;
         c.identity = Some(me.clone());
         c.session = Some(session);
@@ -270,6 +298,17 @@ pub fn passwd(ctx: &Ctx) -> Result<i32> {
     Ok(0)
 }
 
+/// Rotates the 2SKD Master Password without changing the Secret Key or vault keys.
+pub async fn passwd_master(ctx: &Ctx) -> Result<i32> {
+    let (engine, _) = ctx.engine().await?;
+    let old_pw = context::master_password(false, "Current Master Password: ")?;
+    let new_pw = context::new_master_password()?;
+    let sk = context::secret_key()?;
+    engine.rotate_master_password(&old_pw, &new_pw, &sk).await?;
+    println!("Master Password updated.");
+    Ok(0)
+}
+
 /// Prints the trust anchor.
 pub async fn anchor(ctx: &Ctx) -> Result<i32> {
     let (engine, _) = ctx.engine().await?;
@@ -293,4 +332,99 @@ pub async fn kit_verify(ctx: &Ctx) -> Result<i32> {
         sanitize_terminal(&engine.identity().did)
     );
     Ok(0)
+}
+
+/// Exports a printable Emergency Kit PDF containing the 2SKD Secret Key QR code.
+pub async fn kit_pdf(ctx: &Ctx, out: &Path, handle: Option<&str>) -> Result<i32> {
+    let (engine, contents) = ctx.engine().await?;
+    let sk = context::secret_key()?;
+    let resolved_handle = handle
+        .map(str::to_owned)
+        .or_else(|| {
+            contents
+                .session
+                .as_ref()
+                .map(|s| s.identifier.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| engine.identity().did.clone());
+    let pdf = engine
+        .export_emergency_kit_pdf(&resolved_handle, &sk)
+        .await?;
+    context::write_private_new(out, &pdf)
+        .with_context(|| format!("writing Emergency Kit PDF to {}", out.display()))?;
+    println!("Wrote Emergency Kit PDF to {}.", out.display());
+    Ok(0)
+}
+
+/// Lists synced verified contacts from the Personal vault.
+pub async fn contacts_list(ctx: &Ctx) -> Result<i32> {
+    let (engine, _) = ctx.engine().await?;
+    let contacts = engine.synced_contacts().await?;
+    for (did, fp) in &contacts {
+        let confirmed = if engine.is_confirmed(did).await? {
+            "pinned"
+        } else {
+            "unpinned"
+        };
+        println!(
+            "{}  {}  [{confirmed}]",
+            sanitize_terminal(did),
+            sanitize_terminal(fp)
+        );
+    }
+    Ok(0)
+}
+
+/// Syncs and auto-imports verified contacts from the Personal vault.
+pub async fn contacts_sync(ctx: &Ctx) -> Result<i32> {
+    let (engine, _) = ctx.engine().await?;
+    let count = engine.sync_contacts().await?;
+    println!("Synced {count} verified contact(s).");
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use dern_core::crypto::{MlDsaKey, Signer as _};
+    use dern_core::ports::TrustStore as _;
+    use dern_store::{PassphraseProtector, TursoTrustStore};
+
+    use crate::context::Ctx;
+
+    #[tokio::test]
+    async fn fresh_setup_preserves_db_key_between_trust_store_and_keyring() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx::new(Some(dir.path().to_path_buf()));
+        let protector = PassphraseProtector::new("test-passphrase-1".to_owned()).unwrap();
+        let ring = dern_store::Keyring::new(ctx.keyring_path(), protector);
+
+        let initial = ring.load().unwrap();
+        let db_key = initial.db_key.clone();
+        let root_vk = MlDsaKey::generate().verifying_key();
+        {
+            let store = ctx.store(&initial).await.unwrap();
+            store
+                .pin_root("did:plc:alice1234567890abcdef12", &root_vk)
+                .await
+                .unwrap();
+        }
+        ring.update(|c| {
+            c.db_key = db_key;
+            Ok(())
+        })
+        .unwrap();
+
+        let reloaded = ring.load().unwrap();
+        let reopened = TursoTrustStore::open(&dir.path().join("dern.db"), &reloaded.db_key)
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened
+                .pinned_root("did:plc:alice1234567890abcdef12")
+                .await
+                .unwrap(),
+            Some(root_vk)
+        );
+    }
 }

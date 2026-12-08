@@ -8,8 +8,8 @@ use dern_core::ports::{Clock as _, SpacePolicy, SystemClock};
 use dern_core::vault::VaultRef;
 
 use crate::context::{
-    Ctx, DernEngine, authority_anchor, confirm_account, parse_duration, print_join, print_warnings,
-    resolve_account, resolve_vault, sanitize_terminal,
+    Ctx, DernEngine, authority_anchor_with_dns, confirm_account_with_dns, parse_duration,
+    print_join, print_warnings, resolve_account, resolve_vault, sanitize_terminal,
 };
 
 /// Vault subcommands.
@@ -34,6 +34,10 @@ pub enum VaultCommand {
         /// of band. Without it, the fingerprint is shown and you are asked.
         #[arg(long)]
         trust: Option<String>,
+        /// Verify the owner's root anchor against `_dern.<handle>` DNS TXT
+        /// records before prompting.
+        #[arg(long)]
+        dns_trust: bool,
     },
     /// Show a vault's members.
     Members {
@@ -55,11 +59,19 @@ pub enum VaultCommand {
         /// Skip the fingerprint check for an account not seen before.
         #[arg(long)]
         yes: bool,
+        /// Verify the recipient's root anchor against `_dern.<handle>` DNS TXT
+        /// records before prompting.
+        #[arg(long)]
+        dns_trust: bool,
     },
     /// Remove members whose time is up, rotating keys. Run it from cron.
     Sweep {
         /// Vault name or reference; every vault this account owns if absent.
         vault: Option<String>,
+        /// Also rotate owned vaults that have revoked-device alerts, and print
+        /// owner alerts across shared vaults.
+        #[arg(long)]
+        auto: bool,
     },
     /// Remove an account from a vault and rotate its key.
     Unshare {
@@ -91,9 +103,14 @@ pub async fn run(ctx: &Ctx, cmd: VaultCommand) -> Result<i32> {
             println!("Run `dern pull` to edit its config.");
         }
         VaultCommand::List => list_vaults(&engine).await?,
-        VaultCommand::Join { vault, trust } => {
+        VaultCommand::Join {
+            vault,
+            trust,
+            dns_trust,
+        } => {
             let vault = VaultRef::parse(&vault)?;
-            let anchor = authority_anchor(&engine, &vault, trust.as_deref()).await?;
+            let anchor =
+                authority_anchor_with_dns(&engine, &vault, trust.as_deref(), dns_trust).await?;
             let view = engine.join_vault(&vault, anchor.as_ref()).await?;
             println!(
                 "Joined \"{}\" ({} item(s)).",
@@ -109,8 +126,20 @@ pub async fn run(ctx: &Ctx, cmd: VaultCommand) -> Result<i32> {
             role,
             ttl,
             yes,
-        } => share(&engine, &vault, &account, &role, ttl.as_deref(), yes).await?,
-        VaultCommand::Sweep { vault } => return sweep(&engine, vault).await,
+            dns_trust,
+        } => {
+            share(
+                &engine,
+                &vault,
+                &account,
+                &role,
+                ttl.as_deref(),
+                yes,
+                dns_trust,
+            )
+            .await?;
+        }
+        VaultCommand::Sweep { vault, auto } => return sweep(&engine, vault, auto).await,
         VaultCommand::Unshare { vault, account } => {
             let vault = resolve_vault(&engine, &vault).await?;
             let did = resolve_account(&engine, &account).await?;
@@ -204,10 +233,11 @@ async fn share(
     role: &str,
     ttl: Option<&str>,
     yes: bool,
+    dns_trust: bool,
 ) -> Result<()> {
     let vault = resolve_vault(engine, vault).await?;
     let did = resolve_account(engine, account).await?;
-    confirm_account(engine, &did, yes).await?;
+    confirm_account_with_dns(engine, &did, Some(account), yes, dns_trust).await?;
     let expires = ttl
         .map(parse_duration)
         .transpose()?
@@ -241,35 +271,77 @@ async fn copy_personal_config(engine: &DernEngine, vault: &VaultRef) -> Result<(
     Ok(())
 }
 
-async fn sweep(engine: &DernEngine, vault: Option<String>) -> Result<i32> {
-    let vaults = match vault {
+async fn sweep(engine: &DernEngine, vault: Option<String>, auto: bool) -> Result<i32> {
+    let target_vaults = match vault {
         Some(v) => vec![resolve_vault(engine, &v).await?],
-        None => engine
-            .list_vaults()
-            .await?
-            .into_iter()
-            .filter(|v| v.authority() == engine.identity().did)
-            .collect(),
+        None => engine.list_vaults().await?,
     };
+    let me = &engine.identity().did;
     let mut failed = false;
-    for v in vaults {
-        match engine.sweep(&v).await {
-            Ok(removed) if removed.is_empty() => {}
-            Ok(removed) => {
-                let clean: Vec<String> = removed.iter().map(|s| sanitize_terminal(s)).collect();
-                println!(
-                    "{}: removed {}",
+    for v in target_vaults {
+        if v.authority() != me {
+            if auto
+                && let Ok(view) = engine.open_vault(&v).await
+                && (!view.expired_grants.is_empty() || !view.revocation_alerts.is_empty())
+            {
+                eprintln!(
+                    "alert: shared vault {} (owner {}) has {} expired grant(s) and {} revocation alert(s); ask the owner to run `dern vault sweep --auto`",
                     sanitize_terminal(v.as_str()),
-                    clean.join(", ")
+                    sanitize_terminal(v.authority()),
+                    view.expired_grants.len(),
+                    view.revocation_alerts.len()
                 );
             }
-            Err(e) => {
-                failed = true;
-                eprintln!(
-                    "{}: {}",
-                    sanitize_terminal(v.as_str()),
-                    sanitize_terminal(&e.to_string())
-                );
+            continue;
+        }
+        if auto {
+            match engine.sweep_auto(&v).await {
+                Ok(out) => {
+                    if !out.removed.is_empty() {
+                        let clean: Vec<String> =
+                            out.removed.iter().map(|s| sanitize_terminal(s)).collect();
+                        println!(
+                            "{}: removed {}",
+                            sanitize_terminal(v.as_str()),
+                            clean.join(", ")
+                        );
+                    }
+                    if out.rotated_for_revocations {
+                        println!(
+                            "{}: rotated to epoch {} due to revoked member device alert(s)",
+                            sanitize_terminal(v.as_str()),
+                            out.new_epoch.unwrap_or_default()
+                        );
+                    }
+                }
+                Err(e) => {
+                    failed = true;
+                    eprintln!(
+                        "{}: {}",
+                        sanitize_terminal(v.as_str()),
+                        sanitize_terminal(&e.to_string())
+                    );
+                }
+            }
+        } else {
+            match engine.sweep(&v).await {
+                Ok(removed) if removed.is_empty() => {}
+                Ok(removed) => {
+                    let clean: Vec<String> = removed.iter().map(|s| sanitize_terminal(s)).collect();
+                    println!(
+                        "{}: removed {}",
+                        sanitize_terminal(v.as_str()),
+                        clean.join(", ")
+                    );
+                }
+                Err(e) => {
+                    failed = true;
+                    eprintln!(
+                        "{}: {}",
+                        sanitize_terminal(v.as_str()),
+                        sanitize_terminal(&e.to_string())
+                    );
+                }
             }
         }
     }

@@ -1,13 +1,16 @@
 //! `dern machine ...`: keys and sealed bundles for workloads.
 
+use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use clap::Subcommand;
-use dern_core::bundle::{self, Bundle, DEFAULT_TTL, MachinePublic, ReplayGuard, TrustAnchor};
+use dern_core::bundle::{
+    self, Bundle, DEFAULT_TTL, MachinePublic, ReplayGuard, SignedCrl, TrustAnchor,
+};
 use dern_core::encoding::{b64, unb64};
-use dern_core::keys::DeviceKeys;
+use dern_core::keys::{DeviceId, DeviceKeys};
 use dern_core::ports::{Clock as _, SystemClock};
 use dern_core::vault::VaultRef;
 use zeroize::Zeroizing;
@@ -39,6 +42,15 @@ pub enum MachineCommand {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Issue a short-lived signed revocation list (CRL) for offline machines.
+    Crl {
+        /// Lifetime (`90s`, `30m`, `12h`, up to `7d`).
+        #[arg(long)]
+        ttl: Option<String>,
+        /// Output CRL JSON file.
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// On the machine: open a bundle and run a command with its variables.
     Run {
         /// Machine private key file.
@@ -50,6 +62,12 @@ pub enum MachineCommand {
         /// Accepted issuer, `<did>#<fingerprint>` from `dern anchor`.
         #[arg(long, env = "DERN_TRUST_ANCHOR")]
         trust: String,
+        /// Optional signed revocation list JSON file from `dern machine crl`.
+        #[arg(long, env = "DERN_CRL")]
+        crl: Option<PathBuf>,
+        /// Optional issuer device ID allowlist (repeatable).
+        #[arg(long = "allow-issuer")]
+        allowed_issuers: Vec<String>,
         /// Expected vault reference (`at:space/...`) to pin on the first run
         /// and enforce on every run.
         #[arg(long, env = "DERN_MACHINE_VAULT")]
@@ -184,6 +202,8 @@ fn open_bundle_locked(
     keys: &DeviceKeys,
     bundle: &Bundle,
     trust: &TrustAnchor,
+    crl: Option<&SignedCrl>,
+    allowed_issuers: Option<&BTreeSet<DeviceId>>,
     expected_vault: Option<&VaultRef>,
     state: &Path,
     now: u64,
@@ -208,7 +228,8 @@ fn open_bundle_locked(
         }
         check_guard.vault = Some(expected.as_str().to_owned());
     }
-    let (env, next) = bundle::open(bundle, keys, trust, &check_guard, now)?;
+    let (env, next) =
+        bundle::open_with_crl(bundle, keys, trust, &check_guard, crl, allowed_issuers, now)?;
     if next != guard {
         write_state_atomic(state, &next)?;
     }
@@ -248,10 +269,22 @@ pub async fn run(ctx: Ctx, cmd: MachineCommand) -> Result<i32> {
             std::fs::write(&out, serde_json::to_vec_pretty(&b)?)?;
             println!("Wrote {} (expires in {ttl}s).", out.display());
         }
+        MachineCommand::Crl { ttl, out } => {
+            let (engine, contents) = ctx.engine().await?;
+            drop(ctx);
+            let ttl = ttl.map_or(Ok(DEFAULT_TTL), |t| parse_duration(&t))?;
+            let crl = engine.issue_crl(ttl).await?;
+            drop(contents);
+            drop(engine);
+            std::fs::write(&out, serde_json::to_vec_pretty(&crl)?)?;
+            println!("Wrote {} (expires in {ttl}s).", out.display());
+        }
         MachineCommand::Run {
             key,
             bundle: path,
             trust,
+            crl,
+            allowed_issuers,
             vault,
             state,
             clean,
@@ -270,11 +303,29 @@ pub async fn run(ctx: Ctx, cmd: MachineCommand) -> Result<i32> {
             let b: Bundle = serde_json::from_slice(&raw_bundle)
                 .with_context(|| format!("parsing {}", path.display()))?;
             drop(raw_bundle);
+            let parsed_crl: Option<SignedCrl> = match crl {
+                Some(crl_path) => {
+                    let raw = std::fs::read(&crl_path)
+                        .with_context(|| format!("reading {}", crl_path.display()))?;
+                    Some(
+                        serde_json::from_slice(&raw)
+                            .with_context(|| format!("parsing {}", crl_path.display()))?,
+                    )
+                }
+                None => None,
+            };
+            let allowed: Option<BTreeSet<DeviceId>> = if allowed_issuers.is_empty() {
+                None
+            } else {
+                Some(allowed_issuers.into_iter().map(DeviceId).collect())
+            };
             let trust = TrustAnchor::parse(&trust)?;
             let env = open_bundle_locked(
                 &keys,
                 &b,
                 &trust,
+                parsed_crl.as_ref(),
+                allowed.as_ref(),
                 expected_vault.as_ref(),
                 &state,
                 SystemClock.now(),
@@ -355,6 +406,7 @@ mod tests {
 
     struct TestIssuer {
         did: &'static str,
+        account: AccountKeys,
         root: dern_core::records::RootRecord,
         cert: dern_core::records::DeviceRecord,
         issuer: LocalIdentity,
@@ -386,6 +438,7 @@ mod tests {
             let anchor = TrustAnchor::for_root(did, root.root_key.as_slice());
             Self {
                 did,
+                account,
                 root,
                 cert,
                 issuer,
@@ -438,8 +491,17 @@ mod tests {
         let bundle_b = ti.seal(&vault_b, 1, 100, &recipient, "APP_ENV", "dev");
         let state = dir.path().join("machine.key.state");
         assert!(
-            open_bundle_locked(&machine, &bundle_b, &ti.anchor, Some(&vault_a), &state, 110)
-                .is_err()
+            open_bundle_locked(
+                &machine,
+                &bundle_b,
+                &ti.anchor,
+                None,
+                None,
+                Some(&vault_a),
+                &state,
+                110
+            )
+            .is_err()
         );
         assert!(!state.exists(), "failed open must not create state");
 
@@ -448,6 +510,8 @@ mod tests {
             &machine,
             &bundle_a1,
             &ti.anchor,
+            None,
+            None,
             Some(&vault_a),
             &state,
             110,
@@ -466,6 +530,8 @@ mod tests {
                 &machine,
                 &bundle_a1_swap,
                 &ti.anchor,
+                None,
+                None,
                 Some(&vault_a),
                 &state,
                 110
@@ -481,6 +547,8 @@ mod tests {
                     &machine,
                     &bundle_a2,
                     &ti.anchor,
+                    None,
+                    None,
                     Some(&vault_a),
                     &state,
                     110,
@@ -491,6 +559,8 @@ mod tests {
                     &machine,
                     &bundle_a3,
                     &ti.anchor,
+                    None,
+                    None,
                     Some(&vault_a),
                     &state,
                     110,
@@ -502,5 +572,64 @@ mod tests {
         let final_guard: ReplayGuard =
             serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
         assert_eq!(final_guard.epoch, 3);
+    }
+
+    #[test]
+    fn open_bundle_locked_enforces_crl_and_issuer_allowlist() {
+        use dern_core::bundle::{CrlSigner, IssueCrl, issue_crl};
+        use dern_core::keys::DeviceId;
+        use std::collections::BTreeSet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ti = TestIssuer::new();
+        let machine = DeviceKeys::generate();
+        let recipient = MachinePublic::of(&machine);
+        let vault = VaultRef::parse(&format!(
+            "at:space/{}/academy.rawkode.dern.vault/prod",
+            ti.did
+        ))
+        .unwrap();
+        let bundle = ti.seal(&vault, 1, 100, &recipient, "API_KEY", "v1");
+        let state = dir.path().join("machine.key.state");
+
+        // Issuer allowlist excluding issuer must refuse.
+        let other = BTreeSet::from([DeviceId("other-device".into())]);
+        assert!(
+            open_bundle_locked(
+                &machine,
+                &bundle,
+                &ti.anchor,
+                None,
+                Some(&other),
+                Some(&vault),
+                &state,
+                110
+            )
+            .is_err()
+        );
+
+        // CRL revoking issuer must refuse.
+        let crl = issue_crl(&IssueCrl {
+            issuer_did: ti.did,
+            issuer_root: &ti.root,
+            revoked: &BTreeSet::from([ti.issuer.device.id()]),
+            signer: CrlSigner::Root(ti.account.root()),
+            now: 105,
+            ttl: 60,
+        })
+        .unwrap();
+        assert!(
+            open_bundle_locked(
+                &machine,
+                &bundle,
+                &ti.anchor,
+                Some(&crl),
+                None,
+                Some(&vault),
+                &state,
+                110
+            )
+            .is_err()
+        );
     }
 }

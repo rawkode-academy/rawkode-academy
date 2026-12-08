@@ -76,6 +76,17 @@ pub enum DeviceCommand {
         /// Device id from `dern device list`.
         id: String,
     },
+    /// Rotate the account's root and account keys, publishing a signed
+    /// `RootRotationRecord` transition and re-wrapping account envelopes.
+    RotateRoot {
+        /// Account uses 2SKD (Master Password + Secret Key) instead of a
+        /// legacy Recovery Kit.
+        #[arg(long = "2skd")]
+        two_skd: bool,
+        /// Also generate a fresh `DERN-A1-...` Secret Key (with `--2skd`).
+        #[arg(long)]
+        rotate_secret_key: bool,
+    },
 }
 
 /// Runs a device subcommand.
@@ -90,6 +101,10 @@ pub async fn run(ctx: &Ctx, cmd: DeviceCommand) -> Result<i32> {
         DeviceCommand::Add { ticket, kit } => add(ctx, ticket.as_deref(), kit).await,
         DeviceCommand::List => list(ctx).await,
         DeviceCommand::Revoke { id } => revoke(ctx, &id).await,
+        DeviceCommand::RotateRoot {
+            two_skd,
+            rotate_secret_key,
+        } => rotate_root(ctx, two_skd, rotate_secret_key).await,
     }
 }
 
@@ -279,6 +294,7 @@ async fn join(
     let net = ctx.sign_in(login).await?;
     let did = net.did().to_owned();
     let store = ctx.store(&contents).await?;
+    let db_key = contents.db_key.clone();
 
     let ticket = ticket_or_show(
         ticket,
@@ -301,6 +317,7 @@ async fn join(
                 "this device is already set up".into(),
             ));
         }
+        c.db_key = db_key;
         c.state = c.state.clone().handle(DeviceEvent::BeginPairing)?.0;
         Ok(())
     })?;
@@ -505,4 +522,42 @@ async fn revoke(ctx: &Ctx, id: &str) -> Result<i32> {
         );
     }
     Ok(i32::from(!outcome.failed.is_empty()))
+}
+
+async fn rotate_root(ctx: &Ctx, two_skd: bool, rotate_secret_key: bool) -> Result<i32> {
+    if rotate_secret_key && !two_skd {
+        bail!("--rotate-secret-key requires --2skd");
+    }
+    let (engine, _) = ctx.engine().await?;
+    if two_skd {
+        let master_pw = context::master_password(false, "Master Password: ")?;
+        let sk = context::secret_key()?;
+        let (rot, next_sk) = engine
+            .rotate_root_key_2skd(&master_pw, &sk, rotate_secret_key)
+            .await?;
+        println!("Rotated account root key (seq {}).", rot.seq);
+        if let Some(new_sk) = next_sk {
+            let shown = new_sk.display();
+            println!("New Secret Key (DERN-A1). Save this offline or export with `dern kit pdf`:");
+            println!("  {}", shown.as_str());
+        }
+    } else {
+        let old_account = context::account_keys()?;
+        let new_kit = if let Ok(raw) = std::env::var("DERN_NEW_RECOVERY_KIT") {
+            dern_core::recovery::RecoveryKit::parse(&raw)?
+        } else {
+            let k = dern_core::recovery::RecoveryKit::generate();
+            crate::commands::account::show_and_confirm_kit(&k)?;
+            k
+        };
+        let rot = engine
+            .rotate_root_key(&old_account, &new_kit.account_keys())
+            .await?;
+        drop(old_account);
+        drop(new_kit);
+        println!("Rotated account root key (seq {}).", rot.seq);
+    }
+    let anchor = engine.trust_anchor().await?;
+    println!("New trust anchor: {anchor}");
+    Ok(0)
 }
