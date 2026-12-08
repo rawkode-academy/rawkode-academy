@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="autofill_service">Dern</string>
+    <string name="autofill_unlock">Unlock Dern</string>
+    <string name="autofill_choose">Choose from Dern…</string>
+</resources>
