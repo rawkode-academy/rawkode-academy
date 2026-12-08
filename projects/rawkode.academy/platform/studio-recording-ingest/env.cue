@@ -12,13 +12,19 @@ let _queueName = "platform-studio-recording-ingest"
 let _contentBucket = "rawkode-academy-content"
 
 ci: pipelines: {
+	// Main applies the D1 migrations and deploys, like every other service.
+	// Recording ingest used to be rolled out by hand because Cloud Run
+	// executions could be in flight; transcoding is now platform/video-processing,
+	// which this Worker only calls through a service binding, and starting a
+	// job twice is harmless (the recording's token is the job id).
 	default: {
+		environment: "production"
 		when: {
 			branch: ["main"]
 			defaultBranch: true
 			manual:        true
 		}
-		tasks: [_t.check, _t.test, _t.deploy."dry-run"]
+		tasks: [_t.check, _t.test, _t.deploy.main]
 	}
 
 	pullRequest: {

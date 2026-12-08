@@ -9,7 +9,7 @@ This directory contains tools for migrating YouTube videos to Cloudflare R2 stor
 - Downloads highest resolution thumbnail
 - Generates unique CUID2 for each video
 - Uploads to multiple R2 buckets with specific paths
-- Triggers Google Cloud Run transcoding job
+- Queues a transcode job (platform/video-processing, Cloudflare Containers)
 - Creates the video row in the `platform-videos` D1 database (description as plain text plus a TipTap `description_doc`)
 - Invalidates the website cache for the video (`POST https://rawkode.academy/api/cache/invalidate`)
 - Comprehensive error handling and logging
@@ -76,15 +76,7 @@ cp .envrc.example .envrc
 
 Pass `--skip-d1` to leave D1 (and the cache) alone and only print the SQL.
 
-**Google Cloud (optional overrides):**
-- `GCP_PROJECT`: Google Cloud project ID (default: `rawkode-academy-production`)
-- `GCP_LOCATION`: Cloud Run job location (default: `europe-west2`)
-- `GCP_JOB_NAME`: Cloud Run job name (default: `transcoding-job`)
-- `GOOGLE_APPLICATION_CREDENTIALS`: Path to service account key JSON
-
-For Google Cloud authentication, either:
-- Set `GOOGLE_APPLICATION_CREDENTIALS` to your service account key path, or
-- Use `gcloud auth application-default login`
+**Transcoding:** the importer queues a job for `platform/video-processing` with the same `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` it uses for D1. There is no Google Cloud setup. Queueing is not finishing: the job runs in a Cloudflare Container, and the video is transcoded when `videos/<id>/stream.m3u8` exists and `transcode-status.json` says `complete`.
 
 3. Load the environment variables:
 ```bash
@@ -128,7 +120,7 @@ This will:
      - Thumbnail: `videos/{cuid}/thumbnail.jpg`
    - **VIDEOS bucket:**
      - Thumbnail: `{cuid}/thumbnail.jpg`
-6. Trigger Google Cloud Run transcoding job with `VIDEO_ID={cuid}`
+6. Queue the transcode job for the video (`--skip-transcode` skips it, `--force-transcode` queues it again)
 7. Insert the video into `platform-videos` (an existing row is left unchanged)
 8. Invalidate the website cache tag `videos:{cuid}`
 9. Print the SQL insert statement
@@ -190,7 +182,7 @@ The `--update` flag will:
 - Re-download the updated video from Descript
 - Re-extract audio and process subtitles
 - Re-upload all files to R2 (replacing existing files)
-- Retrigger the Cloud Run encoding job
+- Retrigger the transcode job
 
 **Note:** Update mode requires an existing state file with a CUID. You must process the video normally first before using update mode.
 

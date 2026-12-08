@@ -188,7 +188,7 @@ const NEXT_ACTIONS: Record<StageName, string> = {
 	video:
 		"The importer writes the platform-videos row unless it ran with --skip-d1; run it again without that flag.",
 	transcoding:
-		"Triggered is not finished: check the transcoding-job executions on Cloud Run for VIDEO_ID, or run the importer with --force-cloud-run.",
+		"Triggered is not finished: read videos/VIDEO_ID/transcode-status.json on the content bucket, or run the importer with --force-transcode.",
 	transcription:
 		"Schedule it from projects/rawkode.academy/platform/transcriptions (bun scripts/schedule_one.ts <video id> en), or wait for the transcribe workflow to finish.",
 };
