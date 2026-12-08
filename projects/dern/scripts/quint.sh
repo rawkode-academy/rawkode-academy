@@ -1,36 +1,84 @@
 #!/usr/bin/env bash
-# Model-checks the Quint specs by simulation. Safety invariants must hold;
-# witnesses must be violated (they show the models are not vacuous).
-# Usage: scripts/quint.sh [samples]
+# Model-checks the Quint specs by simulation (`quint run`) and, when enabled,
+# bounded model checking (`quint verify`, requires Java / Apalache).
+# Safety invariants must hold; witnesses must be violated (non-vacuity).
+#
+# Usage:
+#   scripts/quint.sh [samples]              # simulation only (default: 10000)
+#   scripts/quint.sh --verify [samples]     # simulation + bounded model checking
+#   QUINT_MODE=verify scripts/quint.sh      # bounded model checking only
+#   QUINT_MODE=all scripts/quint.sh 10000   # simulation + bounded model checking
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+MODE=${QUINT_MODE:-run}
+if [ "${1:-}" = "--verify" ]; then
+  MODE=all
+  shift
+elif [ "${1:-}" = "--verify-only" ]; then
+  MODE=verify
+  shift
+fi
+
 SAMPLES=${1:-10000}
 BACKEND=${QUINT_BACKEND:-typescript}
 
-holds() { # holds <file> <module> <invariant> <steps>
-  echo "== $2: $3 holds"
-  quint run "specs/$1" --main="$2" --invariant="$3" --max-steps="$4" \
-    --max-samples="$SAMPLES" --backend="$BACKEND" --verbosity=1
-}
-fails() { # fails <file> <module> <invariant> <steps>
-  echo "== $2: $3 is violated (expected)"
-  if quint run "specs/$1" --main="$2" --invariant="$3" --max-steps="$4" \
-    --max-samples="$SAMPLES" --backend="$BACKEND" --verbosity=0; then
-    echo "expected a violation of $3 in $2"
-    exit 1
+run_holds() { # run_holds <file> <module> <invariant> <sim_steps> <bmc_steps>
+  local file=$1 mod=$2 inv=$3 sim_steps=$4 bmc_steps=$5
+  if [ "$MODE" = "run" ] || [ "$MODE" = "all" ]; then
+    echo "== [run] $mod: $inv holds"
+    quint run "specs/$file" --main="$mod" --invariant="$inv" --max-steps="$sim_steps" \
+      --max-samples="$SAMPLES" --backend="$BACKEND" --verbosity=1
+  fi
+  if [ "$MODE" = "verify" ] || [ "$MODE" = "all" ]; then
+    echo "== [verify] $mod: $inv holds (max-steps=$bmc_steps)"
+    quint verify "specs/$file" --main="$mod" --invariant="$inv" --max-steps="$bmc_steps"
   fi
 }
 
-holds membership.qnt membership safety 25
-fails membership.qnt membershipWithoutDemotionRotation safety 25
-holds membershiplog.qnt membershipLog safety 8
-fails membershiplog.qnt membershipLogAsBefore noForkAccepted 8
-fails membershiplog.qnt membershipLogAsBefore freshDeviceSeesHead 8
-holds pairing.qnt pairing safety 12
-fails pairing.qnt pairingCompletes notEnrolled 12
-holds certs.qnt certs safety 10
-fails certs.qnt certsWithoutCascade theftContained 10
-fails certs.qnt certs noDeepChain 10
-holds rollback.qnt rollback safety 20
-fails rollback.qnt rollback witnessNoProgress 20
-echo "all specs ok"
+run_fails() { # run_fails <file> <module> <invariant> <sim_steps> <bmc_steps>
+  local file=$1 mod=$2 inv=$3 sim_steps=$4 bmc_steps=$5
+  if [ "$MODE" = "run" ] || [ "$MODE" = "all" ]; then
+    echo "== [run] $mod: $inv is violated (expected)"
+    if quint run "specs/$file" --main="$mod" --invariant="$inv" --max-steps="$sim_steps" \
+      --max-samples="$SAMPLES" --backend="$BACKEND" --verbosity=0; then
+      echo "expected a simulation violation of $inv in $mod"
+      exit 1
+    fi
+  fi
+  if [ "$MODE" = "verify" ] || [ "$MODE" = "all" ]; then
+    echo "== [verify] $mod: $inv is violated (expected, max-steps=$bmc_steps)"
+    if quint verify "specs/$file" --main="$mod" --invariant="$inv" --max-steps="$bmc_steps"; then
+      echo "expected a BMC violation of $inv in $mod"
+      exit 1
+    fi
+  fi
+}
+
+run_holds membership.qnt membership safety 25 10
+run_fails membership.qnt membershipWithoutDemotionRotation safety 25 10
+run_fails membership.qnt membership witnessNoRotation 25 10
+run_fails membership.qnt membership witnessNoCrash 25 10
+
+run_holds membershiplog.qnt membershipLog safety 10 8
+run_fails membershiplog.qnt membershipLogAsBefore noForkAccepted 10 8
+run_fails membershiplog.qnt membershipLogAsBefore freshDeviceSeesHead 10 8
+run_fails membershiplog.qnt membershipLog witnessNoSeenProgress 10 8
+run_fails membershiplog.qnt membershipLog witnessNoFailedRotation 10 8
+
+run_holds pairing.qnt pairing safety 16 10
+run_fails pairing.qnt pairingCompletes notEnrolled 16 10
+run_fails pairing.qnt pairingCompletes notEnrolledViaDeviceChain 16 10
+run_fails pairing.qnt pairingLeakyWire safety 16 10
+
+run_holds certs.qnt certs safety 10 8
+run_fails certs.qnt certsWithoutCascade theftContained 10 8
+run_fails certs.qnt certs noDeepChain 10 8
+run_fails certs.qnt certs witnessVerifyChainBlindWithoutCrl 10 8
+run_fails certs.qnt certs witnessNoRootRotation 10 8
+
+run_holds rollback.qnt rollback safety 20 8
+run_fails rollback.qnt rollback witnessNoProgress 20 8
+run_fails rollback.qnt rollback witnessBundleNoProgress 20 8
+
+echo "all specs ok (mode=$MODE)"

@@ -1,26 +1,17 @@
 // -*- mode: Bluespec; -*-
 /**
- * Dern's membership log as a reader on a fresh device sees it.
+ * Dern's membership log (`dern_core::membership::MembershipLog::verify`)
+ * against a malicious PDS and racing writers.
  *
- * Models `dern_core::membership::MembershipLog::verify` with no `seen` head,
- * which is what a newly paired or recovered device has. Alice is the space
- * authority with a laptop and a phone. She shares the vault with Bob as a
- * co-owner and later removes him, and she may revoke her laptop from the
- * phone; revoking rotates every vault, which appends an entry from the
- * phone (`Engine::revoke_device`).
- *
- * The attackers write whatever entries they like, at any position, with any
- * digest (a digest covers a signature and a random nonce, so it can be
- * ground for free): Bob at any time, and a thief holding the laptop's key
- * once the laptop is revoked. The host serves every entry to everyone.
+ * Models both fresh devices (`seen = None`) and returning devices (`seen = Some`),
+ * failed post-revocation vault rotations (leaving the log head signed by a
+ * revoked device until an active device chains over it), PDS prefix/entry
+ * withholding (`pdsServed`), and `rkey = s<seq>` overwrite races in Alice's
+ * repo when `laptop` and `phone` race at the same `seq`.
  *
  * Run:
- *   quint run specs/membershiplog.qnt --main=membershipLog --invariant=safety --max-steps=8
- *
- * `membershipLogAsBefore` is the rule up to 07d154d: any owner listed in the
- * previous entry may sign, a fork goes to the higher digest, and a fresh
- * device refuses every entry from a revoked device. `quint run` finds Bob's
- * fork winning, and a fresh device stuck behind the head after a revocation.
+ *   quint run specs/membershiplog.qnt --main=membershipLog --invariant=safety --max-steps=10 --max-samples=20000
+ *   quint verify specs/membershiplog.qnt --main=membershipLog --invariant=safety --max-steps=8
  */
 module membershipLogSpec {
   // true: the rule as built now. false: the rule up to 07d154d.
@@ -29,7 +20,7 @@ module membershipLogSpec {
   pure val AUTHORITY = "alice"
   pure val ACCOUNT_OF = Map("laptop" -> "alice", "phone" -> "alice", "bobdev" -> "bob")
   pure val DIGESTS = 0.to(3)
-  pure val MAX_ENTRIES = 7
+  pure val MAX_ENTRIES = 6
   pure val NONE = -1
 
   type Entry = {
@@ -43,16 +34,33 @@ module membershipLogSpec {
   }
 
   var entries: int -> Entry
+  // Entry IDs still live in repos (an rkey overwrite removes the older Alice entry).
+  var activeIds: Set[int]
+  // Subset of `activeIds` the PDS currently serves to the reader.
+  var pdsServed: Set[int]
   var revoked: Set[str]
-  // The entry Alice's devices last wrote: the head every reader should see.
+  // Entry Alice's devices last wrote cleanly.
   var honestHead: int
+  // Head last accepted by a returning reader (`meta_high_water`).
+  var seen: int
+  var prevSeen: int
   var bobOwner: bool
+  var lastAction: str
 
   // ── The reader ─────────────────────────────────────────────────────────
 
   def entry(i: int): Entry = entries.get(i)
 
-  pure def onPath(path: List[int], i: int): bool = path.foldl(false, (found, x) => found or x == i)
+  pure def onPath(path: List[int], i: int): bool =
+    path.foldl(false, (found, x) => found or x == i)
+
+  // Digests/IDs along the previously accepted branch `s`, if `s` and its
+  // ancestors are present in `pool`.
+  def acceptedBranch(pool: Set[int], s: int): int -> int =
+    if (s == NONE or not(pool.contains(s))) Map()
+    else entry(s).path.foldl(Map(), (acc, j) =>
+      if (pool.contains(j)) acc.put(entry(j).seq, j) else acc
+    )
 
   // One entry, judged against the entry it chains from.
   def locallyValid(i: int): bool = {
@@ -66,100 +74,314 @@ module membershipLogSpec {
     signerOk and deviceOk
   }
 
-  // Every entry back to entry 0 checks out.
-  def valid(i: int): bool = entry(i).path.foldl(true, (ok, j) => ok and locallyValid(j))
+  // Every entry back to entry 0 is present in `pool` and locally valid.
+  def validIn(pool: Set[int], i: int): bool =
+    entry(i).path.foldl(true, (ok, j) => ok and pool.contains(j) and locallyValid(j))
 
-  // Hardened only: an entry counts once an active device's entry chains over it.
-  def anchors(j: int, i: int): bool =
-    valid(j) and not(revoked.contains(entry(j).device)) and onPath(entry(j).path, i)
+  // An entry in `pool` is vouched if its signer is unrevoked OR it was part
+  // of `accepted` (`seen` branch).
+  def vouchedIn(pool: Set[int], accepted: int -> int, j: int): bool =
+    val e = entry(j)
+    if (not(revoked.contains(e.device))) true
+    else if (accepted.keys().contains(e.seq)) accepted.get(e.seq) == j
+    else false
 
-  def anchored(i: int): bool =
-    valid(i) and (not(HARDENED) or entries.keys().exists(j => anchors(j, i)))
+  def anchors(pool: Set[int], accepted: int -> int, j: int, i: int): bool =
+    pool.contains(j)
+      and validIn(pool, j)
+      and vouchedIn(pool, accepted, j)
+      and onPath(entry(j).path, i)
 
-  // How far past `i` the anchored branch through it reaches.
-  def height(i: int): int =
-    entries.keys().filter(j => anchors(j, i)).fold(0, (h, j) => if (entry(j).seq - entry(i).seq > h) entry(j).seq - entry(i).seq else h)
+  def anchored(pool: Set[int], accepted: int -> int, i: int): bool =
+    pool.contains(i)
+      and validIn(pool, i)
+      and (not(HARDENED) or pool.exists(j => anchors(pool, accepted, j, i)))
 
-  def better(a: int, b: int): bool =
-    if (HARDENED) height(a) > height(b) or (height(a) == height(b) and entry(a).digest > entry(b).digest)
-    else entry(a).digest > entry(b).digest
+  def height(pool: Set[int], accepted: int -> int, i: int): int =
+    pool.filter(j => anchors(pool, accepted, j, i)).fold(0, (h, j) =>
+      if (entry(j).seq - entry(i).seq > h) entry(j).seq - entry(i).seq else h
+    )
 
-  // The head a fresh device settles on, walking from entry 0.
-  def freshHead: int =
-    range(0, MAX_ENTRIES).foldl(NONE, (cur, s) => {
-      val kids = entries.keys().filter(i => entry(i).seq == s and entry(i).parent == cur and anchored(i))
+  def better(pool: Set[int], accepted: int -> int, a: int, b: int): bool =
+    if (HARDENED)
+      height(pool, accepted, a) > height(pool, accepted, b)
+        or (height(pool, accepted, a) == height(pool, accepted, b) and entry(a).digest > entry(b).digest)
+    else
+      entry(a).digest > entry(b).digest
+
+  // Models `MembershipLog::verify` walking from seq 0 on `pool` with `s`.
+  def chosenHead(pool: Set[int], s: int): int =
+    val acc = acceptedBranch(pool, s)
+    range(0, MAX_ENTRIES).foldl(NONE, (cur, sq) => {
+      val kids = pool.filter(i =>
+        entry(i).seq == sq and entry(i).parent == cur and anchored(pool, acc, i)
+      )
       if (kids.size() == 0) cur
-      else kids.fold(NONE, (best, i) => if (best == NONE or better(i, best)) i else best)
+      else if (acc.keys().contains(sq))
+        if (kids.contains(acc.get(sq))) acc.get(sq) else cur
+      else kids.fold(NONE, (best, i) =>
+        if (best == NONE or better(pool, acc, i, best)) i else best
+      )
     })
 
-  // ── Writing entries ────────────────────────────────────────────────────
+  // `verify` succeeds for `s` iff the chosen log is non-empty and still
+  // contains `s` at `entry(s).seq`.
+  def verifyOk(pool: Set[int], s: int): bool =
+    val h = chosenHead(pool, s)
+    h != NONE and (s == NONE or onPath(entry(h).path, s))
 
-  action addEntry(parent: int, device: str, owners: Set[str], digest: int): bool = {
+  def freshHead(pool: Set[int]): int = chosenHead(pool, NONE)
+
+  // ── Actions ────────────────────────────────────────────────────────────
+
+  action appendEntry(
+    parent: int,
+    device: str,
+    owners: Set[str],
+    digest: int,
+    overwriteSameSeq: bool
+  ): bool = {
     val id = entries.keys().size()
     val seq = if (parent == NONE) 0 else entry(parent).seq + 1
     val path = if (parent == NONE) List(id) else entry(parent).path.append(id)
+    val repo = ACCOUNT_OF.get(device)
+    val sameSeqOwn = activeIds.filter(k =>
+      ACCOUNT_OF.get(entry(k).device) == repo and entry(k).seq == seq
+    )
+    val nextActive =
+      if (overwriteSameSeq) activeIds.exclude(sameSeqOwn).union(Set(id))
+      else activeIds.union(Set(id))
     all {
       id < MAX_ENTRIES,
-      entries' = entries.put(id, { seq: seq, parent: parent, device: device, owners: owners, digest: digest, path: path }),
+      entries' = entries.put(id, {
+        seq: seq,
+        parent: parent,
+        device: device,
+        owners: owners,
+        digest: digest,
+        path: path,
+      }),
+      activeIds' = nextActive,
+      pdsServed' =
+        if (overwriteSameSeq) pdsServed.exclude(sameSeqOwn).union(Set(id))
+        else pdsServed.union(Set(id)),
     }
   }
 
-  // Alice writes on her head from a device she has not revoked.
-  action honest(owners: Set[str], nowBobOwner: bool): bool = all {
+  action honest(owners: Set[str], nowBobOwner: bool, label: str): bool = all {
     nondet device = Set("laptop", "phone").exclude(revoked).oneOf()
     nondet digest = DIGESTS.oneOf()
-    addEntry(honestHead, device, owners, digest),
-    honestHead' = entries.keys().size(),
-    bobOwner' = nowBobOwner,
-    revoked' = revoked,
+    val id = entries.keys().size()
+    all {
+      appendEntry(honestHead, device, owners, digest, true),
+      honestHead' = id,
+      bobOwner' = nowBobOwner,
+      revoked' = revoked,
+      seen' = seen,
+      prevSeen' = prevSeen,
+      lastAction' = label,
+    },
   }
 
   action init = all {
-    entries' = Map(0 -> { seq: 0, parent: NONE, device: "laptop", owners: Set(AUTHORITY), digest: 0, path: List(0) }),
+    entries' = Map(0 -> {
+      seq: 0,
+      parent: NONE,
+      device: "laptop",
+      owners: Set(AUTHORITY),
+      digest: 0,
+      path: List(0),
+    }),
+    activeIds' = Set(0),
+    pdsServed' = Set(0),
     revoked' = Set(),
     honestHead' = 0,
+    seen' = NONE,
+    prevSeen' = NONE,
     bobOwner' = false,
+    lastAction' = "init",
   }
 
-  action shareBob = all { not(bobOwner), honest(Set(AUTHORITY, "bob"), true) }
+  action shareBob = all {
+    not(bobOwner),
+    honest(Set(AUTHORITY, "bob"), true, "shareBob"),
+  }
 
-  action removeBob = all { bobOwner, honest(Set(AUTHORITY), false) }
+  action removeBob = all {
+    bobOwner,
+    honest(Set(AUTHORITY), false, "removeBob"),
+  }
 
-  // Revoke the laptop from the phone; the phone then rotates the vault.
-  action revokeLaptop = all {
+  // Revoke laptop from phone, optionally failing before phone writes its rotation entry.
+  action revokeLaptop(rotationSucceeds: bool): bool = all {
     not(revoked.contains("laptop")),
-    nondet digest = DIGESTS.oneOf()
-    addEntry(honestHead, "phone", entry(honestHead).owners, digest),
-    honestHead' = entries.keys().size(),
-    revoked' = Set("laptop"),
-    bobOwner' = bobOwner,
+    if (rotationSucceeds) all {
+      nondet digest = DIGESTS.oneOf()
+      val id = entries.keys().size()
+      all {
+        appendEntry(honestHead, "phone", entry(honestHead).owners, digest, true),
+        honestHead' = id,
+        revoked' = Set("laptop"),
+        bobOwner' = bobOwner,
+        seen' = seen,
+        prevSeen' = prevSeen,
+        lastAction' = "revoke_rotated",
+      },
+    } else all {
+      entries' = entries,
+      activeIds' = activeIds,
+      pdsServed' = pdsServed,
+      honestHead' = honestHead,
+      revoked' = Set("laptop"),
+      bobOwner' = bobOwner,
+      seen' = seen,
+      prevSeen' = prevSeen,
+      lastAction' = "revoke_failed_rotation",
+    },
   }
 
-  // Bob or the laptop's thief writes any entry anywhere.
+  // Phone later retries and appends a rotation entry over honestHead.
+  action recoverRotation = all {
+    revoked.contains("laptop"),
+    nondet digest = DIGESTS.oneOf()
+    val id = entries.keys().size()
+    all {
+      appendEntry(honestHead, "phone", entry(honestHead).owners, digest, true),
+      honestHead' = id,
+      revoked' = revoked,
+      bobOwner' = bobOwner,
+      seen' = seen,
+      prevSeen' = prevSeen,
+      lastAction' = "recover_rotation",
+    },
+  }
+
+  // Alice's two devices race on the same rkey `s<seq>`, overwriting the previous one.
+  action rkeyOverwriteRace = all {
+    honestHead > 0,
+    not(revoked.contains("phone")),
+    nondet digest = DIGESTS.oneOf()
+    val parent = entry(honestHead).parent
+    val id = entries.keys().size()
+    all {
+      parent != NONE,
+      appendEntry(parent, "phone", entry(honestHead).owners, digest, true),
+      honestHead' = id,
+      revoked' = revoked,
+      bobOwner' = bobOwner,
+      seen' = seen,
+      prevSeen' = prevSeen,
+      lastAction' = "rkey_overwrite",
+    },
+  }
+
+  // Bob or a stolen revoked laptop writes a forged entry anywhere.
   action forge = all {
     nondet device = (if (revoked.contains("laptop")) Set("bobdev", "laptop") else Set("bobdev")).oneOf()
     nondet parent = entries.keys().oneOf()
     nondet owners = Set(Set(AUTHORITY), Set(AUTHORITY, "bob"), Set("bob")).oneOf()
     nondet digest = DIGESTS.oneOf()
-    addEntry(parent, device, owners, digest),
-    honestHead' = honestHead,
-    revoked' = revoked,
-    bobOwner' = bobOwner,
+    all {
+      appendEntry(parent, device, owners, digest, false),
+      honestHead' = honestHead,
+      revoked' = revoked,
+      bobOwner' = bobOwner,
+      seen' = seen,
+      prevSeen' = prevSeen,
+      lastAction' = "forge",
+    },
   }
 
-  action step = any { shareBob, removeBob, revokeLaptop, forge }
+  // Malicious PDS serves any subset of live entries (withholding tails or prefixes).
+  action pdsWithhold = all {
+    nondet sub = activeIds.powerset().oneOf()
+    all {
+      pdsServed' = sub,
+      entries' = entries,
+      activeIds' = activeIds,
+      revoked' = revoked,
+      honestHead' = honestHead,
+      bobOwner' = bobOwner,
+      seen' = seen,
+      prevSeen' = prevSeen,
+      lastAction' = "pds_withhold",
+    },
+  }
 
-  // ── Properties ─────────────────────────────────────────────────────────
+  // Returning reader verifies `pdsServed` against `seen` and advances `seen`.
+  action readerOpen = {
+    val h = chosenHead(pdsServed, seen)
+    all {
+      verifyOk(pdsServed, seen),
+      prevSeen' = seen,
+      seen' = h,
+      entries' = entries,
+      activeIds' = activeIds,
+      pdsServed' = pdsServed,
+      revoked' = revoked,
+      honestHead' = honestHead,
+      bobOwner' = bobOwner,
+      lastAction' = "reader_open",
+    }
+  }
 
-  // A fresh device never follows a branch Alice did not write: it sees her
-  // head, an older entry of hers, or nothing.
+  action step = any {
+    shareBob,
+    removeBob,
+    nondet ok = Set(true, false).oneOf()
+    revokeLaptop(ok),
+    recoverRotation,
+    rkeyOverwriteRace,
+    forge,
+    pdsWithhold,
+    readerOpen,
+  }
+
+  // ── Safety Properties ──────────────────────────────────────────────────
+
+  // A fresh device never follows a branch Alice did not write, even under
+  // PDS withholding or failed post-revocation rotations.
   val noForkAccepted =
-    freshHead == NONE or onPath(entry(honestHead).path, freshHead)
+    val hFull = freshHead(activeIds)
+    val hServed = freshHead(pdsServed)
+    (hFull == NONE or onPath(entry(honestHead).path, hFull))
+      and (hServed == NONE or onPath(entry(honestHead).path, hServed))
 
-  // A fresh device sees exactly the head Alice wrote last.
-  val freshDeviceSeesHead = freshHead == honestHead
+  // A returning device's `seen` head never rolls back or switches forks.
+  val seenNeverRollsBack =
+    if (seen == NONE or prevSeen == NONE) true
+    else onPath(entry(seen).path, prevSeen)
 
-  val safety = noForkAccepted and freshDeviceSeesHead
+  // Whenever Alice's path to `honestHead` is served and anchored by an active
+  // device, a fresh device sees `honestHead`. (During a failed post-revocation
+  // rotation without active anchor, `freshHead` safely stays `NONE`.)
+  val freshDeviceSeesHead =
+    val pathServed = entry(honestHead).path.foldl(true, (ok, j) => ok and pdsServed.contains(j))
+    val activeAnchor = pdsServed.exists(j =>
+      validIn(pdsServed, j)
+        and not(revoked.contains(entry(j).device))
+        and onPath(entry(j).path, honestHead)
+    )
+    (pathServed and (not(HARDENED) or activeAnchor)) implies freshHead(pdsServed) == honestHead
+
+  // A returning device with `seen` continues accepting its already-verified
+  // log even if the head device was revoked before rotation succeeded.
+  val returningDeviceSurvivesFailedRotation =
+    if (seen == NONE) true
+    else
+      entry(seen).path.foldl(true, (ok, j) => ok and pdsServed.contains(j) and locallyValid(j))
+        implies verifyOk(pdsServed, seen)
+
+  val safety = and {
+    noForkAccepted,
+    seenNeverRollsBack,
+    freshDeviceSeesHead,
+    returningDeviceSurvivesFailedRotation,
+  }
+
+  // Non-vacuity witnesses (expected to FAIL):
+  val witnessNoSeenProgress = seen == NONE
+  val witnessNoFailedRotation = lastAction != "revoke_failed_rotation"
 }
 
 // Dern as built.

@@ -1,7 +1,8 @@
 //! A malicious host: a real shared vault's records, dropped, moved between
 //! repos, renumbered, swapped and bit-flipped as the fuzz input says. Building
 //! the view never panics, never shows an item older than one already
-//! accepted, and only shows items written by members who could write.
+//! accepted, enforces grant expiry against `now`, preserves owner precedence on
+//! colliding names, and only shows items written by members who could write.
 #![no_main]
 
 use std::collections::BTreeMap;
@@ -125,6 +126,15 @@ fn mutate_value(v: &mut serde_json::Value, pick: usize, word: u64) {
 
 fuzz_target!(|data: &[u8]| {
     let f = fixture();
+    let Some((&clock_byte, ops)) = data.split_first() else {
+        return;
+    };
+    let now = match clock_byte % 4 {
+        0 => 0,
+        1 => 1_000,
+        2 => u64::MAX / 2,
+        _ => u64::MAX,
+    };
     let mut snap = f.snapshot.clone();
     let mut flat: Vec<(usize, RawRecord)> = snap
         .repos
@@ -132,7 +142,7 @@ fuzz_target!(|data: &[u8]| {
         .enumerate()
         .flat_map(|(i, r)| r.records.iter().cloned().map(move |rec| (i, rec)))
         .collect();
-    for op in data.chunks(4) {
+    for op in ops.chunks(4) {
         if flat.is_empty() {
             break;
         }
@@ -175,6 +185,7 @@ fuzz_target!(|data: &[u8]| {
             accounts: &f.accounts,
             item_high_water: &f.marks,
             meta_high_water: Some(f.head),
+            now,
         },
     ) else {
         return;
@@ -196,5 +207,24 @@ fuzz_target!(|data: &[u8]| {
             v.epoch(),
             "accepted an item from an old epoch"
         );
+    }
+
+    // Owner precedence on colliding item names: if any live item with name `nm`
+    // was written by an Owner, `v.items().get(nm)` must be Owner-authored.
+    let resolved = v.items();
+    for (name, winner) in &resolved {
+        let has_owner = v.latest.values().any(|i| {
+            !i.plaintext.deleted
+                && i.plaintext.name == *name
+                && v.log.role_during(&i.record.author.did, i.record.epoch) == Some(Role::Owner)
+        });
+        if has_owner {
+            assert_eq!(
+                v.log
+                    .role_during(&winner.record.author.did, winner.record.epoch),
+                Some(Role::Owner),
+                "non-owner item shadowed owner item {name:?}"
+            );
+        }
     }
 });
