@@ -389,6 +389,12 @@ already set up with the CLI. It is a Kotlin and Compose UI over
   types with their fields, masks secret fields and generates passwords.
   Writes go through the same engine as the CLI, so the vault's CUE config
   must accept them.
+- creates vaults, joins vaults shared with it, shares vaults and single
+  items with a role and an optional expiry, lists members, removes them,
+  removes expired members and rotates keys. Before a key is wrapped to an
+  account, or a vault's owner is trusted, the app shows that account's
+  fingerprint to compare out of band, as the CLI does; the engine refuses
+  unconfirmed accounts.
 
 Items are evaluated against their vault's CUE config, as in the CLI, so
 they show the fields their type derives. Go cannot build the static archive
@@ -494,7 +500,7 @@ clippy and those API guidelines, so this setup follows that.
   cannot see revocations at all, hence short bundle lifetimes.
 - **CUE registry imports** need the module cache or network at evaluation
   time, and evaluation runs Go (cuengine) in-process.
-- **Clients.** The Android app cannot share or manage vaults yet and is arm64 only (see above).
+- **Clients.** The Android app is arm64 only (see above).
   There are no browser, iOS or autofill clients.
 - **Review.** There has been an internal review, not an external
   cryptographic one, and no key-transparency log for root keys beyond

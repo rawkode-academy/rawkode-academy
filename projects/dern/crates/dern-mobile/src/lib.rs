@@ -37,9 +37,11 @@ use tokio::sync::Mutex;
 
 mod items;
 mod sponsor;
+mod vaults;
 
 pub use items::{FieldSpec, ItemInput, ItemTypeInfo};
 pub use sponsor::SponsorListener;
+pub use vaults::{AccountCheck, MemberInfo, ShareInvite};
 
 uniffi::setup_scaffolding!();
 
@@ -115,6 +117,8 @@ pub struct VaultSummary {
     pub item_count: u32,
     /// Warnings from verifying it, such as records that were dropped.
     pub warnings: Vec<String>,
+    /// This account's role in it: `owner`, `writer` or `reader`.
+    pub role: String,
 }
 
 /// An item in a vault listing.
@@ -384,13 +388,7 @@ impl DernClient {
         let mut out = Vec::new();
         for vault in engine.list_vaults().await? {
             if let Ok(view) = engine.open_vault(&vault).await {
-                out.push(VaultSummary {
-                    reference: vault.to_string(),
-                    name: view.name.clone(),
-                    owner: vault.authority().to_owned(),
-                    item_count: u32::try_from(view.items().len()).unwrap_or(u32::MAX),
-                    warnings: view.warnings.clone(),
-                });
+                out.push(vault_summary(&engine, &vault, &view));
             }
         }
         out.sort_by_key(|v| v.name.to_lowercase());
@@ -569,6 +567,21 @@ fn fields_of(
         }
     }
     out
+}
+
+fn vault_summary(
+    engine: &MobileEngine,
+    vault: &VaultRef,
+    view: &dern_core::view::VaultView,
+) -> VaultSummary {
+    VaultSummary {
+        reference: vault.to_string(),
+        name: view.name.clone(),
+        owner: vault.authority().to_owned(),
+        item_count: u32::try_from(view.items().len()).unwrap_or(u32::MAX),
+        warnings: view.warnings.clone(),
+        role: vaults::my_role(engine, view),
+    }
 }
 
 fn locked() -> DernError {
