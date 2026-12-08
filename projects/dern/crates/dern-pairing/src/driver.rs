@@ -25,9 +25,11 @@ pub trait SponsorHooks: Send + Sync {
 /// What the joiner's driver does with [`JoinerEffect`]s.
 #[async_trait]
 pub trait JoinerHooks: Send + Sync {
-    /// Displays the short authentication string.
-    fn show_sas(&self, sas: &str);
-    /// Persists the enrolled identity and pins the root record.
+    /// Displays the short authentication string and asks whether the user
+    /// confirms it matches the sponsor's device.
+    async fn approve(&self, sas: &str) -> bool;
+    /// Durably persists the enrolled identity (including device keys in the
+    /// keyring) and pins the root record BEFORE `Ack` is sent to the sponsor.
     async fn store_identity(&self, identity: &LocalIdentity, root: &RootRecord) -> Result<()>;
 }
 
@@ -37,23 +39,49 @@ pub async fn drive_sponsor(
     channel: &mut dyn PairingChannel,
     hooks: &dyn SponsorHooks,
 ) -> Result<PendingDevice> {
-    let mut event = SponsorEvent::Received(channel.recv().await?);
+    let mut event = match channel.recv().await {
+        Ok(msg) => SponsorEvent::Received(msg),
+        Err(e) => {
+            let _ = channel.abort(false).await;
+            return Err(e);
+        }
+    };
     loop {
-        let (next, effects) = machine.handle(event)?;
+        let (next, effects) = match machine.handle(event) {
+            Ok(res) => res,
+            Err(e) => {
+                let _ = channel.abort(false).await;
+                return Err(e);
+            }
+        };
         machine = next;
         let mut follow_up = None;
+        let mut sent_reject = false;
         for effect in effects {
-            match effect {
-                SponsorEffect::AskApproval(device) => {
-                    follow_up = Some(if hooks.approve(&device).await {
-                        SponsorEvent::Approved
-                    } else {
-                        SponsorEvent::Rejected
-                    });
+            let step: Result<()> = async {
+                match effect {
+                    SponsorEffect::AskApproval(device) => {
+                        follow_up = Some(if hooks.approve(&device).await {
+                            SponsorEvent::Approved
+                        } else {
+                            SponsorEvent::Rejected
+                        });
+                    }
+                    SponsorEffect::PublishDevice(cert) => hooks.publish_device(&cert).await?,
+                    SponsorEffect::Send(msg) => {
+                        channel.send(&msg).await?;
+                        if matches!(machine, Sponsor::Failed(_)) {
+                            sent_reject = true;
+                        }
+                    }
+                    SponsorEffect::WrapVaultKeys(device) => hooks.wrap_vault_keys(&device).await?,
                 }
-                SponsorEffect::PublishDevice(cert) => hooks.publish_device(&cert).await?,
-                SponsorEffect::Send(msg) => channel.send(&msg).await?,
-                SponsorEffect::WrapVaultKeys(device) => hooks.wrap_vault_keys(&device).await?,
+                Ok(())
+            }
+            .await;
+            if let Err(e) = step {
+                let _ = channel.abort(sent_reject).await;
+                return Err(e);
             }
         }
         match &machine {
@@ -62,13 +90,20 @@ pub async fn drive_sponsor(
                 return Ok(device.clone());
             }
             Sponsor::Failed(reason) => {
+                let _ = channel.abort(sent_reject).await;
                 return Err(Error::NotAuthorized(format!("pairing failed: {reason}")));
             }
             _ => {}
         }
         event = match follow_up {
             Some(e) => e,
-            None => SponsorEvent::Received(channel.recv().await?),
+            None => match channel.recv().await {
+                Ok(msg) => SponsorEvent::Received(msg),
+                Err(e) => {
+                    let _ = channel.abort(false).await;
+                    return Err(e);
+                }
+            },
         };
     }
 }
@@ -81,15 +116,44 @@ pub async fn drive_joiner(
 ) -> Result<LocalIdentity> {
     let mut event = JoinerEvent::Begin;
     loop {
-        let (next, effects) = machine.handle(event)?;
+        let (next, effects) = match machine.handle(event) {
+            Ok(res) => res,
+            Err(e) => {
+                let _ = channel.abort(false).await;
+                return Err(e);
+            }
+        };
         machine = next;
+        let mut follow_up = None;
+        let mut sent_reject = false;
         for effect in effects {
-            match effect {
-                JoinerEffect::ShowSas(sas) => hooks.show_sas(&sas),
-                JoinerEffect::Send(msg) => channel.send(&msg).await?,
-                JoinerEffect::StoreIdentity(identity, root) => {
-                    hooks.store_identity(&identity, &root).await?;
+            let step: Result<()> = async {
+                match effect {
+                    JoinerEffect::AskApproval(sas) => {
+                        follow_up = Some(if hooks.approve(&sas).await {
+                            JoinerEvent::Approved
+                        } else {
+                            JoinerEvent::Rejected
+                        });
+                    }
+                    JoinerEffect::StoreIdentity(identity, root) => {
+                        // Persist the new device keys and pinned root BEFORE Ack
+                        // is sent so a crash after Ack never strands the keypair.
+                        hooks.store_identity(&identity, &root).await?;
+                    }
+                    JoinerEffect::Send(msg) => {
+                        channel.send(&msg).await?;
+                        if matches!(machine, Joiner::Failed(_)) {
+                            sent_reject = true;
+                        }
+                    }
                 }
+                Ok(())
+            }
+            .await;
+            if let Err(e) = step {
+                let _ = channel.abort(sent_reject).await;
+                return Err(e);
             }
         }
         match &machine {
@@ -98,10 +162,20 @@ pub async fn drive_joiner(
                 return Ok((**identity).clone());
             }
             Joiner::Failed(reason) => {
+                let _ = channel.abort(sent_reject).await;
                 return Err(Error::NotAuthorized(format!("pairing failed: {reason}")));
             }
             _ => {}
         }
-        event = JoinerEvent::Received(channel.recv().await?);
+        event = match follow_up {
+            Some(e) => e,
+            None => match channel.recv().await {
+                Ok(msg) => JoinerEvent::Received(msg),
+                Err(e) => {
+                    let _ = channel.abort(false).await;
+                    return Err(e);
+                }
+            },
+        };
     }
 }
