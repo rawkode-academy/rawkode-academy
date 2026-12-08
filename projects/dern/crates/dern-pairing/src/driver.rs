@@ -86,7 +86,10 @@ pub async fn drive_sponsor(
         }
         match &machine {
             Sponsor::Done(device) => {
-                channel.finish().await?;
+                if let Err(e) = channel.finish().await {
+                    let _ = channel.abort(false).await;
+                    return Err(e);
+                }
                 return Ok(device.clone());
             }
             Sponsor::Failed(reason) => {
@@ -158,7 +161,10 @@ pub async fn drive_joiner(
         }
         match &machine {
             Joiner::Enrolled(identity) => {
-                channel.finish().await?;
+                if let Err(e) = channel.finish().await {
+                    let _ = channel.abort(false).await;
+                    return Err(e);
+                }
                 return Ok((**identity).clone());
             }
             Joiner::Failed(reason) => {

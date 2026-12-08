@@ -1,5 +1,6 @@
 //! Message pipes for pairing.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -75,6 +76,8 @@ pub struct MailboxChannel<'a> {
     role: PairingRole,
     sent: u32,
     received: u32,
+    sent_posts: Vec<PairingMessage>,
+    received_posts: Vec<PairingMessage>,
     poll: Duration,
     timeout: Duration,
     deadline: Instant,
@@ -119,6 +122,8 @@ impl<'a> MailboxChannel<'a> {
                         role,
                         sent: 0,
                         received: 0,
+                        sent_posts: Vec::new(),
+                        received_posts: Vec::new(),
                         poll: DEFAULT_POLL,
                         timeout: DEFAULT_TIMEOUT,
                         deadline,
@@ -210,6 +215,7 @@ impl PairingChannel for MailboxChannel<'_> {
             match self.mailbox.as_mailbox().post(&self.session, &post).await {
                 Ok(()) => {
                     self.sent += 1;
+                    self.sent_posts.push(msg.clone());
                     return Ok(());
                 }
                 Err(e) if is_transient(&e) && attempt < MAX_WRITE_RETRIES => {
@@ -236,12 +242,57 @@ impl PairingChannel for MailboxChannel<'_> {
             match self.mailbox.as_mailbox().posts(&self.session).await {
                 Ok(posts) => {
                     consecutive_errors = 0;
-                    if let Some(post) = posts
-                        .into_iter()
-                        .find(|p| p.from == peer && p.seq == self.received)
-                    {
+                    let mut seen_own = BTreeSet::new();
+                    let mut seen_peer = BTreeSet::new();
+                    let mut next_post = None;
+                    for post in posts {
+                        if post.from == self.role {
+                            if !seen_own.insert(post.seq) {
+                                return Err(Error::Protocol(format!(
+                                    "duplicate pairing post from own role at seq {}",
+                                    post.seq
+                                )));
+                            }
+                            if post.seq >= self.sent {
+                                return Err(Error::Protocol(format!(
+                                    "forged pairing post claiming own role at seq {}",
+                                    post.seq
+                                )));
+                            }
+                            if self.sent_posts.get(post.seq as usize) != Some(&post.message) {
+                                return Err(Error::Protocol(format!(
+                                    "altered pairing post from own role at seq {}",
+                                    post.seq
+                                )));
+                            }
+                            continue;
+                        }
+                        if post.from != peer {
+                            return Err(Error::Protocol(
+                                "unexpected pairing role in mailbox".into(),
+                            ));
+                        }
+                        if !seen_peer.insert(post.seq) {
+                            return Err(Error::Protocol(format!(
+                                "duplicate pairing post from peer at seq {}",
+                                post.seq
+                            )));
+                        }
+                        if post.seq < self.received {
+                            if self.received_posts.get(post.seq as usize) != Some(&post.message) {
+                                return Err(Error::Protocol(format!(
+                                    "replayed or altered peer pairing post at seq {}",
+                                    post.seq
+                                )));
+                            }
+                        } else if post.seq == self.received {
+                            next_post = Some(post.message);
+                        }
+                    }
+                    if let Some(msg) = next_post {
                         self.received += 1;
-                        return Ok(post.message);
+                        self.received_posts.push(msg.clone());
+                        return Ok(msg);
                     }
                     let remaining = self.deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {

@@ -523,3 +523,94 @@ async fn persistent_transient_errors_stop_after_bounded_retries() {
         "must stop after bounded retries, not wait full 30s timeout"
     );
 }
+
+struct SpoofedMailbox {
+    posts: Mutex<Vec<PairingPost>>,
+    closed: AtomicBool,
+}
+
+#[async_trait]
+impl PairingMailbox for SpoofedMailbox {
+    async fn open_session(&self, _session: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn post(&self, _session: &str, post: &PairingPost) -> Result<()> {
+        self.posts.lock().unwrap().push(post.clone());
+        Ok(())
+    }
+    async fn posts(&self, _session: &str) -> Result<Vec<PairingPost>> {
+        Ok(self.posts.lock().unwrap().clone())
+    }
+    async fn close_session(&self, _session: &str) -> Result<()> {
+        self.closed.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn mailbox_channel_rejects_duplicate_seq_and_forged_own_role() {
+    let secret = PairingSecret::generate();
+    let msg = secret.seal_message(
+        PairingRole::Joiner,
+        0,
+        &dern_core::pairing::PairingPayload::Reject {
+            reason: "dup".into(),
+        },
+    );
+
+    // Duplicate peer seq = 0 is rejected and abort closes the mailbox.
+    let dup_mb = SpoofedMailbox {
+        posts: Mutex::new(vec![
+            PairingPost {
+                from: PairingRole::Joiner,
+                seq: 0,
+                message: msg.clone(),
+            },
+            PairingPost {
+                from: PairingRole::Joiner,
+                seq: 0,
+                message: msg,
+            },
+        ]),
+        closed: AtomicBool::new(false),
+    };
+    let (sponsor, _, _) = machines(secret.clone());
+    let mut ch = fast(
+        MailboxChannel::open(&dup_mb, &secret, PairingRole::Sponsor)
+            .await
+            .unwrap(),
+    );
+    let err = drive_sponsor(sponsor, &mut ch, &Recorder::default())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("duplicate"), "{err}");
+    assert!(dup_mb.closed.load(Ordering::Acquire));
+
+    // Forged message claiming Sponsor role at seq >= sent is rejected.
+    let forged_msg = secret.seal_message(
+        PairingRole::Sponsor,
+        0,
+        &dern_core::pairing::PairingPayload::Reject {
+            reason: "forged".into(),
+        },
+    );
+    let forged_mb = SpoofedMailbox {
+        posts: Mutex::new(vec![PairingPost {
+            from: PairingRole::Sponsor,
+            seq: 0,
+            message: forged_msg,
+        }]),
+        closed: AtomicBool::new(false),
+    };
+    let (sponsor2, _, _) = machines(secret.clone());
+    let mut ch2 = fast(
+        MailboxChannel::open(&forged_mb, &secret, PairingRole::Sponsor)
+            .await
+            .unwrap(),
+    );
+    let err2 = drive_sponsor(sponsor2, &mut ch2, &Recorder::default())
+        .await
+        .unwrap_err();
+    assert!(err2.to_string().contains("forged"), "{err2}");
+    assert!(forged_mb.closed.load(Ordering::Acquire));
+}

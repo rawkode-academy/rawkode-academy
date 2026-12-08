@@ -14,6 +14,7 @@ const TICKET_VERSION: u8 = 2;
 const FLAG_EXPIRES: u8 = 1 << 0;
 const FLAG_DID_HINT: u8 = 1 << 1;
 const DEFAULT_TTL_SECS: u64 = 15 * 60;
+const MAX_TTL_SECS: u64 = 24 * 60 * 60;
 const CHECKSUM_DOMAIN: &[u8] = b"dern/v2/pairing-ticket";
 const MAX_DID_HINT_LEN: usize = 512;
 
@@ -42,12 +43,12 @@ fn validate_did_hint(did: &str) -> Result<()> {
 }
 
 /// What one device shows and the other scans or pastes: the pairing secret,
-/// optionally carrying an expiry timestamp and an expected account DID hint.
+/// carrying an expiry timestamp and optionally an expected account DID hint.
 #[derive(Debug, Clone)]
 pub struct PairingTicket {
     /// The pairing secret.
     pub secret: PairingSecret,
-    /// Optional expiry timestamp in Unix seconds.
+    /// Expiry timestamp in Unix seconds.
     pub expires_at: Option<u64>,
     /// Optional expected account DID hint.
     pub did_hint: Option<String>,
@@ -60,7 +61,7 @@ impl PairingTicket {
         let now = now_secs();
         Self {
             secret: PairingSecret::generate(),
-            expires_at: (now > 0).then(|| now.saturating_add(DEFAULT_TTL_SECS)),
+            expires_at: Some(now.saturating_add(DEFAULT_TTL_SECS)),
             did_hint: None,
         }
     }
@@ -122,8 +123,8 @@ impl PairingTicket {
         Self::decode_at(s, now_secs())
     }
 
-    /// Parses [`PairingTicket::encode`] output and checks expiry against `now`
-    /// (Unix seconds).
+    /// Parses [`PairingTicket::encode`] output and checks mandatory expiry
+    /// against `now` (Unix seconds).
     pub fn decode_at(s: &str, now: u64) -> Result<Self> {
         let body = s.trim().strip_prefix(TICKET_PREFIX).ok_or_else(|| {
             Error::malformed("pairing ticket", format!("must start with {TICKET_PREFIX}"))
@@ -200,15 +201,23 @@ impl PairingTicket {
             ));
         }
 
-        if let Some(exp) = expires_at
-            && now > exp
-        {
+        let Some(exp) = expires_at else {
+            return Err(Error::Protocol(
+                "pairing ticket must include an expiry".into(),
+            ));
+        };
+        if now > exp {
             return Err(Error::Protocol("pairing ticket has expired".into()));
+        }
+        if exp > now.saturating_add(MAX_TTL_SECS) {
+            return Err(Error::Protocol(
+                "pairing ticket expiry exceeds maximum lifetime".into(),
+            ));
         }
 
         Ok(Self {
             secret: PairingSecret::from_bytes(*secret),
-            expires_at,
+            expires_at: Some(exp),
             did_hint,
         })
     }
@@ -232,19 +241,32 @@ mod tests {
             Some("did:plc:alice1234567890abcdef12")
         );
 
-        let bare = PairingTicket::generate().with_expires_at(None);
-        assert!(bare.encode().len() <= 64);
-        let bare_back = PairingTicket::decode(&bare.encode()).unwrap();
-        assert_eq!(bare_back.secret.expose(), bare.secret.expose());
-        assert_eq!(bare_back.expires_at, None);
-        assert_eq!(bare_back.did_hint, None);
+        let default_ticket = PairingTicket::generate();
+        assert!(default_ticket.expires_at.is_some());
+        assert!(default_ticket.encode().len() <= 80);
+        let back_default = PairingTicket::decode(&default_ticket.encode()).unwrap();
+        assert_eq!(back_default.secret.expose(), default_ticket.secret.expose());
+        assert_eq!(back_default.expires_at, default_ticket.expires_at);
+        assert_eq!(back_default.did_hint, None);
 
         assert!(PairingTicket::decode("dernpair:AAAA").is_err());
         assert!(PairingTicket::decode("nope").is_err());
     }
 
     #[test]
-    fn rejects_expired_and_tampered_tickets() {
+    fn rejects_missing_unbounded_expired_and_tampered_tickets() {
+        let missing_expiry = PairingTicket::generate().with_expires_at(None);
+        assert!(matches!(
+            PairingTicket::decode(&missing_expiry.encode()),
+            Err(Error::Protocol(_))
+        ));
+
+        let unbounded = PairingTicket::generate().with_expires_at(Some(u64::MAX));
+        assert!(matches!(
+            PairingTicket::decode_at(&unbounded.encode(), 1_000),
+            Err(Error::Protocol(_))
+        ));
+
         let t = PairingTicket::generate().with_expires_at(Some(1_000));
         let encoded = t.encode();
         assert!(PairingTicket::decode_at(&encoded, 1_000).is_ok());
