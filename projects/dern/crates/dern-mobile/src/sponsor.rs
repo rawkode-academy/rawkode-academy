@@ -66,10 +66,19 @@ impl DernClient {
     ) -> Result<DeviceSummary> {
         let engine = self.engine().await?;
         let ticket = if let Some(t) = ticket {
-            PairingTicket::decode(&t)?
+            let decoded = PairingTicket::decode(&t)?;
+            if let Some(hint) = &decoded.did_hint
+                && hint != &engine.identity().did
+            {
+                return Err(DernError::new(format!(
+                    "pairing ticket is for {hint}, not {}",
+                    engine.identity().did
+                )));
+            }
+            decoded
         } else {
-            let t = PairingTicket::generate();
-            listener.show_ticket(t.encode());
+            let t = PairingTicket::generate().with_did_hint(&engine.identity().did);
+            listener.show_ticket((*t.encode()).clone());
             t
         };
         let (root, certifier) = engine.vouching_certifier().await?;
@@ -80,8 +89,9 @@ impl DernClient {
             root,
             now: SystemClock.now(),
         });
+        let mailbox: Arc<dyn dern_core::ports::PairingMailbox> = Arc::new(engine.network().clone());
         let mut channel =
-            MailboxChannel::open(engine.network(), &ticket.secret, PairingRole::Sponsor).await?;
+            MailboxChannel::open_shared(mailbox, &ticket.secret, PairingRole::Sponsor).await?;
         let outcome = drive_sponsor(
             machine,
             &mut channel,
@@ -91,9 +101,6 @@ impl DernClient {
             },
         )
         .await;
-        if outcome.is_err() {
-            let _ = channel.close().await;
-        }
         let device = outcome.map_err(DernError::from)?;
         Ok(DeviceSummary {
             id: device.public.id.to_string(),

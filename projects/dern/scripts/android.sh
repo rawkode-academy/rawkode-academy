@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the Android app: cuengine's Go bridge as a shared library,
+# Builds the Android app: dern-cue-bridge's Go bridge as a shared library,
 # dern-mobile for arm64 with cargo-ndk, its Kotlin bindings with UniFFI,
 # then a debug APK with Gradle.
 #
@@ -16,18 +16,18 @@ api=28
 bindings=android/app/build/generated/uniffi
 jni=android/app/src/main/jniLibs/arm64-v8a
 
-# Go has no static archives (c-archive) for Android, which is what cuengine
+# Go has no static archives (c-archive) for Android, which is what dern-cue-bridge
 # links, but it does build shared libraries (c-shared). Build the bridge as
-# libcue_bridge_android.so, give cuengine an empty archive with the bridge's
+# libcue_bridge_android.so, give dern-cue-bridge an empty archive with the bridge's
 # header through CUE_BRIDGE_PATH, and let dern-mobile's build.rs link the
 # shared library instead.
 bridge="$PWD/target/cue-bridge-android"
-cuengine=$(dirname "$(cargo metadata --format-version 1 |
-	jq -r '.packages[] | select(.name == "cuengine") | .manifest_path')")
+cue_bridge=$(dirname "$(cargo metadata --format-version 1 |
+	jq -r '.packages[] | select(.name == "dern-cue-bridge") | .manifest_path')")
 rm -rf "$bridge"
 mkdir -p "$bridge/release" "$jni"
 (
-	cd "$cuengine"
+	cd "$cue_bridge"
 	CGO_ENABLED=1 GOOS=android GOARCH=arm64 \
 		CC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android$api-clang" \
 		go build -trimpath -buildmode=c-shared \

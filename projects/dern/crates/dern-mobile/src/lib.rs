@@ -6,13 +6,14 @@
 //! by entering the recovery kit, then read vaults and items. It can also add
 //! other devices, vouching for them itself.
 //!
-//! Items are validated against their vault's CUE config with `cuengine`,
+//! Items are validated against their vault's CUE config with `dern-cue`,
 //! as in the CLI. On Android its Go bridge is a shared library of its own,
 //! `libcue_bridge_android.so`, because Go cannot build a static archive for
 //! Android; `build.rs` links it and `scripts/android.sh` builds it.
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -37,6 +38,7 @@ use dern_store::{
 };
 use futures_util::future::join_all;
 use tokio::sync::Mutex;
+use zeroize::{Zeroize, Zeroizing};
 
 mod autofill;
 mod items;
@@ -71,6 +73,13 @@ pub enum DernError {
         /// `Throwable.message`.
         reason: String,
     },
+    /// The stored OAuth session expired or was revoked: re-authenticate
+    /// with [`DernClient::reauthorize`].
+    #[error("{reason}")]
+    SessionExpired {
+        /// What went wrong.
+        reason: String,
+    },
 }
 
 impl DernError {
@@ -83,7 +92,22 @@ impl DernError {
 
 impl From<dern_core::Error> for DernError {
     fn from(e: dern_core::Error) -> Self {
-        Self::new(e.to_string())
+        match &e {
+            dern_core::Error::Port {
+                port: "session-expired",
+                ..
+            } => Self::SessionExpired {
+                reason: "Your sign-in session expired. Sign in again to sync.".into(),
+            },
+            dern_core::Error::NotAuthorized(detail)
+                if detail.contains("OAuth session has ended") =>
+            {
+                Self::SessionExpired {
+                    reason: "Your sign-in session expired. Sign in again to sync.".into(),
+                }
+            }
+            _ => Self::new(e.to_string()),
+        }
     }
 }
 
@@ -101,7 +125,7 @@ pub enum DeviceStatus {
 }
 
 /// What seals this phone's keyring.
-#[derive(Clone, uniffi::Enum)]
+#[derive(Clone, Zeroize, uniffi::Enum)]
 pub enum Protection {
     /// A passphrase the user types, stretched with Argon2id.
     Passphrase {
@@ -123,14 +147,15 @@ impl Protection {
                 Err(DernError::new("an empty passphrase is not allowed"))
             }
             Self::Passphrase { passphrase } => Ok(AnyProtector::Passphrase(
-                PassphraseProtector::new(passphrase.clone()),
+                PassphraseProtector::new(passphrase.clone())?,
             )),
             Self::DeviceKey { key } => {
-                let key: [u8; 32] = key
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| DernError::new("the device key must be 32 bytes"))?;
-                Ok(AnyProtector::DeviceKey(DeviceKeyProtector::new(key)))
+                let key: Zeroizing<[u8; 32]> = Zeroizing::new(
+                    key.as_slice()
+                        .try_into()
+                        .map_err(|_| DernError::new("the device key must be 32 bytes"))?,
+                );
+                Ok(AnyProtector::DeviceKey(DeviceKeyProtector::new(*key)))
             }
         }
     }
@@ -239,8 +264,17 @@ pub trait SetupListener: Send + Sync {
     /// enrolled device scans it, or its user runs `dern device add -` and
     /// pastes it.
     fn show_ticket(&self, ticket: String);
-    /// Show the pairing code to compare with the other device.
-    fn show_pairing_code(&self, code: String);
+    /// Show the pairing code and block until the user confirms it matches
+    /// the other device (`true`), or rejects it (`false`). Called on a
+    /// thread that may block.
+    fn approve_pairing_code(&self, code: String) -> bool;
+}
+
+/// What the app shows when re-authenticating an expired OAuth session.
+#[uniffi::export(with_foreign)]
+pub trait SignInListener: Send + Sync {
+    /// Open this link in a browser so the user can approve the sign-in.
+    fn open_sign_in(&self, url: String);
 }
 
 struct Unlocked {
@@ -255,7 +289,7 @@ pub struct DernClient {
     unlocked: Mutex<Option<Unlocked>>,
     /// How the keyring is sealed while unlocked, read by the OAuth grant
     /// sink each time a refresh token rotates.
-    protection: Arc<std::sync::Mutex<Option<Protection>>>,
+    protection: Arc<std::sync::Mutex<Option<Zeroizing<Protection>>>>,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -292,10 +326,15 @@ impl DernClient {
         })
     }
 
-    /// Opens the keyring with `protection` and resumes the PDS session.
+    /// Opens the keyring with `protection` and resumes the PDS session
+    /// locally without requiring network access.
     pub async fn unlock(&self, protection: Protection) -> Result<AccountInfo> {
-        let ring = self.keyring(&protection)?;
-        let contents = ring.load()?;
+        let protection = Zeroizing::new(protection);
+        let path = self.keyring_path();
+        let protector = protection.protector()?;
+        let contents = tokio::task::spawn_blocking(move || Keyring::new(&path, protector).load())
+            .await
+            .map_err(|e| DernError::new(format!("unlock task failed: {e}")))??;
         if contents.identity.is_none() {
             return Err(DernError::new(
                 "this device is not set up yet; pair it or recover it first",
@@ -304,27 +343,127 @@ impl DernClient {
         self.activate(contents, protection).await
     }
 
+    /// Re-authenticates the unlocked device's PDS OAuth session in the
+    /// browser when its refresh token expired or was revoked, keeping the
+    /// device's keys, identity, and trust store intact.
+    pub async fn reauthorize(&self, listener: Arc<dyn SignInListener>) -> Result<()> {
+        let (did, plc, identifier, identity) = {
+            let guard = self.unlocked.lock().await;
+            let unlocked = guard.as_ref().ok_or_else(locked)?;
+            let session = unlocked
+                .contents
+                .session
+                .as_ref()
+                .ok_or_else(|| DernError::new("keyring has no PDS session"))?;
+            (
+                unlocked.engine.identity().did.clone(),
+                session.plc.clone(),
+                session.identifier.clone(),
+                unlocked.engine.identity().clone(),
+            )
+        };
+        if self
+            .protection
+            .lock()
+            .map_err(|_| DernError::new("protection lock poisoned"))?
+            .is_none()
+        {
+            return Err(locked());
+        }
+
+        let xrpc = Xrpc::new();
+        let resolver = Arc::new(PlcResolver::new(&plc));
+        let loopback = Loopback::bind()?;
+        let hint = (!identifier.is_empty() && !identifier.starts_with("did:"))
+            .then_some(identifier.as_str());
+        let auth = oauth::authorize(
+            &xrpc,
+            resolver.as_ref(),
+            &did,
+            hint,
+            loopback.redirect_uri(),
+        )
+        .await
+        .map_err(|e| DernError::new(format!("starting OAuth sign-in: {e}")))?;
+        listener.open_sign_in(auth.url().to_owned());
+        let query = loopback.wait(auth.state(), SIGN_IN_TIMEOUT).await?;
+        let grant = auth.complete(&xrpc, &query).await?;
+        if grant.did != did {
+            return Err(DernError::new(format!(
+                "signed in as {}, not {did}",
+                grant.did
+            )));
+        }
+
+        let current_protection = self
+            .protection
+            .lock()
+            .map_err(|_| DernError::new("protection lock poisoned"))?
+            .clone()
+            .ok_or_else(locked)?;
+        let path = self.keyring_path();
+        let protector = current_protection.protector()?;
+        let new_oauth = from_grant(&grant);
+        let contents = tokio::task::spawn_blocking(move || {
+            Keyring::new(&path, protector).update(|contents| {
+                let session = contents.session.as_mut().ok_or_else(|| {
+                    dern_core::Error::Protocol("keyring has no PDS session".into())
+                })?;
+                session.oauth = Some(new_oauth);
+                Ok(contents.clone())
+            })
+        })
+        .await
+        .map_err(|e| DernError::new(format!("keyring update task failed: {e}")))??;
+
+        let session = Session::oauth(Xrpc::new(), grant, Some(self.grant_sink()))
+            .map_err(|e| DernError::new(format!("resuming the OAuth session: {e}")))?;
+        let net = AtprotoNetwork::new(session, resolver);
+        let store = self.store(&contents).await?;
+        let engine = Arc::new(
+            Engine::new(net, store, SystemClock, identity).with_evaluator(Arc::new(CueEvaluator)),
+        );
+        let mut guard = self.unlocked.lock().await;
+        if guard.is_none() {
+            return Err(locked());
+        }
+        *guard = Some(Unlocked { engine, contents });
+        Ok(())
+    }
+
     /// Seals the keyring with `protection` from now on, for example to move
     /// from a passphrase to a Keystore-held key. Needs the app unlocked.
     pub async fn change_protection(&self, protection: Protection) -> Result<()> {
+        let protection = Zeroizing::new(protection);
         let guard = self.unlocked.lock().await;
         guard.as_ref().ok_or_else(locked)?;
         let current = self
             .protection
             .lock()
-            .expect("lock")
+            .map_err(|_| DernError::new("protection lock poisoned"))?
             .clone()
             .ok_or_else(locked)?;
-        let contents = self.keyring(&current)?.load()?;
-        self.keyring(&protection)?.save(&contents)?;
-        *self.protection.lock().expect("lock") = Some(protection);
+        let cur_protector = current.protector()?;
+        let new_protector = protection.protector()?;
+        let path = self.keyring_path();
+        tokio::task::spawn_blocking(move || {
+            Keyring::new(&path, cur_protector).rekey(&new_protector, |_| Ok(()))
+        })
+        .await
+        .map_err(|e| DernError::new(format!("rekey task failed: {e}")))??;
+        *self
+            .protection
+            .lock()
+            .map_err(|_| DernError::new("protection lock poisoned"))? = Some(protection);
         Ok(())
     }
 
     /// Forgets the unlocked keys. The keyring stays on disk.
     pub async fn lock(&self) {
         *self.unlocked.lock().await = None;
-        *self.protection.lock().expect("lock") = None;
+        if let Ok(mut guard) = self.protection.lock() {
+            *guard = None;
+        }
     }
 
     /// Sets this device up by pairing: signs in to `handle`'s PDS with
@@ -340,60 +479,86 @@ impl DernClient {
         ticket: Option<String>,
         listener: Arc<dyn SetupListener>,
     ) -> Result<AccountInfo> {
+        let protection = Zeroizing::new(protection);
         let ticket = ticket.as_deref().map(PairingTicket::decode).transpose()?;
-        let (ring, mut contents) = self.fresh_keyring(&protection)?;
+        let (_, mut contents) = self.fresh_keyring(&protection)?;
         let net = sign_in(&handle, listener.as_ref()).await?;
         let did = net.did().to_owned();
+        if let Some(t) = &ticket
+            && let Some(hint) = &t.did_hint
+            && hint != &did
+        {
+            return Err(DernError::new(format!(
+                "pairing ticket is for {hint}, not {did}"
+            )));
+        }
         let store = self.store(&contents).await?;
+        let session = session_config(&net, &handle).await;
 
         contents.state = contents.state.handle(DeviceEvent::BeginPairing)?.0;
-        ring.save(&contents)?;
+        {
+            let path = self.keyring_path();
+            let protector = protection.protector()?;
+            let to_save = contents.clone();
+            tokio::task::spawn_blocking(move || Keyring::new(&path, protector).save(&to_save))
+                .await
+                .map_err(|e| DernError::new(format!("keyring save task failed: {e}")))??;
+        }
+
+        let hooks = JoinerUi {
+            store: &store,
+            keyring_path: self.keyring_path(),
+            protection: &protection,
+            session: &session,
+            expected_did: &did,
+            listener: Arc::clone(&listener),
+            committed: AtomicBool::new(false),
+        };
 
         let outcome = async {
             let ticket = ticket.unwrap_or_else(|| {
-                let t = PairingTicket::generate();
-                listener.show_ticket(t.encode());
+                let t = PairingTicket::generate().with_did_hint(&did);
+                listener.show_ticket((*t.encode()).clone());
                 t
             });
             let machine = Joiner::new(JoinerContext {
                 secret: ticket.secret.clone(),
+                expected_did: did.clone(),
                 keys: DeviceKeys::generate(),
                 name: device_name,
                 kind: DeviceKind::Full,
             });
-            let hooks = JoinerUi {
-                store: &store,
-                expected_did: &did,
-                listener: listener.as_ref(),
-            };
+            let mailbox: Arc<dyn dern_core::ports::PairingMailbox> = Arc::new(net.clone());
             let mut channel =
-                MailboxChannel::open(&net, &ticket.secret, PairingRole::Joiner).await?;
-            let result = drive_joiner(machine, &mut channel, &hooks).await;
-            if result.is_err() {
-                let _ = channel.close().await;
-            }
-            result
+                MailboxChannel::open_shared(mailbox, &ticket.secret, PairingRole::Joiner).await?;
+            drive_joiner(machine, &mut channel, &hooks).await
         }
         .await;
 
         match outcome {
-            Ok(identity) => {
-                contents.state = contents
-                    .state
-                    .handle(DeviceEvent::Paired {
-                        did: identity.did.clone(),
-                        device: identity.device.id(),
-                    })?
-                    .0;
-                contents.identity = Some(identity);
-                contents.session = Some(session_config(&net, &handle).await);
-                ring.save(&contents)?;
+            Ok(_) => {
                 drop(store);
-                self.activate(contents, protection).await
+                let path = self.keyring_path();
+                let protector = protection.protector()?;
+                let loaded =
+                    tokio::task::spawn_blocking(move || Keyring::new(&path, protector).load())
+                        .await
+                        .map_err(|e| DernError::new(format!("keyring load task failed: {e}")))??;
+                self.activate(loaded, protection).await
             }
             Err(e) => {
-                contents.state = contents.state.handle(DeviceEvent::PairingFailed)?.0;
-                ring.save(&contents)?;
+                if !hooks.committed.load(Ordering::Acquire) {
+                    let path = self.keyring_path();
+                    if let Ok(protector) = protection.protector()
+                        && let Ok(next_state) = contents.state.handle(DeviceEvent::PairingFailed)
+                    {
+                        contents.state = next_state.0;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            Keyring::new(&path, protector).save(&contents)
+                        })
+                        .await;
+                    }
+                }
                 Err(e.into())
             }
         }
@@ -410,9 +575,11 @@ impl DernClient {
         protection: Protection,
         listener: Arc<dyn SetupListener>,
     ) -> Result<AccountInfo> {
+        let protection = Zeroizing::new(protection);
+        let recovery_kit = Zeroizing::new(recovery_kit);
         let kit = RecoveryKit::parse(&recovery_kit)?;
         drop(recovery_kit);
-        let (ring, mut contents) = self.fresh_keyring(&protection)?;
+        let (_, mut contents) = self.fresh_keyring(&protection)?;
         let net = sign_in(&handle, listener.as_ref()).await?;
         let session = session_config(&net, &handle).await;
         let store = self.store(&contents).await?;
@@ -429,7 +596,14 @@ impl DernClient {
             .0;
         contents.identity = Some(me);
         contents.session = Some(session);
-        ring.save(&contents)?;
+        {
+            let path = self.keyring_path();
+            let protector = protection.protector()?;
+            let to_save = contents.clone();
+            tokio::task::spawn_blocking(move || Keyring::new(&path, protector).save(&to_save))
+                .await
+                .map_err(|e| DernError::new(format!("keyring save task failed: {e}")))??;
+        }
         drop(engine);
         self.activate(contents, protection).await
     }
@@ -561,7 +735,6 @@ impl DernClient {
     }
 
     async fn store(&self, contents: &KeyringContents) -> Result<TursoTrustStore> {
-        std::fs::create_dir_all(&self.home).map_err(|e| DernError::new(e.to_string()))?;
         Ok(TursoTrustStore::open(&self.home.join("dern.db"), &contents.db_key).await?)
     }
 
@@ -569,7 +742,7 @@ impl DernClient {
     async fn activate(
         &self,
         contents: KeyringContents,
-        protection: Protection,
+        protection: Zeroizing<Protection>,
     ) -> Result<AccountInfo> {
         contents.state.require_active()?;
         let identity = contents
@@ -580,8 +753,7 @@ impl DernClient {
             .session
             .clone()
             .ok_or_else(|| DernError::new("keyring has no PDS session"))?;
-        *self.protection.lock().expect("lock") = Some(protection);
-        let net = self.network(&session).await?;
+        let net = self.network(&session)?;
         if net.did() != identity.did {
             return Err(DernError::new(
                 "the PDS session is for a different account than this device",
@@ -592,6 +764,12 @@ impl DernClient {
         let engine = Arc::new(
             Engine::new(net, store, SystemClock, identity).with_evaluator(Arc::new(CueEvaluator)),
         );
+        // Publish protection only once every check and store open succeeds so a
+        // failed activation never retains protection material in memory.
+        *self
+            .protection
+            .lock()
+            .map_err(|_| DernError::new("protection lock poisoned"))? = Some(protection);
         *self.unlocked.lock().await = Some(Unlocked { engine, contents });
         Ok(info)
     }
@@ -603,14 +781,13 @@ impl DernClient {
         Ok(Arc::clone(&unlocked.engine))
     }
 
-    /// Resumes the stored session. Rotated OAuth refresh tokens are written
-    /// back to the keyring at once, as the CLI does.
-    async fn network(&self, session: &SessionConfig) -> Result<AtprotoNetwork> {
+    /// Resumes the stored session without network I/O; tokens refresh lazily
+    /// on the first network call and rotated grants persist via `grant_sink`.
+    fn network(&self, session: &SessionConfig) -> Result<AtprotoNetwork> {
         let o = session.oauth.as_ref().ok_or_else(|| {
             DernError::new("the app signs in with OAuth only; set the device up again")
         })?;
-        let s = Session::oauth(Xrpc::new(), to_grant(o), None, Some(self.grant_sink()))
-            .await
+        let s = Session::oauth(Xrpc::new(), to_grant(o), Some(self.grant_sink()))
             .map_err(|e| DernError::new(format!("resuming the OAuth session: {e}")))?;
         Ok(AtprotoNetwork::new(
             s,
@@ -623,24 +800,33 @@ impl DernClient {
     fn grant_sink(&self) -> GrantSink {
         let path = self.keyring_path();
         let protection = Arc::clone(&self.protection);
-        Arc::new(move |grant: &OAuthGrant| {
-            let Some(current) = protection.lock().expect("lock").clone() else {
-                return;
-            };
-            let Ok(protector) = current.protector() else {
-                return;
-            };
-            let ring = Keyring::new(&path, protector);
-            let Ok(mut contents) = ring.load() else {
-                return;
-            };
-            let Some(stored) = contents.session.as_mut().and_then(|s| s.oauth.as_mut()) else {
-                return;
-            };
-            if stored.did == grant.did {
-                *stored = from_grant(grant);
-                let _ = ring.save(&contents);
-            }
+        Arc::new(move |grant: OAuthGrant| {
+            let path = path.clone();
+            let protection = Arc::clone(&protection);
+            Box::pin(async move {
+                let current = protection
+                    .lock()
+                    .map_err(|_| dern_core::Error::port("keyring", "protection lock poisoned"))?
+                    .clone()
+                    .ok_or_else(|| dern_core::Error::port("keyring", "keyring is locked"))?;
+                let protector = current
+                    .protector()
+                    .map_err(|e| dern_core::Error::port("keyring", e.to_string()))?;
+                tokio::task::spawn_blocking(move || {
+                    Keyring::new(&path, protector).update(|contents| {
+                        if let Some(stored) =
+                            contents.session.as_mut().and_then(|s| s.oauth.as_mut())
+                            && stored.did == grant.did
+                        {
+                            *stored = from_grant(&grant);
+                        }
+                        Ok(())
+                    })
+                })
+                .await
+                .map_err(|e| dern_core::Error::port("keyring", format!("task failed: {e}")))??;
+                Ok(())
+            })
         })
     }
 }
@@ -719,7 +905,7 @@ async fn sign_in(handle: &str, listener: &dyn SetupListener) -> Result<AtprotoNe
     let handle = handle.trim().trim_start_matches('@');
     let xrpc = Xrpc::new();
     let resolver = Arc::new(PlcResolver::new(PLC));
-    let did = resolve_identity(&xrpc, None, handle)
+    let did = resolve_identity(&xrpc, resolver.as_ref(), None, handle)
         .await
         .map_err(|e| DernError::new(format!("resolving {handle}: {e}")))?;
     let loopback = Loopback::bind()?;
@@ -734,9 +920,9 @@ async fn sign_in(handle: &str, listener: &dyn SetupListener) -> Result<AtprotoNe
     .await
     .map_err(|e| DernError::new(format!("starting OAuth sign-in: {e}")))?;
     listener.open_sign_in(auth.url().to_owned());
-    let query = loopback.wait(SIGN_IN_TIMEOUT).await?;
-    let (grant, access) = auth.complete(&xrpc, &query).await?;
-    let session = Session::oauth(xrpc, grant, Some(access), None).await?;
+    let query = loopback.wait(auth.state(), SIGN_IN_TIMEOUT).await?;
+    let grant = auth.complete(&xrpc, &query).await?;
+    let session = Session::oauth(xrpc, grant, None)?;
     if session.did() != did {
         return Err(DernError::new(format!(
             "signed in as {}, not {did}",
@@ -759,14 +945,22 @@ async fn session_config(net: &AtprotoNetwork, handle: &str) -> SessionConfig {
 
 struct JoinerUi<'a> {
     store: &'a TursoTrustStore,
+    keyring_path: PathBuf,
+    protection: &'a Protection,
+    session: &'a SessionConfig,
     expected_did: &'a str,
-    listener: &'a dyn SetupListener,
+    listener: Arc<dyn SetupListener>,
+    committed: AtomicBool,
 }
 
 #[async_trait]
 impl JoinerHooks for JoinerUi<'_> {
-    fn show_sas(&self, sas: &str) {
-        self.listener.show_pairing_code(sas.to_owned());
+    async fn approve(&self, sas: &str) -> bool {
+        let listener = Arc::clone(&self.listener);
+        let code = sas.to_owned();
+        tokio::task::spawn_blocking(move || listener.approve_pairing_code(code))
+            .await
+            .unwrap_or(false)
     }
 
     async fn store_identity(
@@ -782,7 +976,35 @@ impl JoinerHooks for JoinerUi<'_> {
         }
         self.store
             .pin_root(&identity.did, &VerifyingKey::from_bytes(&root.root_key)?)
-            .await
+            .await?;
+
+        let path = self.keyring_path.clone();
+        let protector = self
+            .protection
+            .protector()
+            .map_err(|e| dern_core::Error::port("keyring", e.to_string()))?;
+        let id = identity.clone();
+        let session = self.session.clone();
+        tokio::task::spawn_blocking(move || {
+            Keyring::new(&path, protector).update(|contents| {
+                let next_state = contents
+                    .state
+                    .clone()
+                    .handle(DeviceEvent::Paired {
+                        did: id.did.clone(),
+                        device: id.device.id(),
+                    })?
+                    .0;
+                contents.state = next_state;
+                contents.identity = Some(id);
+                contents.session = Some(session);
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|e| dern_core::Error::port("keyring", format!("task failed: {e}")))??;
+        self.committed.store(true, Ordering::Release);
+        Ok(())
     }
 }
 
@@ -792,9 +1014,12 @@ fn to_grant(o: &OAuthSession) -> OAuthGrant {
         pds: o.pds.clone(),
         issuer: o.issuer.clone(),
         token_endpoint: o.token_endpoint.clone(),
+        revocation_endpoint: o.revocation_endpoint.clone(),
         client_id: o.client_id.clone(),
         dpop_key: o.dpop_key.clone(),
         refresh_token: o.refresh_token.clone(),
+        access_token: o.access_token.clone(),
+        expires_at: o.expires_at,
     }
 }
 
@@ -804,9 +1029,12 @@ fn from_grant(g: &OAuthGrant) -> OAuthSession {
         pds: g.pds.clone(),
         issuer: g.issuer.clone(),
         token_endpoint: g.token_endpoint.clone(),
+        revocation_endpoint: g.revocation_endpoint.clone(),
         client_id: g.client_id.clone(),
         dpop_key: g.dpop_key.clone(),
         refresh_token: g.refresh_token.clone(),
+        access_token: g.access_token.clone(),
+        expires_at: g.expires_at,
     }
 }
 
@@ -889,6 +1117,137 @@ mod tests {
                 .is_err()
         );
         assert!(client.fresh_keyring(&pass("pass")).is_err());
+    }
+
+    #[tokio::test]
+    async fn offline_unlock_succeeds_without_network_and_failed_activate_does_not_leak_protection()
+    {
+        use dern_core::cert;
+        use dern_core::keys::AccountKeys;
+        use dern_core::records::RootRecord;
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = DernClient::new(dir.path().to_string_lossy().into_owned());
+        let did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+        let device = DeviceKeys::generate();
+        let account = AccountKeys::generate();
+        let root: RootRecord = cert::sign_root(did, &account, 1);
+
+        let mut contents = client.keyring(&pass("pass")).unwrap().load().unwrap();
+        contents.state = contents
+            .state
+            .handle(DeviceEvent::InitAccount {
+                did: did.into(),
+                device: device.id(),
+            })
+            .unwrap()
+            .0;
+        contents.identity = Some(LocalIdentity {
+            did: did.into(),
+            device: device.clone(),
+            kind: DeviceKind::Full,
+            name: "phone".into(),
+            account: None,
+        });
+        contents.session = Some(SessionConfig {
+            pds: "https://pds.example".into(),
+            identifier: "alice.example".into(),
+            password: String::new(),
+            plc: PLC.into(),
+            oauth: Some(OAuthSession {
+                did: did.into(),
+                pds: "https://pds.example".into(),
+                issuer: "https://pds.example".into(),
+                token_endpoint: "https://pds.example/oauth/token".into(),
+                revocation_endpoint: None,
+                client_id: "http://localhost".into(),
+                dpop_key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE".into(),
+                refresh_token: "rt-1".into(),
+                access_token: None,
+                expires_at: None,
+            }),
+        });
+        let store = client.store(&contents).await.unwrap();
+        store
+            .pin_root(did, &VerifyingKey::from_bytes(&root.root_key).unwrap())
+            .await
+            .unwrap();
+        drop(store);
+        client
+            .keyring(&pass("pass"))
+            .unwrap()
+            .save(&contents)
+            .unwrap();
+
+        // Offline unlock must succeed without hitting https://pds.example.
+        let info = client.unlock(pass("pass")).await.unwrap();
+        assert_eq!(info.did, did);
+        assert_eq!(client.status().await, DeviceStatus::Unlocked);
+
+        // Switching protection via Keyring::rekey works while unlocked.
+        let new_key = Protection::DeviceKey { key: vec![7; 32] };
+        client.change_protection(new_key.clone()).await.unwrap();
+        assert_eq!(
+            client.unlock_method().unwrap(),
+            Some(UnlockMethod::DeviceKey)
+        );
+
+        // Grant sink updates the rekeyed keyring atomically.
+        let sink = client.grant_sink();
+        sink(OAuthGrant {
+            did: did.into(),
+            pds: "https://pds.example".into(),
+            issuer: "https://pds.example".into(),
+            token_endpoint: "https://pds.example/oauth/token".into(),
+            revocation_endpoint: None,
+            client_id: "http://localhost".into(),
+            dpop_key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE".into(),
+            refresh_token: "rt-2".into(),
+            access_token: Some("at-2".into()),
+            expires_at: Some(9_999_999_999),
+        })
+        .await
+        .unwrap();
+        let reloaded = client.keyring(&new_key).unwrap().load().unwrap();
+        assert_eq!(
+            reloaded
+                .session
+                .as_ref()
+                .unwrap()
+                .oauth
+                .as_ref()
+                .unwrap()
+                .refresh_token,
+            "rt-2"
+        );
+
+        client.lock().await;
+        assert_eq!(client.status().await, DeviceStatus::Locked);
+        assert!(client.protection.lock().unwrap().is_none());
+
+        // Failed activation (e.g. mismatched DID) must not retain protection.
+        let mut bad = reloaded;
+        bad.session.as_mut().unwrap().oauth.as_mut().unwrap().did =
+            "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb".into();
+        assert!(client.activate(bad, Zeroizing::new(new_key)).await.is_err());
+        assert!(client.protection.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn expired_oauth_errors_map_to_session_expired() {
+        let e1 = DernError::from(dern_core::Error::Port {
+            port: "session-expired",
+            detail: "expired".into(),
+        });
+        assert!(matches!(e1, DernError::SessionExpired { .. }));
+
+        let e2 = DernError::from(dern_core::Error::NotAuthorized(
+            "invalid_grant; the OAuth session has ended, sign in again with `dern login`".into(),
+        ));
+        assert!(matches!(e2, DernError::SessionExpired { .. }));
+
+        let e3 = DernError::from(dern_core::Error::NotAuthorized("other".into()));
+        assert!(matches!(e3, DernError::Failed { .. }));
     }
 
     fn pass(p: &str) -> Protection {

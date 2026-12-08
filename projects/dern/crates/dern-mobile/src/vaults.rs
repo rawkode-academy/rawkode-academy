@@ -163,13 +163,18 @@ impl DernClient {
         let engine = self.engine().await?;
         let vault = VaultRef::parse(reference.trim())?;
         let authority = vault.authority().to_owned();
-        let trust = if authority == engine.identity().did || engine.is_confirmed(&authority).await?
-        {
-            None
-        } else {
-            let fp = fingerprint
-                .ok_or_else(|| DernError::new("compare the owner's fingerprint before joining"))?;
-            Some(anchor(&authority, &fp)?)
+        let trust = match fingerprint {
+            Some(fp) => Some(anchor(&authority, &fp)?),
+            None if authority == engine.identity().did
+                || engine.is_confirmed(&authority).await? =>
+            {
+                None
+            }
+            None => {
+                return Err(DernError::new(
+                    "compare the owner's fingerprint before joining",
+                ));
+            }
         };
         engine.join_vault(&vault, trust.as_ref()).await?;
         summary(&engine, &vault).await

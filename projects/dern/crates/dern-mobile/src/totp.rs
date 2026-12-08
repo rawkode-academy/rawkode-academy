@@ -4,6 +4,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{DernError, Result};
 
@@ -25,11 +26,14 @@ enum Algorithm {
     Sha512,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 struct Params {
     secret: Vec<u8>,
+    #[zeroize(skip)]
     algorithm: Algorithm,
+    #[zeroize(skip)]
     digits: u32,
+    #[zeroize(skip)]
     period: u64,
 }
 
@@ -39,7 +43,7 @@ macro_rules! hmac_with {
         let mut m = <Hmac<$d> as Mac>::new_from_slice($key)
             .map_err(|_| DernError::new("the TOTP secret is empty"))?;
         m.update($message);
-        m.finalize().into_bytes().to_vec()
+        Zeroizing::new(m.finalize().into_bytes().to_vec())
     }};
 }
 
@@ -47,6 +51,7 @@ macro_rules! hmac_with {
 #[uniffi::export]
 #[allow(clippy::needless_pass_by_value)] // UniFFI passes arguments by value.
 pub fn totp_now(totp: String) -> Result<TotpCode> {
+    let totp = Zeroizing::new(totp);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| DernError::new(e.to_string()))?
@@ -84,20 +89,38 @@ fn parse(totp: &str) -> Result<Params> {
         digits: 6,
         period: 30,
     };
-    if !totp.to_ascii_lowercase().starts_with("otpauth://") {
+    if !totp
+        .get(..10)
+        .is_some_and(|s| s.eq_ignore_ascii_case("otpauth://"))
+    {
         p.secret = base32(totp)?;
         return Ok(p);
     }
     let url = url::Url::parse(totp).map_err(|e| DernError::new(format!("bad otpauth URI: {e}")))?;
-    if url.host_str() != Some("totp") {
+    if !url
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case("totp"))
+    {
         return Err(DernError::new("only time-based (totp) codes are supported"));
     }
-    let mut secret = None;
-    for (key, value) in url.query_pairs() {
+    let mut secret: Option<Zeroizing<Vec<u8>>> = None;
+    for (key, mut value) in url.query_pairs() {
         match key.to_ascii_lowercase().as_str() {
-            "secret" => secret = Some(base32(&value)?),
+            "secret" => {
+                let decoded = Zeroizing::new(base32(&value)?);
+                if let std::borrow::Cow::Owned(ref mut owned) = value {
+                    owned.zeroize();
+                }
+                secret = Some(decoded);
+            }
             "algorithm" => {
-                p.algorithm = match value.to_ascii_uppercase().as_str() {
+                let norm: String = value
+                    .trim()
+                    .chars()
+                    .filter(|c| *c != '-')
+                    .map(|c| c.to_ascii_uppercase())
+                    .collect();
+                p.algorithm = match norm.as_str() {
                     "SHA1" => Algorithm::Sha1,
                     "SHA256" => Algorithm::Sha256,
                     "SHA512" => Algorithm::Sha512,
@@ -121,16 +144,18 @@ fn parse(totp: &str) -> Result<Params> {
             _ => {}
         }
     }
-    p.secret = secret.ok_or_else(|| DernError::new("the otpauth URI has no secret"))?;
+    let mut secret_bytes = secret.ok_or_else(|| DernError::new("the otpauth URI has no secret"))?;
+    p.secret = std::mem::take(&mut *secret_bytes);
     Ok(p)
 }
 
 fn base32(s: &str) -> Result<Vec<u8>> {
-    let clean: String = s
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '=')
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
+    let clean: Zeroizing<String> = Zeroizing::new(
+        s.chars()
+            .filter(|c| !c.is_whitespace() && *c != '-' && *c != '=')
+            .map(|c| c.to_ascii_uppercase())
+            .collect(),
+    );
     let mut spec = data_encoding::Specification::new();
     spec.symbols.push_str("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567");
     spec.check_trailing_bits = false;
@@ -172,6 +197,31 @@ mod tests {
             assert_eq!(at(&uri("SHA256", SHA256_SEED), t), sha256);
             assert_eq!(at(&uri("SHA512", SHA512_SEED), t), sha512);
         }
+    }
+
+    #[test]
+    fn accepts_case_insensitive_uris_and_hyphenated_algorithms() {
+        assert_eq!(
+            at(
+                &format!("OTPAUTH://TOTP/GitHub:alice?SECRET={SHA1_SEED}&DIGITS=8&ALGORITHM=sha-1"),
+                59
+            ),
+            "94287082"
+        );
+        assert_eq!(
+            at(
+                &format!("OtpAuth://Totp/x?secret={SHA256_SEED}&digits=8&algorithm=SHA-256"),
+                59
+            ),
+            "46119246"
+        );
+        assert_eq!(
+            at(
+                &format!("otpauth://TOTP/x?secret={SHA512_SEED}&digits=8&algorithm=sha-512"),
+                59
+            ),
+            "90693936"
+        );
     }
 
     #[test]
