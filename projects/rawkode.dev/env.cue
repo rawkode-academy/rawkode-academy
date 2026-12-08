@@ -70,10 +70,7 @@ ci: pipelines: {
 		when: pullRequest: true
 		provider: github: if: "github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('[\"OWNER\",\"MEMBER\",\"COLLABORATOR\"]'), github.event.pull_request.author_association)"
 		tasks: [_t.previews.deploy]
-		annotations: "Preview URL": schema.#TaskCaptureRef & {
-			cuenvTask:    "previews.deploy"
-			cuenvCapture: "previewUrl"
-		}
+		annotations: "Preview URL": _t.previews.deploy.captures.previewUrl
 	}
 
 	previewCleanup: {
