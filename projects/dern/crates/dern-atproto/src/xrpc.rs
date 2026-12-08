@@ -12,7 +12,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::endpoint::{
     MAX_XRPC_BODY_BYTES, build_http_client, checked_base_url, checked_url, is_transient_status,
-    read_bounded, transient_backoff,
+    read_bounded, read_bounded_bytes, transient_backoff,
 };
 use crate::identity::validate_did;
 use crate::oauth::{GrantSink, OAuthAuth, OAuthGrant};
@@ -43,6 +43,13 @@ pub(crate) struct Response {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub text: String,
+}
+
+/// A raw HTTP response with unbounded UTF-8 requirements (for binary blobs).
+pub(crate) struct BytesResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub bytes: Vec<u8>,
 }
 
 fn validate_nsid(nsid: &str) -> Result<()> {
@@ -115,6 +122,44 @@ impl Xrpc {
         })
     }
 
+    /// Builds a binary XRPC POST request (e.g. `com.atproto.repo.uploadBlob`).
+    pub(crate) fn raw_post_request(
+        &self,
+        base: &str,
+        nsid: &str,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> Result<reqwest::RequestBuilder> {
+        validate_nsid(nsid)?;
+        let base_url = checked_base_url("pds", base, self.allow_insecure_local)?;
+        let url = format!("{}/xrpc/{nsid}", base_url.as_str().trim_end_matches('/'));
+        let client = self.client()?;
+        Ok(client
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(body))
+    }
+
+    pub(crate) async fn execute_bounded_bytes(
+        &self,
+        what: &str,
+        req: reqwest::Request,
+        max_bytes: usize,
+    ) -> Result<BytesResponse> {
+        checked_url("xrpc endpoint", req.url(), self.allow_insecure_local)?;
+        let res = self
+            .client()?
+            .execute(req)
+            .await
+            .map_err(|e| Error::port("network", format!("{what}: {e}")))?;
+        let (status, headers, bytes) = read_bounded_bytes(what, res, max_bytes).await?;
+        Ok(BytesResponse {
+            status,
+            headers,
+            bytes,
+        })
+    }
+
     pub(crate) async fn execute_bounded(
         &self,
         what: &str,
@@ -130,22 +175,23 @@ impl Xrpc {
         read_bounded(what, res, max_bytes).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn execute(&self, what: &str, req: reqwest::Request) -> Result<Response> {
         self.execute_bounded(what, req, MAX_XRPC_BODY_BYTES).await
     }
 
-    pub(crate) async fn send_with_retry(
+    pub(crate) async fn send_bytes_with_retry(
         &self,
         what: &str,
         req: reqwest::Request,
         max_bytes: usize,
         retry_on_500: bool,
-    ) -> Result<Response> {
+    ) -> Result<BytesResponse> {
         let mut attempts = 0u32;
         let mut current = Some(req);
         while let Some(r) = current.take() {
             let backup = r.try_clone();
-            let res = self.execute_bounded(what, r, max_bytes).await?;
+            let res = self.execute_bounded_bytes(what, r, max_bytes).await?;
             let retriable = res.status == StatusCode::TOO_MANY_REQUESTS
                 || matches!(res.status.as_u16(), 502..=504)
                 || (retry_on_500 && is_transient_status(res.status));
@@ -161,6 +207,25 @@ impl Xrpc {
             return Ok(res);
         }
         Err(Error::port("network", what.to_owned()))
+    }
+
+    pub(crate) async fn send_with_retry(
+        &self,
+        what: &str,
+        req: reqwest::Request,
+        max_bytes: usize,
+        retry_on_500: bool,
+    ) -> Result<Response> {
+        let res = self
+            .send_bytes_with_retry(what, req, max_bytes, retry_on_500)
+            .await?;
+        let text =
+            String::from_utf8(res.bytes).map_err(|e| Error::malformed("http response body", e))?;
+        Ok(Response {
+            status: res.status,
+            headers: res.headers,
+            text,
+        })
     }
 
     /// Sends a query (GET).
@@ -180,6 +245,26 @@ impl Xrpc {
             .send_with_retry(nsid, req, MAX_XRPC_BODY_BYTES, true)
             .await?;
         parse(nsid, res)
+    }
+
+    /// Sends a bounded binary query (GET), returning raw bytes on 2xx.
+    pub async fn get_bytes(
+        &self,
+        base: &str,
+        nsid: &str,
+        params: &[(&str, &str)],
+        headers: HeaderMap,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let req = self
+            .request(base, nsid, params, None)?
+            .headers(headers)
+            .build()
+            .map_err(|e| Error::port("network", format!("{nsid}: {e}")))?;
+        let res = self
+            .send_bytes_with_retry(nsid, req, max_bytes, true)
+            .await?;
+        parse_bytes(nsid, res)
     }
 
     /// Sends a procedure (POST with a JSON body).
@@ -202,19 +287,18 @@ impl Xrpc {
     }
 }
 
-/// Maps an XRPC response to a value or to Dern's error kinds.
-pub(crate) fn parse(nsid: &str, res: Response) -> Result<Value> {
-    let Response { status, text, .. } = res;
-    if status.is_success() {
-        return if text.is_empty() {
-            Ok(Value::Null)
-        } else {
-            serde_json::from_str(&text).map_err(|e| Error::malformed("xrpc response", e))
-        };
+pub(crate) fn parse_bytes(nsid: &str, res: BytesResponse) -> Result<Vec<u8>> {
+    if res.status.is_success() {
+        return Ok(res.bytes);
     }
-    let err: XrpcError = serde_json::from_str(&text).unwrap_or(XrpcError {
+    let text = String::from_utf8_lossy(&res.bytes).into_owned();
+    Err(map_error_response(nsid, res.status, &text))
+}
+
+fn map_error_response(nsid: &str, status: StatusCode, text: &str) -> Error {
+    let err: XrpcError = serde_json::from_str(text).unwrap_or(XrpcError {
         error: None,
-        message: Some(text.clone()),
+        message: Some(text.to_owned()),
     });
     let code = err.error.unwrap_or_default();
     let message = err.message.unwrap_or_default();
@@ -226,7 +310,7 @@ pub(crate) fn parse(nsid: &str, res: Response) -> Result<Value> {
              in before Dern last widened its scopes, run `dern login` again)",
         );
     }
-    Err(match (status.as_u16(), code.as_str()) {
+    match (status.as_u16(), code.as_str()) {
         (_, "ExpiredToken") => Error::Port {
             port: "session-expired",
             detail,
@@ -237,13 +321,26 @@ pub(crate) fn parse(nsid: &str, res: Response) -> Result<Value> {
         (404, _) | (_, "RecordNotFound" | "SpaceNotFound" | "RepoNotFound") => {
             Error::NotFound(detail)
         }
-        (409, _) => Error::Port {
+        (409, _) | (_, "InvalidSwap") => Error::Port {
             port: "conflict",
             detail,
         },
         (400, _) => Error::Protocol(detail),
         _ => Error::port("pds", detail),
-    })
+    }
+}
+
+/// Maps an XRPC response to a value or to Dern's error kinds.
+pub(crate) fn parse(nsid: &str, res: Response) -> Result<Value> {
+    let Response { status, text, .. } = res;
+    if status.is_success() {
+        return if text.is_empty() {
+            Ok(Value::Null)
+        } else {
+            serde_json::from_str(&text).map_err(|e| Error::malformed("xrpc response", e))
+        };
+    }
+    Err(map_error_response(nsid, status, &text))
 }
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
@@ -575,6 +672,105 @@ impl Session {
     /// Authenticated procedure against the session's PDS, refreshing once on expiry.
     pub async fn procedure(&self, nsid: &str, body: &Value) -> Result<Value> {
         self.call(nsid, &[], Some(body)).await
+    }
+
+    /// Uploads binary bytes to `com.atproto.repo.uploadBlob` on the session's PDS.
+    pub async fn upload_blob(&self, data: &[u8]) -> Result<Value> {
+        let nsid = "com.atproto.repo.uploadBlob";
+        match self.auth.as_ref() {
+            Auth::Password(p) => {
+                let send = || async {
+                    let (headers, epoch) = Self::bearer(&p.tokens, false).await?;
+                    let req = self
+                        .xrpc
+                        .raw_post_request(
+                            &self.pds,
+                            nsid,
+                            "application/octet-stream",
+                            data.to_vec(),
+                        )?
+                        .headers(headers)
+                        .build()
+                        .map_err(|e| Error::port("network", format!("{nsid}: {e}")))?;
+                    let res = self
+                        .xrpc
+                        .send_with_retry(nsid, req, MAX_XRPC_BODY_BYTES, false)
+                        .await?;
+                    Ok((parse(nsid, res), epoch))
+                };
+                let (first, epoch) = send().await?;
+                match first {
+                    Err(Error::Port {
+                        port: "session-expired",
+                        ..
+                    }) => {
+                        self.refresh_password(p, epoch).await?;
+                        send().await?.0
+                    }
+                    other => other,
+                }
+            }
+            Auth::OAuth(o) => {
+                let bytes = data.to_vec();
+                let res = o
+                    .send(&self.xrpc, nsid, |x| {
+                        x.raw_post_request(
+                            &self.pds,
+                            nsid,
+                            "application/octet-stream",
+                            bytes.clone(),
+                        )
+                    })
+                    .await?;
+                parse(nsid, res)
+            }
+        }
+    }
+
+    /// Authenticated bounded binary query against the session's PDS.
+    pub async fn get_bytes(
+        &self,
+        nsid: &str,
+        params: &[(&str, &str)],
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        match self.auth.as_ref() {
+            Auth::Password(p) => {
+                let send = || async {
+                    let (headers, epoch) = Self::bearer(&p.tokens, false).await?;
+                    let req = self
+                        .xrpc
+                        .request(&self.pds, nsid, params, None)?
+                        .headers(headers)
+                        .build()
+                        .map_err(|e| Error::port("network", format!("{nsid}: {e}")))?;
+                    let res = self
+                        .xrpc
+                        .send_bytes_with_retry(nsid, req, max_bytes, true)
+                        .await?;
+                    Ok((parse_bytes(nsid, res), epoch))
+                };
+                let (first, epoch) = send().await?;
+                match first {
+                    Err(Error::Port {
+                        port: "session-expired",
+                        ..
+                    }) => {
+                        self.refresh_password(p, epoch).await?;
+                        send().await?.0
+                    }
+                    other => other,
+                }
+            }
+            Auth::OAuth(o) => {
+                let res = o
+                    .send_bytes_bounded(&self.xrpc, nsid, max_bytes, |x| {
+                        x.request(&self.pds, nsid, params, None)
+                    })
+                    .await?;
+                parse_bytes(nsid, res)
+            }
+        }
     }
 }
 

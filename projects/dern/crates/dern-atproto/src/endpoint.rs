@@ -16,6 +16,8 @@ pub(crate) const MAX_IDENTITY_BODY_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_ATPROTO_DID_BYTES: usize = 16 * 1024;
 /// Maximum response body size for XRPC queries and procedures (16 MiB).
 pub(crate) const MAX_XRPC_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum encrypted blob payload size on upload or download (64 MiB).
+pub(crate) const MAX_BLOB_BYTES: usize = 64 * 1024 * 1024;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -187,6 +189,65 @@ pub fn checked_base_url(what: &'static str, s: &str, allow_insecure_local: bool)
     Ok(url)
 }
 
+/// Parses and validates a WebSocket URL (`wss://`, or `ws://` on explicit loopback
+/// when `allow_insecure_local` is enabled) against SSRF rules.
+pub(crate) fn checked_ws_url(
+    what: &'static str,
+    s: &str,
+    allow_insecure_local: bool,
+) -> Result<Url> {
+    let url = Url::parse(s).map_err(|e| Error::malformed(what, e))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(Error::Protocol(format!("{what} must not include userinfo")));
+    }
+    if url.fragment().is_some() {
+        return Err(Error::Protocol(format!(
+            "{what} must not include a fragment"
+        )));
+    }
+    let Some(host) = url.host() else {
+        return Err(Error::malformed(what, "missing host"));
+    };
+    let loopback = is_loopback_host(&url);
+    match url.scheme() {
+        "wss" => {}
+        "ws" if allow_insecure_local && loopback => {}
+        _ => {
+            return Err(Error::Protocol(format!("{what} must use wss: {url}")));
+        }
+    }
+    match host {
+        Host::Ipv4(ip) => {
+            if !(allow_insecure_local && ip == Ipv4Addr::LOCALHOST)
+                && is_forbidden_ip(IpAddr::V4(ip))
+            {
+                return Err(Error::Protocol(format!(
+                    "{what} points to a forbidden IP address"
+                )));
+            }
+        }
+        Host::Ipv6(ip) => {
+            if !(allow_insecure_local && ip == Ipv6Addr::LOCALHOST)
+                && is_forbidden_ip(IpAddr::V6(ip))
+            {
+                return Err(Error::Protocol(format!(
+                    "{what} points to a forbidden IP address"
+                )));
+            }
+        }
+        Host::Domain(domain) => {
+            if !(allow_insecure_local && domain.eq_ignore_ascii_case("localhost"))
+                && is_forbidden_hostname(domain)
+            {
+                return Err(Error::Protocol(format!(
+                    "{what} points to a forbidden local hostname"
+                )));
+            }
+        }
+    }
+    Ok(url)
+}
+
 /// DNS resolver for `reqwest` that blocks SSRF targets at resolution time,
 /// preventing DNS rebinding and private/metadata IP access.
 pub(crate) struct SsrfDnsResolver {
@@ -194,13 +255,14 @@ pub(crate) struct SsrfDnsResolver {
 }
 
 impl SsrfDnsResolver {
-    async fn resolve_checked(
+    pub(crate) async fn resolve_checked_port(
         &self,
-        host: String,
-    ) -> std::result::Result<reqwest::dns::Addrs, String> {
+        host: &str,
+        port: u16,
+    ) -> std::result::Result<Vec<SocketAddr>, String> {
         let allow_local = self.allow_insecure_local;
         if allow_local && host.eq_ignore_ascii_case("localhost") {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
                 .await
                 .map_err(|e| format!("dns lookup failed for {host}: {e}"))?
                 .filter(|a| a.ip().is_loopback())
@@ -208,13 +270,12 @@ impl SsrfDnsResolver {
             if addrs.is_empty() {
                 return Err("localhost did not resolve to a loopback address".into());
             }
-            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
-            return Ok(iter);
+            return Ok(addrs);
         }
-        if is_forbidden_hostname(&host) {
+        if is_forbidden_hostname(host) {
             return Err(format!("refusing forbidden local hostname: {host}"));
         }
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
             .await
             .map_err(|e| format!("dns lookup failed for {host}: {e}"))?
             .collect();
@@ -224,6 +285,14 @@ impl SsrfDnsResolver {
         if addrs.iter().any(|a| is_forbidden_ip(a.ip())) {
             return Err(format!("refusing forbidden IP address resolved for {host}"));
         }
+        Ok(addrs)
+    }
+
+    async fn resolve_checked(
+        &self,
+        host: String,
+    ) -> std::result::Result<reqwest::dns::Addrs, String> {
+        let addrs = self.resolve_checked_port(&host, 0).await?;
         let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
         Ok(iter)
     }
@@ -264,12 +333,12 @@ pub(crate) fn build_http_client(
         .map_err(|e| e.to_string())
 }
 
-/// Reads an HTTP response body up to `max_bytes` to prevent OOM `DoS`.
-pub(crate) async fn read_bounded(
+/// Reads an HTTP response body up to `max_bytes` as raw bytes to prevent OOM `DoS`.
+pub(crate) async fn read_bounded_bytes(
     what: &str,
     mut res: reqwest::Response,
     max_bytes: usize,
-) -> Result<crate::xrpc::Response> {
+) -> Result<(reqwest::StatusCode, HeaderMap, Vec<u8>)> {
     let status = res.status();
     let headers = res.headers().clone();
     if let Some(len) = res.content_length()
@@ -294,6 +363,16 @@ pub(crate) async fn read_bounded(
         }
         buf.extend_from_slice(&chunk);
     }
+    Ok((status, headers, buf))
+}
+
+/// Reads an HTTP response body up to `max_bytes` to prevent OOM `DoS`.
+pub(crate) async fn read_bounded(
+    what: &str,
+    res: reqwest::Response,
+    max_bytes: usize,
+) -> Result<crate::xrpc::Response> {
+    let (status, headers, buf) = read_bounded_bytes(what, res, max_bytes).await?;
     let text = String::from_utf8(buf).map_err(|e| Error::malformed("http response body", e))?;
     Ok(crate::xrpc::Response {
         status,

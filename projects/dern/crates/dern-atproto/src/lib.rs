@@ -22,6 +22,7 @@ mod endpoint;
 mod identity;
 mod network;
 pub mod oauth;
+pub mod stream;
 mod xrpc;
 
 pub use credential::SpaceCredentials;
@@ -31,4 +32,5 @@ pub use identity::{
     resolve_identity, validate_did, validate_handle,
 };
 pub use network::AtprotoNetwork;
+pub use stream::{EventStream, RepoEvent, StreamConfig};
 pub use xrpc::{Session, Xrpc, pds_from_did_doc};

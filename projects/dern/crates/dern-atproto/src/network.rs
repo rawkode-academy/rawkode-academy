@@ -5,12 +5,14 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use dern_core::cert::AccountRecords;
+use dern_core::encoding::sha256;
 use dern_core::engine::PERSONAL_SKEY;
 use dern_core::membership::Role;
 use dern_core::nsid;
 use dern_core::pairing::PairingPost;
 use dern_core::ports::{
-    Directory, PairingMailbox, Publisher, RepoSnapshot, SpacePolicy, VaultSnapshot, VaultTransport,
+    Directory, PairingMailbox, Publisher, RecordPrecondition, RepoDelta, RepoSnapshot, SpacePolicy,
+    SyncCursor, UploadedBlob, VaultSnapshot, VaultTransport,
 };
 use dern_core::records::{
     DeviceRecord, RawRecord, RevocationRecord, RootRecord, RootRotationRecord, to_value,
@@ -22,6 +24,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, Semaphore};
 
 use crate::credential::SpaceCredentials;
+use crate::endpoint::MAX_BLOB_BYTES;
 use crate::identity::{self, DidResolver};
 use crate::xrpc::Session;
 
@@ -555,6 +558,220 @@ impl VaultTransport for AtprotoNetwork {
             .map(|_| ())
     }
 
+    async fn put_record_if_match(
+        &self,
+        vault: &VaultRef,
+        record: &RawRecord,
+        precondition: RecordPrecondition<'_>,
+    ) -> Result<Option<String>> {
+        let swap = match precondition {
+            RecordPrecondition::MustNotExist => Value::Null,
+            RecordPrecondition::Cid(c) => json!(c),
+        };
+        let res = self
+            .session
+            .procedure(
+                "com.atproto.space.putRecord",
+                &json!({
+                    "space": vault.as_str(),
+                    "repo": self.session.did(),
+                    "collection": record.collection,
+                    "rkey": record.rkey,
+                    "record": record.value,
+                    "swapRecord": swap,
+                    "validate": false,
+                }),
+            )
+            .await?;
+        Ok(res["cid"].as_str().map(str::to_owned))
+    }
+
+    async fn delete_record(&self, vault: &VaultRef, collection: &str, rkey: &str) -> Result<()> {
+        match self
+            .session
+            .procedure(
+                "com.atproto.space.deleteRecord",
+                &json!({
+                    "space": vault.as_str(),
+                    "repo": self.session.did(),
+                    "collection": collection,
+                    "rkey": rkey,
+                }),
+            )
+            .await
+        {
+            Ok(_) | Err(Error::NotFound(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn upload_blob(&self, _vault: &VaultRef, data: &[u8]) -> Result<UploadedBlob> {
+        if data.len() > MAX_BLOB_BYTES {
+            return Err(Error::Protocol(format!(
+                "blob exceeds maximum upload size of {MAX_BLOB_BYTES} bytes"
+            )));
+        }
+        let digest = sha256(data);
+        let res = self.session.upload_blob(data).await?;
+        let blob = res
+            .get("blob")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .ok_or_else(|| Error::malformed("uploadBlob", "missing blob object"))?;
+        let cid = blob["ref"]["$link"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::malformed("uploadBlob", "missing blob ref.$link CID"))?
+            .to_owned();
+        if let Some(reported) = blob["size"].as_u64()
+            && reported != data.len() as u64
+        {
+            return Err(Error::Protocol(format!(
+                "uploadBlob reported size {reported} != {}",
+                data.len()
+            )));
+        }
+        Ok(UploadedBlob {
+            cid,
+            blob_ref: Some(blob),
+            size_bytes: data.len() as u64,
+            sha256: digest,
+        })
+    }
+
+    async fn get_blob(
+        &self,
+        vault: &VaultRef,
+        repo_did: &str,
+        cid: &str,
+        expected_sha256: Option<[u8; 32]>,
+    ) -> Result<Vec<u8>> {
+        identity::validate_did(repo_did, self.session.xrpc().allow_insecure_local())?;
+        if cid.is_empty()
+            || cid.len() > 256
+            || cid.contains("..")
+            || cid
+                .bytes()
+                .any(|b| b.is_ascii_control() || matches!(b, b'/' | b'\\' | b'?' | b'#' | b' '))
+        {
+            return Err(Error::malformed("blob cid", "invalid CID"));
+        }
+        let params = [("did", repo_did), ("cid", cid)];
+        let bytes = if repo_did == self.session.did() {
+            self.session
+                .get_bytes("com.atproto.sync.getBlob", &params, MAX_BLOB_BYTES)
+                .await?
+        } else {
+            let pds = self.resolver.pds_endpoint(repo_did).await?;
+            match self
+                .session
+                .xrpc()
+                .get_bytes(
+                    &pds,
+                    "com.atproto.sync.getBlob",
+                    &params,
+                    HeaderMap::new(),
+                    MAX_BLOB_BYTES,
+                )
+                .await
+            {
+                Ok(b) => b,
+                Err(Error::NotAuthorized(_)) => {
+                    let cred = self
+                        .credentials
+                        .credential(&self.session, self.resolver.as_ref(), vault)
+                        .await?;
+                    let headers = self.credentials.headers(&cred, repo_did)?;
+                    self.session
+                        .xrpc()
+                        .get_bytes(
+                            &pds,
+                            "com.atproto.sync.getBlob",
+                            &params,
+                            headers,
+                            MAX_BLOB_BYTES,
+                        )
+                        .await?
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        if bytes.len() > MAX_BLOB_BYTES {
+            return Err(Error::Protocol(format!(
+                "blob exceeds maximum download size of {MAX_BLOB_BYTES} bytes"
+            )));
+        }
+        if let Some(expected) = expected_sha256
+            && sha256(&bytes) != expected
+        {
+            return Err(Error::Decrypt("blob sha256 mismatch"));
+        }
+        Ok(bytes)
+    }
+
+    async fn space_writers(&self, vault: &VaultRef) -> Result<BTreeMap<String, Option<String>>> {
+        let me = self.session.did().to_owned();
+        let personal = self.is_personal_vault(vault).await;
+        let mut writers = if personal {
+            BTreeMap::new()
+        } else {
+            self.writers(vault).await?
+        };
+        let own = self.own_rev(vault).await;
+        writers.insert(me, own);
+        Ok(writers)
+    }
+
+    async fn list_space_records_since(
+        &self,
+        vault: &VaultRef,
+        repo_did: &str,
+        cursor: Option<&SyncCursor>,
+    ) -> Result<RepoDelta> {
+        let own = repo_did == self.session.did();
+        let personal = self.is_personal_vault(vault).await;
+        let rev = if own {
+            self.own_rev(vault).await
+        } else {
+            self.writers(vault).await?.get(repo_did).cloned().flatten()
+        };
+        if rev.is_some()
+            && cursor
+                .and_then(|c| c.rev.as_ref())
+                .is_some_and(|prev| Some(prev) == rev.as_ref())
+        {
+            return Ok(RepoDelta::Unchanged { rev });
+        }
+        let records = match self
+            .list_space_records(Some(vault), vault.as_str(), repo_did, !personal && !own)
+            .await
+        {
+            Err(Error::NotFound(_)) if own => vec![],
+            other => other?,
+        };
+        let mut last_rkeys = BTreeMap::new();
+        for rec in &records {
+            let replace = last_rkeys
+                .get(&rec.collection)
+                .is_none_or(|cur: &String| rec.rkey > *cur);
+            if replace {
+                last_rkeys.insert(rec.collection.clone(), rec.rkey.clone());
+            }
+        }
+        let next_cursor = SyncCursor {
+            vault: vault.clone(),
+            repo_did: repo_did.to_owned(),
+            rev: rev.clone(),
+            last_rkeys,
+            updated_at: 0,
+        };
+        Ok(RepoDelta::Full {
+            records,
+            rev,
+            cursor: next_cursor,
+        })
+    }
+
     async fn snapshot(
         &self,
         vault: &VaultRef,
@@ -986,5 +1203,183 @@ mod tests {
         // Must have fetched fresh own repo instead of trusting authority's "rev-old".
         assert_eq!(snap.repos[0].rev.as_deref(), Some("rev-fresh"));
         assert_eq!(snap.repos[0].records.len(), 1);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn blob_upload_download_sha256_and_cas_conflict_mapping() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let stored_blob = Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
+        let stored_srv = Arc::clone(&stored_blob);
+        let tamper_download = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tamper_srv = Arc::clone(&tamper_download);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let stored = Arc::clone(&stored_srv);
+                let tamper = Arc::clone(&tamper_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let head_end = loop {
+                        let n = s.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break buf.len();
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                    let content_len: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < head_end + content_len {
+                        let n = s.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = &buf[head_end..];
+                    if head.contains("createSession") {
+                        let resp_body = json!({
+                            "did": DID_A,
+                            "accessJwt": "tok",
+                            "refreshJwt": "ref"
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if head.contains("com.atproto.repo.uploadBlob") {
+                        *stored.lock().await = body.to_vec();
+                        let resp_body = json!({
+                            "blob": {
+                                "$type": "blob",
+                                "ref": { "$link": "bafkreitestcid123" },
+                                "mimeType": "application/octet-stream",
+                                "size": body.len(),
+                            }
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if head.contains("com.atproto.sync.getBlob") {
+                        let mut bytes = stored.lock().await.clone();
+                        if tamper.load(std::sync::atomic::Ordering::SeqCst) && !bytes.is_empty() {
+                            bytes[0] ^= 0xFF;
+                        }
+                        let resp_hdr = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            bytes.len()
+                        );
+                        let _ = s.write_all(resp_hdr.as_bytes()).await;
+                        let _ = s.write_all(&bytes).await;
+                    } else if head.contains("com.atproto.space.putRecord") {
+                        let req_json: Value = serde_json::from_slice(body).unwrap();
+                        if req_json["rkey"] == "conflict-rkey" {
+                            let resp_body = json!({
+                                "error": "InvalidSwap",
+                                "message": "record already exists"
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                                resp_body.len(),
+                                resp_body
+                            );
+                            let _ = s.write_all(resp.as_bytes()).await;
+                        } else {
+                            let resp_body = json!({ "cid": "bafyputcid" }).to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                                resp_body.len(),
+                                resp_body
+                            );
+                            let _ = s.write_all(resp.as_bytes()).await;
+                        }
+                    } else if head.contains("com.atproto.space.deleteRecord") {
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else {
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let xrpc = Xrpc::new().with_insecure_local(true);
+        let session = Session::login(xrpc, &base, "alice.test", "pw")
+            .await
+            .unwrap();
+        let net = AtprotoNetwork::new(session, Arc::new(StaticResolver(base)));
+        let vault =
+            VaultRef::parse(&format!("at:space/{DID_A}/{}/personal", nsid::VAULT_SPACE)).unwrap();
+
+        let payload = b"encrypted-blob-bytes-1234";
+        let up = net.upload_blob(&vault, payload).await.unwrap();
+        assert_eq!(up.cid, "bafkreitestcid123");
+        assert_eq!(up.sha256, sha256(payload));
+
+        let dl = net
+            .get_blob(&vault, DID_A, &up.cid, Some(up.sha256))
+            .await
+            .unwrap();
+        assert_eq!(dl, payload);
+
+        // Tampered download fails SHA-256 verification.
+        tamper_download.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            net.get_blob(&vault, DID_A, &up.cid, Some(up.sha256)).await,
+            Err(Error::Decrypt("blob sha256 mismatch"))
+        ));
+
+        // InvalidSwap maps to Error::Port { port: "conflict", .. }.
+        let conflict_rec = RawRecord {
+            collection: nsid::ITEM.into(),
+            rkey: "conflict-rkey".into(),
+            value: json!({}),
+        };
+        assert!(matches!(
+            net.put_record_if_match(&vault, &conflict_rec, RecordPrecondition::MustNotExist)
+                .await,
+            Err(Error::Port {
+                port: "conflict",
+                ..
+            })
+        ));
+        net.delete_record(&vault, nsid::ITEM, "conflict-rkey")
+            .await
+            .unwrap();
     }
 }

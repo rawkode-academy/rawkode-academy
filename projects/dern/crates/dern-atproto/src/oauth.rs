@@ -29,7 +29,7 @@ use p256::ecdsa::{Signature, SigningKey};
 use p256::elliptic_curve::Generate as _;
 use rand::RngCore as _;
 use rand::rngs::OsRng;
-use reqwest::header::{HeaderValue, WWW_AUTHENTICATE};
+use reqwest::header::{HeaderMap, HeaderValue, WWW_AUTHENTICATE};
 use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -41,11 +41,11 @@ use url::Host;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::endpoint::{
-    MAX_IDENTITY_BODY_BYTES, checked_base_url, checked_endpoint, is_transient_status,
-    transient_backoff,
+    MAX_IDENTITY_BODY_BYTES, MAX_XRPC_BODY_BYTES, checked_base_url, checked_endpoint,
+    is_transient_status, transient_backoff,
 };
 use crate::identity::{DidResolver, validate_did};
-use crate::xrpc::{Response, Xrpc};
+use crate::xrpc::{BytesResponse, Response, Xrpc};
 
 /// Margin before `expires_at` at which an access token is refreshed proactively.
 const ACCESS_REFRESH_MARGIN_SECS: u64 = 30;
@@ -66,7 +66,8 @@ pub fn scope() -> String {
     format!(
         "atproto repo:{root} repo:{root_rotation} repo:{device} repo:{revocation} \
          space:{space}?authority=*&collection={envelope}&collection={item}\
-         &collection={meta}&collection={recovery}&manage=create&manage=update \
+         &collection={meta}&collection={recovery}&collection={blob}&collection={invite}\
+         &manage=create&manage=update&manage=delete \
          space:{pairing}?collection={pairing_message}&manage=create&manage=delete",
         root = nsid::ROOT,
         root_rotation = nsid::ROOT_ROTATION,
@@ -77,6 +78,8 @@ pub fn scope() -> String {
         item = nsid::ITEM,
         meta = nsid::META,
         recovery = nsid::RECOVERY,
+        blob = nsid::BLOB,
+        invite = nsid::INVITE,
         pairing = nsid::PAIRING_SPACE,
         pairing_message = nsid::PAIRING_MESSAGE,
     )
@@ -338,7 +341,8 @@ async fn dpop_form(
         if res.status.is_success() {
             return Ok(body);
         }
-        let wants_nonce = body["error"] == "use_dpop_nonce" || wants_dpop_nonce(&res);
+        let wants_nonce =
+            body["error"] == "use_dpop_nonce" || wants_dpop_nonce_headers(&res.headers);
         if wants_nonce && fresh && nonce_retries < 2 {
             nonce_retries += 1;
             continue;
@@ -817,26 +821,26 @@ async fn revoke_with(
     .map(|_| ())
 }
 
-fn wants_dpop_nonce(res: &Response) -> bool {
-    res.headers
+fn wants_dpop_nonce_headers(headers: &HeaderMap) -> bool {
+    headers
         .get_all(WWW_AUTHENTICATE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .any(|v| v.to_ascii_lowercase().contains("use_dpop_nonce"))
 }
 
-fn is_expired_token_body(res: &Response) -> bool {
-    serde_json::from_str::<Value>(&res.text)
+fn is_expired_token_text(text: &str) -> bool {
+    serde_json::from_str::<Value>(text)
         .ok()
         .and_then(|v| v["error"].as_str().map(str::to_owned))
         .is_some_and(|e| e == "ExpiredToken" || e == "invalid_token")
 }
 
-fn is_expired_token_response(res: &Response) -> bool {
-    if res.status == StatusCode::UNAUTHORIZED {
+fn is_expired_token_parts(status: StatusCode, headers: &HeaderMap, text: &str) -> bool {
+    if status == StatusCode::UNAUTHORIZED {
         let mut saw_insufficient_scope = false;
         let mut saw_invalid_token = false;
-        for hv in res.headers.get_all(WWW_AUTHENTICATE) {
+        for hv in headers.get_all(WWW_AUTHENTICATE) {
             if let Ok(s) = hv.to_str() {
                 let lower = s.to_ascii_lowercase();
                 if lower.contains("insufficient_scope") {
@@ -853,9 +857,9 @@ fn is_expired_token_response(res: &Response) -> bool {
         if saw_insufficient_scope {
             return false;
         }
-        return saw_invalid_token || is_expired_token_body(res);
+        return saw_invalid_token || is_expired_token_text(text);
     }
-    res.status == StatusCode::BAD_REQUEST && is_expired_token_body(res)
+    status == StatusCode::BAD_REQUEST && is_expired_token_text(text)
 }
 
 struct GrantState {
@@ -1002,14 +1006,14 @@ impl OAuthAuth {
         result
     }
 
-    /// Sends a resource request with DPoP, refreshing singleflight when needed
-    /// and retrying on DPoP nonce challenges and transient `429`/`5xx`.
-    pub(crate) async fn send(
+    /// Sends a resource request with DPoP returning raw bounded bytes.
+    pub(crate) async fn send_bytes_bounded(
         &self,
         xrpc: &Xrpc,
         what: &str,
+        max_bytes: usize,
         build: impl Fn(&Xrpc) -> Result<reqwest::RequestBuilder>,
-    ) -> Result<Response> {
+    ) -> Result<BytesResponse> {
         let initial = self.access.read().await.clone();
         if initial.needs_refresh() {
             self.refresh_if_needed(xrpc, initial.epoch).await?;
@@ -1043,10 +1047,20 @@ impl OAuthAuth {
                 HeaderValue::from_str(&proof)
                     .map_err(|e| Error::malformed("dpop proof header", e))?,
             );
-            let r = xrpc.execute(what, req).await?;
-            let fresh = self.nonces.update(&url, &r)?;
+            let r = xrpc.execute_bounded_bytes(what, req, max_bytes).await?;
+            let fresh =
+                if let Some(n_str) = r.headers.get("dpop-nonce").and_then(|v| v.to_str().ok()) {
+                    let mut guard = self
+                        .nonces
+                        .0
+                        .lock()
+                        .map_err(|_| Error::port("oauth", "dpop nonce lock poisoned"))?;
+                    guard.insert(origin(&url), n_str.to_owned()).as_deref() != Some(n_str)
+                } else {
+                    false
+                };
             if r.status == StatusCode::UNAUTHORIZED
-                && wants_dpop_nonce(&r)
+                && wants_dpop_nonce_headers(&r.headers)
                 && fresh
                 && nonce_retries < 2
             {
@@ -1054,7 +1068,12 @@ impl OAuthAuth {
                 res = Some(r);
                 continue;
             }
-            if is_expired_token_response(&r) && !refreshed {
+            let text_preview = if r.status.is_success() {
+                ""
+            } else {
+                std::str::from_utf8(&r.bytes).unwrap_or_default()
+            };
+            if is_expired_token_parts(r.status, &r.headers, text_preview) && !refreshed {
                 refreshed = true;
                 self.refresh_if_needed(xrpc, access.epoch).await?;
                 res = Some(r);
@@ -1069,6 +1088,26 @@ impl OAuthAuth {
             return Ok(r);
         }
         res.ok_or_else(|| Error::port("network", what.to_owned()))
+    }
+
+    /// Sends a resource request with DPoP, refreshing singleflight when needed
+    /// and retrying on DPoP nonce challenges and transient `429`/`5xx`.
+    pub(crate) async fn send(
+        &self,
+        xrpc: &Xrpc,
+        what: &str,
+        build: impl Fn(&Xrpc) -> Result<reqwest::RequestBuilder>,
+    ) -> Result<Response> {
+        let r = self
+            .send_bytes_bounded(xrpc, what, MAX_XRPC_BODY_BYTES, build)
+            .await?;
+        let text =
+            String::from_utf8(r.bytes).map_err(|e| Error::malformed("http response body", e))?;
+        Ok(Response {
+            status: r.status,
+            headers: r.headers,
+            text,
+        })
     }
 }
 
@@ -1366,7 +1405,7 @@ mod tests {
         reordered["scope"] = json!(format!(
             "space:{}?manage=delete&manage=create&collection={} \
              repo:{} repo:{} repo:{} repo:{} \
-             space:{}?manage=update&manage=create&collection={}&collection={}&collection={}&collection={}&authority=* \
+             space:{}?manage=delete&manage=update&manage=create&collection={}&collection={}&collection={}&collection={}&collection={}&collection={}&authority=* \
              atproto",
             nsid::PAIRING_SPACE,
             nsid::PAIRING_MESSAGE,
@@ -1375,6 +1414,8 @@ mod tests {
             nsid::ROOT_ROTATION,
             nsid::ROOT,
             nsid::VAULT_SPACE,
+            nsid::INVITE,
+            nsid::BLOB,
             nsid::RECOVERY,
             nsid::META,
             nsid::ITEM,
