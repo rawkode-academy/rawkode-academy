@@ -10,13 +10,12 @@ use dern_core::device::DeviceEvent;
 use dern_core::fsm::StateMachine as _;
 use dern_core::keys::{DeviceId, DeviceKeys, DeviceKind, DevicePublic, LocalIdentity};
 use dern_core::pairing::{
-    Certifier, Joiner, JoinerContext, PendingDevice, Sponsor, SponsorContext,
+    Certifier, Joiner, JoinerContext, PairingRole, PendingDevice, Sponsor, SponsorContext,
 };
 use dern_core::ports::{Clock as _, Publisher as _, SystemClock, TrustStore as _};
 use dern_core::records::{DeviceRecord, RootRecord};
-use dern_p2p::{
-    JoinerHooks, JoinerListener, PairingTicket, RelayChoice, SponsorHooks, connect_to_joiner,
-    drive_joiner, drive_sponsor,
+use dern_pairing::{
+    JoinerHooks, MailboxChannel, PairingTicket, SponsorHooks, drive_joiner, drive_sponsor,
 };
 use dern_store::{KeyringContents, TursoTrustStore};
 
@@ -35,7 +34,8 @@ pub enum Kind {
 /// Device subcommands.
 #[derive(Subcommand)]
 pub enum DeviceCommand {
-    /// On a NEW device: show a pairing ticket and wait to be enrolled.
+    /// On a NEW device: show a pairing code (or use one an enrolled device
+    /// shows) and wait to be enrolled. The devices meet through your PDS.
     Join {
         #[command(flatten)]
         login: LoginArgs,
@@ -45,17 +45,21 @@ pub enum DeviceCommand {
         /// Kind of device.
         #[arg(long, value_enum, default_value = "full")]
         kind: Kind,
-        /// Connect directly on this machine or LAN, without n0's relays.
+        /// The `dernpair:` ticket the enrolled device showed (from `dern
+        /// device add` with no ticket), or `-` to read it from stdin.
+        /// Without it, this device shows one.
         #[arg(long)]
-        local: bool,
+        ticket: Option<String>,
     },
-    /// On an ENROLLED device: enroll the device that showed a ticket. This
-    /// device vouches for it, so no recovery kit is needed; revoking this
-    /// device later also revokes the new one.
+    /// On an ENROLLED device: enroll a new device. This device vouches for
+    /// it, so no recovery kit is needed; revoking this device later also
+    /// revokes the new one.
     Add {
-        /// The `dernpair:` ticket the new device printed, or `-` to read it
-        /// from stdin (keeps it out of shell history).
-        ticket: String,
+        /// The `dernpair:` ticket the new device showed, or `-` to read it
+        /// from stdin (keeps it out of shell history). Without it, this
+        /// device shows one for `dern device join --ticket` or the app to
+        /// scan.
+        ticket: Option<String>,
         /// Certify with the root key from the recovery kit instead, so the
         /// new device does not depend on this one.
         #[arg(long)]
@@ -64,9 +68,6 @@ pub enum DeviceCommand {
         /// confirmed by comparing the pairing code.
         #[arg(long)]
         yes: bool,
-        /// Connect directly on this machine or LAN, without n0's relays.
-        #[arg(long)]
-        local: bool,
     },
     /// List this account's devices.
     List,
@@ -85,25 +86,48 @@ pub async fn run(ctx: &Ctx, cmd: DeviceCommand) -> Result<i32> {
             login,
             name,
             kind,
-            local,
-        } => join(ctx, &login, &name, kind, relay(local)).await,
-        DeviceCommand::Add {
             ticket,
-            kit,
-            yes,
-            local,
-        } => add(ctx, &ticket, kit, yes, relay(local)).await,
+        } => join(ctx, &login, &name, kind, ticket.as_deref()).await,
+        DeviceCommand::Add { ticket, kit, yes } => add(ctx, ticket.as_deref(), kit, yes).await,
         DeviceCommand::List => list(ctx).await,
         DeviceCommand::Revoke { id } => revoke(ctx, &id).await,
     }
 }
 
-fn relay(local: bool) -> RelayChoice {
-    if local {
-        RelayChoice::LocalOnly
-    } else {
-        RelayChoice::Public
+/// Reads a ticket from the argument, or from stdin for `-`; without one,
+/// makes a fresh ticket and shows it, with `hint` saying what to run on the
+/// other device.
+fn ticket_or_show(arg: Option<&str>, hint: &str) -> Result<PairingTicket> {
+    match arg {
+        Some("-") => {
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            Ok(PairingTicket::decode(line.trim())?)
+        }
+        Some(t) => Ok(PairingTicket::decode(t)?),
+        None => {
+            let ticket = PairingTicket::generate();
+            let text = ticket.encode();
+            println!("Scan this with the Dern app, or {hint}:\n\n  {text}\n");
+            println!("{}", qr(&text));
+            println!("Waiting for the other device...");
+            Ok(ticket)
+        }
     }
+}
+
+/// Renders text as a QR code with half-block characters, dark on light.
+fn qr(text: &str) -> String {
+    use qrcode::render::unicode::Dense1x2;
+    qrcode::QrCode::new(text.as_bytes()).map_or_else(
+        |_| String::new(),
+        |code| {
+            code.render::<Dense1x2>()
+                .dark_color(Dense1x2::Light)
+                .light_color(Dense1x2::Dark)
+                .build()
+        },
+    )
 }
 
 struct JoinerUi<'a> {
@@ -139,7 +163,7 @@ async fn join(
     login: &LoginArgs,
     name: &str,
     kind: Kind,
-    relay: RelayChoice,
+    ticket: Option<&str>,
 ) -> Result<i32> {
     let ring = ctx.keyring()?;
     let mut contents: KeyringContents = ring.load()?;
@@ -153,14 +177,12 @@ async fn join(
     contents.state = contents.state.handle(DeviceEvent::BeginPairing)?.0;
     ring.save(&contents)?;
 
-    let listener = JoinerListener::bind(relay).await?;
-    println!(
-        "On an enrolled device, run:\n\n  dern device add {}\n",
-        listener.ticket().encode()
-    );
-    println!("Waiting for the other device...");
+    let ticket = ticket_or_show(
+        ticket,
+        "on an enrolled device run `dern device add -` and paste it",
+    )?;
     let machine = Joiner::new(JoinerContext {
-        secret: listener.ticket().secret.clone(),
+        secret: ticket.secret.clone(),
         keys: DeviceKeys::generate(),
         name: name.into(),
         kind: match kind {
@@ -168,20 +190,19 @@ async fn join(
             Kind::Machine => DeviceKind::Machine,
         },
     });
-    let outcome = async {
-        let mut channel = listener.accept().await?;
-        drive_joiner(
-            machine,
-            &mut channel,
-            &JoinerUi {
-                store: &store,
-                expected_did: &did,
-            },
-        )
-        .await
-    }
+    let mut channel = MailboxChannel::open(&net, &ticket.secret, PairingRole::Joiner).await?;
+    let outcome = drive_joiner(
+        machine,
+        &mut channel,
+        &JoinerUi {
+            store: &store,
+            expected_did: &did,
+        },
+    )
     .await;
-    listener.close().await;
+    if outcome.is_err() {
+        let _ = channel.close().await;
+    }
 
     match outcome {
         Ok(identity) => {
@@ -241,15 +262,7 @@ impl SponsorHooks for SponsorUi<'_> {
     }
 }
 
-async fn add(ctx: &Ctx, ticket: &str, kit: bool, yes: bool, relay: RelayChoice) -> Result<i32> {
-    let ticket = if ticket == "-" {
-        let mut line = String::new();
-        std::io::stdin().read_line(&mut line)?;
-        line.trim().to_owned()
-    } else {
-        ticket.to_owned()
-    };
-    let ticket = PairingTicket::decode(&ticket)?;
+async fn add(ctx: &Ctx, ticket: Option<&str>, kit: bool, yes: bool) -> Result<i32> {
     let (engine, _) = ctx.engine().await?;
     let (root, certifier) = if kit {
         let (root, _) = engine.my_records().await?;
@@ -267,6 +280,7 @@ async fn add(ctx: &Ctx, ticket: &str, kit: bool, yes: bool, relay: RelayChoice) 
             .await
             .context("this device cannot vouch for others; pass --kit to use the recovery kit")?
     };
+    let ticket = ticket_or_show(ticket, "run `dern device join --ticket -` and paste it")?;
     let me = engine.identity();
     let machine = Sponsor::new(SponsorContext {
         secret: ticket.secret.clone(),
@@ -275,9 +289,9 @@ async fn add(ctx: &Ctx, ticket: &str, kit: bool, yes: bool, relay: RelayChoice) 
         root,
         now: SystemClock.now(),
     });
-    let (mut channel, endpoint) = connect_to_joiner(&ticket, relay)
+    let mut channel = MailboxChannel::open(engine.network(), &ticket.secret, PairingRole::Sponsor)
         .await
-        .context("connecting to the new device")?;
+        .context("opening the pairing mailbox on your PDS")?;
     let outcome = drive_sponsor(
         machine,
         &mut channel,
@@ -287,7 +301,9 @@ async fn add(ctx: &Ctx, ticket: &str, kit: bool, yes: bool, relay: RelayChoice) 
         },
     )
     .await;
-    endpoint.close().await;
+    if outcome.is_err() {
+        let _ = channel.close().await;
+    }
     let device = outcome?;
     println!("Enrolled {} ({}).", device.name, device.public.id);
     Ok(0)

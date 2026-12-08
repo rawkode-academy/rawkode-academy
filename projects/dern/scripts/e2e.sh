@@ -152,27 +152,40 @@ as alice-laptop alice vault sweep
 if as carol-laptop carol item get "$SHARED" github 2>/dev/null; then fail "carol kept access"; fi
 echo "carol's grant expired and was swept"
 
-step "alice: pair a second device over iroh (the laptop vouches; no kit)"
-as alice-phone alice device join --name phone --local > "$WORK/join.txt" 2>&1 &
+step "alice: pair a phone through the PDS (the phone shows the code; the laptop vouches, no kit)"
+as alice-phone alice device join --name phone > "$WORK/join.txt" 2>&1 &
 JOIN_PID=$!
 for _ in $(seq 1 50); do
   grep -q dernpair: "$WORK/join.txt" && break
   sleep 0.2
 done
-TICKET=$(grep -o 'dernpair:[A-Za-z0-9_-]*' "$WORK/join.txt")
+TICKET=$(grep -o 'dernpair:[A-Za-z0-9_-]*' "$WORK/join.txt" | head -1)
 if DERN_RECOVERY_KIT="DERN-$(printf '0%.0s' $(seq 1 64))" \
-  as alice-laptop alice device add - --kit --local <<<"$TICKET" 2>/dev/null; then
+  as alice-laptop alice device add - --kit <<<"$TICKET" 2>/dev/null; then
   fail "a wrong kit was accepted"
 fi
 {
   echo "$TICKET"
   echo y
-} | as alice-laptop alice device add - --local
+} | as alice-laptop alice device add -
 wait $JOIN_PID
-grep -v dernpair "$WORK/join.txt"
+grep -v dernpair "$WORK/join.txt" | grep -v '[▀▄█]' || true
 as alice-phone alice item get Personal db --field url
 as alice-laptop alice device list
 as alice-laptop alice device list | grep phone | grep -q 'added by' || fail "the phone was not vouched for"
+
+step "alice: pair a tablet the other way round (the phone shows the code)"
+echo y | as alice-phone alice device add > "$WORK/add.txt" 2>&1 &
+ADD_PID=$!
+for _ in $(seq 1 50); do
+  grep -q dernpair: "$WORK/add.txt" && break
+  sleep 0.2
+done
+TICKET=$(grep -o 'dernpair:[A-Za-z0-9_-]*' "$WORK/add.txt" | head -1)
+as alice-tablet alice device join --name tablet --ticket - <<<"$TICKET"
+wait $ADD_PID
+as alice-tablet alice item get Personal db --field url
+as alice-laptop alice device list | grep tablet | grep -q 'added by' || fail "the tablet was not vouched for"
 PHONE=$(as alice-laptop alice device list | grep phone | cut -d' ' -f1)
 
 step "machine: keygen, bundle, run, replay"
@@ -190,10 +203,12 @@ if "$DERN" machine run --key "$WORK/machine.key" --bundle "$WORK/old.json" --tru
 fi
 echo "older bundle refused"
 
-step "alice: revoke the phone (needs the kit)"
-DERN_RECOVERY_KIT="$KIT" as alice-laptop alice device revoke "$PHONE"
+step "alice: revoke the phone (needs the kit), and with it the tablet it added"
+DERN_RECOVERY_KIT="$KIT" as alice-laptop alice device revoke "$PHONE" | tee "$WORK/revoke.txt"
+grep -q 'Also revoked .*tablet' "$WORK/revoke.txt" || fail "revocation did not cascade to the tablet"
 if as alice-phone alice item get Personal db 2>/dev/null; then fail "revoked phone still reads"; fi
-echo "phone is locked out"
+if as alice-tablet alice item get Personal db 2>/dev/null; then fail "the tablet the phone added still reads"; fi
+echo "phone and tablet are locked out"
 
 step "alice: remove bob, rotating the key"
 as alice-laptop alice vault unshare api-prod "$(acct bob did)"
