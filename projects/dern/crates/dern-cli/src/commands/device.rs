@@ -170,6 +170,7 @@ async fn join(
     if contents.identity.is_some() {
         bail!("this device is already set up");
     }
+    ctx.discard_store()?;
     let net = ctx.sign_in(login).await?;
     let did = net.did().to_owned();
     let store = ctx.store(&contents).await?;

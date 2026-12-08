@@ -53,6 +53,26 @@ impl TursoTrustStore {
         Ok(Self { conn, _db: db })
     }
 
+    /// Deletes the database at `path`, and its write-ahead log, if they
+    /// exist. Call it before a device is set up: a device without an
+    /// identity has no trust worth keeping, and a database left by an
+    /// abandoned set-up is encrypted under a key that was never saved, so
+    /// it could never be opened again.
+    pub fn discard(path: &Path) -> Result<()> {
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        let mut shm = path.as_os_str().to_owned();
+        shm.push("-shm");
+        for file in [path.as_os_str().to_owned(), wal, shm] {
+            match std::fs::remove_file(&file) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Error::port("trust store", e)),
+            }
+        }
+        Ok(())
+    }
+
     async fn rows(&self, sql: &str, params: Vec<Value>) -> Result<Vec<Vec<Value>>> {
         let mut rows = self.conn.query(sql, params).await.map_err(db_err)?;
         let mut out = Vec::new();
@@ -349,5 +369,27 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn a_store_left_under_a_lost_key_is_discarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dern.db");
+        let lost = SymmetricKey::generate();
+        {
+            let store = TursoTrustStore::open(&path, &lost).await.unwrap();
+            store
+                .pin_root("did:a", &MlDsaKey::generate().verifying_key())
+                .await
+                .unwrap();
+        }
+        let key = SymmetricKey::generate();
+        assert!(TursoTrustStore::open(&path, &key).await.is_err());
+
+        TursoTrustStore::discard(&path).unwrap();
+        let store = TursoTrustStore::open(&path, &key).await.unwrap();
+        assert_eq!(store.pinned_root("did:a").await.unwrap(), None);
+        // Nothing to discard is fine too.
+        TursoTrustStore::discard(&dir.path().join("absent.db")).unwrap();
     }
 }
