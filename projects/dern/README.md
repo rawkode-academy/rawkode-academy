@@ -395,6 +395,13 @@ already set up with the CLI. It is a Kotlin and Compose UI over
   account, or a vault's owner is trusted, the app shows that account's
   fingerprint to compare out of band, as the CLI does; the engine refuses
   unconfirmed accounts.
+- fills logins in other apps and in browsers as an Android autofill
+  service, and offers to save new ones. A web page is offered logins whose
+  `url` has its host or a parent of it (ignoring `www.`); an app only those
+  whose `url` is `androidapp://<package>`, since any app can claim any
+  package name. No secret leaves Dern until the user picks a login, and a
+  locked Dern asks to be unlocked first. Dern locks five minutes after its
+  last screen leaves the foreground. Turn it on from Account.
 
 Items are evaluated against their vault's CUE config, as in the CLI, so
 they show the fields their type derives. Go cannot build the static archive
@@ -501,7 +508,7 @@ clippy and those API guidelines, so this setup follows that.
 - **CUE registry imports** need the module cache or network at evaluation
   time, and evaluation runs Go (cuengine) in-process.
 - **Clients.** The Android app is arm64 only (see above).
-  There are no browser, iOS or autofill clients.
+  There are no browser extension or iOS clients.
 - **Review.** There has been an internal review, not an external
   cryptographic one, and no key-transparency log for root keys beyond
   trust-on-first-use pinning with a fingerprint check.
