@@ -1,6 +1,10 @@
 package cuenv
 
-import "github.com/cuenv/cuenv/schema"
+import (
+	"list"
+
+	"github.com/cuenv/cuenv/schema"
+)
 
 schema.#Project
 
@@ -10,10 +14,8 @@ name: "rawkode-dev"
 
 let _t = tasks
 
-// infrastructure.cue reads its state credentials from Infisical, so this
-// project's jobs log in to it. A pull request job can't (the identities only
-// trust main and the infrastructure-plan environment), so there is no
-// pullRequest pipeline: pull requests get the infrastructure plan instead.
+// infrastructure.cue reads its state credentials from Infisical, so its plan
+// and apply jobs log in.
 _ciInfisicalInfrastructure: true
 
 let _buildInputs = [
@@ -43,6 +45,11 @@ let _deployInputs = [
 	"wrangler.jsonc",
 ]
 
+let _previewInputs = list.Concat([_buildInputs, [
+	"env.cue",
+	"wrangler.preview-migrations.jsonc",
+]])
+
 ci: pipelines: {
 	default: {
 		environment: "production"
@@ -52,6 +59,24 @@ ci: pipelines: {
 			manual:        true
 		}
 		tasks: [_t.verify]
+	}
+
+	// One Worker Preview per pull request from this repository's branches,
+	// opened by its owners, members or collaborators. It deploys with the
+	// production Workers token, like the website's previews; the bindings in
+	// wrangler.jsonc's previews block keep it off the production PDS.
+	pullRequest: {
+		environment: "production"
+		when: pullRequest: true
+		provider: github: if: "github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('[\"OWNER\",\"MEMBER\",\"COLLABORATOR\"]'), github.event.pull_request.author_association)"
+		tasks: [_t.previews.deploy]
+		annotations: "Preview URL": _t.previews.deploy.captures.previewUrl
+	}
+
+	previewCleanup: {
+		environment: "production"
+		when: pullRequest: types: ["closed"]
+		tasks: [_t.previews.delete]
 	}
 }
 
@@ -118,5 +143,38 @@ tasks: {
 		// Same inputs as deploy: a task without inputs is always selected, and
 		// its paths would make every push to main trigger a deploy.
 		inputs: _deployInputs
+	}
+
+	// Cloudflare Worker Previews, one per pull request, on preview-only
+	// resources. https://developers.cloudflare.com/workers/previews/
+	previews: schema.#TaskGroup & {
+		type: "group"
+
+		migrate: schema.#Task & {
+			description: "Apply Alteran D1 migrations to the shared preview database"
+			hermetic:    false
+			command:     "bun"
+			args: ["x", "wrangler", "d1", "migrations", "apply", "ALTERAN_DB", "--remote", "--config", "wrangler.preview-migrations.jsonc"]
+			inputs: _previewInputs
+		}
+
+		// On pull_request runs GITHUB_REF_NAME is "<number>/merge".
+		deploy: schema.#Task & {
+			description: "Create or update the Worker Preview for this pull request"
+			hermetic:    false
+			env: GITHUB_REF_NAME: schema.#EnvPassthrough
+			script:      "bun x wrangler preview --name \"pr-${GITHUB_REF_NAME%%/*}\" --json"
+			dependsOn: [_t.build, _t.previews.migrate]
+			inputs: _previewInputs
+			// `--json` reports `preview_urls` (or `preview.urls`).
+			captures: previewUrl: pattern: #"(?:preview_)?urls"\s*:\s*\[\s*"(https://[^"]+)""#
+		}
+
+		delete: schema.#Task & {
+			description: "Delete the Worker Preview for a closed pull request"
+			hermetic:    false
+			env: GITHUB_REF_NAME: schema.#EnvPassthrough
+			script:      "bun x wrangler preview delete --name \"pr-${GITHUB_REF_NAME%%/*}\" --skip-confirmation"
+		}
 	}
 }

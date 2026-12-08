@@ -146,8 +146,13 @@ impl AtprotoNetwork {
         }
     }
 
-    /// The writer set of a space, from its host.
-    async fn writers(&self, vault: &VaultRef, credential: &str) -> Result<Vec<String>> {
+    /// The writer set of a space, from its host, with each writer's
+    /// current repo revision.
+    async fn writers(
+        &self,
+        vault: &VaultRef,
+        credential: &str,
+    ) -> Result<BTreeMap<String, Option<String>>> {
         let host = self.resolver.pds_endpoint(vault.authority()).await?;
         let mut live = BTreeMap::new();
         let mut cursor = String::new();
@@ -169,7 +174,8 @@ impl AtprotoNetwork {
                 let removed = w["$type"]
                     .as_str()
                     .is_some_and(|t| t.ends_with("#repoRemoved"));
-                live.insert(repo.to_owned(), !removed);
+                let rev = w["repoRev"].as_str().map(str::to_owned);
+                live.insert(repo.to_owned(), (!removed).then_some(rev));
             }
             match res["cursor"].as_str() {
                 Some(c) if !c.is_empty() && c != cursor => c.clone_into(&mut cursor),
@@ -178,9 +184,50 @@ impl AtprotoNetwork {
         }
         Ok(live
             .into_iter()
-            .filter(|(_, alive)| *alive)
-            .map(|(d, _)| d)
+            .filter_map(|(d, rev)| rev.map(|r| (d, r)))
             .collect())
+    }
+
+    /// The revision of this account's own repo in a space, or `None` if
+    /// the host will not say.
+    async fn own_rev(&self, vault: &VaultRef) -> Option<String> {
+        let res = self
+            .session
+            .query(
+                "com.atproto.space.getLatestCommit",
+                &[("space", vault.as_str()), ("repo", self.session.did())],
+            )
+            .await
+            .ok()?;
+        res["commit"]["rev"].as_str().map(str::to_owned)
+    }
+
+    /// One repo of a snapshot: reused from `previous` if its revision is
+    /// unchanged, or else listed.
+    async fn repo_snapshot(
+        &self,
+        vault: &VaultRef,
+        did: String,
+        rev: Option<String>,
+        credential: Option<&str>,
+        previous: Option<&VaultSnapshot>,
+    ) -> Result<RepoSnapshot> {
+        if rev.is_some()
+            && let Some(prev) = previous
+                .and_then(|p| p.repos.iter().find(|r| r.did == did))
+                .filter(|r| r.rev == rev)
+        {
+            return Ok(prev.clone());
+        }
+        let own = did == self.session.did();
+        let records = match self
+            .list_space_records(vault.as_str(), &did, credential.filter(|_| !own))
+            .await
+        {
+            Err(Error::NotFound(_)) if own => vec![],
+            other => other?,
+        };
+        Ok(RepoSnapshot { did, records, rev })
     }
 }
 
@@ -328,40 +375,37 @@ impl VaultTransport for AtprotoNetwork {
             .map(|_| ())
     }
 
-    async fn snapshot(&self, vault: &VaultRef) -> Result<VaultSnapshot> {
+    async fn snapshot(
+        &self,
+        vault: &VaultRef,
+        previous: Option<&VaultSnapshot>,
+    ) -> Result<VaultSnapshot> {
         let me = self.session.did().to_owned();
-        let mut repos = vec![RepoSnapshot {
-            did: me.clone(),
-            records: self
-                .list_space_records(vault.as_str(), &me, None)
-                .await
-                .or_else(|e| match e {
-                    Error::NotFound(_) => Ok(vec![]),
-                    e => Err(e),
-                })?,
-        }];
-        let credential = self
+        let credential = match self
             .credentials
             .credential(&self.session, self.resolver.as_ref(), vault)
-            .await;
-        match credential {
-            Ok(cred) => {
-                for writer in self.writers(vault, &cred).await? {
-                    if writer != me {
-                        let records = self
-                            .list_space_records(vault.as_str(), &writer, Some(&cred))
-                            .await?;
-                        repos.push(RepoSnapshot {
-                            did: writer,
-                            records,
-                        });
-                    }
-                }
-            }
+            .await
+        {
+            Ok(cred) => Some(cred),
             // A personal space has no other writers to read.
-            Err(_) if vault.authority() == me => {}
+            Err(_) if vault.authority() == me => None,
             Err(e) => return Err(e),
-        }
+        };
+        let mut writers = match &credential {
+            Some(cred) => self.writers(vault, cred).await?,
+            None => BTreeMap::new(),
+        };
+        let own = match writers.remove(&me).flatten() {
+            Some(rev) => Some(rev),
+            None => self.own_rev(vault).await,
+        };
+        let repos = std::iter::once((me, own)).chain(writers);
+        let repos = futures_util::future::join_all(repos.map(|(did, rev)| {
+            self.repo_snapshot(vault, did, rev, credential.as_deref(), previous)
+        }))
+        .await
+        .into_iter()
+        .collect::<Result<_>>()?;
         Ok(VaultSnapshot {
             vault: vault.clone(),
             repos,

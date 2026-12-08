@@ -12,7 +12,7 @@
 //! [`VaultTransport`]: crate::ports::VaultTransport
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::bundle::{self, Bundle, MachinePublic, SealBundle, TrustAnchor};
 use crate::cert::{self, VerifiedAccount};
@@ -22,7 +22,7 @@ use crate::keys::{AccountKeys, DeviceId, DeviceKeys, DeviceKind, DevicePublic, L
 use crate::membership::{self, NewEntry, Role};
 use crate::nsid;
 use crate::pairing::Certifier;
-use crate::ports::{Clock, Network, SpacePolicy, TrustStore};
+use crate::ports::{Clock, ItemMark, Network, SpacePolicy, TrustStore, VaultSnapshot};
 use crate::records::{AuthorRef, DeviceRecord, ItemRecord, RawRecord, RootRecord, to_value};
 use crate::recovery::RecoveryKit;
 use crate::rotation::{Rotation, RotationEffect, RotationEvent};
@@ -43,6 +43,20 @@ pub struct Engine<N, T, C> {
     clock: C,
     me: LocalIdentity,
     evaluator: Arc<dyn Evaluator>,
+    views: Mutex<ViewCache>,
+}
+
+/// Verified views kept in memory while the engine lives, so reads need not
+/// sync. Every write through the engine forgets the vault's view first.
+#[derive(Default)]
+struct ViewCache {
+    /// Bumped by every forget, so a sync that started before a write
+    /// cannot store the view it built from the older snapshot.
+    generation: u64,
+    views: BTreeMap<VaultRef, VaultView>,
+    /// Vaults written to since they were last synced, whose cached
+    /// snapshots lack the write.
+    written: BTreeSet<VaultRef>,
 }
 
 /// A vault's config module and the version it was read at.
@@ -100,6 +114,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             clock,
             me,
             evaluator: Arc::new(PassThrough),
+            views: Mutex::default(),
         }
     }
 
@@ -289,7 +304,19 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 .remember_revocations(did, &account.revoked)
                 .await?;
         }
+        self.trust.cache_account(did, &records).await?;
         Ok(account)
+    }
+
+    /// Verifies an account from the records cached when it last verified,
+    /// without the network. `None` if none are cached.
+    async fn cached_account(&self, did: &str) -> Result<Option<VerifiedAccount>> {
+        let Some(records) = self.trust.cached_account(did).await? else {
+            return Ok(None);
+        };
+        let pinned = self.trust.pinned_root(did).await?;
+        let remembered = self.trust.revocations(did).await?;
+        VerifiedAccount::verify(did, &records, pinned.as_ref(), &remembered).map(Some)
     }
 
     /// Whether this device has pinned `did`'s root key, that is, whether
@@ -502,9 +529,17 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         dids: &[String],
         warnings: &mut Vec<String>,
     ) -> Result<BTreeMap<String, VerifiedAccount>> {
+        let fetched =
+            futures_util::future::join_all(dids.iter().map(|did| self.verified_account(did))).await;
         let mut out = BTreeMap::new();
-        for did in dids {
-            match self.verified_account(did).await {
+        for (did, account) in dids.iter().zip(fetched) {
+            // Offline, the records cached when the account last verified
+            // stand in, verified again.
+            let account = match account {
+                Err(e @ Error::Port { .. }) => self.cached_account(did).await?.ok_or(e),
+                other => other,
+            };
+            match account {
                 Ok(a) => {
                     out.insert(did.clone(), a);
                 }
@@ -552,51 +587,36 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             },
             self.me.device.signer(),
         );
-        self.net
-            .put_record(
-                &vault,
-                &Self::record(nsid::META, crate::records::MetaRecord::rkey_for(0), &entry),
-            )
-            .await?;
+        self.put_record(
+            &vault,
+            &Self::record(nsid::META, crate::records::MetaRecord::rkey_for(0), &entry),
+        )
+        .await?;
         Ok(vault)
     }
 
     /// Syncs and verifies a vault, persisting high-water marks. Falls back to
-    /// the cached snapshot when the network is unreachable.
+    /// the cached snapshot when the network is unreachable. Repos that have
+    /// not changed since the cached snapshot are not listed again, but the
+    /// whole snapshot is verified as if they had been.
     pub async fn open_vault(&self, vault: &VaultRef) -> Result<VaultView> {
-        let authority = vault.authority();
-        if authority != self.me.did && !self.is_confirmed(authority).await? {
-            return Err(Error::NotAuthorized(format!(
-                "the authority of {vault}, {authority}, has not been confirmed; \
-                 join it with their fingerprint first"
-            )));
-        }
+        self.require_confirmed_authority(vault).await?;
+        let generation = self.views.lock().expect("lock").generation;
         let mut warnings = Vec::new();
-        let snapshot = match self.net.snapshot(vault).await {
-            Ok(s) => {
-                self.trust.cache_snapshot(&s).await?;
-                s
-            }
+        // A cache that no longer parses is only a cache: list everything.
+        let cached = self.trust.cached_snapshot(vault).await.ok().flatten();
+        let (snapshot, fresh) = match self.net.snapshot(vault, cached.as_ref()).await {
+            Ok(s) => (s, true),
             Err(e @ Error::Port { .. }) => {
                 warnings.push(format!("offline, using cached copy: {e}"));
-                self.trust.cached_snapshot(vault).await?.ok_or(e)?
+                (cached.ok_or(e)?, false)
             }
             Err(e) => return Err(e),
         };
         let accounts = self
             .accounts(&view::involved_dids(&snapshot), &mut warnings)
             .await?;
-        let item_hw = self.trust.item_high_water(vault).await?;
-        let meta_hw = self.trust.meta_high_water(vault).await?;
-        let mut view = view::build(
-            &snapshot,
-            &ViewContext {
-                me: &self.me,
-                accounts: &accounts,
-                item_high_water: &item_hw,
-                meta_high_water: meta_hw,
-            },
-        )?;
+        let (mut view, item_hw) = self.build_view(&snapshot, &accounts).await?;
         view.warnings.splice(0..0, warnings);
         self.trust.remember_vault(vault).await?;
         self.trust
@@ -606,8 +626,126 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         self.trust
             .set_meta_high_water(vault, (head.seq, head.digest()))
             .await?;
+        // Cached only once it verified and the marks it set are saved, so
+        // the cache never holds a snapshot older than the marks.
+        if fresh {
+            self.trust.cache_snapshot(&snapshot).await?;
+        }
         self.repair_envelopes(&mut view, accounts).await;
+        self.keep_view(generation, &view);
         Ok(view)
+    }
+
+    /// Opens a vault from what this device already holds, without the
+    /// network: the view kept in memory since the last sync, or else the
+    /// cached snapshot and account records, verified in full against the
+    /// pinned roots and high-water marks. `None` if nothing usable is
+    /// cached. The result may be stale; [`Engine::open_vault`] syncs.
+    pub async fn open_cached(&self, vault: &VaultRef) -> Result<Option<VaultView>> {
+        {
+            let cache = self.views.lock().expect("lock");
+            if let Some(view) = cache.views.get(vault) {
+                return Ok(Some(view.clone()));
+            }
+            if cache.written.contains(vault) {
+                return Ok(None);
+            }
+        }
+        self.require_confirmed_authority(vault).await?;
+        let generation = self.views.lock().expect("lock").generation;
+        let Some(snapshot) = self.trust.cached_snapshot(vault).await.ok().flatten() else {
+            return Ok(None);
+        };
+        let mut accounts = BTreeMap::new();
+        for did in view::involved_dids(&snapshot) {
+            match self.cached_account(&did).await {
+                Ok(Some(a)) => {
+                    accounts.insert(did, a);
+                }
+                Ok(None) if did != self.me.did => {}
+                Ok(None) => return Ok(None),
+                Err(e @ Error::RootKeyChanged { .. }) => return Err(e),
+                Err(_) => {}
+            }
+        }
+        // A cache that does not verify, say one older than the marks, is
+        // not an attack on this device: syncing will tell.
+        let Ok((view, _)) = self.build_view(&snapshot, &accounts).await else {
+            return Ok(None);
+        };
+        self.keep_view(generation, &view);
+        Ok(Some(view))
+    }
+
+    /// The vault as this device last saw it if it holds a usable copy, or
+    /// else synced.
+    pub async fn read_vault(&self, vault: &VaultRef) -> Result<VaultView> {
+        match self.open_cached(vault).await? {
+            Some(view) => Ok(view),
+            None => self.open_vault(vault).await,
+        }
+    }
+
+    async fn require_confirmed_authority(&self, vault: &VaultRef) -> Result<()> {
+        let authority = vault.authority();
+        if authority != self.me.did && !self.is_confirmed(authority).await? {
+            return Err(Error::NotAuthorized(format!(
+                "the authority of {vault}, {authority}, has not been confirmed; \
+                 join it with their fingerprint first"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn build_view(
+        &self,
+        snapshot: &VaultSnapshot,
+        accounts: &BTreeMap<String, VerifiedAccount>,
+    ) -> Result<(VaultView, BTreeMap<String, ItemMark>)> {
+        let item_hw = self.trust.item_high_water(&snapshot.vault).await?;
+        let meta_hw = self.trust.meta_high_water(&snapshot.vault).await?;
+        let view = view::build(
+            snapshot,
+            &ViewContext {
+                me: &self.me,
+                accounts,
+                item_high_water: &item_hw,
+                meta_high_water: meta_hw,
+            },
+        )?;
+        Ok((view, item_hw))
+    }
+
+    fn keep_view(&self, generation: u64, view: &VaultView) {
+        let mut cache = self.views.lock().expect("lock");
+        if cache.generation == generation {
+            cache.views.insert(view.vault.clone(), view.clone());
+            cache.written.remove(&view.vault);
+        }
+    }
+
+    /// Drops a vault's kept view before it is written to, so the next read
+    /// syncs.
+    fn forget(&self, vault: &VaultRef) {
+        let mut cache = self.views.lock().expect("lock");
+        cache.generation += 1;
+        cache.views.remove(vault);
+        cache.written.insert(vault.clone());
+    }
+
+    async fn put_record(&self, vault: &VaultRef, record: &RawRecord) -> Result<()> {
+        self.forget(vault);
+        self.net.put_record(vault, record).await
+    }
+
+    async fn put_members(&self, vault: &VaultRef, members: &BTreeMap<String, Role>) -> Result<()> {
+        self.forget(vault);
+        self.net.put_members(vault, members).await
+    }
+
+    async fn remove_members(&self, vault: &VaultRef, dids: &[String]) -> Result<()> {
+        self.forget(vault);
+        self.net.remove_members(vault, dids).await
     }
 
     /// Joins a vault shared with this account. Unless its authority is
@@ -721,8 +859,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             self.me.device.signer(),
         )?;
         let rkey = crate::records::EnvelopeRecord::rkey_for(epoch, did, device_id);
-        self.net
-            .put_record(vault, &Self::record(nsid::ENVELOPE, rkey, &env))
+        self.put_record(vault, &Self::record(nsid::ENVELOPE, rkey, &env))
             .await
     }
 
@@ -798,12 +935,11 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             self.me.device.signer(),
             plaintext,
         )?;
-        self.net
-            .put_record(
-                &view.vault,
-                &Self::record(nsid::ITEM, ItemRecord::rkey_for(item_id, version), &rec),
-            )
-            .await?;
+        self.put_record(
+            &view.vault,
+            &Self::record(nsid::ITEM, ItemRecord::rkey_for(item_id, version), &rec),
+        )
+        .await?;
         Ok(rec)
     }
 
@@ -981,6 +1117,22 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         self.resolve(&view, name, item)
     }
 
+    /// Reads an item as [`Engine::get_item`] does, but from the copy this
+    /// device holds when it has one: see [`Engine::read_vault`].
+    pub async fn read_item(&self, vault: &VaultRef, name: &str) -> Result<ResolvedItem> {
+        let view = self.read_vault(vault).await?;
+        let item = view.item(name)?;
+        if let Some((target, target_item)) = trusted_link(&view, item)? {
+            let view = self.read_vault(&target).await?;
+            let item = view.item(&target_item)?;
+            if item.plaintext.kind.as_str() == ItemType::LINK {
+                return Err(Error::Protocol("links do not chain".into()));
+            }
+            return self.resolve(&view, &target_item, item);
+        }
+        self.resolve(&view, name, item)
+    }
+
     fn resolve(&self, view: &VaultView, name: &str, item: &view::ViewItem) -> Result<ResolvedItem> {
         let evaluated = self.evaluate_view(view, &Self::item_data(view))?;
         Ok(ResolvedItem {
@@ -1121,16 +1273,15 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             },
             self.me.device.signer(),
         );
-        self.net
-            .put_record(
-                &view.vault,
-                &Self::record(
-                    nsid::META,
-                    crate::records::MetaRecord::rkey_for(seq),
-                    &entry,
-                ),
-            )
-            .await
+        self.put_record(
+            &view.vault,
+            &Self::record(
+                nsid::META,
+                crate::records::MetaRecord::rkey_for(seq),
+                &entry,
+            ),
+        )
+        .await
     }
 
     /// Shares a vault with another account, optionally until `expires_at`
@@ -1160,8 +1311,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             Some(at) => expiries.insert(did.into(), at),
             None => expiries.remove(did),
         };
-        self.net
-            .put_members(vault, &BTreeMap::from([(did.to_owned(), role)]))
+        self.put_members(vault, &BTreeMap::from([(did.to_owned(), role)]))
             .await?;
         // A demotion takes effect only with a new key: the old one would let
         // the member keep writing as before.
@@ -1266,7 +1416,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         match effect {
             RotationEffect::RevokeSpaceAccess { vault, dids } => {
                 if !dids.is_empty() {
-                    self.net.remove_members(&vault, &dids).await?;
+                    self.remove_members(&vault, &dids).await?;
                 }
                 Ok(())
             }
@@ -1300,8 +1450,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                         &plaintext,
                     )?;
                     let rkey = ItemRecord::rkey_for(&rec.item_id, rec.version);
-                    self.net
-                        .put_record(&vault, &Self::record(nsid::ITEM, rkey, &rec))
+                    self.put_record(&vault, &Self::record(nsid::ITEM, rkey, &rec))
                         .await?;
                 }
                 Ok(())
