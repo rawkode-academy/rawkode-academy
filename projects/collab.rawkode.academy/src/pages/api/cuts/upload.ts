@@ -1,6 +1,6 @@
 import type { APIRoute } from "astro";
 import { env } from "cloudflare:workers";
-import { draftKey, reviewIdFor, uploadUrl } from "../../../lib/drafts.ts";
+import { FINGERPRINT_CONTENT_TYPE, draftKey, fingerprintKey, reviewIdFor, uploadUrl } from "../../../lib/drafts.ts";
 import { gql } from "../../../lib/gateway.ts";
 import { REVIEW_CUTS, REVIEW_VIDEOS, type ReviewCutsData, type ReviewVideosData } from "../../../lib/queries.ts";
 import { badRequest, failure, forbidden } from "../../../lib/respond.ts";
@@ -35,7 +35,8 @@ export const POST: APIRoute = async ({ request, locals }) => {
 		if (review && !review.canDeliver) return badRequest("This review is closed: its cut was approved");
 		const version = review ? review.draftVersion + 1 : 1;
 		const key = draftKey(reviewId, version);
-		return Response.json({ reviewId, version, key, ...(await uploadUrl(env, key)) });
+		const fingerprint = await uploadUrl(env, fingerprintKey(reviewId, version), new Date(), FINGERPRINT_CONTENT_TYPE);
+		return Response.json({ reviewId, version, key, ...(await uploadUrl(env, key)), fingerprint: { url: fingerprint.url, headers: fingerprint.headers } });
 	} catch (error) {
 		return failure(error);
 	}
