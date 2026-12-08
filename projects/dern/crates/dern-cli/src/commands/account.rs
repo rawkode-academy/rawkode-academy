@@ -1,23 +1,222 @@
-//! `dern init`, `dern recover`, `dern login`, `dern passwd`, `dern anchor` and `dern kit`.
+//! `dern init`, `dern recover`, `dern login`, `dern passwd`, `dern anchor`, `dern kit` and `dern account`.
 
 use std::io::IsTerminal as _;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
-use dern_core::device::DeviceEvent;
+use clap::Subcommand;
+use dern_core::device::{DeviceEvent, DeviceState};
 use dern_core::engine::{Engine, PERSONAL_SKEY};
 use dern_core::fsm::StateMachine as _;
 use dern_core::nsid;
-use dern_core::ports::SystemClock;
+use dern_core::ports::{Publisher as _, SystemClock};
 use dern_core::recovery::RecoveryKit;
 use dern_core::vault::VaultRef;
 use dern_cue::core_types;
-use dern_store::{PassphraseProtector, sealed_scheme};
+use dern_store::{
+    AccountProfile, KeyringContents, PassphraseProtector, SessionConfig, sealed_scheme,
+};
 use zeroize::Zeroizing;
 
 use crate::LoginArgs;
 use crate::commands::config::report_pull;
 use crate::context::{self, Ctx, DernEngine, format_fingerprint, sanitize_terminal, wire};
+
+/// Multi-account profile subcommands (`dern account ...`).
+#[derive(Subcommand)]
+pub enum AccountCommand {
+    /// List enrolled account profiles stored in this device's keyring.
+    List,
+    /// Show the currently active account profile.
+    Current,
+    /// Switch the active account profile to `<did>`.
+    Switch {
+        /// Account DID (`did:plc:...` or `did:web:...`).
+        did: String,
+    },
+    /// Remove an account profile from this device's keyring.
+    Remove {
+        /// Account DID (`did:plc:...` or `did:web:...`).
+        did: String,
+    },
+}
+
+pub(crate) fn default_profile_label(session: Option<&SessionConfig>, is_first: bool) -> String {
+    session
+        .map(|s| s.identifier.as_str())
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || {
+                if is_first {
+                    "Personal".to_owned()
+                } else {
+                    "Account".to_owned()
+                }
+            },
+            str::to_owned,
+        )
+}
+
+fn resolve_profile_did(contents: &KeyringContents, arg: &str) -> dern_core::Result<String> {
+    let trimmed = arg.trim();
+    if contents.profiles().contains_key(trimmed) {
+        return Ok(trimmed.to_owned());
+    }
+    if !trimmed.starts_with("did:") {
+        let mut matches: Vec<&str> = contents
+            .profiles()
+            .values()
+            .filter(|p| {
+                p.label.eq_ignore_ascii_case(trimmed)
+                    || p.session
+                        .as_ref()
+                        .is_some_and(|s| s.identifier.eq_ignore_ascii_case(trimmed))
+            })
+            .map(|p| p.did.as_str())
+            .collect();
+        matches.sort_unstable();
+        matches.dedup();
+        if matches.len() == 1 {
+            return Ok(matches[0].to_owned());
+        }
+        if matches.len() > 1 {
+            return Err(dern_core::Error::Protocol(format!(
+                "multiple account profiles match {trimmed:?}; pass the DID directly"
+            )));
+        }
+    }
+    Err(dern_core::Error::NotFound(format!(
+        "account profile {trimmed}"
+    )))
+}
+
+/// Runs `dern account ...`.
+#[allow(clippy::too_many_lines)] // flat subcommand dispatcher across four account commands
+pub async fn run_account(ctx: &Ctx, cmd: AccountCommand) -> Result<i32> {
+    if sealed_scheme(&ctx.keyring_path())?.is_none() {
+        match cmd {
+            AccountCommand::List => {
+                println!("No account profiles configured.");
+                return Ok(0);
+            }
+            AccountCommand::Current
+            | AccountCommand::Switch { .. }
+            | AccountCommand::Remove { .. } => {
+                bail!(
+                    "this device is not set up; run `dern init`, `dern recover` or `dern device join`"
+                );
+            }
+        }
+    }
+    let ring = ctx.keyring()?;
+    match cmd {
+        AccountCommand::List => {
+            let mut contents = ring.load()?;
+            contents.sync_active_profile();
+            if contents.profiles().is_empty() {
+                println!("No account profiles configured.");
+                return Ok(0);
+            }
+            for (did, profile) in contents.profiles() {
+                let marker = if contents.active_did.as_deref() == Some(did.as_str()) {
+                    "*"
+                } else {
+                    " "
+                };
+                let handle = profile
+                    .session
+                    .as_ref()
+                    .map(|s| s.identifier.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("-");
+                let device = profile
+                    .identity
+                    .as_ref()
+                    .map_or_else(|| "-".to_owned(), |id| id.device.id().to_string());
+                println!(
+                    "{marker} {}  {:<20}  handle={}  device={}  state={}",
+                    sanitize_terminal(did),
+                    sanitize_terminal(&profile.label),
+                    sanitize_terminal(handle),
+                    sanitize_terminal(&device),
+                    profile.state.state_name(),
+                );
+            }
+            Ok(0)
+        }
+        AccountCommand::Current => {
+            let mut contents = ring.load()?;
+            contents.sync_active_profile();
+            let profile = contents.active_profile().context(
+                "no active account profile; run `dern init`, `dern recover` or `dern device join`",
+            )?;
+            println!("DID:    {}", sanitize_terminal(&profile.did));
+            println!("Label:  {}", sanitize_terminal(&profile.label));
+            if let Some(session) = &profile.session {
+                if !session.identifier.is_empty() {
+                    println!("Handle: {}", sanitize_terminal(&session.identifier));
+                }
+                println!("PDS:    {}", sanitize_terminal(&session.pds));
+            }
+            if let Some(id) = &profile.identity {
+                println!(
+                    "Device: {} ({})",
+                    sanitize_terminal(&id.name),
+                    id.device.id()
+                );
+            }
+            println!("State:  {}", profile.state.state_name());
+            Ok(0)
+        }
+        AccountCommand::Switch { did } => {
+            let profile = ring.update(|c| {
+                c.sync_active_profile();
+                let target = resolve_profile_did(c, &did)?;
+                c.switch_profile(&target)?;
+                Ok(c.active_profile().cloned())
+            })?;
+            let profile = profile.context("switched profile missing")?;
+            let sock = dern_agent::socket_path_for_home(ctx.home());
+            if let Ok(mut client) = dern_agent::AgentClient::connect(&sock).await
+                && let Ok(status) = client.status().await
+                && status.unlocked
+                && client.switch_profile(&profile.did).await.is_err()
+            {
+                let _ = client.lock().await;
+            }
+            println!(
+                "Switched active account to {} ({}).",
+                sanitize_terminal(&profile.did),
+                sanitize_terminal(&profile.label)
+            );
+            Ok(0)
+        }
+        AccountCommand::Remove { did } => {
+            let (removed_did, next_active) = ring.update(|c| {
+                c.sync_active_profile();
+                let target = resolve_profile_did(c, &did)?;
+                c.remove_profile(&target).ok_or_else(|| {
+                    dern_core::Error::NotFound(format!("account profile {target}"))
+                })?;
+                Ok((target, c.active_did.clone()))
+            })?;
+            let sock = dern_agent::socket_path_for_home(ctx.home());
+            if let Ok(mut client) = dern_agent::AgentClient::connect(&sock).await {
+                let _ = client.lock().await;
+            }
+            println!(
+                "Removed account profile {}.",
+                sanitize_terminal(&removed_did)
+            );
+            if let Some(next) = next_active {
+                println!("Active account is now {}.", sanitize_terminal(&next));
+            } else {
+                println!("No account profiles remain in keyring.");
+            }
+            Ok(0)
+        }
+    }
+}
 
 fn selected_types(arg: &str) -> Result<Vec<&str>> {
     Ok(match arg.trim() {
@@ -102,12 +301,21 @@ pub async fn init(
 ) -> Result<i32> {
     let types = selected_types(core_types_arg)?;
     let ring = ctx.setup_keyring()?;
-    let contents = ring.load()?;
-    if contents.identity.is_some() {
-        bail!("this device is already set up ({})", ring.path().display());
+    let mut contents = ring.load()?;
+    contents.sync_active_profile();
+    let fresh_device = contents.profiles().is_empty() && contents.identity.is_none();
+    if fresh_device {
+        ctx.discard_store()?;
     }
-    ctx.discard_store()?;
     let net = ctx.sign_in(login).await?;
+    let did = net.did().to_owned();
+    if contents.profile(&did).is_some_and(|p| p.identity.is_some()) {
+        bail!(
+            "account {} is already set up on this device ({})",
+            sanitize_terminal(&did),
+            ring.path().display()
+        );
+    }
     DernEngine::ensure_new_account(&net).await?;
 
     let store = ctx.store(&contents).await?;
@@ -131,19 +339,28 @@ pub async fn init(
     let me = engine.identity().clone();
     let session = Ctx::session_config(engine.network(), login).await;
     ring.update(|c| {
-        if c.identity.is_some() {
+        c.sync_active_profile();
+        if c.profile(&me.did).is_some_and(|p| p.identity.is_some()) {
             return Err(dern_core::Error::Protocol(
-                "this device is already set up".into(),
+                "this account is already set up on this device".into(),
             ));
         }
-        let (state, _) = c.state.clone().handle(DeviceEvent::InitAccount {
+        let (state, _) = DeviceState::Fresh.handle(DeviceEvent::InitAccount {
             did: me.did.clone(),
             device: me.device.id(),
         })?;
-        c.db_key = db_key;
-        c.state = state;
-        c.identity = Some(me.clone());
-        c.session = Some(session);
+        if c.profiles().is_empty() && c.identity.is_none() {
+            c.db_key = db_key;
+        }
+        let label = default_profile_label(Some(&session), c.profiles().is_empty());
+        c.add_profile(AccountProfile::new(
+            label,
+            me.did.clone(),
+            Some(me.clone()),
+            state,
+            Some(session),
+        ))?;
+        c.switch_profile(&me.did)?;
         Ok(())
     })?;
 
@@ -172,20 +389,40 @@ pub async fn recover(
     two_skd: bool,
 ) -> Result<i32> {
     let ring = ctx.setup_keyring()?;
-    let contents = ring.load()?;
-    if contents.identity.is_some() {
-        bail!("this device is already set up ({})", ring.path().display());
-    }
-    ctx.discard_store()?;
+    let mut contents = ring.load()?;
+    contents.sync_active_profile();
+    let fresh_device = contents.profiles().is_empty() && contents.identity.is_none();
     let (engine, failed) = if two_skd {
         let master_pw = context::master_password(false, "Master Password: ")?;
         let sk = context::secret_key()?;
         let net = ctx.sign_in(login).await?;
+        let did = net.did().to_owned();
+        if contents.profile(&did).is_some_and(|p| p.identity.is_some()) {
+            bail!(
+                "account {} is already set up on this device ({})",
+                sanitize_terminal(&did),
+                ring.path().display()
+            );
+        }
+        if fresh_device {
+            ctx.discard_store()?;
+        }
         let store = ctx.store(&contents).await?;
         Engine::recover_2skd(net, store, SystemClock, &master_pw, &sk, device_name).await?
     } else {
         let kit = context::recovery_kit()?;
         let net = ctx.sign_in(login).await?;
+        let did = net.did().to_owned();
+        if contents.profile(&did).is_some_and(|p| p.identity.is_some()) {
+            bail!(
+                "account {} is already set up on this device ({})",
+                sanitize_terminal(&did),
+                ring.path().display()
+            );
+        }
+        if fresh_device {
+            ctx.discard_store()?;
+        }
         let store = ctx.store(&contents).await?;
         Engine::recover(net, store, SystemClock, &kit, device_name).await?
     };
@@ -194,19 +431,28 @@ pub async fn recover(
     let me = engine.identity().clone();
     let session = Ctx::session_config(engine.network(), login).await;
     ring.update(|c| {
-        if c.identity.is_some() {
+        c.sync_active_profile();
+        if c.profile(&me.did).is_some_and(|p| p.identity.is_some()) {
             return Err(dern_core::Error::Protocol(
-                "this device is already set up".into(),
+                "this account is already set up on this device".into(),
             ));
         }
-        let (state, _) = c.state.clone().handle(DeviceEvent::InitAccount {
+        let (state, _) = DeviceState::Fresh.handle(DeviceEvent::InitAccount {
             did: me.did.clone(),
             device: me.device.id(),
         })?;
-        c.db_key = db_key;
-        c.state = state;
-        c.identity = Some(me.clone());
-        c.session = Some(session);
+        if c.profiles().is_empty() && c.identity.is_none() {
+            c.db_key = db_key;
+        }
+        let label = default_profile_label(Some(&session), c.profiles().is_empty());
+        c.add_profile(AccountProfile::new(
+            label,
+            me.did.clone(),
+            Some(me.clone()),
+            state,
+            Some(session),
+        ))?;
+        c.switch_profile(&me.did)?;
         Ok(())
     })?;
     println!(
@@ -232,26 +478,39 @@ pub async fn login(ctx: &Ctx, login: &LoginArgs) -> Result<i32> {
         bail!("this device is not set up; use `dern init`, `dern recover` or `dern device join`");
     }
     let ring = ctx.keyring()?;
-    let contents = ring.load()?;
-    let Some(identity) = contents.identity.clone() else {
+    let mut contents = ring.load()?;
+    contents.sync_active_profile();
+    if contents.profiles().is_empty() && contents.identity.is_none() {
         bail!("this device is not set up; use `dern init`, `dern recover` or `dern device join`");
-    };
+    }
     let net = ctx.sign_in(login).await?;
-    if net.session().did() != identity.did {
+    let did = net.session().did().to_owned();
+    if contents
+        .profile(&did)
+        .and_then(|p| p.identity.as_ref())
+        .is_none()
+    {
         bail!(
-            "signed in as {}, but this device belongs to {}",
-            sanitize_terminal(net.session().did()),
-            sanitize_terminal(&identity.did)
+            "signed in as {}, which is not set up on this device",
+            sanitize_terminal(&did),
         );
     }
     let session = Ctx::session_config(&net, login).await;
     ring.update(|c| {
-        c.session = Some(session);
+        c.sync_active_profile();
+        let profile = c
+            .profiles
+            .get_mut(&did)
+            .ok_or_else(|| dern_core::Error::NotFound(format!("account profile {did}")))?;
+        profile.session = Some(session);
+        if c.active_did.as_deref() == Some(did.as_str()) {
+            c.sync_active_profile();
+        }
         Ok(())
     })?;
     println!(
         "Signed in as {} on {}.",
-        sanitize_terminal(&identity.did),
+        sanitize_terminal(&did),
         sanitize_terminal(net.session().pds())
     );
     Ok(0)
@@ -426,5 +685,131 @@ mod tests {
                 .unwrap(),
             Some(root_vk)
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // end-to-end list, current, switch, and remove test
+    async fn account_subcommands_manage_multi_account_profiles() {
+        use dern_core::device::{DeviceEvent, DeviceState};
+        use dern_core::fsm::StateMachine as _;
+        use dern_core::keys::{DeviceKeys, DeviceKind, LocalIdentity};
+        use dern_store::{AccountProfile, OAuthSession, SessionConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx::new(Some(dir.path().to_path_buf()));
+        let passphrase = "test-multi-account-pw";
+        let protector = PassphraseProtector::new(passphrase.to_owned()).unwrap();
+        let ring = dern_store::Keyring::new(ctx.keyring_path(), protector);
+
+        let make_profile = |label: &str, did: &str, handle: &str| {
+            let dev = DeviceKeys::generate();
+            let id = LocalIdentity {
+                did: did.into(),
+                device: dev.clone(),
+                kind: DeviceKind::Full,
+                name: label.into(),
+                account: None,
+            };
+            let state = DeviceState::Fresh
+                .handle(DeviceEvent::InitAccount {
+                    did: did.into(),
+                    device: dev.id(),
+                })
+                .unwrap()
+                .0;
+            let session = SessionConfig {
+                pds: "https://pds.example".into(),
+                identifier: handle.into(),
+                password: String::new(),
+                plc: "https://plc.directory".into(),
+                oauth: Some(OAuthSession {
+                    did: did.into(),
+                    pds: "https://pds.example".into(),
+                    issuer: "https://pds.example".into(),
+                    token_endpoint: "https://pds.example/oauth/token".into(),
+                    revocation_endpoint: None,
+                    client_id: "http://localhost".into(),
+                    dpop_key: "dpop".into(),
+                    refresh_token: format!("rt-{label}"),
+                    access_token: None,
+                    expires_at: None,
+                }),
+            };
+            AccountProfile::new(label, did, Some(id), state, Some(session))
+        };
+
+        let mut contents = ring.load().unwrap();
+        contents
+            .add_profile(make_profile(
+                "Personal",
+                "did:plc:aliceaaaaaaaaaaaaaaaaaaa",
+                "alice.test",
+            ))
+            .unwrap();
+        contents
+            .add_profile(make_profile(
+                "Work",
+                "did:plc:bobbbbbbbbbbbbbbbbbbbbbb",
+                "bob.test",
+            ))
+            .unwrap();
+        ring.save(&contents).unwrap();
+
+        let authed_ctx = Ctx::new(Some(dir.path().to_path_buf()));
+        let _ = authed_ctx
+            .keyring_with_passphrase(zeroize::Zeroizing::new(passphrase.to_owned()))
+            .unwrap();
+        // Verify resolve_profile_did & run_account paths via explicit keyring helper:
+        let test_ctx = Ctx::with_test_passphrase(dir.path().to_path_buf(), passphrase);
+        assert_eq!(
+            super::run_account(&test_ctx, super::AccountCommand::List)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            super::run_account(&test_ctx, super::AccountCommand::Current)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            super::run_account(
+                &test_ctx,
+                super::AccountCommand::Switch {
+                    did: "did:plc:bobbbbbbbbbbbbbbbbbbbbbb".into(),
+                }
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        let after_switch = test_ctx.keyring().unwrap().load().unwrap();
+        assert_eq!(
+            after_switch.active_did.as_deref(),
+            Some("did:plc:bobbbbbbbbbbbbbbbbbbbbbb")
+        );
+        assert_eq!(
+            after_switch.identity.as_ref().unwrap().did,
+            "did:plc:bobbbbbbbbbbbbbbbbbbbbbb"
+        );
+
+        assert_eq!(
+            super::run_account(
+                &test_ctx,
+                super::AccountCommand::Remove {
+                    did: "did:plc:bobbbbbbbbbbbbbbbbbbbbbb".into(),
+                }
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        let after_remove = test_ctx.keyring().unwrap().load().unwrap();
+        assert_eq!(
+            after_remove.active_did.as_deref(),
+            Some("did:plc:aliceaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(after_remove.profiles().len(), 1);
     }
 }

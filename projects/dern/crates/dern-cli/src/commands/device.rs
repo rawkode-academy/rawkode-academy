@@ -19,10 +19,11 @@ use dern_pairing::{
     JoinerHooks, MailboxChannel, PairingChannel as _, PairingTicket, SponsorHooks, drive_joiner,
     drive_sponsor,
 };
-use dern_store::{Keyring, PassphraseProtector, TursoTrustStore};
+use dern_store::{AccountProfile, Keyring, PassphraseProtector, TursoTrustStore};
 use zeroize::Zeroizing;
 
 use crate::LoginArgs;
+use crate::commands::account::default_profile_label;
 use crate::context::{self, Ctx, DernEngine, sanitize_terminal};
 
 /// Kind of device to enroll.
@@ -245,18 +246,31 @@ impl JoinerHooks for JoinerUi<'_> {
             let protector = PassphraseProtector::new(std::mem::take(&mut *passphrase))?;
             let ring = Keyring::new(&path, protector);
             ring.update(|contents| {
-                if contents.identity.is_some() {
+                contents.sync_active_profile();
+                if contents
+                    .profile(&identity.did)
+                    .is_some_and(|p| p.identity.is_some())
+                {
                     return Err(dern_core::Error::Protocol(
-                        "this device is already set up".into(),
+                        "this account is already set up on this device".into(),
                     ));
                 }
-                let (state, _) = contents.state.clone().handle(DeviceEvent::Paired {
-                    did: identity.did.clone(),
-                    device: identity.device.id(),
-                })?;
-                contents.state = state;
-                contents.identity = Some(identity);
-                contents.session = Some(session);
+                let (state, _) = DeviceState::Fresh
+                    .handle(DeviceEvent::BeginPairing)?
+                    .0
+                    .handle(DeviceEvent::Paired {
+                        did: identity.did.clone(),
+                        device: identity.device.id(),
+                    })?;
+                let label = default_profile_label(Some(&session), contents.profiles().is_empty());
+                contents.add_profile(AccountProfile::new(
+                    label,
+                    identity.did.clone(),
+                    Some(identity.clone()),
+                    state,
+                    Some(session),
+                ))?;
+                contents.switch_profile(&identity.did)?;
                 Ok(())
             })
         })
@@ -271,6 +285,7 @@ impl JoinerHooks for JoinerUi<'_> {
     }
 }
 
+#[allow(clippy::too_many_lines)] // multi-step device pairing handshake + keyring update
 async fn join(
     ctx: &Ctx,
     login: &LoginArgs,
@@ -281,18 +296,25 @@ async fn join(
     let ring = ctx.setup_keyring()?;
     let passphrase = ctx.passphrase()?;
     let mut contents = ring.load()?;
-    if contents.identity.is_some() {
-        bail!("this device is already set up");
-    }
+    contents.sync_active_profile();
+    let fresh_device = contents.profiles().is_empty() && contents.identity.is_none();
     // Recover from an earlier killed `device join` that left state in Pairing
     // without an identity.
-    if matches!(contents.state, DeviceState::Pairing) {
+    if fresh_device && matches!(contents.state, DeviceState::Pairing) {
         contents.state = contents.state.handle(DeviceEvent::PairingFailed)?.0;
         ring.save(&contents)?;
     }
-    ctx.discard_store()?;
+    if fresh_device {
+        ctx.discard_store()?;
+    }
     let net = ctx.sign_in(login).await?;
     let did = net.did().to_owned();
+    if contents.profile(&did).is_some_and(|p| p.identity.is_some()) {
+        bail!(
+            "account {} is already set up on this device",
+            sanitize_terminal(&did)
+        );
+    }
     let store = ctx.store(&contents).await?;
     let db_key = contents.db_key.clone();
 
@@ -311,16 +333,19 @@ async fn join(
         );
     }
 
-    ring.update(|c| {
-        if c.identity.is_some() {
-            return Err(dern_core::Error::Protocol(
-                "this device is already set up".into(),
-            ));
-        }
-        c.db_key = db_key;
-        c.state = c.state.clone().handle(DeviceEvent::BeginPairing)?.0;
-        Ok(())
-    })?;
+    if fresh_device {
+        ring.update(|c| {
+            c.sync_active_profile();
+            if c.identity.is_some() || !c.profiles().is_empty() {
+                return Err(dern_core::Error::Protocol(
+                    "this device setup state changed concurrently".into(),
+                ));
+            }
+            c.db_key = db_key;
+            c.state = c.state.clone().handle(DeviceEvent::BeginPairing)?.0;
+            Ok(())
+        })?;
+    }
 
     let machine = Joiner::new(JoinerContext {
         secret: ticket.secret.clone(),
@@ -367,14 +392,19 @@ async fn join(
             Ok(0)
         }
         Err(e) => {
-            let _ = ring.try_update(|c| {
-                if c.identity.is_none() && matches!(c.state, DeviceState::Pairing) {
-                    c.state = c.state.clone().handle(DeviceEvent::PairingFailed)?.0;
-                    Ok(Some(()))
-                } else {
-                    Ok(None)
-                }
-            });
+            if fresh_device {
+                let _ = ring.try_update(|c| {
+                    if c.identity.is_none()
+                        && c.profiles().is_empty()
+                        && matches!(c.state, DeviceState::Pairing)
+                    {
+                        c.state = c.state.clone().handle(DeviceEvent::PairingFailed)?.0;
+                        Ok(Some(()))
+                    } else {
+                        Ok(None)
+                    }
+                });
+            }
             Err(e)
         }
     }

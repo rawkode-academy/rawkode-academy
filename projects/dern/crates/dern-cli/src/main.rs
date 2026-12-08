@@ -115,6 +115,9 @@ enum Command {
     /// Manage synced confirmed contacts stored in your Personal vault.
     #[command(subcommand)]
     Contacts(ContactsCommand),
+    /// Manage multi-account profiles stored in this device's keyring.
+    #[command(subcommand)]
+    Account(commands::account::AccountCommand),
     /// Show this account's trust anchor, for machines and for others to
     /// check before sharing with you.
     Anchor,
@@ -148,6 +151,27 @@ enum Command {
     /// Deliver secrets to machines.
     #[command(subcommand)]
     Machine(commands::machine::MachineCommand),
+    /// Manage the local unlock daemon (`dern-agent`).
+    #[command(subcommand)]
+    Agent(commands::agent::AgentCommand),
+    /// Unlock the keyring in `dern-agent` (starting the daemon if needed) so
+    /// subsequent commands reuse the unlocked session without re-prompting.
+    Unlock {
+        /// Idle auto-lock timeout (for example `15m` or `300s`).
+        #[arg(long)]
+        ttl: Option<String>,
+        /// Optional account DID to activate on unlock.
+        #[arg(long)]
+        did: Option<String>,
+        /// Fail instead of starting `dern-agent` in the background if not running.
+        #[arg(long)]
+        no_start: bool,
+    },
+    /// Lock `dern-agent` immediately and zeroize unlocked secrets in memory.
+    Lock,
+    /// Manage WebAuthn passkeys and FIDO Alliance CXF import/export.
+    #[command(subcommand)]
+    Passkey(commands::passkey::PasskeyCommand),
 }
 
 /// Recovery kit subcommands.
@@ -238,6 +262,7 @@ async fn async_main() -> ExitCode {
         }
         Command::Contacts(ContactsCommand::List) => commands::account::contacts_list(&ctx).await,
         Command::Contacts(ContactsCommand::Sync) => commands::account::contacts_sync(&ctx).await,
+        Command::Account(cmd) => commands::account::run_account(&ctx, cmd).await,
         Command::Anchor => commands::account::anchor(&ctx).await,
         Command::Device(cmd) => commands::device::run(&ctx, cmd).await,
         Command::Vault(cmd) => commands::vault::run(&ctx, cmd).await,
@@ -250,6 +275,12 @@ async fn async_main() -> ExitCode {
             command,
         } => commands::item::exec(ctx, &vault, clean, &command).await,
         Command::Machine(cmd) => commands::machine::run(ctx, cmd).await,
+        Command::Agent(cmd) => commands::agent::run(&ctx, cmd).await,
+        Command::Unlock { ttl, did, no_start } => {
+            commands::agent::unlock(&ctx, ttl.as_deref(), did.as_deref(), no_start).await
+        }
+        Command::Lock => commands::agent::lock(&ctx, false).await,
+        Command::Passkey(cmd) => commands::passkey::run(&ctx, cmd).await,
     };
     match result {
         Ok(code) => u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from),
@@ -320,6 +351,91 @@ mod tests {
                 .unwrap()
                 .command,
             Command::Contacts(ContactsCommand::Sync)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "account", "list"])
+                .unwrap()
+                .command,
+            Command::Account(crate::commands::account::AccountCommand::List)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "account", "current"])
+                .unwrap()
+                .command,
+            Command::Account(crate::commands::account::AccountCommand::Current)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "account", "switch", "did:plc:bob"])
+                .unwrap()
+                .command,
+            Command::Account(crate::commands::account::AccountCommand::Switch { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "account", "remove", "did:plc:bob"])
+                .unwrap()
+                .command,
+            Command::Account(crate::commands::account::AccountCommand::Remove { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "agent", "start", "--foreground"])
+                .unwrap()
+                .command,
+            Command::Agent(crate::commands::agent::AgentCommand::Start {
+                foreground: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "agent", "status"])
+                .unwrap()
+                .command,
+            Command::Agent(crate::commands::agent::AgentCommand::Status)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "agent", "lock"])
+                .unwrap()
+                .command,
+            Command::Agent(crate::commands::agent::AgentCommand::Lock)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "unlock", "--ttl", "15m"])
+                .unwrap()
+                .command,
+            Command::Unlock { .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "lock"]).unwrap().command,
+            Command::Lock
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "passkey", "list", "--rp-id", "github.com"])
+                .unwrap()
+                .command,
+            Command::Passkey(crate::commands::passkey::PasskeyCommand::List { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "passkey", "get", "Personal", "github"])
+                .unwrap()
+                .command,
+            Command::Passkey(crate::commands::passkey::PasskeyCommand::Get { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "passkey", "delete", "Personal", "github"])
+                .unwrap()
+                .command,
+            Command::Passkey(crate::commands::passkey::PasskeyCommand::Delete { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "passkey", "export-cxf", "--out", "p.cxf.json"])
+                .unwrap()
+                .command,
+            Command::Passkey(crate::commands::passkey::PasskeyCommand::ExportCxf { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "passkey", "import-cxf", "Personal", "p.cxf.json"])
+                .unwrap()
+                .command,
+            Command::Passkey(crate::commands::passkey::PasskeyCommand::ImportCxf { .. })
         ));
         assert!(matches!(
             Cli::try_parse_from(["dern", "item", "history", "Personal", "github"])

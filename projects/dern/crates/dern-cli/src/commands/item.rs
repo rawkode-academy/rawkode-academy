@@ -349,25 +349,50 @@ fn parse_fields(raw: &[String]) -> Result<BTreeMap<String, String>> {
 /// Runs an item subcommand.
 #[allow(clippy::too_many_lines)]
 pub async fn run(ctx: &Ctx, cmd: ItemCommand) -> Result<i32> {
-    let (engine, _) = ctx.engine().await?;
     match cmd {
-        ItemCommand::Set {
-            vault,
-            name,
-            kind,
-            fields,
-            notes,
-        } => set_item(&engine, &vault, &name, &kind, fields, notes).await?,
         ItemCommand::Get { vault, name, field } => {
+            if let Some(mut client) = ctx.agent_session().await? {
+                let detail = client.get_item(&vault, &name).await?;
+                print_item_output(
+                    &detail.name,
+                    &detail.kind,
+                    detail.version,
+                    &detail.vault,
+                    &detail.evaluated,
+                    detail.notes.as_deref(),
+                    detail.needs_rotation,
+                    field.as_deref(),
+                )?;
+                return Ok(0);
+            }
+            let (engine, _) = ctx.engine().await?;
             get_item(&engine, &vault, &name, field.as_deref()).await?;
+            return Ok(0);
         }
-        ItemCommand::List { vault } => list_items(&engine, &vault).await?,
         ItemCommand::Search {
             query,
             vault,
             include_archived,
             include_trashed,
         } => {
+            if let Some(mut client) = ctx.agent_session().await? {
+                let hits = client
+                    .search_items(vault, &query, include_archived, include_trashed)
+                    .await?;
+                for hit in hits {
+                    print_search_hit(
+                        &hit.name,
+                        &hit.kind,
+                        &hit.vault,
+                        &hit.tags,
+                        hit.favorite,
+                        hit.archived,
+                        hit.trashed,
+                    );
+                }
+                return Ok(0);
+            }
+            let (engine, _) = ctx.engine().await?;
             let vault_ref = match vault {
                 Some(v) => Some(resolve_vault(&engine, &v).await?),
                 None => None,
@@ -381,34 +406,63 @@ pub async fn run(ctx: &Ctx, cmd: ItemCommand) -> Result<i32> {
                 )
                 .await?;
             for hit in hits {
-                let mut flags = Vec::new();
-                if hit.favorite {
-                    flags.push("fav");
-                }
-                if hit.archived {
-                    flags.push("archived");
-                }
-                if hit.trashed {
-                    flags.push("trashed");
-                }
-                let tag_str = if hit.tags.is_empty() {
-                    String::new()
-                } else {
-                    format!("  [{}]", sanitize_terminal(&hit.tags.join(", ")))
-                };
-                let flag_str = if flags.is_empty() {
-                    String::new()
-                } else {
-                    format!("  ({})", flags.join(","))
-                };
-                println!(
-                    "{:<24} {:<14} {}{tag_str}{flag_str}",
-                    sanitize_terminal(&hit.name),
-                    sanitize_terminal(hit.kind.as_str()),
-                    sanitize_terminal(hit.vault.as_str()),
+                print_search_hit(
+                    &hit.name,
+                    hit.kind.as_str(),
+                    hit.vault.as_str(),
+                    &hit.tags,
+                    hit.favorite,
+                    hit.archived,
+                    hit.trashed,
                 );
             }
+            return Ok(0);
         }
+        ItemCommand::Set {
+            vault,
+            name,
+            kind,
+            mut fields,
+            mut notes,
+        } => {
+            if let Some(mut client) = ctx.agent_session().await?
+                && matches!(
+                    client.get_item(&vault, &name).await,
+                    Err(ref e) if matches!(e.code(), dern_agent::AgentErrorCode::NotFound)
+                )
+            {
+                let parsed_fields = parse_fields(&fields)?;
+                for f in &mut fields {
+                    f.zeroize();
+                }
+                let _ = ItemType::parse(&kind)?;
+                let payload = dern_agent::PutItemPayload {
+                    name: name.clone(),
+                    kind,
+                    fields: parsed_fields,
+                    notes: notes.take(),
+                    tags: Vec::new(),
+                    favorite: false,
+                    archived: false,
+                    urls: Vec::new(),
+                    sections: Vec::new(),
+                };
+                let (_, _, version) = client.put_item(&vault, payload).await?;
+                println!("Saved {} (version {version}).", sanitize_terminal(&name));
+                return Ok(0);
+            }
+            let (engine, _) = ctx.engine().await?;
+            set_item(&engine, &vault, &name, &kind, fields, notes).await?;
+            return Ok(0);
+        }
+        _ => {}
+    }
+    let (engine, _) = ctx.engine().await?;
+    match cmd {
+        ItemCommand::Set { .. } | ItemCommand::Get { .. } | ItemCommand::Search { .. } => {
+            unreachable!("handled above")
+        }
+        ItemCommand::List { vault } => list_items(&engine, &vault).await?,
         ItemCommand::History { vault, name } => {
             let vault = resolve_vault(&engine, &vault).await?;
             let versions = engine.item_history(&vault, &name).await?;
@@ -738,25 +792,57 @@ async fn set_item(
     Ok(())
 }
 
-async fn get_item(
-    engine: &crate::context::DernEngine,
-    vault: &str,
+fn print_search_hit(
     name: &str,
+    kind: &str,
+    vault: &str,
+    tags: &[String],
+    favorite: bool,
+    archived: bool,
+    trashed: bool,
+) {
+    let mut flags = Vec::new();
+    if favorite {
+        flags.push("fav");
+    }
+    if archived {
+        flags.push("archived");
+    }
+    if trashed {
+        flags.push("trashed");
+    }
+    let tag_str = if tags.is_empty() {
+        String::new()
+    } else {
+        format!("  [{}]", sanitize_terminal(&tags.join(", ")))
+    };
+    let flag_str = if flags.is_empty() {
+        String::new()
+    } else {
+        format!("  ({})", flags.join(","))
+    };
+    println!(
+        "{:<24} {:<14} {}{tag_str}{flag_str}",
+        sanitize_terminal(name),
+        sanitize_terminal(kind),
+        sanitize_terminal(vault),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn print_item_output(
+    name: &str,
+    kind: &str,
+    version: u64,
+    vault: &str,
+    value: &serde_json::Value,
+    notes: Option<&str>,
+    needs_rotation: bool,
     field: Option<&str>,
 ) -> Result<()> {
-    let vault = resolve_vault(engine, vault).await?;
-    let item = engine.get_item(&vault, name).await?;
-    if let Some(view) = engine.open_cached(&vault).await? {
-        print_warnings(&view.warnings);
-    }
-    if item.vault != vault
-        && let Some(target_view) = engine.open_cached(&item.vault).await?
-    {
-        print_warnings(&target_view.warnings);
-    }
     let is_tty = std::io::stdout().is_terminal();
     if let Some(field) = field {
-        match item.value.get(field) {
+        match value.get(field) {
             Some(serde_json::Value::String(s)) => {
                 if is_tty {
                     println!("{}", sanitize_terminal_keep_newlines(s));
@@ -780,13 +866,13 @@ async fn get_item(
         }
     } else {
         let out = serde_json::json!({
-            "name": item.plaintext.name,
-            "type": item.plaintext.kind,
-            "version": item.version,
-            "vault": item.vault.as_str(),
-            "fields": item.value,
-            "notes": item.plaintext.notes,
-            "needsRotation": item.plaintext.needs_rotation,
+            "name": name,
+            "type": kind,
+            "version": version,
+            "vault": vault,
+            "fields": value,
+            "notes": notes,
+            "needsRotation": needs_rotation,
         });
         let pretty = serde_json::to_string_pretty(&out)?;
         if is_tty {
@@ -796,6 +882,34 @@ async fn get_item(
         }
     }
     Ok(())
+}
+
+async fn get_item(
+    engine: &crate::context::DernEngine,
+    vault: &str,
+    name: &str,
+    field: Option<&str>,
+) -> Result<()> {
+    let vault = resolve_vault(engine, vault).await?;
+    let item = engine.get_item(&vault, name).await?;
+    if let Some(view) = engine.open_cached(&vault).await? {
+        print_warnings(&view.warnings);
+    }
+    if item.vault != vault
+        && let Some(target_view) = engine.open_cached(&item.vault).await?
+    {
+        print_warnings(&target_view.warnings);
+    }
+    print_item_output(
+        &item.plaintext.name,
+        item.plaintext.kind.as_str(),
+        item.version,
+        item.vault.as_str(),
+        &item.value,
+        item.plaintext.notes.as_deref(),
+        item.plaintext.needs_rotation,
+        field,
+    )
 }
 
 async fn list_items(engine: &crate::context::DernEngine, vault: &str) -> Result<()> {
@@ -866,6 +980,14 @@ async fn share_item(
 /// Runs a command with a vault's environment, dropping and zeroizing all Dern
 /// secrets before executing the child process (`exec` on Unix).
 pub async fn exec(ctx: Ctx, vault: &str, clean: bool, command: &[String]) -> Result<i32> {
+    if let Some(mut client) = ctx.agent_session().await? {
+        let mut env_res = client.env_for_vault(vault).await?;
+        let vars = std::mem::take(&mut env_res.vars);
+        drop(env_res);
+        drop(client);
+        drop(ctx);
+        return spawn_env(vars, clean, command);
+    }
     let (engine, contents) = ctx.engine().await?;
     drop(ctx);
     let vault = resolve_vault(&engine, vault).await?;

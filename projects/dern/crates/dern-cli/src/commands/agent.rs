@@ -1,0 +1,593 @@
+//! `dern agent ...`, `dern unlock`, and `dern lock`: local unlock daemon control.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, bail};
+use clap::Subcommand;
+use dern_agent::{AgentClient, AgentConfig, AgentErrorCode, AgentServer, socket_path_for_home};
+use dern_store::sealed_scheme;
+
+use crate::context::{Ctx, parse_duration, sanitize_terminal};
+
+const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(5);
+const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Local unlock daemon subcommands (`dern agent ...`).
+#[derive(Subcommand)]
+pub enum AgentCommand {
+    /// Start the local unlock daemon (`dern-agent`).
+    Start {
+        /// Run in the foreground instead of spawning a background daemon.
+        #[arg(long)]
+        foreground: bool,
+        /// Idle auto-lock timeout (for example `15m` or `300s`).
+        #[arg(long)]
+        idle_ttl: Option<String>,
+        /// Override the IPC socket or Named Pipe path.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Show the running daemon's lock and session status.
+    Status,
+    /// Immediately lock the running daemon and zeroize unlocked memory.
+    Lock,
+}
+
+fn build_config(ctx: &Ctx, idle_ttl: Option<&str>, socket: Option<PathBuf>) -> Result<AgentConfig> {
+    let mut config = AgentConfig::for_home(ctx.home());
+    if let Some(raw) = idle_ttl {
+        let secs = parse_duration(raw)?;
+        config.idle_ttl = Duration::from_secs(secs);
+    }
+    if let Some(sock) = socket {
+        config.socket_path = sock;
+    }
+    Ok(config)
+}
+
+async fn run_foreground(config: AgentConfig) -> Result<i32> {
+    let server = Arc::new(AgentServer::new(config, None));
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+
+    let sig_server = Arc::clone(&server);
+    let sig_task = tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            } else {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        sig_server.shutdown();
+    });
+
+    let serve_server = Arc::clone(&server);
+    let serve_handle =
+        tokio::spawn(async move { serve_server.serve_with_ready(Some(ready_tx)).await });
+
+    if let Ok(path) = ready_rx.await {
+        eprintln!(
+            "dern-agent listening on {}",
+            sanitize_terminal(&path.display().to_string())
+        );
+    }
+
+    let res = serve_handle.await.context("dern-agent task panicked")?;
+    sig_task.abort();
+    res.map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(0)
+}
+
+async fn start_background(
+    ctx: &Ctx,
+    idle_ttl: Option<&str>,
+    socket: Option<&PathBuf>,
+) -> Result<PathBuf> {
+    let config = build_config(ctx, idle_ttl, socket.cloned())?;
+    let sock = config.socket_path.clone();
+    if let Ok(mut client) = AgentClient::connect(&sock).await
+        && client.status().await.is_ok()
+    {
+        return Ok(sock);
+    }
+
+    let exe = std::env::current_exe().context("locating dern binary")?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--home")
+        .arg(ctx.home())
+        .arg("agent")
+        .arg("start")
+        .arg("--foreground");
+    if let Some(ttl) = idle_ttl {
+        cmd.arg("--idle-ttl").arg(ttl);
+    }
+    if let Some(s) = socket {
+        cmd.arg("--socket").arg(s);
+    }
+    for var in [
+        "DERN_PASSPHRASE",
+        "DERN_NEW_PASSPHRASE",
+        "DERN_RECOVERY_KIT",
+        "DERN_NEW_RECOVERY_KIT",
+        "DERN_SECRET_KEY",
+        "DERN_MASTER_PASSWORD",
+        "DERN_NEW_MASTER_PASSWORD",
+        "DERN_PASSWORD",
+        "DERN_MACHINE_KEY",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd.spawn().context("spawning background dern-agent")?;
+    let deadline = tokio::time::Instant::now() + DAEMON_START_TIMEOUT;
+    loop {
+        if let Ok(mut client) = AgentClient::connect(&sock).await
+            && client.status().await.is_ok()
+        {
+            return Ok(sock);
+        }
+        if let Some(status) = child.try_wait().context("checking spawned dern-agent")? {
+            bail!("dern-agent exited early with status {status}");
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            bail!(
+                "timed out waiting for dern-agent socket at {}",
+                sock.display()
+            );
+        }
+        tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
+    }
+}
+
+/// Runs `dern agent ...`.
+pub async fn run(ctx: &Ctx, cmd: AgentCommand) -> Result<i32> {
+    match cmd {
+        AgentCommand::Start {
+            foreground,
+            idle_ttl,
+            socket,
+        } => {
+            if foreground {
+                let config = build_config(ctx, idle_ttl.as_deref(), socket)?;
+                run_foreground(config).await
+            } else {
+                let sock = socket_path_for_home(ctx.home());
+                let target_sock = socket.as_ref().unwrap_or(&sock).clone();
+                if let Ok(mut client) = AgentClient::connect(&target_sock).await
+                    && client.status().await.is_ok()
+                {
+                    println!(
+                        "dern-agent is already running ({}).",
+                        sanitize_terminal(&target_sock.display().to_string())
+                    );
+                    return Ok(0);
+                }
+                let bound = start_background(ctx, idle_ttl.as_deref(), socket.as_ref()).await?;
+                println!(
+                    "dern-agent started ({}).",
+                    sanitize_terminal(&bound.display().to_string())
+                );
+                Ok(0)
+            }
+        }
+        AgentCommand::Status => status(ctx).await,
+        AgentCommand::Lock => lock(ctx, true).await,
+    }
+}
+
+/// Prints the running daemon's status via IPC.
+pub async fn status(ctx: &Ctx) -> Result<i32> {
+    let sock = socket_path_for_home(ctx.home());
+    let mut client = AgentClient::connect(&sock)
+        .await
+        .with_context(|| format!("connecting to dern-agent at {}", sock.display()))?;
+    print_status(&mut client).await?;
+    Ok(0)
+}
+
+async fn print_status(client: &mut AgentClient) -> Result<()> {
+    let status = client.status().await?;
+    println!(
+        "State:   {}",
+        if status.unlocked {
+            "unlocked"
+        } else {
+            "locked"
+        }
+    );
+    if let Some(did) = &status.active_did {
+        let label = status.active_label.as_deref().unwrap_or("-");
+        println!(
+            "Account: {} ({})",
+            sanitize_terminal(did),
+            sanitize_terminal(label)
+        );
+    }
+    println!("Profiles: {}", status.profile_count);
+    println!("Idle TTL: {}s", status.idle_ttl_secs);
+    if let Some(rem) = status.idle_remaining_secs {
+        println!("Remaining: {rem}s");
+    }
+    if let Some(reason) = status.last_lock_reason {
+        println!("Last lock: {reason:?}");
+    }
+    println!("NMH sessions: {}", status.paired_nmh_sessions);
+    println!("Socket:  {}", sanitize_terminal(&status.socket_path));
+    Ok(())
+}
+
+/// Unlocks the keyring in `dern-agent` (starting the daemon in the background
+/// if it is not yet running unless `--no-start` is passed).
+pub async fn unlock(
+    ctx: &Ctx,
+    ttl: Option<&str>,
+    did: Option<&str>,
+    no_start: bool,
+) -> Result<i32> {
+    if sealed_scheme(&ctx.keyring_path())?.is_none() {
+        bail!("this device is not set up; run `dern init`, `dern recover` or `dern device join`");
+    }
+    let idle_ttl_secs = ttl.map(parse_duration).transpose()?;
+    let sock = socket_path_for_home(ctx.home());
+    let mut client = match AgentClient::connect(&sock).await {
+        Ok(c) => c,
+        Err(err) => {
+            if no_start {
+                return Err(anyhow::Error::new(err).context(format!(
+                    "connecting to dern-agent at {} (run `dern agent start` first)",
+                    sock.display()
+                )));
+            }
+            let started = start_background(ctx, ttl, None).await?;
+            AgentClient::connect(&started).await?
+        }
+    };
+    unlock_with_client(ctx, &mut client, idle_ttl_secs, did).await
+}
+
+async fn unlock_with_client(
+    ctx: &Ctx,
+    client: &mut AgentClient,
+    idle_ttl_secs: Option<u64>,
+    did: Option<&str>,
+) -> Result<i32> {
+    let status = client.status().await?;
+    if status.unlocked
+        && idle_ttl_secs.is_none()
+        && did.is_none_or(|d| status.active_did.as_deref() == Some(d))
+    {
+        println!(
+            "Already unlocked as {}.",
+            sanitize_terminal(status.active_did.as_deref().unwrap_or("-"))
+        );
+        return Ok(0);
+    }
+
+    let scheme = sealed_scheme(&ctx.keyring_path())?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "this device is not set up; run `dern init`, `dern recover` or `dern device join`"
+        )
+    })?;
+    let next_status = if crate::context::is_passphrase_scheme(&scheme) {
+        let pass = ctx.passphrase()?;
+        client
+            .unlock_passphrase(&*pass, did.map(str::to_owned), idle_ttl_secs)
+            .await?
+    } else {
+        match client
+            .unlock_with_protector(did.map(str::to_owned), idle_ttl_secs)
+            .await
+        {
+            Ok(s) => s,
+            Err(e) if matches!(e.code(), AgentErrorCode::Unsupported) => {
+                let pass = ctx.passphrase()?;
+                client
+                    .unlock_passphrase(&*pass, did.map(str::to_owned), idle_ttl_secs)
+                    .await?
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    println!(
+        "Unlocked {} (idle TTL: {}s).",
+        sanitize_terminal(next_status.active_did.as_deref().unwrap_or("-")),
+        next_status.idle_ttl_secs,
+    );
+    Ok(0)
+}
+
+/// Immediately locks `dern-agent` and zeroizes unlocked secrets.
+pub async fn lock(ctx: &Ctx, require_running: bool) -> Result<i32> {
+    let sock = socket_path_for_home(ctx.home());
+    match AgentClient::connect(&sock).await {
+        Ok(mut client) => {
+            client.lock().await?;
+            println!("Locked dern-agent.");
+            Ok(0)
+        }
+        Err(err) if !require_running => {
+            let _ = err;
+            println!("dern-agent is not running (already locked).");
+            Ok(0)
+        }
+        Err(err) => Err(anyhow::Error::new(err)
+            .context(format!("connecting to dern-agent at {}", sock.display()))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use dern_agent::{
+        AgentBackend, AgentBackendFactory, AgentClient, AgentServer, ConcealedClipboard,
+        DefaultApprovalHandler, LockTrigger, ManualClockSource, MockClipboardBackend,
+        NoopLockWatcher, UnlockMethod,
+    };
+    use dern_core::device::{DeviceEvent, DeviceState};
+    use dern_core::fsm::StateMachine as _;
+    use dern_core::keys::{DeviceKeys, DeviceKind, LocalIdentity};
+    use dern_store::{AccountProfile, Keyring, OAuthSession, PassphraseProtector, SessionConfig};
+
+    use super::{build_config, lock, unlock_with_client};
+    use crate::context::Ctx;
+
+    struct DummyFactory {
+        did: String,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentBackendFactory for DummyFactory {
+        async fn unlock(
+            &self,
+            method: &UnlockMethod,
+            _profile_did: Option<&str>,
+        ) -> dern_agent::Result<Box<dyn AgentBackend>> {
+            match method {
+                UnlockMethod::Passphrase { passphrase } if passphrase == "test-agent-pw" => {
+                    Ok(Box::new(DummyBackend {
+                        did: self.did.clone(),
+                    }))
+                }
+                UnlockMethod::SystemProtector => Err(dern_agent::AgentError::Protector(
+                    "system protector should not be attempted for passphrase keyring".into(),
+                )),
+                _ => Err(dern_agent::AgentError::Unauthorized(
+                    "wrong passphrase".into(),
+                )),
+            }
+        }
+    }
+
+    struct DummyBackend {
+        did: String,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentBackend for DummyBackend {
+        fn active_did(&self) -> Option<String> {
+            Some(self.did.clone())
+        }
+
+        fn active_label(&self) -> Option<String> {
+            Some("Personal".into())
+        }
+
+        fn profile_count(&self) -> usize {
+            1
+        }
+
+        async fn list_profiles(
+            &self,
+        ) -> dern_agent::Result<(Vec<dern_agent::ProfileInfo>, Option<String>)> {
+            Ok((Vec::new(), Some(self.did.clone())))
+        }
+
+        async fn switch_profile(&mut self, _did: &str) -> dern_agent::Result<()> {
+            Ok(())
+        }
+
+        async fn list_vaults(&self) -> dern_agent::Result<Vec<dern_agent::VaultSummary>> {
+            Ok(Vec::new())
+        }
+
+        async fn search_items(
+            &self,
+            _vault: Option<&str>,
+            _query: &str,
+            _include_archived: bool,
+            _include_trashed: bool,
+        ) -> dern_agent::Result<Vec<dern_agent::ItemSearchResult>> {
+            Ok(Vec::new())
+        }
+
+        async fn get_item(
+            &self,
+            _vault: &str,
+            _name_or_id: &str,
+        ) -> dern_agent::Result<dern_agent::ItemDetail> {
+            Err(dern_agent::AgentError::NotFound("none".into()))
+        }
+
+        async fn put_item(
+            &self,
+            _vault: &str,
+            _item: dern_agent::PutItemPayload,
+        ) -> dern_agent::Result<(String, String, u64)> {
+            Err(dern_agent::AgentError::NotFound("none".into()))
+        }
+
+        async fn get_totp(
+            &self,
+            _vault: &str,
+            _name_or_id: &str,
+        ) -> dern_agent::Result<dern_agent::TotpResult> {
+            Err(dern_agent::AgentError::NotFound("none".into()))
+        }
+
+        async fn env_for_vault(&self, _vault: &str) -> dern_agent::Result<dern_agent::EnvResult> {
+            Err(dern_agent::AgentError::NotFound("none".into()))
+        }
+
+        async fn create_passkey(
+            &self,
+            _vault: &str,
+            _req: dern_agent::PasskeyCreatePayload,
+        ) -> dern_agent::Result<dern_agent::PasskeyCreatedResult> {
+            Err(dern_agent::AgentError::Unsupported("none".into()))
+        }
+
+        async fn get_passkey_assertion(
+            &self,
+            _vault: Option<&str>,
+            _req: dern_agent::PasskeyAssertionPayload,
+        ) -> dern_agent::Result<dern_agent::PasskeyAssertionResult> {
+            Err(dern_agent::AgentError::NotFound("none".into()))
+        }
+
+        fn zeroize_and_clear(&mut self) {
+            self.did.clear();
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_unlock_status_reuse_and_lock_work_over_ipc() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        let ctx = Ctx::with_test_passphrase(home.clone(), "test-agent-pw");
+
+        // Write a minimal keyring so `unlock` sees the device is set up.
+        let did = "did:plc:aliceagentaaaaaaaaaaaaaa";
+        let dev = DeviceKeys::generate();
+        let state = DeviceState::Fresh
+            .handle(DeviceEvent::InitAccount {
+                did: did.into(),
+                device: dev.id(),
+            })
+            .unwrap()
+            .0;
+        let ring = Keyring::new(
+            ctx.keyring_path(),
+            PassphraseProtector::new("test-agent-pw".to_owned()).unwrap(),
+        );
+        let mut contents = ring.load().unwrap();
+        contents
+            .add_profile(AccountProfile::new(
+                "Personal",
+                did,
+                Some(LocalIdentity {
+                    did: did.into(),
+                    device: dev,
+                    kind: DeviceKind::Full,
+                    name: "cli".into(),
+                    account: None,
+                }),
+                state,
+                Some(SessionConfig {
+                    pds: "https://pds.example".into(),
+                    identifier: "alice.test".into(),
+                    password: String::new(),
+                    plc: "https://plc.directory".into(),
+                    oauth: Some(OAuthSession {
+                        did: did.into(),
+                        pds: "https://pds.example".into(),
+                        issuer: "https://pds.example".into(),
+                        token_endpoint: "https://pds.example/oauth/token".into(),
+                        revocation_endpoint: None,
+                        client_id: "http://localhost".into(),
+                        dpop_key: "dpop".into(),
+                        refresh_token: "rt".into(),
+                        access_token: None,
+                        expires_at: None,
+                    }),
+                }),
+            ))
+            .unwrap();
+        ring.save(&contents).unwrap();
+
+        let cfg = build_config(&ctx, Some("10m"), None).unwrap();
+        assert_eq!(cfg.idle_ttl, Duration::from_secs(600));
+        let sock = cfg.socket_path.clone();
+
+        let server = Arc::new(AgentServer::with_components(
+            cfg,
+            Arc::new(ManualClockSource::new(100)),
+            ConcealedClipboard::new(
+                Arc::new(MockClipboardBackend::default()),
+                Duration::from_secs(30),
+            ),
+            Arc::new(DummyFactory {
+                did: did.to_owned(),
+            }),
+            Arc::new(DefaultApprovalHandler::default()),
+            Arc::new(NoopLockWatcher),
+            LockTrigger::new(),
+        ));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let srv_clone = Arc::clone(&server);
+        let handle = tokio::spawn(async move { srv_clone.serve_with_ready(Some(tx)).await });
+        rx.await.unwrap();
+
+        let mut client = AgentClient::connect(&sock).await.unwrap();
+        assert!(!client.status().await.unwrap().unlocked);
+
+        assert_eq!(
+            unlock_with_client(&ctx, &mut client, Some(600), None)
+                .await
+                .unwrap(),
+            0
+        );
+        let status = client.status().await.unwrap();
+        assert!(status.unlocked);
+        assert_eq!(status.active_did.as_deref(), Some(did));
+
+        // Second `unlock_with_client` reuses existing unlocked session without re-auth.
+        assert_eq!(
+            unlock_with_client(&ctx, &mut client, None, None)
+                .await
+                .unwrap(),
+            0
+        );
+
+        // `agent_session` reuses unlocked session cleanly via IPC.
+        let mut reused = ctx.agent_session().await.unwrap().unwrap();
+        assert!(reused.status().await.unwrap().unlocked);
+        assert_eq!(super::status(&ctx).await.unwrap(), 0);
+
+        // `lock` locks the agent over IPC.
+        assert_eq!(lock(&ctx, true).await.unwrap(), 0);
+        assert!(!client.status().await.unwrap().unlocked);
+
+        // When locked, `agent_session` unlocks once via passphrase so subsequent calls skip Argon2id.
+        let mut unlocked_again = ctx.agent_session().await.unwrap().unwrap();
+        assert!(unlocked_again.status().await.unwrap().unlocked);
+
+        server.shutdown();
+        handle.await.unwrap().unwrap();
+
+        // When not running, `lock(require_running=false)` succeeds idempotently.
+        assert_eq!(lock(&ctx, false).await.unwrap(), 0);
+        assert!(ctx.agent_session().await.unwrap().is_none());
+    }
+}

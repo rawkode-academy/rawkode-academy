@@ -50,12 +50,70 @@ impl Ctx {
         }
     }
 
+    /// Base state directory for this Dern install (`~/.dern` or `--home`).
+    #[must_use]
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
     /// Path to the keyring file in this home directory.
     #[must_use]
     pub fn keyring_path(&self) -> PathBuf {
         self.home.join("keyring.json")
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_passphrase(home: PathBuf, passphrase: &str) -> Self {
+        let cell = OnceLock::new();
+        let _ = cell.set(Zeroizing::new(passphrase.to_owned()));
+        Self {
+            home,
+            passphrase: cell,
+        }
+    }
+
+    /// Connects to a running `dern-agent` for this `home` if available (and
+    /// unlocks it once via OS protector or passphrase if currently locked),
+    /// returning `None` when no agent daemon is running or `DERN_NO_AGENT=1`.
+    pub async fn agent_session(&self) -> Result<Option<dern_agent::AgentClient>> {
+        if std::env::var_os("DERN_NO_AGENT").is_some_and(|v| !v.is_empty()) {
+            return Ok(None);
+        }
+        let sock = dern_agent::socket_path_for_home(&self.home);
+        let Ok(mut client) = dern_agent::AgentClient::connect(&sock).await else {
+            return Ok(None);
+        };
+        let Ok(status) = client.status().await else {
+            return Ok(None);
+        };
+        if status.unlocked {
+            return Ok(Some(client));
+        }
+        let Some(scheme) = sealed_scheme(&self.keyring_path())? else {
+            return Ok(None);
+        };
+        if is_passphrase_scheme(&scheme) {
+            let pass = self.passphrase()?;
+            client.unlock_passphrase(&*pass, None, None).await?;
+            return Ok(Some(client));
+        }
+        match client.unlock_with_protector(None, None).await {
+            Ok(_) => Ok(Some(client)),
+            Err(e) if matches!(e.code(), dern_agent::AgentErrorCode::Unsupported) => {
+                let pass = self.passphrase()?;
+                client.unlock_passphrase(&*pass, None, None).await?;
+                Ok(Some(client))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+pub(crate) fn is_passphrase_scheme(scheme: &str) -> bool {
+    scheme == "argon2id-xchacha20poly1305" || scheme == "passphrase"
+}
+
+impl Ctx {
     /// Reads the existing passphrase from `DERN_PASSPHRASE` or prompts once.
     pub fn passphrase(&self) -> Result<Zeroizing<String>> {
         if let Some(p) = self.passphrase.get() {
@@ -168,17 +226,24 @@ impl Ctx {
                     let protector = PassphraseProtector::new(std::mem::take(&mut *passphrase))?;
                     let ring = Keyring::new(&path, protector);
                     ring.try_update(|contents| {
-                        let Some(stored) = contents.session.as_mut().and_then(|s| s.oauth.as_mut())
-                        else {
-                            // Not saved yet (first sign-in): the caller saves the session.
-                            return Ok(None);
-                        };
-                        if stored.did == grant.did {
+                        contents.sync_active_profile();
+                        if let Some(stored) =
+                            contents.session.as_mut().and_then(|s| s.oauth.as_mut())
+                            && stored.did == grant.did
+                        {
                             *stored = from_grant(&grant);
-                            Ok(Some(()))
-                        } else {
-                            Ok(None)
+                            return Ok(Some(()));
                         }
+                        if let Some(profile) = contents.profiles.get_mut(&grant.did)
+                            && let Some(stored) =
+                                profile.session.as_mut().and_then(|s| s.oauth.as_mut())
+                            && stored.did == grant.did
+                        {
+                            *stored = from_grant(&grant);
+                            return Ok(Some(()));
+                        }
+                        // Not saved yet (first sign-in) or DID mismatch.
+                        Ok(None)
                     })?;
                     Ok(())
                 })
@@ -532,7 +597,12 @@ pub fn print_warnings(warnings: &[String]) {
 
 /// Resolves a vault argument: a full `at:space/...` reference, or the name of
 /// a vault this device can open.
-pub async fn resolve_vault(engine: &DernEngine, arg: &str) -> Result<VaultRef> {
+pub async fn resolve_vault<N, T, C>(engine: &Engine<N, T, C>, arg: &str) -> Result<VaultRef>
+where
+    N: dern_core::ports::Network,
+    T: dern_core::ports::TrustStore,
+    C: dern_core::ports::Clock,
+{
     if arg.starts_with("at:space/") {
         return Ok(VaultRef::parse(arg)?);
     }

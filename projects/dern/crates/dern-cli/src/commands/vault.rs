@@ -237,6 +237,20 @@ pub async fn run_sync(ctx: &Ctx) -> Result<i32> {
 /// Runs a vault subcommand.
 #[allow(clippy::too_many_lines)]
 pub async fn run(ctx: &Ctx, cmd: VaultCommand) -> Result<i32> {
+    if matches!(cmd, VaultCommand::List)
+        && let Some(mut client) = ctx.agent_session().await?
+    {
+        for v in client.list_vaults().await? {
+            println!(
+                "{:<20} epoch {:<3} {} item(s)  {}",
+                sanitize_terminal(&v.name),
+                v.epoch,
+                v.item_count,
+                sanitize_terminal(&v.vault)
+            );
+        }
+        return Ok(0);
+    }
     let (engine, _) = ctx.engine().await?;
     match cmd {
         VaultCommand::Create { name, personal } => {
