@@ -407,11 +407,16 @@ already set up with the CLI. It is a Kotlin and Compose UI over
   fingerprint to compare out of band, as the CLI does; the engine refuses
   unconfirmed accounts.
 - fills logins in other apps and in browsers as an Android autofill
-  service, and offers to save new ones. A web page is offered logins whose
+  service, and offers to save new ones. On Android 11 and later the
+  logins show as suggestions in the keyboard (inline suggestions), with a
+  dropdown under the field where the keyboard has none. It also fills
+  one-time code fields from a login's TOTP secret and offers a generated
+  password on sign-up forms. A web page is offered logins whose
   `url` has its host or a parent of it (ignoring `www.`); an app only those
   whose `url` is `androidapp://<package>`, since any app can claim any
   package name. No secret leaves Dern until the user picks a login, and a
-  locked Dern asks to be unlocked first. Dern locks five minutes after its
+  locked Dern asks to be unlocked first. The one value offered before a
+  pick is a newly generated password. Dern locks five minutes after its
   last screen leaves the foreground. Turn it on from Account.
 
 Items are evaluated against their vault's CUE config, as in the CLI, so
