@@ -14,8 +14,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use crate::bundle::{self, Bundle, MachinePublic, SealBundle, TrustAnchor};
+use zeroize::Zeroizing;
+
+use crate::bundle::{
+    self, Bundle, CrlSigner, IssueCrl, MachinePublic, SealBundle, SignedCrl, TrustAnchor,
+};
 use crate::cert::{self, VerifiedAccount};
+use crate::crypto::VerifyingKey;
 use crate::fsm::StateMachine as _;
 use crate::item::{self, ItemPlaintext, ItemType, SealItem};
 use crate::keys::{AccountKeys, DeviceId, DeviceKeys, DeviceKind, DevicePublic, LocalIdentity};
@@ -23,9 +28,12 @@ use crate::membership::{self, NewEntry, Role};
 use crate::nsid;
 use crate::pairing::Certifier;
 use crate::ports::{Clock, ItemMark, Network, SpacePolicy, TrustStore, VaultSnapshot};
-use crate::records::{AuthorRef, DeviceRecord, ItemRecord, RawRecord, RootRecord, to_value};
-use crate::recovery::RecoveryKit;
-use crate::rotation::{Rotation, RotationEffect, RotationEvent};
+use crate::records::{
+    AuthorRef, DeviceRecord, ItemRecord, RawRecord, RecoveryRecord, RootRecord, RootRotationRecord,
+    to_value,
+};
+use crate::recovery::{self, RecoveryKit, SecretKey};
+use crate::rotation::{Plan, Rotation, RotationEffect, RotationEvent};
 use crate::schema::{self, ConfigModule, Evaluated, Evaluator, ItemData, PassThrough};
 use crate::vault::{self, Recipient, VaultKey, VaultRef};
 use crate::view::{self, VaultView, ViewContext};
@@ -35,6 +43,8 @@ use crate::{Error, Result};
 pub const PERSONAL_SKEY: &str = "personal";
 /// Name of the hidden item holding a vault's config module.
 pub const CONFIG_ITEM: &str = ".dern/config";
+/// Name of the hidden item holding synced verified contacts in the personal vault.
+pub const CONTACTS_ITEM: &str = ".dern/contacts";
 
 /// Dern's use cases for one signed-in device.
 pub struct Engine<N, T, C> {
@@ -90,6 +100,17 @@ pub struct RevokeOutcome {
     /// Vaults that could not be rotated, with the reason. They stay readable
     /// by the revoked device until rotated.
     pub failed: Vec<(VaultRef, String)>,
+}
+
+/// What [`Engine::sweep_auto`] did on one vault.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SweepOutcome {
+    /// Expired members removed.
+    pub removed: Vec<String>,
+    /// Whether rotation was also triggered by revoked member device alerts.
+    pub rotated_for_revocations: bool,
+    /// New epoch if the vault was rotated.
+    pub new_epoch: Option<u64>,
 }
 
 /// Fields for a new or updated item.
@@ -157,6 +178,13 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
     // ─── Accounts ───────────────────────────────────────────────────────────
 
+    fn personal_vault(did: &str) -> Result<VaultRef> {
+        VaultRef::parse(&format!(
+            "at:space/{did}/{}/{PERSONAL_SKEY}",
+            nsid::VAULT_SPACE
+        ))
+    }
+
     /// Creates a brand-new account on this network with a fresh recovery
     /// kit. See [`Engine::init_account_with_kit`].
     pub async fn init_account(
@@ -171,9 +199,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     }
 
     /// Fails with [`Error::AccountExists`] if `net`'s account already
-    /// publishes a root, a device or a revocation. Run it before showing a
-    /// new recovery kit, so that nothing is shown or written for an account
-    /// that is already set up.
+    /// publishes a root, root rotation, device or revocation. Run it before
+    /// showing a new recovery kit or secret key, so that nothing is shown or
+    /// written for an account that is already set up.
     ///
     /// This guards against mistakes, not attackers: a PDS that hides the
     /// records can still make an account look new, but then the old devices
@@ -181,7 +209,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     pub async fn ensure_new_account(net: &N) -> Result<()> {
         let did = net.did();
         let records = net.account_records(did).await?;
-        if records.root.is_some() || !records.devices.is_empty() || !records.revocations.is_empty()
+        if records.root.is_some()
+            || !records.devices.is_empty()
+            || !records.revocations.is_empty()
+            || !records.root_rotations.is_empty()
         {
             return Err(Error::AccountExists {
                 did: did.to_owned(),
@@ -237,32 +268,92 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Ok(engine)
     }
 
-    /// Enrols a new device from a recovery kit: derives the account keys,
-    /// checks them against the published root, certifies this device, and
-    /// opens every vault through the envelopes wrapped to the account key,
-    /// wrapping their current keys to this device. The account keys are
-    /// dropped before returning. Returns the engine and any vaults that could
-    /// not be repaired, with the reason.
-    pub async fn recover(
+    /// Creates a brand-new account using Two-Secret Key Derivation (2SKD):
+    /// generates a fresh [`SecretKey`] (`DERN-A1-...`) and independent
+    /// [`AccountKeys`], seals the keys inside a [`RecoveryRecord`] under
+    /// `MUK(master_password, secret_key)`, publishes the root and device
+    /// certificate, creates the Personal vault, and stores the
+    /// [`RecoveryRecord`] in the Personal vault.
+    ///
+    /// Neither `master_password` nor `secret_key` ever leaves the client or
+    /// reaches the PDS.
+    pub async fn init_account_2skd(
         net: N,
         trust: T,
         clock: C,
-        kit: &RecoveryKit,
+        master_password: &str,
+        device_name: &str,
+    ) -> Result<(Self, SecretKey)> {
+        cert::validate_device_name(device_name)?;
+        Self::ensure_new_account(&net).await?;
+        let secret_key = SecretKey::generate();
+        let account = AccountKeys::generate();
+        let device = DeviceKeys::generate();
+        let did = net.did().to_owned();
+        let now = clock.now();
+        let recovery = recovery::seal_recovery(&did, &account, master_password, &secret_key, now)?;
+        let root = cert::sign_root(&did, &account, now);
+        let cert = cert::certify_device(
+            &did,
+            account.root(),
+            &device.public(),
+            device_name,
+            DeviceKind::Full,
+            now,
+        )?;
+        net.publish_root(&root).await?;
+        net.publish_device(&cert).await?;
+        trust
+            .pin_root(&did, &account.root().verifying_key())
+            .await?;
+        drop(account);
+        let me = LocalIdentity {
+            did: did.clone(),
+            device,
+            kind: DeviceKind::Full,
+            name: device_name.into(),
+            account: None,
+        };
+        let engine = Self::new(net, trust, clock, me);
+        let personal = engine
+            .create_vault("Personal", SpacePolicy::Personal, Some(PERSONAL_SKEY))
+            .await?;
+        engine
+            .put_record(
+                &personal,
+                &Self::record(nsid::RECOVERY, RecoveryRecord::RKEY.into(), &recovery),
+            )
+            .await?;
+        Ok((engine, secret_key))
+    }
+
+    async fn recover_with_account(
+        net: N,
+        trust: T,
+        clock: C,
+        account: AccountKeys,
+        verified: &VerifiedAccount,
+        pinned: Option<&VerifyingKey>,
         device_name: &str,
     ) -> Result<(Self, Vec<(VaultRef, String)>)> {
-        cert::validate_device_name(device_name)?;
-        let account = kit.account_keys();
         let did = net.did().to_owned();
-        let published = net.account_records(&did).await?;
-        let pinned = trust.pinned_root(&did).await?;
-        let remembered = trust.revocations(&did).await?;
-        let verified = VerifiedAccount::verify(&did, &published, pinned.as_ref(), &remembered)?;
         if verified.root != account.root().verifying_key() {
             return Err(Error::Protocol(
-                "this recovery kit does not belong to this account".into(),
+                "recovery credentials do not match this account".into(),
             ));
         }
-        trust.pin_root(&did, &verified.root).await?;
+        match pinned {
+            Some(old_pin) if *old_pin != verified.root => {
+                trust.set_pinned_root(&did, old_pin, &verified.root).await?;
+            }
+            Some(_) => {}
+            None => {
+                trust.pin_root(&did, &verified.root).await?;
+            }
+        }
+        if !verified.revoked.is_empty() {
+            trust.remember_revocations(&did, &verified.revoked).await?;
+        }
         let device = DeviceKeys::generate();
         let cert = cert::certify_device(
             &did,
@@ -291,17 +382,303 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Ok((engine, failed))
     }
 
+    /// Enrols a new device from a recovery kit: derives the account keys,
+    /// checks them against the published root, certifies this device, and
+    /// opens every vault through the envelopes wrapped to the account key,
+    /// wrapping their current keys to this device. The account keys are
+    /// dropped before returning. Returns the engine and any vaults that could
+    /// not be repaired, with the reason.
+    pub async fn recover(
+        net: N,
+        trust: T,
+        clock: C,
+        kit: &RecoveryKit,
+        device_name: &str,
+    ) -> Result<(Self, Vec<(VaultRef, String)>)> {
+        cert::validate_device_name(device_name)?;
+        let account = kit.account_keys();
+        let did = net.did().to_owned();
+        let published = net.account_records(&did).await?;
+        let pinned = trust.pinned_root(&did).await?;
+        let remembered = trust.revocations(&did).await?;
+        let verified = VerifiedAccount::verify(&did, &published, pinned.as_ref(), &remembered)?;
+        if verified.root != account.root().verifying_key() {
+            return Err(Error::Protocol(
+                "this recovery kit does not belong to this account".into(),
+            ));
+        }
+        Self::recover_with_account(
+            net,
+            trust,
+            clock,
+            account,
+            &verified,
+            pinned.as_ref(),
+            device_name,
+        )
+        .await
+    }
+
+    fn find_recovery_record(did: &str, snapshot: &VaultSnapshot) -> Result<RecoveryRecord> {
+        let raw = snapshot
+            .repos
+            .iter()
+            .filter(|r| r.did == did)
+            .flat_map(|r| r.records.iter())
+            .find(|rec| rec.collection == nsid::RECOVERY && rec.rkey == RecoveryRecord::RKEY)
+            .ok_or_else(|| Error::NotFound(format!("2SKD recovery record for {did}")))?;
+        raw.parse()
+    }
+
+    /// Enrols a new device using 2SKD (`master_password` + `secret_key`):
+    /// fetches the account's [`RecoveryRecord`] from its Personal vault,
+    /// verifies it against the account's verified root key, unwraps the
+    /// [`AccountKeys`] locally, certifies this device, and re-wraps all vaults.
+    pub async fn recover_2skd(
+        net: N,
+        trust: T,
+        clock: C,
+        master_password: &str,
+        secret_key: &SecretKey,
+        device_name: &str,
+    ) -> Result<(Self, Vec<(VaultRef, String)>)> {
+        cert::validate_device_name(device_name)?;
+        let did = net.did().to_owned();
+        let published = net.account_records(&did).await?;
+        let pinned = trust.pinned_root(&did).await?;
+        let remembered = trust.revocations(&did).await?;
+        let verified = VerifiedAccount::verify(&did, &published, pinned.as_ref(), &remembered)?;
+        let personal = Self::personal_vault(&did)?;
+        let snapshot = net.snapshot(&personal, None).await?;
+        let recovery_rec = Self::find_recovery_record(&did, &snapshot)?;
+        let account = recovery::open_recovery(
+            &recovery_rec,
+            &did,
+            &verified.root,
+            master_password,
+            secret_key,
+        )?;
+        Self::recover_with_account(
+            net,
+            trust,
+            clock,
+            account,
+            &verified,
+            pinned.as_ref(),
+            device_name,
+        )
+        .await
+    }
+
+    /// Loads this account's verified [`RecoveryRecord`] from its Personal vault.
+    async fn load_recovery_record(&self) -> Result<(VaultRef, VerifiedAccount, RecoveryRecord)> {
+        let verified = self.verified_account(&self.me.did).await?;
+        let personal = Self::personal_vault(&self.me.did)?;
+        // Verify this device still has access to the personal vault.
+        let _ = self.open_vault(&personal).await?;
+        let snapshot = self.net.snapshot(&personal, None).await?;
+        let rec = Self::find_recovery_record(&self.me.did, &snapshot)?;
+        Ok((personal, verified, rec))
+    }
+
+    /// Rotates the 2SKD Master Password without changing the [`SecretKey`],
+    /// account root key, or any vault keys: verifies and opens the existing
+    /// [`RecoveryRecord`], re-seals the underlying [`AccountKeys`] under the
+    /// new Master Password with a fresh salt, and publishes the new record to
+    /// the Personal vault.
+    pub async fn rotate_master_password(
+        &self,
+        old_master_password: &str,
+        new_master_password: &str,
+        secret_key: &SecretKey,
+    ) -> Result<()> {
+        let (personal, verified, old_rec) = self.load_recovery_record().await?;
+        let new_rec = recovery::rewrap_recovery(
+            &old_rec,
+            &self.me.did,
+            &verified.root,
+            old_master_password,
+            new_master_password,
+            secret_key,
+            self.clock.now(),
+        )?;
+        self.put_record(
+            &personal,
+            &Self::record(nsid::RECOVERY, RecoveryRecord::RKEY.into(), &new_rec),
+        )
+        .await
+    }
+
+    /// Rotates this account's root and account keys from `old_account` to
+    /// `new_account`: publishes a signed [`RootRotationRecord`], publishes the
+    /// new [`RootRecord`], re-certifies active root-issued devices and
+    /// revocations under `new_account.root()`, updates the local root pin, and
+    /// re-wraps account-key envelopes for all openable writable vaults.
+    pub async fn rotate_root_key(
+        &self,
+        old_account: &AccountKeys,
+        new_account: &AccountKeys,
+    ) -> Result<RootRotationRecord> {
+        self.check_account_keys(old_account).await?;
+        let old_vk = old_account.root().verifying_key();
+        let new_vk = new_account.root().verifying_key();
+        if old_vk == new_vk {
+            return Err(Error::Protocol(
+                "new root key matches the current root key".into(),
+            ));
+        }
+
+        let records = self.net.account_records(&self.me.did).await?;
+        let pinned = self.trust.pinned_root(&self.me.did).await?;
+        let remembered = self.trust.revocations(&self.me.did).await?;
+        let verified =
+            VerifiedAccount::verify(&self.me.did, &records, pinned.as_ref(), &remembered)?;
+        let now = self.clock.now();
+        let next_seq = verified.rotation_seq.saturating_add(1);
+        let rotation_rec =
+            cert::sign_root_rotation(&self.me.did, old_account.root(), new_account, next_seq, now);
+        let new_root = cert::sign_root(&self.me.did, new_account, now);
+
+        let mut recertified = Vec::new();
+        for dev in verified.devices.values().filter(|d| d.issuer.is_none()) {
+            recertified.push(cert::certify_device(
+                &self.me.did,
+                new_account.root(),
+                &dev.public,
+                &dev.name,
+                dev.kind,
+                now,
+            )?);
+        }
+        let resigned_revocations: Vec<_> = verified
+            .revoked
+            .iter()
+            .map(|id| cert::revoke_device(&self.me.did, new_account.root(), id, now))
+            .collect();
+
+        // Publish the transition record BEFORE the new RootRecord so peers
+        // never observe the new root without the signed transition chain.
+        self.net.publish_root_rotation(&rotation_rec).await?;
+        self.net.publish_root(&new_root).await?;
+        for cert in &recertified {
+            self.net.publish_device(cert).await?;
+        }
+        for rev in &resigned_revocations {
+            self.net.publish_revocation(rev).await?;
+        }
+
+        if let Some(old_pin) = pinned {
+            self.trust
+                .set_pinned_root(&self.me.did, &old_pin, &new_vk)
+                .await?;
+        } else {
+            self.trust.pin_root(&self.me.did, &new_vk).await?;
+        }
+        let _ = self.verified_account(&self.me.did).await?;
+
+        let new_acct_kem = new_account.account().public_key();
+        for vault in self.list_vaults().await? {
+            if let Ok(view) = self.open_vault(&vault).await
+                && view
+                    .log
+                    .members()
+                    .get(&self.me.did)
+                    .copied()
+                    .is_some_and(Role::can_write)
+                && let Ok(key) = view.current_key()
+            {
+                let env = vault::wrap_key(
+                    &vault,
+                    view.epoch(),
+                    key,
+                    &Recipient {
+                        did: &self.me.did,
+                        device: None,
+                        kem: &new_acct_kem,
+                    },
+                    &self.author(),
+                    self.me.device.signer(),
+                )?;
+                let rkey =
+                    crate::records::EnvelopeRecord::rkey_for(view.epoch(), &self.me.did, None);
+                self.put_record(&vault, &Self::record(nsid::ENVELOPE, rkey, &env))
+                    .await?;
+            }
+        }
+        Ok(rotation_rec)
+    }
+
+    /// Rotates a 2SKD account's root and account keys (and optionally its
+    /// [`SecretKey`]): opens the existing [`RecoveryRecord`], generates fresh
+    /// [`AccountKeys`], executes [`Self::rotate_root_key`], and seals a new
+    /// [`RecoveryRecord`] in the Personal vault.
+    pub async fn rotate_root_key_2skd(
+        &self,
+        master_password: &str,
+        secret_key: &SecretKey,
+        rotate_secret_key: bool,
+    ) -> Result<(RootRotationRecord, Option<SecretKey>)> {
+        let (personal, verified, old_rec) = self.load_recovery_record().await?;
+        let old_account = recovery::open_recovery(
+            &old_rec,
+            &self.me.did,
+            &verified.root,
+            master_password,
+            secret_key,
+        )?;
+        let new_account = AccountKeys::generate();
+        let next_sk = rotate_secret_key.then(SecretKey::generate);
+        let active_sk = next_sk.as_ref().unwrap_or(secret_key);
+        let new_rec = recovery::seal_recovery(
+            &self.me.did,
+            &new_account,
+            master_password,
+            active_sk,
+            self.clock.now(),
+        )?;
+        let rotation = self.rotate_root_key(&old_account, &new_account).await?;
+        drop(old_account);
+        drop(new_account);
+        self.put_record(
+            &personal,
+            &Self::record(nsid::RECOVERY, RecoveryRecord::RKEY.into(), &new_rec),
+        )
+        .await?;
+        Ok((rotation, next_sk))
+    }
+
+    /// Renders a self-contained Emergency Kit PDF for printing and offline storage.
+    pub async fn export_emergency_kit_pdf(
+        &self,
+        handle: &str,
+        secret_key: &SecretKey,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let anchor = self.trust_anchor().await?;
+        Ok(recovery::emergency_kit_pdf(
+            &self.me.did,
+            handle,
+            secret_key,
+            &anchor.fingerprint,
+        ))
+    }
+
     /// Fetches and verifies an account against its pinned root, if any.
-    /// Never pins: an account becomes trusted only through
-    /// [`Self::confirm_account`] or [`Self::join_vault`], after the user has
-    /// checked its fingerprint. Revocations seen once for a confirmed account
-    /// stay in force even if the PDS later hides them.
+    /// Never pins an unpinned account: an account becomes trusted only through
+    /// [`Self::confirm_account`] or [`Self::join_vault`]. Verified
+    /// [`RootRotationRecord`] chains update the already-pinned root atomically
+    /// via [`TrustStore::set_pinned_root`]. Revocations seen once for a
+    /// confirmed account stay in force even if the PDS later hides them.
     pub async fn verified_account(&self, did: &str) -> Result<VerifiedAccount> {
         let records = self.net.account_records(did).await?;
         let pinned = self.trust.pinned_root(did).await?;
         let remembered = self.trust.revocations(did).await?;
         let account = VerifiedAccount::verify(did, &records, pinned.as_ref(), &remembered)?;
-        if pinned.is_some() && account.revoked != remembered {
+        if let Some(old_pin) = pinned.as_ref().filter(|_| account.rotated_from_pinned) {
+            self.trust
+                .set_pinned_root(did, old_pin, &account.root)
+                .await?;
+        }
+        if (pinned.is_some() || account.rotated_from_pinned) && account.revoked != remembered {
             self.trust
                 .remember_revocations(did, &account.revoked)
                 .await?;
@@ -334,8 +711,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Ok(TrustAnchor::for_root(did, account.root.as_slice()))
     }
 
-    /// Pins an account once the user has confirmed its fingerprint. Fails,
-    /// and pins nothing, if the published root does not match `anchor`.
+    /// Pins an account once the user has confirmed its fingerprint, and syncs
+    /// the confirmed contact into the account's encrypted `dern.contacts` record
+    /// in the Personal vault. Fails, and pins nothing, if the published root
+    /// does not match `anchor`.
     pub async fn confirm_account(&self, anchor: &TrustAnchor) -> Result<VerifiedAccount> {
         let account = self.verified_account(&anchor.did).await?;
         if TrustAnchor::for_root(&anchor.did, account.root.as_slice()) != *anchor {
@@ -350,7 +729,147 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 .remember_revocations(&anchor.did, &account.revoked)
                 .await?;
         }
+        if self.me.kind == DeviceKind::Full && anchor.did != self.me.did {
+            self.record_contact(&anchor.did, &anchor.fingerprint)
+                .await?;
+        }
         Ok(account)
+    }
+
+    async fn record_contact(&self, did: &str, fingerprint: &str) -> Result<()> {
+        let personal = Self::personal_vault(&self.me.did)?;
+        let view = match self.open_vault(&personal).await {
+            Ok(v) => v,
+            Err(Error::NotFound(_) | Error::NotAuthorized(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let mut fields = view
+            .contacts_item()
+            .map(|c| c.plaintext.fields.clone())
+            .unwrap_or_default();
+        if fields.get(did).map(String::as_str) == Some(fingerprint) {
+            return Ok(());
+        }
+        fields.insert(did.to_owned(), fingerprint.to_owned());
+        let item_id = view
+            .contacts_item()
+            .map_or(item::CONTACTS_ITEM_ID, |c| c.record.item_id.as_str());
+        let plaintext = ItemPlaintext {
+            name: CONTACTS_ITEM.into(),
+            kind: ItemType::internal(ItemType::CONTACTS),
+            fields,
+            notes: None,
+            deleted: false,
+            needs_rotation: false,
+        };
+        self.write_version(&view, item_id, &plaintext)
+            .await
+            .map(|_| ())
+    }
+
+    async fn import_contacts_from_view(&self, view: &mut VaultView) -> Result<usize> {
+        let Some(contacts) = view.contacts_item().cloned() else {
+            return Ok(0);
+        };
+        let mut imported = 0usize;
+        for (contact_did, fp) in &contacts.plaintext.fields {
+            if contact_did == &self.me.did {
+                continue;
+            }
+            let Ok(parsed) = TrustAnchor::parse(&format!("{contact_did}#{fp}")) else {
+                view.warnings
+                    .push(format!("ignoring malformed synced contact {contact_did}"));
+                continue;
+            };
+            if self.trust.pinned_root(contact_did).await?.is_some() {
+                continue;
+            }
+            let records = match self.net.account_records(contact_did).await {
+                Ok(r) => r,
+                Err(e) => {
+                    view.warnings
+                        .push(format!("synced contact {contact_did}: {e}"));
+                    continue;
+                }
+            };
+            let remembered = self.trust.revocations(contact_did).await?;
+            let verified = if records.root.as_ref().is_some_and(|r| {
+                TrustAnchor::for_root(contact_did, r.root_key.as_slice()) == parsed
+            }) {
+                VerifiedAccount::verify(contact_did, &records, None, &remembered)
+            } else if let Some(rot_old) = records.root_rotations.iter().find_map(|r| {
+                (TrustAnchor::for_root(contact_did, r.old_root_key.as_slice()) == parsed)
+                    .then(|| crate::crypto::VerifyingKey::from_bytes(&r.old_root_key).ok())
+                    .flatten()
+            }) {
+                VerifiedAccount::verify(contact_did, &records, Some(&rot_old), &remembered)
+            } else {
+                view.warnings.push(format!(
+                    "synced contact {contact_did} does not match its published root; not pinned"
+                ));
+                continue;
+            };
+            match verified {
+                Ok(account) => {
+                    self.trust.pin_root(contact_did, &account.root).await?;
+                    if !account.revoked.is_empty() {
+                        self.trust
+                            .remember_revocations(contact_did, &account.revoked)
+                            .await?;
+                    }
+                    self.trust.cache_account(contact_did, &records).await?;
+                    imported += 1;
+                }
+                Err(e) => {
+                    view.warnings.push(format!(
+                        "synced contact {contact_did} failed verification ({e}); not pinned"
+                    ));
+                }
+            }
+        }
+        Ok(imported)
+    }
+
+    /// Syncs the account's Personal vault and imports any verified confirmed
+    /// contacts from the encrypted `dern.contacts` record into this device's
+    /// trust store. Returns the number of newly synced contacts.
+    pub async fn sync_contacts(&self) -> Result<usize> {
+        let personal = Self::personal_vault(&self.me.did)?;
+        let mut already_confirmed = BTreeSet::new();
+        if let Some(prev) = self.open_cached(&personal).await?
+            && let Some(c) = prev.contacts_item()
+        {
+            for did in c.plaintext.fields.keys() {
+                if did != &self.me.did && self.is_confirmed(did).await? {
+                    already_confirmed.insert(did.clone());
+                }
+            }
+        }
+        let view = self.open_vault(&personal).await?;
+        let Some(contacts) = view.contacts_item() else {
+            return Ok(0);
+        };
+        let mut count = 0usize;
+        for did in contacts.plaintext.fields.keys() {
+            if did != &self.me.did
+                && !already_confirmed.contains(did)
+                && self.is_confirmed(did).await?
+            {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Returns the encrypted synced contacts map (`did -> root fingerprint`)
+    /// from this account's Personal vault.
+    pub async fn synced_contacts(&self) -> Result<BTreeMap<String, String>> {
+        let personal = Self::personal_vault(&self.me.did)?;
+        let view = self.open_vault(&personal).await?;
+        Ok(view
+            .contacts_item()
+            .map(|c| c.plaintext.fields.clone())
+            .unwrap_or_default())
     }
 
     /// Verifies an account that keys will be wrapped to: it must be this
@@ -424,15 +943,21 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
     /// The trust anchor machines should be configured with for this account,
     /// derived from the locally pinned root key and cross-checked against the
-    /// account's verified records.
+    /// account's verified records (including verified root rotation chains).
     pub async fn trust_anchor(&self) -> Result<TrustAnchor> {
+        if self.trust.pinned_root(&self.me.did).await?.is_none() {
+            return Err(Error::NotAuthorized(format!(
+                "root key for {} is not pinned in this device's trust store",
+                self.me.did
+            )));
+        }
+        let verified = self.verified_account(&self.me.did).await?;
         let pinned = self.trust.pinned_root(&self.me.did).await?.ok_or_else(|| {
             Error::NotAuthorized(format!(
                 "root key for {} is not pinned in this device's trust store",
                 self.me.did
             ))
         })?;
-        let verified = self.verified_account(&self.me.did).await?;
         if verified.root != pinned {
             return Err(Error::RootKeyChanged {
                 did: self.me.did.clone(),
@@ -638,10 +1163,40 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         self.trust
             .set_meta_high_water(vault, (head.seq, head.digest()))
             .await?;
+        let mut rotation_pending = false;
+        if let Some(rot) = self.trust.pending_rotation(vault).await? {
+            if rot.target_epoch() <= view.epoch() {
+                let members = view.log.members();
+                if rot
+                    .plan_ref()
+                    .is_none_or(|p| p.removed.iter().all(|d| !members.contains_key(d)))
+                {
+                    self.trust.clear_rotation(vault).await?;
+                } else {
+                    rotation_pending = true;
+                    view.warnings.push(format!(
+                        "interrupted key rotation to epoch {} is pending; run `dern vault rotate` to resume",
+                        rot.target_epoch()
+                    ));
+                }
+            } else {
+                rotation_pending = true;
+                view.warnings.push(format!(
+                    "interrupted key rotation to epoch {} is pending; run `dern vault rotate` to resume",
+                    rot.target_epoch()
+                ));
+            }
+        }
         // Cached only once it verified and the marks it set are saved, so
-        // the cache never holds a snapshot older than the marks.
+        // the cache never holds a snapshot older than the marks. Also avoid
+        // overwriting the pre-removal snapshot while a rotation is pending.
         if fresh {
-            self.trust.cache_snapshot(&snapshot).await?;
+            if !rotation_pending {
+                self.trust.cache_snapshot(&snapshot).await?;
+            }
+            if Self::personal_vault(&self.me.did).is_ok_and(|p| p == *vault) {
+                let _ = self.import_contacts_from_view(&mut view).await?;
+            }
         }
         self.repair_envelopes(&mut view, accounts).await;
         self.keep_view(generation, &view);
@@ -723,6 +1278,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 accounts,
                 item_high_water: &item_hw,
                 meta_high_water: meta_hw,
+                now: self.clock.now(),
             },
         )?;
         Ok((view, item_hw))
@@ -779,9 +1335,12 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             }
             if let Some(pinned) = self.trust.pinned_root(authority).await? {
                 if TrustAnchor::for_root(authority, pinned.as_slice()) != *anchor {
-                    return Err(Error::RootKeyChanged {
-                        did: authority.into(),
-                    });
+                    let verified = self.verified_account(authority).await?;
+                    if TrustAnchor::for_root(authority, verified.root.as_slice()) != *anchor {
+                        return Err(Error::RootKeyChanged {
+                            did: authority.into(),
+                        });
+                    }
                 }
             } else {
                 self.confirm_account(anchor).await?;
@@ -924,7 +1483,15 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         }
         let mut count = 0;
         for vault in self.list_vaults().await? {
-            let view = self.open_vault(&vault).await?;
+            let view = match self.open_vault(&vault).await {
+                Ok(v) => v,
+                Err(Error::NotAuthorized(_) | Error::NotFound(_))
+                    if vault.authority() != self.me.did =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             if !view.has_envelope(view.epoch(), &self.me.did, Some(&device.id.0)) {
                 self.put_envelope(
                     &vault,
@@ -968,10 +1535,19 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         item_id: &str,
         plaintext: &ItemPlaintext,
     ) -> Result<ItemRecord> {
+        let now = self.clock.now();
         let my_role = view.log.members().get(&self.me.did).copied();
         if !my_role.is_some_and(Role::can_write) {
             return Err(Error::NotAuthorized(format!(
                 "{} may not write to this vault",
+                self.me.did
+            )));
+        }
+        if let Some(exp) = view.log.expiries().get(&self.me.did)
+            && *exp <= now
+        {
+            return Err(Error::NotAuthorized(format!(
+                "{}'s grant expired at {exp}",
                 self.me.did
             )));
         }
@@ -987,6 +1563,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 key: view.current_key()?,
                 version,
                 prev,
+                created_at: Some(now),
                 author: &self.author(),
             },
             self.me.device.signer(),
@@ -1437,6 +2014,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     /// Removes every member whose grant has expired and rotates the key, if
     /// anyone was removed. Returns the removed accounts.
     pub async fn sweep(&self, vault: &VaultRef) -> Result<Vec<String>> {
+        let _ = self.resume_rotation(vault).await?;
         let view = self.open_vault(vault).await?;
         let expired = view.log.expired(self.clock.now());
         if expired.is_empty() {
@@ -1447,9 +2025,39 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Ok(expired)
     }
 
+    /// Removes expired grants AND rotates the vault key if any member has a
+    /// revoked device holding access to the current epoch.
+    pub async fn sweep_auto(&self, vault: &VaultRef) -> Result<SweepOutcome> {
+        let _ = self.resume_rotation(vault).await?;
+        let view = self.open_vault(vault).await?;
+        let expired = view.log.expired(self.clock.now());
+        let has_revocations = !view.revocation_alerts.is_empty();
+        if expired.is_empty() && !has_revocations {
+            return Ok(SweepOutcome::default());
+        }
+        self.require_authority_owner(&view)?;
+        let epoch = self
+            .run_rotation(&view, expired.clone(), has_revocations)
+            .await?;
+        Ok(SweepOutcome {
+            removed: expired,
+            rotated_for_revocations: has_revocations,
+            new_epoch: Some(epoch),
+        })
+    }
+
     /// Removes an account from a vault and rotates its key. Returns the new
     /// epoch.
     pub async fn unshare(&self, vault: &VaultRef, did: &str) -> Result<u64> {
+        if let Some(saved) = self.trust.pending_rotation(vault).await? {
+            let epoch = self.drive_rotation(vault, saved.clone(), None).await?;
+            if saved
+                .plan_ref()
+                .is_some_and(|p| p.removed.iter().any(|d| d == did))
+            {
+                return Ok(epoch);
+            }
+        }
         let view = self.open_vault(vault).await?;
         self.require_authority_owner(&view)?;
         if did == self.me.did {
@@ -1461,11 +2069,29 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         self.run_rotation(&view, vec![did.to_owned()], false).await
     }
 
-    /// Rotates a vault's key without changing membership.
+    /// Rotates a vault's key without changing membership (or resumes an
+    /// interrupted rotation if one is pending).
     pub async fn rotate(&self, vault: &VaultRef) -> Result<u64> {
+        if let Some(epoch) = self.resume_rotation(vault).await? {
+            return Ok(epoch);
+        }
         let view = self.open_vault(vault).await?;
         self.require_authority_owner(&view)?;
         self.run_rotation(&view, vec![], false).await
+    }
+
+    /// Resumes an interrupted key rotation on `vault` if one is persisted in
+    /// the trust store.
+    pub async fn resume_rotation(&self, vault: &VaultRef) -> Result<Option<u64>> {
+        let Some(saved) = self.trust.pending_rotation(vault).await? else {
+            return Ok(None);
+        };
+        let cached_latest = self.cached_latest_items(vault).await;
+        let view = self.open_vault(vault).await?;
+        self.require_authority_owner(&view)?;
+        let merged = merge_latest_items(cached_latest.as_ref(), &view.latest);
+        let epoch = self.drive_rotation(vault, saved, Some(&merged)).await?;
+        Ok(Some(epoch))
     }
 
     async fn run_rotation(
@@ -1484,8 +2110,64 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         .await
     }
 
-    /// Rotates to a new epoch whose members are `members` minus `removed`.
+    /// Rotates to a new epoch whose members are `members` minus `removed`,
+    /// resuming any previously interrupted rotation first.
     async fn run_rotation_to(
+        &self,
+        view: &VaultView,
+        members: BTreeMap<String, Role>,
+        expiries: BTreeMap<String, u64>,
+        removed: Vec<String>,
+        compromised: bool,
+    ) -> Result<u64> {
+        if let Some(saved) = self.trust.pending_rotation(&view.vault).await? {
+            let cached_latest = self.cached_latest_items(&view.vault).await;
+            let base = merge_latest_items(cached_latest.as_ref(), &view.latest);
+            let done_epoch = self.drive_rotation(&view.vault, saved, Some(&base)).await?;
+            let refreshed = self.open_vault(&view.vault).await?;
+            let cur_members = refreshed.log.members();
+            let already_removed = removed.iter().all(|d| !cur_members.contains_key(d));
+            if removed.is_empty()
+                && !compromised
+                && members == cur_members
+                && expiries == refreshed.log.expiries()
+            {
+                return Ok(done_epoch);
+            }
+            if !removed.is_empty() && already_removed {
+                return Ok(done_epoch);
+            }
+            let updated_members: BTreeMap<String, Role> = cur_members
+                .into_iter()
+                .map(|(d, r)| (d.clone(), members.get(&d).copied().unwrap_or(r)))
+                .collect();
+            let updated_expiries: BTreeMap<String, u64> = refreshed
+                .log
+                .expiries()
+                .into_iter()
+                .filter_map(|(d, e)| {
+                    if members.contains_key(&d) {
+                        expiries.get(&d).copied().or(Some(e)).map(|v| (d, v))
+                    } else {
+                        Some((d, e))
+                    }
+                })
+                .collect();
+            return self
+                .start_fresh_rotation(
+                    &refreshed,
+                    updated_members,
+                    updated_expiries,
+                    removed,
+                    compromised,
+                )
+                .await;
+        }
+        self.start_fresh_rotation(view, members, expiries, removed, compromised)
+            .await
+    }
+
+    async fn start_fresh_rotation(
         &self,
         view: &VaultView,
         members: BTreeMap<String, Role>,
@@ -1498,7 +2180,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         for did in members.keys().filter(|d| !removed.contains(d)) {
             self.confirmed_account(did).await?;
         }
-        let mut machine = Rotation::plan(
+        let machine = Rotation::plan(
             view.vault.clone(),
             view.epoch(),
             members,
@@ -1506,21 +2188,143 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             removed,
             compromised,
         );
-        let mut event = RotationEvent::Start;
+        self.drive_rotation(&view.vault, machine, Some(&view.latest))
+            .await
+    }
+
+    async fn cached_latest_items(
+        &self,
+        vault: &VaultRef,
+    ) -> Option<BTreeMap<String, view::ViewItem>> {
+        let snapshot = self.trust.cached_snapshot(vault).await.ok().flatten()?;
+        let mut accounts = BTreeMap::new();
+        for did in view::involved_dids(&snapshot) {
+            if let Ok(Some(a)) = self.cached_account(&did).await {
+                accounts.insert(did, a);
+            }
+        }
+        let (view, _) = self.build_view(&snapshot, &accounts).await.ok()?;
+        Some(view.latest)
+    }
+
+    async fn drive_rotation(
+        &self,
+        vault: &VaultRef,
+        mut machine: Rotation,
+        initial_latest: Option<&BTreeMap<String, view::ViewItem>>,
+    ) -> Result<u64> {
+        // Carry pre-removal items (including items authored by a just-removed
+        // member whose repo is no longer served once RevokeSpaceAccess runs)
+        // across Reencrypt and pre-Activate catch-up.
+        let mut preserved_latest: BTreeMap<String, view::ViewItem> = match initial_latest {
+            Some(items) => items.clone(),
+            None => self.cached_latest_items(vault).await.unwrap_or_default(),
+        };
+        let mut sealed_sources: BTreeMap<String, (u64, [u8; 32])> = BTreeMap::new();
+        let mut event = if let Some(effect) = machine.resume_effect() {
+            if let Some(plan) = machine.plan_ref()
+                && self.is_rotation_already_active(vault, plan).await?
+            {
+                self.trust.clear_rotation(vault).await?;
+                return Ok(plan.new_epoch);
+            }
+            if let Some(plan) = machine.plan_ref() {
+                for did in plan.members.keys() {
+                    self.confirmed_account(did).await?;
+                }
+            }
+            self.execute_rotation_step(
+                &machine,
+                effect,
+                &mut preserved_latest,
+                &mut sealed_sources,
+            )
+            .await?;
+            RotationEvent::Applied
+        } else if let Rotation::Done { epoch } = machine {
+            self.trust.clear_rotation(vault).await?;
+            return Ok(epoch);
+        } else {
+            RotationEvent::Start
+        };
+
         loop {
             let (next, effects) = machine.handle(event)?;
             machine = next;
-            for effect in effects {
-                self.apply_rotation(view, effect).await?;
-            }
             if let Rotation::Done { epoch } = machine {
+                self.trust.clear_rotation(vault).await?;
                 return Ok(epoch);
+            }
+            // Persist state BEFORE executing the step's side effects so a crash
+            // resumes with the exact same new_epoch, VaultKey, and plan.
+            self.trust.save_rotation(vault, &machine).await?;
+            for effect in effects {
+                self.execute_rotation_step(
+                    &machine,
+                    effect,
+                    &mut preserved_latest,
+                    &mut sealed_sources,
+                )
+                .await?;
             }
             event = RotationEvent::Applied;
         }
     }
 
-    async fn apply_rotation(&self, view: &VaultView, effect: RotationEffect) -> Result<()> {
+    async fn is_rotation_already_active(&self, vault: &VaultRef, plan: &Plan) -> Result<bool> {
+        let view = self.open_vault(vault).await?;
+        Ok(view.epoch() >= plan.new_epoch)
+    }
+
+    async fn reencrypt_delta_items(
+        &self,
+        vault: &VaultRef,
+        items: &BTreeMap<String, view::ViewItem>,
+        epoch: u64,
+        key: &VaultKey,
+        flag_items: bool,
+        sealed_sources: &mut BTreeMap<String, (u64, [u8; 32])>,
+    ) -> Result<usize> {
+        let now = self.clock.now();
+        let mut count = 0usize;
+        for (id, cur) in items {
+            let source = (cur.record.version, cur.record.digest());
+            if sealed_sources.get(id) == Some(&source) {
+                continue;
+            }
+            let mut plaintext = cur.plaintext.clone();
+            plaintext.needs_rotation |=
+                flag_items && !plaintext.deleted && !plaintext.kind.is_internal();
+            let rec = item::seal(
+                &SealItem {
+                    vault,
+                    item_id: &cur.record.item_id,
+                    epoch,
+                    key,
+                    version: next_version(cur.record.version)?,
+                    prev: Some(cur.record.digest()),
+                    created_at: Some(now),
+                    author: &self.author(),
+                },
+                self.me.device.signer(),
+                &plaintext,
+            )?;
+            let rkey = ItemRecord::rkey_for(&rec.item_id, rec.version);
+            self.put_record(vault, &Self::record(nsid::ITEM, rkey, &rec))
+                .await?;
+            sealed_sources.insert(id.clone(), source);
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    async fn execute_rotation_step(
+        &self,
+        machine: &Rotation,
+        effect: RotationEffect,
+        preserved_latest: &mut BTreeMap<String, view::ViewItem>,
+        sealed_sources: &mut BTreeMap<String, (u64, [u8; 32])>,
+    ) -> Result<()> {
         match effect {
             RotationEffect::RevokeSpaceAccess { vault, dids } => {
                 if !dids.is_empty() {
@@ -1540,37 +2344,59 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 key,
                 flag_items,
             } => {
-                for cur in view.latest.values() {
-                    let mut plaintext = cur.plaintext.clone();
-                    plaintext.needs_rotation |=
-                        flag_items && !plaintext.deleted && !plaintext.kind.is_internal();
-                    let rec = item::seal(
-                        &SealItem {
-                            vault: &vault,
-                            item_id: &cur.record.item_id,
-                            epoch,
-                            key: &key,
-                            version: next_version(cur.record.version)?,
-                            prev: Some(cur.record.digest()),
-                            author: &self.author(),
-                        },
-                        self.me.device.signer(),
-                        &plaintext,
-                    )?;
-                    let rkey = ItemRecord::rkey_for(&rec.item_id, rec.version);
-                    self.put_record(&vault, &Self::record(nsid::ITEM, rkey, &rec))
-                        .await?;
+                let view = self.open_vault(&vault).await?;
+                if view.epoch() >= epoch {
+                    return Ok(());
                 }
+                *preserved_latest = merge_latest_items(Some(preserved_latest), &view.latest);
+                self.reencrypt_delta_items(
+                    &vault,
+                    preserved_latest,
+                    epoch,
+                    &key,
+                    flag_items,
+                    sealed_sources,
+                )
+                .await?;
                 Ok(())
             }
             RotationEffect::Activate {
+                vault,
                 epoch,
                 key,
                 members,
                 expiries,
-                ..
             } => {
-                self.append_entry(view, epoch, &key, members, expiries)
+                let flag_items = machine.plan_ref().is_some_and(|p| p.flag_items);
+                // Re-sync right before Activate so any concurrent writer updates
+                // written under the old epoch during Reencrypt are picked up and
+                // re-encrypted into `epoch` (zero lost writes).
+                let mut fresh_view = self.open_vault(&vault).await?;
+                if fresh_view.epoch() >= epoch {
+                    return Ok(());
+                }
+                for _ in 0..2 {
+                    *preserved_latest =
+                        merge_latest_items(Some(preserved_latest), &fresh_view.latest);
+                    let delta = self
+                        .reencrypt_delta_items(
+                            &vault,
+                            preserved_latest,
+                            epoch,
+                            &key,
+                            flag_items,
+                            sealed_sources,
+                        )
+                        .await?;
+                    if delta == 0 {
+                        break;
+                    }
+                    fresh_view = self.open_vault(&vault).await?;
+                    if fresh_view.epoch() >= epoch {
+                        return Ok(());
+                    }
+                }
+                self.append_entry(&fresh_view, epoch, &key, members, expiries)
                     .await
             }
         }
@@ -1600,6 +2426,29 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             issuer_device: cert,
             issuer_chain: above,
             recipient: machine,
+            now: self.clock.now(),
+            ttl,
+        })
+    }
+
+    /// Issues a short-lived [`SignedCrl`] snapshot listing this account's
+    /// verified revoked devices (published and locally remembered), signed by
+    /// this device.
+    pub async fn issue_crl(&self, ttl: u64) -> Result<SignedCrl> {
+        let verified = self.verified_account(&self.me.did).await?;
+        let (root, chain) = self.my_chain().await?;
+        let (cert, above) = chain
+            .split_first()
+            .ok_or_else(|| Error::NotFound("own device certificate".into()))?;
+        bundle::issue_crl(&IssueCrl {
+            issuer_did: &self.me.did,
+            issuer_root: &root,
+            revoked: &verified.revoked,
+            signer: CrlSigner::Device {
+                keys: &self.me,
+                cert,
+                chain: above,
+            },
             now: self.clock.now(),
             ttl,
         })
@@ -1639,6 +2488,23 @@ fn trusted_link(view: &VaultView, item: &view::ViewItem) -> Result<Option<(Vault
         )));
     }
     Ok(Some((target, name)))
+}
+
+fn merge_latest_items(
+    base: Option<&BTreeMap<String, view::ViewItem>>,
+    newer: &BTreeMap<String, view::ViewItem>,
+) -> BTreeMap<String, view::ViewItem> {
+    let mut out = base.cloned().unwrap_or_default();
+    for (id, cand) in newer {
+        let replace = out.get(id).is_none_or(|cur| {
+            (cand.record.version, cand.record.epoch, cand.record.digest())
+                > (cur.record.version, cur.record.epoch, cur.record.digest())
+        });
+        if replace {
+            out.insert(id.clone(), cand.clone());
+        }
+    }
+    out
 }
 
 /// The version after `v`, refusing to grow past [`view::MAX_VERSION`].

@@ -15,7 +15,8 @@ use crate::crypto::VerifyingKey;
 use crate::membership::Role;
 use crate::nsid;
 use crate::pairing::PairingPost;
-use crate::records::{DeviceRecord, RawRecord, RevocationRecord, RootRecord};
+use crate::records::{DeviceRecord, RawRecord, RevocationRecord, RootRecord, RootRotationRecord};
+use crate::rotation::Rotation;
 use crate::vault::VaultRef;
 use crate::{Error, Result};
 
@@ -236,6 +237,16 @@ impl Publisher for MemoryClient {
         Ok(())
     }
 
+    async fn publish_root_rotation(&self, record: &RootRotationRecord) -> Result<()> {
+        self.with(|w| {
+            let acct = w.public.entry(self.did.clone()).or_default();
+            acct.root_rotations.retain(|r| r.seq != record.seq);
+            acct.root_rotations.push(record.clone());
+            acct.root_rotations.sort_by_key(|r| r.seq);
+        });
+        Ok(())
+    }
+
     async fn publish_device(&self, record: &DeviceRecord) -> Result<()> {
         self.with(|w| {
             let acct = w.public.entry(self.did.clone()).or_default();
@@ -414,6 +425,7 @@ struct TrustState {
     cache: BTreeMap<VaultRef, VaultSnapshot>,
     accounts: BTreeMap<String, AccountRecords>,
     known: std::collections::BTreeSet<VaultRef>,
+    rotations: BTreeMap<VaultRef, Rotation>,
 }
 
 /// An in-memory [`TrustStore`].
@@ -429,12 +441,35 @@ impl TrustStore for MemoryTrust {
     }
 
     async fn pin_root(&self, did: &str, key: &VerifyingKey) -> Result<()> {
-        self.state
-            .lock()
-            .expect("lock")
-            .pins
-            .insert(did.into(), key.clone());
+        let mut guard = self.state.lock().expect("lock");
+        if let Some(existing) = guard.pins.get(did) {
+            if existing != key {
+                return Err(Error::RootKeyChanged {
+                    did: did.to_owned(),
+                });
+            }
+            return Ok(());
+        }
+        guard.pins.insert(did.into(), key.clone());
         Ok(())
+    }
+
+    async fn set_pinned_root(
+        &self,
+        did: &str,
+        expected_old: &VerifyingKey,
+        new_key: &VerifyingKey,
+    ) -> Result<()> {
+        let mut guard = self.state.lock().expect("lock");
+        match guard.pins.get(did) {
+            Some(existing) if existing == expected_old || existing == new_key => {
+                guard.pins.insert(did.into(), new_key.clone());
+                Ok(())
+            }
+            _ => Err(Error::RootKeyChanged {
+                did: did.to_owned(),
+            }),
+        }
     }
 
     async fn item_high_water(&self, vault: &VaultRef) -> Result<BTreeMap<String, ItemMark>> {
@@ -543,5 +578,30 @@ impl TrustStore for MemoryTrust {
             .iter()
             .cloned()
             .collect())
+    }
+
+    async fn save_rotation(&self, vault: &VaultRef, rotation: &Rotation) -> Result<()> {
+        let mut guard = self.state.lock().expect("lock");
+        if rotation.plan_ref().is_none() {
+            guard.rotations.remove(vault);
+        } else {
+            guard.rotations.insert(vault.clone(), rotation.clone());
+        }
+        Ok(())
+    }
+
+    async fn pending_rotation(&self, vault: &VaultRef) -> Result<Option<Rotation>> {
+        Ok(self
+            .state
+            .lock()
+            .expect("lock")
+            .rotations
+            .get(vault)
+            .cloned())
+    }
+
+    async fn clear_rotation(&self, vault: &VaultRef) -> Result<()> {
+        self.state.lock().expect("lock").rotations.remove(vault);
+        Ok(())
     }
 }

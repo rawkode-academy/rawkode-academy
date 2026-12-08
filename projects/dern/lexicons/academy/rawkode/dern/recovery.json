@@ -1,0 +1,88 @@
+{
+  "lexicon": 1,
+  "id": "academy.rawkode.dern.recovery",
+  "description": "Dern. Byte fields are unpadded base64url strings; signatures cover a length-prefixed transcript, never the JSON.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "description": "2SKD recovery record storing Argon2id parameters, a random salt, and AccountKeys sealed under the client-derived Master Unlock Key (MUK). Neither the Secret Key nor the Master Password ever leaves the client. Record key is self.",
+      "key": "literal:self",
+      "record": {
+        "type": "object",
+        "required": [
+          "did",
+          "rootKey",
+          "salt",
+          "argon2",
+          "nonce",
+          "ct",
+          "createdAt",
+          "sig"
+        ],
+        "properties": {
+          "did": {
+            "type": "string",
+            "format": "did"
+          },
+          "rootKey": {
+            "type": "string",
+            "description": "ML-DSA-65 root public key corresponding to the sealed account keys. Unpadded base64url."
+          },
+          "salt": {
+            "type": "string",
+            "description": "Random salt (16 to 64 bytes) mixed with did before Argon2id. Unpadded base64url."
+          },
+          "argon2": {
+            "type": "ref",
+            "ref": "#argon2Params"
+          },
+          "nonce": {
+            "type": "string",
+            "description": "XChaCha20-Poly1305 nonce. Unpadded base64url."
+          },
+          "ct": {
+            "type": "string",
+            "description": "Sealed 64-byte AccountKeys seed bundle encrypted under MUK. Unpadded base64url."
+          },
+          "createdAt": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Unix seconds."
+          },
+          "sig": {
+            "type": "string",
+            "description": "ML-DSA-65 signature by the root key over the recovery transcript. Unpadded base64url."
+          }
+        }
+      }
+    },
+    "argon2Params": {
+      "type": "object",
+      "required": [
+        "mCost",
+        "tCost",
+        "pCost"
+      ],
+      "properties": {
+        "mCost": {
+          "type": "integer",
+          "minimum": 16384,
+          "maximum": 1048576,
+          "description": "Argon2id memory cost in KiB."
+        },
+        "tCost": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "description": "Argon2id iteration count."
+        },
+        "pCost": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16,
+          "description": "Argon2id parallelism (lanes)."
+        }
+      }
+    }
+  }
+}

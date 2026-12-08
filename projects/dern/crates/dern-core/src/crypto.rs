@@ -3,8 +3,10 @@
 //! Private keys sit behind [`Signer`] and [`Opener`] so that a hardware-backed
 //! implementation can replace the in-memory one without touching protocol code.
 //!
-//! * Signatures: **ML-DSA-65** (FIPS 204), deterministic variant, with the
-//!   context string `dern/v1`. No classical signatures are used anywhere.
+//! * Signatures: **ML-DSA-65** (FIPS 204), hedged/randomized via [`Signer`]
+//!   for fault-injection resilience, with a deterministic helper retained for
+//!   known-answer tests; always bound to the context string `dern/v1`. No
+//!   classical signatures are used anywhere.
 //! * Key encapsulation: **X-Wing** (`ML-KEM-768` + X25519, IETF draft 06). It
 //!   stays secure while either component holds, so a break of X25519 alone
 //!   changes nothing.
@@ -196,6 +198,31 @@ impl MlDsaKey {
     pub fn to_seed(&self) -> Zeroizing<[u8; 32]> {
         self.seed.clone()
     }
+
+    /// Signs `msg` deterministically (FIPS 204 deterministic mode).
+    ///
+    /// Runtime code should sign through [`Signer::sign`], which uses FIPS 204
+    /// hedged/randomized signing for fault-injection resilience; this helper
+    /// exists for deterministic known-answer tests.
+    #[must_use]
+    pub fn sign_deterministic(&self, msg: &[u8]) -> Bytes {
+        let sig = self
+            .key
+            .expanded_key()
+            .sign_deterministic(msg, SIGNATURE_CONTEXT)
+            .expect("context is under 255 bytes");
+        Bytes(sig.encode().to_vec())
+    }
+
+    /// Deterministic inherent `sign` preserved for `tests/kat.rs`.
+    ///
+    /// Production code signs via `&dyn Signer` ([`Signer::sign`]), which uses
+    /// FIPS 204 hedged/randomized signing.
+    #[must_use]
+    #[allow(clippy::same_name_method)] // inherent deterministic method preserved for KATs; Signer::sign is hedged
+    pub fn sign(&self, msg: &[u8]) -> Bytes {
+        self.sign_deterministic(msg)
+    }
 }
 
 impl Signer for MlDsaKey {
@@ -206,11 +233,12 @@ impl Signer for MlDsaKey {
     }
 
     fn sign(&self, msg: &[u8]) -> Bytes {
+        let mut rng = ml_dsa::common::getrandom::SysRng;
         let sig = self
             .key
             .expanded_key()
-            .sign_deterministic(msg, SIGNATURE_CONTEXT)
-            .expect("context is under 255 bytes");
+            .sign_randomized(msg, SIGNATURE_CONTEXT, &mut rng)
+            .expect("context is under 255 bytes and OS RNG succeeds");
         Bytes(sig.encode().to_vec())
     }
 }
@@ -448,11 +476,37 @@ mod tests {
     #[test]
     fn ml_dsa_signatures_verify_only_for_the_signed_message() {
         let key = MlDsaKey::generate();
-        let sig = key.sign(b"m");
+        let signer: &dyn Signer = &key;
+        let sig = signer.sign(b"m");
         key.verifying_key().verify("t", b"m", &sig).unwrap();
         assert!(key.verifying_key().verify("t", b"n", &sig).is_err());
         let restored = MlDsaKey::from_seed(&key.to_seed());
         assert_eq!(restored.verifying_key(), key.verifying_key());
+    }
+
+    #[test]
+    fn ml_dsa_signer_uses_hedged_randomized_signing() {
+        let key = MlDsaKey::from_seed(&[0x42; 32]);
+        let signer: &dyn Signer = &key;
+        let s1 = signer.sign(b"hedged message");
+        let s2 = signer.sign(b"hedged message");
+        assert_ne!(
+            s1, s2,
+            "hedged ML-DSA signatures over the same message should use fresh randomness"
+        );
+        key.verifying_key()
+            .verify("t", b"hedged message", &s1)
+            .unwrap();
+        key.verifying_key()
+            .verify("t", b"hedged message", &s2)
+            .unwrap();
+
+        let d1 = key.sign_deterministic(b"det message");
+        let d2 = key.sign_deterministic(b"det message");
+        assert_eq!(d1, d2);
+        key.verifying_key()
+            .verify("t", b"det message", &d1)
+            .unwrap();
     }
 
     /// Known answer for the whole KEM-DEM: a fixed X-Wing seed and fixed

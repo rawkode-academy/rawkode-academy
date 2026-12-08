@@ -8,10 +8,14 @@
 pub const VAULT_SPACE: &str = "academy.rawkode.dern.vault";
 /// Public record holding an account's root and account keys (`rkey = self`).
 pub const ROOT: &str = "academy.rawkode.dern.root";
+/// Public record certifying a root key and account key rotation (`rkey = r<seq>`).
+pub const ROOT_ROTATION: &str = "academy.rawkode.dern.rootRotation";
 /// Public record certifying one device's keys.
 pub const DEVICE: &str = "academy.rawkode.dern.device";
 /// Public record revoking a device.
 pub const REVOCATION: &str = "academy.rawkode.dern.revocation";
+/// 2SKD recovery record storing Argon2id parameters and sealed account keys (`rkey = self`).
+pub const RECOVERY: &str = "academy.rawkode.dern.recovery";
 /// Space record: a vault key wrapped to one recipient.
 pub const ENVELOPE: &str = "academy.rawkode.dern.envelope";
 /// Space record: a vault's membership for one epoch.
@@ -25,3 +29,5 @@ pub const PAIRING_SPACE: &str = "academy.rawkode.dern.pairing";
 pub const PAIRING_MESSAGE: &str = "academy.rawkode.dern.pairingMessage";
 /// Bundle format identifier for machine deliveries.
 pub const BUNDLE: &str = "academy.rawkode.dern.bundle";
+/// Signed revocation list snapshot for offline machine bundle verification.
+pub const CRL: &str = "academy.rawkode.dern.crl";

@@ -248,6 +248,23 @@ impl MembershipLog {
             .max()
     }
 
+    /// A member's expiry timestamp while `epoch` was current, from the latest
+    /// membership entry of that epoch in which they appear.
+    #[must_use]
+    pub fn expiry_during(&self, did: &str, epoch: u64) -> Option<u64> {
+        self.entries
+            .iter()
+            .rev()
+            .filter(|e| e.epoch == epoch)
+            .find_map(|e| {
+                e.members
+                    .iter()
+                    .find(|m| m.did == did)
+                    .map(|m| m.expires_at)
+            })
+            .flatten()
+    }
+
     /// Every entry, oldest first.
     #[must_use]
     pub fn entries(&self) -> &[MetaRecord] {
@@ -529,6 +546,7 @@ mod tests {
                     .unwrap(),
             ],
             revocations: vec![],
+            root_rotations: vec![],
         };
         Party {
             did: did.into(),

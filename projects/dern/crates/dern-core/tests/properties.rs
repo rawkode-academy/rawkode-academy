@@ -12,7 +12,7 @@ use dern_core::item::{self, ItemPlaintext, ItemType, SealItem};
 use dern_core::keys::{AccountKeys, DeviceId, DeviceKeys, DeviceKind};
 use dern_core::membership::{self, MembershipLog, NewEntry, Role};
 use dern_core::records::{AuthorRef, MetaRecord};
-use dern_core::recovery::RecoveryKit;
+use dern_core::recovery::{RecoveryKit, SecretKey};
 use dern_core::schema;
 use dern_core::vault::{VaultKey, VaultRef};
 use proptest::prelude::*;
@@ -126,8 +126,10 @@ proptest! {
             Ok(t) => {
                 prop_assert_eq!(t.as_str(), s.as_str());
                 prop_assert!(
-                    matches!(t.as_str(), ItemType::CONFIG | ItemType::LINK)
-                        || ItemType::parse(&s).is_ok()
+                    matches!(
+                        t.as_str(),
+                        ItemType::CONFIG | ItemType::LINK | ItemType::CONTACTS
+                    ) || ItemType::parse(&s).is_ok()
                 );
             }
             Err(_) => prop_assert!(ItemType::parse(&s).is_err()),
@@ -186,6 +188,41 @@ proptest! {
         let _ = RecoveryKit::parse(&s);
     }
 
+    #[test]
+    fn secret_keys_parse_or_fail_cleanly(s in ".*") {
+        if let Ok(sk) = SecretKey::parse(&s) {
+            prop_assert_eq!(SecretKey::parse(&sk.display()).unwrap(), sk);
+        }
+    }
+
+    #[test]
+    fn secret_keys_round_trip_and_detect_single_char_typos(
+        raw in any::<[u8; 16]>(),
+        pos in 0usize..32,
+        delta in 1u8..32,
+    ) {
+        const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+        let sk = SecretKey::from_bytes(raw);
+        let shown = sk.display();
+        let noisy = shown.to_lowercase().replace('-', " ");
+        prop_assert_eq!(SecretKey::parse(&noisy).unwrap(), sk.clone());
+
+        // Mutating any Crockford symbol in the body to a different canonical
+        // symbol must fail the Bech32m checksum.
+        let mut chars: Vec<char> = shown.chars().collect();
+        let mut body_indices = Vec::with_capacity(32);
+        for (i, &c) in chars.iter().enumerate().skip("DERN-A1-".len()) {
+            if c != '-' {
+                body_indices.push(i);
+            }
+        }
+        let target = body_indices[pos];
+        let cur_idx = ALPHABET.iter().position(|&b| char::from(b) == chars[target]).unwrap();
+        chars[target] = char::from(ALPHABET[(cur_idx + usize::from(delta)) % 32]);
+        let corrupted: String = chars.into_iter().collect();
+        prop_assert!(SecretKey::parse(&corrupted).is_err());
+    }
+
     // ── Cryptography ────────────────────────────────────────────────────
 
     #[test]
@@ -228,6 +265,7 @@ proptest! {
                     key: &key,
                     version: 1,
                     prev: None,
+                    created_at: None,
                     author: &AuthorRef { did: "did:plc:alice".into(), device: DeviceId("d".into()) },
                 },
                 &signer,
@@ -258,7 +296,8 @@ proptest! {
     #[test]
     fn signatures_bind_the_message(msg in prop::collection::vec(any::<u8>(), 0..128), seed in any::<[u8; 32]>()) {
         let k = MlDsaKey::from_seed(&seed);
-        let sig = k.sign(&msg);
+        let signer: &dyn dern_core::crypto::Signer = &k;
+        let sig = signer.sign(&msg);
         let vk = k.verifying_key();
         prop_assert!(vk.verify("t", &msg, &sig).is_ok());
         let mut other = msg.clone();
@@ -281,12 +320,26 @@ proptest! {
 
     /// Items round-trip, and any change to the stored record is caught.
     #[test]
-    fn items_round_trip_and_detect_tampering(pt in plaintext(), version in 1u64..1000, flip in any::<prop::sample::Index>()) {
+    fn items_round_trip_and_detect_tampering(
+        pt in plaintext(),
+        version in 1u64..1000,
+        created_at in prop::option::of(any::<u64>()),
+        flip in any::<prop::sample::Index>(),
+    ) {
         let key = VaultKey::generate();
         let signer = MlDsaKey::from_seed(&[3; 32]);
         let author = AuthorRef { did: "did:plc:alice".into(), device: DeviceId("d".into()) };
         let rec = item::seal(
-            &SealItem { vault: &vault(), item_id: "item", epoch: 2, key: &key, version, prev: (version > 1).then_some([9; 32]), author: &author },
+            &SealItem {
+                vault: &vault(),
+                item_id: "item",
+                epoch: 2,
+                key: &key,
+                version,
+                prev: (version > 1).then_some([9; 32]),
+                created_at,
+                author: &author,
+            },
             &signer,
             &pt,
         )
@@ -368,6 +421,7 @@ fn account(did: &str, seed: u8) -> (DeviceKeys, VerifiedAccount) {
     let device = DeviceKeys::import(&[seed; 64]).unwrap();
     let records = AccountRecords {
         root: Some(cert::sign_root(did, &acct, 1)),
+        root_rotations: vec![],
         devices: vec![
             cert::certify_device(did, acct.root(), &device.public(), "d", DeviceKind::Full, 1)
                 .unwrap(),
@@ -499,7 +553,12 @@ proptest! {
             .filter(|i| revoke[*i])
             .map(|i| cert::revoke_device(did, acct.root(), &keys[i].id(), 2))
             .collect();
-        let records = AccountRecords { root: Some(cert::sign_root(did, &acct, 1)), devices, revocations };
+        let records = AccountRecords {
+            root: Some(cert::sign_root(did, &acct, 1)),
+            root_rotations: vec![],
+            devices,
+            revocations,
+        };
         let verified = VerifiedAccount::verify(did, &records, None, &BTreeSet::new()).unwrap();
 
         for i in 0..n {

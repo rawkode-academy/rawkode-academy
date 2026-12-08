@@ -14,7 +14,8 @@ use crate::crypto::VerifyingKey;
 use crate::keys::DeviceId;
 use crate::membership::Role;
 use crate::pairing::PairingPost;
-use crate::records::{DeviceRecord, RawRecord, RevocationRecord, RootRecord};
+use crate::records::{DeviceRecord, RawRecord, RevocationRecord, RootRecord, RootRotationRecord};
+use crate::rotation::Rotation;
 use crate::vault::VaultRef;
 
 pub mod memory;
@@ -53,6 +54,8 @@ pub trait Publisher: Send + Sync {
     fn did(&self) -> &str;
     /// Publishes the root record.
     async fn publish_root(&self, record: &RootRecord) -> Result<()>;
+    /// Publishes a signed root and account key rotation record.
+    async fn publish_root_rotation(&self, record: &RootRotationRecord) -> Result<()>;
     /// Publishes a device certificate.
     async fn publish_device(&self, record: &DeviceRecord) -> Result<()>;
     /// Publishes a revocation.
@@ -154,6 +157,16 @@ pub trait TrustStore: Send + Sync {
     async fn pinned_root(&self, did: &str) -> Result<Option<VerifyingKey>>;
     /// Pins an account's root key on first use.
     async fn pin_root(&self, did: &str, key: &VerifyingKey) -> Result<()>;
+    /// Atomically updates an already-pinned account root key once a verified
+    /// [`RootRotationRecord`] chain from `expected_old` to `new_key` checks
+    /// out. Succeeds idempotently if `new_key` is already pinned; fails with
+    /// [`crate::Error::RootKeyChanged`] if the currently pinned key is neither.
+    async fn set_pinned_root(
+        &self,
+        did: &str,
+        expected_old: &VerifyingKey,
+        new_key: &VerifyingKey,
+    ) -> Result<()>;
     /// Newest accepted version of each item of a vault.
     async fn item_high_water(&self, vault: &VaultRef) -> Result<BTreeMap<String, ItemMark>>;
     /// Records the newest accepted versions of a vault's items.
@@ -186,6 +199,12 @@ pub trait TrustStore: Send + Sync {
     async fn remember_vault(&self, vault: &VaultRef) -> Result<()>;
     /// Vaults this device has opened.
     async fn known_vaults(&self) -> Result<Vec<VaultRef>>;
+    /// Persists the current state of an in-progress key rotation for `vault`.
+    async fn save_rotation(&self, vault: &VaultRef, rotation: &Rotation) -> Result<()>;
+    /// Loads an interrupted key rotation for `vault`, if any.
+    async fn pending_rotation(&self, vault: &VaultRef) -> Result<Option<Rotation>>;
+    /// Clears any persisted rotation state for `vault` once complete.
+    async fn clear_rotation(&self, vault: &VaultRef) -> Result<()>;
 }
 
 /// Everything the engine needs from the network, as one bound.

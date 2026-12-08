@@ -19,11 +19,11 @@
 //! 5. refuses any item older than one this device has already accepted.
 
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cert::{VerifiedAccount, VerifiedDevice};
-use crate::item::{self, CONFIG_ITEM_ID, ItemPlaintext, ItemType};
-use crate::keys::LocalIdentity;
+use crate::item::{self, CONFIG_ITEM_ID, CONTACTS_ITEM_ID, ItemPlaintext, ItemType};
+use crate::keys::{DeviceId, LocalIdentity};
 use crate::membership::{MembershipLog, Role};
 use crate::nsid;
 use crate::ports::{ItemMark, VaultSnapshot};
@@ -43,6 +43,18 @@ pub struct ViewItem {
     pub plaintext: ItemPlaintext,
 }
 
+/// A revoked device that still holds access to or authored items in the
+/// current epoch, indicating the vault key should be rotated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevocationAlert {
+    /// Account whose device was revoked.
+    pub did: String,
+    /// Revoked device identifier.
+    pub device: DeviceId,
+    /// Why this alert was raised.
+    pub reason: String,
+}
+
 /// A verified, decrypted vault.
 #[derive(Debug, Clone)]
 pub struct VaultView {
@@ -58,6 +70,12 @@ pub struct VaultView {
     pub latest: BTreeMap<String, ViewItem>,
     /// Verified envelopes, as `(epoch, recipient did, recipient device)`.
     pub envelopes: Vec<EnvelopeEntry>,
+    /// Members whose time-limited grant has expired (`expires_at <= now`),
+    /// mapped to their expiry timestamp in Unix seconds.
+    pub expired_grants: BTreeMap<String, u64>,
+    /// Member devices revoked since current epoch creation that still hold a
+    /// current-epoch envelope or authored a current-epoch record.
+    pub revocation_alerts: Vec<RevocationAlert>,
     /// Problems that were skipped rather than fatal.
     pub warnings: Vec<String>,
 }
@@ -96,18 +114,20 @@ impl VaultView {
         )
     }
 
-    /// Live (not deleted) items by name, the config excluded.
+    /// Live (not deleted) items by name, internal config and contacts excluded.
     ///
     /// On name collisions, owner-authored items beat writer-authored ones,
     /// breaking ties by lowest `item_id`.
     #[must_use]
     pub fn items(&self) -> BTreeMap<&str, &ViewItem> {
         let mut chosen: BTreeMap<&str, &ViewItem> = BTreeMap::new();
-        for item in self
-            .latest
-            .values()
-            .filter(|i| !i.plaintext.deleted && i.plaintext.kind.as_str() != ItemType::CONFIG)
-        {
+        for item in self.latest.values().filter(|i| {
+            !i.plaintext.deleted
+                && !matches!(
+                    i.plaintext.kind.as_str(),
+                    ItemType::CONFIG | ItemType::CONTACTS
+                )
+        }) {
             let name = item.plaintext.name.as_str();
             if chosen
                 .get(name)
@@ -133,6 +153,24 @@ impl VaultView {
             .max_by_key(|i| {
                 (
                     i.record.item_id == CONFIG_ITEM_ID,
+                    Reverse(i.record.item_id.as_str()),
+                )
+            })
+    }
+
+    /// Finds the active synced contacts item (for the owner's personal vault).
+    #[must_use]
+    pub fn contacts_item(&self) -> Option<&ViewItem> {
+        self.latest
+            .values()
+            .filter(|i| {
+                !i.plaintext.deleted
+                    && i.plaintext.kind.as_str() == ItemType::CONTACTS
+                    && self.is_owner_authored(i)
+            })
+            .max_by_key(|i| {
+                (
+                    i.record.item_id == CONTACTS_ITEM_ID,
                     Reverse(i.record.item_id.as_str()),
                 )
             })
@@ -187,6 +225,8 @@ pub struct ViewContext<'a> {
     pub item_high_water: &'a BTreeMap<String, ItemMark>,
     /// Membership log head this device has accepted.
     pub meta_high_water: Option<(u64, [u8; 32])>,
+    /// Current wall-clock time in Unix seconds, for checking grant expiry.
+    pub now: u64,
 }
 
 struct Parsed {
@@ -242,7 +282,7 @@ pub fn involved_dids(snapshot: &VaultSnapshot) -> Vec<String> {
 fn certified_device<'a>(
     accounts: &'a BTreeMap<String, VerifiedAccount>,
     did: &str,
-    device: &crate::keys::DeviceId,
+    device: &DeviceId,
 ) -> Result<(&'a VerifiedDevice, bool)> {
     let account = accounts
         .get(did)
@@ -277,14 +317,34 @@ fn verify_envelope(
     Ok(active)
 }
 
+fn push_revocation_alert(
+    alerts: &mut Vec<RevocationAlert>,
+    seen: &mut BTreeSet<(String, DeviceId)>,
+    did: String,
+    device: DeviceId,
+    reason: &str,
+) {
+    if seen.insert((did.clone(), device.clone())) {
+        alerts.push(RevocationAlert {
+            did,
+            device,
+            reason: reason.to_owned(),
+        });
+    }
+}
+
 fn open_envelopes(
     log: &MembershipLog,
     envelopes: &[(String, EnvelopeRecord)],
     ctx: &ViewContext<'_>,
+    alerts: &mut Vec<RevocationAlert>,
+    alert_seen: &mut BTreeSet<(String, DeviceId)>,
     warnings: &mut Vec<String>,
 ) -> (BTreeMap<u64, VaultKey>, Vec<EnvelopeEntry>) {
     let me = ctx.me;
     let my_device = me.device.id();
+    let current_epoch = log.epoch();
+    let current_members = log.members();
     let mut keys = BTreeMap::new();
     let mut verified = Vec::new();
     for (repo, env) in envelopes {
@@ -298,6 +358,32 @@ fn open_envelopes(
                 continue;
             }
         };
+        if env.epoch == current_epoch {
+            if !active && current_members.contains_key(&env.author.did) {
+                push_revocation_alert(
+                    alerts,
+                    alert_seen,
+                    env.author.did.clone(),
+                    env.author.device.clone(),
+                    "signed current-epoch envelope before revocation",
+                );
+            }
+            if let Some(rec_dev) = &env.recipient_device
+                && current_members.contains_key(&env.recipient_did)
+                && ctx
+                    .accounts
+                    .get(&env.recipient_did)
+                    .is_some_and(|a| a.revoked.contains(rec_dev))
+            {
+                push_revocation_alert(
+                    alerts,
+                    alert_seen,
+                    env.recipient_did.clone(),
+                    rec_dev.clone(),
+                    "holds current-epoch envelope after revocation",
+                );
+            }
+        }
         // An envelope from a since-revoked device does not count as
         // delivered, so an owner wraps the key again from an active device.
         if active {
@@ -352,6 +438,7 @@ fn authenticate<'a>(
     rec: &'a ItemRecord,
     log: &MembershipLog,
     accounts: &BTreeMap<String, VerifiedAccount>,
+    mark: Option<&ItemMark>,
 ) -> Result<Authentic<'a>> {
     if rec.author.did != repo {
         return Err(Error::Protocol("stored outside its author's repo".into()));
@@ -378,12 +465,96 @@ fn authenticate<'a>(
         .any_device(&rec.author.device)
         .ok_or_else(|| Error::NotFound(format!("device {}", rec.author.device)))?;
     item::verify(rec, &device.public.sign)?;
+    let digest = rec.digest();
+    if let Some(exp) = log.expiry_during(&rec.author.did, rec.epoch) {
+        let already_accepted = mark.is_some_and(|m| m.version == rec.version && m.digest == digest);
+        if !already_accepted {
+            match rec.created_at {
+                Some(ts) if ts >= exp => {
+                    return Err(Error::NotAuthorized(format!(
+                        "{} wrote item {} after grant expired at {exp}",
+                        rec.author.did, rec.item_id
+                    )));
+                }
+                None => {
+                    return Err(Error::NotAuthorized(format!(
+                        "{} wrote item {} without createdAt under a timed grant",
+                        rec.author.did, rec.item_id
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+    }
     Ok(Authentic {
         repo,
         rec,
-        digest: rec.digest(),
+        digest,
         active: account.devices.contains_key(&rec.author.device),
     })
+}
+
+fn validate_item_plaintext(
+    a: &Authentic<'_>,
+    plaintext: &ItemPlaintext,
+    is_owner: bool,
+    warnings: &mut Vec<String>,
+) -> bool {
+    if matches!(
+        plaintext.kind.as_str(),
+        ItemType::CONFIG | ItemType::CONTACTS
+    ) && !is_owner
+    {
+        warnings.push(format!(
+            "{} from non-owner {} ignored",
+            plaintext.kind.as_str(),
+            a.rec.author.did
+        ));
+        return false;
+    }
+    if a.rec.item_id == CONFIG_ITEM_ID
+        && !plaintext.deleted
+        && plaintext.kind.as_str() != ItemType::CONFIG
+    {
+        warnings.push(format!(
+            "reserved config id {} has unexpected type {}",
+            a.rec.item_id, plaintext.kind
+        ));
+        return false;
+    }
+    if a.rec.item_id == CONTACTS_ITEM_ID
+        && !plaintext.deleted
+        && plaintext.kind.as_str() != ItemType::CONTACTS
+    {
+        warnings.push(format!(
+            "reserved contacts id {} has unexpected type {}",
+            a.rec.item_id, plaintext.kind
+        ));
+        return false;
+    }
+    if plaintext.name.starts_with('.')
+        && !matches!(
+            plaintext.kind.as_str(),
+            ItemType::CONFIG | ItemType::CONTACTS
+        )
+        && !is_owner
+    {
+        warnings.push(format!(
+            "item {} from non-owner {} uses reserved '.' name",
+            a.rec.item_id, a.rec.author.did
+        ));
+        return false;
+    }
+    if plaintext.kind.is_internal()
+        && !matches!(
+            plaintext.kind.as_str(),
+            ItemType::CONFIG | ItemType::LINK | ItemType::CONTACTS
+        )
+    {
+        warnings.push(format!("item {} has unknown internal type", a.rec.item_id));
+        return false;
+    }
+    true
 }
 
 /// Picks the live version of one item, or explains why there is none.
@@ -404,7 +575,7 @@ fn resolve_item(
     sorted.sort_by_key(|a| (a.rec.version, a.digest));
     for a in sorted {
         let owner = log.role_during(&a.rec.author.did, a.rec.epoch) == Some(Role::Owner);
-        if a.rec.item_id == CONFIG_ITEM_ID && !owner {
+        if (a.rec.item_id == CONFIG_ITEM_ID || a.rec.item_id == CONTACTS_ITEM_ID) && !owner {
             warnings.push(format!(
                 "config from non-owner {} ignored",
                 a.rec.author.did
@@ -446,45 +617,13 @@ fn resolve_item(
         };
         let is_owner = log.role_during(&a.rec.author.did, a.rec.epoch) == Some(Role::Owner);
         match item::open(a.rec, key) {
-            Ok(plaintext) => {
-                if plaintext.kind.as_str() == ItemType::CONFIG && !is_owner {
-                    warnings.push(format!(
-                        "config from non-owner {} ignored",
-                        a.rec.author.did
-                    ));
-                    continue;
-                }
-                if a.rec.item_id == CONFIG_ITEM_ID
-                    && !plaintext.deleted
-                    && plaintext.kind.as_str() != ItemType::CONFIG
-                {
-                    warnings.push(format!(
-                        "reserved config id {} has unexpected type {}",
-                        a.rec.item_id, plaintext.kind
-                    ));
-                    continue;
-                }
-                if plaintext.name.starts_with('.')
-                    && plaintext.kind.as_str() != ItemType::CONFIG
-                    && !is_owner
-                {
-                    warnings.push(format!(
-                        "item {} from non-owner {} uses reserved '.' name",
-                        a.rec.item_id, a.rec.author.did
-                    ));
-                    continue;
-                }
-                if plaintext.kind.is_internal()
-                    && !matches!(plaintext.kind.as_str(), ItemType::CONFIG | ItemType::LINK)
-                {
-                    warnings.push(format!("item {} has unknown internal type", a.rec.item_id));
-                    continue;
-                }
+            Ok(plaintext) if validate_item_plaintext(a, &plaintext, is_owner, warnings) => {
                 return Some(ViewItem {
                     record: a.rec.clone(),
                     plaintext,
                 });
             }
+            Ok(_) => {}
             Err(e) => warnings.push(format!("item {} v{}: {e}", a.rec.item_id, a.rec.version)),
         }
     }
@@ -500,7 +639,7 @@ fn check_collisions(latest: &BTreeMap<String, ViewItem>, warnings: &mut Vec<Stri
         }
         if item.plaintext.kind.as_str() == ItemType::CONFIG {
             config_count += 1;
-        } else {
+        } else if item.plaintext.kind.as_str() != ItemType::CONTACTS {
             *name_counts.entry(item.plaintext.name.as_str()).or_default() += 1;
         }
     }
@@ -519,52 +658,56 @@ fn check_collisions(latest: &BTreeMap<String, ViewItem>, warnings: &mut Vec<Stri
     }
 }
 
-/// Builds a verified view of a vault. See the module docs for the rules.
-pub fn build(snapshot: &VaultSnapshot, ctx: &ViewContext<'_>) -> Result<VaultView> {
-    let Parsed {
-        metas,
-        envelopes,
-        items,
-        mut warnings,
-    } = parse(snapshot);
-    let vault = snapshot.vault.clone();
-
-    let log = MembershipLog::verify(
-        &vault,
-        metas,
-        ctx.accounts,
-        ctx.meta_high_water,
-        &mut warnings,
-    )?;
-    let (keys, envelopes) = open_envelopes(&log, &envelopes, ctx, &mut warnings);
-    let current = keys.get(&log.epoch()).ok_or_else(|| {
-        Error::NotAuthorized(format!(
-            "this device has no key for epoch {} of {vault}",
-            log.epoch()
-        ))
-    })?;
-    let name = log.name(current)?;
-
-    let mut by_item: BTreeMap<&str, Vec<Authentic<'_>>> = BTreeMap::new();
-    for (repo, rec) in &items {
-        match authenticate(repo, rec, &log, ctx.accounts) {
-            Ok(a) => by_item.entry(rec.item_id.as_str()).or_default().push(a),
-            Err(e) => warnings.push(format!(
-                "item {} v{} from {repo}: {e}",
-                rec.item_id, rec.version
-            )),
+fn collect_alerts_and_expiries(
+    log: &MembershipLog,
+    latest: &BTreeMap<String, ViewItem>,
+    ctx: &ViewContext<'_>,
+    revocation_alerts: &mut Vec<RevocationAlert>,
+    alert_seen: &mut BTreeSet<(String, DeviceId)>,
+    warnings: &mut Vec<String>,
+) -> BTreeMap<String, u64> {
+    let current_members = log.members();
+    for item in latest.values() {
+        if current_members.contains_key(&item.record.author.did)
+            && ctx
+                .accounts
+                .get(&item.record.author.did)
+                .is_some_and(|a| a.revoked.contains(&item.record.author.device))
+        {
+            push_revocation_alert(
+                revocation_alerts,
+                alert_seen,
+                item.record.author.did.clone(),
+                item.record.author.device.clone(),
+                "authored current-epoch item before revocation",
+            );
         }
     }
-    let mut latest = BTreeMap::new();
-    for (id, versions) in &by_item {
-        let mark = ctx.item_high_water.get(*id);
-        if let Some(item) = resolve_item(versions, &log, &keys, mark, &mut warnings) {
-            latest.insert((*id).to_owned(), item);
+    for alert in revocation_alerts.iter() {
+        warnings.push(format!(
+            "member {} revoked device {} ({}); rotate vault key (`dern vault sweep --auto`)",
+            alert.did, alert.device, alert.reason
+        ));
+    }
+
+    let mut expired_grants = BTreeMap::new();
+    for (did, exp) in log.expiries() {
+        if exp <= ctx.now {
+            expired_grants.insert(did.clone(), exp);
+            warnings.push(format!(
+                "grant for {did} expired at {exp}; run `dern vault sweep`"
+            ));
         }
     }
-    check_collisions(&latest, &mut warnings);
+    expired_grants
+}
 
-    for (id, mark) in ctx.item_high_water {
+fn check_item_high_water(
+    latest: &BTreeMap<String, ViewItem>,
+    high_water: &BTreeMap<String, ItemMark>,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    for (id, mark) in high_water {
         // A missing item is withheld or not yet re-encrypted. Hiding is
         // always possible for a host, so warn; the mark is kept, so an older
         // copy reappearing later is still refused.
@@ -589,6 +732,73 @@ pub fn build(snapshot: &VaultSnapshot, ctx: &ViewContext<'_>) -> Result<VaultVie
             )));
         }
     }
+    Ok(())
+}
+
+/// Builds a verified view of a vault. See the module docs for the rules.
+pub fn build(snapshot: &VaultSnapshot, ctx: &ViewContext<'_>) -> Result<VaultView> {
+    let Parsed {
+        metas,
+        envelopes,
+        items,
+        mut warnings,
+    } = parse(snapshot);
+    let vault = snapshot.vault.clone();
+
+    let log = MembershipLog::verify(
+        &vault,
+        metas,
+        ctx.accounts,
+        ctx.meta_high_water,
+        &mut warnings,
+    )?;
+    let mut revocation_alerts = Vec::new();
+    let mut alert_seen = BTreeSet::new();
+    let (keys, envelopes) = open_envelopes(
+        &log,
+        &envelopes,
+        ctx,
+        &mut revocation_alerts,
+        &mut alert_seen,
+        &mut warnings,
+    );
+    let current = keys.get(&log.epoch()).ok_or_else(|| {
+        Error::NotAuthorized(format!(
+            "this device has no key for epoch {} of {vault}",
+            log.epoch()
+        ))
+    })?;
+    let name = log.name(current)?;
+
+    let mut by_item: BTreeMap<&str, Vec<Authentic<'_>>> = BTreeMap::new();
+    for (repo, rec) in &items {
+        let mark = ctx.item_high_water.get(rec.item_id.as_str());
+        match authenticate(repo, rec, &log, ctx.accounts, mark) {
+            Ok(a) => by_item.entry(rec.item_id.as_str()).or_default().push(a),
+            Err(e) => warnings.push(format!(
+                "item {} v{} from {repo}: {e}",
+                rec.item_id, rec.version
+            )),
+        }
+    }
+    let mut latest = BTreeMap::new();
+    for (id, versions) in &by_item {
+        let mark = ctx.item_high_water.get(*id);
+        if let Some(item) = resolve_item(versions, &log, &keys, mark, &mut warnings) {
+            latest.insert((*id).to_owned(), item);
+        }
+    }
+    check_collisions(&latest, &mut warnings);
+
+    let expired_grants = collect_alerts_and_expiries(
+        &log,
+        &latest,
+        ctx,
+        &mut revocation_alerts,
+        &mut alert_seen,
+        &mut warnings,
+    );
+    check_item_high_water(&latest, ctx.item_high_water, &mut warnings)?;
 
     Ok(VaultView {
         vault,
@@ -597,6 +807,8 @@ pub fn build(snapshot: &VaultSnapshot, ctx: &ViewContext<'_>) -> Result<VaultVie
         keys,
         latest,
         envelopes,
+        expired_grants,
+        revocation_alerts,
         warnings,
     })
 }

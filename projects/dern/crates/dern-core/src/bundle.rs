@@ -12,12 +12,12 @@
 //! applied: an old bundle, a same-second swap, or one from another vault is
 //! refused even while unexpired.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::crypto::{KemPublicKey, Sealed, VerifyingKey};
+use crate::crypto::{KemPublicKey, Sealed, Signer, VerifyingKey};
 use crate::encoding::{Bytes, Transcript, b64, hex, sha256, unb64};
 use crate::keys::{DeviceId, DeviceKeys, DeviceKind, LocalIdentity};
 use crate::records::{DeviceRecord, RootRecord};
@@ -329,16 +329,295 @@ fn check_replay_guard(bundle: &Bundle, guard: &ReplayGuard, digest: [u8; 32]) ->
     Ok(())
 }
 
-/// Verifies a bundle against the machine's trust anchor and replay guard and
-/// opens it. Returns the environment and the guard to store if the
-/// environment is applied.
-pub fn open(
+/// A short-lived signed list of revoked device IDs for offline machine bundle
+/// verification (`academy.rawkode.dern.crl`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignedCrl {
+    /// Lexicon type (`academy.rawkode.dern.crl`).
+    #[serde(rename = "$type")]
+    pub ty: String,
+    /// Issuing account DID.
+    pub issuer_did: String,
+    /// Issuer's root record.
+    pub issuer_root: RootRecord,
+    /// Issuing full device's certificate, or absent when signed directly by the
+    /// account root key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_device: Option<DeviceRecord>,
+    /// Certificates above `issuer_device`, when vouched for by another device.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issuer_chain: Vec<DeviceRecord>,
+    /// Revoked device IDs included in this snapshot (sorted, unique).
+    pub revoked: BTreeSet<DeviceId>,
+    /// Unix seconds when issued.
+    pub issued_at: u64,
+    /// Unix seconds after which machines must refuse this CRL.
+    pub expires_at: u64,
+    /// ML-DSA-65 signature by the root key or `issuer_device`.
+    pub sig: Bytes,
+}
+
+impl SignedCrl {
+    /// Transcript signed by the root key or issuing full device.
+    #[must_use]
+    pub fn transcript(&self) -> Transcript {
+        let mut t = Transcript::new(if self.issuer_device.is_some() {
+            "dern/v2/crl-device"
+        } else {
+            "dern/v2/crl-root"
+        });
+        t.append_str("issuerDid", &self.issuer_did)
+            .append("issuerRootKey", self.issuer_root.root_key.as_slice())
+            .append_opt(
+                "issuerDevice",
+                self.issuer_device
+                    .as_ref()
+                    .map(|d| d.device_id.0.as_bytes()),
+            )
+            .append_u64("issuedAt", self.issued_at)
+            .append_u64("expiresAt", self.expires_at)
+            .append_u64("revokedCount", self.revoked.len() as u64);
+        for id in &self.revoked {
+            t.append_str("revoked", &id.0);
+        }
+        t
+    }
+}
+
+/// Authority signing a [`SignedCrl`].
+pub enum CrlSigner<'a> {
+    /// Signed directly by the account's root key.
+    Root(&'a dyn Signer),
+    /// Signed by an active full device.
+    Device {
+        /// Issuing full device identity.
+        keys: &'a LocalIdentity,
+        /// Certificate of `keys.device`.
+        cert: &'a DeviceRecord,
+        /// Certificates above `cert` up to a root-certified device.
+        chain: &'a [DeviceRecord],
+    },
+}
+
+impl std::fmt::Debug for CrlSigner<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Root(signer) => f
+                .debug_tuple("Root")
+                .field(&signer.verifying_key())
+                .finish(),
+            Self::Device { keys, cert, chain } => f
+                .debug_struct("Device")
+                .field("keys", keys)
+                .field("cert", cert)
+                .field("chain", chain)
+                .finish(),
+        }
+    }
+}
+
+/// Inputs for issuing a [`SignedCrl`].
+#[derive(Debug)]
+pub struct IssueCrl<'a> {
+    /// Account DID.
+    pub issuer_did: &'a str,
+    /// Account root record.
+    pub issuer_root: &'a RootRecord,
+    /// Revoked device IDs to include in the snapshot.
+    pub revoked: &'a BTreeSet<DeviceId>,
+    /// Signing authority (root key or active full device).
+    pub signer: CrlSigner<'a>,
+    /// Unix seconds.
+    pub now: u64,
+    /// Lifetime in seconds (`1..=MAX_TTL`).
+    pub ttl: u64,
+}
+
+/// Issues and signs a short-lived [`SignedCrl`] snapshot.
+pub fn issue_crl(args: &IssueCrl<'_>) -> Result<SignedCrl> {
+    if args.ttl == 0 || args.ttl > MAX_TTL {
+        return Err(Error::Protocol(format!(
+            "crl lifetime must be 1..={MAX_TTL} seconds"
+        )));
+    }
+    let expires_at = args
+        .now
+        .checked_add(args.ttl)
+        .ok_or_else(|| Error::Protocol("crl expiry overflows".into()))?;
+
+    let (issuer_device, issuer_chain, signer): (
+        Option<DeviceRecord>,
+        Vec<DeviceRecord>,
+        &dyn Signer,
+    ) = match args.signer {
+        CrlSigner::Root(signer) => {
+            if signer.verifying_key().as_slice() != args.issuer_root.root_key.as_slice() {
+                return Err(Error::NotAuthorized(
+                    "root signer does not match issuer_root".into(),
+                ));
+            }
+            (None, Vec::new(), signer)
+        }
+        CrlSigner::Device { keys, cert, chain } => {
+            if keys.kind != DeviceKind::Full {
+                return Err(Error::NotAuthorized("only full devices issue crls".into()));
+            }
+            if keys.did != args.issuer_did {
+                return Err(Error::NotAuthorized(
+                    "crl signer belongs to a different account".into(),
+                ));
+            }
+            if cert.device_id != keys.device.id() {
+                return Err(Error::NotAuthorized(
+                    "crl device certificate does not match signer".into(),
+                ));
+            }
+            if args.revoked.contains(&cert.device_id)
+                || chain.iter().any(|c| args.revoked.contains(&c.device_id))
+            {
+                return Err(Error::NotAuthorized(
+                    "revoked device cannot issue a crl".into(),
+                ));
+            }
+            (Some(cert.clone()), chain.to_vec(), keys.device.signer())
+        }
+    };
+
+    let mut crl = SignedCrl {
+        ty: nsid::CRL.into(),
+        issuer_did: args.issuer_did.into(),
+        issuer_root: args.issuer_root.clone(),
+        issuer_device,
+        issuer_chain,
+        revoked: args.revoked.clone(),
+        issued_at: args.now,
+        expires_at,
+        sig: Bytes::default(),
+    };
+    crl.sig = signer.sign(crl.transcript().as_bytes());
+    Ok(crl)
+}
+
+/// Verifies a [`SignedCrl`] against `anchor` and `now`.
+pub fn verify_crl(crl: &SignedCrl, anchor: &TrustAnchor, now: u64) -> Result<()> {
+    if crl.ty != nsid::CRL {
+        return Err(Error::Malformed {
+            what: "crl",
+            detail: format!("unexpected $type {:?}, expected {:?}", crl.ty, nsid::CRL),
+        });
+    }
+    if crl.issuer_did != anchor.did {
+        return Err(Error::NotAuthorized(format!(
+            "crl issued by {}, expected {}",
+            crl.issuer_did, anchor.did
+        )));
+    }
+    if TrustAnchor::for_root(&anchor.did, crl.issuer_root.root_key.as_slice()) != *anchor {
+        return Err(Error::RootKeyChanged {
+            did: anchor.did.clone(),
+        });
+    }
+    let root = VerifyingKey::from_bytes(&crl.issuer_root.root_key)?;
+    root.verify(
+        "root record",
+        crl.issuer_root.transcript(&anchor.did).as_bytes(),
+        &crl.issuer_root.sig,
+    )?;
+    if crl.expires_at <= crl.issued_at
+        || crl.issued_at > now.saturating_add(MAX_SKEW)
+        || crl.expires_at - crl.issued_at > MAX_TTL
+    {
+        return Err(Error::NotAuthorized("crl times are implausible".into()));
+    }
+    if now > crl.expires_at {
+        return Err(Error::NotAuthorized("crl has expired".into()));
+    }
+    if let Some(issuer_device) = &crl.issuer_device {
+        let device = cert::verify_chain(
+            &anchor.did,
+            &crl.issuer_root,
+            &crl.issuer_chain,
+            issuer_device,
+        )?;
+        if device.kind != DeviceKind::Full {
+            return Err(Error::NotAuthorized("crl issued by a machine".into()));
+        }
+        if crl.revoked.contains(&device.public.id)
+            || crl
+                .issuer_chain
+                .iter()
+                .any(|c| crl.revoked.contains(&c.device_id))
+        {
+            return Err(Error::NotAuthorized(
+                "crl signed by a revoked device".into(),
+            ));
+        }
+        device
+            .public
+            .sign
+            .verify("crl", crl.transcript().as_bytes(), &crl.sig)?;
+    } else {
+        if !crl.issuer_chain.is_empty() {
+            return Err(Error::Protocol(
+                "root-signed crl must not carry an issuer chain".into(),
+            ));
+        }
+        root.verify("crl", crl.transcript().as_bytes(), &crl.sig)?;
+    }
+    Ok(())
+}
+
+fn check_crl_and_allowlist(
+    bundle: &Bundle,
+    crl: Option<&SignedCrl>,
+    allowed_issuers: Option<&BTreeSet<DeviceId>>,
+) -> Result<()> {
+    if let Some(crl) = crl {
+        if crl.revoked.contains(&bundle.issuer_device.device_id)
+            || bundle
+                .issuer_chain
+                .iter()
+                .any(|c| crl.revoked.contains(&c.device_id))
+        {
+            return Err(Error::NotAuthorized(format!(
+                "bundle issuer device {} is revoked by crl",
+                bundle.issuer_device.device_id
+            )));
+        }
+        if crl.revoked.contains(&bundle.recipient) {
+            return Err(Error::NotAuthorized(format!(
+                "recipient machine {} is revoked by crl",
+                bundle.recipient
+            )));
+        }
+    }
+    if let Some(allowed) = allowed_issuers
+        && !allowed.contains(&bundle.issuer_device.device_id)
+    {
+        return Err(Error::NotAuthorized(format!(
+            "bundle issuer device {} is not in allowed issuers",
+            bundle.issuer_device.device_id
+        )));
+    }
+    Ok(())
+}
+
+/// Verifies a bundle against the machine's trust anchor, optional [`SignedCrl`],
+/// optional `allowed_issuers` device allowlist, and replay guard, and opens it.
+/// Returns the environment and the updated [`ReplayGuard`] to persist.
+pub fn open_with_crl(
     bundle: &Bundle,
     machine: &DeviceKeys,
     anchor: &TrustAnchor,
     guard: &ReplayGuard,
+    crl: Option<&SignedCrl>,
+    allowed_issuers: Option<&BTreeSet<DeviceId>>,
     now: u64,
 ) -> Result<(BTreeMap<String, String>, ReplayGuard)> {
+    if let Some(crl) = crl {
+        verify_crl(crl, anchor, now)?;
+    }
     if bundle.ty != nsid::BUNDLE {
         return Err(Error::Malformed {
             what: "bundle",
@@ -364,7 +643,6 @@ pub fn open(
         });
     }
     // Checks the root record, then the chain from it down to the issuer.
-    // Machines cannot see revocations, which is why bundles are short-lived.
     let device = cert::verify_chain(
         &anchor.did,
         &bundle.issuer_root,
@@ -374,6 +652,7 @@ pub fn open(
     if device.kind != DeviceKind::Full {
         return Err(Error::NotAuthorized("bundle issued by a machine".into()));
     }
+    check_crl_and_allowlist(bundle, crl, allowed_issuers)?;
     device
         .public
         .sign
@@ -416,6 +695,19 @@ pub fn open(
             digest: Some(digest),
         },
     ))
+}
+
+/// Verifies a bundle against the machine's trust anchor and replay guard and
+/// opens it. Returns the environment and the guard to store if the
+/// environment is applied.
+pub fn open(
+    bundle: &Bundle,
+    machine: &DeviceKeys,
+    anchor: &TrustAnchor,
+    guard: &ReplayGuard,
+    now: u64,
+) -> Result<(BTreeMap<String, String>, ReplayGuard)> {
+    open_with_crl(bundle, machine, anchor, guard, None, None, now)
 }
 
 #[cfg(test)]
@@ -692,5 +984,205 @@ mod tests {
         forged.ct = sealed.ct;
         forged.sig = issuer.device.signer().sign(forged.transcript().as_bytes());
         assert!(open(&forged, &machine, &anchor, &ReplayGuard::default(), 120).is_err());
+    }
+
+    struct VouchedFixture {
+        account: AccountKeys,
+        root: RootRecord,
+        cert: DeviceRecord,
+        issuer: LocalIdentity,
+        child: LocalIdentity,
+        anchor: TrustAnchor,
+        machine: DeviceKeys,
+        bundle_from_parent: Bundle,
+        bundle_from_child: Bundle,
+    }
+
+    fn vouched_fixture() -> VouchedFixture {
+        let (account, root, cert, issuer, anchor) = test_issuer();
+        let child_keys = DeviceKeys::generate();
+        let child_cert = cert::vouch_for_device(
+            "did:plc:alice",
+            &issuer.device,
+            &child_keys.public(),
+            "desktop",
+            DeviceKind::Full,
+            2,
+        )
+        .unwrap();
+        let child = LocalIdentity {
+            did: "did:plc:alice".into(),
+            device: child_keys,
+            kind: DeviceKind::Full,
+            name: "desktop".into(),
+            account: None,
+        };
+        let machine = DeviceKeys::generate();
+        let recipient = MachinePublic::of(&machine);
+        let env = BTreeMap::from([("API_KEY".to_owned(), "secret".to_owned())]);
+        let vault = "at:space/did:plc:alice/academy.rawkode.dern.vault/prod";
+
+        let bundle_from_parent = seal(&SealBundle {
+            vault,
+            epoch: 1,
+            env: &env,
+            issuer: &issuer,
+            issuer_root: &root,
+            issuer_device: &cert,
+            issuer_chain: &[],
+            recipient: &recipient,
+            now: 100,
+            ttl: 300,
+        })
+        .unwrap();
+        let bundle_from_child = seal(&SealBundle {
+            vault,
+            epoch: 2,
+            env: &env,
+            issuer: &child,
+            issuer_root: &root,
+            issuer_device: &child_cert,
+            issuer_chain: std::slice::from_ref(&cert),
+            recipient: &recipient,
+            now: 110,
+            ttl: 300,
+        })
+        .unwrap();
+
+        VouchedFixture {
+            account,
+            root,
+            cert,
+            issuer,
+            child,
+            anchor,
+            machine,
+            bundle_from_parent,
+            bundle_from_child,
+        }
+    }
+
+    #[test]
+    fn open_with_crl_enforces_revocations_and_expiry() {
+        let f = vouched_fixture();
+        let revoked_child = BTreeSet::from([f.child.device.id()]);
+        let crl_device = issue_crl(&IssueCrl {
+            issuer_did: "did:plc:alice",
+            issuer_root: &f.root,
+            revoked: &revoked_child,
+            signer: CrlSigner::Device {
+                keys: &f.issuer,
+                cert: &f.cert,
+                chain: &[],
+            },
+            now: 115,
+            ttl: 60,
+        })
+        .unwrap();
+
+        let (opened, _) = open_with_crl(
+            &f.bundle_from_parent,
+            &f.machine,
+            &f.anchor,
+            &ReplayGuard::default(),
+            Some(&crl_device),
+            None,
+            120,
+        )
+        .unwrap();
+        assert_eq!(opened["API_KEY"], "secret");
+
+        assert!(matches!(
+            open_with_crl(
+                &f.bundle_from_child,
+                &f.machine,
+                &f.anchor,
+                &ReplayGuard::default(),
+                Some(&crl_device),
+                None,
+                120,
+            ),
+            Err(Error::NotAuthorized(_))
+        ));
+        assert!(matches!(
+            open_with_crl(
+                &f.bundle_from_parent,
+                &f.machine,
+                &f.anchor,
+                &ReplayGuard::default(),
+                Some(&crl_device),
+                None,
+                176,
+            ),
+            Err(Error::NotAuthorized(_))
+        ));
+    }
+
+    #[test]
+    fn open_with_crl_enforces_chain_revocations_and_allowed_issuers() {
+        let f = vouched_fixture();
+        let revoked_parent = BTreeSet::from([f.issuer.device.id()]);
+        let crl_root = issue_crl(&IssueCrl {
+            issuer_did: "did:plc:alice",
+            issuer_root: &f.root,
+            revoked: &revoked_parent,
+            signer: CrlSigner::Root(f.account.root()),
+            now: 115,
+            ttl: 120,
+        })
+        .unwrap();
+        assert!(matches!(
+            open_with_crl(
+                &f.bundle_from_child,
+                &f.machine,
+                &f.anchor,
+                &ReplayGuard::default(),
+                Some(&crl_root),
+                None,
+                120,
+            ),
+            Err(Error::NotAuthorized(_))
+        ));
+        assert!(
+            issue_crl(&IssueCrl {
+                issuer_did: "did:plc:alice",
+                issuer_root: &f.root,
+                revoked: &revoked_parent,
+                signer: CrlSigner::Device {
+                    keys: &f.issuer,
+                    cert: &f.cert,
+                    chain: &[],
+                },
+                now: 115,
+                ttl: 60,
+            })
+            .is_err()
+        );
+
+        let only_child = BTreeSet::from([f.child.device.id()]);
+        assert!(matches!(
+            open_with_crl(
+                &f.bundle_from_parent,
+                &f.machine,
+                &f.anchor,
+                &ReplayGuard::default(),
+                None,
+                Some(&only_child),
+                120,
+            ),
+            Err(Error::NotAuthorized(_))
+        ));
+        assert!(
+            open_with_crl(
+                &f.bundle_from_child,
+                &f.machine,
+                &f.anchor,
+                &ReplayGuard::default(),
+                None,
+                Some(&only_child),
+                120,
+            )
+            .is_ok()
+        );
     }
 }

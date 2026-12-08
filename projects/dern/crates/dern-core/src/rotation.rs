@@ -18,19 +18,47 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::crypto::SymmetricKey;
+use crate::encoding::Bytes;
 use crate::fsm::StateMachine;
 use crate::membership::Role;
 use crate::vault::{VaultKey, VaultRef};
 use crate::{Error, Result};
 
+mod vault_key_serde {
+    use super::{Bytes, SymmetricKey, VaultKey, Zeroizing};
+    use serde::{Deserialize as _, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(key: &VaultKey, s: S) -> Result<S::Ok, S::Error> {
+        let b = Bytes(key.0.expose().to_vec());
+        serde::Serialize::serialize(&b, s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<VaultKey, D::Error> {
+        let mut bytes = Bytes::deserialize(d)?;
+        let raw = Zeroizing::new(
+            bytes
+                .to_array("vault key")
+                .map_err(serde::de::Error::custom)?,
+        );
+        zeroize::Zeroize::zeroize(&mut bytes.0);
+        Ok(VaultKey(SymmetricKey::from_bytes(*raw)))
+    }
+}
+
 /// What a rotation will do.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Plan {
     /// Vault being rotated.
     pub vault: VaultRef,
     /// The epoch being created.
     pub new_epoch: u64,
     /// Its key.
+    #[serde(with = "vault_key_serde")]
     pub new_key: VaultKey,
     /// Accounts losing access.
     pub removed: Vec<String>,
@@ -43,7 +71,8 @@ pub struct Plan {
 }
 
 /// Rotation state. Each non-terminal state names the step in progress.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Rotation {
     /// Ready to start.
     Planned(Plan),
@@ -61,6 +90,9 @@ pub enum Rotation {
         epoch: u64,
     },
 }
+
+/// Alias for persisted rotation state stored in [`crate::ports::TrustStore`].
+pub type RotationPlan = Rotation;
 
 /// Inputs to [`Rotation`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +176,66 @@ impl Rotation {
             expiries,
             flag_items,
         })
+    }
+
+    /// Returns the underlying [`Plan`] unless rotation is already `Done`.
+    #[must_use]
+    pub fn plan_ref(&self) -> Option<&Plan> {
+        match self {
+            Self::Planned(p)
+            | Self::RevokingAccess(p)
+            | Self::WrappingKeys(p)
+            | Self::Reencrypting(p)
+            | Self::Activating(p) => Some(p),
+            Self::Done { .. } => None,
+        }
+    }
+
+    /// Returns the vault reference for this rotation, unless `Done`.
+    #[must_use]
+    pub fn vault(&self) -> Option<&VaultRef> {
+        self.plan_ref().map(|p| &p.vault)
+    }
+
+    /// Returns the target epoch of this rotation.
+    #[must_use]
+    pub fn target_epoch(&self) -> u64 {
+        match self {
+            Self::Done { epoch } => *epoch,
+            _ => self.plan_ref().expect("non-Done has plan").new_epoch,
+        }
+    }
+
+    /// Re-emits the in-flight effect for an interrupted non-terminal state so
+    /// a driver can resume safely without repeating earlier steps.
+    #[must_use]
+    pub fn resume_effect(&self) -> Option<RotationEffect> {
+        match self {
+            Self::RevokingAccess(p) => Some(RotationEffect::RevokeSpaceAccess {
+                vault: p.vault.clone(),
+                dids: p.removed.clone(),
+            }),
+            Self::WrappingKeys(p) => Some(RotationEffect::WrapKeys {
+                vault: p.vault.clone(),
+                epoch: p.new_epoch,
+                key: p.new_key.clone(),
+                members: p.members.keys().cloned().collect(),
+            }),
+            Self::Reencrypting(p) => Some(RotationEffect::Reencrypt {
+                vault: p.vault.clone(),
+                epoch: p.new_epoch,
+                key: p.new_key.clone(),
+                flag_items: p.flag_items,
+            }),
+            Self::Activating(p) => Some(RotationEffect::Activate {
+                vault: p.vault.clone(),
+                epoch: p.new_epoch,
+                key: p.new_key.clone(),
+                members: p.members.clone(),
+                expiries: p.expiries.clone(),
+            }),
+            Self::Planned(_) | Self::Done { .. } => None,
+        }
     }
 }
 
@@ -266,5 +358,51 @@ mod tests {
             .collect();
         assert_eq!(kinds, ["revoke", "wrap", "reencrypt", "activate"]);
         assert!(rot.handle(RotationEvent::Applied).is_err());
+    }
+
+    #[test]
+    fn rotation_states_round_trip_through_json_and_resume_effects() {
+        let vault = VaultRef::parse(
+            "at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/academy.rawkode.dern.vault/v",
+        )
+        .unwrap();
+        let members = BTreeMap::from([
+            ("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa".to_owned(), Role::Owner),
+            ("did:plc:bbbbbbbbbbbbbbbbbbbbbbbb".to_owned(), Role::Writer),
+        ]);
+        let mut rot = Rotation::plan(
+            vault,
+            2,
+            members,
+            BTreeMap::from([("did:plc:bbbbbbbbbbbbbbbbbbbbbbbb".to_owned(), 5_000)]),
+            vec!["did:plc:bbbbbbbbbbbbbbbbbbbbbbbb".into()],
+            true,
+        );
+        assert!(rot.resume_effect().is_none());
+        let expected_names = [
+            "RevokingAccess",
+            "WrappingKeys",
+            "Reencrypting",
+            "Activating",
+        ];
+        let mut event = RotationEvent::Start;
+        for name in expected_names {
+            let (next, _) = rot.handle(event).unwrap();
+            assert_eq!(next.state_name(), name);
+            let encoded = serde_json::to_vec(&next).unwrap();
+            let decoded: Rotation = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(decoded, next);
+            assert!(decoded.resume_effect().is_some());
+            assert_eq!(decoded.target_epoch(), 3);
+            rot = decoded;
+            event = RotationEvent::Applied;
+        }
+        let (done, fx) = rot.handle(RotationEvent::Applied).unwrap();
+        assert!(fx.is_empty());
+        assert!(done.is_terminal());
+        assert!(done.resume_effect().is_none());
+        let encoded = serde_json::to_vec(&done).unwrap();
+        let decoded: Rotation = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, done);
     }
 }

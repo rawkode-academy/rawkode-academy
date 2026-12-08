@@ -17,6 +17,9 @@ const PAD_BUCKETS: [usize; 5] = [256, 1024, 4096, 16_384, 65_536];
 /// Deterministic `item_id` for a vault's `dern.config` module.
 pub const CONFIG_ITEM_ID: &str = "dern-config";
 
+/// Deterministic `item_id` for an account's synced verified contacts item.
+pub const CONTACTS_ITEM_ID: &str = "dern-contacts";
+
 /// An item's type: the name of a CUE definition in the vault's config, such
 /// as `#Passport`, or one of Dern's reserved internal types.
 ///
@@ -52,6 +55,8 @@ impl ItemType {
     pub const CONFIG: &'static str = "dern.config";
     /// A link to an item shared through its own vault.
     pub const LINK: &'static str = "dern.link";
+    /// Synced verified contacts stored in the account's personal vault.
+    pub const CONTACTS: &'static str = "dern.contacts";
     /// Environment variables for `dern run` and machine bundles, when the
     /// vault's config does not define `env` itself.
     pub const ENV: &'static str = "#Env";
@@ -71,7 +76,7 @@ impl ItemType {
         }
     }
 
-    /// An internal type: [`Self::CONFIG`] or [`Self::LINK`].
+    /// An internal type: [`Self::CONFIG`], [`Self::LINK`] or [`Self::CONTACTS`].
     ///
     /// # Panics
     ///
@@ -86,7 +91,7 @@ impl ItemType {
     }
 
     fn is_reserved(s: &str) -> bool {
-        matches!(s, Self::CONFIG | Self::LINK)
+        matches!(s, Self::CONFIG | Self::LINK | Self::CONTACTS)
     }
 
     /// The CUE definition this type names, without its `#`, checked again
@@ -244,6 +249,8 @@ pub struct SealItem<'a> {
     pub version: u64,
     /// Digest of the previous version.
     pub prev: Option<[u8; 32]>,
+    /// Optional author-asserted creation time in Unix seconds.
+    pub created_at: Option<u64>,
     /// Writing device.
     pub author: &'a AuthorRef,
 }
@@ -278,6 +285,7 @@ pub(crate) fn seal_json(
         epoch: args.epoch,
         version: args.version,
         prev: args.prev.map(Bytes::from),
+        created_at: args.created_at,
         nonce: Bytes::default(),
         ct: Bytes::default(),
         author: args.author.clone(),
@@ -337,6 +345,7 @@ mod tests {
                 key: &key,
                 version: 1,
                 prev: None,
+                created_at: Some(1_700_000_000),
                 author: &author,
             },
             device.signer(),
@@ -346,6 +355,16 @@ mod tests {
         assert_eq!(rec.ct.as_slice().len(), 256 + 16);
         verify(&rec, &device.public().sign).unwrap();
         assert_eq!(open(&rec, &key).unwrap(), plaintext());
+
+        let mut tampered_ts = rec.clone();
+        tampered_ts.created_at = Some(1_700_000_001);
+        assert!(verify(&tampered_ts, &device.public().sign).is_err());
+        assert!(open(&tampered_ts, &key).is_err());
+
+        let mut stripped_ts = rec.clone();
+        stripped_ts.created_at = None;
+        assert!(verify(&stripped_ts, &device.public().sign).is_err());
+        assert!(open(&stripped_ts, &key).is_err());
 
         let mut bumped = rec.clone();
         bumped.version = 2;
@@ -363,6 +382,10 @@ mod tests {
         assert_eq!(kind_of("#Login").unwrap().as_str(), "#Login");
         assert_eq!(kind_of("dern.config").unwrap().as_str(), ItemType::CONFIG);
         assert_eq!(kind_of("dern.link").unwrap().as_str(), ItemType::LINK);
+        assert_eq!(
+            kind_of("dern.contacts").unwrap().as_str(),
+            ItemType::CONTACTS
+        );
         for bad in [
             "",
             "#",
