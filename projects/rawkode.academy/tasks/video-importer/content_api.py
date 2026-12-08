@@ -226,6 +226,49 @@ class D1Client:
         return payload["result"]
 
 
+VIDEO_PROCESSING_QUEUE = "platform-video-processing"
+
+
+def _cloudflare(account_id, api_token, method, path, body=None, timeout=60):
+    url = f"{CLOUDFLARE_API}/accounts/{account_id}{path}"
+    data = json.dumps(body).encode() if body is not None else None
+    request = urllib.request.Request(url, data=data, method=method, headers={
+        "Authorization": f"Bearer {api_token}",
+        "Content-Type": "application/json",
+    })
+    try:
+        with _urlopen(request, timeout) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as e:
+        raise D1Error(f"Cloudflare {method} {path} failed ({e.code}): {e.read().decode(errors='replace')}") from e
+    if not payload.get("success"):
+        raise D1Error(f"Cloudflare {method} {path} failed: {payload.get('errors')}")
+    return payload["result"]
+
+
+def enqueue_transcode(video_id, account_id=None, api_token=None, now=None):
+    """
+    Ask platform/video-processing to transcode videos/<id>/original.mkv into the
+    HLS ladder and original.mp3 under videos/<id>/. Returns the job id. The job
+    runs in a Cloudflare Container; this only queues it, so it is not finished
+    when this returns: look for videos/<id>/stream.m3u8 and transcode-status.json.
+    """
+    account_id = account_id or os.environ.get("CLOUDFLARE_ACCOUNT_ID")
+    api_token = api_token or os.environ.get("CLOUDFLARE_API_TOKEN")
+    if not account_id or not api_token:
+        raise D1Error("CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are required to queue a transcode")
+    queues = _cloudflare(account_id, api_token, "GET", "/queues")
+    queue = next((q for q in queues if q.get("queue_name") == VIDEO_PROCESSING_QUEUE), None)
+    if queue is None:
+        raise D1Error(f"Queue {VIDEO_PROCESSING_QUEUE} does not exist")
+    job_id = f"transcode-{video_id}-{int(now if now is not None else time.time())}"
+    _cloudflare(account_id, api_token, "POST", f"/queues/{queue['queue_id']}/messages", {
+        "body": {"kind": "transcode", "jobId": job_id, "videoId": video_id},
+    })
+    logger.info(f"Queued transcode job {job_id}")
+    return job_id
+
+
 def write_video(client, row):
     """Insert the row; returns True if a row was created, False if it existed."""
     sql, params = insert_video_statement(row)

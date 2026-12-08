@@ -23,6 +23,7 @@ from urllib.parse import urlparse
 import shutil
 from content_api import (
     D1Client,
+    enqueue_transcode,
     insert_video_sql,
     invalidate_cache,
     video_row,
@@ -31,7 +32,6 @@ from content_api import (
 
 # Create a cuid generator instance
 cuid_generator = Cuid()
-from google.cloud import run_v2
 
 logging.basicConfig(
     level=logging.INFO,
@@ -53,6 +53,7 @@ class ProcessingState:
         'audio_uploaded_content',
         'subtitles_uploaded_content',
         'thumbnail_uploaded_content',
+        # Named for the Cloud Run job it used to start; kept so saved state files still resume.
         'cloud_run_triggered',
         'd1_written',
         'cache_invalidated',
@@ -176,12 +177,6 @@ class DescriptDownloader:
         self.content_bucket = os.environ.get('CONTENT_BUCKET')
         if not self.content_bucket:
             raise ValueError("CONTENT_BUCKET environment variable is not set")
-        
-        # Initialize Google Cloud Run Jobs client
-        self.jobs_client = run_v2.JobsClient()
-        self.gcp_project = os.environ.get('GCP_PROJECT', 'rawkode-academy-production')
-        self.gcp_location = os.environ.get('GCP_LOCATION', 'europe-west2')
-        self.gcp_job_name = os.environ.get('GCP_JOB_NAME', 'transcoding-job')
         
         # Cloudflare API credentials for cache purging
         self.cf_api_token = os.environ.get('CLOUDFLARE_API_TOKEN')
@@ -446,47 +441,10 @@ class DescriptDownloader:
             logger.error(f"Error purging cache: {str(e)}")
             return False
 
-    def trigger_cloud_run_job(self, video_cuid):
-        """Trigger Google Cloud Run job with VIDEO_ID environment variable."""
-        try:
-            # Construct the full job name
-            job_name = f"projects/{self.gcp_project}/locations/{self.gcp_location}/jobs/{self.gcp_job_name}"
-
-            logger.info(f"Triggering Cloud Run job: {job_name}")
-
-            # Create execution request with environment override
-            request = run_v2.RunJobRequest(
-                name=job_name,
-                overrides=run_v2.types.RunJobRequest.Overrides(
-                    container_overrides=[
-                        run_v2.types.RunJobRequest.Overrides.ContainerOverride(
-                            env=[
-                                run_v2.types.EnvVar(
-                                    name="VIDEO_ID",
-                                    value=video_cuid
-                                )
-                            ]
-                        )
-                    ]
-                )
-            )
-
-            # Execute the job
-            operation = self.jobs_client.run_job(request=request)
-
-            # Get the operation name from the response
-            if hasattr(operation, 'name'):
-                operation_name = operation.name
-            else:
-                # For long-running operations, extract the name differently
-                operation_name = str(operation)
-                logger.info(f"Cloud Run job triggered successfully. Operation: {operation_name}")
-            
-            return operation_name
-
-        except Exception as e:
-            logger.error(f"Error triggering Cloud Run job: {str(e)}")
-            raise
+    def trigger_transcode_job(self, video_cuid):
+        """Queue the transcode (platform/video-processing, a Cloudflare Container). Returns its job id."""
+        logger.info(f"Queueing transcode job for {video_cuid}")
+        return enqueue_transcode(video_cuid)
 
     def parse_transcript_duration(self, transcript_data):
         """Parse duration from transcript JSON."""
@@ -706,14 +664,14 @@ class DescriptDownloader:
                     )
                     state.mark_step_completed('thumbnail_uploaded_content')
 
-                # Trigger Cloud Run job
+                # Trigger the transcode job
                 if not state.is_step_completed('cloud_run_triggered') or update_mode:
-                    operation_name = self.trigger_cloud_run_job(cuid)
+                    operation_name = self.trigger_transcode_job(cuid)
                     state.set_artifact('cloud_run_operation', operation_name)
                     state.set_artifact('cloud_run_triggered_at', datetime.now().isoformat())
                     state.mark_step_completed('cloud_run_triggered')
                     if update_mode:
-                        logger.info("Update mode: Retriggered Cloud Run encoding job")
+                        logger.info("Update mode: Retriggered the transcode job")
                         logger.info("Note: CDN cache purging should be done AFTER transcoding completes")
                         logger.info(f"To purge cache after transcoding, run:")
                         logger.info(f"  curl -X POST 'https://api.cloudflare.com/client/v4/zones/{self.cf_zone_id}/purge_cache' \\")

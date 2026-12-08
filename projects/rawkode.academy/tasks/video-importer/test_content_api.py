@@ -166,6 +166,30 @@ class D1ClientTest(unittest.TestCase):
                 client.query("SELECT 1")
 
 
+class EnqueueTranscodeTest(unittest.TestCase):
+    def test_queues_a_transcode_job_for_the_video(self):
+        responses = [
+            respond({"success": True, "result": [{"queue_id": "other", "queue_name": "x"}, {"queue_id": "q1", "queue_name": "platform-video-processing"}]}),
+            respond({"success": True, "result": {}}),
+        ]
+        with mock.patch("content_api._urlopen", side_effect=responses) as urlopen:
+            job_id = content_api.enqueue_transcode("vid1", "acct", "tok", now=1000)
+        self.assertEqual(job_id, "transcode-vid1-1000")
+        lookup, post = (call[0][0] for call in urlopen.call_args_list)
+        self.assertEqual(lookup.full_url, "https://api.cloudflare.com/client/v4/accounts/acct/queues")
+        self.assertEqual(post.full_url, "https://api.cloudflare.com/client/v4/accounts/acct/queues/q1/messages")
+        self.assertEqual(post.get_header("Authorization"), "Bearer tok")
+        self.assertEqual(json.loads(post.data), {"body": {"kind": "transcode", "jobId": "transcode-vid1-1000", "videoId": "vid1"}})
+
+    def test_missing_queue_or_credentials_fail_loudly(self):
+        with mock.patch("content_api._urlopen", return_value=respond({"success": True, "result": []})):
+            with self.assertRaisesRegex(content_api.D1Error, "does not exist"):
+                content_api.enqueue_transcode("vid1", "acct", "tok")
+        with mock.patch.dict("os.environ", {}, clear=True):
+            with self.assertRaisesRegex(content_api.D1Error, "CLOUDFLARE_API_TOKEN"):
+                content_api.enqueue_transcode("vid1")
+
+
 class InvalidateCacheTest(unittest.TestCase):
     def test_no_token_is_noop(self):
         with mock.patch.dict("os.environ", {}, clear=True), mock.patch("content_api._urlopen") as urlopen:
