@@ -294,6 +294,12 @@ flake = "."
 digest = "sha256:e0edb09211430341ac6af83b7e923a3df8ff3aeeb1a7cab50578d062d8c10d66"
 lockfile = "flake.lock"
 
+[runtimes."projects/rawkode.academy/platform/video-processing"]
+type = "nix"
+flake = "."
+digest = "sha256:82756de00dc5a94a422a1d44694e90880edcffc6b2ecb8f33a39944211f30531"
+lockfile = "projects/rawkode.academy/platform/video-processing/flake.lock"
+
 [runtimes."projects/rawkode.academy/platform/video-technologies"]
 type = "nix"
 flake = "."

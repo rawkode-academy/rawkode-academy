@@ -1,0 +1,23 @@
+{
+  "name": "@rawkode-academy/video-processing",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "types": "wrangler types",
+    "check": "npm run types && tsc --noEmit",
+    "test": "node --experimental-transform-types --no-warnings --test test/*.test.ts",
+    "dry-run": "wrangler deploy --dry-run",
+    "provision": "sh scripts/provision.sh",
+    "deploy": "sh scripts/provision.sh && wrangler deploy",
+    "enqueue": "node --experimental-transform-types --no-warnings scripts/enqueue.ts"
+  },
+  "overrides": {
+    "workerd": "1.20261031.1"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "typescript": "5.9.3",
+    "wrangler": "4.156.0"
+  }
+}
