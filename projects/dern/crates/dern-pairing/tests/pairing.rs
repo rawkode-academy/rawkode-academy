@@ -614,3 +614,78 @@ async fn mailbox_channel_rejects_duplicate_seq_and_forged_own_role() {
     assert!(err2.to_string().contains("forged"), "{err2}");
     assert!(forged_mb.closed.load(Ordering::Acquire));
 }
+
+struct DelayedSponsorMailbox {
+    inner: MemoryClient,
+    delay_ack_polls: AtomicUsize,
+}
+
+#[async_trait]
+impl PairingMailbox for DelayedSponsorMailbox {
+    async fn open_session(&self, session: &str) -> Result<()> {
+        self.inner.open_session(session).await
+    }
+
+    async fn post(&self, session: &str, post: &PairingPost) -> Result<()> {
+        self.inner.post(session, post).await
+    }
+
+    async fn posts(&self, session: &str) -> Result<Vec<PairingPost>> {
+        let posts = self.inner.posts(session).await?;
+        // Once Joiner has posted Ack (seq=1), hold Sponsor's poll briefly so
+        // Joiner's drive_joiner() finishes and drops MailboxChannel first.
+        if posts
+            .iter()
+            .any(|p| p.from == PairingRole::Joiner && p.seq == 1)
+            && self.delay_ack_polls.fetch_add(1, Ordering::AcqRel) == 0
+        {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        Ok(posts)
+    }
+
+    async fn close_session(&self, session: &str) -> Result<()> {
+        self.inner.close_session(session).await
+    }
+}
+
+#[tokio::test]
+async fn shared_joiner_finish_drop_leaves_mailbox_for_sponsor_ack() {
+    let net = MemoryNetwork::new();
+    let laptop: Arc<dyn PairingMailbox> = Arc::new(DelayedSponsorMailbox {
+        inner: net.client("did:plc:alice", "alice.test"),
+        delay_ack_polls: AtomicUsize::new(0),
+    });
+    let phone: Arc<dyn PairingMailbox> = Arc::new(net.client("did:plc:alice", "alice.test"));
+    let secret = PairingSecret::generate();
+    let session = secret.session_id();
+    let (sponsor, joiner, _) = machines(secret.clone());
+
+    let joiner_side = async {
+        let mut channel =
+            MailboxChannel::open_shared(Arc::clone(&phone), &secret, PairingRole::Joiner)
+                .await
+                .unwrap()
+                .with_timing(Duration::from_millis(5), Duration::from_secs(5));
+        let res = drive_joiner(joiner, &mut channel, &Recorder::default()).await;
+        drop(channel);
+        // Yield so any spawned Drop cleanup task would run before Sponsor finishes.
+        tokio::task::yield_now().await;
+        res
+    };
+    let sponsor_side = async {
+        let mut channel =
+            MailboxChannel::open_shared(Arc::clone(&laptop), &secret, PairingRole::Sponsor)
+                .await
+                .unwrap()
+                .with_timing(Duration::from_millis(5), Duration::from_secs(5));
+        drive_sponsor(sponsor, &mut channel, &Recorder::default()).await
+    };
+
+    let (identity, device) = tokio::join!(joiner_side, sponsor_side);
+    assert_eq!(device.unwrap().public, identity.unwrap().device.public());
+    assert!(
+        !net.has_pairing_session("did:plc:alice", &session),
+        "sponsor must close the mailbox after reading Ack"
+    );
+}

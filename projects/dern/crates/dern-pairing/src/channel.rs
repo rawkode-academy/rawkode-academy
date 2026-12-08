@@ -320,9 +320,13 @@ impl PairingChannel for MailboxChannel<'_> {
 
     async fn finish(&mut self) -> Result<()> {
         // The sponsor reads last (the joiner's acknowledgement), so it
-        // clears the mailbox.
+        // clears the mailbox. Mark the joiner's handle finished so its
+        // `Drop` impl does not race `close_session` before the sponsor reads
+        // `Ack` (while an unfinished/cancelled joiner still cleans up on drop).
         if self.role == PairingRole::Sponsor {
             self.close().await?;
+        } else {
+            self.closed.store(true, Ordering::Release);
         }
         Ok(())
     }
