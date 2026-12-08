@@ -7,27 +7,29 @@ the drafts bucket, so nobody has to open a page or upload from a particular brow
 
 ```
 R2 drafts bucket  --object-create reviews/*/v*.mp4-->  queue collab-fingerprinter
-   --> dispatch.ts (Worker)  --jobs.run, two signed URLs-->  Cloud Run job collab-fingerprint-job
-   --> job.ts: ffmpeg over the cut, PUT reviews/<review>/v<N>.fp
+   --> worker.ts (Worker: dispatch.ts consumer)  --signed read and write URLs-->  Durable Object Fingerprinter
+   --> its Cloudflare Container (Dockerfile, job.ts): ffmpeg over the cut, PUT reviews/<review>/v<N>.fp
 ```
 
-Same shape as `studio-recording-ingest` and the transcoding job. The job holds no
-bucket credentials: the Worker signs a read URL for the cut and a write URL for the
-fingerprint (3 hours each), and passes them as environment overrides.
+No Google Cloud. The container holds no bucket credentials: the Worker signs a read URL for the cut and a write URL for the
+fingerprint (3 hours each) and passes them as environment variables. There is one Durable Object per cut, so a redelivered
+queue message waits on the run in flight instead of starting a second container. The container exits when it is done; the
+Worker then checks that the `.fp` exists, and retries the message (2 minutes later, up to 8 times, then the dead-letter queue) if not.
 
 - `extract.ts`: ffmpeg fingerprinting of a path or URL. Output frame k is the frame showing mid-way through second k.
-- `job.ts` and `Dockerfile`: the Cloud Run job. Build from the portal directory: `npm run fingerprinter:image`.
-- `dispatch.ts` and `wrangler.jsonc`: the queue consumer. A cut that already has a `.fp` is skipped, so the browser's upload-time fingerprint and this job don't fight.
+- `job.ts` and `Dockerfile`: what runs in the container.
+- `dispatch.ts`: notification filtering, URL signing, the run and its check. Plain TypeScript so it runs in Node tests.
+- `worker.ts` and `wrangler.jsonc`: the Worker entry, the Durable Object that owns the container, and the container, queue and migration config.
+- `provision.sh`: creates the queue, the dead-letter queue and the R2 notification if they are missing.
 
-Tests: `test/extract.test.ts` (ffmpeg on generated video), `test/job.test.ts` (the job streaming over ranged HTTP and PUTting its result), `test/dispatch.test.ts` (notification filtering, the Google JWT, the job request, retries).
+A cut that already has a `.fp` is skipped, so the browser's upload-time fingerprint and this container don't fight.
 
-## Rollout (in this order; nothing here is created by CI)
+Tests: `test/extract.test.ts` (ffmpeg on generated video), `test/job.test.ts` (the job streaming over ranged HTTP and PUTting its result), `test/dispatch.test.ts` (notification filtering, the run, the stored-fingerprint check, retries).
 
-1. Push the image: `npm run fingerprinter:image`, then `docker push` it (the same registry and habit as `tasks/transcoding-job`).
-2. Create the Cloud Run job `collab-fingerprint-job` in `rawkode-academy-production` / `europe-west2` from that image: 1 task, `FINGERPRINT_SOURCE_URL` and `FINGERPRINT_TARGET_URL` supplied per run, 2 vCPU / 2 GiB, a task timeout of 1 hour, 1 retry.
-3. Let the service account in the `GCP_SERVICE_ACCOUNT_JSON` secret run it: `run.jobs.runWithOverrides` on that job.
-4. `npm run fingerprinter:queues`, then `npm run fingerprinter:deploy` (or `cuenv task fingerprinterDeploy`), then `npm run fingerprinter:notify`.
-5. Upload a short cut to a test review and watch for `reviews/<review>/v<N>.fp` appear in the drafts bucket.
+## Deploy
 
-A fingerprint is also made in the uploader's browser and is the fallback for a cut with none; the dispatcher
-skips any cut that has one.
+CI does it. A push to main that touches this directory runs `fingerprinterDeploy` after the portal's `deploy`: it runs `provision.sh`, then `wrangler deploy -c fingerprinter/wrangler.jsonc`, which builds the image (the runner needs Docker) and rolls the container out. Pull requests run `fingerprinterDryRun`, which builds the same image. Nothing is created by hand.
+
+To check it live, put a short MP4 at `reviews/<test-review>/v1.mp4` in the drafts bucket and watch for `reviews/<test-review>/v1.fp`.
+
+A fingerprint is also made in the uploader's browser and is the fallback for a cut with none.

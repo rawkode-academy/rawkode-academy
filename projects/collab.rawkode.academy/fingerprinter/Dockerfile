@@ -1,5 +1,5 @@
-# Build from the portal's directory so the job can reach src/lib/fingerprint.ts:
-#   docker build -f fingerprinter/Dockerfile -t <registry>/platform/collab-fingerprint-job .
+# Cloudflare Container for fingerprinter/worker.ts. The build context is the portal directory so the job can reach src/lib/fingerprint.ts.
+#   wrangler builds this image on deploy (fingerprinter/wrangler.jsonc, context: the portal directory).
 FROM docker.io/library/node:24-slim
 
 RUN apt-get update \
