@@ -12,31 +12,41 @@
 //! [`VaultTransport`]: crate::ports::VaultTransport
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::blob::{self, BLOB_CHUNK_PAYLOAD_MAX, BlobContext};
 use crate::bundle::{
     self, Bundle, CrlSigner, IssueCrl, MachinePublic, SealBundle, SignedCrl, TrustAnchor,
 };
 use crate::cert::{self, VerifiedAccount};
-use crate::crypto::VerifyingKey;
+use crate::crypto::{SymmetricKey, VerifyingKey};
+use crate::encoding::Bytes;
 use crate::fsm::StateMachine as _;
-use crate::item::{self, ItemPlaintext, ItemType, SealItem};
+use crate::item::{
+    self, AttachmentRef, CustomSection, ItemPlaintext, ItemType, SealItem, UrlBinding, UrlMatchMode,
+};
 use crate::keys::{AccountKeys, DeviceId, DeviceKeys, DeviceKind, DevicePublic, LocalIdentity};
 use crate::membership::{self, NewEntry, Role};
 use crate::nsid;
 use crate::pairing::Certifier;
-use crate::ports::{Clock, ItemMark, Network, SpacePolicy, TrustStore, VaultSnapshot};
+use crate::ports::{
+    Clock, IndexedItemMeta, ItemIndexFilter, ItemMark, Network, OfflineWriteOp, PendingWrite,
+    RecordPrecondition, RepoDelta, RepoSnapshot, SpacePolicy, SyncCursor, TrustStore,
+    VaultSnapshot,
+};
 use crate::records::{
-    AuthorRef, DeviceRecord, ItemRecord, RawRecord, RecoveryRecord, RootRecord, RootRotationRecord,
-    to_value,
+    AuthorRef, BlobRecord, DeviceRecord, InviteRecord, ItemRecord, RawRecord, RecoveryRecord,
+    RootRecord, RootRotationRecord, to_value,
 };
 use crate::recovery::{self, RecoveryKit, SecretKey};
 use crate::rotation::{Plan, Rotation, RotationEffect, RotationEvent};
 use crate::schema::{self, ConfigModule, Evaluated, Evaluator, ItemData, PassThrough};
 use crate::vault::{self, Recipient, VaultKey, VaultRef};
-use crate::view::{self, VaultView, ViewContext};
+use crate::view::{self, VaultView, ViewContext, ViewItem};
 use crate::{Error, Result};
 
 /// Space key of every account's personal vault.
@@ -45,6 +55,8 @@ pub const PERSONAL_SKEY: &str = "personal";
 pub const CONFIG_ITEM: &str = ".dern/config";
 /// Name of the hidden item holding synced verified contacts in the personal vault.
 pub const CONTACTS_ITEM: &str = ".dern/contacts";
+/// Name of the hidden item holding the encrypted personal account index.
+pub const INDEX_ITEM: &str = ".dern/index";
 
 /// Dern's use cases for one signed-in device.
 pub struct Engine<N, T, C> {
@@ -124,6 +136,229 @@ pub struct ItemInput {
     pub fields: BTreeMap<String, String>,
     /// Notes.
     pub notes: Option<String>,
+}
+
+/// Full 1Password-class item fields and metadata for [`Engine::put_rich_item`].
+#[derive(Debug, Clone)]
+pub struct RichItemInput {
+    /// Item name.
+    pub name: String,
+    /// Item type (e.g. `#Login`, `#Passkey`, `#CreditCard`).
+    pub kind: ItemType,
+    /// CUE-validated schema fields.
+    pub fields: BTreeMap<String, String>,
+    /// Free-text notes.
+    pub notes: Option<String>,
+    /// User-defined tags.
+    pub tags: Vec<String>,
+    /// Favourite flag.
+    pub favorite: bool,
+    /// Archived flag.
+    pub archived: bool,
+    /// Website URLs and app URIs with autofill match rules.
+    pub urls: Vec<UrlBinding>,
+    /// Custom sections and fields stored alongside CUE `fields`.
+    pub sections: Vec<CustomSection>,
+    /// Encrypted file attachment references.
+    pub attachments: Vec<AttachmentRef>,
+}
+
+impl RichItemInput {
+    /// Creates an empty rich item input with default metadata.
+    #[must_use]
+    pub fn new(name: impl Into<String>, kind: ItemType) -> Self {
+        Self {
+            name: name.into(),
+            kind,
+            fields: BTreeMap::new(),
+            notes: None,
+            tags: Vec::new(),
+            favorite: false,
+            archived: false,
+            urls: Vec::new(),
+            sections: Vec::new(),
+            attachments: Vec::new(),
+        }
+    }
+}
+
+impl From<ItemInput> for RichItemInput {
+    fn from(input: ItemInput) -> Self {
+        Self {
+            name: input.name,
+            kind: input.kind,
+            fields: input.fields,
+            notes: input.notes,
+            tags: Vec::new(),
+            favorite: false,
+            archived: false,
+            urls: Vec::new(),
+            sections: Vec::new(),
+            attachments: Vec::new(),
+        }
+    }
+}
+
+/// Per-vault UI ordering and display metadata synced via [`AccountIndex`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultMetaEntry {
+    /// Display order index (lower values first).
+    #[serde(default)]
+    pub order: u32,
+    /// Optional user-selected icon or colour label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Whether the vault is pinned in the UI.
+    #[serde(default)]
+    pub pinned: bool,
+    /// Optional local display label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// Encrypted Personal Account Index synced inside the owner's Personal vault
+/// (`kind: "dern.index"`, `item_id: "dern-index"`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountIndex {
+    /// Vault references known to this account.
+    #[serde(default)]
+    pub known_vaults: Vec<VaultRef>,
+    /// Confirmed contacts (`did -> root fingerprint`).
+    #[serde(default)]
+    pub verified_contacts: BTreeMap<String, String>,
+    /// Per-vault ordering and display metadata keyed by `VaultRef` string.
+    #[serde(default)]
+    pub vault_meta: BTreeMap<String, VaultMetaEntry>,
+    /// Favourite item identifiers (`<vault>|<item_id>` or `<item_id>`).
+    #[serde(default)]
+    pub favorite_items: Vec<String>,
+    /// Dismissed Watchtower alert keys.
+    #[serde(default)]
+    pub watchtower_dismissals: BTreeSet<String>,
+    /// Last modification time in Unix seconds.
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+/// Summary of records pruned by [`Engine::compact_vault`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompactionReport {
+    /// Superseded old-epoch envelopes deleted from own repo.
+    pub deleted_envelopes: usize,
+    /// Superseded old-epoch item versions deleted from own repo.
+    pub deleted_item_versions: usize,
+    /// Expired tombstones pruned past retention.
+    pub purged_tombstones: usize,
+    /// Orphaned blob metadata records deleted from own repo.
+    pub deleted_blobs: usize,
+}
+
+/// Competing concurrent branches detected for one item in [`VaultView::conflicts`].
+#[derive(Debug, Clone)]
+pub struct ItemConflict {
+    /// Conflicting item identifier.
+    pub item_id: String,
+    /// Deterministically chosen winning version currently shown in `latest`.
+    pub winner: ViewItem,
+    /// Competing concurrent branches at the winning height.
+    pub branches: Vec<ViewItem>,
+}
+
+/// One outbox write that collided with a remote concurrent edit on flush.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxConflict {
+    /// Queued write identifier.
+    pub write_id: String,
+    /// Target item identifier.
+    pub item_id: String,
+    /// Human-readable conflict reason.
+    pub reason: String,
+}
+
+/// Result of [`Engine::flush_outbox`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutboxFlushReport {
+    /// Outbox write ids flushed and marked synced.
+    pub synced: Vec<String>,
+    /// Writes that collided with newer remote versions and were kept in the outbox.
+    pub conflicts: Vec<OutboxConflict>,
+    /// Writes deferred due to temporary network/transport unreachability.
+    pub deferred: Vec<(String, String)>,
+}
+
+/// A shareable vault invitation produced by [`Engine::create_invite`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultInvitation {
+    /// Invited vault reference.
+    pub vault: VaultRef,
+    /// Decrypted vault name.
+    pub vault_name: String,
+    /// Inviting authority DID.
+    pub inviter_did: String,
+    /// Recipient DID.
+    pub recipient_did: String,
+    /// Granted role.
+    pub role: Role,
+    /// Optional expiry timestamp in Unix seconds.
+    pub expires_at: Option<u64>,
+    /// Deep link (`dern://join/<vault_ref>#<fingerprint>`).
+    pub link: String,
+}
+
+/// A shared vault discovered via [`Engine::discover_invites`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredInvite {
+    /// Vault reference.
+    pub vault: VaultRef,
+    /// Vault authority DID.
+    pub authority: String,
+    /// Published root key SHA-256 fingerprint of the authority.
+    pub fingerprint: String,
+    /// Whether this device has already pinned `authority`'s root key.
+    pub confirmed: bool,
+    /// Verified decrypted vault name (populated only when `confirmed` and readable).
+    pub vault_name: Option<String>,
+    /// Verified granted role (populated only when `confirmed` and readable).
+    pub role: Option<Role>,
+    /// Optional expiry timestamp in Unix seconds.
+    pub expires_at: Option<u64>,
+}
+
+/// Parses a `dern://join/<vault_ref>#<fingerprint>` deep link into its
+/// [`VaultRef`] and pinned [`TrustAnchor`].
+pub fn parse_invite_link(link: &str) -> Result<(VaultRef, TrustAnchor)> {
+    let trimmed = link.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(Error::malformed(
+            "invite link",
+            "whitespace or control characters",
+        ));
+    }
+    let rest = trimmed
+        .strip_prefix("dern://join/")
+        .ok_or_else(|| Error::malformed("invite link", "must start with dern://join/"))?;
+    let (vault_and_query, fp) = rest
+        .split_once('#')
+        .ok_or_else(|| Error::malformed("invite link", "missing #<fingerprint>"))?;
+    let vault_raw = vault_and_query.split('?').next().unwrap_or(vault_and_query);
+    let vault = VaultRef::parse(vault_raw)?;
+    let anchor = TrustAnchor::parse(&format!("{}#{fp}", vault.authority()))?;
+    Ok((vault, anchor))
+}
+
+/// Formats a `dern://join/<vault_ref>#<fingerprint>` deep link for `vault`
+/// and `anchor` (verifying `anchor.did == vault.authority()`).
+pub fn format_invite_link(vault: &VaultRef, anchor: &TrustAnchor) -> Result<String> {
+    if anchor.did != vault.authority() {
+        return Err(Error::NotAuthorized(format!(
+            "anchor {} does not match vault authority {}",
+            anchor.did,
+            vault.authority()
+        )));
+    }
+    Ok(format!("dern://join/{vault}#{}", anchor.fingerprint))
 }
 
 impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
@@ -751,20 +986,84 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             return Ok(());
         }
         fields.insert(did.to_owned(), fingerprint.to_owned());
-        let item_id = view
-            .contacts_item()
-            .map_or(item::CONTACTS_ITEM_ID, |c| c.record.item_id.as_str());
-        let plaintext = ItemPlaintext {
-            name: CONTACTS_ITEM.into(),
-            kind: ItemType::internal(ItemType::CONTACTS),
-            fields,
-            notes: None,
-            deleted: false,
-            needs_rotation: false,
-        };
+        let now = self.clock.now();
+        let existing = view.contacts_item();
+        let item_id = existing.map_or(item::CONTACTS_ITEM_ID, |c| c.record.item_id.as_str());
+        let mut plaintext =
+            ItemPlaintext::new(CONTACTS_ITEM, ItemType::internal(ItemType::CONTACTS));
+        plaintext.fields = fields;
+        plaintext.created_at = existing.map_or(now, |c| {
+            if c.plaintext.created_at == 0 {
+                now
+            } else {
+                c.plaintext.created_at
+            }
+        });
+        plaintext.updated_at = now;
         self.write_version(&view, item_id, &plaintext)
             .await
             .map(|_| ())
+    }
+
+    async fn verify_and_pin_contact(
+        &self,
+        contact_did: &str,
+        fp: &str,
+        warnings: &mut Vec<String>,
+    ) -> Result<bool> {
+        if contact_did == self.me.did {
+            return Ok(false);
+        }
+        let Ok(parsed) = TrustAnchor::parse(&format!("{contact_did}#{fp}")) else {
+            warnings.push(format!("ignoring malformed synced contact {contact_did}"));
+            return Ok(false);
+        };
+        if self.trust.pinned_root(contact_did).await?.is_some() {
+            return Ok(false);
+        }
+        let records = match self.net.account_records(contact_did).await {
+            Ok(r) => r,
+            Err(e) => {
+                warnings.push(format!("synced contact {contact_did}: {e}"));
+                return Ok(false);
+            }
+        };
+        let remembered = self.trust.revocations(contact_did).await?;
+        let verified =
+            if records.root.as_ref().is_some_and(|r| {
+                TrustAnchor::for_root(contact_did, r.root_key.as_slice()) == parsed
+            }) {
+                VerifiedAccount::verify(contact_did, &records, None, &remembered)
+            } else if let Some(rot_old) = records.root_rotations.iter().find_map(|r| {
+                (TrustAnchor::for_root(contact_did, r.old_root_key.as_slice()) == parsed)
+                    .then(|| VerifyingKey::from_bytes(&r.old_root_key).ok())
+                    .flatten()
+            }) {
+                VerifiedAccount::verify(contact_did, &records, Some(&rot_old), &remembered)
+            } else {
+                warnings.push(format!(
+                    "synced contact {contact_did} does not match its published root; not pinned"
+                ));
+                return Ok(false);
+            };
+        match verified {
+            Ok(account) => {
+                self.trust.pin_root(contact_did, &account.root).await?;
+                if !account.revoked.is_empty() {
+                    self.trust
+                        .remember_revocations(contact_did, &account.revoked)
+                        .await?;
+                }
+                self.trust.cache_account(contact_did, &records).await?;
+                Ok(true)
+            }
+            Err(e) => {
+                warnings.push(format!(
+                    "synced contact {contact_did} failed verification ({e}); not pinned"
+                ));
+                Ok(false)
+            }
+        }
     }
 
     async fn import_contacts_from_view(&self, view: &mut VaultView) -> Result<usize> {
@@ -773,58 +1072,11 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         };
         let mut imported = 0usize;
         for (contact_did, fp) in &contacts.plaintext.fields {
-            if contact_did == &self.me.did {
-                continue;
-            }
-            let Ok(parsed) = TrustAnchor::parse(&format!("{contact_did}#{fp}")) else {
-                view.warnings
-                    .push(format!("ignoring malformed synced contact {contact_did}"));
-                continue;
-            };
-            if self.trust.pinned_root(contact_did).await?.is_some() {
-                continue;
-            }
-            let records = match self.net.account_records(contact_did).await {
-                Ok(r) => r,
-                Err(e) => {
-                    view.warnings
-                        .push(format!("synced contact {contact_did}: {e}"));
-                    continue;
-                }
-            };
-            let remembered = self.trust.revocations(contact_did).await?;
-            let verified = if records.root.as_ref().is_some_and(|r| {
-                TrustAnchor::for_root(contact_did, r.root_key.as_slice()) == parsed
-            }) {
-                VerifiedAccount::verify(contact_did, &records, None, &remembered)
-            } else if let Some(rot_old) = records.root_rotations.iter().find_map(|r| {
-                (TrustAnchor::for_root(contact_did, r.old_root_key.as_slice()) == parsed)
-                    .then(|| crate::crypto::VerifyingKey::from_bytes(&r.old_root_key).ok())
-                    .flatten()
-            }) {
-                VerifiedAccount::verify(contact_did, &records, Some(&rot_old), &remembered)
-            } else {
-                view.warnings.push(format!(
-                    "synced contact {contact_did} does not match its published root; not pinned"
-                ));
-                continue;
-            };
-            match verified {
-                Ok(account) => {
-                    self.trust.pin_root(contact_did, &account.root).await?;
-                    if !account.revoked.is_empty() {
-                        self.trust
-                            .remember_revocations(contact_did, &account.revoked)
-                            .await?;
-                    }
-                    self.trust.cache_account(contact_did, &records).await?;
-                    imported += 1;
-                }
-                Err(e) => {
-                    view.warnings.push(format!(
-                        "synced contact {contact_did} failed verification ({e}); not pinned"
-                    ));
-                }
+            if self
+                .verify_and_pin_contact(contact_did, fp, &mut view.warnings)
+                .await?
+            {
+                imported += 1;
             }
         }
         Ok(imported)
@@ -1132,24 +1384,124 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Ok(vault)
     }
 
-    /// Syncs and verifies a vault, persisting high-water marks. Falls back to
-    /// the cached snapshot when the network is unreachable. Repos that have
-    /// not changed since the cached snapshot are not listed again, but the
-    /// whole snapshot is verified as if they had been.
+    async fn sync_snapshot_incremental(
+        &self,
+        vault: &VaultRef,
+        cached: Option<&VaultSnapshot>,
+    ) -> Result<(VaultSnapshot, Vec<SyncCursor>)> {
+        let writers = self.net.space_writers(vault).await?;
+        let mut repos = Vec::with_capacity(writers.len());
+        let mut new_cursors = Vec::new();
+        for (did, remote_rev) in writers {
+            let cached_repo = cached.and_then(|c| c.repos.iter().find(|r| r.did == did));
+            let cursor = self.trust.sync_cursor(vault, &did).await?;
+            if let Some(prev_repo) = cached_repo
+                && remote_rev.is_some()
+                && prev_repo.rev.as_ref() == remote_rev.as_ref()
+                && cursor.as_ref().and_then(|c| c.rev.as_ref()) == remote_rev.as_ref()
+            {
+                repos.push(prev_repo.clone());
+                continue;
+            }
+            let effective_cursor = cached_repo.and_then(|prev| {
+                cursor
+                    .as_ref()
+                    .filter(|c| prev.rev.is_some() && prev.rev == c.rev)
+            });
+            match self
+                .net
+                .list_space_records_since(vault, &did, effective_cursor)
+                .await?
+            {
+                RepoDelta::Unchanged { .. } => {
+                    if let Some(prev_repo) = cached_repo {
+                        repos.push(prev_repo.clone());
+                    } else {
+                        repos.push(RepoSnapshot {
+                            did,
+                            records: Vec::new(),
+                            rev: remote_rev,
+                        });
+                    }
+                }
+                RepoDelta::Incremental {
+                    upserted,
+                    deleted,
+                    rev,
+                    mut cursor,
+                } => {
+                    let mut map: BTreeMap<(String, String), RawRecord> = cached_repo
+                        .map(|r| {
+                            r.records
+                                .iter()
+                                .map(|rec| {
+                                    ((rec.collection.clone(), rec.rkey.clone()), rec.clone())
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for (col, rkey) in deleted {
+                        map.remove(&(col, rkey));
+                    }
+                    for rec in upserted {
+                        map.insert((rec.collection.clone(), rec.rkey.clone()), rec);
+                    }
+                    cursor.updated_at = self.clock.now();
+                    new_cursors.push(cursor);
+                    repos.push(RepoSnapshot {
+                        did,
+                        records: map.into_values().collect(),
+                        rev,
+                    });
+                }
+                RepoDelta::Full {
+                    records,
+                    rev,
+                    mut cursor,
+                } => {
+                    cursor.updated_at = self.clock.now();
+                    new_cursors.push(cursor);
+                    repos.push(RepoSnapshot { did, records, rev });
+                }
+            }
+        }
+        Ok((
+            VaultSnapshot {
+                vault: vault.clone(),
+                repos,
+            },
+            new_cursors,
+        ))
+    }
+
+    async fn sync_item_index_from_view(&self, view: &VaultView) -> Result<()> {
+        let entries: Vec<IndexedItemMeta> = view
+            .latest
+            .values()
+            .filter(|i| !i.plaintext.deleted && !i.plaintext.kind.is_internal())
+            .map(|i| indexed_meta_for(&view.vault, &i.record, &i.plaintext))
+            .collect();
+        self.trust.upsert_item_index(&view.vault, &entries).await
+    }
+
+    /// Syncs and verifies a vault, persisting high-water marks, delta sync
+    /// cursors, and the encrypted item index. Falls back to the cached
+    /// snapshot when the network is unreachable.
     pub async fn open_vault(&self, vault: &VaultRef) -> Result<VaultView> {
         self.require_confirmed_authority(vault).await?;
         let generation = self.views.lock().expect("lock").generation;
         let mut warnings = Vec::new();
         // A cache that no longer parses is only a cache: list everything.
         let cached = self.trust.cached_snapshot(vault).await.ok().flatten();
-        let (snapshot, fresh) = match self.net.snapshot(vault, cached.as_ref()).await {
-            Ok(s) => (s, true),
-            Err(e @ Error::Port { .. }) => {
-                warnings.push(format!("offline, using cached copy: {e}"));
-                (cached.ok_or(e)?, false)
-            }
-            Err(e) => return Err(e),
-        };
+        let (snapshot, fresh, pending_cursors) =
+            match self.sync_snapshot_incremental(vault, cached.as_ref()).await {
+                Ok((s, cursors)) => (s, true, cursors),
+                Err(e @ Error::Port { .. }) => {
+                    warnings.push(format!("offline, using cached copy: {e}"));
+                    (cached.ok_or(e)?, false, Vec::new())
+                }
+                Err(e) => return Err(e),
+            };
         let accounts = self
             .accounts(&view::involved_dids(&snapshot), &mut warnings)
             .await?;
@@ -1193,11 +1545,15 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         if fresh {
             if !rotation_pending {
                 self.trust.cache_snapshot(&snapshot).await?;
+                for cursor in &pending_cursors {
+                    self.trust.save_sync_cursor(cursor).await?;
+                }
             }
             if Self::personal_vault(&self.me.did).is_ok_and(|p| p == *vault) {
                 let _ = self.import_contacts_from_view(&mut view).await?;
             }
         }
+        self.sync_item_index_from_view(&view).await?;
         self.repair_envelopes(&mut view, accounts).await;
         self.keep_view(generation, &view);
         Ok(view)
@@ -1304,6 +1660,23 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     async fn put_record(&self, vault: &VaultRef, record: &RawRecord) -> Result<()> {
         self.forget(vault);
         self.net.put_record(vault, record).await
+    }
+
+    async fn put_record_if_match(
+        &self,
+        vault: &VaultRef,
+        record: &RawRecord,
+        precondition: RecordPrecondition<'_>,
+    ) -> Result<Option<String>> {
+        self.forget(vault);
+        self.net
+            .put_record_if_match(vault, record, precondition)
+            .await
+    }
+
+    async fn delete_record(&self, vault: &VaultRef, collection: &str, rkey: &str) -> Result<()> {
+        self.forget(vault);
+        self.net.delete_record(vault, collection, rkey).await
     }
 
     async fn put_members(&self, vault: &VaultRef, members: &BTreeMap<String, Role>) -> Result<()> {
@@ -1574,7 +1947,38 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             &Self::record(nsid::ITEM, ItemRecord::rkey_for(item_id, version), &rec),
         )
         .await?;
+        self.update_item_index_after_write(view, &rec, plaintext)
+            .await?;
         Ok(rec)
+    }
+
+    async fn update_item_index_after_write(
+        &self,
+        view: &VaultView,
+        rec: &ItemRecord,
+        plaintext: &ItemPlaintext,
+    ) -> Result<()> {
+        if plaintext.kind.is_internal() {
+            return Ok(());
+        }
+        if plaintext.deleted {
+            return self
+                .trust
+                .remove_item_index(&view.vault, &rec.item_id)
+                .await;
+        }
+        let mut entries: Vec<IndexedItemMeta> = view
+            .latest
+            .values()
+            .filter(|i| {
+                i.record.item_id != rec.item_id
+                    && !i.plaintext.deleted
+                    && !i.plaintext.kind.is_internal()
+            })
+            .map(|i| indexed_meta_for(&view.vault, &i.record, &i.plaintext))
+            .collect();
+        entries.push(indexed_meta_for(&view.vault, rec, plaintext));
+        self.trust.upsert_item_index(&view.vault, &entries).await
     }
 
     /// Items handed to the evaluator: live, user-visible items.
@@ -1582,15 +1986,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         view.items()
             .into_iter()
             .filter(|(_, i)| !i.plaintext.kind.is_internal())
-            .map(|(name, i)| {
-                (
-                    name.to_owned(),
-                    ItemData {
-                        kind: i.plaintext.kind.clone(),
-                        fields: i.plaintext.fields.clone(),
-                    },
-                )
-            })
+            .map(|(name, i)| (name.to_owned(), item_data_of(&i.plaintext)))
             .collect()
     }
 
@@ -1706,21 +2102,25 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             self.evaluator
                 .evaluate_isolated(&module, &all_items, &owners)?;
         }
+        let existing_cfg = view.config_item();
         let item_id = if view.latest.contains_key(item::CONFIG_ITEM_ID) {
             item::CONFIG_ITEM_ID.to_owned()
-        } else if let Some(existing) = view.config_item() {
+        } else if let Some(existing) = existing_cfg {
             existing.record.item_id.clone()
         } else {
             item::CONFIG_ITEM_ID.to_owned()
         };
-        let plaintext = ItemPlaintext {
-            name: CONFIG_ITEM.into(),
-            kind: ItemType::internal(ItemType::CONFIG),
-            fields: module,
-            notes: None,
-            deleted: false,
-            needs_rotation: false,
-        };
+        let now = self.clock.now();
+        let mut plaintext = ItemPlaintext::new(CONFIG_ITEM, ItemType::internal(ItemType::CONFIG));
+        plaintext.fields = module;
+        plaintext.created_at = existing_cfg.map_or(now, |c| {
+            if c.plaintext.created_at == 0 {
+                now
+            } else {
+                c.plaintext.created_at
+            }
+        });
+        plaintext.updated_at = now;
         Ok(self
             .write_version(&view, &item_id, &plaintext)
             .await?
@@ -1729,6 +2129,8 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
     /// Creates or updates an item by name, validating it against the vault's
     /// config. Writing to a shared item's link writes to the shared copy.
+    /// Existing rich metadata (tags, favourite/archived flags, URLs, sections,
+    /// attachments) is preserved when updating via [`ItemInput`].
     pub async fn put_item(&self, vault: &VaultRef, input: ItemInput) -> Result<ItemRecord> {
         if input.name.starts_with('.') || input.kind.is_internal() {
             return Err(Error::Protocol(
@@ -1741,14 +2143,43 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         {
             let mut input = input;
             input.name = name;
-            return self.put_item_direct(&target, input).await;
+            return self.put_item_direct(&target, input, true).await;
         }
-        self.put_item_in(&view, input).await
+        self.put_item_in(&view, input.into(), true).await
+    }
+
+    /// Creates or updates a full 1Password-class item by name, setting all
+    /// rich metadata (`tags`, `favorite`, `archived`, `urls`, `sections`,
+    /// `attachments`) and validating against the vault's config.
+    pub async fn put_rich_item(
+        &self,
+        vault: &VaultRef,
+        input: RichItemInput,
+    ) -> Result<ItemRecord> {
+        if input.name.starts_with('.') || input.kind.is_internal() {
+            return Err(Error::Protocol(
+                "item names starting with '.' and dern.* types are reserved".into(),
+            ));
+        }
+        let view = self.open_vault(vault).await?;
+        if let Some(link) = view.items().get(input.name.as_str())
+            && let Some((target, name)) = trusted_link(&view, link)?
+        {
+            let mut input = input;
+            input.name = name;
+            return self.put_rich_item_direct(&target, input).await;
+        }
+        self.put_item_in(&view, input, false).await
     }
 
     /// Writes an item into a link's target vault, never following further
     /// links.
-    async fn put_item_direct(&self, vault: &VaultRef, input: ItemInput) -> Result<ItemRecord> {
+    async fn put_item_direct(
+        &self,
+        vault: &VaultRef,
+        input: ItemInput,
+        preserve_meta: bool,
+    ) -> Result<ItemRecord> {
         let view = self.open_vault(vault).await?;
         if view
             .items()
@@ -1757,31 +2188,81 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         {
             return Err(Error::Protocol("links do not chain".into()));
         }
-        self.put_item_in(&view, input).await
+        self.put_item_in(&view, input.into(), preserve_meta).await
     }
 
-    async fn put_item_in(&self, view: &VaultView, input: ItemInput) -> Result<ItemRecord> {
-        let mut items = Self::item_data(view);
-        items.insert(
-            input.name.clone(),
-            ItemData {
-                kind: input.kind.clone(),
-                fields: input.fields.clone(),
-            },
-        );
-        self.evaluate_view_isolated(view, &items, &[input.name.as_str()])?;
-        let item_id = view
+    async fn put_rich_item_direct(
+        &self,
+        vault: &VaultRef,
+        input: RichItemInput,
+    ) -> Result<ItemRecord> {
+        let view = self.open_vault(vault).await?;
+        if view
             .items()
             .get(input.name.as_str())
-            .map_or_else(item::new_item_id, |i| i.record.item_id.clone());
-        let plaintext = ItemPlaintext {
-            name: input.name,
-            kind: input.kind,
-            fields: input.fields,
-            notes: input.notes,
-            deleted: false,
-            needs_rotation: false,
-        };
+            .is_some_and(|i| i.plaintext.kind.as_str() == ItemType::LINK)
+        {
+            return Err(Error::Protocol("links do not chain".into()));
+        }
+        self.put_item_in(&view, input, false).await
+    }
+
+    async fn put_item_in(
+        &self,
+        view: &VaultView,
+        input: RichItemInput,
+        preserve_meta: bool,
+    ) -> Result<ItemRecord> {
+        let existing = find_active_or_archived_by_name(view, &input.name);
+        let mut items = Self::item_data(view);
+        if input.archived {
+            let mut probe = BTreeMap::new();
+            probe.insert(
+                input.name.clone(),
+                ItemData {
+                    kind: input.kind.clone(),
+                    fields: input.fields.clone(),
+                },
+            );
+            self.evaluate_view_isolated(view, &probe, &[input.name.as_str()])?;
+        } else {
+            items.insert(
+                input.name.clone(),
+                ItemData {
+                    kind: input.kind.clone(),
+                    fields: input.fields.clone(),
+                },
+            );
+            self.evaluate_view_isolated(view, &items, &[input.name.as_str()])?;
+        }
+        let now = self.clock.now();
+        let item_id = existing.map_or_else(item::new_item_id, |i| i.record.item_id.clone());
+        let mut plaintext = ItemPlaintext::new(input.name, input.kind);
+        plaintext.fields = input.fields;
+        plaintext.notes = input.notes;
+        plaintext.created_at = existing.map_or(now, |e| {
+            if e.plaintext.created_at == 0 {
+                now
+            } else {
+                e.plaintext.created_at
+            }
+        });
+        plaintext.updated_at = now;
+        if preserve_meta && let Some(prev) = existing {
+            plaintext.tags = prev.plaintext.tags.clone();
+            plaintext.favorite = prev.plaintext.favorite;
+            plaintext.archived = prev.plaintext.archived;
+            plaintext.urls = prev.plaintext.urls.clone();
+            plaintext.sections = prev.plaintext.sections.clone();
+            plaintext.attachments = prev.plaintext.attachments.clone();
+        } else {
+            plaintext.tags = input.tags;
+            plaintext.favorite = input.favorite;
+            plaintext.archived = input.archived;
+            plaintext.urls = input.urls;
+            plaintext.sections = input.sections;
+            plaintext.attachments = input.attachments;
+        }
         self.write_version(view, &item_id, &plaintext).await
     }
 
@@ -1827,18 +2308,1148 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         })
     }
 
-    /// Deletes an item by writing a tombstone version. Deleting a link
-    /// removes only the link.
+    /// Deletes an item immediately by writing a tombstone version. Deleting a
+    /// link removes only the link.
     pub async fn delete_item(&self, vault: &VaultRef, name: &str) -> Result<()> {
         let view = self.open_vault(vault).await?;
         let cur = view.item(name)?;
         let mut tomb = cur.plaintext.clone();
         tomb.deleted = true;
+        tomb.deleted_at = None;
+        tomb.updated_at = self.clock.now();
         tomb.fields.clear();
         tomb.notes = None;
+        tomb.tags.clear();
+        tomb.urls.clear();
+        tomb.sections.clear();
+        tomb.attachments.clear();
         self.write_version(&view, &cur.record.item_id, &tomb)
             .await
             .map(|_| ())
+    }
+
+    /// Moves an active or archived item to Trash (`deleted_at = Some(now)`),
+    /// keeping its payload intact for restore.
+    pub async fn trash_item(&self, vault: &VaultRef, name_or_id: &str) -> Result<ItemRecord> {
+        let view = self.open_vault(vault).await?;
+        let cur = find_user_item(&view, name_or_id)?;
+        if cur.plaintext.deleted || cur.plaintext.is_trashed() {
+            return Err(Error::Protocol(format!(
+                "{} is already trashed or deleted",
+                cur.plaintext.name
+            )));
+        }
+        let now = self.clock.now();
+        let mut trashed = cur.plaintext.clone();
+        trashed.deleted = false;
+        trashed.deleted_at = Some(now);
+        trashed.updated_at = now;
+        self.write_version(&view, &cur.record.item_id, &trashed)
+            .await
+    }
+
+    /// Restores a soft-deleted item from Trash back to active (or archived) state.
+    pub async fn restore_trashed_item(
+        &self,
+        vault: &VaultRef,
+        name_or_id: &str,
+    ) -> Result<ItemRecord> {
+        let view = self.open_vault(vault).await?;
+        let cur = find_trashed_item(&view, name_or_id)?;
+        let mut restored = cur.plaintext.clone();
+        restored.deleted = false;
+        restored.deleted_at = None;
+        restored.updated_at = self.clock.now();
+        if !restored.kind.is_internal() {
+            let mut items = Self::item_data(&view);
+            items.insert(restored.name.clone(), item_data_of(&restored));
+            self.evaluate_view_isolated(&view, &items, &[restored.name.as_str()])?;
+        }
+        self.write_version(&view, &cur.record.item_id, &restored)
+            .await
+    }
+
+    /// Permanently purges a trashed item into a tombstone and deletes any
+    /// own-repo blob metadata records associated with its attachments.
+    pub async fn purge_trashed_item(
+        &self,
+        vault: &VaultRef,
+        name_or_id: &str,
+    ) -> Result<ItemRecord> {
+        let view = self.open_vault(vault).await?;
+        let cur = find_trashed_item(&view, name_or_id)?;
+        let blob_ids: Vec<String> = cur
+            .plaintext
+            .attachments
+            .iter()
+            .map(|a| a.blob_id.clone())
+            .collect();
+        let mut tomb = cur.plaintext.clone();
+        tomb.deleted = true;
+        tomb.deleted_at = None;
+        tomb.updated_at = self.clock.now();
+        tomb.fields.clear();
+        tomb.notes = None;
+        tomb.tags.clear();
+        tomb.urls.clear();
+        tomb.sections.clear();
+        tomb.attachments.clear();
+        let rec = self
+            .write_version(&view, &cur.record.item_id, &tomb)
+            .await?;
+        for blob_id in blob_ids {
+            let _ = self.delete_record(vault, nsid::BLOB, &blob_id).await;
+        }
+        Ok(rec)
+    }
+
+    /// Sets or clears an item's `favorite` flag.
+    pub async fn set_item_favorite(
+        &self,
+        vault: &VaultRef,
+        name_or_id: &str,
+        favorite: bool,
+    ) -> Result<ItemRecord> {
+        let view = self.open_vault(vault).await?;
+        let cur = find_user_item(&view, name_or_id)?;
+        if cur.plaintext.deleted || cur.plaintext.is_trashed() {
+            return Err(Error::Protocol("cannot update a trashed item".into()));
+        }
+        let mut next = cur.plaintext.clone();
+        next.favorite = favorite;
+        next.updated_at = self.clock.now();
+        self.write_version(&view, &cur.record.item_id, &next).await
+    }
+
+    /// Sets or clears an item's `archived` flag.
+    pub async fn set_item_archived(
+        &self,
+        vault: &VaultRef,
+        name_or_id: &str,
+        archived: bool,
+    ) -> Result<ItemRecord> {
+        let view = self.open_vault(vault).await?;
+        let cur = find_user_item(&view, name_or_id)?;
+        if cur.plaintext.deleted || cur.plaintext.is_trashed() {
+            return Err(Error::Protocol("cannot archive a trashed item".into()));
+        }
+        let mut next = cur.plaintext.clone();
+        next.archived = archived;
+        next.updated_at = self.clock.now();
+        self.write_version(&view, &cur.record.item_id, &next).await
+    }
+
+    /// Returns all verified historical versions of an item (oldest first),
+    /// following a shared link if needed.
+    pub async fn item_history(&self, vault: &VaultRef, name_or_id: &str) -> Result<Vec<ViewItem>> {
+        let view = self.open_vault(vault).await?;
+        let cur = find_any_item(&view, name_or_id)?;
+        if let Some((target, target_name)) = trusted_link(&view, cur)? {
+            let target_view = self.open_vault(&target).await?;
+            let target_cur = find_any_item(&target_view, &target_name)?;
+            return Ok(target_view
+                .item_versions(&target_cur.record.item_id)
+                .to_vec());
+        }
+        Ok(view.item_versions(&cur.record.item_id).to_vec())
+    }
+
+    /// Restores an item to a verified historical version by appending a new
+    /// version with its contents (never rewriting history).
+    pub async fn restore_version(
+        &self,
+        vault: &VaultRef,
+        name_or_id: &str,
+        version: u64,
+    ) -> Result<ItemRecord> {
+        let view = self.open_vault(vault).await?;
+        let cur = find_any_item(&view, name_or_id)?;
+        if let Some((target, target_name)) = trusted_link(&view, cur)? {
+            let target_view = self.open_vault(&target).await?;
+            let target_cur = find_any_item(&target_view, &target_name)?;
+            return self
+                .restore_version_in(&target_view, &target_cur.record.item_id, version)
+                .await;
+        }
+        self.restore_version_in(&view, &cur.record.item_id, version)
+            .await
+    }
+
+    async fn restore_version_in(
+        &self,
+        view: &VaultView,
+        item_id: &str,
+        version: u64,
+    ) -> Result<ItemRecord> {
+        let target = view
+            .item_versions(item_id)
+            .iter()
+            .find(|v| v.record.version == version)
+            .ok_or_else(|| Error::NotFound(format!("item {item_id} version {version}")))?;
+        if target.plaintext.kind.is_internal() {
+            return Err(Error::Protocol("cannot restore internal records".into()));
+        }
+        let mut restored = target.plaintext.clone();
+        restored.deleted = false;
+        restored.deleted_at = None;
+        restored.updated_at = self.clock.now();
+        if !restored.archived {
+            let mut items = Self::item_data(view);
+            items.insert(restored.name.clone(), item_data_of(&restored));
+            self.evaluate_view_isolated(view, &items, &[restored.name.as_str()])?;
+        }
+        self.write_version(view, item_id, &restored).await
+    }
+
+    /// Lists items in `vault` that have competing concurrent branches at their
+    /// winning version height.
+    pub async fn list_conflicts(&self, vault: &VaultRef) -> Result<Vec<ItemConflict>> {
+        let view = self.open_vault(vault).await?;
+        let mut out = Vec::new();
+        for (item_id, branches) in &view.conflicts {
+            if branches.is_empty() {
+                continue;
+            }
+            if let Some(winner) = view.latest.get(item_id) {
+                out.push(ItemConflict {
+                    item_id: item_id.clone(),
+                    winner: winner.clone(),
+                    branches: branches.clone(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resolves a conflicting item by writing a new version (`winner + 1`)
+    /// containing `chosen`.
+    pub async fn resolve_conflict(
+        &self,
+        vault: &VaultRef,
+        item_id: &str,
+        chosen: RichItemInput,
+    ) -> Result<ItemRecord> {
+        if chosen.name.starts_with('.') || chosen.kind.is_internal() {
+            return Err(Error::Protocol(
+                "item names starting with '.' and dern.* types are reserved".into(),
+            ));
+        }
+        let view = self.open_vault(vault).await?;
+        let cur = view.item_by_id(item_id)?;
+        let mut items = Self::item_data(&view);
+        if !chosen.archived {
+            items.insert(
+                chosen.name.clone(),
+                ItemData {
+                    kind: chosen.kind.clone(),
+                    fields: chosen.fields.clone(),
+                },
+            );
+            self.evaluate_view_isolated(&view, &items, &[chosen.name.as_str()])?;
+        }
+        let now = self.clock.now();
+        let mut plaintext = ItemPlaintext::new(chosen.name, chosen.kind);
+        plaintext.fields = chosen.fields;
+        plaintext.notes = chosen.notes;
+        plaintext.tags = chosen.tags;
+        plaintext.favorite = chosen.favorite;
+        plaintext.archived = chosen.archived;
+        plaintext.urls = chosen.urls;
+        plaintext.sections = chosen.sections;
+        plaintext.attachments = chosen.attachments;
+        plaintext.created_at = if cur.plaintext.created_at == 0 {
+            now
+        } else {
+            cur.plaintext.created_at
+        };
+        plaintext.updated_at = now;
+        self.write_version(&view, item_id, &plaintext).await
+    }
+
+    /// Resolves a conflicting item by choosing one of the existing competing
+    /// branches (identified by `branch_digest`) or the current winner.
+    pub async fn resolve_conflict_with_branch(
+        &self,
+        vault: &VaultRef,
+        item_id: &str,
+        branch_digest: [u8; 32],
+    ) -> Result<ItemRecord> {
+        let view = self.open_vault(vault).await?;
+        let winner = view.item_by_id(item_id)?;
+        let chosen = if winner.record.digest() == branch_digest {
+            winner
+        } else {
+            view.item_conflicts(item_id)
+                .iter()
+                .find(|b| b.record.digest() == branch_digest)
+                .ok_or_else(|| Error::NotFound(format!("conflict branch for item {item_id}")))?
+        };
+        let pt = &chosen.plaintext;
+        let input = RichItemInput {
+            name: pt.name.clone(),
+            kind: pt.kind.clone(),
+            fields: pt.fields.clone(),
+            notes: pt.notes.clone(),
+            tags: pt.tags.clone(),
+            favorite: pt.favorite,
+            archived: pt.archived,
+            urls: pt.urls.clone(),
+            sections: pt.sections.clone(),
+            attachments: pt.attachments.clone(),
+        };
+        drop(view);
+        self.resolve_conflict(vault, item_id, input).await
+    }
+
+    // ─── Encrypted File Attachments ─────────────────────────────────────────
+
+    /// Encrypts `data` into 64 KiB padded `XChaCha20-Poly1305` chunks under a
+    /// fresh 256-bit key, uploads it to the PDS blob store, writes a signed
+    /// `academy.rawkode.dern.blob` record, and appends the [`AttachmentRef`]
+    /// to the item's encrypted plaintext.
+    pub async fn upload_attachment(
+        &self,
+        vault: &VaultRef,
+        item_name_or_id: &str,
+        filename: &str,
+        mime_type: &str,
+        data: &[u8],
+    ) -> Result<AttachmentRef> {
+        validate_attachment_meta(filename, mime_type)?;
+        let view = self.open_vault(vault).await?;
+        let cur = find_user_item(&view, item_name_or_id)?;
+        if let Some((target_vault, target_name)) = trusted_link(&view, cur)? {
+            let target_view = self.open_vault(&target_vault).await?;
+            let target_cur = find_user_item(&target_view, &target_name)?;
+            return self
+                .upload_attachment_in(&target_view, target_cur, filename, mime_type, data)
+                .await;
+        }
+        self.upload_attachment_in(&view, cur, filename, mime_type, data)
+            .await
+    }
+
+    async fn upload_attachment_in(
+        &self,
+        view: &VaultView,
+        cur: &ViewItem,
+        filename: &str,
+        mime_type: &str,
+        data: &[u8],
+    ) -> Result<AttachmentRef> {
+        let now = self.clock.now();
+        let my_role = view.log.members().get(&self.me.did).copied();
+        if !my_role.is_some_and(Role::can_write) {
+            return Err(Error::NotAuthorized(format!(
+                "{} may not write to this vault",
+                self.me.did
+            )));
+        }
+        if let Some(exp) = view.log.expiries().get(&self.me.did)
+            && *exp <= now
+        {
+            return Err(Error::NotAuthorized(format!(
+                "{}'s grant expired at {exp}",
+                self.me.did
+            )));
+        }
+        let item_id = &cur.record.item_id;
+        let blob_id = item::new_item_id();
+        let ctx = BlobContext {
+            vault: view.vault.as_str(),
+            item_id,
+            blob_id: &blob_id,
+        };
+        let encrypted = blob::encrypt_blob_chunks(&ctx, &mut Cursor::new(data))?;
+        let uploaded = self
+            .net
+            .upload_blob(&view.vault, &encrypted.ciphertext)
+            .await?;
+        if uploaded.sha256 != encrypted.sha256_ciphertext {
+            return Err(Error::Protocol("uploaded blob SHA-256 mismatch".into()));
+        }
+        let mut blob_rec = BlobRecord {
+            ty: crate::records::types::BLOB.into(),
+            vault: view.vault.as_str().into(),
+            item_id: item_id.clone(),
+            blob_id: blob_id.clone(),
+            cid: uploaded.cid,
+            blob: uploaded.blob_ref,
+            chunk_size: BLOB_CHUNK_PAYLOAD_MAX as u64,
+            chunk_count: encrypted.chunk_count,
+            ciphertext_size: encrypted.ciphertext.len() as u64,
+            sha256_ciphertext: Bytes::from(encrypted.sha256_ciphertext),
+            created_at: now,
+            author: self.author(),
+            sig: Bytes::default(),
+        };
+        blob_rec.sig = self
+            .me
+            .device
+            .signer()
+            .sign(blob_rec.transcript().as_bytes());
+        self.put_record(
+            &view.vault,
+            &Self::record(nsid::BLOB, blob_id.clone(), &blob_rec),
+        )
+        .await?;
+
+        let att = AttachmentRef {
+            blob_id,
+            filename: filename.to_owned(),
+            mime_type: mime_type.to_owned(),
+            size_bytes: encrypted.size_bytes,
+            sha256_ciphertext: Bytes::from(encrypted.sha256_ciphertext),
+            blob_key: Bytes::from(*encrypted.blob_key.expose()),
+        };
+        let mut next = cur.plaintext.clone();
+        next.attachments.push(att.clone());
+        next.updated_at = now;
+        if next.created_at == 0 {
+            next.created_at = now;
+        }
+        self.write_version(view, item_id, &next).await?;
+        Ok(att)
+    }
+
+    /// Downloads, verifies (record signature + SHA-256 + chunk Poly1305 AEAD
+    /// + domain AAD), and decrypts an item's attachment.
+    pub async fn download_attachment(
+        &self,
+        vault: &VaultRef,
+        item_name_or_id: &str,
+        blob_id: &str,
+    ) -> Result<(AttachmentRef, Zeroizing<Vec<u8>>)> {
+        let view = self.open_vault(vault).await?;
+        let cur = find_any_item(&view, item_name_or_id)?;
+        if let Some((target_vault, target_name)) = trusted_link(&view, cur)? {
+            let target_view = self.open_vault(&target_vault).await?;
+            let target_cur = find_any_item(&target_view, &target_name)?;
+            return self
+                .download_attachment_in(&target_view, target_cur, blob_id)
+                .await;
+        }
+        self.download_attachment_in(&view, cur, blob_id).await
+    }
+
+    async fn download_attachment_in(
+        &self,
+        view: &VaultView,
+        cur: &ViewItem,
+        blob_id: &str,
+    ) -> Result<(AttachmentRef, Zeroizing<Vec<u8>>)> {
+        let att = cur
+            .plaintext
+            .attachments
+            .iter()
+            .find(|a| a.blob_id == blob_id)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("attachment {blob_id}")))?;
+        let expected_sha = att.sha256_ciphertext.to_array::<32>("sha256_ciphertext")?;
+        let key_bytes = Zeroizing::new(att.blob_key.to_array::<32>("blob_key")?);
+        let snapshot = match self.trust.cached_snapshot(&view.vault).await? {
+            Some(s) => s,
+            None => self.net.snapshot(&view.vault, None).await?,
+        };
+        let (repo_did, blob_rec) = snapshot
+            .repos
+            .iter()
+            .flat_map(|repo| repo.records.iter().map(move |raw| (&repo.did, raw)))
+            .find(|(_, raw)| raw.collection == nsid::BLOB && raw.rkey == blob_id)
+            .ok_or_else(|| Error::NotFound(format!("blob record {blob_id}")))?;
+        let rec: BlobRecord = blob_rec.parse()?;
+        if rec.author.did != *repo_did
+            || rec.vault != view.vault.as_str()
+            || rec.item_id != cur.record.item_id
+            || rec.blob_id != blob_id
+        {
+            return Err(Error::Protocol("blob record context mismatch".into()));
+        }
+        if rec.sha256_ciphertext.as_slice() != expected_sha.as_slice() {
+            return Err(Error::Decrypt("blob record sha256 mismatch"));
+        }
+        let account = match self.verified_account(&rec.author.did).await {
+            Ok(a) => a,
+            Err(e @ Error::Port { .. }) => self.cached_account(&rec.author.did).await?.ok_or(e)?,
+            Err(e) => return Err(e),
+        };
+        let device = account
+            .any_device(&rec.author.device)
+            .ok_or_else(|| Error::NotFound(format!("device {}", rec.author.device)))?;
+        rec.verify(&device.public.sign)?;
+
+        let ciphertext = self
+            .net
+            .get_blob(&view.vault, &rec.author.did, &rec.cid, Some(expected_sha))
+            .await?;
+        let ctx = BlobContext {
+            vault: view.vault.as_str(),
+            item_id: &cur.record.item_id,
+            blob_id,
+        };
+        let plain = blob::decrypt_blob_chunks(
+            &ctx,
+            &SymmetricKey::from_bytes(*key_bytes),
+            &expected_sha,
+            &ciphertext,
+        )?;
+        Ok((att, plain))
+    }
+
+    /// Removes an attachment reference from an item and deletes the
+    /// `academy.rawkode.dern.blob` record when owned by this account.
+    pub async fn delete_attachment(
+        &self,
+        vault: &VaultRef,
+        item_name_or_id: &str,
+        blob_id: &str,
+    ) -> Result<ItemRecord> {
+        let view = self.open_vault(vault).await?;
+        let cur = find_user_item(&view, item_name_or_id)?;
+        if let Some((target_vault, target_name)) = trusted_link(&view, cur)? {
+            let target_view = self.open_vault(&target_vault).await?;
+            let target_cur = find_user_item(&target_view, &target_name)?;
+            return self
+                .delete_attachment_in(&target_view, target_cur, blob_id)
+                .await;
+        }
+        self.delete_attachment_in(&view, cur, blob_id).await
+    }
+
+    async fn delete_attachment_in(
+        &self,
+        view: &VaultView,
+        cur: &ViewItem,
+        blob_id: &str,
+    ) -> Result<ItemRecord> {
+        let mut next = cur.plaintext.clone();
+        let before = next.attachments.len();
+        next.attachments.retain(|a| a.blob_id != blob_id);
+        if next.attachments.len() == before {
+            return Err(Error::NotFound(format!("attachment {blob_id}")));
+        }
+        next.updated_at = self.clock.now();
+        let rec = self.write_version(view, &cur.record.item_id, &next).await?;
+        let _ = self.delete_record(&view.vault, nsid::BLOB, blob_id).await;
+        Ok(rec)
+    }
+
+    // ─── Offline Outbox, Search Index & Compaction ──────────────────────────
+
+    /// Queues an item mutation locally in the encrypted outbox when offline (or
+    /// preparing an optimistic batch), capturing local `base_version` and
+    /// `base_digest` if the item exists in cache.
+    pub async fn queue_offline_write(
+        &self,
+        vault: &VaultRef,
+        item_id: Option<&str>,
+        op: OfflineWriteOp,
+    ) -> Result<PendingWrite> {
+        self.require_confirmed_authority(vault).await?;
+        if let OfflineWriteOp::Upsert(ref pt) = op
+            && (pt.name.starts_with('.') || pt.kind.is_internal())
+        {
+            return Err(Error::Protocol(
+                "item names starting with '.' and dern.* types are reserved".into(),
+            ));
+        }
+        let cached_view = self.open_cached(vault).await?;
+        let target_id = match item_id {
+            Some(id) => id.to_owned(),
+            None => item::new_item_id(),
+        };
+        let (base_version, base_digest) = cached_view
+            .as_ref()
+            .and_then(|v| v.latest.get(&target_id))
+            .map_or((None, None), |cur| {
+                (Some(cur.record.version), Some(cur.record.digest()))
+            });
+        let entry = PendingWrite {
+            id: format!("w-{}", item::new_item_id()),
+            vault: vault.clone(),
+            item_id: target_id,
+            op,
+            base_version,
+            base_digest,
+            created_at: self.clock.now(),
+            synced: false,
+            conflict: None,
+        };
+        self.trust.enqueue_write(&entry).await?;
+        Ok(entry)
+    }
+
+    /// Returns all unsynced offline mutations in the outbox (optionally
+    /// restricted to `vault`).
+    pub async fn pending_writes(&self, vault: Option<&VaultRef>) -> Result<Vec<PendingWrite>> {
+        self.trust.pending_writes(vault).await
+    }
+
+    /// Flushes queued offline mutations against live vaults using optimistic
+    /// concurrency (`base_version`/`base_digest` + `swapRecord` preconditions).
+    /// Conflicting writes are flagged and retained in the outbox so user data
+    /// is never silently overwritten.
+    #[allow(clippy::too_many_lines)]
+    pub async fn flush_outbox(&self, vault: Option<&VaultRef>) -> Result<OutboxFlushReport> {
+        let entries = self.trust.pending_writes(vault).await?;
+        let mut report = OutboxFlushReport::default();
+        for mut entry in entries {
+            if let Some(ref reason) = entry.conflict {
+                report.conflicts.push(OutboxConflict {
+                    write_id: entry.id.clone(),
+                    item_id: entry.item_id.clone(),
+                    reason: reason.clone(),
+                });
+                continue;
+            }
+            let view = match self.open_vault(&entry.vault).await {
+                Ok(v) => v,
+                Err(e @ Error::Port { .. }) => {
+                    report.deferred.push((entry.id.clone(), e.to_string()));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let current = view.latest.get(&entry.item_id);
+            let conflict_reason = match (entry.base_version, entry.base_digest, current) {
+                (None, _, Some(cur)) => Some(format!(
+                    "item {} already exists remotely at v{}",
+                    entry.item_id, cur.record.version
+                )),
+                (Some(bv), bd, Some(cur))
+                    if cur.record.version != bv || bd.is_some_and(|d| d != cur.record.digest()) =>
+                {
+                    Some(format!(
+                        "concurrent remote update on {} (queued on v{}, remote at v{})",
+                        entry.item_id, bv, cur.record.version
+                    ))
+                }
+                (Some(bv), _, None) => Some(format!(
+                    "item {} no longer exists remotely (queued on v{bv})",
+                    entry.item_id
+                )),
+                _ => None,
+            };
+            if let Some(reason) = conflict_reason {
+                entry.conflict = Some(reason.clone());
+                self.trust.enqueue_write(&entry).await?;
+                report.conflicts.push(OutboxConflict {
+                    write_id: entry.id.clone(),
+                    item_id: entry.item_id.clone(),
+                    reason,
+                });
+                continue;
+            }
+            let now = self.clock.now();
+            let plaintext = match &entry.op {
+                OfflineWriteOp::Upsert(pt) => {
+                    let mut next = pt.clone();
+                    next.created_at = current.map_or(
+                        if next.created_at == 0 {
+                            entry.created_at
+                        } else {
+                            next.created_at
+                        },
+                        |c| {
+                            if c.plaintext.created_at == 0 {
+                                now
+                            } else {
+                                c.plaintext.created_at
+                            }
+                        },
+                    );
+                    next.updated_at = now;
+                    if !next.archived && !next.deleted {
+                        let mut items = Self::item_data(&view);
+                        items.insert(next.name.clone(), item_data_of(&next));
+                        self.evaluate_view_isolated(&view, &items, &[next.name.as_str()])?;
+                    }
+                    next
+                }
+                OfflineWriteOp::Trash => {
+                    let cur = current.ok_or_else(|| {
+                        Error::NotFound(format!("item {} to trash", entry.item_id))
+                    })?;
+                    let mut next = cur.plaintext.clone();
+                    next.deleted = false;
+                    next.deleted_at = Some(entry.created_at);
+                    next.updated_at = now;
+                    next
+                }
+                OfflineWriteOp::Restore => {
+                    let cur = current.ok_or_else(|| {
+                        Error::NotFound(format!("item {} to restore", entry.item_id))
+                    })?;
+                    let mut next = cur.plaintext.clone();
+                    next.deleted = false;
+                    next.deleted_at = None;
+                    next.updated_at = now;
+                    if !next.archived && !next.kind.is_internal() {
+                        let mut items = Self::item_data(&view);
+                        items.insert(next.name.clone(), item_data_of(&next));
+                        self.evaluate_view_isolated(&view, &items, &[next.name.as_str()])?;
+                    }
+                    next
+                }
+                OfflineWriteOp::Delete => {
+                    let cur = current.ok_or_else(|| {
+                        Error::NotFound(format!("item {} to delete", entry.item_id))
+                    })?;
+                    let mut next = cur.plaintext.clone();
+                    next.deleted = true;
+                    next.deleted_at = None;
+                    next.updated_at = now;
+                    next.fields.clear();
+                    next.notes = None;
+                    next.tags.clear();
+                    next.urls.clear();
+                    next.sections.clear();
+                    next.attachments.clear();
+                    next
+                }
+                OfflineWriteOp::Purge => {
+                    let cur = current.ok_or_else(|| {
+                        Error::NotFound(format!("item {} to purge", entry.item_id))
+                    })?;
+                    let mut next = cur.plaintext.clone();
+                    next.deleted = true;
+                    next.deleted_at = None;
+                    next.updated_at = now;
+                    next.fields.clear();
+                    next.notes = None;
+                    next.tags.clear();
+                    next.urls.clear();
+                    next.sections.clear();
+                    next.attachments.clear();
+                    next
+                }
+            };
+            let (version, prev) = match current {
+                Some(cur) => (next_version(cur.record.version)?, Some(cur.record.digest())),
+                None => (1, None),
+            };
+            let rec = item::seal(
+                &SealItem {
+                    vault: &view.vault,
+                    item_id: &entry.item_id,
+                    epoch: view.epoch(),
+                    key: view.current_key()?,
+                    version,
+                    prev,
+                    created_at: Some(now),
+                    author: &self.author(),
+                },
+                self.me.device.signer(),
+                &plaintext,
+            )?;
+            let raw = Self::record(
+                nsid::ITEM,
+                ItemRecord::rkey_for(&entry.item_id, version),
+                &rec,
+            );
+            match self
+                .put_record_if_match(&entry.vault, &raw, RecordPrecondition::MustNotExist)
+                .await
+            {
+                Ok(_) => {
+                    self.update_item_index_after_write(&view, &rec, &plaintext)
+                        .await?;
+                    self.trust.mark_write_synced(&entry.id).await?;
+                    report.synced.push(entry.id.clone());
+                }
+                Err(Error::Port {
+                    port: "conflict",
+                    detail,
+                }) => {
+                    entry.conflict = Some(detail.clone());
+                    self.trust.enqueue_write(&entry).await?;
+                    report.conflicts.push(OutboxConflict {
+                        write_id: entry.id.clone(),
+                        item_id: entry.item_id.clone(),
+                        reason: detail,
+                    });
+                }
+                Err(e @ Error::Port { .. }) => {
+                    report.deferred.push((entry.id.clone(), e.to_string()));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(report)
+    }
+
+    /// Queries the fast encrypted local item index with structured filters.
+    pub async fn query_items(&self, filter: &ItemIndexFilter) -> Result<Vec<IndexedItemMeta>> {
+        self.trust.query_item_index(filter).await
+    }
+
+    /// Searches the fast encrypted local item index by case-insensitive substring.
+    pub async fn search_items(
+        &self,
+        vault: Option<&VaultRef>,
+        query: &str,
+        include_archived: bool,
+        include_trashed: bool,
+    ) -> Result<Vec<IndexedItemMeta>> {
+        self.trust
+            .search_item_index(vault, query, include_archived, include_trashed)
+            .await
+    }
+
+    /// Authority-only compaction of superseded old-epoch records and expired
+    /// tombstones beyond `retention_secs`. Never prunes `MetaRecord` logs,
+    /// `RecoveryRecord`s, or chains still referenced by non-owner items.
+    #[allow(clippy::too_many_lines)]
+    pub async fn compact_vault(
+        &self,
+        vault: &VaultRef,
+        retention_secs: u64,
+    ) -> Result<CompactionReport> {
+        let view = self.open_vault(vault).await?;
+        self.require_authority_owner(&view)?;
+        if self.trust.pending_rotation(vault).await?.is_some() {
+            return Err(Error::Protocol(
+                "cannot compact vault while a key rotation is pending".into(),
+            ));
+        }
+        let snapshot = self
+            .trust
+            .cached_snapshot(vault)
+            .await?
+            .ok_or_else(|| Error::NotFound("cached snapshot".into()))?;
+        let Some(own_repo) = snapshot.repos.iter().find(|r| r.did == self.me.did) else {
+            return Ok(CompactionReport::default());
+        };
+        let current_epoch = view.epoch();
+        let cutoff = self.clock.now().saturating_sub(retention_secs);
+
+        let safe_owner_anchored: BTreeSet<&str> = view
+            .latest
+            .iter()
+            .filter(|(_, cur)| {
+                cur.record.epoch == current_epoch
+                    && view
+                        .log
+                        .role_during(&cur.record.author.did, cur.record.epoch)
+                        == Some(Role::Owner)
+            })
+            .map(|(id, _)| id.as_str())
+            .collect();
+
+        let expired_tombstones: BTreeSet<&str> = view
+            .latest
+            .iter()
+            .filter(|(_, cur)| {
+                cur.plaintext.deleted
+                    && !cur.plaintext.kind.is_internal()
+                    && cur.plaintext.deleted_at.unwrap_or_else(|| {
+                        cur.record.created_at.unwrap_or(cur.plaintext.updated_at)
+                    }) <= cutoff
+            })
+            .map(|(id, _)| id.as_str())
+            .collect();
+
+        let live_blobs: BTreeSet<&str> = view
+            .latest
+            .values()
+            .filter(|i| !i.plaintext.deleted)
+            .flat_map(|i| i.plaintext.attachments.iter().map(|a| a.blob_id.as_str()))
+            .collect();
+
+        let mut to_delete: Vec<(String, String, CompactionKind)> = Vec::new();
+        for raw in &own_repo.records {
+            match raw.collection.as_str() {
+                nsid::ENVELOPE => {
+                    if let Ok(env) = raw.parse::<crate::records::EnvelopeRecord>()
+                        && env.epoch < current_epoch
+                    {
+                        to_delete.push((
+                            raw.collection.clone(),
+                            raw.rkey.clone(),
+                            CompactionKind::Envelope,
+                        ));
+                    }
+                }
+                nsid::ITEM => {
+                    if let Ok(rec) = raw.parse::<ItemRecord>() {
+                        if expired_tombstones.contains(rec.item_id.as_str()) {
+                            to_delete.push((
+                                raw.collection.clone(),
+                                raw.rkey.clone(),
+                                CompactionKind::Tombstone,
+                            ));
+                        } else if rec.epoch < current_epoch
+                            && safe_owner_anchored.contains(rec.item_id.as_str())
+                        {
+                            to_delete.push((
+                                raw.collection.clone(),
+                                raw.rkey.clone(),
+                                CompactionKind::OldItemVersion,
+                            ));
+                        }
+                    }
+                }
+                nsid::BLOB => {
+                    if let Ok(blob_rec) = raw.parse::<BlobRecord>()
+                        && !live_blobs.contains(blob_rec.blob_id.as_str())
+                        && blob_rec.created_at <= cutoff
+                    {
+                        to_delete.push((
+                            raw.collection.clone(),
+                            raw.rkey.clone(),
+                            CompactionKind::Blob,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut report = CompactionReport::default();
+        for (collection, rkey, kind) in to_delete {
+            self.delete_record(vault, &collection, &rkey).await?;
+            match kind {
+                CompactionKind::Envelope => report.deleted_envelopes += 1,
+                CompactionKind::OldItemVersion => report.deleted_item_versions += 1,
+                CompactionKind::Tombstone => report.purged_tombstones += 1,
+                CompactionKind::Blob => report.deleted_blobs += 1,
+            }
+        }
+        for id in expired_tombstones {
+            let _ = self.trust.remove_item_index(vault, id).await;
+        }
+        Ok(report)
+    }
+
+    // ─── Encrypted Account Index & In-App Invitations ───────────────────────
+
+    /// Syncs the encrypted `dern.index` item from this account's Personal vault,
+    /// registering any newly discovered `known_vaults` and verifying/pinning any
+    /// newly discovered `verified_contacts` against their published roots.
+    pub async fn sync_account_index(&self) -> Result<AccountIndex> {
+        let personal = Self::personal_vault(&self.me.did)?;
+        let mut view = self.open_vault(&personal).await?;
+        let mut index = match view.index_item() {
+            Some(item) => match item.plaintext.fields.get("index") {
+                Some(raw) => serde_json::from_str::<AccountIndex>(raw)
+                    .map_err(|e| Error::malformed("account index", e))?,
+                None => AccountIndex::default(),
+            },
+            None => AccountIndex::default(),
+        };
+        for vault in &index.known_vaults {
+            self.trust.remember_vault(vault).await?;
+        }
+        for (did, fp) in &index.verified_contacts {
+            let _ = self
+                .verify_and_pin_contact(did, fp, &mut view.warnings)
+                .await?;
+        }
+        let mut known = self.trust.known_vaults().await?;
+        for v in &index.known_vaults {
+            if !known.contains(v) {
+                known.push(v.clone());
+            }
+        }
+        known.sort();
+        known.dedup();
+        index.known_vaults = known;
+        if let Some(contacts) = view.contacts_item() {
+            for (did, fp) in &contacts.plaintext.fields {
+                index
+                    .verified_contacts
+                    .entry(did.clone())
+                    .or_insert_with(|| fp.clone());
+            }
+        }
+        Ok(index)
+    }
+
+    /// Writes `index` into the encrypted `dern.index` item in this account's
+    /// Personal vault and updates local `known_vaults`.
+    pub async fn push_account_index(&self, index: &AccountIndex) -> Result<ItemRecord> {
+        if self.me.kind != DeviceKind::Full {
+            return Err(Error::NotAuthorized(
+                "only full devices can update the account index".into(),
+            ));
+        }
+        let personal = Self::personal_vault(&self.me.did)?;
+        let view = self.open_vault(&personal).await?;
+        let now = self.clock.now();
+        let mut to_save = index.clone();
+        to_save.updated_at = now;
+        for v in &to_save.known_vaults {
+            self.trust.remember_vault(v).await?;
+        }
+        let encoded =
+            serde_json::to_string(&to_save).map_err(|e| Error::malformed("account index", e))?;
+        let existing = view.index_item();
+        let item_id = existing.map_or(item::INDEX_ITEM_ID, |i| i.record.item_id.as_str());
+        let mut plaintext = ItemPlaintext::new(INDEX_ITEM, ItemType::internal(ItemType::INDEX));
+        plaintext.fields.insert("index".into(), encoded);
+        plaintext.created_at = existing.map_or(now, |i| {
+            if i.plaintext.created_at == 0 {
+                now
+            } else {
+                i.plaintext.created_at
+            }
+        });
+        plaintext.updated_at = now;
+        self.write_version(&view, item_id, &plaintext).await
+    }
+
+    /// Builds a `dern://join/<vault_ref>#<fingerprint>` deep link for `vault`.
+    pub async fn create_invite_link(&self, vault: &VaultRef) -> Result<String> {
+        let _ = self.open_vault(vault).await?;
+        let authority = vault.authority();
+        let anchor = if authority == self.me.did {
+            self.trust_anchor().await?
+        } else {
+            let pinned = self.trust.pinned_root(authority).await?.ok_or_else(|| {
+                Error::NotAuthorized(format!("{authority} is not confirmed in trust store"))
+            })?;
+            TrustAnchor::for_root(authority, pinned.as_slice())
+        };
+        format_invite_link(vault, &anchor)
+    }
+
+    /// Parses and accepts a `dern://join/<vault_ref>#<fingerprint>` deep link,
+    /// pinning the authority's fingerprint if confirmed and opening the vault.
+    pub async fn accept_invite_link(&self, link: &str) -> Result<VaultView> {
+        let (vault, anchor) = parse_invite_link(link)?;
+        self.join_vault(&vault, Some(&anchor)).await
+    }
+
+    /// Shares `vault` with `recipient_did`, publishes an encrypted
+    /// `academy.rawkode.dern.invite` record for in-app discovery, and returns
+    /// the invitation with its `dern://join/...` deep link.
+    pub async fn create_invite(
+        &self,
+        vault: &VaultRef,
+        recipient_did: &str,
+        role: Role,
+        expires_at: Option<u64>,
+    ) -> Result<VaultInvitation> {
+        self.share(vault, recipient_did, role, expires_at).await?;
+        let view = self.open_vault(vault).await?;
+        let key = view.current_key()?;
+        let aad = InviteRecord::name_aad(
+            vault.as_str(),
+            &self.me.did,
+            recipient_did,
+            role,
+            expires_at,
+        );
+        let (name_nonce, name_ct) = key.0.seal(&aad, view.name.as_bytes());
+        let mut rec = InviteRecord {
+            ty: crate::records::types::INVITE.into(),
+            vault: vault.as_str().into(),
+            inviter_did: self.me.did.clone(),
+            recipient_did: recipient_did.to_owned(),
+            role,
+            name_nonce,
+            name_ct,
+            expires_at,
+            created_at: self.clock.now(),
+            author: self.author(),
+            sig: Bytes::default(),
+        };
+        rec.sig = self.me.device.signer().sign(rec.transcript().as_bytes());
+        self.put_record(
+            vault,
+            &Self::record(nsid::INVITE, InviteRecord::rkey_for(recipient_did), &rec),
+        )
+        .await?;
+        let anchor = self.trust_anchor().await?;
+        let link = format_invite_link(vault, &anchor)?;
+        Ok(VaultInvitation {
+            vault: vault.clone(),
+            vault_name: view.name,
+            inviter_did: self.me.did.clone(),
+            recipient_did: recipient_did.to_owned(),
+            role,
+            expires_at,
+            link,
+        })
+    }
+
+    /// Discovers unjoined shared spaces this account has access to, surfacing
+    /// authority fingerprints and (when already confirmed) verified invite
+    /// details without blindly trusting unconfirmed authorities.
+    pub async fn discover_invites(&self) -> Result<Vec<DiscoveredInvite>> {
+        let known: BTreeSet<VaultRef> = self.trust.known_vaults().await?.into_iter().collect();
+        let spaces = self.net.discover_spaces().await?;
+        let mut out = Vec::new();
+        for space in spaces {
+            if known.contains(&space) || space.authority() == self.me.did {
+                continue;
+            }
+            let authority = space.authority().to_owned();
+            let confirmed = self.is_confirmed(&authority).await?;
+            let Ok(anchor) = self.published_anchor(&authority).await else {
+                continue;
+            };
+            let mut invite = DiscoveredInvite {
+                vault: space.clone(),
+                authority: authority.clone(),
+                fingerprint: anchor.fingerprint,
+                confirmed,
+                vault_name: None,
+                role: None,
+                expires_at: None,
+            };
+            if confirmed && let Ok(snapshot) = self.net.snapshot(&space, None).await {
+                let mut warnings = Vec::new();
+                if let Ok(accounts) = self
+                    .accounts(&view::involved_dids(&snapshot), &mut warnings)
+                    .await
+                    && let Ok((view, _)) = self.build_view(&snapshot, &accounts).await
+                {
+                    invite.vault_name = Some(view.name.clone());
+                    invite.role = view.log.members().get(&self.me.did).copied();
+                    invite.expires_at = view.log.expiries().get(&self.me.did).copied();
+                    if let Some(key) = view.current_key().ok()
+                        && let Some(raw_inv) = snapshot
+                            .repos
+                            .iter()
+                            .filter(|r| r.did == authority)
+                            .flat_map(|r| r.records.iter())
+                            .find(|r| {
+                                r.collection == nsid::INVITE
+                                    && r.rkey == InviteRecord::rkey_for(&self.me.did)
+                            })
+                        && let Ok(inv_rec) = raw_inv.parse::<InviteRecord>()
+                        && inv_rec.author.did == authority
+                        && inv_rec.vault == space.as_str()
+                        && inv_rec.recipient_did == self.me.did
+                        && let Some(acct) = accounts.get(&authority)
+                        && let Some(dev) = acct.any_device(&inv_rec.author.device)
+                        && inv_rec.verify(&dev.public.sign).is_ok()
+                    {
+                        let aad = InviteRecord::name_aad(
+                            &inv_rec.vault,
+                            &inv_rec.inviter_did,
+                            &inv_rec.recipient_did,
+                            inv_rec.role,
+                            inv_rec.expires_at,
+                        );
+                        if let Ok(pt_name) = key.0.open(
+                            "invite name",
+                            &inv_rec.name_nonce,
+                            &aad,
+                            inv_rec.name_ct.as_slice(),
+                        ) && let Ok(name_str) = std::str::from_utf8(&pt_name)
+                        {
+                            invite.vault_name = Some(name_str.to_owned());
+                            invite.role = Some(inv_rec.role);
+                            invite.expires_at = inv_rec.expires_at;
+                        }
+                    }
+                }
+            }
+            out.push(invite);
+        }
+        Ok(out)
     }
 
     fn env_from_view(&self, view: &VaultView) -> Result<BTreeMap<String, String>> {
@@ -1887,6 +3498,13 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         if item.plaintext.kind.is_internal() {
             return Err(Error::Protocol(format!("{name} cannot be shared")));
         }
+        let mut downloaded_attachments = Vec::with_capacity(item.plaintext.attachments.len());
+        for att in &item.plaintext.attachments {
+            let (meta, bytes) = self
+                .download_attachment_in(&view, item, &att.blob_id)
+                .await?;
+            downloaded_attachments.push((meta, bytes));
+        }
         let share = self
             .create_vault(&format!("{}/{name}", view.name), SpacePolicy::Members, None)
             .await?;
@@ -1894,28 +3512,45 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             self.put_config(&share, cfg.module, None).await?;
         }
         let plaintext = item.plaintext.clone();
-        self.put_item(
+        self.put_rich_item(
             &share,
-            ItemInput {
+            RichItemInput {
                 name: plaintext.name.clone(),
                 kind: plaintext.kind.clone(),
                 fields: plaintext.fields.clone(),
                 notes: plaintext.notes.clone(),
+                tags: plaintext.tags.clone(),
+                favorite: plaintext.favorite,
+                archived: plaintext.archived,
+                urls: plaintext.urls.clone(),
+                sections: plaintext.sections.clone(),
+                attachments: Vec::new(),
             },
         )
         .await?;
+        for (meta, bytes) in downloaded_attachments {
+            self.upload_attachment(
+                &share,
+                &plaintext.name,
+                &meta.filename,
+                &meta.mime_type,
+                &bytes,
+            )
+            .await?;
+        }
         self.share(&share, did, role, expires_at).await?;
-        let link = ItemPlaintext {
-            name: name.into(),
-            kind: ItemType::internal(ItemType::LINK),
-            fields: BTreeMap::from([
-                ("vault".to_owned(), share.as_str().to_owned()),
-                ("item".to_owned(), name.to_owned()),
-            ]),
-            notes: None,
-            deleted: false,
-            needs_rotation: false,
+        let now = self.clock.now();
+        let mut link = ItemPlaintext::new(name, ItemType::internal(ItemType::LINK));
+        link.fields = BTreeMap::from([
+            ("vault".to_owned(), share.as_str().to_owned()),
+            ("item".to_owned(), name.to_owned()),
+        ]);
+        link.created_at = if plaintext.created_at == 0 {
+            now
+        } else {
+            plaintext.created_at
         };
+        link.updated_at = now;
         self.write_version(&view, &item.record.item_id, &link)
             .await?;
         Ok(share)
@@ -2512,4 +4147,133 @@ fn next_version(v: u64) -> Result<u64> {
     v.checked_add(1)
         .filter(|n| *n <= view::MAX_VERSION)
         .ok_or_else(|| Error::Protocol("item version limit reached".into()))
+}
+
+#[derive(Clone, Copy)]
+enum CompactionKind {
+    Envelope,
+    OldItemVersion,
+    Tombstone,
+    Blob,
+}
+
+fn item_data_of(pt: &ItemPlaintext) -> ItemData {
+    ItemData {
+        kind: pt.kind.clone(),
+        fields: pt.fields.clone(),
+    }
+}
+
+fn indexed_urls(pt: &ItemPlaintext) -> Vec<String> {
+    let mut out = Vec::new();
+    for binding in &pt.urls {
+        if binding.mode != UrlMatchMode::Never && !binding.url.trim().is_empty() {
+            out.push(binding.url.clone());
+        }
+    }
+    if let Some(u) = pt.fields.get("url").filter(|s| !s.trim().is_empty())
+        && !out.iter().any(|existing| existing == u)
+    {
+        out.push(u.clone());
+    }
+    out
+}
+
+fn indexed_meta_for(vault: &VaultRef, rec: &ItemRecord, pt: &ItemPlaintext) -> IndexedItemMeta {
+    IndexedItemMeta {
+        vault: vault.clone(),
+        item_id: rec.item_id.clone(),
+        name: pt.name.clone(),
+        kind: pt.kind.clone(),
+        tags: pt.tags.clone(),
+        urls: indexed_urls(pt),
+        favorite: pt.favorite,
+        archived: pt.archived,
+        trashed: pt.is_trashed(),
+        has_totp: pt.has_totp(),
+        updated_at: pt.updated_at.max(rec.created_at.unwrap_or(0)),
+    }
+}
+
+fn find_active_or_archived_by_name<'a>(view: &'a VaultView, name: &str) -> Option<&'a ViewItem> {
+    if let Some(&active) = view.items().get(name) {
+        return Some(active);
+    }
+    view.archived_items()
+        .into_iter()
+        .find(|i| i.plaintext.name == name)
+}
+
+fn find_user_item<'a>(view: &'a VaultView, name_or_id: &str) -> Result<&'a ViewItem> {
+    if let Some(&active) = view.items().get(name_or_id) {
+        return Ok(active);
+    }
+    if let Some(arch) = view
+        .archived_items()
+        .into_iter()
+        .find(|i| i.plaintext.name == name_or_id)
+    {
+        return Ok(arch);
+    }
+    if let Some(by_id) = view
+        .latest
+        .get(name_or_id)
+        .filter(|i| !i.plaintext.deleted && !i.plaintext.kind.is_internal())
+    {
+        return Ok(by_id);
+    }
+    Err(Error::NotFound(format!("item {name_or_id}")))
+}
+
+fn find_trashed_item<'a>(view: &'a VaultView, name_or_id: &str) -> Result<&'a ViewItem> {
+    if let Some(by_id) = view
+        .latest
+        .get(name_or_id)
+        .filter(|i| i.plaintext.is_trashed() && !i.plaintext.kind.is_internal())
+    {
+        return Ok(by_id);
+    }
+    view.trashed_items()
+        .into_iter()
+        .find(|i| i.plaintext.name == name_or_id)
+        .ok_or_else(|| Error::NotFound(format!("trashed item {name_or_id}")))
+}
+
+fn find_any_item<'a>(view: &'a VaultView, name_or_id: &str) -> Result<&'a ViewItem> {
+    if let Some(&active) = view.items().get(name_or_id) {
+        return Ok(active);
+    }
+    if let Some(by_id) = view
+        .latest
+        .get(name_or_id)
+        .filter(|i| !i.plaintext.kind.is_internal())
+    {
+        return Ok(by_id);
+    }
+    view.latest
+        .values()
+        .find(|i| !i.plaintext.kind.is_internal() && i.plaintext.name == name_or_id)
+        .ok_or_else(|| Error::NotFound(format!("item {name_or_id}")))
+}
+
+fn validate_attachment_meta(filename: &str, mime_type: &str) -> Result<()> {
+    let trimmed_name = filename.trim();
+    if trimmed_name.is_empty()
+        || trimmed_name.len() > 255
+        || trimmed_name == "."
+        || trimmed_name == ".."
+        || trimmed_name.contains('/')
+        || trimmed_name.contains('\\')
+        || trimmed_name.chars().any(|c| c.is_control() || c == '\0')
+    {
+        return Err(Error::malformed("attachment filename", "invalid filename"));
+    }
+    let trimmed_mime = mime_type.trim();
+    if trimmed_mime.is_empty()
+        || trimmed_mime.len() > 128
+        || trimmed_mime.chars().any(|c| c.is_control() || c == '\0')
+    {
+        return Err(Error::malformed("attachment mimeType", "invalid MIME type"));
+    }
+    Ok(())
 }

@@ -1,0 +1,44 @@
+{
+  "lexicon": 1,
+  "id": "academy.rawkode.dern.index",
+  "description": "Dern. Encrypted Personal Account Index stored inside the owner's Personal vault as an encrypted item (kind: dern.index, itemId: dern-index).",
+  "defs": {
+    "main": {
+      "type": "object",
+      "description": "Decrypted payload of the account's Personal vault dern.index item.",
+      "properties": {
+        "knownVaults": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "at-uri"
+          }
+        },
+        "verifiedContacts": {
+          "type": "object",
+          "description": "Map of confirmed DID to SHA-256 root key hex fingerprint."
+        },
+        "vaultMeta": {
+          "type": "object",
+          "description": "Per-vault ordering and display metadata keyed by vault reference."
+        },
+        "favoriteItems": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "watchtowerDismissals": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "updatedAt": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

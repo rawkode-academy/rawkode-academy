@@ -1,0 +1,89 @@
+{
+  "lexicon": 1,
+  "id": "academy.rawkode.dern.invite",
+  "description": "Dern. Byte fields are unpadded base64url strings; signatures cover a length-prefixed transcript, never the JSON.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "description": "Encrypted invitation to join a shared vault, enabling in-app invite discovery alongside dern://join/ deep links. Space record.",
+      "key": "any",
+      "record": {
+        "type": "object",
+        "required": [
+          "vault",
+          "inviterDid",
+          "recipientDid",
+          "role",
+          "nameNonce",
+          "nameCt",
+          "createdAt",
+          "author",
+          "sig"
+        ],
+        "properties": {
+          "vault": {
+            "type": "string",
+            "format": "at-uri"
+          },
+          "inviterDid": {
+            "type": "string",
+            "format": "did"
+          },
+          "recipientDid": {
+            "type": "string",
+            "format": "did"
+          },
+          "role": {
+            "type": "string",
+            "knownValues": [
+              "reader",
+              "writer",
+              "owner"
+            ]
+          },
+          "nameNonce": {
+            "type": "string",
+            "description": "XChaCha20-Poly1305 nonce. Unpadded base64url."
+          },
+          "nameCt": {
+            "type": "string",
+            "description": "Encrypted vault name bound to the invite context. Unpadded base64url."
+          },
+          "expiresAt": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "createdAt": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "author": {
+            "type": "ref",
+            "ref": "#author"
+          },
+          "sig": {
+            "type": "string",
+            "description": "Inviting device ML-DSA-65 signature over the invite transcript. Unpadded base64url."
+          }
+        }
+      }
+    },
+    "author": {
+      "type": "object",
+      "required": [
+        "did",
+        "device"
+      ],
+      "properties": {
+        "did": {
+          "type": "string",
+          "format": "did"
+        },
+        "device": {
+          "type": "string",
+          "description": "Device id: hex of the first 16 bytes of SHA-256(signKey || kemKey)."
+        }
+      }
+    }
+  }
+}

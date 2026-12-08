@@ -8,7 +8,10 @@ use dern_core::crypto::{KemKey, MlDsaKey, Opener as _, Signer as _, SymmetricKey
 use dern_core::device::{DeviceEvent, DeviceState};
 use dern_core::encoding::{Bytes, Transcript, b64, unb64};
 use dern_core::fsm::StateMachine as _;
-use dern_core::item::{self, ItemPlaintext, ItemType, SealItem};
+use dern_core::item::{
+    self, AttachmentRef, CustomField, CustomFieldKind, CustomSection, ItemPlaintext, ItemType,
+    SealItem, UrlBinding, UrlMatchMode,
+};
 use dern_core::keys::{AccountKeys, DeviceId, DeviceKeys, DeviceKind};
 use dern_core::membership::{self, MembershipLog, NewEntry, Role};
 use dern_core::records::{AuthorRef, MetaRecord};
@@ -29,22 +32,125 @@ fn vault() -> VaultRef {
     VaultRef::parse("at:space/did:plc:alice/academy.rawkode.dern.vault/team").unwrap()
 }
 
+fn url_match_mode() -> impl Strategy<Value = UrlMatchMode> {
+    prop_oneof![
+        Just(UrlMatchMode::Domain),
+        Just(UrlMatchMode::Host),
+        Just(UrlMatchMode::Exact),
+        Just(UrlMatchMode::StartsWith),
+        Just(UrlMatchMode::Never),
+    ]
+}
+
+fn custom_field_kind() -> impl Strategy<Value = CustomFieldKind> {
+    prop_oneof![
+        Just(CustomFieldKind::Concealed),
+        Just(CustomFieldKind::Text),
+        Just(CustomFieldKind::Url),
+        Just(CustomFieldKind::Email),
+        Just(CustomFieldKind::Totp),
+        Just(CustomFieldKind::Date),
+        Just(CustomFieldKind::MonthYear),
+        Just(CustomFieldKind::Phone),
+        Just(CustomFieldKind::Address),
+        Just(CustomFieldKind::Reference),
+    ]
+}
+
 fn plaintext() -> impl Strategy<Value = ItemPlaintext> {
     (
-        "[a-z][a-z0-9_-]{0,20}",
-        "#[A-Z][A-Za-z0-9]{0,12}",
-        prop::collection::btree_map("[a-z]{1,8}", any::<String>(), 0..6),
-        prop::option::of(any::<String>()),
-        any::<bool>(),
+        (
+            "[a-z][a-z0-9_-]{0,20}",
+            "#[A-Z][A-Za-z0-9]{0,12}",
+            prop::collection::btree_map("[a-z]{1,8}", any::<String>(), 0..6),
+            prop::option::of(any::<String>()),
+            any::<bool>(),
+            prop::collection::vec("[a-z0-9_-]{1,12}", 0..4),
+            any::<bool>(),
+            any::<bool>(),
+            any::<u64>(),
+            any::<u64>(),
+            prop::option::of(any::<u64>()),
+        ),
+        (
+            prop::collection::vec(
+                (
+                    "https://[a-z]{1,8}\\.example\\.com",
+                    url_match_mode(),
+                    prop::option::of("[a-z ]{1,12}"),
+                )
+                    .prop_map(|(url, mode, label)| UrlBinding { url, mode, label }),
+                0..3,
+            ),
+            prop::collection::vec(
+                (
+                    "[A-Za-z ]{1,12}",
+                    prop::collection::vec(
+                        ("[a-z ]{1,10}", any::<String>(), custom_field_kind())
+                            .prop_map(|(label, value, kind)| CustomField { label, value, kind }),
+                        0..3,
+                    ),
+                )
+                    .prop_map(|(title, fields)| CustomSection { title, fields }),
+                0..3,
+            ),
+            prop::collection::vec(
+                (
+                    "[a-z0-9]{8,16}",
+                    "[a-z0-9.]{3,12}",
+                    "application/octet-stream",
+                    any::<u64>(),
+                    any::<[u8; 32]>(),
+                    any::<[u8; 32]>(),
+                )
+                    .prop_map(
+                        |(blob_id, filename, mime_type, size_bytes, sha, key)| AttachmentRef {
+                            blob_id,
+                            filename,
+                            mime_type,
+                            size_bytes,
+                            sha256_ciphertext: Bytes(sha.to_vec()),
+                            blob_key: Bytes(key.to_vec()),
+                        },
+                    ),
+                0..2,
+            ),
+        ),
     )
-        .prop_map(|(name, kind, fields, notes, flag)| ItemPlaintext {
-            name,
-            kind: ItemType::parse(&kind).unwrap(),
-            fields,
-            notes,
-            deleted: false,
-            needs_rotation: flag,
-        })
+        .prop_map(
+            |(
+                (
+                    name,
+                    kind,
+                    fields,
+                    notes,
+                    flag,
+                    tags,
+                    favorite,
+                    archived,
+                    created_at,
+                    updated_at,
+                    deleted_at,
+                ),
+                (urls, sections, attachments),
+            )| ItemPlaintext {
+                name,
+                kind: ItemType::parse(&kind).unwrap(),
+                fields,
+                notes,
+                deleted: false,
+                needs_rotation: flag,
+                tags,
+                favorite,
+                archived,
+                created_at,
+                updated_at,
+                deleted_at,
+                urls,
+                sections,
+                attachments,
+            },
+        )
 }
 
 proptest! {
@@ -128,7 +234,11 @@ proptest! {
                 prop_assert!(
                     matches!(
                         t.as_str(),
-                        ItemType::CONFIG | ItemType::LINK | ItemType::CONTACTS
+                        ItemType::CONFIG
+                            | ItemType::LINK
+                            | ItemType::CONTACTS
+                            | ItemType::INDEX
+                            | ItemType::INVITE
                     ) || ItemType::parse(&s).is_ok()
                 );
             }
@@ -247,14 +357,8 @@ proptest! {
     #[test]
     fn item_padding_hides_length_within_a_bucket(a in 0usize..64, b in 0usize..64) {
         let seal = |n: usize| {
-            let pt = ItemPlaintext {
-                name: "x".into(),
-                kind: ItemType::parse("#Secret").unwrap(),
-                fields: BTreeMap::from([("value".to_owned(), "a".repeat(n))]),
-                notes: None,
-                deleted: false,
-                needs_rotation: false,
-            };
+            let mut pt = ItemPlaintext::new("x", ItemType::parse("#Secret").unwrap());
+            pt.fields = BTreeMap::from([("value".to_owned(), "a".repeat(n))]);
             let key = VaultKey::generate();
             let signer = MlDsaKey::from_seed(&[1; 32]);
             let rec = item::seal(

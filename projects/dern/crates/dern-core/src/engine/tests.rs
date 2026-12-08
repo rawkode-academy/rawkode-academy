@@ -1036,17 +1036,11 @@ async fn writers_cannot_freeze_items_plant_links_or_configs() {
 
     // A link from a writer, into Bob's own vault, is not followed.
     let bobs = personal("did:plc:bob");
-    let link = ItemPlaintext {
-        name: "db".into(),
-        kind: ItemType::internal(ItemType::LINK),
-        fields: BTreeMap::from([
-            ("vault".to_owned(), bobs.as_str().to_owned()),
-            ("item".to_owned(), "db".to_owned()),
-        ]),
-        notes: None,
-        deleted: false,
-        needs_rotation: false,
-    };
+    let mut link = ItemPlaintext::new("db", ItemType::internal(ItemType::LINK));
+    link.fields = BTreeMap::from([
+        ("vault".to_owned(), bobs.as_str().to_owned()),
+        ("item".to_owned(), "db".to_owned()),
+    ]);
     forge_item(&bob, &view, &item::new_item_id(), 1, None, &link).await;
     assert!(matches!(
         alice.get_item(&team, "db").await,
@@ -1058,17 +1052,11 @@ async fn writers_cannot_freeze_items_plant_links_or_configs() {
     ));
 
     // A config from a writer is ignored.
-    let config = ItemPlaintext {
-        name: CONFIG_ITEM.into(),
-        kind: ItemType::internal(ItemType::CONFIG),
-        fields: BTreeMap::from([(
-            "cue.mod/module.cue".to_owned(),
-            "module: \"x@v0\"".to_owned(),
-        )]),
-        notes: None,
-        deleted: false,
-        needs_rotation: false,
-    };
+    let mut config = ItemPlaintext::new(CONFIG_ITEM, ItemType::internal(ItemType::CONFIG));
+    config.fields = BTreeMap::from([(
+        "cue.mod/module.cue".to_owned(),
+        "module: \"x@v0\"".to_owned(),
+    )]);
     forge_item(&bob, &view, &item::new_item_id(), 1, None, &config).await;
     let alice_view = alice.open_vault(&team).await.unwrap();
     assert!(Engine::<MemoryClient, MemoryTrust, SystemClock>::config_of(&alice_view).is_none());
@@ -2307,43 +2295,19 @@ async fn view_prevents_writer_shadowing_and_reserved_names() {
 
     // Owner item uses a lexically high id; Writer plants a same-named item
     // with a lexically lower id (`000-...`). Owner's item still wins.
-    let owner_item = ItemPlaintext {
-        name: "db".into(),
-        kind: ItemType::parse("#Login").unwrap(),
-        fields: BTreeMap::from([("password".into(), "owner-pw".into())]),
-        notes: None,
-        deleted: false,
-        needs_rotation: false,
-    };
-    let writer_shadow = ItemPlaintext {
-        name: "db".into(),
-        kind: ItemType::parse("#Login").unwrap(),
-        fields: BTreeMap::from([("password".into(), "evil-shadow".into())]),
-        notes: None,
-        deleted: false,
-        needs_rotation: false,
-    };
+    let mut owner_item = ItemPlaintext::new("db", ItemType::parse("#Login").unwrap());
+    owner_item.fields = BTreeMap::from([("password".into(), "owner-pw".into())]);
+    let mut writer_shadow = ItemPlaintext::new("db", ItemType::parse("#Login").unwrap());
+    writer_shadow.fields = BTreeMap::from([("password".into(), "evil-shadow".into())]);
     forge_item(&alice, &alice_view, "zzz-owner-db", 1, None, &owner_item).await;
     forge_item(&bob, &bob_view, "000-writer-db", 1, None, &writer_shadow).await;
 
     // Writer plants a reserved `.` name and a spoofed `CONFIG_ITEM_ID`.
-    let dot_item = ItemPlaintext {
-        name: ".secret".into(),
-        kind: ItemType::parse("#Secret").unwrap(),
-        fields: BTreeMap::from([("value".into(), "bad".into())]),
-        notes: None,
-        deleted: false,
-        needs_rotation: false,
-    };
+    let mut dot_item = ItemPlaintext::new(".secret", ItemType::parse("#Secret").unwrap());
+    dot_item.fields = BTreeMap::from([("value".into(), "bad".into())]);
     forge_item(&bob, &bob_view, "writer-dot", 1, None, &dot_item).await;
-    let spoof_cfg = ItemPlaintext {
-        name: CONFIG_ITEM.into(),
-        kind: ItemType::internal(ItemType::CONFIG),
-        fields: BTreeMap::from([("cue.mod/module.cue".into(), "module: \"evil\"".into())]),
-        notes: None,
-        deleted: false,
-        needs_rotation: false,
-    };
+    let mut spoof_cfg = ItemPlaintext::new(CONFIG_ITEM, ItemType::internal(ItemType::CONFIG));
+    spoof_cfg.fields = BTreeMap::from([("cue.mod/module.cue".into(), "module: \"evil\"".into())]);
     forge_item(&bob, &bob_view, item::CONFIG_ITEM_ID, 1, None, &spoof_cfg).await;
 
     let checked = alice.open_vault(&team).await.unwrap();
@@ -2632,14 +2596,8 @@ async fn writer_cue_quarantine_isolates_malformed_writer_items_without_breaking_
     // Bob bypasses client validation and writes a malformed `#Login` item
     // missing `password`.
     let bob_view = bob.open_vault(&team).await.unwrap();
-    let malformed = ItemPlaintext {
-        name: "bob_bad".into(),
-        kind: ItemType::parse("#Login").unwrap(),
-        fields: BTreeMap::from([("username".into(), "only-user".into())]),
-        notes: None,
-        deleted: false,
-        needs_rotation: false,
-    };
+    let mut malformed = ItemPlaintext::new("bob_bad", ItemType::parse("#Login").unwrap());
+    malformed.fields = BTreeMap::from([("username".into(), "only-user".into())]);
     forge_item(&bob, &bob_view, &item::new_item_id(), 1, None, &malformed).await;
 
     // `evaluate` and `evaluate_with_warnings` quarantine `bob_bad` with a warning
@@ -2729,14 +2687,7 @@ async fn writer_cue_quarantine_isolates_malformed_writer_items_without_breaking_
     // Owner items are NEVER silently quarantined: a malformed owner item fails
     // evaluation, reads, writes, env, and bundles strictly.
     let alice_view = alice.open_vault(&team).await.unwrap();
-    let owner_bad = ItemPlaintext {
-        name: "alice_bad".into(),
-        kind: ItemType::parse("#Login").unwrap(),
-        fields: BTreeMap::new(),
-        notes: None,
-        deleted: false,
-        needs_rotation: false,
-    };
+    let owner_bad = ItemPlaintext::new("alice_bad", ItemType::parse("#Login").unwrap());
     forge_item(
         &alice,
         &alice_view,
@@ -3190,13 +3141,10 @@ async fn expires_at_enforced_against_signed_created_at_and_auto_sweep_detects_me
             },
         },
         bob.identity().device.signer(),
-        &ItemPlaintext {
-            name: "late".into(),
-            kind: ItemType::parse("#Login").unwrap(),
-            fields: BTreeMap::from([("password".into(), "forged-late".into())]),
-            notes: None,
-            deleted: false,
-            needs_rotation: false,
+        &{
+            let mut pt = ItemPlaintext::new("late", ItemType::parse("#Login").unwrap());
+            pt.fields = BTreeMap::from([("password".into(), "forged-late".into())]);
+            pt
         },
     )
     .unwrap();
@@ -3343,4 +3291,539 @@ async fn encrypted_synced_contacts_auto_import_after_local_root_verification() {
             .iter()
             .any(|w| w.contains("did:plc:carol"))
     );
+}
+
+#[tokio::test]
+async fn encrypted_file_attachments_upload_download_tamper_and_delete() {
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    alice
+        .put_item(&team, login("ssh-bundle", "pw"))
+        .await
+        .unwrap();
+
+    // 150 KiB (> 2 chunks of 64 KiB) tests multi-chunk streaming AEAD + SHA-256.
+    let payload: Vec<u8> = (0..150_000)
+        .map(|i| u8::try_from((i * 13 + 7) % 251).unwrap())
+        .collect();
+    let att = alice
+        .upload_attachment(
+            &team,
+            "ssh-bundle",
+            "id_ed25519.pem",
+            "application/x-pem-file",
+            &payload,
+        )
+        .await
+        .unwrap();
+
+    let (meta, decrypted) = bob
+        .download_attachment(&team, "ssh-bundle", &att.blob_id)
+        .await
+        .unwrap();
+    assert_eq!(meta.filename, "id_ed25519.pem");
+    assert_eq!(meta.mime_type, "application/x-pem-file");
+    assert_eq!(decrypted.as_slice(), payload.as_slice());
+
+    // Malicious PDS tampers with the uploaded blob bytes: SHA-256 + chunk AEAD reject!
+    let view = bob.open_vault(&team).await.unwrap();
+    let snap = bob.trust().cached_snapshot(&team).await.unwrap().unwrap();
+    let blob_cid = snap
+        .repos
+        .iter()
+        .flat_map(|r| r.records.iter())
+        .find(|r| r.collection == nsid::BLOB && r.rkey == att.blob_id)
+        .unwrap()
+        .value["cid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut bad_blob = None;
+    net.tamper_blob("did:plc:alice", &blob_cid, |bytes| {
+        bad_blob = Some(bytes.clone());
+        bytes[40] ^= 0x55;
+    });
+    assert!(
+        bob.download_attachment(&team, "ssh-bundle", &att.blob_id)
+            .await
+            .is_err()
+    );
+    net.tamper_blob("did:plc:alice", &blob_cid, |bytes| {
+        *bytes = bad_blob.unwrap();
+    });
+
+    // Sharing an item with attachments copies encrypted attachments into the new share vault.
+    let (carol, _) = account(&net, "did:plc:carol").await;
+    alice
+        .confirm_account(&carol.trust_anchor().await.unwrap())
+        .await
+        .unwrap();
+    carol
+        .confirm_account(&alice.trust_anchor().await.unwrap())
+        .await
+        .unwrap();
+    let single_vault = alice
+        .share_item(&team, "ssh-bundle", "did:plc:carol", Role::Reader, None)
+        .await
+        .unwrap();
+    let shared_item = carol.get_item(&single_vault, "ssh-bundle").await.unwrap();
+    assert_eq!(shared_item.plaintext.attachments.len(), 1);
+    let (_, shared_bytes) = carol
+        .download_attachment(
+            &single_vault,
+            "ssh-bundle",
+            &shared_item.plaintext.attachments[0].blob_id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(shared_bytes.as_slice(), payload.as_slice());
+
+    // Deleting an attachment removes it from the item and deletes the BlobRecord.
+    alice
+        .delete_attachment(
+            &single_vault,
+            "ssh-bundle",
+            &shared_item.plaintext.attachments[0].blob_id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        carol
+            .get_item(&single_vault, "ssh-bundle")
+            .await
+            .unwrap()
+            .plaintext
+            .attachments,
+        Vec::new()
+    );
+    drop(view);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn rich_items_search_index_archive_and_trash_lifecycle() {
+    use crate::item::{CustomField, CustomFieldKind, CustomSection, UrlBinding, UrlMatchMode};
+    use crate::ports::ItemIndexFilter;
+
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let vault = personal("did:plc:alice");
+
+    alice
+        .put_rich_item(
+            &vault,
+            crate::engine::RichItemInput {
+                name: "Prod AWS".into(),
+                kind: ItemType::parse("#Login").unwrap(),
+                fields: BTreeMap::from([
+                    ("username".into(), "admin".into()),
+                    ("password".into(), "super-secret".into()),
+                ]),
+                notes: Some("root account".into()),
+                tags: vec!["prod".into(), "infra".into()],
+                favorite: true,
+                archived: false,
+                urls: vec![
+                    UrlBinding {
+                        url: "https://console.aws.amazon.com/".into(),
+                        mode: UrlMatchMode::Domain,
+                        label: Some("Console".into()),
+                    },
+                    UrlBinding {
+                        url: "https://internal-notes.invalid/".into(),
+                        mode: UrlMatchMode::Never,
+                        label: None,
+                    },
+                ],
+                sections: vec![CustomSection {
+                    title: "MFA".into(),
+                    fields: vec![CustomField {
+                        label: "Hardware TOTP".into(),
+                        value: "JBSWY3DPEHPK3PXP".into(),
+                        kind: CustomFieldKind::Totp,
+                    }],
+                }],
+                attachments: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Updating password with legacy `put_item` preserves rich metadata.
+    alice
+        .put_item(&vault, login("Prod AWS", "rotated-pw"))
+        .await
+        .unwrap();
+    let resolved = alice.get_item(&vault, "Prod AWS").await.unwrap();
+    assert_eq!(resolved.plaintext.tags, vec!["prod", "infra"]);
+    assert!(resolved.plaintext.favorite);
+    assert!(resolved.plaintext.has_totp());
+    assert!(resolved.plaintext.created_at > 0);
+    assert!(resolved.plaintext.updated_at >= resolved.plaintext.created_at);
+
+    // Search & structured index queries.
+    let by_tag = alice
+        .query_items(&ItemIndexFilter {
+            tag: Some("INFRA".into()),
+            has_totp: Some(true),
+            favorite: Some(true),
+            ..ItemIndexFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_tag.len(), 1);
+    assert_eq!(by_tag[0].name, "Prod AWS");
+    assert!(by_tag[0].urls.iter().any(|u| u.contains("aws.amazon.com")));
+    assert!(!by_tag[0].urls.iter().any(|u| u.contains("internal-notes")));
+
+    // Archive hides from active listings & default search unless include_archived=true.
+    alice
+        .set_item_archived(&vault, "Prod AWS", true)
+        .await
+        .unwrap();
+    assert!(alice.open_vault(&vault).await.unwrap().items().is_empty());
+    assert_eq!(
+        alice
+            .open_vault(&vault)
+            .await
+            .unwrap()
+            .archived_items()
+            .len(),
+        1
+    );
+    assert_eq!(
+        alice
+            .search_items(Some(&vault), "aws", false, false)
+            .await
+            .unwrap(),
+        Vec::new()
+    );
+    assert_eq!(
+        alice
+            .search_items(Some(&vault), "aws", true, false)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    alice
+        .set_item_archived(&vault, "Prod AWS", false)
+        .await
+        .unwrap();
+
+    // Trash -> trashed_items -> restore_trashed_item -> trash -> purge_trashed_item.
+    alice.trash_item(&vault, "Prod AWS").await.unwrap();
+    let view = alice.open_vault(&vault).await.unwrap();
+    assert!(view.items().is_empty());
+    assert_eq!(view.trashed_items().len(), 1);
+    assert_eq!(
+        alice
+            .search_items(Some(&vault), "aws", false, false)
+            .await
+            .unwrap(),
+        Vec::new()
+    );
+    assert_eq!(
+        alice
+            .search_items(Some(&vault), "aws", false, true)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    alice
+        .restore_trashed_item(&vault, "Prod AWS")
+        .await
+        .unwrap();
+    assert_eq!(
+        alice
+            .get_item(&vault, "Prod AWS")
+            .await
+            .unwrap()
+            .plaintext
+            .fields["password"],
+        "rotated-pw"
+    );
+
+    alice.trash_item(&vault, "Prod AWS").await.unwrap();
+    alice.purge_trashed_item(&vault, "Prod AWS").await.unwrap();
+    let after_purge = alice.open_vault(&vault).await.unwrap();
+    assert!(after_purge.items().is_empty());
+    assert!(after_purge.trashed_items().is_empty());
+    assert_eq!(
+        alice
+            .search_items(Some(&vault), "aws", true, true)
+            .await
+            .unwrap(),
+        Vec::new()
+    );
+}
+
+#[tokio::test]
+async fn item_history_restore_and_multiwriter_conflict_resolution() {
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+
+    let v1 = alice
+        .put_item(&team, login("api", "secret-1"))
+        .await
+        .unwrap();
+    let _v2 = alice
+        .put_item(&team, login("api", "secret-2"))
+        .await
+        .unwrap();
+
+    let hist = alice.item_history(&team, "api").await.unwrap();
+    assert_eq!(hist.len(), 2);
+    assert_eq!(hist[0].plaintext.fields["password"], "secret-1");
+    assert_eq!(hist[1].plaintext.fields["password"], "secret-2");
+
+    // Restoring v1 appends v3 rather than rewriting history.
+    let v3 = alice.restore_version(&team, "api", 1).await.unwrap();
+    assert_eq!(v3.version, 3);
+    assert_eq!(
+        alice.get_item(&team, "api").await.unwrap().plaintext.fields["password"],
+        "secret-1"
+    );
+    assert_eq!(alice.item_history(&team, "api").await.unwrap().len(), 3);
+
+    // Concurrent multi-writer fork at v4: both Alice and Bob write v4 chained from v3.
+    let view_v3 = alice.open_vault(&team).await.unwrap();
+    let bob_view_v3 = bob.open_vault(&team).await.unwrap();
+    let mut alice_pt = ItemPlaintext::new("api", ItemType::parse("#Login").unwrap());
+    alice_pt.fields = BTreeMap::from([("password".into(), "alice-v4".into())]);
+    let mut bob_pt = ItemPlaintext::new("api", ItemType::parse("#Login").unwrap());
+    bob_pt.fields = BTreeMap::from([("password".into(), "bob-v4".into())]);
+    forge_item(
+        &alice,
+        &view_v3,
+        &v1.item_id,
+        4,
+        Some(v3.digest()),
+        &alice_pt,
+    )
+    .await;
+    forge_item(
+        &bob,
+        &bob_view_v3,
+        &v1.item_id,
+        4,
+        Some(v3.digest()),
+        &bob_pt,
+    )
+    .await;
+
+    let conflicts = alice.list_conflicts(&team).await.unwrap();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].item_id, v1.item_id);
+    assert_eq!(conflicts[0].branches.len(), 1);
+    let chosen_branch = conflicts[0].branches[0].clone();
+
+    let resolved = alice
+        .resolve_conflict_with_branch(&team, &v1.item_id, chosen_branch.record.digest())
+        .await
+        .unwrap();
+    assert_eq!(resolved.version, 5);
+    assert!(alice.list_conflicts(&team).await.unwrap().is_empty());
+    assert_eq!(
+        alice.get_item(&team, "api").await.unwrap().plaintext.fields["password"],
+        chosen_branch.plaintext.fields["password"]
+    );
+}
+
+#[tokio::test]
+async fn offline_outbox_queues_flushes_and_preserves_conflicts() {
+    use crate::ports::OfflineWriteOp;
+
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    let rec = alice.put_item(&team, login("db", "pw-1")).await.unwrap();
+    alice.open_vault(&team).await.unwrap();
+    bob.open_vault(&team).await.unwrap();
+
+    // Go offline: queue a new item and an update to `db`.
+    net.set_unreachable(true);
+    let mut new_pt = ItemPlaintext::new("offline-note", ItemType::parse("#Secret").unwrap());
+    new_pt.fields = BTreeMap::from([("value".into(), "draft".into())]);
+    let w_create = alice
+        .queue_offline_write(&team, None, OfflineWriteOp::Upsert(new_pt))
+        .await
+        .unwrap();
+
+    let mut edit_pt = ItemPlaintext::new("db", ItemType::parse("#Login").unwrap());
+    edit_pt.fields = BTreeMap::from([("password".into(), "alice-offline-pw".into())]);
+    let w_edit = alice
+        .queue_offline_write(&team, Some(&rec.item_id), OfflineWriteOp::Upsert(edit_pt))
+        .await
+        .unwrap();
+    assert_eq!(alice.pending_writes(Some(&team)).await.unwrap().len(), 2);
+
+    // Come back online, and before Alice flushes, Bob updates `db` to v2!
+    net.set_unreachable(false);
+    bob.put_item(&team, login("db", "bob-online-v2"))
+        .await
+        .unwrap();
+
+    let report = alice.flush_outbox(Some(&team)).await.unwrap();
+    assert_eq!(report.synced, vec![w_create.id.clone()]);
+    assert_eq!(report.conflicts.len(), 1);
+    assert_eq!(report.conflicts[0].write_id, w_edit.id);
+    assert_eq!(
+        alice
+            .get_item(&team, "offline-note")
+            .await
+            .unwrap()
+            .plaintext
+            .fields["value"],
+        "draft"
+    );
+    // Remote Bob write was not blindly overwritten, and Alice's conflicted write remains in outbox.
+    assert_eq!(
+        alice.get_item(&team, "db").await.unwrap().plaintext.fields["password"],
+        "bob-online-v2"
+    );
+    let remaining = alice.pending_writes(Some(&team)).await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, w_edit.id);
+    assert!(remaining[0].conflict.is_some());
+}
+
+#[tokio::test]
+async fn incremental_delta_sync_and_authority_compaction() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let (bob, _) = account(&net, "did:plc:bob").await;
+    alice
+        .confirm_account(&bob.trust_anchor().await.unwrap())
+        .await
+        .unwrap();
+    bob.confirm_account(&alice.trust_anchor().await.unwrap())
+        .await
+        .unwrap();
+
+    let team = alice
+        .create_vault("DeltaTeam", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    for i in 0..20 {
+        alice
+            .put_item(&team, login(&format!("item-{i}"), "pw"))
+            .await
+            .unwrap();
+    }
+    alice.open_vault(&team).await.unwrap();
+    let full_before = net.full_listings();
+    let delta_before = net.delta_fetches();
+
+    // Adding one item fetches incrementally without a full listing.
+    alice
+        .put_item(&team, login("item-extra", "pw-new"))
+        .await
+        .unwrap();
+    alice.open_vault(&team).await.unwrap();
+    assert_eq!(net.full_listings(), full_before);
+    assert!(net.delta_fetches() > delta_before);
+
+    // Delete `item-0`, rotate epoch to 2, then compact: old envelopes, superseded
+    // old-epoch item versions, and expired tombstones are pruned while keeping MetaRecord!
+    alice.delete_item(&team, "item-0").await.unwrap();
+    let new_epoch = alice.rotate(&team).await.unwrap();
+    assert_eq!(new_epoch, 2);
+    let report = alice.compact_vault(&team, 0).await.unwrap();
+    assert!(report.deleted_envelopes > 0);
+    assert!(report.deleted_item_versions > 0);
+    assert!(report.purged_tombstones > 0);
+
+    // A newly joining member can still verify the full MetaRecord log and read live items.
+    alice
+        .share(&team, "did:plc:bob", Role::Reader, None)
+        .await
+        .unwrap();
+    let bob_view = bob.join_vault(&team, None).await.unwrap();
+    assert_eq!(bob_view.epoch(), 2);
+    assert_eq!(
+        bob_view.item("item-extra").unwrap().plaintext.fields["password"],
+        "pw-new"
+    );
+    assert!(bob_view.item("item-0").is_err());
+}
+
+#[tokio::test]
+async fn encrypted_account_index_and_invite_links_and_discovery() {
+    let net = MemoryNetwork::new();
+    let (laptop, _) = account(&net, "did:plc:alice").await;
+    let (bob, _) = account(&net, "did:plc:bob").await;
+
+    let shared = laptop
+        .create_vault("Design", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    laptop
+        .put_item(&shared, login("figma", "pw"))
+        .await
+        .unwrap();
+
+    // Deep-link round-trip + malformed link rejection.
+    let link = laptop.create_invite_link(&shared).await.unwrap();
+    assert!(link.starts_with("dern://join/at:space/"));
+    assert!(crate::engine::parse_invite_link("https://evil.example/join").is_err());
+    assert!(crate::engine::parse_invite_link(&format!("{link} bad")).is_err());
+
+    // Push encrypted Personal account index (known vaults + order + favorite + Watchtower dismissal).
+    let index = crate::engine::AccountIndex {
+        known_vaults: vec![shared.clone()],
+        favorite_items: vec![format!("{shared}|figma")],
+        watchtower_dismissals: BTreeSet::from(["reuse:old-item".into()]),
+        vault_meta: BTreeMap::from([(
+            shared.to_string(),
+            crate::engine::VaultMetaEntry {
+                order: 1,
+                icon: Some("palette".into()),
+                pinned: true,
+                label: Some("Design Team".into()),
+            },
+        )]),
+        ..Default::default()
+    };
+    laptop.push_account_index(&index).await.unwrap();
+
+    // A paired phone discovers `shared` and metadata from `sync_account_index()`.
+    let (root, certifier) = laptop.vouching_certifier().await.unwrap();
+    let phone = engine_for(&net, pair(&laptop, certifier, root, "phone").await.unwrap()).await;
+    let synced = phone.sync_account_index().await.unwrap();
+    assert!(synced.known_vaults.contains(&shared));
+    assert!(
+        phone
+            .trust()
+            .known_vaults()
+            .await
+            .unwrap()
+            .contains(&shared)
+    );
+    assert!(synced.watchtower_dismissals.contains("reuse:old-item"));
+    assert!(synced.vault_meta[shared.as_str()].pinned);
+
+    // In-app invite discovery: Alice creates invite for Bob; Bob sees unconfirmed first, then confirmed!
+    let bob_anchor = bob.trust_anchor().await.unwrap();
+    laptop.confirm_account(&bob_anchor).await.unwrap();
+    let invitation = laptop
+        .create_invite(&shared, "did:plc:bob", Role::Writer, None)
+        .await
+        .unwrap();
+    assert_eq!(invitation.vault_name, "Design");
+
+    let unconfirmed_discovered = bob.discover_invites().await.unwrap();
+    assert_eq!(unconfirmed_discovered.len(), 1);
+    assert!(!unconfirmed_discovered[0].confirmed);
+    assert!(unconfirmed_discovered[0].vault_name.is_none());
+
+    // Bob accepts via deep link (`dern://join/...`) which verifies authority anchor & opens vault.
+    let bob_view = bob.accept_invite_link(&invitation.link).await.unwrap();
+    assert_eq!(bob_view.name, "Design");
+    assert_eq!(
+        bob_view.item("figma").unwrap().plaintext.fields["password"],
+        "pw"
+    );
+    assert_eq!(bob.discover_invites().await.unwrap(), Vec::new());
 }

@@ -5,7 +5,7 @@
   "defs": {
     "main": {
       "type": "record",
-      "description": "One version of an encrypted item. Space record; record key is <itemId>-<version>. Version 1 has no prev; later versions carry the digest of version-1, except owners' re-encryptions. The plaintext is JSON {name, kind, fields, notes, deleted, needsRotation}: kind is a CUE definition such as #Login, or dern.config (the vault's CUE module, owners only), dern.link (a pointer to an item shared through its own vault), or dern.contacts (synced verified contacts in the personal vault).",
+      "description": "One version of an encrypted item. Space record; record key is <itemId>-<version>. Version 1 has no prev; later versions carry the digest of version-1, except owners' re-encryptions. The plaintext is JSON {name, kind, fields, notes, deleted, needsRotation, tags, favorite, archived, createdAt, updatedAt, deletedAt, urls, sections, attachments}: kind is a CUE definition such as #Login, or dern.config (the vault's CUE module, owners only), dern.link (a pointer to an item shared through its own vault), dern.contacts (synced verified contacts in the personal vault), dern.index (encrypted personal account index in the personal vault), or dern.invite (internal invite reference).",
       "key": "any",
       "record": {
         "type": "object",

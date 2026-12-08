@@ -1,17 +1,20 @@
 //! In-memory port implementations that model the PDS's access rules, for
 //! tests and for exercising the engine without a network.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
 use super::{
-    Directory, ItemMark, PairingMailbox, Publisher, RepoSnapshot, SpacePolicy, TrustStore,
+    Directory, IndexedItemMeta, ItemIndexFilter, ItemMark, PairingMailbox, PendingWrite, Publisher,
+    RecordPrecondition, RepoDelta, RepoSnapshot, SpacePolicy, SyncCursor, TrustStore, UploadedBlob,
     VaultSnapshot, VaultTransport,
 };
 use crate::cert::AccountRecords;
 use crate::crypto::VerifyingKey;
+use crate::encoding::{hex, sha256};
 use crate::membership::Role;
 use crate::nsid;
 use crate::pairing::PairingPost;
@@ -20,6 +23,10 @@ use crate::rotation::Rotation;
 use crate::vault::VaultRef;
 use crate::{Error, Result};
 
+const MAX_MEMORY_BLOB_BYTES: usize = 64 * 1024 * 1024;
+
+type RepoChangelog = Vec<(u64, String, String, Option<serde_json::Value>)>;
+
 #[derive(Default)]
 struct Space {
     policy: Option<SpacePolicy>,
@@ -27,12 +34,31 @@ struct Space {
     repos: BTreeMap<String, BTreeMap<(String, String), serde_json::Value>>,
     /// Each repo's revision, bumped on every change.
     revs: BTreeMap<String, u64>,
-    removed: std::collections::BTreeSet<String>,
+    /// Ordered per-repo change log `(rev_after, collection, rkey, Some(value) | None)`.
+    changelog: BTreeMap<String, RepoChangelog>,
+    removed: BTreeSet<String>,
 }
 
 impl Space {
-    fn bump(&mut self, repo: &str) {
-        *self.revs.entry(repo.to_owned()).or_default() += 1;
+    fn bump(&mut self, repo: &str) -> u64 {
+        let rev = self.revs.entry(repo.to_owned()).or_default();
+        *rev += 1;
+        *rev
+    }
+
+    fn record_change(
+        &mut self,
+        repo: &str,
+        collection: String,
+        rkey: String,
+        value: Option<serde_json::Value>,
+    ) -> u64 {
+        let rev = self.bump(repo);
+        self.changelog
+            .entry(repo.to_owned())
+            .or_default()
+            .push((rev, collection, rkey, value));
+        rev
     }
 }
 
@@ -41,10 +67,15 @@ struct World {
     handles: BTreeMap<String, String>,
     public: BTreeMap<String, AccountRecords>,
     spaces: BTreeMap<VaultRef, Space>,
+    blobs: BTreeMap<(String, String), Vec<u8>>,
     next_skey: u64,
     leaky: bool,
-    /// Repos listed in full by snapshots so far.
+    /// Repo sync fetches performed so far (full or incremental).
     listings: u64,
+    /// Full repo scans performed so far (excluding incremental deltas).
+    full_listings: u64,
+    /// Incremental delta fetches performed so far.
+    delta_fetches: u64,
     /// Accounts whose records are refused, as if their host were down.
     unreachable: bool,
     /// Pairing mailboxes by (account, session).
@@ -97,8 +128,26 @@ impl MemoryNetwork {
         if let Some(space) = w.spaces.get_mut(vault)
             && let Some(r) = space.repos.get_mut(repo)
         {
+            let before = r.clone();
             f(r);
-            space.bump(repo);
+            let after = r.clone();
+            let mut changed = false;
+            for (k, v) in &after {
+                if before.get(k) != Some(v) {
+                    space.record_change(repo, k.0.clone(), k.1.clone(), Some(v.clone()));
+                    changed = true;
+                }
+            }
+            for k in before.keys() {
+                if !after.contains_key(k) {
+                    space.record_change(repo, k.0.clone(), k.1.clone(), None);
+                    changed = true;
+                }
+            }
+            if !changed {
+                space.changelog.remove(repo);
+                space.bump(repo);
+            }
         }
     }
 
@@ -111,16 +160,48 @@ impl MemoryNetwork {
         f: impl FnOnce(&mut BTreeMap<(String, String), serde_json::Value>),
     ) {
         let mut w = self.world.lock().expect("lock");
-        if let Some(r) = w.spaces.get_mut(vault).and_then(|s| s.repos.get_mut(repo)) {
+        if let Some(space) = w.spaces.get_mut(vault)
+            && let Some(r) = space.repos.get_mut(repo)
+        {
             f(r);
+            space.changelog.remove(repo);
         }
     }
 
-    /// How many repos snapshots have listed in full, rather than reused
-    /// from a previous snapshot.
+    /// Mutates an uploaded blob in place, as a malicious PDS might.
+    pub fn tamper_blob(&self, did: &str, cid: &str, f: impl FnOnce(&mut Vec<u8>)) {
+        let mut w = self.world.lock().expect("lock");
+        if let Some(bytes) = w.blobs.get_mut(&(did.to_owned(), cid.to_owned())) {
+            f(bytes);
+        }
+    }
+
+    /// Whether a blob exists on the network for `(did, cid)`.
+    #[must_use]
+    pub fn has_blob(&self, did: &str, cid: &str) -> bool {
+        self.world
+            .lock()
+            .expect("lock")
+            .blobs
+            .contains_key(&(did.to_owned(), cid.to_owned()))
+    }
+
+    /// How many repos syncs have fetched rather than reused unchanged revisions.
     #[must_use]
     pub fn listings(&self) -> u64 {
         self.world.lock().expect("lock").listings
+    }
+
+    /// How many full repo listings have occurred (excluding incremental deltas).
+    #[must_use]
+    pub fn full_listings(&self) -> u64 {
+        self.world.lock().expect("lock").full_listings
+    }
+
+    /// How many incremental delta sync fetches have occurred.
+    #[must_use]
+    pub fn delta_fetches(&self) -> u64 {
+        self.world.lock().expect("lock").delta_fetches
     }
 
     /// Makes every request fail as if the network were down.
@@ -211,6 +292,39 @@ fn can_read(space: &Space, vault: &VaultRef, did: &str, leaky: bool) -> bool {
     leaky || vault.authority() == did || space.members.contains_key(did)
 }
 
+fn can_write(space: &Space, vault: &VaultRef, did: &str, leaky: bool) -> bool {
+    leaky || vault.authority() == did || space.members.get(did).is_some_and(|r| r.can_write())
+}
+
+fn record_cid(value: &serde_json::Value) -> String {
+    let bytes = serde_json::to_vec(value).expect("json serializes");
+    format!("cid-{}", hex(&sha256(&bytes)))
+}
+
+fn build_cursor(
+    vault: &VaultRef,
+    repo_did: &str,
+    rev: Option<String>,
+    records: &[RawRecord],
+) -> SyncCursor {
+    let mut last_rkeys = BTreeMap::new();
+    for rec in records {
+        let replace = last_rkeys
+            .get(&rec.collection)
+            .is_none_or(|cur: &String| rec.rkey > *cur);
+        if replace {
+            last_rkeys.insert(rec.collection.clone(), rec.rkey.clone());
+        }
+    }
+    SyncCursor {
+        vault: vault.clone(),
+        repo_did: repo_did.to_owned(),
+        rev,
+        last_rkeys,
+        updated_at: 0,
+    }
+}
+
 #[async_trait]
 impl Directory for MemoryClient {
     async fn resolve_handle(&self, handle: &str) -> Result<String> {
@@ -271,6 +385,7 @@ impl Publisher for MemoryClient {
 #[async_trait]
 impl VaultTransport for MemoryClient {
     async fn create_vault(&self, skey: Option<&str>, policy: SpacePolicy) -> Result<VaultRef> {
+        self.reachable()?;
         self.with(|w| {
             w.next_skey += 1;
             let skey = skey.map_or_else(|| format!("v{}", w.next_skey), str::to_owned);
@@ -294,6 +409,7 @@ impl VaultTransport for MemoryClient {
     }
 
     async fn list_vaults(&self) -> Result<Vec<VaultRef>> {
+        self.reachable()?;
         Ok(self.with(|w| {
             w.spaces
                 .iter()
@@ -303,7 +419,23 @@ impl VaultTransport for MemoryClient {
         }))
     }
 
+    async fn discover_spaces(&self) -> Result<Vec<VaultRef>> {
+        self.reachable()?;
+        Ok(self.with(|w| {
+            w.spaces
+                .iter()
+                .filter(|(v, s)| {
+                    v.authority() == self.did
+                        || s.repos.contains_key(&self.did)
+                        || (s.members.contains_key(&self.did) && !s.removed.contains(&self.did))
+                })
+                .map(|(v, _)| v.clone())
+                .collect()
+        }))
+    }
+
     async fn put_members(&self, vault: &VaultRef, members: &BTreeMap<String, Role>) -> Result<()> {
+        self.reachable()?;
         self.with(|w| {
             let space = w
                 .spaces
@@ -321,6 +453,7 @@ impl VaultTransport for MemoryClient {
     }
 
     async fn remove_members(&self, vault: &VaultRef, dids: &[String]) -> Result<()> {
+        self.reachable()?;
         self.with(|w| {
             let space = w
                 .spaces
@@ -338,15 +471,14 @@ impl VaultTransport for MemoryClient {
     }
 
     async fn put_record(&self, vault: &VaultRef, record: &RawRecord) -> Result<()> {
+        self.reachable()?;
         self.with(|w| {
+            let leaky = w.leaky;
             let space = w
                 .spaces
                 .get_mut(vault)
                 .ok_or_else(|| Error::NotFound(vault.to_string()))?;
-            let may_write = w.leaky
-                || vault.authority() == self.did
-                || space.members.get(&self.did).is_some_and(|r| r.can_write());
-            if !may_write {
+            if !can_write(space, vault, &self.did, leaky) {
                 return Err(Error::NotAuthorized(format!(
                     "{} may not write to {vault}",
                     self.did
@@ -356,8 +488,307 @@ impl VaultTransport for MemoryClient {
                 (record.collection.clone(), record.rkey.clone()),
                 record.value.clone(),
             );
-            space.bump(&self.did);
+            space.record_change(
+                &self.did,
+                record.collection.clone(),
+                record.rkey.clone(),
+                Some(record.value.clone()),
+            );
             Ok(())
+        })
+    }
+
+    async fn put_record_if_match(
+        &self,
+        vault: &VaultRef,
+        record: &RawRecord,
+        precondition: RecordPrecondition<'_>,
+    ) -> Result<Option<String>> {
+        self.reachable()?;
+        self.with(|w| {
+            let leaky = w.leaky;
+            let space = w
+                .spaces
+                .get_mut(vault)
+                .ok_or_else(|| Error::NotFound(vault.to_string()))?;
+            if !can_write(space, vault, &self.did, leaky) {
+                return Err(Error::NotAuthorized(format!(
+                    "{} may not write to {vault}",
+                    self.did
+                )));
+            }
+            let repo = space.repos.entry(self.did.clone()).or_default();
+            let key = (record.collection.clone(), record.rkey.clone());
+            let existing = repo.get(&key);
+            match precondition {
+                RecordPrecondition::MustNotExist => {
+                    if existing.is_some() {
+                        return Err(Error::port(
+                            "conflict",
+                            format!(
+                                "record {}/{} already exists",
+                                record.collection, record.rkey
+                            ),
+                        ));
+                    }
+                }
+                RecordPrecondition::Cid(expected) => {
+                    let cur = existing.map(record_cid);
+                    if cur.as_deref() != Some(expected) {
+                        return Err(Error::port(
+                            "conflict",
+                            format!(
+                                "swapRecord mismatch for {}/{}",
+                                record.collection, record.rkey
+                            ),
+                        ));
+                    }
+                }
+            }
+            let new_cid = record_cid(&record.value);
+            repo.insert(key, record.value.clone());
+            space.record_change(
+                &self.did,
+                record.collection.clone(),
+                record.rkey.clone(),
+                Some(record.value.clone()),
+            );
+            Ok(Some(new_cid))
+        })
+    }
+
+    async fn delete_record(&self, vault: &VaultRef, collection: &str, rkey: &str) -> Result<()> {
+        self.reachable()?;
+        self.with(|w| {
+            let leaky = w.leaky;
+            let space = w
+                .spaces
+                .get_mut(vault)
+                .ok_or_else(|| Error::NotFound(vault.to_string()))?;
+            if !can_write(space, vault, &self.did, leaky) {
+                return Err(Error::NotAuthorized(format!(
+                    "{} may not delete in {vault}",
+                    self.did
+                )));
+            }
+            if let Some(repo) = space.repos.get_mut(&self.did)
+                && repo
+                    .remove(&(collection.to_owned(), rkey.to_owned()))
+                    .is_some()
+            {
+                space.record_change(&self.did, collection.to_owned(), rkey.to_owned(), None);
+            }
+            Ok(())
+        })
+    }
+
+    async fn upload_blob(&self, vault: &VaultRef, data: &[u8]) -> Result<UploadedBlob> {
+        self.reachable()?;
+        if data.len() > MAX_MEMORY_BLOB_BYTES {
+            return Err(Error::Protocol(format!(
+                "blob exceeds maximum size of {MAX_MEMORY_BLOB_BYTES} bytes"
+            )));
+        }
+        self.with(|w| {
+            let leaky = w.leaky;
+            let space = w
+                .spaces
+                .get(vault)
+                .ok_or_else(|| Error::NotFound(vault.to_string()))?;
+            if !can_write(space, vault, &self.did, leaky) {
+                return Err(Error::NotAuthorized(format!(
+                    "{} may not upload blobs to {vault}",
+                    self.did
+                )));
+            }
+            let digest = sha256(data);
+            let cid = format!("bafk-{}", hex(&digest));
+            w.blobs
+                .insert((self.did.clone(), cid.clone()), data.to_vec());
+            Ok(UploadedBlob {
+                blob_ref: Some(serde_json::json!({
+                    "$type": "blob",
+                    "ref": { "$link": cid },
+                    "mimeType": "application/octet-stream",
+                    "size": data.len(),
+                })),
+                cid,
+                size_bytes: data.len() as u64,
+                sha256: digest,
+            })
+        })
+    }
+
+    async fn get_blob(
+        &self,
+        vault: &VaultRef,
+        repo_did: &str,
+        cid: &str,
+        expected_sha256: Option<[u8; 32]>,
+    ) -> Result<Vec<u8>> {
+        self.reachable()?;
+        let data = self.with(|w| {
+            let space = w
+                .spaces
+                .get(vault)
+                .ok_or_else(|| Error::NotFound(vault.to_string()))?;
+            if !can_read(space, vault, &self.did, w.leaky)
+                || (!w.leaky && space.removed.contains(repo_did))
+            {
+                return Err(Error::NotAuthorized(format!(
+                    "{} may not read blob from {vault}",
+                    self.did
+                )));
+            }
+            w.blobs
+                .get(&(repo_did.to_owned(), cid.to_owned()))
+                .cloned()
+                .ok_or_else(|| Error::NotFound(format!("blob {cid}")))
+        })?;
+        if data.len() > MAX_MEMORY_BLOB_BYTES {
+            return Err(Error::Protocol(format!(
+                "blob {cid} exceeds maximum size of {MAX_MEMORY_BLOB_BYTES} bytes"
+            )));
+        }
+        if let Some(expected) = expected_sha256
+            && sha256(&data) != expected
+        {
+            return Err(Error::Decrypt("blob sha256 mismatch"));
+        }
+        Ok(data)
+    }
+
+    async fn space_writers(&self, vault: &VaultRef) -> Result<BTreeMap<String, Option<String>>> {
+        self.reachable()?;
+        self.with(|w| {
+            let space = w
+                .spaces
+                .get(vault)
+                .ok_or_else(|| Error::NotFound(vault.to_string()))?;
+            if !can_read(space, vault, &self.did, w.leaky) {
+                return Err(Error::NotAuthorized(format!(
+                    "{} may not read {vault}",
+                    self.did
+                )));
+            }
+            let leaky = w.leaky;
+            Ok(space
+                .repos
+                .keys()
+                .filter(|did| leaky || !space.removed.contains(*did))
+                .map(|did| {
+                    let rev = Some(space.revs.get(did).copied().unwrap_or_default().to_string());
+                    (did.clone(), rev)
+                })
+                .collect())
+        })
+    }
+
+    async fn list_space_records_since(
+        &self,
+        vault: &VaultRef,
+        repo_did: &str,
+        cursor: Option<&SyncCursor>,
+    ) -> Result<RepoDelta> {
+        self.reachable()?;
+        self.with(|w| {
+            let leaky = w.leaky;
+            let space = w
+                .spaces
+                .get(vault)
+                .ok_or_else(|| Error::NotFound(vault.to_string()))?;
+            if !can_read(space, vault, &self.did, leaky)
+                || (!leaky && space.removed.contains(repo_did))
+            {
+                return Err(Error::NotAuthorized(format!(
+                    "{} may not read {vault}",
+                    self.did
+                )));
+            }
+            let cur_rev = space.revs.get(repo_did).copied().unwrap_or_default();
+            let rev_str = Some(cur_rev.to_string());
+            let since_rev = cursor
+                .and_then(|c| c.rev.as_deref())
+                .and_then(|s| s.parse::<u64>().ok());
+            if since_rev == Some(cur_rev) && cursor.is_some() {
+                return Ok(RepoDelta::Unchanged { rev: rev_str });
+            }
+            if let Some(prev) = since_rev
+                && prev < cur_rev
+                && let Some(log) = space.changelog.get(repo_did)
+                && log
+                    .first()
+                    .is_some_and(|(first_rev, _, _, _)| *first_rev <= prev + 1)
+            {
+                let mut latest_changes: BTreeMap<(String, String), Option<serde_json::Value>> =
+                    BTreeMap::new();
+                for (entry_rev, col, rkey, val) in log {
+                    if *entry_rev > prev {
+                        latest_changes.insert((col.clone(), rkey.clone()), val.clone());
+                    }
+                }
+                let mut upserted = Vec::new();
+                let mut deleted = Vec::new();
+                for ((collection, rkey), val) in latest_changes {
+                    match val {
+                        Some(value) => upserted.push(RawRecord {
+                            collection,
+                            rkey,
+                            value,
+                        }),
+                        None => deleted.push((collection, rkey)),
+                    }
+                }
+                let mut next_cursor = cursor.cloned().unwrap_or_else(|| SyncCursor {
+                    vault: vault.clone(),
+                    repo_did: repo_did.to_owned(),
+                    rev: rev_str.clone(),
+                    last_rkeys: BTreeMap::new(),
+                    updated_at: 0,
+                });
+                next_cursor.rev.clone_from(&rev_str);
+                for rec in &upserted {
+                    let replace = next_cursor
+                        .last_rkeys
+                        .get(&rec.collection)
+                        .is_none_or(|cur| rec.rkey > *cur);
+                    if replace {
+                        next_cursor
+                            .last_rkeys
+                            .insert(rec.collection.clone(), rec.rkey.clone());
+                    }
+                }
+                w.listings += 1;
+                w.delta_fetches += 1;
+                return Ok(RepoDelta::Incremental {
+                    upserted,
+                    deleted,
+                    rev: rev_str,
+                    cursor: next_cursor,
+                });
+            }
+
+            let records: Vec<RawRecord> = space
+                .repos
+                .get(repo_did)
+                .map(|recs| {
+                    recs.iter()
+                        .map(|((collection, rkey), value)| RawRecord {
+                            collection: collection.clone(),
+                            rkey: rkey.clone(),
+                            value: value.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let next_cursor = build_cursor(vault, repo_did, rev_str.clone(), &records);
+            w.listings += 1;
+            w.full_listings += 1;
+            Ok(RepoDelta::Full {
+                records,
+                rev: rev_str,
+                cursor: next_cursor,
+            })
         })
     }
 
@@ -408,6 +839,7 @@ impl VaultTransport for MemoryClient {
                 })
                 .collect();
             w.listings += listings;
+            w.full_listings += listings;
             Ok(VaultSnapshot {
                 vault: vault.clone(),
                 repos,
@@ -421,17 +853,28 @@ struct TrustState {
     pins: BTreeMap<String, VerifyingKey>,
     items: BTreeMap<VaultRef, BTreeMap<String, ItemMark>>,
     metas: BTreeMap<VaultRef, (u64, [u8; 32])>,
-    revoked: BTreeMap<String, std::collections::BTreeSet<crate::keys::DeviceId>>,
+    revoked: BTreeMap<String, BTreeSet<crate::keys::DeviceId>>,
     cache: BTreeMap<VaultRef, VaultSnapshot>,
     accounts: BTreeMap<String, AccountRecords>,
-    known: std::collections::BTreeSet<VaultRef>,
+    known: BTreeSet<VaultRef>,
     rotations: BTreeMap<VaultRef, Rotation>,
+    item_index: BTreeMap<(VaultRef, String), IndexedItemMeta>,
+    outbox: Vec<PendingWrite>,
+    sync_cursors: BTreeMap<(VaultRef, String), SyncCursor>,
 }
 
 /// An in-memory [`TrustStore`].
 #[derive(Clone, Default)]
 pub struct MemoryTrust {
     state: Arc<Mutex<TrustState>>,
+}
+
+fn url_matches_host_fragment(url: &str, filter: &str) -> bool {
+    let needle = filter.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    url.to_ascii_lowercase().contains(&needle)
 }
 
 #[async_trait]
@@ -509,10 +952,7 @@ impl TrustStore for MemoryTrust {
         Ok(())
     }
 
-    async fn revocations(
-        &self,
-        did: &str,
-    ) -> Result<std::collections::BTreeSet<crate::keys::DeviceId>> {
+    async fn revocations(&self, did: &str) -> Result<BTreeSet<crate::keys::DeviceId>> {
         Ok(self
             .state
             .lock()
@@ -526,7 +966,7 @@ impl TrustStore for MemoryTrust {
     async fn remember_revocations(
         &self,
         did: &str,
-        devices: &std::collections::BTreeSet<crate::keys::DeviceId>,
+        devices: &BTreeSet<crate::keys::DeviceId>,
     ) -> Result<()> {
         self.state
             .lock()
@@ -603,5 +1043,157 @@ impl TrustStore for MemoryTrust {
     async fn clear_rotation(&self, vault: &VaultRef) -> Result<()> {
         self.state.lock().expect("lock").rotations.remove(vault);
         Ok(())
+    }
+
+    async fn upsert_item_index(&self, vault: &VaultRef, items: &[IndexedItemMeta]) -> Result<()> {
+        let mut guard = self.state.lock().expect("lock");
+        guard.item_index.retain(|(v, _), _| v != vault);
+        for item in items {
+            if &item.vault == vault {
+                guard
+                    .item_index
+                    .insert((vault.clone(), item.item_id.clone()), item.clone());
+            }
+        }
+        Ok(())
+    }
+
+    async fn remove_item_index(&self, vault: &VaultRef, item_id: &str) -> Result<()> {
+        self.state
+            .lock()
+            .expect("lock")
+            .item_index
+            .remove(&(vault.clone(), item_id.to_owned()));
+        Ok(())
+    }
+
+    async fn query_item_index(&self, filter: &ItemIndexFilter) -> Result<Vec<IndexedItemMeta>> {
+        let guard = self.state.lock().expect("lock");
+        let mut out: Vec<IndexedItemMeta> = guard
+            .item_index
+            .values()
+            .filter(|m| {
+                filter.vault.as_ref().is_none_or(|v| &m.vault == v)
+                    && filter
+                        .kind
+                        .as_ref()
+                        .is_none_or(|k| m.kind.as_str() == k.as_str())
+                    && filter
+                        .tag
+                        .as_ref()
+                        .is_none_or(|t| m.tags.iter().any(|mt| mt.eq_ignore_ascii_case(t)))
+                    && filter
+                        .url_host
+                        .as_ref()
+                        .is_none_or(|h| m.urls.iter().any(|u| url_matches_host_fragment(u, h)))
+                    && filter.favorite.is_none_or(|f| m.favorite == f)
+                    && (filter.include_archived || !m.archived)
+                    && (filter.include_trashed || !m.trashed)
+                    && filter.has_totp.is_none_or(|t| m.has_totp == t)
+            })
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            (Reverse(a.favorite), a.name.to_lowercase(), &a.item_id).cmp(&(
+                Reverse(b.favorite),
+                b.name.to_lowercase(),
+                &b.item_id,
+            ))
+        });
+        Ok(out)
+    }
+
+    async fn search_item_index(
+        &self,
+        vault: Option<&VaultRef>,
+        query: &str,
+        include_archived: bool,
+        include_trashed: bool,
+    ) -> Result<Vec<IndexedItemMeta>> {
+        let needle = query.trim().to_ascii_lowercase();
+        let guard = self.state.lock().expect("lock");
+        let mut out: Vec<IndexedItemMeta> = guard
+            .item_index
+            .values()
+            .filter(|m| {
+                vault.is_none_or(|v| &m.vault == v)
+                    && (include_archived || !m.archived)
+                    && (include_trashed || !m.trashed)
+                    && (needle.is_empty()
+                        || m.name.to_ascii_lowercase().contains(&needle)
+                        || m.kind.as_str().to_ascii_lowercase().contains(&needle)
+                        || m.tags
+                            .iter()
+                            .any(|t| t.to_ascii_lowercase().contains(&needle))
+                        || m.urls
+                            .iter()
+                            .any(|u| u.to_ascii_lowercase().contains(&needle)))
+            })
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            (Reverse(a.favorite), a.name.to_lowercase(), &a.item_id).cmp(&(
+                Reverse(b.favorite),
+                b.name.to_lowercase(),
+                &b.item_id,
+            ))
+        });
+        Ok(out)
+    }
+
+    async fn enqueue_write(&self, entry: &PendingWrite) -> Result<()> {
+        let mut guard = self.state.lock().expect("lock");
+        if let Some(pos) = guard.outbox.iter().position(|w| w.id == entry.id) {
+            guard.outbox[pos] = entry.clone();
+        } else {
+            guard.outbox.push(entry.clone());
+        }
+        Ok(())
+    }
+
+    async fn pending_writes(&self, vault: Option<&VaultRef>) -> Result<Vec<PendingWrite>> {
+        let guard = self.state.lock().expect("lock");
+        Ok(guard
+            .outbox
+            .iter()
+            .filter(|w| !w.synced && vault.is_none_or(|v| &w.vault == v))
+            .cloned()
+            .collect())
+    }
+
+    async fn mark_write_synced(&self, id: &str) -> Result<()> {
+        let mut guard = self.state.lock().expect("lock");
+        if let Some(w) = guard.outbox.iter_mut().find(|w| w.id == id) {
+            w.synced = true;
+            w.conflict = None;
+        }
+        Ok(())
+    }
+
+    async fn drop_pending_write(&self, id: &str) -> Result<()> {
+        self.state
+            .lock()
+            .expect("lock")
+            .outbox
+            .retain(|w| w.id != id);
+        Ok(())
+    }
+
+    async fn save_sync_cursor(&self, cursor: &SyncCursor) -> Result<()> {
+        self.state.lock().expect("lock").sync_cursors.insert(
+            (cursor.vault.clone(), cursor.repo_did.clone()),
+            cursor.clone(),
+        );
+        Ok(())
+    }
+
+    async fn sync_cursor(&self, vault: &VaultRef, repo_did: &str) -> Result<Option<SyncCursor>> {
+        Ok(self
+            .state
+            .lock()
+            .expect("lock")
+            .sync_cursors
+            .get(&(vault.clone(), repo_did.to_owned()))
+            .cloned())
     }
 }

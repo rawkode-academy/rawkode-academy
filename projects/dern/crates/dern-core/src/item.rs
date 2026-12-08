@@ -12,13 +12,16 @@ use crate::vault::{VaultKey, VaultRef};
 use crate::{Error, Result};
 
 /// Ciphertext sizes plaintexts are padded up to, so that sizes leak little.
-const PAD_BUCKETS: [usize; 5] = [256, 1024, 4096, 16_384, 65_536];
+const PAD_BUCKETS: [usize; 7] = [256, 1024, 4096, 16_384, 65_536, 131_072, 262_144];
 
 /// Deterministic `item_id` for a vault's `dern.config` module.
 pub const CONFIG_ITEM_ID: &str = "dern-config";
 
 /// Deterministic `item_id` for an account's synced verified contacts item.
 pub const CONTACTS_ITEM_ID: &str = "dern-contacts";
+
+/// Deterministic `item_id` for an account's encrypted personal vault/item index.
+pub const INDEX_ITEM_ID: &str = "dern-index";
 
 /// An item's type: the name of a CUE definition in the vault's config, such
 /// as `#Passport`, or one of Dern's reserved internal types.
@@ -57,6 +60,10 @@ impl ItemType {
     pub const LINK: &'static str = "dern.link";
     /// Synced verified contacts stored in the account's personal vault.
     pub const CONTACTS: &'static str = "dern.contacts";
+    /// Synced personal vault/item index stored in the account's personal vault.
+    pub const INDEX: &'static str = "dern.index";
+    /// An in-app vault invitation record.
+    pub const INVITE: &'static str = "dern.invite";
     /// Environment variables for `dern run` and machine bundles, when the
     /// vault's config does not define `env` itself.
     pub const ENV: &'static str = "#Env";
@@ -76,7 +83,8 @@ impl ItemType {
         }
     }
 
-    /// An internal type: [`Self::CONFIG`], [`Self::LINK`] or [`Self::CONTACTS`].
+    /// An internal type: [`Self::CONFIG`], [`Self::LINK`], [`Self::CONTACTS`],
+    /// [`Self::INDEX`] or [`Self::INVITE`].
     ///
     /// # Panics
     ///
@@ -91,7 +99,10 @@ impl ItemType {
     }
 
     fn is_reserved(s: &str) -> bool {
-        matches!(s, Self::CONFIG | Self::LINK | Self::CONTACTS)
+        matches!(
+            s,
+            Self::CONFIG | Self::LINK | Self::CONTACTS | Self::INDEX | Self::INVITE
+        )
     }
 
     /// The CUE definition this type names, without its `#`, checked again
@@ -143,9 +154,208 @@ impl std::fmt::Display for ItemType {
     }
 }
 
+/// How a [`UrlBinding`] matches a target site or application during autofill.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum UrlMatchMode {
+    /// Match the registrable base domain (eTLD+1).
+    #[default]
+    Domain,
+    /// Match the exact hostname.
+    Host,
+    /// Match the complete URL string exactly.
+    Exact,
+    /// Match URLs starting with this prefix.
+    StartsWith,
+    /// Store the URL for reference only; never autofill.
+    Never,
+}
+
+impl Zeroize for UrlMatchMode {
+    fn zeroize(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// A website URL or application URI bound to an item for autofill.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UrlBinding {
+    /// Target URL or app URI (such as `https://...` or `androidapp://...`).
+    pub url: String,
+    /// Matching mode used by autofill.
+    #[serde(default)]
+    pub mode: UrlMatchMode,
+    /// Optional label describing this binding (such as `"Admin"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl Zeroize for UrlBinding {
+    fn zeroize(&mut self) {
+        self.url.zeroize();
+        self.mode.zeroize();
+        self.label.zeroize();
+    }
+}
+
+impl Drop for UrlBinding {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for UrlBinding {}
+
+/// Display and sensitivity kind of a [`CustomField`].
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum CustomFieldKind {
+    /// Masked secret value.
+    Concealed,
+    /// Plain text value.
+    #[default]
+    Text,
+    /// Website URL or application URI.
+    Url,
+    /// Email address.
+    Email,
+    /// Time-based one-time password URI or base32 secret.
+    Totp,
+    /// Calendar date (`YYYY-MM-DD`).
+    Date,
+    /// Month and year (`MM/YY` or `YYYY-MM`).
+    MonthYear,
+    /// Telephone number.
+    Phone,
+    /// Street or postal address.
+    Address,
+    /// Reference to another item or identifier.
+    Reference,
+}
+
+impl Zeroize for CustomFieldKind {
+    fn zeroize(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// A user-defined custom field stored in a [`CustomSection`], outside the
+/// item's CUE-validated `fields`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomField {
+    /// Field label shown to the user.
+    pub label: String,
+    /// Field value.
+    pub value: String,
+    /// Sensitivity and display kind.
+    #[serde(default)]
+    pub kind: CustomFieldKind,
+}
+
+impl Zeroize for CustomField {
+    fn zeroize(&mut self) {
+        self.label.zeroize();
+        self.value.zeroize();
+        self.kind.zeroize();
+    }
+}
+
+impl Drop for CustomField {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for CustomField {}
+
+/// A titled group of [`CustomField`] entries stored alongside CUE `fields`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomSection {
+    /// Section heading.
+    pub title: String,
+    /// Custom fields in display order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<CustomField>,
+}
+
+impl Zeroize for CustomSection {
+    fn zeroize(&mut self) {
+        self.title.zeroize();
+        while let Some(mut field) = self.fields.pop() {
+            field.zeroize();
+        }
+    }
+}
+
+impl Drop for CustomSection {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for CustomSection {}
+
+/// Reference to an encrypted out-of-band file attachment blob.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentRef {
+    /// Blob or content identifier on the PDS.
+    pub blob_id: String,
+    /// Original filename.
+    pub filename: String,
+    /// Media type (for example `application/pdf`).
+    pub mime_type: String,
+    /// Unencrypted plaintext byte length.
+    pub size_bytes: u64,
+    /// SHA-256 digest of the encrypted ciphertext payload (32 bytes).
+    pub sha256_ciphertext: Bytes,
+    /// Per-attachment 256-bit encryption key, zeroized on drop.
+    pub blob_key: Bytes,
+}
+
+impl Zeroize for AttachmentRef {
+    fn zeroize(&mut self) {
+        self.blob_id.zeroize();
+        self.filename.zeroize();
+        self.mime_type.zeroize();
+        self.size_bytes.zeroize();
+        self.sha256_ciphertext.0.zeroize();
+        self.blob_key.0.zeroize();
+    }
+}
+
+impl Drop for AttachmentRef {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for AttachmentRef {}
+
+// Serde's `skip_serializing_if` predicate always takes `&T`.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+// Serde's `skip_serializing_if` predicate always takes `&T`.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 /// The decrypted content of an item version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+// Four independent boolean item states/flags (`deleted`, `needs_rotation`, `favorite`, `archived`).
+#[allow(clippy::struct_excessive_bools)]
 pub struct ItemPlaintext {
     /// Display name, unique within a vault.
     pub name: String,
@@ -156,12 +366,86 @@ pub struct ItemPlaintext {
     /// Free-text notes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
-    /// Tombstone: the item was deleted in this version.
+    /// Tombstone: the item was permanently deleted in this version.
     #[serde(default)]
     pub deleted: bool,
     /// Someone who could read this item lost access; rotate the secret.
     #[serde(default)]
     pub needs_rotation: bool,
+    /// User-defined tags for grouping and filtering.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Whether this item is pinned as a favourite.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub favorite: bool,
+    /// Whether this item is archived.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub archived: bool,
+    /// Client creation timestamp in Unix seconds (`0` for legacy items).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub created_at: u64,
+    /// Last modification timestamp in Unix seconds (`0` for legacy items).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub updated_at: u64,
+    /// Soft-delete timestamp in Unix seconds when placed in Trash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<u64>,
+    /// Associated website URLs and app URIs with autofill match rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub urls: Vec<UrlBinding>,
+    /// Custom sections and fields stored alongside CUE-validated `fields`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<CustomSection>,
+    /// Encrypted file attachments referenced by this item.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentRef>,
+}
+
+impl ItemPlaintext {
+    /// Creates an item plaintext with empty optional metadata.
+    #[must_use]
+    pub fn new(name: impl Into<String>, kind: ItemType) -> Self {
+        Self {
+            name: name.into(),
+            kind,
+            fields: BTreeMap::new(),
+            notes: None,
+            deleted: false,
+            needs_rotation: false,
+            tags: Vec::new(),
+            favorite: false,
+            archived: false,
+            created_at: 0,
+            updated_at: 0,
+            deleted_at: None,
+            urls: Vec::new(),
+            sections: Vec::new(),
+            attachments: Vec::new(),
+        }
+    }
+
+    /// Whether the item is soft-deleted in Trash (not permanently tombstoned).
+    #[must_use]
+    pub fn is_trashed(&self) -> bool {
+        !self.deleted && self.deleted_at.is_some()
+    }
+
+    /// Whether the item is active: neither tombstoned, trashed nor archived.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        !self.deleted && self.deleted_at.is_none() && !self.archived
+    }
+
+    /// Whether the item holds a non-empty TOTP secret in `fields` or custom sections.
+    #[must_use]
+    pub fn has_totp(&self) -> bool {
+        self.fields.get("totp").is_some_and(|v| !v.is_empty())
+            || self.sections.iter().any(|sec| {
+                sec.fields
+                    .iter()
+                    .any(|f| f.kind == CustomFieldKind::Totp && !f.value.is_empty())
+            })
+    }
 }
 
 impl Zeroize for ItemPlaintext {
@@ -175,6 +459,23 @@ impl Zeroize for ItemPlaintext {
         self.notes.zeroize();
         self.deleted.zeroize();
         self.needs_rotation.zeroize();
+        while let Some(mut tag) = self.tags.pop() {
+            tag.zeroize();
+        }
+        self.favorite.zeroize();
+        self.archived.zeroize();
+        self.created_at.zeroize();
+        self.updated_at.zeroize();
+        self.deleted_at.zeroize();
+        while let Some(mut url) = self.urls.pop() {
+            url.zeroize();
+        }
+        while let Some(mut section) = self.sections.pop() {
+            section.zeroize();
+        }
+        while let Some(mut att) = self.attachments.pop() {
+            att.zeroize();
+        }
     }
 }
 
@@ -318,14 +619,9 @@ mod tests {
     use crate::keys::DeviceKeys;
 
     fn plaintext() -> ItemPlaintext {
-        ItemPlaintext {
-            name: "github".into(),
-            kind: ItemType::parse("#Login").unwrap(),
-            fields: BTreeMap::from([("password".into(), "hunter2".into())]),
-            notes: None,
-            deleted: false,
-            needs_rotation: false,
-        }
+        let mut pt = ItemPlaintext::new("github", ItemType::parse("#Login").unwrap());
+        pt.fields = BTreeMap::from([("password".into(), "hunter2".into())]);
+        pt
     }
 
     #[test]
@@ -372,6 +668,173 @@ mod tests {
         assert!(open(&bumped, &key).is_err());
     }
 
+    #[test]
+    fn legacy_phase_0_json_deserializes_with_defaults() {
+        let legacy = r##"{
+            "name": "legacy-login",
+            "kind": "#Login",
+            "fields": { "username": "alice", "password": "secret" },
+            "notes": "migrated",
+            "deleted": false,
+            "needsRotation": true
+        }"##;
+        let pt: ItemPlaintext = serde_json::from_str(legacy).unwrap();
+        assert_eq!(pt.name, "legacy-login");
+        assert_eq!(pt.kind.as_str(), "#Login");
+        assert_eq!(pt.notes.as_deref(), Some("migrated"));
+        assert!(!pt.deleted);
+        assert!(pt.needs_rotation);
+        assert_eq!(pt.tags, Vec::<String>::new());
+        assert!(!pt.favorite);
+        assert!(!pt.archived);
+        assert_eq!(pt.created_at, 0);
+        assert_eq!(pt.updated_at, 0);
+        assert_eq!(pt.deleted_at, None);
+        assert_eq!(pt.urls, Vec::new());
+        assert_eq!(pt.sections, Vec::new());
+        assert_eq!(pt.attachments, Vec::new());
+        assert!(pt.is_active());
+        assert!(!pt.is_trashed());
+        assert!(!pt.has_totp());
+
+        let minimal = r##"{"name":"s","kind":"#Secret","fields":{"value":"v"}}"##;
+        let min_pt: ItemPlaintext = serde_json::from_str(minimal).unwrap();
+        assert!(!min_pt.deleted);
+        assert!(!min_pt.needs_rotation);
+        assert!(min_pt.is_active());
+    }
+
+    #[test]
+    fn rich_item_round_trips() {
+        let device = DeviceKeys::generate();
+        let vault = VaultRef::parse("at:space/did:plc:a/academy.rawkode.dern.vault/x").unwrap();
+        let key = VaultKey::generate();
+        let author = AuthorRef {
+            did: "did:plc:a".into(),
+            device: device.id(),
+        };
+
+        let mut pt = plaintext();
+        pt.tags = vec!["work".into(), "prod".into()];
+        pt.favorite = true;
+        pt.created_at = 1_700_000_100;
+        pt.updated_at = 1_700_000_200;
+        pt.urls = vec![
+            UrlBinding {
+                url: "https://github.com/login".into(),
+                mode: UrlMatchMode::Domain,
+                label: Some("Primary".into()),
+            },
+            UrlBinding {
+                url: "https://gist.github.com".into(),
+                mode: UrlMatchMode::Host,
+                label: None,
+            },
+            UrlBinding {
+                url: "https://github.com/settings/tokens".into(),
+                mode: UrlMatchMode::Exact,
+                label: None,
+            },
+            UrlBinding {
+                url: "https://api.github.com/v3".into(),
+                mode: UrlMatchMode::StartsWith,
+                label: None,
+            },
+            UrlBinding {
+                url: "https://docs.github.com".into(),
+                mode: UrlMatchMode::Never,
+                label: None,
+            },
+        ];
+        pt.sections = vec![CustomSection {
+            title: "Recovery".into(),
+            fields: [
+                ("Backup code", "ABCD-1234", CustomFieldKind::Concealed),
+                ("2FA", "JBSWY3DPEHPK3PXP", CustomFieldKind::Totp),
+                ("Renewal", "2027-01-15", CustomFieldKind::Date),
+                ("Card Exp", "08/28", CustomFieldKind::MonthYear),
+                ("Support", "+1-555-0100", CustomFieldKind::Phone),
+                ("Office", "123 Example St", CustomFieldKind::Address),
+                ("Related", "root-aws", CustomFieldKind::Reference),
+                ("Email", "sec@example.com", CustomFieldKind::Email),
+                ("Portal", "https://portal.example.com", CustomFieldKind::Url),
+                ("Note", "Owner approved", CustomFieldKind::Text),
+            ]
+            .into_iter()
+            .map(|(label, value, kind)| CustomField {
+                label: label.into(),
+                value: value.into(),
+                kind,
+            })
+            .collect(),
+        }];
+        pt.attachments = vec![AttachmentRef {
+            blob_id: "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku".into(),
+            filename: "recovery.pdf".into(),
+            mime_type: "application/pdf".into(),
+            size_bytes: 4096,
+            sha256_ciphertext: Bytes(vec![0xab; 32]),
+            blob_key: Bytes(vec![0xcd; 32]),
+        }];
+        assert!(pt.has_totp());
+        assert!(pt.is_active());
+
+        let rec = seal(
+            &SealItem {
+                vault: &vault,
+                item_id: "rich-1",
+                epoch: 1,
+                key: &key,
+                version: 1,
+                prev: None,
+                created_at: Some(1_700_000_200),
+                author: &author,
+            },
+            device.signer(),
+            &pt,
+        )
+        .unwrap();
+        assert_eq!(open(&rec, &key).unwrap(), pt);
+    }
+
+    #[test]
+    fn large_rich_item_pads_to_extended_bucket() {
+        let device = DeviceKeys::generate();
+        let vault = VaultRef::parse("at:space/did:plc:a/academy.rawkode.dern.vault/x").unwrap();
+        let key = VaultKey::generate();
+        let author = AuthorRef {
+            did: "did:plc:a".into(),
+            device: device.id(),
+        };
+
+        let mut large = plaintext();
+        large.sections = vec![CustomSection {
+            title: "Bulk".into(),
+            fields: vec![CustomField {
+                label: "Payload".into(),
+                value: "x".repeat(70_000),
+                kind: CustomFieldKind::Concealed,
+            }],
+        }];
+        let large_rec = seal(
+            &SealItem {
+                vault: &vault,
+                item_id: "rich-large",
+                epoch: 1,
+                key: &key,
+                version: 1,
+                prev: None,
+                created_at: None,
+                author: &author,
+            },
+            device.signer(),
+            &large,
+        )
+        .unwrap();
+        assert_eq!(large_rec.ct.as_slice().len(), 131_072 + 16);
+        assert_eq!(open(&large_rec, &key).unwrap(), large);
+    }
+
     fn kind_of(s: &str) -> Result<ItemType> {
         let json = serde_json::to_string(s).unwrap();
         serde_json::from_str(&json).map_err(|e| Error::malformed("item type", e))
@@ -386,6 +849,8 @@ mod tests {
             kind_of("dern.contacts").unwrap().as_str(),
             ItemType::CONTACTS
         );
+        assert_eq!(kind_of("dern.index").unwrap().as_str(), ItemType::INDEX);
+        assert_eq!(kind_of("dern.invite").unwrap().as_str(), ItemType::INVITE);
         for bad in [
             "",
             "#",
@@ -414,6 +879,8 @@ mod tests {
         assert!(ItemType::parse("#_secret").is_err());
         assert_eq!(ItemType("#_secret".into()).definition(), None);
         assert_eq!(ItemType::internal(ItemType::LINK).definition(), None);
+        assert_eq!(ItemType::internal(ItemType::INDEX).definition(), None);
+        assert_eq!(ItemType::internal(ItemType::INVITE).definition(), None);
     }
 
     #[test]
@@ -426,10 +893,53 @@ mod tests {
     fn item_plaintext_zeroizes_fields() {
         let mut pt = plaintext();
         pt.notes = Some("secret note".into());
+        pt.tags = vec!["secret-tag".into()];
+        pt.favorite = true;
+        pt.archived = true;
+        pt.created_at = 10;
+        pt.updated_at = 20;
+        pt.deleted_at = Some(30);
+        pt.urls = vec![UrlBinding {
+            url: "https://secret.internal".into(),
+            mode: UrlMatchMode::Exact,
+            label: Some("internal".into()),
+        }];
+        pt.sections = vec![CustomSection {
+            title: "Secret Section".into(),
+            fields: vec![CustomField {
+                label: "Token".into(),
+                value: "s3cr3t".into(),
+                kind: CustomFieldKind::Concealed,
+            }],
+        }];
+        pt.attachments = vec![AttachmentRef {
+            blob_id: "b1".into(),
+            filename: "k.pem".into(),
+            mime_type: "application/x-pem-file".into(),
+            size_bytes: 512,
+            sha256_ciphertext: Bytes(vec![1; 32]),
+            blob_key: Bytes(vec![9; 32]),
+        }];
+
+        let mut standalone_att = pt.attachments[0].clone();
+        standalone_att.zeroize();
+        assert_eq!(standalone_att.blob_id, "");
+        assert_eq!(standalone_att.blob_key.as_slice(), b"");
+        assert_eq!(standalone_att.sha256_ciphertext.as_slice(), b"");
+
         pt.zeroize();
         assert_eq!(pt.name, "");
         assert_eq!(pt.kind.as_str(), "");
         assert!(pt.fields.is_empty());
         assert!(pt.notes.is_none());
+        assert_eq!(pt.tags, Vec::<String>::new());
+        assert!(!pt.favorite);
+        assert!(!pt.archived);
+        assert_eq!(pt.created_at, 0);
+        assert_eq!(pt.updated_at, 0);
+        assert!(pt.deleted_at.is_none());
+        assert_eq!(pt.urls, Vec::new());
+        assert_eq!(pt.sections, Vec::new());
+        assert_eq!(pt.attachments, Vec::new());
     }
 }

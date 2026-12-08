@@ -22,7 +22,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cert::{VerifiedAccount, VerifiedDevice};
-use crate::item::{self, CONFIG_ITEM_ID, CONTACTS_ITEM_ID, ItemPlaintext, ItemType};
+use crate::item::{self, CONFIG_ITEM_ID, CONTACTS_ITEM_ID, INDEX_ITEM_ID, ItemPlaintext, ItemType};
 use crate::keys::{DeviceId, LocalIdentity};
 use crate::membership::{MembershipLog, Role};
 use crate::nsid;
@@ -66,8 +66,12 @@ pub struct VaultView {
     pub log: MembershipLog,
     /// Vault keys this device could open, by epoch.
     pub keys: BTreeMap<u64, VaultKey>,
-    /// Latest version of every item, deleted ones included, by item id.
+    /// Latest version of every item, deleted, trashed and archived ones included, by item id.
     pub latest: BTreeMap<String, ViewItem>,
+    /// All verified, decryptable historical versions per item id, sorted ascending by `(version, epoch, digest)`.
+    pub history: BTreeMap<String, Vec<ViewItem>>,
+    /// Competing concurrent versions at the winning height per item id (excluding the winner in `latest`).
+    pub conflicts: BTreeMap<String, Vec<ViewItem>>,
     /// Verified envelopes, as `(epoch, recipient did, recipient device)`.
     pub envelopes: Vec<EnvelopeEntry>,
     /// Members whose time-limited grant has expired (`expires_at <= now`),
@@ -78,6 +82,13 @@ pub struct VaultView {
     pub revocation_alerts: Vec<RevocationAlert>,
     /// Problems that were skipped rather than fatal.
     pub warnings: Vec<String>,
+}
+
+fn is_hidden_internal(kind: &ItemType) -> bool {
+    matches!(
+        kind.as_str(),
+        ItemType::CONFIG | ItemType::CONTACTS | ItemType::INDEX | ItemType::INVITE
+    )
 }
 
 impl VaultView {
@@ -114,20 +125,26 @@ impl VaultView {
         )
     }
 
-    /// Live (not deleted) items by name, internal config and contacts excluded.
+    /// Active (not deleted, not trashed and not archived) items by name,
+    /// internal config/contacts/index/invite items excluded.
     ///
     /// On name collisions, owner-authored items beat writer-authored ones,
     /// breaking ties by lowest `item_id`.
     #[must_use]
     pub fn items(&self) -> BTreeMap<&str, &ViewItem> {
+        self.active_items()
+    }
+
+    /// Active (not deleted, not trashed and not archived) user items by name,
+    /// internal items excluded.
+    #[must_use]
+    pub fn active_items(&self) -> BTreeMap<&str, &ViewItem> {
         let mut chosen: BTreeMap<&str, &ViewItem> = BTreeMap::new();
-        for item in self.latest.values().filter(|i| {
-            !i.plaintext.deleted
-                && !matches!(
-                    i.plaintext.kind.as_str(),
-                    ItemType::CONFIG | ItemType::CONTACTS
-                )
-        }) {
+        for item in self
+            .latest
+            .values()
+            .filter(|i| i.plaintext.is_active() && !is_hidden_internal(&i.plaintext.kind))
+        {
             let name = item.plaintext.name.as_str();
             if chosen
                 .get(name)
@@ -137,6 +154,65 @@ impl VaultView {
             }
         }
         chosen
+    }
+
+    /// Soft-deleted items in Trash (`deleted_at.is_some()` and not tombstoned),
+    /// sorted most recently trashed first, then by name and `item_id`.
+    #[must_use]
+    pub fn trashed_items(&self) -> Vec<&ViewItem> {
+        let mut out: Vec<&ViewItem> = self
+            .latest
+            .values()
+            .filter(|i| i.plaintext.is_trashed() && !is_hidden_internal(&i.plaintext.kind))
+            .collect();
+        out.sort_by_key(|i| {
+            (
+                Reverse(i.plaintext.deleted_at),
+                i.plaintext.name.as_str(),
+                i.record.item_id.as_str(),
+            )
+        });
+        out
+    }
+
+    /// Archived items (not deleted, not trashed, `archived == true`), sorted
+    /// by name and `item_id`.
+    #[must_use]
+    pub fn archived_items(&self) -> Vec<&ViewItem> {
+        let mut out: Vec<&ViewItem> = self
+            .latest
+            .values()
+            .filter(|i| {
+                !i.plaintext.deleted
+                    && i.plaintext.deleted_at.is_none()
+                    && i.plaintext.archived
+                    && !is_hidden_internal(&i.plaintext.kind)
+            })
+            .collect();
+        out.sort_by_key(|i| (i.plaintext.name.as_str(), i.record.item_id.as_str()));
+        out
+    }
+
+    /// All verified, decryptable historical versions of `item_id`, sorted
+    /// ascending by `(version, epoch, digest)`.
+    #[must_use]
+    pub fn item_versions(&self, item_id: &str) -> &[ViewItem] {
+        self.history.get(item_id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Competing concurrent versions at the winning height for `item_id`,
+    /// excluding the winner in `latest`.
+    #[must_use]
+    pub fn item_conflicts(&self, item_id: &str) -> &[ViewItem] {
+        self.conflicts.get(item_id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Finds the latest version of any item by `item_id` (active, trashed,
+    /// archived, deleted or internal).
+    pub fn item_by_id(&self, item_id: &str) -> Result<&ViewItem> {
+        self.latest
+            .get(item_id)
+            .ok_or_else(|| Error::NotFound(format!("item id {item_id}")))
     }
 
     /// Finds the active vault config item, preferring the canonical
@@ -176,7 +252,34 @@ impl VaultView {
             })
     }
 
-    /// Finds a live item by name.
+    /// Finds the active encrypted personal index item (`dern.index`).
+    #[must_use]
+    pub fn index_item(&self) -> Option<&ViewItem> {
+        self.latest
+            .values()
+            .filter(|i| {
+                !i.plaintext.deleted
+                    && i.plaintext.kind.as_str() == ItemType::INDEX
+                    && self.is_owner_authored(i)
+            })
+            .max_by_key(|i| {
+                (
+                    i.record.item_id == INDEX_ITEM_ID,
+                    Reverse(i.record.item_id.as_str()),
+                )
+            })
+    }
+
+    /// Returns all live internal invite items (`dern.invite`).
+    #[must_use]
+    pub fn invite_items(&self) -> Vec<&ViewItem> {
+        self.latest
+            .values()
+            .filter(|i| !i.plaintext.deleted && i.plaintext.kind.as_str() == ItemType::INVITE)
+            .collect()
+    }
+
+    /// Finds a live active item by name.
     pub fn item(&self, name: &str) -> Result<&ViewItem> {
         self.items()
             .get(name)
@@ -502,7 +605,7 @@ fn validate_item_plaintext(
 ) -> bool {
     if matches!(
         plaintext.kind.as_str(),
-        ItemType::CONFIG | ItemType::CONTACTS
+        ItemType::CONFIG | ItemType::CONTACTS | ItemType::INDEX
     ) && !is_owner
     {
         warnings.push(format!(
@@ -532,10 +635,20 @@ fn validate_item_plaintext(
         ));
         return false;
     }
+    if a.rec.item_id == INDEX_ITEM_ID
+        && !plaintext.deleted
+        && plaintext.kind.as_str() != ItemType::INDEX
+    {
+        warnings.push(format!(
+            "reserved index id {} has unexpected type {}",
+            a.rec.item_id, plaintext.kind
+        ));
+        return false;
+    }
     if plaintext.name.starts_with('.')
         && !matches!(
             plaintext.kind.as_str(),
-            ItemType::CONFIG | ItemType::CONTACTS
+            ItemType::CONFIG | ItemType::CONTACTS | ItemType::INDEX
         )
         && !is_owner
     {
@@ -548,7 +661,11 @@ fn validate_item_plaintext(
     if plaintext.kind.is_internal()
         && !matches!(
             plaintext.kind.as_str(),
-            ItemType::CONFIG | ItemType::LINK | ItemType::CONTACTS
+            ItemType::CONFIG
+                | ItemType::LINK
+                | ItemType::CONTACTS
+                | ItemType::INDEX
+                | ItemType::INVITE
         )
     {
         warnings.push(format!("item {} has unknown internal type", a.rec.item_id));
@@ -557,14 +674,21 @@ fn validate_item_plaintext(
     true
 }
 
-/// Picks the live version of one item, or explains why there is none.
+struct ItemResolution {
+    latest: Option<ViewItem>,
+    history: Vec<ViewItem>,
+    conflicts: Vec<ViewItem>,
+}
+
+/// Resolves the live version, verified history, and any active concurrent write
+/// conflicts for one item.
 fn resolve_item(
     versions: &[Authentic<'_>],
     log: &MembershipLog,
     keys: &BTreeMap<u64, VaultKey>,
     mark: Option<&ItemMark>,
     warnings: &mut Vec<String>,
-) -> Option<ViewItem> {
+) -> ItemResolution {
     // Chain: v1 has no prev; every later version points at a valid v-1, so
     // a writer cannot jump an item's version to the limit and freeze it.
     // Owners may re-base an item whose history is gone (a removed member's
@@ -572,10 +696,15 @@ fn resolve_item(
     // accepted before stays acceptable.
     let mut chained: Vec<&Authentic<'_>> = Vec::new();
     let mut sorted: Vec<&Authentic<'_>> = versions.iter().collect();
-    sorted.sort_by_key(|a| (a.rec.version, a.digest));
+    sorted.sort_by_key(|a| (a.rec.version, a.rec.epoch, a.digest));
+    sorted.dedup_by_key(|a| a.digest);
     for a in sorted {
         let owner = log.role_during(&a.rec.author.did, a.rec.epoch) == Some(Role::Owner);
-        if (a.rec.item_id == CONFIG_ITEM_ID || a.rec.item_id == CONTACTS_ITEM_ID) && !owner {
+        if (a.rec.item_id == CONFIG_ITEM_ID
+            || a.rec.item_id == CONTACTS_ITEM_ID
+            || a.rec.item_id == INDEX_ITEM_ID)
+            && !owner
+        {
             warnings.push(format!(
                 "config from non-owner {} ignored",
                 a.rec.author.did
@@ -603,22 +732,21 @@ fn resolve_item(
             ));
         }
     }
-    let mut live: Vec<&&Authentic<'_>> = chained
-        .iter()
-        .filter(|a| a.rec.epoch == log.epoch())
-        .filter(|a| {
-            a.active || mark.is_some_and(|m| m.version == a.rec.version && m.digest == a.digest)
-        })
-        .collect();
-    live.sort_by_key(|a| Reverse((a.rec.version, a.digest)));
-    for a in live {
+
+    let current_epoch = log.epoch();
+    let mut history: Vec<ViewItem> = Vec::new();
+    for a in chained {
+        let seen = mark.is_some_and(|m| m.version == a.rec.version && m.digest == a.digest);
+        if a.rec.epoch == current_epoch && !a.active && !seen {
+            continue;
+        }
         let Some(key) = keys.get(&a.rec.epoch) else {
             continue;
         };
         let is_owner = log.role_during(&a.rec.author.did, a.rec.epoch) == Some(Role::Owner);
         match item::open(a.rec, key) {
             Ok(plaintext) if validate_item_plaintext(a, &plaintext, is_owner, warnings) => {
-                return Some(ViewItem {
+                history.push(ViewItem {
                     record: a.rec.clone(),
                     plaintext,
                 });
@@ -627,7 +755,30 @@ fn resolve_item(
             Err(e) => warnings.push(format!("item {} v{}: {e}", a.rec.item_id, a.rec.version)),
         }
     }
-    None
+    history.sort_by_key(|v| (v.record.version, v.record.epoch, v.record.digest()));
+
+    let latest = history
+        .iter()
+        .rfind(|v| v.record.epoch == current_epoch)
+        .cloned();
+    let mut conflicts = Vec::new();
+    if let Some(ref winner) = latest {
+        let winner_digest = winner.record.digest();
+        for candidate in history.iter().filter(|v| {
+            v.record.epoch == current_epoch
+                && v.record.version == winner.record.version
+                && v.record.digest() != winner_digest
+        }) {
+            conflicts.push(candidate.clone());
+        }
+        conflicts.sort_by_key(|v| Reverse(v.record.digest()));
+    }
+
+    ItemResolution {
+        latest,
+        history,
+        conflicts,
+    }
 }
 
 fn check_collisions(latest: &BTreeMap<String, ViewItem>, warnings: &mut Vec<String>) {
@@ -639,7 +790,7 @@ fn check_collisions(latest: &BTreeMap<String, ViewItem>, warnings: &mut Vec<Stri
         }
         if item.plaintext.kind.as_str() == ItemType::CONFIG {
             config_count += 1;
-        } else if item.plaintext.kind.as_str() != ItemType::CONTACTS {
+        } else if item.plaintext.is_active() && !is_hidden_internal(&item.plaintext.kind) {
             *name_counts.entry(item.plaintext.name.as_str()).or_default() += 1;
         }
     }
@@ -782,10 +933,19 @@ pub fn build(snapshot: &VaultSnapshot, ctx: &ViewContext<'_>) -> Result<VaultVie
         }
     }
     let mut latest = BTreeMap::new();
+    let mut history = BTreeMap::new();
+    let mut conflicts = BTreeMap::new();
     for (id, versions) in &by_item {
         let mark = ctx.item_high_water.get(*id);
-        if let Some(item) = resolve_item(versions, &log, &keys, mark, &mut warnings) {
+        let resolved = resolve_item(versions, &log, &keys, mark, &mut warnings);
+        if let Some(item) = resolved.latest {
             latest.insert((*id).to_owned(), item);
+        }
+        if !resolved.history.is_empty() {
+            history.insert((*id).to_owned(), resolved.history);
+        }
+        if !resolved.conflicts.is_empty() {
+            conflicts.insert((*id).to_owned(), resolved.conflicts);
         }
     }
     check_collisions(&latest, &mut warnings);
@@ -806,9 +966,522 @@ pub fn build(snapshot: &VaultSnapshot, ctx: &ViewContext<'_>) -> Result<VaultVie
         log,
         keys,
         latest,
+        history,
+        conflicts,
         envelopes,
         expired_grants,
         revocation_alerts,
         warnings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cert;
+    use crate::item::{ItemPlaintext, SealItem};
+    use crate::keys::{AccountKeys, DeviceKeys, DeviceKind};
+    use crate::membership::{self, NewEntry};
+    use crate::ports::RepoSnapshot;
+    use crate::records::{AuthorRef, to_value};
+    use crate::vault;
+
+    struct Actor {
+        did: String,
+        acct: AccountKeys,
+        dev: DeviceKeys,
+        verified: VerifiedAccount,
+    }
+
+    impl Actor {
+        fn new(did: &str) -> Self {
+            let acct = AccountKeys::generate();
+            let dev = DeviceKeys::generate();
+            let recs = cert::AccountRecords {
+                root: Some(cert::sign_root(did, &acct, 1)),
+                root_rotations: vec![],
+                devices: vec![
+                    cert::certify_device(
+                        did,
+                        acct.root(),
+                        &dev.public(),
+                        "dev",
+                        DeviceKind::Full,
+                        1,
+                    )
+                    .unwrap(),
+                ],
+                revocations: vec![],
+            };
+            let verified = VerifiedAccount::verify(did, &recs, None, &BTreeSet::new()).unwrap();
+            Self {
+                did: did.to_owned(),
+                acct,
+                dev,
+                verified,
+            }
+        }
+
+        fn author(&self) -> AuthorRef {
+            AuthorRef {
+                did: self.did.clone(),
+                device: self.dev.id(),
+            }
+        }
+
+        fn identity(&self) -> LocalIdentity {
+            LocalIdentity {
+                did: self.did.clone(),
+                device: self.dev.clone(),
+                kind: DeviceKind::Full,
+                name: "dev".into(),
+                account: Some(self.acct.clone()),
+            }
+        }
+    }
+
+    struct TestVault {
+        vault_ref: VaultRef,
+        alice: Actor,
+        bob: Actor,
+        bob_revoked_dev: DeviceKeys,
+        accounts: BTreeMap<String, VerifiedAccount>,
+        key1: VaultKey,
+        key2: VaultKey,
+        base_alice_records: Vec<crate::records::RawRecord>,
+    }
+
+    fn raw(col: &str, rkey: String, v: serde_json::Value) -> crate::records::RawRecord {
+        crate::records::RawRecord {
+            collection: col.into(),
+            rkey,
+            value: v,
+        }
+    }
+
+    fn item_rec(
+        vault: &VaultRef,
+        actor: &Actor,
+        item_id: &str,
+        epoch_key: (u64, &VaultKey),
+        ver_prev: (u64, Option<[u8; 32]>),
+        pt: &ItemPlaintext,
+    ) -> ItemRecord {
+        let (epoch, key) = epoch_key;
+        let (version, prev) = ver_prev;
+        item::seal(
+            &SealItem {
+                vault,
+                item_id,
+                epoch,
+                key,
+                version,
+                prev,
+                created_at: Some(1_000 + version),
+                author: &actor.author(),
+            },
+            actor.dev.signer(),
+            pt,
+        )
+        .unwrap()
+    }
+
+    fn certify_bob_with_revoked(bob: &Actor) -> (DeviceKeys, VerifiedAccount) {
+        let bob_revoked_dev = DeviceKeys::generate();
+        let bob_recs = cert::AccountRecords {
+            root: Some(cert::sign_root(&bob.did, &bob.acct, 1)),
+            root_rotations: vec![],
+            devices: vec![
+                cert::certify_device(
+                    &bob.did,
+                    bob.acct.root(),
+                    &bob.dev.public(),
+                    "bob-main",
+                    DeviceKind::Full,
+                    1,
+                )
+                .unwrap(),
+                cert::certify_device(
+                    &bob.did,
+                    bob.acct.root(),
+                    &bob_revoked_dev.public(),
+                    "bob-stolen",
+                    DeviceKind::Full,
+                    1,
+                )
+                .unwrap(),
+            ],
+            revocations: vec![cert::revoke_device(
+                &bob.did,
+                bob.acct.root(),
+                &bob_revoked_dev.id(),
+                2,
+            )],
+        };
+        let bob_verified =
+            VerifiedAccount::verify(&bob.did, &bob_recs, None, &BTreeSet::new()).unwrap();
+        (bob_revoked_dev, bob_verified)
+    }
+
+    fn setup_test_vault() -> TestVault {
+        let vault_ref =
+            VaultRef::parse("at:space/did:plc:alice/academy.rawkode.dern.vault/team").unwrap();
+        let alice = Actor::new("did:plc:alice");
+        let bob = Actor::new("did:plc:bob");
+        let (bob_revoked_dev, bob_verified) = certify_bob_with_revoked(&bob);
+        let accounts = BTreeMap::from([
+            (alice.did.clone(), alice.verified.clone()),
+            (bob.did.clone(), bob_verified),
+        ]);
+
+        let (key1, key2) = (VaultKey::generate(), VaultKey::generate());
+        let members = BTreeMap::from([
+            (alice.did.clone(), Role::Owner),
+            (bob.did.clone(), Role::Writer),
+        ]);
+        let m0 = membership::sign_entry(
+            NewEntry {
+                vault: &vault_ref,
+                seq: 0,
+                epoch: 1,
+                key: &key1,
+                name: "Team",
+                members: members.clone(),
+                expiries: BTreeMap::new(),
+                prev: None,
+                author: &alice.author(),
+            },
+            alice.dev.signer(),
+        );
+        let m1 = membership::sign_entry(
+            NewEntry {
+                vault: &vault_ref,
+                seq: 1,
+                epoch: 2,
+                key: &key2,
+                name: "Team",
+                members,
+                expiries: BTreeMap::new(),
+                prev: Some(&m0),
+                author: &alice.author(),
+            },
+            alice.dev.signer(),
+        );
+        let alice_dev_id = alice.dev.id();
+        let alice_pub = alice.dev.public();
+        let recp = vault::Recipient {
+            did: &alice.did,
+            device: Some(&alice_dev_id),
+            kem: &alice_pub.kem,
+        };
+        let env1 = vault::wrap_key(
+            &vault_ref,
+            1,
+            &key1,
+            &recp,
+            &alice.author(),
+            alice.dev.signer(),
+        )
+        .unwrap();
+        let env2 = vault::wrap_key(
+            &vault_ref,
+            2,
+            &key2,
+            &recp,
+            &alice.author(),
+            alice.dev.signer(),
+        )
+        .unwrap();
+        let base_alice_records = vec![
+            raw(nsid::META, MetaRecord::rkey_for(0), to_value(&m0)),
+            raw(nsid::META, MetaRecord::rkey_for(1), to_value(&m1)),
+            raw(
+                nsid::ENVELOPE,
+                EnvelopeRecord::rkey_for(1, &alice.did, Some(&alice.dev.id())),
+                to_value(&env1),
+            ),
+            raw(
+                nsid::ENVELOPE,
+                EnvelopeRecord::rkey_for(2, &alice.did, Some(&alice.dev.id())),
+                to_value(&env2),
+            ),
+        ];
+
+        TestVault {
+            vault_ref,
+            alice,
+            bob,
+            bob_revoked_dev,
+            accounts,
+            key1,
+            key2,
+            base_alice_records,
+        }
+    }
+
+    fn build_conflict_snapshot(tv: &TestVault) -> VaultSnapshot {
+        let mut pt_v1 = ItemPlaintext::new("github", ItemType::parse("#Login").unwrap());
+        pt_v1.fields.insert("password".into(), "pw1".into());
+        let r1 = item_rec(
+            &tv.vault_ref,
+            &tv.alice,
+            "item-1",
+            (1, &tv.key1),
+            (1, None),
+            &pt_v1,
+        );
+
+        let mut alice_v2 = pt_v1.clone();
+        alice_v2
+            .fields
+            .insert("password".into(), "pw2-alice".into());
+        let rec_alice_v2 = item_rec(
+            &tv.vault_ref,
+            &tv.alice,
+            "item-1",
+            (2, &tv.key2),
+            (2, Some(r1.digest())),
+            &alice_v2,
+        );
+
+        let mut bob_v2 = pt_v1.clone();
+        bob_v2.fields.insert("password".into(), "pw2-bob".into());
+        let rec_bob_v2 = item_rec(
+            &tv.vault_ref,
+            &tv.bob,
+            "item-1",
+            (2, &tv.key2),
+            (2, Some(r1.digest())),
+            &bob_v2,
+        );
+
+        let mut rogue_v2 = pt_v1;
+        rogue_v2
+            .fields
+            .insert("password".into(), "pw2-rogue".into());
+        let rec_rogue = item::seal(
+            &SealItem {
+                vault: &tv.vault_ref,
+                item_id: "item-1",
+                epoch: 2,
+                key: &tv.key2,
+                version: 2,
+                prev: Some(r1.digest()),
+                created_at: Some(1_002),
+                author: &AuthorRef {
+                    did: tv.bob.did.clone(),
+                    device: tv.bob_revoked_dev.id(),
+                },
+            },
+            tv.bob_revoked_dev.signer(),
+            &rogue_v2,
+        )
+        .unwrap();
+
+        let mut alice_records = tv.base_alice_records.clone();
+        alice_records.push(raw(
+            nsid::ITEM,
+            ItemRecord::rkey_for("item-1", 1),
+            to_value(&r1),
+        ));
+        alice_records.push(raw(
+            nsid::ITEM,
+            ItemRecord::rkey_for("item-1", 2),
+            to_value(&rec_alice_v2),
+        ));
+        VaultSnapshot {
+            vault: tv.vault_ref.clone(),
+            repos: vec![
+                RepoSnapshot {
+                    did: tv.alice.did.clone(),
+                    rev: None,
+                    records: alice_records,
+                },
+                RepoSnapshot {
+                    did: tv.bob.did.clone(),
+                    rev: None,
+                    records: vec![
+                        raw(
+                            nsid::ITEM,
+                            ItemRecord::rkey_for("item-1", 2),
+                            to_value(&rec_bob_v2),
+                        ),
+                        raw(nsid::ITEM, "item-1-rogue".into(), to_value(&rec_rogue)),
+                    ],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn preserves_history_and_concurrent_conflicts() {
+        let tv = setup_test_vault();
+        let snap = build_conflict_snapshot(&tv);
+        let me = tv.alice.identity();
+        let view = build(
+            &snap,
+            &ViewContext {
+                me: &me,
+                accounts: &tv.accounts,
+                item_high_water: &BTreeMap::new(),
+                meta_high_water: None,
+                now: 2_000,
+            },
+        )
+        .unwrap();
+
+        let versions = view.item_versions("item-1");
+        assert_eq!(versions.len(), 3);
+        assert_eq!(versions[0].record.version, 1);
+        assert_eq!(versions[1].record.version, 2);
+        assert_eq!(versions[2].record.version, 2);
+
+        let winner = view.item_by_id("item-1").unwrap();
+        let conflicts = view.item_conflicts("item-1");
+        assert_eq!(conflicts.len(), 1);
+        assert_ne!(winner.record.digest(), conflicts[0].record.digest());
+        assert!(winner.record.digest() > conflicts[0].record.digest());
+
+        // Writing v3 chaining off winner clears conflicts while keeping all 4 versions in history.
+        let mut pt_v3 = winner.plaintext.clone();
+        pt_v3
+            .fields
+            .insert("password".into(), "pw3-resolved".into());
+        let r3 = item_rec(
+            &tv.vault_ref,
+            &tv.alice,
+            "item-1",
+            (2, &tv.key2),
+            (3, Some(winner.record.digest())),
+            &pt_v3,
+        );
+        let mut resolved_snap = snap;
+        resolved_snap.repos[0].records.push(raw(
+            nsid::ITEM,
+            ItemRecord::rkey_for("item-1", 3),
+            to_value(&r3),
+        ));
+        let resolved_view = build(
+            &resolved_snap,
+            &ViewContext {
+                me: &me,
+                accounts: &tv.accounts,
+                item_high_water: &BTreeMap::new(),
+                meta_high_water: None,
+                now: 2_000,
+            },
+        )
+        .unwrap();
+        assert!(resolved_view.item_conflicts("item-1").is_empty());
+        assert_eq!(resolved_view.item_versions("item-1").len(), 4);
+        assert_eq!(
+            resolved_view.item("github").unwrap().plaintext.fields["password"],
+            "pw3-resolved"
+        );
+    }
+
+    #[test]
+    fn filters_active_trashed_archived_index_and_invite_states() {
+        let tv = setup_test_vault();
+        let mut active_pt = ItemPlaintext::new("github", ItemType::parse("#Secret").unwrap());
+        active_pt.fields.insert("value".into(), "active".into());
+        let r_active = item_rec(
+            &tv.vault_ref,
+            &tv.alice,
+            "item-active",
+            (2, &tv.key2),
+            (1, None),
+            &active_pt,
+        );
+
+        let mut trashed_pt = ItemPlaintext::new("old-token", ItemType::parse("#Secret").unwrap());
+        trashed_pt.fields.insert("value".into(), "t".into());
+        trashed_pt.deleted_at = Some(1_700_000_000);
+        let r_trash = item_rec(
+            &tv.vault_ref,
+            &tv.alice,
+            "item-trash",
+            (2, &tv.key2),
+            (1, None),
+            &trashed_pt,
+        );
+
+        let mut archived_pt = ItemPlaintext::new("legacy-db", ItemType::parse("#Secret").unwrap());
+        archived_pt.fields.insert("value".into(), "a".into());
+        archived_pt.archived = true;
+        let r_arch = item_rec(
+            &tv.vault_ref,
+            &tv.alice,
+            "item-arch",
+            (2, &tv.key2),
+            (1, None),
+            &archived_pt,
+        );
+
+        let mut index_pt = ItemPlaintext::new(".dern/index", ItemType::internal(ItemType::INDEX));
+        index_pt.fields.insert("version".into(), "1".into());
+        let r_index = item_rec(
+            &tv.vault_ref,
+            &tv.alice,
+            INDEX_ITEM_ID,
+            (2, &tv.key2),
+            (1, None),
+            &index_pt,
+        );
+
+        let invite_pt = ItemPlaintext::new("inv-1", ItemType::internal(ItemType::INVITE));
+        let r_invite = item_rec(
+            &tv.vault_ref,
+            &tv.alice,
+            "item-inv",
+            (2, &tv.key2),
+            (1, None),
+            &invite_pt,
+        );
+
+        let mut records = tv.base_alice_records;
+        for (id, rec) in [
+            ("item-active", r_active),
+            ("item-trash", r_trash),
+            ("item-arch", r_arch),
+            (INDEX_ITEM_ID, r_index),
+            ("item-inv", r_invite),
+        ] {
+            records.push(raw(nsid::ITEM, ItemRecord::rkey_for(id, 1), to_value(&rec)));
+        }
+
+        let snap = VaultSnapshot {
+            vault: tv.vault_ref,
+            repos: vec![RepoSnapshot {
+                did: tv.alice.did.clone(),
+                rev: None,
+                records,
+            }],
+        };
+        let me = tv.alice.identity();
+        let view = build(
+            &snap,
+            &ViewContext {
+                me: &me,
+                accounts: &tv.accounts,
+                item_high_water: &BTreeMap::new(),
+                meta_high_water: None,
+                now: 2_000,
+            },
+        )
+        .unwrap();
+
+        assert!(view.items().contains_key("github"));
+        assert!(!view.items().contains_key("old-token"));
+        assert!(!view.items().contains_key("legacy-db"));
+        assert!(!view.items().contains_key(".dern/index"));
+        assert!(!view.items().contains_key("inv-1"));
+        assert_eq!(view.active_items().len(), 1);
+        assert_eq!(view.trashed_items().len(), 1);
+        assert_eq!(view.trashed_items()[0].record.item_id, "item-trash");
+        assert_eq!(view.archived_items().len(), 1);
+        assert_eq!(view.archived_items()[0].record.item_id, "item-arch");
+        assert_eq!(view.index_item().unwrap().record.item_id, INDEX_ITEM_ID);
+        assert_eq!(view.invite_items().len(), 1);
+    }
 }

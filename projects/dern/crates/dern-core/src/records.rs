@@ -540,6 +540,149 @@ impl ItemRecord {
     }
 }
 
+/// Space record: metadata for an encrypted chunked attachment blob.
+/// `rkey = <blob_id>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlobRecord {
+    /// Lexicon type (`academy.rawkode.dern.blob`).
+    #[serde(rename = "$type")]
+    pub ty: String,
+    /// Vault (space reference).
+    pub vault: String,
+    /// Owning item identifier.
+    pub item_id: String,
+    /// Unique attachment identifier (`rkey`).
+    pub blob_id: String,
+    /// `ATProto` blob CID (`$link` from `com.atproto.repo.uploadBlob`).
+    pub cid: String,
+    /// Optional raw `ATProto` blob reference object (keeps the PDS blob pinned).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob: Option<serde_json::Value>,
+    /// Plaintext payload bytes per chunk (`BLOB_CHUNK_PAYLOAD_MAX`).
+    pub chunk_size: u64,
+    /// Number of 64 KiB padded encrypted chunks.
+    pub chunk_count: u64,
+    /// Total ciphertext length in bytes.
+    pub ciphertext_size: u64,
+    /// SHA-256 digest of the complete ciphertext stream (32 bytes).
+    pub sha256_ciphertext: Bytes,
+    /// Unix seconds when uploaded.
+    pub created_at: u64,
+    /// Uploading device.
+    pub author: AuthorRef,
+    /// Device signature over [`Self::transcript`].
+    pub sig: Bytes,
+}
+
+impl BlobRecord {
+    /// Transcript the uploading device signs.
+    #[must_use]
+    pub fn transcript(&self) -> Transcript {
+        let mut t = Transcript::new("dern/v2/blob");
+        t.append_str("vault", &self.vault)
+            .append_str("itemId", &self.item_id)
+            .append_str("blobId", &self.blob_id)
+            .append_str("cid", &self.cid)
+            .append_u64("chunkSize", self.chunk_size)
+            .append_u64("chunkCount", self.chunk_count)
+            .append_u64("ciphertextSize", self.ciphertext_size)
+            .append("sha256Ciphertext", self.sha256_ciphertext.as_slice())
+            .append_u64("createdAt", self.created_at);
+        self.author.append_to(&mut t);
+        t
+    }
+
+    /// Verifies the record's signature against `author_key`.
+    pub fn verify(&self, author_key: &crate::crypto::VerifyingKey) -> Result<()> {
+        author_key.verify("blob", self.transcript().as_bytes(), &self.sig)
+    }
+}
+
+/// Space record: an encrypted invitation to join a shared vault, enabling
+/// in-app invite discovery. `rkey = rkey_for(recipient_did)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InviteRecord {
+    /// Lexicon type (`academy.rawkode.dern.invite`).
+    #[serde(rename = "$type")]
+    pub ty: String,
+    /// Target vault (`at:space/...`).
+    pub vault: String,
+    /// Inviter account DID (space authority).
+    pub inviter_did: String,
+    /// Invited recipient DID.
+    pub recipient_did: String,
+    /// Granted role (`reader`, `writer`, or `owner`).
+    pub role: Role,
+    /// XChaCha20-Poly1305 nonce for the encrypted vault name.
+    pub name_nonce: Bytes,
+    /// Encrypted vault name under the vault's epoch key.
+    pub name_ct: Bytes,
+    /// Optional grant expiry timestamp in Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    /// Unix seconds when the invite was created.
+    pub created_at: u64,
+    /// Inviting device.
+    pub author: AuthorRef,
+    /// Inviting device's ML-DSA-65 signature over [`Self::transcript`].
+    pub sig: Bytes,
+}
+
+impl InviteRecord {
+    /// Deterministic record key for an invite targeting `recipient_did`.
+    #[must_use]
+    pub fn rkey_for(recipient_did: &str) -> String {
+        let mut t = Transcript::new("dern/v2/invite-rkey");
+        t.append_str("recipientDid", recipient_did);
+        crate::encoding::hex(&t.digest()[..16])
+    }
+
+    /// Associated data binding the encrypted vault name to the invite parameters.
+    #[must_use]
+    pub fn name_aad(
+        vault: &str,
+        inviter_did: &str,
+        recipient_did: &str,
+        role: Role,
+        expires_at: Option<u64>,
+    ) -> Vec<u8> {
+        let mut t = Transcript::new("dern/v2/invite-name");
+        t.append_str("vault", vault)
+            .append_str("inviterDid", inviter_did)
+            .append_str("recipientDid", recipient_did)
+            .append_str("role", role.as_str());
+        if let Some(exp) = expires_at {
+            t.append_u64("expiresAt", exp);
+        }
+        t.as_bytes().to_vec()
+    }
+
+    /// Transcript the inviting device signs.
+    #[must_use]
+    pub fn transcript(&self) -> Transcript {
+        let mut t = Transcript::new("dern/v2/invite");
+        t.append_str("vault", &self.vault)
+            .append_str("inviterDid", &self.inviter_did)
+            .append_str("recipientDid", &self.recipient_did)
+            .append_str("role", self.role.as_str())
+            .append("nameNonce", self.name_nonce.as_slice())
+            .append("nameCt", self.name_ct.as_slice())
+            .append_u64("createdAt", self.created_at);
+        if let Some(exp) = self.expires_at {
+            t.append_u64("expiresAt", exp);
+        }
+        self.author.append_to(&mut t);
+        t
+    }
+
+    /// Verifies the invite's signature against `author_key`.
+    pub fn verify(&self, author_key: &crate::crypto::VerifyingKey) -> Result<()> {
+        author_key.verify("invite", self.transcript().as_bytes(), &self.sig)
+    }
+}
+
 /// A record as listed from a repo, before it is interpreted.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RawRecord {
@@ -584,4 +727,10 @@ pub mod types {
     pub const ITEM: &str = nsid::ITEM;
     /// [`crate::bundle::SignedCrl`].
     pub const CRL: &str = nsid::CRL;
+    /// [`super::BlobRecord`].
+    pub const BLOB: &str = nsid::BLOB;
+    /// Personal account index (`dern.index`).
+    pub const INDEX: &str = nsid::INDEX;
+    /// [`super::InviteRecord`].
+    pub const INVITE: &str = nsid::INVITE;
 }

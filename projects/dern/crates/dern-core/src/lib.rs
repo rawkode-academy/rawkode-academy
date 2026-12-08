@@ -23,6 +23,7 @@
 //! every device key is certified by the account's root key, and root keys are
 //! pinned on first use. Secrets are encrypted before they leave the device.
 
+pub mod blob;
 pub mod bundle;
 pub mod cert;
 pub mod crypto;

@@ -31,3 +31,9 @@ pub const PAIRING_MESSAGE: &str = "academy.rawkode.dern.pairingMessage";
 pub const BUNDLE: &str = "academy.rawkode.dern.bundle";
 /// Signed revocation list snapshot for offline machine bundle verification.
 pub const CRL: &str = "academy.rawkode.dern.crl";
+/// Space record: encrypted chunked file attachment metadata & `ATProto` blob reference.
+pub const BLOB: &str = "academy.rawkode.dern.blob";
+/// Encrypted personal account index record stored in the Personal vault.
+pub const INDEX: &str = "academy.rawkode.dern.index";
+/// Space record: encrypted vault invitation for in-app discovery.
+pub const INVITE: &str = "academy.rawkode.dern.invite";
