@@ -30,7 +30,6 @@ const left = ref<HTMLVideoElement | null>(null);
 const right = ref<HTMLVideoElement | null>(null);
 // After minus before, in seconds: the "after" cut usually moves when something is trimmed.
 let offset = 0;
-let guard = false;
 
 const fetchUrl = async (cut: number) => {
 	const response = await fetch(`/api/cuts/play?review=${encodeURIComponent(props.reviewId)}&cut=${cut}`);
@@ -64,19 +63,27 @@ const recover = async (el: HTMLVideoElement, cut: number) => {
 	}
 };
 
-const mirror = (from: HTMLVideoElement, to: HTMLVideoElement, delta: number, apply: (el: HTMLVideoElement) => void) => {
-	if (!linked.value || guard) return;
-	guard = true;
-	to.currentTime = Math.max(from.currentTime + delta, 0);
-	apply(to);
-	setTimeout(() => (guard = false), 50);
+/** Further apart than this, the other side is moved; closer is left alone, which also stops echoes. */
+const DRIFT_S = 0.3;
+
+const align = (from: HTMLVideoElement, to: HTMLVideoElement, delta: number) => {
+	const target = Math.max(from.currentTime + delta, 0);
+	if (Math.abs(to.currentTime - target) > DRIFT_S) to.currentTime = target;
 };
 
 const wire = (a: HTMLVideoElement, b: HTMLVideoElement, sign: 1 | -1) => {
 	const delta = () => sign * offset;
-	a.addEventListener("play", () => mirror(a, b, delta(), (el) => void el.play()));
-	a.addEventListener("pause", () => mirror(a, b, delta(), (el) => el.pause()));
-	a.addEventListener("seeked", () => mirror(a, b, delta(), () => undefined));
+	a.addEventListener("play", () => {
+		if (!linked.value) return;
+		align(a, b, delta());
+		if (b.paused) b.play().catch(() => undefined);
+	});
+	a.addEventListener("pause", () => {
+		if (!linked.value) return;
+		if (!b.paused) b.pause();
+		align(a, b, delta());
+	});
+	a.addEventListener("seeked", () => linked.value && align(a, b, delta()));
 };
 
 const open = async (change: CutComment | null) => {
@@ -92,9 +99,7 @@ const open = async (change: CutComment | null) => {
 		const at = change?.comment.timestampMs != null ? (change.comment.timestampMs - LEAD_IN_MS) / 1000 : 0;
 		const [beforeUrl, afterUrl] = await Promise.all([fetchUrl(props.before), fetchUrl(props.after)]);
 		offset = 0;
-		guard = true;
 		await Promise.all([load(a, beforeUrl, at), load(b, afterUrl, at)]);
-		guard = false;
 		if (!a.dataset.wired) {
 			a.dataset.wired = "1";
 			wire(a, b, 1);
