@@ -75,6 +75,11 @@ pub struct RepoSnapshot {
     pub did: String,
     /// Its records in the vault.
     pub records: Vec<RawRecord>,
+    /// The repo's revision as its host reported it, if known. Only used to
+    /// skip listing a repo that has not changed since the last snapshot;
+    /// never trusted for anything else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
 }
 
 /// Every record of a vault, across all writers' repos.
@@ -99,8 +104,16 @@ pub trait VaultTransport: Send + Sync {
     async fn remove_members(&self, vault: &VaultRef, dids: &[String]) -> Result<()>;
     /// Writes a record into the signed-in account's repo in the vault.
     async fn put_record(&self, vault: &VaultRef, record: &RawRecord) -> Result<()>;
-    /// Fetches every writer's records.
-    async fn snapshot(&self, vault: &VaultRef) -> Result<VaultSnapshot>;
+    /// Fetches every writer's records. A repo whose host reports the same
+    /// revision as in `previous` may be served from `previous` instead of
+    /// being listed again. That trusts the host no further than a full
+    /// listing does: it could serve stale records either way, and the
+    /// snapshot is verified in full whichever way it was put together.
+    async fn snapshot(
+        &self,
+        vault: &VaultRef,
+        previous: Option<&VaultSnapshot>,
+    ) -> Result<VaultSnapshot>;
 }
 
 /// A private mailbox on the signed-in account's PDS through which two of its
@@ -162,6 +175,12 @@ pub trait TrustStore: Send + Sync {
     async fn cache_snapshot(&self, snapshot: &VaultSnapshot) -> Result<()>;
     /// Loads the cached snapshot of a vault.
     async fn cached_snapshot(&self, vault: &VaultRef) -> Result<Option<VaultSnapshot>>;
+    /// Stores an account's published records, once verified, so a vault can
+    /// be opened from the cache without the network. They are verified
+    /// again, against the pinned root, each time they are used.
+    async fn cache_account(&self, did: &str, records: &AccountRecords) -> Result<()>;
+    /// Loads an account's cached records.
+    async fn cached_account(&self, did: &str) -> Result<Option<AccountRecords>>;
     /// Remembers a vault this device has opened, for vaults shared by others
     /// that the network will not list until this account writes to them.
     async fn remember_vault(&self, vault: &VaultRef) -> Result<()>;

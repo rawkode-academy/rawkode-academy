@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use async_trait::async_trait;
+use dern_core::cert::AccountRecords;
 use dern_core::crypto::{SymmetricKey, VerifyingKey};
 use dern_core::encoding::{Bytes, hex};
 use dern_core::keys::DeviceId;
@@ -23,6 +24,7 @@ CREATE TABLE IF NOT EXISTS meta_heads (vault TEXT PRIMARY KEY, seq INTEGER NOT N
 CREATE TABLE IF NOT EXISTS revocations (did TEXT NOT NULL, device TEXT NOT NULL, PRIMARY KEY (did, device));
 CREATE TABLE IF NOT EXISTS snapshots (vault TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS known_vaults (vault TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS accounts (did TEXT PRIMARY KEY, body TEXT NOT NULL);
 ";
 
 fn db_err(e: impl std::fmt::Display) -> Error {
@@ -32,6 +34,9 @@ fn db_err(e: impl std::fmt::Display) -> Error {
 /// A [`TrustStore`] backed by Turso, encrypted with AEGIS-256.
 pub struct TursoTrustStore {
     conn: turso::Connection,
+    // One statement at a time: the engine may sync several vaults at once,
+    // and they share this connection.
+    busy: futures_util::lock::Mutex<()>,
     // Keeps the database open for the connection's lifetime.
     _db: turso::Database,
 }
@@ -50,7 +55,11 @@ impl TursoTrustStore {
             .map_err(db_err)?;
         let conn = db.connect().map_err(db_err)?;
         conn.execute_batch(SCHEMA).await.map_err(db_err)?;
-        Ok(Self { conn, _db: db })
+        Ok(Self {
+            conn,
+            busy: futures_util::lock::Mutex::new(()),
+            _db: db,
+        })
     }
 
     /// Deletes the database at `path`, and its write-ahead log, if they
@@ -74,6 +83,7 @@ impl TursoTrustStore {
     }
 
     async fn rows(&self, sql: &str, params: Vec<Value>) -> Result<Vec<Vec<Value>>> {
+        let _busy = self.busy.lock().await;
         let mut rows = self.conn.query(sql, params).await.map_err(db_err)?;
         let mut out = Vec::new();
         while let Some(row) = rows.next().await.map_err(db_err)? {
@@ -87,6 +97,7 @@ impl TursoTrustStore {
     }
 
     async fn exec(&self, sql: &str, params: Vec<Value>) -> Result<()> {
+        let _busy = self.busy.lock().await;
         self.conn
             .execute(sql, params)
             .await
@@ -278,6 +289,27 @@ impl TrustStore for TursoTrustStore {
             .transpose()
     }
 
+    async fn cache_account(&self, did: &str, records: &AccountRecords) -> Result<()> {
+        let body = serde_json::to_string(records).map_err(|e| Error::malformed("account", e))?;
+        self.exec(
+            "INSERT INTO accounts (did, body) VALUES (?1, ?2)
+             ON CONFLICT (did) DO UPDATE SET body = excluded.body",
+            vec![text(did), Value::Text(body)],
+        )
+        .await
+    }
+
+    async fn cached_account(&self, did: &str) -> Result<Option<AccountRecords>> {
+        let rows = self
+            .rows("SELECT body FROM accounts WHERE did = ?1", vec![text(did)])
+            .await?;
+        rows.first()
+            .map(|r| {
+                serde_json::from_str(&as_text(&r[0])?).map_err(|e| Error::malformed("account", e))
+            })
+            .transpose()
+    }
+
     async fn remember_vault(&self, vault: &VaultRef) -> Result<()> {
         self.exec(
             "INSERT INTO known_vaults (vault) VALUES (?1) ON CONFLICT (vault) DO NOTHING",
@@ -369,6 +401,34 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn caches_account_records_and_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dern.db");
+        let key = SymmetricKey::generate();
+        let vault = VaultRef::parse("at:space/did:a/academy.rawkode.dern.vault/v").unwrap();
+        let snapshot = VaultSnapshot {
+            vault: vault.clone(),
+            repos: vec![dern_core::ports::RepoSnapshot {
+                did: "did:a".into(),
+                records: vec![],
+                rev: Some("3lzy".into()),
+            }],
+        };
+        {
+            let store = TursoTrustStore::open(&path, &key).await.unwrap();
+            assert!(store.cached_account("did:a").await.unwrap().is_none());
+            store
+                .cache_account("did:a", &AccountRecords::default())
+                .await
+                .unwrap();
+            store.cache_snapshot(&snapshot).await.unwrap();
+        }
+        let store = TursoTrustStore::open(&path, &key).await.unwrap();
+        assert!(store.cached_account("did:a").await.unwrap().is_some());
+        assert_eq!(store.cached_snapshot(&vault).await.unwrap(), Some(snapshot));
     }
 
     #[tokio::test]

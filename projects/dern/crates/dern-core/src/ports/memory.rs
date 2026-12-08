@@ -24,7 +24,15 @@ struct Space {
     policy: Option<SpacePolicy>,
     members: BTreeMap<String, Role>,
     repos: BTreeMap<String, BTreeMap<(String, String), serde_json::Value>>,
+    /// Each repo's revision, bumped on every change.
+    revs: BTreeMap<String, u64>,
     removed: std::collections::BTreeSet<String>,
+}
+
+impl Space {
+    fn bump(&mut self, repo: &str) {
+        *self.revs.entry(repo.to_owned()).or_default() += 1;
+    }
 }
 
 #[derive(Default)]
@@ -34,6 +42,10 @@ struct World {
     spaces: BTreeMap<VaultRef, Space>,
     next_skey: u64,
     leaky: bool,
+    /// Repos listed in full by snapshots so far.
+    listings: u64,
+    /// Accounts whose records are refused, as if their host were down.
+    unreachable: bool,
     /// Pairing mailboxes by (account, session).
     pairing: BTreeMap<(String, String), Vec<PairingPost>>,
 }
@@ -72,8 +84,26 @@ impl MemoryNetwork {
         self.world.lock().expect("lock").leaky = leaky;
     }
 
-    /// Mutates a record in place, as a malicious PDS might.
+    /// Mutates a record in place, as a malicious PDS might, and reports a
+    /// new revision for the repo.
     pub fn tamper(
+        &self,
+        vault: &VaultRef,
+        repo: &str,
+        f: impl FnOnce(&mut BTreeMap<(String, String), serde_json::Value>),
+    ) {
+        let mut w = self.world.lock().expect("lock");
+        if let Some(space) = w.spaces.get_mut(vault)
+            && let Some(r) = space.repos.get_mut(repo)
+        {
+            f(r);
+            space.bump(repo);
+        }
+    }
+
+    /// Mutates a record in place but keeps reporting the old revision, as a
+    /// PDS hiding a change from clients that skip unchanged repos might.
+    pub fn tamper_quietly(
         &self,
         vault: &VaultRef,
         repo: &str,
@@ -83,6 +113,18 @@ impl MemoryNetwork {
         if let Some(r) = w.spaces.get_mut(vault).and_then(|s| s.repos.get_mut(repo)) {
             f(r);
         }
+    }
+
+    /// How many repos snapshots have listed in full, rather than reused
+    /// from a previous snapshot.
+    #[must_use]
+    pub fn listings(&self) -> u64 {
+        self.world.lock().expect("lock").listings
+    }
+
+    /// Makes every request fail as if the network were down.
+    pub fn set_unreachable(&self, unreachable: bool) {
+        self.world.lock().expect("lock").unreachable = unreachable;
     }
 
     /// Mutates a pairing mailbox in place, as a malicious PDS might.
@@ -118,6 +160,13 @@ pub struct MemoryClient {
 impl MemoryClient {
     fn with<T>(&self, f: impl FnOnce(&mut World) -> T) -> T {
         f(&mut self.net.world.lock().expect("lock"))
+    }
+
+    fn reachable(&self) -> Result<()> {
+        if self.with(|w| w.unreachable) {
+            return Err(Error::port("network", "unreachable"));
+        }
+        Ok(())
     }
 }
 
@@ -169,6 +218,7 @@ impl Directory for MemoryClient {
     }
 
     async fn account_records(&self, did: &str) -> Result<AccountRecords> {
+        self.reachable()?;
         Ok(self
             .with(|w| w.public.get(did).cloned())
             .unwrap_or_default())
@@ -295,11 +345,17 @@ impl VaultTransport for MemoryClient {
                 (record.collection.clone(), record.rkey.clone()),
                 record.value.clone(),
             );
+            space.bump(&self.did);
             Ok(())
         })
     }
 
-    async fn snapshot(&self, vault: &VaultRef) -> Result<VaultSnapshot> {
+    async fn snapshot(
+        &self,
+        vault: &VaultRef,
+        previous: Option<&VaultSnapshot>,
+    ) -> Result<VaultSnapshot> {
+        self.reachable()?;
         self.with(|w| {
             let space = w
                 .spaces
@@ -312,22 +368,35 @@ impl VaultTransport for MemoryClient {
                 )));
             }
             let leaky = w.leaky;
+            let mut listings = 0;
             let repos = space
                 .repos
                 .iter()
                 .filter(|(did, _)| leaky || !space.removed.contains(*did))
-                .map(|(did, recs)| RepoSnapshot {
-                    did: did.clone(),
-                    records: recs
-                        .iter()
-                        .map(|((collection, rkey), value)| RawRecord {
-                            collection: collection.clone(),
-                            rkey: rkey.clone(),
-                            value: value.clone(),
-                        })
-                        .collect(),
+                .map(|(did, recs)| {
+                    let rev = Some(space.revs.get(did).copied().unwrap_or_default().to_string());
+                    let unchanged = previous
+                        .and_then(|p| p.repos.iter().find(|r| r.did == *did))
+                        .filter(|r| r.rev.is_some() && r.rev == rev);
+                    if let Some(r) = unchanged {
+                        return r.clone();
+                    }
+                    listings += 1;
+                    RepoSnapshot {
+                        did: did.clone(),
+                        records: recs
+                            .iter()
+                            .map(|((collection, rkey), value)| RawRecord {
+                                collection: collection.clone(),
+                                rkey: rkey.clone(),
+                                value: value.clone(),
+                            })
+                            .collect(),
+                        rev,
+                    }
                 })
                 .collect();
+            w.listings += listings;
             Ok(VaultSnapshot {
                 vault: vault.clone(),
                 repos,
@@ -343,6 +412,7 @@ struct TrustState {
     metas: BTreeMap<VaultRef, (u64, [u8; 32])>,
     revoked: BTreeMap<String, std::collections::BTreeSet<crate::keys::DeviceId>>,
     cache: BTreeMap<VaultRef, VaultSnapshot>,
+    accounts: BTreeMap<String, AccountRecords>,
     known: std::collections::BTreeSet<VaultRef>,
 }
 
@@ -444,6 +514,19 @@ impl TrustStore for MemoryTrust {
 
     async fn cached_snapshot(&self, vault: &VaultRef) -> Result<Option<VaultSnapshot>> {
         Ok(self.state.lock().expect("lock").cache.get(vault).cloned())
+    }
+
+    async fn cache_account(&self, did: &str, records: &AccountRecords) -> Result<()> {
+        self.state
+            .lock()
+            .expect("lock")
+            .accounts
+            .insert(did.into(), records.clone());
+        Ok(())
+    }
+
+    async fn cached_account(&self, did: &str) -> Result<Option<AccountRecords>> {
+        Ok(self.state.lock().expect("lock").accounts.get(did).cloned())
     }
 
     async fn remember_vault(&self, vault: &VaultRef) -> Result<()> {

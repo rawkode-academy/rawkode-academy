@@ -1498,7 +1498,7 @@ async fn a_removed_owner_cannot_fork_the_log() {
             assert!(!view.has_envelope(epoch, "did:mallory", None));
         }
     }
-    let snapshot = alice.network().snapshot(&team).await.unwrap();
+    let snapshot = alice.network().snapshot(&team, None).await.unwrap();
     assert!(
         snapshot
             .repos
@@ -1661,7 +1661,7 @@ mod freshness {
                 bob.put_item(&team, login("gcp", "g1")).await.unwrap();
                 alice.put_item(&team, login("aws", "v4")).await.unwrap();
                 let view = alice.open_vault(&team).await.unwrap();
-                let snapshot = alice.network().snapshot(&team).await.unwrap();
+                let snapshot = alice.network().snapshot(&team, None).await.unwrap();
                 let mut accounts = BTreeMap::new();
                 for did in ["did:alice", "did:bob"] {
                     accounts.insert(did.to_owned(), alice.verified_account(did).await.unwrap());
@@ -1862,4 +1862,165 @@ async fn verify_kit_accepts_only_this_accounts_kit() {
     let (alice, kit) = account(&net, "did:alice").await;
     alice.verify_kit(&kit).await.unwrap();
     assert!(alice.verify_kit(&RecoveryKit::generate()).await.is_err());
+}
+
+/// The same device after a restart: nothing in memory, the same trust
+/// store on disk.
+fn restarted(net: &MemoryNetwork, engine: &TestEngine) -> TestEngine {
+    let did = engine.identity().did.clone();
+    Engine::new(
+        net.client(&did, &format!("{did}.test")),
+        engine.trust().clone(),
+        SystemClock,
+        engine.identity().clone(),
+    )
+}
+
+#[tokio::test]
+async fn unchanged_repos_are_not_listed_again() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:alice").await;
+    let v = personal("did:alice");
+    alice.put_item(&v, login("github", "one")).await.unwrap();
+    alice.open_vault(&v).await.unwrap();
+    let listed = net.listings();
+    alice.open_vault(&v).await.unwrap();
+    assert_eq!(net.listings(), listed);
+    alice.put_item(&v, login("github", "two")).await.unwrap();
+    assert_eq!(
+        alice
+            .open_vault(&v)
+            .await
+            .unwrap()
+            .item("github")
+            .unwrap()
+            .plaintext
+            .fields["password"],
+        "two"
+    );
+}
+
+#[tokio::test]
+async fn a_frozen_revision_only_hides_changes() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:alice").await;
+    let v = personal("did:alice");
+    let rec = alice.put_item(&v, login("mail", "pw")).await.unwrap();
+    alice.open_vault(&v).await.unwrap();
+    let flip = |recs: &mut BTreeMap<(String, String), serde_json::Value>| {
+        let key = (nsid::ITEM.to_owned(), ItemRecord::rkey_for(&rec.item_id, 1));
+        let ct = recs[&key]["ct"].as_str().unwrap().to_owned();
+        let flipped = if ct.starts_with('A') {
+            ct.replacen('A', "B", 1)
+        } else {
+            format!("A{}", &ct[1..])
+        };
+        recs.get_mut(&key).unwrap()["ct"] = serde_json::Value::String(flipped);
+    };
+
+    // A host that changes a repo but reports the old revision is served
+    // from the verified copy: it can withhold the change, not forge one.
+    net.tamper_quietly(&v, "did:alice", flip);
+    let view = alice.open_vault(&v).await.unwrap();
+    assert_eq!(
+        view.item("mail").unwrap().plaintext.fields["password"],
+        "pw"
+    );
+
+    // Once it reports a new revision the forged record is listed, and fails
+    // to verify like any other.
+    net.tamper(&v, "did:alice", |_| {});
+    let view = alice.open_vault(&v).await.unwrap();
+    assert!(view.item("mail").is_err());
+}
+
+#[tokio::test]
+async fn an_old_snapshot_under_a_new_revision_is_refused() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:alice").await;
+    let v = personal("did:alice");
+    alice.put_item(&v, login("bank", "old")).await.unwrap();
+    let mut old = BTreeMap::new();
+    net.tamper_quietly(&v, "did:alice", |recs| old = recs.clone());
+    alice.put_item(&v, login("bank", "new")).await.unwrap();
+    alice.open_vault(&v).await.unwrap();
+    net.tamper(&v, "did:alice", |recs| *recs = old);
+    assert!(matches!(
+        alice.open_vault(&v).await,
+        Err(Error::Rollback(_))
+    ));
+}
+
+#[tokio::test]
+async fn reads_after_a_restart_need_no_network() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:alice").await;
+    let v = personal("did:alice");
+    alice.put_item(&v, login("github", "one")).await.unwrap();
+    alice.open_vault(&v).await.unwrap();
+
+    let alice = restarted(&net, &alice);
+    net.set_unreachable(true);
+    let item = alice.read_item(&v, "github").await.unwrap();
+    assert_eq!(item.plaintext.fields["password"], "one");
+    let view = alice.open_vault(&v).await.unwrap();
+    assert!(view.warnings.iter().any(|w| w.contains("offline")));
+    net.set_unreachable(false);
+}
+
+#[tokio::test]
+async fn kept_views_follow_writes_and_syncs() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:alice").await;
+    let (bob, _) = account(&net, "did:bob").await;
+    introduce(&alice, &bob).await;
+    let team = alice
+        .create_vault("Team", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    alice
+        .share(&team, "did:bob", Role::Writer, None)
+        .await
+        .unwrap();
+    alice.put_item(&team, login("db", "one")).await.unwrap();
+
+    // This device's own writes show at once.
+    assert_eq!(read_password(&alice, &team, "db").await, "one");
+    alice.put_item(&team, login("db", "two")).await.unwrap();
+    assert_eq!(read_password(&alice, &team, "db").await, "two");
+
+    // Another member's show once this device syncs.
+    bob.open_vault(&team).await.unwrap();
+    bob.put_item(&team, login("db", "three")).await.unwrap();
+    assert_eq!(read_password(&alice, &team, "db").await, "two");
+    alice.open_vault(&team).await.unwrap();
+    assert_eq!(read_password(&alice, &team, "db").await, "three");
+}
+
+async fn read_password(engine: &TestEngine, vault: &VaultRef, name: &str) -> String {
+    engine
+        .read_item(vault, name)
+        .await
+        .unwrap()
+        .plaintext
+        .fields["password"]
+        .clone()
+}
+
+#[tokio::test]
+async fn a_cache_older_than_the_marks_is_not_served() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:alice").await;
+    let v = personal("did:alice");
+    alice.put_item(&v, login("bank", "old")).await.unwrap();
+    let old = alice.network().snapshot(&v, None).await.unwrap();
+    alice.put_item(&v, login("bank", "new")).await.unwrap();
+    alice.open_vault(&v).await.unwrap();
+    // As if the database had been rolled back on its own.
+    alice.trust().cache_snapshot(&old).await.unwrap();
+
+    let alice = restarted(&net, &alice);
+    assert!(alice.open_cached(&v).await.unwrap().is_none());
+    let item = alice.read_item(&v, "bank").await.unwrap();
+    assert_eq!(item.plaintext.fields["password"], "new");
 }

@@ -8,6 +8,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+futures-util.workspace = true
 argon2.workspace = true
 async-trait.workspace = true
 dern-core.workspace = true

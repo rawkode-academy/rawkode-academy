@@ -95,7 +95,7 @@ pub fn revoke_device(
 }
 
 /// An account's published key material, as fetched and not yet trusted.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct AccountRecords {
     /// The root record, if published.
     pub root: Option<RootRecord>,
