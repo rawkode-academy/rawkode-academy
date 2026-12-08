@@ -32,6 +32,12 @@ env: {
 		value: schema.#ExecSecret & {command: "gh", args: ["auth", "token"]}
 		policies: _infrastructure
 	}
+	// Run `gcloud auth login` first; the signed-in account needs to be able to
+	// create service accounts and set IAM policy on the project.
+	GOOGLE_OAUTH_ACCESS_TOKEN: {
+		value: schema.#ExecSecret & {command: "gcloud", args: ["auth", "print-access-token"]}
+		policies: _infrastructure
+	}
 	DNSIMPLE_TOKEN: {
 		value:    _dnsimpleToken
 		policies: _infrastructure

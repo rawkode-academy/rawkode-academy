@@ -9,6 +9,11 @@ import (
 	"registry.terraform.io/dnsimple/dnsimple:dnsimple_provider"
 	"registry.terraform.io/infisical/infisical:infisical_provider"
 	"registry.terraform.io/integrations/github:github_provider"
+	"registry.terraform.io/hashicorp/google:google_provider"
+	google_service_account "registry.terraform.io/hashicorp/google/resources/google_service_account"
+	google_service_account_iam_member "registry.terraform.io/hashicorp/google/resources/google_service_account_iam_member"
+	google_project_iam_member "registry.terraform.io/hashicorp/google/resources/google_project_iam_member"
+	google_artifact_registry_repository_iam_member "registry.terraform.io/hashicorp/google/resources/google_artifact_registry_repository_iam_member"
 	account_token "registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_account_token"
 	permission_groups "registry.terraform.io/cloudflare/cloudflare/data/cloudflare_account_api_token_permission_groups_list"
 	"registry.terraform.io/dnsimple/dnsimple/resources/dnsimple_domain_delegation"
@@ -131,6 +136,23 @@ _permissions: {
 
 _stateBucket: "cuenv-state"
 
+// Google Cloud, where the Cloud Run jobs run (transcoding, and the partner
+// portal's fingerprinter). CI authenticates with Workload Identity Federation,
+// so no key is stored anywhere. The `github` pool already exists.
+_gcp: {
+	projectId:     "rawkode-academy-production"
+	projectNumber: "458678766461"
+	region:        "europe-west2"
+	pool:          "projects/\(projectNumber)/locations/global/workloadIdentityPools/github"
+	repository:    "\(_github.owner)/rawkode-academy"
+	// The Artifact Registry repository images are pushed to.
+	registry: "rawkode-academy"
+}
+
+// Service account emails are fixed by account id and project, so policies can
+// name them without reading another resource's output.
+_collabDeployerEmail: "collab-deployer@\(_gcp.projectId).iam.gserviceaccount.com"
+
 infrastructure: {
 	state: s3: {
 		bucket:   _stateBucket
@@ -149,6 +171,13 @@ infrastructure: {
 		// The token comes from DNSIMPLE_TOKEN in env.cue.
 		dnsimple: dnsimple_provider.#Provider & {
 			configuration: account: "126046"
+		}
+		// The access token comes from GOOGLE_OAUTH_ACCESS_TOKEN in env.cue.
+		google: google_provider.#Provider & {
+			configuration: {
+				project: _gcp.projectId
+				region:  _gcp.region
+			}
 		}
 		// Universal Auth: the client ID and secret come from env.cue.
 		infisical: infisical_provider.#Provider & {
@@ -697,6 +726,59 @@ infrastructure: {
 				folder_path:  infrastructure.resources.read_only_folder.outputs.path
 				name:         "CUENV_STATE_SECRET_ACCESS_KEY"
 				value:        schema.#Sha256 & {of: infrastructure.resources.state_read_only_token.outputs.value}
+			}
+		}
+
+		// The service account partner-portal CI deploys as: it builds and pushes
+		// the fingerprinter image and updates its Cloud Run job. Nothing else.
+		collab_deployer: google_service_account.#Resource & {
+			configuration: {
+				account_id:   "collab-deployer"
+				display_name: "Partner portal CI deploys"
+			}
+		}
+
+		// Only workflows in this repository can act as it.
+		collab_deployer_federation: google_service_account_iam_member.#Resource & {
+			configuration: {
+				service_account_id: infrastructure.resources.collab_deployer.outputs.name
+				role:               "roles/iam.workloadIdentityUser"
+				member:             "principalSet://iam.googleapis.com/\(_gcp.pool)/attribute.repository/\(_gcp.repository)"
+			}
+		}
+
+		// The identity the fingerprint job runs as. It needs no roles: it reads and
+		// writes through presigned URLs.
+		collab_fingerprinter: google_service_account.#Resource & {
+			configuration: {
+				account_id:   "collab-fingerprinter"
+				display_name: "Partner portal fingerprint job"
+			}
+		}
+
+		collab_deployer_runs_as_fingerprinter: google_service_account_iam_member.#Resource & {
+			configuration: {
+				service_account_id: infrastructure.resources.collab_fingerprinter.outputs.name
+				role:               "roles/iam.serviceAccountUser"
+				member:             "serviceAccount:\(_collabDeployerEmail)"
+			}
+		}
+
+		collab_deployer_run: google_project_iam_member.#Resource & {
+			configuration: {
+				project: _gcp.projectId
+				role:    "roles/run.developer"
+				member:  "serviceAccount:\(_collabDeployerEmail)"
+			}
+		}
+
+		collab_deployer_push: google_artifact_registry_repository_iam_member.#Resource & {
+			configuration: {
+				project:    _gcp.projectId
+				location:   _gcp.region
+				repository: _gcp.registry
+				role:       "roles/artifactregistry.writer"
+				member:     "serviceAccount:\(_collabDeployerEmail)"
 			}
 		}
 	}

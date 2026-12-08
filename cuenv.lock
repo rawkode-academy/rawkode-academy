@@ -475,6 +475,23 @@ windows_386 = "sha256:e5748614672b7ed1594cab9daa8a3077662d8f4ab813046d745c99269f
 windows_amd64 = "sha256:4bdeae52dff8c0bc67ee6b2b6efb5479c4ca1319c7b91e5ef54e33d2f705e78d"
 windows_arm64 = "sha256:a6c15afefe1814502ff055ef5e7eb754b96a37e91472be97f5b7036df194874e"
 
+[infrastructure_providers."registry.terraform.io/hashicorp/google"]
+version = "8.12.0"
+schema_digest = "sha256:5950779398a684388c55b7c8c4400473e7fad7f981bd67fc36232aa669425adf"
+
+[infrastructure_providers."registry.terraform.io/hashicorp/google".platforms]
+darwin_amd64 = "sha256:f79b40a9d29763535baed6de1cd0d42960059916a1723f8fb4af8a2801dd2f4c"
+darwin_arm64 = "sha256:84a44faf0dc811e48a8590e244c02ffff4a6a10095a4bc869979e7b0e94ae46d"
+freebsd_386 = "sha256:58e2910ee0625ecd352c2e55050ed35771ed7860dd1e738ee4b53eab695a2ee8"
+freebsd_amd64 = "sha256:20371948b3d7f0469f2ad99608d9626a816127c9eb1b4cd007f09e1f68878728"
+freebsd_arm = "sha256:0c63d340b3fda4156bccbd4f02e8ef7d320bea75bd1706573a90851e00129c47"
+linux_386 = "sha256:b8f42d7d79776b54d37c93b51a3f10ae45425fb91fb182bcb2a966e1bd52bdad"
+linux_amd64 = "sha256:eddf30f53a99381388ff25702ed0c727586deb8c502cd5af395dc98afb217a49"
+linux_arm = "sha256:47aa133c201e1edd2d1eb789f2ef4ccc769fdb49d5000b042280c2ac37acf368"
+linux_arm64 = "sha256:2a6d9c60699366894da043e604ebe5fee9246bb01bef73ebd100d3dbaf3e5e34"
+windows_386 = "sha256:0b9c04d4bb269389d799f6b871877172d13cd059571768c6c36b28cf297b6fba"
+windows_amd64 = "sha256:0b486637c4f4a2ff260dcf98e0ab74aa2655884c27df909fc79de9c2829ea6ef"
+
 [infrastructure_providers."registry.terraform.io/hashicorp/random"]
 version = "3.9.1"
 schema_digest = "sha256:60aa33636ad695414a9de45e18c5fd8d2c19c0711187cca93893cc450ce57ba1"
