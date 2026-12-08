@@ -34,6 +34,10 @@ use dern_store::{
 };
 use tokio::sync::Mutex;
 
+mod items;
+
+pub use items::{FieldSpec, ItemInput, ItemTypeInfo};
+
 uniffi::setup_scaffolding!();
 
 /// The engine the app runs, with the CUE evaluator.
@@ -128,6 +132,9 @@ pub struct ItemField {
     pub key: String,
     /// Its value.
     pub value: String,
+    /// Derived by the item's type rather than stored, such as
+    /// `#Database.url`: it cannot be edited.
+    pub derived: bool,
 }
 
 /// An item, decrypted.
@@ -404,15 +411,7 @@ impl DernClient {
             kind: item.plaintext.kind.as_str().to_owned(),
             vault: item.vault.to_string(),
             version: item.version,
-            fields: item
-                .plaintext
-                .fields
-                .iter()
-                .map(|(key, value)| ItemField {
-                    key: key.clone(),
-                    value: value.clone(),
-                })
-                .collect(),
+            fields: fields_of(&item.plaintext.fields, &item.value),
             notes: item.plaintext.notes.clone(),
             needs_rotation: item.plaintext.needs_rotation,
         })
@@ -527,6 +526,39 @@ impl DernClient {
             }
         })
     }
+}
+
+/// The stored fields, then the fields the item's type derived, as
+/// evaluated.
+fn fields_of(
+    stored: &std::collections::BTreeMap<String, String>,
+    value: &serde_json::Value,
+) -> Vec<ItemField> {
+    let mut out: Vec<ItemField> = stored
+        .iter()
+        .map(|(key, value)| ItemField {
+            key: key.clone(),
+            value: value.clone(),
+            derived: false,
+        })
+        .collect();
+    if let serde_json::Value::Object(evaluated) = value {
+        for (key, v) in evaluated {
+            if stored.contains_key(key) {
+                continue;
+            }
+            let value = match v {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            out.push(ItemField {
+                key: key.clone(),
+                value,
+                derived: true,
+            });
+        }
+    }
+    out
 }
 
 fn locked() -> DernError {
