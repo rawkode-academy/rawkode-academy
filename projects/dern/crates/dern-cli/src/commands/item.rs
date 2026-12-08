@@ -2,10 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::io::{IsTerminal as _, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use clap::Subcommand;
+use dern_core::blob::MAX_BLOB_PLAINTEXT_BYTES;
+use dern_core::encoding::hex;
 use dern_core::engine::ItemInput;
 use dern_core::env_policy::{is_dern_var, validate_env};
 use dern_core::item::ItemType;
@@ -15,7 +17,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::context::{
     Ctx, confirm_account_with_dns, parse_duration, print_join, print_warnings, resolve_account,
-    resolve_vault, sanitize_terminal, sanitize_terminal_keep_newlines,
+    resolve_vault, sanitize_terminal, sanitize_terminal_keep_newlines, write_private_new,
 };
 
 /// Maximum bytes accepted for a single field read from stdin or `@file`.
@@ -57,7 +59,115 @@ pub enum ItemCommand {
         /// Vault name or reference.
         vault: String,
     },
-    /// Delete an item. Deleting a shared item's link deletes only the link.
+    /// Search the encrypted local item index across vaults.
+    Search {
+        /// Substring query across item name, type, tags and URLs.
+        query: String,
+        /// Restrict search to one vault name or reference.
+        #[arg(long)]
+        vault: Option<String>,
+        /// Include archived items.
+        #[arg(long)]
+        include_archived: bool,
+        /// Include trashed items.
+        #[arg(long)]
+        include_trashed: bool,
+    },
+    /// Show verified historical versions of an item.
+    History {
+        /// Vault name or reference.
+        vault: String,
+        /// Item name or id.
+        name: String,
+    },
+    /// Restore an item to a verified historical version.
+    Restore {
+        /// Vault name or reference.
+        vault: String,
+        /// Item name or id.
+        name: String,
+        /// Version number from `dern item history`.
+        version: u64,
+    },
+    /// Soft-delete an item into Trash.
+    Trash {
+        /// Vault name or reference.
+        vault: String,
+        /// Item name or id.
+        name: String,
+    },
+    /// Restore a soft-deleted item from Trash.
+    #[command(aliases = ["restore-trash", "undelete"])]
+    Untrash {
+        /// Vault name or reference.
+        vault: String,
+        /// Item name or id.
+        name: String,
+    },
+    /// Permanently purge a trashed item.
+    Purge {
+        /// Vault name or reference.
+        vault: String,
+        /// Item name or id.
+        name: String,
+    },
+    /// List trashed items in a vault.
+    Trashed {
+        /// Vault name or reference.
+        vault: String,
+    },
+    /// List items with competing concurrent versions.
+    Conflicts {
+        /// Vault name or reference.
+        vault: String,
+    },
+    /// Resolve an item conflict by keeping the deterministic winner or a branch digest.
+    Resolve {
+        /// Vault name or reference.
+        vault: String,
+        /// Item id from `dern item conflicts`.
+        item_id: String,
+        /// Hex digest of the winning or competing branch to promote (defaults to winner).
+        #[arg(long)]
+        branch: Option<String>,
+    },
+    /// Encrypt and attach a file to an item (alias for `item blob upload`).
+    Attach {
+        /// Vault name or reference.
+        vault: String,
+        /// Item name or id.
+        item: String,
+        /// Path to the plaintext file to encrypt and upload.
+        file: PathBuf,
+        /// MIME media type (defaults to `application/octet-stream`).
+        #[arg(long, default_value = "application/octet-stream")]
+        mime: String,
+    },
+    /// Remove an encrypted file attachment from an item (alias for `item blob rm`).
+    Detach {
+        /// Vault name or reference.
+        vault: String,
+        /// Item name or id.
+        item: String,
+        /// Attachment blob id.
+        blob_id: String,
+    },
+    /// Download, verify, and decrypt an item's attachment (alias for `item blob download`).
+    Download {
+        /// Vault name or reference.
+        vault: String,
+        /// Item name or id.
+        item: String,
+        /// Attachment blob id.
+        blob_id: String,
+        /// Output file path (must not already exist).
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Encrypted file attachments (`academy.rawkode.dern.blob`).
+    #[command(subcommand)]
+    Blob(BlobCommand),
+    /// Delete an item immediately. Deleting a shared item's link deletes only the link.
     Rm {
         /// Vault name or reference.
         vault: String,
@@ -86,6 +196,51 @@ pub enum ItemCommand {
         /// records before prompting.
         #[arg(long)]
         dns_trust: bool,
+    },
+}
+
+/// Encrypted attachment subcommands.
+#[derive(Subcommand)]
+pub enum BlobCommand {
+    /// Encrypt and upload a file attachment to an item.
+    Upload {
+        /// Vault name or reference.
+        vault: String,
+        /// Item name or id.
+        item: String,
+        /// Path to the plaintext file to encrypt and upload.
+        file: PathBuf,
+        /// MIME media type (defaults to `application/octet-stream`).
+        #[arg(long, default_value = "application/octet-stream")]
+        mime: String,
+    },
+    /// Download, verify, and decrypt an item's attachment to disk (0600).
+    Download {
+        /// Vault name or reference.
+        vault: String,
+        /// Item name or id.
+        item: String,
+        /// Attachment blob id.
+        blob_id: String,
+        /// Output file path (must not already exist).
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// List attachments on an item.
+    List {
+        /// Vault name or reference.
+        vault: String,
+        /// Item name or id.
+        item: String,
+    },
+    /// Remove an attachment from an item and delete its blob metadata record.
+    Rm {
+        /// Vault name or reference.
+        vault: String,
+        /// Item name or id.
+        item: String,
+        /// Attachment blob id.
+        blob_id: String,
     },
 }
 
@@ -192,6 +347,7 @@ fn parse_fields(raw: &[String]) -> Result<BTreeMap<String, String>> {
 }
 
 /// Runs an item subcommand.
+#[allow(clippy::too_many_lines)]
 pub async fn run(ctx: &Ctx, cmd: ItemCommand) -> Result<i32> {
     let (engine, _) = ctx.engine().await?;
     match cmd {
@@ -206,6 +362,236 @@ pub async fn run(ctx: &Ctx, cmd: ItemCommand) -> Result<i32> {
             get_item(&engine, &vault, &name, field.as_deref()).await?;
         }
         ItemCommand::List { vault } => list_items(&engine, &vault).await?,
+        ItemCommand::Search {
+            query,
+            vault,
+            include_archived,
+            include_trashed,
+        } => {
+            let vault_ref = match vault {
+                Some(v) => Some(resolve_vault(&engine, &v).await?),
+                None => None,
+            };
+            let hits = engine
+                .search_items(
+                    vault_ref.as_ref(),
+                    &query,
+                    include_archived,
+                    include_trashed,
+                )
+                .await?;
+            for hit in hits {
+                let mut flags = Vec::new();
+                if hit.favorite {
+                    flags.push("fav");
+                }
+                if hit.archived {
+                    flags.push("archived");
+                }
+                if hit.trashed {
+                    flags.push("trashed");
+                }
+                let tag_str = if hit.tags.is_empty() {
+                    String::new()
+                } else {
+                    format!("  [{}]", sanitize_terminal(&hit.tags.join(", ")))
+                };
+                let flag_str = if flags.is_empty() {
+                    String::new()
+                } else {
+                    format!("  ({})", flags.join(","))
+                };
+                println!(
+                    "{:<24} {:<14} {}{tag_str}{flag_str}",
+                    sanitize_terminal(&hit.name),
+                    sanitize_terminal(hit.kind.as_str()),
+                    sanitize_terminal(hit.vault.as_str()),
+                );
+            }
+        }
+        ItemCommand::History { vault, name } => {
+            let vault = resolve_vault(&engine, &vault).await?;
+            let versions = engine.item_history(&vault, &name).await?;
+            for v in versions {
+                let state = if v.plaintext.deleted {
+                    "deleted"
+                } else if v.plaintext.is_trashed() {
+                    "trashed"
+                } else if v.plaintext.archived {
+                    "archived"
+                } else {
+                    "active"
+                };
+                println!(
+                    "v{:<5} epoch {:<3} {}  {}  {}  ({state})",
+                    v.record.version,
+                    v.record.epoch,
+                    v.record.created_at.unwrap_or(v.plaintext.updated_at),
+                    sanitize_terminal(&v.record.author.did),
+                    sanitize_terminal(&v.plaintext.name),
+                );
+            }
+        }
+        ItemCommand::Restore {
+            vault,
+            name,
+            version,
+        } => {
+            let vault = resolve_vault(&engine, &vault).await?;
+            let rec = engine.restore_version(&vault, &name, version).await?;
+            println!(
+                "Restored {} from v{version} as v{}.",
+                sanitize_terminal(&name),
+                rec.version
+            );
+        }
+        ItemCommand::Trash { vault, name } => {
+            let vault = resolve_vault(&engine, &vault).await?;
+            let rec = engine.trash_item(&vault, &name).await?;
+            println!(
+                "Moved {} to Trash (v{}).",
+                sanitize_terminal(&name),
+                rec.version
+            );
+        }
+        ItemCommand::Untrash { vault, name } => {
+            let vault = resolve_vault(&engine, &vault).await?;
+            let rec = engine.restore_trashed_item(&vault, &name).await?;
+            println!(
+                "Restored {} from Trash (v{}).",
+                sanitize_terminal(&name),
+                rec.version
+            );
+        }
+        ItemCommand::Purge { vault, name } => {
+            let vault = resolve_vault(&engine, &vault).await?;
+            let rec = engine.purge_trashed_item(&vault, &name).await?;
+            println!(
+                "Permanently purged {} (v{}).",
+                sanitize_terminal(&name),
+                rec.version
+            );
+        }
+        ItemCommand::Trashed { vault } => {
+            let view = engine
+                .open_vault(&resolve_vault(&engine, &vault).await?)
+                .await?;
+            for item in view.trashed_items() {
+                println!(
+                    "{:<24} {:<16} v{}  trashedAt={}  id={}",
+                    sanitize_terminal(&item.plaintext.name),
+                    sanitize_terminal(item.plaintext.kind.as_str()),
+                    item.record.version,
+                    item.plaintext.deleted_at.unwrap_or_default(),
+                    sanitize_terminal(&item.record.item_id),
+                );
+            }
+            print_warnings(&view.warnings);
+        }
+        ItemCommand::Conflicts { vault } => {
+            let vault = resolve_vault(&engine, &vault).await?;
+            let conflicts = engine.list_conflicts(&vault).await?;
+            for c in conflicts {
+                println!(
+                    "item={}  winner=v{} ({}) by {}",
+                    sanitize_terminal(&c.item_id),
+                    c.winner.record.version,
+                    dern_core::encoding::hex(&c.winner.record.digest()),
+                    sanitize_terminal(&c.winner.record.author.did),
+                );
+                for b in c.branches {
+                    println!(
+                        "  branch=v{} ({}) by {}",
+                        b.record.version,
+                        dern_core::encoding::hex(&b.record.digest()),
+                        sanitize_terminal(&b.record.author.did),
+                    );
+                }
+            }
+        }
+        ItemCommand::Resolve {
+            vault,
+            item_id,
+            branch,
+        } => {
+            let vault = resolve_vault(&engine, &vault).await?;
+            let view = engine.open_vault(&vault).await?;
+            let winner = view.item_by_id(&item_id)?;
+            let digest: [u8; 32] = match branch {
+                Some(hex_str) => {
+                    let target = hex_str.trim().to_ascii_lowercase();
+                    if hex(&winner.record.digest()) == target {
+                        winner.record.digest()
+                    } else {
+                        view.item_conflicts(&item_id)
+                            .iter()
+                            .find(|b| hex(&b.record.digest()) == target)
+                            .map(|b| b.record.digest())
+                            .context("no conflict branch matches that digest")?
+                    }
+                }
+                None => winner.record.digest(),
+            };
+            drop(view);
+            let rec = engine
+                .resolve_conflict_with_branch(&vault, &item_id, digest)
+                .await?;
+            println!(
+                "Resolved conflict on {} as v{}.",
+                sanitize_terminal(&item_id),
+                rec.version
+            );
+        }
+        ItemCommand::Attach {
+            vault,
+            item,
+            file,
+            mime,
+        } => {
+            run_blob(
+                &engine,
+                BlobCommand::Upload {
+                    vault,
+                    item,
+                    file,
+                    mime,
+                },
+            )
+            .await?;
+        }
+        ItemCommand::Detach {
+            vault,
+            item,
+            blob_id,
+        } => {
+            run_blob(
+                &engine,
+                BlobCommand::Rm {
+                    vault,
+                    item,
+                    blob_id,
+                },
+            )
+            .await?;
+        }
+        ItemCommand::Download {
+            vault,
+            item,
+            blob_id,
+            out,
+        } => {
+            run_blob(
+                &engine,
+                BlobCommand::Download {
+                    vault,
+                    item,
+                    blob_id,
+                    out,
+                },
+            )
+            .await?;
+        }
+        ItemCommand::Blob(blob_cmd) => run_blob(&engine, blob_cmd).await?,
         ItemCommand::Rm { vault, name } => {
             engine
                 .delete_item(&resolve_vault(&engine, &vault).await?, &name)
@@ -235,6 +621,93 @@ pub async fn run(ctx: &Ctx, cmd: ItemCommand) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+async fn run_blob(engine: &crate::context::DernEngine, cmd: BlobCommand) -> Result<()> {
+    match cmd {
+        BlobCommand::Upload {
+            vault,
+            item,
+            file,
+            mime,
+        } => {
+            let vault = resolve_vault(engine, &vault).await?;
+            let meta = std::fs::symlink_metadata(&file)
+                .with_context(|| format!("checking {}", file.display()))?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                bail!("{} must be a regular non-symlink file", file.display());
+            }
+            if meta.len() > MAX_BLOB_PLAINTEXT_BYTES as u64 {
+                bail!(
+                    "{} exceeds maximum attachment size of {MAX_BLOB_PLAINTEXT_BYTES} bytes",
+                    file.display()
+                );
+            }
+            let filename = file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .context("attachment path has no valid UTF-8 filename")?
+                .to_owned();
+            let data = Zeroizing::new(
+                std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?,
+            );
+            let att = engine
+                .upload_attachment(&vault, &item, &filename, &mime, &data)
+                .await?;
+            println!(
+                "Uploaded {} ({} bytes) as blob {}.",
+                sanitize_terminal(&att.filename),
+                att.size_bytes,
+                sanitize_terminal(&att.blob_id)
+            );
+        }
+        BlobCommand::Download {
+            vault,
+            item,
+            blob_id,
+            out,
+        } => {
+            let vault = resolve_vault(engine, &vault).await?;
+            let (att, data) = engine.download_attachment(&vault, &item, &blob_id).await?;
+            write_private_new(&out, &data)
+                .with_context(|| format!("writing decrypted attachment to {}", out.display()))?;
+            println!(
+                "Downloaded {} ({} bytes) to {}.",
+                sanitize_terminal(&att.filename),
+                att.size_bytes,
+                out.display()
+            );
+        }
+        BlobCommand::List { vault, item } => {
+            let vault = resolve_vault(engine, &vault).await?;
+            let view = engine.open_vault(&vault).await?;
+            let found = view.item(&item)?;
+            for att in &found.plaintext.attachments {
+                println!(
+                    "{}  {:<32}  {:<24}  {} bytes",
+                    sanitize_terminal(&att.blob_id),
+                    sanitize_terminal(&att.filename),
+                    sanitize_terminal(&att.mime_type),
+                    att.size_bytes
+                );
+            }
+        }
+        BlobCommand::Rm {
+            vault,
+            item,
+            blob_id,
+        } => {
+            let vault = resolve_vault(engine, &vault).await?;
+            let rec = engine.delete_attachment(&vault, &item, &blob_id).await?;
+            println!(
+                "Removed blob {} from {} (v{}).",
+                sanitize_terminal(&blob_id),
+                sanitize_terminal(&item),
+                rec.version
+            );
+        }
+    }
+    Ok(())
 }
 
 async fn set_item(

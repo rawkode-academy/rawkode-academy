@@ -127,6 +127,11 @@ enum Command {
     /// Manage items in a vault.
     #[command(subcommand)]
     Item(commands::item::ItemCommand),
+    /// Manage queued offline item mutations.
+    #[command(subcommand)]
+    Outbox(commands::vault::OutboxCommand),
+    /// Sync the account index, flush the offline outbox, and refresh vaults.
+    Sync,
     /// Run a command with a vault's environment.
     Run {
         /// Vault name or reference.
@@ -237,6 +242,8 @@ async fn async_main() -> ExitCode {
         Command::Device(cmd) => commands::device::run(&ctx, cmd).await,
         Command::Vault(cmd) => commands::vault::run(&ctx, cmd).await,
         Command::Item(cmd) => commands::item::run(&ctx, cmd).await,
+        Command::Outbox(cmd) => commands::vault::run_outbox(&ctx, cmd).await,
+        Command::Sync => commands::vault::run_sync(&ctx).await,
         Command::Run {
             vault,
             clean,
@@ -259,8 +266,9 @@ mod tests {
 
     use super::{Cli, Command, ContactsCommand, KitCommand, disable_core_dumps};
     use crate::commands::device::DeviceCommand;
+    use crate::commands::item::{BlobCommand, ItemCommand};
     use crate::commands::machine::MachineCommand;
-    use crate::commands::vault::VaultCommand;
+    use crate::commands::vault::{OutboxCommand, VaultCommand};
 
     #[cfg(unix)]
     #[test]
@@ -312,6 +320,104 @@ mod tests {
                 .unwrap()
                 .command,
             Command::Contacts(ContactsCommand::Sync)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "item", "history", "Personal", "github"])
+                .unwrap()
+                .command,
+            Command::Item(ItemCommand::History { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "item", "restore", "Personal", "github", "2"])
+                .unwrap()
+                .command,
+            Command::Item(ItemCommand::Restore { version: 2, .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "item", "trash", "Personal", "github"])
+                .unwrap()
+                .command,
+            Command::Item(ItemCommand::Trash { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "item", "undelete", "Personal", "github"])
+                .unwrap()
+                .command,
+            Command::Item(ItemCommand::Untrash { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "item", "attach", "Personal", "github", "secret.pdf"])
+                .unwrap()
+                .command,
+            Command::Item(ItemCommand::Attach { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "item", "detach", "Personal", "github", "blob-1"])
+                .unwrap()
+                .command,
+            Command::Item(ItemCommand::Detach { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dern",
+                "item",
+                "download",
+                "Personal",
+                "github",
+                "blob-1",
+                "--out",
+                "secret.pdf"
+            ])
+            .unwrap()
+            .command,
+            Command::Item(ItemCommand::Download { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dern",
+                "item",
+                "blob",
+                "upload",
+                "Personal",
+                "github",
+                "secret.pdf"
+            ])
+            .unwrap()
+            .command,
+            Command::Item(ItemCommand::Blob(BlobCommand::Upload { .. }))
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "vault", "compact", "Personal", "--retention", "7d"])
+                .unwrap()
+                .command,
+            Command::Vault(VaultCommand::Compact { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "vault", "invite", "Team", "bob.test"])
+                .unwrap()
+                .command,
+            Command::Vault(VaultCommand::Invite { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dern",
+                "vault",
+                "accept",
+                "dern://join/at:space/did:plc:alice/academy.rawkode.dern.vault/team#00"
+            ])
+            .unwrap()
+            .command,
+            Command::Vault(VaultCommand::JoinLink { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "outbox", "flush"])
+                .unwrap()
+                .command,
+            Command::Outbox(OutboxCommand::Flush { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "sync"]).unwrap().command,
+            Command::Sync
         ));
         assert!(matches!(
             Cli::try_parse_from([

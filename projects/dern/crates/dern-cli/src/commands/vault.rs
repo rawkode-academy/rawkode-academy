@@ -85,9 +85,157 @@ pub enum VaultCommand {
         /// Vault name or reference.
         vault: String,
     },
+    /// Prune superseded old-epoch records and expired tombstones past retention.
+    Compact {
+        /// Vault name or reference.
+        vault: String,
+        /// Minimum retention window for tombstones/blobs (e.g. `30d`, `7d`).
+        #[arg(long, default_value = "30d")]
+        retention: String,
+    },
+    /// Share a vault with an account and create an in-app invitation + deep link.
+    Invite {
+        /// Vault name or reference.
+        vault: String,
+        /// Recipient handle or DID.
+        account: String,
+        /// Role to grant.
+        #[arg(long, default_value = "writer", value_parser = ["reader", "writer", "owner"])]
+        role: String,
+        /// Remove them after this long (`30m`, `12h`, `7d`), at the next sweep.
+        #[arg(long)]
+        ttl: Option<String>,
+        /// Skip the fingerprint check for an account not seen before.
+        #[arg(long)]
+        yes: bool,
+        /// Verify the recipient's root anchor against `_dern.<handle>` DNS TXT
+        /// records before prompting.
+        #[arg(long)]
+        dns_trust: bool,
+    },
+    /// Print a `dern://join/<vault>#<fingerprint>` invite deep link for a vault.
+    InviteLink {
+        /// Vault name or reference.
+        vault: String,
+    },
+    /// Join a vault from a `dern://join/<vault>#<fingerprint>` deep link.
+    #[command(alias = "accept")]
+    JoinLink {
+        /// Invite deep link.
+        link: String,
+    },
+    /// Discover pending shared vault invitations on the network.
+    Invites,
+}
+
+/// Offline write outbox subcommands (`dern outbox ...`).
+#[derive(Subcommand)]
+pub enum OutboxCommand {
+    /// List queued offline mutations waiting to sync.
+    List {
+        /// Restrict to one vault name or reference.
+        #[arg(long)]
+        vault: Option<String>,
+    },
+    /// Flush queued offline mutations using optimistic concurrency (`swapRecord`).
+    Flush {
+        /// Restrict flush to one vault name or reference.
+        #[arg(long)]
+        vault: Option<String>,
+    },
+}
+
+/// Runs `dern outbox ...`.
+pub async fn run_outbox(ctx: &Ctx, cmd: OutboxCommand) -> Result<i32> {
+    let (engine, _) = ctx.engine().await?;
+    match cmd {
+        OutboxCommand::List { vault } => {
+            let vault_ref = match vault {
+                Some(v) => Some(resolve_vault(&engine, &v).await?),
+                None => None,
+            };
+            let writes = engine.pending_writes(vault_ref.as_ref()).await?;
+            for w in writes {
+                let conflict = w
+                    .conflict
+                    .as_deref()
+                    .map(|c| format!("  [CONFLICT: {}]", sanitize_terminal(c)))
+                    .unwrap_or_default();
+                println!(
+                    "{}  {}  item={}  created={}{conflict}",
+                    sanitize_terminal(&w.id),
+                    sanitize_terminal(w.vault.as_str()),
+                    sanitize_terminal(&w.item_id),
+                    w.created_at,
+                );
+            }
+            Ok(0)
+        }
+        OutboxCommand::Flush { vault } => {
+            let vault_ref = match vault {
+                Some(v) => Some(resolve_vault(&engine, &v).await?),
+                None => None,
+            };
+            let report = engine.flush_outbox(vault_ref.as_ref()).await?;
+            println!(
+                "Outbox flush: {} synced, {} conflict(s), {} deferred.",
+                report.synced.len(),
+                report.conflicts.len(),
+                report.deferred.len(),
+            );
+            for c in &report.conflicts {
+                eprintln!(
+                    "conflict: {} ({}) -> {}",
+                    sanitize_terminal(&c.write_id),
+                    sanitize_terminal(&c.item_id),
+                    sanitize_terminal(&c.reason),
+                );
+            }
+            for (id, why) in &report.deferred {
+                eprintln!(
+                    "deferred: {} -> {}",
+                    sanitize_terminal(id),
+                    sanitize_terminal(why),
+                );
+            }
+            Ok(i32::from(!report.conflicts.is_empty()))
+        }
+    }
+}
+
+/// Runs `dern sync`: syncs the encrypted personal account index, flushes any
+/// queued offline outbox mutations, and refreshes all known vaults.
+pub async fn run_sync(ctx: &Ctx) -> Result<i32> {
+    let (engine, _) = ctx.engine().await?;
+    let index = engine.sync_account_index().await?;
+    let outbox = engine.flush_outbox(None).await?;
+    let mut synced_vaults = 0usize;
+    let mut failed = !outbox.conflicts.is_empty();
+    for vault in engine.list_vaults().await? {
+        match engine.open_vault(&vault).await {
+            Ok(_) => synced_vaults += 1,
+            Err(e) => {
+                failed = true;
+                eprintln!(
+                    "{}: {}",
+                    sanitize_terminal(vault.as_str()),
+                    sanitize_terminal(&e.to_string()),
+                );
+            }
+        }
+    }
+    println!(
+        "Synced {synced_vaults} vault(s) ({} indexed contact(s)); outbox: {} synced, {} conflict(s), {} deferred.",
+        index.verified_contacts.len(),
+        outbox.synced.len(),
+        outbox.conflicts.len(),
+        outbox.deferred.len(),
+    );
+    Ok(i32::from(failed))
 }
 
 /// Runs a vault subcommand.
+#[allow(clippy::too_many_lines)]
 pub async fn run(ctx: &Ctx, cmd: VaultCommand) -> Result<i32> {
     let (engine, _) = ctx.engine().await?;
     match cmd {
@@ -153,6 +301,76 @@ pub async fn run(ctx: &Ctx, cmd: VaultCommand) -> Result<i32> {
         VaultCommand::Rotate { vault } => {
             let vault = resolve_vault(&engine, &vault).await?;
             println!("Rotated to epoch {}.", engine.rotate(&vault).await?);
+        }
+        VaultCommand::Compact { vault, retention } => {
+            let vault = resolve_vault(&engine, &vault).await?;
+            let retention_secs = parse_duration(&retention)?;
+            let report = engine.compact_vault(&vault, retention_secs).await?;
+            println!(
+                "Compacted {}: {} envelope(s), {} old item version(s), {} expired tombstone(s), {} blob(s) pruned.",
+                sanitize_terminal(vault.as_str()),
+                report.deleted_envelopes,
+                report.deleted_item_versions,
+                report.purged_tombstones,
+                report.deleted_blobs,
+            );
+        }
+        VaultCommand::Invite {
+            vault,
+            account,
+            role,
+            ttl,
+            yes,
+            dns_trust,
+        } => {
+            let vault = resolve_vault(&engine, &vault).await?;
+            let did = resolve_account(&engine, &account).await?;
+            confirm_account_with_dns(&engine, &did, Some(&account), yes, dns_trust).await?;
+            let expires = ttl
+                .as_deref()
+                .map(parse_duration)
+                .transpose()?
+                .map(|secs| SystemClock.now().saturating_add(secs));
+            let inv = engine
+                .create_invite(&vault, &did, Role::parse(&role)?, expires)
+                .await?;
+            println!(
+                "Invited {} to \"{}\" ({}).",
+                sanitize_terminal(&inv.recipient_did),
+                sanitize_terminal(&inv.vault_name),
+                inv.role.as_str(),
+            );
+            println!("{}", inv.link);
+        }
+        VaultCommand::InviteLink { vault } => {
+            let vault = resolve_vault(&engine, &vault).await?;
+            println!("{}", engine.create_invite_link(&vault).await?);
+        }
+        VaultCommand::JoinLink { link } => {
+            let view = engine.accept_invite_link(&link).await?;
+            println!(
+                "Joined \"{}\" ({} item(s)).",
+                sanitize_terminal(&view.name),
+                view.items().len()
+            );
+            print_warnings(&view.warnings);
+        }
+        VaultCommand::Invites => {
+            for inv in engine.discover_invites().await? {
+                let status = if inv.confirmed {
+                    "confirmed"
+                } else {
+                    "verify-fingerprint"
+                };
+                let name = inv.vault_name.as_deref().unwrap_or("(encrypted)");
+                println!(
+                    "{}  {:<20}  authority={}  fp={}  [{status}]",
+                    sanitize_terminal(inv.vault.as_str()),
+                    sanitize_terminal(name),
+                    sanitize_terminal(&inv.authority),
+                    sanitize_terminal(&inv.fingerprint),
+                );
+            }
         }
     }
     Ok(0)
