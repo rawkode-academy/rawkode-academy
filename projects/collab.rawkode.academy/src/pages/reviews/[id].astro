@@ -7,10 +7,11 @@ import ApprovalPanel from "../../components/ApprovalPanel.vue";
 import DeliverCut from "../../components/DeliverCut.vue";
 import PublishPanel from "../../components/PublishPanel.vue";
 import ReviewPlayer from "../../components/ReviewPlayer.vue";
-import { diffCuts, mapToLater } from "../../lib/diff.ts";
+import { diffCuts, mapToLater, withSoundChanges } from "../../lib/diff.ts";
+import { decodeAudioFingerprint } from "../../lib/audio-fingerprint.ts";
 import { decodeFingerprint } from "../../lib/fingerprint.ts";
 import { changesIn, cutLabel, selectCut } from "../../lib/cuts.ts";
-import { DraftsNotConfigured, fingerprintKey, playUrl, readFingerprint } from "../../lib/drafts.ts";
+import { DraftsNotConfigured, audioFingerprintKey, fingerprintKey, playUrl, readFingerprint } from "../../lib/drafts.ts";
 import { gql } from "../../lib/gateway.ts";
 import { REVIEW, type ReviewData } from "../../lib/queries.ts";
 import { scopeFor, sees } from "../../lib/scope.ts";
@@ -38,7 +39,18 @@ const fingerprintOf = async (version: number, stored: boolean) => {
 	}
 };
 const [earlier, later] = changes ? await Promise.all([fingerprintOf(changes.before.version, !!changes.before.storageKey), fingerprintOf(changes.after.version, !!changes.after.storageKey)]) : [null, null];
-const diff = earlier && later ? diffCuts(earlier, later) : null;
+// And what changed in the sound, made by the fingerprinter container. Cuts without it just show picture changes.
+const soundOf = async (version: number, stored: boolean) => {
+	if (!stored) return null;
+	try {
+		const bytes = await readFingerprint(env, audioFingerprintKey(review.id, version));
+		return bytes && decodeAudioFingerprint(bytes);
+	} catch {
+		return null;
+	}
+};
+const [earlierSound, laterSound] = changes ? await Promise.all([soundOf(changes.before.version, !!changes.before.storageKey), soundOf(changes.after.version, !!changes.after.storageKey)]) : [null, null];
+const diff = earlier && later ? withSoundChanges(diffCuts(earlier, later), earlierSound, laterSound) : null;
 // Stored cuts of the pair that still have no fingerprint, which staff can generate from the page.
 const missing = changes ? [!earlier && changes.before.storageKey ? changes.before.version : 0, !later && changes.after.storageKey ? changes.after.version : 0].filter((v) => v > 0) : [];
 const fixed = (changes?.fixed ?? []).map((c) => ({

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import dispatcher, { JOB_URL_SECONDS, cutFromNotification, dispatchCut, type Env } from "../fingerprinter/dispatch.ts";
 
-type Run = { name: string; source: string; target: string };
+type Run = { name: string; source: string; target?: string; audioTarget?: string };
 
 /** A drafts bucket and a container namespace. A container "stores" its fingerprint unless told to fail. */
 const environment = (options: { existing?: string[]; fail?: boolean; error?: Error } = {}): { env: Env; runs: Run[]; stored: Set<string> } => {
@@ -13,10 +13,10 @@ const environment = (options: { existing?: string[]; fail?: boolean; error?: Err
 		FINGERPRINTER: {
 			idFromName: (name: string) => name,
 			get: (name: string) => ({
-				fingerprint: async ({ source, target }: { source: string; target: string }) => {
-					runs.push({ name, source, target });
+				fingerprint: async (urls: { source: string; target?: string; audioTarget?: string }) => {
+					runs.push({ name, ...urls });
 					if (options.error) throw options.error;
-					if (!options.fail) stored.add(new URL(target).pathname.replace("/bucket/", ""));
+					if (!options.fail) for (const url of [urls.target, urls.audioTarget]) if (url) stored.add(new URL(url).pathname.replace("/bucket/", ""));
 				},
 			}),
 		} as unknown as Env["FINGERPRINTER"],
@@ -49,20 +49,28 @@ test("dispatchCut runs the container with a read URL for the cut and a write URL
 	assert.equal(runs.length, 1);
 	assert.equal(runs[0]!.name, "reviews/abc/v2.mp4");
 	const source = new URL(runs[0]!.source);
-	const target = new URL(runs[0]!.target);
+	const target = new URL(runs[0]!.target!);
 	assert.equal(source.pathname, "/bucket/reviews/abc/v2.mp4");
 	assert.equal(target.pathname, "/bucket/reviews/abc/v2.fp");
+	assert.equal(new URL(runs[0]!.audioTarget!).pathname, "/bucket/reviews/abc/v2.afp");
 	assert.equal(source.searchParams.get("X-Amz-Expires"), String(JOB_URL_SECONDS));
 	assert.ok(source.searchParams.get("X-Amz-Credential")!.startsWith("read-id/"));
 	assert.ok(target.searchParams.get("X-Amz-Credential")!.startsWith("write-id/"));
 	assert.equal(target.searchParams.get("X-Amz-SignedHeaders"), "content-type;host");
 });
 
-test("a cut that already has a fingerprint is skipped; a container that stores nothing, or fails, is an error", async () => {
-	const done = environment({ existing: ["reviews/abc/v2.fp"] });
+test("only what is missing is asked for: a cut with a picture fingerprint but no sound one gets just the sound", async () => {
+	const { env, runs } = environment({ existing: ["reviews/abc/v2.fp"] });
+	assert.equal(await dispatchCut(env, { key: "reviews/abc/v2.mp4", reviewId: "abc", version: 2 }), "fingerprinted");
+	assert.equal(runs[0]!.target, undefined);
+	assert.equal(new URL(runs[0]!.audioTarget!).pathname, "/bucket/reviews/abc/v2.afp");
+});
+
+test("a cut that has both fingerprints is skipped; a container that stores nothing, or fails, is an error", async () => {
+	const done = environment({ existing: ["reviews/abc/v2.fp", "reviews/abc/v2.afp"] });
 	assert.equal(await dispatchCut(done.env, { key: "reviews/abc/v2.mp4", reviewId: "abc", version: 2 }), "skipped");
 	assert.equal(done.runs.length, 0);
-	await assert.rejects(dispatchCut(environment({ fail: true }).env, { key: "reviews/abc/v2.mp4", reviewId: "abc", version: 2 }), /without storing a fingerprint/);
+	await assert.rejects(dispatchCut(environment({ fail: true }).env, { key: "reviews/abc/v2.mp4", reviewId: "abc", version: 2 }), /without storing the picture fingerprint/);
 	await assert.rejects(dispatchCut(environment({ error: new Error("container errored") }).env, { key: "reviews/abc/v2.mp4", reviewId: "abc", version: 2 }), /container errored/);
 });
 

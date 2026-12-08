@@ -6,22 +6,23 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { decodeAudioFingerprint } from "../src/lib/audio-fingerprint.ts";
 import { decodeFingerprint } from "../src/lib/fingerprint.ts";
 
 const hasFfmpeg = spawnSync("ffmpeg", ["-version"]).status === 0;
 
-test("the job streams a cut over HTTP, fingerprints it and PUTs the result", { skip: !hasFfmpeg && "ffmpeg isn't installed" }, async () => {
+test("the job streams a cut over HTTP, fingerprints its picture and sound and PUTs both", { skip: !hasFfmpeg && "ffmpeg isn't installed" }, async () => {
 	const dir = mkdtempSync(join(tmpdir(), "job-"));
 	const video = join(dir, "cut.mp4");
-	execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=7", "-c:v", "libx264", "-pix_fmt", "yuv420p", video]);
+	execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=7", "-f", "lavfi", "-i", "sine=frequency=440:duration=7", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", video]);
 
-	let put: { body: Buffer; type: string | undefined } | undefined;
+	const puts = new Map<string, { body: Buffer; type: string | undefined }>();
 	const server = createServer((request, response) => {
 		if (request.method === "PUT") {
 			const chunks: Buffer[] = [];
 			request.on("data", (c: Buffer) => chunks.push(c));
 			request.on("end", () => {
-				put = { body: Buffer.concat(chunks), type: request.headers["content-type"] };
+				puts.set(request.url ?? "", { body: Buffer.concat(chunks), type: request.headers["content-type"] });
 				response.end();
 			});
 			return;
@@ -44,15 +45,17 @@ test("the job streams a cut over HTTP, fingerprints it and PUTs the result", { s
 	try {
 		const code = await new Promise<number | null>((resolve) => {
 			const child = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", "fingerprinter/job.ts"], {
-				env: { ...process.env, FINGERPRINT_SOURCE_URL: `${base}/cut.mp4`, FINGERPRINT_TARGET_URL: `${base}/cut.fp` },
+				env: { ...process.env, FINGERPRINT_SOURCE_URL: `${base}/cut.mp4`, FINGERPRINT_TARGET_URL: `${base}/cut.fp`, FINGERPRINT_AUDIO_TARGET_URL: `${base}/cut.afp` },
 				stdio: "ignore",
 			});
 			child.on("close", resolve);
 		});
 		assert.equal(code, 0);
-		assert.equal(put?.type, "application/octet-stream");
-		const fp = decodeFingerprint(new Uint8Array(put!.body))!;
-		assert.equal(fp.count, 7);
+		assert.equal(puts.get("/cut.fp")?.type, "application/octet-stream");
+		assert.equal(decodeFingerprint(new Uint8Array(puts.get("/cut.fp")!.body))!.count, 7);
+		assert.equal(puts.get("/cut.afp")?.type, "application/octet-stream");
+		const sound = decodeAudioFingerprint(new Uint8Array(puts.get("/cut.afp")!.body))!;
+		assert.ok(Math.abs(sound.count - 7) <= 1);
 	} finally {
 		server.close();
 	}

@@ -1,4 +1,4 @@
-import { type DraftsEnv, fingerprintKey, FINGERPRINT_CONTENT_TYPE, readUrl, uploadUrl } from "../src/lib/drafts.ts";
+import { type DraftsEnv, audioFingerprintKey, fingerprintKey, FINGERPRINT_CONTENT_TYPE, readUrl, uploadUrl } from "../src/lib/drafts.ts";
 
 // Starts the fingerprint container for every cut that lands in the drafts
 // bucket. R2 tells the queue about each new object (reviews/<review>/v<N>.mp4);
@@ -13,7 +13,8 @@ export interface Env extends DraftsEnv {
 
 /** What the dispatcher needs from the Durable Object that owns the container. */
 export interface FingerprinterStub extends Rpc.DurableObjectBranded {
-	fingerprint(urls: { source: string; target: string }): Promise<void>;
+	/** `target` is the picture fingerprint to store, `audioTarget` the sound one; each only when missing. */
+	fingerprint(urls: { source: string; target?: string; audioTarget?: string }): Promise<void>;
 }
 
 /** How long the container's two signed URLs work: queueing, a long encode and the upload fit in this. */
@@ -33,16 +34,24 @@ export const cutFromNotification = (body: unknown): { reviewId: string; version:
 	return match ? { reviewId: match[1]!, version: Number(match[2]), key } : null;
 };
 
-/** Runs the container for one cut and checks it stored the fingerprint. Skips a cut that already has one. Returns what it did. */
+/** Runs the container for one cut and checks it stored what was missing. Skips a cut that has both fingerprints. Returns what it did. */
 export const dispatchCut = async (env: Env, cut: { key: string; reviewId: string; version: number }): Promise<"fingerprinted" | "skipped"> => {
-	const target = fingerprintKey(cut.reviewId, cut.version);
-	if (await env.DRAFTS.head(target)) return "skipped";
+	const pictureKey = fingerprintKey(cut.reviewId, cut.version);
+	const soundKey = audioFingerprintKey(cut.reviewId, cut.version);
+	const [hasPicture, hasSound] = await Promise.all([env.DRAFTS.head(pictureKey), env.DRAFTS.head(soundKey)]);
+	if (hasPicture && hasSound) return "skipped";
 	const source = await readUrl(env, cut.key, JOB_URL_SECONDS);
-	const store = await uploadUrl(env, target, new Date(), FINGERPRINT_CONTENT_TYPE, JOB_URL_SECONDS);
+	const sign = async (key: string) => (await uploadUrl(env, key, new Date(), FINGERPRINT_CONTENT_TYPE, JOB_URL_SECONDS)).url;
 	// One Durable Object per cut: a redelivered message waits on the run in flight instead of starting a second container.
-	await env.FINGERPRINTER.get(env.FINGERPRINTER.idFromName(cut.key)).fingerprint({ source: source.url, target: store.url });
-	// The container exits when it is done whether or not it stored anything, so the fingerprint is the proof.
-	if (!(await env.DRAFTS.head(target))) throw new Error("the container exited without storing a fingerprint");
+	await env.FINGERPRINTER.get(env.FINGERPRINTER.idFromName(cut.key)).fingerprint({
+		source: source.url,
+		...(hasPicture ? {} : { target: await sign(pictureKey) }),
+		...(hasSound ? {} : { audioTarget: await sign(soundKey) }),
+	});
+	// The container exits when it is done whether or not it stored anything, so the fingerprints are the proof.
+	const [picture, sound] = await Promise.all([hasPicture ? true : env.DRAFTS.head(pictureKey), hasSound ? true : env.DRAFTS.head(soundKey)]);
+	if (!picture) throw new Error("the container exited without storing the picture fingerprint");
+	if (!sound) throw new Error("the container exited without storing the sound fingerprint");
 	return "fingerprinted";
 };
 
