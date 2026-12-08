@@ -68,7 +68,7 @@ test("dispatchCut runs the job with a read URL for the cut and a write URL for i
 		return url.includes("oauth2") ? Response.json({ access_token: "tok" }) : Response.json({ name: "operations/1" });
 	}) as unknown as typeof fetch;
 	assert.equal(await dispatchCut(env, { key: "reviews/abc/v2.mp4", reviewId: "abc", version: 2 }, request), "started");
-	const run = calls.find((c) => c.url.includes("run.googleapis.com"))!;
+	const run = calls.find((c) => new URL(c.url).host === "run.googleapis.com")!;
 	assert.equal(run.url, "https://run.googleapis.com/v2/projects/proj/locations/europe-west2/jobs/collab-fingerprint-job:run");
 	assert.equal(run.auth, "Bearer tok");
 	const vars = Object.fromEntries(JSON.parse(run.body!).overrides.containerOverrides[0].env.map((e: { name: string; value: string }) => [e.name, e.value]));
