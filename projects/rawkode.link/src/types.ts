@@ -7,6 +7,9 @@ export interface Redirects {
 
 export interface Domain {
 	defaultRedirect: string;
+	// Carry the request's query string onto the destination (legacy sites whose
+	// inbound links carry campaign parameters).
+	preserveQuery?: boolean;
 	redirects: {
 		[path: string]: Redirect;
 	};
