@@ -14,7 +14,8 @@ _service: gen.#PlatformService & {
 		d1Databases: [{
 			binding:      "DB"
 			databaseName: "platform-show-seasons"
-			// TODO(create the D1 database platform-show-seasons, then set its id).
+			// Provisioned by infrastructure/platform-databases; copy the id Cloudflare
+			// assigns on its first apply here (the zero id is a placeholder).
 			databaseId: "00000000-0000-0000-0000-000000000000"
 		}]
 	}
