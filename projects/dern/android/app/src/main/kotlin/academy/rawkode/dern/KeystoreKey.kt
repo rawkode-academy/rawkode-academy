@@ -13,9 +13,12 @@ import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import kotlinx.coroutines.suspendCancellableCoroutine
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.KeyStore
+import java.security.ProviderException
 import java.security.SecureRandom
+import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -23,16 +26,47 @@ import javax.crypto.spec.GCMParameterSpec
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+/** A newly generated Keystore-wrapped key staged until keyring save succeeds. */
+class StagedDeviceKey(
+    val key: ByteArray,
+    private val onCommit: () -> Unit,
+    private val onRollback: () -> Unit,
+) {
+    private var finalized = false
+
+    /** Promotes the staged wrapped key file and retires the previous Keystore entry. */
+    fun commit() {
+        if (finalized) return
+        finalized = true
+        onCommit()
+    }
+
+    /** Discards the staged wrapped key and new Keystore alias without touching existing keys. */
+    fun rollback() {
+        if (finalized) return
+        finalized = true
+        key.fill(0)
+        onRollback()
+    }
+}
+
 /** Gets the keyring's key. The view model asks; the activity shows the prompt. */
 interface DeviceKeys {
     /** Whether this phone has a fingerprint, face or screen lock that can guard a key. */
     val available: Boolean
 
+    /** Whether a strong biometric (fingerprint / class 3 face) is enrolled. */
+    val strongBiometricAvailable: Boolean
+
     /** Whether a wrapped key is already stored. */
     val stored: Boolean
 
-    /** Makes a new 32-byte key, wraps it, and returns it after the user authenticates. */
-    suspend fun create(): ByteArray
+    /**
+     * Makes a new 32-byte key, wraps it under a staged Keystore alias after
+     * user authentication, and returns [StagedDeviceKey] so the caller only
+     * commits after saving the keyring.
+     */
+    suspend fun create(invalidateOnNewBiometric: Boolean = false): StagedDeviceKey
 
     /** Unwraps the stored key after the user authenticates. */
     suspend fun unwrap(): ByteArray
@@ -53,75 +87,120 @@ class KeystoreKey(val activity: FragmentActivity, dir: File) : DeviceKeys {
         get() = BiometricManager.from(activity).canAuthenticate(authenticators()) ==
             BiometricManager.BIOMETRIC_SUCCESS
 
+    override val strongBiometricAvailable: Boolean
+        get() = BiometricManager.from(activity).canAuthenticate(BIOMETRIC_STRONG) ==
+            BiometricManager.BIOMETRIC_SUCCESS
+
     override val stored: Boolean
         get() = file.exists()
 
-    override suspend fun create(): ByteArray {
+    override suspend fun create(invalidateOnNewBiometric: Boolean): StagedDeviceKey {
+        val biometricOnly = invalidateOnNewBiometric && strongBiometricAvailable
         val key = ByteArray(32).also { SecureRandom().nextBytes(it) }
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, newWrappingKey())
-        val authed = authenticate(cipher, "Protect Dern", "Confirm it's you to protect this phone's keys")
-        val sealed = authed.doFinal(key)
-        file.parentFile?.mkdirs()
+        val newAlias = "$ALIAS_PREFIX-${UUID.randomUUID()}"
         val tmp = File(file.path + ".tmp")
-        tmp.writeBytes(byteArrayOf(authed.iv.size.toByte()) + authed.iv + sealed)
-        tmp.renameTo(file)
-        return key
+        try {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, newWrappingKey(newAlias, biometricOnly))
+            val authed = authenticate(
+                cipher = cipher,
+                title = "Protect Dern",
+                subtitle = "Confirm it's you to protect this phone's keys",
+                biometricOnly = biometricOnly,
+            )
+            val sealed = authed.doFinal(key)
+            val envelope = encodeEnvelope(newAlias, biometricOnly, authed.iv, sealed)
+            file.parentFile?.mkdirs()
+            tmp.writeBytes(envelope)
+            return StagedDeviceKey(
+                key = key,
+                onCommit = {
+                    val oldAlias = runCatching {
+                        if (file.exists()) parseEnvelope(file.readBytes()).alias else null
+                    }.getOrNull()
+                    if (!tmp.renameTo(file)) {
+                        tmp.copyTo(file, overwrite = true)
+                        tmp.delete()
+                    }
+                    if (oldAlias != null && oldAlias != newAlias) {
+                        runCatching { keyStore().deleteEntry(oldAlias) }
+                    }
+                },
+                onRollback = {
+                    tmp.delete()
+                    runCatching { keyStore().deleteEntry(newAlias) }
+                },
+            )
+        } catch (t: Throwable) {
+            key.fill(0)
+            tmp.delete()
+            runCatching { keyStore().deleteEntry(newAlias) }
+            throw t
+        }
     }
 
     override suspend fun unwrap(): ByteArray {
         val raw = file.readBytes()
-        val ivLength = raw[0].toInt()
-        val iv = raw.copyOfRange(1, 1 + ivLength)
-        val sealed = raw.copyOfRange(1 + ivLength, raw.size)
+        val envelope = parseEnvelope(raw)
         val cipher = Cipher.getInstance(TRANSFORMATION)
         try {
-            cipher.init(Cipher.DECRYPT_MODE, wrappingKey(), GCMParameterSpec(128, iv))
+            cipher.init(Cipher.DECRYPT_MODE, wrappingKey(envelope.alias), GCMParameterSpec(128, envelope.iv))
         } catch (e: KeyPermanentlyInvalidatedException) {
             throw IllegalStateException(
-                "This phone's screen lock was removed, so its key for Dern is gone. " +
+                "This phone's biometrics or screen lock changed, so its key for Dern was invalidated. " +
                     "Clear Dern's storage in the phone's settings, then pair it again or use the recovery kit.",
                 e,
             )
         }
-        return authenticate(cipher, "Unlock Dern", null).doFinal(sealed)
+        return authenticate(
+            cipher = cipher,
+            title = "Unlock Dern",
+            subtitle = null,
+            biometricOnly = envelope.biometricOnly,
+        ).doFinal(envelope.sealed)
     }
 
     private fun keyStore() = KeyStore.getInstance(KEYSTORE).apply { load(null) }
 
-    private fun wrappingKey(): SecretKey =
-        keyStore().getKey(ALIAS, null) as? SecretKey
+    private fun wrappingKey(alias: String): SecretKey =
+        keyStore().getKey(alias, null) as? SecretKey
             ?: throw IllegalStateException("Dern's Keystore key is missing; set the phone up again")
 
-    private fun newWrappingKey(): SecretKey {
-        keyStore().deleteEntry(ALIAS)
+    private fun newWrappingKey(alias: String, biometricOnly: Boolean): SecretKey {
+        runCatching { keyStore().deleteEntry(alias) }
+        val wantStrongBox = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+        if (!wantStrongBox) return generate(alias, strongBox = false, biometricOnly = biometricOnly)
         return try {
-            generate(strongBox = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+            generate(alias, strongBox = true, biometricOnly = biometricOnly)
         } catch (e: StrongBoxUnavailableException) {
-            generate(strongBox = false)
+            generate(alias, strongBox = false, biometricOnly = biometricOnly)
+        } catch (e: ProviderException) {
+            // Some devices report StrongBox unavailability or HAL errors via ProviderException.
+            generate(alias, strongBox = false, biometricOnly = biometricOnly)
         }
     }
 
-    private fun generate(strongBox: Boolean): SecretKey {
+    private fun generate(alias: String, strongBox: Boolean, biometricOnly: Boolean): SecretKey {
         val spec = KeyGenParameterSpec.Builder(
-            ALIAS,
+            alias,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
         )
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
             .setKeySize(256)
             .setUserAuthenticationRequired(true)
-            // Adding a fingerprint later must not lock the user out.
-            .setInvalidatedByBiometricEnrollment(false)
+            .setInvalidatedByBiometricEnrollment(biometricOnly)
             .setUnlockedDeviceRequired(true)
             .setIsStrongBoxBacked(strongBox)
             .apply {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val authTypes = if (biometricOnly) {
+                        KeyProperties.AUTH_BIOMETRIC_STRONG
+                    } else {
+                        KeyProperties.AUTH_BIOMETRIC_STRONG or KeyProperties.AUTH_DEVICE_CREDENTIAL
+                    }
                     // Every use needs a fresh check.
-                    setUserAuthenticationParameters(
-                        0,
-                        KeyProperties.AUTH_BIOMETRIC_STRONG or KeyProperties.AUTH_DEVICE_CREDENTIAL,
-                    )
+                    setUserAuthenticationParameters(0, authTypes)
                 } else {
                     @Suppress("DEPRECATION")
                     setUserAuthenticationValidityDurationSeconds(-1)
@@ -133,37 +212,114 @@ class KeystoreKey(val activity: FragmentActivity, dir: File) : DeviceKeys {
             .generateKey()
     }
 
-    private suspend fun authenticate(cipher: Cipher, title: String, subtitle: String?): Cipher =
-        suspendCancellableCoroutine { cont ->
-            val prompt = BiometricPrompt(
-                activity,
-                ContextCompat.getMainExecutor(activity),
-                object : BiometricPrompt.AuthenticationCallback() {
-                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                        val c = result.cryptoObject?.cipher
-                        if (c != null) cont.resume(c)
-                        else cont.resumeWithException(IllegalStateException("no cipher after authentication"))
-                    }
+    private suspend fun authenticate(
+        cipher: Cipher,
+        title: String,
+        subtitle: String?,
+        biometricOnly: Boolean,
+    ): Cipher = suspendCancellableCoroutine { cont ->
+        val prompt = BiometricPrompt(
+            activity,
+            ContextCompat.getMainExecutor(activity),
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    val c = result.cryptoObject?.cipher
+                    if (c != null) cont.resume(c)
+                    else cont.resumeWithException(IllegalStateException("no cipher after authentication"))
+                }
 
-                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                        cont.resumeWithException(IllegalStateException(errString.toString()))
-                    }
-                },
-            )
-            val info = BiometricPrompt.PromptInfo.Builder()
-                .setTitle(title)
-                .apply { subtitle?.let { setSubtitle(it) } }
-                .setAllowedAuthenticators(authenticators())
-                .apply { if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) setNegativeButtonText("Cancel") }
-                .build()
-            prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
-            cont.invokeOnCancellation { prompt.cancelAuthentication() }
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    cont.resumeWithException(IllegalStateException(errString.toString()))
+                }
+            },
+        )
+        val allowed = if (biometricOnly) BIOMETRIC_STRONG else authenticators()
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(title)
+            .apply { subtitle?.let { setSubtitle(it) } }
+            .setConfirmationRequired(true)
+            .setAllowedAuthenticators(allowed)
+            .apply {
+                if (biometricOnly || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                    setNegativeButtonText("Cancel")
+                }
+            }
+            .build()
+        prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
+        cont.invokeOnCancellation { prompt.cancelAuthentication() }
+    }
+
+    private data class WrappedEnvelope(
+        val alias: String,
+        val biometricOnly: Boolean,
+        val iv: ByteArray,
+        val sealed: ByteArray,
+    )
+
+    private fun encodeEnvelope(alias: String, biometricOnly: Boolean, iv: ByteArray, sealed: ByteArray): ByteArray {
+        val aliasBytes = alias.toByteArray(Charsets.UTF_8)
+        require(aliasBytes.size in 1..256) { "invalid Keystore alias length" }
+        require(iv.size in MIN_IV_LEN..MAX_IV_LEN) { "invalid GCM IV length" }
+        val out = ByteArrayOutputStream(8 + aliasBytes.size + iv.size + sealed.size)
+        out.write(MAGIC_V2)
+        out.write((aliasBytes.size ushr 8) and 0xFF)
+        out.write(aliasBytes.size and 0xFF)
+        out.write(aliasBytes)
+        out.write(if (biometricOnly) 1 else 0)
+        out.write(iv.size)
+        out.write(iv)
+        out.write(sealed)
+        return out.toByteArray()
+    }
+
+    private fun parseEnvelope(raw: ByteArray): WrappedEnvelope {
+        if (raw.size >= MAGIC_V2.size && raw.copyOfRange(0, MAGIC_V2.size).contentEquals(MAGIC_V2)) {
+            if (raw.size < MAGIC_V2.size + 4 + MIN_IV_LEN + MIN_GCM_TAG_BYTES) {
+                throw IllegalStateException("Corrupted wrapped key file.")
+            }
+            var offset = MAGIC_V2.size
+            val aliasLen = ((raw[offset].toUByte().toInt()) shl 8) or raw[offset + 1].toUByte().toInt()
+            offset += 2
+            if (aliasLen !in 1..256 || offset + aliasLen + 2 > raw.size) {
+                throw IllegalStateException("Corrupted wrapped key alias.")
+            }
+            val alias = raw.copyOfRange(offset, offset + aliasLen).toString(Charsets.UTF_8)
+            offset += aliasLen
+            val flags = raw[offset].toUByte().toInt()
+            offset += 1
+            val biometricOnly = (flags and 1) != 0
+            val ivLength = raw[offset].toUByte().toInt()
+            offset += 1
+            if (ivLength !in MIN_IV_LEN..MAX_IV_LEN || offset + ivLength + MIN_GCM_TAG_BYTES > raw.size) {
+                throw IllegalStateException("Corrupted wrapped key IV or ciphertext.")
+            }
+            val iv = raw.copyOfRange(offset, offset + ivLength)
+            val sealed = raw.copyOfRange(offset + ivLength, raw.size)
+            return WrappedEnvelope(alias, biometricOnly, iv, sealed)
         }
+
+        // Legacy v1 envelope: [ivLen][iv][sealed] under LEGACY_ALIAS.
+        if (raw.isEmpty()) {
+            throw IllegalStateException("Corrupted wrapped key file.")
+        }
+        val ivLength = raw[0].toUByte().toInt()
+        if (ivLength !in MIN_IV_LEN..MAX_IV_LEN || 1 + ivLength + MIN_GCM_TAG_BYTES > raw.size) {
+            throw IllegalStateException("Corrupted wrapped key file.")
+        }
+        val iv = raw.copyOfRange(1, 1 + ivLength)
+        val sealed = raw.copyOfRange(1 + ivLength, raw.size)
+        return WrappedEnvelope(LEGACY_ALIAS, biometricOnly = false, iv = iv, sealed = sealed)
+    }
 
     private companion object {
         const val KEYSTORE = "AndroidKeyStore"
-        const val ALIAS = "dern-keyring"
+        const val LEGACY_ALIAS = "dern-keyring"
+        const val ALIAS_PREFIX = "dern-keyring-v2"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
+        val MAGIC_V2 = byteArrayOf('D'.code.toByte(), 'K'.code.toByte(), 'W'.code.toByte(), '2'.code.toByte())
+        const val MIN_IV_LEN = 12
+        const val MAX_IV_LEN = 16
+        const val MIN_GCM_TAG_BYTES = 16
 
         /** Screen-lock fallback with a crypto object needs Android 11. */
         fun authenticators(): Int =

@@ -1,30 +1,21 @@
 package academy.rawkode.dern.ui
 
-import android.content.ClipData
-import android.content.ClipDescription
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
-import android.os.Handler
-import android.os.Looper
-import android.os.PersistableBundle
-import android.widget.Toast
+import android.os.Bundle
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -33,39 +24,35 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.GroupAdd
-import androidx.compose.material.icons.filled.PersonAdd
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
-import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
-import androidx.compose.material3.SnackbarDuration
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -84,19 +71,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import academy.rawkode.dern.ClipboardHelper
 import academy.rawkode.dern.DernViewModel
 import academy.rawkode.dern.Screen
 import academy.rawkode.dern.core.DeviceSummary
 import academy.rawkode.dern.core.UnlockMethod
-import academy.rawkode.dern.core.ItemDetail
-import academy.rawkode.dern.core.ItemSummary
 import academy.rawkode.dern.core.VaultSummary
 
 @Composable
 fun DernApp(vm: DernViewModel) {
+    val context = LocalContext.current
     DernTheme {
         BackHandler(enabled = vm.screen.canGoBack()) { vm.back() }
         val screen = vm.screen
@@ -147,6 +133,26 @@ fun DernApp(vm: DernViewModel) {
                     Screen.AddDevice -> AddDevice(vm)
                 }
             }
+        }
+        LaunchedEffect(vm.reauthSignInUrl) {
+            vm.reauthSignInUrl?.let { openLink(context, it) }
+        }
+        vm.reauthSignInUrl?.let { url ->
+            AlertDialog(
+                onDismissRequest = vm::cancelReauthorize,
+                title = { Text("Sign in again") },
+                text = { Text("Approve Dern in your browser, then return to Dern.") },
+                confirmButton = {
+                    TextButton(onClick = { openLink(context, url) }) {
+                        Text("Open sign-in page again")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = vm::cancelReauthorize) {
+                        Text("Cancel")
+                    }
+                },
+            )
         }
         LaunchedEffect(vm.error) {
             val message = vm.error ?: return@LaunchedEffect
@@ -232,6 +238,7 @@ private fun ItemActions(vm: DernViewModel, screen: Screen.Item) {
     var confirming by remember(screen) { mutableStateOf(false) }
     var sharing by remember(screen) { mutableStateOf(false) }
     val item = vm.item ?: return
+    val canWrite = screen.vault.role == "owner" || screen.vault.role == "writer"
     if (screen.vault.role == "owner") {
         IconButton(onClick = { sharing = true }) {
             Icon(Icons.Filled.PersonAdd, contentDescription = "Share")
@@ -247,11 +254,13 @@ private fun ItemActions(vm: DernViewModel, screen: Screen.Item) {
             vm.sharing.shareItem(screen.vault, screen.name, account, role, expiresIn)
         }
     }
-    IconButton(onClick = { vm.editItem(screen.vault, screen.name) }) {
-        Icon(Icons.Filled.Edit, contentDescription = "Edit")
-    }
-    IconButton(onClick = { confirming = true }) {
-        Icon(Icons.Filled.Delete, contentDescription = "Delete")
+    if (canWrite) {
+        IconButton(onClick = { vm.editItem(screen.vault, screen.name) }) {
+            Icon(Icons.Filled.Edit, contentDescription = "Edit")
+        }
+        IconButton(onClick = { confirming = true }) {
+            Icon(Icons.Filled.Delete, contentDescription = "Delete")
+        }
     }
     if (confirming) {
         ConfirmDelete(
@@ -286,6 +295,7 @@ internal fun Form(content: @Composable () -> Unit) {
     ) { content() }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SetupForm(vm: DernViewModel, recover: Boolean) {
     var handle by rememberSaveable { mutableStateOf("") }
@@ -295,12 +305,14 @@ private fun SetupForm(vm: DernViewModel, recover: Boolean) {
     var confirm by remember { mutableStateOf("") }
     var ticket by remember { mutableStateOf<String?>(null) }
     val scan = rememberTicketScanner { ticket = it }
-    // With a fingerprint or screen lock, the Keystore seals the keys and no
-    // passphrase is needed.
-    val keystore = remember { vm.keystoreAvailable }
+    val keystoreAvailable = remember { vm.keystoreAvailable }
+    val strongBiometricAvailable = remember { vm.strongBiometricAvailable }
+    var useKeystore by rememberSaveable { mutableStateOf(keystoreAvailable) }
+    var invalidateOnNewBiometric by rememberSaveable { mutableStateOf(false) }
+    val effectiveKeystore = keystoreAvailable && useKeystore
     val mismatch = confirm.isNotEmpty() && confirm != passphrase
     val ready = handle.isNotBlank() && deviceName.isNotBlank() &&
-        (keystore || (passphrase.length >= 8 && passphrase == confirm)) &&
+        (effectiveKeystore || (passphrase.length >= 8 && passphrase == confirm)) &&
         (!recover || kit.isNotBlank())
     Form {
         OutlinedTextField(
@@ -335,30 +347,60 @@ private fun SetupForm(vm: DernViewModel, recover: Boolean) {
         } else {
             Text("Code scanned. Sign in to pair.", style = MaterialTheme.typography.bodyMedium)
         }
-        if (keystore) {
+        if (keystoreAvailable) {
+            Text("How to unlock this phone", style = MaterialTheme.typography.labelLarge)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = useKeystore,
+                    onClick = { useKeystore = true },
+                    label = { Text("Fingerprint or screen lock") },
+                )
+                FilterChip(
+                    selected = !useKeystore,
+                    onClick = { useKeystore = false },
+                    label = { Text("Passphrase") },
+                )
+            }
+        }
+        if (effectiveKeystore) {
             Text(
                 "You'll unlock Dern with your fingerprint or screen lock. A key in this " +
                     "phone's secure hardware seals Dern's keys and never leaves it.",
                 style = MaterialTheme.typography.bodySmall,
             )
+            if (strongBiometricAvailable) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Require re-pairing if biometrics change", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Invalidates this device's key if a new fingerprint or face is enrolled.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = invalidateOnNewBiometric,
+                        onCheckedChange = { invalidateOnNewBiometric = it },
+                    )
+                }
+            }
         } else {
             SecretField(passphrase, { passphrase = it }, "New passphrase for this phone")
             SecretField(confirm, { confirm = it }, "Passphrase again", isError = mismatch)
             Text(
                 "The passphrase seals this phone's keys. It never leaves the phone, " +
-                    "and at least eight characters are needed. Set a screen lock to use " +
-                    "your fingerprint instead.",
+                    "and at least eight characters are needed.",
                 style = MaterialTheme.typography.bodySmall,
             )
         }
         Button(
             enabled = ready,
             onClick = {
-                val secret = if (keystore) null else passphrase
+                val secret = if (effectiveKeystore) null else passphrase
                 if (recover) {
-                    vm.recover(handle, kit, deviceName, secret)
+                    vm.recover(handle, kit, deviceName, secret, invalidateOnNewBiometric)
                 } else {
-                    vm.pair(handle, deviceName, secret, ticket)
+                    vm.pair(handle, deviceName, secret, invalidateOnNewBiometric, ticket)
                 }
             },
             modifier = Modifier.fillMaxWidth(),
@@ -400,10 +442,10 @@ private fun SettingUp(vm: DernViewModel) {
     }
     Form {
         Text(p.message, style = MaterialTheme.typography.titleMedium)
-        if (p.ticket == null) {
+        if (p.ticket == null && p.pairingCode == null) {
             LinearProgressIndicator(Modifier.fillMaxWidth())
         }
-        p.signInUrl?.takeIf { p.ticket == null }?.let { url ->
+        p.signInUrl?.takeIf { p.ticket == null && p.pairingCode == null }?.let { url ->
             OutlinedButton(onClick = { openLink(context, url) }, modifier = Modifier.fillMaxWidth()) {
                 Text("Open the sign-in page again")
             }
@@ -429,7 +471,18 @@ private fun SettingUp(vm: DernViewModel) {
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
             )
-            LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (p.awaitingApproval) {
+                Text(
+                    "Only approve if the other device shows this exact code.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { vm.decideJoiner(true) }) { Text("Codes match, approve") }
+                    OutlinedButton(onClick = { vm.decideJoiner(false) }) { Text("Reject") }
+                }
+            } else {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
         }
         TextButton(onClick = vm::cancelSetup) { Text("Cancel") }
     }
@@ -485,6 +538,13 @@ private fun Account(vm: DernViewModel) {
         vm.account?.let { a ->
             Labelled("Account", a.did)
             Labelled("This device", "${a.deviceName} (${a.deviceId})")
+        }
+        OutlinedButton(
+            enabled = !vm.busy,
+            onClick = vm::reauthorize,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(if (vm.sessionExpired) "Sign in again (session expired)" else "Refresh PDS sign-in")
         }
         vm.anchor?.let { anchor ->
             Text("Fingerprint", style = MaterialTheme.typography.labelLarge)
@@ -552,11 +612,28 @@ private fun UnlockSettings(vm: DernViewModel) {
             }
         }
         UnlockMethod.PASSPHRASE -> {
+            var invalidateOnNewBiometric by remember { mutableStateOf(false) }
             Text("With a passphrase.", style = MaterialTheme.typography.bodyMedium)
             if (vm.keystoreAvailable) {
+                if (vm.strongBiometricAvailable) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Require re-pairing if biometrics change", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "Invalidates the hardware key if new fingerprints or faces are added.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = invalidateOnNewBiometric,
+                            onCheckedChange = { invalidateOnNewBiometric = it },
+                        )
+                    }
+                }
                 OutlinedButton(
                     enabled = !vm.busy,
-                    onClick = vm::useKeystore,
+                    onClick = { vm.useKeystore(invalidateOnNewBiometric) },
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("Use fingerprint or screen lock instead") }
             }
@@ -601,35 +678,20 @@ private fun chooseAutofillService(context: Context) {
 }
 
 private fun openLink(context: Context, url: String) {
-    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+    val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return
+    if (uri.scheme?.lowercase() != "https") return
+    val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+        // Chrome Custom Tabs hint (opens an in-app Custom Tab in supporting browsers).
+        putExtras(Bundle().apply { putBinder("android.support.customtabs.extra.SESSION", null) })
+    }
+    try {
+        context.startActivity(intent)
+    } catch (e: android.content.ActivityNotFoundException) {
+        // No browser installed to open OAuth link.
+    }
 }
 
-/** Copies to the clipboard. Secrets are marked sensitive and cleared after a minute. */
+/** Copies to the clipboard. Secrets are marked sensitive and cleared after a minute or on lock. */
 internal fun copy(context: Context, label: String, value: String, sensitive: Boolean) {
-    val clipboard = context.getSystemService(ClipboardManager::class.java)
-    val clip = ClipData.newPlainText(label, value)
-    if (sensitive) {
-        clip.description.extras = PersistableBundle().apply {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
-            } else {
-                putBoolean("android.content.extra.IS_SENSITIVE", true)
-            }
-        }
-    }
-    clipboard.setPrimaryClip(clip)
-    if (sensitive) {
-        Handler(Looper.getMainLooper()).postDelayed({
-            val current = clipboard.primaryClip
-            if (current != null && current.itemCount > 0 && current.getItemAt(0).text?.toString() == value) {
-                clipboard.clearPrimaryClip()
-            }
-        }, CLEAR_CLIPBOARD_MS)
-    }
-    // Android 13 and later show their own confirmation.
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-        Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
-    }
+    ClipboardHelper.copy(context, label, value, sensitive)
 }
-
-private const val CLEAR_CLIPBOARD_MS = 60_000L

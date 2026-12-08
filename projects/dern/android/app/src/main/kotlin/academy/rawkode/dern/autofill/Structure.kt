@@ -1,6 +1,7 @@
 package academy.rawkode.dern.autofill
 
 import android.app.assist.AssistStructure
+import android.content.Context
 import android.text.InputType
 import android.view.View
 import android.view.autofill.AutofillId
@@ -14,7 +15,10 @@ data class LoginForm(
     /** The form makes an account or changes a password: offer a new one. */
     val newPassword: Boolean,
     val webDomain: String?,
+    val webScheme: String?,
     val packageName: String?,
+    val trustedBrowser: Boolean,
+    val conflictingWebDomain: Boolean,
     val username: String?,
     val password: String?,
 ) {
@@ -29,24 +33,88 @@ private val PASSWORD_HINTS = setOf(View.AUTOFILL_HINT_PASSWORD, "current-passwor
 private val NEW_PASSWORD_HINTS = setOf("new-password", "newpassword")
 private val USERNAME_HINTS = setOf(View.AUTOFILL_HINT_USERNAME, View.AUTOFILL_HINT_EMAIL_ADDRESS, "username", "email")
 private val OTP_HINTS = setOf("one-time-code", "smsotpcode", "otp", "2facode")
+private val HIDDEN_CSS_PATTERN = Regex("(?i)(display\\s*:\\s*none|visibility\\s*:\\s*hidden)")
 
 private enum class Kind { USERNAME, PASSWORD, NEW_PASSWORD, OTP, OTHER_TEXT, NONE }
 
-/** Finds the username, password and one-time code fields of [structure]. */
-fun parseLoginForm(structure: AssistStructure): LoginForm {
+/**
+ * Finds the username, password and one-time code fields of [structure].
+ *
+ * When [allowHidden] is `false` (all fill requests), invisible, zero-alpha,
+ * `View.GONE`, `View.INVISIBLE`, and zero-dimension views are excluded.
+ * [webDomain] and [webScheme] are accepted ONLY from verified trusted browsers
+ * and rejected if conflicting origins appear across windows or nodes.
+ */
+fun parseLoginForm(
+    context: Context,
+    structure: AssistStructure,
+    allowHidden: Boolean = false,
+): LoginForm {
+    val packageName = structure.activityComponent?.packageName
+    val trustedBrowser = TrustedBrowsers.isTrustedBrowser(context, packageName)
+
     val ordered = mutableListOf<Pair<AssistStructure.ViewNode, Kind>>()
-    var webDomain: String? = null
-    fun visit(node: AssistStructure.ViewNode) {
-        if (webDomain == null) node.webDomain?.takeIf { it.isNotBlank() }?.let { webDomain = it }
-        if (node.autofillId != null && node.autofillType == View.AUTOFILL_TYPE_TEXT &&
+    val seenDomains = LinkedHashSet<String>()
+    val seenSchemes = LinkedHashSet<String>()
+
+    fun isHtmlHidden(node: AssistStructure.ViewNode): Boolean {
+        val html = node.htmlInfo ?: return false
+        val attrs = html.attributes ?: return false
+        for (pair in attrs) {
+            val k = pair.first?.lowercase() ?: continue
+            val v = pair.second?.lowercase() ?: ""
+            if (k == "hidden") return true
+            if (k == "aria-hidden" && v == "true") return true
+            if (k == "style" && HIDDEN_CSS_PATTERN.containsMatchIn(v)) return true
+        }
+        return false
+    }
+
+    fun visit(node: AssistStructure.ViewNode, ancestorHidden: Boolean) {
+        node.webDomain
+            ?.trim()
+            ?.trimEnd('.')
+            ?.lowercase()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { seenDomains += it }
+        node.webScheme
+            ?.trim()
+            ?.lowercase()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { seenSchemes += it }
+
+        val selfHidden = !allowHidden && (
+            ancestorHidden ||
+                node.visibility != View.VISIBLE ||
+                node.alpha <= 0.01f ||
+                isHtmlHidden(node)
+            )
+        if (!selfHidden &&
+            node.autofillId != null &&
+            node.autofillType == View.AUTOFILL_TYPE_TEXT &&
             node.importantForAutofill != View.IMPORTANT_FOR_AUTOFILL_NO &&
             node.importantForAutofill != View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
         ) {
-            ordered += node to kindOf(node)
+            val hasBounds = allowHidden || (node.width > 0 && node.height > 0)
+            if (hasBounds) {
+                val kind = kindOf(node)
+                if (kind != Kind.NONE) {
+                    ordered += node to kind
+                }
+            }
         }
-        for (i in 0 until node.childCount) visit(node.getChildAt(i))
+        for (i in 0 until node.childCount) {
+            visit(node.getChildAt(i), selfHidden)
+        }
     }
-    for (i in 0 until structure.windowNodeCount) visit(structure.getWindowNodeAt(i).rootViewNode)
+
+    for (i in 0 until structure.windowNodeCount) {
+        visit(structure.getWindowNodeAt(i).rootViewNode, ancestorHidden = false)
+    }
+
+    val conflicting = trustedBrowser && (seenDomains.size > 1 || seenSchemes.size > 1)
+    val webDomain = if (trustedBrowser && !conflicting) seenDomains.firstOrNull() else null
+    val webScheme = if (trustedBrowser && !conflicting && webDomain != null) seenSchemes.firstOrNull() else null
 
     val passwords = ordered.filter { it.second == Kind.PASSWORD || it.second == Kind.NEW_PASSWORD }.map { it.first }
     val usernames = ordered.filter { it.second == Kind.USERNAME }.map { it.first }.toMutableList()
@@ -67,7 +135,10 @@ fun parseLoginForm(structure: AssistStructure): LoginForm {
         otpIds = otps.mapNotNull { it.autofillId },
         newPassword = newPassword,
         webDomain = webDomain,
-        packageName = structure.activityComponent?.packageName,
+        webScheme = webScheme,
+        packageName = packageName,
+        trustedBrowser = trustedBrowser,
+        conflictingWebDomain = conflicting,
         username = usernames.firstNotNullOfOrNull { it.textValue() },
         password = passwords.firstNotNullOfOrNull { it.textValue() },
     )

@@ -11,17 +11,17 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import academy.rawkode.dern.autofill.LoginIndex
 import academy.rawkode.dern.core.AccountInfo
-import academy.rawkode.dern.core.DernClient
 import academy.rawkode.dern.core.DernException
 import academy.rawkode.dern.core.DeviceStatus
 import academy.rawkode.dern.core.DeviceSummary
 import academy.rawkode.dern.core.ItemDetail
 import academy.rawkode.dern.core.ItemInput
+import academy.rawkode.dern.core.ItemSummary
 import academy.rawkode.dern.core.ItemTypeInfo
 import academy.rawkode.dern.core.LoginEntry
-import academy.rawkode.dern.core.ItemSummary
 import academy.rawkode.dern.core.Protection
 import academy.rawkode.dern.core.SetupListener
+import academy.rawkode.dern.core.SignInListener
 import academy.rawkode.dern.core.SponsorListener
 import academy.rawkode.dern.core.UnlockMethod
 import academy.rawkode.dern.core.VaultSummary
@@ -66,11 +66,14 @@ data class SetupProgress(
     val signInUrl: String? = null,
     val ticket: String? = null,
     val pairingCode: String? = null,
+    val awaitingApproval: Boolean = false,
 )
 
 /** Holds the Dern client and the state of every screen. */
 class DernViewModel(application: Application) : AndroidViewModel(application) {
-    private val client = (application as DernApplication).client
+    private val app = application as DernApplication
+    private val client = app.client
+    private var seenLockEpoch = app.lockEpoch.value
 
     /** Creating, sharing and joining vaults. */
     val sharing = Sharing(client, ::launchAction) { vaults = client.vaults() }
@@ -85,6 +88,15 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
         private set
     var error by mutableStateOf<String?>(null)
         private set
+
+    /** True when the PDS OAuth refresh token expired or was revoked. */
+    var sessionExpired by mutableStateOf(false)
+        private set
+
+    /** Browser OAuth URL opened while re-authenticating an expired session. */
+    var reauthSignInUrl by mutableStateOf<String?>(null)
+        private set
+
     var progress by mutableStateOf(SetupProgress())
         private set
     var account by mutableStateOf<AccountInfo?>(null)
@@ -120,15 +132,31 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     val keystoreAvailable: Boolean
         get() = keys?.available == true
 
+    /** Whether a strong biometric is enrolled (enables invalidation-on-change opt-in). */
+    val strongBiometricAvailable: Boolean
+        get() = keys?.strongBiometricAvailable == true
+
     private var setupJob: Job? = null
     private var addJob: Job? = null
+    private var reauthJob: Job? = null
 
     @Volatile
     private var decision: CompletableDeferred<Boolean>? = null
 
+    @Volatile
+    private var joinerDecision: CompletableDeferred<Boolean>? = null
+
     val defaultDeviceName: String = Build.MODEL ?: "android"
 
     init {
+        viewModelScope.launch {
+            app.lockEpoch.collect { epoch ->
+                if (epoch != seenLockEpoch) {
+                    seenLockEpoch = epoch
+                    wipeUiOnLock()
+                }
+            }
+        }
         viewModelScope.launch {
             unlockMethod = runCatching { client.unlockMethod() }.getOrNull()
             screen = when (client.status()) {
@@ -136,6 +164,41 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
                 DeviceStatus.LOCKED -> Screen.Locked
                 DeviceStatus.UNLOCKED -> Screen.Vaults
             }
+        }
+    }
+
+    /** Synchronously applies any pending lock epoch before the activity renders. */
+    fun syncLockState() {
+        val current = app.lockEpoch.value
+        if (current != seenLockEpoch) {
+            seenLockEpoch = current
+            wipeUiOnLock()
+        }
+    }
+
+    private fun wipeUiOnLock() {
+        reauthJob?.cancel()
+        reauthJob = null
+        joinerDecision?.complete(false)
+        decision?.complete(false)
+        account = null
+        vaults = emptyList()
+        items = emptyList()
+        item = null
+        itemTypes = emptyList()
+        sharing.clear()
+        anchor = null
+        devices = emptyList()
+        logins = null
+        addDevice = AddDeviceState()
+        sessionExpired = false
+        reauthSignInUrl = null
+        if (screen != Screen.Welcome &&
+            screen !is Screen.SetupForm &&
+            screen != Screen.SettingUp &&
+            screen != Screen.Loading
+        ) {
+            screen = Screen.Locked
         }
     }
 
@@ -152,13 +215,34 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
      * Pairs this phone; [ticket] is one scanned from an enrolled device, else
      * the phone shows one. A null [passphrase] seals the keys with the Keystore.
      */
-    fun pair(handle: String, deviceName: String, passphrase: String?, ticket: String?) =
-        setUp(passphrase) { client.pair(handle, deviceName, it, ticket, listener) }
+    fun pair(
+        handle: String,
+        deviceName: String,
+        passphrase: String?,
+        invalidateOnNewBiometric: Boolean,
+        ticket: String?,
+    ) = setUp(passphrase, invalidateOnNewBiometric) {
+        client.pair(handle, deviceName, it, ticket, listener)
+    }
 
-    fun recover(handle: String, kit: String, deviceName: String, passphrase: String?) =
-        setUp(passphrase) { client.recover(handle, kit, deviceName, it, listener) }
+    fun recover(
+        handle: String,
+        kit: String,
+        deviceName: String,
+        passphrase: String?,
+        invalidateOnNewBiometric: Boolean,
+    ) = setUp(passphrase, invalidateOnNewBiometric) {
+        client.recover(handle, kit, deviceName, it, listener)
+    }
+
+    /** The joiner user's answer after comparing pairing codes. */
+    fun decideJoiner(approve: Boolean) {
+        progress = progress.copy(awaitingApproval = false)
+        joinerDecision?.complete(approve)
+    }
 
     fun cancelSetup() {
+        joinerDecision?.complete(false)
         setupJob?.cancel()
         setupJob = null
         screen = Screen.Welcome
@@ -166,6 +250,7 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
 
     fun unlock(passphrase: String) = launchAction {
         account = timed("unlock") { client.unlock(Protection.Passphrase(passphrase)) }
+        app.onUnlocked()
         showVaults()
     }
 
@@ -177,16 +262,21 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
         } finally {
             key.fill(0)
         }
+        app.onUnlocked()
         showVaults()
     }
 
     /** Seals the keyring with the Keystore from now on, instead of the passphrase. */
-    fun useKeystore() = launchAction {
-        val key = requireKeys().create()
+    fun useKeystore(invalidateOnNewBiometric: Boolean = false) = launchAction {
+        val staged = requireKeys().create(invalidateOnNewBiometric)
         try {
-            client.changeProtection(Protection.DeviceKey(key))
+            client.changeProtection(Protection.DeviceKey(staged.key))
+            staged.commit()
+        } catch (t: Throwable) {
+            staged.rollback()
+            throw t
         } finally {
-            key.fill(0)
+            staged.key.fill(0)
         }
         unlockMethod = UnlockMethod.DEVICE_KEY
     }
@@ -197,27 +287,50 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
         unlockMethod = UnlockMethod.PASSPHRASE
     }
 
-    fun lock() {
-        viewModelScope.launch {
-            client.lock()
-            LoginIndex.clear()
-            account = null
-            vaults = emptyList()
-            items = emptyList()
-            item = null
-            itemTypes = emptyList()
-            sharing.clear()
-            anchor = null
-            devices = emptyList()
-            logins = null
-            if (screen != Screen.Welcome && screen !is Screen.SetupForm && screen != Screen.SettingUp) {
-                screen = Screen.Locked
+    /** Re-authenticates the PDS OAuth session in the browser while unlocked. */
+    fun reauthorize() {
+        reauthJob?.cancel()
+        reauthSignInUrl = null
+        error = null
+        busy = true
+        reauthJob = viewModelScope.launch {
+            try {
+                client.reauthorize(
+                    object : SignInListener {
+                        override fun openSignIn(url: String) = onMain { reauthSignInUrl = url }
+                    },
+                )
+                sessionExpired = false
+                reauthSignInUrl = null
+                vaults = timed("vault sync") { client.vaults() }
+                LoginIndex.clear()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = messageOf(e)
+            } finally {
+                reauthSignInUrl = null
+                busy = false
+                reauthJob = null
             }
         }
     }
 
+    fun cancelReauthorize() {
+        reauthJob?.cancel()
+        reauthJob = null
+        reauthSignInUrl = null
+        busy = false
+    }
+
+    fun lock() {
+        app.lockNow()
+        syncLockState()
+    }
+
     fun refreshVaults() = launchAction {
         vaults = timed("vault sync") { client.vaults() }
+        sessionExpired = false
         if (logins != null) {
             LoginIndex.clear()
             logins = LoginIndex.get(client)
@@ -244,8 +357,13 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Syncs [vault] and reloads its items in place, keeping the list on screen. */
     fun refreshItems(vault: VaultSummary) = launchAction {
-        timed("vault sync") { client.syncVault(vault.reference) }
-        items = client.items(vault.reference)
+        val updated = timed("vault sync") { client.syncVault(vault.reference) }
+        sessionExpired = false
+        vaults = vaults.map { if (it.reference == updated.reference) updated else it }
+        if ((screen as? Screen.Items)?.vault?.reference == updated.reference) {
+            screen = Screen.Items(updated)
+        }
+        items = client.items(updated.reference)
     }
 
     fun openItem(vault: VaultSummary, name: String) = launchAction {
@@ -379,6 +497,7 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 vaults = timed("vault sync") { client.vaults() }
+                sessionExpired = false
                 LoginIndex.clear()
                 // The user may have opened a vault from the cached list.
                 (screen as? Screen.Items)?.let { items = client.items(it.vault.reference) }
@@ -414,11 +533,17 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
 
-        override fun showPairingCode(code: String) = onMain {
-            progress = progress.copy(
-                message = "Check the code matches on the other device, then approve it there.",
-                pairingCode = code,
-            )
+        override fun approvePairingCode(code: String): Boolean {
+            val answer = CompletableDeferred<Boolean>()
+            joinerDecision = answer
+            onMain {
+                progress = progress.copy(
+                    message = "Check the code matches on the other device, then approve it here.",
+                    pairingCode = code,
+                    awaitingApproval = true,
+                )
+            }
+            return runBlocking { answer.await() }
         }
     }
 
@@ -444,25 +569,39 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
         keys ?: throw IllegalStateException("Open Dern to use the fingerprint or screen lock")
 
     /** Sets the phone up, sealing its keys with [passphrase], or the Keystore when null. */
-    private fun setUp(passphrase: String?, action: suspend (Protection) -> AccountInfo) {
+    private fun setUp(
+        passphrase: String?,
+        invalidateOnNewBiometric: Boolean,
+        action: suspend (Protection) -> AccountInfo,
+    ) {
         error = null
         progress = SetupProgress()
         screen = Screen.SettingUp
         setupJob = viewModelScope.launch {
+            var staged: StagedDeviceKey? = null
             try {
                 // Ask for the fingerprint first, while the user is looking.
                 val protection = if (passphrase != null) {
                     Protection.Passphrase(passphrase)
                 } else {
-                    Protection.DeviceKey(requireKeys().create())
+                    staged = requireKeys().create(invalidateOnNewBiometric)
+                    Protection.DeviceKey(staged.key)
                 }
-                account = action(protection)
+                account = try {
+                    action(protection)
+                } finally {
+                    if (protection is Protection.DeviceKey) protection.key.fill(0)
+                }
+                staged?.commit()
+                app.onUnlocked()
                 unlockMethod =
                     if (passphrase != null) UnlockMethod.PASSPHRASE else UnlockMethod.DEVICE_KEY
                 showVaults()
             } catch (e: CancellationException) {
+                staged?.rollback()
                 throw e
             } catch (e: Exception) {
+                staged?.rollback()
                 error = messageOf(e)
                 screen = Screen.Welcome
             }
@@ -485,16 +624,18 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    override fun onCleared() {
-        client.close()
-        super.onCleared()
-    }
+    // Do NOT close the singleton DernApplication.client here: AutofillService
+    // and AutofillActivity share it across MainActivity's lifecycle.
 
     private companion object {
         const val TAG = "Dern"
     }
 
     private fun messageOf(e: Exception): String = when (e) {
+        is DernException.SessionExpired -> {
+            sessionExpired = true
+            e.reason
+        }
         is DernException.Failed -> e.reason
         else -> e.message ?: e.toString()
     }

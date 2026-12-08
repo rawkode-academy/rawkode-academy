@@ -59,7 +59,7 @@ class Sharing(
     fun joinVault(reference: String) = launch {
         val owner = client.checkVaultOwner(reference)
         if (owner.confirmed) {
-            client.joinVault(reference, null)
+            client.joinVault(reference, owner.fingerprint)
             refreshVaults()
         } else {
             dialog = SharingDialog.Compare(owner, joining = true) {

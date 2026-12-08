@@ -24,6 +24,7 @@ import androidx.autofill.inline.v1.InlineSuggestionUi
 import academy.rawkode.dern.MainActivity
 import academy.rawkode.dern.R
 import academy.rawkode.dern.core.LoginEntry
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Builds what autofill shows: suggestions in the keyboard where the
@@ -52,7 +53,7 @@ class Suggestions(
     /** Dern is locked: one suggestion that unlocks it, then offers its logins. */
     @Suppress("DEPRECATION") // The Presentations API needs Android 13; the app supports 9.
     fun locked(): FillResponse {
-        val auth = pending(context, AutofillActivity.unlockIntent(context, form, keyboard), UNLOCK_REQUEST)
+        val auth = pending(context, AutofillActivity.unlockIntent(context, form, keyboard))
         val title = context.getString(R.string.autofill_unlock)
         val menu = menu(title, context.getString(R.string.autofill_unlock_subtitle))
         val builder = FillResponse.Builder()
@@ -69,23 +70,31 @@ class Suggestions(
     }
 
     /**
-     * Dern is unlocked: one suggestion per login in [matches], a strong new
-     * password where the form asks for one, and Dern's own chip to choose
-     * any login. No secret is read until the user picks a login.
+     * Dern is unlocked: one suggestion per login in [matches], an authenticated
+     * generate-and-save option when [canGenerate] is true on a sign-up form,
+     * and Dern's own chip to choose any login. No secret leaves Dern until
+     * the user explicitly picks a suggestion.
      */
-    fun unlocked(matches: List<LoginEntry>, generate: (() -> String)?): FillResponse {
+    fun unlocked(matches: List<LoginEntry>, canGenerate: Boolean): FillResponse {
         val builder = FillResponse.Builder()
-        if (form.newPassword && generate != null && form.passwordIds.isNotEmpty() && used < room) {
-            builder.addDataset(generated(generate()))
+        if (form.newPassword && canGenerate && form.passwordIds.isNotEmpty() && used < room) {
+            val intent = AutofillActivity.generateIntent(context, form)
+            builder.addDataset(
+                placeholder(
+                    title = context.getString(R.string.autofill_generate),
+                    subtitle = context.getString(R.string.autofill_generate_subtitle),
+                    auth = pending(context, intent),
+                ),
+            )
         }
-        matches.take(MAX_DATASETS).forEachIndexed { i, login ->
-            if (used >= room) return@forEachIndexed
+        matches.take(MAX_DATASETS).forEach { login ->
+            if (used >= room) return@forEach
             val intent = AutofillActivity.fillIntent(context, form, login.vault, login.name)
             builder.addDataset(
                 placeholder(
                     title = login.name,
                     subtitle = login.username ?: login.vaultName,
-                    auth = pending(context, intent, FILL_REQUEST + i),
+                    auth = pending(context, intent),
                 ),
             )
         }
@@ -94,7 +103,7 @@ class Suggestions(
             placeholder(
                 title = choose,
                 subtitle = null,
-                auth = pending(context, AutofillActivity.chooseIntent(context, form), CHOOSE_REQUEST),
+                auth = pending(context, AutofillActivity.chooseIntent(context, form)),
                 pinned = true,
             ),
         )
@@ -106,15 +115,6 @@ class Suggestions(
         val menu = menu(title, subtitle)
         val chip = chip(title, subtitle, pinned = false)
         return dataset(menu, chip, values.mapValues { AutofillValue.forText(it.value) }, auth = null)
-    }
-
-    private fun generated(password: String): Dataset {
-        val title = context.getString(R.string.autofill_generate)
-        val subtitle = context.getString(R.string.autofill_generate_subtitle)
-        val menu = menu(title, subtitle)
-        val chip = chip(title, subtitle, pinned = false)
-        val value = AutofillValue.forText(password)
-        return dataset(menu, chip, form.passwordIds.associateWith { value }, auth = null)
     }
 
     private fun placeholder(title: String, subtitle: String?, auth: IntentSender, pinned: Boolean = false): Dataset {
@@ -210,20 +210,18 @@ class Suggestions(
     }
 
     companion object {
-        private const val UNLOCK_REQUEST = 1
-        private const val CHOOSE_REQUEST = 2
-        const val SAVE_REQUEST = 3
         private const val ATTRIBUTION_REQUEST = 4
-        private const val FILL_REQUEST = 100
         private const val MAX_DATASETS = 20
+        private val requestCounter = AtomicInteger(100)
 
-        /** Each request code is its own PendingIntent, so extras never mix. */
-        fun pending(context: Context, intent: Intent, request: Int): IntentSender =
-            PendingIntent.getActivity(
-                context,
-                request,
-                intent,
-                PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_MUTABLE,
-            ).intentSender
+        private fun nextRequestCode(): Int =
+            requestCounter.updateAndGet { if (it >= 1_000_000) 100 else it + 1 }
+
+        /** Each suggestion gets a unique request code and an immutable PendingIntent. */
+        fun pending(context: Context, intent: Intent, oneShot: Boolean = false): IntentSender {
+            val flags = (if (oneShot) PendingIntent.FLAG_ONE_SHOT else PendingIntent.FLAG_UPDATE_CURRENT) or
+                PendingIntent.FLAG_IMMUTABLE
+            return PendingIntent.getActivity(context, nextRequestCode(), intent, flags).intentSender
+        }
     }
 }

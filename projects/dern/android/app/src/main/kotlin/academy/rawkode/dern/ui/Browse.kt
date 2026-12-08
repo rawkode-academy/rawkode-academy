@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -47,6 +48,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
@@ -196,6 +198,30 @@ internal fun Vaults(vm: DernViewModel) {
     PullToRefreshBox(isRefreshing = vm.busy || vm.syncing, onRefresh = vm::refreshVaults, modifier = Modifier.fillMaxSize()) {
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
             item { SearchField(query, { query = it }, "Search all logins") }
+            if (vm.sessionExpired) {
+                item {
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                    ) {
+                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Sign-in session expired", fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "Cached vaults still open offline, but syncing requires signing in again.",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            Button(enabled = !vm.busy, onClick = vm::reauthorize) {
+                                Text("Sign in again")
+                            }
+                        }
+                    }
+                }
+            }
             if (q.isNotEmpty()) {
                 val found = vm.logins?.filter { e ->
                     listOfNotNull(e.name, e.username, e.url, e.vaultName).any { it.lowercase().contains(q) }
@@ -421,7 +447,12 @@ private fun FieldRow(key: String, value: String) {
     val context = LocalContext.current
     val secret = key.lowercase() !in PLAIN_KEYS
     var shown by remember(key) { mutableStateOf(!secret) }
-    val link = key.lowercase() in setOf("url", "website") && value.startsWith("http")
+    var confirmHttp by remember(value) { mutableStateOf(false) }
+    val parsedUri = remember(value) { runCatching { Uri.parse(value.trim()) }.getOrNull() }
+    val scheme = parsedUri?.scheme?.lowercase()
+    val link = key.lowercase() in setOf("url", "website") &&
+        scheme in setOf("https", "http") &&
+        !parsedUri?.host.isNullOrBlank()
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
@@ -445,7 +476,13 @@ private fun FieldRow(key: String, value: String) {
             }
         }
         if (link) {
-            IconButton(onClick = { openUrl(context, value) }) {
+            IconButton(onClick = {
+                if (scheme == "http") {
+                    confirmHttp = true
+                } else {
+                    openUrl(context, value.trim())
+                }
+            }) {
                 Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "Open")
             }
         }
@@ -453,11 +490,32 @@ private fun FieldRow(key: String, value: String) {
             Icon(Icons.Filled.ContentCopy, contentDescription = "Copy $key")
         }
     }
+    if (confirmHttp) {
+        AlertDialog(
+            onDismissRequest = { confirmHttp = false },
+            title = { Text("Open unencrypted HTTP link?") },
+            text = {
+                Text("${value.trim()} uses http:// instead of https://. Traffic on this link is not encrypted.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmHttp = false
+                    openUrl(context, value.trim())
+                }) { Text("Open anyway") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmHttp = false }) { Text("Cancel") }
+            },
+        )
+    }
 }
 
 private fun openUrl(context: Context, url: String) {
+    val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return
+    val scheme = uri.scheme?.lowercase()
+    if (scheme !in setOf("https", "http") || uri.host.isNullOrBlank()) return
     try {
-        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        context.startActivity(Intent(Intent.ACTION_VIEW, uri))
     } catch (e: android.content.ActivityNotFoundException) {
         // Nothing can open it: copying still works.
     }

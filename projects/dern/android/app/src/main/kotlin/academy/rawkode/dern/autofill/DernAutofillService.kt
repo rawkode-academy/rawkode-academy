@@ -1,6 +1,5 @@
 package academy.rawkode.dern.autofill
 
-import android.content.Intent
 import android.os.Build
 import android.os.CancellationSignal
 import android.service.autofill.AutofillService
@@ -29,19 +28,29 @@ class DernAutofillService : AutofillService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     override fun onFillRequest(request: FillRequest, cancel: CancellationSignal, callback: FillCallback) {
-        val form = parseLoginForm(request.fillContexts.last().structure)
-        if (form.isEmpty || form.packageName == packageName) {
+        val app = application as DernApplication
+        app.checkAutoLockDeadline()
+
+        val form = parseLoginForm(this, request.fillContexts.last().structure, allowHidden = false)
+        if (form.conflictingWebDomain || form.isEmpty || form.packageName == packageName) {
             callback.onSuccess(null)
             return
         }
         val keyboard = keyboardRequest(request)
-        val client = (application as DernApplication).client
+        val certs = TrustedBrowsers.apkCertSha256s(this, form.packageName)
+        val client = app.client
         val job = scope.launch {
             val response = try {
                 val suggestions = Suggestions(this@DernAutofillService, form, keyboard)
                 if (client.status() == DeviceStatus.UNLOCKED) {
-                    val matches = autofillMatches(LoginIndex.get(client), form.webDomain, form.packageName)
-                    suggestions.unlocked(matches) { client.generatePassword(GENERATED_LENGTH, true) }
+                    val matches = autofillMatches(
+                        LoginIndex.get(client),
+                        form.webDomain,
+                        form.webScheme,
+                        form.packageName,
+                        certs,
+                    )
+                    suggestions.unlocked(matches, canGenerate = true)
                 } else {
                     suggestions.locked()
                 }
@@ -56,18 +65,27 @@ class DernAutofillService : AutofillService() {
     }
 
     override fun onSaveRequest(request: SaveRequest, callback: SaveCallback) {
-        val form = parseLoginForm(request.fillContexts.last().structure)
+        val app = application as DernApplication
+        app.checkAutoLockDeadline()
+
+        val form = parseLoginForm(this, request.fillContexts.last().structure, allowHidden = true)
         val password = form.password
-        if (password == null || form.packageName == packageName) {
+        if (form.conflictingWebDomain || password.isNullOrEmpty() || form.packageName == packageName) {
             callback.onSuccess()
             return
         }
-        val intent = Intent(this, AutofillSaveActivity::class.java)
-            .putExtra(AutofillSaveActivity.EXTRA_USERNAME, form.username)
-            .putExtra(AutofillSaveActivity.EXTRA_PASSWORD, password)
-            .putExtra(AutofillSaveActivity.EXTRA_WEB_DOMAIN, form.webDomain)
-            .putExtra(AutofillSaveActivity.EXTRA_PACKAGE, form.packageName)
-        callback.onSuccess(Suggestions.pending(this, intent, Suggestions.SAVE_REQUEST))
+        val certSha256 = TrustedBrowsers.apkCertSha256s(this, form.packageName).firstOrNull()
+        val token = PendingSaveRegistry.put(
+            PendingSave(
+                username = form.username,
+                password = password.toCharArray(),
+                webDomain = form.webDomain,
+                webScheme = form.webScheme,
+                packageName = form.packageName,
+                certSha256 = certSha256,
+            ),
+        )
+        callback.onSuccess(Suggestions.pending(this, AutofillSaveActivity.intent(this, token), oneShot = true))
     }
 
     override fun onDestroy() {
@@ -77,8 +95,4 @@ class DernAutofillService : AutofillService() {
 
     private fun keyboardRequest(request: FillRequest): InlineSuggestionsRequest? =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) request.inlineSuggestionsRequest else null
-
-    private companion object {
-        val GENERATED_LENGTH = 24u
-    }
 }

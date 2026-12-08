@@ -5,5 +5,5 @@
     <string name="autofill_unlock_subtitle">To fill your logins</string>
     <string name="autofill_choose">Choose from Dern…</string>
     <string name="autofill_generate">Strong password</string>
-    <string name="autofill_generate_subtitle">Made by Dern</string>
+    <string name="autofill_generate_subtitle">Save &amp; fill with Dern</string>
 </resources>
