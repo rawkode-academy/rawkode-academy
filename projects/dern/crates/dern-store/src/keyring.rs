@@ -627,49 +627,54 @@ impl<P: KeyProtector> Keyring<P> {
             }
             Err(e) => return Err(Error::port("keyring", e)),
         };
-        let file: FileWire =
-            serde_json::from_slice(&raw).map_err(|e| Error::malformed("keyring", e))?;
-        if !matches!(
-            file.version,
-            LEGACY_KEYRING_VERSION | KEYRING_FORMAT_VERSION
-        ) {
-            return Err(Error::malformed(
-                "keyring",
-                format!("unsupported keyring version {}", file.version),
-            ));
-        }
-        if file.scheme != self.protector.scheme() {
-            return Err(Error::Protocol(format!(
-                "keyring is sealed with {}",
-                file.scheme
-            )));
-        }
-        let plain = self
-            .protector
-            .open_version(file.version, file.sealed.as_slice())?;
-        let wire: ContentsWire =
-            serde_json::from_slice(&plain).map_err(|e| Error::malformed("keyring", e))?;
-        let mut db_key_arr = Zeroizing::new([0u8; 32]);
-        let db_slice = wire.db_key.0.as_slice();
-        if db_slice.len() != 32 {
-            return Err(Error::malformed(
-                "db key",
-                format!("expected 32 bytes, got {}", db_slice.len()),
-            ));
-        }
-        db_key_arr.copy_from_slice(db_slice);
-        let identity = wire
-            .identity
-            .as_ref()
-            .map(|b| LocalIdentity::from_secret_json(&b.0))
-            .transpose()?;
-        Ok(KeyringContents {
-            identity,
-            state: wire.state,
-            db_key: SymmetricKey::from_bytes(*db_key_arr),
-            session: wire.session,
-        })
+        open_keyring_bytes(&raw, &self.protector)
     }
+}
+
+/// Decodes, authenticates, and deserializes raw keyring file bytes under `protector`.
+pub fn open_keyring_bytes<P: KeyProtector + ?Sized>(
+    raw: &[u8],
+    protector: &P,
+) -> Result<KeyringContents> {
+    let file: FileWire = serde_json::from_slice(raw).map_err(|e| Error::malformed("keyring", e))?;
+    if !matches!(
+        file.version,
+        LEGACY_KEYRING_VERSION | KEYRING_FORMAT_VERSION
+    ) {
+        return Err(Error::malformed(
+            "keyring",
+            format!("unsupported keyring version {}", file.version),
+        ));
+    }
+    if file.scheme != protector.scheme() {
+        return Err(Error::Protocol(format!(
+            "keyring is sealed with {}",
+            file.scheme
+        )));
+    }
+    let plain = protector.open_version(file.version, file.sealed.as_slice())?;
+    let wire: ContentsWire =
+        serde_json::from_slice(&plain).map_err(|e| Error::malformed("keyring", e))?;
+    let mut db_key_arr = Zeroizing::new([0u8; 32]);
+    let db_slice = wire.db_key.0.as_slice();
+    if db_slice.len() != 32 {
+        return Err(Error::malformed(
+            "db key",
+            format!("expected 32 bytes, got {}", db_slice.len()),
+        ));
+    }
+    db_key_arr.copy_from_slice(db_slice);
+    let identity = wire
+        .identity
+        .as_ref()
+        .map(|b| LocalIdentity::from_secret_json(&b.0))
+        .transpose()?;
+    Ok(KeyringContents {
+        identity,
+        state: wire.state,
+        db_key: SymmetricKey::from_bytes(*db_key_arr),
+        session: wire.session,
+    })
 }
 
 fn save_unlocked<P: KeyProtector>(
