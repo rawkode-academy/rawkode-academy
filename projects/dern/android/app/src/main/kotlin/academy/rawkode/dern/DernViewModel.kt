@@ -13,6 +13,8 @@ import academy.rawkode.dern.core.DernException
 import academy.rawkode.dern.core.DeviceStatus
 import academy.rawkode.dern.core.DeviceSummary
 import academy.rawkode.dern.core.ItemDetail
+import academy.rawkode.dern.core.ItemInput
+import academy.rawkode.dern.core.ItemTypeInfo
 import academy.rawkode.dern.core.ItemSummary
 import academy.rawkode.dern.core.SetupListener
 import academy.rawkode.dern.core.VaultSummary
@@ -31,6 +33,8 @@ sealed interface Screen {
     data object Vaults : Screen
     data class Items(val vault: VaultSummary) : Screen
     data class Item(val vault: VaultSummary, val name: String) : Screen
+    /** Creates an item, or edits [name]. */
+    data class EditItem(val vault: VaultSummary, val name: String?) : Screen
     data object Account : Screen
 }
 
@@ -63,6 +67,8 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     var item by mutableStateOf<ItemDetail?>(null)
         private set
     var anchor by mutableStateOf<String?>(null)
+        private set
+    var itemTypes by mutableStateOf<List<ItemTypeInfo>>(emptyList())
         private set
     var devices by mutableStateOf<List<DeviceSummary>>(emptyList())
         private set
@@ -114,6 +120,7 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
             vaults = emptyList()
             items = emptyList()
             item = null
+            itemTypes = emptyList()
             anchor = null
             devices = emptyList()
             if (screen != Screen.Welcome && screen !is Screen.SetupForm && screen != Screen.SettingUp) {
@@ -136,6 +143,44 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
         item = client.item(vault.reference, name)
     }
 
+    /** Opens the editor for a new item in [vault]. */
+    fun newItem(vault: VaultSummary) = launchAction {
+        item = null
+        screen = Screen.EditItem(vault, null)
+        itemTypes = client.itemTypes(vault.reference)
+    }
+
+    /** Opens the editor for the item on screen. */
+    fun editItem(vault: VaultSummary, name: String) = launchAction {
+        screen = Screen.EditItem(vault, name)
+        item = null
+        item = client.item(vault.reference, name)
+        itemTypes = client.itemTypes(vault.reference)
+    }
+
+    /**
+     * Saves [input]. Renaming an item saves it under the new name, then
+     * deletes the old one.
+     */
+    fun saveItem(vault: VaultSummary, original: String?, input: ItemInput) = launchAction {
+        // A shared item saves through its link, and comes back under its
+        // name in the other vault: compare and navigate by the name here.
+        item = client.putItem(vault.reference, input)
+        if (original != null && original != input.name) client.deleteItem(vault.reference, original)
+        items = client.items(vault.reference)
+        screen = Screen.Item(vault, input.name)
+    }
+
+    fun deleteItem(vault: VaultSummary, name: String) = launchAction {
+        client.deleteItem(vault.reference, name)
+        item = null
+        screen = Screen.Items(vault)
+        items = client.items(vault.reference)
+    }
+
+    fun generatePassword(length: Int, symbols: Boolean): String =
+        client.generatePassword(length.toUInt(), symbols)
+
     fun openAccount() = launchAction {
         screen = Screen.Account
         account = client.account()
@@ -147,6 +192,8 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     fun back(): Boolean {
         when (val s = screen) {
             is Screen.Item -> screen = Screen.Items(s.vault)
+            is Screen.EditItem ->
+                screen = if (s.name != null) Screen.Item(s.vault, s.name) else Screen.Items(s.vault)
             is Screen.Items, Screen.Account -> screen = Screen.Vaults
             is Screen.SetupForm -> screen = Screen.Welcome
             Screen.SettingUp -> cancelSetup()
