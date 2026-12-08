@@ -21,6 +21,7 @@ use crate::item::{self, ItemPlaintext, ItemType, SealItem};
 use crate::keys::{AccountKeys, DeviceId, DeviceKeys, DeviceKind, DevicePublic, LocalIdentity};
 use crate::membership::{self, NewEntry, Role};
 use crate::nsid;
+use crate::pairing::Certifier;
 use crate::ports::{Clock, Network, SpacePolicy, TrustStore};
 use crate::records::{AuthorRef, DeviceRecord, ItemRecord, RawRecord, RootRecord, to_value};
 use crate::recovery::RecoveryKit;
@@ -349,6 +350,49 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Ok((root, cert))
     }
 
+    /// This account's root record, and this device's certificate followed by
+    /// the certificates above it. Fails if this device does not count: it
+    /// was revoked, or a device above it was.
+    pub async fn my_chain(&self) -> Result<(RootRecord, Vec<DeviceRecord>)> {
+        let records = self.net.account_records(&self.me.did).await?;
+        let pinned = self.trust.pinned_root(&self.me.did).await?;
+        let remembered = self.trust.revocations(&self.me.did).await?;
+        let account =
+            VerifiedAccount::verify(&self.me.did, &records, pinned.as_ref(), &remembered)?;
+        let id = self.me.device.id();
+        let me = account.device(&id)?;
+        let cert = records
+            .devices
+            .iter()
+            .find(|r| r.device_id == id && r.issuer == me.issuer)
+            .cloned()
+            .ok_or_else(|| Error::NotFound("own device certificate".into()))?;
+        let mut chain = vec![cert];
+        chain.extend(account.chain(&records, &id));
+        let root = records
+            .root
+            .ok_or_else(|| Error::NotFound("own root record".into()))?;
+        Ok((root, chain))
+    }
+
+    /// What this device certifies a new device with when it vouches for it,
+    /// without the recovery kit. Only full devices that count may vouch.
+    pub async fn vouching_certifier(&self) -> Result<(RootRecord, Certifier)> {
+        if self.me.kind != DeviceKind::Full {
+            return Err(Error::NotAuthorized(
+                "only full devices can add devices".into(),
+            ));
+        }
+        let (root, chain) = self.my_chain().await?;
+        Ok((
+            root,
+            Certifier::Device {
+                keys: self.me.device.clone(),
+                chain,
+            },
+        ))
+    }
+
     /// The trust anchor machines should be configured with for this account.
     pub async fn trust_anchor(&self) -> Result<TrustAnchor> {
         let (root, _) = self.my_records().await?;
@@ -413,6 +457,19 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             return Err(Error::Protocol("a device cannot revoke itself".into()));
         }
         self.check_account_keys(account).await?;
+        // Revoking a device also revokes every device it vouched for, which
+        // may include this one.
+        let records = self.net.account_records(&self.me.did).await?;
+        let pinned = self.trust.pinned_root(&self.me.did).await?;
+        let mut remembered = self.trust.revocations(&self.me.did).await?;
+        remembered.insert(device.clone());
+        let after = VerifiedAccount::verify(&self.me.did, &records, pinned.as_ref(), &remembered)?;
+        if !after.devices.contains_key(&self.me.device.id()) {
+            return Err(Error::Protocol(format!(
+                "revoking {device} would also revoke this device, which it added; \
+                 revoke it from another device"
+            )));
+        }
         let rec = cert::revoke_device(&self.me.did, account.root(), device, self.clock.now());
         self.net.publish_revocation(&rec).await?;
         self.trust
@@ -1273,14 +1330,18 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     ) -> Result<Bundle> {
         let env = self.env(vault).await?;
         let view = self.open_vault(vault).await?;
-        let (root, cert) = self.my_records().await?;
+        let (root, chain) = self.my_chain().await?;
+        let (cert, above) = chain
+            .split_first()
+            .ok_or_else(|| Error::NotFound("own device certificate".into()))?;
         bundle::seal(&SealBundle {
             vault: vault.as_str(),
             epoch: view.epoch(),
             env: &env,
             issuer: &self.me,
             issuer_root: &root,
-            issuer_device: &cert,
+            issuer_device: cert,
+            issuer_chain: above,
             recipient: machine,
             now: self.clock.now(),
             ttl,

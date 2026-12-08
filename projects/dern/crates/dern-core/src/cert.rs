@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::crypto::{KemPublicKey, Signer, VerifyingKey};
 use crate::encoding::Bytes;
-use crate::keys::{AccountKeys, DeviceId, DeviceKind, DevicePublic};
+use crate::keys::{AccountKeys, DeviceId, DeviceKeys, DeviceKind, DevicePublic};
 use crate::records::{DeviceRecord, RevocationRecord, RootRecord, types};
 use crate::{Error, Result};
 
@@ -41,9 +41,38 @@ pub fn certify_device(
         sign_key: device.sign.to_bytes(),
         kem_key: device.kem.to_bytes(),
         created_at: now,
+        issuer: None,
         sig: Bytes::default(),
     };
     rec.sig = root.sign(rec.transcript(did).as_bytes());
+    rec
+}
+
+/// Certifies a device with an enrolled full device's own key, so adding a
+/// device does not need the recovery kit. The certificate counts only while
+/// the issuer itself is certified and unrevoked, so revoking a device also
+/// revokes every device it vouched for.
+#[must_use]
+pub fn vouch_for_device(
+    did: &str,
+    issuer: &DeviceKeys,
+    device: &DevicePublic,
+    name: &str,
+    kind: DeviceKind,
+    now: u64,
+) -> DeviceRecord {
+    let mut rec = DeviceRecord {
+        ty: types::DEVICE.into(),
+        device_id: device.id.clone(),
+        name: name.into(),
+        kind,
+        sign_key: device.sign.to_bytes(),
+        kem_key: device.kem.to_bytes(),
+        created_at: now,
+        issuer: Some(issuer.id()),
+        sig: Bytes::default(),
+    };
+    rec.sig = issuer.signer().sign(rec.transcript(did).as_bytes());
     rec
 }
 
@@ -85,6 +114,9 @@ pub struct VerifiedDevice {
     pub name: String,
     /// Kind from the certificate.
     pub kind: DeviceKind,
+    /// The device that vouched for it, or `None` if the root key certified
+    /// it.
+    pub issuer: Option<DeviceId>,
 }
 
 /// An account whose key material verified against its root key.
@@ -98,7 +130,8 @@ pub struct VerifiedAccount {
     pub account_key: KemPublicKey,
     /// Devices that are certified and not revoked.
     pub devices: BTreeMap<DeviceId, VerifiedDevice>,
-    /// Devices with a valid revocation, published or remembered.
+    /// Devices with a valid revocation, published or remembered, and every
+    /// device that some revoked device vouched for, directly or not.
     pub revoked: BTreeSet<DeviceId>,
     /// Certificates of revoked devices, to recognise records they wrote
     /// before revocation.
@@ -111,6 +144,12 @@ impl VerifiedAccount {
     /// before, if any; a different key is refused. `remembered` are
     /// revocations seen before, which stay in force even if the PDS hides
     /// them.
+    ///
+    /// A device counts if the root key certified it, or if a full device
+    /// that counts vouched for it. Only the root key revokes, and revoking a
+    /// device revokes everything below it: a certificate whose issuer is
+    /// revoked never counts, whenever it was signed, so a stolen device
+    /// cannot keep adding devices once it is revoked.
     pub fn verify(
         did: &str,
         records: &AccountRecords,
@@ -144,18 +183,16 @@ impl VerifiedAccount {
                 .map(|r| r.device_id.clone()),
         );
 
-        let mut devices = BTreeMap::new();
-        let mut revoked_devices = BTreeMap::new();
-        for rec in &records.devices {
-            let Ok(device) = verify_device(did, &root, rec) else {
-                continue;
-            };
-            if revoked.contains(&device.public.id) {
-                revoked_devices.insert(device.public.id.clone(), device);
-            } else {
-                devices.insert(device.public.id.clone(), device);
-            }
-        }
+        // Every device reachable from the root, ignoring revocations, so
+        // records that revoked devices wrote before can still be recognised.
+        let certified = reachable(did, &root, &records.devices, |_| true);
+        // Devices with a chain of unrevoked devices up to the root.
+        let devices = reachable(did, &root, &records.devices, |id| !revoked.contains(id));
+        let revoked_devices: BTreeMap<DeviceId, VerifiedDevice> = certified
+            .into_iter()
+            .filter(|(id, _)| !devices.contains_key(id))
+            .collect();
+        revoked.extend(revoked_devices.keys().cloned());
         Ok(Self {
             did: did.into(),
             root,
@@ -164,6 +201,29 @@ impl VerifiedAccount {
             revoked,
             revoked_devices,
         })
+    }
+
+    /// The certificates above `device`, which a new device or a machine
+    /// needs to verify it: its issuer's, then that device's issuer's, up to
+    /// one the root certified. Empty if the root certified `device`.
+    #[must_use]
+    pub fn chain(&self, records: &AccountRecords, device: &DeviceId) -> Vec<DeviceRecord> {
+        let mut out = Vec::new();
+        let mut at = self.devices.get(device);
+        while let Some(issuer) = at.and_then(|d| d.issuer.as_ref()) {
+            let Some(cert) = records.devices.iter().find(|r| {
+                r.device_id == *issuer
+                    && verify_issued(&self.did, &self.root, &self.devices, r).is_ok()
+            }) else {
+                break;
+            };
+            out.push(cert.clone());
+            at = self.devices.get(issuer);
+            if out.len() > records.devices.len() {
+                break;
+            }
+        }
+        out
     }
 
     /// Returns a certified device, revoked or not. Only for recognising
@@ -187,13 +247,108 @@ impl VerifiedAccount {
     }
 }
 
-/// Verifies one device certificate against a root key.
+/// Devices whose certificates chain to `root` through devices that pass
+/// `allowed`. Each round admits certificates whose issuer was admitted in an
+/// earlier one, so chains are acyclic and the loop ends. A certificate is
+/// checked at most once: only when its issuer is known, and dropped for good
+/// if that check fails, so a host cannot make this quadratic in signatures.
+fn reachable(
+    did: &str,
+    root: &VerifyingKey,
+    certs: &[DeviceRecord],
+    allowed: impl Fn(&DeviceId) -> bool,
+) -> BTreeMap<DeviceId, VerifiedDevice> {
+    let mut found: BTreeMap<DeviceId, VerifiedDevice> = BTreeMap::new();
+    let mut pending: Vec<&DeviceRecord> = certs.iter().filter(|r| allowed(&r.device_id)).collect();
+    loop {
+        let before = pending.len();
+        pending.retain(|rec| {
+            if found.contains_key(&rec.device_id) {
+                return false;
+            }
+            if rec.issuer.as_ref().is_some_and(|i| !found.contains_key(i)) {
+                return true;
+            }
+            if let Ok(device) = verify_issued(did, root, &found, rec) {
+                found.insert(device.public.id.clone(), device);
+            }
+            false
+        });
+        if pending.len() == before {
+            return found;
+        }
+    }
+}
+
+/// Verifies a certificate against the root key, or against an issuer in
+/// `issuers`, which must be a full device and not the device itself.
+fn verify_issued(
+    did: &str,
+    root: &VerifyingKey,
+    issuers: &BTreeMap<DeviceId, VerifiedDevice>,
+    rec: &DeviceRecord,
+) -> Result<VerifiedDevice> {
+    match &rec.issuer {
+        None => verify_device(did, root, rec),
+        Some(id) => {
+            let issuer = issuers
+                .get(id)
+                .filter(|i| i.kind == DeviceKind::Full && *id != rec.device_id)
+                .ok_or_else(|| Error::NotFound(format!("issuer {id} of device certificate")))?;
+            issuer.public.sign.verify(
+                "device certificate",
+                rec.transcript(did).as_bytes(),
+                &rec.sig,
+            )?;
+            device_of(rec)
+        }
+    }
+}
+
+/// Verifies `leaf` and the certificates above it (`chain`) against a root
+/// record, without revocations: for a new device in pairing and for
+/// machines, which cannot see revocations.
+pub fn verify_chain(
+    did: &str,
+    root: &RootRecord,
+    chain: &[DeviceRecord],
+    leaf: &DeviceRecord,
+) -> Result<VerifiedDevice> {
+    let mut devices = chain.to_vec();
+    devices.push(leaf.clone());
+    let records = AccountRecords {
+        root: Some(root.clone()),
+        devices,
+        revocations: vec![],
+    };
+    let account = VerifiedAccount::verify(did, &records, None, &BTreeSet::new())?;
+    let device = account.device(&leaf.device_id)?.clone();
+    let expected = device_of(leaf)?;
+    if device.public != expected.public || device.name != leaf.name || device.kind != leaf.kind {
+        return Err(Error::Protocol(
+            "another certificate for this device was given".into(),
+        ));
+    }
+    Ok(device)
+}
+
+/// Verifies one root-signed device certificate.
 pub fn verify_device(did: &str, root: &VerifyingKey, rec: &DeviceRecord) -> Result<VerifiedDevice> {
+    if rec.issuer.is_some() {
+        return Err(Error::Protocol(
+            "device certificate is vouched for, not root-signed".into(),
+        ));
+    }
     root.verify(
         "device certificate",
         rec.transcript(did).as_bytes(),
         &rec.sig,
     )?;
+    device_of(rec)
+}
+
+/// The keys and details a certificate names, checked against its id.
+fn device_of(rec: &DeviceRecord) -> Result<VerifiedDevice> {
     let public = DevicePublic {
         id: rec.device_id.clone(),
         sign: VerifyingKey::from_bytes(&rec.sign_key)?,
@@ -209,6 +364,7 @@ pub fn verify_device(did: &str, root: &VerifyingKey, rec: &DeviceRecord) -> Resu
         public,
         name: rec.name.clone(),
         kind: rec.kind,
+        issuer: rec.issuer.clone(),
     })
 }
 

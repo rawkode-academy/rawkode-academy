@@ -5,7 +5,7 @@
   "defs": {
     "main": {
       "type": "record",
-      "description": "A device certificate signed by the account's root key. Public. Record key is the device id.",
+      "description": "A device certificate, signed by the account's root key or by an enrolled full device that vouches for it. Public. Record key is the device id.",
       "key": "any",
       "record": {
         "type": "object",
@@ -44,9 +44,13 @@
           "createdAt": {
             "type": "integer"
           },
+          "issuer": {
+            "type": "string",
+            "description": "Device id of the full device that vouched for this one. Absent when the root key signed it. The certificate counts only while the issuer counts."
+          },
           "sig": {
             "type": "string",
-            "description": "Root key signature. Unpadded base64url."
+            "description": "Signature by the root key, or by the issuer's ML-DSA-65 key when issuer is set. Unpadded base64url."
           }
         }
       }

@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use dern_core::cert;
 use dern_core::keys::{AccountKeys, DeviceKeys, DeviceKind, DevicePublic, LocalIdentity};
 use dern_core::pairing::{
-    Joiner, JoinerContext, PairingSecret, PendingDevice, Sponsor, SponsorContext,
+    Certifier, Joiner, JoinerContext, PairingSecret, PendingDevice, Sponsor, SponsorContext,
 };
 use dern_core::records::{DeviceRecord, RootRecord};
 use dern_p2p::{
@@ -60,7 +60,7 @@ fn machines(secret: PairingSecret) -> (Sponsor, Joiner, AccountKeys) {
     let sponsor = Sponsor::new(SponsorContext {
         secret: secret.clone(),
         did: "did:plc:alice".into(),
-        account: account.clone(),
+        certifier: Certifier::Root(account.clone()),
         root: cert::sign_root("did:plc:alice", &account, 1),
         now: 2,
     });

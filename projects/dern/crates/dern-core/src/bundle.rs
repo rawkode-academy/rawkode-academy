@@ -165,6 +165,10 @@ pub struct Bundle {
     pub issuer_root: RootRecord,
     /// Issuing device's certificate.
     pub issuer_device: DeviceRecord,
+    /// The certificates above the issuing device's, when a device vouched
+    /// for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issuer_chain: Vec<DeviceRecord>,
     /// X-Wing ciphertext.
     pub enc: Bytes,
     /// Sealed environment.
@@ -210,6 +214,8 @@ pub struct SealBundle<'a> {
     pub issuer_root: &'a RootRecord,
     /// Issuing device's certificate.
     pub issuer_device: &'a DeviceRecord,
+    /// The certificates above it.
+    pub issuer_chain: &'a [DeviceRecord],
     /// Recipient machine.
     pub recipient: &'a MachinePublic,
     /// Unix seconds.
@@ -244,6 +250,7 @@ pub fn seal(args: &SealBundle<'_>) -> Result<Bundle> {
         issuer_did: args.issuer.did.clone(),
         issuer_root: args.issuer_root.clone(),
         issuer_device: args.issuer_device.clone(),
+        issuer_chain: args.issuer_chain.to_vec(),
         enc: Bytes::default(),
         ct: Bytes::default(),
         sig: Bytes::default(),
@@ -289,13 +296,14 @@ pub fn open(
             did: anchor.did.clone(),
         });
     }
-    let root = VerifyingKey::from_bytes(&bundle.issuer_root.root_key)?;
-    root.verify(
-        "root record",
-        bundle.issuer_root.transcript(&anchor.did).as_bytes(),
-        &bundle.issuer_root.sig,
+    // Checks the root record, then the chain from it down to the issuer.
+    // Machines cannot see revocations, which is why bundles are short-lived.
+    let device = cert::verify_chain(
+        &anchor.did,
+        &bundle.issuer_root,
+        &bundle.issuer_chain,
+        &bundle.issuer_device,
     )?;
-    let device = cert::verify_device(&anchor.did, &root, &bundle.issuer_device)?;
     if device.kind != DeviceKind::Full {
         return Err(Error::NotAuthorized("bundle issued by a machine".into()));
     }
@@ -383,6 +391,7 @@ mod tests {
             issuer: &issuer,
             issuer_root: &root,
             issuer_device: &cert,
+            issuer_chain: &[],
             recipient: &recipient,
             now: 100,
             ttl: 60,
@@ -439,6 +448,7 @@ mod tests {
                 issuer: &machine_issuer,
                 issuer_root: &root,
                 issuer_device: &cert,
+                issuer_chain: &[],
                 recipient: &recipient,
                 now: 100,
                 ttl: 60,

@@ -76,15 +76,25 @@ pub struct DeviceRecord {
     pub kem_key: Bytes,
     /// Unix seconds.
     pub created_at: u64,
-    /// Root key's signature.
+    /// The full device that vouched for this one, which signed it with its
+    /// own key. Absent when the root key signed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<DeviceId>,
+    /// Signature by the root key, or by the issuer's device key.
     pub sig: Bytes,
 }
 
 impl DeviceRecord {
-    /// Transcript the root key signs.
+    /// Transcript the root key, or the issuing device, signs. The two are
+    /// domain-separated, and a root-signed transcript is unchanged from
+    /// before devices could vouch.
     #[must_use]
     pub fn transcript(&self, did: &str) -> Transcript {
-        let mut t = Transcript::new("dern/v1/device");
+        let mut t = Transcript::new(if self.issuer.is_some() {
+            "dern/v1/device-vouched"
+        } else {
+            "dern/v1/device"
+        });
         t.append_str("did", did)
             .append_str("deviceId", &self.device_id.0)
             .append_str("name", &self.name)
@@ -92,6 +102,9 @@ impl DeviceRecord {
             .append("signKey", self.sign_key.as_slice())
             .append("kemKey", self.kem_key.as_slice())
             .append_u64("createdAt", self.created_at);
+        if let Some(issuer) = &self.issuer {
+            t.append_str("issuer", &issuer.0);
+        }
         t
     }
 }

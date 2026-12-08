@@ -1,6 +1,11 @@
-//! Device pairing as two state machines: the [`Sponsor`] (an enrolled device
-//! whose user has entered the recovery kit) and the [`Joiner`] (the new
-//! device).
+//! Device pairing as two state machines: the [`Sponsor`] (an enrolled full
+//! device) and the [`Joiner`] (the new device).
+//!
+//! The sponsor certifies the joiner with its own device key, vouching for
+//! it ([`Certifier::Device`]), or with the root key when the user entered
+//! the recovery kit ([`Certifier::Root`]). A vouched certificate counts only
+//! while every device above it is unrevoked, so the welcome carries the
+//! sponsor's own chain for the joiner to check.
 //!
 //! The joiner shows a ticket containing its transport address and a random
 //! 256-bit pairing secret. The secret never crosses the network: it keys an
@@ -16,8 +21,8 @@
 //! Joiner                                     Sponsor
 //!   │ Hello{device keys, name, kind} ─────────▶ │ verify MAC
 //!   │ ◀──────────────────────── Challenge{nonce} │ show code, ask user
-//!   │ show code                                  │ approve: certify with root
-//!   │ ◀──────────────────── Welcome{cert, root}  │
+//!   │ show code                                  │ approve: certify
+//!   │ ◀───────────── Welcome{cert, chain, root}  │
 //!   │ verify, store identity                     │
 //!   │ Ack ──────────────────────────────────────▶ │ wrap vault keys to device
 //! ```
@@ -75,6 +80,9 @@ pub enum PairingMessage {
         root: RootRecord,
         /// The new device's certificate.
         cert: DeviceRecord,
+        /// The certificates above it, when a device vouched for it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        chain: Vec<DeviceRecord>,
         /// HMAC under the pairing secret.
         mac: Bytes,
     },
@@ -175,6 +183,7 @@ fn welcome_transcript(
     did: &str,
     root: &RootRecord,
     cert: &DeviceRecord,
+    chain: &[DeviceRecord],
 ) -> Transcript {
     let mut t = Transcript::new("dern/v1/pair-welcome");
     t.append("challenge", &challenge.digest())
@@ -183,6 +192,10 @@ fn welcome_transcript(
         .append("rootSig", root.sig.as_slice())
         .append("cert", &cert.transcript(did).digest())
         .append("certSig", cert.sig.as_slice());
+    for link in chain {
+        t.append("chain", &link.transcript(did).digest())
+            .append("chainSig", link.sig.as_slice());
+    }
     t
 }
 
@@ -194,6 +207,21 @@ fn ack_transcript(welcome: &Transcript) -> Transcript {
 
 // ─── Sponsor ────────────────────────────────────────────────────────────────
 
+/// What signs the new device's certificate.
+#[derive(Debug, Clone)]
+pub enum Certifier {
+    /// The account keys, derived from the recovery kit.
+    Root(AccountKeys),
+    /// The sponsor's own device keys: it vouches for the new device.
+    Device {
+        /// The sponsor's keys.
+        keys: DeviceKeys,
+        /// The certificates above the sponsor's own, then the sponsor's own
+        /// certificate, for the joiner to verify the chain.
+        chain: Vec<DeviceRecord>,
+    },
+}
+
 /// What the sponsor needs to certify a new device.
 #[derive(Debug, Clone)]
 pub struct SponsorContext {
@@ -201,8 +229,8 @@ pub struct SponsorContext {
     pub secret: PairingSecret,
     /// The sponsor's account.
     pub did: String,
-    /// The account keys, derived from the recovery kit, to certify with.
-    pub account: AccountKeys,
+    /// What certifies the new device.
+    pub certifier: Certifier,
     /// The published root record.
     pub root: RootRecord,
     /// Current time, for the certificate.
@@ -316,19 +344,36 @@ impl Sponsor {
         pending: PendingDevice,
         challenge: &Transcript,
     ) -> (Self, Vec<SponsorEffect>) {
-        let cert = cert::certify_device(
-            &ctx.did,
-            ctx.account.root(),
-            &pending.public,
-            &pending.name,
-            pending.kind,
-            ctx.now,
-        );
-        let welcome = welcome_transcript(challenge, &ctx.did, &ctx.root, &cert);
+        let (cert, chain) = match &ctx.certifier {
+            Certifier::Root(account) => (
+                cert::certify_device(
+                    &ctx.did,
+                    account.root(),
+                    &pending.public,
+                    &pending.name,
+                    pending.kind,
+                    ctx.now,
+                ),
+                vec![],
+            ),
+            Certifier::Device { keys, chain } => (
+                cert::vouch_for_device(
+                    &ctx.did,
+                    keys,
+                    &pending.public,
+                    &pending.name,
+                    pending.kind,
+                    ctx.now,
+                ),
+                chain.clone(),
+            ),
+        };
+        let welcome = welcome_transcript(challenge, &ctx.did, &ctx.root, &cert, &chain);
         let msg = PairingMessage::Welcome {
             did: ctx.did.clone(),
             root: ctx.root.clone(),
             cert: cert.clone(),
+            chain,
             mac: ctx.secret.mac(&welcome),
         };
         (
@@ -461,17 +506,17 @@ impl Joiner {
             did,
             root,
             cert,
+            chain,
             mac,
         } = msg
         else {
             return Err(Error::Protocol("expected welcome".into()));
         };
-        let welcome = welcome_transcript(challenge, &did, &root, &cert);
+        let welcome = welcome_transcript(challenge, &did, &root, &cert, &chain);
         ctx.secret.check(&welcome, &mac)?;
 
-        let root_key = VerifyingKey::from_bytes(&root.root_key)?;
-        root_key.verify("root record", root.transcript(&did).as_bytes(), &root.sig)?;
-        let VerifiedDevice { public, .. } = cert::verify_device(&did, &root_key, &cert)?;
+        // Checks the root record, then the chain from it down to the cert.
+        let VerifiedDevice { public, .. } = cert::verify_chain(&did, &root, &chain, &cert)?;
         if public != ctx.keys.public() || cert.kind != ctx.kind || cert.name != ctx.name {
             return Err(Error::Protocol("certificate is not for this device".into()));
         }
@@ -567,12 +612,20 @@ mod tests {
 
     fn setup(kind: DeviceKind) -> (Sponsor, Joiner) {
         let account = AccountKeys::generate();
+        setup_with(
+            kind,
+            Certifier::Root(account.clone()),
+            cert::sign_root("did:alice", &account, 1),
+        )
+    }
+
+    fn setup_with(kind: DeviceKind, certifier: Certifier, root: RootRecord) -> (Sponsor, Joiner) {
         let secret = PairingSecret::generate();
         let sponsor = Sponsor::new(SponsorContext {
             secret: secret.clone(),
             did: "did:alice".into(),
-            account: account.clone(),
-            root: cert::sign_root("did:alice", &account, 1),
+            certifier,
+            root,
             now: 2,
         });
         let joiner = Joiner::new(JoinerContext {
@@ -630,6 +683,62 @@ mod tests {
             .unwrap();
         assert!(sponsor.is_terminal());
         assert!(matches!(sfx[0], SponsorEffect::WrapVaultKeys(_)));
+    }
+
+    /// Runs pairing to the joiner's handling of the welcome.
+    fn run_to_welcome(sponsor: Sponsor, joiner: Joiner) -> Result<(Joiner, Vec<JoinerEffect>)> {
+        let (joiner, fx) = joiner.handle(JoinerEvent::Begin)?;
+        let (sponsor, sfx) = sponsor.handle(SponsorEvent::Received(sent_j(&fx)))?;
+        let (joiner, _) = joiner.handle(JoinerEvent::Received(sent_s(&sfx)))?;
+        let (_, sfx) = sponsor.handle(SponsorEvent::Approved)?;
+        joiner.handle(JoinerEvent::Received(sent_s(&sfx)))
+    }
+
+    #[test]
+    fn a_device_vouches_and_the_joiner_checks_its_chain() {
+        let account = AccountKeys::generate();
+        let root = cert::sign_root("did:alice", &account, 1);
+        let laptop = DeviceKeys::generate();
+        let laptop_cert = cert::certify_device(
+            "did:alice",
+            account.root(),
+            &laptop.public(),
+            "laptop",
+            DeviceKind::Full,
+            1,
+        );
+        let vouching = Certifier::Device {
+            keys: laptop.clone(),
+            chain: vec![laptop_cert],
+        };
+        let (sponsor, joiner) = setup_with(DeviceKind::Full, vouching, root.clone());
+        let (joiner, fx) = run_to_welcome(sponsor, joiner).unwrap();
+        assert!(matches!(joiner, Joiner::Enrolled(_)));
+        assert!(matches!(fx[0], JoinerEffect::StoreIdentity(..)));
+
+        // A sponsor that leaves out its own certificate, or vouches with a
+        // device the root never certified, is refused.
+        let broken = Certifier::Device {
+            keys: laptop,
+            chain: vec![],
+        };
+        let (sponsor, joiner) = setup_with(DeviceKind::Full, broken, root.clone());
+        assert!(run_to_welcome(sponsor, joiner).is_err());
+        let stranger = DeviceKeys::generate();
+        let stranger_cert = cert::vouch_for_device(
+            "did:alice",
+            &stranger,
+            &stranger.public(),
+            "self",
+            DeviceKind::Full,
+            1,
+        );
+        let forged = Certifier::Device {
+            keys: stranger,
+            chain: vec![stranger_cert],
+        };
+        let (sponsor, joiner) = setup_with(DeviceKind::Full, forged, root);
+        assert!(run_to_welcome(sponsor, joiner).is_err());
     }
 
     #[test]
