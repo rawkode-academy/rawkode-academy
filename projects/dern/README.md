@@ -8,7 +8,7 @@ and sync.
 It covers both halves of the brief:
 
 - **Individual (1Password-style):** a personal vault on your own PDS, typed
-  items (logins, cards, passports, your own types), device pairing over iroh,
+  items (logins, cards, passports, your own types), device pairing by QR code through your PDS,
   and a recovery kit.
 - **Team (Infisical-style):** shared vaults with roles and time-limited
   grants, sharing a single item, key rotation when someone is removed or
@@ -37,10 +37,10 @@ Dern uses no classical signatures, and only hybrid key exchange.
 | Pairing authentication | HMAC-SHA256 keyed by a 256-bit secret carried in the ticket |
 
 atproto's own authentication is classical: session JWTs, P-256 space
-credentials and repo commit signatures. So are iroh's Ed25519 endpoint
-identities and TLS. Dern does not rely on any of them for confidentiality or
-integrity. Everything that reaches a PDS or an iroh stream is already sealed
-and signed with the keys above. A quantum attacker who breaks the transport
+credentials and repo commit signatures, and so is TLS. Dern does not rely on
+any of them for confidentiality or integrity. Everything that reaches a PDS,
+pairing messages included, is already sealed, signed or MACed with the keys
+above. A quantum attacker who breaks the transport
 learns metadata, not secrets.
 
 ## Architecture
@@ -54,10 +54,10 @@ machines, and ports (traits). The other crates are adapters.
                 └──────┬──────────────────────┬───────────────────────┬─────────────┘
                        │                      │                       │
           ┌────────────▼─────────┐  ┌─────────▼──────────┐  ┌─────────▼──────────┐
-          │     dern-atproto     │  │     dern-store     │  │      dern-p2p      │
+          │     dern-atproto     │  │     dern-store     │  │    dern-pairing    │
           │ Directory, Publisher,│  │ TrustStore (Turso),│  │ PairingChannel     │
-          │ VaultTransport (PDS, │  │ Keyring +          │  │ (iroh / memory),   │
-          │ spaces, credentials) │  │ KeyProtector       │  │ pairing drivers    │
+          │ VaultTransport (PDS, │  │ Keyring +          │  │ (PDS mailbox /     │
+          │ spaces, credentials) │  │ KeyProtector       │  │ memory), drivers   │
           └────────────┬─────────┘  └─────────┬──────────┘  └─────────┬──────────┘
                        └──────────────────────┼───────────────────────┘
                                    ┌──────────▼───────────┐
@@ -81,7 +81,8 @@ machines, and ports (traits). The other crates are adapters.
 | `Evaluator` | Validates items against a vault's types and evaluates derived fields and `env` | `CueEvaluator`, `PassThrough` |
 | `Clock` | Time | `SystemClock` |
 | `KeyProtector` | Seals the keyring at rest | `PassphraseProtector` |
-| `PairingChannel` | Moves pairing messages | `IrohChannel`, `MemoryChannel` |
+| `PairingMailbox` | A private space on your PDS where two of your devices leave pairing messages | `AtprotoNetwork`, `MemoryClient` |
+| `PairingChannel` | Moves pairing messages | `MailboxChannel`, `MemoryChannel` |
 | `SponsorHooks`, `JoinerHooks` | What pairing effects do (prompt, publish, persist) | CLI, tests |
 | `DidResolver` | DID → PDS | `PlcResolver` |
 | `StateMachine` | The shape of every protocol | below |
@@ -127,6 +128,29 @@ signed, so a stolen device cannot keep adding devices once it is revoked.
 device that added the one you are using (revoke it from another device).
 `dern device add --kit` certifies with the root key instead, giving a device
 that survives the revocation of any other.
+
+### Pairing
+
+One device shows a QR code (and the same `dernpair:` ticket as text), and
+the other scans or pastes it. Either side can show it: `dern device join`
+and `dern device add` each show one when given no ticket, and the app scans
+or shows one. The ticket holds only a random 256-bit secret. Both devices
+are signed in to the same account, so they meet in a private space
+(`academy.rawkode.dern.pairing`) on its PDS, named by a value derived from
+the secret, and exchange four messages there:
+
+1. the new device's public keys;
+2. a fresh nonce from the enrolled device;
+3. after its user compares the 8-digit code shown on both screens, the new
+   device's certificate and the chain above it;
+4. the new device's acknowledgement.
+
+Every message carries an HMAC keyed by the secret, so the PDS can drop or
+delay messages but cannot forge or swap them, and the code comparison
+catches anyone who copied the ticket. No secret travels: the PDS learns the
+new device's public keys, which its certificate publishes anyway. The
+enrolled device deletes the space when pairing ends. Older Dern sign-ins
+lack the pairing scope, so run `dern login` again if pairing is refused.
 
 `dern init` is only for an account that has never used Dern. It first fetches
 the account's records and refuses if a root, device or revocation is already
@@ -304,9 +328,11 @@ dern vault sweep                              # removes expired grants, rotating
 dern vault unshare api-prod alice.example.com # rotates the key
 dern item share Personal netflix bob.example.com --ttl 7d                # one item
 
-# New device: shows a ticket. Existing full device: compare codes.
-dern device join --name phone
-dern device add -                             # reads the ticket from stdin; --kit to use the kit
+# Pairing: one side shows a QR code and ticket, the other uses it; compare codes.
+dern device join --name laptop                # new device shows a code...
+dern device add -                             # ...an enrolled device pastes it (--kit to use the kit)
+dern device add                               # or the enrolled device shows one...
+dern device join --name laptop --ticket -     # ...and the new device pastes it
 dern device list
 dern device revoke <id>                       # needs the kit
 dern login                                    # approve Dern again when the session ends
@@ -351,9 +377,10 @@ already set up with the CLI. It is a Kotlin and Compose UI over
 
 - signs in with OAuth in the phone's browser, through the same loopback
   redirect as the CLI;
-- enrols by pairing (it shows a `dernpair:` ticket for `dern device add` on
-  an enrolled device, then a pairing code to compare) or with the recovery
-  kit;
+- enrols by pairing, scanning the QR code `dern device add` shows or
+  showing one for an enrolled device to scan, then comparing the pairing
+  code; or with the recovery kit;
+- adds other devices from the Account screen, vouching for them itself;
 - seals its keyring with its own passphrase, kept out of backups and device
   transfers, and locks after five minutes in the background;
 - lists vaults and items, and shows or copies fields. Screenshots are
@@ -363,8 +390,8 @@ Items are evaluated against their vault's CUE config, as in the CLI, so
 they show the fields their type derives. Go cannot build the static archive
 that cuengine normally links for Android, so `scripts/android.sh` builds
 cuengine's Go bridge as a shared library, `libcue_bridge_android.so`, which
-`dern-mobile` links and the APK ships. The app is still read-only: it cannot
-create, edit, share or delete anything yet.
+`dern-mobile` links and the APK ships. Apart from adding devices, the app is still
+read-only: it cannot create, edit, share or delete anything yet.
 
 `scripts/android.sh` builds a debug APK (arm64 only). It needs the Android
 SDK and NDK, Go 1.25, `jq`, `cargo-ndk`, JDK 17 and Gradle 8.14. The `dern-android`
@@ -375,7 +402,7 @@ throwaway key, so uninstall the app before installing a newer build.
 ## Testing
 
 ```sh
-cargo test --workspace     # unit, scenario and property tests on in-memory ports and iroh loopback
+cargo test --workspace     # unit, scenario and property tests on in-memory ports
 scripts/quint.sh           # Quint models of membership, pairing and rollback (see specs/)
 scripts/fuzz.sh 120 view   # also: parsers, pairing, bundle, items; all by default
 ```
@@ -425,7 +452,7 @@ devnet between the tests and the walkthrough.
 4. Sharing with an account on the other PDS after a fingerprint check, and
    joining only with the owner's fingerprint.
 5. Sharing one item for 15 seconds, then sweeping it away.
-6. Pairing a second device over iroh: the laptop vouches for it, no kit.
+6. Pairing a second device through the PDS: the laptop vouches for it, no kit.
 7. A machine bundle, and a refused replay of an older one.
 8. Revoking the phone, and removing the other account.
 9. Recovery on a fresh device from the kit.
