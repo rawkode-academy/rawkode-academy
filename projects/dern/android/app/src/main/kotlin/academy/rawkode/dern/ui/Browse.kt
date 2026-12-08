@@ -193,7 +193,7 @@ internal fun Vaults(vm: DernViewModel) {
     var query by rememberSaveable { mutableStateOf("") }
     val q = query.trim().lowercase()
     if (q.isNotEmpty()) LaunchedEffect(Unit) { vm.loadLogins() }
-    PullToRefreshBox(isRefreshing = vm.busy, onRefresh = vm::refreshVaults, modifier = Modifier.fillMaxSize()) {
+    PullToRefreshBox(isRefreshing = vm.busy || vm.syncing, onRefresh = vm::refreshVaults, modifier = Modifier.fillMaxSize()) {
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
             item { SearchField(query, { query = it }, "Search all logins") }
             if (q.isNotEmpty()) {

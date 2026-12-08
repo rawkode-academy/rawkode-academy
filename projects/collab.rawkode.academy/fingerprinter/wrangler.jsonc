@@ -1,0 +1,42 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "rawkode-academy-collab-fingerprinter",
+  "main": "worker.ts",
+  "compatibility_date": "2026-10-31",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "observability": {
+    "logs": { "enabled": true, "invocation_logs": true, "destinations": ["grafana-logs"] }
+  },
+  "r2_buckets": [{ "binding": "DRAFTS", "bucket_name": "rawkode-academy-review-drafts" }],
+  // R2 tells this queue about each new object (see `npm run fingerprinter:provision`).
+  "queues": {
+    "consumers": [
+      {
+        "queue": "collab-fingerprinter",
+        // One cut per invocation: it holds the invocation until its container exits.
+        "max_batch_size": 1,
+        "max_batch_timeout": 5,
+        "max_retries": 8,
+        "dead_letter_queue": "collab-fingerprinter-dlq"
+      }
+    ]
+  },
+  // One Durable Object per cut owns one container running fingerprinter/Dockerfile.
+  "durable_objects": { "bindings": [{ "name": "FINGERPRINTER", "class_name": "Fingerprinter" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Fingerprinter"] }],
+  "containers": [
+    {
+      "class_name": "Fingerprinter",
+      "image": "./Dockerfile",
+      // The portal directory: the job imports src/lib/fingerprint.ts.
+      "image_build_context": "..",
+      "instance_type": "basic",
+      "max_instances": 5
+    }
+  ],
+  "vars": {
+    "R2_ACCOUNT_ID": "0aeb879de8e3cdde5fb3d413025222ce",
+    "DRAFTS_BUCKET": "rawkode-academy-review-drafts"
+  }
+}

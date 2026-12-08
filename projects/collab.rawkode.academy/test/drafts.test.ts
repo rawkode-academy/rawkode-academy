@@ -98,3 +98,8 @@ test("a cut's fingerprint lives beside it and is read with a signed GET", async 
 	assert.match(requested, /^https:\/\/acct\.r2\.cloudflarestorage\.com\/bucket\/reviews\/abc\/v3\.fp\?X-Amz-/);
 	assert.equal(await readFingerprint(signed, "reviews/abc/v4.fp", (async () => new Response(null, { status: 404 })) as unknown as typeof fetch), null);
 });
+
+test("presign signs a session token into the URL, for temporary credentials", async () => {
+	const url = await presign({ method: "GET", host: "h.example", path: "/b/k", region: "auto", accessKeyId: "id", secretAccessKey: "secret", sessionToken: "tok/en=", expiresInSeconds: 60, now: new Date("2026-12-08T00:00:00Z") });
+	assert.match(url, /[?&]X-Amz-Security-Token=tok%2Fen%3D&/);
+});

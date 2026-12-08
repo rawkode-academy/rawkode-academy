@@ -10,6 +10,8 @@
 //! name.
 
 use dern_core::item::ItemType;
+use dern_core::ports::TrustStore as _;
+use futures_util::future::join_all;
 
 use crate::{DernClient, Result};
 
@@ -43,14 +45,21 @@ impl DernClient {
     /// Vaults that fail to verify are left out.
     pub async fn logins(&self) -> Result<Vec<LoginEntry>> {
         let engine = self.engine().await?;
+        // Vaults as this device last saw them: autofill must not wait on
+        // the network. A fresh install has nothing cached and syncs.
+        let mut vaults = engine.trust().known_vaults().await?;
+        if vaults.is_empty() {
+            vaults = engine.list_vaults().await?;
+        }
+        let views = join_all(vaults.iter().map(|v| engine.read_vault(v))).await;
         let mut out = Vec::new();
-        for vault in engine.list_vaults().await? {
-            let Ok(view) = engine.open_vault(&vault).await else {
+        for (vault, view) in vaults.iter().zip(views) {
+            let Ok(view) = view else {
                 continue;
             };
             for (name, item) in view.items() {
                 let fields = if item.plaintext.kind.as_str() == ItemType::LINK {
-                    match engine.get_item(&vault, name).await {
+                    match engine.read_item(vault, name).await {
                         Ok(resolved) => resolved.plaintext.fields,
                         Err(_) => continue,
                     }

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { button } from "@rawkodeacademy/design-system";
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { message, postJson } from "../lib/client.ts";
 import { encodeFingerprint } from "../lib/fingerprint.ts";
 import { fingerprintVideo } from "../lib/fingerprint-browser.ts";
@@ -9,8 +9,10 @@ import { durationDelta, formatTimestamp } from "../lib/format.ts";
 
 // What changed in a cut, without rewatching it. The portal compared the two
 // cuts' fingerprints (see diff.ts) and hands over the stretches that are
-// different; this lists them, opens the old and new cut side by side at each
-// one (the two timelines already lined up), and can play only the changes.
+// different; this lists them and plays each one as the old stretch, with its
+// audio, followed by the new stretch (side by side is an option, but it hides
+// audio fixes: you can only listen to one thing at a time). It can play only
+// the changes, one after another.
 export interface FixedComment {
 	id: string;
 	body: string;
@@ -40,21 +42,33 @@ const props = defineProps<{
 /** Open this far ahead of a change, and stay this far past it, so the viewer sees the lead-in. */
 const LEAD_S = 2;
 const TAIL_S = 2;
+/** A comment's moment: this long after it, on each side. */
+const MOMENT_S = 4;
 
 const LABEL: Record<Segment["kind"], string> = {
 	same: "Unchanged",
 	edited: "Edited on screen",
 	replaced: "Replaced",
+	changed: "Changed",
+	sound: "Sound changed",
 	removed: "Cut from the video",
 	added: "New in this cut",
 };
 
 const steps = computed(() => (props.segments ?? []).filter((s) => s.kind !== "same"));
 const timeline = computed(() => props.segments ?? []);
+/** Whether the sound was compared: a "sound" stretch can only come from that. */
+const hasSound = computed(() => timeline.value.some((s) => s.kind === "sound"));
 const range = (r: [number, number]) => (r[0] === r[1] ? null : `${formatTimestamp(r[0])}–${formatTimestamp(r[1])}`);
 
 const opened = ref(false);
-const linked = ref(true);
+/** Off by default: before then after, each with its sound. On: both at once, the old side muted. */
+const sideBySide = ref(false);
+/** Sequential playback order; "swap" flips it to after, then before. */
+const afterFirst = ref(false);
+/** The side on show in sequential mode. */
+const side = ref<"before" | "after">("before");
+const phase = ref<"idle" | "playing" | "done">("idle");
 const auto = ref(false);
 const step = ref(-1);
 const note = ref<string | null>(null);
@@ -63,9 +77,11 @@ const loading = ref(false);
 const stage = ref<HTMLElement | null>(null);
 const left = ref<HTMLVideoElement | null>(null);
 const right = ref<HTMLVideoElement | null>(null);
+let queue: ("before" | "after")[] = [];
 // After minus before, in seconds: the later cut moves when something is trimmed or inserted.
 let offset = 0;
 let ends: [number, number] = [Infinity, Infinity];
+let starts: [number, number] = [0, 0];
 let poll: ReturnType<typeof setInterval> | undefined;
 
 // A cut delivered without a fingerprint is fingerprinted here, by staff, once: the browser streams
@@ -141,7 +157,7 @@ const align = (from: HTMLVideoElement, to: HTMLVideoElement, delta: number) => {
 
 const wire = (a: HTMLVideoElement, b: HTMLVideoElement, sign: 1 | -1) => {
 	const delta = () => sign * offset;
-	const together = () => linked.value && !auto.value;
+	const together = () => sideBySide.value && !auto.value;
 	a.addEventListener("play", () => {
 		if (!together()) return;
 		align(a, b, delta());
@@ -164,6 +180,7 @@ const cue = async (beforeS: number, afterS: number, endsS: [number, number] = [I
 	const to = Math.max(afterS, 0);
 	offset = to - from;
 	ends = endsS;
+	starts = [from, to];
 	a.pause();
 	b.pause();
 	a.currentTime = from;
@@ -206,7 +223,7 @@ const goTo = async (index: number, play = false) => {
 	note.value = `${LABEL[s.kind]}: ${[range(s.before) && `before ${range(s.before)}`, range(s.after) && `after ${range(s.after)}`].filter(Boolean).join(", ")}`;
 	await cue(s.before[0] / 1000 - LEAD_S, s.after[0] / 1000 - LEAD_S, [s.before[1] / 1000 + TAIL_S, s.after[1] / 1000 + TAIL_S]);
 	reveal();
-	if (play) await Promise.all([left.value!.play(), right.value!.play()]).catch(() => undefined);
+	if (play) await playStretch();
 };
 
 /** A fixed comment: the moment in the old cut, and wherever it went in the new one. */
@@ -215,8 +232,11 @@ const openComment = async (c: FixedComment) => {
 	step.value = -1;
 	note.value = `${formatTimestamp(c.timestampMs)}: ${c.body}`;
 	if (c.afterMs === null) note.value += " (this moment was cut)";
-	await cue(c.timestampMs / 1000 - LEAD_S, (c.afterMs ?? c.timestampMs) / 1000 - LEAD_S);
+	const at = c.timestampMs / 1000 - LEAD_S;
+	const afterAt = (c.afterMs ?? c.timestampMs) / 1000 - LEAD_S;
+	await cue(at, afterAt, [at + LEAD_S + MOMENT_S, afterAt + LEAD_S + MOMENT_S]);
 	reveal();
+	await playStretch();
 };
 
 const openWhole = async () => {
@@ -227,37 +247,113 @@ const openWhole = async () => {
 	reveal();
 };
 
-// Play only the changes: each step plays its stretch of both cuts, each side
-// stopping when its stretch ends, then the next change starts.
+const video = (which: "before" | "after") => (which === "before" ? left.value : right.value);
+const stretchEnd = (which: "before" | "after") => ends[which === "before" ? 0 : 1];
+const stretchStart = (which: "before" | "after") => starts[which === "before" ? 0 : 1];
+const finished = (v: HTMLVideoElement, end: number) => v.ended || v.currentTime >= end;
+
+/** Show one side and play its stretch from the start, with sound. */
+const startSide = async (which: "before" | "after") => {
+	const v = video(which);
+	const other = video(which === "before" ? "after" : "before");
+	if (!v) return;
+	other?.pause();
+	side.value = which;
+	v.currentTime = stretchStart(which);
+	await v.play().catch(() => undefined);
+};
+
+/** Plays the current change. Before, then after (or the reverse after a swap), unless side by side is on. */
+const playStretch = async () => {
+	const a = left.value;
+	const b = right.value;
+	if (!a || !b) return;
+	clearInterval(poll);
+	phase.value = "playing";
+	if (sideBySide.value) {
+		a.currentTime = stretchStart("before");
+		b.currentTime = stretchStart("after");
+		await Promise.all([a.play(), b.play()]).catch(() => undefined);
+	} else {
+		queue = afterFirst.value ? ["after", "before"] : ["before", "after"];
+		await startSide(queue.shift()!);
+	}
+	poll = setInterval(tick, 150);
+};
+
+const tick = () => {
+	const a = left.value;
+	const b = right.value;
+	if (!a || !b) return;
+	if (sideBySide.value) {
+		if (finished(a, stretchEnd("before")) && !a.paused) a.pause();
+		if (finished(b, stretchEnd("after")) && !b.paused) b.pause();
+		if (!(finished(a, stretchEnd("before")) && finished(b, stretchEnd("after")))) return;
+	} else {
+		const v = video(side.value)!;
+		if (!finished(v, stretchEnd(side.value))) return;
+		v.pause();
+		const next = queue.shift();
+		if (next) {
+			void startSide(next);
+			return;
+		}
+	}
+	// This change is done: the next one if we are playing only the changes, otherwise stop.
+	if (auto.value && step.value + 1 < steps.value.length) void goTo(step.value + 1, true);
+	else {
+		clearInterval(poll);
+		phase.value = "done";
+		auto.value = false;
+	}
+};
+
+/** Play only the changes: each change plays, then the next one starts. */
 const playChanges = async (from = Math.max(step.value, 0)) => {
 	auto.value = true;
 	await goTo(from, true);
-	clearInterval(poll);
-	poll = setInterval(() => {
-		const a = left.value;
-		const b = right.value;
-		if (!auto.value || !a || !b) return;
-		const atEnd = (v: HTMLVideoElement, end: number) => v.ended || v.currentTime >= end;
-		if (atEnd(a, ends[0]) && !a.paused) a.pause();
-		if (atEnd(b, ends[1]) && !b.paused) b.pause();
-		if (atEnd(a, ends[0]) && atEnd(b, ends[1])) {
-			if (step.value + 1 < steps.value.length) void goTo(step.value + 1, true);
-			else stopChanges();
-		}
-	}, 150);
 };
 
 const stopChanges = () => {
 	auto.value = false;
 	clearInterval(poll);
+	queue = [];
 	left.value?.pause();
 	right.value?.pause();
+	if (phase.value === "playing") phase.value = "idle";
 };
 
-// Re-linking after scrubbing one side keeps whatever alignment the viewer chose.
-const toggleLink = () => {
-	linked.value = !linked.value;
-	if (linked.value && left.value && right.value) offset = right.value.currentTime - left.value.currentTime;
+/** Play the current change again from the start. */
+const replay = async () => {
+	auto.value = false;
+	await playStretch();
+};
+
+const swap = async () => {
+	afterFirst.value = !afterFirst.value;
+	await replay();
+};
+
+/** Look at one side on its own, from where it is. */
+const showSide = (which: "before" | "after") => {
+	auto.value = false;
+	clearInterval(poll);
+	queue = [];
+	phase.value = "idle";
+	video(which === "before" ? "after" : "before")?.pause();
+	side.value = which;
+};
+
+watch(sideBySide, (on) => {
+	if (left.value) left.value.muted = on;
+	stopChanges();
+	if (!on) side.value = "before";
+});
+
+// Turning side by side on after scrubbing one side keeps whatever alignment the viewer chose.
+const toggleSideBySide = () => {
+	sideBySide.value = !sideBySide.value;
+	if (sideBySide.value && left.value && right.value) offset = right.value.currentTime - left.value.currentTime;
 };
 
 const close = () => {
@@ -269,6 +365,7 @@ const close = () => {
 	}
 	opened.value = false;
 	step.value = -1;
+	phase.value = "idle";
 };
 
 onBeforeUnmount(close);
@@ -287,7 +384,7 @@ const moved = (s: Segment) => (Math.abs(s.after[0] - s.before[0]) < 1000 ? null 
 		</h2>
 
 		<template v-if="segments">
-			<p v-if="steps.length === 0" class="muted">Nothing on screen changed between these cuts.</p>
+			<p v-if="steps.length === 0" class="muted">Nothing on screen{{ hasSound ? " or in the sound" : "" }} changed between these cuts.</p>
 			<ol v-else class="timeline">
 				<li v-for="(s, i) in timeline" :key="i" :class="['seg', s.kind]">
 					<span class="kind">{{ LABEL[s.kind] }}</span>
@@ -299,11 +396,12 @@ const moved = (s: Segment) => (Math.abs(s.after[0] - s.before[0]) < 1000 ? null 
 							<template v-if="range(s.after)">after {{ range(s.after) }}</template>
 						</template>
 					</span>
-					<button v-if="s.kind !== 'same' && comparable" class="link" :disabled="loading" @click="stopChanges(); goTo(steps.indexOf(s))">Compare</button>
+					<button v-if="s.kind !== 'same' && comparable" class="link" :disabled="loading" @click="stopChanges(); goTo(steps.indexOf(s), true)">Compare</button>
 				</li>
 			</ol>
 			<div v-if="steps.length > 0 && comparable" class="actions">
 				<button :class="button({ variant: 'solid', size: 'sm' })" :disabled="loading" @click="auto ? stopChanges() : playChanges(0)">{{ auto ? "Stop" : "Play only the changes" }}</button>
+				<span class="muted hint">Each change plays before, then after, with sound.</span>
 			</div>
 		</template>
 		<template v-else>
@@ -321,7 +419,7 @@ const moved = (s: Segment) => (Math.abs(s.after[0] - s.before[0]) < 1000 ? null 
 				<li v-for="c in fixed" :key="c.id" class="change">
 					<span class="stamp" :class="{ general: c.timestampMs === null }">{{ c.timestampMs === null ? "General" : formatTimestamp(c.timestampMs) }}</span>
 					<span class="text">{{ c.body }}</span>
-					<button v-if="comparable && c.timestampMs !== null" class="link" :disabled="loading" @click="stopChanges(); openComment(c)">Before / after</button>
+					<button v-if="comparable && c.timestampMs !== null" class="link" :disabled="loading" @click="stopChanges(); openComment(c)">Before, then after</button>
 				</li>
 			</ol>
 		</template>
@@ -330,25 +428,31 @@ const moved = (s: Segment) => (Math.abs(s.after[0] - s.before[0]) < 1000 ? null 
 
 		<div v-show="opened" ref="stage" class="stage">
 			<p v-if="note" class="moment">{{ note }}</p>
-			<div class="pair">
-				<figure>
-					<figcaption>Before · cut {{ before }}</figcaption>
-					<video ref="left" controls muted preload="metadata" playsinline></video>
+			<div :class="['pair', { single: !sideBySide }]">
+				<figure v-show="sideBySide || side === 'before'" :class="{ active: phase === 'playing' && side === 'before' }">
+					<figcaption><span class="badge before">Before</span> cut {{ before }}</figcaption>
+					<video ref="left" controls preload="metadata" playsinline></video>
 				</figure>
-				<figure>
-					<figcaption>After · cut {{ after }}</figcaption>
+				<figure v-show="sideBySide || side === 'after'" :class="{ active: phase === 'playing' && side === 'after' }">
+					<figcaption><span class="badge after">After</span> cut {{ after }}</figcaption>
 					<video ref="right" controls preload="metadata" playsinline></video>
 				</figure>
 			</div>
 			<p v-if="loading" class="muted" role="status">Loading both cuts…</p>
 			<p v-if="error" class="error" role="alert">{{ error }}</p>
 			<div class="bar">
-				<button v-if="steps.length > 0" class="link" :disabled="step <= 0" @click="stopChanges(); goTo(step - 1)">Previous change</button>
-				<button v-if="steps.length > 0" class="link" :disabled="step + 1 >= steps.length" @click="stopChanges(); goTo(step + 1)">Next change</button>
-				<label><input type="checkbox" :checked="linked" @change="toggleLink" /> Play together</label>
+				<span v-if="!sideBySide" class="sides" role="group" aria-label="Which cut to show">
+					<button :class="['tab', { on: side === 'before' }]" @click="showSide('before')">Before</button>
+					<button :class="['tab', { on: side === 'after' }]" @click="showSide('after')">After</button>
+				</span>
+				<button v-if="phase !== 'idle'" class="link" :disabled="loading" @click="replay()">Replay</button>
+				<button v-if="!sideBySide && phase !== 'idle'" class="link" :disabled="loading" @click="swap()">{{ afterFirst ? "Play before first" : "Play after first" }}</button>
+				<button v-if="steps.length > 0" class="link" :disabled="step <= 0" @click="stopChanges(); goTo(step - 1, true)">Previous change</button>
+				<button v-if="steps.length > 0" class="link" :disabled="step + 1 >= steps.length" @click="stopChanges(); goTo(step + 1, true)">Next change</button>
+				<label><input type="checkbox" :checked="sideBySide" @change="toggleSideBySide" /> Side by side</label>
 				<button class="link" @click="close">Close</button>
 			</div>
-			<p class="muted">Both sides open with the moment already lined up. The "before" side is muted.</p>
+			<p class="muted">Each change plays the old stretch with its sound, then the new one. Side by side mutes the old cut, so it can't show audio fixes.</p>
 		</div>
 	</section>
 </template>
@@ -364,7 +468,7 @@ h3 { font-family: var(--fonts-academy-display); font-size: 0.9375rem; margin: 1.
 .seg.same { color: var(--colors-academy-text-muted); font-size: 0.8125rem; }
 .seg.removed { border-left-color: var(--colors-academy-status-rust); }
 .seg.added { border-left-color: var(--colors-academy-status-moss, #2e7d32); }
-.seg.replaced, .seg.edited { border-left-color: var(--colors-academy-accent); }
+.seg.replaced, .seg.edited, .seg.changed, .seg.sound { border-left-color: var(--colors-academy-accent); }
 .kind { font-weight: 700; }
 .seg.same .kind { font-weight: 400; }
 .where { font-family: var(--fonts-academy-mono); font-size: 0.8125rem; overflow-wrap: anywhere; }
@@ -379,7 +483,14 @@ h3 { font-family: var(--fonts-academy-display); font-size: 0.9375rem; margin: 1.
 .stage { margin-top: 1rem; }
 .moment { margin: 0 0 0.75rem; font-weight: 600; overflow-wrap: anywhere; }
 .pair { display: grid; gap: 1rem; grid-template-columns: minmax(0, 1fr); }
-@media (min-width: 48rem) { .pair { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (min-width: 48rem) { .pair:not(.single) { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+figure.active video { outline: 3px solid var(--colors-academy-accent); }
+.badge { display: inline-block; padding: 0.125rem 0.5rem; border-radius: var(--radii-academy-s, 0.25rem); background: var(--colors-academy-ink); color: #fff; font-size: 0.875rem; letter-spacing: 0.04em; text-transform: uppercase; margin-right: 0.25rem; }
+.badge.after { background: var(--colors-academy-accent); }
+.sides { display: inline-flex; border: 1px solid var(--colors-academy-border); border-radius: var(--radii-academy-m); overflow: hidden; }
+.tab { background: none; border: 0; padding: 0.25rem 0.75rem; font: inherit; cursor: pointer; color: inherit; }
+.tab.on { background: var(--colors-academy-accent); color: #fff; }
+.hint { margin-left: 0.5rem; }
 figure { margin: 0; }
 figcaption { font-family: var(--fonts-academy-mono); font-size: 0.8125rem; font-weight: 700; margin-bottom: 0.375rem; }
 video { width: 100%; aspect-ratio: 16 / 9; background: var(--colors-academy-ink); border-radius: var(--radii-academy-m); display: block; }

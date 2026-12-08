@@ -1,0 +1,51 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "platform-video-processing",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-10-31",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "observability": {
+    "logs": { "enabled": true, "invocation_logs": true, "destinations": ["grafana-logs"] }
+  },
+  // Videos, recordings and everything processing writes back.
+  "r2_buckets": [{ "binding": "CONTENT", "bucket_name": "rawkode-academy-content" }],
+  // Jobs arrive here (see scripts/enqueue.ts) or through the Worker's RPC `start`.
+  "queues": {
+    "consumers": [
+      {
+        "queue": "platform-video-processing",
+        "max_batch_size": 5,
+        "max_batch_timeout": 5,
+        "max_retries": 8,
+        "dead_letter_queue": "platform-video-processing-dlq"
+      }
+    ]
+  },
+  // One Durable Object per job owns that job's container.
+  "durable_objects": {
+    "bindings": [
+      { "name": "MP3_JOB", "class_name": "Mp3Job" },
+      { "name": "TRANSCODE_JOB", "class_name": "TranscodeJob" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Mp3Job", "TranscodeJob"] }],
+  "containers": [
+    {
+      "class_name": "Mp3Job",
+      "image": "./Dockerfile",
+      "image_build_context": ".",
+      // 1/2 vCPU, 4 GiB, 8 GB disk: an MP3 encode is far lighter than the video encode.
+      "instance_type": "standard-1",
+      "max_instances": 4
+    },
+    {
+      "class_name": "TranscodeJob",
+      "image": "./Dockerfile",
+      "image_build_context": ".",
+      // The largest: 4 vCPU, 12 GiB, 20 GB disk.
+      "instance_type": "standard-4",
+      "max_instances": 2
+    }
+  ]
+}

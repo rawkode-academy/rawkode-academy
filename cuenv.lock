@@ -306,6 +306,12 @@ flake = "."
 digest = "sha256:e0edb09211430341ac6af83b7e923a3df8ff3aeeb1a7cab50578d062d8c10d66"
 lockfile = "flake.lock"
 
+[runtimes."projects/rawkode.academy/platform/video-processing"]
+type = "nix"
+flake = "."
+digest = "sha256:82756de00dc5a94a422a1d44694e90880edcffc6b2ecb8f33a39944211f30531"
+lockfile = "projects/rawkode.academy/platform/video-processing/flake.lock"
+
 [runtimes."projects/rawkode.academy/platform/video-technologies"]
 type = "nix"
 flake = "."
@@ -489,7 +495,7 @@ windows_arm64 = "sha256:a6c15afefe1814502ff055ef5e7eb754b96a37e91472be97f5b7036d
 
 [infrastructure_providers."registry.terraform.io/hashicorp/random"]
 version = "3.9.1"
-schema_digest = "sha256:60aa33636ad695414a9de45e18c5fd8d2c19c0711187cca93893cc450ce57ba1"
+schema_digest = "sha256:c18402355a40f8b564cbf6646e39fc88fb409b360ca3638995528c16834e6554"
 
 [infrastructure_providers."registry.terraform.io/hashicorp/random".platforms]
 darwin_amd64 = "sha256:0ee6eacd47ec00183d55d726a4b6c4ce951a199f944bf22f1aa58392ebdfa7a2"
@@ -507,7 +513,7 @@ windows_amd64 = "sha256:8c2b8c6a7ccdec16b73e2fb9f3700ea097f58c592571e4c5de60c93d
 
 [infrastructure_providers."registry.terraform.io/infisical/infisical"]
 version = "0.20.10"
-schema_digest = "sha256:d8bc104514ee8124a63fd342586c037819550843a187dac811bfe2f744c51af2"
+schema_digest = "sha256:7751e54da238ca09a34168ab5d0be5acd741c2ddb134d3c7ab3428d64df6d019"
 
 [infrastructure_providers."registry.terraform.io/infisical/infisical".platforms]
 darwin_amd64 = "sha256:3b8a2e7ad90ab00e2fd44a9cd9d1cc575f0333f23bc96167d01e2884e7ecff97"

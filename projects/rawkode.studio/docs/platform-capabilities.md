@@ -399,5 +399,5 @@ evidence for:
 The current checkout has extensive unit and mocked contract coverage. That is
 valuable evidence for state ownership and failure handling, but it cannot validate
 browser capture behavior, RealtimeKit media quality, Cloudflare ingest/playback,
-external destination acceptance, R2 events, Cloud Run transcoding, or end-user
+external destination acceptance, R2 events, Cloudflare Containers transcoding, or end-user
 playback. Those remain live gates.
