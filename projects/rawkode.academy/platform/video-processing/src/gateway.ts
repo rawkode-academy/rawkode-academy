@@ -185,7 +185,7 @@ export const handleGateway = async (request: Request, deps: GatewayDeps): Promis
 	if (request.method === "POST" && url.pathname === "/__job/finished") {
 		const report = (await request.json().catch(() => null)) as JobReport | null;
 		if (!report || typeof report.ok !== "boolean") return text(400, "finished needs { ok, error? }");
-		await deps.finished({ ok: report.ok, ...(report.error ? { error: String(report.error).slice(0, 2000) } : {}) });
+		await deps.finished({ ok: report.ok, ...(report.error ? { error: String(report.error).slice(0, 6000) } : {}) });
 		return json({ received: true });
 	}
 	let key: string;
