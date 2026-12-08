@@ -102,6 +102,7 @@ pub async fn init(
     if contents.identity.is_some() {
         bail!("this device is already set up ({})", ring.path().display());
     }
+    ctx.discard_store()?;
     let net = ctx.sign_in(login).await?;
     DernEngine::ensure_new_account(&net).await?;
 
@@ -139,6 +140,7 @@ pub async fn recover(ctx: &Ctx, login: &LoginArgs, device_name: &str, dir: &Path
     if contents.identity.is_some() {
         bail!("this device is already set up ({})", ring.path().display());
     }
+    ctx.discard_store()?;
     let kit = context::recovery_kit()?;
     let net = ctx.sign_in(login).await?;
     let store = ctx.store(&contents).await?;

@@ -37,6 +37,11 @@ export const draftKey = (reviewId: string, version: number) => {
 	return `reviews/${reviewId}/v${version}.mp4`;
 };
 
+/** A cut's fingerprint (see fingerprint.ts), beside the cut: reviews/<reviewId>/v<version>.fp. */
+export const fingerprintKey = (reviewId: string, version: number) => draftKey(reviewId, version).replace(/\.mp4$/, ".fp");
+
+export const FINGERPRINT_CONTENT_TYPE = "application/octet-stream";
+
 /** A new review is keyed by its video id: a video has one review. */
 export const reviewIdFor = (videoId: string) => {
 	if (!SAFE_ID.test(videoId)) throw new Error("Video ids may only contain letters, digits and dashes");
@@ -73,12 +78,20 @@ export const playUrl = async (env: DraftsEnv, key: string, now = new Date()): Pr
 	expiresAt: new Date(now.getTime() + PLAY_SECONDS * 1000).toISOString(),
 });
 
-/** A write URL for one cut's key. The upload must send Content-Type: video/mp4. */
-export const uploadUrl = async (env: DraftsEnv, key: string, now = new Date()): Promise<SignedUrl & { headers: Record<string, string> }> => ({
-	url: await sign(env, "write", "PUT", key, UPLOAD_SECONDS, now, { "content-type": CUT_CONTENT_TYPE }),
+/** A write URL for one object's key. The upload must send the Content-Type it was signed for (video/mp4 for a cut). */
+export const uploadUrl = async (env: DraftsEnv, key: string, now = new Date(), contentType = CUT_CONTENT_TYPE): Promise<SignedUrl & { headers: Record<string, string> }> => ({
+	url: await sign(env, "write", "PUT", key, UPLOAD_SECONDS, now, { "content-type": contentType }),
 	expiresAt: new Date(now.getTime() + UPLOAD_SECONDS * 1000).toISOString(),
-	headers: { "Content-Type": CUT_CONTENT_TYPE },
+	headers: { "Content-Type": contentType },
 });
+
+/** A cut's fingerprint bytes, or null when the cut has none (delivered before fingerprints, or undecodable in the browser). */
+export const readFingerprint = async (env: DraftsEnv, key: string, fetcher: typeof fetch = fetch): Promise<Uint8Array | null> => {
+	const response = await fetcher(await sign(env, "read", "GET", key, 60, new Date()));
+	if (response.status === 404) return null;
+	if (!response.ok) throw new Error(`The drafts bucket answered ${response.status}`);
+	return new Uint8Array(await response.arrayBuffer());
+};
 
 /** Whether a cut was uploaded, and its size. */
 export const headDraft = async (env: DraftsEnv, key: string, fetcher: typeof fetch = fetch): Promise<{ size: number; contentType: string | null } | null> => {

@@ -531,6 +531,9 @@ impl DernClient {
         if contents.state == DeviceState::Pairing {
             contents.state = contents.state.handle(DeviceEvent::PairingFailed)?.0;
         }
+        // A trust store from an abandoned attempt may be sealed under a key
+        // that was never saved: start this one with an empty store.
+        TursoTrustStore::discard(&self.home.join("dern.db"))?;
         Ok((ring, contents))
     }
 
@@ -779,6 +782,7 @@ fn from_grant(g: &OAuthGrant) -> OAuthSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dern_core::crypto::SymmetricKey;
 
     #[tokio::test]
     async fn a_new_install_is_not_set_up() {
@@ -820,6 +824,20 @@ mod tests {
         let (_, contents) = client.fresh_keyring(&pass("pass")).unwrap();
         assert_eq!(contents.state, DeviceState::Fresh);
         assert!(client.fresh_keyring(&pass("wrong")).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_store_from_an_abandoned_set_up_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = DernClient::new(dir.path().to_string_lossy().into_owned());
+        // An earlier attempt made the store, then failed before saving its key.
+        drop(
+            TursoTrustStore::open(&dir.path().join("dern.db"), &SymmetricKey::generate())
+                .await
+                .unwrap(),
+        );
+        let (_, contents) = client.fresh_keyring(&pass("pass")).unwrap();
+        assert!(client.store(&contents).await.is_ok());
     }
 
     #[tokio::test]

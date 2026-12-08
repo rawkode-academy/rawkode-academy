@@ -34,6 +34,8 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Devices
+import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.GroupAdd
@@ -50,7 +52,10 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -60,6 +65,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -95,17 +101,23 @@ fun DernApp(vm: DernViewModel) {
         BackHandler(enabled = vm.screen.canGoBack()) { vm.back() }
         val screen = vm.screen
         var newVault by remember { mutableStateOf(false) }
+        val snackbar = remember { SnackbarHostState() }
         Scaffold(
             topBar = { TopBar(vm, screen) },
+            snackbarHost = { SnackbarHost(snackbar) },
             floatingActionButton = {
-                if (screen is Screen.Items) {
-                    FloatingActionButton(onClick = { vm.newItem(screen.vault) }) {
-                        Icon(Icons.Filled.Add, contentDescription = "New item")
-                    }
+                if (screen is Screen.Items && screen.vault.role != "reader") {
+                    ExtendedFloatingActionButton(
+                        onClick = { vm.newItem(screen.vault) },
+                        icon = { Icon(Icons.Filled.Add, contentDescription = null) },
+                        text = { Text("New item") },
+                    )
                 } else if (screen == Screen.Vaults) {
-                    FloatingActionButton(onClick = { newVault = true }) {
-                        Icon(Icons.Filled.Add, contentDescription = "New vault")
-                    }
+                    ExtendedFloatingActionButton(
+                        onClick = { newVault = true },
+                        icon = { Icon(Icons.Filled.Add, contentDescription = null) },
+                        text = { Text("New vault") },
+                    )
                 }
             },
             modifier = Modifier.fillMaxSize(),
@@ -116,7 +128,10 @@ fun DernApp(vm: DernViewModel) {
                     .fillMaxSize()
                     .imePadding(),
             ) {
-                if (vm.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                // Lists show their own refresh indicator.
+                if (vm.busy && screen != Screen.Vaults && screen !is Screen.Items) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
                 when (screen) {
                     Screen.Loading -> Centered { CircularProgressIndicator() }
                     Screen.Welcome -> Welcome(vm)
@@ -125,7 +140,7 @@ fun DernApp(vm: DernViewModel) {
                     Screen.Locked -> Locked(vm)
                     Screen.Vaults -> Vaults(vm)
                     is Screen.Items -> Items(vm, screen.vault)
-                    is Screen.Item -> ItemScreen(vm.item)
+                    is Screen.Item -> ItemScreen(screen.vault, vm.item)
                     is Screen.EditItem -> ItemEditor(vm, screen.vault, screen.name)
                     is Screen.Members -> MembersScreen(vm, screen.vault)
                     Screen.Account -> Account(vm)
@@ -133,13 +148,10 @@ fun DernApp(vm: DernViewModel) {
                 }
             }
         }
-        vm.error?.let { message ->
-            AlertDialog(
-                onDismissRequest = vm::dismissError,
-                confirmButton = { TextButton(onClick = vm::dismissError) { Text("OK") } },
-                title = { Text("Something went wrong") },
-                text = { Text(message) },
-            )
+        LaunchedEffect(vm.error) {
+            val message = vm.error ?: return@LaunchedEffect
+            snackbar.showSnackbar(message, actionLabel = "OK", duration = SnackbarDuration.Long)
+            vm.dismissError()
         }
         SharingDialogs(vm)
         if (newVault) {
@@ -193,9 +205,6 @@ private fun TopBar(vm: DernViewModel, screen: Screen) {
                     IconButton(onClick = { joining = true }) {
                         Icon(Icons.Filled.GroupAdd, contentDescription = "Join a vault")
                     }
-                    IconButton(onClick = vm::refreshVaults) {
-                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
-                    }
                     IconButton(onClick = vm::openAccount) {
                         Icon(Icons.Filled.AccountCircle, contentDescription = "Account")
                     }
@@ -206,9 +215,6 @@ private fun TopBar(vm: DernViewModel, screen: Screen) {
                 is Screen.Items -> {
                     IconButton(onClick = { vm.openMembers(screen.vault) }) {
                         Icon(Icons.Filled.Group, contentDescription = "Members")
-                    }
-                    IconButton(onClick = { vm.openVault(screen.vault) }) {
-                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
                     }
                 }
                 is Screen.Members -> IconButton(onClick = { vm.openMembers(screen.vault) }) {
@@ -278,34 +284,6 @@ internal fun Form(content: @Composable () -> Unit) {
             .padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) { content() }
-}
-
-@Composable
-private fun Welcome(vm: DernViewModel) {
-    Form {
-        Text("Dern", style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.Bold)
-        Text(
-            "Post-quantum, end-to-end encrypted secrets on your atproto account. " +
-                "This phone joins an account that already uses Dern.",
-            style = MaterialTheme.typography.bodyLarge,
-        )
-        Spacer(Modifier.height(8.dp))
-        Button(onClick = { vm.startSetup(recover = false) }, modifier = Modifier.fillMaxWidth()) {
-            Text("Pair with another device")
-        }
-        Text(
-            "Sign in, then scan the code a device that is already set up shows " +
-                "(`dern device add` on a computer), or show one for it to scan.",
-            style = MaterialTheme.typography.bodySmall,
-        )
-        OutlinedButton(onClick = { vm.startSetup(recover = true) }, modifier = Modifier.fillMaxWidth()) {
-            Text("Use the recovery kit")
-        }
-        Text(
-            "Type the recovery kit in instead, when no other device is to hand.",
-            style = MaterialTheme.typography.bodySmall,
-        )
-    }
 }
 
 @Composable
@@ -389,7 +367,7 @@ private fun SetupForm(vm: DernViewModel, recover: Boolean) {
 }
 
 @Composable
-private fun SecretField(
+internal fun SecretField(
     value: String,
     onChange: (String) -> Unit,
     label: String,
@@ -458,194 +436,65 @@ private fun SettingUp(vm: DernViewModel) {
 }
 
 @Composable
-private fun Locked(vm: DernViewModel) {
-    if (vm.unlockMethod == UnlockMethod.DEVICE_KEY) {
-        // Ask straight away; the button is for after a cancelled prompt.
-        LaunchedEffect(Unit) { vm.unlockWithKeys() }
-        Form {
-            Spacer(Modifier.height(48.dp))
-            Icon(Icons.Filled.Lock, contentDescription = null, modifier = Modifier.size(48.dp))
-            Text("Dern is locked", style = MaterialTheme.typography.headlineSmall)
-            Button(
-                enabled = !vm.busy,
-                onClick = vm::unlockWithKeys,
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text("Unlock") }
+private fun Account(vm: DernViewModel) {
+    val context = LocalContext.current
+    // Re-read when the user comes back from the system's autofill settings.
+    var autofillOn by remember { mutableStateOf(isAutofillService(context)) }
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle) {
+        lifecycle.currentStateFlow.collect {
+            if (it == androidx.lifecycle.Lifecycle.State.RESUMED) autofillOn = isAutofillService(context)
         }
-        return
     }
-    var passphrase by remember { mutableStateOf("") }
-    val submit = { if (passphrase.isNotEmpty()) vm.unlock(passphrase) }
     Form {
-        Spacer(Modifier.height(48.dp))
-        Icon(Icons.Filled.Lock, contentDescription = null, modifier = Modifier.size(48.dp))
-        Text("Dern is locked", style = MaterialTheme.typography.headlineSmall)
-        SecretField(passphrase, { passphrase = it }, "Passphrase", onDone = submit)
-        Button(
-            enabled = passphrase.isNotEmpty() && !vm.busy,
-            onClick = submit,
+        SectionHeader("Autofill")
+        Surface(
+            shape = MaterialTheme.shapes.large,
+            color = if (autofillOn) MaterialTheme.colorScheme.surfaceContainerLow else MaterialTheme.colorScheme.primaryContainer,
             modifier = Modifier.fillMaxWidth(),
-        ) { Text("Unlock") }
-    }
-}
-
-@Composable
-private fun Vaults(vm: DernViewModel) {
-    val all = vm.vaults
-    if (all.isEmpty()) {
-        Centered {
-            Text(if (vm.busy) "Opening vaults…" else "No vaults yet.")
-        }
-        return
-    }
-    LazyColumn(Modifier.fillMaxSize()) {
-        items(all, key = { it.reference }) { vault -> VaultRow(vault) { vm.openVault(vault) } }
-    }
-}
-
-@Composable
-private fun VaultRow(vault: VaultSummary, onClick: () -> Unit) {
-    ListItem(
-        headlineContent = { Text(vault.name) },
-        supportingContent = {
-            val count = if (vault.itemCount == 1u) "1 item" else "${vault.itemCount} items"
-            Text(
-                listOfNotNull(
-                    count,
-                    vault.role.takeIf { it.isNotEmpty() && it != "owner" },
-                    "${vault.warnings.size} warning(s)".takeIf { vault.warnings.isNotEmpty() },
-                ).joinToString(" · "),
-            )
-        },
-        trailingContent = {
-            if (vault.warnings.isNotEmpty()) Icon(Icons.Filled.Warning, contentDescription = "Warnings")
-        },
-        modifier = Modifier.clickable(onClick = onClick),
-    )
-    HorizontalDivider()
-}
-
-@Composable
-private fun Items(vm: DernViewModel, vault: VaultSummary) {
-    var query by rememberSaveable(vault.reference) { mutableStateOf("") }
-    val q = query.trim().lowercase()
-    val list = if (q.isEmpty()) {
-        vm.items
-    } else {
-        vm.items.filter { it.name.lowercase().contains(q) || it.kind.lowercase().contains(q) }
-    }
-    LazyColumn(Modifier.fillMaxSize()) {
-        if (vm.items.size > 5) {
-            item {
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    label = { Text("Search") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+        ) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    if (autofillOn) "Dern fills your logins" else "Let Dern fill your logins",
+                    style = MaterialTheme.typography.titleMedium,
                 )
-            }
-        }
-        if (vault.warnings.isNotEmpty()) {
-            item {
-                Card(Modifier.fillMaxWidth().padding(12.dp)) {
-                    Column(Modifier.padding(12.dp)) {
-                        Text("Warnings", fontWeight = FontWeight.Bold)
-                        vault.warnings.forEach { Text("• $it", style = MaterialTheme.typography.bodySmall) }
-                    }
+                Text(
+                    if (autofillOn) {
+                        "Logins show in your keyboard's suggestions, or under the field. In Chrome, " +
+                            "also choose Settings › Autofill services › Autofill using another service."
+                    } else {
+                        "Dern suggests logins in your keyboard as you sign in to apps and sites, " +
+                            "and offers to save new ones."
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                if (!autofillOn) {
+                    Button(onClick = { chooseAutofillService(context) }) { Text("Turn on autofill") }
                 }
             }
         }
-        if (list.isEmpty() && !vm.busy) {
-            item { Text(if (q.isEmpty()) "No items." else "Nothing matches.", modifier = Modifier.padding(24.dp)) }
+        UnlockSettings(vm)
+        SectionHeader("Devices")
+        vm.devices.forEach { DeviceRow(it) }
+        OutlinedButton(onClick = vm::startAddDevice, modifier = Modifier.fillMaxWidth()) {
+            Icon(Icons.Filled.Add, contentDescription = null)
+            Spacer(Modifier.size(8.dp))
+            Text("Add a device")
         }
-        items(list, key = { it.name }) { entry -> ItemRow(entry) { vm.openItem(vault, entry.name) } }
-    }
-}
-
-@Composable
-private fun ItemRow(item: ItemSummary, onClick: () -> Unit) {
-    ListItem(
-        headlineContent = { Text(item.name) },
-        supportingContent = { Text(item.kind, fontFamily = FontFamily.Monospace) },
-        trailingContent = {
-            if (item.needsRotation) Icon(Icons.Filled.Warning, contentDescription = "Needs rotation")
-        },
-        modifier = Modifier.clickable(onClick = onClick),
-    )
-    HorizontalDivider()
-}
-
-@Composable
-private fun ItemScreen(item: ItemDetail?) {
-    if (item == null) {
-        Centered { CircularProgressIndicator() }
-        return
-    }
-    Form {
-        Text(
-            "${item.kind} · version ${item.version}",
-            fontFamily = FontFamily.Monospace,
-            style = MaterialTheme.typography.bodySmall,
-        )
-        if (item.needsRotation) {
-            Card(Modifier.fillMaxWidth()) {
-                Text(
-                    "Someone who could read this item lost access. Rotate it at its source.",
-                    modifier = Modifier.padding(12.dp),
-                )
-            }
-        }
-        item.fields.forEach { field ->
-            if (field.key == "totp") {
-                TotpRow(field.value) { context, code -> copy(context, "One-time code", code, sensitive = true) }
-            } else {
-                FieldRow(field.key, field.value)
-            }
-        }
-        item.notes?.takeIf { it.isNotBlank() }?.let { notes ->
-            Text("Notes", style = MaterialTheme.typography.labelLarge)
-            SelectionContainer { Text(notes) }
-        }
-    }
-}
-
-@Composable
-private fun FieldRow(key: String, value: String) {
-    val context = LocalContext.current
-    var shown by remember(key) { mutableStateOf(false) }
-    Column {
-        Text(key, style = MaterialTheme.typography.labelLarge)
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                if (shown) value else "•".repeat(value.length.coerceIn(6, 16)),
-                fontFamily = FontFamily.Monospace,
-                modifier = Modifier.weight(1f),
-            )
-            IconButton(onClick = { shown = !shown }) {
-                Icon(
-                    if (shown) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
-                    contentDescription = if (shown) "Hide" else "Show",
-                )
-            }
-            IconButton(onClick = { copy(context, key, value, sensitive = true) }) {
-                Icon(Icons.Filled.ContentCopy, contentDescription = "Copy")
-            }
-        }
-    }
-}
-
-@Composable
-private fun Account(vm: DernViewModel) {
-    val context = LocalContext.current
-    Form {
+        SectionHeader("Account")
         vm.account?.let { a ->
             Labelled("Account", a.did)
             Labelled("This device", "${a.deviceName} (${a.deviceId})")
         }
         vm.anchor?.let { anchor ->
+            Text("Fingerprint", style = MaterialTheme.typography.labelLarge)
+            Text(groupFingerprint(anchor.substringAfter('#')), fontFamily = FontFamily.Monospace)
             Text("Trust anchor", style = MaterialTheme.typography.labelLarge)
-            Card(Modifier.fillMaxWidth()) {
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
                 SelectionContainer {
                     Text(
                         anchor,
@@ -655,33 +504,23 @@ private fun Account(vm: DernViewModel) {
                     )
                 }
             }
-            Text("Fingerprint", style = MaterialTheme.typography.labelLarge)
-            Text(groupFingerprint(anchor.substringAfter('#')), fontFamily = FontFamily.Monospace)
             OutlinedButton(onClick = { copy(context, "Trust anchor", anchor, sensitive = false) }) {
+                Icon(Icons.Filled.ContentCopy, contentDescription = null)
+                Spacer(Modifier.size(8.dp))
                 Text("Copy trust anchor")
             }
         }
-        Text("Autofill", style = MaterialTheme.typography.titleMedium)
-        Text(
-            "Let Dern fill logins in other apps and in browsers, and offer to save new ones.",
-            style = MaterialTheme.typography.bodySmall,
-        )
-        OutlinedButton(onClick = { chooseAutofillService(context) }) { Text("Use Dern for autofill") }
-        if (vm.devices.isNotEmpty()) {
-            Text("Devices", style = MaterialTheme.typography.titleMedium)
-            vm.devices.forEach { DeviceRow(it) }
-        }
-        Button(onClick = vm::startAddDevice, modifier = Modifier.fillMaxWidth()) {
-            Text("Add a device")
-        }
-        UnlockSettings(vm)
     }
 }
+
+/** Whether Dern is the phone's autofill service. */
+private fun isAutofillService(context: Context): Boolean =
+    context.getSystemService(android.view.autofill.AutofillManager::class.java)?.hasEnabledAutofillServices() == true
 
 /** Switches between the passphrase and the fingerprint or screen lock. */
 @Composable
 private fun UnlockSettings(vm: DernViewModel) {
-    Text("Unlocking", style = MaterialTheme.typography.titleMedium)
+    SectionHeader("Unlocking")
     when (vm.unlockMethod) {
         UnlockMethod.DEVICE_KEY -> {
             var choosing by remember { mutableStateOf(false) }
@@ -736,9 +575,17 @@ private fun Labelled(label: String, value: String) {
 
 @Composable
 private fun DeviceRow(device: DeviceSummary) {
-    ListItem(
-        headlineContent = { Text(device.name + if (device.thisDevice) " (this phone)" else "") },
-        supportingContent = { Text("${device.kind} · ${device.id}", fontFamily = FontFamily.Monospace) },
+    ListRow(
+        title = device.name + if (device.thisDevice) " (this phone)" else "",
+        subtitle = "${device.kind} · ${device.id}",
+        leading = {
+            Icon(
+                if (device.kind == "machine") Icons.Filled.Dns else Icons.Filled.Devices,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        },
+        onClick = null,
     )
 }
 

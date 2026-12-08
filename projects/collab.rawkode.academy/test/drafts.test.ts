@@ -77,3 +77,24 @@ test("headDraft reports an upload's size, or that there is none", async () => {
 	assert.deepEqual(seen, ["HEAD /rawkode-academy-review-drafts/reviews/x/v1.mp4"]);
 	assert.equal(await headDraft(env, "reviews/x/v1.mp4", async () => new Response(null, { status: 404 })), null);
 });
+
+import { FINGERPRINT_CONTENT_TYPE, fingerprintKey, readFingerprint } from "../src/lib/drafts.ts";
+
+test("a cut's fingerprint lives beside it and is read with a signed GET", async () => {
+	assert.equal(fingerprintKey("abc", 3), "reviews/abc/v3.fp");
+	assert.equal(FINGERPRINT_CONTENT_TYPE, "application/octet-stream");
+	const signed = {
+		R2_ACCOUNT_ID: "acct",
+		DRAFTS_BUCKET: "bucket",
+		DRAFTS_READ_ACCESS_KEY_ID: "id",
+		DRAFTS_READ_SECRET_ACCESS_KEY: "secret",
+	};
+	let requested = "";
+	const found = await readFingerprint(signed, "reviews/abc/v3.fp", (async (url: string) => {
+		requested = url;
+		return new Response(new Uint8Array([1, 2, 3]));
+	}) as unknown as typeof fetch);
+	assert.deepEqual([...found!], [1, 2, 3]);
+	assert.match(requested, /^https:\/\/acct\.r2\.cloudflarestorage\.com\/bucket\/reviews\/abc\/v3\.fp\?X-Amz-/);
+	assert.equal(await readFingerprint(signed, "reviews/abc/v4.fp", (async () => new Response(null, { status: 404 })) as unknown as typeof fetch), null);
+});

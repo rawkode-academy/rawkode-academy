@@ -5,32 +5,31 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
-import android.service.autofill.Dataset
-import android.service.autofill.FillResponse
+import android.os.Parcelable
 import android.view.WindowManager
 import android.view.autofill.AutofillId
 import android.view.autofill.AutofillManager
-import android.view.autofill.AutofillValue
+import android.view.inputmethod.InlineSuggestionsRequest
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Fingerprint
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.ListItem
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -40,17 +39,18 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.fragment.app.FragmentActivity
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.fragment.app.FragmentActivity
 import academy.rawkode.dern.DernApplication
 import academy.rawkode.dern.KeystoreKey
-import academy.rawkode.dern.keyringDir
-import academy.rawkode.dern.R
 import academy.rawkode.dern.core.DernClient
 import academy.rawkode.dern.core.DernException
 import academy.rawkode.dern.core.DeviceStatus
@@ -59,47 +59,60 @@ import academy.rawkode.dern.core.LoginEntry
 import academy.rawkode.dern.core.Protection
 import academy.rawkode.dern.core.UnlockMethod
 import academy.rawkode.dern.core.autofillMatches
+import academy.rawkode.dern.core.totpNow
+import academy.rawkode.dern.keyringDir
 import academy.rawkode.dern.ui.DernTheme
+import academy.rawkode.dern.ui.ItemAvatar
+import academy.rawkode.dern.ui.ListRow
+import academy.rawkode.dern.ui.Sheet
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /**
- * Where autofill asks the user: unlocks Dern if needed, lets them choose a
- * login when none was picked yet, and only then reads its secrets and hands
- * them to the app being filled.
+ * Where autofill asks the user. The window is see-through: picking a login
+ * while Dern is unlocked fills it without a screen in between. A sheet
+ * rises over the app being filled only when the user has to unlock Dern or
+ * choose a login.
+ *
+ * Secrets are read only here, once the user has picked a login.
  */
 class AutofillActivity : FragmentActivity() {
     private lateinit var client: DernClient
-    private lateinit var usernameIds: List<AutofillId>
-    private lateinit var passwordIds: List<AutofillId>
-    private var webDomain: String? = null
-    private var appPackage: String? = null
+    private lateinit var form: LoginForm
+    private var keyboard: InlineSuggestionsRequest? = null
     private var wholeResponse = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         client = (application as DernApplication).client
-        usernameIds = ids(EXTRA_USERNAME_IDS)
-        passwordIds = ids(EXTRA_PASSWORD_IDS)
-        webDomain = intent.getStringExtra(EXTRA_WEB_DOMAIN)
-        appPackage = intent.getStringExtra(EXTRA_PACKAGE)
+        form = LoginForm(
+            usernameIds = ids(EXTRA_USERNAME_IDS),
+            passwordIds = ids(EXTRA_PASSWORD_IDS),
+            otpIds = ids(EXTRA_OTP_IDS),
+            newPassword = false,
+            webDomain = intent.getStringExtra(EXTRA_WEB_DOMAIN),
+            packageName = intent.getStringExtra(EXTRA_PACKAGE),
+            username = null,
+            password = null,
+        )
+        keyboard = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) parcel<InlineSuggestionsRequest>(EXTRA_KEYBOARD) else null
         wholeResponse = intent.getBooleanExtra(EXTRA_WHOLE_RESPONSE, false)
         val vault = intent.getStringExtra(EXTRA_VAULT)
         val name = intent.getStringExtra(EXTRA_NAME)
         setResult(Activity.RESULT_CANCELED)
         setContent {
             DernTheme {
-                Surface(Modifier.fillMaxSize()) {
-                    AutofillFlow(
-                        client = client,
-                        picked = if (vault != null && name != null) vault to name else null,
-                        target = webDomain ?: appPackage ?: "",
-                        matchesOf = { autofillMatches(it, webDomain, appPackage) },
-                        onCancel = ::finish,
-                        onItem = ::deliver,
-                    )
-                }
+                AutofillFlow(
+                    client = client,
+                    picked = if (vault != null && name != null) vault to name else null,
+                    target = form.webDomain ?: form.packageName ?: "",
+                    matchesOf = { autofillMatches(it, form.webDomain, form.packageName) },
+                    onUnlocked = ::afterUnlock,
+                    onCancel = ::finish,
+                    onItem = ::deliver,
+                )
             }
         }
     }
@@ -112,59 +125,86 @@ class AutofillActivity : FragmentActivity() {
             intent.getParcelableArrayListExtra<AutofillId>(key).orEmpty()
         }
 
-    /** Hands [item]'s user name and password to the app being filled. */
-    @Suppress("DEPRECATION") // The Field API needs API 33; the app supports 28.
-    private fun deliver(item: ItemDetail) {
+    private inline fun <reified T : Parcelable> parcel(key: String): T? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(key, T::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(key)
+        }
+
+    /**
+     * Dern was locked when the form asked. Now that it is unlocked, answer
+     * with the logins that fit, as suggestions to pick from like any other.
+     * Returns false when none fit, and the user chooses in the sheet.
+     */
+    private fun afterUnlock(matches: List<LoginEntry>): Boolean {
+        if (!wholeResponse || matches.isEmpty()) return false
+        val response = Suggestions(this, form, keyboard).unlocked(matches, generate = null)
+        setResult(Activity.RESULT_OK, Intent().putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, response))
+        finish()
+        return true
+    }
+
+    /**
+     * Hands [item]'s user name, password and one-time code to the app being
+     * filled. Returns why nothing could be filled, or null once done.
+     */
+    private fun deliver(item: ItemDetail): String? {
         val fields = item.fields.associate { it.key to it.value }
         val username = listOf("username", "email", "user").firstNotNullOfOrNull { fields[it] }
         val password = fields["password"]
-        val presentation = DernAutofillService.presentation(this, item.name, username)
-        val dataset = Dataset.Builder(presentation)
-        var filled = false
-        if (username != null) {
-            usernameIds.forEach {
-                dataset.setValue(it, AutofillValue.forText(username), presentation)
-                filled = true
+        val code = fields["totp"]?.let { secret -> runCatching { totpNow(secret).code }.getOrNull() }
+        val values = buildMap {
+            if (username != null) form.usernameIds.forEach { put(it, username) }
+            if (password != null) form.passwordIds.forEach { put(it, password) }
+            if (code != null) form.otpIds.forEach { put(it, code) }
+        }
+        if (values.isEmpty()) {
+            return if (form.otpIds.isNotEmpty() && form.passwordIds.isEmpty()) {
+                "${item.name} has no one-time code."
+            } else {
+                "${item.name} has nothing to fill here."
             }
         }
-        if (password != null) {
-            passwordIds.forEach {
-                dataset.setValue(it, AutofillValue.forText(password), presentation)
-                filled = true
-            }
-        }
-        if (!filled) {
-            finish()
-            return
-        }
-        val result: android.os.Parcelable = if (wholeResponse) {
-            FillResponse.Builder().addDataset(dataset.build()).build()
+        val dataset = Suggestions(this, form, keyboard).filled(item.name, username, values)
+        val result: Parcelable = if (wholeResponse) {
+            android.service.autofill.FillResponse.Builder().addDataset(dataset).build()
         } else {
-            dataset.build()
+            dataset
         }
         setResult(Activity.RESULT_OK, Intent().putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, result))
         finish()
+        return null
     }
 
     companion object {
         private const val EXTRA_USERNAME_IDS = "usernameIds"
         private const val EXTRA_PASSWORD_IDS = "passwordIds"
+        private const val EXTRA_OTP_IDS = "otpIds"
         private const val EXTRA_WEB_DOMAIN = "webDomain"
         private const val EXTRA_PACKAGE = "package"
         private const val EXTRA_VAULT = "vault"
         private const val EXTRA_NAME = "name"
         private const val EXTRA_WHOLE_RESPONSE = "wholeResponse"
+        private const val EXTRA_KEYBOARD = "keyboard"
 
         private fun base(context: Context, form: LoginForm) =
             Intent(context, AutofillActivity::class.java)
                 .putParcelableArrayListExtra(EXTRA_USERNAME_IDS, ArrayList(form.usernameIds))
                 .putParcelableArrayListExtra(EXTRA_PASSWORD_IDS, ArrayList(form.passwordIds))
+                .putParcelableArrayListExtra(EXTRA_OTP_IDS, ArrayList(form.otpIds))
                 .putExtra(EXTRA_WEB_DOMAIN, form.webDomain)
                 .putExtra(EXTRA_PACKAGE, form.packageName)
 
-        /** Dern is locked: unlock, choose, and answer the whole request. */
-        fun unlockIntent(context: Context, form: LoginForm): Intent =
-            base(context, form).putExtra(EXTRA_WHOLE_RESPONSE, true)
+        /**
+         * Dern is locked: unlock, then answer the whole request. [keyboard]
+         * comes along so the answer can be keyboard suggestions too.
+         */
+        fun unlockIntent(context: Context, form: LoginForm, keyboard: InlineSuggestionsRequest?): Intent =
+            base(context, form)
+                .putExtra(EXTRA_WHOLE_RESPONSE, true)
+                .apply { if (keyboard != null) putExtra(EXTRA_KEYBOARD, keyboard) }
 
         /** Fill this login. */
         fun fillIntent(context: Context, form: LoginForm, vault: String, name: String): Intent =
@@ -186,17 +226,19 @@ private fun AutofillFlow(
     picked: Pair<String, String>?,
     target: String,
     matchesOf: (List<LoginEntry>) -> List<LoginEntry>,
+    onUnlocked: (List<LoginEntry>) -> Boolean,
     onCancel: () -> Unit,
-    onItem: (ItemDetail) -> Unit,
+    onItem: (ItemDetail) -> String?,
 ) {
     val scope = rememberCoroutineScope()
     var unlocked by remember { mutableStateOf<Boolean?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var logins by remember { mutableStateOf<List<LoginEntry>?>(null) }
+    var justUnlocked by remember { mutableStateOf(false) }
 
     fun open(vault: String, name: String) = scope.launch {
         try {
-            onItem(client.item(vault, name))
+            error = onItem(client.item(vault, name))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -209,41 +251,46 @@ private fun AutofillFlow(
         if (unlocked != true) return@LaunchedEffect
         if (picked != null) {
             open(picked.first, picked.second)
-        } else {
-            try {
-                logins = LoginIndex.get(client)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                error = messageOf(e)
-            }
+            return@LaunchedEffect
+        }
+        try {
+            val all = LoginIndex.get(client)
+            if (justUnlocked && onUnlocked(matchesOf(all))) return@LaunchedEffect
+            logins = all
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = messageOf(e)
         }
     }
 
-    Column(
-        Modifier
-            .fillMaxSize()
-            .imePadding()
-            .padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
-        Text("Dern", style = MaterialTheme.typography.headlineSmall)
+    // Nothing to show while Dern works out what to do, or fills a picked
+    // login: the app being filled stays in view.
+    val quiet = unlocked == null || (unlocked == true && error == null && (picked != null || logins == null))
+    if (quiet && error == null) return
+
+    Sheet(onDismiss = onCancel) {
         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         when {
-            unlocked == null -> CircularProgressIndicator()
-            unlocked == false -> Unlock(client, onCancel) {
+            unlocked == false -> Unlock(client, target.takeIf { it.isNotEmpty() }?.let { "To fill $it" }) {
                 LoginIndex.clear()
+                justUnlocked = true
                 unlocked = true
             }
-            picked != null -> CircularProgressIndicator()
-            logins == null -> CircularProgressIndicator()
-            else -> Chooser(logins.orEmpty(), matchesOf(logins.orEmpty()), target, onCancel) { open(it.vault, it.name) }
+            unlocked == true && logins != null ->
+                Chooser(logins.orEmpty(), matchesOf(logins.orEmpty()), target) { open(it.vault, it.name) }
+            error == null -> CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
         }
+        TextButton(onClick = onCancel, modifier = Modifier.align(Alignment.End)) { Text("Cancel") }
     }
 }
 
+/**
+ * Unlocks Dern. With the fingerprint or screen lock the prompt shows by
+ * itself; the button is for after a cancelled prompt.
+ */
 @Composable
-internal fun Unlock(client: DernClient, onCancel: () -> Unit, onUnlocked: () -> Unit) {
+internal fun ColumnScope.Unlock(client: DernClient, reason: String?, onUnlocked: () -> Unit) {
     val scope = rememberCoroutineScope()
     var passphrase by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
@@ -271,20 +318,27 @@ internal fun Unlock(client: DernClient, onCancel: () -> Unit, onUnlocked: () -> 
             }
         }
     }
+    Text("Unlock Dern", style = MaterialTheme.typography.titleLarge)
+    if (!reason.isNullOrEmpty()) {
+        Text(reason, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
     if (method == UnlockMethod.DEVICE_KEY) {
         val keys = remember { KeystoreKey(activity, keyringDir(activity)) }
         val withKeys = { attempt { Protection.DeviceKey(keys.unwrap()) } }
         LaunchedEffect(Unit) { withKeys() }
-        Text("Unlock Dern to fill this form.")
         failed?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        Button(enabled = !busy, onClick = withKeys) { Text("Unlock") }
-        TextButton(onClick = onCancel) { Text("Cancel") }
+        Button(enabled = !busy, onClick = withKeys, modifier = Modifier.fillMaxWidth()) {
+            Icon(Icons.Filled.Fingerprint, contentDescription = null)
+            Spacer(Modifier.size(8.dp))
+            Text("Unlock")
+        }
         return
     }
     fun submit() {
         if (passphrase.isNotEmpty()) attempt { Protection.Passphrase(passphrase) }
     }
-    Text("Unlock Dern to fill this form.")
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
     OutlinedTextField(
         value = passphrase,
         onValueChange = { passphrase = it },
@@ -299,10 +353,13 @@ internal fun Unlock(client: DernClient, onCancel: () -> Unit, onUnlocked: () -> 
         visualTransformation = PasswordVisualTransformation(),
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
         keyboardActions = KeyboardActions(onDone = { submit() }),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .focusRequester(focus),
     )
-    Button(enabled = passphrase.isNotEmpty() && !busy, onClick = ::submit) { Text("Unlock") }
-    TextButton(onClick = onCancel) { Text("Cancel") }
+    Button(enabled = passphrase.isNotEmpty() && !busy, onClick = ::submit, modifier = Modifier.fillMaxWidth()) {
+        Text("Unlock")
+    }
 }
 
 @Composable
@@ -310,7 +367,6 @@ private fun ColumnScope.Chooser(
     all: List<LoginEntry>,
     matches: List<LoginEntry>,
     target: String,
-    onCancel: () -> Unit,
     onPick: (LoginEntry) -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
@@ -322,26 +378,35 @@ private fun ColumnScope.Chooser(
             listOfNotNull(e.name, e.username, e.url, e.vaultName).any { it.lowercase().contains(q) }
         }
     }
-    if (target.isNotEmpty()) Text("Filling $target", style = MaterialTheme.typography.bodySmall)
+    Text("Choose a login", style = MaterialTheme.typography.titleLarge)
+    if (target.isNotEmpty()) {
+        Text(
+            if (matches.isEmpty()) "Nothing saved for $target yet." else "Saved for $target first.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
     OutlinedTextField(
         value = query,
         onValueChange = { query = it },
-        label = { Text("Search") },
+        placeholder = { Text("Search logins") },
+        leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
         singleLine = true,
+        shape = MaterialTheme.shapes.extraLarge,
         modifier = Modifier.fillMaxWidth(),
     )
-    if (q.isEmpty() && matches.isNotEmpty() && target.isNotEmpty()) {
-        Text("Saved for this site or app first.", style = MaterialTheme.typography.bodySmall)
+    if (shown.isEmpty()) {
+        Text("No logins match.", modifier = Modifier.padding(vertical = 16.dp))
+        return
     }
-    LazyColumn(Modifier.weight(1f, fill = false)) {
+    LazyColumn(Modifier.heightIn(max = 420.dp).weight(1f, fill = false)) {
         items(shown, key = { it.vault + "\n" + it.name }) { e ->
-            ListItem(
-                headlineContent = { Text(e.name) },
-                supportingContent = { Text(listOfNotNull(e.username, e.vaultName).joinToString(" · ")) },
-                modifier = Modifier.clickable { onPick(e) },
+            ListRow(
+                title = e.name,
+                subtitle = listOfNotNull(e.username, e.vaultName).joinToString(" · "),
+                leading = { ItemAvatar(e.name) },
+                onClick = { onPick(e) },
             )
-            HorizontalDivider()
         }
     }
-    TextButton(onClick = onCancel) { Text("Cancel") }
 }

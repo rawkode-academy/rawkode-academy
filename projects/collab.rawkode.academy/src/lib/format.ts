@@ -25,3 +25,9 @@ export const hours = (minutes: number): string => {
 	const h = minutes / 60;
 	return `${h < 100 ? (Math.round(h * 10) / 10).toString() : numbers.format(Math.round(h))} h`;
 };
+
+/** "12s shorter", "1:05 longer" or "same length", for a change in duration. */
+export const durationDelta = (ms: number): string => {
+	if (Math.abs(ms) < 1000) return "same length";
+	return `${formatTimestamp(Math.abs(ms))} ${ms < 0 ? "shorter" : "longer"}`;
+};
