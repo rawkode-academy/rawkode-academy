@@ -1,0 +1,71 @@
+---
+import { academyDocument, button } from "@rawkodeacademy/design-system";
+import { klusteredSeason, nextEpisode } from "@/shows/klustered/season";
+
+const doc = academyDocument();
+const now = new Date();
+const next = nextEpisode(now);
+const fmt = new Intl.DateTimeFormat("en-GB", {
+	weekday: "long",
+	day: "numeric",
+	month: "long",
+	year: "numeric",
+	timeZone: "UTC",
+});
+const iso = (s: string) => s.slice(0, 10);
+const upcoming = klusteredSeason.episodes.filter((e) => new Date(e.endsAt) > now);
+const past = klusteredSeason.episodes.filter((e) => new Date(e.endsAt) <= now);
+---
+
+<section class={doc.section} id="season">
+	<div class={[doc.container, doc.stack].join(" ")}>
+		<p class={doc.kicker}>In partnership with <a class={doc.link} href={klusteredSeason.partner.url} rel="noopener noreferrer">KodeKloud</a></p>
+		<h2 class={doc.sectionTitle}>{klusteredSeason.title}</h2>
+		<p class={doc.lede}>
+			Two contestants swap broken Kubernetes clusters and try to get them working live.
+			Watch every Wednesday at 14:00 GMT from 13 January to 3 March 2027, then try the
+			challenges in KodeKloud labs.
+		</p>
+
+		{next && (
+			<div class={doc.stack}>
+				<p class={doc.kicker}>Next episode</p>
+				<h3 class={doc.cardTitle}>
+					Episode {next.number}: <time datetime={next.startsAt}>{fmt.format(new Date(next.startsAt))}, 14:00 GMT</time>
+				</h3>
+				<div class={doc.actions}>
+					{next.watchUrl && <a class={button({ variant: "solid" })} href={next.watchUrl} rel="noopener noreferrer">Watch live</a>}
+					<a class={button({ variant: next.watchUrl ? "outline" : "solid" })} href="/api/shows/klustered/schedule.ics">Add to calendar</a>
+					<a class={button({ variant: "outline" })} href="#episode-updates">Get episode updates</a>
+					<a class={button({ variant: "outline" })} href="/shows/klustered/apply">Apply for Solo</a>
+				</div>
+			</div>
+		)}
+
+		<h3 class={doc.cardTitle}>Upcoming schedule</h3>
+		<ol class={doc.list}>
+			{upcoming.map((e) => (
+				<li>
+					Episode {e.number}: <time datetime={e.startsAt}>{fmt.format(new Date(e.startsAt))}</time>, 14:00–15:00 GMT
+					{e.watchUrl && <> · <a class={doc.link} href={e.watchUrl} rel="noopener noreferrer">Watch live</a></>}
+					{e.labUrl && <> · <a class={doc.link} href={e.labUrl} rel="noopener noreferrer">Try the lab</a></>}
+				</li>
+			))}
+		</ol>
+
+		{past.length > 0 && (
+			<>
+				<h3 class={doc.cardTitle}>Past episodes</h3>
+				<ol class={doc.list}>
+					{past.map((e) => (
+						<li>
+							Episode {e.number}: {iso(e.startsAt)}
+							{e.replayUrl && <> · <a class={doc.link} href={e.replayUrl} rel="noopener noreferrer">Watch replay</a></>}
+							{e.labUrl && <> · <a class={doc.link} href={e.labUrl} rel="noopener noreferrer">Try the lab</a></>}
+						</li>
+					))}
+				</ol>
+			</>
+		)}
+	</div>
+</section>

@@ -23,6 +23,7 @@ import Page from "@/wrappers/page.astro";
 import { Image } from "astro:assets";
 import { createLogger } from "@/lib/logger";
 import { getVideoThumbnailResizedUrl } from "@/lib/video-thumbnail";
+import KlusteredSeason from "@/components/show/KlusteredSeason.astro";
 import ShowNav from "@/components/show/ShowNav.astro";
 import { getShowNav, hasExtension } from "@/lib/shows/registry";
 
@@ -261,6 +262,8 @@ if (hasEpisodeFeed && showEntry.data.podcast?.artworkUrl) {
  <ShowNav showId={showEntry.data.id} nav={showNav} active={null} />
  )}
 
+ {showEntry.data.id === "klustered" && <KlusteredSeason />}
+
  <!-- Episodes -->
  <section class={doc.section}>
  <div class={[doc.container, doc.stack].join(" ")}>
@@ -302,7 +305,7 @@ if (hasEpisodeFeed && showEntry.data.podcast?.artworkUrl) {
  )}
  </div>
  </section>
- <section class={doc.section}>
+ <section class={doc.section} id="episode-updates">
  <NewsletterCTA
  audience={`show:${showEntry.data.id}`}
  badge={isComingSoon ? "Coming soon" : isArchived ? "Show updates" : "New episodes by email"}
