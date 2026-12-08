@@ -17,8 +17,10 @@ import academy.rawkode.dern.core.ItemDetail
 import academy.rawkode.dern.core.ItemInput
 import academy.rawkode.dern.core.ItemTypeInfo
 import academy.rawkode.dern.core.ItemSummary
+import academy.rawkode.dern.core.Protection
 import academy.rawkode.dern.core.SetupListener
 import academy.rawkode.dern.core.SponsorListener
+import academy.rawkode.dern.core.UnlockMethod
 import academy.rawkode.dern.core.VaultSummary
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -96,6 +98,17 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     var addDevice by mutableStateOf(AddDeviceState())
         private set
 
+    /** How this phone's keyring opens; null before set-up. */
+    var unlockMethod by mutableStateOf<UnlockMethod?>(null)
+        private set
+
+    /** The Keystore, while the activity is alive to show its prompt. */
+    var keys: DeviceKeys? = null
+
+    /** Whether the fingerprint or screen lock can seal this phone's keys. */
+    val keystoreAvailable: Boolean
+        get() = keys?.available == true
+
     private var setupJob: Job? = null
     private var addJob: Job? = null
 
@@ -106,6 +119,7 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch {
+            unlockMethod = runCatching { client.unlockMethod() }.getOrNull()
             screen = when (client.status()) {
                 DeviceStatus.NOT_SET_UP -> Screen.Welcome
                 DeviceStatus.LOCKED -> Screen.Locked
@@ -123,12 +137,15 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
         screen = Screen.SetupForm(recover)
     }
 
-    /** Pairs this phone; [ticket] is one scanned from an enrolled device, else the phone shows one. */
-    fun pair(handle: String, deviceName: String, passphrase: String, ticket: String?) =
-        setUp { client.pair(handle, deviceName, passphrase, ticket, listener) }
+    /**
+     * Pairs this phone; [ticket] is one scanned from an enrolled device, else
+     * the phone shows one. A null [passphrase] seals the keys with the Keystore.
+     */
+    fun pair(handle: String, deviceName: String, passphrase: String?, ticket: String?) =
+        setUp(passphrase) { client.pair(handle, deviceName, it, ticket, listener) }
 
-    fun recover(handle: String, kit: String, deviceName: String, passphrase: String) =
-        setUp { client.recover(handle, kit, deviceName, passphrase, listener) }
+    fun recover(handle: String, kit: String, deviceName: String, passphrase: String?) =
+        setUp(passphrase) { client.recover(handle, kit, deviceName, it, listener) }
 
     fun cancelSetup() {
         setupJob?.cancel()
@@ -137,8 +154,36 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun unlock(passphrase: String) = launchAction {
-        account = client.unlock(passphrase)
+        account = client.unlock(Protection.Passphrase(passphrase))
         showVaults()
+    }
+
+    /** Unlocks with the fingerprint or screen lock. */
+    fun unlockWithKeys() = launchAction {
+        val key = requireKeys().unwrap()
+        try {
+            account = client.unlock(Protection.DeviceKey(key))
+        } finally {
+            key.fill(0)
+        }
+        showVaults()
+    }
+
+    /** Seals the keyring with the Keystore from now on, instead of the passphrase. */
+    fun useKeystore() = launchAction {
+        val key = requireKeys().create()
+        try {
+            client.changeProtection(Protection.DeviceKey(key))
+        } finally {
+            key.fill(0)
+        }
+        unlockMethod = UnlockMethod.DEVICE_KEY
+    }
+
+    /** Seals the keyring with [passphrase] from now on. */
+    fun usePassphrase(passphrase: String) = launchAction {
+        client.changeProtection(Protection.Passphrase(passphrase))
+        unlockMethod = UnlockMethod.PASSPHRASE
     }
 
     fun lock() {
@@ -324,13 +369,25 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.Main) { block() }
     }
 
-    private fun setUp(action: suspend () -> AccountInfo) {
+    private fun requireKeys(): DeviceKeys =
+        keys ?: throw IllegalStateException("Open Dern to use the fingerprint or screen lock")
+
+    /** Sets the phone up, sealing its keys with [passphrase], or the Keystore when null. */
+    private fun setUp(passphrase: String?, action: suspend (Protection) -> AccountInfo) {
         error = null
         progress = SetupProgress()
         screen = Screen.SettingUp
         setupJob = viewModelScope.launch {
             try {
-                account = action()
+                // Ask for the fingerprint first, while the user is looking.
+                val protection = if (passphrase != null) {
+                    Protection.Passphrase(passphrase)
+                } else {
+                    Protection.DeviceKey(requireKeys().create())
+                }
+                account = action(protection)
+                unlockMethod =
+                    if (passphrase != null) UnlockMethod.PASSPHRASE else UnlockMethod.DEVICE_KEY
                 showVaults()
             } catch (e: CancellationException) {
                 throw e

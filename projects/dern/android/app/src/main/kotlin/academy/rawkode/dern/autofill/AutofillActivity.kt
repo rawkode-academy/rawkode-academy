@@ -11,7 +11,6 @@ import android.view.WindowManager
 import android.view.autofill.AutofillId
 import android.view.autofill.AutofillManager
 import android.view.autofill.AutofillValue
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -42,17 +41,23 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.fragment.app.FragmentActivity
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import academy.rawkode.dern.DernApplication
+import academy.rawkode.dern.KeystoreKey
+import academy.rawkode.dern.keyringDir
 import academy.rawkode.dern.R
 import academy.rawkode.dern.core.DernClient
 import academy.rawkode.dern.core.DernException
 import academy.rawkode.dern.core.DeviceStatus
 import academy.rawkode.dern.core.ItemDetail
 import academy.rawkode.dern.core.LoginEntry
+import academy.rawkode.dern.core.Protection
+import academy.rawkode.dern.core.UnlockMethod
 import academy.rawkode.dern.core.autofillMatches
 import academy.rawkode.dern.ui.DernTheme
 import kotlinx.coroutines.CancellationException
@@ -63,7 +68,7 @@ import kotlinx.coroutines.launch
  * login when none was picked yet, and only then reads its secrets and hands
  * them to the app being filled.
  */
-class AutofillActivity : ComponentActivity() {
+class AutofillActivity : FragmentActivity() {
     private lateinit var client: DernClient
     private lateinit var usernameIds: List<AutofillId>
     private lateinit var passwordIds: List<AutofillId>
@@ -243,12 +248,19 @@ internal fun Unlock(client: DernClient, onCancel: () -> Unit, onUnlocked: () -> 
     var passphrase by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf<String?>(null) }
-    fun submit() {
-        if (passphrase.isEmpty() || busy) return
+    val activity = LocalContext.current as FragmentActivity
+    val method = remember { runCatching { client.unlockMethod() }.getOrNull() }
+    fun attempt(protection: suspend () -> Protection) {
+        if (busy) return
         busy = true
         scope.launch {
             try {
-                client.unlock(passphrase)
+                val chosen = protection()
+                try {
+                    client.unlock(chosen)
+                } finally {
+                    if (chosen is Protection.DeviceKey) chosen.key.fill(0)
+                }
                 onUnlocked()
             } catch (e: CancellationException) {
                 throw e
@@ -258,6 +270,19 @@ internal fun Unlock(client: DernClient, onCancel: () -> Unit, onUnlocked: () -> 
                 busy = false
             }
         }
+    }
+    if (method == UnlockMethod.DEVICE_KEY) {
+        val keys = remember { KeystoreKey(activity, keyringDir(activity)) }
+        val withKeys = { attempt { Protection.DeviceKey(keys.unwrap()) } }
+        LaunchedEffect(Unit) { withKeys() }
+        Text("Unlock Dern to fill this form.")
+        failed?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        Button(enabled = !busy, onClick = withKeys) { Text("Unlock") }
+        TextButton(onClick = onCancel) { Text("Cancel") }
+        return
+    }
+    fun submit() {
+        if (passphrase.isNotEmpty()) attempt { Protection.Passphrase(passphrase) }
     }
     Text("Unlock Dern to fill this form.")
     OutlinedTextField(

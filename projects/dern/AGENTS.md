@@ -22,7 +22,7 @@ is sans-IO and the other crates are adapters for its ports.
 | --- | --- |
 | `crates/dern-core` | Domain model, crypto, records, state machines (`pairing`, `rotation`, `device`), ports (`ports.rs`, in-memory adapters in `ports/memory.rs`), the `Engine` and `view::build`. No IO. Scenario tests in `src/engine/tests.rs`, property tests in `tests/properties.rs`. |
 | `crates/dern-atproto` | PDS sessions (OAuth with DPoP in `oauth.rs`; account password for the devnet), DID resolution, spaces transport (`Directory`, `Publisher`, `VaultTransport`). `tests/devnet.rs` runs only with `DERN_DEVNET`. |
-| `crates/dern-store` | Passphrase-protected keyring and the Turso `TrustStore`. |
+| `crates/dern-store` | The keyring, sealed by a passphrase or a device key (the Android Keystore), and the Turso `TrustStore`. |
 | `crates/dern-pairing` | Pairing tickets, `PairingChannel` (a mailbox on the PDS, or in memory) and the pairing drivers. |
 | `crates/dern-cue` | CUE `Evaluator`, core types, the pull/push working copy. |
 | `crates/dern-mobile` | The client behind the Android app, bound with UniFFI (`DernClient`). Evaluates items with cuengine, whose Go bridge it links as a shared library on Android (`build.rs`). The only crate allowed generated unsafe code (UniFFI's scaffolding); it denies its own. |

@@ -10,6 +10,7 @@ mod keyring;
 mod trust;
 
 pub use keyring::{
-    KeyProtector, Keyring, KeyringContents, OAuthSession, PassphraseProtector, SessionConfig,
+    AnyProtector, DeviceKeyProtector, KeyProtector, Keyring, KeyringContents, OAuthSession,
+    PassphraseProtector, SessionConfig, sealed_scheme,
 };
 pub use trust::TursoTrustStore;
