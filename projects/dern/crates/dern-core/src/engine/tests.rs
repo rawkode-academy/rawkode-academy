@@ -3827,3 +3827,213 @@ async fn encrypted_account_index_and_invite_links_and_discovery() {
     );
     assert_eq!(bob.discover_invites().await.unwrap(), Vec::new());
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // end-to-end passkey lifecycle + rotation + CXF scenario
+async fn passkey_lifecycle_attach_assertion_shared_rotation_and_cxf_round_trip() {
+    use crate::passkey::{
+        PasskeyAlgorithm, PasskeyCreateRequest, PasskeyGetRequest, verify_assertion_response,
+        verify_attestation_object,
+    };
+
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let (bob, _) = account(&net, "did:plc:bob").await;
+    introduce(&alice, &bob).await;
+    let personal_vault = personal("did:plc:alice");
+
+    // 1. Standalone #Passkey creation (ES256) + attestation check + duplicate excludeCredentials.
+    let challenge = Bytes(b"webauthn-create-challenge-32bytes!".to_vec());
+    let mut create_req = PasskeyCreateRequest::new(
+        "github.com",
+        "https://github.com",
+        Bytes(vec![1, 2, 3, 4]),
+        "alice@example.com",
+        challenge,
+    );
+    create_req.rp_name = Some("GitHub".into());
+    create_req.user_display_name = Some("Alice".into());
+    let (_rec, created) = alice
+        .create_passkey(&personal_vault, &create_req, None, None)
+        .await
+        .unwrap();
+    let att =
+        verify_attestation_object(created.attestation_object.as_slice(), "github.com").unwrap();
+    assert_eq!(att.credential_id, created.credential_id);
+
+    let mut dup_req = create_req.clone();
+    dup_req.exclude_credentials = vec![created.credential_id.clone()];
+    assert!(
+        alice
+            .create_passkey(&personal_vault, &dup_req, None, None)
+            .await
+            .is_err(),
+        "excludeCredentials must reject duplicate registration in vault"
+    );
+
+    // 2. Attach passkey (EdDSA) onto an existing #Login item while preserving its password.
+    alice
+        .put_item(&personal_vault, login("Linear", "linear-pw"))
+        .await
+        .unwrap();
+    let mut ed_req = PasskeyCreateRequest::new(
+        "linear.app",
+        "https://linear.app",
+        Bytes(vec![9, 8, 7, 6]),
+        "alice@linear.app",
+        Bytes(b"linear-challenge-32-bytes-minimum".to_vec()),
+    );
+    ed_req.pub_key_cred_params = vec![PasskeyAlgorithm::EdDsa.cose_id()];
+    let (_rec2, attached_resp) = alice
+        .create_passkey(&personal_vault, &ed_req, None, Some("Linear"))
+        .await
+        .unwrap();
+    assert_eq!(attached_resp.algorithm, PasskeyAlgorithm::EdDsa.cose_id());
+    let linear_item = alice.get_item(&personal_vault, "Linear").await.unwrap();
+    assert_eq!(linear_item.plaintext.fields["password"], "linear-pw");
+    assert!(linear_item.plaintext.has_passkey());
+
+    // 3. List & find passkeys across vaults (standalone + attached), sign assertion, verify & check signCount.
+    let all = alice.list_passkeys(None, false).await.unwrap();
+    assert_eq!(all.len(), 2);
+    assert!(
+        all.iter()
+            .any(|e| !e.attached && e.credential.rp_id == "github.com")
+    );
+    assert!(
+        all.iter()
+            .any(|e| e.attached && e.credential.rp_id == "linear.app")
+    );
+
+    let assert_challenge = Bytes(b"webauthn-get-challenge-32-bytes!!".to_vec());
+    let mut get_req = PasskeyGetRequest::new(
+        "linear.app",
+        "https://app.linear.app",
+        assert_challenge.clone(),
+    );
+    get_req.allow_credentials = vec![attached_resp.credential_id.clone()];
+    let (after_entry, assertion) = alice
+        .get_passkey_assertion(None, &get_req, None, true)
+        .await
+        .unwrap();
+    assert_eq!(after_entry.credential.sign_count, 1);
+    verify_assertion_response(
+        after_entry.credential.public_key_cose.as_slice(),
+        "linear.app",
+        "https://app.linear.app",
+        assert_challenge.as_slice(),
+        &assertion,
+    )
+    .unwrap();
+
+    // 4. Shared vault passkeys (both standalone #Passkey and attached on #Login):
+    //    - Reader can list and assert via shared item link / shared vault.
+    //    - Unsharing Bob rotates the vault and flags passkeys with `needs_rotation`.
+    let team = alice
+        .create_vault("TeamPasskeys", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    alice
+        .create_passkey(&team, &create_req, Some("Team GitHub Passkey"), None)
+        .await
+        .unwrap();
+    alice
+        .put_item(&team, login("Team AWS", "aws-pw"))
+        .await
+        .unwrap();
+    alice
+        .attach_passkey(&team, "Team AWS", &attached_resp.credential)
+        .await
+        .unwrap();
+    alice
+        .share(&team, "did:plc:bob", Role::Reader, None)
+        .await
+        .unwrap();
+    let bob_team_pks = bob.list_passkeys(Some(&team), false).await.unwrap();
+    assert_eq!(bob_team_pks.len(), 2);
+
+    // Reader can still sign an assertion (without mutating the vault).
+    let (bob_entry, bob_assert) = bob
+        .get_passkey_assertion(Some(&team), &get_req, None, true)
+        .await
+        .unwrap();
+    verify_assertion_response(
+        bob_entry.credential.public_key_cose.as_slice(),
+        "linear.app",
+        "https://app.linear.app",
+        assert_challenge.as_slice(),
+        &bob_assert,
+    )
+    .unwrap();
+
+    // Remove Bob -> membership shrinks -> both passkeys flagged `needs_rotation`.
+    alice.unshare(&team, "did:plc:bob").await.unwrap();
+    let team_pks = alice.list_passkeys(Some(&team), false).await.unwrap();
+    assert_eq!(team_pks.len(), 2);
+    assert!(team_pks.iter().all(|e| e.needs_rotation));
+    assert!(
+        alice
+            .get_item(&team, "Team AWS")
+            .await
+            .unwrap()
+            .plaintext
+            .needs_rotation
+    );
+
+    // 5. CXF export & import round-trip into a fresh vault.
+    let cxf = alice
+        .export_passkeys_cxf(Some(&personal_vault))
+        .await
+        .unwrap();
+    let archive_vault = alice
+        .create_vault("ImportedPasskeys", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    let imported = alice
+        .import_passkeys_cxf(&archive_vault, &cxf)
+        .await
+        .unwrap();
+    assert_eq!(imported.len(), 2);
+    let imported_list = alice
+        .list_passkeys(Some(&archive_vault), false)
+        .await
+        .unwrap();
+    assert_eq!(imported_list.len(), 2);
+
+    // Re-importing the same CXF updates existing credential items rather than duplicating them.
+    let reimported = alice
+        .import_passkeys_cxf(&archive_vault, &cxf)
+        .await
+        .unwrap();
+    assert_eq!(reimported.len(), 2);
+    assert_eq!(
+        alice
+            .list_passkeys(Some(&archive_vault), false)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Detaching/deleting an attached passkey on #Login removes only the passkey section, preserving password.
+    alice
+        .delete_passkey(&personal_vault, "Linear", None)
+        .await
+        .unwrap();
+    let after_detach = alice.get_item(&personal_vault, "Linear").await.unwrap();
+    assert_eq!(after_detach.plaintext.fields["password"], "linear-pw");
+    assert!(!after_detach.plaintext.has_passkey());
+
+    // Deleting a standalone #Passkey item removes the item.
+    alice
+        .delete_passkey(&personal_vault, "github.com (alice@example.com)", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        alice
+            .list_passkeys(Some(&personal_vault), false)
+            .await
+            .unwrap(),
+        Vec::new(),
+    );
+}

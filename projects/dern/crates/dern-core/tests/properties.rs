@@ -14,6 +14,12 @@ use dern_core::item::{
 };
 use dern_core::keys::{AccountKeys, DeviceId, DeviceKeys, DeviceKind};
 use dern_core::membership::{self, MembershipLog, NewEntry, Role};
+use dern_core::passkey::{
+    self, DEFAULT_PUB_KEY_CRED_PARAMS, PasskeyAlgorithm, PasskeyCreateRequest, PasskeyCredential,
+    PasskeyGetRequest, attach_passkey, create_credential, detach_passkey, export_cxf,
+    get_assertion, import_cxf, item_passkeys, validate_rp_and_origin, verify_assertion,
+    verify_assertion_response, verify_attestation_object,
+};
 use dern_core::records::{AuthorRef, MetaRecord};
 use dern_core::recovery::{RecoveryKit, SecretKey};
 use dern_core::schema;
@@ -715,5 +721,124 @@ proptest! {
             prop_assert!(secret.open_message(role, other_seq, &msg).is_err());
         }
         prop_assert!(PairingSecret::generate().open_message(role, seq, &msg).is_err());
+    }
+}
+
+proptest! {
+    #![proptest_config(config(64))]
+
+    /// WebAuthn RP ID / origin validation never panics, enforces PSL suffixes,
+    /// requires HTTPS outside localhost, and scopes origins to subdomains.
+    #[test]
+    fn passkey_rp_and_origin_enforces_psl_and_scope(
+        label in "[a-z][a-z0-9-]{0,10}[a-z0-9]",
+        sub in "[a-z][a-z0-9]{0,8}",
+        tld in prop_oneof![Just("com"), Just("co.uk"), Just("github.io"), Just("pages.dev")],
+        arb_rp in ".*",
+        arb_origin in ".*",
+    ) {
+        let _ = validate_rp_and_origin(&arb_rp, &arb_origin);
+        let rp = format!("app-{label}.{tld}");
+        let exact_https = format!("https://{rp}");
+        let sub_https = format!("https://{sub}.{rp}");
+        let insecure_http = format!("http://{rp}");
+        let sub_rp = format!("{sub}.{rp}");
+        prop_assert!(validate_rp_and_origin(&rp, &exact_https).is_ok());
+        prop_assert!(validate_rp_and_origin(&rp, &sub_https).is_ok());
+        prop_assert!(validate_rp_and_origin(&sub_rp, &exact_https).is_err());
+        prop_assert!(validate_rp_and_origin(&rp, &insecure_http).is_err());
+        prop_assert!(validate_rp_and_origin(tld, &exact_https).is_err());
+        prop_assert!(validate_rp_and_origin(tld, &sub_https).is_err());
+    }
+
+    /// Arbitrary input never panics the CXF importer or RP ID validator.
+    #[test]
+    fn passkey_parsers_never_panic(s in ".*") {
+        let _ = import_cxf(&s);
+        let _ = passkey::validate_rp_id(&s);
+    }
+
+    /// ES256 and EdDSA passkeys round-trip through WebAuthn create/get, verification,
+    /// #Passkey/#Login item serialization, and FIDO CXF export/import.
+    #[test]
+    fn passkey_webauthn_item_and_cxf_round_trip(
+        use_eddsa in any::<bool>(),
+        user_name in "[a-z0-9._-]{1,16}",
+        user_handle in prop::collection::vec(any::<u8>(), 1..=64),
+        challenge in prop::collection::vec(any::<u8>(), 1..=64),
+        now in any::<u64>(),
+        flip in any::<prop::sample::Index>(),
+    ) {
+        let mut req = PasskeyCreateRequest::new(
+            "example.com",
+            "https://app.example.com",
+            Bytes(user_handle),
+            user_name,
+            Bytes(challenge.clone()),
+        );
+        req.pub_key_cred_params = if use_eddsa {
+            vec![PasskeyAlgorithm::EdDsa.cose_id()]
+        } else {
+            DEFAULT_PUB_KEY_CRED_PARAMS.to_vec()
+        };
+        let created = create_credential(&req, now).unwrap();
+        let expected_alg = if use_eddsa {
+            PasskeyAlgorithm::EdDsa
+        } else {
+            PasskeyAlgorithm::Es256
+        };
+        prop_assert_eq!(created.credential.algorithm, expected_alg);
+        let att =
+            verify_attestation_object(created.attestation_object.as_slice(), "example.com").unwrap();
+        prop_assert_eq!(att.credential_id, created.credential_id.clone());
+        prop_assert_eq!(att.public_key_cose, created.public_key_cose.clone());
+
+        let mut get_req =
+            PasskeyGetRequest::new("example.com", "https://example.com", Bytes(challenge.clone()));
+        get_req.allow_credentials = vec![created.credential.credential_id.clone()];
+        let assertion = get_assertion(&created.credential, &get_req).unwrap();
+        prop_assert!(
+            verify_assertion_response(
+                created.public_key_cose.as_slice(),
+                "example.com",
+                "https://example.com",
+                &challenge,
+                &assertion,
+            )
+            .is_ok()
+        );
+
+        let mut bad_sig = assertion.signature.as_slice().to_vec();
+        let idx = flip.index(bad_sig.len());
+        bad_sig[idx] ^= 0x01;
+        prop_assert!(
+            verify_assertion(
+                created.public_key_cose.as_slice(),
+                "example.com",
+                assertion.authenticator_data.as_slice(),
+                &assertion.client_data_hash,
+                &bad_sig,
+            )
+            .is_err()
+        );
+
+        let standalone = created.credential.to_item_plaintext(None);
+        prop_assert!(standalone.has_passkey());
+        prop_assert_eq!(
+            PasskeyCredential::from_item_plaintext(&standalone).unwrap(),
+            created.credential.clone()
+        );
+
+        let mut login = ItemPlaintext::new("example", ItemType::parse("#Login").unwrap());
+        login.fields.insert("password".into(), "secret".into());
+        attach_passkey(&mut login, &created.credential).unwrap();
+        prop_assert_eq!(item_passkeys(&login).unwrap(), vec![created.credential.clone()]);
+        prop_assert_eq!(
+            detach_passkey(&mut login, created.credential.credential_id.as_slice()).unwrap(),
+            Some(created.credential.clone())
+        );
+
+        let cxf = export_cxf(std::slice::from_ref(&created.credential), now).unwrap();
+        prop_assert_eq!(import_cxf(&cxf).unwrap(), vec![created.credential.clone()]);
     }
 }

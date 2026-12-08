@@ -38,6 +38,7 @@ pub mod keys;
 pub mod membership;
 pub mod nsid;
 pub mod pairing;
+pub mod passkey;
 pub mod ports;
 pub mod records;
 pub mod recovery;

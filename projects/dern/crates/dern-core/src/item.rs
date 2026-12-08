@@ -23,6 +23,12 @@ pub const CONTACTS_ITEM_ID: &str = "dern-contacts";
 /// Deterministic `item_id` for an account's encrypted personal vault/item index.
 pub const INDEX_ITEM_ID: &str = "dern-index";
 
+/// Core CUE type name for standalone passkey items.
+pub const PASSKEY_ITEM_TYPE: &str = "#Passkey";
+
+/// Default [`CustomSection::title`] used when attaching passkeys to a `#Login` item.
+pub const PASSKEY_SECTION_TITLE: &str = "Passkey";
+
 /// An item's type: the name of a CUE definition in the vault's config, such
 /// as `#Passport`, or one of Dern's reserved internal types.
 ///
@@ -67,6 +73,8 @@ impl ItemType {
     /// Environment variables for `dern run` and machine bundles, when the
     /// vault's config does not define `env` itself.
     pub const ENV: &'static str = "#Env";
+    /// Standalone W3C WebAuthn passkey credential item.
+    pub const PASSKEY: &'static str = PASSKEY_ITEM_TYPE;
 
     /// Parses a user-supplied type: a CUE definition name (`#Name`).
     pub fn parse(s: &str) -> Result<Self> {
@@ -444,6 +452,29 @@ impl ItemPlaintext {
                 sec.fields
                     .iter()
                     .any(|f| f.kind == CustomFieldKind::Totp && !f.value.is_empty())
+            })
+    }
+
+    /// Whether the item is a standalone `#Passkey` or carries at least one
+    /// attached [`PASSKEY_SECTION_TITLE`] custom section.
+    #[must_use]
+    pub fn has_passkey(&self) -> bool {
+        (self.kind.as_str() == PASSKEY_ITEM_TYPE
+            && self
+                .fields
+                .get("credentialId")
+                .is_some_and(|v| !v.is_empty())
+            && self.fields.get("privateKey").is_some_and(|v| !v.is_empty()))
+            || self.sections.iter().any(|sec| {
+                sec.title == PASSKEY_SECTION_TITLE
+                    && sec
+                        .fields
+                        .iter()
+                        .any(|f| f.label == "credentialId" && !f.value.is_empty())
+                    && sec
+                        .fields
+                        .iter()
+                        .any(|f| f.label == "privateKey" && !f.value.is_empty())
             })
     }
 }
@@ -941,5 +972,38 @@ mod tests {
         assert_eq!(pt.urls, Vec::new());
         assert_eq!(pt.sections, Vec::new());
         assert_eq!(pt.attachments, Vec::new());
+    }
+
+    #[test]
+    fn item_plaintext_has_passkey_detects_standalone_and_attached() {
+        let mut login = plaintext();
+        assert!(!login.has_passkey());
+        login.sections.push(CustomSection {
+            title: PASSKEY_SECTION_TITLE.into(),
+            fields: vec![
+                CustomField {
+                    label: "credentialId".into(),
+                    value: "Y3JlZDE".into(),
+                    kind: CustomFieldKind::Text,
+                },
+                CustomField {
+                    label: "privateKey".into(),
+                    value: "c2VjcmV0".into(),
+                    kind: CustomFieldKind::Concealed,
+                },
+            ],
+        });
+        assert!(login.has_passkey());
+
+        let mut standalone =
+            ItemPlaintext::new("gh-pk", ItemType::parse(PASSKEY_ITEM_TYPE).unwrap());
+        assert!(!standalone.has_passkey());
+        standalone
+            .fields
+            .insert("credentialId".into(), "Y3JlZDI".into());
+        standalone
+            .fields
+            .insert("privateKey".into(), "c2VjcmV0".into());
+        assert!(standalone.has_passkey());
     }
 }
