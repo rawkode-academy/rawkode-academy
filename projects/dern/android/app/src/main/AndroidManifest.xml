@@ -45,6 +45,7 @@
         <activity
             android:name=".autofill.AutofillActivity"
             android:excludeFromRecents="true"
+            android:theme="@style/Theme.Dern.Autofill"
             android:exported="false"
             android:taskAffinity=""
             android:windowSoftInputMode="adjustResize" />
@@ -52,6 +53,7 @@
         <activity
             android:name=".autofill.AutofillSaveActivity"
             android:excludeFromRecents="true"
+            android:theme="@style/Theme.Dern.Autofill"
             android:exported="false"
             android:taskAffinity=""
             android:windowSoftInputMode="adjustResize" />
