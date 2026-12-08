@@ -162,22 +162,14 @@ pub(crate) fn checked_url(what: &'static str, url: &Url, allow_insecure_local: b
 }
 
 /// Parses and validates an endpoint URL against HTTPS and SSRF rules.
-pub(crate) fn checked_endpoint(
-    what: &'static str,
-    s: &str,
-    allow_insecure_local: bool,
-) -> Result<Url> {
+pub fn checked_endpoint(what: &'static str, s: &str, allow_insecure_local: bool) -> Result<Url> {
     let url = Url::parse(s).map_err(|e| Error::malformed(what, e))?;
     checked_url(what, &url, allow_insecure_local)?;
     Ok(url)
 }
 
 /// Parses and validates a base service URL (no query string or dot-segments).
-pub(crate) fn checked_base_url(
-    what: &'static str,
-    s: &str,
-    allow_insecure_local: bool,
-) -> Result<Url> {
+pub fn checked_base_url(what: &'static str, s: &str, allow_insecure_local: bool) -> Result<Url> {
     let url = checked_endpoint(what, s, allow_insecure_local)?;
     if url.query().is_some() {
         return Err(Error::Protocol(format!(

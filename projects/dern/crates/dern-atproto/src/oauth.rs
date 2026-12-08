@@ -64,17 +64,19 @@ pub type GrantSink = Arc<dyn Fn(OAuthGrant) -> GrantSinkFuture + Send + Sync>;
 #[must_use]
 pub fn scope() -> String {
     format!(
-        "atproto repo:{root} repo:{device} repo:{revocation} \
+        "atproto repo:{root} repo:{root_rotation} repo:{device} repo:{revocation} \
          space:{space}?authority=*&collection={envelope}&collection={item}\
-         &collection={meta}&manage=create&manage=update \
+         &collection={meta}&collection={recovery}&manage=create&manage=update \
          space:{pairing}?collection={pairing_message}&manage=create&manage=delete",
         root = nsid::ROOT,
+        root_rotation = nsid::ROOT_ROTATION,
         device = nsid::DEVICE,
         revocation = nsid::REVOCATION,
         space = nsid::VAULT_SPACE,
         envelope = nsid::ENVELOPE,
         item = nsid::ITEM,
         meta = nsid::META,
+        recovery = nsid::RECOVERY,
         pairing = nsid::PAIRING_SPACE,
         pairing_message = nsid::PAIRING_MESSAGE,
     )
@@ -358,7 +360,7 @@ async fn dpop_form(
 }
 
 /// Validates a loopback OAuth redirect URI (`http://127.0.0.1:<port>/...` or `http://[::1]:<port>/...`).
-pub(crate) fn validate_loopback_redirect_uri(redirect_uri: &str) -> Result<Url> {
+pub fn validate_loopback_redirect_uri(redirect_uri: &str) -> Result<Url> {
     let url = Url::parse(redirect_uri).map_err(|e| Error::malformed("redirect_uri", e))?;
     if url.scheme() != "http" {
         return Err(Error::Protocol(
@@ -394,7 +396,7 @@ pub(crate) fn validate_loopback_redirect_uri(redirect_uri: &str) -> Result<Url> 
 }
 
 /// Validates and extracts the authorization server issuer from protected resource metadata.
-fn validate_protected_resource_meta(
+pub fn validate_protected_resource_meta(
     meta: &Value,
     expected_pds: &str,
     allow_insecure_local: bool,
@@ -445,7 +447,9 @@ fn json_string_array_contains(meta: &Value, key: &str, required: &str) -> bool {
         .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(required)))
 }
 
-fn validate_as_metadata(
+/// Validates authorization server metadata and extracts its PAR, authorization,
+/// token, and optional revocation endpoints.
+pub fn validate_as_metadata(
     meta: &Value,
     issuer: &str,
     allow_insecure_local: bool,
@@ -738,7 +742,9 @@ impl Authorization {
     }
 }
 
-fn parse_callback_query(query: &str) -> Result<HashMap<String, String>> {
+/// Parses and validates an OAuth callback query string, rejecting fragments,
+/// control characters, and duplicate parameters.
+pub fn parse_callback_query(query: &str) -> Result<HashMap<String, String>> {
     if query.contains('#') || query.bytes().any(|b| b.is_ascii_control()) {
         return Err(Error::malformed(
             "oauth callback",
@@ -1203,13 +1209,20 @@ async fn read_http_head(stream: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-enum CallbackDisposition {
+/// Outcome of validating a raw loopback HTTP callback request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallbackDisposition {
+    /// Callback matched host, path, and state; carries the query string.
     Accepted(String),
+    /// Request targeted another path.
     NotFound,
+    /// Malformed HTTP request, mismatched host/state, or duplicate headers.
     BadRequest,
 }
 
-fn evaluate_callback_request(
+/// Validates a raw HTTP request received on the OAuth loopback callback listener.
+#[must_use]
+pub fn evaluate_callback_request(
     raw: &[u8],
     expected_host: &str,
     expected_state: &str,
@@ -1352,15 +1365,17 @@ mod tests {
         let mut reordered = ok;
         reordered["scope"] = json!(format!(
             "space:{}?manage=delete&manage=create&collection={} \
-             repo:{} repo:{} repo:{} \
-             space:{}?manage=update&manage=create&collection={}&collection={}&collection={}&authority=* \
+             repo:{} repo:{} repo:{} repo:{} \
+             space:{}?manage=update&manage=create&collection={}&collection={}&collection={}&collection={}&authority=* \
              atproto",
             nsid::PAIRING_SPACE,
             nsid::PAIRING_MESSAGE,
             nsid::REVOCATION,
             nsid::DEVICE,
+            nsid::ROOT_ROTATION,
             nsid::ROOT,
             nsid::VAULT_SPACE,
+            nsid::RECOVERY,
             nsid::META,
             nsid::ITEM,
             nsid::ENVELOPE,

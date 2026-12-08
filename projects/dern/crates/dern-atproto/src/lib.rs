@@ -25,7 +25,10 @@ pub mod oauth;
 mod xrpc;
 
 pub use credential::SpaceCredentials;
-pub use endpoint::is_loopback_http;
-pub use identity::{DidResolver, PlcResolver, resolve_identity, validate_did, validate_handle};
+pub use endpoint::{checked_base_url, checked_endpoint, is_loopback_http};
+pub use identity::{
+    DidResolver, PlcResolver, parse_dns_anchor_txt, resolve_dns_anchor, resolve_dns_anchor_at,
+    resolve_identity, validate_did, validate_handle,
+};
 pub use network::AtprotoNetwork;
-pub use xrpc::{Session, Xrpc};
+pub use xrpc::{Session, Xrpc, pds_from_did_doc};

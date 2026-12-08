@@ -289,7 +289,7 @@ impl std::fmt::Debug for Session {
 }
 
 /// Validates and extracts the `#atproto_pds` service endpoint of `did` from `doc`.
-pub(crate) fn pds_from_did_doc(
+pub fn pds_from_did_doc(
     did: &str,
     doc: &Value,
     allow_insecure_local: bool,

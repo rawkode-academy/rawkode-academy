@@ -12,7 +12,9 @@ use dern_core::pairing::PairingPost;
 use dern_core::ports::{
     Directory, PairingMailbox, Publisher, RepoSnapshot, SpacePolicy, VaultSnapshot, VaultTransport,
 };
-use dern_core::records::{DeviceRecord, RawRecord, RevocationRecord, RootRecord, to_value};
+use dern_core::records::{
+    DeviceRecord, RawRecord, RevocationRecord, RootRecord, RootRotationRecord, to_value,
+};
 use dern_core::vault::VaultRef;
 use dern_core::{Error, Result};
 use reqwest::header::HeaderMap;
@@ -51,6 +53,12 @@ impl AtprotoNetwork {
     #[must_use]
     pub fn session(&self) -> &Session {
         &self.session
+    }
+
+    /// The DID resolver used by this network adapter.
+    #[must_use]
+    pub fn resolver(&self) -> &dyn DidResolver {
+        self.resolver.as_ref()
     }
 
     async fn record_policy(&self, vault: &VaultRef, policy: SpacePolicy) {
@@ -397,6 +405,7 @@ impl Directory for AtprotoNetwork {
             root,
             devices: self.list_public(&pds, did, nsid::DEVICE).await?,
             revocations: self.list_public(&pds, did, nsid::REVOCATION).await?,
+            root_rotations: self.list_public(&pds, did, nsid::ROOT_ROTATION).await?,
         })
     }
 }
@@ -409,6 +418,15 @@ impl Publisher for AtprotoNetwork {
 
     async fn publish_root(&self, record: &RootRecord) -> Result<()> {
         self.put_public(nsid::ROOT, "self", to_value(record)).await
+    }
+
+    async fn publish_root_rotation(&self, record: &RootRotationRecord) -> Result<()> {
+        self.put_public(
+            nsid::ROOT_ROTATION,
+            &RootRotationRecord::rkey_for(record.seq),
+            to_value(record),
+        )
+        .await
     }
 
     async fn publish_device(&self, record: &DeviceRecord) -> Result<()> {
@@ -652,7 +670,10 @@ impl PairingMailbox for AtprotoNetwork {
             .await?
             .into_iter()
             .filter(|r| r.collection == nsid::PAIRING_MESSAGE)
-            .filter_map(|r| serde_json::from_value(r.value).ok())
+            .filter_map(|r| {
+                let post: PairingPost = serde_json::from_value(r.value).ok()?;
+                (r.rkey == format!("{}-{}", post.from.as_str(), post.seq)).then_some(post)
+            })
             .collect())
     }
 

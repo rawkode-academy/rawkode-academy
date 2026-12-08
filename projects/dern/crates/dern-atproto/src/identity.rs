@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use dern_core::bundle::TrustAnchor;
 use dern_core::{Error, Result};
 use reqwest::header::HeaderMap;
 use url::{Host, Url};
@@ -16,6 +17,7 @@ use crate::xrpc::{Xrpc, pds_from_did_doc};
 
 const MAX_DID_LEN: usize = 2048;
 const MAX_CACHE_ENTRIES: usize = 4096;
+const DEFAULT_DOH_ENDPOINT: &str = "https://cloudflare-dns.com/dns-query";
 
 /// Resolves an account's DID to its PDS and verified handles.
 #[async_trait]
@@ -424,6 +426,193 @@ pub async fn resolve_identity(
     verify_handle_did(resolver, handle, &did, allow_local).await
 }
 
+fn unquote_dns_txt(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('"') {
+        return Ok(trimmed.to_owned());
+    }
+    let mut out = String::new();
+    let mut chars = trimmed.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_ascii_whitespace() {
+            continue;
+        }
+        if c != '"' {
+            return Err(Error::malformed("dns txt", "unexpected unquoted segment"));
+        }
+        let mut closed = false;
+        while let Some(inner) = chars.next() {
+            if inner == '"' {
+                closed = true;
+                break;
+            }
+            if inner == '\\' {
+                let esc = chars
+                    .next()
+                    .ok_or_else(|| Error::malformed("dns txt", "dangling escape"))?;
+                out.push(esc);
+            } else {
+                out.push(inner);
+            }
+        }
+        if !closed {
+            return Err(Error::malformed("dns txt", "unterminated quoted string"));
+        }
+    }
+    Ok(out)
+}
+
+/// Parses a `_dern.<handle>` DNS TXT record payload into a [`TrustAnchor`].
+///
+/// Accepts either bare `<did>#<fingerprint>` or key-value records such as
+/// `v=dern1; anchor=<did>#<fingerprint>` (with optional DNS TXT chunk quoting).
+pub fn parse_dns_anchor_txt(raw: &str) -> Result<TrustAnchor> {
+    let text = unquote_dns_txt(raw)?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(Error::malformed("dns trust anchor", "empty TXT record"));
+    }
+    let anchor = if trimmed.contains('=') {
+        let mut version: Option<&str> = None;
+        let mut anchor_val: Option<&str> = None;
+        let mut did_val: Option<&str> = None;
+        let mut fp_val: Option<&str> = None;
+        for part in trimmed
+            .split([';', ' ', '\t'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let (k, v) = part
+                .split_once('=')
+                .ok_or_else(|| Error::malformed("dns trust anchor", "expected key=value pair"))?;
+            let val = v.trim();
+            match k.trim() {
+                "v" => {
+                    if version.is_some() || val != "dern1" {
+                        return Err(Error::malformed(
+                            "dns trust anchor",
+                            format!("unsupported DNS anchor version {val:?}"),
+                        ));
+                    }
+                    version = Some(val);
+                }
+                "anchor" | "dern" => {
+                    if anchor_val.replace(val).is_some() {
+                        return Err(Error::malformed(
+                            "dns trust anchor",
+                            "duplicate anchor field",
+                        ));
+                    }
+                }
+                "did" => {
+                    if did_val.replace(val).is_some() {
+                        return Err(Error::malformed("dns trust anchor", "duplicate did field"));
+                    }
+                }
+                "fp" | "fingerprint" => {
+                    if fp_val.replace(val).is_some() {
+                        return Err(Error::malformed(
+                            "dns trust anchor",
+                            "duplicate fingerprint field",
+                        ));
+                    }
+                }
+                other => {
+                    return Err(Error::malformed(
+                        "dns trust anchor",
+                        format!("unknown DNS anchor field {other:?}"),
+                    ));
+                }
+            }
+        }
+        match (anchor_val, did_val, fp_val) {
+            (Some(a), None, None) => TrustAnchor::parse(a)?,
+            (None, Some(d), Some(fp)) => TrustAnchor::parse(&format!("{d}#{fp}"))?,
+            _ => {
+                return Err(Error::malformed(
+                    "dns trust anchor",
+                    "expected anchor=<did>#<fp> or did=<did>; fp=<fp>",
+                ));
+            }
+        }
+    } else {
+        TrustAnchor::parse(trimmed)?
+    };
+    validate_did(&anchor.did, false)?;
+    Ok(anchor)
+}
+
+/// Resolves an optional out-of-band root anchor from `_dern.<handle>` TXT
+/// records using DNS-over-HTTPS (`https://cloudflare-dns.com/dns-query`).
+pub async fn resolve_dns_anchor(xrpc: &Xrpc, handle: &str) -> Result<Option<TrustAnchor>> {
+    resolve_dns_anchor_at(xrpc, DEFAULT_DOH_ENDPOINT, handle).await
+}
+
+/// Resolves an optional out-of-band root anchor from `_dern.<handle>` TXT
+/// records against an explicit DNS-over-HTTPS JSON endpoint.
+pub async fn resolve_dns_anchor_at(
+    xrpc: &Xrpc,
+    doh_endpoint: &str,
+    handle: &str,
+) -> Result<Option<TrustAnchor>> {
+    let allow_local = xrpc.allow_insecure_local();
+    let handle = handle.strip_prefix('@').unwrap_or(handle);
+    validate_handle(handle)?;
+    let url = checked_endpoint("dns-over-https", doh_endpoint, allow_local)?;
+    let qname = format!("_dern.{}", handle.to_ascii_lowercase());
+    let req = xrpc
+        .client()?
+        .get(url)
+        .query(&[("name", qname.as_str()), ("type", "TXT")])
+        .header(reqwest::header::ACCEPT, "application/dns-json")
+        .build()
+        .map_err(|e| Error::port("dns", e))?;
+    let res = xrpc
+        .send_with_retry("dns-anchor", req, MAX_ATPROTO_DID_BYTES, true)
+        .await?;
+    if !res.status.is_success() {
+        return Err(Error::port("dns", format!("DoH HTTP {}", res.status)));
+    }
+    let body: serde_json::Value =
+        serde_json::from_str(&res.text).map_err(|e| Error::malformed("dns json", e))?;
+    match body["Status"].as_u64() {
+        Some(3) => return Ok(None),
+        Some(0) | None => {}
+        Some(code) => {
+            return Err(Error::port("dns", format!("DoH status {code}")));
+        }
+    }
+    let Some(answers) = body["Answer"].as_array() else {
+        return Ok(None);
+    };
+    let mut found: Option<TrustAnchor> = None;
+    for ans in answers {
+        if ans["type"].as_u64() != Some(16) {
+            continue;
+        }
+        let Some(name) = ans["name"].as_str() else {
+            continue;
+        };
+        if !name.trim_end_matches('.').eq_ignore_ascii_case(&qname) {
+            continue;
+        }
+        let Some(data) = ans["data"].as_str() else {
+            continue;
+        };
+        let anchor = parse_dns_anchor_txt(data)?;
+        if let Some(prev) = &found {
+            if *prev != anchor {
+                return Err(Error::Protocol(format!(
+                    "conflicting _dern TXT anchors for {handle}"
+                )));
+            }
+        } else {
+            found = Some(anchor);
+        }
+    }
+    Ok(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -645,5 +834,105 @@ mod tests {
             "https://pds.example"
         );
         assert_eq!(resolver.handles(did).await.unwrap(), vec!["alice.test"]);
+    }
+
+    #[test]
+    fn parses_dns_anchor_txt_formats_and_rejects_malformed() {
+        let did = "did:plc:abcdefghijklmnopqrstuvwx";
+        let fp = "ab".repeat(32);
+        let raw = format!("{did}#{fp}");
+        let expected = TrustAnchor::parse(&raw).unwrap();
+
+        assert_eq!(parse_dns_anchor_txt(&raw).unwrap(), expected);
+        assert_eq!(
+            parse_dns_anchor_txt(&format!("\"v=dern1; anchor={raw}\"")).unwrap(),
+            expected
+        );
+        assert_eq!(
+            parse_dns_anchor_txt(&format!("\"v=dern1; \" \"did={did}; fp={fp}\"")).unwrap(),
+            expected
+        );
+
+        for bad in [
+            "",
+            "\"\"",
+            "\"unterminated",
+            &format!("v=dern2; anchor={raw}"),
+            &format!("v=dern1; anchor={raw}; unknown=1"),
+            "v=dern1; anchor=did:web:localhost#ab",
+            &format!("v=dern1; anchor=did:plc:bad#{fp}"),
+        ] {
+            assert!(parse_dns_anchor_txt(bad).is_err(), "{bad:?} must fail");
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_dns_anchor_at_verifies_txt_answers_and_conflicts() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        async fn serve_doh(body: String) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                if let Ok((mut s, _)) = listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/dns-json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            });
+            format!("http://localhost:{port}/dns-query")
+        }
+
+        let xrpc = Xrpc::new().with_insecure_local(true);
+        let did = "did:plc:abcdefghijklmnopqrstuvwx";
+        let fp = "01".repeat(32);
+
+        let url_ok = serve_doh(
+            serde_json::json!({
+                "Status": 0,
+                "Answer": [
+                    { "name": "other.example.", "type": 16, "data": "\"ignored\"" },
+                    { "name": "_dern.alice.example.", "type": 16, "data": format!("\"v=dern1; anchor={did}#{fp}\"") },
+                ]
+            })
+            .to_string(),
+        )
+        .await;
+        let anchor = resolve_dns_anchor_at(&xrpc, &url_ok, "@alice.example")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(anchor, TrustAnchor::parse(&format!("{did}#{fp}")).unwrap());
+
+        let url_nx = serve_doh(serde_json::json!({ "Status": 3 }).to_string()).await;
+        assert!(
+            resolve_dns_anchor_at(&xrpc, &url_nx, "alice.example")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let fp2 = "02".repeat(32);
+        let url_conflict = serve_doh(
+            serde_json::json!({
+                "Status": 0,
+                "Answer": [
+                    { "name": "_dern.alice.example.", "type": 16, "data": format!("\"{did}#{fp}\"") },
+                    { "name": "_dern.alice.example.", "type": 16, "data": format!("\"{did}#{fp2}\"") },
+                ]
+            })
+            .to_string(),
+        )
+        .await;
+        assert!(
+            resolve_dns_anchor_at(&xrpc, &url_conflict, "alice.example")
+                .await
+                .is_err()
+        );
     }
 }
