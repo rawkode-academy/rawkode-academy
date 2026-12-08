@@ -20,6 +20,7 @@ const subgraph = {
 
 const supporters = s.supportersTable;
 const links = s.supporterTechnologiesTable;
+const seasonLinks = s.supporterSeasonsTable;
 
 // Started, and not yet ended.
 const isActive = (now: Date) =>
@@ -40,6 +41,17 @@ export const getSchema = (env: { DB: D1Database }): GraphQLSchema => {
 		builder.selection<{ id: string }>("id"),
 	);
 
+	const SupporterSeasonRef = builder.objectRef<{
+		showId: string;
+		seasonId: string;
+	}>("SupporterSeason");
+	builder.objectType(SupporterSeasonRef, {
+		fields: (t) => ({
+			showId: t.exposeString("showId"),
+			seasonId: t.exposeString("seasonId"),
+		}),
+	});
+
 	const SupporterRef = builder.objectRef<s.Supporter>("Supporter");
 	builder.objectType(SupporterRef, {
 		fields: (t) => ({
@@ -47,6 +59,20 @@ export const getSchema = (env: { DB: D1Database }): GraphQLSchema => {
 			name: t.exposeString("name"),
 			websiteUrl: t.exposeString("websiteUrl"),
 			logoUrl: t.string({ nullable: true, resolve: (r) => r.logoUrl }),
+			// Show seasons the supporter is credited on; empty means site-wide only.
+			seasons: t.field({
+				type: [SupporterSeasonRef],
+				resolve: (supporter) =>
+					db
+						.select({
+							showId: seasonLinks.showId,
+							seasonId: seasonLinks.seasonId,
+						})
+						.from(seasonLinks)
+						.where(eq(seasonLinks.supporterId, supporter.id))
+						.orderBy(asc(seasonLinks.seasonId))
+						.all(),
+			}),
 			technologies: t.field({
 				type: [TechnologyRef],
 				resolve: (supporter) =>

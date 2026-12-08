@@ -22,6 +22,13 @@
       "when": 1796000000000,
       "tag": "0002_add_kodekloud",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1796734516917,
+      "tag": "0003_add_supporter_seasons",
+      "breakpoints": true
     }
   ]
 }
