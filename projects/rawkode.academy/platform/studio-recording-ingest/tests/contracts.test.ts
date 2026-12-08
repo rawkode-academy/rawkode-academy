@@ -22,12 +22,9 @@ import {
 	type Env,
 } from "../src/main.js";
 import {
-	CloudRunDispatchPendingError,
 	createStudioDispatchToken,
-	requireCloudRunOperationName,
-	runTranscodingJob,
-	type CloudRunConfig,
-} from "../src/google.js";
+	startTranscodingJob,
+} from "../src/processing.js";
 
 describe("studio recording ingest contracts", () => {
 	it("accepts only studio ready marker keys", () => {
@@ -171,7 +168,7 @@ describe("studio recording ingest contracts", () => {
 		).toThrow("outputPrefix must be videos/video-1/");
 	});
 
-	it("rejects unsafe marker path fields before Cloud Run can be invoked", () => {
+	it("rejects unsafe marker path fields before video-processing can be invoked", () => {
 		const marker = {
 			...createReadyMarker(),
 			videoId: "../video-1",
@@ -225,7 +222,7 @@ describe("studio recording ingest contracts", () => {
 	it("uses Bun-managed Wrangler scripts for Cloudflare resource commands", () => {
 		const wrangler = JSON.parse(readFileSync("wrangler.jsonc", "utf8")) as {
 			d1_databases?: Array<Record<string, string>>;
-			secrets_store_secrets?: Array<Record<string, string>>;
+			services?: Array<Record<string, string>>;
 		};
 		const packageJson = JSON.parse(readFileSync("package.json", "utf8")) as {
 			scripts?: Record<string, string>;
@@ -252,13 +249,14 @@ describe("studio recording ingest contracts", () => {
 			envCue.indexOf("pullRequest: {"),
 		);
 
-		expect(wrangler.secrets_store_secrets).toContainEqual(
-			expect.objectContaining({
-				binding: "GCP_SERVICE_ACCOUNT_JSON",
-				secret_name: "GCP_SERVICE_ACCOUNT_JSON",
-				store_id: "492e5e40b9d64ebeac7e7a77db91ff6e",
-			}),
-		);
+		expect(wrangler.services).toEqual([
+			{
+				binding: "VIDEO_PROCESSING",
+				service: "platform-video-processing",
+				entrypoint: "VideoProcessing",
+			},
+		]);
+		expect(readFileSync("wrangler.jsonc", "utf8")).not.toMatch(/gcp|secrets_store/i);
 		expect(wrangler.d1_databases).toContainEqual(
 			expect.objectContaining({
 				binding: "DB",
@@ -281,11 +279,8 @@ describe("studio recording ingest contracts", () => {
 		expect(readFileSync("scripts/verify-live.ts", "utf8")).toContain(
 			"53159084-61e6-425d-9660-8f350a08f036",
 		);
-		expect(readFileSync("scripts/verify-live.ts", "utf8")).toContain(
-			"GCP_SERVICE_ACCOUNT_JSON",
-		);
-		expect(readFileSync("scripts/verify-live.ts", "utf8")).toContain(
-			"secrets-store",
+		expect(readFileSync("scripts/verify-live.ts", "utf8")).not.toMatch(
+			/gcloud|secrets-store/,
 		);
 		expect(readFileSync("scripts/verify-live.ts", "utf8")).toContain(
 			"studio_recording_vod_claims",
@@ -295,6 +290,9 @@ describe("studio recording ingest contracts", () => {
 		);
 		expect(readFileSync("scripts/verify-live.ts", "utf8")).toContain(
 			"0002_event_processing_lease.sql",
+		);
+		expect(readFileSync("scripts/verify-live.ts", "utf8")).toContain(
+			"0003_job_reference.sql",
 		);
 		expect(claimMigration).toContain("video_id TEXT PRIMARY KEY");
 		expect(claimMigration).toContain("recording_id TEXT NOT NULL UNIQUE");
@@ -307,20 +305,16 @@ describe("studio recording ingest contracts", () => {
 			"studio_recording_vod_claims_dispatch_token_idx",
 		);
 		expect(defaultPipeline).toContain(
-			'tasks: [_t.check, _t.test, _t.deploy."dry-run"]',
+			"tasks: [_t.check, _t.test, _t.deploy.main]",
 		);
-		expect(defaultPipeline).not.toContain("_t.migrations.remote");
-		expect(defaultPipeline).not.toContain("_t.deploy.main");
-		expect(defaultPipeline).not.toContain('environment: "production"');
+		expect(defaultPipeline).toContain('environment: "production"');
 		expect(envCue).toContain('deploy: schema.#TaskGroup');
 		expect(envCue).toContain('migrations: schema.#TaskGroup');
 		expect(envCue).toContain('queues: schema.#TaskGroup');
 		expect(envCue).toContain('notify: schema.#TaskGroup');
 		expect(envCue).toContain('dependsOn: [_t.migrations.remote]');
 		expect(envCue).toContain('schema.#ModuleFiles & {paths: ["bun.lock"]}');
-		expect(defaultWorkflow).not.toContain("environment: production");
-		expect(defaultWorkflow).not.toContain("OP_SERVICE_ACCOUNT_TOKEN");
-		expect(defaultWorkflow).not.toContain("CUENV_ENVIRONMENT");
+		expect(defaultWorkflow).toContain("environment: production");
 		expect(defaultWorkflow).toContain("bun.lock");
 		expect(defaultWorkflow).toContain(
 			"projects/rawkode.academy/platform/studio-recording-ingest/data-model/**",
@@ -342,17 +336,9 @@ describe("studio recording ingest contracts", () => {
 		);
 	});
 
-	it("requires a Cloud Run operation name before marking jobs triggered", () => {
-		expect(
-			requireCloudRunOperationName({ name: "operations/transcode-1" }),
-		).toBe("operations/transcode-1");
-		expect(() => requireCloudRunOperationName({})).toThrow(
-			"Cloud Run jobs.run returned no operation name",
-		);
-	});
 });
 
-describe("Cloud Run dispatch reconciliation", () => {
+describe("video-processing dispatch", () => {
 	it("uses a deterministic token for the complete recording identity", async () => {
 		const marker = createReadyMarker();
 		const token = await createStudioDispatchToken(marker);
@@ -365,90 +351,70 @@ describe("Cloud Run dispatch reconciliation", () => {
 		).not.toBe(token);
 	});
 
-	it("reconciles a response-lost dispatch without a second POST", async () => {
+	it("starts a transcode whose job id is the token and carries the recording's identity", async () => {
 		const marker = createReadyMarker();
-		const provider = createCloudRunProviderMock({
-			responseLoss: true,
-			visible: true,
-		});
-		const execution = await runTranscodingJob(createCloudRunConfig(), marker, {
-			accessToken: "test-token",
-			fetch: provider.fetch,
-			reconcileAttempts: 1,
-			reconcileDelayMs: 0,
-		});
-
-		expect(execution).toBe(provider.executionName);
-		expect(provider.postCount()).toBe(1);
-	});
-
-	it("paginates execution history before deciding whether to dispatch", async () => {
-		const marker = createReadyMarker();
-		const dispatchToken = await createStudioDispatchToken(marker);
-		let listCount = 0;
-		let postCount = 0;
-		const request = vi.fn(async (input: RequestInfo | URL) => {
-			const url = new URL(String(input));
-			if (url.pathname.endsWith(":run")) {
-				postCount += 1;
-				return Response.json({ name: "operations/unexpected" });
-			}
-			listCount += 1;
-			if (!url.searchParams.get("pageToken")) {
-				return Response.json({ executions: [], nextPageToken: "next-page" });
-			}
-			return Response.json({
-				executions: [createExecutionDocument(marker, dispatchToken)],
-			});
-		});
+		const start = vi.fn(async () => ({ jobId: "studio-token", status: "running" }));
 
 		await expect(
-			runTranscodingJob(createCloudRunConfig(), marker, {
-				accessToken: "test-token",
-				dispatchToken,
-				fetch: request as unknown as typeof fetch,
-			}),
-		).resolves.toContain("/executions/");
-		expect(listCount).toBe(2);
-		expect(postCount).toBe(0);
+			startTranscodingJob({ start }, marker, "studio-token"),
+		).resolves.toBe("studio-token");
+		expect(start).toHaveBeenCalledWith({
+			kind: "transcode",
+			jobId: "studio-token",
+			videoId: "video-1",
+			sourceKey: marker.sourceKey,
+			sourceFormat: "webm",
+			outputPrefix: "videos/video-1/",
+			studio: {
+				studioSessionId: "session-1",
+				recordingId: "recording-1",
+				sourceBucket: "content",
+				sourceEtag: "abc123",
+			},
+		});
+	});
+
+	it("refuses a response without a job id", async () => {
+		await expect(
+			startTranscodingJob(
+				{ start: async () => ({ jobId: "", status: "running" }) },
+				createReadyMarker(),
+				"studio-token",
+			),
+		).rejects.toThrow("video-processing returned no job id");
 	});
 });
 
 describe("studio recording ingest worker", () => {
-	it("writes queued transcode status before triggering Cloud Run", async () => {
+	it("writes queued transcode status before starting video-processing", async () => {
 		const marker = createReadyMarker();
 		const event = createReadyEvent();
 		const db = createDbMock();
 		const recordings = createRecordingsMock(marker);
+		const env = createEnv(db.db, recordings.bucket);
 		const calls: Array<{
-			config: CloudRunConfig;
+			service: unknown;
 			marker: StudioRecordingReadyMarker;
+			token: string;
 		}> = [];
 
-		const result = await handleR2Event(
-			createEnv(db.db, recordings.bucket),
-			event,
-			{
-				runTranscodingJob: async (config, receivedMarker) => {
-					calls.push({ config, marker: receivedMarker });
-					return "operations/transcode-1";
-				},
+		const result = await handleR2Event(env, event, {
+			startTranscodingJob: async (service, receivedMarker, token) => {
+				calls.push({ service, marker: receivedMarker, token });
+				return "studio-job-1";
 			},
-		);
+		});
 
 		expect(result).toEqual({
 			eventId:
 				"content:studio/recordings/session-1/recording-1/ready.json:abc123",
-			cloudRunExecution: "operations/transcode-1",
+			jobReference: "studio-job-1",
 		});
 		expect(calls).toEqual([
 			{
-				config: expect.objectContaining({
-					jobName: "transcoding-job",
-					location: "europe-west2",
-					projectId: "rawkode-academy-production",
-				}),
+				service: env.VIDEO_PROCESSING,
 				marker,
+				token: await createStudioDispatchToken(marker),
 			},
 		]);
 		expect(recordings.writes).toHaveLength(1);
@@ -479,18 +445,18 @@ describe("studio recording ingest worker", () => {
 		]);
 	});
 
-	it("keeps canonical status queued when Cloud Run dispatch is ambiguous", async () => {
+	it("keeps canonical status queued when video-processing cannot be reached", async () => {
 		const marker = createReadyMarker();
 		const db = createDbMock();
 		const recordings = createRecordingsMock(marker);
 
 		await expect(
 			handleR2Event(createEnv(db.db, recordings.bucket), createReadyEvent(), {
-				runTranscodingJob: async () => {
-					throw new Error("Cloud Run unavailable");
+				startTranscodingJob: async () => {
+					throw new Error("video-processing unavailable");
 				},
 			}),
-		).rejects.toThrow("Cloud Run unavailable");
+		).rejects.toThrow("video-processing unavailable");
 
 		expect(recordings.writes).toHaveLength(1);
 		expect(recordings.writes[0]).toMatchObject({
@@ -508,7 +474,7 @@ describe("studio recording ingest worker", () => {
 		expect(db.writes.at(-1)?.params.slice(0, 10)).toEqual([
 			"failed",
 			null,
-			"Cloud Run unavailable",
+			"video-processing unavailable",
 			null,
 			null,
 			null,
@@ -519,114 +485,23 @@ describe("studio recording ingest worker", () => {
 		]);
 	});
 
-	it("reads the service account from a Secrets Store binding", async () => {
-		const marker = createReadyMarker();
-		const db = createDbMock();
-		const recordings = createRecordingsMock(marker);
-		const env = createEnv(db.db, recordings.bucket);
-		const serviceAccountJson = env.GCP_SERVICE_ACCOUNT_JSON as string;
-		let secretReads = 0;
-		const secret: SecretsStoreSecret = {
-			get: async () => {
-				secretReads += 1;
-				return serviceAccountJson;
-			},
-		};
-		const configs: CloudRunConfig[] = [];
-
-		const result = await handleR2Event(
-			{ ...env, GCP_SERVICE_ACCOUNT_JSON: secret },
-			createReadyEvent(),
-			{
-				runTranscodingJob: async (config) => {
-					configs.push(config);
-					return "operations/transcode-secret";
-				},
-			},
-		);
-
-		expect(result).toMatchObject({
-			cloudRunExecution: "operations/transcode-secret",
-		});
-		expect(secretReads).toBe(1);
-		expect(configs).toHaveLength(1);
-		expect(configs[0]?.serviceAccount).toEqual(JSON.parse(serviceAccountJson));
-		expect(db.writes.at(-1)?.params[0]).toBe("triggered");
-	});
-
-	it("marks transcode status as failed when the Secrets Store read fails", async () => {
-		const marker = createReadyMarker();
-		const db = createDbMock();
-		const recordings = createRecordingsMock(marker);
-		let cloudRunCalls = 0;
-
-		await expect(
-			handleR2Event(
-				{
-					...createEnv(db.db, recordings.bucket),
-					GCP_SERVICE_ACCOUNT_JSON: {
-						get: async () => {
-							throw new Error("secret not found");
-						},
-					},
-				},
-				createReadyEvent(),
-				{
-					runTranscodingJob: async () => {
-						cloudRunCalls += 1;
-						return "operations/unreachable";
-					},
-				},
-			),
-		).rejects.toThrow("secret not found");
-
-		expect(cloudRunCalls).toBe(0);
-		expect(JSON.parse(recordings.writes.at(-1)?.value ?? "{}")).toMatchObject({
-			status: "failed",
-			error: "secret not found",
-		});
-		expect(db.writes.at(-1)?.params[0]).toBe("failed");
-	});
-
-	it("never persists service account material when the secret is malformed", async () => {
-		const marker = createReadyMarker();
-		const db = createDbMock();
-		const recordings = createRecordingsMock(marker);
-		const leaked = "-----BEGIN PRIVATE KEY-----MIIEvQIBADANBg";
-
-		await expect(
-			handleR2Event(
-				{
-					...createEnv(db.db, recordings.bucket),
-					GCP_SERVICE_ACCOUNT_JSON: { get: async () => leaked },
-				},
-				createReadyEvent(),
-				{ runTranscodingJob: async () => "operations/unreachable" },
-			),
-		).rejects.toThrow("GCP_SERVICE_ACCOUNT_JSON is not valid JSON");
-
-		const persisted = JSON.stringify([recordings.writes, db.writes]);
-		expect(persisted).not.toContain("PRIVATE KEY");
-		expect(persisted).not.toContain("MIIEvQ");
-	});
-
-	it("does not rewrite status or run Cloud Run for duplicate events", async () => {
+	it("does not rewrite status or run video-processing for duplicate events", async () => {
 		const marker = createReadyMarker();
 		const event = createReadyEvent();
 		const db = createDbMock();
 		const recordings = createRecordingsMock(marker);
 		const env = createEnv(db.db, recordings.bucket);
 		let runCount = 0;
-		const runTranscodingJob = async () => {
+		const startTranscodingJob = async () => {
 			runCount += 1;
-			return "operations/transcode-1";
+			return "studio-job-1";
 		};
 
-		await handleR2Event(env, event, { runTranscodingJob });
+		await handleR2Event(env, event, { startTranscodingJob });
 		recordings.writes.length = 0;
 
 		await expect(
-			handleR2Event(env, event, { runTranscodingJob }),
+			handleR2Event(env, event, { startTranscodingJob }),
 		).resolves.toEqual({
 			duplicate: true,
 			eventId:
@@ -638,7 +513,7 @@ describe("studio recording ingest worker", () => {
 		expect(recordings.writes).toHaveLength(0);
 	});
 
-	it("allows only one concurrent delivery of the same marker to invoke Cloud Run", async () => {
+	it("allows only one concurrent delivery of the same marker to invoke video-processing", async () => {
 		const marker = createReadyMarker();
 		const event = createReadyEvent(marker);
 		const db = createDbMock();
@@ -653,16 +528,16 @@ describe("studio recording ingest worker", () => {
 			markJobStarted = resolve;
 		});
 		let runCount = 0;
-		const runTranscodingJob = async () => {
+		const startTranscodingJob = async () => {
 			runCount += 1;
 			markJobStarted();
 			await jobGate;
-			return "operations/transcode-1";
+			return "studio-job-1";
 		};
 
 		const pending = Promise.all([
-			handleR2Event(env, event, { runTranscodingJob }),
-			handleR2Event(env, event, { runTranscodingJob }),
+			handleR2Event(env, event, { startTranscodingJob }),
+			handleR2Event(env, event, { startTranscodingJob }),
 		]);
 		await jobStarted;
 		expect(runCount).toBe(1);
@@ -689,17 +564,17 @@ describe("studio recording ingest worker", () => {
 
 		await expect(
 			handleR2Event(env, event, {
-				runTranscodingJob: async () => {
+				startTranscodingJob: async () => {
 					runCount += 1;
-					throw new Error("temporary Cloud Run outage");
+					throw new Error("temporary video-processing outage");
 				},
 			}),
-		).rejects.toThrow("temporary Cloud Run outage");
+		).rejects.toThrow("temporary video-processing outage");
 
 		recordings.writes.length = 0;
 		await expect(
 			handleR2Event(env, event, {
-				runTranscodingJob: async () => {
+				startTranscodingJob: async () => {
 					runCount += 1;
 					return "operations/transcode-retry";
 				},
@@ -707,7 +582,7 @@ describe("studio recording ingest worker", () => {
 		).resolves.toEqual({
 			eventId:
 				"content:studio/recordings/session-1/recording-1/ready.json:abc123",
-			cloudRunExecution: "operations/transcode-retry",
+			jobReference: "operations/transcode-retry",
 		});
 
 		expect(runCount).toBe(2);
@@ -732,17 +607,17 @@ describe("studio recording ingest worker", () => {
 		const recordings = createRecordingsMock([firstMarker, secondMarker]);
 		const env = createEnv(db.db, recordings.bucket);
 		const triggeredRecordings: string[] = [];
-		const runTranscodingJob = async (
-			_config: CloudRunConfig,
+		const startTranscodingJob = async (
+			_service: unknown,
 			marker: StudioRecordingReadyMarker,
 		) => {
 			triggeredRecordings.push(marker.recordingId);
-			return `operations/${marker.recordingId}`;
+			return `studio-job-${marker.recordingId}`;
 		};
 
 		const results = await Promise.all([
-			handleR2Event(env, createReadyEvent(firstMarker), { runTranscodingJob }),
-			handleR2Event(env, createReadyEvent(secondMarker), { runTranscodingJob }),
+			handleR2Event(env, createReadyEvent(firstMarker), { startTranscodingJob }),
+			handleR2Event(env, createReadyEvent(secondMarker), { startTranscodingJob }),
 		]);
 
 		expect(triggeredRecordings).toHaveLength(1);
@@ -769,7 +644,7 @@ describe("studio recording ingest worker", () => {
 				createEnv(db.db, recordings.bucket),
 				createReadyEvent(marker),
 				{
-					runTranscodingJob: async () => {
+					startTranscodingJob: async () => {
 						runCount += 1;
 						return "operations/should-not-run";
 					},
@@ -799,7 +674,7 @@ describe("studio recording ingest worker", () => {
 					createEnv(db.db, recordings.bucket),
 					createReadyEvent(marker),
 					{
-						runTranscodingJob: async () => {
+						startTranscodingJob: async () => {
 							runCount += 1;
 							return "operations/should-not-run";
 						},
@@ -821,12 +696,12 @@ describe("studio recording ingest worker", () => {
 		const recordings = createRecordingsMock(marker);
 		const env = createEnv(db.db, recordings.bucket);
 		let runCount = 0;
-		const runTranscodingJob = async () => {
+		const startTranscodingJob = async () => {
 			runCount += 1;
-			return "operations/transcode-1";
+			return "studio-job-1";
 		};
 
-		await handleR2Event(env, createReadyEvent(marker), { runTranscodingJob });
+		await handleR2Event(env, createReadyEvent(marker), { startTranscodingJob });
 		recordings.writes.length = 0;
 		const changedMarker = createReadyMarker({
 			sourceEtag: "changed-source-etag",
@@ -835,14 +710,14 @@ describe("studio recording ingest worker", () => {
 		const changedEvent = createReadyEvent(changedMarker, "changed-marker-etag");
 
 		await expect(
-			handleR2Event(env, changedEvent, { runTranscodingJob }),
+			handleR2Event(env, changedEvent, { startTranscodingJob }),
 		).resolves.toMatchObject({
 			reason: "canonical-output-conflict",
 			rejected: true,
 			status: "rejected",
 		});
 		await expect(
-			handleR2Event(env, changedEvent, { runTranscodingJob }),
+			handleR2Event(env, changedEvent, { startTranscodingJob }),
 		).resolves.toMatchObject({
 			duplicate: true,
 			status: "rejected",
@@ -869,7 +744,7 @@ describe("studio recording ingest worker", () => {
 				createEnv(db.db, recordings.bucket),
 				createReadyEvent(marker),
 				{
-					runTranscodingJob: async () => {
+					startTranscodingJob: async () => {
 						runCount += 1;
 						return "operations/should-not-run";
 					},
@@ -909,7 +784,7 @@ describe("studio recording ingest worker", () => {
 				createEnv(db.db, recordings.bucket),
 				createReadyEvent(marker),
 				{
-					runTranscodingJob: async () => {
+					startTranscodingJob: async () => {
 						runCount += 1;
 						return "operations/should-not-run";
 					},
@@ -934,7 +809,7 @@ describe("studio recording ingest worker", () => {
 				createEnv(db.db, recordings.bucket),
 				createReadyEvent(marker),
 				{
-					runTranscodingJob: async () => "operations/should-not-run",
+					startTranscodingJob: async () => "operations/should-not-run",
 				},
 			),
 		).resolves.toMatchObject({
@@ -954,7 +829,7 @@ describe("studio recording ingest worker", () => {
 
 		await expect(
 			handleR2Event(createEnv(db.db, recordings.bucket), event, {
-				runTranscodingJob: async () => {
+				startTranscodingJob: async () => {
 					runCount += 1;
 					return "operations/should-not-run";
 				},
@@ -1017,12 +892,12 @@ describe("studio recording ingest worker", () => {
 
 		await expect(
 			handleR2Event(createEnv(db.db, recordings.bucket), event, {
-				runTranscodingJob: async () => {
+				startTranscodingJob: async () => {
 					runCount += 1;
 					return "operations/recovered";
 				},
 			}),
-		).resolves.toMatchObject({ cloudRunExecution: "operations/recovered" });
+		).resolves.toMatchObject({ jobReference: "operations/recovered" });
 		expect(runCount).toBe(1);
 		expect(db.statuses.get(eventId)).toBe("triggered");
 	});
@@ -1037,15 +912,15 @@ describe("studio recording ingest worker", () => {
 		let runCount = 0;
 		const dispatch = async () => {
 			runCount += 1;
-			return "operations/transcode-1";
+			return "studio-job-1";
 		};
 
 		await expect(
-			handleR2Event(env, event, { runTranscodingJob: dispatch }),
+			handleR2Event(env, event, { startTranscodingJob: dispatch }),
 		).rejects.toThrow("simulated triggered-state D1 failure");
 		await expect(
-			handleR2Event(env, event, { runTranscodingJob: dispatch }),
-		).resolves.toMatchObject({ cloudRunExecution: "operations/transcode-1" });
+			handleR2Event(env, event, { startTranscodingJob: dispatch }),
+		).resolves.toMatchObject({ jobReference: "studio-job-1" });
 		expect(runCount).toBe(1);
 		expect(recordings.writes).toHaveLength(1);
 		expect(JSON.parse(recordings.writes[0]?.value ?? "{}").status).toBe(
@@ -1053,7 +928,7 @@ describe("studio recording ingest worker", () => {
 		);
 	});
 
-	it("rejects a conflicting Cloud Run execution persisted during dispatch", async () => {
+	it("rejects a conflicting job persisted during dispatch", async () => {
 		const marker = createReadyMarker();
 		const event = createReadyEvent(marker);
 		const db = createDbMock();
@@ -1061,56 +936,18 @@ describe("studio recording ingest worker", () => {
 
 		await expect(
 			handleR2Event(createEnv(db.db, recordings.bucket), event, {
-				runTranscodingJob: async () => {
-					db.setClaimExecution(marker.videoId, "operations/concurrent-winner");
-					return "operations/concurrent-loser";
+				startTranscodingJob: async () => {
+					db.setClaimJob(marker.videoId, "studio-job-winner");
+					return "studio-job-loser";
 				},
 			}),
 		).rejects.toThrow(
-			"canonical VOD dispatch execution could not be persisted",
+			"canonical VOD dispatch job could not be persisted",
 		);
-		expect(db.claimsByVideo.get(marker.videoId)?.cloud_run_execution).toBe(
-			"operations/concurrent-winner",
+		expect(db.claimsByVideo.get(marker.videoId)?.job_reference).toBe(
+			"studio-job-winner",
 		);
 		expect(recordings.writes).toHaveLength(1);
-	});
-
-	it("waits for an initially invisible response-lost execution without reposting", async () => {
-		const marker = createReadyMarker();
-		const event = createReadyEvent(marker);
-		const db = createDbMock();
-		const recordings = createRecordingsMock(marker);
-		const env = createEnv(db.db, recordings.bucket);
-		const provider = createCloudRunProviderMock({
-			responseLoss: true,
-			visible: false,
-		});
-		const dispatch = (
-			config: CloudRunConfig,
-			receivedMarker: StudioRecordingReadyMarker,
-			options: Parameters<typeof runTranscodingJob>[2] = {},
-		) =>
-			runTranscodingJob(config, receivedMarker, {
-				...options,
-				accessToken: "test-token",
-				fetch: provider.fetch,
-				reconcileAttempts: 1,
-				reconcileDelayMs: 0,
-			});
-
-		await expect(
-			handleR2Event(env, event, { runTranscodingJob: dispatch }),
-		).rejects.toBeInstanceOf(CloudRunDispatchPendingError);
-		await expect(
-			handleR2Event(env, event, { runTranscodingJob: dispatch }),
-		).rejects.toBeInstanceOf(CloudRunDispatchPendingError);
-		expect(provider.postCount()).toBe(1);
-
-		provider.setVisible(true);
-		await expect(
-			handleR2Event(env, event, { runTranscodingJob: dispatch }),
-		).resolves.toMatchObject({ cloudRunExecution: provider.executionName });
-		expect(provider.postCount()).toBe(1);
 	});
 
 	it("ignores delete events for matching ready marker keys without side effects", async () => {
@@ -1130,9 +967,9 @@ describe("studio recording ingest worker", () => {
 					},
 				},
 				{
-					runTranscodingJob: async () => {
+					startTranscodingJob: async () => {
 						runCount += 1;
-						return "operations/transcode-1";
+						return "studio-job-1";
 					},
 				},
 			),
@@ -1145,7 +982,7 @@ describe("studio recording ingest worker", () => {
 		expect(recordings.writes).toHaveLength(0);
 	});
 
-	it("fails malformed markers before writing status or triggering Cloud Run", async () => {
+	it("fails malformed markers before writing status or triggering video-processing", async () => {
 		const marker = {
 			...createReadyMarker(),
 			sourceKey: "studio/recordings/session-2/recording-1/source.webm",
@@ -1156,9 +993,9 @@ describe("studio recording ingest worker", () => {
 
 		await expect(
 			handleR2Event(createEnv(db.db, recordings.bucket), createReadyEvent(), {
-				runTranscodingJob: async () => {
+				startTranscodingJob: async () => {
 					runCount += 1;
-					return "operations/transcode-1";
+					return "studio-job-1";
 				},
 			}),
 		).rejects.toThrow(
@@ -1213,122 +1050,16 @@ function createEnv(db: D1Database, bucket: R2Bucket): Env {
 	return {
 		DB: db,
 		RECORDINGS: bucket,
-		GCP_PROJECT_ID: "rawkode-academy-production",
-		GCP_REGION: "europe-west2",
-		GCP_TRANSCODING_JOB: "transcoding-job",
-		GCP_SERVICE_ACCOUNT_JSON: JSON.stringify({
-			client_email: "studio-recording-ingest@example.iam.gserviceaccount.com",
-			private_key: "unused-in-tests",
-		}),
-	};
-}
-
-function createCloudRunConfig(): CloudRunConfig {
-	return {
-		jobName: "transcoding-job",
-		location: "europe-west2",
-		projectId: "rawkode-academy-production",
-		serviceAccount: {
-			client_email: "studio-recording-ingest@example.iam.gserviceaccount.com",
-			private_key: "unused-in-tests",
-		},
-	};
-}
-
-function createExecutionDocument(
-	marker: StudioRecordingReadyMarker,
-	dispatchToken: string,
-) {
-	return {
-		name: "projects/rawkode-academy-production/locations/europe-west2/jobs/transcoding-job/executions/studio-recording-1",
-		template: {
-			containers: [
-				{
-					env: [
-						{ name: "VIDEO_ID", value: marker.videoId },
-						{ name: "STUDIO_SESSION_ID", value: marker.studioSessionId },
-						{ name: "RECORDING_ID", value: marker.recordingId },
-						{ name: "SOURCE_BUCKET", value: marker.sourceBucket },
-						{ name: "SOURCE_KEY", value: marker.sourceKey },
-						{ name: "SOURCE_ETAG", value: marker.sourceEtag },
-						{ name: "SOURCE_FORMAT", value: marker.sourceFormat },
-						{ name: "OUTPUT_PREFIX", value: marker.outputPrefix },
-						{ name: "STUDIO_DISPATCH_TOKEN", value: dispatchToken },
-					],
-				},
-			],
-		},
-	};
-}
-
-function createCloudRunProviderMock(options: {
-	responseLoss: boolean;
-	visible: boolean;
-}) {
-	let execution: ReturnType<typeof createExecutionDocument> | null = null;
-	let postCount = 0;
-	let visible = options.visible;
-	const executionName = createExecutionDocument(
-		createReadyMarker(),
-		"placeholder",
-	).name;
-	const request = vi.fn(
-		async (input: RequestInfo | URL, init?: RequestInit) => {
-			const url = new URL(String(input));
-			if (!url.pathname.endsWith(":run")) {
-				return Response.json({
-					executions: visible && execution ? [execution] : [],
-				});
-			}
-
-			postCount += 1;
-			const body = JSON.parse(String(init?.body)) as {
-				overrides: {
-					containerOverrides: Array<{
-						env: Array<{ name: string; value: string }>;
-					}>;
-				};
-			};
-			const environment = new Map(
-				body.overrides.containerOverrides[0]?.env.map((entry) => [
-					entry.name,
-					entry.value,
-				]),
-			);
-			const marker = createReadyMarker({
-				recordingId: environment.get("RECORDING_ID") ?? "",
-				sourceBucket: environment.get("SOURCE_BUCKET") ?? "",
-				sourceEtag: environment.get("SOURCE_ETAG") ?? "",
-				sourceFormat: environment.get("SOURCE_FORMAT") as "webm",
-				sourceKey: environment.get("SOURCE_KEY") ?? "",
-				studioSessionId: environment.get("STUDIO_SESSION_ID") ?? "",
-				videoId: environment.get("VIDEO_ID") ?? "",
-				outputPrefix: environment.get("OUTPUT_PREFIX") ?? "",
-			});
-			execution = createExecutionDocument(
-				marker,
-				environment.get("STUDIO_DISPATCH_TOKEN") ?? "",
-			);
-			if (options.responseLoss) {
-				throw new TypeError(
-					"simulated response loss after Cloud Run accepted the run",
-				);
-			}
-			return Response.json({ name: "operations/transcode-1" });
-		},
-	);
-	return {
-		executionName,
-		fetch: request as unknown as typeof fetch,
-		postCount: () => postCount,
-		setVisible(value: boolean) {
-			visible = value;
+		VIDEO_PROCESSING: {
+			start: async () => {
+				throw new Error("tests inject startTranscodingJob");
+			},
 		},
 	};
 }
 
 interface VodClaimRow {
-	cloud_run_execution: string | null;
+	job_reference: string | null;
 	dispatch_attempted_at: number | null;
 	dispatch_token: string | null;
 	video_id: string;
@@ -1374,7 +1105,7 @@ function createDbMock() {
 						sql.includes("INSERT OR IGNORE INTO studio_recording_vod_claims")
 					) {
 						const row: VodClaimRow = {
-							cloud_run_execution: null,
+							job_reference: null,
 							dispatch_attempted_at: null,
 							dispatch_token: null,
 							video_id: String(params[0]),
@@ -1455,16 +1186,7 @@ function createDbMock() {
 						if (
 							!row ||
 							row.recording_id !== String(params[2]) ||
-							row.cloud_run_execution
-						) {
-							return { meta: { changes: 0 } };
-						}
-						const eligibleBefore = Number(params[4]);
-						if (
-							(row.dispatch_token &&
-								row.dispatch_token !== String(params[3])) ||
-							(row.dispatch_attempted_at !== null &&
-								row.dispatch_attempted_at > eligibleBefore)
+							row.dispatch_token
 						) {
 							return { meta: { changes: 0 } };
 						}
@@ -1474,7 +1196,7 @@ function createDbMock() {
 					}
 					if (
 						sql.includes("UPDATE studio_recording_vod_claims") &&
-						sql.includes("SET cloud_run_execution")
+						sql.includes("SET job_reference")
 					) {
 						const row = claimsByVideo.get(String(params[1]));
 						if (
@@ -1484,13 +1206,10 @@ function createDbMock() {
 						) {
 							return { meta: { changes: 0 } };
 						}
-						if (
-							row.cloud_run_execution &&
-							row.cloud_run_execution !== String(params[4])
-						) {
+						if (row.job_reference && row.job_reference !== String(params[4])) {
 							return { meta: { changes: 0 } };
 						}
-						row.cloud_run_execution = String(params[0]);
+						row.job_reference = String(params[0]);
 						return { meta: { changes: 1 } };
 					}
 					return { meta: { changes: 1 } };
@@ -1544,10 +1263,10 @@ function createDbMock() {
 			eventOwners.set(id, input.owner);
 			eventLeaseUntil.set(id, input.leaseUntil);
 		},
-		setClaimExecution(videoId: string, execution: string) {
+		setClaimJob(videoId: string, job: string) {
 			const row = claimsByVideo.get(videoId);
 			if (!row) throw new Error(`missing claim for ${videoId}`);
-			row.cloud_run_execution = execution;
+			row.job_reference = job;
 		},
 		statuses,
 		writes,

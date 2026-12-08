@@ -28,12 +28,14 @@ use dern_core::ports::{Publisher as _, SystemClock, TrustStore as _};
 use dern_core::records::RootRecord;
 use dern_core::recovery::RecoveryKit;
 use dern_core::vault::VaultRef;
+use dern_core::view::VaultView;
 use dern_cue::CueEvaluator;
 use dern_pairing::{JoinerHooks, MailboxChannel, PairingTicket, drive_joiner};
 use dern_store::{
     AnyProtector, DeviceKeyProtector, Keyring, KeyringContents, OAuthSession, PassphraseProtector,
     SessionConfig, TursoTrustStore, sealed_scheme,
 };
+use futures_util::future::join_all;
 use tokio::sync::Mutex;
 
 mod autofill;
@@ -462,24 +464,45 @@ impl DernClient {
             .collect())
     }
 
-    /// The vaults this device can open. Vaults that fail to verify are
-    /// left out.
+    /// The vaults this device can open, synced with the network, all at
+    /// once. Vaults that fail to verify are left out.
     pub async fn vaults(&self) -> Result<Vec<VaultSummary>> {
         let engine = self.engine().await?;
-        let mut out = Vec::new();
-        for vault in engine.list_vaults().await? {
-            if let Ok(view) = engine.open_vault(&vault).await {
-                out.push(vault_summary(&engine, &vault, &view));
-            }
-        }
-        out.sort_by_key(|v| v.name.to_lowercase());
-        Ok(out)
+        let vaults = engine.list_vaults().await?;
+        let views = join_all(vaults.iter().map(|v| engine.open_vault(v))).await;
+        Ok(summaries(&engine, vaults.iter().zip(views)))
     }
 
-    /// The live items in a vault.
+    /// The vaults this device holds, as it last saw them, without the
+    /// network: kept in memory since the last sync, or read from the
+    /// encrypted cache and verified again. Empty if nothing is cached. Show
+    /// these at once, then call [`DernClient::vaults`] to sync.
+    pub async fn cached_vaults(&self) -> Result<Vec<VaultSummary>> {
+        let engine = self.engine().await?;
+        let vaults = engine.trust().known_vaults().await?;
+        let views = join_all(vaults.iter().map(|v| engine.open_cached(v))).await;
+        Ok(summaries(
+            &engine,
+            vaults
+                .iter()
+                .zip(views)
+                .filter_map(|(v, view)| view.transpose().map(|view| (v, view))),
+        ))
+    }
+
+    /// Syncs one vault with the network.
+    pub async fn sync_vault(&self, vault: String) -> Result<VaultSummary> {
+        let engine = self.engine().await?;
+        let vault = VaultRef::parse(&vault)?;
+        let view = engine.open_vault(&vault).await?;
+        Ok(vault_summary(&engine, &vault, &view))
+    }
+
+    /// The live items in a vault, as this device last saw it: see
+    /// [`DernClient::sync_vault`].
     pub async fn items(&self, vault: String) -> Result<Vec<ItemSummary>> {
         let engine = self.engine().await?;
-        let view = engine.open_vault(&VaultRef::parse(&vault)?).await?;
+        let view = engine.read_vault(&VaultRef::parse(&vault)?).await?;
         Ok(view
             .items()
             .values()
@@ -494,7 +517,7 @@ impl DernClient {
     /// One item, decrypted. A shared item's link is followed.
     pub async fn item(&self, vault: String, name: String) -> Result<ItemDetail> {
         let engine = self.engine().await?;
-        let item = engine.get_item(&VaultRef::parse(&vault)?, &name).await?;
+        let item = engine.read_item(&VaultRef::parse(&vault)?, &name).await?;
         Ok(ItemDetail {
             name: item.plaintext.name.clone(),
             kind: item.plaintext.kind.as_str().to_owned(),
@@ -655,11 +678,19 @@ fn fields_of(
     out
 }
 
-fn vault_summary(
+/// Summaries of the vaults that opened, sorted by name.
+fn summaries<'a>(
     engine: &MobileEngine,
-    vault: &VaultRef,
-    view: &dern_core::view::VaultView,
-) -> VaultSummary {
+    opened: impl Iterator<Item = (&'a VaultRef, dern_core::Result<VaultView>)>,
+) -> Vec<VaultSummary> {
+    let mut out: Vec<_> = opened
+        .filter_map(|(vault, view)| Some(vault_summary(engine, vault, &view.ok()?)))
+        .collect();
+    out.sort_by_key(|v| v.name.to_lowercase());
+    out
+}
+
+fn vault_summary(engine: &MobileEngine, vault: &VaultRef, view: &VaultView) -> VaultSummary {
     VaultSummary {
         reference: vault.to_string(),
         name: view.name.clone(),

@@ -93,7 +93,7 @@ fn fixture() -> &'static Fixture {
             let head = view.log.head();
             Fixture {
                 me: alice.identity().clone(),
-                snapshot: alice.network().snapshot(&team).await.unwrap(),
+                snapshot: alice.network().snapshot(&team, None).await.unwrap(),
                 accounts,
                 marks: view.high_water(&BTreeMap::new()),
                 head: (head.seq, head.digest()),

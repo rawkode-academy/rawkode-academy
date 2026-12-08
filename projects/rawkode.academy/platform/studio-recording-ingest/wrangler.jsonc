@@ -50,16 +50,11 @@
 			}
 		]
 	},
-	"vars": {
-		"GCP_PROJECT_ID": "rawkode-academy-production",
-		"GCP_REGION": "europe-west2",
-		"GCP_TRANSCODING_JOB": "transcoding-job"
-	},
-	"secrets_store_secrets": [
+	"services": [
 		{
-			"binding": "GCP_SERVICE_ACCOUNT_JSON",
-			"store_id": "492e5e40b9d64ebeac7e7a77db91ff6e",
-			"secret_name": "GCP_SERVICE_ACCOUNT_JSON"
+			"binding": "VIDEO_PROCESSING",
+			"service": "platform-video-processing",
+			"entrypoint": "VideoProcessing"
 		}
 	]
 }

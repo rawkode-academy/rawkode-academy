@@ -9,6 +9,7 @@
     "!projects/**/webcontainer-demos/**",
     "!projects/rawkode.academy/platform/youtube-control",
     "!projects/rawkode.academy/platform/youtube-sync",
+    "!projects/rawkode.academy/platform/video-processing",
     "!projects/rawkode.tools/mcp",
     "!projects/rawkode.chat",
     "!projects/collab.rawkode.academy",

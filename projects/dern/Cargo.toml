@@ -51,6 +51,7 @@ cuengine = "0.40.6"
 thiserror = "2"
 # Binds dern-mobile for the Android app.
 uniffi = "0.33"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "fs", "io-util", "time"] }
 turso = { version = "=0.9.0-pre.8", default-features = false, features = ["pure-rust-crypto"] }
 zeroize = { version = "1", features = ["derive"] }

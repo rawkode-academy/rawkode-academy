@@ -37,6 +37,7 @@ jobs:
       contents: read
     name: rawkode-academy-platform-studio-recording-ingest-default
     runs-on: namespace-profile-linux-x86
+    environment: production
     steps:
     - name: Checkout
       uses: actions/checkout@v7
@@ -77,7 +78,7 @@ jobs:
           Darwin-arm64) cuenv_asset="cuenv-darwin-arm64" ;;
           *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
         esac
-        cuenv_version="0.81.3"
+        cuenv_version="0.86.0"
         if [ -z "$cuenv_version" ]; then
           cuenv_version="latest"
         fi
@@ -93,6 +94,10 @@ jobs:
       run: cuenv exec -- bun install --frozen-lockfile
     - name: cuenv:contributor:bun.workspace.setup
       run: 'true'
+    - name: Setup 1Password
+      run: cuenv secrets setup onepassword
+      env:
+        OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
     - name: 'Run pipeline: default'
       run: cuenv ci --pipeline default --path projects/rawkode.academy/platform/studio-recording-ingest
       env:
@@ -100,3 +105,5 @@ jobs:
         GITHUB_ACTOR: ${{ github.actor }}
         GITHUB_REF_TYPE: ${{ github.ref_type }}
         GITHUB_REF_NAME: ${{ github.ref_name }}
+        CUENV_ENVIRONMENT: production
+        OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}

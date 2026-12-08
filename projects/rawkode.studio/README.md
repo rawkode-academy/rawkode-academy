@@ -443,7 +443,7 @@ Cloudflare live-input GET responses can expose RTMPS/SRT ingest credentials, and
 | Output provisioning needs reconciliation | Stop retrying and preserve the D1 claim. Search Cloudflare inputs by the session/purpose metadata and determine whether the create succeeded. | Do not clear D1 or blindly delete/recreate provider resources; reconcile the exact input with an incident owner. |
 | Notification missing | Record whether `stream_notification_queued_at` is set and inspect the Queue consumer. | Do not manually resend until idempotency/audience impact is reviewed. |
 | Recording conflict or lease loss | Stop using the stale tab; keep its browser recovery copy and identify the current recording owner. | Download from Recording recovery; never clear D1 to make the stale tab win. |
-| Recording upload/transcode fails | Keep the tab open; preserve the IndexedDB recovery copy, local WebM, and recording ID. | Use the Recording recovery panel or investigate R2 event/ingest/Cloud Run. |
+| Recording upload/transcode fails | Keep the tab open; preserve the IndexedDB recovery copy, local WebM, and recording ID. | Use the Recording recovery panel or investigate R2 event/ingest/video-processing. |
 | New Worker deployment regresses | Stop/take over active media safely, capture the version ID. | Roll back the Worker; do not roll back D1. |
 
 ## External go-live gates
@@ -459,7 +459,7 @@ Cloudflare live-input GET responses can expose RTMPS/SRT ingest credentials, and
 | Content GraphQL | A content-backed event resolves to the expected video ID, slug, hosts, and guests. | No. Required for content-backed production events. |
 | Public viewer | The Academy website or standalone show viewer has the `STUDIO` service binding and renders WHEP playback. | Studio endpoint only; viewer deployment/playback is manual. |
 | Notifications | `rawkode-academy-notifications` exists, Studio is bound as producer, and its consumer is healthy. | Queue and producer binding; consumer delivery is manual. |
-| Recording ingest | For content-backed prod recording, R2 Event Notification reaches `studio-recording-ingest`; migrations `0001`–`0002`, leased event recovery, deterministic Cloud Run dispatch reconciliation, runtime `run.jobs.runWithOverrides`/`run.executions.list`, transcoding, and status markers are verified. | R2/binding only; ordered deployment, runtime execution-list permission, event delivery, and transcoding need rehearsal. |
+| Recording ingest | For content-backed prod recording, R2 Event Notification reaches `studio-recording-ingest`; migrations `0001`–`0002`, leased event recovery, deterministic dispatch to `platform-video-processing` (job id = dispatch token), transcoding, and status markers are verified. | R2/binding only; ordered deployment, runtime execution-list permission, event delivery, and transcoding need rehearsal. |
 | Browser/operator | Supported Chromium, permissions, storage, stable uplink, primary and standby operators, incident backchannel. | No. |
 
 No prod event is ready while any required gate is unknown.

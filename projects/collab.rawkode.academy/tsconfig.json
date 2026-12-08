@@ -1,6 +1,6 @@
 {
   "extends": "astro/tsconfigs/strict",
-  "include": [".astro/types.d.ts", "worker-configuration.d.ts", "src/**/*", "test/**/*"],
+  "include": [".astro/types.d.ts", "worker-configuration.d.ts", "src/**/*", "test/**/*", "fingerprinter/**/*"],
   "exclude": ["dist", "node_modules"],
   "compilerOptions": {
     "allowImportingTsExtensions": true,

@@ -225,6 +225,18 @@ Dern treats everything a PDS returns as untrusted. The rules below are what
   record at the same version that is neither newer-epoch nor the higher
   digest of a race, is refused. A missing item is a warning: hiding data is
   always possible for a host.
+- **Syncing and the local copy.** A sync lists again only the repos whose
+  revision (from `listWriters`, or `getLatestCommit` for the device's own
+  repo) changed since the cached snapshot, and reuses the rest. A host that
+  reports an old revision can hide a change this way, which it could do
+  anyway by serving old records, but it cannot forge one: every snapshot,
+  reused repos included, is verified in full. The snapshot and the
+  accounts' published records are cached in the encrypted database only
+  after they verify and the high-water marks they set are saved. The app
+  opens vaults from that cache (or from views kept in memory while
+  unlocked) and syncs in the background; a cached copy is verified again
+  against the pinned roots and the marks each time it is opened, and one
+  that fails is ignored in favour of a sync. Writes always sync first.
 - **Environment.** Only owners choose variable names: `dern run` and
   bundles export the config's `env` (configs come only from owners) or,
   without one, the fields of `#Env` items whose latest version an owner
@@ -392,7 +404,9 @@ already set up with the CLI. It is a Kotlin and Compose UI over
   key, and the phone must then be set up again. The keyring is kept out of
   backups and device transfers, and the app locks after five minutes in the
   background;
-- lists vaults and items (with search), and shows or copies fields. A
+- lists vaults and items (with search), and shows or copies fields. It
+  shows the vaults as last synced at once, then syncs them all in parallel
+  in the background; pulling down syncs again. A
   login's `totp` field (an `otpauth://totp/` URI or a base32 secret) shows
   its current one-time code. Screenshots are
   blocked, and copied secrets are marked sensitive and cleared after a minute.

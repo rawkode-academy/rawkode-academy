@@ -9,7 +9,6 @@ dependencies = [
     "requests>=2.32.5",
     "cuid2>=2.0.0",
     "ffmpeg-python>=0.2.0",
-    "google-cloud-run>=0.16.0",
 ]
 
 [project.scripts]

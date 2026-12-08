@@ -4,8 +4,6 @@ interface VerificationStep {
 	name: string;
 }
 
-const secretsStoreId = "492e5e40b9d64ebeac7e7a77db91ff6e";
-
 const steps: VerificationStep[] = [
 	{
 		name: "Cloudflare authentication",
@@ -51,9 +49,10 @@ const steps: VerificationStep[] = [
 			"processing_lease_until",
 			"dispatch_token",
 			"dispatch_attempted_at",
-			"cloud_run_execution",
+			"job_reference",
 			"0001_video_output_claims.sql",
 			"0002_event_processing_lease.sql",
+			"0003_job_reference.sql",
 			"vod_claim_uniqueness",
 			"event_processing_lease_index",
 			"vod_dispatch_token_index",
@@ -70,22 +69,6 @@ const steps: VerificationStep[] = [
 			"--config",
 			"./wrangler.jsonc",
 		],
-	},
-	{
-		name: "GCP service-account Secrets Store entry",
-		command: [
-			"bun",
-			"x",
-			"wrangler",
-			"secrets-store",
-			"secret",
-			"list",
-			secretsStoreId,
-			"--per-page",
-			"100",
-			"--remote",
-		],
-		expect: ["GCP_SERVICE_ACCOUNT_JSON"],
 	},
 	{
 		name: "Queues",
@@ -114,41 +97,9 @@ const steps: VerificationStep[] = [
 		],
 	},
 	{
-		name: "Cloud Run transcoding job",
-		command: [
-			"gcloud",
-			"run",
-			"jobs",
-			"describe",
-			"transcoding-job",
-			"--project",
-			"rawkode-academy-production",
-			"--region",
-			"europe-west2",
-			"--format",
-			"value(metadata.name)",
-		],
-		expect: ["transcoding-job"],
-	},
-	{
-		name: "Cloud Run execution visibility",
-		command: [
-			"gcloud",
-			"run",
-			"jobs",
-			"executions",
-			"list",
-			"--job",
-			"transcoding-job",
-			"--project",
-			"rawkode-academy-production",
-			"--region",
-			"europe-west2",
-			"--limit",
-			"1",
-			"--format",
-			"value(metadata.name)",
-		],
+		name: "video-processing queue",
+		command: ["bun", "x", "wrangler", "queues", "list"],
+		expect: ["platform-video-processing"],
 	},
 ];
 

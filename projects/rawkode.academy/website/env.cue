@@ -47,10 +47,7 @@ ci: pipelines: {
 			pullRequest: true
 		}
 		tasks: [_t.deploy.preview]
-		annotations: "Preview URL": schema.#TaskCaptureRef & {
-			cuenvTask:    "deploy.preview"
-			cuenvCapture: "previewUrl"
-		}
+		annotations: "Preview URL": _t.deploy.preview.captures.previewUrl
 	}
 }
 
