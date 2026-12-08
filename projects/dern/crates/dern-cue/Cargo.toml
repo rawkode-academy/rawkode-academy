@@ -1,6 +1,6 @@
 [package]
 name = "dern-cue"
-description = "CUE types, interpolation and the push/pull working copy for Dern, via cuengine."
+description = "CUE types, interpolation and the push/pull working copy for Dern, via dern-cue-bridge."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,15 +8,16 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
-cuengine.workspace = true
 dern-core.workspace = true
+dern-cue-bridge.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-tokio.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 

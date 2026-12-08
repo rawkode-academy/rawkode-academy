@@ -23,7 +23,7 @@ pub const CORE_TYPES: &[(&str, &str)] = &[
 #Login: {
 	username?: string
 	password:  string & !=""
-	url?:      =~"^https?://"
+	url?:      =~"^(https?://[^\\s\\p{Z}\\p{C}]+|androidapp://[A-Za-z0-9_]+(\\.[A-Za-z0-9_-]+)*([?#][^\\s\\p{Z}\\p{C}]+)?)$"
 	totp?:     string
 }
 "#,
@@ -63,7 +63,11 @@ pub const CORE_TYPES: &[(&str, &str)] = &[
 	port:     *"5432" | =~"^[0-9]{1,5}$"
 	name:     string & !=""
 	scheme:   *"postgres" | "mysql" | "mongodb"
-	url:      "\(scheme)://\(user):\(password)@\(host):\(port)/\(name)"
+	let _u = strings.Replace(net.QueryEscape(user), "+", "%20", -1)
+	let _p = strings.Replace(net.QueryEscape(password), "+", "%20", -1)
+	let _h = strings.Replace(net.QueryEscape(host), "+", "%20", -1)
+	let _n = strings.Replace(net.QueryEscape(name), "+", "%20", -1)
+	url:      "\(scheme)://\(_u):\(_p)@\(_h):\(port)/\(_n)"
 }
 "#,
     ),
@@ -82,7 +86,11 @@ pub const CORE_TYPES: &[(&str, &str)] = &[
         r#"// A payment card.
 #CreditCard: {
 	holder: string & !=""
-	number: =~"^[0-9 ]{12,23}$"
+	number: string & =~"^[0-9]( ?[0-9]){11,18}$" & =~"[1-9]"
+	let _digits = [for c in strings.Split(strings.Replace(number, " ", "", -1), "") { strconv.Atoi(c) }]
+	let _dbl = [0, 2, 4, 6, 8, 1, 3, 5, 7, 9]
+	let _sum = list.Sum([for i, d in _digits { [d, _dbl[d]][mod(len(_digits)-1-i, 2)] }])
+	_luhn:  0 & mod(_sum, 10)
 	expiry: =~"^(0[1-9]|1[0-2])/[0-9]{2}$"
 	cvc:    =~"^[0-9]{3,4}$"
 	pin?:   =~"^[0-9]{4,8}$"
@@ -171,7 +179,27 @@ pub fn module_with(selected: &[&str]) -> Result<ConfigModule, Vec<String>> {
         ("vault.cue".to_owned(), vault_file()),
     ]);
     if !selected.is_empty() {
-        let mut types = String::from("package vault\n\n// Dern core types.\n\n");
+        let mut imports: Vec<&'static str> = Vec::new();
+        if selected.contains(&"CreditCard") {
+            imports.extend(["\"list\"", "\"strconv\"", "\"strings\""]);
+        }
+        if selected.contains(&"Database") {
+            imports.extend(["\"net\"", "\"strings\""]);
+        }
+        imports.sort_unstable();
+        imports.dedup();
+
+        let mut types = String::from("package vault\n\n");
+        if !imports.is_empty() {
+            types.push_str("import (\n");
+            for imp in imports {
+                types.push('\t');
+                types.push_str(imp);
+                types.push('\n');
+            }
+            types.push_str(")\n\n");
+        }
+        types.push_str("// Dern core types.\n\n");
         for (name, src) in CORE_TYPES {
             if selected.contains(name) {
                 types.push_str(src);

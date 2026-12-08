@@ -15,6 +15,7 @@ dern-atproto = { path = "crates/dern-atproto" }
 dern-store = { path = "crates/dern-store" }
 dern-pairing = { path = "crates/dern-pairing" }
 dern-cue = { path = "crates/dern-cue" }
+dern-cue-bridge = { path = "crates/dern-cue-bridge" }
 dern-mobile = { path = "crates/dern-mobile" }
 
 anyhow = "1"
@@ -37,22 +38,24 @@ x-wing = { version = "=0.1.1", features = ["getrandom", "zeroize"] }
 # Transitive through x-wing; listed so dern-core can pin it exactly.
 ml-kem = { version = "=0.3.4", default-features = false }
 p256 = { version = "0.14", features = ["ecdsa", "getrandom"] }
+fd-lock = "4"
+psl = "2"
 qrcode = { version = "0.15", default-features = false }
 proptest = "1"
 rand = "0.8"
 rpassword = "7"
+rustix = { version = "1", features = ["process"] }
 url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
-cuengine = "0.40.6"
 thiserror = "2"
 # Binds dern-mobile for the Android app.
 uniffi = "0.33"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "fs", "io-util", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "fs", "io-util", "time", "net", "sync"] }
 turso = { version = "=0.9.0-pre.8", default-features = false, features = ["pure-rust-crypto"] }
 zeroize = { version = "1", features = ["derive"] }
 

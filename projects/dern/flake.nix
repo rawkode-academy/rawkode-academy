@@ -36,16 +36,13 @@
       workspaceToml = lib.importTOML ./Cargo.toml;
       cliToml = lib.importTOML ./crates/dern-cli/Cargo.toml;
 
-      # cuengine's build script compiles CUE's Go evaluator with `go build`,
+      # dern-cue-bridge's build script compiles CUE's Go evaluator with `go build`,
       # which needs the network. Nix builds are sandboxed, so the Go bridge is
       # built here as its own derivation and handed to the build script
-      # through CUE_BRIDGE_PATH. The crate is the one Cargo.lock pins, so a
-      # cuengine bump only needs `cueBridgeVendorHash` updating: set it to
-      # lib.fakeHash, run `nix build .#cue-bridge` and copy the hash Nix
+      # through CUE_BRIDGE_PATH. go.mod/go.sum stay pinned to cuelang.org/go;
+      # any Go dependency bump only needs `cueBridgeVendorHash` updating: set it
+      # to lib.fakeHash, run `nix build .#cue-bridge` and copy the hash Nix
       # reports.
-      cuengine = lib.findFirst (
-        p: p.name == "cuengine"
-      ) (throw "cuengine is not in Cargo.lock") (lib.importTOML ./Cargo.lock).package;
       cueBridgeVendorHash = "sha256-UD/YJvkzTVVI2gx8LsY8DSKaNIYcDsx+RrtzgryUec8=";
 
       packagesFor =
@@ -53,11 +50,15 @@
         let
           cueBridge = pkgs.buildGoModule {
             pname = "cue-bridge";
-            inherit (cuengine) version;
-            src = pkgs.fetchurl {
-              name = "cuengine-${cuengine.version}.tar.gz";
-              url = "https://static.crates.io/crates/cuengine/cuengine-${cuengine.version}.crate";
-              sha256 = cuengine.checksum;
+            inherit (workspaceToml.workspace.package) version;
+            src = lib.fileset.toSource {
+              root = ./crates/dern-cue-bridge;
+              fileset = lib.fileset.unions [
+                ./crates/dern-cue-bridge/go.mod
+                ./crates/dern-cue-bridge/go.sum
+                ./crates/dern-cue-bridge/bridge.go
+                ./crates/dern-cue-bridge/bridge_test.go
+              ];
             };
             vendorHash = cueBridgeVendorHash;
             env.CGO_ENABLED = "1";
@@ -138,7 +139,7 @@
               self.packages.${system}.dern
             ];
             packages = with pkgs; [
-              # cuengine compiles CUE's Go evaluator.
+              # dern-cue-bridge compiles CUE's Go evaluator.
               go
               cargo-deny
               # Fuzzing runs on the stable toolchain; see scripts/fuzz.sh.

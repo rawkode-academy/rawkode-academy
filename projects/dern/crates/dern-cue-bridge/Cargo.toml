@@ -1,0 +1,27 @@
+[package]
+name = "dern-cue-bridge"
+description = "In-memory Go FFI bridge for CUE evaluation via cue/load Config.Overlay."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+build = "build.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+# Minimal audited C-ABI boundary to the in-repo Go CUE evaluator.
+# All other workspace crates (including `dern-cue`) forbid unsafe code.
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"

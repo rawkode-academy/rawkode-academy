@@ -9,7 +9,7 @@ Dern lives in `projects/dern` of the Rawkode Academy monorepo; the root
 
 A prototype, post-quantum, end-to-end encrypted password and secrets manager
 that uses atproto spaces for identity, sharing and sync. Item types and
-environments are CUE, evaluated in-process by `cuengine`. It is a security
+environments are CUE, evaluated purely in memory via `dern-cue-bridge`. It is a security
 product: treat every change to crypto, records, membership, rotation,
 pairing or `view::build` as security-sensitive.
 
@@ -24,8 +24,9 @@ is sans-IO and the other crates are adapters for its ports.
 | `crates/dern-atproto` | PDS sessions (OAuth with DPoP in `oauth.rs`; account password for the devnet), DID resolution, spaces transport (`Directory`, `Publisher`, `VaultTransport`). `tests/devnet.rs` runs only with `DERN_DEVNET`. |
 | `crates/dern-store` | The keyring, sealed by a passphrase or a device key (the Android Keystore), and the Turso `TrustStore`. |
 | `crates/dern-pairing` | Pairing tickets, `PairingChannel` (a mailbox on the PDS, or in memory) and the pairing drivers. |
-| `crates/dern-cue` | CUE `Evaluator`, core types, the pull/push working copy. |
-| `crates/dern-mobile` | The client behind the Android app, bound with UniFFI (`DernClient`). Evaluates items with cuengine, whose Go bridge it links as a shared library on Android (`build.rs`). The only crate allowed generated unsafe code (UniFFI's scaffolding); it denies its own. |
+| `crates/dern-cue-bridge` | Minimal audited C-ABI boundary (`unsafe_code = "deny"`) over Go's `cue/load` `Config.Overlay` evaluator. Evaluates modules purely in memory without touching disk. |
+| `crates/dern-cue` | CUE `Evaluator` (`unsafe_code = "forbid"`), core types, the pull/push working copy. |
+| `crates/dern-mobile` | The client behind the Android app, bound with UniFFI (`DernClient`). Evaluates items with `dern-cue-bridge`, whose Go bridge it links as a shared library on Android (`build.rs`). Allowed generated unsafe code only in UniFFI's scaffolding (`unsafe_code = "deny"`). |
 | `android/` | Kotlin and Compose app over `dern-mobile`. `scripts/android.sh` builds the APK; the hand-written `.github/workflows/dern-android.yml` runs it on GitHub's Ubuntu runners, which carry the SDK and NDK. |
 | `crates/dern-cli` | The `dern` binary (package name `dern`); one module per command group in `src/commands/`. |
 | `lexicons/` | atproto lexicons for `academy.rawkode.dern.*` records and the vault space type. Keep in sync with `dern-core` record types; republish with `scripts/publish-lexicons.sh` when they change. |
@@ -37,14 +38,14 @@ is sans-IO and the other crates are adapters for its ports.
 
 ## Build, test and check
 
-Building needs a Rust toolchain and Go, because `cuengine` compiles CUE's Go
+Building needs a Rust toolchain and Go, because `dern-cue-bridge` compiles CUE's Go
 evaluator. `flake.nix` gives a shell with both, built on the repository's
 shared `flakes/rust` and `flakes/node`, and `nix build .#dern` builds the
 `dern` binary. cuenv enters that shell for every task.
 
-The flake builds cuengine's Go bridge as its own derivation (`.#cue-bridge`),
-because the Nix sandbox has no network for `go build`. It reads the cuengine
-version from `Cargo.lock`, so when cuengine is bumped, set
+The flake builds `dern-cue-bridge`'s Go bridge as its own derivation (`.#cue-bridge`),
+because the Nix sandbox has no network for `go build`. Its `go.mod` and `go.sum`
+pin `cuelang.org/go`, so when Go dependencies are bumped, set
 `cueBridgeVendorHash` in `flake.nix` to `lib.fakeHash`, run
 `nix build .#cue-bridge` and copy in the hash Nix reports.
 

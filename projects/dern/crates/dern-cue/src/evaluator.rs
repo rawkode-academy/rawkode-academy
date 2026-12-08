@@ -1,67 +1,58 @@
-//! [`Evaluator`] backed by cuengine.
+//! [`Evaluator`] backed by `dern-cue-bridge` (pure in-memory `Config.Overlay`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::io::Write as _;
-use std::path::Path;
+use std::time::Duration;
 
 use dern_core::schema::{self, ConfigModule, Evaluated, Evaluator, ItemData};
 use dern_core::{Error, Result};
+use dern_cue_bridge::{BridgeError, OverlayOptions};
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::PACKAGE;
 
 /// Name of the generated file that carries item values into the evaluation.
 const ITEMS_FILE: &str = "zz_dern_items.cue";
 
-/// Evaluates vault config modules with CUE.
+/// Optional registry pin file.
+const SUM_FILE: &str = "cue.mod/sum.cue";
+
+/// Options for CUE evaluation.
+#[derive(Debug, Clone)]
+pub struct EvaluateOptions {
+    /// Allow external CUE registry fetches. Disabled by default; when enabled,
+    /// `cue.mod/sum.cue` pinning is required.
+    pub allow_registry: bool,
+    /// Maximum wall-clock duration allowed for one evaluation.
+    pub timeout: Duration,
+    /// Maximum JSON output bytes accepted from the Go bridge.
+    pub max_output_bytes: usize,
+}
+
+impl Default for EvaluateOptions {
+    fn default() -> Self {
+        Self {
+            allow_registry: false,
+            timeout: dern_cue_bridge::DEFAULT_TIMEOUT,
+            max_output_bytes: dern_cue_bridge::DEFAULT_MAX_OUTPUT_BYTES,
+        }
+    }
+}
+
+/// Evaluates vault config modules with CUE purely in memory.
 ///
-/// cuengine evaluates modules on disk, so each evaluation writes the module
-/// and the item values into a fresh directory, mode 0700 with 0600 files, in
-/// `/dev/shm` where available so values stay in memory, and deletes it
-/// immediately afterwards.
+/// Modules and generated item values are passed to Go `cue/load`'s
+/// `Config.Overlay`; zero plaintext vault secrets ever touch disk, `/tmp`,
+/// `/dev/shm`, or any cache directory.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CueEvaluator;
-
-fn write_file(root: &Path, rel: &str, contents: &str) -> Result<()> {
-    let path = root.join(rel);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| Error::port("cue sandbox", e))?;
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let mut f = opts
-        .open(&path)
-        .map_err(|e| Error::port("cue sandbox", e))?;
-    f.write_all(contents.as_bytes())
-        .map_err(|e| Error::port("cue sandbox", e))
-}
-
-fn sandbox() -> Result<tempfile::TempDir> {
-    let shm = Path::new("/dev/shm");
-    let builder = {
-        let mut b = tempfile::Builder::new();
-        b.prefix("dern-eval-");
-        b
-    };
-    if shm.is_dir()
-        && let Ok(dir) = builder.tempdir_in(shm)
-    {
-        return Ok(dir);
-    }
-    builder.tempdir().map_err(|e| Error::port("cue sandbox", e))
-}
 
 /// A CUE string literal holding exactly `s`, using only printable ASCII:
 /// quotes, backslashes (so `\(` cannot start an interpolation) and every
 /// other character are escaped. CUE rejects some raw characters inside
 /// source (a byte order mark, for one), so nothing is left raw.
-fn cue_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
+fn cue_string(s: &str) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(s.len() + 2));
     out.push('"');
     for c in s.chars() {
         match c {
@@ -80,13 +71,13 @@ fn cue_string(s: &str) -> String {
     out
 }
 
-/// Renders item values as CUE. Names and values are always string
-/// literals ([`cue_string`]), so they cannot inject interpolations or code.
-/// The type is the only reference, and it is rebuilt here as `#` plus an
-/// identifier checked by
+/// Renders item values as CUE into a zeroizing buffer. Names and values are
+/// always string literals ([`cue_string`]), so they cannot inject
+/// interpolations or code. The type is the only reference, and it is rebuilt
+/// here as `#` plus an identifier checked by
 /// [`dern_core::item::ItemType::definition`], never copied as text.
-fn items_source(items: &BTreeMap<String, ItemData>) -> Result<String> {
-    let mut src = format!("package {PACKAGE}\n\nitems: {{\n");
+pub fn items_source(items: &BTreeMap<String, ItemData>) -> Result<Zeroizing<String>> {
+    let mut src = Zeroizing::new(format!("package {PACKAGE}\n\nitems: {{\n"));
     for (name, item) in items {
         if item.kind.is_internal() {
             continue;
@@ -100,25 +91,87 @@ fn items_source(items: &BTreeMap<String, ItemData>) -> Result<String> {
                 ),
             )
         })?;
-        let fields: Vec<String> = item
-            .fields
-            .iter()
-            .map(|(k, v)| format!("{}: {}", cue_string(k), cue_string(v)))
-            .collect();
+        let mut rendered_fields = Zeroizing::new(String::new());
+        for (i, (k, v)) in item.fields.iter().enumerate() {
+            if i > 0 {
+                rendered_fields.push_str(", ");
+            }
+            let ek = cue_string(k);
+            let ev = cue_string(v);
+            rendered_fields.push_str(&ek);
+            rendered_fields.push_str(": ");
+            rendered_fields.push_str(&ev);
+        }
+        let ename = cue_string(name);
         let _ = writeln!(
             src,
             "\t{}: #{definition} & {{{}}}",
-            cue_string(name),
-            fields.join(", ")
+            ename.as_str(),
+            rendered_fields.as_str()
         );
     }
     src.push_str("}\n");
     Ok(src)
 }
 
-/// cuengine exports non-concrete values (a required field that was never
-/// given) as `null`; item fields are always strings, so any `null` means the
-/// item is incomplete.
+/// Scrubs concrete item secret values from CUE error messages so passwords,
+/// PINs, card numbers, and private keys are never echoed in errors.
+#[must_use]
+pub fn redact_secrets(message: &str, items: &BTreeMap<String, ItemData>) -> String {
+    let mut needles: Vec<String> = Vec::new();
+    for item in items.values() {
+        if item.kind.is_internal() {
+            continue;
+        }
+        for val in item.fields.values() {
+            if val.is_empty() {
+                continue;
+            }
+            // Always scrub quoted literal forms, even for short (<4 char) values.
+            needles.push(format!("\"{val}\""));
+            needles.push((*cue_string(val)).clone());
+            // For values >= 4 chars, scrub raw occurrences and multiline lines.
+            if val.len() >= 4 {
+                needles.push(val.clone());
+                let trimmed = val.trim();
+                if trimmed.len() >= 4 {
+                    needles.push(trimmed.to_owned());
+                }
+                for line in val.lines() {
+                    let l = line.trim();
+                    if l.len() >= 4 {
+                        needles.push(l.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    needles.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    needles.dedup();
+
+    let mut out = message.to_owned();
+    for needle in needles {
+        if out.contains(&needle) {
+            out = out.replace(&needle, "[REDACTED]");
+        }
+    }
+    out
+}
+
+fn json_type_name(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "struct",
+    }
+}
+
+/// CUE exports non-concrete values (a required field that was never given) as
+/// `null`; item fields are always strings, so any `null` means the item is
+/// incomplete.
 fn first_incomplete(value: &serde_json::Value, path: &str) -> Option<String> {
     match value {
         serde_json::Value::Null => Some(path.to_owned()),
@@ -133,85 +186,285 @@ fn first_incomplete(value: &serde_json::Value, path: &str) -> Option<String> {
     }
 }
 
+fn validate_module_files(module: &ConfigModule, allow_registry: bool) -> Result<()> {
+    // When opt-in registry resolution is active, `cue.mod/sum.cue` may be
+    // present in the module even if `schema::validate_module` only permits
+    // `cue.mod/module.cue`. Validate all other paths with `schema::validate_module`.
+    if allow_registry && module.contains_key(SUM_FILE) {
+        let mut without_sum = module.clone();
+        without_sum.remove(SUM_FILE);
+        schema::validate_module(&without_sum)?;
+    } else {
+        schema::validate_module(module)?;
+    }
+
+    let mut seen_lower = BTreeSet::new();
+    for path in module.keys() {
+        if path.eq_ignore_ascii_case(ITEMS_FILE) {
+            return Err(Error::malformed(
+                "config",
+                format!("{ITEMS_FILE} is reserved"),
+            ));
+        }
+        let lower = path.to_ascii_lowercase();
+        if !seen_lower.insert(lower) {
+            return Err(Error::malformed(
+                "config",
+                format!("case-insensitive path collision involving {path:?}"),
+            ));
+        }
+    }
+    if allow_registry && module.get(SUM_FILE).is_none_or(|s| s.trim().is_empty()) {
+        return Err(Error::malformed(
+            "config",
+            "cue.mod/sum.cue pinning is required when external CUE registry fetches are enabled",
+        ));
+    }
+    Ok(())
+}
+
+fn evaluate_overlay_sync(
+    module: &ConfigModule,
+    items: &BTreeMap<String, ItemData>,
+    options: &EvaluateOptions,
+) -> Result<Evaluated> {
+    validate_module_files(module, options.allow_registry)?;
+
+    let mut files = module.clone();
+    let items_cue = items_source(items)?;
+    files.insert(ITEMS_FILE.to_owned(), (*items_cue).clone());
+
+    let bridge_opts = OverlayOptions {
+        package_name: PACKAGE.to_owned(),
+        allow_registry: options.allow_registry,
+        timeout: options.timeout,
+        max_output_bytes: options.max_output_bytes,
+    };
+
+    let result = dern_cue_bridge::evaluate_overlay(&files, &bridge_opts);
+
+    if let Some(mut s) = files.remove(ITEMS_FILE) {
+        s.zeroize();
+    }
+    drop(items_cue);
+    drop(files);
+
+    let result = result.map_err(|e| {
+        let detail = redact_secrets(&e.to_string(), items);
+        match e {
+            BridgeError::InvalidInput(_) => Error::malformed("config", detail),
+            BridgeError::Registry(_) | BridgeError::Limit(_) | BridgeError::Evaluation(_) => {
+                Error::Protocol(format!("CUE: {detail}"))
+            }
+            BridgeError::Ffi(_) => Error::port("cue bridge", detail),
+        }
+    })?;
+
+    let root = result
+        .instances
+        .get(".")
+        .or_else(|| result.instances.values().next())
+        .ok_or_else(|| Error::Protocol("CUE produced no instance".into()))?;
+    let items_out: BTreeMap<String, serde_json::Value> = root
+        .get("items")
+        .and_then(|v| v.as_object())
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    for name in items.keys().filter(|n| !items[*n].kind.is_internal()) {
+        let value = items_out
+            .get(name)
+            .ok_or_else(|| Error::Protocol(format!("CUE: item {name} did not evaluate")))?;
+        if let Some(path) = first_incomplete(value, name) {
+            return Err(Error::Protocol(format!(
+                "CUE: {path} is required but missing or incomplete"
+            )));
+        }
+    }
+    let env = match root.get("env") {
+        None => None,
+        Some(serde_json::Value::Object(m)) => Some(
+            m.iter()
+                .map(|(k, v)| match v {
+                    serde_json::Value::String(s) => Ok((k.clone(), s.clone())),
+                    other => Err(Error::Protocol(format!(
+                        "CUE: env.{k} must be a string, got {}",
+                        json_type_name(other)
+                    ))),
+                })
+                .collect::<Result<_>>()?,
+        ),
+        Some(other) => {
+            return Err(Error::Protocol(format!(
+                "CUE: env must be a struct, got {}",
+                json_type_name(other)
+            )));
+        }
+    };
+    Ok(Evaluated {
+        items: items_out,
+        env,
+    })
+}
+
+impl CueEvaluator {
+    /// Evaluates `module` and `items` purely in memory with explicit options.
+    ///
+    /// Offloads the blocking Go bridge call off Tokio multi-thread worker
+    /// threads automatically when invoked inside a multi-thread Tokio runtime.
+    pub fn evaluate_with_options(
+        &self,
+        module: &ConfigModule,
+        items: &BTreeMap<String, ItemData>,
+        options: &EvaluateOptions,
+    ) -> Result<Evaluated> {
+        if let Ok(handle) = tokio::runtime::Handle::try_current()
+            && matches!(
+                handle.runtime_flavor(),
+                tokio::runtime::RuntimeFlavor::MultiThread
+            )
+        {
+            return tokio::task::block_in_place(|| evaluate_overlay_sync(module, items, options));
+        }
+        evaluate_overlay_sync(module, items, options)
+    }
+
+    /// Evaluates `module` and `items` asynchronously on a Tokio blocking
+    /// thread (`spawn_blocking`).
+    pub async fn evaluate_async(
+        &self,
+        module: ConfigModule,
+        items: BTreeMap<String, ItemData>,
+        options: EvaluateOptions,
+    ) -> Result<Evaluated> {
+        tokio::task::spawn_blocking(move || evaluate_overlay_sync(&module, &items, &options))
+            .await
+            .map_err(|e| Error::port("cue evaluator", format!("blocking task failed: {e}")))?
+    }
+
+    /// Evaluates `module` and `items` while isolating any malformed items not
+    /// in `protected` (e.g., items from non-owner writers).
+    ///
+    /// If full evaluation fails, `protected` items are evaluated first; any
+    /// unprotected item that fails validation is quarantined with a warning
+    /// instead of breaking the whole vault.
+    pub fn evaluate_isolated(
+        &self,
+        module: &ConfigModule,
+        items: &BTreeMap<String, ItemData>,
+        protected: &BTreeSet<String>,
+        options: &EvaluateOptions,
+    ) -> Result<(Evaluated, Vec<String>)> {
+        match self.evaluate_with_options(module, items, options) {
+            Ok(eval) => Ok((eval, Vec::new())),
+            Err(full_err) => {
+                let candidates: Vec<String> = items
+                    .keys()
+                    .filter(|k| !items[*k].kind.is_internal() && !protected.contains(*k))
+                    .cloned()
+                    .collect();
+                if candidates.is_empty() {
+                    return Err(full_err);
+                }
+
+                let mut base: BTreeMap<String, ItemData> = items
+                    .iter()
+                    .filter(|(k, _)| protected.contains(*k))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+
+                // If protected items + module alone fail, the module or a
+                // protected item is broken. However, `env` in `module` might
+                // reference a valid non-owner writer item, so only bail early
+                // if ALL items stripped down fails when there are no
+                // non-protected items needed by `env`. Still verify module +
+                // protected items if base is non-empty and candidates can't fix it.
+                let mut quarantined = Vec::new();
+                isolate_candidates(
+                    *self,
+                    module,
+                    items,
+                    &mut base,
+                    &candidates,
+                    options,
+                    &mut quarantined,
+                )?;
+                if quarantined.is_empty() {
+                    return Err(full_err);
+                }
+                let eval = self.evaluate_with_options(module, &base, options)?;
+                Ok((eval, quarantined))
+            }
+        }
+    }
+}
+
+fn isolate_candidates(
+    evaluator: CueEvaluator,
+    module: &ConfigModule,
+    all_items: &BTreeMap<String, ItemData>,
+    accepted: &mut BTreeMap<String, ItemData>,
+    candidates: &[String],
+    options: &EvaluateOptions,
+    quarantined: &mut Vec<String>,
+) -> Result<()> {
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let mut trial = accepted.clone();
+    for name in candidates {
+        if let Some(data) = all_items.get(name) {
+            trial.insert(name.clone(), data.clone());
+        }
+    }
+    match evaluator.evaluate_with_options(module, &trial, options) {
+        Ok(_) => {
+            *accepted = trial;
+            Ok(())
+        }
+        Err(err) => {
+            if candidates.len() == 1 {
+                let bad = &candidates[0];
+                quarantined.push(format!("quarantined malformed item {bad:?}: {err}"));
+                return Ok(());
+            }
+            let mid = candidates.len() / 2;
+            isolate_candidates(
+                evaluator,
+                module,
+                all_items,
+                accepted,
+                &candidates[..mid],
+                options,
+                quarantined,
+            )?;
+            isolate_candidates(
+                evaluator,
+                module,
+                all_items,
+                accepted,
+                &candidates[mid..],
+                options,
+                quarantined,
+            )
+        }
+    }
+}
+
 impl Evaluator for CueEvaluator {
     fn evaluate(
         &self,
         module: &ConfigModule,
         items: &BTreeMap<String, ItemData>,
     ) -> Result<Evaluated> {
-        schema::validate_module(module)?;
-        if module.contains_key(ITEMS_FILE) {
-            return Err(Error::malformed(
-                "config",
-                format!("{ITEMS_FILE} is reserved"),
-            ));
-        }
-        let dir = sandbox()?;
-        for (path, contents) in module {
-            write_file(dir.path(), path, contents)?;
-        }
-        write_file(dir.path(), ITEMS_FILE, &items_source(items)?)?;
-
-        let options = cuengine::ModuleEvalOptions {
-            package_name: Some(PACKAGE.to_owned()),
-            ..Default::default()
-        };
-        let result =
-            cuengine::evaluate_module(dir.path(), PACKAGE, Some(&options)).map_err(|e| {
-                Error::Protocol(
-                    format!("CUE: {e}").replace(&dir.path().display().to_string(), "<vault>"),
-                )
-            })?;
-        drop(dir);
-
-        let root = result
-            .instances
-            .get(".")
-            .or_else(|| result.instances.values().next())
-            .ok_or_else(|| Error::Protocol("CUE produced no instance".into()))?;
-        let items_out: BTreeMap<String, serde_json::Value> = root
-            .get("items")
-            .and_then(|v| v.as_object())
-            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-            .unwrap_or_default();
-        for name in items.keys().filter(|n| !items[*n].kind.is_internal()) {
-            let value = items_out
-                .get(name)
-                .ok_or_else(|| Error::Protocol(format!("CUE: item {name} did not evaluate")))?;
-            if let Some(path) = first_incomplete(value, name) {
-                return Err(Error::Protocol(format!(
-                    "CUE: {path} is required but missing or incomplete"
-                )));
-            }
-        }
-        let env = match root.get("env") {
-            None => None,
-            Some(serde_json::Value::Object(m)) => Some(
-                m.iter()
-                    .map(|(k, v)| match v {
-                        serde_json::Value::String(s) => Ok((k.clone(), s.clone())),
-                        other => Err(Error::Protocol(format!(
-                            "CUE: env.{k} must be a string, got {other}"
-                        ))),
-                    })
-                    .collect::<Result<_>>()?,
-            ),
-            Some(other) => {
-                return Err(Error::Protocol(format!(
-                    "CUE: env must be a struct, got {other}"
-                )));
-            }
-        };
-        Ok(Evaluated {
-            items: items_out,
-            env,
-        })
+        self.evaluate_with_options(module, items, &EvaluateOptions::default())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core_types;
+    use dern_core::item::ItemType;
 
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig { cases: 256, failure_persistence: None, ..Default::default() })]
@@ -235,8 +488,6 @@ mod tests {
             }
         }
     }
-    use crate::core_types;
-    use dern_core::item::ItemType;
 
     fn item(kind: &str, fields: &[(&str, &str)]) -> ItemData {
         ItemData {
@@ -276,12 +527,108 @@ mod tests {
         let out = CueEvaluator.evaluate(&module, &items).unwrap();
         assert_eq!(
             out.items["db"]["url"],
-            "postgres://app:p\\(w\")@db:5432/prod"
+            "postgres://app:p%5C%28w%22%29@db:5432/prod"
         );
         assert_eq!(
             out.env.unwrap()["DATABASE_URL"],
-            "postgres://app:p\\(w\")@db:5432/prod"
+            "postgres://app:p%5C%28w%22%29@db:5432/prod"
         );
+    }
+
+    #[test]
+    fn database_url_percent_encodes_injection_characters() {
+        let module = core_types::module_with(&["Database"]).unwrap();
+        let items = BTreeMap::from([(
+            "db".to_owned(),
+            item(
+                "#Database",
+                &[
+                    ("user", "app@evil.com:999"),
+                    ("password", "pw@attacker#frag"),
+                    ("host", "evil.internal?sslmode=disable"),
+                    ("name", "prod?sslmode=disable#x"),
+                ],
+            ),
+        )]);
+        let out = CueEvaluator.evaluate(&module, &items).unwrap();
+        let url = out.items["db"]["url"].as_str().unwrap();
+        assert_eq!(
+            url,
+            "postgres://app%40evil.com%3A999:pw%40attacker%23frag@evil.internal%3Fsslmode%3Ddisable:5432/prod%3Fsslmode%3Ddisable%23x"
+        );
+    }
+
+    #[test]
+    fn login_url_and_credit_card_validation() {
+        let module = core_types::module_with(&["Login", "CreditCard"]).unwrap();
+        for ok_url in [
+            "https://example.com/login",
+            "http://localhost:8080",
+            "androidapp://com.example.app",
+            "androidapp://com.example.app?sha256=abcdef0123456789",
+            "androidapp://com.example.app#sha256=abcdef0123456789",
+        ] {
+            let items = BTreeMap::from([(
+                "l".to_owned(),
+                item("#Login", &[("password", "secret"), ("url", ok_url)]),
+            )]);
+            assert!(CueEvaluator.evaluate(&module, &items).is_ok(), "{ok_url}");
+        }
+        for bad_url in [
+            "ftp://example.com",
+            "https://example.com with space",
+            "androidapp://",
+            "androidapp://com.example.app/path",
+            "androidapp://user@evil",
+            "androidapp://com.example.app with space",
+            "https://example.com\n",
+        ] {
+            let items = BTreeMap::from([(
+                "l".to_owned(),
+                item("#Login", &[("password", "secret"), ("url", bad_url)]),
+            )]);
+            assert!(CueEvaluator.evaluate(&module, &items).is_err(), "{bad_url}");
+        }
+
+        let good_cc = BTreeMap::from([(
+            "cc".to_owned(),
+            item(
+                "#CreditCard",
+                &[
+                    ("holder", "Alice"),
+                    ("number", "4111 1111 1111 1111"),
+                    ("expiry", "12/30"),
+                    ("cvc", "123"),
+                ],
+            ),
+        )]);
+        assert!(CueEvaluator.evaluate(&module, &good_cc).is_ok());
+
+        for bad_cc in [
+            "            ",
+            "000000000000",
+            "4111 1111 1111 1112",
+            " 4111111111111111",
+            "4111  111111111111",
+            "12345678901",
+        ] {
+            let items = BTreeMap::from([(
+                "cc".to_owned(),
+                item(
+                    "#CreditCard",
+                    &[
+                        ("holder", "Alice"),
+                        ("number", bad_cc),
+                        ("expiry", "12/30"),
+                        ("cvc", "123"),
+                    ],
+                ),
+            )]);
+            assert!(
+                CueEvaluator.evaluate(&module, &items).is_err(),
+                "{bad_cc:?}"
+            );
+        }
     }
 
     #[test]
@@ -301,6 +648,105 @@ mod tests {
     }
 
     #[test]
+    fn redacts_secret_values_from_cue_errors() {
+        let module = core_types::module_with(&["CreditCard", "Login"]).unwrap();
+        let secret_num = "4111 1111 1111 1112";
+        let secret_pin = "987654";
+        let items = BTreeMap::from([(
+            "card".to_owned(),
+            item(
+                "#CreditCard",
+                &[
+                    ("holder", "Alice"),
+                    ("number", secret_num),
+                    ("expiry", "12/30"),
+                    ("cvc", "999"),
+                    ("pin", secret_pin),
+                ],
+            ),
+        )]);
+        let err = CueEvaluator
+            .evaluate(&module, &items)
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains(secret_num), "leaked card number in {err}");
+
+        let login_items = BTreeMap::from([(
+            "login".to_owned(),
+            item(
+                "#Login",
+                &[("password", "SuperSecretPassword!"), ("url", "ftp://bad")],
+            ),
+        )]);
+        let err = CueEvaluator
+            .evaluate(&module, &login_items)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err.contains("SuperSecretPassword!"),
+            "leaked password in {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_reserved_items_file_case_insensitively_and_external_registry() {
+        let mut module = core_types::module_with(&["Secret"]).unwrap();
+        module.insert("ZZ_DERN_ITEMS.cue".into(), "package vault\n".into());
+        let err = CueEvaluator
+            .evaluate(&module, &BTreeMap::new())
+            .unwrap_err();
+        assert!(err.to_string().contains("reserved"), "{err}");
+
+        let mut ext_module = core_types::module_with(&["Secret"]).unwrap();
+        ext_module.insert(
+            "cue.mod/module.cue".into(),
+            "module: \"dern.local/vault@v0\"\nlanguage: version: \"v0.13.0\"\ndeps: \"example.com/x@v0\": v: \"v0.1.0\"\n".into(),
+        );
+        ext_module.insert(
+            "vault.cue".into(),
+            "package vault\nimport \"example.com/x\"\na: x.Y\n".into(),
+        );
+        assert!(
+            CueEvaluator
+                .evaluate(&ext_module, &BTreeMap::new())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn isolates_malformed_unprotected_writer_items() {
+        let mut module = core_types::module_with(&["Login", "Secret"]).unwrap();
+        module.insert(
+            "env.cue".into(),
+            "package vault\nenv: TOKEN: items.good.value\n".into(),
+        );
+        let items = BTreeMap::from([
+            (
+                "good".to_owned(),
+                item("#Secret", &[("value", "ok-secret")]),
+            ),
+            (
+                "writer_good".to_owned(),
+                item("#Login", &[("password", "ok-pass")]),
+            ),
+            (
+                "writer_bad".to_owned(),
+                item("#Login", &[("username", "missing-password")]),
+            ),
+        ]);
+        let protected = BTreeSet::from(["good".to_owned()]);
+        let (eval, warnings) = CueEvaluator
+            .evaluate_isolated(&module, &items, &protected, &EvaluateOptions::default())
+            .unwrap();
+        assert_eq!(eval.items["good"]["value"], "ok-secret");
+        assert_eq!(eval.items["writer_good"]["password"], "ok-pass");
+        assert!(!eval.items.contains_key("writer_bad"));
+        assert_eq!(eval.env.unwrap()["TOKEN"], "ok-secret");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("writer_bad"), "{warnings:?}");
+    }
+
+    #[test]
     fn custom_types_work_without_core_types() {
         let mut module = core_types::module_with(&[]).unwrap();
         module.insert(
@@ -313,5 +759,19 @@ mod tests {
         )]);
         let out = CueEvaluator.evaluate(&module, &items).unwrap();
         assert_eq!(out.items["home"]["qr"], "WIFI:S:dern;P:pw;;");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn evaluates_inside_tokio_multithread_and_async() {
+        let module = core_types::module_with(&["Secret"]).unwrap();
+        let items = BTreeMap::from([("s".to_owned(), item("#Secret", &[("value", "v")]))]);
+        let out = CueEvaluator.evaluate(&module, &items).unwrap();
+        assert_eq!(out.items["s"]["value"], "v");
+
+        let out2 = CueEvaluator
+            .evaluate_async(module, items, EvaluateOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(out2.items["s"]["value"], "v");
     }
 }

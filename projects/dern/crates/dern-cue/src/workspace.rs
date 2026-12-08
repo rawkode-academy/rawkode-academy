@@ -16,8 +16,9 @@
 //! edits when the vault also changed remotely; `push` refuses to overwrite a
 //! config someone else pushed since the last pull.
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
+use std::path::{Component, Path, PathBuf};
 
 use dern_core::encoding::{hex, sha256};
 use dern_core::engine::Engine;
@@ -28,6 +29,8 @@ use dern_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::core_types;
+
+const RESERVED_ITEMS_FILE: &str = "zz_dern_items.cue";
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct State {
@@ -85,23 +88,282 @@ fn digest(module: &ConfigModule) -> String {
     ))
 }
 
-fn dir_name(name: &str, vault: &VaultRef, taken: &BTreeMap<String, Entry>) -> String {
-    let mut base: String = name
-        .to_lowercase()
+fn sanitize_slug(raw: &str) -> String {
+    raw.to_lowercase()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect::<String>()
         .split('-')
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
-        .join("-");
-    if base.is_empty() {
+        .join("-")
+}
+
+fn is_windows_reserved(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Validates a single vault directory name in `.dern/state.json` before
+/// passing it to `Path::join`.
+fn validate_vault_dir(dir: &str) -> Result<()> {
+    if dir.is_empty()
+        || dir.len() > 255
+        || dir == "."
+        || dir == ".."
+        || dir.starts_with('.')
+        || dir.contains('/')
+        || dir.contains('\\')
+        || dir.contains(':')
+        || dir.chars().any(|c| c.is_control() || c == '\0')
+        || is_windows_reserved(dir)
+    {
+        return Err(Error::malformed(
+            "workspace dir",
+            format!("invalid vault directory key {dir:?}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Ensures `root` itself (if present) and every existing path component of
+/// `rel` under `root` is NOT a symlink.
+fn check_no_symlinks_under(root: &Path, rel: &Path) -> Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(root)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io(format!("refusing symlink at {}", root.display())));
+    }
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => cur.push(part),
+            Component::CurDir => continue,
+            _ => return Err(io(format!("unsafe path component in {}", rel.display()))),
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io(format!("refusing symlink at {}", cur.display())));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(io(e)),
+        }
+    }
+    Ok(())
+}
+
+/// Creates `root` and every component of `rel` below `root` with `0o700` on
+/// Unix, refusing any symlink along the way.
+fn ensure_dirs_secure(root: &Path, rel: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io(format!(
+                    "workspace root {} is not a real directory",
+                    root.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            create_dir_0700(root)?;
+        }
+        Err(e) => return Err(io(e)),
+    }
+
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        let Component::Normal(part) = comp else {
+            return Err(io(format!("unsafe path component in {}", rel.display())));
+        };
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(io(format!(
+                        "refusing non-directory or symlink at {}",
+                        cur.display()
+                    )));
+                }
+                set_dir_0700(&cur)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                create_dir_0700(&cur)?;
+            }
+            Err(e) => return Err(io(e)),
+        }
+    }
+    Ok(())
+}
+
+fn create_dir_0700(path: &Path) -> Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(path).map_err(io)?;
+    set_dir_0700(path)
+}
+
+fn set_dir_0700(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(io)?;
+    }
+    let _ = path;
+    Ok(())
+}
+
+fn write_atomic_0600(path: &Path, contents: &[u8]) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(io(format!("refusing symlink at {}", path.display())));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io(e)),
+    }
+    let parent = path.parent().expect("target file has parent");
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".dern-tmp-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    let mut tmp = builder.tempfile_in(parent).map_err(io)?;
+    tmp.write_all(contents).map_err(io)?;
+    tmp.as_file().sync_all().map_err(io)?;
+    tmp.persist(path).map_err(|e| io(e.error))?;
+    if let Ok(dir_file) = std::fs::File::open(parent) {
+        let _ = dir_file.sync_all();
+    }
+    Ok(())
+}
+
+fn validate_module_filenames(module: &ConfigModule) -> Result<()> {
+    schema::validate_module(module)?;
+    let mut seen_lower = BTreeSet::new();
+    for path in module.keys() {
+        if path.eq_ignore_ascii_case(RESERVED_ITEMS_FILE) {
+            return Err(Error::malformed(
+                "config",
+                format!("{RESERVED_ITEMS_FILE} is reserved"),
+            ));
+        }
+        let lower = path.to_ascii_lowercase();
+        if !seen_lower.insert(lower) {
+            return Err(Error::malformed(
+                "config",
+                format!("case-insensitive path collision involving {path:?}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_dir_taken(
+    candidate: &str,
+    vault: &VaultRef,
+    taken: &BTreeMap<String, Entry>,
+    root: Option<&Path>,
+) -> bool {
+    if taken
+        .iter()
+        .any(|(k, e)| k.eq_ignore_ascii_case(candidate) && e.vault != *vault)
+    {
+        return true;
+    }
+    if let Some(root) = root {
+        let path = root.join(candidate);
+        if !matches!(
+            std::fs::symlink_metadata(&path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        ) {
+            return true;
+        }
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(candidate)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn dir_name_with_root(
+    name: &str,
+    vault: &VaultRef,
+    taken: &BTreeMap<String, Entry>,
+    root: Option<&Path>,
+) -> String {
+    let mut base = sanitize_slug(name);
+    if base.is_empty() || is_windows_reserved(&base) {
         base = "vault".into();
     }
-    if taken.get(&base).is_some_and(|e| e.vault != *vault) {
-        base = format!("{base}-{}", vault.skey());
+    if !is_dir_taken(&base, vault, taken, root) {
+        return base;
     }
-    base
+    let skey = sanitize_slug(vault.skey());
+    let first = if skey.is_empty() || is_windows_reserved(&skey) {
+        format!("{base}-2")
+    } else {
+        format!("{base}-{skey}")
+    };
+    if !is_dir_taken(&first, vault, taken, root) {
+        return first;
+    }
+    for n in 2usize.. {
+        let cand = if skey.is_empty() || is_windows_reserved(&skey) {
+            format!("{base}-{n}")
+        } else {
+            format!("{base}-{skey}-{n}")
+        };
+        if !is_dir_taken(&cand, vault, taken, root) {
+            return cand;
+        }
+    }
+    unreachable!("unbounded integer range always finds an unused suffix")
+}
+
+#[cfg(test)]
+fn dir_name(name: &str, vault: &VaultRef, taken: &BTreeMap<String, Entry>) -> String {
+    dir_name_with_root(name, vault, taken, None)
 }
 
 fn skeleton() -> ConfigModule {
@@ -128,26 +390,46 @@ impl Workspace {
     }
 
     fn load_state(&self) -> Result<State> {
-        match std::fs::read(self.state_path()) {
+        check_no_symlinks_under(&self.root, Path::new(".dern/state.json"))?;
+        let state: State = match std::fs::read(self.state_path()) {
             Ok(raw) => {
-                serde_json::from_slice(&raw).map_err(|e| Error::malformed("workspace state", e))
+                serde_json::from_slice(&raw).map_err(|e| Error::malformed("workspace state", e))?
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
-            Err(e) => Err(io(e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(State::default()),
+            Err(e) => return Err(io(e)),
+        };
+        let mut seen_lower = BTreeSet::new();
+        for dir in state.vaults.keys() {
+            validate_vault_dir(dir)?;
+            if !seen_lower.insert(dir.to_ascii_lowercase()) {
+                return Err(Error::malformed(
+                    "workspace state",
+                    format!("case-insensitive duplicate directory key {dir:?}"),
+                ));
+            }
         }
+        Ok(state)
     }
 
     fn save_state(&self, state: &State) -> Result<()> {
-        let path = self.state_path();
-        std::fs::create_dir_all(path.parent().expect("has parent")).map_err(io)?;
-        std::fs::write(&path, serde_json::to_vec_pretty(state).expect("serializes")).map_err(io)
+        for dir in state.vaults.keys() {
+            validate_vault_dir(dir)?;
+        }
+        check_no_symlinks_under(&self.root, Path::new(".dern/state.json"))?;
+        ensure_dirs_secure(&self.root, Path::new(".dern"))?;
+        let bytes = serde_json::to_vec_pretty(state).expect("serializes");
+        write_atomic_0600(&self.state_path(), &bytes)
     }
 
     /// Reads a vault directory as a module: `cue.mod/module.cue` and `*.cue`
-    /// files, nothing else.
+    /// files, nothing else. Rejects symlinks, non-UTF-8 files, I/O errors,
+    /// reserved names, and case-insensitive filename collisions.
     pub fn read_module(&self, dir: &str) -> Result<ConfigModule> {
+        validate_vault_dir(dir)?;
+        check_no_symlinks_under(&self.root, Path::new(dir))?;
         let base = self.root.join(dir);
         let mut module = ConfigModule::new();
+        let mut seen_lower = BTreeSet::new();
         let mut stack = vec![base.clone()];
         while let Some(d) = stack.pop() {
             for entry in std::fs::read_dir(&d).map_err(io)? {
@@ -160,13 +442,38 @@ impl Workspace {
                     .replace('\\', "/");
                 let ft = entry.file_type().map_err(io)?;
                 if ft.is_symlink() {
-                    continue;
+                    return Err(io(format!("refusing symlink at {}", path.display())));
                 }
                 if ft.is_dir() {
                     if !rel.split('/').any(|p| p.starts_with('.')) {
                         stack.push(path);
                     }
-                } else if schema::validate_module_path(&rel).is_ok() {
+                    continue;
+                }
+                if rel.eq_ignore_ascii_case(RESERVED_ITEMS_FILE) {
+                    return Err(Error::malformed(
+                        "config",
+                        format!("{RESERVED_ITEMS_FILE} is reserved (found {rel:?})"),
+                    ));
+                }
+                if rel.eq_ignore_ascii_case("cue.mod/module.cue") && rel != "cue.mod/module.cue" {
+                    return Err(Error::malformed(
+                        "config",
+                        format!("non-canonical cue.mod/module.cue path {rel:?}"),
+                    ));
+                }
+                let lower = rel.to_ascii_lowercase();
+                if Path::new(&rel)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("cue"))
+                    && !seen_lower.insert(lower)
+                {
+                    return Err(Error::malformed(
+                        "config",
+                        format!("case-insensitive filename collision at {rel:?}"),
+                    ));
+                }
+                if schema::validate_module_path(&rel).is_ok() {
                     module.insert(rel, std::fs::read_to_string(&path).map_err(io)?);
                 }
             }
@@ -180,17 +487,30 @@ impl Workspace {
         old: Option<&ConfigModule>,
         module: &ConfigModule,
     ) -> Result<()> {
-        schema::validate_module(module)?;
+        validate_vault_dir(dir)?;
+        validate_module_filenames(module)?;
+        check_no_symlinks_under(&self.root, Path::new(dir))?;
+        ensure_dirs_secure(&self.root, Path::new(dir))?;
         let base = self.root.join(dir);
         if let Some(old) = old {
             for path in old.keys().filter(|p| !module.contains_key(*p)) {
-                let _ = std::fs::remove_file(base.join(path));
+                check_no_symlinks_under(&base, Path::new(path))?;
+                match std::fs::remove_file(base.join(path)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(io(e)),
+                }
             }
         }
         for (path, contents) in module {
-            let file = base.join(path);
-            std::fs::create_dir_all(file.parent().expect("has parent")).map_err(io)?;
-            std::fs::write(&file, contents).map_err(io)?;
+            let rel = Path::new(path);
+            check_no_symlinks_under(&base, rel)?;
+            if let Some(parent) = rel.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                ensure_dirs_secure(&base, parent)?;
+            }
+            write_atomic_0600(&base.join(rel), contents.as_bytes())?;
         }
         Ok(())
     }
@@ -226,13 +546,13 @@ impl Workspace {
                 digest: digest(&module),
             };
             let Some((dir, entry)) = existing else {
-                let dir = dir_name(&view.name, &vault, &state.vaults);
+                let dir = dir_name_with_root(&view.name, &vault, &state.vaults, Some(&self.root));
                 self.write_module(&dir, None, &module)?;
                 state.vaults.insert(dir.clone(), new_entry);
                 out.push(PullOutcome::Created(dir));
                 continue;
             };
-            let local = self.read_module(&dir).unwrap_or_default();
+            let local = self.read_module(&dir)?;
             let local_modified = digest(&local) != entry.digest;
             let remote_changed = version != entry.version;
             let outcome = match (local_modified, remote_changed) {
@@ -301,30 +621,42 @@ mod tests {
     use super::*;
 
     proptest! {
+        #![proptest_config(ProptestConfig { failure_persistence: None, ..Default::default() })]
+
         /// Vault names come from other people: whatever they are, the
         /// directory is one safe path component.
         #[test]
-        fn directory_names_are_always_safe(name in ".*", skey in "[a-z0-9]{1,13}") {
-            let v = VaultRef::parse(&format!("at:space/did:a/academy.rawkode.dern.vault/{skey}")).unwrap();
+        fn directory_names_are_always_safe(
+            name in ".*",
+            skey in "[a-zA-Z0-9._-]{1,13}".prop_filter("valid skey", |s| s != "." && !s.contains("..")),
+        ) {
+            let v = VaultRef::parse(&format!("at:space/did:plc:a/academy.rawkode.dern.vault/{skey}")).unwrap();
             let taken = BTreeMap::from([(
                 dir_name(&name, &v, &BTreeMap::new()),
-                Entry { vault: VaultRef::parse("at:space/did:b/academy.rawkode.dern.vault/x").unwrap(), version: None, digest: String::new() },
+                Entry {
+                    vault: VaultRef::parse("at:space/did:plc:b/academy.rawkode.dern.vault/x").unwrap(),
+                    version: None,
+                    digest: String::new(),
+                },
             )]);
             for d in [dir_name(&name, &v, &BTreeMap::new()), dir_name(&name, &v, &taken)] {
                 prop_assert!(!d.is_empty());
                 prop_assert!(d.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'), "{}", d);
                 prop_assert!(!d.starts_with('-'));
+                prop_assert!(validate_vault_dir(&d).is_ok());
             }
         }
     }
 
     #[test]
-    fn directory_names_are_safe_and_unique() {
-        let v1 = VaultRef::parse("at:space/did:a/academy.rawkode.dern.vault/one").unwrap();
-        let v2 = VaultRef::parse("at:space/did:a/academy.rawkode.dern.vault/two").unwrap();
+    fn directory_names_are_safe_and_unique_even_on_second_collision() {
+        let v1 = VaultRef::parse("at:space/did:plc:a/academy.rawkode.dern.vault/one").unwrap();
+        let v2 = VaultRef::parse("at:space/did:plc:a/academy.rawkode.dern.vault/Two_2").unwrap();
+        let v3 = VaultRef::parse("at:space/did:plc:a/academy.rawkode.dern.vault/two-2").unwrap();
         let mut taken = BTreeMap::new();
         assert_eq!(dir_name("API / Prod!", &v1, &taken), "api-prod");
         assert_eq!(dir_name("../..", &v1, &taken), "vault");
+        assert_eq!(dir_name("CON", &v1, &taken), "vault");
         taken.insert(
             "api-prod".to_owned(),
             Entry {
@@ -333,6 +665,133 @@ mod tests {
                 digest: String::new(),
             },
         );
-        assert_eq!(dir_name("api-prod", &v2, &taken), "api-prod-two");
+        let d2 = dir_name("api-prod", &v2, &taken);
+        assert_eq!(d2, "api-prod-two-2");
+        taken.insert(
+            d2,
+            Entry {
+                vault: v2,
+                version: None,
+                digest: String::new(),
+            },
+        );
+        let d3 = dir_name("api-prod", &v3, &taken);
+        assert_eq!(d3, "api-prod-two-2-2");
+    }
+
+    #[test]
+    fn state_dir_keys_are_validated_before_path_join() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(dir.path());
+        std::fs::create_dir_all(dir.path().join(".dern")).unwrap();
+        for bad in ["../escape", "/abs", ".dern", "a/b", "CON", "a\\b", "."] {
+            let state = serde_json::json!({
+                "vaults": {
+                    bad: {
+                        "vault": "at:space/did:plc:a/academy.rawkode.dern.vault/one",
+                        "version": null,
+                        "digest": "abc"
+                    }
+                }
+            });
+            std::fs::write(
+                dir.path().join(".dern/state.json"),
+                serde_json::to_vec(&state).unwrap(),
+            )
+            .unwrap();
+            assert!(ws.load_state().is_err(), "{bad}");
+            assert!(ws.read_module(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn rejects_case_insensitive_collisions_and_bad_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(dir.path());
+        let mut m = skeleton();
+        m.insert("Vault.cue".into(), "package vault\n".into());
+        assert!(ws.write_module("personal", None, &m).is_err());
+
+        let mut ok_m = skeleton();
+        ws.write_module("personal", None, &ok_m).unwrap();
+        std::fs::write(
+            dir.path().join("personal/ZZ_DERN_ITEMS.cue"),
+            "package vault\n",
+        )
+        .unwrap();
+        assert!(ws.read_module("personal").is_err());
+        std::fs::remove_file(dir.path().join("personal/ZZ_DERN_ITEMS.cue")).unwrap();
+
+        // Non-UTF-8 file must surface an error.
+        std::fs::write(dir.path().join("personal/bad.cue"), [0xff, 0xfe, 0xfd]).unwrap();
+        assert!(ws.read_module("personal").is_err());
+
+        // Valid write preserves 0o700 dirs and 0o600 files on Unix.
+        ok_m.insert("extra.cue".into(), "package vault\n".into());
+        std::fs::remove_file(dir.path().join("personal/bad.cue")).unwrap();
+        ws.write_module("personal", None, &ok_m).unwrap();
+        ws.save_state(&State::default()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let d_mode = std::fs::metadata(dir.path().join("personal"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(d_mode, 0o700);
+            let f_mode = std::fs::metadata(dir.path().join("personal/vault.cue"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(f_mode, 0o600);
+            let s_dir_mode = std::fs::metadata(dir.path().join(".dern"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(s_dir_mode, 0o700);
+            let s_file_mode = std::fs::metadata(dir.path().join(".dern/state.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(s_file_mode, 0o600);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinks_on_read_and_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.cue"), "package vault\n").unwrap();
+
+        let ws = Workspace::new(dir.path());
+        ws.write_module("personal", None, &skeleton()).unwrap();
+
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.cue"),
+            dir.path().join("personal/link.cue"),
+        )
+        .unwrap();
+        assert!(ws.read_module("personal").is_err());
+        std::fs::remove_file(dir.path().join("personal/link.cue")).unwrap();
+
+        // Symlink at target file on write must be refused.
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.cue"),
+            dir.path().join("personal/extra.cue"),
+        )
+        .unwrap();
+        let mut m = skeleton();
+        m.insert("extra.cue".into(), "package vault\n".into());
+        assert!(ws.write_module("personal", None, &m).is_err());
+
+        // Symlinked vault dir must be refused.
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("symvault")).unwrap();
+        assert!(ws.read_module("symvault").is_err());
+        assert!(ws.write_module("symvault", None, &skeleton()).is_err());
     }
 }
