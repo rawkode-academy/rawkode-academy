@@ -35,6 +35,9 @@ import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Group
+import androidx.compose.material.icons.filled.GroupAdd
+import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
@@ -90,12 +93,17 @@ fun DernApp(vm: DernViewModel) {
     DernTheme {
         BackHandler(enabled = vm.screen.canGoBack()) { vm.back() }
         val screen = vm.screen
+        var newVault by remember { mutableStateOf(false) }
         Scaffold(
             topBar = { TopBar(vm, screen) },
             floatingActionButton = {
                 if (screen is Screen.Items) {
                     FloatingActionButton(onClick = { vm.newItem(screen.vault) }) {
                         Icon(Icons.Filled.Add, contentDescription = "New item")
+                    }
+                } else if (screen == Screen.Vaults) {
+                    FloatingActionButton(onClick = { newVault = true }) {
+                        Icon(Icons.Filled.Add, contentDescription = "New vault")
                     }
                 }
             },
@@ -118,6 +126,7 @@ fun DernApp(vm: DernViewModel) {
                     is Screen.Items -> Items(vm, screen.vault)
                     is Screen.Item -> ItemScreen(vm.item)
                     is Screen.EditItem -> ItemEditor(vm, screen.vault, screen.name)
+                    is Screen.Members -> MembersScreen(vm, screen.vault)
                     Screen.Account -> Account(vm)
                 }
             }
@@ -130,21 +139,36 @@ fun DernApp(vm: DernViewModel) {
                 text = { Text(message) },
             )
         }
+        SharingDialogs(vm)
+        if (newVault) {
+            NewVaultDialog(onDismiss = { newVault = false }) { name, personal ->
+                newVault = false
+                vm.sharing.createVault(name, personal)
+            }
+        }
     }
 }
 
 private fun Screen.canGoBack() = when (this) {
-    is Screen.Item, is Screen.EditItem, is Screen.Items, Screen.Account, is Screen.SetupForm, Screen.SettingUp -> true
+    is Screen.Item, is Screen.EditItem, is Screen.Items, is Screen.Members, Screen.Account, is Screen.SetupForm, Screen.SettingUp -> true
     else -> false
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun TopBar(vm: DernViewModel, screen: Screen) {
+    var joining by remember { mutableStateOf(false) }
+    if (joining) {
+        JoinVaultDialog(onDismiss = { joining = false }) { reference ->
+            joining = false
+            vm.sharing.joinVault(reference)
+        }
+    }
     val title = when (screen) {
         is Screen.Items -> screen.vault.name
         is Screen.Item -> screen.name
         is Screen.EditItem -> screen.name ?: "New item"
+        is Screen.Members -> "${screen.vault.name} · members"
         Screen.Account -> "Account"
         is Screen.SetupForm -> if (screen.recover) "Recover" else "Pair"
         Screen.SettingUp -> "Setting up"
@@ -162,6 +186,9 @@ private fun TopBar(vm: DernViewModel, screen: Screen) {
         actions = {
             when (screen) {
                 Screen.Vaults -> {
+                    IconButton(onClick = { joining = true }) {
+                        Icon(Icons.Filled.GroupAdd, contentDescription = "Join a vault")
+                    }
                     IconButton(onClick = vm::refreshVaults) {
                         Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
                     }
@@ -172,7 +199,15 @@ private fun TopBar(vm: DernViewModel, screen: Screen) {
                         Icon(Icons.Filled.Lock, contentDescription = "Lock")
                     }
                 }
-                is Screen.Items -> IconButton(onClick = { vm.openVault(screen.vault) }) {
+                is Screen.Items -> {
+                    IconButton(onClick = { vm.openMembers(screen.vault) }) {
+                        Icon(Icons.Filled.Group, contentDescription = "Members")
+                    }
+                    IconButton(onClick = { vm.openVault(screen.vault) }) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
+                    }
+                }
+                is Screen.Members -> IconButton(onClick = { vm.openMembers(screen.vault) }) {
                     Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
                 }
                 is Screen.Item -> ItemActions(vm, screen)
@@ -185,7 +220,23 @@ private fun TopBar(vm: DernViewModel, screen: Screen) {
 @Composable
 private fun ItemActions(vm: DernViewModel, screen: Screen.Item) {
     var confirming by remember(screen) { mutableStateOf(false) }
+    var sharing by remember(screen) { mutableStateOf(false) }
     val item = vm.item ?: return
+    if (screen.vault.role == "owner") {
+        IconButton(onClick = { sharing = true }) {
+            Icon(Icons.Filled.PersonAdd, contentDescription = "Share")
+        }
+    }
+    if (sharing) {
+        ShareDialog(
+            title = "Share ${screen.name}",
+            roles = listOf("reader", "writer"),
+            onDismiss = { sharing = false },
+        ) { account, role, expiresIn ->
+            sharing = false
+            vm.sharing.shareItem(screen.vault, screen.name, account, role, expiresIn)
+        }
+    }
     IconButton(onClick = { vm.editItem(screen.vault, screen.name) }) {
         Icon(Icons.Filled.Edit, contentDescription = "Edit")
     }
@@ -432,7 +483,13 @@ private fun VaultRow(vault: VaultSummary, onClick: () -> Unit) {
         headlineContent = { Text(vault.name) },
         supportingContent = {
             val count = if (vault.itemCount == 1u) "1 item" else "${vault.itemCount} items"
-            Text(count + if (vault.warnings.isNotEmpty()) " · ${vault.warnings.size} warning(s)" else "")
+            Text(
+                listOfNotNull(
+                    count,
+                    vault.role.takeIf { it.isNotEmpty() && it != "owner" },
+                    "${vault.warnings.size} warning(s)".takeIf { vault.warnings.isNotEmpty() },
+                ).joinToString(" · "),
+            )
         },
         trailingContent = {
             if (vault.warnings.isNotEmpty()) Icon(Icons.Filled.Warning, contentDescription = "Warnings")

@@ -35,6 +35,7 @@ sealed interface Screen {
     data class Item(val vault: VaultSummary, val name: String) : Screen
     /** Creates an item, or edits [name]. */
     data class EditItem(val vault: VaultSummary, val name: String?) : Screen
+    data class Members(val vault: VaultSummary) : Screen
     data object Account : Screen
 }
 
@@ -49,6 +50,9 @@ data class SetupProgress(
 /** Holds the Dern client and the state of every screen. */
 class DernViewModel(application: Application) : AndroidViewModel(application) {
     private val client = (application as DernApplication).client
+
+    /** Creating, sharing and joining vaults. */
+    val sharing = Sharing(client, ::launchAction) { vaults = client.vaults() }
 
     var screen by mutableStateOf<Screen>(Screen.Loading)
         private set
@@ -121,6 +125,7 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
             items = emptyList()
             item = null
             itemTypes = emptyList()
+            sharing.clear()
             anchor = null
             devices = emptyList()
             if (screen != Screen.Welcome && screen !is Screen.SetupForm && screen != Screen.SettingUp) {
@@ -181,6 +186,11 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     fun generatePassword(length: Int, symbols: Boolean): String =
         client.generatePassword(length.toUInt(), symbols)
 
+    fun openMembers(vault: VaultSummary) {
+        screen = Screen.Members(vault)
+        sharing.loadMembers(vault)
+    }
+
     fun openAccount() = launchAction {
         screen = Screen.Account
         account = client.account()
@@ -192,6 +202,7 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     fun back(): Boolean {
         when (val s = screen) {
             is Screen.Item -> screen = Screen.Items(s.vault)
+            is Screen.Members -> screen = Screen.Items(s.vault)
             is Screen.EditItem ->
                 screen = if (s.name != null) Screen.Item(s.vault, s.name) else Screen.Items(s.vault)
             is Screen.Items, Screen.Account -> screen = Screen.Vaults
