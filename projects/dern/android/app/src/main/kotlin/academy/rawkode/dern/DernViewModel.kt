@@ -16,6 +16,7 @@ import academy.rawkode.dern.core.DeviceSummary
 import academy.rawkode.dern.core.ItemDetail
 import academy.rawkode.dern.core.ItemInput
 import academy.rawkode.dern.core.ItemTypeInfo
+import academy.rawkode.dern.core.LoginEntry
 import academy.rawkode.dern.core.ItemSummary
 import academy.rawkode.dern.core.Protection
 import academy.rawkode.dern.core.SetupListener
@@ -93,6 +94,10 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     var itemTypes by mutableStateOf<List<ItemTypeInfo>>(emptyList())
         private set
     var devices by mutableStateOf<List<DeviceSummary>>(emptyList())
+        private set
+
+    /** Every login across vaults, for searching from the home screen; null until asked for. */
+    var logins by mutableStateOf<List<LoginEntry>?>(null)
         private set
 
     var addDevice by mutableStateOf(AddDeviceState())
@@ -198,19 +203,41 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
             sharing.clear()
             anchor = null
             devices = emptyList()
+            logins = null
             if (screen != Screen.Welcome && screen !is Screen.SetupForm && screen != Screen.SettingUp) {
                 screen = Screen.Locked
             }
         }
     }
 
-    fun refreshVaults() = launchAction { vaults = client.vaults() }
+    fun refreshVaults() = launchAction {
+        vaults = client.vaults()
+        if (logins != null) {
+            LoginIndex.clear()
+            logins = LoginIndex.get(client)
+        }
+    }
+
+    /** Loads every login once, for search across vaults. */
+    fun loadLogins() {
+        if (logins != null) return
+        launchAction { logins = LoginIndex.get(client) }
+    }
+
+    /** Opens a login found by searching across vaults. */
+    fun openLogin(entry: LoginEntry) {
+        val vault = vaults.find { it.reference == entry.vault } ?: return
+        openItem(vault, entry.name)
+    }
 
     fun openVault(vault: VaultSummary) = launchAction {
         items = emptyList()
         screen = Screen.Items(vault)
         items = client.items(vault.reference)
     }
+
+    /** Reloads [vault]'s items in place, keeping the list on screen. */
+    fun refreshItems(vault: VaultSummary) = launchAction { items = client.items(vault.reference) }
 
     fun openItem(vault: VaultSummary, name: String) = launchAction {
         item = null
@@ -242,6 +269,7 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
         // name in the other vault: compare and navigate by the name here.
         item = client.putItem(vault.reference, input)
         LoginIndex.clear()
+        logins = null
         if (original != null && original != input.name) client.deleteItem(vault.reference, original)
         items = client.items(vault.reference)
         screen = Screen.Item(vault, input.name)
@@ -250,6 +278,7 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteItem(vault: VaultSummary, name: String) = launchAction {
         client.deleteItem(vault.reference, name)
         LoginIndex.clear()
+        logins = null
         item = null
         screen = Screen.Items(vault)
         items = client.items(vault.reference)

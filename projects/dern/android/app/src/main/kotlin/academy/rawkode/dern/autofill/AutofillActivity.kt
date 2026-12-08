@@ -97,7 +97,7 @@ class AutofillActivity : FragmentActivity() {
             username = null,
             password = null,
         )
-        keyboard = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) parcel(EXTRA_KEYBOARD) else null
+        keyboard = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) parcel<InlineSuggestionsRequest>(EXTRA_KEYBOARD) else null
         wholeResponse = intent.getBooleanExtra(EXTRA_WHOLE_RESPONSE, false)
         val vault = intent.getStringExtra(EXTRA_VAULT)
         val name = intent.getStringExtra(EXTRA_NAME)
