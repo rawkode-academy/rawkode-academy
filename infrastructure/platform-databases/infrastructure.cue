@@ -6,9 +6,9 @@ import (
 )
 
 // The D1 databases of platform services that are provisioned as code. A
-// service's service.cue still names its database by id (wrangler needs it), so
-// copy the id Cloudflare assigns into databaseId after the first apply; the
-// plan shows it as a computed value.
+// service's service.cue names its database but not its id: wrangler looks the
+// database up by name when it migrates and deploys, so nothing is copied back
+// here after an apply. Apply this before the service first deploys.
 //
 // Older services' databases were created by hand. New ones belong here.
 
