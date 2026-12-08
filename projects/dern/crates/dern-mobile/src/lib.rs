@@ -36,10 +36,12 @@ use dern_store::{
 };
 use tokio::sync::Mutex;
 
+mod autofill;
 mod items;
 mod sponsor;
 mod vaults;
 
+pub use autofill::{LoginEntry, SaveTarget, autofill_matches, autofill_save_target};
 pub use items::{FieldSpec, ItemInput, ItemTypeInfo};
 pub use sponsor::SponsorListener;
 pub use vaults::{AccountCheck, MemberInfo, ShareInvite};

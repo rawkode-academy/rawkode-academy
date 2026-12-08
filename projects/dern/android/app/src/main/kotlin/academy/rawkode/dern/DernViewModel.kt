@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import academy.rawkode.dern.autofill.LoginIndex
 import academy.rawkode.dern.core.AccountInfo
 import academy.rawkode.dern.core.DernClient
 import academy.rawkode.dern.core.DernException
@@ -188,6 +189,7 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     fun lock() {
         viewModelScope.launch {
             client.lock()
+            LoginIndex.clear()
             account = null
             vaults = emptyList()
             items = emptyList()
@@ -239,6 +241,7 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
         // A shared item saves through its link, and comes back under its
         // name in the other vault: compare and navigate by the name here.
         item = client.putItem(vault.reference, input)
+        LoginIndex.clear()
         if (original != null && original != input.name) client.deleteItem(vault.reference, original)
         items = client.items(vault.reference)
         screen = Screen.Item(vault, input.name)
@@ -246,6 +249,7 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteItem(vault: VaultSummary, name: String) = launchAction {
         client.deleteItem(vault.reference, name)
+        LoginIndex.clear()
         item = null
         screen = Screen.Items(vault)
         items = client.items(vault.reference)

@@ -632,10 +632,18 @@ private fun Account(vm: DernViewModel) {
                     )
                 }
             }
+            Text("Fingerprint", style = MaterialTheme.typography.labelLarge)
+            Text(groupFingerprint(anchor.substringAfter('#')), fontFamily = FontFamily.Monospace)
             OutlinedButton(onClick = { copy(context, "Trust anchor", anchor, sensitive = false) }) {
                 Text("Copy trust anchor")
             }
         }
+        Text("Autofill", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "Let Dern fill logins in other apps and in browsers, and offer to save new ones.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        OutlinedButton(onClick = { chooseAutofillService(context) }) { Text("Use Dern for autofill") }
         if (vm.devices.isNotEmpty()) {
             Text("Devices", style = MaterialTheme.typography.titleMedium)
             vm.devices.forEach { DeviceRow(it) }
@@ -709,6 +717,17 @@ private fun DeviceRow(device: DeviceSummary) {
         headlineContent = { Text(device.name + if (device.thisDevice) " (this phone)" else "") },
         supportingContent = { Text("${device.kind} · ${device.id}", fontFamily = FontFamily.Monospace) },
     )
+}
+
+/** Opens the system screen that picks the autofill service, with Dern selected. */
+private fun chooseAutofillService(context: Context) {
+    val intent = Intent(android.provider.Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE)
+        .setData(Uri.parse("package:${context.packageName}"))
+    try {
+        context.startActivity(intent)
+    } catch (e: android.content.ActivityNotFoundException) {
+        context.startActivity(Intent(android.provider.Settings.ACTION_SETTINGS))
+    }
 }
 
 private fun openLink(context: Context, url: String) {
