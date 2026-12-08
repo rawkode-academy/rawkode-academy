@@ -32,6 +32,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.QrCodeScanner
@@ -44,6 +47,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -88,6 +92,13 @@ fun DernApp(vm: DernViewModel) {
         val screen = vm.screen
         Scaffold(
             topBar = { TopBar(vm, screen) },
+            floatingActionButton = {
+                if (screen is Screen.Items) {
+                    FloatingActionButton(onClick = { vm.newItem(screen.vault) }) {
+                        Icon(Icons.Filled.Add, contentDescription = "New item")
+                    }
+                }
+            },
             modifier = Modifier.fillMaxSize(),
         ) { padding ->
             Column(
@@ -106,6 +117,7 @@ fun DernApp(vm: DernViewModel) {
                     Screen.Vaults -> Vaults(vm)
                     is Screen.Items -> Items(vm, screen.vault)
                     is Screen.Item -> ItemScreen(vm.item)
+                    is Screen.EditItem -> ItemEditor(vm, screen.vault, screen.name)
                     Screen.Account -> Account(vm)
                     Screen.AddDevice -> AddDevice(vm)
                 }
@@ -123,8 +135,8 @@ fun DernApp(vm: DernViewModel) {
 }
 
 private fun Screen.canGoBack() = when (this) {
-    is Screen.Item, is Screen.Items, Screen.Account, Screen.AddDevice, is Screen.SetupForm,
-    Screen.SettingUp -> true
+    is Screen.Item, is Screen.EditItem, is Screen.Items, Screen.Account, Screen.AddDevice,
+    is Screen.SetupForm, Screen.SettingUp -> true
     else -> false
 }
 
@@ -134,6 +146,7 @@ private fun TopBar(vm: DernViewModel, screen: Screen) {
     val title = when (screen) {
         is Screen.Items -> screen.vault.name
         is Screen.Item -> screen.name
+        is Screen.EditItem -> screen.name ?: "New item"
         Screen.Account -> "Account"
         Screen.AddDevice -> "Add a device"
         is Screen.SetupForm -> if (screen.recover) "Recover" else "Pair"
@@ -165,10 +178,34 @@ private fun TopBar(vm: DernViewModel, screen: Screen) {
                 is Screen.Items -> IconButton(onClick = { vm.openVault(screen.vault) }) {
                     Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
                 }
+                is Screen.Item -> ItemActions(vm, screen)
                 else -> {}
             }
         },
     )
+}
+
+@Composable
+private fun ItemActions(vm: DernViewModel, screen: Screen.Item) {
+    var confirming by remember(screen) { mutableStateOf(false) }
+    val item = vm.item ?: return
+    IconButton(onClick = { vm.editItem(screen.vault, screen.name) }) {
+        Icon(Icons.Filled.Edit, contentDescription = "Edit")
+    }
+    IconButton(onClick = { confirming = true }) {
+        Icon(Icons.Filled.Delete, contentDescription = "Delete")
+    }
+    if (confirming) {
+        ConfirmDelete(
+            item,
+            shared = item.vault != screen.vault.reference,
+            onConfirm = {
+                confirming = false
+                vm.deleteItem(screen.vault, screen.name)
+            },
+            onDismiss = { confirming = false },
+        )
+    }
 }
 
 @Composable

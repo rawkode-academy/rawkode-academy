@@ -28,8 +28,10 @@ dern-core.workspace = true
 dern-cue.workspace = true
 dern-pairing.workspace = true
 dern-store.workspace = true
+rand.workspace = true
 # Android has no root store that rustls-native-certs can read, so the app
 # also trusts the Mozilla roots that webpki-roots carries.
+serde_json.workspace = true
 reqwest = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 thiserror.workspace = true
 tokio.workspace = true
