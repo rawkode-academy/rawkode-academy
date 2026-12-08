@@ -17,6 +17,7 @@ dern-pairing = { path = "crates/dern-pairing" }
 dern-cue = { path = "crates/dern-cue" }
 dern-cue-bridge = { path = "crates/dern-cue-bridge" }
 dern-mobile = { path = "crates/dern-mobile" }
+dern-agent = { path = "crates/dern-agent" }
 
 anyhow = "1"
 argon2 = "0.5"
@@ -38,6 +39,7 @@ x-wing = { version = "=0.1.1", features = ["getrandom", "zeroize"] }
 # Transitive through x-wing; listed so dern-core can pin it exactly.
 ml-kem = { version = "=0.3.4", default-features = false }
 p256 = { version = "0.14", features = ["ecdsa", "getrandom"] }
+ring = "0.17"
 fd-lock = "4"
 psl = "2"
 qrcode = { version = "0.15", default-features = false }
