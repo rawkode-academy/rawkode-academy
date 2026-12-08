@@ -2,6 +2,8 @@ package academy.rawkode.dern
 
 import android.app.Application
 import android.os.Build
+import android.os.SystemClock
+import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -76,6 +78,10 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     var screen by mutableStateOf<Screen>(Screen.Loading)
         private set
     var busy by mutableStateOf(false)
+
+    /** True while vaults sync in the background behind what is on screen. */
+    var syncing by mutableStateOf(false)
+        private set
         private set
     var error by mutableStateOf<String?>(null)
         private set
@@ -159,7 +165,7 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun unlock(passphrase: String) = launchAction {
-        account = client.unlock(Protection.Passphrase(passphrase))
+        account = timed("unlock") { client.unlock(Protection.Passphrase(passphrase)) }
         showVaults()
     }
 
@@ -167,7 +173,7 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     fun unlockWithKeys() = launchAction {
         val key = requireKeys().unwrap()
         try {
-            account = client.unlock(Protection.DeviceKey(key))
+            account = timed("unlock") { client.unlock(Protection.DeviceKey(key)) }
         } finally {
             key.fill(0)
         }
@@ -211,7 +217,7 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshVaults() = launchAction {
-        vaults = client.vaults()
+        vaults = timed("vault sync") { client.vaults() }
         if (logins != null) {
             LoginIndex.clear()
             logins = LoginIndex.get(client)
@@ -233,16 +239,19 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     fun openVault(vault: VaultSummary) = launchAction {
         items = emptyList()
         screen = Screen.Items(vault)
-        items = client.items(vault.reference)
+        items = timed("items") { client.items(vault.reference) }
     }
 
-    /** Reloads [vault]'s items in place, keeping the list on screen. */
-    fun refreshItems(vault: VaultSummary) = launchAction { items = client.items(vault.reference) }
+    /** Syncs [vault] and reloads its items in place, keeping the list on screen. */
+    fun refreshItems(vault: VaultSummary) = launchAction {
+        timed("vault sync") { client.syncVault(vault.reference) }
+        items = client.items(vault.reference)
+    }
 
     fun openItem(vault: VaultSummary, name: String) = launchAction {
         item = null
         screen = Screen.Item(vault, name)
-        item = client.item(vault.reference, name)
+        item = timed("item") { client.item(vault.reference, name) }
     }
 
     /** Opens the editor for a new item in [vault]. */
@@ -355,9 +364,42 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
         return true
     }
 
+    /**
+     * Shows the vaults as this device last saw them at once, then syncs them
+     * in the background. A fresh install has nothing cached and waits.
+     */
     private suspend fun showVaults() {
         screen = Screen.Vaults
-        vaults = client.vaults()
+        vaults = timed("cached vaults") { client.cachedVaults() }
+        if (vaults.isEmpty()) {
+            vaults = timed("vault sync") { client.vaults() }
+            return
+        }
+        syncing = true
+        viewModelScope.launch {
+            try {
+                vaults = timed("vault sync") { client.vaults() }
+                LoginIndex.clear()
+                // The user may have opened a vault from the cached list.
+                (screen as? Screen.Items)?.let { items = client.items(it.vault.reference) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = messageOf(e)
+            } finally {
+                syncing = false
+            }
+        }
+    }
+
+    /** Runs [block], logging how long it took. */
+    private suspend fun <T> timed(what: String, block: suspend () -> T): T {
+        val start = SystemClock.elapsedRealtime()
+        try {
+            return block()
+        } finally {
+            Log.d(TAG, "$what took ${SystemClock.elapsedRealtime() - start} ms")
+        }
     }
 
     private val listener = object : SetupListener {
@@ -446,6 +488,10 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         client.close()
         super.onCleared()
+    }
+
+    private companion object {
+        const val TAG = "Dern"
     }
 
     private fun messageOf(e: Exception): String = when (e) {

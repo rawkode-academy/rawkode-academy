@@ -22,6 +22,7 @@ required-features = ["bindgen"]
 bindgen = ["uniffi/cli"]
 
 [dependencies]
+futures-util.workspace = true
 async-trait.workspace = true
 data-encoding.workspace = true
 dern-atproto.workspace = true
