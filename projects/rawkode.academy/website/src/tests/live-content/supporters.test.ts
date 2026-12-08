@@ -50,7 +50,17 @@ describe("supporters collection", () => {
 				{ collection: "technologies", id: "kubernetes" },
 				{ collection: "technologies", id: "docker" },
 			],
+			seasons: [],
 		});
+	});
+
+	it("maps the show seasons a supporter is credited on", () => {
+		expect(
+			mapSupporter({
+				...supporter("acme", []),
+				seasons: [{ id: "show-s1" }],
+			}).seasons,
+		).toEqual([{ collection: "showSeasons", id: "show-s1" }]);
 	});
 
 	it("keeps the gateway order and tags entries with the technologies they support", async () => {

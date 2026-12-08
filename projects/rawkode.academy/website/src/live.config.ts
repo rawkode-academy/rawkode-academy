@@ -30,6 +30,10 @@ const supporters = defineLiveCollection({
 	loader: contentLoader("supporters"),
 });
 
+const showSeasons = defineLiveCollection({
+	loader: contentLoader("showSeasons"),
+});
+
 export const collections = {
 	videos,
 	shows,
@@ -43,4 +47,5 @@ export const collections = {
 	courseModules,
 	learningPaths,
 	supporters,
+	showSeasons,
 };

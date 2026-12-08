@@ -402,6 +402,27 @@ export const SUPPORTER_FIELDS = /* GraphQL */ `
 		technologies {
 			id
 		}
+		seasons {
+			id
+		}
+	}
+`;
+
+export const SHOW_SEASON_FIELDS = /* GraphQL */ `
+	fragment LiveShowSeason on ShowSeason {
+		id
+		showId
+		number
+		name
+		episodes {
+			id
+			number
+			startsAt
+			endsAt
+			watchUrl
+			replayUrl
+			labUrl
+		}
 	}
 `;
 
@@ -461,6 +482,11 @@ export const LIST_QUERIES = {
 		operationName: "LiveSupporters",
 		query: `query LiveSupporters { supporters { ...LiveSupporter } }\n${SUPPORTER_FIELDS}`,
 		root: "supporters",
+	},
+	showSeasons: {
+		operationName: "LiveShowSeasons",
+		query: `query LiveShowSeasons { showSeasons { ...LiveShowSeason } }\n${SHOW_SEASON_FIELDS}`,
+		root: "showSeasons",
 	},
 } as const;
 

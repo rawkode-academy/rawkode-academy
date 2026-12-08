@@ -1,4 +1,5 @@
 import {
+	index,
 	integer,
 	primaryKey,
 	sqliteTable,
@@ -33,18 +34,19 @@ export const supporterTechnologiesTable = sqliteTable(
 	],
 );
 
-// The show seasons a supporter is credited on. A supporter with no rows here
-// is credited site-wide only. season_id is the season's id in the website's
-// season record (e.g. "klustered-kodekloud-s1"); earlier seasons and episodes
-// of the show are not covered unless listed.
+// The show seasons a supporter is credited on. season_id is a ShowSeason id
+// from the show-seasons service. Earlier seasons and episodes of a show are
+// not covered unless they are listed here.
 export const supporterSeasonsTable = sqliteTable(
 	"supporter_seasons",
 	{
 		supporterId: text("supporter_id")
 			.notNull()
 			.references(() => supportersTable.id, { onDelete: "cascade" }),
-		showId: text("show_id").notNull(),
 		seasonId: text("season_id").notNull(),
 	},
-	(table) => [primaryKey({ columns: [table.supporterId, table.seasonId] })],
+	(table) => [
+		primaryKey({ columns: [table.supporterId, table.seasonId] }),
+		index("supporter_seasons_season_idx").on(table.seasonId),
+	],
 );

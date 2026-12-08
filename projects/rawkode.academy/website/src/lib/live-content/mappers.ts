@@ -19,6 +19,8 @@ import type {
 	Reference,
 	Resource,
 	ShowData,
+	ShowSeasonData,
+	ShowSeasonEpisodeData,
 	SupporterData,
 	TechnologyData,
 	TestimonialData,
@@ -613,7 +615,31 @@ export function mapSupporter(raw: Raw): SupporterData {
 		websiteUrl: str(raw.websiteUrl) ?? "",
 		logoUrl: str(raw.logoUrl),
 		technologies: refs("technologies", raw.technologies),
+		seasons: refs("showSeasons", raw.seasons),
 	});
+}
+
+export function mapShowSeason(raw: Raw): ShowSeasonData {
+	const episodes = (Array.isArray(raw.episodes) ? raw.episodes : [])
+		.filter((e: Raw) => e && typeof e.id === "string")
+		.map((e: Raw) =>
+			compact<ShowSeasonEpisodeData>({
+				id: e.id,
+				number: Number(e.number),
+				startsAt: new Date(String(e.startsAt)),
+				endsAt: new Date(String(e.endsAt)),
+				watchUrl: str(e.watchUrl),
+				replayUrl: str(e.replayUrl),
+				labUrl: str(e.labUrl),
+			}),
+		)
+		.sort((a: ShowSeasonEpisodeData, b: ShowSeasonEpisodeData) => a.number - b.number);
+	return {
+		show: { collection: "shows", id: str(raw.showId) ?? "" },
+		number: Number(raw.number),
+		name: str(raw.name) ?? "",
+		episodes,
+	};
 }
 
 /** The document whose text becomes `entry.body`. */
@@ -624,7 +650,9 @@ export function mainDocument<C extends CollectionName>(
 	if (collection === "videos" || collection === "shows") {
 		return (data as VideoData | ShowData).descriptionDoc;
 	}
-	if (collection === "testimonials" || collection === "supporters")
+	if (collection === "testimonials" ||
+		collection === "supporters" ||
+		collection === "showSeasons")
 		return undefined;
 	return (data as { body?: DocNode }).body;
 }
@@ -680,6 +708,9 @@ export function relatedTags<C extends CollectionName>(
 		add((data as ChangelogData).author);
 	} else if (collection === "supporters") {
 		(data as SupporterData).technologies.forEach(add);
+		(data as SupporterData).seasons.forEach(add);
+	} else if (collection === "showSeasons") {
+		add((data as ShowSeasonData).show);
 	} else {
 		const d = data as { authors?: Reference[]; technologies?: unknown[] };
 		d.authors?.forEach(add);

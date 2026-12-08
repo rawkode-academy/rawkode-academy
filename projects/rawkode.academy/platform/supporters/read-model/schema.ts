@@ -41,16 +41,10 @@ export const getSchema = (env: { DB: D1Database }): GraphQLSchema => {
 		builder.selection<{ id: string }>("id"),
 	);
 
-	const SupporterSeasonRef = builder.objectRef<{
-		showId: string;
-		seasonId: string;
-	}>("SupporterSeason");
-	builder.objectType(SupporterSeasonRef, {
-		fields: (t) => ({
-			showId: t.exposeString("showId"),
-			seasonId: t.exposeString("seasonId"),
-		}),
-	});
+	const ShowSeasonRef = builder.externalRef(
+		"ShowSeason",
+		builder.selection<{ id: string }>("id"),
+	);
 
 	const SupporterRef = builder.objectRef<s.Supporter>("Supporter");
 	builder.objectType(SupporterRef, {
@@ -61,13 +55,10 @@ export const getSchema = (env: { DB: D1Database }): GraphQLSchema => {
 			logoUrl: t.string({ nullable: true, resolve: (r) => r.logoUrl }),
 			// Show seasons the supporter is credited on; empty means site-wide only.
 			seasons: t.field({
-				type: [SupporterSeasonRef],
+				type: [ShowSeasonRef],
 				resolve: (supporter) =>
 					db
-						.select({
-							showId: seasonLinks.showId,
-							seasonId: seasonLinks.seasonId,
-						})
+						.select({ id: seasonLinks.seasonId })
 						.from(seasonLinks)
 						.where(eq(seasonLinks.supporterId, supporter.id))
 						.orderBy(asc(seasonLinks.seasonId))
@@ -114,6 +105,28 @@ export const getSchema = (env: { DB: D1Database }): GraphQLSchema => {
 						.get();
 
 					return row?.supporter ?? null;
+				},
+			}),
+		}),
+	});
+
+	ShowSeasonRef.implement({
+		externalFields: (f) => ({ id: f.id() }),
+		fields: (f) => ({
+			// Active supporters credited on this season, longest-standing first.
+			supporters: f.field({
+				type: [SupporterRef],
+				resolve: async (season) => {
+					const rows = await db
+						.select({ supporter: supporters })
+						.from(seasonLinks)
+						.innerJoin(supporters, eq(seasonLinks.supporterId, supporters.id))
+						.where(
+							and(eq(seasonLinks.seasonId, String(season.id)), isActive(new Date())),
+						)
+						.orderBy(asc(supporters.startedAt), asc(supporters.id))
+						.all();
+					return rows.map((row) => row.supporter);
 				},
 			}),
 		}),

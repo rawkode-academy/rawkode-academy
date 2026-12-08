@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "7b7fee47-744b-4ea2-aabf-c499e8aa1e09",
+  "id": "8fb7a12d-4cd7-4f6f-97ba-b695561a1221",
   "prevId": "ab6fdac6-efbe-4f71-9f85-b9c7a86c332b",
   "tables": {
     "supporter_seasons": {
@@ -9,13 +9,6 @@
       "columns": {
         "supporter_id": {
           "name": "supporter_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "autoincrement": false
-        },
-        "show_id": {
-          "name": "show_id",
           "type": "text",
           "primaryKey": false,
           "notNull": true,
@@ -29,7 +22,15 @@
           "autoincrement": false
         }
       },
-      "indexes": {},
+      "indexes": {
+        "supporter_seasons_season_idx": {
+          "name": "supporter_seasons_season_idx",
+          "columns": [
+            "season_id"
+          ],
+          "isUnique": false
+        }
+      },
       "foreignKeys": {
         "supporter_seasons_supporter_id_supporters_id_fk": {
           "name": "supporter_seasons_supporter_id_supporters_id_fk",

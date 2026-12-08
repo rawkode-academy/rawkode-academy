@@ -4,7 +4,9 @@ const doc = academyDocument();
 export const prerender = false;
 
 import {
+	getCollection,
 	getEntries,
+	optionalContent,
 	getEntry,
 	renderEntry,
 	sameId,
@@ -23,7 +25,9 @@ import Page from "@/wrappers/page.astro";
 import { Image } from "astro:assets";
 import { createLogger } from "@/lib/logger";
 import { getVideoThumbnailResizedUrl } from "@/lib/video-thumbnail";
-import KlusteredSeason from "@/components/show/KlusteredSeason.astro";
+import ShowSeason from "@/components/show/ShowSeason.astro";
+import { currentSeason } from "@/lib/show-seasons";
+import { getShowSubpages } from "@/lib/shows/subpages";
 import ShowNav from "@/components/show/ShowNav.astro";
 import { getShowNav, hasExtension } from "@/lib/shows/registry";
 
@@ -51,6 +55,20 @@ const videos = await getPublishedVideos();
 const videosForShow = videos.filter((video) =>
 	sameId(video.data.show, showEntry.data.id),
 );
+
+const [allSeasons, allSupporters] = await Promise.all([
+	optionalContent(getCollection("showSeasons"), []),
+	optionalContent(getCollection("supporters"), []),
+]);
+const season = currentSeason(
+	allSeasons.filter(({ data }) => data.show.id === showEntry.data.id),
+	new Date(),
+);
+const seasonPartners = season
+	? allSupporters.filter(({ data }) =>
+			data.seasons.some((ref) => ref.id === season.id),
+		)
+	: [];
 
 const hostEntries = await getEntries(showEntry.data.hosts);
 const hostNames = hostEntries
@@ -84,7 +102,7 @@ const descriptionHtml = showEntry.data.descriptionDoc
 // The episode list comes from the videos collection: listing it caps maxAge
 // at the next scheduled video so new episodes appear on time.
 await setContentCache(Astro, {
-	entries: [showEntry, ...hostEntries],
+	entries: [showEntry, ...hostEntries, ...(season ? [season] : []), ...seasonPartners],
 	collections: descriptionHtml ? ["videos", "technologies"] : ["videos"],
 });
 
@@ -262,7 +280,7 @@ if (hasEpisodeFeed && showEntry.data.podcast?.artworkUrl) {
  <ShowNav showId={showEntry.data.id} nav={showNav} active={null} />
  )}
 
- {showEntry.data.id === "klustered" && <KlusteredSeason />}
+ {season && <ShowSeason showId={showEntry.data.id} season={season} partners={seasonPartners} canApply={getShowSubpages(showEntry.data.id).includes("apply")} />}
 
  <!-- Episodes -->
  <section class={doc.section}>
