@@ -73,7 +73,7 @@ impl ItemType {
     /// Environment variables for `dern run` and machine bundles, when the
     /// vault's config does not define `env` itself.
     pub const ENV: &'static str = "#Env";
-    /// Standalone W3C WebAuthn passkey credential item.
+    /// Standalone W3C `WebAuthn` passkey credential item.
     pub const PASSKEY: &'static str = PASSKEY_ITEM_TYPE;
 
     /// Parses a user-supplied type: a CUE definition name (`#Name`).

@@ -330,7 +330,7 @@ pub struct DiscoveredInvite {
     pub expires_at: Option<u64>,
 }
 
-/// A WebAuthn / FIDO2 passkey stored in a vault (`#Passkey` item or attached
+/// A `WebAuthn` / FIDO2 passkey stored in a vault (`#Passkey` item or attached
 /// to a `#Login` item), together with its vault and item coordinates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PasskeyEntry {
@@ -3656,7 +3656,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         }
     }
 
-    /// Creates a new WebAuthn passkey in `vault`, storing it either as a
+    /// Creates a new `WebAuthn` passkey in `vault`, storing it either as a
     /// standalone `#Passkey` item or attached to an existing `#Login` item
     /// (`attach_to_login`, following shared links).
     pub async fn create_passkey(
@@ -3975,7 +3975,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         chosen.ok_or_else(|| Error::NotFound(format!("no passkey found for rpId {rp_id}")))
     }
 
-    /// Finds a matching passkey for `req`, signs a WebAuthn assertion, and
+    /// Finds a matching passkey for `req`, signs a `WebAuthn` assertion, and
     /// increments + persists `signCount` when `increment_sign_count` is `true`
     /// and this account can write to the target vault.
     pub async fn get_passkey_assertion(
@@ -4035,7 +4035,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     }
 
     /// Finds a matching passkey from cached/known vaults without blocking on
-    /// network sync when cached snapshots are present, and signs a WebAuthn
+    /// network sync when cached snapshots are present, and signs a `WebAuthn`
     /// assertion immediately.
     pub async fn get_passkey_assertion_cached(
         &self,

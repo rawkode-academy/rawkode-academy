@@ -727,7 +727,7 @@ proptest! {
 proptest! {
     #![proptest_config(config(64))]
 
-    /// WebAuthn RP ID / origin validation never panics, enforces PSL suffixes,
+    /// `WebAuthn` RP ID / origin validation never panics, enforces PSL suffixes,
     /// requires HTTPS outside localhost, and scopes origins to subdomains.
     #[test]
     fn passkey_rp_and_origin_enforces_psl_and_scope(
@@ -758,7 +758,7 @@ proptest! {
         let _ = passkey::validate_rp_id(&s);
     }
 
-    /// ES256 and EdDSA passkeys round-trip through WebAuthn create/get, verification,
+    /// ES256 and EdDSA passkeys round-trip through `WebAuthn` create/get, verification,
     /// #Passkey/#Login item serialization, and FIDO CXF export/import.
     #[test]
     fn passkey_webauthn_item_and_cxf_round_trip(

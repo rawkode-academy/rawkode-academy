@@ -1,4 +1,4 @@
-//! `dern passkey ...`: WebAuthn passkeys and FIDO Alliance CXF import/export.
+//! `dern passkey ...`: `WebAuthn` passkeys and FIDO Alliance CXF import/export.
 
 use std::io::{IsTerminal as _, Read as _};
 use std::path::{Path, PathBuf};

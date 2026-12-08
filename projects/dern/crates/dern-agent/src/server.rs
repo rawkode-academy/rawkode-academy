@@ -219,7 +219,7 @@ pub fn parse_logind_line(line: &str) -> Option<LockReason> {
 }
 
 /// Platform OS sleep/screen-lock watcher (`logind` via `gdbus` on Linux,
-/// `NSWorkspace` / `ioreg` polling on macOS, `WTS` PowerShell events on Windows)
+/// `NSWorkspace` / `ioreg` polling on macOS, `WTS` `PowerShell` events on Windows)
 /// implemented without C library dependencies.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DefaultOsLockWatcher;
@@ -449,13 +449,13 @@ pub trait AgentBackend: Send + Sync {
     async fn get_totp(&self, vault: &str, name_or_id: &str) -> Result<TotpResult>;
     /// Evaluates and validates a vault's environment variables.
     async fn env_for_vault(&self, vault: &str) -> Result<EnvResult>;
-    /// Creates a WebAuthn passkey in `vault`.
+    /// Creates a `WebAuthn` passkey in `vault`.
     async fn create_passkey(
         &self,
         vault: &str,
         req: PasskeyCreatePayload,
     ) -> Result<PasskeyCreatedResult>;
-    /// Finds and signs a WebAuthn passkey assertion.
+    /// Finds and signs a `WebAuthn` passkey assertion.
     async fn get_passkey_assertion(
         &self,
         vault: Option<&str>,

@@ -1,4 +1,4 @@
-//! Mobile WebAuthn Level 3 passkeys and FIDO Alliance CXF portability APIs
+//! Mobile `WebAuthn` Level 3 passkeys and FIDO Alliance CXF portability APIs
 //! for Android Credential Manager and iOS `ASCredentialProviderViewController`.
 
 use dern_core::encoding::{Bytes, b64, unb64};
@@ -28,7 +28,7 @@ pub struct PasskeySummary {
     pub rp_name: Option<String>,
     /// Base64url-encoded credential identifier.
     pub credential_id_b64: String,
-    /// Base64url-encoded WebAuthn user handle.
+    /// Base64url-encoded `WebAuthn` user handle.
     pub user_handle_b64: String,
     /// Account username (`user.name`).
     pub user_name: String,
@@ -48,7 +48,7 @@ pub struct PasskeySummary {
     pub updated_at: u64,
 }
 
-/// Parameters for creating and vault-sealing a new WebAuthn passkey.
+/// Parameters for creating and vault-sealing a new `WebAuthn` passkey.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PasskeyCreateParams {
     /// Target vault (`at:space/...` reference or vault name).
@@ -59,13 +59,13 @@ pub struct PasskeyCreateParams {
     pub rp_name: Option<String>,
     /// Calling origin (`https://...`, `android:apk-key-hash:...`, or `ios:...`).
     pub origin: String,
-    /// Base64url-encoded WebAuthn `user.id`.
+    /// Base64url-encoded `WebAuthn` `user.id`.
     pub user_handle_b64: String,
     /// Account username (`user.name`).
     pub user_name: String,
     /// Optional user display name.
     pub user_display_name: Option<String>,
-    /// Base64url-encoded WebAuthn challenge.
+    /// Base64url-encoded `WebAuthn` challenge.
     pub challenge_b64: String,
     /// Ordered COSE algorithm IDs (`[-7, -8]` if empty).
     pub pub_key_cred_params: Vec<i64>,
@@ -77,7 +77,7 @@ pub struct PasskeyCreateParams {
     pub attach_to_login: Option<String>,
 }
 
-/// WebAuthn registration output produced by [`DernClient::create_passkey`].
+/// `WebAuthn` registration output produced by [`DernClient::create_passkey`].
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PasskeyCreatedResult {
     /// Target vault reference (`at:space/...`).
@@ -104,13 +104,13 @@ pub struct PasskeyCreatedResult {
     pub public_key_spki_b64: String,
     /// Chosen COSE algorithm identifier (`-7` or `-8`).
     pub algorithm: i64,
-    /// WebAuthn authenticator attachment (`"platform"`).
+    /// `WebAuthn` authenticator attachment (`"platform"`).
     pub authenticator_attachment: String,
-    /// WebAuthn transports (`["internal", "hybrid"]`).
+    /// `WebAuthn` transports (`["internal", "hybrid"]`).
     pub transports: Vec<String>,
 }
 
-/// Parameters for signing a WebAuthn assertion via [`DernClient::assert_passkey`].
+/// Parameters for signing a `WebAuthn` assertion via [`DernClient::assert_passkey`].
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PasskeyAssertionParams {
     /// Optional vault restriction (`at:space/...` reference or vault name).
@@ -129,7 +129,7 @@ pub struct PasskeyAssertionParams {
     pub item_name_or_id: Option<String>,
 }
 
-/// WebAuthn assertion output produced by [`DernClient::assert_passkey`].
+/// `WebAuthn` assertion output produced by [`DernClient::assert_passkey`].
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PasskeyAssertionResult {
     /// Vault holding the passkey (or shared link).
@@ -142,7 +142,7 @@ pub struct PasskeyAssertionResult {
     pub rp_id: String,
     /// Base64url-encoded credential identifier.
     pub credential_id_b64: String,
-    /// Base64url-encoded WebAuthn `userHandle`.
+    /// Base64url-encoded `WebAuthn` `userHandle`.
     pub user_handle_b64: String,
     /// Base64url-encoded `authenticatorData`.
     pub authenticator_data_b64: String,
@@ -156,13 +156,13 @@ pub struct PasskeyAssertionResult {
     pub signature_b64: String,
     /// Updated signature counter.
     pub sign_count: u32,
-    /// WebAuthn authenticator attachment (`"platform"`).
+    /// `WebAuthn` authenticator attachment (`"platform"`).
     pub authenticator_attachment: String,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
 impl DernClient {
-    /// Creates a new WebAuthn passkey in `params.vault` (either as a standalone
+    /// Creates a new `WebAuthn` passkey in `params.vault` (either as a standalone
     /// `#Passkey` item or attached to `params.attach_to_login`).
     pub async fn create_passkey(
         &self,
@@ -184,7 +184,7 @@ impl DernClient {
         list_passkeys_with(engine.as_ref(), vault.as_deref(), rp_id.as_deref()).await
     }
 
-    /// Signs a WebAuthn assertion for `params` (validating `rp_id` and `origin`,
+    /// Signs a `WebAuthn` assertion for `params` (validating `rp_id` and `origin`,
     /// honoring `allow_credentials_b64` and optional `client_data_hash_b64`, and
     /// incrementing `signCount` when online and writable).
     pub async fn assert_passkey(

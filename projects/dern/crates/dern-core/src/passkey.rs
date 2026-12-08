@@ -1,8 +1,8 @@
-//! Sans-IO W3C WebAuthn Level 3 passkeys core and FIDO CXF portability.
+//! Sans-IO W3C `WebAuthn` Level 3 passkeys core and FIDO CXF portability.
 //!
 //! This module implements passkey credential storage, Rust-side RP ID and
 //! origin validation via the Public Suffix List (`psl`), deterministic CTAP2
-//! canonical CBOR and COSE key encoding, WebAuthn `create()` / `get()` ceremony
+//! canonical CBOR and COSE key encoding, `WebAuthn` `create()` / `get()` ceremony
 //! state outputs, standalone `#Passkey` / `#Login`-attached item conversions,
 //! and FIDO Credential Exchange Format (`CXF`) import/export.
 //!
@@ -84,7 +84,7 @@ const OID_PRIME256V1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
 const OID_RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
 
-/// COSE / WebAuthn signature algorithms supported by Dern passkeys.
+/// COSE / `WebAuthn` signature algorithms supported by Dern passkeys.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
@@ -124,7 +124,7 @@ impl PasskeyAlgorithm {
         }
     }
 
-    /// Canonical JWA / WebAuthn algorithm name.
+    /// Canonical JWA / `WebAuthn` algorithm name.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
@@ -171,7 +171,7 @@ const fn default_true() -> bool {
     true
 }
 
-/// A WebAuthn / FIDO2 passkey credential stored inside an encrypted vault item.
+/// A `WebAuthn` / FIDO2 passkey credential stored inside an encrypted vault item.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PasskeyCredential {
@@ -539,7 +539,7 @@ impl PasskeyCredential {
     }
 }
 
-/// Request to create a new WebAuthn Level 3 passkey credential.
+/// Request to create a new `WebAuthn` Level 3 passkey credential.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PasskeyCreateRequest {
@@ -653,7 +653,7 @@ impl Drop for PasskeyCreateRequest {
 
 impl ZeroizeOnDrop for PasskeyCreateRequest {}
 
-/// Output of WebAuthn Level 3 credential creation (`navigator.credentials.create`).
+/// Output of `WebAuthn` Level 3 credential creation (`navigator.credentials.create`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PasskeyCreateResponse {
@@ -663,7 +663,7 @@ pub struct PasskeyCreateResponse {
     pub credential_id: Bytes,
     /// Deterministic canonical CBOR `attestationObject` (`fmt: "none"`).
     pub attestation_object: Bytes,
-    /// Raw WebAuthn `authenticatorData` bytes.
+    /// Raw `WebAuthn` `authenticatorData` bytes.
     pub authenticator_data: Bytes,
     /// Serialized `clientDataJSON` UTF-8 string.
     pub client_data_json: String,
@@ -673,9 +673,9 @@ pub struct PasskeyCreateResponse {
     pub public_key_spki: Bytes,
     /// Chosen COSE algorithm identifier (`-7` or `-8`).
     pub algorithm: i64,
-    /// WebAuthn attachment (`"platform"`).
+    /// `WebAuthn` attachment (`"platform"`).
     pub authenticator_attachment: String,
-    /// WebAuthn transports (`["internal", "hybrid"]`).
+    /// `WebAuthn` transports (`["internal", "hybrid"]`).
     pub transports: Vec<String>,
 }
 
@@ -704,7 +704,7 @@ impl Drop for PasskeyCreateResponse {
 
 impl ZeroizeOnDrop for PasskeyCreateResponse {}
 
-/// Request to sign a WebAuthn assertion (`navigator.credentials.get`).
+/// Request to sign a `WebAuthn` assertion (`navigator.credentials.get`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PasskeyGetRequest {
@@ -712,7 +712,7 @@ pub struct PasskeyGetRequest {
     pub rp_id: String,
     /// Calling origin (for example `"https://github.com"`).
     pub origin: String,
-    /// Server-provided WebAuthn challenge bytes.
+    /// Server-provided `WebAuthn` challenge bytes.
     pub challenge: Bytes,
     /// Optional `allowCredentials` filter (empty means discoverable credential).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -766,7 +766,7 @@ impl Drop for PasskeyGetRequest {
 
 impl ZeroizeOnDrop for PasskeyGetRequest {}
 
-/// Output of WebAuthn Level 3 assertion signing.
+/// Output of `WebAuthn` Level 3 assertion signing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PasskeyAssertionResponse {
@@ -776,7 +776,7 @@ pub struct PasskeyAssertionResponse {
     pub rp_id: String,
     /// Opaque RP user handle (`userHandle`).
     pub user_handle: Bytes,
-    /// Signed WebAuthn `authenticatorData` bytes.
+    /// Signed `WebAuthn` `authenticatorData` bytes.
     pub authenticator_data: Bytes,
     /// Serialized `clientDataJSON` UTF-8 string (empty if `client_data_hash` override was used).
     pub client_data_json: String,
@@ -784,11 +784,11 @@ pub struct PasskeyAssertionResponse {
     pub client_data_hash: [u8; 32],
     /// Signature bytes (`ASN.1 DER` for `ES256`, raw 64 bytes for `EdDSA`, PKCS#1 v1.5 for `RS256`).
     pub signature: Bytes,
-    /// WebAuthn attachment (`"platform"`).
+    /// `WebAuthn` attachment (`"platform"`).
     pub authenticator_attachment: String,
 }
 
-/// Decoded structure of a WebAuthn `attestationObject`.
+/// Decoded structure of a `WebAuthn` `attestationObject`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedAttestation {
     /// Attestation statement format (for Dern passkeys, `"none"`).
@@ -906,7 +906,7 @@ fn validate_rp_id_allow_localhost(rp_id: &str, allow_localhost: bool) -> Result<
     Ok(lower)
 }
 
-/// Validates a WebAuthn Relying Party identifier against domain syntax and the Public Suffix List.
+/// Validates a `WebAuthn` Relying Party identifier against domain syntax and the Public Suffix List.
 ///
 /// Rejects empty strings, IP literals, single-label TLDs, and public suffixes such as `co.uk`
 /// or `github.io`. Returns the canonical lowercase RP ID.
@@ -1007,7 +1007,7 @@ fn validate_ios_origin(rp_id: &str, ios_rest: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validates a WebAuthn `rpId` against `origin` using W3C WebAuthn Level 3 rules
+/// Validates a `WebAuthn` `rpId` against `origin` using W3C `WebAuthn` Level 3 rules
 /// and the Public Suffix List (`psl`).
 ///
 /// Enforces:
@@ -2112,7 +2112,7 @@ fn select_create_algorithm(params: &[i64]) -> Result<PasskeyAlgorithm> {
     ))
 }
 
-/// Creates a new W3C WebAuthn Level 3 passkey credential and attestation response without IO.
+/// Creates a new W3C `WebAuthn` Level 3 passkey credential and attestation response without IO.
 ///
 /// Enforces `validate_rp_and_origin`, checks `excludeCredentials` against
 /// `existing_credential_ids`, selects the first supported algorithm (`ES256` or `EdDSA`)
@@ -2217,7 +2217,7 @@ pub fn create_credential(req: &PasskeyCreateRequest, now: u64) -> Result<Passkey
     })
 }
 
-/// Signs a W3C WebAuthn Level 3 assertion for `cred` against `req` without IO.
+/// Signs a W3C `WebAuthn` Level 3 assertion for `cred` against `req` without IO.
 ///
 /// Validates `rp_id` and `origin`, verifies `cred.rp_id == req.rp_id`, honors
 /// `allowCredentials`, constructs `authenticatorData` (`UP=1`, `UV=req.user_verified`,
@@ -2280,7 +2280,7 @@ pub fn get_assertion(
     })
 }
 
-/// Verifies a raw WebAuthn assertion signature against `public_key_cose`.
+/// Verifies a raw `WebAuthn` assertion signature against `public_key_cose`.
 pub fn verify_assertion(
     public_key_cose: &[u8],
     expected_rp_id: &str,
@@ -2353,7 +2353,7 @@ pub fn verify_assertion_response(
     )
 }
 
-/// Parses and validates a WebAuthn `attestationObject` (`fmt`, `attStmt`, `authData`,
+/// Parses and validates a `WebAuthn` `attestationObject` (`fmt`, `attStmt`, `authData`,
 /// `rpIdHash`, `AT` flag, `aaguid`, `credentialId`, and canonical `COSE_Key`).
 pub fn verify_attestation_object(
     attestation_object: &[u8],

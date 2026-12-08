@@ -624,7 +624,7 @@ pub mod linux {
     }
 }
 
-/// Windows DPAPI protector via PowerShell `ProtectedData` (`CurrentUser`
+/// Windows DPAPI protector via `PowerShell` `ProtectedData` (`CurrentUser`
 /// scope, zero C linking).
 pub mod windows {
     use base64::Engine as _;

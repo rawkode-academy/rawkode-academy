@@ -292,7 +292,7 @@ impl AgentClient {
         }
     }
 
-    /// Creates a WebAuthn passkey in `vault`.
+    /// Creates a `WebAuthn` passkey in `vault`.
     pub async fn create_passkey(
         &mut self,
         vault: impl Into<String>,
@@ -313,7 +313,7 @@ impl AgentClient {
         }
     }
 
-    /// Finds and signs a WebAuthn passkey assertion.
+    /// Finds and signs a `WebAuthn` passkey assertion.
     pub async fn get_passkey_assertion(
         &mut self,
         vault: Option<String>,

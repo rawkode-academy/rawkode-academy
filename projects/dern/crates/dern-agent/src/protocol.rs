@@ -426,9 +426,9 @@ pub struct PasskeyCreatePayload {
     /// Optional user display name.
     #[serde(default)]
     pub user_display_name: Option<String>,
-    /// Base64url-encoded WebAuthn `user.id`.
+    /// Base64url-encoded `WebAuthn` `user.id`.
     pub user_handle_b64: String,
-    /// Base64url-encoded WebAuthn challenge.
+    /// Base64url-encoded `WebAuthn` challenge.
     pub challenge_b64: String,
     /// Caller origin (`https://...` or `android:apk-key-hash:...`).
     pub origin: String,
@@ -544,7 +544,7 @@ pub struct PasskeyAssertionPayload {
     pub rp_id: String,
     /// Caller origin.
     pub origin: String,
-    /// Base64url-encoded WebAuthn challenge.
+    /// Base64url-encoded `WebAuthn` challenge.
     pub challenge_b64: String,
     /// Allowed credential IDs (base64url). Empty allows discoverable credentials.
     #[serde(default)]
@@ -594,13 +594,13 @@ pub struct PasskeyAssertionResult {
     pub item_id: String,
     /// Base64url-encoded credential ID.
     pub credential_id_b64: String,
-    /// Base64url-encoded WebAuthn `userHandle`.
+    /// Base64url-encoded `WebAuthn` `userHandle`.
     pub user_handle_b64: String,
-    /// Base64url-encoded WebAuthn `authenticatorData`.
+    /// Base64url-encoded `WebAuthn` `authenticatorData`.
     pub authenticator_data_b64: String,
-    /// Base64url-encoded WebAuthn `clientDataJSON`.
+    /// Base64url-encoded `WebAuthn` `clientDataJSON`.
     pub client_data_json_b64: String,
-    /// Base64url-encoded WebAuthn DER signature.
+    /// Base64url-encoded `WebAuthn` DER signature.
     pub signature_b64: String,
     /// Updated signature counter.
     pub sign_count: u32,
@@ -752,9 +752,9 @@ pub enum ActionKind {
     ReadSecret,
     /// Writing or updating an item.
     WriteItem,
-    /// Creating a WebAuthn passkey.
+    /// Creating a `WebAuthn` passkey.
     CreatePasskey,
-    /// Signing a WebAuthn passkey assertion.
+    /// Signing a `WebAuthn` passkey assertion.
     AssertPasskey,
     /// Confirming a browser Native Messaging pairing SAS code.
     NmhPairing,
@@ -1087,19 +1087,19 @@ pub enum AgentRequest {
         /// Vault name or `at:space/...` reference.
         vault: String,
     },
-    /// Create a WebAuthn passkey in `vault` (as `#Passkey` or attached to `#Login`).
+    /// Create a `WebAuthn` passkey in `vault` (as `#Passkey` or attached to `#Login`).
     CreatePasskey {
         /// Target vault name or `at:space/...` reference.
         vault: String,
-        /// WebAuthn creation parameters.
+        /// `WebAuthn` creation parameters.
         request: PasskeyCreatePayload,
     },
-    /// Find and assert a WebAuthn passkey for `request.rp_id`.
+    /// Find and assert a `WebAuthn` passkey for `request.rp_id`.
     GetPasskeyAssertion {
         /// Optional vault restriction (`at:space/...` or vault name).
         #[serde(default)]
         vault: Option<String>,
-        /// WebAuthn assertion parameters.
+        /// `WebAuthn` assertion parameters.
         request: PasskeyAssertionPayload,
     },
     /// Inspect or confirm a 6-digit SAS pairing code for Native Messaging.
@@ -1335,9 +1335,9 @@ pub enum AgentResponse {
     Totp(TotpResult),
     /// Validated vault environment variables.
     Env(EnvResult),
-    /// Created WebAuthn passkey result.
+    /// Created `WebAuthn` passkey result.
     PasskeyCreated(PasskeyCreatedResult),
-    /// Signed WebAuthn passkey assertion result.
+    /// Signed `WebAuthn` passkey assertion result.
     PasskeyAssertion(PasskeyAssertionResult),
     /// Native Messaging pairing codes and confirmation state.
     Pairing {

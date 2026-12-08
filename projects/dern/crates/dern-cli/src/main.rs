@@ -169,7 +169,7 @@ enum Command {
     },
     /// Lock `dern-agent` immediately and zeroize unlocked secrets in memory.
     Lock,
-    /// Manage WebAuthn passkeys and FIDO Alliance CXF import/export.
+    /// Manage `WebAuthn` passkeys and FIDO Alliance CXF import/export.
     #[command(subcommand)]
     Passkey(commands::passkey::PasskeyCommand),
 }

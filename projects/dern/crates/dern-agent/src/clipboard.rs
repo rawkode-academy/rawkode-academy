@@ -38,7 +38,7 @@ pub trait ClipboardBackend: Send + Sync {
 
 /// System clipboard backend using native OS utilities (`wl-copy`/`xclip`/`xsel`
 /// on Linux, `pbcopy`/`AppKit` concealed pasteboard helper on macOS,
-/// `clip`/PowerShell on Windows) with `DERN_*` variables scrubbed.
+/// `clip`/`PowerShell` on Windows) with `DERN_*` variables scrubbed.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClipboardBackend;
 
