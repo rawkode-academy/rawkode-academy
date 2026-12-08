@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { button } from "@rawkodeacademy/design-system";
-import { computed, nextTick, onBeforeUnmount, ref } from "vue";
-import { message } from "../lib/client.ts";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { message, postJson } from "../lib/client.ts";
+import { encodeFingerprint } from "../lib/fingerprint.ts";
+import { fingerprintVideo } from "../lib/fingerprint-browser.ts";
 import type { Segment } from "../lib/diff.ts";
 import { durationDelta, formatTimestamp } from "../lib/format.ts";
 
@@ -29,6 +31,10 @@ const props = defineProps<{
 	stillOpen: number;
 	durationDeltaMs: number | null;
 	comparable: boolean;
+	/** Cuts (of these two) with no fingerprint yet. */
+	missing: number[];
+	/** Staff can work out a missing fingerprint here, from the cut in the drafts bucket. */
+	canAnalyse: boolean;
 }>();
 
 /** Open this far ahead of a change, and stay this far past it, so the viewer sees the lead-in. */
@@ -61,6 +67,35 @@ const right = ref<HTMLVideoElement | null>(null);
 let offset = 0;
 let ends: [number, number] = [Infinity, Infinity];
 let poll: ReturnType<typeof setInterval> | undefined;
+
+// A cut delivered without a fingerprint is fingerprinted here, by staff, once: the browser streams
+// it from the drafts bucket, works the fingerprint out and stores it beside the cut. Then the page
+// reloads and everyone sees the changes.
+const analysing = ref<{ version: number; percent: number } | null>(null);
+const analyseError = ref("");
+const analyse = async () => {
+	analyseError.value = "";
+	try {
+		for (const version of props.missing) {
+			analysing.value = { version, percent: 0 };
+			const fp = await fingerprintVideo(
+				() => fetchUrl(version),
+				(done, total) => (analysing.value = { version, percent: Math.round((done / total) * 100) }),
+			);
+			if (!fp) throw new Error(`This browser couldn't read cut ${version}: it may not decode the video, or the drafts bucket refused the read`);
+			const target = await postJson<{ url: string; headers: Record<string, string> }>("/api/cuts/fingerprint", { reviewId: props.reviewId, version });
+			const stored = await fetch(target.url, { method: "PUT", headers: target.headers, body: new Blob([encodeFingerprint(fp) as BlobPart]) });
+			if (!stored.ok) throw new Error(`Storing the fingerprint failed (HTTP ${stored.status})`);
+		}
+		location.reload();
+	} catch (cause) {
+		analysing.value = null;
+		analyseError.value = message(cause);
+	}
+};
+onMounted(() => {
+	if (props.canAnalyse && props.missing.length > 0 && !props.segments) void analyse();
+});
 
 const fetchUrl = async (cut: number) => {
 	const response = await fetch(`/api/cuts/play?review=${encodeURIComponent(props.reviewId)}&cut=${cut}`);
@@ -271,7 +306,14 @@ const moved = (s: Segment) => (Math.abs(s.after[0] - s.before[0]) < 1000 ? null 
 				<button :class="button({ variant: 'solid', size: 'sm' })" :disabled="loading" @click="auto ? stopChanges() : playChanges(0)">{{ auto ? "Stop" : "Play only the changes" }}</button>
 			</div>
 		</template>
-		<p v-else class="muted">This cut was delivered without a picture fingerprint, so the portal can't tell what changed on screen. The comments fixed in it are below.</p>
+		<template v-else>
+			<p v-if="analysing" class="muted" role="status">Working out what changed on screen: reading cut {{ analysing.version }} in your browser, {{ analysing.percent }}%. Keep this page open; it takes a few minutes and only happens once.</p>
+			<template v-else-if="canAnalyse && missing.length > 0">
+				<p v-if="analyseError" class="error" role="alert">{{ analyseError }}</p>
+				<button :class="button({ variant: 'outline', size: 'sm' })" @click="analyse()">Work out what changed</button>
+			</template>
+			<p v-else class="muted">This cut was delivered without a picture fingerprint, so the portal can't tell what changed on screen yet. Rawkode staff can generate it from this page. The comments fixed in it are below.</p>
+		</template>
 
 		<template v-if="fixed.length > 0">
 			<h3>Comments fixed in this cut</h3>
