@@ -89,3 +89,57 @@ test("the player renews a signed URL a minute before it lapses, never in a tight
 	assert.equal(refreshDelay("2026-11-30T12:05:00Z", now), 240_000);
 	assert.equal(refreshDelay("2026-11-30T12:00:30Z", now), 5_000);
 });
+
+import { changesIn } from "../src/lib/cuts.ts";
+import { durationDelta } from "../src/lib/format.ts";
+import type { Cut } from "../src/lib/queries.ts";
+
+const cutOf = (version: number, over: Partial<Cut> = {}): Cut => ({
+	version,
+	current: false,
+	storageKey: `reviews/r/v${version}.mp4`,
+	videoUrl: null,
+	sizeBytes: null,
+	durationMs: 600_000,
+	notes: null,
+	deliveredAt: "2026-12-01T00:00:00Z",
+	deliveredBy: "rawkode",
+	approved: false,
+	openComments: 0,
+	approvals: [],
+	comments: [],
+	...over,
+});
+const commentOn = (id: string, timestampMs: number | null, resolvedInVersion: number | null, open = resolvedInVersion === null) => ({
+	open,
+	carried: false,
+	comment: { id, draftVersion: 1, authorLogin: "p", authorSide: "partner" as const, timestampMs, body: id, triage: "new" as const, resolvedInVersion, resolvedBy: null, createdAt: "2026-12-01T00:00:00Z", mayWithdraw: false },
+});
+
+test("changesIn lists what a cut fixed, in video order, with the length change", () => {
+	const cuts = [
+		cutOf(1),
+		cutOf(2, {
+			durationMs: 588_000,
+			comments: [commentOn("late", 300_000, 2), commentOn("general", null, 2), commentOn("early", 5_000, 2), commentOn("old", 1_000, 1), commentOn("open", 9_000, null)],
+		}),
+	];
+	const changes = changesIn(cuts, 2)!;
+	assert.deepEqual(changes.fixed.map((c) => c.comment.id), ["early", "late", "general"]);
+	assert.equal(changes.stillOpen, 1);
+	assert.equal(changes.before.version, 1);
+	assert.equal(changes.durationDeltaMs, -12_000);
+	assert.equal(changes.comparable, true);
+});
+
+test("changesIn has nothing for a first cut and isn't comparable for legacy cuts", () => {
+	assert.equal(changesIn([cutOf(1)], 1), undefined);
+	assert.equal(changesIn([cutOf(1, { storageKey: null, videoUrl: "https://x/y.m3u8" }), cutOf(2)], 2)!.comparable, false);
+	assert.equal(changesIn([cutOf(1, { durationMs: null }), cutOf(3)], 3)!.durationDeltaMs, null);
+});
+
+test("durationDelta", () => {
+	assert.equal(durationDelta(-12_000), "0:12 shorter");
+	assert.equal(durationDelta(65_000), "1:05 longer");
+	assert.equal(durationDelta(400), "same length");
+});
