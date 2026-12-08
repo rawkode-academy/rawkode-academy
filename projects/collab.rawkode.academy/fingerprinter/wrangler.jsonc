@@ -1,0 +1,36 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "rawkode-academy-collab-fingerprinter",
+  "main": "dispatch.ts",
+  "compatibility_date": "2026-10-31",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "observability": {
+    "logs": { "enabled": true, "invocation_logs": true, "destinations": ["grafana-logs"] }
+  },
+  "r2_buckets": [{ "binding": "DRAFTS", "bucket_name": "rawkode-academy-review-drafts" }],
+  // R2 tells this queue about each new object (see `npm run fingerprinter:notify`).
+  "queues": {
+    "consumers": [
+      {
+        "queue": "collab-fingerprinter",
+        "max_batch_size": 5,
+        "max_batch_timeout": 30,
+        "max_retries": 8,
+        "dead_letter_queue": "collab-fingerprinter-dlq"
+      }
+    ]
+  },
+  "vars": {
+    "R2_ACCOUNT_ID": "0aeb879de8e3cdde5fb3d413025222ce",
+    "DRAFTS_BUCKET": "rawkode-academy-review-drafts",
+    "GCP_PROJECT_ID": "rawkode-academy-production",
+    "GCP_REGION": "europe-west2",
+    "GCP_FINGERPRINT_JOB": "collab-fingerprint-job"
+  },
+  // The service account studio-recording-ingest already uses; it also needs
+  // run.jobs.runWithOverrides on collab-fingerprint-job.
+  "secrets_store_secrets": [
+    { "binding": "GCP_SERVICE_ACCOUNT_JSON", "store_id": "492e5e40b9d64ebeac7e7a77db91ff6e", "secret_name": "GCP_SERVICE_ACCOUNT_JSON" }
+  ]
+}
