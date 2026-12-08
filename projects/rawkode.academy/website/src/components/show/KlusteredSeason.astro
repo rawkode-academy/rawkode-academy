@@ -1,5 +1,6 @@
 ---
 import { academyDocument, button } from "@rawkodeacademy/design-system";
+import kodekloudLogo from "@/components/partner/logos/kodekloud.svg?url";
 import { klusteredSeason, nextEpisode } from "@/shows/klustered/season";
 
 const doc = academyDocument();
@@ -19,7 +20,10 @@ const past = klusteredSeason.episodes.filter((e) => new Date(e.endsAt) <= now);
 
 <section class={doc.section} id="season">
 	<div class={[doc.container, doc.stack].join(" ")}>
-		<p class={doc.kicker}>In partnership with <a class={doc.link} href={klusteredSeason.partner.url} rel="noopener noreferrer">KodeKloud</a></p>
+		<p class={doc.kicker}>In partnership with</p>
+		<a class="season-partner" href={klusteredSeason.partner.url} rel="noopener noreferrer">
+			<img src={kodekloudLogo} alt="KodeKloud" width="186" height="54" />
+		</a>
 		<h2 class={doc.sectionTitle}>{klusteredSeason.title}</h2>
 		<p class={doc.lede}>
 			Two contestants swap broken Kubernetes clusters and try to get them working live.
@@ -69,3 +73,21 @@ const past = klusteredSeason.episodes.filter((e) => new Date(e.endsAt) <= now);
 		)}
 	</div>
 </section>
+
+<style>
+	/* The mark is one ink on a transparent ground: set it in the text colour. */
+	.season-partner {
+		display: inline-block;
+		width: fit-content;
+	}
+	.season-partner img {
+		display: block;
+		width: auto;
+		height: 2.25rem;
+		filter: brightness(0);
+		opacity: 0.85;
+	}
+	:global(html.dark) .season-partner img {
+		filter: brightness(0) invert(1);
+	}
+</style>
