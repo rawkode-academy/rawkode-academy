@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::time::Duration;
 
+use dern_core::item::ItemPlaintext;
 use dern_core::schema::{self, ConfigModule, Evaluated, Evaluator, ItemData};
 use dern_core::{Error, Result};
 use dern_cue_bridge::{BridgeError, OverlayOptions};
@@ -307,6 +308,34 @@ fn evaluate_overlay_sync(
 }
 
 impl CueEvaluator {
+    /// Extracts CUE-evaluable schema input (`kind` + `fields`) from a rich
+    /// [`ItemPlaintext`], keeping custom `sections`, `urls`, `tags`, `favorite`,
+    /// `archived` and `attachments` outside closed CUE schemas.
+    #[must_use]
+    pub fn item_data(item: &ItemPlaintext) -> ItemData {
+        ItemData {
+            kind: item.kind.clone(),
+            fields: item.fields.clone(),
+        }
+    }
+
+    /// Evaluates rich [`ItemPlaintext`] items strictly against `module`'s CUE
+    /// schemas on `fields` while preserving `sections`, `urls`, `tags`,
+    /// `favorite`, `archived`, `deleted_at` and `attachments` intact.
+    pub fn evaluate_plaintext(
+        &self,
+        module: &ConfigModule,
+        items: &BTreeMap<String, ItemPlaintext>,
+        options: &EvaluateOptions,
+    ) -> Result<Evaluated> {
+        let data: BTreeMap<String, ItemData> = items
+            .iter()
+            .filter(|(_, item)| !item.kind.is_internal() && !item.deleted)
+            .map(|(name, item)| (name.clone(), Self::item_data(item)))
+            .collect();
+        self.evaluate_with_options(module, &data, options)
+    }
+
     /// Evaluates `module` and `items` purely in memory with explicit options.
     ///
     /// Offloads the blocking Go bridge call off Tokio multi-thread worker
@@ -773,5 +802,291 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out2.items["s"]["value"], "v");
+    }
+
+    type CoreTypeCase<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+
+    fn assert_core_types_evaluate(cases: &[CoreTypeCase<'_>]) {
+        let module = core_types::module_with(&core_types::names()).unwrap();
+        let valid: BTreeMap<String, ItemData> = cases
+            .iter()
+            .map(|(name, kind, fields)| ((*name).to_owned(), item(kind, fields)))
+            .collect();
+        let out = CueEvaluator.evaluate(&module, &valid).unwrap();
+        assert_eq!(out.items.len(), cases.len());
+    }
+
+    #[test]
+    fn validates_new_identity_and_financial_core_types() {
+        assert_eq!(core_types::names().len(), 20);
+        assert_core_types_evaluate(&[
+            (
+                "passkey",
+                "#Passkey",
+                &[
+                    ("rpId", "github.com"),
+                    ("rpName", "GitHub"),
+                    ("userName", "alice"),
+                    ("credentialId", "cred-123"),
+                    ("privateKey", "pem-or-jwk"),
+                    ("signCount", "4"),
+                ],
+            ),
+            (
+                "bank",
+                "#BankAccount",
+                &[
+                    ("bankName", "Example Bank"),
+                    ("accountType", "checking"),
+                    ("accountNumber", "1234 5678"),
+                    ("iban", "GB29NWBK60161331926819"),
+                    ("swiftBic", "NWBKGB2L"),
+                    ("sortCode", "60-16-13"),
+                ],
+            ),
+            (
+                "wallet",
+                "#CryptoWallet",
+                &[
+                    ("walletName", "Hardware"),
+                    ("network", "ethereum"),
+                    ("address", "0xabc123"),
+                    ("derivationPath", "m/44'/60'/0'/0/0"),
+                    ("pin", "123456"),
+                ],
+            ),
+            (
+                "identity",
+                "#Identity",
+                &[
+                    ("firstName", "Alice"),
+                    ("lastName", "Lovelace"),
+                    ("email", "alice@example.com"),
+                    ("phone", "+44 20 7946 0958"),
+                    ("birthDate", "1990-05-01"),
+                ],
+            ),
+            (
+                "membership",
+                "#Membership",
+                &[
+                    ("organization", "ACM"),
+                    ("memberId", "ACM-9988"),
+                    ("since", "2020-01-01"),
+                    ("expires", "2027-01-01"),
+                ],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn validates_new_infra_and_document_core_types() {
+        assert_core_types_evaluate(&[
+            (
+                "license",
+                "#SoftwareLicense",
+                &[
+                    ("product", "Sublime"),
+                    ("licenseKey", "KEY-1234-5678"),
+                    ("email", "alice@example.com"),
+                    ("purchaseDate", "2026-01-10"),
+                    ("website", "https://example.com"),
+                ],
+            ),
+            (
+                "server",
+                "#Server",
+                &[
+                    ("host", "bastion.internal"),
+                    ("port", "2222"),
+                    ("username", "ops"),
+                    ("adminUrl", "https://panel.internal"),
+                ],
+            ),
+            (
+                "wifi",
+                "#WirelessRouter",
+                &[
+                    ("ssid", "Office-5G"),
+                    ("password", "correct-horse-battery"),
+                    ("security", "wpa3"),
+                    ("macAddress", "AA:BB:CC:DD:EE:FF"),
+                ],
+            ),
+            (
+                "medical",
+                "#MedicalRecord",
+                &[
+                    ("patientName", "Alice"),
+                    ("date", "2026-03-01"),
+                    ("bloodType", "O+"),
+                    ("providerPhone", "+1 555 0100"),
+                ],
+            ),
+            (
+                "document",
+                "#Document",
+                &[
+                    ("title", "Deed"),
+                    ("category", "legal"),
+                    ("issued", "2025-06-15"),
+                ],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn rejects_invalid_new_core_types_and_credit_card_whitespace() {
+        let module = core_types::module_with(&core_types::names()).unwrap();
+        let invalid: &[(&str, &[(&str, &str)])] = &[
+            (
+                "#Passkey",
+                &[
+                    ("rpId", "https://github.com/bad"),
+                    ("userName", "alice"),
+                    ("credentialId", "c"),
+                    ("privateKey", "k"),
+                ],
+            ),
+            (
+                "#BankAccount",
+                &[("bankName", "Bank"), ("accountNumber", "        ")],
+            ),
+            (
+                "#BankAccount",
+                &[
+                    ("bankName", "Bank"),
+                    ("accountNumber", "123456"),
+                    ("iban", "not-an-iban"),
+                ],
+            ),
+            (
+                "#CryptoWallet",
+                &[("walletName", "W"), ("derivationPath", "invalid/path")],
+            ),
+            (
+                "#SoftwareLicense",
+                &[
+                    ("product", "App"),
+                    ("licenseKey", "K"),
+                    ("email", "not-an-email"),
+                ],
+            ),
+            (
+                "#Identity",
+                &[
+                    ("firstName", "A"),
+                    ("lastName", "B"),
+                    ("phone", "   ---   "),
+                ],
+            ),
+            ("#Server", &[("host", "bad host"), ("username", "ops")]),
+            (
+                "#WirelessRouter",
+                &[
+                    ("ssid", "Net"),
+                    ("password", "pw"),
+                    ("macAddress", "not-a-mac"),
+                ],
+            ),
+            (
+                "#MedicalRecord",
+                &[("patientName", "A"), ("bloodType", "X+")],
+            ),
+            (
+                "#Membership",
+                &[
+                    ("organization", "Club"),
+                    ("memberId", "1"),
+                    ("extra", "bad"),
+                ],
+            ),
+            ("#Document", &[("title", "")]),
+            (
+                "#CreditCard",
+                &[
+                    ("holder", "   "),
+                    ("number", "4111 1111 1111 1111"),
+                    ("expiry", "12/30"),
+                    ("cvc", "123"),
+                ],
+            ),
+            (
+                "#CreditCard",
+                &[
+                    ("holder", "Alice"),
+                    ("number", "4111 1111 1111 1111 "),
+                    ("expiry", "12/30"),
+                    ("cvc", "123"),
+                ],
+            ),
+        ];
+        for (kind, fields) in invalid {
+            let it = item(kind, fields);
+            let one = BTreeMap::from([("bad".to_owned(), it.clone())]);
+            assert!(CueEvaluator.evaluate(&module, &one).is_err(), "{it:?}");
+        }
+    }
+
+    #[test]
+    fn evaluates_rich_item_plaintext_strictly_while_preserving_metadata() {
+        use dern_core::encoding::Bytes;
+        use dern_core::item::{
+            AttachmentRef, CustomField, CustomFieldKind, CustomSection, UrlBinding, UrlMatchMode,
+        };
+
+        let module = core_types::module_with(&["Login"]).unwrap();
+        let mut login_pt = ItemPlaintext::new("github", ItemType::parse("#Login").unwrap());
+        login_pt.fields = BTreeMap::from([
+            ("username".into(), "alice".into()),
+            ("password".into(), "hunter2".into()),
+        ]);
+        login_pt.tags = vec!["work".into()];
+        login_pt.favorite = true;
+        login_pt.archived = true;
+        login_pt.urls = vec![UrlBinding {
+            url: "https://github.com/login".into(),
+            mode: UrlMatchMode::Domain,
+            label: Some("Primary".into()),
+        }];
+        login_pt.sections = vec![CustomSection {
+            title: "Recovery".into(),
+            fields: vec![CustomField {
+                label: "Code".into(),
+                value: "1234-5678".into(),
+                kind: CustomFieldKind::Concealed,
+            }],
+        }];
+        login_pt.attachments = vec![AttachmentRef {
+            blob_id: "blob-1".into(),
+            filename: "keys.txt".into(),
+            mime_type: "text/plain".into(),
+            size_bytes: 12,
+            sha256_ciphertext: Bytes(vec![0xaa; 32]),
+            blob_key: Bytes(vec![0xbb; 32]),
+        }];
+
+        let items = BTreeMap::from([("github".to_owned(), login_pt.clone())]);
+        let evaluated = CueEvaluator
+            .evaluate_plaintext(&module, &items, &EvaluateOptions::default())
+            .unwrap();
+        assert_eq!(evaluated.items["github"]["username"], "alice");
+        assert_eq!(evaluated.items["github"]["password"], "hunter2");
+        assert_eq!(items["github"].sections.len(), 1);
+        assert_eq!(items["github"].urls.len(), 1);
+        assert_eq!(items["github"].tags, vec!["work"]);
+        assert!(items["github"].favorite);
+        assert!(items["github"].archived);
+        assert_eq!(items["github"].attachments.len(), 1);
+
+        // Unknown CUE schema fields are still rejected even when custom sections exist.
+        let mut bad_pt = login_pt;
+        bad_pt.fields.insert("extra".into(), "not-allowed".into());
+        let bad_items = BTreeMap::from([("github".to_owned(), bad_pt)]);
+        assert!(
+            CueEvaluator
+                .evaluate_plaintext(&module, &bad_items, &EvaluateOptions::default())
+                .is_err()
+        );
     }
 }

@@ -85,7 +85,7 @@ pub const CORE_TYPES: &[(&str, &str)] = &[
         "CreditCard",
         r#"// A payment card.
 #CreditCard: {
-	holder: string & !=""
+	holder: string & !="" & =~"\\S"
 	number: string & =~"^[0-9]( ?[0-9]){11,18}$" & =~"[1-9]"
 	let _digits = [for c in strings.Split(strings.Replace(number, " ", "", -1), "") { strconv.Atoi(c) }]
 	let _dbl = [0, 2, 4, 6, 8, 1, 3, 5, 7, 9]
@@ -121,6 +121,169 @@ pub const CORE_TYPES: &[(&str, &str)] = &[
 	givenNames:  string & !=""
 	expires:     =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
 	categories?: string
+}
+"#,
+    ),
+    (
+        "Passkey",
+        r#"// A WebAuthn / FIDO2 passkey credential.
+#Passkey: {
+	rpId:             string & =~"^[A-Za-z0-9.-]+$" & =~"[A-Za-z0-9]"
+	rpName?:          string
+	userName:         string & !=""
+	userDisplayName?: string
+	userHandle?:      string
+	credentialId:     string & !=""
+	privateKey:       string & !=""
+	publicKey?:       string
+	signCount?:       =~"^[0-9]+$"
+}
+"#,
+    ),
+    (
+        "BankAccount",
+        r#"// A bank account.
+#BankAccount: {
+	bankName:       string & !=""
+	accountHolder?: string
+	accountType?:   "checking" | "savings" | "business" | "other"
+	routingNumber?: =~"^[A-Za-z0-9 -]{4,34}$" & =~"[A-Za-z0-9]"
+	accountNumber:  string & =~"^[A-Za-z0-9 -]{4,34}$" & =~"[A-Za-z0-9]"
+	iban?:          =~"^[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}$"
+	swiftBic?:      =~"^[A-Z]{6}[A-Z0-9]{2}([A-Z0-9]{3})?$"
+	sortCode?:      =~"^[0-9]{2}-?[0-9]{2}-?[0-9]{2}$"
+	branchPhone?:   string
+	pin?:           =~"^[0-9]{4,12}$"
+}
+"#,
+    ),
+    (
+        "CryptoWallet",
+        r#"// A cryptocurrency wallet or recovery seed.
+#CryptoWallet: {
+	walletName:      string & !=""
+	network?:        string
+	address?:        =~"^\\S+$"
+	seedPhrase?:     string & !=""
+	privateKey?:     string & !=""
+	derivationPath?: =~"^m(/[0-9]+'?)*$"
+	pin?:            =~"^[0-9]{4,16}$"
+}
+"#,
+    ),
+    (
+        "SoftwareLicense",
+        r#"// A software license key and registration details.
+#SoftwareLicense: {
+	product:       string & !=""
+	version?:      string
+	licenseKey:    string & !=""
+	registeredTo?: string
+	email?:        =~"^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$"
+	company?:      string
+	purchaseDate?: =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+	expires?:      =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+	publisher?:    string
+	website?:      =~"^https?://[^\\s\\p{Z}\\p{C}]+$"
+}
+"#,
+    ),
+    (
+        "Identity",
+        r#"// Personal identity and contact details for autofill.
+#Identity: {
+	firstName:   string & !=""
+	middleName?: string
+	lastName:    string & !=""
+	username?:   string
+	email?:      =~"^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$"
+	phone?:      =~"^[+0-9() .-]{5,30}$" & =~"[0-9]"
+	birthDate?:  =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+	company?:    string
+	jobTitle?:   string
+	street?:     string
+	city?:       string
+	region?:     string
+	postalCode?: string
+	country?:    string
+	website?:    =~"^https?://[^\\s\\p{Z}\\p{C}]+$"
+}
+"#,
+    ),
+    (
+        "Server",
+        r#"// A server or host with SSH/admin credentials.
+#Server: {
+	host:             string & =~"^[^\\s\\p{Z}\\p{C}]+$"
+	port?:            =~"^[0-9]{1,5}$"
+	username:         string & !=""
+	password?:        string
+	sshKey?:          string
+	adminUrl?:        =~"^https?://[^\\s\\p{Z}\\p{C}]+$"
+	hostingProvider?: string
+}
+"#,
+    ),
+    (
+        "WirelessRouter",
+        r#"// A wireless router or Wi-Fi network.
+#WirelessRouter: {
+	ssid:           string & !=""
+	password:       string & !=""
+	security?:      "wpa3" | "wpa2" | "wpa" | "wep" | "open"
+	adminUrl?:      =~"^https?://[^\\s\\p{Z}\\p{C}]+$"
+	adminUsername?: string
+	adminPassword?: string
+	macAddress?:    =~"^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$"
+	stationName?:   string
+}
+"#,
+    ),
+    (
+        "MedicalRecord",
+        r#"// A medical record, insurance policy or healthcare entry.
+#MedicalRecord: {
+	patientName:    string & !=""
+	date?:          =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+	provider?:      string
+	providerPhone?: =~"^[+0-9() .-]{5,30}$" & =~"[0-9]"
+	reason?:        string
+	medication?:    string
+	dosage?:        string
+	policyNumber?:  string
+	groupNumber?:   string
+	bloodType?:     "A+" | "A-" | "B+" | "B-" | "AB+" | "AB-" | "O+" | "O-"
+	allergies?:     string
+	notes?:         string
+}
+"#,
+    ),
+    (
+        "Membership",
+        r#"// A club, loyalty or organization membership.
+#Membership: {
+	organization: string & !=""
+	memberName?:  string
+	memberId:     string & !=""
+	pin?:         =~"^[0-9]{4,12}$"
+	since?:       =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+	expires?:     =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+	telephone?:   =~"^[+0-9() .-]{5,30}$" & =~"[0-9]"
+	website?:     =~"^https?://[^\\s\\p{Z}\\p{C}]+$"
+}
+"#,
+    ),
+    (
+        "Document",
+        r#"// A document entry, typically paired with encrypted attachments.
+#Document: {
+	title:        string & !=""
+	description?: string
+	category?:    string
+	issued?:      =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+	expires?:     =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+	issuer?:      string
+	reference?:   string
 }
 "#,
     ),
