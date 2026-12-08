@@ -4,8 +4,10 @@ mod commands;
 mod context;
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Dern: a post-quantum, end-to-end encrypted password and secrets manager
 /// that syncs and shares through atproto spaces.
@@ -25,7 +27,7 @@ struct Cli {
 /// tries to open it) where you approve Dern on your PDS. atproto spaces
 /// refuse app passwords, so `--password` takes the account password and is
 /// meant for test networks.
-#[derive(Args, Clone)]
+#[derive(Args, Clone, Zeroize, ZeroizeOnDrop)]
 pub struct LoginArgs {
     /// Handle or DID.
     #[arg(long, env = "DERN_HANDLE")]
@@ -79,6 +81,8 @@ enum Command {
         #[command(flatten)]
         login: LoginArgs,
     },
+    /// Change the passphrase protecting this device's keyring.
+    Passwd,
     /// Fetch vault config into the working copy.
     Pull {
         /// Working copy (default: the one from `dern init`).
@@ -137,8 +141,40 @@ enum KitCommand {
     Verify,
 }
 
-#[tokio::main]
-async fn main() {
+fn disable_core_dumps() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let _ =
+            rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable);
+    }
+    #[cfg(unix)]
+    {
+        let _ = rustix::process::setrlimit(
+            rustix::process::Resource::Core,
+            rustix::process::Rlimit {
+                current: Some(0),
+                maximum: Some(0),
+            },
+        );
+    }
+}
+
+fn main() -> ExitCode {
+    disable_core_dumps();
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> ExitCode {
     let cli = Cli::parse();
     let ctx = context::Ctx::new(cli.home);
     let result = match cli.command {
@@ -154,6 +190,7 @@ async fn main() {
             dir,
         } => commands::account::recover(&ctx, &login, &device_name, &dir).await,
         Command::Login { login } => commands::account::login(&ctx, &login).await,
+        Command::Passwd => commands::account::passwd(&ctx),
         Command::Pull { dir, force } => commands::config::pull(&ctx, dir.as_deref(), force).await,
         Command::Push { dir } => commands::config::push(&ctx, dir.as_deref()).await,
         Command::Types => commands::config::types(),
@@ -166,14 +203,68 @@ async fn main() {
             vault,
             clean,
             command,
-        } => commands::item::exec(&ctx, &vault, clean, &command).await,
-        Command::Machine(cmd) => commands::machine::run(&ctx, cmd).await,
+        } => commands::item::exec(ctx, &vault, clean, &command).await,
+        Command::Machine(cmd) => commands::machine::run(ctx, cmd).await,
     };
     match result {
-        Ok(code) => std::process::exit(code),
+        Ok(code) => u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from),
         Err(e) => {
-            eprintln!("error: {e:#}");
-            std::process::exit(1);
+            eprintln!("error: {}", context::sanitize_terminal(&format!("{e:#}")));
+            ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::{Cli, Command, disable_core_dumps};
+    use crate::commands::machine::MachineCommand;
+
+    #[cfg(unix)]
+    #[test]
+    fn core_dumps_are_disabled() {
+        disable_core_dumps();
+        let limit = rustix::process::getrlimit(rustix::process::Resource::Core);
+        assert_eq!(limit.current, Some(0));
+        assert_eq!(limit.maximum, Some(0));
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert_eq!(
+            rustix::process::dumpable_behavior().unwrap(),
+            rustix::process::DumpableBehavior::NotDumpable
+        );
+    }
+
+    #[test]
+    fn cli_flags_match_security_hardening() {
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "passwd"]).unwrap().command,
+            Command::Passwd
+        ));
+        assert!(
+            Cli::try_parse_from(["dern", "device", "add", "--yes"]).is_err(),
+            "--yes auto-approval must not exist on device add"
+        );
+        let parsed = Cli::try_parse_from([
+            "dern",
+            "machine",
+            "run",
+            "--key",
+            "machine.key",
+            "--bundle",
+            "bundle.json",
+            "--trust",
+            "did:plc:alice#0000",
+            "--vault",
+            "at:space/did:plc:alice/academy.rawkode.dern.vault/prod",
+            "--",
+            "true",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Machine(MachineCommand::Run { vault: Some(_), .. })
+        ));
     }
 }

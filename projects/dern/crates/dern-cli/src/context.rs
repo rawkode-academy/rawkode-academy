@@ -7,10 +7,12 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use dern_atproto::oauth::{self, GrantSink, Loopback, OAuthGrant};
 use dern_atproto::{
-    AtprotoNetwork, DidResolver as _, PlcResolver, Session, Xrpc, resolve_identity,
+    AtprotoNetwork, DidResolver as _, PlcResolver, Session, Xrpc, is_loopback_http,
+    resolve_identity,
 };
 use dern_core::bundle::TrustAnchor;
 use dern_core::engine::Engine;
+use dern_core::env_policy::is_dern_var;
 use dern_core::keys::AccountKeys;
 use dern_core::ports::SystemClock;
 use dern_core::recovery::RecoveryKit;
@@ -18,7 +20,9 @@ use dern_core::vault::VaultRef;
 use dern_cue::{CueEvaluator, Workspace};
 use dern_store::{
     Keyring, KeyringContents, OAuthSession, PassphraseProtector, SessionConfig, TursoTrustStore,
+    sealed_scheme,
 };
+use zeroize::Zeroizing;
 
 use crate::LoginArgs;
 
@@ -28,7 +32,7 @@ pub type DernEngine = Engine<AtprotoNetwork, TursoTrustStore, SystemClock>;
 /// Process-wide CLI context.
 pub struct Ctx {
     home: PathBuf,
-    passphrase: OnceLock<String>,
+    passphrase: OnceLock<Zeroizing<String>>,
 }
 
 impl Ctx {
@@ -46,28 +50,80 @@ impl Ctx {
         }
     }
 
-    fn passphrase(&self) -> Result<String> {
+    /// Path to the keyring file in this home directory.
+    #[must_use]
+    pub fn keyring_path(&self) -> PathBuf {
+        self.home.join("keyring.json")
+    }
+
+    /// Reads the existing passphrase from `DERN_PASSPHRASE` or prompts once.
+    pub fn passphrase(&self) -> Result<Zeroizing<String>> {
         if let Some(p) = self.passphrase.get() {
             return Ok(p.clone());
         }
-        let p = match std::env::var("DERN_PASSPHRASE") {
+        let p = Zeroizing::new(match std::env::var("DERN_PASSPHRASE") {
             Ok(p) => p,
             Err(_) => {
                 rpassword::prompt_password("Dern passphrase: ").context("reading passphrase")?
             }
-        };
+        });
         if p.is_empty() {
             bail!("an empty passphrase is not allowed");
         }
         Ok(self.passphrase.get_or_init(|| p).clone())
     }
 
-    /// The keyring file.
+    /// Reads a passphrase for setup (`init`, `recover`, `device join`). When
+    /// creating a new keyring interactively, prompts twice to confirm it.
+    fn setup_passphrase(&self) -> Result<Zeroizing<String>> {
+        if let Some(p) = self.passphrase.get() {
+            return Ok(p.clone());
+        }
+        if let Ok(p) = std::env::var("DERN_PASSPHRASE") {
+            let p = Zeroizing::new(p);
+            if p.is_empty() {
+                bail!("an empty passphrase is not allowed");
+            }
+            return Ok(self.passphrase.get_or_init(|| p).clone());
+        }
+        if sealed_scheme(&self.keyring_path())?.is_some() {
+            return self.passphrase();
+        }
+        let p = Zeroizing::new(
+            rpassword::prompt_password("New Dern passphrase: ").context("reading passphrase")?,
+        );
+        if p.is_empty() {
+            bail!("an empty passphrase is not allowed");
+        }
+        let confirm = Zeroizing::new(
+            rpassword::prompt_password("Confirm passphrase: ")
+                .context("reading passphrase confirmation")?,
+        );
+        if *p != *confirm {
+            bail!("passphrases do not match");
+        }
+        drop(confirm);
+        Ok(self.passphrase.get_or_init(|| p).clone())
+    }
+
+    /// The keyring file, protected by the cached/prompted passphrase.
     pub fn keyring(&self) -> Result<Keyring<PassphraseProtector>> {
-        Ok(Keyring::new(
-            self.home.join("keyring.json"),
-            PassphraseProtector::new(self.passphrase()?),
-        ))
+        self.keyring_with_passphrase(self.passphrase()?)
+    }
+
+    /// The keyring file for setup (`init`, `recover`, `device join`),
+    /// confirming a newly chosen passphrase when creating the keyring.
+    pub fn setup_keyring(&self) -> Result<Keyring<PassphraseProtector>> {
+        self.keyring_with_passphrase(self.setup_passphrase()?)
+    }
+
+    /// Opens the keyring under an explicit passphrase.
+    pub fn keyring_with_passphrase(
+        &self,
+        mut passphrase: Zeroizing<String>,
+    ) -> Result<Keyring<PassphraseProtector>> {
+        let protector = PassphraseProtector::new(std::mem::take(&mut *passphrase))?;
+        Ok(Keyring::new(self.keyring_path(), protector))
     }
 
     /// Deletes the trust store before this device is set up: one left by an
@@ -83,54 +139,75 @@ impl Ctx {
     }
 
     /// Resumes the stored session and builds the network adapter. A rotated
-    /// OAuth refresh token is written back to the keyring at once.
+    /// OAuth refresh token is written back to the keyring atomically when used.
     pub async fn network(&self, session: &SessionConfig) -> Result<AtprotoNetwork> {
-        let xrpc = Xrpc::new();
+        let insecure_local = allow_insecure_local(Some(&session.pds), &session.plc);
+        let xrpc = Xrpc::new().with_insecure_local(insecure_local);
+        let resolver = Arc::new(PlcResolver::new(&session.plc).with_insecure_local(insecure_local));
         let s = if let Some(o) = &session.oauth {
-            Session::oauth(xrpc, to_grant(o), None, Some(self.grant_sink()?))
-                .await
+            Session::oauth(xrpc, to_grant(o), Some(self.grant_sink()?))
                 .context("resuming the OAuth session; run `dern login` to sign in again")?
         } else {
             Session::login(xrpc, &session.pds, &session.identifier, &session.password)
                 .await
-                .with_context(|| format!("signing in to {}", session.pds))?
+                .with_context(|| format!("signing in to {}", sanitize_terminal(&session.pds)))?
         };
-        Ok(AtprotoNetwork::new(
-            s,
-            Arc::new(PlcResolver::new(&session.plc)),
-        ))
+        Ok(AtprotoNetwork::new(s, resolver))
     }
 
-    /// Saves rotated refresh tokens into the keyring's stored session.
+    /// Saves rotated refresh tokens into the keyring's stored session
+    /// atomically under an exclusive advisory lock, offloaded from Tokio workers.
     fn grant_sink(&self) -> Result<GrantSink> {
-        let path = self.home.join("keyring.json");
+        let path = self.keyring_path();
         let passphrase = self.passphrase()?;
-        Ok(Arc::new(move |grant: &OAuthGrant| {
-            let ring = Keyring::new(&path, PassphraseProtector::new(passphrase.clone()));
-            let Ok(mut contents) = ring.load() else {
-                return;
-            };
-            let Some(stored) = contents.session.as_mut().and_then(|s| s.oauth.as_mut()) else {
-                // Not saved yet (first sign-in): the caller saves the session.
-                return;
-            };
-            if stored.did == grant.did {
-                *stored = from_grant(grant);
-                if let Err(e) = ring.save(&contents) {
-                    eprintln!("warning: could not save the refreshed OAuth session: {e}");
+        Ok(Arc::new(move |grant: OAuthGrant| {
+            let path = path.clone();
+            let mut passphrase = passphrase.clone();
+            Box::pin(async move {
+                let join = tokio::task::spawn_blocking(move || -> dern_core::Result<()> {
+                    let protector = PassphraseProtector::new(std::mem::take(&mut *passphrase))?;
+                    let ring = Keyring::new(&path, protector);
+                    ring.try_update(|contents| {
+                        let Some(stored) = contents.session.as_mut().and_then(|s| s.oauth.as_mut())
+                        else {
+                            // Not saved yet (first sign-in): the caller saves the session.
+                            return Ok(None);
+                        };
+                        if stored.did == grant.did {
+                            *stored = from_grant(&grant);
+                            Ok(Some(()))
+                        } else {
+                            Ok(None)
+                        }
+                    })?;
+                    Ok(())
+                })
+                .await;
+                match join {
+                    Ok(res) => res,
+                    Err(e) => Err(dern_core::Error::port(
+                        "keyring",
+                        format!("persisting rotated OAuth session failed: {e}"),
+                    )),
                 }
-            }
+            })
         }))
     }
 
     /// Signs in afresh: with OAuth in a browser, or with a password on a
     /// test network.
     pub async fn sign_in(&self, login: &LoginArgs) -> Result<AtprotoNetwork> {
-        let xrpc = Xrpc::new();
-        let resolver = Arc::new(PlcResolver::new(&login.plc));
-        let did = resolve_identity(&xrpc, login.pds.as_deref(), &login.handle)
-            .await
-            .with_context(|| format!("resolving {}", login.handle))?;
+        let insecure_local = allow_insecure_local(login.pds.as_deref(), &login.plc);
+        let xrpc = Xrpc::new().with_insecure_local(insecure_local);
+        let resolver = Arc::new(PlcResolver::new(&login.plc).with_insecure_local(insecure_local));
+        let did = resolve_identity(
+            &xrpc,
+            resolver.as_ref(),
+            login.pds.as_deref(),
+            &login.handle,
+        )
+        .await
+        .with_context(|| format!("resolving {}", sanitize_terminal(&login.handle)))?;
         let session = if let Some(password) = &login.password {
             let pds = match &login.pds {
                 Some(p) => p.clone(),
@@ -138,7 +215,7 @@ impl Ctx {
             };
             Session::login(xrpc, &pds, &login.handle, password)
                 .await
-                .with_context(|| format!("signing in to {pds}"))?
+                .with_context(|| format!("signing in to {}", sanitize_terminal(&pds)))?
         } else {
             let loopback = Loopback::bind()?;
             let hint = (!login.handle.starts_with("did:")).then_some(login.handle.as_str());
@@ -152,17 +229,22 @@ impl Ctx {
             .await
             .context("starting OAuth sign-in")?;
             eprintln!(
-                "To let Dern use {did}, open this link and approve:\n\n  {}\n",
+                "To let Dern use {}, open this link and approve:\n\n  {}\n",
+                sanitize_terminal(&did),
                 auth.url()
             );
             open_browser(auth.url());
             eprintln!("Waiting for approval...");
-            let query = loopback.wait(Duration::from_mins(10)).await?;
-            let (grant, access) = auth.complete(&xrpc, &query).await?;
-            Session::oauth(xrpc, grant, Some(access), None).await?
+            let query = Zeroizing::new(loopback.wait(auth.state(), Duration::from_mins(10)).await?);
+            let grant = auth.complete(&xrpc, &query).await?;
+            Session::oauth(xrpc, grant, None)?
         };
         if session.did() != did {
-            bail!("signed in as {}, not {did}", session.did());
+            bail!(
+                "signed in as {}, not {}",
+                sanitize_terminal(session.did()),
+                sanitize_terminal(&did)
+            );
         }
         Ok(AtprotoNetwork::new(session, resolver))
     }
@@ -186,6 +268,11 @@ impl Ctx {
 
     /// Loads an enrolled device's engine.
     pub async fn engine(&self) -> Result<(DernEngine, KeyringContents)> {
+        if sealed_scheme(&self.keyring_path())?.is_none() {
+            bail!(
+                "this device is not set up; run `dern init`, `dern recover` or `dern device join`"
+            );
+        }
         let contents = self.keyring()?.load()?;
         contents.state.require_active()?;
         let identity = contents
@@ -234,6 +321,12 @@ impl Ctx {
     }
 }
 
+/// Whether explicit local loopback `http://` endpoints may be used (devnet mode).
+pub fn allow_insecure_local(pds: Option<&str>, plc: &str) -> bool {
+    let devnet_env = std::env::var_os("DERN_DEVNET").is_some_and(|v| !v.is_empty());
+    devnet_env || pds.is_some_and(is_loopback_http) || is_loopback_http(plc)
+}
+
 /// Attaches the CUE evaluator to an engine.
 pub fn wire(engine: DernEngine) -> DernEngine {
     engine.with_evaluator(Arc::new(CueEvaluator))
@@ -241,10 +334,10 @@ pub fn wire(engine: DernEngine) -> DernEngine {
 
 /// Reads the recovery kit from `DERN_RECOVERY_KIT`, or asks for it.
 pub fn recovery_kit() -> Result<RecoveryKit> {
-    let raw = match std::env::var("DERN_RECOVERY_KIT") {
+    let raw = Zeroizing::new(match std::env::var("DERN_RECOVERY_KIT") {
         Ok(k) => k,
         Err(_) => rpassword::prompt_password("Recovery kit: ").context("reading recovery kit")?,
-    };
+    });
     Ok(RecoveryKit::parse(&raw)?)
 }
 
@@ -259,9 +352,12 @@ fn to_grant(o: &OAuthSession) -> OAuthGrant {
         pds: o.pds.clone(),
         issuer: o.issuer.clone(),
         token_endpoint: o.token_endpoint.clone(),
+        revocation_endpoint: o.revocation_endpoint.clone(),
         client_id: o.client_id.clone(),
         dpop_key: o.dpop_key.clone(),
         refresh_token: o.refresh_token.clone(),
+        access_token: o.access_token.clone(),
+        expires_at: o.expires_at,
     }
 }
 
@@ -271,13 +367,16 @@ fn from_grant(g: &OAuthGrant) -> OAuthSession {
         pds: g.pds.clone(),
         issuer: g.issuer.clone(),
         token_endpoint: g.token_endpoint.clone(),
+        revocation_endpoint: g.revocation_endpoint.clone(),
         client_id: g.client_id.clone(),
         dpop_key: g.dpop_key.clone(),
         refresh_token: g.refresh_token.clone(),
+        access_token: g.access_token.clone(),
+        expires_at: g.expires_at,
     }
 }
 
-/// Tries to open `url` in a browser; the link is printed either way.
+/// Tries to open `url` in a browser, scrubbing `DERN_*` secrets from the child.
 fn open_browser(url: &str) {
     if std::env::var_os("DERN_NO_BROWSER").is_some() {
         return;
@@ -289,11 +388,69 @@ fn open_browser(url: &str) {
     } else {
         "xdg-open"
     };
-    let _ = std::process::Command::new(opener)
-        .arg(url)
+    let mut cmd = std::process::Command::new(opener);
+    cmd.arg(url)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+        .stderr(std::process::Stdio::null());
+    for (k, _) in std::env::vars_os() {
+        if is_dern_var(&k.to_string_lossy()) {
+            cmd.env_remove(&k);
+        }
+    }
+    let _ = cmd.spawn();
+}
+
+/// Escapes all ASCII and Unicode control characters (including ANSI ESC and C1
+/// controls) in untrusted text printed to a terminal.
+#[must_use]
+pub fn sanitize_terminal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() {
+            for ec in c.escape_default() {
+                out.push(ec);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Escapes control characters except `\n` and `\t` for multiline terminal text.
+#[must_use]
+pub fn sanitize_terminal_keep_newlines(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() && c != '\n' && c != '\t' {
+            for ec in c.escape_default() {
+                out.push(ec);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Formats a hex fingerprint into space-separated 4-character blocks.
+#[must_use]
+pub fn format_fingerprint(fp: &str) -> String {
+    let mut out = String::with_capacity(fp.len() + fp.len() / 4);
+    for (i, c) in fp.chars().enumerate() {
+        if i > 0 && i % 4 == 0 {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Prints vault warnings to stderr with terminal escape sanitization.
+pub fn print_warnings(warnings: &[String]) {
+    for w in warnings {
+        eprintln!("warning: {}", sanitize_terminal(w));
+    }
 }
 
 /// Resolves a vault argument: a full `at:space/...` reference, or the name of
@@ -304,17 +461,26 @@ pub async fn resolve_vault(engine: &DernEngine, arg: &str) -> Result<VaultRef> {
     }
     let mut found = Vec::new();
     for vault in engine.list_vaults().await? {
-        if let Ok(view) = engine.open_vault(&vault).await
-            && view.name.eq_ignore_ascii_case(arg)
-        {
-            found.push(vault);
+        match engine.open_vault(&vault).await {
+            Ok(view) => {
+                if view.name.eq_ignore_ascii_case(arg) {
+                    found.push(vault);
+                }
+            }
+            Err(e @ (dern_core::Error::Rollback(_) | dern_core::Error::RootKeyChanged { .. })) => {
+                return Err(e.into());
+            }
+            Err(_) => {}
         }
     }
     match found.len() {
         0 => bail!("no vault named {arg:?}; use `dern vault list`"),
         1 => Ok(found.remove(0)),
         _ => {
-            let refs: Vec<String> = found.iter().map(ToString::to_string).collect();
+            let refs: Vec<String> = found
+                .iter()
+                .map(|v| sanitize_terminal(v.as_str()))
+                .collect();
             bail!(
                 "several vaults are named {arg:?}; pass one of:\n  {}",
                 refs.join("\n  ")
@@ -340,8 +506,8 @@ pub async fn confirm_account(engine: &DernEngine, did: &str, yes: bool) -> Resul
         return Ok(());
     }
     let anchor = engine.published_anchor(did).await?;
-    eprintln!("First time sharing with {did}.");
-    eprintln!("Fingerprint: {}", anchor.fingerprint);
+    eprintln!("First time sharing with {}.", sanitize_terminal(did));
+    eprintln!("Fingerprint: {}", format_fingerprint(&anchor.fingerprint));
     eprintln!("Ask them to run `dern anchor` and check it matches.");
     if !(yes || confirm("Does it match?")?) {
         bail!("not confirmed; nothing was pinned");
@@ -351,8 +517,8 @@ pub async fn confirm_account(engine: &DernEngine, did: &str, yes: bool) -> Resul
 }
 
 /// Confirms a vault's authority before joining: by the `--trust` anchor if
-/// given, or else by showing its fingerprint and asking. Returns the anchor
-/// to join with, or `None` if the authority is already confirmed.
+/// given (always validated against pinned roots even if already confirmed),
+/// or else by showing its fingerprint and asking.
 pub async fn authority_anchor(
     engine: &DernEngine,
     vault: &VaultRef,
@@ -360,14 +526,22 @@ pub async fn authority_anchor(
 ) -> Result<Option<TrustAnchor>> {
     let authority = vault.authority();
     if let Some(trust) = trust {
-        return Ok(Some(TrustAnchor::parse(trust)?));
+        let anchor = TrustAnchor::parse(trust)?;
+        if anchor.did != authority {
+            bail!(
+                "the fingerprint is for {}, but {vault} belongs to {}",
+                sanitize_terminal(&anchor.did),
+                sanitize_terminal(authority)
+            );
+        }
+        return Ok(Some(anchor));
     }
     if authority == engine.identity().did || engine.is_confirmed(authority).await? {
         return Ok(None);
     }
     let anchor = engine.published_anchor(authority).await?;
-    eprintln!("This vault belongs to {authority}.");
-    eprintln!("Fingerprint: {}", anchor.fingerprint);
+    eprintln!("This vault belongs to {}.", sanitize_terminal(authority));
+    eprintln!("Fingerprint: {}", format_fingerprint(&anchor.fingerprint));
     eprintln!("Ask them to run `dern anchor` and check it matches.");
     if !confirm("Does it match?")? {
         bail!("not confirmed; nothing was pinned");
@@ -419,7 +593,10 @@ pub fn parse_duration(s: &str) -> Result<u64> {
 mod tests {
     use proptest::prelude::*;
 
-    use super::parse_duration;
+    use super::{
+        allow_insecure_local, format_fingerprint, parse_duration, sanitize_terminal,
+        sanitize_terminal_keep_newlines,
+    };
 
     proptest! {
         #[test]
@@ -434,6 +611,12 @@ mod tests {
             prop_assert_eq!(parse_duration(&format!("{n}m")).unwrap(), n * 60);
             prop_assert_eq!(parse_duration(&format!("{n}d")).unwrap(), n * 86_400);
         }
+
+        #[test]
+        fn terminal_sanitization_leaves_no_control_chars(s in ".*") {
+            let clean = sanitize_terminal(&s);
+            prop_assert!(!clean.chars().any(char::is_control));
+        }
     }
 
     #[test]
@@ -445,5 +628,55 @@ mod tests {
         assert!(parse_duration("1y").is_err());
         assert!(parse_duration("h").is_err());
         assert!(parse_duration("99999999999999999999w").is_err());
+    }
+
+    #[test]
+    fn formats_fingerprints_into_four_char_blocks() {
+        let fp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let grouped = format_fingerprint(fp);
+        assert_eq!(grouped.split(' ').count(), 16);
+        assert!(grouped.starts_with("0123 4567 89ab cdef "));
+        assert_eq!(grouped.replace(' ', ""), fp);
+    }
+
+    #[test]
+    fn escapes_ansi_and_c1_control_sequences() {
+        let evil = "vault\x1b[2J\x1b]0;pwn\x07\r\n\u{9b}31m";
+        let sanitized = sanitize_terminal(evil);
+        assert!(!sanitized.chars().any(char::is_control));
+        assert!(sanitized.contains("\\u{1b}"));
+        assert!(sanitized.contains("\\u{9b}"));
+
+        let multiline = "line1\x1b[31m\nline2\tcol\r\u{9b}0m";
+        let kept = sanitize_terminal_keep_newlines(multiline);
+        assert!(kept.contains('\n'));
+        assert!(kept.contains('\t'));
+        assert!(!kept.contains('\x1b'));
+        assert!(!kept.contains('\r'));
+        assert!(!kept.contains('\u{9b}'));
+    }
+
+    #[test]
+    fn insecure_local_requires_loopback_or_devnet() {
+        if std::env::var_os("DERN_DEVNET").is_none() {
+            assert!(!allow_insecure_local(None, "https://plc.directory"));
+            assert!(!allow_insecure_local(
+                Some("http://example.com"),
+                "https://plc.directory"
+            ));
+            assert!(!allow_insecure_local(
+                Some("https://pds.example"),
+                "https://plc.directory"
+            ));
+        }
+        assert!(allow_insecure_local(
+            Some("http://localhost:2583"),
+            "https://plc.directory"
+        ));
+        assert!(allow_insecure_local(
+            Some("http://127.0.0.1:2583"),
+            "https://plc.directory"
+        ));
+        assert!(allow_insecure_local(None, "http://127.0.0.1:2582"));
     }
 }

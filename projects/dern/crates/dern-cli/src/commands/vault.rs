@@ -8,8 +8,8 @@ use dern_core::ports::{Clock as _, SpacePolicy, SystemClock};
 use dern_core::vault::VaultRef;
 
 use crate::context::{
-    Ctx, DernEngine, authority_anchor, confirm_account, parse_duration, print_join,
-    resolve_account, resolve_vault,
+    Ctx, DernEngine, authority_anchor, confirm_account, parse_duration, print_join, print_warnings,
+    resolve_account, resolve_vault, sanitize_terminal,
 };
 
 /// Vault subcommands.
@@ -90,76 +90,35 @@ pub async fn run(ctx: &Ctx, cmd: VaultCommand) -> Result<i32> {
             println!("{vault}");
             println!("Run `dern pull` to edit its config.");
         }
-        VaultCommand::List => {
-            for vault in engine.list_vaults().await? {
-                match engine.open_vault(&vault).await {
-                    Ok(view) => println!(
-                        "{:<20} epoch {:<3} {} item(s)  {vault}",
-                        view.name,
-                        view.epoch(),
-                        view.items().len()
-                    ),
-                    Err(e) => println!("{:<20} {e}  {vault}", "(unreadable)"),
-                }
-            }
-        }
+        VaultCommand::List => list_vaults(&engine).await?,
         VaultCommand::Join { vault, trust } => {
             let vault = VaultRef::parse(&vault)?;
             let anchor = authority_anchor(&engine, &vault, trust.as_deref()).await?;
             let view = engine.join_vault(&vault, anchor.as_ref()).await?;
-            println!("Joined {:?} ({} item(s)).", view.name, view.items().len());
+            println!(
+                "Joined \"{}\" ({} item(s)).",
+                sanitize_terminal(&view.name),
+                view.items().len()
+            );
+            print_warnings(&view.warnings);
         }
-        VaultCommand::Members { vault } => {
-            let view = engine
-                .open_vault(&resolve_vault(&engine, &vault).await?)
-                .await?;
-            let expiries = view.log.expiries();
-            let now = SystemClock.now();
-            for (did, role) in view.log.members() {
-                let until = expiries.get(&did).map_or_else(String::new, |at| {
-                    if *at <= now {
-                        "  (expired; `dern vault sweep`)".to_owned()
-                    } else {
-                        format!("  (for {}s more)", at - now)
-                    }
-                });
-                let unconfirmed =
-                    if engine.is_confirmed(&did).await? || did == engine.identity().did {
-                        ""
-                    } else {
-                        "  (fingerprint not confirmed)"
-                    };
-                println!("{did}  {}{until}{unconfirmed}", role.as_str());
-            }
-        }
+        VaultCommand::Members { vault } => members(&engine, &vault).await?,
         VaultCommand::Share {
             vault,
             account,
             role,
             ttl,
             yes,
-        } => {
-            let vault = resolve_vault(&engine, &vault).await?;
-            let did = resolve_account(&engine, &account).await?;
-            confirm_account(&engine, &did, yes).await?;
-            let expires = ttl
-                .map(|t| parse_duration(&t))
-                .transpose()?
-                .map(|secs| SystemClock.now().saturating_add(secs));
-            engine
-                .share(&vault, &did, Role::parse(&role)?, expires)
-                .await?;
-            print_join(&engine, &format!("Shared with {did}."), &vault).await?;
-            if expires.is_some() {
-                println!("Access ends at the first `dern vault sweep` after it expires.");
-            }
-        }
+        } => share(&engine, &vault, &account, &role, ttl.as_deref(), yes).await?,
         VaultCommand::Sweep { vault } => return sweep(&engine, vault).await,
         VaultCommand::Unshare { vault, account } => {
             let vault = resolve_vault(&engine, &vault).await?;
             let did = resolve_account(&engine, &account).await?;
             let epoch = engine.unshare(&vault, &did).await?;
-            println!("Removed {did}; key rotated to epoch {epoch}.");
+            println!(
+                "Removed {}; key rotated to epoch {epoch}.",
+                sanitize_terminal(&did)
+            );
             println!("Items they could read are flagged: rotate those secrets at their source.");
         }
         VaultCommand::Rotate { vault } => {
@@ -168,6 +127,104 @@ pub async fn run(ctx: &Ctx, cmd: VaultCommand) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+async fn list_vaults(engine: &DernEngine) -> Result<()> {
+    let mut fatal = None;
+    for vault in engine.list_vaults().await? {
+        match engine.open_vault(&vault).await {
+            Ok(view) => {
+                println!(
+                    "{:<20} epoch {:<3} {} item(s)  {}",
+                    sanitize_terminal(&view.name),
+                    view.epoch(),
+                    view.items().len(),
+                    sanitize_terminal(vault.as_str())
+                );
+                print_warnings(&view.warnings);
+            }
+            Err(e @ (dern_core::Error::Rollback(_) | dern_core::Error::RootKeyChanged { .. })) => {
+                eprintln!(
+                    "{:<20} {}  {}",
+                    "(unreadable)",
+                    sanitize_terminal(&e.to_string()),
+                    sanitize_terminal(vault.as_str())
+                );
+                if fatal.is_none() {
+                    fatal = Some(e);
+                }
+            }
+            Err(e) => println!(
+                "{:<20} {}  {}",
+                "(unreadable)",
+                sanitize_terminal(&e.to_string()),
+                sanitize_terminal(vault.as_str())
+            ),
+        }
+    }
+    if let Some(e) = fatal {
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+async fn members(engine: &DernEngine, vault: &str) -> Result<()> {
+    let view = engine
+        .open_vault(&resolve_vault(engine, vault).await?)
+        .await?;
+    let expiries = view.log.expiries();
+    let now = SystemClock.now();
+    for (did, role) in view.log.members() {
+        let until = expiries.get(&did).map_or_else(String::new, |at| {
+            if *at <= now {
+                "  (expired; `dern vault sweep`)".to_owned()
+            } else {
+                format!("  (for {}s more)", at - now)
+            }
+        });
+        let unconfirmed = if engine.is_confirmed(&did).await? || did == engine.identity().did {
+            ""
+        } else {
+            "  (fingerprint not confirmed)"
+        };
+        println!(
+            "{}  {}{until}{unconfirmed}",
+            sanitize_terminal(&did),
+            role.as_str()
+        );
+    }
+    print_warnings(&view.warnings);
+    Ok(())
+}
+
+async fn share(
+    engine: &DernEngine,
+    vault: &str,
+    account: &str,
+    role: &str,
+    ttl: Option<&str>,
+    yes: bool,
+) -> Result<()> {
+    let vault = resolve_vault(engine, vault).await?;
+    let did = resolve_account(engine, account).await?;
+    confirm_account(engine, &did, yes).await?;
+    let expires = ttl
+        .map(parse_duration)
+        .transpose()?
+        .map(|secs| SystemClock.now().saturating_add(secs));
+    engine
+        .share(&vault, &did, Role::parse(role)?, expires)
+        .await?;
+    print_join(
+        engine,
+        &format!("Shared with {}.", sanitize_terminal(&did)),
+        &vault,
+    )
+    .await?;
+    if expires.is_some() {
+        println!("Access ends at the first `dern vault sweep` after it expires.");
+    }
+    Ok(())
 }
 
 /// New vaults start with the personal vault's types, so items can move
@@ -198,10 +255,21 @@ async fn sweep(engine: &DernEngine, vault: Option<String>) -> Result<i32> {
     for v in vaults {
         match engine.sweep(&v).await {
             Ok(removed) if removed.is_empty() => {}
-            Ok(removed) => println!("{v}: removed {}", removed.join(", ")),
+            Ok(removed) => {
+                let clean: Vec<String> = removed.iter().map(|s| sanitize_terminal(s)).collect();
+                println!(
+                    "{}: removed {}",
+                    sanitize_terminal(v.as_str()),
+                    clean.join(", ")
+                );
+            }
             Err(e) => {
                 failed = true;
-                eprintln!("{v}: {e}");
+                eprintln!(
+                    "{}: {}",
+                    sanitize_terminal(v.as_str()),
+                    sanitize_terminal(&e.to_string())
+                );
             }
         }
     }

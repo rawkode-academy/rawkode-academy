@@ -17,6 +17,59 @@ as() { # as <home> <account> dern args...
   DERN_HOME="$WORK/$home" DERN_PDS=$(acct "$who" pds) DERN_HANDLE=$(acct "$who" handle) \
     DERN_PASSWORD=$(acct "$who" password) "$DERN" "$@"
 }
+with_tty_approve() { # runs a command with a /dev/tty PTY that approves SAS prompts
+  python3 -c '
+import fcntl, os, pty, select, sys, termios
+
+master, slave = pty.openpty()
+pid = os.fork()
+if pid == 0:
+    os.close(master)
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    os.close(slave)
+    os.execvp(sys.argv[1], sys.argv[1:])
+
+os.close(slave)
+buf = b""
+approved = False
+while True:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if master in r:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            chunk = b""
+        if chunk:
+            os.write(2, chunk)
+            buf += chunk
+            if not approved and b"Approve? [y/N]" in buf:
+                os.write(master, b"y\n")
+                approved = True
+    wpid, status = os.waitpid(pid, os.WNOHANG)
+    if wpid == pid:
+        while True:
+            r2, _, _ = select.select([master], [], [], 0)
+            if not r2:
+                break
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            os.write(2, chunk)
+        os.close(master)
+        code = os.waitstatus_to_exitcode(status)
+        sys.exit(code if code >= 0 else 128 - code)
+' "$@"
+}
+as_tty() { # as_tty <home> <account> dern args...
+  local home=$1 who=$2
+  shift 2
+  DERN_HOME="$WORK/$home" DERN_PDS=$(acct "$who" pds) DERN_HANDLE=$(acct "$who" handle) \
+    DERN_PASSWORD=$(acct "$who" password) with_tty_approve "$DERN" "$@"
+}
 init_as() { # init_as <home> <account> <transcript> init-args...: types the kit's last group back
   local home=$1 who=$2 out=$3 fifo line kit="" wr status
   shift 3
@@ -153,7 +206,7 @@ if as carol-laptop carol item get "$SHARED" github 2>/dev/null; then fail "carol
 echo "carol's grant expired and was swept"
 
 step "alice: pair a phone through the PDS (the phone shows the code; the laptop vouches, no kit)"
-as alice-phone alice device join --name phone > "$WORK/join.txt" 2>&1 &
+as_tty alice-phone alice device join --name phone > "$WORK/join.txt" 2>&1 &
 JOIN_PID=$!
 for _ in $(seq 1 50); do
   grep -q dernpair: "$WORK/join.txt" && break
@@ -164,10 +217,7 @@ if DERN_RECOVERY_KIT="DERN-$(printf '0%.0s' $(seq 1 64))" \
   as alice-laptop alice device add - --kit <<<"$TICKET" 2>/dev/null; then
   fail "a wrong kit was accepted"
 fi
-{
-  echo "$TICKET"
-  echo y
-} | as alice-laptop alice device add -
+as_tty alice-laptop alice device add - <<<"$TICKET"
 wait $JOIN_PID
 grep -v dernpair "$WORK/join.txt" | grep -v '[▀▄█]' || true
 as alice-phone alice item get Personal db --field url
@@ -175,14 +225,14 @@ as alice-laptop alice device list
 as alice-laptop alice device list | grep phone | grep -q 'added by' || fail "the phone was not vouched for"
 
 step "alice: pair a tablet the other way round (the phone shows the code)"
-echo y | as alice-phone alice device add > "$WORK/add.txt" 2>&1 &
+as_tty alice-phone alice device add > "$WORK/add.txt" 2>&1 &
 ADD_PID=$!
 for _ in $(seq 1 50); do
   grep -q dernpair: "$WORK/add.txt" && break
   sleep 0.2
 done
 TICKET=$(grep -o 'dernpair:[A-Za-z0-9_-]*' "$WORK/add.txt" | head -1)
-as alice-tablet alice device join --name tablet --ticket - <<<"$TICKET"
+as_tty alice-tablet alice device join --name tablet --ticket - <<<"$TICKET"
 wait $ADD_PID
 as alice-tablet alice item get Personal db --field url
 as alice-laptop alice device list | grep tablet | grep -q 'added by' || fail "the tablet was not vouched for"

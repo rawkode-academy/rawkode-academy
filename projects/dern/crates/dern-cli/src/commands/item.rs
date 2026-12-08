@@ -1,17 +1,25 @@
 //! `dern item ...` and `dern run`.
 
 use std::collections::BTreeMap;
+use std::io::{IsTerminal as _, Read};
+use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
 use clap::Subcommand;
 use dern_core::engine::ItemInput;
+use dern_core::env_policy::{is_dern_var, validate_env};
 use dern_core::item::ItemType;
 use dern_core::membership::Role;
 use dern_core::ports::{Clock as _, SystemClock};
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::context::{
-    Ctx, confirm_account, parse_duration, print_join, resolve_account, resolve_vault,
+    Ctx, confirm_account, parse_duration, print_join, print_warnings, resolve_account,
+    resolve_vault, sanitize_terminal, sanitize_terminal_keep_newlines,
 };
+
+/// Maximum bytes accepted for a single field read from stdin or `@file`.
+const MAX_FIELD_BYTES: usize = 1024 * 1024;
 
 /// Item subcommands.
 #[derive(Subcommand)]
@@ -25,7 +33,9 @@ pub enum ItemCommand {
         /// Item type, a CUE definition such as `#Login` or `#Passport`.
         #[arg(long = "type", short = 't', default_value = "#Secret")]
         kind: String,
-        /// Field as `key=value`; repeatable. `key=-` reads the value from stdin.
+        /// Field as `key=value`; repeatable. `key=-` reads from stdin (hidden
+        /// on a TTY, multiline when piped); `key=@path` reads from a file
+        /// (`key=@@...` for a literal `@`).
         #[arg(long = "field", short = 'f')]
         fields: Vec<String>,
         /// Notes.
@@ -75,22 +85,106 @@ pub enum ItemCommand {
     },
 }
 
-fn parse_fields(raw: &[String]) -> Result<BTreeMap<String, String>> {
+fn read_bounded_string(what: &str, mut reader: impl Read) -> Result<Zeroizing<String>> {
+    let mut buf = Zeroizing::new(Vec::new());
+    reader
+        .by_ref()
+        .take((MAX_FIELD_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("reading {what}"))?;
+    if buf.len() > MAX_FIELD_BYTES {
+        bail!("{what} exceeds maximum size of {MAX_FIELD_BYTES} bytes");
+    }
+    let raw = std::mem::take(&mut *buf);
+    let mut text = Zeroizing::new(
+        String::from_utf8(raw).map_err(|_| anyhow::anyhow!("{what} is not valid UTF-8"))?,
+    );
+    if text.ends_with('\n') {
+        text.pop();
+        if text.ends_with('\r') {
+            text.pop();
+        }
+    }
+    Ok(text)
+}
+
+fn read_field_file(key: &str, path_str: &str) -> Result<Zeroizing<String>> {
+    if path_str.is_empty() {
+        bail!(
+            "empty file path for field {:?} (use @@ for a literal '@')",
+            sanitize_terminal(key)
+        );
+    }
+    let path = Path::new(path_str);
+    let file = std::fs::File::open(path).with_context(|| {
+        format!(
+            "opening {} for field {:?} (prefix with @@ for a literal '@')",
+            path.display(),
+            sanitize_terminal(key)
+        )
+    })?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("checking {}", path.display()))?;
+    if !meta.is_file() {
+        bail!(
+            "field {:?} path {} is not a regular file",
+            sanitize_terminal(key),
+            path.display()
+        );
+    }
+    read_bounded_string(&format!("field {key:?} from {}", path.display()), file)
+}
+
+fn parse_fields_with<F>(
+    raw: &[String],
+    is_tty: bool,
+    mut read_stdin: F,
+) -> Result<BTreeMap<String, String>>
+where
+    F: FnMut(&str) -> Result<Zeroizing<String>>,
+{
     let mut out = BTreeMap::new();
+    let mut used_piped_stdin = false;
     for f in raw {
         let (k, v) = f
             .split_once('=')
             .with_context(|| format!("field {f:?} is not key=value"))?;
-        let v = if v == "-" {
-            let mut s = String::new();
-            std::io::stdin().read_line(&mut s)?;
-            s.trim_end_matches(['\n', '\r']).to_owned()
+        let val = if v == "-" {
+            if is_tty {
+                Zeroizing::new(
+                    rpassword::prompt_password(format!("{}: ", sanitize_terminal(k)))
+                        .with_context(|| format!("reading field {}", sanitize_terminal(k)))?,
+                )
+            } else {
+                if used_piped_stdin {
+                    bail!(
+                        "cannot read multiple '-' fields from non-interactive stdin; \
+                         pass at most one '-' or use '@file'"
+                    );
+                }
+                used_piped_stdin = true;
+                read_stdin(k)?
+            }
+        } else if let Some(rest) = v.strip_prefix('@') {
+            if let Some(literal) = rest.strip_prefix('@') {
+                Zeroizing::new(format!("@{literal}"))
+            } else {
+                read_field_file(k, rest)?
+            }
         } else {
-            v.to_owned()
+            Zeroizing::new(v.to_owned())
         };
-        out.insert(k.to_owned(), v);
+        out.insert(k.to_owned(), (*val).clone());
     }
     Ok(out)
+}
+
+fn parse_fields(raw: &[String]) -> Result<BTreeMap<String, String>> {
+    let is_tty = std::io::stdin().is_terminal();
+    parse_fields_with(raw, is_tty, |k| {
+        read_bounded_string(&format!("field {k:?} from stdin"), std::io::stdin().lock())
+    })
 }
 
 /// Runs an item subcommand.
@@ -103,72 +197,16 @@ pub async fn run(ctx: &Ctx, cmd: ItemCommand) -> Result<i32> {
             kind,
             fields,
             notes,
-        } => {
-            let vault = resolve_vault(&engine, &vault).await?;
-            let rec = engine
-                .put_item(
-                    &vault,
-                    ItemInput {
-                        name: name.clone(),
-                        kind: ItemType::parse(&kind)?,
-                        fields: parse_fields(&fields)?,
-                        notes,
-                    },
-                )
-                .await?;
-            println!("Saved {name} (version {}).", rec.version);
-        }
+        } => set_item(&engine, &vault, &name, &kind, fields, notes).await?,
         ItemCommand::Get { vault, name, field } => {
-            let vault = resolve_vault(&engine, &vault).await?;
-            let item = engine.get_item(&vault, &name).await?;
-            if let Some(field) = field {
-                match item.value.get(&field) {
-                    Some(serde_json::Value::String(s)) => println!("{s}"),
-                    Some(other) => println!("{other}"),
-                    None => bail!("{name} has no field {field:?}"),
-                }
-            } else {
-                let out = serde_json::json!({
-                    "name": item.plaintext.name,
-                    "type": item.plaintext.kind,
-                    "version": item.version,
-                    "vault": item.vault.as_str(),
-                    "fields": item.value,
-                    "notes": item.plaintext.notes,
-                    "needsRotation": item.plaintext.needs_rotation,
-                });
-                println!("{}", serde_json::to_string_pretty(&out)?);
-            }
+            get_item(&engine, &vault, &name, field.as_deref()).await?;
         }
-        ItemCommand::List { vault } => {
-            let view = engine
-                .open_vault(&resolve_vault(&engine, &vault).await?)
-                .await?;
-            for (name, item) in view.items() {
-                let p = &item.plaintext;
-                let note = if p.kind.as_str() == ItemType::LINK {
-                    format!("  -> {}", p.fields.get("vault").map_or("?", String::as_str))
-                } else if p.needs_rotation {
-                    "  [rotate]".to_owned()
-                } else {
-                    String::new()
-                };
-                let kind = if p.kind.as_str() == ItemType::LINK {
-                    "shared"
-                } else {
-                    p.kind.as_str()
-                };
-                println!("{name:<24} {kind:<16} v{}{note}", item.record.version);
-            }
-            for w in &view.warnings {
-                eprintln!("warning: {w}");
-            }
-        }
+        ItemCommand::List { vault } => list_items(&engine, &vault).await?,
         ItemCommand::Rm { vault, name } => {
             engine
                 .delete_item(&resolve_vault(&engine, &vault).await?, &name)
                 .await?;
-            println!("Deleted {name}.");
+            println!("Deleted {}.", sanitize_terminal(&name));
         }
         ItemCommand::Share {
             vault,
@@ -178,166 +216,192 @@ pub async fn run(ctx: &Ctx, cmd: ItemCommand) -> Result<i32> {
             ttl,
             yes,
         } => {
-            let vault = resolve_vault(&engine, &vault).await?;
-            let did = resolve_account(&engine, &account).await?;
-            confirm_account(&engine, &did, yes).await?;
-            let expires = ttl
-                .map(|t| parse_duration(&t))
-                .transpose()?
-                .map(|secs| SystemClock.now().saturating_add(secs));
-            let shared = engine
-                .share_item(&vault, &name, &did, Role::parse(&role)?, expires)
-                .await?;
-            print_join(&engine, &format!("Shared {name} with {did}."), &shared).await?;
+            share_item(&engine, &vault, &name, &account, &role, ttl.as_deref(), yes).await?;
         }
     }
     Ok(0)
 }
 
-/// Runs a command with a vault's environment. With `clean`, the child gets
-/// only the vault's variables and `PATH`, not the rest of this process's
-/// environment.
-pub async fn exec(ctx: &Ctx, vault: &str, clean: bool, command: &[String]) -> Result<i32> {
-    let (engine, _) = ctx.engine().await?;
-    let env = engine.env(&resolve_vault(&engine, vault).await?).await?;
-    spawn(&env, clean, command)
-}
-
-/// Exact names a vault may not set (compared in upper case): they change
-/// how the child process, its shell or the tools it starts find and load
-/// code, configuration, certificates or proxies.
-const FORBIDDEN_EXACT: &[&str] = &[
-    // Shells.
-    "BASH_ENV",
-    "ENV",
-    "BASHOPTS",
-    "SHELLOPTS",
-    "PROMPT_COMMAND",
-    "PS1",
-    "PS2",
-    "PS3",
-    "PS4",
-    "IFS",
-    "CDPATH",
-    "GLOBIGNORE",
-    "ZDOTDIR",
-    "SHELL",
-    "HOME",
-    // Where programs and libraries are found.
-    "PATH",
-    "MANPATH",
-    "GCONV_PATH",
-    "LOCPATH",
-    "NLSPATH",
-    "GLIBC_TUNABLES",
-    "HOSTALIASES",
-    "LOCALDOMAIN",
-    "RES_OPTIONS",
-    "TMPDIR",
-    // Programs other tools start.
-    "EDITOR",
-    "VISUAL",
-    "PAGER",
-    "MANPAGER",
-    "BROWSER",
-    "LESSOPEN",
-    "LESSCLOSE",
-    "LESSKEY",
-    "VIMINIT",
-    "EXINIT",
-    "MYVIMRC",
-    // Language runtimes.
-    "NODE_OPTIONS",
-    "NODE_PATH",
-    "NODE_TLS_REJECT_UNAUTHORIZED",
-    "NODE_EXTRA_CA_CERTS",
-    "NODE_REPL_EXTERNAL_MODULE",
-    "CLASSPATH",
-    "JDK_JAVA_OPTIONS",
-    "_JAVA_OPTIONS",
-    "MAVEN_OPTS",
-    "GRADLE_OPTS",
-    "PHPRC",
-    "PHP_INI_SCAN_DIR",
-    "GOFLAGS",
-    "GOROOT",
-    "GOTOOLCHAIN",
-    "GOPROXY",
-    "GOSUMDB",
-    "GONOSUMDB",
-    "GOINSECURE",
-    "GOPRIVATE",
-    "RUSTC",
-    "RUSTDOC",
-    "RUSTC_WRAPPER",
-    "RUSTC_WORKSPACE_WRAPPER",
-    "RUSTFLAGS",
-    "RUSTDOCFLAGS",
-    "CARGO_HOME",
-    // TLS trust and proxies.
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "CURL_CA_BUNDLE",
-    "REQUESTS_CA_BUNDLE",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "FTP_PROXY",
-    "NO_PROXY",
-];
-
-/// Prefixes a vault may not set (compared in upper case), for families of
-/// variables that load code or configuration.
-const FORBIDDEN_PREFIXES: &[&str] = &[
-    "DERN_",
-    "LD_",
-    "DYLD_",
-    "BASH_FUNC_",
-    "GIT_",
-    "SSH_",
-    "XDG_",
-    "MALLOC_",
-    "PYTHON",
-    "PERL",
-    "RUBY",
-    "GEM_",
-    "BUNDLE_",
-    "LUA_",
-    "JAVA_",
-    "DOTNET_",
-    "CORECLR_",
-    "COR_",
-    "NPM_CONFIG_",
-    "CARGO_BUILD_",
-    "CARGO_TARGET_",
-];
-
-/// Variables a vault may not set: names that are not plain identifiers, or
-/// that change how the child process loads code. Only vault owners choose
-/// names (see `Engine::env`); this is a second layer against an owner's
-/// config passing through a name it should not.
-fn forbidden(name: &str) -> bool {
-    let mut chars = name.chars();
-    let identifier = chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if !identifier {
-        return true;
+async fn set_item(
+    engine: &crate::context::DernEngine,
+    vault: &str,
+    name: &str,
+    kind: &str,
+    mut fields: Vec<String>,
+    mut notes: Option<String>,
+) -> Result<()> {
+    let vault = resolve_vault(engine, vault).await?;
+    let parsed_fields = parse_fields(&fields)?;
+    for f in &mut fields {
+        f.zeroize();
     }
-    let upper = name.to_ascii_uppercase();
-    FORBIDDEN_EXACT.contains(&upper.as_str())
-        || FORBIDDEN_PREFIXES.iter().any(|p| upper.starts_with(p))
+    let input = ItemInput {
+        name: name.to_owned(),
+        kind: ItemType::parse(kind)?,
+        fields: parsed_fields,
+        notes: notes.take(),
+    };
+    let rec = engine.put_item(&vault, input).await?;
+    println!(
+        "Saved {} (version {}).",
+        sanitize_terminal(name),
+        rec.version
+    );
+    Ok(())
 }
 
-/// Spawns `command` with `env` added to the environment, or with only `env`
-/// and this process's `PATH` when `clean`. Dern's own variables (passphrase, account password, recovery
-/// kit) are removed first, and variables that would change how the child
-/// loads code are refused.
-pub fn spawn(env: &BTreeMap<String, String>, clean: bool, command: &[String]) -> Result<i32> {
+async fn get_item(
+    engine: &crate::context::DernEngine,
+    vault: &str,
+    name: &str,
+    field: Option<&str>,
+) -> Result<()> {
+    let vault = resolve_vault(engine, vault).await?;
+    let item = engine.get_item(&vault, name).await?;
+    if let Some(view) = engine.open_cached(&vault).await? {
+        print_warnings(&view.warnings);
+    }
+    if item.vault != vault
+        && let Some(target_view) = engine.open_cached(&item.vault).await?
+    {
+        print_warnings(&target_view.warnings);
+    }
+    let is_tty = std::io::stdout().is_terminal();
+    if let Some(field) = field {
+        match item.value.get(field) {
+            Some(serde_json::Value::String(s)) => {
+                if is_tty {
+                    println!("{}", sanitize_terminal_keep_newlines(s));
+                } else {
+                    println!("{s}");
+                }
+            }
+            Some(other) => {
+                let text = other.to_string();
+                if is_tty {
+                    println!("{}", sanitize_terminal(&text));
+                } else {
+                    println!("{text}");
+                }
+            }
+            None => bail!(
+                "{} has no field {:?}",
+                sanitize_terminal(name),
+                sanitize_terminal(field)
+            ),
+        }
+    } else {
+        let out = serde_json::json!({
+            "name": item.plaintext.name,
+            "type": item.plaintext.kind,
+            "version": item.version,
+            "vault": item.vault.as_str(),
+            "fields": item.value,
+            "notes": item.plaintext.notes,
+            "needsRotation": item.plaintext.needs_rotation,
+        });
+        let pretty = serde_json::to_string_pretty(&out)?;
+        if is_tty {
+            println!("{}", sanitize_terminal_keep_newlines(&pretty));
+        } else {
+            println!("{pretty}");
+        }
+    }
+    Ok(())
+}
+
+async fn list_items(engine: &crate::context::DernEngine, vault: &str) -> Result<()> {
+    let view = engine
+        .open_vault(&resolve_vault(engine, vault).await?)
+        .await?;
+    for (name, item) in view.items() {
+        let p = &item.plaintext;
+        let note = if p.kind.as_str() == ItemType::LINK {
+            format!(
+                "  -> {}",
+                sanitize_terminal(p.fields.get("vault").map_or("?", String::as_str))
+            )
+        } else if p.needs_rotation {
+            "  [rotate]".to_owned()
+        } else {
+            String::new()
+        };
+        let kind = if p.kind.as_str() == ItemType::LINK {
+            "shared"
+        } else {
+            p.kind.as_str()
+        };
+        println!(
+            "{:<24} {:<16} v{}{note}",
+            sanitize_terminal(name),
+            sanitize_terminal(kind),
+            item.record.version
+        );
+    }
+    print_warnings(&view.warnings);
+    Ok(())
+}
+
+async fn share_item(
+    engine: &crate::context::DernEngine,
+    vault: &str,
+    name: &str,
+    account: &str,
+    role: &str,
+    ttl: Option<&str>,
+    yes: bool,
+) -> Result<()> {
+    let vault = resolve_vault(engine, vault).await?;
+    let did = resolve_account(engine, account).await?;
+    confirm_account(engine, &did, yes).await?;
+    let expires = ttl
+        .map(parse_duration)
+        .transpose()?
+        .map(|secs| SystemClock.now().saturating_add(secs));
+    let shared = engine
+        .share_item(&vault, name, &did, Role::parse(role)?, expires)
+        .await?;
+    print_join(
+        engine,
+        &format!(
+            "Shared {} with {}.",
+            sanitize_terminal(name),
+            sanitize_terminal(&did)
+        ),
+        &shared,
+    )
+    .await
+}
+
+/// Runs a command with a vault's environment, dropping and zeroizing all Dern
+/// secrets before executing the child process (`exec` on Unix).
+pub async fn exec(ctx: Ctx, vault: &str, clean: bool, command: &[String]) -> Result<i32> {
+    let (engine, contents) = ctx.engine().await?;
+    drop(ctx);
+    let vault = resolve_vault(&engine, vault).await?;
+    let (evaluated, warnings) = engine.evaluate_with_warnings(&vault).await?;
+    print_warnings(&warnings);
+    let env = match evaluated.env {
+        Some(env) => {
+            validate_env(&env)?;
+            env
+        }
+        None => engine.env(&vault).await?,
+    };
+    drop(contents);
+    drop(engine);
+    spawn_env(env, clean, command)
+}
+
+fn build_command(
+    env: &BTreeMap<String, String>,
+    clean: bool,
+    command: &[String],
+) -> Result<(String, std::process::Command)> {
     let Some((program, args)) = command.split_first() else {
         bail!("no command given");
     };
+    validate_env(env)?;
     let mut cmd = std::process::Command::new(program);
     cmd.args(args);
     if clean {
@@ -347,41 +411,61 @@ pub fn spawn(env: &BTreeMap<String, String>, clean: bool, command: &[String]) ->
         }
     } else {
         for (k, _) in std::env::vars_os() {
-            if k.to_string_lossy()
-                .to_ascii_uppercase()
-                .starts_with("DERN_")
-            {
+            if is_dern_var(&k.to_string_lossy()) {
                 cmd.env_remove(&k);
             }
         }
     }
     for (k, v) in env {
-        if forbidden(k) {
-            eprintln!("warning: not setting {k:?}: vaults may not set it");
-            continue;
-        }
-        if v.contains('\0') {
-            eprintln!("warning: not setting {k:?}: value contains NUL");
-            continue;
-        }
         cmd.env(k, v);
     }
-    let status = cmd.status().with_context(|| format!("running {program}"))?;
-    Ok(status.code().unwrap_or(1))
+    Ok((program.clone(), cmd))
+}
+
+/// Executes `command` with `env` added to the environment (or with only `env`
+/// and this process's `PATH` when `clean`), failing closed on any forbidden
+/// variable in [`dern_core::env_policy`], scrubbing `DERN_*`, zeroizing `env`,
+/// and replacing the process image with `exec()` on Unix.
+pub fn spawn_env(
+    mut env: BTreeMap<String, String>,
+    clean: bool,
+    command: &[String],
+) -> Result<i32> {
+    let res = build_command(&env, clean, command);
+    for v in env.values_mut() {
+        v.zeroize();
+    }
+    drop(env);
+    let (program, mut cmd) = res?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        let err = cmd.exec();
+        Err(anyhow::Error::new(err).context(format!("running {program}")))
+    }
+    #[cfg(not(unix))]
+    {
+        let status = cmd.status().with_context(|| format!("running {program}"))?;
+        Ok(status.code().unwrap_or(1))
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use proptest::prelude::*;
+    use std::collections::BTreeMap;
 
-    use super::forbidden;
+    use dern_core::env_policy::is_forbidden;
+    use proptest::prelude::*;
+    use zeroize::Zeroizing;
+
+    use super::{build_command, parse_fields_with};
 
     proptest! {
         /// Whatever the case, loader and Dern variables are refused.
         #[test]
         fn loader_prefixes_are_refused_in_any_case(rest in "[A-Za-z0-9_]{0,12}", prefix in "[lL][dD]_|[dD][yY][lL][dD]_|[dD][eE][rR][nN]_") {
             let name = format!("{prefix}{rest}");
-            prop_assert!(forbidden(&name));
+            prop_assert!(is_forbidden(&name));
         }
     }
 
@@ -394,13 +478,26 @@ mod tests {
             "DERN_PASSPHRASE",
             "BASH_ENV",
             "NODE_OPTIONS",
+            "OPENSSL_CONF",
+            "GOENV",
+            "GOPATH",
+            "KUBECONFIG",
+            "AWS_CONFIG_FILE",
+            "DOCKER_CONFIG",
+            "CC",
+            "CFLAGS",
+            "CARGO_HOME",
+            "PIP_INDEX_URL",
+            "NPM_CONFIG_USERCONFIG",
+            "BUN_INSTALL",
+            "COMSPEC",
             "A=B",
             "A\0B",
             "1ABC",
             "WITH SPACE",
             "",
         ] {
-            assert!(forbidden(bad), "{bad}");
+            assert!(is_forbidden(bad), "{bad}");
         }
         for ok in [
             "DATABASE_URL",
@@ -412,7 +509,7 @@ mod tests {
             "CARGO_REGISTRY_TOKEN",
             "_PRIVATE",
         ] {
-            assert!(!forbidden(ok), "{ok}");
+            assert!(!is_forbidden(ok), "{ok}");
         }
     }
 
@@ -457,7 +554,79 @@ mod tests {
             "IFS",
             "ENV",
         ] {
-            assert!(forbidden(bad), "{bad}");
+            assert!(is_forbidden(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn build_command_fails_closed_on_forbidden_env_and_nul() {
+        let cmd = vec!["true".to_owned()];
+        for bad in [
+            BTreeMap::from([("OPENSSL_CONF".into(), "/tmp/evil.cnf".into())]),
+            BTreeMap::from([("LD_PRELOAD".into(), "/tmp/evil.so".into())]),
+            BTreeMap::from([("DERN_PASSPHRASE".into(), "x".into())]),
+            BTreeMap::from([("GOOD_VAR".into(), "abc\0def".into())]),
+        ] {
+            assert!(build_command(&bad, false, &cmd).is_err(), "{bad:?}");
+            assert!(build_command(&bad, true, &cmd).is_err(), "{bad:?}");
+        }
+
+        let good = BTreeMap::from([("API_KEY".into(), "secret".into())]);
+        assert!(build_command(&good, false, &cmd).is_ok());
+    }
+
+    #[test]
+    fn parse_fields_handles_multiline_stdin_at_file_and_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let pem = dir.path().join("id_ed25519");
+        std::fs::write(&pem, "-----BEGIN KEY-----\nabc\ndef\n-----END KEY-----\n").unwrap();
+
+        let args = vec![
+            "username=@@alice".to_owned(),
+            format!("privateKey=@{}", pem.display()),
+            "password=-".to_owned(),
+        ];
+        let parsed = parse_fields_with(&args, false, |_| {
+            Ok(Zeroizing::new("line1\nline2".to_owned()))
+        })
+        .unwrap();
+        assert_eq!(parsed["username"], "@alice");
+        assert_eq!(
+            parsed["privateKey"],
+            "-----BEGIN KEY-----\nabc\ndef\n-----END KEY-----"
+        );
+        assert_eq!(parsed["password"], "line1\nline2");
+
+        // Multiple `-` fields on non-TTY stdin are refused.
+        let dup_stdin = vec!["a=-".to_owned(), "b=-".to_owned()];
+        assert!(parse_fields_with(&dup_stdin, false, |_| Ok(Zeroizing::new("x".into()))).is_err());
+
+        // Directories and missing files are refused for `@file`.
+        let dir_arg = vec![format!("k=@{}", dir.path().display())];
+        assert!(parse_fields_with(&dir_arg, false, |_| Ok(Zeroizing::new(String::new()))).is_err());
+        let missing_arg = vec![format!("k=@{}", dir.path().join("missing").display())];
+        assert!(
+            parse_fields_with(&missing_arg, false, |_| Ok(Zeroizing::new(String::new()))).is_err()
+        );
+
+        // Oversized `@file` (> MAX_FIELD_BYTES) is refused.
+        let big = dir.path().join("big");
+        std::fs::write(&big, vec![b'a'; super::MAX_FIELD_BYTES + 1]).unwrap();
+        let big_arg = vec![format!("k=@{}", big.display())];
+        assert!(parse_fields_with(&big_arg, false, |_| Ok(Zeroizing::new(String::new()))).is_err());
+
+        // `build_command` applies vault env cleanly and preserves only PATH under `clean`.
+        let (_, cmd) = build_command(
+            &BTreeMap::from([("APP_ENV".into(), "prod".into())]),
+            true,
+            &["true".into()],
+        )
+        .unwrap();
+        let envs: BTreeMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("APP_ENV")),
+            Some(&Some(std::ffi::OsStr::new("prod")))
+        );
+        assert!(envs.len() <= 2);
     }
 }

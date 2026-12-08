@@ -68,11 +68,60 @@ async function consent(url, approve) {
   }
 }
 
+const PTY_HELPER = `
+import fcntl, os, pty, select, sys, termios
+master, slave = pty.openpty()
+pid = os.fork()
+if pid == 0:
+    os.close(master)
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    os.close(slave)
+    os.execvp(sys.argv[1], sys.argv[1:])
+os.close(slave)
+buf = b""
+approved = False
+while True:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if master in r:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            chunk = b""
+        if chunk:
+            os.write(2, chunk)
+            buf += chunk
+            if not approved and b"Approve? [y/N]" in buf:
+                os.write(master, b"y\\n")
+                approved = True
+    wpid, status = os.waitpid(pid, os.WNOHANG)
+    if wpid == pid:
+        while True:
+            r2, _, _ = select.select([master], [], [], 0)
+            if not r2:
+                break
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            os.write(2, chunk)
+        os.close(master)
+        code = os.waitstatus_to_exitcode(status)
+        sys.exit(code if code >= 0 else 128 - code)
+`
+
 // Runs dern; approves the first sign-in link it prints and answers the
-// recovery kit confirmation.
-function dern(args, { approve = true, input, home, onOutput } = {}) {
+// recovery kit confirmation. When ttyApprove is set, wraps execution in a PTY
+// so /dev/tty SAS confirmation succeeds without reading from stdin.
+function dern(args, { approve = true, input, home, onOutput, ttyApprove = false } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { env: home ? { ...env, DERN_HOME: join(work, home) } : env })
+    const cmd = ttyApprove ? 'python3' : bin
+    const cmdArgs = ttyApprove ? ['-c', PTY_HELPER, bin, ...args] : args
+    const child = spawn(cmd, cmdArgs, {
+      env: home ? { ...env, DERN_HOME: join(work, home) } : env,
+    })
     let out = ''
     let linked = false
     let kit = false
@@ -140,12 +189,13 @@ try {
   })
   const joining = ok(['device', 'join', '--name', 'phone'], {
     home: 'phone',
+    ttyApprove: true,
     onOutput: (out) => {
       const t = out.match(/dernpair:[A-Za-z0-9_-]+/)
       if (t) shown(t[0])
     },
   })
-  await ok(['device', 'add', '-'], { input: `${await ticket}\ny\n` })
+  await ok(['device', 'add', '-'], { input: `${await ticket}\n`, ttyApprove: true })
   await joining
   const read = await ok(['item', 'get', 'Personal', 'api', '--field', 'value'], { home: 'phone' })
   if (!read.includes('s3cret')) throw new Error('the paired device cannot read')

@@ -1,12 +1,13 @@
 //! `dern device ...`: pairing, listing and revoking devices.
 
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Write as _};
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
 use clap::{Subcommand, ValueEnum};
 use dern_core::crypto::VerifyingKey;
-use dern_core::device::DeviceEvent;
+use dern_core::device::{DeviceEvent, DeviceState};
 use dern_core::fsm::StateMachine as _;
 use dern_core::keys::{DeviceId, DeviceKeys, DeviceKind, DevicePublic, LocalIdentity};
 use dern_core::pairing::{
@@ -15,12 +16,14 @@ use dern_core::pairing::{
 use dern_core::ports::{Clock as _, Publisher as _, SystemClock, TrustStore as _};
 use dern_core::records::{DeviceRecord, RootRecord};
 use dern_pairing::{
-    JoinerHooks, MailboxChannel, PairingTicket, SponsorHooks, drive_joiner, drive_sponsor,
+    JoinerHooks, MailboxChannel, PairingChannel as _, PairingTicket, SponsorHooks, drive_joiner,
+    drive_sponsor,
 };
-use dern_store::{KeyringContents, TursoTrustStore};
+use dern_store::{Keyring, PassphraseProtector, TursoTrustStore};
+use zeroize::Zeroizing;
 
 use crate::LoginArgs;
-use crate::context::{self, Ctx, DernEngine};
+use crate::context::{self, Ctx, DernEngine, sanitize_terminal};
 
 /// Kind of device to enroll.
 #[derive(Clone, Copy, ValueEnum)]
@@ -64,10 +67,6 @@ pub enum DeviceCommand {
         /// new device does not depend on this one.
         #[arg(long)]
         kit: bool,
-        /// Approve a machine without asking. People's devices are always
-        /// confirmed by comparing the pairing code.
-        #[arg(long)]
-        yes: bool,
     },
     /// List this account's devices.
     List,
@@ -88,28 +87,85 @@ pub async fn run(ctx: &Ctx, cmd: DeviceCommand) -> Result<i32> {
             kind,
             ticket,
         } => join(ctx, &login, &name, kind, ticket.as_deref()).await,
-        DeviceCommand::Add { ticket, kit, yes } => add(ctx, ticket.as_deref(), kit, yes).await,
+        DeviceCommand::Add { ticket, kit } => add(ctx, ticket.as_deref(), kit).await,
         DeviceCommand::List => list(ctx).await,
         DeviceCommand::Revoke { id } => revoke(ctx, &id).await,
     }
 }
 
-/// Reads a ticket from the argument, or from stdin for `-`; without one,
-/// makes a fresh ticket and shows it, with `hint` saying what to run on the
-/// other device.
-fn ticket_or_show(arg: Option<&str>, hint: &str) -> Result<PairingTicket> {
+/// Reads an interactive yes/no pairing confirmation strictly from the
+/// controlling terminal (`/dev/tty`), never from `stdin`, so piped tickets
+/// cannot inject an automated `y`.
+async fn read_tty_approval(prompt: &'static str) -> bool {
+    let res = tokio::task::spawn_blocking(move || -> Result<bool> {
+        #[cfg(unix)]
+        {
+            use std::io::BufRead as _;
+            let mut tty = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/tty")
+                .context("opening /dev/tty")?;
+            tty.write_all(prompt.as_bytes())?;
+            tty.flush()?;
+            let mut reader = std::io::BufReader::new(tty);
+            let mut line = Zeroizing::new(String::new());
+            if reader.read_line(&mut line)? == 0 {
+                return Ok(false);
+            }
+            Ok(line.trim().eq_ignore_ascii_case("y"))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = prompt;
+            bail!("interactive pairing confirmation requires a controlling terminal")
+        }
+    })
+    .await;
+    match res {
+        Ok(Ok(approved)) => approved,
+        Ok(Err(e)) => {
+            eprintln!(
+                "cannot read pairing approval from /dev/tty: {}",
+                sanitize_terminal(&e.to_string())
+            );
+            false
+        }
+        Err(e) => {
+            eprintln!(
+                "pairing approval prompt failed: {}",
+                sanitize_terminal(&e.to_string())
+            );
+            false
+        }
+    }
+}
+
+/// Reads a ticket from the argument, or from stdin for `-` (using hidden prompt
+/// on a TTY to keep it out of scrollback); without one, makes a fresh ticket
+/// and shows it, with `hint` saying what to run on the other device.
+fn ticket_or_show(arg: Option<&str>, hint: &str, did: &str) -> Result<PairingTicket> {
     match arg {
         Some("-") => {
-            let mut line = String::new();
-            std::io::stdin().read_line(&mut line)?;
+            let line = Zeroizing::new(if std::io::stdin().is_terminal() {
+                rpassword::prompt_password("Pairing ticket: ").context("reading pairing ticket")?
+            } else {
+                let mut buf = String::new();
+                std::io::stdin().read_line(&mut buf)?;
+                buf
+            });
             Ok(PairingTicket::decode(line.trim())?)
         }
         Some(t) => Ok(PairingTicket::decode(t)?),
         None => {
-            let ticket = PairingTicket::generate();
+            let ticket = PairingTicket::generate().with_did_hint(did);
             let text = ticket.encode();
-            println!("Scan this with the Dern app, or {hint}:\n\n  {text}\n");
+            println!(
+                "Scan this with the Dern app, or {hint}:\n\n  {}\n",
+                text.as_str()
+            );
             println!("{}", qr(&text));
+            drop(text);
             println!("Waiting for the other device...");
             Ok(ticket)
         }
@@ -131,14 +187,22 @@ fn qr(text: &str) -> String {
 }
 
 struct JoinerUi<'a> {
+    ctx: &'a Ctx,
+    passphrase: Zeroizing<String>,
     store: &'a TursoTrustStore,
     expected_did: &'a str,
+    net: &'a dern_atproto::AtprotoNetwork,
+    login: &'a LoginArgs,
 }
 
 #[async_trait]
 impl JoinerHooks for JoinerUi<'_> {
-    fn show_sas(&self, sas: &str) {
-        println!("Pairing code: {sas}  (check it matches on the other device)");
+    async fn approve(&self, sas: &str) -> bool {
+        println!(
+            "Pairing code: {}  (check it matches on the other device)",
+            sanitize_terminal(sas)
+        );
+        read_tty_approval("Does the code match on the other device? Approve? [y/N] ").await
     }
 
     async fn store_identity(
@@ -152,9 +216,43 @@ impl JoinerHooks for JoinerUi<'_> {
                 identity.did, self.expected_did
             )));
         }
+        // Pin the root key and persist LocalIdentity to the keyring BEFORE Ack
+        // is sent so a failure or crash after Ack never strands the enrolled keypair.
         self.store
             .pin_root(&identity.did, &VerifyingKey::from_bytes(&root.root_key)?)
-            .await
+            .await?;
+
+        let path = self.ctx.keyring_path();
+        let mut passphrase = self.passphrase.clone();
+        let identity = identity.clone();
+        let session = Ctx::session_config(self.net, self.login).await;
+        let join = tokio::task::spawn_blocking(move || -> dern_core::Result<()> {
+            let protector = PassphraseProtector::new(std::mem::take(&mut *passphrase))?;
+            let ring = Keyring::new(&path, protector);
+            ring.update(|contents| {
+                if contents.identity.is_some() {
+                    return Err(dern_core::Error::Protocol(
+                        "this device is already set up".into(),
+                    ));
+                }
+                let (state, _) = contents.state.clone().handle(DeviceEvent::Paired {
+                    did: identity.did.clone(),
+                    device: identity.device.id(),
+                })?;
+                contents.state = state;
+                contents.identity = Some(identity);
+                contents.session = Some(session);
+                Ok(())
+            })
+        })
+        .await;
+        match join {
+            Ok(res) => res,
+            Err(e) => Err(dern_core::Error::port(
+                "keyring",
+                format!("persisting paired identity failed: {e}"),
+            )),
+        }
     }
 }
 
@@ -165,25 +263,51 @@ async fn join(
     kind: Kind,
     ticket: Option<&str>,
 ) -> Result<i32> {
-    let ring = ctx.keyring()?;
-    let mut contents: KeyringContents = ring.load()?;
+    let ring = ctx.setup_keyring()?;
+    let passphrase = ctx.passphrase()?;
+    let mut contents = ring.load()?;
     if contents.identity.is_some() {
         bail!("this device is already set up");
+    }
+    // Recover from an earlier killed `device join` that left state in Pairing
+    // without an identity.
+    if matches!(contents.state, DeviceState::Pairing) {
+        contents.state = contents.state.handle(DeviceEvent::PairingFailed)?.0;
+        ring.save(&contents)?;
     }
     ctx.discard_store()?;
     let net = ctx.sign_in(login).await?;
     let did = net.did().to_owned();
     let store = ctx.store(&contents).await?;
 
-    contents.state = contents.state.handle(DeviceEvent::BeginPairing)?.0;
-    ring.save(&contents)?;
-
     let ticket = ticket_or_show(
         ticket,
         "on an enrolled device run `dern device add -` and paste it",
+        &did,
     )?;
+    if let Some(hint) = &ticket.did_hint
+        && hint != &did
+    {
+        bail!(
+            "pairing ticket is for {}, not {}",
+            sanitize_terminal(hint),
+            sanitize_terminal(&did)
+        );
+    }
+
+    ring.update(|c| {
+        if c.identity.is_some() {
+            return Err(dern_core::Error::Protocol(
+                "this device is already set up".into(),
+            ));
+        }
+        c.state = c.state.clone().handle(DeviceEvent::BeginPairing)?.0;
+        Ok(())
+    })?;
+
     let machine = Joiner::new(JoinerContext {
         secret: ticket.secret.clone(),
+        expected_did: did.clone(),
         keys: DeviceKeys::generate(),
         name: name.into(),
         kind: match kind {
@@ -191,65 +315,69 @@ async fn join(
             Kind::Machine => DeviceKind::Machine,
         },
     });
-    let mut channel = MailboxChannel::open(&net, &ticket.secret, PairingRole::Joiner).await?;
-    let outcome = drive_joiner(
-        machine,
-        &mut channel,
-        &JoinerUi {
-            store: &store,
-            expected_did: &did,
-        },
-    )
-    .await;
-    if outcome.is_err() {
-        let _ = channel.close().await;
+
+    let outcome: Result<LocalIdentity> = async {
+        let mut channel =
+            MailboxChannel::open_shared(Arc::new(net.clone()), &ticket.secret, PairingRole::Joiner)
+                .await?;
+        let res = drive_joiner(
+            machine,
+            &mut channel,
+            &JoinerUi {
+                ctx,
+                passphrase,
+                store: &store,
+                expected_did: &did,
+                net: &net,
+                login,
+            },
+        )
+        .await;
+        if res.is_err() {
+            let _ = channel.abort(false).await;
+        }
+        Ok(res?)
     }
+    .await;
 
     match outcome {
         Ok(identity) => {
-            contents.state = contents
-                .state
-                .handle(DeviceEvent::Paired {
-                    did: identity.did.clone(),
-                    device: identity.device.id(),
-                })?
-                .0;
-            contents.identity = Some(identity.clone());
-            contents.session = Some(Ctx::session_config(&net, login).await);
-            ring.save(&contents)?;
-            println!("Enrolled as {} in {}.", identity.device.id(), identity.did);
+            println!(
+                "Enrolled as {} in {}.",
+                identity.device.id(),
+                sanitize_terminal(&identity.did)
+            );
             Ok(0)
         }
         Err(e) => {
-            contents.state = contents.state.handle(DeviceEvent::PairingFailed)?.0;
-            ring.save(&contents)?;
-            Err(e.into())
+            let _ = ring.try_update(|c| {
+                if c.identity.is_none() && matches!(c.state, DeviceState::Pairing) {
+                    c.state = c.state.clone().handle(DeviceEvent::PairingFailed)?.0;
+                    Ok(Some(()))
+                } else {
+                    Ok(None)
+                }
+            });
+            Err(e)
         }
     }
 }
 
 struct SponsorUi<'a> {
     engine: &'a DernEngine,
-    yes: bool,
 }
 
 #[async_trait]
 impl SponsorHooks for SponsorUi<'_> {
     async fn approve(&self, device: &PendingDevice) -> bool {
         println!(
-            "Device {:?} ({}, {}) wants to join.\nPairing code: {}",
-            device.name,
+            "Device \"{}\" ({}, {}) wants to join.\nPairing code: {}",
+            sanitize_terminal(&device.name),
             device.kind.as_str(),
             device.public.id,
-            device.sas
+            sanitize_terminal(&device.sas)
         );
-        if self.yes && device.kind == DeviceKind::Machine {
-            return true;
-        }
-        print!("Does the code match on the new device? Approve? [y/N] ");
-        let _ = std::io::stdout().flush();
-        let mut line = String::new();
-        std::io::stdin().read_line(&mut line).is_ok() && line.trim().eq_ignore_ascii_case("y")
+        read_tty_approval("Does the code match on the new device? Approve? [y/N] ").await
     }
 
     async fn publish_device(&self, cert: &DeviceRecord) -> dern_core::Result<()> {
@@ -263,7 +391,7 @@ impl SponsorHooks for SponsorUi<'_> {
     }
 }
 
-async fn add(ctx: &Ctx, ticket: Option<&str>, kit: bool, yes: bool) -> Result<i32> {
+async fn add(ctx: &Ctx, ticket: Option<&str>, kit: bool) -> Result<i32> {
     let (engine, _) = ctx.engine().await?;
     let (root, certifier) = if kit {
         let (root, _) = engine.my_records().await?;
@@ -271,7 +399,7 @@ async fn add(ctx: &Ctx, ticket: Option<&str>, kit: bool, yes: bool) -> Result<i3
         if account.root().verifying_key().as_slice() != root.root_key.as_slice() {
             bail!(
                 "this recovery kit does not belong to {}",
-                engine.identity().did
+                sanitize_terminal(&engine.identity().did)
             );
         }
         (root, Certifier::Root(account))
@@ -281,8 +409,21 @@ async fn add(ctx: &Ctx, ticket: Option<&str>, kit: bool, yes: bool) -> Result<i3
             .await
             .context("this device cannot vouch for others; pass --kit to use the recovery kit")?
     };
-    let ticket = ticket_or_show(ticket, "run `dern device join --ticket -` and paste it")?;
     let me = engine.identity();
+    let ticket = ticket_or_show(
+        ticket,
+        "run `dern device join --ticket -` and paste it",
+        &me.did,
+    )?;
+    if let Some(hint) = &ticket.did_hint
+        && hint != &me.did
+    {
+        bail!(
+            "pairing ticket is for {}, not {}",
+            sanitize_terminal(hint),
+            sanitize_terminal(&me.did)
+        );
+    }
     let machine = Sponsor::new(SponsorContext {
         secret: ticket.secret.clone(),
         did: me.did.clone(),
@@ -290,23 +431,23 @@ async fn add(ctx: &Ctx, ticket: Option<&str>, kit: bool, yes: bool) -> Result<i3
         root,
         now: SystemClock.now(),
     });
-    let mut channel = MailboxChannel::open(engine.network(), &ticket.secret, PairingRole::Sponsor)
-        .await
-        .context("opening the pairing mailbox on your PDS")?;
-    let outcome = drive_sponsor(
-        machine,
-        &mut channel,
-        &SponsorUi {
-            engine: &engine,
-            yes,
-        },
+    let mut channel = MailboxChannel::open_shared(
+        Arc::new(engine.network().clone()),
+        &ticket.secret,
+        PairingRole::Sponsor,
     )
-    .await;
+    .await
+    .context("opening the pairing mailbox on your PDS")?;
+    let outcome = drive_sponsor(machine, &mut channel, &SponsorUi { engine: &engine }).await;
     if outcome.is_err() {
-        let _ = channel.close().await;
+        let _ = channel.abort(false).await;
     }
     let device = outcome?;
-    println!("Enrolled {} ({}).", device.name, device.public.id);
+    println!(
+        "Enrolled {} ({}).",
+        sanitize_terminal(&device.name),
+        device.public.id
+    );
     Ok(0)
 }
 
@@ -319,12 +460,17 @@ async fn list(ctx: &Ctx) -> Result<i32> {
         let added = d
             .issuer
             .as_ref()
-            .map(|i| format!("  (added by {i})"))
+            .map(|i| format!("  (added by {})", sanitize_terminal(&i.0)))
             .unwrap_or_default();
-        println!("{id}  {:<8} {}{marker}{added}", d.kind.as_str(), d.name);
+        println!(
+            "{}  {:<8} {}{marker}{added}",
+            sanitize_terminal(&id.0),
+            d.kind.as_str(),
+            sanitize_terminal(&d.name)
+        );
     }
     for id in &account.revoked {
-        println!("{id}  revoked");
+        println!("{}  revoked", sanitize_terminal(&id.0));
     }
     Ok(0)
 }
@@ -335,16 +481,28 @@ async fn revoke(ctx: &Ctx, id: &str) -> Result<i32> {
     let before = engine.devices().await?;
     let outcome = engine.revoke_device(&account, &DeviceId(id.into())).await?;
     drop(account);
-    println!("Revoked {id}. Rotated {} vault(s).", outcome.rotated.len());
+    println!(
+        "Revoked {}. Rotated {} vault(s).",
+        sanitize_terminal(id),
+        outcome.rotated.len()
+    );
     let after = engine.devices().await?;
     for (other, d) in &before.devices {
         if other.0 != id && !after.devices.contains_key(other) {
-            println!("Also revoked {other} ({}), which it added.", d.name);
+            println!(
+                "Also revoked {} ({}), which it added.",
+                sanitize_terminal(&other.0),
+                sanitize_terminal(&d.name)
+            );
         }
     }
     println!("Items in them are flagged: rotate those secrets at their source.");
     for (vault, why) in &outcome.failed {
-        eprintln!("warning: {vault} was not rotated ({why}); run `dern vault rotate` on it");
+        eprintln!(
+            "warning: {} was not rotated ({}); run `dern vault rotate` on it",
+            sanitize_terminal(vault.as_str()),
+            sanitize_terminal(why)
+        );
     }
     Ok(i32::from(!outcome.failed.is_empty()))
 }

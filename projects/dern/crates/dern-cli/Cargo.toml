@@ -21,14 +21,16 @@ dern-cue.workspace = true
 dern-pairing.workspace = true
 qrcode.workspace = true
 dern-store.workspace = true
+fd-lock.workspace = true
 rpassword.workspace = true
+rustix.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-tempfile.workspace = true
 
 [lints]
 workspace = true
