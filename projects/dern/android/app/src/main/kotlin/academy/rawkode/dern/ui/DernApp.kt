@@ -34,8 +34,8 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Warning
@@ -107,6 +107,7 @@ fun DernApp(vm: DernViewModel) {
                     is Screen.Items -> Items(vm, screen.vault)
                     is Screen.Item -> ItemScreen(vm.item)
                     Screen.Account -> Account(vm)
+                    Screen.AddDevice -> AddDevice(vm)
                 }
             }
         }
@@ -122,7 +123,8 @@ fun DernApp(vm: DernViewModel) {
 }
 
 private fun Screen.canGoBack() = when (this) {
-    is Screen.Item, is Screen.Items, Screen.Account, is Screen.SetupForm, Screen.SettingUp -> true
+    is Screen.Item, is Screen.Items, Screen.Account, Screen.AddDevice, is Screen.SetupForm,
+    Screen.SettingUp -> true
     else -> false
 }
 
@@ -133,6 +135,7 @@ private fun TopBar(vm: DernViewModel, screen: Screen) {
         is Screen.Items -> screen.vault.name
         is Screen.Item -> screen.name
         Screen.Account -> "Account"
+        Screen.AddDevice -> "Add a device"
         is Screen.SetupForm -> if (screen.recover) "Recover" else "Pair"
         Screen.SettingUp -> "Setting up"
         else -> "Dern"
@@ -169,7 +172,7 @@ private fun TopBar(vm: DernViewModel, screen: Screen) {
 }
 
 @Composable
-private fun Centered(content: @Composable () -> Unit) {
+internal fun Centered(content: @Composable () -> Unit) {
     Column(
         Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.Center,
@@ -178,7 +181,7 @@ private fun Centered(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun Form(content: @Composable () -> Unit) {
+internal fun Form(content: @Composable () -> Unit) {
     Column(
         Modifier
             .fillMaxSize()
@@ -202,8 +205,8 @@ private fun Welcome(vm: DernViewModel) {
             Text("Pair with another device")
         }
         Text(
-            "Sign in, then run `dern device add` with the ticket this phone shows " +
-                "on a computer that is already set up.",
+            "Sign in, then scan the code a device that is already set up shows " +
+                "(`dern device add` on a computer), or show one for it to scan.",
             style = MaterialTheme.typography.bodySmall,
         )
         OutlinedButton(onClick = { vm.startSetup(recover = true) }, modifier = Modifier.fillMaxWidth()) {
@@ -223,6 +226,8 @@ private fun SetupForm(vm: DernViewModel, recover: Boolean) {
     var kit by remember { mutableStateOf("") }
     var passphrase by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf("") }
+    var ticket by remember { mutableStateOf<String?>(null) }
+    val scan = rememberTicketScanner { ticket = it }
     val mismatch = confirm.isNotEmpty() && confirm != passphrase
     val ready = handle.isNotBlank() && deviceName.isNotBlank() && passphrase.length >= 8 &&
         passphrase == confirm && (!recover || kit.isNotBlank())
@@ -245,6 +250,19 @@ private fun SetupForm(vm: DernViewModel, recover: Boolean) {
         )
         if (recover) {
             SecretField(kit, { kit = it }, "Recovery kit")
+        } else if (ticket == null) {
+            OutlinedButton(onClick = scan, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Filled.QrCodeScanner, contentDescription = null)
+                Spacer(Modifier.size(8.dp))
+                Text("Scan the other device's code")
+            }
+            Text(
+                "Optional: run `dern device add` on a computer that is set up and scan its code. " +
+                    "Without one, this phone shows a code for the other device to scan.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        } else {
+            Text("Code scanned. Sign in to pair.", style = MaterialTheme.typography.bodyMedium)
         }
         SecretField(passphrase, { passphrase = it }, "New passphrase for this phone")
         SecretField(confirm, { confirm = it }, "Passphrase again", isError = mismatch)
@@ -259,7 +277,7 @@ private fun SetupForm(vm: DernViewModel, recover: Boolean) {
                 if (recover) {
                     vm.recover(handle, kit, deviceName, passphrase)
                 } else {
-                    vm.pair(handle, deviceName, passphrase)
+                    vm.pair(handle, deviceName, passphrase, ticket)
                 }
             },
             modifier = Modifier.fillMaxWidth(),
@@ -315,31 +333,9 @@ private fun SettingUp(vm: DernViewModel) {
         }
         p.ticket?.let { ticket ->
             if (p.pairingCode == null) {
-                Text("On a computer that is already set up, run:")
-                Card(Modifier.fillMaxWidth()) {
-                    SelectionContainer {
-                        Text(
-                            "dern device add $ticket",
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 12.sp,
-                            modifier = Modifier.padding(12.dp),
-                        )
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { copy(context, "Pairing ticket", ticket, sensitive = true) }) {
-                        Icon(Icons.Filled.ContentCopy, contentDescription = null)
-                        Spacer(Modifier.size(8.dp))
-                        Text("Copy ticket")
-                    }
-                    OutlinedButton(onClick = { share(context, ticket) }) {
-                        Icon(Icons.Filled.Share, contentDescription = null)
-                        Spacer(Modifier.size(8.dp))
-                        Text("Share")
-                    }
-                }
+                TicketPanel(ticket, "dern device add -")
                 Text(
-                    "The ticket lets one device reach this phone, once. Waiting for it…",
+                    "The ticket lets one device enrol this phone, once. Waiting for it…",
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
@@ -520,6 +516,9 @@ private fun Account(vm: DernViewModel) {
             Text("Devices", style = MaterialTheme.typography.titleMedium)
             vm.devices.forEach { DeviceRow(it) }
         }
+        Button(onClick = vm::startAddDevice, modifier = Modifier.fillMaxWidth()) {
+            Text("Add a device")
+        }
     }
 }
 
@@ -543,16 +542,8 @@ private fun openLink(context: Context, url: String) {
     context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
 }
 
-private fun share(context: Context, ticket: String) {
-    val send = Intent(Intent.ACTION_SEND).apply {
-        type = "text/plain"
-        putExtra(Intent.EXTRA_TEXT, "dern device add $ticket")
-    }
-    context.startActivity(Intent.createChooser(send, "Send the pairing ticket"))
-}
-
 /** Copies to the clipboard. Secrets are marked sensitive and cleared after a minute. */
-private fun copy(context: Context, label: String, value: String, sensitive: Boolean) {
+internal fun copy(context: Context, label: String, value: String, sensitive: Boolean) {
     val clipboard = context.getSystemService(ClipboardManager::class.java)
     val clip = ClipData.newPlainText(label, value)
     if (sensitive) {

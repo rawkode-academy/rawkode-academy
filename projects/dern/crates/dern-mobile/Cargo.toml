@@ -26,7 +26,7 @@ async-trait.workspace = true
 dern-atproto.workspace = true
 dern-core.workspace = true
 dern-cue.workspace = true
-dern-p2p.workspace = true
+dern-pairing.workspace = true
 dern-store.workspace = true
 # Android has no root store that rustls-native-certs can read, so the app
 # also trusts the Mozilla roots that webpki-roots carries.

@@ -58,6 +58,9 @@ dependencies {
     implementation(libs.compose.material.icons)
     implementation(libs.compose.ui.tooling.preview)
     implementation(libs.kotlinx.coroutines.android)
+    // Pairing QR codes: drawing them, and scanning with the camera.
+    implementation(libs.zxing.core)
+    implementation(libs.zxing.embedded)
     // UniFFI's bindings call the Rust library through JNA.
     implementation("net.java.dev.jna:jna:${libs.versions.jna.get()}@aar")
 }
