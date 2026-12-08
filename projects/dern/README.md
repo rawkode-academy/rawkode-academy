@@ -16,9 +16,11 @@ It covers both halves of the brief:
   machines.
 
 Item types and environments are defined in [CUE](https://cuelang.org),
-evaluated in-process by [cuengine](https://crates.io/crates/cuengine). Each
-vault's config is a CUE module kept in the vault, encrypted like everything
-else, and edited in a local working copy with `dern pull` and `dern push`.
+evaluated purely in memory by `dern-cue-bridge` (an audited Go `cue/load`
+`Config.Overlay` bridge over FFI, so plaintext vault secrets never touch disk).
+Each vault's config is a CUE module kept in the vault, encrypted like
+everything else, and edited in a local working copy with `dern pull` and
+`dern push`.
 
 > **Status:** prototype. The cryptography has not been reviewed. Spaces itself
 > entered public beta on 1 December 2026. Do not store real secrets in it yet.
@@ -34,12 +36,12 @@ Dern uses no classical signatures, and only hybrid key exchange.
 | Item and vault-name encryption | XChaCha20-Poly1305 with 256-bit keys derived by HKDF-SHA256 |
 | Local keyring | Argon2id (64 MiB, t=3), then XChaCha20-Poly1305; or, on Android, a random key wrapped by the Keystore (AES-256-GCM), then XChaCha20-Poly1305 |
 | Local database | Turso native encryption, AEGIS-256 |
-| Pairing authentication | HMAC-SHA256 keyed by a 256-bit secret carried in the ticket |
+| Pairing encryption & authentication | XChaCha20-Poly1305 AEAD keyed via HKDF-SHA256 from the 256-bit ticket secret (AAD binds session id, sender role and sequence) |
 
 atproto's own authentication is classical: session JWTs, P-256 space
 credentials and repo commit signatures, and so is TLS. Dern does not rely on
 any of them for confidentiality or integrity. Everything that reaches a PDS,
-pairing messages included, is already sealed, signed or MACed with the keys
+pairing messages included, is already sealed or signed with the keys
 above. A quantum attacker who breaks the transport
 learns metadata, not secrets.
 
@@ -67,7 +69,8 @@ machines, and ports (traits). The other crates are adapters.
                                    └──────────────────────┘
 ```
 
-`dern-cue` sits beside them: the CUE `Evaluator` and the config working copy.
+`dern-cue` (backed by `dern-cue-bridge`) sits beside them: the in-memory CUE
+`Evaluator` and the config working copy.
 
 ### Traits (ports)
 
@@ -96,7 +99,7 @@ so each one is unit-tested on its own.
 | Machine | States |
 | --- | --- |
 | `pairing::Sponsor` | AwaitingHello → AwaitingApproval → AwaitingAck → Done \| Failed |
-| `pairing::Joiner` | Start → AwaitingChallenge → AwaitingWelcome → Enrolled \| Failed |
+| `pairing::Joiner` | Start → AwaitingChallenge → AwaitingApproval → AwaitingWelcome → Enrolled \| Failed |
 | `rotation::Rotation` | Planned → RevokingAccess → WrappingKeys → Reencrypting → Activating → Done |
 | `device::DeviceState` | Fresh → Pairing → Active → Revoked |
 
@@ -121,36 +124,42 @@ Adding a device does not need the kit. Any enrolled full device can vouch
 for a new one: it signs the new device's certificate with its own key and
 sends the certificates above it, so the joiner can check the chain back to
 the root it was told to trust. A certificate counts only while its issuer
-counts, and machines never vouch. Revoking a device therefore also revokes
-every device it added, directly or through others, whenever those were
-signed, so a stolen device cannot keep adding devices once it is revoked.
-`dern device revoke` lists what went with it, and refuses to revoke the
-device that added the one you are using (revoke it from another device).
-`dern device add --kit` certifies with the root key instead, giving a device
-that survives the revocation of any other.
+counts; machines never vouch and never receive auto-wrapped vault keys
+(granting a machine access to a vault is explicit per vault). Revoking a
+device therefore also revokes every device it added, directly or through
+others, whenever those were signed, so a stolen device cannot keep adding
+devices once it is revoked. `dern device revoke` lists what went with it,
+and refuses to revoke the device that added the one you are using (revoke
+it from another device). `dern device add --kit` certifies with the root key
+instead, giving a device that survives the revocation of any other.
 
 ### Pairing
 
 One device shows a QR code (and the same `dernpair:` ticket as text), and
 the other scans or pastes it. Either side can show it: `dern device join`
 and `dern device add` each show one when given no ticket, and the app scans
-or shows one. The ticket holds only a random 256-bit secret. Both devices
-are signed in to the same account, so they meet in a private space
-(`academy.rawkode.dern.pairing`) on its PDS, named by a value derived from
-the secret, and exchange four messages there:
+or shows one. The ticket holds a random 256-bit secret (plus an optional
+account DID hint). Both devices are signed in to the same account, so they
+meet in a private space (`academy.rawkode.dern.pairing`) on its PDS, named
+by a value derived from the secret, and exchange four messages there:
 
-1. the new device's public keys;
-2. a fresh nonce from the enrolled device;
-3. after its user compares the 8-digit code shown on both screens, the new
-   device's certificate and the chain above it;
-4. the new device's acknowledgement.
+1. the new device's public keys, name and kind;
+2. a fresh challenge nonce from the enrolled device;
+3. after the user compares and approves the 8-digit code on **both**
+   screens, the enrolled device certifies and publishes the certificate and
+   sends the welcome payload (which the joiner checks against its expected
+   signed-in DID before storing its identity and pinning the root key);
+4. the new device's acknowledgement, after which the enrolled device wraps
+   existing vault keys to it.
 
-Every message carries an HMAC keyed by the secret, so the PDS can drop or
-delay messages but cannot forge or swap them, and the code comparison
-catches anyone who copied the ticket. No secret travels: the PDS learns the
-new device's public keys, which its certificate publishes anyway. The
-enrolled device deletes the space when pairing ends. Older Dern sign-ins
-lack the pairing scope, so run `dern login` again if pairing is refused.
+Every message (including `Reject`) is encrypted and authenticated with
+XChaCha20-Poly1305 AEAD keyed from the pairing secret, binding the session
+id, sender role and sequence number in AAD. Neither the PDS nor anyone
+without the ticket can read device names or keys from the mailbox, or
+forge, swap or replay messages, and the dual-side 8-digit code confirmation
+catches anyone who copied the ticket. Both sides clean up the shared
+pairing space when pairing finishes or aborts. Older Dern sign-ins lack
+the pairing scope, so run `dern login` again if pairing is refused.
 
 `dern init` is only for an account that has never used Dern. It first fetches
 the account's records and refuses if a root, device or revocation is already
@@ -172,15 +181,17 @@ Dern treats everything a PDS returns as untrusted. The rules below are what
 
 - **Accounts.** The root key (ML-DSA-65) certifies devices. A root key is
   pinned only once you confirm its fingerprint against the other person's
-  `dern anchor`, and a pinned key that changes is refused. Sharing asks you to
-  confirm the recipient; joining asks you to confirm the vault's authority
-  (or takes `--trust <did>#<fingerprint>`). Answering no pins nothing. A vault
-  whose authority you have not confirmed does not open, keys are never
-  wrapped to an unconfirmed account, and other members are verified but not
-  pinned, so `dern vault members` marks them unconfirmed. A new or recovered
-  device starts with only its own account confirmed. Revocations of a
-  confirmed account are remembered, so a PDS that later hides one changes
-  nothing.
+  `dern anchor`, and a pinned key that changes is refused. `trust_anchor`
+  requires the account's own root key to be pinned locally (failing closed
+  if unpinned or if the published root changed). Sharing asks you to confirm
+  the recipient; joining asks you to confirm the vault's authority (or takes
+  `--trust <did>#<fingerprint>`, which is always verified even when that
+  authority was previously pinned). Answering no pins nothing. A vault whose
+  authority you have not confirmed does not open, keys are never wrapped to
+  an unconfirmed account, and other members are verified but not pinned, so
+  `dern vault members` marks them unconfirmed. A new or recovered device
+  starts with only its own account confirmed. Revocations of a confirmed
+  account are remembered, so a PDS that later hides one changes nothing.
 - **Membership.** Membership is a hash-chained log, and only the space
   authority's devices sign it. Co-owners may wrap keys for others but cannot
   change membership, so a removed co-owner cannot fork the log. Entries are
@@ -200,9 +211,11 @@ Dern treats everything a PDS returns as untrusted. The rules below are what
   `dern vault sweep` (from cron, say) removes expired members and rotates.
 - **Envelopes.** An envelope counts only if a certified device of a member
   wrapped it, in that member's own repo. Wrapping for someone else requires
-  an owner. If that device has since been revoked, the key it wrapped is used
-  only if it opens the vault name the log encrypted under that epoch, and an
-  owner wraps the key again from an active device.
+  an owner. Every unwrapped vault key (from active and revoked devices alike)
+  is checked against the vault name the membership log encrypted under that
+  epoch, so neither a revoked device nor a rogue co-owner can plant a bogus
+  key first. Envelopes from revoked devices are repaired from an active
+  device by an owner, and machine devices never receive auto-wrapped keys.
 - **Items.** A version is accepted only if all of these hold:
   - it is in its author's own repo;
   - it is signed by a certified device of the author;
@@ -217,14 +230,20 @@ Dern treats everything a PDS returns as untrusted. The rules below are what
   when it is typed. An item with any other type is dropped with a warning,
   so a writer cannot use the type to inject CUE (into `env`, say). Item
   names and fields reach CUE only as string literals.
-- **Config and links.** Only owners' config versions count. A shared item's
-  link is followed only if an owner wrote it and it points into a vault that
-  owner is the authority of, and links never chain.
+- **Config, links and isolation.** Only owners' config versions count,
+  preferring the canonical config item id, and owner-authored items beat
+  non-owner writer items on name collisions (non-owner items using `.`
+  prefixes or the reserved config id are dropped with warnings). A shared
+  item's link is followed only if an owner wrote it and it points into a
+  vault that owner is the authority of, and links never chain. During CUE
+  evaluation, malformed non-owner writer items are quarantined per-item with
+  a warning rather than breaking the vault for everyone, while owner items
+  and targeted reads or writes fail strictly.
 - **Rollback.** Each device stores, per item, the version, epoch and digest it
-  accepted, and the head of the membership log. An older item, or a different
-  record at the same version that is neither newer-epoch nor the higher
-  digest of a race, is refused. A missing item is a warning: hiding data is
-  always possible for a host.
+  accepted, and the head of the membership log. An older item, an epoch
+  rollback, or a different record at the same version that is neither
+  newer-epoch nor the higher digest of a race, is refused. A missing item is
+  a warning: hiding data is always possible for a host.
 - **Syncing and the local copy.** A sync lists again only the repos whose
   revision (from `listWriters`, or `getLatestCommit` for the device's own
   repo) changed since the cached snapshot, and reuses the rest. A host that
@@ -241,20 +260,30 @@ Dern treats everything a PDS returns as untrusted. The rules below are what
   bundles export the config's `env` (configs come only from owners) or,
   without one, the fields of `#Env` items whose latest version an owner
   wrote. A writer's `#Env` item is not exported, so a vault with no config
-  and no owner-written `#Env` item exports nothing. As a second layer,
-  `dern run` strips every `DERN_*` variable from the child and refuses names
-  that are not plain identifiers or that change how programs find or load
-  code, configuration, certificates or proxies (`PATH`, `HOME`, `LD_*`,
-  `GIT_*`, `SSH_*`, `PYTHON*`, `NODE_OPTIONS`, `HTTPS_PROXY`,
-  `SSL_CERT_FILE`, …). `--clean` starts the child with only the vault's
-  variables and `PATH`.
-- **Machines.** Bundles come only from full devices, live one hour by
-  default (a week at most), and a machine binds to the first vault it takes a
-  bundle from and refuses any bundle older than the last one it applied.
-  Machine key files are created `0600` and never overwritten.
-- **Metadata.** Item names, fields and vault names are encrypted. Plaintexts
-  are padded to 256 B / 1 KiB / 4 KiB / 16 KiB / 64 KiB. Operators still see
-  member DIDs, record counts and timing.
+  and no owner-written `#Env` item exports nothing. `dern-core`'s fail-closed
+  `env_policy` runs on `Engine::env`, `Engine::seal_bundle`, `bundle::open`
+  and `dern run` (`--clean` or not): it rejects NUL bytes, non-identifier
+  names, `DERN_*` variables, and names that change how shells, linkers,
+  compilers, runtimes, TLS stacks, proxies or CLIs find or execute code
+  (`PATH`, `HOME`, `LD_*`, `DYLD_*`, `OPENSSL_*`, `GIT_*`, `SSH_*`,
+  `PYTHON*`, `NODE_*`, `CARGO_*`, `HTTPS_PROXY`, `SSL_CERT_FILE`, …), with
+  narrow exceptions for standard registry auth tokens (`NPM_TOKEN`,
+  `NODE_AUTH_TOKEN`, `CARGO_REGISTRY_TOKEN`, `UV_PUBLISH_TOKEN`). `--clean`
+  starts the child with only the vault's variables and `PATH`, and `dern run`
+  / `dern machine run` zeroize secret buffers before `exec`.
+- **Machines.** Bundles come only from full devices, are sealed from a
+  single consistent vault snapshot, and live one hour by default (a week at
+  most). A machine binds to the first vault it takes a bundle from and
+  refuses epoch rollbacks, older timestamps, or same-epoch/same-second
+  different-digest swaps (`ReplayGuard` persisted atomically under `fd-lock`).
+  Machine key files are created `0600` (refusing symlinks) and never
+  overwritten.
+- **Metadata and process hygiene.** Item names, fields and vault names are
+  encrypted. Plaintexts are padded to 256 B / 1 KiB / 4 KiB / 16 KiB /
+  64 KiB. Operators still see member DIDs, record counts and timing. The CLI
+  disables core dumps (`PR_SET_DUMPABLE` / `RLIMIT_CORE`), zeroizes
+  passphrases and key material in memory, requires passphrase confirmation
+  on setup, and strips `DERN_*` when opening external browsers.
 
 ### Types, interpolation and the working copy
 
@@ -280,37 +309,43 @@ env: DATABASE_URL: items.db.url
 Core types (`#Secret`, `#Login`, `#Note`, `#Env`, `#ApiKey`, `#Database`,
 `#SshKey`, `#CreditCard`, `#Passport`, `#DrivingLicence`) are optional:
 `dern init --core-types all|none|Login,Passport,…`. Your own types go next to
-them, and because the config is an ordinary CUE module, types can be imported
-from a CUE registry by adding a dependency to `cue.mod/module.cue`.
+them. External CUE registry imports are disabled by default (offline-only);
+when opted in, dependencies in `cue.mod/module.cue` must be cryptographically
+pinned in `cue.mod/sum.cue`.
 
 The working copy holds config only, never secret values. `dern init` writes
 it (default `./dern`, one directory per vault). Edit it, then `dern push`:
-each push is checked against every item already in the vault, and refused if
-someone else pushed since your last `dern pull`. Secret values are only ever
-decrypted in memory. Values reach CUE as escaped string literals, so a value
-like `\(…)` is data, not an interpolation.
+each push is checked against every valid item already in the vault, and
+refused if someone else pushed since your last `dern pull`. Secret values
+are evaluated purely in memory via Go `cue/load` `Config.Overlay` and never
+touch disk, `/tmp`, or caches; CUE error messages redact secret field values.
+Values reach CUE as escaped string literals, so a value like `\(…)` is
+data, not an interpolation.
 
 ### Records
 
 Records use the `academy.rawkode.dern.*` namespace, with schemas in
 [`lexicons/`](lexicons/). The NSID authority is `dern.rawkode.academy`, so
 `_lexicon.dern.rawkode.academy` in DNS points lexicon resolution at the
-repo that publishes the schemas. `vault.json` declares the space type and its
-collections. `scripts/publish-lexicons.sh` writes the schemas as
-`com.atproto.lexicon.schema` records.
+repo that publishes the schemas. `vault.json` and `pairing.json` declare
+the space types and their collections, and `bundle.json` describes sealed
+machine bundles (`academy.rawkode.dern.bundle`). `scripts/publish-lexicons.sh`
+writes the schemas as `com.atproto.lexicon.schema` records.
 
-| Collection | Where | Content |
+| Collection / Type | Where | Content |
 | --- | --- | --- |
 | `.root` | public repo | Root key, account key |
 | `.device` / `.revocation` | public repo | Device certificates and revocations |
-| `.meta` | space | Membership log entry, with the vault name encrypted |
-| `.envelope` | space | Vault key sealed to one device or account key |
-| `.item` | space | One encrypted, signed item version: an item, the vault's config (`dern.config`) or a shared item's link (`dern.link`) |
+| `.meta` | vault space | Membership log entry, with the vault name encrypted |
+| `.envelope` | vault space | Vault key sealed to one device or account key |
+| `.item` | vault space | One encrypted, signed item version: an item, the vault's config (`dern.config`) or a shared item's link (`dern.link`) |
+| `.pairingMessage` | pairing space | Encrypted and authenticated pairing message (`nonce`, `ct`) |
+| `.bundle` | file / artifact | Offline machine bundle signed by a full device |
 
 ## Using the CLI
 
-Build with Cargo (needs Rust and Go, because `cuengine` compiles CUE's Go
-evaluator), or with Nix, which brings both:
+Build with Cargo (needs Rust and Go, because `dern-cue-bridge` compiles
+CUE's Go evaluator), or with Nix, which brings both:
 
 ```sh
 cargo build --release          # or: nix build (binary in ./result/bin/dern)
@@ -371,11 +406,13 @@ The handle resolves over HTTPS, through `--pds` if given, or through the
 public Bluesky resolver for DNS handles.
 
 Dern asks only for its own public records (`repo:academy.rawkode.dern.root`,
-`.device`, `.revocation`) and for Dern vaults
-(`space:academy.rawkode.dern.vault`, any authority, its three collections,
-create and update). The tokens are DPoP-bound; the refresh token and the
-DPoP key live in the passphrase-protected keyring. Set `DERN_NO_BROWSER` to
-only print the link, for example over SSH with the port forwarded.
+`.device`, `.revocation`), Dern vaults (`space:academy.rawkode.dern.vault`,
+any authority, its three collections, create and update), and pairing
+mailboxes (`space:academy.rawkode.dern.pairing`, `pairingMessage`, create
+and delete). The tokens are DPoP-bound; the refresh token and the DPoP key
+live in the passphrase-protected keyring, and refresh requests coalesce to
+avoid invalidating single-use refresh tokens. Set `DERN_NO_BROWSER` to only
+print the link, for example over SSH with the port forwarded.
 
 `--password` (`DERN_PASSWORD`) signs in with the account password instead.
 It exists for the devnet and should not be used with a real account: it
@@ -388,28 +425,31 @@ already set up with the CLI. It is a Kotlin and Compose UI over
 `crates/dern-mobile`, which UniFFI binds. The phone:
 
 - signs in with OAuth in the phone's browser, through the same loopback
-  redirect as the CLI;
+  redirect as the CLI (and unlocks offline from the local keyring and
+  database without requiring network OAuth);
 - enrols by pairing, scanning the QR code `dern device add` shows or
-  showing one for an enrolled device to scan, then comparing the pairing
-  code; or with the recovery kit;
+  showing one for an enrolled device to scan, then comparing and
+  confirming the pairing code on both devices; or with the recovery kit;
 - adds other devices from the Account screen, vouching for them itself;
 - seals its keyring with a random key wrapped by an Android Keystore key
   (in StrongBox where the phone has one), so it unlocks with the fingerprint
-  or the screen lock. Each use of the Keystore key needs a fresh check, and
-  it only works while the phone is unlocked. Dern's own keys are
-  post-quantum, which the secure hardware does not support, so the Keystore
-  guards the key that seals them rather than holding them itself. A phone
-  without a screen lock uses a passphrase instead, and the Account screen
-  switches between the two. Removing the screen lock destroys the Keystore
-  key, and the phone must then be set up again. The keyring is kept out of
-  backups and device transfers, and the app locks after five minutes in the
-  background;
+  or the screen lock (staging new Keystore aliases before deleting old ones).
+  Each use of the Keystore key needs a fresh check, and it only works while
+  the phone is unlocked. Dern's own keys are post-quantum, which the secure
+  hardware does not support, so the Keystore guards the key that seals them
+  rather than holding them itself. A phone without a screen lock uses a
+  passphrase instead, and the Account screen switches between the two.
+  Removing the screen lock destroys the Keystore key, and the phone must
+  then be set up again. The keyring is kept out of backups and device
+  transfers, and the app locks after five minutes in the background (or on
+  screen-off via `AlarmManager` / `elapsedRealtime()`);
 - lists vaults and items (with search), and shows or copies fields. It
   shows the vaults as last synced at once, then syncs them all in parallel
   in the background; pulling down syncs again. A
   login's `totp` field (an `otpauth://totp/` URI or a base32 secret) shows
-  its current one-time code. Screenshots are
-  blocked, and copied secrets are marked sensitive and cleared after a minute.
+  its current one-time code. Screenshots and overlays are blocked, and
+  copied secrets are marked sensitive and cleared after a minute (including
+  on lock).
 - creates, edits and deletes items. The editor offers the vault's item
   types with their fields, masks secret fields and generates passwords.
   Writes go through the same engine as the CLI, so the vault's CUE config
@@ -424,20 +464,24 @@ already set up with the CLI. It is a Kotlin and Compose UI over
   service, and offers to save new ones. On Android 11 and later the
   logins show as suggestions in the keyboard (inline suggestions), with a
   dropdown under the field where the keyboard has none. It also fills
-  one-time code fields from a login's TOTP secret and offers a generated
-  password on sign-up forms. A web page is offered logins whose
-  `url` has its host or a parent of it (ignoring `www.`); an app only those
-  whose `url` is `androidapp://<package>`, since any app can claim any
-  package name. No secret leaves Dern until the user picks a login, and a
-  locked Dern asks to be unlocked first. The one value offered before a
+  one-time code fields from a login's TOTP secret (with confirmation on
+  combined forms) and offers a generated password on sign-up forms. A web
+  page from an allowlisted browser (verified by package name and APK signing
+  certificate) is offered logins whose `url` preserves the scheme without
+  downgrading HTTPS to HTTP, matches ports, and matches the host or a
+  Public Suffix List eTLD+1 parent domain (without stripping `www.`); an
+  app only those whose `url` is `androidapp://<package>` (optionally pinned
+  with `?sha256=<64-hex>` or `#sha256=<64-hex>`), since any app can claim
+  any package name. No secret leaves Dern until the user picks a login, and
+  a locked Dern asks to be unlocked first. The one value offered before a
   pick is a newly generated password. Dern locks five minutes after its
   last screen leaves the foreground. Turn it on from Account.
 
 Items are evaluated against their vault's CUE config, as in the CLI, so
 they show the fields their type derives. Go cannot build the static archive
-that cuengine normally links for Android, so `scripts/android.sh` builds
-cuengine's Go bridge as a shared library, `libcue_bridge_android.so`, which
-`dern-mobile` links and the APK ships.
+that `dern-cue-bridge` normally links for Android, so `scripts/android.sh`
+builds `dern-cue-bridge`'s Go bridge as a shared library,
+`libcue_bridge_android.so`, which `dern-mobile` links and the APK ships.
 
 `scripts/android.sh` builds a debug APK (arm64 only). It needs the Android
 SDK and NDK, Go 1.25, `jq`, `cargo-ndk`, JDK 17 and Gradle 8.14. The `dern-android`
@@ -506,8 +550,10 @@ devnet between the tests and the walkthrough.
 ## Style
 
 Formatting is rustfmt's defaults, with a maximum line width of 100. Linting is
-`clippy::pedantic` plus `missing_docs` and `unsafe_code = "forbid"`. The public
-API follows the Rust API Guidelines.
+`clippy::pedantic` plus `missing_docs` and `unsafe_code = "forbid"`
+(`unsafe_code = "deny"` in `dern-cue-bridge` and `dern-mobile`, with all
+Rust `unsafe` confined to the C-ABI boundary in `dern-cue-bridge`). The
+public API follows the Rust API Guidelines.
 
 Google doesn't publish a standalone Rust style guide. Its public Rust guidance
 (Comprehensive Rust, the Android and Chromium Rust docs) defers to rustfmt,
@@ -516,10 +562,11 @@ clippy and those API guidelines, so this setup follows that.
 ## Known gaps
 
 - **Login.** OAuth sessions for a loopback client last two weeks, after
-  which `dern login` asks for approval again. Refresh tokens are single use,
-  so two `dern` processes refreshing at the same moment can end the session.
-  Dern asks for explicit scopes rather than a published permission set, so
-  sign-in works whether or not the lexicons resolve.
+  which `dern login` asks for approval again. Refresh tokens are single use;
+  in-process refreshes coalesce, though two separate `dern` processes
+  refreshing at the same moment can still end the session. Dern asks for
+  explicit scopes rather than a published permission set, so sign-in works
+  whether or not the lexicons resolve.
 - **Joining shared vaults.** Readers find a shared vault with `dern vault join
   <ref>`. A space only appears in `listSpaces` once you have written to it.
   A new or recovered device has to join other people's vaults again, and an
@@ -535,8 +582,10 @@ clippy and those API guidelines, so this setup follows that.
   device that stays.
   Owners of vaults shared with you must rotate those themselves. Machines
   cannot see revocations at all, hence short bundle lifetimes.
-- **CUE registry imports** need the module cache or network at evaluation
-  time, and evaluation runs Go (cuengine) in-process.
+- **CUE evaluation and registry imports.** Evaluation runs Go
+  (`dern-cue-bridge`) in-process via CFFI; external CUE registry imports are
+  disabled by default (offline-only) and require explicit opt-in with
+  `cue.mod/sum.cue` pinning when enabled.
 - **Clients.** The Android app is arm64 only (see above).
   There are no browser extension or iOS clients.
 - **Review.** There has been an internal review, not an external
