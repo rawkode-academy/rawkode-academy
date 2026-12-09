@@ -656,25 +656,6 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         self.export_passkeys_cxf_inner(vault, cached).await
     }
 
-    /// Exports passkey credentials from `vault` (or all readable vaults when
-    /// `None`) as a FIDO Alliance CXF JSON document, syncing with the network.
-    #[deprecated(note = "use export_passkeys_cxf_authorized")]
-    pub async fn export_passkeys_cxf(&self, vault: Option<&VaultRef>) -> Result<Zeroizing<String>> {
-        #[allow(deprecated)] // Temporary compatibility wrapper forwarding to mode variant.
-        self.export_passkeys_cxf_mode(vault, false).await
-    }
-
-    /// Exports passkey credentials as a FIDO Alliance CXF JSON document,
-    /// reading from the local verified cache first when `cached` is `true`.
-    #[deprecated(note = "use export_passkeys_cxf_authorized")]
-    pub async fn export_passkeys_cxf_mode(
-        &self,
-        vault: Option<&VaultRef>,
-        cached: bool,
-    ) -> Result<Zeroizing<String>> {
-        self.export_passkeys_cxf_inner(vault, cached).await
-    }
-
     /// Imports passkey credentials from a FIDO Alliance CXF JSON document into
     /// `vault` as `#Passkey` items, returning the written item records.
     pub async fn import_passkeys_cxf(

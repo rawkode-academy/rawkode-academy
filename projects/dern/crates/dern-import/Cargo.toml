@@ -8,10 +8,8 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
-aes.workspace = true
 argon2.workspace = true
 base64.workspace = true
-cbc.workspace = true
 chacha20.workspace = true
 chacha20poly1305.workspace = true
 csv.workspace = true
@@ -21,7 +19,6 @@ hkdf.workspace = true
 hmac.workspace = true
 quick-xml.workspace = true
 rand.workspace = true
-salsa20.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -32,8 +29,11 @@ zip.workspace = true
 keepass.workspace = true
 
 [dev-dependencies]
+aes.workspace = true
+cbc.workspace = true
 dern-cue.workspace = true
 proptest.workspace = true
+salsa20.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 

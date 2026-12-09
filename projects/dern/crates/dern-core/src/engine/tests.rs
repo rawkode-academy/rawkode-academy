@@ -4036,12 +4036,6 @@ async fn passkey_lifecycle_attach_assertion_shared_rotation_and_cxf_round_trip()
         .await
         .unwrap();
     assert_eq!(cxf_cached.as_str(), cxf.as_str());
-    #[allow(deprecated)] // Temporary compatibility check before Wave 7C/7D removes wrapper.
-    let legacy_cxf = alice
-        .export_passkeys_cxf(Some(&personal_vault))
-        .await
-        .unwrap();
-    assert!(!legacy_cxf.is_empty());
     let archive_vault = alice
         .create_vault("ImportedPasskeys", SpacePolicy::Members, None)
         .await
