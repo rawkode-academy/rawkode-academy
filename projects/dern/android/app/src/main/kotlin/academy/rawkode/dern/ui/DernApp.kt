@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -84,6 +85,7 @@ import androidx.compose.ui.unit.sp
 import androidx.credentials.CredentialManager
 import academy.rawkode.dern.ClipboardHelper
 import academy.rawkode.dern.DernViewModel
+import academy.rawkode.dern.OAuthKeepAliveService
 import academy.rawkode.dern.Screen
 import academy.rawkode.dern.core.DeviceSummary
 import academy.rawkode.dern.core.UnlockMethod
@@ -157,7 +159,17 @@ fun DernApp(vm: DernViewModel) {
             AlertDialog(
                 onDismissRequest = vm::cancelReauthorize,
                 title = { Text("Sign in again") },
-                text = { Text("Approve Dern in your browser, then return to Dern.") },
+                text = {
+                    Column(
+                        Modifier
+                            .heightIn(max = 420.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text("Approve Dern in your browser, then return to Dern.")
+                        ManualOAuthCallbackSection(vm, urlKey = url)
+                    }
+                },
                 confirmButton = {
                     TextButton(onClick = { openLink(context, url) }) {
                         Text("Open sign-in page again")
@@ -177,7 +189,17 @@ fun DernApp(vm: DernViewModel) {
             AlertDialog(
                 onDismissRequest = vm::clearPdsPurgeState,
                 title = { Text("Sign in to reset Dern data") },
-                text = { Text("Approve Dern in your browser to inspect or delete PDS records, then return to Dern.") },
+                text = {
+                    Column(
+                        Modifier
+                            .heightIn(max = 420.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text("Approve Dern in your browser to inspect or delete PDS records, then return to Dern.")
+                        ManualOAuthCallbackSection(vm, urlKey = url)
+                    }
+                },
                 confirmButton = {
                     TextButton(onClick = { openLink(context, url) }) {
                         Text("Open sign-in page again")
@@ -550,6 +572,7 @@ private fun SettingUp(vm: DernViewModel) {
                 "After you approve, come back to Dern.",
                 style = MaterialTheme.typography.bodySmall,
             )
+            ManualOAuthCallbackSection(vm, urlKey = url)
         }
         p.ticket?.let { ticket ->
             if (p.pairingCode == null) {
@@ -959,9 +982,52 @@ private fun chooseAutofillService(context: Context) {
     }
 }
 
+@Composable
+private fun ManualOAuthCallbackSection(vm: DernViewModel, urlKey: String) {
+    var callbackUrl by remember(urlKey) { mutableStateOf("") }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            "Browser couldn't reach 127.0.0.1?",
+            style = MaterialTheme.typography.titleSmall,
+        )
+        Text(
+            "If your browser failed to load the http://127.0.0.1:.../callback page, copy the full URL from its address bar and paste it below:",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        OutlinedTextField(
+            value = callbackUrl,
+            onValueChange = { callbackUrl = it },
+            label = { Text("Callback URL") },
+            placeholder = { Text("http://127.0.0.1:.../callback?code=...&state=...") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Uri,
+                autoCorrectEnabled = false,
+                imeAction = ImeAction.Done,
+            ),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        vm.oauthCallbackError?.let { err ->
+            Text(
+                err,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+        OutlinedButton(
+            onClick = { vm.submitOAuthCallback(callbackUrl) },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Complete sign-in")
+        }
+    }
+}
+
 private fun openLink(context: Context, url: String) {
     val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return
     if (uri.scheme?.lowercase() != "https") return
+    OAuthKeepAliveService.start(context.applicationContext)
     val intent = Intent(Intent.ACTION_VIEW, uri).apply {
         putExtras(Bundle().apply { putBinder("android.support.customtabs.extra.SESSION", null) })
     }

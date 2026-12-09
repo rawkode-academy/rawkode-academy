@@ -576,6 +576,26 @@ class WebCompanionBridge implements DernBridge {
   Future<void> changeProtection(KeyringProtection protection) async =>
       throw _unsupported('Changing keyring protection');
 
+  void Function(String? url)? _pendingSignInListener;
+
+  @override
+  void setPendingSignInListener(void Function(String? url)? listener) {
+    _pendingSignInListener = listener;
+  }
+
+  @override
+  Future<void> submitOAuthCallback(String callbackUrl) async {
+    throw const DernBridgeException('No browser OAuth sign-in is waiting for a callback.');
+  }
+
+  @override
+  Future<void> cancelPendingOAuth() async {
+    _pendingSignInListener?.call(null);
+  }
+
+  @override
+  Future<void> openSignInUrl(String url) async {}
+
   @override
   Future<void> reauthorize() async => throw _unsupported('OAuth re-authorisation');
 

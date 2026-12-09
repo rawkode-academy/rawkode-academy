@@ -16,6 +16,7 @@ class DernController extends ChangeNotifier {
     SecurityController? security,
   })  : _bridge = bridge ?? _defaultBridge(),
         security = security ?? SecurityController() {
+    _bridge.setPendingSignInListener(_onPendingSignInChanged);
     if (_bridge case final MethodChannelBridge nativeBridge) {
       this.security.attachClipboardPort(nativeBridge.nativeClipboardPort);
     }
@@ -46,6 +47,8 @@ class DernController extends ChangeNotifier {
   bool _busy = false;
   String? _error;
   String? _notice;
+  String? _pendingSignInUrl;
+  String? _oauthCallbackError;
 
   AccountInfo? _account;
   List<AccountProfileSummary> _profiles = <AccountProfileSummary>[];
@@ -86,6 +89,8 @@ class DernController extends ChangeNotifier {
   bool get busy => _busy;
   String? get error => _error;
   String? get notice => _notice;
+  String? get pendingSignInUrl => _pendingSignInUrl;
+  String? get oauthCallbackError => _oauthCallbackError;
   AccountInfo? get account => _account;
   List<AccountProfileSummary> get profiles => _profiles;
   String? get trustAnchor => _trustAnchor;
@@ -112,6 +117,15 @@ class DernController extends ChangeNotifier {
   PdsPurgeSummary? get lastPdsPurge => _lastPdsPurge;
   CompanionHealth? get companionHealth => _companionHealth;
 
+  void _onPendingSignInChanged(String? url) {
+    final clean = url?.trim();
+    _pendingSignInUrl = (clean != null && clean.isNotEmpty) ? clean : null;
+    if (_pendingSignInUrl == null) {
+      _oauthCallbackError = null;
+    }
+    notifyListeners();
+  }
+
   void dismissError() {
     _error = null;
     notifyListeners();
@@ -130,6 +144,51 @@ class DernController extends ChangeNotifier {
   void setError(String message) {
     _error = message;
     notifyListeners();
+  }
+
+  Future<void> reopenPendingSignIn() async {
+    final url = _pendingSignInUrl;
+    if (url == null || url.isEmpty) return;
+    _oauthCallbackError = null;
+    notifyListeners();
+    try {
+      await _bridge.openSignInUrl(url);
+    } on DernBridgeException catch (e) {
+      _oauthCallbackError = e.message;
+      notifyListeners();
+    } catch (e) {
+      _oauthCallbackError = e.toString();
+      notifyListeners();
+    }
+  }
+
+  Future<bool> submitOAuthCallback(String callbackUrl) async {
+    _oauthCallbackError = null;
+    notifyListeners();
+    try {
+      await _bridge.submitOAuthCallback(callbackUrl.trim());
+      return true;
+    } on DernBridgeException catch (e) {
+      _oauthCallbackError = e.message;
+      notifyListeners();
+      return false;
+    } catch (e) {
+      _oauthCallbackError = e.toString();
+      notifyListeners();
+      return false;
+    }
+  }
+
+  Future<void> cancelPendingOAuth() async {
+    try {
+      await _bridge.cancelPendingOAuth();
+    } on DernBridgeException {
+      // Best-effort cancellation on the host bridge.
+    } finally {
+      _pendingSignInUrl = null;
+      _oauthCallbackError = null;
+      notifyListeners();
+    }
   }
 
   Future<void> initialise() async {
@@ -156,7 +215,9 @@ class DernController extends ChangeNotifier {
   /// Switches to the explicit interactive Preview Sandbox backend.
   Future<void> enterPreviewSandbox({bool unlockImmediately = false}) async {
     _wipeDecryptedState();
+    _bridge.setPendingSignInListener(null);
     final preview = PreviewBridge();
+    preview.setPendingSignInListener(_onPendingSignInChanged);
     _bridge = preview;
     _companionHealth = null;
     _status = await preview.status();
@@ -181,6 +242,8 @@ class DernController extends ChangeNotifier {
       final companion = customBridge ?? WebCompanionBridge();
       final health = await companion.connect(baseUrl: baseUrl, bearerToken: bearerToken);
       _wipeDecryptedState();
+      _bridge.setPendingSignInListener(null);
+      companion.setPendingSignInListener(_onPendingSignInChanged);
       _bridge = companion;
       _companionHealth = health;
       _status = await companion.status();
@@ -196,12 +259,15 @@ class DernController extends ChangeNotifier {
   }
 
   void disconnectWebCompanion() {
+    _bridge.setPendingSignInListener(null);
     if (_bridge case final WebCompanionBridge companion) {
       companion.disconnect();
     }
     _companionHealth = null;
     _wipeDecryptedState();
-    _bridge = PreviewBridge();
+    final preview = PreviewBridge();
+    preview.setPendingSignInListener(_onPendingSignInChanged);
+    _bridge = preview;
     _status = DeviceStatus.notSetUp;
     _notice = 'Disconnected from companion bridge; bearer token cleared from memory.';
     notifyListeners();
@@ -352,6 +418,16 @@ class DernController extends ChangeNotifier {
       _notice = protection.kind == UnlockMethod.deviceKey
           ? 'Device biometric protection enabled.'
           : 'Local passphrase protection enabled.';
+    });
+  }
+
+  Future<void> reauthorize() async {
+    await _runGuarded(() async {
+      await _bridge.reauthorize();
+      if (_status == DeviceStatus.unlocked) {
+        await _loadUnlockedState();
+      }
+      _notice = 'PDS sign-in refreshed.';
     });
   }
 
@@ -722,6 +798,8 @@ class DernController extends ChangeNotifier {
   Future<void> _runGuarded(Future<void> Function() action) async {
     _busy = true;
     _error = null;
+    _pendingSignInUrl = null;
+    _oauthCallbackError = null;
     notifyListeners();
     try {
       await action();
@@ -731,11 +809,15 @@ class DernController extends ChangeNotifier {
       _error = e.toString();
     } finally {
       _busy = false;
+      _pendingSignInUrl = null;
+      _oauthCallbackError = null;
       notifyListeners();
     }
   }
 
   void _wipeDecryptedState({bool keepPurgeSummary = false}) {
+    _pendingSignInUrl = null;
+    _oauthCallbackError = null;
     _account = null;
     _profiles = <AccountProfileSummary>[];
     _trustAnchor = null;
@@ -765,6 +847,7 @@ class DernController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _bridge.setPendingSignInListener(null);
     security.dispose();
     super.dispose();
   }

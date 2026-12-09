@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../bridge/models.dart';
 import '../state/dern_controller.dart';
+import '../widgets/oauth_pending_card.dart';
 import '../widgets/privacy_shield_overlay.dart';
 import 'account_security_screen.dart';
 import 'devices_screen.dart';
@@ -124,6 +125,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       animation: Listenable.merge(<Listenable>[widget.controller, widget.controller.security]),
       builder: (context, _) {
         final ctrl = widget.controller;
+        final showOAuthCard =
+            ctrl.pendingSignInUrl != null && (ModalRoute.of(context)?.isCurrent ?? true);
 
         final Widget screen = switch (ctrl.status) {
           DeviceStatus.notSetUp => Scaffold(
@@ -131,6 +134,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
               body: Column(
                 children: <Widget>[
                   ModeStatusBanner(controller: ctrl),
+                  if (ctrl.busy) const LinearProgressIndicator(minHeight: 2),
+                  if (showOAuthCard) _buildPendingOAuthBanner(context, ctrl),
                   Expanded(child: WelcomeScreen(controller: ctrl)),
                 ],
               ),
@@ -140,6 +145,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
               body: Column(
                 children: <Widget>[
                   ModeStatusBanner(controller: ctrl),
+                  if (ctrl.busy) const LinearProgressIndicator(minHeight: 2),
+                  if (showOAuthCard) _buildPendingOAuthBanner(context, ctrl),
                   Expanded(child: LockScreen(controller: ctrl)),
                 ],
               ),
@@ -237,6 +244,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                     children: <Widget>[
                       ModeStatusBanner(controller: ctrl),
                       if (ctrl.busy) const LinearProgressIndicator(minHeight: 2),
+                      if (showOAuthCard) _buildPendingOAuthBanner(context, ctrl),
                       Expanded(
                         child: wide
                             ? Row(
@@ -285,6 +293,23 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           ),
         );
       },
+    );
+  }
+
+  Widget _buildPendingOAuthBanner(BuildContext context, DernController ctrl) {
+    return ConstrainedBox(
+      constraints: BoxConstraints(
+        maxHeight: MediaQuery.sizeOf(context).height * 0.55,
+      ),
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 680),
+            child: OAuthPendingCard(controller: ctrl),
+          ),
+        ),
+      ),
     );
   }
 

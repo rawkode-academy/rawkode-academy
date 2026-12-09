@@ -60,6 +60,10 @@ abstract class DernBridge {
   Future<void> lock();
   Future<void> changeProtection(KeyringProtection protection);
   Future<void> reauthorize();
+  void setPendingSignInListener(void Function(String? url)? listener);
+  Future<void> submitOAuthCallback(String callbackUrl);
+  Future<void> cancelPendingOAuth();
+  Future<void> openSignInUrl(String url);
   Future<AccountInfo> account();
   Future<List<AccountProfileSummary>> listAccounts();
   Future<AccountInfo> switchAccount(String did);

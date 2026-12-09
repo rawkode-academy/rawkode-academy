@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.view.autofill.AutofillManager
+import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.fragment.app.FragmentActivity
 import io.flutter.plugin.common.MethodCall
@@ -17,6 +18,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal interface DernNativeDispatcher {
     suspend fun dispatch(call: MethodCall): Any?
@@ -41,7 +43,7 @@ internal class DernBridgeFailedException(
  * - Shared [DernClipboard] sensitive copies (`ClipDescription.EXTRA_IS_SENSITIVE`)
  *   with automatic wipe and on-lock wipe.
  * - Android Autofill / Passkey provider status and settings prompt.
- * - Chrome Custom Tabs sign-in URL launching for ATProto OAuth flows.
+ * - Chrome Custom Tabs sign-in URL launching + [OAuthKeepAliveService] for ATProto OAuth flows.
  * - Compile-time typed dispatch into `academy.rawkode.dern.core.DernClient`
  *   via [DernNativeDispatcher] (`src/uniffi/kotlin` when bundled, or
  *   `src/stub/kotlin` otherwise).
@@ -54,17 +56,35 @@ class DernBridgePlugin(
     private val handler = Handler(Looper.getMainLooper())
     private val dataDir = keyringDir(activity)
     private val keystore = AndroidKeystoreWrapper(activity, dataDir)
+    private var channel: MethodChannel? = null
     private val dispatcher: DernNativeDispatcher by lazy {
         createNativeDispatcher(
             activity = activity,
             dataDir = dataDir,
             keystore = keystore,
             openUrl = ::openSignInUrl,
+            onSignInEnded = ::notifySignInFinished,
             onLock = ::clearSensitiveClipboardNow,
         )
     }
 
+    fun attachChannel(channel: MethodChannel) {
+        this.channel = channel
+    }
+
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
+        val replied = AtomicBoolean(false)
+        fun replySuccess(value: Any?) {
+            if (replied.compareAndSet(false, true)) {
+                result.success(value)
+            }
+        }
+        fun replyError(code: String, message: String?, details: Any?) {
+            if (replied.compareAndSet(false, true)) {
+                result.error(code, message, details)
+            }
+        }
+
         when (call.method) {
             "copyToClipboard" -> {
                 val text = call.argument<String>("text") ?: ""
@@ -77,11 +97,11 @@ class DernBridgePlugin(
                     label = "Dern",
                     ttlMs = ttlSecs * 1000L,
                 )
-                result.success(null)
+                replySuccess(null)
             }
             "clearClipboard" -> {
                 clearSensitiveClipboardNow()
-                result.success(null)
+                replySuccess(null)
             }
             "autofillStatus" -> {
                 val am = activity.getSystemService(AutofillManager::class.java)
@@ -89,7 +109,7 @@ class DernBridgePlugin(
                 val enabled = runCatching {
                     supported && am?.hasEnabledAutofillServices() == true
                 }.getOrDefault(false)
-                result.success(
+                replySuccess(
                     mapOf(
                         "supported" to supported,
                         "enabled" to enabled,
@@ -97,20 +117,30 @@ class DernBridgePlugin(
                 )
             }
             "requestSetAutofillService" -> {
-                result.success(requestSetAutofillService())
+                replySuccess(requestSetAutofillService())
             }
             "requestOpenCredentialProviderSettings" -> {
-                result.success(requestOpenCredentialProviderSettings())
+                replySuccess(requestOpenCredentialProviderSettings())
+            }
+            "openSignInUrl" -> {
+                val url = (call.argument<String>("url") ?: "").trim()
+                val parsed = runCatching { Uri.parse(url) }.getOrNull()
+                if (url.isEmpty() || parsed == null || !parsed.scheme.equals("https", ignoreCase = true)) {
+                    replyError("DERN_ERROR", "Sign-in URL must use https://.", null)
+                } else {
+                    openSignInUrl(url)
+                    replySuccess(null)
+                }
             }
             else -> {
                 scope.launch {
                     try {
                         val value = dispatcher.dispatch(call)
-                        result.success(value)
+                        replySuccess(value)
                     } catch (e: UnsupportedOperationException) {
-                        result.error("UNIMPLEMENTED", e.message ?: "Method not implemented", null)
+                        replyError("UNIMPLEMENTED", e.message ?: "Method not implemented", null)
                     } catch (e: DernSessionExpiredException) {
-                        result.error("SESSION_EXPIRED", e.message ?: "Session expired", null)
+                        replyError("SESSION_EXPIRED", e.message ?: "Session expired", null)
                     } catch (e: DernBridgeFailedException) {
                         val msg = e.message ?: "Operation failed"
                         val code = if (msg.contains("session expired", ignoreCase = true)) {
@@ -118,7 +148,7 @@ class DernBridgePlugin(
                         } else {
                             "DERN_ERROR"
                         }
-                        result.error(code, msg, null)
+                        replyError(code, msg, null)
                     } catch (e: Exception) {
                         val msg = e.message ?: e.javaClass.simpleName
                         val code = if (
@@ -129,7 +159,7 @@ class DernBridgePlugin(
                         } else {
                             "DERN_ERROR"
                         }
-                        result.error(code, msg, null)
+                        replyError(code, msg, null)
                     }
                 }
             }
@@ -166,13 +196,42 @@ class DernBridgePlugin(
     internal fun openSignInUrl(url: String) {
         val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return
         if (!uri.scheme.equals("https", ignoreCase = true)) return
+        OAuthKeepAliveService.start(activity.applicationContext)
         handler.post {
+            channel?.invokeMethod("onSignInPending", mapOf("url" to url))
             if (activity.isFinishing || activity.isDestroyed) return@post
-            runCatching {
-                CustomTabsIntent.Builder().build().launchUrl(activity, uri)
-            }.recoverCatching {
-                activity.startActivity(Intent(Intent.ACTION_VIEW, uri))
+            val customTabPkg = runCatching { CustomTabsClient.getPackageName(activity, null) }.getOrNull()
+            val launchedWithPkg = if (!customTabPkg.isNullOrBlank()) {
+                runCatching {
+                    val customTabsIntent = CustomTabsIntent.Builder()
+                        .setShowTitle(true)
+                        .setShareState(CustomTabsIntent.SHARE_STATE_ON)
+                        .build()
+                    customTabsIntent.intent.setPackage(customTabPkg)
+                    customTabsIntent.launchUrl(activity, uri)
+                    true
+                }.getOrDefault(false)
+            } else {
+                false
             }
+            if (!launchedWithPkg) {
+                runCatching {
+                    CustomTabsIntent.Builder()
+                        .setShowTitle(true)
+                        .setShareState(CustomTabsIntent.SHARE_STATE_ON)
+                        .build()
+                        .launchUrl(activity, uri)
+                }.recoverCatching {
+                    activity.startActivity(Intent(Intent.ACTION_VIEW, uri))
+                }
+            }
+        }
+    }
+
+    private fun notifySignInFinished() {
+        OAuthKeepAliveService.stop(activity.applicationContext)
+        handler.post {
+            channel?.invokeMethod("onSignInFinished", null)
         }
     }
 
@@ -189,6 +248,8 @@ class DernBridgePlugin(
     }
 
     fun dispose() {
+        OAuthKeepAliveService.forceStop(activity.applicationContext)
+        channel = null
         scope.cancel()
     }
 

@@ -20,6 +20,7 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
 
     private let pasteboard = SensitivePasteboard()
     private let secureEnclave = SecureEnclaveKeyStore()
+    private weak var channel: FlutterMethodChannel?
 
     #if canImport(dern_mobileFFI)
     private lazy var rustClient: DernClient? = {
@@ -40,6 +41,7 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
             binaryMessenger: registrar.messenger()
         )
         let instance = DernBridgePlugin()
+        instance.channel = channel
         registrar.addMethodCallDelegate(instance, channel: channel)
     }
 
@@ -58,6 +60,21 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
             pasteboard.clearIfSensitive()
             result(nil)
 
+        case "openSignInUrl":
+            let url = (args["url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let parsed = URL(string: url), parsed.scheme?.lowercased() == "https" else {
+                result(
+                    FlutterError(
+                        code: "DERN_ERROR",
+                        message: "Sign-in URL must use https://.",
+                        details: nil
+                    )
+                )
+                return
+            }
+            openSignInUrl(url)
+            result(nil)
+
         default:
             #if canImport(dern_mobileFFI)
             Task { @MainActor in
@@ -72,6 +89,22 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
                 )
             )
             #endif
+        }
+    }
+
+    private func openSignInUrl(_ url: String) {
+        guard let parsed = URL(string: url), parsed.scheme?.lowercased() == "https" else {
+            return
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.channel?.invokeMethod("onSignInPending", arguments: ["url": url])
+            UIApplication.shared.open(parsed)
+        }
+    }
+
+    private func notifySignInFinished() {
+        DispatchQueue.main.async { [weak self] in
+            self?.channel?.invokeMethod("onSignInFinished", arguments: nil)
         }
     }
 
@@ -103,6 +136,93 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
                 case .none: result(nil)
                 }
 
+            case "initAccount2skd":
+                defer { notifySignInFinished() }
+                let handle = args["handle"] as? String ?? ""
+                let masterPassword = args["masterPassword"] as? String ?? ""
+                let deviceName = args["deviceName"] as? String ?? ""
+                let prot = try await buildProtection(args["protection"] as? [String: Any] ?? [:])
+                let listener = BridgeSetupListener(
+                    channel: channel,
+                    allowPairingPrompts: false
+                )
+                let res = try await client.initAccount2skd(
+                    handle: handle,
+                    masterPassword: masterPassword,
+                    deviceName: deviceName,
+                    protection: prot,
+                    listener: listener
+                )
+                result([
+                    "account": [
+                        "did": res.account.did,
+                        "deviceId": res.account.deviceId,
+                        "deviceName": res.account.deviceName,
+                    ],
+                    "secretKey": res.secretKey,
+                    "emergencyKitPdf": FlutterStandardTypedData(bytes: res.emergencyKitPdf),
+                    "trustAnchor": res.trustAnchor,
+                ])
+
+            case "pair":
+                defer { notifySignInFinished() }
+                let handle = args["handle"] as? String ?? ""
+                let deviceName = args["deviceName"] as? String ?? ""
+                let ticket = args["ticket"] as? String
+                let prot = try await buildProtection(args["protection"] as? [String: Any] ?? [:])
+                let listener = BridgeSetupListener(
+                    channel: channel,
+                    allowPairingPrompts: true
+                )
+                let acc = try await client.pair(
+                    handle: handle,
+                    deviceName: deviceName,
+                    protection: prot,
+                    ticket: ticket,
+                    listener: listener
+                )
+                result(["did": acc.did, "deviceId": acc.deviceId, "deviceName": acc.deviceName])
+
+            case "recover2skd":
+                defer { notifySignInFinished() }
+                let handle = args["handle"] as? String ?? ""
+                let masterPassword = args["masterPassword"] as? String ?? ""
+                let secretKey = args["secretKey"] as? String ?? ""
+                let deviceName = args["deviceName"] as? String ?? ""
+                let prot = try await buildProtection(args["protection"] as? [String: Any] ?? [:])
+                let listener = BridgeSetupListener(
+                    channel: channel,
+                    allowPairingPrompts: false
+                )
+                let acc = try await client.recover2skd(
+                    handle: handle,
+                    masterPassword: masterPassword,
+                    secretKey: secretKey,
+                    deviceName: deviceName,
+                    protection: prot,
+                    listener: listener
+                )
+                result(["did": acc.did, "deviceId": acc.deviceId, "deviceName": acc.deviceName])
+
+            case "recover":
+                defer { notifySignInFinished() }
+                let handle = args["handle"] as? String ?? ""
+                let recoveryKit = args["recoveryKit"] as? String ?? ""
+                let deviceName = args["deviceName"] as? String ?? ""
+                let prot = try await buildProtection(args["protection"] as? [String: Any] ?? [:])
+                let listener = BridgeSetupListener(
+                    channel: channel,
+                    allowPairingPrompts: false
+                )
+                let acc = try await client.recover(
+                    handle: handle,
+                    recoveryKit: recoveryKit,
+                    deviceName: deviceName,
+                    protection: prot,
+                    listener: listener
+                )
+                result(["did": acc.did, "deviceId": acc.deviceId, "deviceName": acc.deviceName])
+
             case "lock":
                 pasteboard.clearIfSensitive()
                 await client.lock()
@@ -112,6 +232,21 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
                 let prot = try await buildProtection(args["protection"] as? [String: Any] ?? [:])
                 let acc = try await client.unlock(protection: prot)
                 result(["did": acc.did, "deviceId": acc.deviceId, "deviceName": acc.deviceName])
+
+            case "reauthorize":
+                defer { notifySignInFinished() }
+                try await client.reauthorize(listener: BridgeSignInListener(channel: channel))
+                result(nil)
+
+            case "submitOAuthCallback":
+                let url = args["url"] as? String ?? ""
+                try client.submitOauthCallback(callbackUrl: url)
+                result(nil)
+
+            case "cancelPendingOAuth":
+                client.cancelPendingOauth()
+                notifySignInFinished()
+                result(nil)
 
             case "previewPurgePds":
                 let s = try await client.previewPurgePds()
@@ -127,20 +262,22 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
                 result(pdsPurgeMap(s))
 
             case "previewPurgePdsWithSignIn":
+                defer { notifySignInFinished() }
                 let handle = args["handle"] as? String ?? ""
                 let s = try await client.previewPurgePdsWithSignIn(
                     handle: handle,
-                    listener: BridgeSignInListener()
+                    listener: BridgeSignInListener(channel: channel)
                 )
                 result(pdsPurgeMap(s))
 
             case "purgePdsWithSignIn":
+                defer { notifySignInFinished() }
                 let handle = args["handle"] as? String ?? ""
                 let confirmDid = args["confirmDid"] as? String ?? ""
                 let s = try await client.purgePdsWithSignIn(
                     handle: handle,
                     confirmDid: confirmDid,
-                    listener: BridgeSignInListener()
+                    listener: BridgeSignInListener(channel: channel)
                 )
                 result(pdsPurgeMap(s))
 
@@ -174,6 +311,13 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
 
             default:
                 result(FlutterError(code: "UNIMPLEMENTED", message: "Unsupported native method: \(method)", details: nil))
+            }
+        } catch let err as DernError {
+            switch err {
+            case .SessionExpired(let reason):
+                result(FlutterError(code: "SESSION_EXPIRED", message: reason, details: nil))
+            case .Failed(let reason):
+                result(FlutterError(code: "DERN_ERROR", message: reason, details: nil))
             }
         } catch {
             result(FlutterError(code: "DERN_ERROR", message: error.localizedDescription, details: nil))
@@ -216,14 +360,106 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
         ]
     }
 
-    private final class BridgeSignInListener: SignInListener {
+    private final class BridgeSignInListener: SignInListener, @unchecked Sendable {
+        private weak var channel: FlutterMethodChannel?
+
+        init(channel: FlutterMethodChannel?) {
+            self.channel = channel
+        }
+
         func openSignIn(url: String) {
             guard let parsed = URL(string: url), parsed.scheme?.lowercased() == "https" else {
                 return
             }
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                self?.channel?.invokeMethod("onSignInPending", arguments: ["url": url])
                 UIApplication.shared.open(parsed)
             }
+        }
+    }
+
+    private final class BridgeSetupListener: SetupListener, @unchecked Sendable {
+        private weak var channel: FlutterMethodChannel?
+        private let allowPairingPrompts: Bool
+
+        init(
+            channel: FlutterMethodChannel?,
+            allowPairingPrompts: Bool
+        ) {
+            self.channel = channel
+            self.allowPairingPrompts = allowPairingPrompts
+        }
+
+        func openSignIn(url: String) {
+            guard let parsed = URL(string: url), parsed.scheme?.lowercased() == "https" else {
+                return
+            }
+            DispatchQueue.main.async { [weak self] in
+                self?.channel?.invokeMethod("onSignInPending", arguments: ["url": url])
+                UIApplication.shared.open(parsed)
+            }
+        }
+
+        func showTicket(ticket: String) {
+            DispatchQueue.main.async { [weak self] in
+                self?.channel?.invokeMethod("onSignInFinished", arguments: nil)
+            }
+            guard allowPairingPrompts else { return }
+            Task { @MainActor in
+                guard let presenter = Self.topViewController() else { return }
+                let alert = UIAlertController(
+                    title: "Pairing ticket",
+                    message: "Paste or scan this ticket on your already enrolled device:\n\n\(ticket)",
+                    preferredStyle: .alert
+                )
+                alert.addAction(UIAlertAction(title: "Copy ticket", style: .default) { _ in
+                    UIPasteboard.general.string = ticket
+                })
+                alert.addAction(UIAlertAction(title: "Hide", style: .cancel))
+                presenter.present(alert, animated: true)
+            }
+        }
+
+        func approvePairingCode(code: String) -> Bool {
+            DispatchQueue.main.async { [weak self] in
+                self?.channel?.invokeMethod("onSignInFinished", arguments: nil)
+            }
+            guard allowPairingPrompts else { return false }
+            let semaphore = DispatchSemaphore(value: 0)
+            var approved = false
+            Task { @MainActor in
+                guard let presenter = Self.topViewController() else {
+                    semaphore.signal()
+                    return
+                }
+                let alert = UIAlertController(
+                    title: "Approve device pairing",
+                    message: "Check that this pairing code matches your other device:\n\n\(code)",
+                    preferredStyle: .alert
+                )
+                alert.addAction(UIAlertAction(title: "Codes match", style: .default) { _ in
+                    approved = true
+                    semaphore.signal()
+                })
+                alert.addAction(UIAlertAction(title: "Reject", style: .cancel) { _ in
+                    approved = false
+                    semaphore.signal()
+                })
+                presenter.present(alert, animated: true)
+            }
+            semaphore.wait()
+            return approved
+        }
+
+        @MainActor
+        private static func topViewController() -> UIViewController? {
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            let root = scenes.flatMap(\.windows).first(where: \.isKeyWindow)?.rootViewController
+            var current = root
+            while let presented = current?.presentedViewController {
+                current = presented
+            }
+            return current
         }
     }
     #endif

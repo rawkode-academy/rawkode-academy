@@ -5,11 +5,12 @@ import io.flutter.plugin.common.MethodCall
 import java.io.File
 
 internal fun createNativeDispatcher(
-    activity: FragmentActivity,
-    dataDir: File,
-    keystore: AndroidKeystoreWrapper,
-    openUrl: (String) -> Unit,
-    onLock: () -> Unit,
+    @Suppress("UNUSED_PARAMETER") activity: FragmentActivity,
+    @Suppress("UNUSED_PARAMETER") dataDir: File,
+    @Suppress("UNUSED_PARAMETER") keystore: AndroidKeystoreWrapper,
+    @Suppress("UNUSED_PARAMETER") openUrl: (String) -> Unit,
+    @Suppress("UNUSED_PARAMETER") onSignInEnded: () -> Unit,
+    @Suppress("UNUSED_PARAMETER") onLock: () -> Unit,
 ): DernNativeDispatcher = object : DernNativeDispatcher {
     override suspend fun dispatch(call: MethodCall): Any? {
         throw UnsupportedOperationException(

@@ -62,11 +62,13 @@ internal fun createNativeDispatcher(
     @Suppress("UNUSED_PARAMETER") dataDir: File,
     keystore: AndroidKeystoreWrapper,
     openUrl: (String) -> Unit,
+    onSignInEnded: () -> Unit,
     onLock: () -> Unit,
 ): DernNativeDispatcher = UniffiDernDispatcher(
     activity = activity,
     keystore = keystore,
     openUrl = openUrl,
+    onSignInEnded = onSignInEnded,
     onLock = onLock,
 )
 
@@ -74,6 +76,7 @@ private class UniffiDernDispatcher(
     private val activity: FragmentActivity,
     private val keystore: AndroidKeystoreWrapper,
     private val openUrl: (String) -> Unit,
+    private val onSignInEnded: () -> Unit,
     private val onLock: () -> Unit,
 ) : DernNativeDispatcher {
 
@@ -115,23 +118,27 @@ private class UniffiDernDispatcher(
                 val masterPassword = call.argument<String>("masterPassword") ?: ""
                 val deviceName = call.argument<String>("deviceName") ?: ""
                 val protMap = argMap(call, "protection")
-                val res = withNewProtection(protMap) { prot ->
-                    client.initAccount2skd(
-                        handle = handle,
-                        masterPassword = masterPassword,
-                        deviceName = deviceName,
-                        protection = prot,
-                        listener = signInOnlySetupListener(),
+                try {
+                    val res = withNewProtection(protMap) { prot ->
+                        client.initAccount2skd(
+                            handle = handle,
+                            masterPassword = masterPassword,
+                            deviceName = deviceName,
+                            protection = prot,
+                            listener = signInOnlySetupListener(),
+                        )
+                    }
+                    LoginIndex.clear()
+                    app.onUnlocked()
+                    mapOf(
+                        "account" to accountMap(res.account),
+                        "secretKey" to res.secretKey,
+                        "emergencyKitPdf" to res.emergencyKitPdf,
+                        "trustAnchor" to res.trustAnchor,
                     )
+                } finally {
+                    onSignInEnded()
                 }
-                LoginIndex.clear()
-                app.onUnlocked()
-                mapOf(
-                    "account" to accountMap(res.account),
-                    "secretKey" to res.secretKey,
-                    "emergencyKitPdf" to res.emergencyKitPdf,
-                    "trustAnchor" to res.trustAnchor,
-                )
             }
             "exportEmergencyKitPdf" -> {
                 val secretKey = call.argument<String>("secretKey") ?: ""
@@ -153,6 +160,7 @@ private class UniffiDernDispatcher(
                     override fun openSignIn(url: String) = openUrl(url)
 
                     override fun showTicket(ticket: String) {
+                        onSignInEnded()
                         mainHandler.post {
                             if (activity.isFinishing || activity.isDestroyed) return@post
                             runCatching { ticketDialog?.dismiss() }
@@ -173,6 +181,7 @@ private class UniffiDernDispatcher(
                     }
 
                     override fun approvePairingCode(code: String): Boolean {
+                        onSignInEnded()
                         if (activity.isFinishing || activity.isDestroyed) return false
                         val latch = CountDownLatch(1)
                         var approved = false
@@ -232,6 +241,7 @@ private class UniffiDernDispatcher(
                     accountMap(acc)
                 } finally {
                     dismissTicketDialog()
+                    onSignInEnded()
                 }
             }
             "recover2skd" -> {
@@ -240,37 +250,45 @@ private class UniffiDernDispatcher(
                 val secretKey = call.argument<String>("secretKey") ?: ""
                 val deviceName = call.argument<String>("deviceName") ?: ""
                 val protMap = argMap(call, "protection")
-                val acc = withNewProtection(protMap) { prot ->
-                    client.recover2skd(
-                        handle = handle,
-                        masterPassword = masterPassword,
-                        secretKey = secretKey,
-                        deviceName = deviceName,
-                        protection = prot,
-                        listener = signInOnlySetupListener(),
-                    )
+                try {
+                    val acc = withNewProtection(protMap) { prot ->
+                        client.recover2skd(
+                            handle = handle,
+                            masterPassword = masterPassword,
+                            secretKey = secretKey,
+                            deviceName = deviceName,
+                            protection = prot,
+                            listener = signInOnlySetupListener(),
+                        )
+                    }
+                    LoginIndex.clear()
+                    app.onUnlocked()
+                    accountMap(acc)
+                } finally {
+                    onSignInEnded()
                 }
-                LoginIndex.clear()
-                app.onUnlocked()
-                accountMap(acc)
             }
             "recover" -> {
                 val handle = call.argument<String>("handle") ?: ""
                 val recoveryKit = call.argument<String>("recoveryKit") ?: ""
                 val deviceName = call.argument<String>("deviceName") ?: ""
                 val protMap = argMap(call, "protection")
-                val acc = withNewProtection(protMap) { prot ->
-                    client.recover(
-                        handle = handle,
-                        recoveryKit = recoveryKit,
-                        deviceName = deviceName,
-                        protection = prot,
-                        listener = signInOnlySetupListener(),
-                    )
+                try {
+                    val acc = withNewProtection(protMap) { prot ->
+                        client.recover(
+                            handle = handle,
+                            recoveryKit = recoveryKit,
+                            deviceName = deviceName,
+                            protection = prot,
+                            listener = signInOnlySetupListener(),
+                        )
+                    }
+                    LoginIndex.clear()
+                    app.onUnlocked()
+                    accountMap(acc)
+                } finally {
+                    onSignInEnded()
                 }
-                LoginIndex.clear()
-                app.onUnlocked()
-                accountMap(acc)
             }
             "unlock" -> {
                 val protMap = argMap(call, "protection")
@@ -299,7 +317,21 @@ private class UniffiDernDispatcher(
                 null
             }
             "reauthorize" -> {
-                client.reauthorize(signInListener())
+                try {
+                    client.reauthorize(signInListener())
+                    null
+                } finally {
+                    onSignInEnded()
+                }
+            }
+            "submitOAuthCallback" -> {
+                val url = call.argument<String>("url") ?: ""
+                client.submitOauthCallback(url)
+                null
+            }
+            "cancelPendingOAuth" -> {
+                client.cancelPendingOauth()
+                onSignInEnded()
                 null
             }
             "account" -> accountMap(client.account())
@@ -317,7 +349,11 @@ private class UniffiDernDispatcher(
             "previewPurgePds" -> pdsPurgePlanMap(client.previewPurgePds())
             "previewPurgePdsWithSignIn" -> {
                 val handle = call.argument<String>("handle") ?: ""
-                pdsPurgePlanMap(client.previewPurgePdsWithSignIn(handle, signInListener()))
+                try {
+                    pdsPurgePlanMap(client.previewPurgePdsWithSignIn(handle, signInListener()))
+                } finally {
+                    onSignInEnded()
+                }
             }
             "purgePdsAndReset" -> {
                 val confirmDid = call.argument<String>("confirmDid") ?: ""
@@ -333,11 +369,15 @@ private class UniffiDernDispatcher(
             "purgePdsWithSignIn" -> {
                 val handle = call.argument<String>("handle") ?: ""
                 val confirmDid = call.argument<String>("confirmDid") ?: ""
-                val summary = client.purgePdsWithSignIn(handle, confirmDid, signInListener())
-                keystore.deleteStoredKey()
-                app.onAccountReset()
-                onLock()
-                pdsPurgeSummaryMap(summary, localReset = true)
+                try {
+                    val summary = client.purgePdsWithSignIn(handle, confirmDid, signInListener())
+                    keystore.deleteStoredKey()
+                    app.onAccountReset()
+                    onLock()
+                    pdsPurgeSummaryMap(summary, localReset = true)
+                } finally {
+                    onSignInEnded()
+                }
             }
 
             // ── Vaults, items, search, history, attachments, trash/archive ───

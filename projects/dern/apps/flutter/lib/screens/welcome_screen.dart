@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../bridge/models.dart';
 import '../state/dern_controller.dart';
+import '../widgets/oauth_pending_card.dart';
 import '../widgets/pds_purge_sheet.dart';
 import 'create_account_screen.dart';
 
@@ -237,66 +238,73 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => AlertDialog(
           title: Text(recover ? 'Recover Dern account' : 'Pair this device'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                TextField(
-                  controller: handleCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'Handle or DID',
-                    hintText: 'you.bsky.social',
-                  ),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: deviceCtrl,
-                  decoration: const InputDecoration(labelText: 'Device name'),
-                ),
-                const SizedBox(height: 10),
-                if (recover) ...<Widget>[
-                  SegmentedButton<bool>(
-                    segments: const <ButtonSegment<bool>>[
-                      ButtonSegment<bool>(value: true, label: Text('2SKD')),
-                      ButtonSegment<bool>(value: false, label: Text('Legacy Kit')),
-                    ],
-                    selected: <bool>{use2skd},
-                    onSelectionChanged: (s) => setDialogState(() => use2skd = s.first),
+          content: AnimatedBuilder(
+            animation: widget.controller,
+            builder: (ctx, _) => SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  TextField(
+                    controller: handleCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Handle or DID',
+                      hintText: 'you.bsky.social',
+                    ),
                   ),
                   const SizedBox(height: 10),
-                  if (use2skd) ...<Widget>[
-                    TextField(
-                      controller: masterCtrl,
-                      obscureText: true,
-                      decoration: const InputDecoration(labelText: 'Master Password'),
+                  TextField(
+                    controller: deviceCtrl,
+                    decoration: const InputDecoration(labelText: 'Device name'),
+                  ),
+                  const SizedBox(height: 10),
+                  if (recover) ...<Widget>[
+                    SegmentedButton<bool>(
+                      segments: const <ButtonSegment<bool>>[
+                        ButtonSegment<bool>(value: true, label: Text('2SKD')),
+                        ButtonSegment<bool>(value: false, label: Text('Legacy Kit')),
+                      ],
+                      selected: <bool>{use2skd},
+                      onSelectionChanged: (s) => setDialogState(() => use2skd = s.first),
                     ),
                     const SizedBox(height: 10),
-                    TextField(
-                      controller: secretKeyCtrl,
-                      decoration: const InputDecoration(labelText: 'Secret Key (DERN-A1-...)'),
-                    ),
+                    if (use2skd) ...<Widget>[
+                      TextField(
+                        controller: masterCtrl,
+                        obscureText: true,
+                        decoration: const InputDecoration(labelText: 'Master Password'),
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        controller: secretKeyCtrl,
+                        decoration: const InputDecoration(labelText: 'Secret Key (DERN-A1-...)'),
+                      ),
+                    ] else
+                      TextField(
+                        controller: secretKeyCtrl,
+                        decoration: const InputDecoration(labelText: 'Recovery Kit (DERN-...)'),
+                      ),
                   ] else
                     TextField(
-                      controller: secretKeyCtrl,
-                      decoration: const InputDecoration(labelText: 'Recovery Kit (DERN-...)'),
+                      controller: ticketCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'Pairing ticket (optional)',
+                        hintText: 'dern-pair:...',
+                      ),
                     ),
-                ] else
+                  const SizedBox(height: 10),
                   TextField(
-                    controller: ticketCtrl,
+                    controller: passCtrl,
+                    obscureText: true,
                     decoration: const InputDecoration(
-                      labelText: 'Pairing ticket (optional)',
-                      hintText: 'dern-pair:...',
+                      labelText: 'Local device passphrase (min 8 chars)',
                     ),
                   ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: passCtrl,
-                  obscureText: true,
-                  decoration: const InputDecoration(
-                    labelText: 'Local device passphrase (min 8 chars)',
-                  ),
-                ),
-              ],
+                  if (widget.controller.pendingSignInUrl != null) ...<Widget>[
+                    const SizedBox(height: 12),
+                    OAuthPendingCard(controller: widget.controller),
+                  ],
+                ],
+              ),
             ),
           ),
           actions: <Widget>[

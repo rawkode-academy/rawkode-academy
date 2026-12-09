@@ -13,11 +13,13 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use dern_atproto::oauth::{self, GrantSink, Loopback, OAuthGrant};
+use dern_atproto::oauth::{
+    self, GrantSink, Loopback, ManualCallback, OAuthGrant, validate_manual_callback_url,
+};
 use dern_atproto::{
     AtprotoNetwork, DidResolver, PdsPurgePlan, PdsPurgeReport, PlcResolver, Session, Xrpc,
     resolve_identity,
@@ -96,6 +98,9 @@ type MobileEngine = Engine<AtprotoNetwork, TursoTrustStore, SystemClock>;
 
 /// How long the app waits for the user to approve the sign-in.
 const SIGN_IN_TIMEOUT: Duration = Duration::from_mins(10);
+
+/// How long a previewed PDS purge OAuth session remains valid for confirmation reuse.
+const PENDING_PURGE_TTL: Duration = Duration::from_mins(10);
 
 /// The public PLC directory.
 const PLC: &str = "https://plc.directory";
@@ -466,6 +471,76 @@ struct Unlocked {
     contents: KeyringContents,
 }
 
+struct PendingOAuth {
+    id: u64,
+    expected_port: u16,
+    expected_state: Zeroizing<String>,
+    tx: tokio::sync::oneshot::Sender<ManualCallback>,
+}
+
+#[derive(Default)]
+struct PendingOAuthSlot {
+    seq: AtomicU64,
+    entry: std::sync::Mutex<Option<PendingOAuth>>,
+}
+
+struct PendingOAuthGuard {
+    id: u64,
+    slot: Arc<PendingOAuthSlot>,
+}
+
+impl Drop for PendingOAuthGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.entry.lock()
+            && guard.as_ref().is_some_and(|e| e.id == self.id)
+        {
+            *guard = None;
+        }
+    }
+}
+
+impl PendingOAuthSlot {
+    fn register(
+        self: &Arc<Self>,
+        loopback: &Loopback,
+        state: &str,
+    ) -> Result<(
+        tokio::sync::oneshot::Receiver<ManualCallback>,
+        PendingOAuthGuard,
+    )> {
+        let id = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let prev = {
+            let mut guard = self
+                .entry
+                .lock()
+                .map_err(|_| DernError::new("pending OAuth lock poisoned"))?;
+            guard.replace(PendingOAuth {
+                id,
+                expected_port: loopback.port(),
+                expected_state: Zeroizing::new(state.to_owned()),
+                tx,
+            })
+        };
+        if let Some(old) = prev {
+            let _ = old.tx.send(ManualCallback::Cancelled);
+        }
+        Ok((
+            rx,
+            PendingOAuthGuard {
+                id,
+                slot: Arc::clone(self),
+            },
+        ))
+    }
+}
+
+struct PendingPurgeSession {
+    did: String,
+    net: AtprotoNetwork,
+    expires_at: std::time::Instant,
+}
+
 /// The Dern client for one app install.
 #[derive(uniffi::Object)]
 pub struct DernClient {
@@ -474,6 +549,8 @@ pub struct DernClient {
     /// How the keyring is sealed while unlocked, read by the OAuth grant
     /// sink each time a refresh token rotates.
     protection: Arc<std::sync::Mutex<Option<Zeroizing<Protection>>>>,
+    pending_oauth: Arc<PendingOAuthSlot>,
+    pending_purge: Mutex<Option<PendingPurgeSession>>,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -487,7 +564,57 @@ impl DernClient {
             home: PathBuf::from(home),
             unlocked: Mutex::new(None),
             protection: Arc::new(std::sync::Mutex::new(None)),
+            pending_oauth: Arc::new(PendingOAuthSlot::default()),
+            pending_purge: Mutex::new(None),
         })
+    }
+
+    /// Validates a manually pasted OAuth redirect URL and delivers it to the
+    /// currently waiting loopback sign-in listener.
+    ///
+    /// Invalid URLs, mismatched ports, or mismatched CSRF `state` parameters
+    /// return an error while leaving the live loopback listener active so the
+    /// user can retry or let the browser finish.
+    #[allow(clippy::needless_pass_by_value)] // UniFFI passes String arguments by value.
+    pub fn submit_oauth_callback(&self, callback_url: String) -> Result<()> {
+        let callback_url = Zeroizing::new(callback_url);
+        let (tx, query) = {
+            let mut guard = self
+                .pending_oauth
+                .entry
+                .lock()
+                .map_err(|_| DernError::new("pending OAuth lock poisoned"))?;
+            let (port, state) = match guard.as_ref() {
+                Some(pending) => (pending.expected_port, pending.expected_state.as_str()),
+                None => {
+                    return Err(DernError::new(
+                        "no sign-in is currently waiting for a callback",
+                    ));
+                }
+            };
+            let query = validate_manual_callback_url(&callback_url, port, state)
+                .map_err(|e| DernError::new(e.to_string()))?;
+            let pending = guard
+                .take()
+                .ok_or_else(|| DernError::new("no sign-in is currently waiting for a callback"))?;
+            (pending.tx, query)
+        };
+        tx.send(ManualCallback::CallbackQuery(query))
+            .map_err(|_| DernError::new("sign-in already completed"))
+    }
+
+    /// Cancels any in-flight OAuth browser sign-in wait so the waiting setup,
+    /// re-authorization, or PDS reset flow returns promptly.
+    pub fn cancel_pending_oauth(&self) {
+        let pending = self
+            .pending_oauth
+            .entry
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(pending) = pending {
+            let _ = pending.tx.send(ManualCallback::Cancelled);
+        }
     }
 
     /// Whether the device is set up, and if so whether it is unlocked.
@@ -569,8 +696,12 @@ impl DernClient {
         )
         .await
         .map_err(|e| DernError::new(format!("starting OAuth sign-in: {e}")))?;
+        let (manual_rx, pending_guard) = self.register_pending_oauth(&loopback, auth.state())?;
         listener.open_sign_in(auth.url().to_owned());
-        let query = loopback.wait(auth.state(), SIGN_IN_TIMEOUT).await?;
+        let query = loopback
+            .wait_with_manual(auth.state(), SIGN_IN_TIMEOUT, Some(manual_rx))
+            .await?;
+        drop(pending_guard);
         let grant = auth.complete(&xrpc, &query).await?;
         if grant.did != did {
             return Err(DernError::new(format!(
@@ -661,6 +792,10 @@ impl DernClient {
         if let Ok(mut guard) = self.protection.lock() {
             *guard = None;
         }
+        let pending_purge = self.pending_purge.lock().await.take();
+        if let Some(pending) = pending_purge {
+            let _ = pending.net.session().revoke().await;
+        }
     }
 
     /// Sets this device up by pairing: signs in to `handle`'s PDS with
@@ -680,7 +815,7 @@ impl DernClient {
         let ticket = ticket.as_deref().map(PairingTicket::decode).transpose()?;
         let (_, mut contents) = self.fresh_keyring(&protection)?;
         let fresh_device = contents.profiles().is_empty() && contents.identity.is_none();
-        let net = sign_in(&handle, listener.as_ref()).await?;
+        let net = self.sign_in(&handle, listener.as_ref()).await?;
         let did = net.did().to_owned();
         if contents.profile(&did).is_some_and(|p| p.identity.is_some()) {
             return Err(DernError::new(
@@ -788,7 +923,7 @@ impl DernClient {
         let protection = Zeroizing::new(protection);
         let (_, mut contents) = self.fresh_keyring(&protection)?;
         let fresh_device = contents.profiles().is_empty() && contents.identity.is_none();
-        let net = sign_in(&handle, listener.as_ref()).await?;
+        let net = self.sign_in(&handle, listener.as_ref()).await?;
         let did = net.did().to_owned();
         if contents.profile(&did).is_some_and(|p| p.identity.is_some()) {
             return Err(DernError::new(
@@ -873,7 +1008,7 @@ impl DernClient {
         drop(recovery_kit);
         let (_, mut contents) = self.fresh_keyring(&protection)?;
         let fresh_device = contents.profiles().is_empty() && contents.identity.is_none();
-        let net = sign_in(&handle, listener.as_ref()).await?;
+        let net = self.sign_in(&handle, listener.as_ref()).await?;
         let did = net.did().to_owned();
         if contents.profile(&did).is_some_and(|p| p.identity.is_some()) {
             return Err(DernError::new(
@@ -932,7 +1067,7 @@ impl DernClient {
         drop(secret_key_raw);
         let (_, mut contents) = self.fresh_keyring(&protection)?;
         let fresh_device = contents.profiles().is_empty() && contents.identity.is_none();
-        let net = sign_in(&handle, listener.as_ref()).await?;
+        let net = self.sign_in(&handle, listener.as_ref()).await?;
         let did = net.did().to_owned();
         if contents.profile(&did).is_some_and(|p| p.identity.is_some()) {
             return Err(DernError::new(
@@ -1375,41 +1510,42 @@ impl DernClient {
     }
 
     /// Runs OAuth sign-in for `handle` without requiring a local keyring,
-    /// inventories all Dern PDS records and spaces, revokes the temporary
-    /// OAuth grant, and returns the preview summary.
+    /// inventories all Dern PDS records and spaces, caches the temporary OAuth
+    /// session for confirmation reuse (bounded by [`PENDING_PURGE_TTL`]), and
+    /// returns the preview summary.
     pub async fn preview_purge_pds_with_sign_in(
         &self,
         handle: String,
         listener: Arc<dyn SignInListener>,
     ) -> Result<PdsPurgeSummary> {
-        let net = sign_in_only(&handle, listener.as_ref(), None).await?;
-        let res = preview_purge_pds_with_network(&net).await;
-        let _ = net.session().revoke().await;
-        res
+        self.preview_purge_pds_with_sign_in_using(
+            Xrpc::new(),
+            Arc::new(PlcResolver::new(PLC)),
+            handle,
+            listener,
+        )
+        .await
     }
 
-    /// Runs OAuth sign-in for `handle` without requiring a local keyring,
-    /// verifies `confirm_did` matches the signed-in DID, permanently deletes
-    /// all Dern PDS records and owned spaces, revokes the temporary OAuth
-    /// grant, and leaves any uninitialized local store clean.
+    /// Reuses a valid pending preview OAuth session for `confirm_did` (or runs
+    /// OAuth sign-in for `handle` without requiring a local keyring), verifies
+    /// `confirm_did` matches the signed-in DID, permanently deletes all Dern PDS
+    /// records and owned spaces, revokes the temporary OAuth grant, and leaves
+    /// any uninitialized local store clean.
     pub async fn purge_pds_with_sign_in(
         &self,
         handle: String,
         confirm_did: String,
         listener: Arc<dyn SignInListener>,
     ) -> Result<PdsPurgeSummary> {
-        if confirm_did.trim().is_empty() {
-            return Err(DernError::new(
-                "type the account DID to confirm PDS deletion",
-            ));
-        }
-        let net = sign_in_only(&handle, listener.as_ref(), Some(&confirm_did)).await?;
-        let res = purge_pds_with_network(&net, &confirm_did).await;
-        let _ = net.session().revoke().await;
-        if res.is_ok() && self.unlocked.lock().await.is_none() && !self.keyring_path().exists() {
-            let _ = TursoTrustStore::discard(&self.home.join("dern.db"));
-        }
-        res
+        self.purge_pds_with_sign_in_using(
+            Xrpc::new(),
+            Arc::new(PlcResolver::new(PLC)),
+            handle,
+            confirm_did,
+            listener,
+        )
+        .await
     }
 }
 
@@ -1685,6 +1821,134 @@ impl DernClient {
             })
         })
     }
+
+    fn register_pending_oauth(
+        &self,
+        loopback: &Loopback,
+        state: &str,
+    ) -> Result<(
+        tokio::sync::oneshot::Receiver<ManualCallback>,
+        PendingOAuthGuard,
+    )> {
+        self.pending_oauth.register(loopback, state)
+    }
+
+    async fn sign_in(&self, handle: &str, listener: &dyn SetupListener) -> Result<AtprotoNetwork> {
+        sign_in_with(
+            Xrpc::new(),
+            Arc::new(PlcResolver::new(PLC)),
+            handle,
+            None,
+            Some(&self.pending_oauth),
+            |url| listener.open_sign_in(url),
+        )
+        .await
+    }
+
+    async fn sign_in_only_with(
+        &self,
+        xrpc: Xrpc,
+        resolver: Arc<dyn DidResolver>,
+        handle: &str,
+        listener: &dyn SignInListener,
+        expected_confirm_did: Option<&str>,
+    ) -> Result<AtprotoNetwork> {
+        sign_in_with(
+            xrpc,
+            resolver,
+            handle,
+            expected_confirm_did,
+            Some(&self.pending_oauth),
+            |url| listener.open_sign_in(url),
+        )
+        .await
+    }
+
+    async fn preview_purge_pds_with_sign_in_using(
+        &self,
+        xrpc: Xrpc,
+        resolver: Arc<dyn DidResolver>,
+        handle: String,
+        listener: Arc<dyn SignInListener>,
+    ) -> Result<PdsPurgeSummary> {
+        if let Some(prev) = self.pending_purge.lock().await.take() {
+            let _ = prev.net.session().revoke().await;
+        }
+        let net = self
+            .sign_in_only_with(xrpc, resolver, &handle, listener.as_ref(), None)
+            .await?;
+        match preview_purge_pds_with_network(&net).await {
+            Ok(summary) => {
+                let prev = self
+                    .pending_purge
+                    .lock()
+                    .await
+                    .replace(PendingPurgeSession {
+                        did: summary.did.clone(),
+                        net,
+                        expires_at: std::time::Instant::now() + PENDING_PURGE_TTL,
+                    });
+                if let Some(old) = prev {
+                    let _ = old.net.session().revoke().await;
+                }
+                Ok(summary)
+            }
+            Err(e) => {
+                let _ = net.session().revoke().await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn purge_pds_with_sign_in_using(
+        &self,
+        xrpc: Xrpc,
+        resolver: Arc<dyn DidResolver>,
+        handle: String,
+        confirm_did: String,
+        listener: Arc<dyn SignInListener>,
+    ) -> Result<PdsPurgeSummary> {
+        let trimmed_did = confirm_did.trim();
+        if trimmed_did.is_empty() {
+            return Err(DernError::new(
+                "type the account DID to confirm PDS deletion",
+            ));
+        }
+        let net = match self.pending_purge.lock().await.take() {
+            Some(cached)
+                if cached.did == trimmed_did && cached.expires_at > std::time::Instant::now() =>
+            {
+                cached.net
+            }
+            Some(stale) => {
+                let _ = stale.net.session().revoke().await;
+                self.sign_in_only_with(
+                    xrpc,
+                    resolver,
+                    &handle,
+                    listener.as_ref(),
+                    Some(&confirm_did),
+                )
+                .await?
+            }
+            None => {
+                self.sign_in_only_with(
+                    xrpc,
+                    resolver,
+                    &handle,
+                    listener.as_ref(),
+                    Some(&confirm_did),
+                )
+                .await?
+            }
+        };
+        let res = purge_pds_with_network(&net, &confirm_did).await;
+        let _ = net.session().revoke().await;
+        if res.is_ok() && self.unlocked.lock().await.is_none() && !self.keyring_path().exists() {
+            let _ = TursoTrustStore::discard(&self.home.join("dern.db"));
+        }
+        res
+    }
 }
 
 /// The stored fields, then the fields the item's type derived, as
@@ -1883,6 +2147,7 @@ async fn sign_in_with(
     resolver: Arc<dyn DidResolver>,
     handle: &str,
     expected_confirm_did: Option<&str>,
+    pending_oauth: Option<&Arc<PendingOAuthSlot>>,
     open_sign_in: impl FnOnce(String),
 ) -> Result<AtprotoNetwork> {
     let handle = handle.trim().trim_start_matches('@');
@@ -1910,8 +2175,18 @@ async fn sign_in_with(
     )
     .await
     .map_err(|e| DernError::new(format!("starting OAuth sign-in: {e}")))?;
+    let (manual_rx, pending_guard) = match pending_oauth {
+        Some(slot) => {
+            let (rx, guard) = slot.register(&loopback, auth.state())?;
+            (Some(rx), Some(guard))
+        }
+        None => (None, None),
+    };
     open_sign_in(auth.url().to_owned());
-    let query = loopback.wait(auth.state(), SIGN_IN_TIMEOUT).await?;
+    let query = loopback
+        .wait_with_manual(auth.state(), SIGN_IN_TIMEOUT, manual_rx)
+        .await?;
+    drop(pending_guard);
     let grant = auth.complete(&xrpc, &query).await?;
     let session = Session::oauth(xrpc, grant, None)?;
     if session.did() != did {
@@ -1921,34 +2196,6 @@ async fn sign_in_with(
         )));
     }
     Ok(AtprotoNetwork::new(session, resolver))
-}
-
-/// Signs in to `handle`'s PDS with OAuth, through a loopback redirect that
-/// the phone's browser reaches on `127.0.0.1`.
-async fn sign_in(handle: &str, listener: &dyn SetupListener) -> Result<AtprotoNetwork> {
-    sign_in_with(
-        Xrpc::new(),
-        Arc::new(PlcResolver::new(PLC)),
-        handle,
-        None,
-        |url| listener.open_sign_in(url),
-    )
-    .await
-}
-
-async fn sign_in_only(
-    handle: &str,
-    listener: &dyn SignInListener,
-    expected_confirm_did: Option<&str>,
-) -> Result<AtprotoNetwork> {
-    sign_in_with(
-        Xrpc::new(),
-        Arc::new(PlcResolver::new(PLC)),
-        handle,
-        expected_confirm_did,
-        |url| listener.open_sign_in(url),
-    )
-    .await
 }
 
 async fn session_config(net: &AtprotoNetwork, handle: &str) -> SessionConfig {
@@ -3223,6 +3470,7 @@ mod tests {
             Arc::new(LocalStaticResolver(base.clone())),
             did_a,
             None,
+            None,
             complete_loopback(Arc::clone(&state), base.clone()),
         )
         .await
@@ -3239,6 +3487,7 @@ mod tests {
             Arc::new(LocalStaticResolver(base.clone())),
             did_a,
             Some("did:plc:wrongdid"),
+            None,
             |_url| panic!("browser must not open when DID confirmation mismatches"),
         )
         .await;
@@ -3251,6 +3500,7 @@ mod tests {
             Arc::new(LocalStaticResolver(base.clone())),
             did_a,
             Some(did_a),
+            None,
             complete_loopback(Arc::clone(&state), base.clone()),
         )
         .await
@@ -3273,5 +3523,321 @@ mod tests {
         assert!(!client.keyring_path().exists());
         assert!(!dir.path().join("dern.db").exists());
         assert_eq!(state.lock().await.revoked_sessions, 2);
+    }
+
+    #[tokio::test]
+    async fn submit_oauth_callback_without_active_sign_in_returns_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = DernClient::new(dir.path().to_string_lossy().into_owned());
+        let err = client
+            .submit_oauth_callback("http://127.0.0.1:12345/callback?code=a&state=b".into())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("no sign-in is currently waiting"),
+            "{err}"
+        );
+        client.cancel_pending_oauth();
+    }
+
+    #[tokio::test]
+    async fn submit_oauth_callback_invalid_keeps_loopback_alive_and_valid_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = DernClient::new(dir.path().to_string_lossy().into_owned());
+        let lb = Loopback::bind().unwrap();
+        let port = lb.port();
+        let (rx, guard) = client
+            .register_pending_oauth(&lb, "expected-state")
+            .unwrap();
+        let mut wait_task =
+            tokio::spawn(lb.wait_with_manual("expected-state", Duration::from_secs(5), Some(rx)));
+
+        // Wrong state must error without killing the active loopback waiter.
+        let bad_state = client
+            .submit_oauth_callback(format!(
+                "http://127.0.0.1:{port}/callback?code=c1&state=wrong"
+            ))
+            .unwrap_err();
+        assert!(bad_state.to_string().contains("state"), "{bad_state}");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut wait_task)
+                .await
+                .is_err(),
+            "loopback waiter should still be alive after bad state"
+        );
+
+        // Wrong port must error without killing the active loopback waiter.
+        let bad_port_num = if port == u16::MAX { port - 1 } else { port + 1 };
+        let bad_port = client
+            .submit_oauth_callback(format!(
+                "http://127.0.0.1:{bad_port_num}/callback?code=c1&state=expected-state"
+            ))
+            .unwrap_err();
+        assert!(bad_port.to_string().contains("port"), "{bad_port}");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut wait_task)
+                .await
+                .is_err(),
+            "loopback waiter should still be alive after bad port"
+        );
+
+        // Valid HTTPS-upgraded loopback URL resolves wait_with_manual cleanly.
+        client
+            .submit_oauth_callback(format!(
+                "https://127.0.0.1:{port}/callback?code=c99&state=expected-state&iss=https%3A%2F%2Frawkode.dev"
+            ))
+            .unwrap();
+        let query = wait_task.await.unwrap().unwrap();
+        assert_eq!(
+            query,
+            "code=c99&state=expected-state&iss=https%3A%2F%2Frawkode.dev"
+        );
+        drop(guard);
+        assert!(
+            client
+                .submit_oauth_callback(format!(
+                    "http://127.0.0.1:{port}/callback?code=c99&state=expected-state"
+                ))
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_pending_oauth_unblocks_loopback_wait_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = DernClient::new(dir.path().to_string_lossy().into_owned());
+        let lb = Loopback::bind().unwrap();
+        let (rx, _guard) = client.register_pending_oauth(&lb, "s-cancel").unwrap();
+        let wait_task =
+            tokio::spawn(lb.wait_with_manual("s-cancel", Duration::from_secs(60), Some(rx)));
+
+        client.cancel_pending_oauth();
+        let res = tokio::time::timeout(Duration::from_secs(1), wait_task)
+            .await
+            .expect("cancel must unblock wait promptly")
+            .unwrap();
+        let err = res.unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn pending_oauth_guard_only_clears_matching_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = DernClient::new(dir.path().to_string_lossy().into_owned());
+        let lb1 = Loopback::bind().unwrap();
+        let lb2 = Loopback::bind().unwrap();
+        let port2 = lb2.port();
+
+        let (rx1, guard1) = client.register_pending_oauth(&lb1, "state-1").unwrap();
+        let (rx2, guard2) = client.register_pending_oauth(&lb2, "state-2").unwrap();
+
+        assert_eq!(rx1.await.unwrap(), ManualCallback::Cancelled);
+        drop(guard1);
+
+        client
+            .submit_oauth_callback(format!(
+                "http://127.0.0.1:{port2}/callback?code=ok&state=state-2"
+            ))
+            .unwrap();
+        assert_eq!(
+            rx2.await.unwrap(),
+            ManualCallback::CallbackQuery("code=ok&state=state-2".into())
+        );
+        drop(guard2);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // end-to-end preview session reuse, expiry, mismatch, and lock revocation test
+    async fn pending_purge_session_reuses_matching_did_and_handles_expiry_mismatch_and_lock() {
+        struct CountingManualListener {
+            client: Arc<DernClient>,
+            state: Arc<Mutex<MockPdsState>>,
+            base_url: String,
+            opens: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl SignInListener for CountingManualListener {
+            fn open_sign_in(&self, _url: String) {
+                self.opens.fetch_add(1, Ordering::SeqCst);
+                let client = Arc::clone(&self.client);
+                let state = Arc::clone(&self.state);
+                let base_url = self.base_url.clone();
+                tokio::spawn(async move {
+                    let (oauth_state, redirect_uri) = {
+                        let st = state.lock().await;
+                        (
+                            st.last_oauth_state.clone().unwrap(),
+                            st.last_oauth_redirect.clone().unwrap(),
+                        )
+                    };
+                    let mut callback = url::Url::parse(&redirect_uri).unwrap();
+                    callback
+                        .query_pairs_mut()
+                        .append_pair("code", "auth-code-1")
+                        .append_pair("state", &oauth_state)
+                        .append_pair("iss", &base_url);
+                    client.submit_oauth_callback(callback.into()).unwrap();
+                });
+            }
+        }
+
+        struct PanicIfOpenedListener;
+        impl SignInListener for PanicIfOpenedListener {
+            fn open_sign_in(&self, url: String) {
+                panic!("unexpected browser sign-in prompt for {url}");
+            }
+        }
+
+        let did_a = "did:plc:alicepurgereuseaaaaaaaaa";
+        let did_b = "did:plc:bobbbbbbbbbbbbbbbbbbbbbb";
+        let (base, state) = spawn_mock_pds(did_a).await;
+        let (personal, _pairing, _team_bob) = {
+            let mut st = state.lock().await;
+            seed_mock_pds(&mut st, did_a, did_b)
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = DernClient::new(dir.path().to_string_lossy().into_owned());
+        let xrpc = Xrpc::new().with_insecure_local(true);
+        let resolver: Arc<dyn DidResolver> = Arc::new(LocalStaticResolver(base.clone()));
+
+        // 1. Preview caches PendingPurgeSession without revoking yet; purge reuses it with 0 extra OAuth prompts.
+        let opens1 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let preview = client
+            .preview_purge_pds_with_sign_in_using(
+                xrpc.clone(),
+                Arc::clone(&resolver),
+                did_a.into(),
+                Arc::new(CountingManualListener {
+                    client: Arc::clone(&client),
+                    state: Arc::clone(&state),
+                    base_url: base.clone(),
+                    opens: Arc::clone(&opens1),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview.did, did_a);
+        assert_eq!(opens1.load(Ordering::SeqCst), 1);
+        assert_eq!(state.lock().await.revoked_sessions, 0);
+        assert!(client.pending_purge.lock().await.is_some());
+
+        let report = client
+            .purge_pds_with_sign_in_using(
+                xrpc.clone(),
+                Arc::clone(&resolver),
+                did_a.into(),
+                format!("  {did_a}  "),
+                Arc::new(PanicIfOpenedListener),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.did, did_a);
+        assert_eq!(report.owned_vault_spaces, vec![personal.clone()]);
+        assert_eq!(state.lock().await.revoked_sessions, 1);
+        assert!(client.pending_purge.lock().await.is_none());
+        assert!(!dir.path().join("dern.db").exists());
+
+        // 2. Second preview revokes previous cached session; lock() clears and revokes active cache.
+        {
+            let mut st = state.lock().await;
+            seed_mock_pds(&mut st, did_a, did_b);
+        }
+        let opens2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listener2 = Arc::new(CountingManualListener {
+            client: Arc::clone(&client),
+            state: Arc::clone(&state),
+            base_url: base.clone(),
+            opens: Arc::clone(&opens2),
+        });
+        client
+            .preview_purge_pds_with_sign_in_using(
+                xrpc.clone(),
+                Arc::clone(&resolver),
+                did_a.into(),
+                Arc::clone(&listener2) as Arc<dyn SignInListener>,
+            )
+            .await
+            .unwrap();
+        assert_eq!(state.lock().await.revoked_sessions, 1);
+        client
+            .preview_purge_pds_with_sign_in_using(
+                xrpc.clone(),
+                Arc::clone(&resolver),
+                did_a.into(),
+                listener2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(opens2.load(Ordering::SeqCst), 2);
+        assert_eq!(state.lock().await.revoked_sessions, 2);
+        assert!(client.pending_purge.lock().await.is_some());
+
+        client.lock().await;
+        assert!(client.pending_purge.lock().await.is_none());
+        assert_eq!(state.lock().await.revoked_sessions, 3);
+
+        // 3. Mismatched confirm_did invalidates and revokes cached session before rejecting.
+        let opens3 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        client
+            .preview_purge_pds_with_sign_in_using(
+                xrpc.clone(),
+                Arc::clone(&resolver),
+                did_a.into(),
+                Arc::new(CountingManualListener {
+                    client: Arc::clone(&client),
+                    state: Arc::clone(&state),
+                    base_url: base.clone(),
+                    opens: Arc::clone(&opens3),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(state.lock().await.revoked_sessions, 3);
+        let mismatch = client
+            .purge_pds_with_sign_in_using(
+                xrpc.clone(),
+                Arc::clone(&resolver),
+                did_a.into(),
+                "did:plc:wrongdid".into(),
+                Arc::new(PanicIfOpenedListener),
+            )
+            .await;
+        assert!(mismatch.is_err());
+        assert!(client.pending_purge.lock().await.is_none());
+        assert_eq!(state.lock().await.revoked_sessions, 4);
+
+        // 4. Expired TTL revokes stale session and falls back cleanly to a fresh OAuth sign-in.
+        let opens4 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listener4 = Arc::new(CountingManualListener {
+            client: Arc::clone(&client),
+            state: Arc::clone(&state),
+            base_url: base.clone(),
+            opens: Arc::clone(&opens4),
+        });
+        client
+            .preview_purge_pds_with_sign_in_using(
+                xrpc.clone(),
+                Arc::clone(&resolver),
+                did_a.into(),
+                Arc::clone(&listener4) as Arc<dyn SignInListener>,
+            )
+            .await
+            .unwrap();
+        client
+            .pending_purge
+            .lock()
+            .await
+            .as_mut()
+            .unwrap()
+            .expires_at = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        let fallback_report = client
+            .purge_pds_with_sign_in_using(xrpc, resolver, did_a.into(), did_a.into(), listener4)
+            .await
+            .unwrap();
+        assert_eq!(fallback_report.did, did_a);
+        assert_eq!(opens4.load(Ordering::SeqCst), 2);
+        // 4 before + 1 stale revoked + 1 fresh session revoked after purge = 6.
+        assert_eq!(state.lock().await.revoked_sessions, 6);
     }
 }

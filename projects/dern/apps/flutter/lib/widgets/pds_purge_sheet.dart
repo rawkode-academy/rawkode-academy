@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../bridge/models.dart';
 import '../state/dern_controller.dart';
 import '../theme/dern_theme.dart';
+import 'oauth_pending_card.dart';
 
 /// Modal sheet guiding the user through inspecting a [PdsPurgePlan] and
 /// typing the exact target DID before deleting Dern records from the PDS.
@@ -68,81 +71,96 @@ class _PdsPurgeSheetState extends State<PdsPurgeSheet> {
         final typedDid = _confirmDidCtrl.text.trim();
         final matchesDid = plan != null && typedDid.isNotEmpty && typedDid == plan.did;
 
-        return Padding(
-          padding: EdgeInsets.only(
-            left: 20,
-            right: 20,
-            top: 20,
-            bottom: MediaQuery.viewInsetsOf(context).bottom + 24,
-          ),
-          child: SingleChildScrollView(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Row(
-                  children: <Widget>[
-                    Icon(Icons.delete_forever, color: scheme.error),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        widget.withSignIn
-                            ? 'Reset existing Dern data on PDS'
-                            : 'Delete all Dern data from PDS',
-                        style: Theme.of(context).textTheme.titleLarge,
+        return PopScope(
+          onPopInvokedWithResult: (didPop, _) {
+            if (didPop && ctrl.pendingSignInUrl != null) {
+              unawaited(ctrl.cancelPendingOAuth());
+            }
+          },
+          child: Padding(
+            padding: EdgeInsets.only(
+              left: 20,
+              right: 20,
+              top: 20,
+              bottom: MediaQuery.viewInsetsOf(context).bottom + 24,
+            ),
+            child: SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Row(
+                    children: <Widget>[
+                      Icon(Icons.delete_forever, color: scheme.error),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          widget.withSignIn
+                              ? 'Reset existing Dern data on PDS'
+                              : 'Delete all Dern data from PDS',
+                          style: Theme.of(context).textTheme.titleLarge,
+                        ),
                       ),
+                      IconButton(
+                        onPressed: () {
+                          if (ctrl.pendingSignInUrl != null) {
+                            unawaited(ctrl.cancelPendingOAuth());
+                          }
+                          Navigator.of(context).pop();
+                        },
+                        icon: const Icon(Icons.close),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    'Removes all Dern public identity records, owned vault spaces, and pairing '
+                    'mailboxes from your ATProto PDS. Shared spaces owned by other accounts are left intact.',
+                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                        ),
+                  ),
+                  const SizedBox(height: 16),
+                  if (widget.withSignIn && plan == null && summary == null) ...<Widget>[
+                    TextField(
+                      controller: _handleCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'Handle or DID',
+                        hintText: 'you.bsky.social',
+                      ),
+                      onChanged: (_) => setState(() {}),
                     ),
-                    IconButton(
-                      onPressed: () => Navigator.of(context).pop(),
-                      icon: const Icon(Icons.close),
+                    const SizedBox(height: 12),
+                    FilledButton.icon(
+                      onPressed: ctrl.busy || _handleCtrl.text.trim().isEmpty
+                          ? null
+                          : () => ctrl.previewPurgePdsWithSignIn(_handleCtrl.text.trim()),
+                      icon: const Icon(Icons.search),
+                      label: const Text('Inspect Dern PDS data'),
                     ),
                   ],
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  'Removes all Dern public identity records, owned vault spaces, and pairing '
-                  'mailboxes from your ATProto PDS. Shared spaces owned by other accounts are left intact.',
-                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                        color: scheme.onSurfaceVariant,
+                  if (ctrl.busy) ...<Widget>[
+                    const SizedBox(height: 12),
+                    const LinearProgressIndicator(),
+                  ],
+                  if (ctrl.pendingSignInUrl != null) ...<Widget>[
+                    const SizedBox(height: 12),
+                    OAuthPendingCard(controller: ctrl),
+                  ],
+                  if (ctrl.error != null) ...<Widget>[
+                    const SizedBox(height: 12),
+                    Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: scheme.errorContainer,
+                        borderRadius: BorderRadius.circular(12),
                       ),
-                ),
-                const SizedBox(height: 16),
-                if (widget.withSignIn && plan == null && summary == null) ...<Widget>[
-                  TextField(
-                    controller: _handleCtrl,
-                    decoration: const InputDecoration(
-                      labelText: 'Handle or DID',
-                      hintText: 'you.bsky.social',
+                      child: Text(
+                        ctrl.error!,
+                        style: TextStyle(color: scheme.onErrorContainer),
+                      ),
                     ),
-                    onChanged: (_) => setState(() {}),
-                  ),
-                  const SizedBox(height: 12),
-                  FilledButton.icon(
-                    onPressed: ctrl.busy || _handleCtrl.text.trim().isEmpty
-                        ? null
-                        : () => ctrl.previewPurgePdsWithSignIn(_handleCtrl.text.trim()),
-                    icon: const Icon(Icons.search),
-                    label: const Text('Inspect Dern PDS data'),
-                  ),
-                ],
-                if (ctrl.busy) ...<Widget>[
-                  const SizedBox(height: 12),
-                  const LinearProgressIndicator(),
-                ],
-                if (ctrl.error != null) ...<Widget>[
-                  const SizedBox(height: 12),
-                  Container(
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: scheme.errorContainer,
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Text(
-                      ctrl.error!,
-                      style: TextStyle(color: scheme.onErrorContainer),
-                    ),
-                  ),
-                ],
+                  ],
                 if (plan != null) ...<Widget>[
                   const SizedBox(height: 12),
                   Card(
@@ -242,6 +260,7 @@ class _PdsPurgeSheetState extends State<PdsPurgeSheet> {
                 ],
               ],
             ),
+          ),
           ),
         );
       },

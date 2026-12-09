@@ -8,6 +8,8 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <!-- Block non-system overlay windows above sensitive activities (API 31+). -->
     <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
+    <!-- Keep Dern's 127.0.0.1 OAuth loopback listener unfrozen while the browser is foregrounded. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
 
     <queries>
@@ -38,6 +40,9 @@
         <package android:name="com.opera.mini.native" />
         <package android:name="app.vanadium.browser" />
         <package android:name="org.cromite.cromite" />
+        <intent>
+            <action android:name="androidx.browser.customtabs.action.CustomTabsService" />
+        </intent>
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <category android:name="android.intent.category.BROWSABLE" />
@@ -70,6 +75,13 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Keeps Dern's loopback OAuth listener unfrozen while the browser is foregrounded. -->
+        <service
+            android:name=".OAuthKeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="shortService"
+            tools:targetApi="upside_down_cake" />
 
         <!-- Offers Dern's logins, cards, and identities to other apps and pages, and saves new ones. -->
         <service

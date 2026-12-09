@@ -297,4 +297,49 @@ void main() {
       expect(find.text('Enabled'), findsOneWidget);
     });
   });
+
+  group('MethodChannelBridge OAuth pending/fallback callbacks', () {
+    test('invokes submitOAuthCallback, cancelPendingOAuth, openSignInUrl and forwards host events',
+        () async {
+      final calls = <MethodCall>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        return null;
+      });
+
+      final bridge = MethodChannelBridge(channel: channel);
+      final events = <String?>[];
+      bridge.setPendingSignInListener(events.add);
+
+      const pendingUrl = 'https://pds.example/oauth/authorize?request_uri=urn:req-1';
+      final pendingMsg = const StandardMethodCodec().encodeMethodCall(
+        const MethodCall('onSignInPending', <String, dynamic>{'url': pendingUrl}),
+      );
+      await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .handlePlatformMessage(MethodChannelBridge.channelName, pendingMsg, (_) {});
+
+      await bridge.openSignInUrl(pendingUrl);
+      await bridge.submitOAuthCallback('http://127.0.0.1:4321/callback?code=abc&state=xyz');
+      await bridge.cancelPendingOAuth();
+
+      final finishedMsg = const StandardMethodCodec().encodeMethodCall(
+        const MethodCall('onSignInFinished'),
+      );
+      await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .handlePlatformMessage(MethodChannelBridge.channelName, finishedMsg, (_) {});
+
+      expect(events, <String?>[pendingUrl, null]);
+      expect(calls.map((c) => c.method).toList(), <String>[
+        'openSignInUrl',
+        'submitOAuthCallback',
+        'cancelPendingOAuth',
+      ]);
+      expect(calls[0].arguments, <String, dynamic>{'url': pendingUrl});
+      expect(calls[1].arguments, <String, dynamic>{
+        'url': 'http://127.0.0.1:4321/callback?code=abc&state=xyz',
+      });
+      expect(calls[2].arguments, isNull);
+    });
+  });
 }

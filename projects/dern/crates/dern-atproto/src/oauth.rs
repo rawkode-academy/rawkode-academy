@@ -51,8 +51,10 @@ use crate::xrpc::{BytesResponse, Response, Xrpc};
 const ACCESS_REFRESH_MARGIN_SECS: u64 = 30;
 const MAX_TRANSIENT_RETRIES: u32 = 3;
 const MAX_CALLBACK_HEAD_BYTES: usize = 16 * 1024;
-const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(3);
+const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const CALLBACK_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_CALLBACK_CONNS: usize = 16;
+const CALLBACK_OK_HTML: &str = "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Dern</title><style>body{font-family:system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1.25rem;line-height:1.5}</style><h2>Sign-in complete</h2><p>Dern has your authorization. You can close this tab and return to Dern.</p>";
 
 /// Future returned by [`GrantSink`].
 pub type GrantSinkFuture = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
@@ -1114,6 +1116,82 @@ impl OAuthAuth {
     }
 }
 
+/// Outcome delivered externally (e.g. pasted redirect URL or user cancellation)
+/// while [`Loopback::wait_with_manual`] is listening on `127.0.0.1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManualCallback {
+    /// Validated callback query string (without leading `?`).
+    CallbackQuery(String),
+    /// User cancelled the in-flight sign-in.
+    Cancelled,
+}
+
+/// Validates a manually pasted OAuth redirect URL against the active loopback
+/// listener's port and CSRF `state`, returning its query string (without `?`).
+pub fn validate_manual_callback_url(
+    raw: &str,
+    expected_port: u16,
+    expected_state: &str,
+) -> Result<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(Error::malformed(
+            "oauth callback",
+            "paste the redirect URL from your browser",
+        ));
+    }
+    if raw.contains('#') || raw.bytes().any(|b| b.is_ascii_control()) {
+        return Err(Error::malformed(
+            "oauth callback",
+            "redirect URL contains invalid characters or a fragment",
+        ));
+    }
+    let url = Url::parse(raw).map_err(|e| Error::malformed("oauth callback", e))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(Error::malformed(
+            "oauth callback",
+            "redirect URL must use http:// or https://",
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(Error::malformed(
+            "oauth callback",
+            "redirect URL must not contain userinfo",
+        ));
+    }
+    if !matches!(url.host(), Some(Host::Ipv4(ip)) if ip == Ipv4Addr::LOCALHOST) {
+        return Err(Error::malformed(
+            "oauth callback",
+            "redirect URL host must be 127.0.0.1",
+        ));
+    }
+    if url.port() != Some(expected_port) {
+        return Err(Error::malformed(
+            "oauth callback",
+            format!(
+                "redirect URL port does not match active sign-in listener (expected {expected_port})"
+            ),
+        ));
+    }
+    if url.path() != "/callback" {
+        return Err(Error::malformed(
+            "oauth callback",
+            "redirect URL path must be /callback",
+        ));
+    }
+    let query = url.query().unwrap_or("");
+    let params = parse_callback_query(query)?;
+    let got_state = params
+        .get("state")
+        .ok_or_else(|| Error::NotAuthorized("missing OAuth state in redirect URL".into()))?;
+    if !ct_eq(got_state.as_bytes(), expected_state.as_bytes()) {
+        return Err(Error::NotAuthorized(
+            "OAuth state in redirect URL does not match active sign-in".into(),
+        ));
+    }
+    Ok(query.to_owned())
+}
+
 /// A one-shot native async listener for the OAuth redirect on `127.0.0.1`.
 pub struct Loopback {
     listener: std::net::TcpListener,
@@ -1140,6 +1218,12 @@ impl Loopback {
         })
     }
 
+    /// The bound local TCP port on `127.0.0.1`.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
     /// The redirect URI to register.
     #[must_use]
     pub fn redirect_uri(&self) -> &str {
@@ -1152,6 +1236,22 @@ impl Loopback {
     /// Unrelated requests and mismatched `state` callbacks receive an error
     /// response without terminating the listener.
     pub async fn wait(self, expected_state: &str, timeout: Duration) -> Result<String> {
+        self.wait_with_manual(expected_state, timeout, None).await
+    }
+
+    /// Waits asynchronously for either the browser to reach `/callback` on
+    /// `127.0.0.1` or an external [`ManualCallback`] completion/cancellation
+    /// signal on `manual_rx`, returning the validated callback query string.
+    ///
+    /// Unrelated requests and mismatched `state` callbacks receive an error
+    /// response without terminating the listener. Dropping the `manual_rx`
+    /// sender disables the manual channel without aborting the TCP listener.
+    pub async fn wait_with_manual(
+        self,
+        expected_state: &str,
+        timeout: Duration,
+        mut manual_rx: Option<tokio::sync::oneshot::Receiver<ManualCallback>>,
+    ) -> Result<String> {
         let expected_host = Arc::new(format!("127.0.0.1:{}", self.port));
         let expected_state = Arc::new(Zeroizing::new(expected_state.to_owned()));
         let listener = tokio::net::TcpListener::from_std(self.listener)
@@ -1173,12 +1273,37 @@ impl Loopback {
                             return Ok(query);
                         }
                     }
+                    manual = async { manual_rx.as_mut().expect("guarded").await }, if manual_rx.is_some() => {
+                        match manual {
+                            Ok(ManualCallback::CallbackQuery(q)) => return Ok(q),
+                            Ok(ManualCallback::Cancelled) => {
+                                return Err(Error::port("oauth callback", "sign-in cancelled"));
+                            }
+                            Err(_) => {
+                                manual_rx = None;
+                            }
+                        }
+                    }
                 }
             }
         })
         .await
         .map_err(|_| Error::port("oauth callback", "timed out waiting for sign-in"))?
     }
+}
+
+async fn drain_peer_fin(stream: &mut tokio::net::TcpStream) {
+    let mut sink = [0u8; 256];
+    let mut drained = 0usize;
+    let _ = tokio::time::timeout(CALLBACK_DRAIN_TIMEOUT, async {
+        while drained < MAX_CALLBACK_HEAD_BYTES {
+            match stream.read(&mut sink).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => drained += n,
+            }
+        }
+    })
+    .await;
 }
 
 async fn handle_callback_conn(
@@ -1191,20 +1316,21 @@ async fn handle_callback_conn(
         .ok()??;
     match evaluate_callback_request(&head, expected_host, expected_state) {
         CallbackDisposition::Accepted(query) => {
-            let _ = stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\n\
-                      content-type: text/html; charset=utf-8\r\n\
-                      cache-control: no-store\r\n\
-                      referrer-policy: no-referrer\r\n\
-                      x-content-type-options: nosniff\r\n\
-                      connection: close\r\n\r\n\
-                      <!doctype html><title>Dern</title>\
-                      <p>Dern has your answer. You can close this tab.</p>",
-                )
-                .await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 content-type: text/html; charset=utf-8\r\n\
+                 content-length: {}\r\n\
+                 cache-control: no-store\r\n\
+                 referrer-policy: no-referrer\r\n\
+                 x-content-type-options: nosniff\r\n\
+                 connection: close\r\n\r\n\
+                 {CALLBACK_OK_HTML}",
+                CALLBACK_OK_HTML.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
             let _ = stream.flush().await;
             let _ = stream.shutdown().await;
+            drain_peer_fin(&mut stream).await;
             Some(query)
         }
         CallbackDisposition::NotFound => {
@@ -1219,6 +1345,7 @@ async fn handle_callback_conn(
                 )
                 .await;
             let _ = stream.flush().await;
+            let _ = stream.shutdown().await;
             None
         }
         CallbackDisposition::BadRequest => {
@@ -1233,6 +1360,7 @@ async fn handle_callback_conn(
                 )
                 .await;
             let _ = stream.flush().await;
+            let _ = stream.shutdown().await;
             None
         }
     }
@@ -1831,5 +1959,153 @@ mod tests {
         let post_grant = auth.grant().await;
         assert_eq!(post_grant.refresh_token, "");
         assert!(post_grant.access_token.is_none());
+    }
+
+    #[tokio::test]
+    async fn loopback_tcp_callback_returns_content_length_and_clean_eof() {
+        let lb = Loopback::bind().unwrap();
+        let port = lb.port();
+        assert_eq!(Url::parse(lb.redirect_uri()).unwrap().port().unwrap(), port);
+        let addr = format!("127.0.0.1:{port}");
+        let wait_task = tokio::spawn(lb.wait("state-123", Duration::from_secs(5)));
+
+        let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        s.write_all(
+            format!(
+                "GET /callback?code=c1&state=state-123&iss=https%3A%2F%2Fas.example HTTP/1.1\r\n\
+                 Host: {addr}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let resp = String::from_utf8(raw).unwrap();
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        let content_length: usize = head
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse().ok())
+                    .flatten()
+            })
+            .expect("missing content-length header");
+        assert_eq!(content_length, body.len());
+        assert_eq!(body, CALLBACK_OK_HTML);
+        assert!(body.contains("Sign-in complete"));
+
+        let query = wait_task.await.unwrap().unwrap();
+        assert_eq!(
+            query,
+            "code=c1&state=state-123&iss=https%3A%2F%2Fas.example"
+        );
+    }
+
+    #[test]
+    fn validate_manual_callback_url_validates_scheme_host_port_path_and_state() {
+        let port = 37769;
+        let state = "state-xyz";
+        let expected_query =
+            "code=01c581e3b1d74c5eb53fdecfa17a9a8c&state=state-xyz&iss=https%3A%2F%2Frawkode.dev";
+
+        let plain_http = format!("http://127.0.0.1:{port}/callback?{expected_query}");
+        assert_eq!(
+            validate_manual_callback_url(&plain_http, port, state).unwrap(),
+            expected_query
+        );
+
+        let upgraded_https = format!("  https://127.0.0.1:{port}/callback?{expected_query}\n");
+        assert_eq!(
+            validate_manual_callback_url(&upgraded_https, port, state).unwrap(),
+            expected_query
+        );
+
+        // Wrong/missing state returns NotAuthorized.
+        assert!(matches!(
+            validate_manual_callback_url(
+                &format!("http://127.0.0.1:{port}/callback?code=a&state=wrong"),
+                port,
+                state
+            ),
+            Err(Error::NotAuthorized(_))
+        ));
+        assert!(matches!(
+            validate_manual_callback_url(
+                &format!("http://127.0.0.1:{port}/callback?code=a"),
+                port,
+                state
+            ),
+            Err(Error::NotAuthorized(_))
+        ));
+
+        // Wrong port, wrong host, wrong path, scheme, fragments, duplicates, control chars, empty.
+        let malformed_cases = [
+            "",
+            "   \n\t ",
+            "not a url",
+            "ftp://127.0.0.1:37769/callback?code=a&state=state-xyz",
+            "http://user:pass@127.0.0.1:37769/callback?code=a&state=state-xyz",
+            "http://localhost:37769/callback?code=a&state=state-xyz",
+            "http://127.0.0.2:37769/callback?code=a&state=state-xyz",
+            "http://[::1]:37769/callback?code=a&state=state-xyz",
+            "https://evil.example:37769/callback?code=a&state=state-xyz",
+            "http://127.0.0.1:37770/callback?code=a&state=state-xyz",
+            "http://127.0.0.1/callback?code=a&state=state-xyz",
+            "http://127.0.0.1:37769/other?code=a&state=state-xyz",
+            "http://127.0.0.1:37769/callback/extra?code=a&state=state-xyz",
+            "http://127.0.0.1:37769/callback?code=a&state=state-xyz#frag",
+            "http://127.0.0.1:37769/callback?code=a&state=state-xyz#",
+            "http://127.0.0.1:37769/callback?code=1&code=2&state=state-xyz",
+            "http://127.0.0.1:37769/callback?code=a\x00&state=state-xyz",
+            "http://127.0.0.1:37769/callback?code=a\n&state=state-xyz",
+        ];
+        for bad in malformed_cases {
+            assert!(
+                validate_manual_callback_url(bad, port, state).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_wait_with_manual_supports_query_cancel_and_dropped_sender() {
+        // 1. ManualCallback::CallbackQuery resolves wait_with_manual.
+        let lb1 = Loopback::bind().unwrap();
+        let (tx1, rx1) = tokio::sync::oneshot::channel();
+        let t1 = tokio::spawn(lb1.wait_with_manual("s1", Duration::from_secs(5), Some(rx1)));
+        tx1.send(ManualCallback::CallbackQuery("code=c1&state=s1".into()))
+            .unwrap();
+        assert_eq!(t1.await.unwrap().unwrap(), "code=c1&state=s1");
+
+        // 2. ManualCallback::Cancelled returns cancellation error.
+        let lb2 = Loopback::bind().unwrap();
+        let (tx2, rx2) = tokio::sync::oneshot::channel();
+        let t2 = tokio::spawn(lb2.wait_with_manual("s2", Duration::from_secs(5), Some(rx2)));
+        tx2.send(ManualCallback::Cancelled).unwrap();
+        let err = t2.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+
+        // 3. Dropped sender disables manual branch without preventing TCP callback.
+        let lb3 = Loopback::bind().unwrap();
+        let port3 = lb3.port();
+        let addr3 = format!("127.0.0.1:{port3}");
+        let (tx3, rx3) = tokio::sync::oneshot::channel();
+        drop(tx3);
+        let t3 = tokio::spawn(lb3.wait_with_manual("s3", Duration::from_secs(5), Some(rx3)));
+        tokio::task::yield_now().await;
+        let mut s = tokio::net::TcpStream::connect(&addr3).await.unwrap();
+        s.write_all(
+            format!("GET /callback?code=tcp&state=s3 HTTP/1.1\r\nHost: {addr3}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
+        assert_eq!(t3.await.unwrap().unwrap(), "code=tcp&state=s3");
     }
 }

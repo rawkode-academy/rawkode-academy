@@ -32,11 +32,13 @@ class MainActivity : FlutterFragmentActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         val plugin = DernBridgePlugin(this)
-        bridgePlugin = plugin
-        MethodChannel(
+        val channel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             DernBridgePlugin.CHANNEL_NAME,
-        ).setMethodCallHandler(plugin)
+        )
+        plugin.attachChannel(channel)
+        channel.setMethodCallHandler(plugin)
+        bridgePlugin = plugin
     }
 
     override fun onStart() {
@@ -52,6 +54,7 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     override fun onDestroy() {
+        OAuthKeepAliveService.forceStop(applicationContext)
         bridgePlugin?.dispose()
         bridgePlugin = null
         super.onDestroy()

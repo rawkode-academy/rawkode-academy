@@ -128,6 +128,10 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     var reauthSignInUrl by mutableStateOf<String?>(null)
         private set
 
+    /** Inline error from submitting a manual `127.0.0.1` OAuth callback URL. */
+    var oauthCallbackError by mutableStateOf<String?>(null)
+        private set
+
     var progress by mutableStateOf(SetupProgress())
         private set
     var account by mutableStateOf<AccountInfo?>(null)
@@ -267,6 +271,8 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun wipeUiOnLock() {
+        runCatching { client.cancelPendingOauth() }
+        OAuthKeepAliveService.stop(app)
         reauthJob?.cancel()
         reauthJob = null
         pdsPurgeJob?.cancel()
@@ -301,6 +307,7 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
         addDevice = AddDeviceState()
         sessionExpired = false
         reauthSignInUrl = null
+        oauthCallbackError = null
         pdsPurgePreview = null
         pdsPurgeFromSignIn = false
         pdsPurgeHandle = null
@@ -329,6 +336,8 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearPdsPurgeState() {
+        runCatching { client.cancelPendingOauth() }
+        OAuthKeepAliveService.stop(app)
         pdsPurgeJob?.cancel()
         pdsPurgeJob = null
         pdsPurgePreview = null
@@ -336,6 +345,7 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
         pdsPurgeHandle = null
         pdsPurgeSignInUrl = null
         pdsPurgeLoading = false
+        oauthCallbackError = null
         busy = false
     }
 
@@ -357,6 +367,7 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
         invalidateOnNewBiometric: Boolean,
     ) {
         error = null
+        oauthCallbackError = null
         pdsResetBanner = null
         progress = SetupProgress(message = "Resolving your account…")
         screen = Screen.SettingUp
@@ -386,6 +397,9 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
                 staged?.rollback()
                 error = messageOf(e)
                 screen = Screen.Welcome
+            } finally {
+                OAuthKeepAliveService.stop(app)
+                oauthCallbackError = null
             }
         }
     }
@@ -436,9 +450,13 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun cancelSetup() {
+        runCatching { client.cancelPendingOauth() }
+        OAuthKeepAliveService.stop(app)
         joinerDecision?.complete(false)
         setupJob?.cancel()
         setupJob = null
+        progress = SetupProgress()
+        oauthCallbackError = null
         screen = Screen.Welcome
     }
 
@@ -483,13 +501,17 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     fun reauthorize() {
         reauthJob?.cancel()
         reauthSignInUrl = null
+        oauthCallbackError = null
         error = null
         busy = true
         reauthJob = viewModelScope.launch {
             try {
                 client.reauthorize(
                     object : SignInListener {
-                        override fun openSignIn(url: String) = onMain { reauthSignInUrl = url }
+                        override fun openSignIn(url: String) {
+                            OAuthKeepAliveService.start(app)
+                            onMain { reauthSignInUrl = url }
+                        }
                     },
                 )
                 sessionExpired = false
@@ -502,7 +524,9 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: Exception) {
                 error = messageOf(e)
             } finally {
+                OAuthKeepAliveService.stop(app)
                 reauthSignInUrl = null
+                oauthCallbackError = null
                 busy = false
                 reauthJob = null
             }
@@ -510,10 +534,27 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun cancelReauthorize() {
+        runCatching { client.cancelPendingOauth() }
+        OAuthKeepAliveService.stop(app)
         reauthJob?.cancel()
         reauthJob = null
         reauthSignInUrl = null
+        oauthCallbackError = null
         busy = false
+    }
+
+    fun submitOAuthCallback(url: String) {
+        oauthCallbackError = null
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = runCatching { client.submitOauthCallback(url.trim()) }
+            onMain {
+                result.onFailure { err ->
+                    oauthCallbackError = if (err is Exception) messageOf(err) else (err.message ?: err.toString())
+                }.onSuccess {
+                    oauthCallbackError = null
+                }
+            }
+        }
     }
 
     fun lock() {
@@ -990,6 +1031,7 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
         pdsPurgeHandle = trimmed
         pdsPurgeSignInUrl = null
         pdsPurgeLoading = true
+        oauthCallbackError = null
         error = null
         pdsResetBanner = null
         pdsPurgeJob = viewModelScope.launch {
@@ -998,7 +1040,10 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
                 val summary = client.previewPurgePdsWithSignIn(
                     trimmed,
                     object : SignInListener {
-                        override fun openSignIn(url: String) = onMain { pdsPurgeSignInUrl = url }
+                        override fun openSignIn(url: String) {
+                            OAuthKeepAliveService.start(app)
+                            onMain { pdsPurgeSignInUrl = url }
+                        }
                     },
                 )
                 pdsPurgeSignInUrl = null
@@ -1011,8 +1056,10 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
                 pdsPurgeFromSignIn = false
                 error = messageOf(e)
             } finally {
+                OAuthKeepAliveService.stop(app)
                 pdsPurgeSignInUrl = null
                 pdsPurgeLoading = false
+                oauthCallbackError = null
                 busy = false
                 pdsPurgeJob = null
             }
@@ -1027,6 +1074,7 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
         }
         pdsPurgeJob?.cancel()
         pdsPurgeSignInUrl = null
+        oauthCallbackError = null
         error = null
         pdsPurgeJob = viewModelScope.launch {
             busy = true
@@ -1035,7 +1083,10 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
                     handle,
                     confirmDid,
                     object : SignInListener {
-                        override fun openSignIn(url: String) = onMain { pdsPurgeSignInUrl = url }
+                        override fun openSignIn(url: String) {
+                            OAuthKeepAliveService.start(app)
+                            onMain { pdsPurgeSignInUrl = url }
+                        }
                     },
                 )
                 pdsPurgeJob = null
@@ -1046,7 +1097,9 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
                 pdsPurgeSignInUrl = null
                 error = messageOf(e)
             } finally {
+                OAuthKeepAliveService.stop(app)
                 pdsPurgeSignInUrl = null
+                oauthCallbackError = null
                 busy = false
                 pdsPurgeJob = null
             }
@@ -1169,21 +1222,30 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private val listener = object : SetupListener {
-        override fun openSignIn(url: String) = onMain {
-            progress = progress.copy(message = "Approve Dern in your browser.", signInUrl = url)
+        override fun openSignIn(url: String) {
+            OAuthKeepAliveService.start(app)
+            onMain {
+                progress = progress.copy(message = "Approve Dern in your browser.", signInUrl = url)
+            }
         }
 
-        override fun showTicket(ticket: String) = onMain {
-            progress = progress.copy(
-                message = "Signed in. Now add this phone from a device that is already set up.",
-                ticket = ticket,
-            )
+        override fun showTicket(ticket: String) {
+            OAuthKeepAliveService.stop(app)
+            onMain {
+                oauthCallbackError = null
+                progress = progress.copy(
+                    message = "Signed in. Now add this phone from a device that is already set up.",
+                    ticket = ticket,
+                )
+            }
         }
 
         override fun approvePairingCode(code: String): Boolean {
+            OAuthKeepAliveService.stop(app)
             val answer = CompletableDeferred<Boolean>()
             joinerDecision = answer
             onMain {
+                oauthCallbackError = null
                 progress = progress.copy(
                     message = "Check the code matches on the other device, then approve it here.",
                     pairingCode = code,
@@ -1220,6 +1282,7 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
         action: suspend (Protection) -> AccountInfo,
     ) {
         error = null
+        oauthCallbackError = null
         pdsResetBanner = null
         progress = SetupProgress()
         screen = Screen.SettingUp
@@ -1249,8 +1312,17 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
                 staged?.rollback()
                 error = messageOf(e)
                 screen = Screen.Welcome
+            } finally {
+                OAuthKeepAliveService.stop(app)
+                oauthCallbackError = null
             }
         }
+    }
+
+    override fun onCleared() {
+        runCatching { client.cancelPendingOauth() }
+        OAuthKeepAliveService.forceStop(app)
+        super.onCleared()
     }
 
     private fun launchAction(action: suspend () -> Unit) {

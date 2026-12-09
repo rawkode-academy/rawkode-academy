@@ -14,11 +14,14 @@ import 'models.dart';
 class MethodChannelBridge implements DernBridge {
   MethodChannelBridge({
     MethodChannel? channel,
-  }) : _channel = channel ?? const MethodChannel(channelName);
+  }) : _channel = channel ?? const MethodChannel(channelName) {
+    _channel.setMethodCallHandler(_handleHostCall);
+  }
 
   static const String channelName = 'academy.rawkode.dern/bridge';
 
   final MethodChannel _channel;
+  void Function(String? url)? _pendingSignInListener;
 
   @override
   BackendMode get mode => BackendMode.nativeMethodChannel;
@@ -27,6 +30,30 @@ class MethodChannelBridge implements DernBridge {
   /// `ClipboardHelper` (`EXTRA_IS_SENSITIVE` + alarm) on Android and
   /// `UIPasteboard.withExpiration` (`localOnly: true`) on iOS.
   ClipboardPort get nativeClipboardPort => _NativeClipboardPort(_channel);
+
+  @override
+  void setPendingSignInListener(void Function(String? url)? listener) {
+    _pendingSignInListener = listener;
+  }
+
+  Future<dynamic> _handleHostCall(MethodCall call) async {
+    switch (call.method) {
+      case 'onSignInPending':
+        final args = call.arguments;
+        if (args is Map<dynamic, dynamic>) {
+          final url = args['url'];
+          if (url is String && url.isNotEmpty) {
+            _pendingSignInListener?.call(url);
+          }
+        }
+        return null;
+      case 'onSignInFinished':
+        _pendingSignInListener?.call(null);
+        return null;
+      default:
+        return null;
+    }
+  }
 
   Future<T> _invoke<T>(String method, [Map<String, dynamic>? args]) async {
     try {
@@ -197,6 +224,21 @@ class MethodChannelBridge implements DernBridge {
 
   @override
   Future<void> reauthorize() => _invoke<void>('reauthorize');
+
+  @override
+  Future<void> submitOAuthCallback(String callbackUrl) => _invoke<void>(
+        'submitOAuthCallback',
+        <String, dynamic>{'url': callbackUrl},
+      );
+
+  @override
+  Future<void> cancelPendingOAuth() => _invoke<void>('cancelPendingOAuth');
+
+  @override
+  Future<void> openSignInUrl(String url) => _invoke<void>(
+        'openSignInUrl',
+        <String, dynamic>{'url': url},
+      );
 
   @override
   Future<AccountInfo> account() async => AccountInfo.fromJson(await _invokeMap('account'));
