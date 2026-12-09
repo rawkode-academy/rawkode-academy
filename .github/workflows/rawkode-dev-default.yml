@@ -31,6 +31,8 @@ on:
     - projects/rawkode.dev/flake.lock/**
     - projects/rawkode.dev/flake.nix
     - projects/rawkode.dev/flake.nix/**
+    - projects/rawkode.dev/ids.cue
+    - projects/rawkode.dev/ids.cue/**
     - projects/rawkode.dev/package.json
     - projects/rawkode.dev/package.json/**
     - projects/rawkode.dev/panda.config.ts
@@ -44,6 +46,8 @@ on:
     - projects/rawkode.dev/src/**
     - projects/rawkode.dev/tsconfig.json
     - projects/rawkode.dev/tsconfig.json/**
+    - projects/rawkode.dev/wrangler.cue
+    - projects/rawkode.dev/wrangler.cue/**
     - projects/rawkode.dev/wrangler.jsonc
     - projects/rawkode.dev/wrangler.jsonc/**
   workflow_dispatch: {}
