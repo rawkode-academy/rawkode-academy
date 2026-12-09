@@ -25,6 +25,8 @@ on:
     - projects/rawkode.dev/astro.config.mjs/**
     - projects/rawkode.dev/env.cue
     - projects/rawkode.dev/env.cue/**
+    - projects/rawkode.dev/ids.cue
+    - projects/rawkode.dev/ids.cue/**
     - projects/rawkode.dev/package.json
     - projects/rawkode.dev/package.json/**
     - projects/rawkode.dev/panda.config.ts
@@ -37,6 +39,8 @@ on:
     - projects/rawkode.dev/src/**
     - projects/rawkode.dev/tsconfig.json
     - projects/rawkode.dev/tsconfig.json/**
+    - projects/rawkode.dev/wrangler.cue
+    - projects/rawkode.dev/wrangler.cue/**
     - projects/rawkode.dev/wrangler.jsonc
     - projects/rawkode.dev/wrangler.jsonc/**
     - projects/rawkode.dev/wrangler.preview-migrations.jsonc
