@@ -704,7 +704,6 @@ pub async fn contacts_sync(ctx: &Ctx) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use dern_core::crypto::{MlDsaKey, Signer as _};
-    use dern_core::ports::TrustStore as _;
     use dern_store::{PassphraseProtector, TursoTrustStore};
 
     use crate::context::Ctx;

@@ -13,7 +13,7 @@ use dern_core::keys::{DeviceId, DeviceKeys, DeviceKind, DevicePublic, LocalIdent
 use dern_core::pairing::{
     Certifier, Joiner, JoinerContext, PairingRole, PendingDevice, Sponsor, SponsorContext,
 };
-use dern_core::ports::{Clock as _, Publisher as _, SystemClock, TrustStore as _};
+use dern_core::ports::{Clock as _, Publisher as _, SystemClock};
 use dern_core::records::{DeviceRecord, RootRecord};
 use dern_pairing::{
     JoinerHooks, MailboxChannel, PairingChannel as _, PairingTicket, SponsorHooks, drive_joiner,

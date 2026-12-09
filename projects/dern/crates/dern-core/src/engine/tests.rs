@@ -1,14 +1,30 @@
 //! End-to-end scenarios against the in-memory network.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
+use crate::bundle::{self, MachinePublic, TrustAnchor};
+use crate::cert::{self, VerifiedAccount};
+use crate::encoding::Bytes;
+use crate::export_auth::{ExportAuthorization, ExportFormat, MAX_EXPORT_REAUTH_AGE_SECS};
+use crate::fsm::StateMachine as _;
+use crate::item::{self, ItemPlaintext, ItemType, SealItem};
+use crate::keys::{AccountKeys, DeviceKeys, DeviceKind, LocalIdentity};
+use crate::membership::{self, NewEntry, Role};
+use crate::nsid;
 use crate::pairing::{
     Certifier, Joiner, JoinerContext, JoinerEffect, JoinerEvent, PairingMessage, PairingSecret,
     Sponsor, SponsorContext, SponsorEffect, SponsorEvent,
 };
 use crate::ports::memory::{MemoryClient, MemoryNetwork, MemoryTrust};
-use crate::ports::{Clock, Directory as _, Publisher as _, SystemClock, VaultTransport as _};
+use crate::ports::{
+    Clock, Directory as _, ItemMark, Publisher as _, SpacePolicy, SystemClock, VaultTransport as _,
+};
+use crate::records::{ItemRecord, RootRecord};
+use crate::recovery::RecoveryKit;
+use crate::vault::VaultKey;
+use crate::view::{self, ViewContext};
+use crate::{Error, Result};
 
 type TestEngine = Engine<MemoryClient, MemoryTrust, SystemClock>;
 
@@ -3981,11 +3997,51 @@ async fn passkey_lifecycle_attach_assertion_shared_rotation_and_cxf_round_trip()
             .needs_rotation
     );
 
-    // 5. CXF export & import round-trip into a fresh vault.
+    // 5. CXF export & import round-trip into a fresh vault (gated by ExportAuthorization).
+    let wrong_fmt_auth = ExportAuthorization::new(
+        ExportFormat::PlaintextCsv,
+        true,
+        SystemClock.now(),
+        SystemClock.now(),
+    )
+    .unwrap();
+    assert!(matches!(
+        alice
+            .export_passkeys_cxf_authorized(Some(&personal_vault), &wrong_fmt_auth)
+            .await,
+        Err(Error::NotAuthorized(_))
+    ));
+    let now = SystemClock.now();
+    let stale_auth = ExportAuthorization::new(
+        ExportFormat::FidoCxf,
+        true,
+        now.saturating_sub(MAX_EXPORT_REAUTH_AGE_SECS + 10),
+        now.saturating_sub(MAX_EXPORT_REAUTH_AGE_SECS + 10),
+    )
+    .unwrap();
+    assert!(matches!(
+        alice
+            .export_passkeys_cxf_mode_authorized(Some(&personal_vault), true, &stale_auth)
+            .await,
+        Err(Error::NotAuthorized(_))
+    ));
+
+    let cxf_auth = ExportAuthorization::new(ExportFormat::FidoCxf, true, now, now).unwrap();
     let cxf = alice
+        .export_passkeys_cxf_authorized(Some(&personal_vault), &cxf_auth)
+        .await
+        .unwrap();
+    let cxf_cached = alice
+        .export_passkeys_cxf_mode_authorized(Some(&personal_vault), true, &cxf_auth)
+        .await
+        .unwrap();
+    assert_eq!(cxf_cached.as_str(), cxf.as_str());
+    #[allow(deprecated)] // Temporary compatibility check before Wave 7C/7D removes wrapper.
+    let legacy_cxf = alice
         .export_passkeys_cxf(Some(&personal_vault))
         .await
         .unwrap();
+    assert!(!legacy_cxf.is_empty());
     let archive_vault = alice
         .create_vault("ImportedPasskeys", SpacePolicy::Members, None)
         .await

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use dern_core::encoding::hex;
 use dern_core::engine::{ItemConflict, RichItemInput as CoreRichItemInput};
 use dern_core::item::ItemPlaintext;
-use dern_core::ports::{OfflineWriteOp, PendingWrite, TrustStore as _};
+use dern_core::ports::{OfflineWriteOp, PendingWrite};
 use dern_core::vault::VaultRef;
 use dern_core::view::ViewItem;
 use zeroize::Zeroizing;

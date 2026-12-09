@@ -402,7 +402,7 @@ impl Drop for IndexedItemMeta {
 
 impl ZeroizeOnDrop for IndexedItemMeta {}
 
-/// Filter criteria for [`TrustStore::query_item_index`].
+/// Filter criteria for [`VaultCacheStore::query_item_index`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ItemIndexFilter {
     /// Restrict to one vault when `Some`.
@@ -567,23 +567,29 @@ impl Drop for GeneratorHistoryEntry {
 
 impl ZeroizeOnDrop for GeneratorHistoryEntry {}
 
-/// Local, encrypted-at-rest state that protects against a lying network.
+/// Trust-anchor root key pinning for accounts.
 #[async_trait]
-pub trait TrustStore: Send + Sync {
+pub trait PinStore: Send + Sync {
     /// The root key pinned for an account, if any.
     async fn pinned_root(&self, did: &str) -> Result<Option<VerifyingKey>>;
     /// Pins an account's root key on first use.
     async fn pin_root(&self, did: &str, key: &VerifyingKey) -> Result<()>;
     /// Atomically updates an already-pinned account root key once a verified
-    /// [`RootRotationRecord`] chain from `expected_old` to `new_key` checks
-    /// out. Succeeds idempotently if `new_key` is already pinned; fails with
-    /// [`crate::Error::RootKeyChanged`] if the currently pinned key is neither.
+    /// [`crate::records::RootRotationRecord`] chain from `expected_old` to
+    /// `new_key` checks out. Succeeds idempotently if `new_key` is already
+    /// pinned; fails with [`crate::Error::RootKeyChanged`] if the currently
+    /// pinned key is neither.
     async fn set_pinned_root(
         &self,
         did: &str,
         expected_old: &VerifyingKey,
         new_key: &VerifyingKey,
     ) -> Result<()>;
+}
+
+/// Anti-rollback high-water marks and remembered device revocations.
+#[async_trait]
+pub trait RollbackStore: Send + Sync {
     /// Newest accepted version of each item of a vault.
     async fn item_high_water(&self, vault: &VaultRef) -> Result<BTreeMap<String, ItemMark>>;
     /// Records the newest accepted versions of a vault's items.
@@ -601,6 +607,12 @@ pub trait TrustStore: Send + Sync {
     async fn revocations(&self, did: &str) -> Result<BTreeSet<DeviceId>>;
     /// Remembers device revocations for an account.
     async fn remember_revocations(&self, did: &str, devices: &BTreeSet<DeviceId>) -> Result<()>;
+}
+
+/// Cached snapshots, account records, known vaults, delta sync cursors, and
+/// the encrypted local search/autofill item index.
+#[async_trait]
+pub trait VaultCacheStore: Send + Sync {
     /// Stores a vault snapshot for offline use.
     async fn cache_snapshot(&self, snapshot: &VaultSnapshot) -> Result<()>;
     /// Loads the cached snapshot of a vault.
@@ -616,12 +628,6 @@ pub trait TrustStore: Send + Sync {
     async fn remember_vault(&self, vault: &VaultRef) -> Result<()>;
     /// Vaults this device has opened.
     async fn known_vaults(&self) -> Result<Vec<VaultRef>>;
-    /// Persists the current state of an in-progress key rotation for `vault`.
-    async fn save_rotation(&self, vault: &VaultRef, rotation: &Rotation) -> Result<()>;
-    /// Loads an interrupted key rotation for `vault`, if any.
-    async fn pending_rotation(&self, vault: &VaultRef) -> Result<Option<Rotation>>;
-    /// Clears any persisted rotation state for `vault` once complete.
-    async fn clear_rotation(&self, vault: &VaultRef) -> Result<()>;
     /// Reconciles the normalized search/autofill index for `vault`: upserts
     /// `items` and removes entries for `vault` that are no longer in `items`.
     async fn upsert_item_index(&self, vault: &VaultRef, items: &[IndexedItemMeta]) -> Result<()>;
@@ -637,6 +643,15 @@ pub trait TrustStore: Send + Sync {
         include_archived: bool,
         include_trashed: bool,
     ) -> Result<Vec<IndexedItemMeta>>;
+    /// Saves the incremental delta sync cursor for `(cursor.vault, cursor.repo_did)`.
+    async fn save_sync_cursor(&self, cursor: &SyncCursor) -> Result<()>;
+    /// Loads the saved incremental delta sync cursor for `(vault, repo_did)`.
+    async fn sync_cursor(&self, vault: &VaultRef, repo_did: &str) -> Result<Option<SyncCursor>>;
+}
+
+/// Encrypted offline item mutation outbox.
+#[async_trait]
+pub trait OutboxStore: Send + Sync {
     /// Enqueues (or updates by `entry.id`) an offline item write in the outbox.
     async fn enqueue_write(&self, entry: &PendingWrite) -> Result<()>;
     /// Lists unsynced pending writes in FIFO order, optionally filtered by `vault`.
@@ -645,10 +660,22 @@ pub trait TrustStore: Send + Sync {
     async fn mark_write_synced(&self, id: &str) -> Result<()>;
     /// Permanently removes a queued write from the outbox.
     async fn drop_pending_write(&self, id: &str) -> Result<()>;
-    /// Saves the incremental delta sync cursor for `(cursor.vault, cursor.repo_did)`.
-    async fn save_sync_cursor(&self, cursor: &SyncCursor) -> Result<()>;
-    /// Loads the saved incremental delta sync cursor for `(vault, repo_did)`.
-    async fn sync_cursor(&self, vault: &VaultRef, repo_did: &str) -> Result<Option<SyncCursor>>;
+}
+
+/// Persisted crash-safe key rotation state per vault.
+#[async_trait]
+pub trait RotationStore: Send + Sync {
+    /// Persists the current state of an in-progress key rotation for `vault`.
+    async fn save_rotation(&self, vault: &VaultRef, rotation: &Rotation) -> Result<()>;
+    /// Loads an interrupted key rotation for `vault`, if any.
+    async fn pending_rotation(&self, vault: &VaultRef) -> Result<Option<Rotation>>;
+    /// Clears any persisted rotation state for `vault` once complete.
+    async fn clear_rotation(&self, vault: &VaultRef) -> Result<()>;
+}
+
+/// Local encrypted secret-generator history with TTL pruning.
+#[async_trait]
+pub trait GeneratorHistoryStore: Send + Sync {
     /// Records a generated secret in encrypted local history, auto-pruning
     /// entries older than [`GENERATOR_HISTORY_TTL_SECS`] relative to `entry.created_at`.
     async fn record_generated(&self, entry: &GeneratorHistoryEntry) -> Result<()>;
@@ -664,6 +691,11 @@ pub trait TrustStore: Send + Sync {
     async fn prune_generated_history(&self, cutoff_unix_secs: u64) -> Result<usize>;
     /// Permanently clears all generator history entries.
     async fn clear_generated_history(&self) -> Result<()>;
+}
+
+/// Per-device Travel Mode state and atomic excluded-vault cache purging.
+#[async_trait]
+pub trait TravelStore: Send + Sync {
     /// Loads the per-device Travel Mode state persisted in this store.
     async fn travel_state(&self) -> Result<TravelModeState>;
     /// Persists the per-device Travel Mode state encrypted at rest.
@@ -677,6 +709,32 @@ pub trait TrustStore: Send + Sync {
     /// rotation plans for every vault not marked safe in `state.policy`.
     /// Returns the list of purged vault references.
     async fn enable_travel_mode_and_purge(&self, state: &TravelModeState) -> Result<Vec<VaultRef>>;
+}
+
+/// Local, encrypted-at-rest state that protects against a lying network,
+/// composed from all seven narrow trust-store capabilities.
+pub trait TrustStore:
+    PinStore
+    + RollbackStore
+    + VaultCacheStore
+    + OutboxStore
+    + RotationStore
+    + GeneratorHistoryStore
+    + TravelStore
+{
+}
+
+impl<T> TrustStore for T where
+    T: PinStore
+        + RollbackStore
+        + VaultCacheStore
+        + OutboxStore
+        + RotationStore
+        + GeneratorHistoryStore
+        + TravelStore
+        + Send
+        + Sync
+{
 }
 
 /// Everything the engine needs from the network, as one bound.

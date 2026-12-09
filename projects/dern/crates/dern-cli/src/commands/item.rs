@@ -2984,8 +2984,6 @@ mod tests {
 
     #[tokio::test]
     async fn generator_turso_history_records_lists_and_clears_offline() {
-        use dern_core::ports::TrustStore as _;
-
         // Offline generate without keyring works cleanly.
         let tmp_home = tempfile::tempdir().unwrap();
         let offline_ctx = Ctx::new(Some(tmp_home.path().to_path_buf()));

@@ -754,9 +754,12 @@ pub(crate) async fn export_passkeys_cxf_with<N: Network, T: TrustStore, C: Clock
         Some(v) => Some(resolve_vault_arg(engine, v, cached).await?),
         None => None,
     };
-    Ok(engine
+    #[allow(deprecated)]
+    // temporary until Wave 7C migrates mobile export to export_passkeys_cxf_authorized
+    let exported = engine
         .export_passkeys_cxf_mode(vref.as_ref(), cached)
-        .await?)
+        .await?;
+    Ok(exported)
 }
 
 pub(crate) async fn import_passkeys_cxf_with<N: Network, T: TrustStore, C: Clock>(

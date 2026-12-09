@@ -26,7 +26,7 @@ use dern_core::item::{
 use dern_core::keys::{AccountKeys, DeviceKeys, DeviceKind, LocalIdentity};
 use dern_core::passkey::{PasskeyCreateRequest, create_credential, export_cxf};
 use dern_core::ports::memory::{MemoryClient, MemoryNetwork, MemoryTrust};
-use dern_core::ports::{Directory as _, Publisher as _, SpacePolicy, SystemClock, TrustStore as _};
+use dern_core::ports::{Directory as _, Publisher as _, SpacePolicy, SystemClock};
 use dern_core::recovery::{self, RecoveryKit, SecretKey};
 use dern_cue::CueEvaluator;
 use dern_cue::core_types;

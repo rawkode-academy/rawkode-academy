@@ -626,7 +626,7 @@ mod tests {
     use dern_core::item::ItemType;
     use dern_core::keys::{DeviceKind, LocalIdentity};
     use dern_core::ports::memory::MemoryNetwork;
-    use dern_core::ports::{Directory as _, TrustStore as _, VaultTransport as _};
+    use dern_core::ports::{Directory as _, VaultTransport as _};
     use dern_store::{AccountProfile, SessionConfig};
 
     use crate::Protection;

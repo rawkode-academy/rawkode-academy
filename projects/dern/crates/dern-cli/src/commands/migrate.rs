@@ -586,6 +586,8 @@ pub async fn run_export(ctx: &Ctx, args: &ExportArgs) -> Result<i32> {
             }
         }
         ExportFormatArg::Cxf => {
+            #[allow(deprecated)]
+            // temporary until Wave 7C migrates CLI export to export_passkeys_cxf_authorized
             let cxf = engine.export_passkeys_cxf(vref.as_ref()).await?;
             write_private_atomic(&args.out_file, cxf.as_bytes())?;
             if ctx.is_json() {

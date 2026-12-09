@@ -18,7 +18,6 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use dern_core::item::{ItemType, UrlMatchMode};
-use dern_core::ports::TrustStore as _;
 use futures_util::future::join_all;
 use url::{Host, Url};
 
@@ -1071,7 +1070,7 @@ mod tests {
         use dern_core::keys::{DeviceKind, LocalIdentity};
         use dern_core::nsid;
         use dern_core::ports::memory::{MemoryNetwork, MemoryTrust};
-        use dern_core::ports::{Directory as _, SystemClock, TrustStore as _, VaultTransport as _};
+        use dern_core::ports::{Directory as _, SystemClock, VaultTransport as _};
         use dern_core::vault::VaultRef;
         use dern_store::{AccountProfile, OAuthSession, SessionConfig};
         use std::collections::BTreeMap;

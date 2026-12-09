@@ -27,9 +27,7 @@ use dern_core::fsm::StateMachine as _;
 use dern_core::keys::{DeviceId, DeviceKeys, DeviceKind, LocalIdentity};
 use dern_core::nsid;
 use dern_core::pairing::{Joiner, JoinerContext, PairingRole};
-use dern_core::ports::{
-    Directory as _, Publisher as _, SystemClock, TrustStore as _, VaultTransport as _,
-};
+use dern_core::ports::{Directory as _, Publisher as _, SystemClock, VaultTransport as _};
 use dern_core::records::{RecoveryRecord, RootRecord};
 use dern_core::recovery::{RecoveryKit, SecretKey};
 use dern_core::vault::VaultRef;

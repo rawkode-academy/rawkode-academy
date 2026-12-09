@@ -199,6 +199,8 @@ async fn run_with_engine<N: Network, T: TrustStore, C: Clock>(
                 Some(v) => Some(resolve_vault(engine, v).await?),
                 None => None,
             };
+            #[allow(deprecated)]
+            // temporary until Wave 7C migrates CLI export to export_passkeys_cxf_authorized
             let cxf = engine.export_passkeys_cxf(vref.as_ref()).await?;
             if let Some(path) = out {
                 write_private_new(&path, cxf.as_bytes())

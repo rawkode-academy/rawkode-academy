@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 
 use anyhow::Result;
 use clap::Subcommand;
-use dern_core::ports::TrustStore as _;
 use dern_core::vault::VaultRef;
 
 use crate::context::{Ctx, print_json, resolve_vault, sanitize_terminal};

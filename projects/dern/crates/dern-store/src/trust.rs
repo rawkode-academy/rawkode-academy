@@ -1,4 +1,4 @@
-//! [`TrustStore`] on an encrypted Turso database with application-layer
+//! [`dern_core::ports::TrustStore`] on an encrypted Turso database with application-layer
 //! column AEAD.
 //!
 //! Every stored database is encrypted at the storage-engine layer with Turso
@@ -20,8 +20,9 @@ use dern_core::crypto::{SymmetricKey, VerifyingKey};
 use dern_core::encoding::{Bytes, Transcript, hex};
 use dern_core::keys::DeviceId;
 use dern_core::ports::{
-    GENERATOR_HISTORY_TTL_SECS, GeneratorHistoryEntry, IndexedItemMeta, ItemIndexFilter, ItemMark,
-    PendingWrite, SyncCursor, TrustStore, VaultSnapshot,
+    GENERATOR_HISTORY_TTL_SECS, GeneratorHistoryEntry, GeneratorHistoryStore, IndexedItemMeta,
+    ItemIndexFilter, ItemMark, OutboxStore, PendingWrite, PinStore, RollbackStore, RotationStore,
+    SyncCursor, TravelStore, VaultCacheStore, VaultSnapshot,
 };
 use dern_core::rotation::Rotation;
 use dern_core::travel::TravelModeState;
@@ -925,7 +926,7 @@ async fn load_verified_index(
     Ok(entries)
 }
 
-/// A [`TrustStore`] backed by Turso, encrypted with AEGIS-256 and application-layer
+/// A [`dern_core::ports::TrustStore`] backed by Turso, encrypted with AEGIS-256 and application-layer
 /// XChaCha20-Poly1305 column AEAD.
 pub struct TursoTrustStore {
     path: PathBuf,
@@ -1213,9 +1214,8 @@ fn int(n: u64) -> Result<Value> {
         .map_err(|e| Error::malformed("trust store", e))
 }
 
-#[async_trait]
-impl TrustStore for TursoTrustStore {
-    async fn pinned_root(&self, did: &str) -> Result<Option<VerifyingKey>> {
+impl TursoTrustStore {
+    async fn pinned_root_inner(&self, did: &str) -> Result<Option<VerifyingKey>> {
         let rows = self
             .rows("SELECT root_key FROM pins WHERE did = ?1", vec![text(did)])
             .await?;
@@ -1228,7 +1228,7 @@ impl TrustStore for TursoTrustStore {
             .transpose()
     }
 
-    async fn pin_root(&self, did: &str, key: &VerifyingKey) -> Result<()> {
+    async fn pin_root_inner(&self, did: &str, key: &VerifyingKey) -> Result<()> {
         let _busy = self.busy.lock().await;
         let tx = self.conn.unchecked_transaction().await.map_err(db_err)?;
         let res = async {
@@ -1277,16 +1277,7 @@ impl TrustStore for TursoTrustStore {
         }
     }
 
-    async fn set_pinned_root(
-        &self,
-        did: &str,
-        expected_old: &VerifyingKey,
-        new_key: &VerifyingKey,
-    ) -> Result<()> {
-        self.set_pinned_root_inner(did, expected_old, new_key).await
-    }
-
-    async fn item_high_water(&self, vault: &VaultRef) -> Result<BTreeMap<String, ItemMark>> {
+    async fn item_high_water_inner(&self, vault: &VaultRef) -> Result<BTreeMap<String, ItemMark>> {
         let rows = self
             .rows(
                 "SELECT item, version, epoch, digest FROM item_marks WHERE vault = ?1",
@@ -1321,7 +1312,7 @@ impl TrustStore for TursoTrustStore {
 
     // The engine only ever raises marks; the store also refuses to lower
     // (version, epoch, digest) as a second line of defence.
-    async fn set_item_high_water(
+    async fn set_item_high_water_inner(
         &self,
         vault: &VaultRef,
         marks: &BTreeMap<String, ItemMark>,
@@ -1405,7 +1396,7 @@ impl TrustStore for TursoTrustStore {
         }
     }
 
-    async fn meta_high_water(&self, vault: &VaultRef) -> Result<Option<(u64, [u8; 32])>> {
+    async fn meta_high_water_inner(&self, vault: &VaultRef) -> Result<Option<(u64, [u8; 32])>> {
         let rows = self
             .rows(
                 "SELECT seq, digest FROM meta_heads WHERE vault = ?1",
@@ -1428,7 +1419,11 @@ impl TrustStore for TursoTrustStore {
             .transpose()
     }
 
-    async fn set_meta_high_water(&self, vault: &VaultRef, head: (u64, [u8; 32])) -> Result<()> {
+    async fn set_meta_high_water_inner(
+        &self,
+        vault: &VaultRef,
+        head: (u64, [u8; 32]),
+    ) -> Result<()> {
         let _busy = self.busy.lock().await;
         let tx = self.conn.unchecked_transaction().await.map_err(db_err)?;
         let res = async {
@@ -1484,7 +1479,7 @@ impl TrustStore for TursoTrustStore {
         }
     }
 
-    async fn revocations(&self, did: &str) -> Result<BTreeSet<DeviceId>> {
+    async fn revocations_inner(&self, did: &str) -> Result<BTreeSet<DeviceId>> {
         let rows = self
             .rows(
                 "SELECT body FROM revocations WHERE did = ?1",
@@ -1504,7 +1499,11 @@ impl TrustStore for TursoTrustStore {
         serde_json::from_slice(&plain).map_err(|e| Error::malformed("revocations", e))
     }
 
-    async fn remember_revocations(&self, did: &str, devices: &BTreeSet<DeviceId>) -> Result<()> {
+    async fn remember_revocations_inner(
+        &self,
+        did: &str,
+        devices: &BTreeSet<DeviceId>,
+    ) -> Result<()> {
         if devices.is_empty() {
             return Ok(());
         }
@@ -1563,7 +1562,7 @@ impl TrustStore for TursoTrustStore {
         }
     }
 
-    async fn cache_snapshot(&self, snapshot: &VaultSnapshot) -> Result<()> {
+    async fn cache_snapshot_inner(&self, snapshot: &VaultSnapshot) -> Result<()> {
         let body = Zeroizing::new(
             serde_json::to_vec(snapshot).map_err(|e| Error::malformed("snapshot", e))?,
         );
@@ -1582,7 +1581,7 @@ impl TrustStore for TursoTrustStore {
         .await
     }
 
-    async fn cached_snapshot(&self, vault: &VaultRef) -> Result<Option<VaultSnapshot>> {
+    async fn cached_snapshot_inner(&self, vault: &VaultRef) -> Result<Option<VaultSnapshot>> {
         let rows = self
             .rows(
                 "SELECT body FROM snapshots WHERE vault = ?1",
@@ -1603,7 +1602,7 @@ impl TrustStore for TursoTrustStore {
             .transpose()
     }
 
-    async fn cache_account(&self, did: &str, records: &AccountRecords) -> Result<()> {
+    async fn cache_account_inner(&self, did: &str, records: &AccountRecords) -> Result<()> {
         let body = Zeroizing::new(
             serde_json::to_vec(records).map_err(|e| Error::malformed("account", e))?,
         );
@@ -1616,7 +1615,7 @@ impl TrustStore for TursoTrustStore {
         .await
     }
 
-    async fn cached_account(&self, did: &str) -> Result<Option<AccountRecords>> {
+    async fn cached_account_inner(&self, did: &str) -> Result<Option<AccountRecords>> {
         let rows = self
             .rows("SELECT body FROM accounts WHERE did = ?1", vec![text(did)])
             .await?;
@@ -1634,7 +1633,7 @@ impl TrustStore for TursoTrustStore {
             .transpose()
     }
 
-    async fn remember_vault(&self, vault: &VaultRef) -> Result<()> {
+    async fn remember_vault_inner(&self, vault: &VaultRef) -> Result<()> {
         let tag = known_vault_tag(&self.col_key, vault.as_str());
         let sealed = seal_column_blob(
             &self.col_key,
@@ -1651,7 +1650,7 @@ impl TrustStore for TursoTrustStore {
         .await
     }
 
-    async fn known_vaults(&self) -> Result<Vec<VaultRef>> {
+    async fn known_vaults_inner(&self) -> Result<Vec<VaultRef>> {
         let rows = self
             .rows("SELECT vault_tag, vault FROM known_vaults", vec![])
             .await?;
@@ -1672,14 +1671,14 @@ impl TrustStore for TursoTrustStore {
         Ok(vaults)
     }
 
-    async fn save_rotation(&self, vault: &VaultRef, rotation: &Rotation) -> Result<()> {
+    async fn save_rotation_inner(&self, vault: &VaultRef, rotation: &Rotation) -> Result<()> {
         let json = Zeroizing::new(
             serde_json::to_vec(rotation).map_err(|e| Error::malformed("rotation", e))?,
         );
         self.save_rotation_bytes(vault, &json).await
     }
 
-    async fn pending_rotation(&self, vault: &VaultRef) -> Result<Option<Rotation>> {
+    async fn pending_rotation_inner(&self, vault: &VaultRef) -> Result<Option<Rotation>> {
         self.pending_rotation_bytes(vault)
             .await?
             .map(|plain| {
@@ -1688,11 +1687,11 @@ impl TrustStore for TursoTrustStore {
             .transpose()
     }
 
-    async fn clear_rotation(&self, vault: &VaultRef) -> Result<()> {
-        self.clear_rotation_inner(vault).await
-    }
-
-    async fn upsert_item_index(&self, vault: &VaultRef, items: &[IndexedItemMeta]) -> Result<()> {
+    async fn upsert_item_index_inner(
+        &self,
+        vault: &VaultRef,
+        items: &[IndexedItemMeta],
+    ) -> Result<()> {
         let mut prepared = Vec::new();
         let mut keep = BTreeSet::new();
         for item in items {
@@ -1789,7 +1788,7 @@ impl TrustStore for TursoTrustStore {
         }
     }
 
-    async fn remove_item_index(&self, vault: &VaultRef, item_id: &str) -> Result<()> {
+    async fn remove_item_index_inner(&self, vault: &VaultRef, item_id: &str) -> Result<()> {
         let _busy = self.busy.lock().await;
         exec_with(
             &self.conn,
@@ -1805,7 +1804,7 @@ impl TrustStore for TursoTrustStore {
         Ok(())
     }
 
-    async fn query_item_index(&self, filter: &ItemIndexFilter) -> Result<Vec<IndexedItemMeta>> {
+    fn query_item_index_inner(&self, filter: &ItemIndexFilter) -> Vec<IndexedItemMeta> {
         let url_needle = filter
             .url_host
             .as_deref()
@@ -1843,16 +1842,16 @@ impl TrustStore for TursoTrustStore {
                 &b.meta.item_id,
             ))
         });
-        Ok(matched.into_iter().map(|e| e.meta.clone()).collect())
+        matched.into_iter().map(|e| e.meta.clone()).collect()
     }
 
-    async fn search_item_index(
+    fn search_item_index_inner(
         &self,
         vault: Option<&VaultRef>,
         query: &str,
         include_archived: bool,
         include_trashed: bool,
-    ) -> Result<Vec<IndexedItemMeta>> {
+    ) -> Vec<IndexedItemMeta> {
         let needle = query.trim().to_ascii_lowercase();
         let cache = self.index_cache.read().expect("item index cache lock");
         let mut matched: Vec<&CachedIndexEntry> = cache
@@ -1876,10 +1875,10 @@ impl TrustStore for TursoTrustStore {
                 &b.meta.item_id,
             ))
         });
-        Ok(matched.into_iter().map(|e| e.meta.clone()).collect())
+        matched.into_iter().map(|e| e.meta.clone()).collect()
     }
 
-    async fn enqueue_write(&self, entry: &PendingWrite) -> Result<()> {
+    async fn enqueue_write_inner(&self, entry: &PendingWrite) -> Result<()> {
         let sql_created_at = int(entry.created_at)?;
         let sealed = seal_json_blob(
             &self.col_key,
@@ -1907,7 +1906,7 @@ impl TrustStore for TursoTrustStore {
         .await
     }
 
-    async fn pending_writes(&self, vault: Option<&VaultRef>) -> Result<Vec<PendingWrite>> {
+    async fn pending_writes_inner(&self, vault: Option<&VaultRef>) -> Result<Vec<PendingWrite>> {
         let rows = match vault {
             Some(v) => {
                 self.rows(
@@ -1942,7 +1941,7 @@ impl TrustStore for TursoTrustStore {
         Ok(out)
     }
 
-    async fn mark_write_synced(&self, id: &str) -> Result<()> {
+    async fn mark_write_synced_inner(&self, id: &str) -> Result<()> {
         let _busy = self.busy.lock().await;
         let tx = self.conn.unchecked_transaction().await.map_err(db_err)?;
         let res = async {
@@ -1986,12 +1985,12 @@ impl TrustStore for TursoTrustStore {
         }
     }
 
-    async fn drop_pending_write(&self, id: &str) -> Result<()> {
+    async fn drop_pending_write_inner(&self, id: &str) -> Result<()> {
         self.exec("DELETE FROM write_outbox WHERE id = ?1", vec![text(id)])
             .await
     }
 
-    async fn save_sync_cursor(&self, cursor: &SyncCursor) -> Result<()> {
+    async fn save_sync_cursor_inner(&self, cursor: &SyncCursor) -> Result<()> {
         let row_key = composite_row_key(cursor.vault.as_str(), &cursor.repo_did);
         let sealed = seal_json_blob(
             &self.col_key,
@@ -2013,7 +2012,11 @@ impl TrustStore for TursoTrustStore {
         .await
     }
 
-    async fn sync_cursor(&self, vault: &VaultRef, repo_did: &str) -> Result<Option<SyncCursor>> {
+    async fn sync_cursor_inner(
+        &self,
+        vault: &VaultRef,
+        repo_did: &str,
+    ) -> Result<Option<SyncCursor>> {
         let rows = self
             .rows(
                 "SELECT blob FROM sync_cursors WHERE vault = ?1 AND repo_did = ?2",
@@ -2027,7 +2030,7 @@ impl TrustStore for TursoTrustStore {
             .transpose()
     }
 
-    async fn record_generated(&self, entry: &GeneratorHistoryEntry) -> Result<()> {
+    async fn record_generated_inner(&self, entry: &GeneratorHistoryEntry) -> Result<()> {
         let sql_created_at = int(entry.created_at)?;
         let prune_cutoff = int(entry.created_at.saturating_sub(GENERATOR_HISTORY_TTL_SECS))?;
         let sealed = seal_json_blob(
@@ -2067,7 +2070,7 @@ impl TrustStore for TursoTrustStore {
         }
     }
 
-    async fn generated_history(
+    async fn generated_history_inner(
         &self,
         now: u64,
         limit: Option<usize>,
@@ -2126,7 +2129,7 @@ impl TrustStore for TursoTrustStore {
         Ok(out)
     }
 
-    async fn prune_generated_history(&self, cutoff_unix_secs: u64) -> Result<usize> {
+    async fn prune_generated_history_inner(&self, cutoff_unix_secs: u64) -> Result<usize> {
         let cutoff = int(cutoff_unix_secs)?;
         let _busy = self.busy.lock().await;
         let deleted = self
@@ -2141,11 +2144,11 @@ impl TrustStore for TursoTrustStore {
         Ok(usize::try_from(deleted).unwrap_or(usize::MAX))
     }
 
-    async fn clear_generated_history(&self) -> Result<()> {
+    async fn clear_generated_history_inner(&self) -> Result<()> {
         self.exec("DELETE FROM generator_history", vec![]).await
     }
 
-    async fn travel_state(&self) -> Result<TravelModeState> {
+    async fn travel_state_inner(&self) -> Result<TravelModeState> {
         let rows = self
             .rows("SELECT blob FROM travel_state WHERE id = 'device'", vec![])
             .await?;
@@ -2155,7 +2158,7 @@ impl TrustStore for TursoTrustStore {
         }
     }
 
-    async fn save_travel_state(&self, state: &TravelModeState) -> Result<()> {
+    async fn save_travel_state_inner(&self, state: &TravelModeState) -> Result<()> {
         let sealed = seal_json_blob(
             &self.col_key,
             "travel_state",
@@ -2172,7 +2175,7 @@ impl TrustStore for TursoTrustStore {
         .await
     }
 
-    async fn purge_vault_data(&self, vault: &VaultRef) -> Result<()> {
+    async fn purge_vault_data_inner(&self, vault: &VaultRef) -> Result<()> {
         let _busy = self.busy.lock().await;
         let tx = self.conn.unchecked_transaction().await.map_err(db_err)?;
         let vault_str = vault.as_str();
@@ -2206,7 +2209,10 @@ impl TrustStore for TursoTrustStore {
         }
     }
 
-    async fn enable_travel_mode_and_purge(&self, state: &TravelModeState) -> Result<Vec<VaultRef>> {
+    async fn enable_travel_mode_and_purge_inner(
+        &self,
+        state: &TravelModeState,
+    ) -> Result<Vec<VaultRef>> {
         let sealed = seal_json_blob(
             &self.col_key,
             "travel_state",
@@ -2283,6 +2289,412 @@ impl TrustStore for TursoTrustStore {
                 Err(e)
             }
         }
+    }
+
+    /// Returns the root key pinned for `did`, if any.
+    pub async fn pinned_root(&self, did: &str) -> Result<Option<VerifyingKey>> {
+        self.pinned_root_inner(did).await
+    }
+
+    /// Pins `did`'s root key on first use.
+    pub async fn pin_root(&self, did: &str, key: &VerifyingKey) -> Result<()> {
+        self.pin_root_inner(did, key).await
+    }
+
+    /// Atomically updates a pinned root key from `expected_old` to `new_key`.
+    pub async fn set_pinned_root(
+        &self,
+        did: &str,
+        expected_old: &VerifyingKey,
+        new_key: &VerifyingKey,
+    ) -> Result<()> {
+        self.set_pinned_root_inner(did, expected_old, new_key).await
+    }
+
+    /// Newest accepted version of each item of `vault`.
+    pub async fn item_high_water(&self, vault: &VaultRef) -> Result<BTreeMap<String, ItemMark>> {
+        self.item_high_water_inner(vault).await
+    }
+
+    /// Records the newest accepted versions of `vault`'s items.
+    pub async fn set_item_high_water(
+        &self,
+        vault: &VaultRef,
+        marks: &BTreeMap<String, ItemMark>,
+    ) -> Result<()> {
+        self.set_item_high_water_inner(vault, marks).await
+    }
+
+    /// Head of the membership log last accepted: position and digest.
+    pub async fn meta_high_water(&self, vault: &VaultRef) -> Result<Option<(u64, [u8; 32])>> {
+        self.meta_high_water_inner(vault).await
+    }
+
+    /// Records the accepted membership log head.
+    pub async fn set_meta_high_water(&self, vault: &VaultRef, head: (u64, [u8; 32])) -> Result<()> {
+        self.set_meta_high_water_inner(vault, head).await
+    }
+
+    /// Device revocations remembered for `did`.
+    pub async fn revocations(&self, did: &str) -> Result<BTreeSet<DeviceId>> {
+        self.revocations_inner(did).await
+    }
+
+    /// Remembers device revocations for `did`.
+    pub async fn remember_revocations(
+        &self,
+        did: &str,
+        devices: &BTreeSet<DeviceId>,
+    ) -> Result<()> {
+        self.remember_revocations_inner(did, devices).await
+    }
+
+    /// Stores a vault snapshot for offline use.
+    pub async fn cache_snapshot(&self, snapshot: &VaultSnapshot) -> Result<()> {
+        self.cache_snapshot_inner(snapshot).await
+    }
+
+    /// Loads the cached snapshot of `vault`.
+    pub async fn cached_snapshot(&self, vault: &VaultRef) -> Result<Option<VaultSnapshot>> {
+        self.cached_snapshot_inner(vault).await
+    }
+
+    /// Stores an account's verified published records.
+    pub async fn cache_account(&self, did: &str, records: &AccountRecords) -> Result<()> {
+        self.cache_account_inner(did, records).await
+    }
+
+    /// Loads an account's cached records.
+    pub async fn cached_account(&self, did: &str) -> Result<Option<AccountRecords>> {
+        self.cached_account_inner(did).await
+    }
+
+    /// Remembers a vault this device has opened.
+    pub async fn remember_vault(&self, vault: &VaultRef) -> Result<()> {
+        self.remember_vault_inner(vault).await
+    }
+
+    /// Vaults this device has opened.
+    pub async fn known_vaults(&self) -> Result<Vec<VaultRef>> {
+        self.known_vaults_inner().await
+    }
+
+    /// Persists the current state of an in-progress key rotation for `vault`.
+    pub async fn save_rotation(&self, vault: &VaultRef, rotation: &Rotation) -> Result<()> {
+        self.save_rotation_inner(vault, rotation).await
+    }
+
+    /// Loads an interrupted key rotation for `vault`, if any.
+    pub async fn pending_rotation(&self, vault: &VaultRef) -> Result<Option<Rotation>> {
+        self.pending_rotation_inner(vault).await
+    }
+
+    /// Clears persisted rotation state for `vault`.
+    pub async fn clear_rotation(&self, vault: &VaultRef) -> Result<()> {
+        self.clear_rotation_inner(vault).await
+    }
+
+    /// Reconciles the normalized search/autofill index for `vault`.
+    pub async fn upsert_item_index(
+        &self,
+        vault: &VaultRef,
+        items: &[IndexedItemMeta],
+    ) -> Result<()> {
+        self.upsert_item_index_inner(vault, items).await
+    }
+
+    /// Removes a single item from `vault`'s normalized index.
+    pub async fn remove_item_index(&self, vault: &VaultRef, item_id: &str) -> Result<()> {
+        self.remove_item_index_inner(vault, item_id).await
+    }
+
+    /// Queries indexed items matching structured `filter` criteria.
+    pub fn query_item_index(
+        &self,
+        filter: &ItemIndexFilter,
+    ) -> impl std::future::Future<Output = Result<Vec<IndexedItemMeta>>> {
+        std::future::ready(Ok(self.query_item_index_inner(filter)))
+    }
+
+    /// Performs a fast case-insensitive search across indexed items.
+    pub fn search_item_index(
+        &self,
+        vault: Option<&VaultRef>,
+        query: &str,
+        include_archived: bool,
+        include_trashed: bool,
+    ) -> impl std::future::Future<Output = Result<Vec<IndexedItemMeta>>> {
+        std::future::ready(Ok(self.search_item_index_inner(
+            vault,
+            query,
+            include_archived,
+            include_trashed,
+        )))
+    }
+
+    /// Enqueues or updates an offline item write in the outbox.
+    pub async fn enqueue_write(&self, entry: &PendingWrite) -> Result<()> {
+        self.enqueue_write_inner(entry).await
+    }
+
+    /// Lists unsynced pending writes in FIFO order.
+    pub async fn pending_writes(&self, vault: Option<&VaultRef>) -> Result<Vec<PendingWrite>> {
+        self.pending_writes_inner(vault).await
+    }
+
+    /// Marks a queued offline write as synced.
+    pub async fn mark_write_synced(&self, id: &str) -> Result<()> {
+        self.mark_write_synced_inner(id).await
+    }
+
+    /// Permanently removes a queued write from the outbox.
+    pub async fn drop_pending_write(&self, id: &str) -> Result<()> {
+        self.drop_pending_write_inner(id).await
+    }
+
+    /// Saves the incremental delta sync cursor.
+    pub async fn save_sync_cursor(&self, cursor: &SyncCursor) -> Result<()> {
+        self.save_sync_cursor_inner(cursor).await
+    }
+
+    /// Loads the saved incremental delta sync cursor.
+    pub async fn sync_cursor(
+        &self,
+        vault: &VaultRef,
+        repo_did: &str,
+    ) -> Result<Option<SyncCursor>> {
+        self.sync_cursor_inner(vault, repo_did).await
+    }
+
+    /// Records a generated secret in encrypted local history.
+    pub async fn record_generated(&self, entry: &GeneratorHistoryEntry) -> Result<()> {
+        self.record_generated_inner(entry).await
+    }
+
+    /// Lists encrypted generator history entries (newest first).
+    pub async fn generated_history(
+        &self,
+        now: u64,
+        limit: Option<usize>,
+    ) -> Result<Vec<GeneratorHistoryEntry>> {
+        self.generated_history_inner(now, limit).await
+    }
+
+    /// Deletes generator history entries strictly older than `cutoff_unix_secs`.
+    pub async fn prune_generated_history(&self, cutoff_unix_secs: u64) -> Result<usize> {
+        self.prune_generated_history_inner(cutoff_unix_secs).await
+    }
+
+    /// Permanently clears all generator history entries.
+    pub async fn clear_generated_history(&self) -> Result<()> {
+        self.clear_generated_history_inner().await
+    }
+
+    /// Loads the per-device Travel Mode state persisted in this store.
+    pub async fn travel_state(&self) -> Result<TravelModeState> {
+        self.travel_state_inner().await
+    }
+
+    /// Persists the per-device Travel Mode state encrypted at rest.
+    pub async fn save_travel_state(&self, state: &TravelModeState) -> Result<()> {
+        self.save_travel_state_inner(state).await
+    }
+
+    /// Purges cached state for `vault` while keeping anti-rollback marks and trust pins.
+    pub async fn purge_vault_data(&self, vault: &VaultRef) -> Result<()> {
+        self.purge_vault_data_inner(vault).await
+    }
+
+    /// Atomically persists Travel Mode state and purges excluded vaults.
+    pub async fn enable_travel_mode_and_purge(
+        &self,
+        state: &TravelModeState,
+    ) -> Result<Vec<VaultRef>> {
+        self.enable_travel_mode_and_purge_inner(state).await
+    }
+}
+
+#[async_trait]
+impl PinStore for TursoTrustStore {
+    async fn pinned_root(&self, did: &str) -> Result<Option<VerifyingKey>> {
+        self.pinned_root_inner(did).await
+    }
+
+    async fn pin_root(&self, did: &str, key: &VerifyingKey) -> Result<()> {
+        self.pin_root_inner(did, key).await
+    }
+
+    async fn set_pinned_root(
+        &self,
+        did: &str,
+        expected_old: &VerifyingKey,
+        new_key: &VerifyingKey,
+    ) -> Result<()> {
+        self.set_pinned_root_inner(did, expected_old, new_key).await
+    }
+}
+
+#[async_trait]
+impl RollbackStore for TursoTrustStore {
+    async fn item_high_water(&self, vault: &VaultRef) -> Result<BTreeMap<String, ItemMark>> {
+        self.item_high_water_inner(vault).await
+    }
+
+    async fn set_item_high_water(
+        &self,
+        vault: &VaultRef,
+        marks: &BTreeMap<String, ItemMark>,
+    ) -> Result<()> {
+        self.set_item_high_water_inner(vault, marks).await
+    }
+
+    async fn meta_high_water(&self, vault: &VaultRef) -> Result<Option<(u64, [u8; 32])>> {
+        self.meta_high_water_inner(vault).await
+    }
+
+    async fn set_meta_high_water(&self, vault: &VaultRef, head: (u64, [u8; 32])) -> Result<()> {
+        self.set_meta_high_water_inner(vault, head).await
+    }
+
+    async fn revocations(&self, did: &str) -> Result<BTreeSet<DeviceId>> {
+        self.revocations_inner(did).await
+    }
+
+    async fn remember_revocations(&self, did: &str, devices: &BTreeSet<DeviceId>) -> Result<()> {
+        self.remember_revocations_inner(did, devices).await
+    }
+}
+
+#[async_trait]
+impl VaultCacheStore for TursoTrustStore {
+    async fn cache_snapshot(&self, snapshot: &VaultSnapshot) -> Result<()> {
+        self.cache_snapshot_inner(snapshot).await
+    }
+
+    async fn cached_snapshot(&self, vault: &VaultRef) -> Result<Option<VaultSnapshot>> {
+        self.cached_snapshot_inner(vault).await
+    }
+
+    async fn cache_account(&self, did: &str, records: &AccountRecords) -> Result<()> {
+        self.cache_account_inner(did, records).await
+    }
+
+    async fn cached_account(&self, did: &str) -> Result<Option<AccountRecords>> {
+        self.cached_account_inner(did).await
+    }
+
+    async fn remember_vault(&self, vault: &VaultRef) -> Result<()> {
+        self.remember_vault_inner(vault).await
+    }
+
+    async fn known_vaults(&self) -> Result<Vec<VaultRef>> {
+        self.known_vaults_inner().await
+    }
+
+    async fn upsert_item_index(&self, vault: &VaultRef, items: &[IndexedItemMeta]) -> Result<()> {
+        self.upsert_item_index_inner(vault, items).await
+    }
+
+    async fn remove_item_index(&self, vault: &VaultRef, item_id: &str) -> Result<()> {
+        self.remove_item_index_inner(vault, item_id).await
+    }
+
+    async fn query_item_index(&self, filter: &ItemIndexFilter) -> Result<Vec<IndexedItemMeta>> {
+        Ok(self.query_item_index_inner(filter))
+    }
+
+    async fn search_item_index(
+        &self,
+        vault: Option<&VaultRef>,
+        query: &str,
+        include_archived: bool,
+        include_trashed: bool,
+    ) -> Result<Vec<IndexedItemMeta>> {
+        Ok(self.search_item_index_inner(vault, query, include_archived, include_trashed))
+    }
+
+    async fn save_sync_cursor(&self, cursor: &SyncCursor) -> Result<()> {
+        self.save_sync_cursor_inner(cursor).await
+    }
+
+    async fn sync_cursor(&self, vault: &VaultRef, repo_did: &str) -> Result<Option<SyncCursor>> {
+        self.sync_cursor_inner(vault, repo_did).await
+    }
+}
+
+#[async_trait]
+impl OutboxStore for TursoTrustStore {
+    async fn enqueue_write(&self, entry: &PendingWrite) -> Result<()> {
+        self.enqueue_write_inner(entry).await
+    }
+
+    async fn pending_writes(&self, vault: Option<&VaultRef>) -> Result<Vec<PendingWrite>> {
+        self.pending_writes_inner(vault).await
+    }
+
+    async fn mark_write_synced(&self, id: &str) -> Result<()> {
+        self.mark_write_synced_inner(id).await
+    }
+
+    async fn drop_pending_write(&self, id: &str) -> Result<()> {
+        self.drop_pending_write_inner(id).await
+    }
+}
+
+#[async_trait]
+impl RotationStore for TursoTrustStore {
+    async fn save_rotation(&self, vault: &VaultRef, rotation: &Rotation) -> Result<()> {
+        self.save_rotation_inner(vault, rotation).await
+    }
+
+    async fn pending_rotation(&self, vault: &VaultRef) -> Result<Option<Rotation>> {
+        self.pending_rotation_inner(vault).await
+    }
+
+    async fn clear_rotation(&self, vault: &VaultRef) -> Result<()> {
+        self.clear_rotation_inner(vault).await
+    }
+}
+
+#[async_trait]
+impl GeneratorHistoryStore for TursoTrustStore {
+    async fn record_generated(&self, entry: &GeneratorHistoryEntry) -> Result<()> {
+        self.record_generated_inner(entry).await
+    }
+
+    async fn generated_history(
+        &self,
+        now: u64,
+        limit: Option<usize>,
+    ) -> Result<Vec<GeneratorHistoryEntry>> {
+        self.generated_history_inner(now, limit).await
+    }
+
+    async fn prune_generated_history(&self, cutoff_unix_secs: u64) -> Result<usize> {
+        self.prune_generated_history_inner(cutoff_unix_secs).await
+    }
+
+    async fn clear_generated_history(&self) -> Result<()> {
+        self.clear_generated_history_inner().await
+    }
+}
+
+#[async_trait]
+impl TravelStore for TursoTrustStore {
+    async fn travel_state(&self) -> Result<TravelModeState> {
+        self.travel_state_inner().await
+    }
+
+    async fn save_travel_state(&self, state: &TravelModeState) -> Result<()> {
+        self.save_travel_state_inner(state).await
+    }
+
+    async fn purge_vault_data(&self, vault: &VaultRef) -> Result<()> {
+        self.purge_vault_data_inner(vault).await
+    }
+
+    async fn enable_travel_mode_and_purge(&self, state: &TravelModeState) -> Result<Vec<VaultRef>> {
+        self.enable_travel_mode_and_purge_inner(state).await
     }
 }
 
@@ -4713,5 +5125,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(uv_rows[0][0], Value::Integer(SCHEMA_VERSION));
+    }
+
+    #[tokio::test]
+    async fn turso_trust_store_satisfies_all_sub_traits_and_blanket_trust_store() {
+        use dern_core::ports::TrustStore;
+        fn assert_trust_store<T: TrustStore>(_: &T) {}
+        async fn check_pin<S: PinStore>(s: &S, did: &str) -> Option<VerifyingKey> {
+            s.pinned_root(did).await.unwrap()
+        }
+        async fn check_rollback<S: RollbackStore>(s: &S, vault: &VaultRef) -> usize {
+            s.item_high_water(vault).await.unwrap().len()
+        }
+        async fn check_cache<S: VaultCacheStore>(s: &S) -> Vec<VaultRef> {
+            s.known_vaults().await.unwrap()
+        }
+        async fn check_outbox<S: OutboxStore>(s: &S) -> Vec<PendingWrite> {
+            s.pending_writes(None).await.unwrap()
+        }
+        async fn check_rot<S: RotationStore>(s: &S, vault: &VaultRef) -> Option<Rotation> {
+            s.pending_rotation(vault).await.unwrap()
+        }
+        async fn check_gen<S: GeneratorHistoryStore>(s: &S) -> Vec<GeneratorHistoryEntry> {
+            s.generated_history(100, None).await.unwrap()
+        }
+        async fn check_travel<S: TravelStore>(s: &S) -> TravelModeState {
+            s.travel_state().await.unwrap()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("subtraits.db");
+        let key = SymmetricKey::generate();
+        let store = TursoTrustStore::open(&path, &key).await.unwrap();
+        assert_trust_store(&store);
+
+        let vault = test_vault("sub");
+        let vk = MlDsaKey::generate().verifying_key();
+        PinStore::pin_root(&store, "did:sub", &vk).await.unwrap();
+        assert_eq!(check_pin(&store, "did:sub").await, Some(vk));
+        assert_eq!(check_rollback(&store, &vault).await, 0);
+        VaultCacheStore::remember_vault(&store, &vault)
+            .await
+            .unwrap();
+        assert_eq!(check_cache(&store).await, vec![vault.clone()]);
+        assert_eq!(check_outbox(&store).await, Vec::new());
+        assert!(check_rot(&store, &vault).await.is_none());
+        assert_eq!(check_gen(&store).await, Vec::new());
+        assert!(!check_travel(&store).await.enabled);
     }
 }

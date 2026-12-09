@@ -7,7 +7,6 @@ use dern_core::engine::{ItemInput as CoreItemInput, RichItemInput as CoreRichIte
 use dern_core::item::{
     CustomField, CustomFieldKind, CustomSection, ItemType, UrlBinding, UrlMatchMode,
 };
-use dern_core::ports::TrustStore as _;
 use dern_core::vault::VaultRef;
 use dern_core::view::{VaultView, ViewItem};
 use futures_util::future::join_all;

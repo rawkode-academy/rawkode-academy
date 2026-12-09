@@ -9,7 +9,7 @@ use dern_core::generate::{
     ApiTokenFormat, ApiTokenOptions, GeneratorRequest, GeneratorStrength, PassphraseOptions,
     PasswordOptions, PinOptions, SshKeyOptions, WordCase, generate, measure_strength,
 };
-use dern_core::ports::{Clock as _, GeneratorHistoryEntry, SystemClock, TrustStore as _};
+use dern_core::ports::{Clock as _, GeneratorHistoryEntry, SystemClock};
 use dern_watchtower::{
     OAuthSessionStatus, VaultAuditInput, WatchtowerCategory, WatchtowerConfig, WatchtowerEngine,
     WatchtowerFinding, WatchtowerInput, WatchtowerReport, WatchtowerSeverity,
@@ -672,7 +672,7 @@ mod tests {
         use dern_core::item::{ItemType, UrlBinding, UrlMatchMode};
         use dern_core::keys::{DeviceKind, LocalIdentity};
         use dern_core::ports::memory::MemoryNetwork;
-        use dern_core::ports::{Directory as _, SpacePolicy, TrustStore as _, VaultTransport as _};
+        use dern_core::ports::{Directory as _, SpacePolicy, VaultTransport as _};
         use dern_core::vault::VaultRef;
         use dern_cue::CueEvaluator;
         use dern_store::{AccountProfile, OAuthSession, SessionConfig, TursoTrustStore};
