@@ -447,8 +447,10 @@ Astro.response.headers.set("X-Build-Time", new Date().toISOString());
 	/* One-ink marks, set in the text colour of either scheme. */
 	.home-supporters__names img {
 		width: auto;
-		height: clamp(2rem, 3.5vw, 2.75rem);
+		height: clamp(1.75rem, 3vw, 2.25rem);
+		max-width: 12rem;
 		object-fit: contain;
+		object-position: left center;
 		filter: brightness(0);
 	}
 
