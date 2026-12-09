@@ -29,6 +29,7 @@ thiserror.workspace = true
 url.workspace = true
 zeroize.workspace = true
 zip.workspace = true
+keepass.workspace = true
 
 [dev-dependencies]
 dern-cue.workspace = true

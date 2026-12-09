@@ -74,6 +74,19 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "fs
 turso = { version = "=0.9.0-pre.8", default-features = false, features = ["pure-rust-crypto"] }
 webpki-roots = "1.0"
 zeroize = { version = "1", features = ["derive"] }
+ssh-key = { version = "0.7", default-features = false, features = ["std", "ed25519", "p256", "mldsa44-ed25519", "rand_core", "sha2"] }
+passkey-authenticator = "0.6"
+passkey-crypto = "0.1"
+passkey-types = "0.6"
+coset = "0.4"
+ciborium = "0.2"
+pkcs8 = { version = "0.11", features = ["alloc", "std"] }
+der = "0.8"
+spki = "0.8"
+sec1 = "0.8"
+vsss-rs = { version = "6", default-features = false, features = ["std", "zeroize"] }
+keepass = { version = "0.18", default-features = false }
+totp-rs = { version = "6", default-features = false, features = ["otpauth", "zeroize"] }
 
 [workspace.lints.rust]
 missing_docs = "warn"

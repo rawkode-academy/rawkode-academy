@@ -28,6 +28,17 @@ sha2.workspace = true
 thiserror.workspace = true
 url.workspace = true
 zeroize.workspace = true
+passkey-authenticator.workspace = true
+passkey-crypto.workspace = true
+passkey-types.workspace = true
+coset.workspace = true
+ciborium.workspace = true
+pkcs8.workspace = true
+der.workspace = true
+spki.workspace = true
+sec1.workspace = true
+vsss-rs.workspace = true
+totp-rs.workspace = true
 
 [dev-dependencies]
 # Not used directly: pins the ML-KEM inside X-Wing to an exact version, so a

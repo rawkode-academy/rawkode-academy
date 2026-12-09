@@ -33,6 +33,7 @@ thiserror.workspace = true
 tokio.workspace = true
 url.workspace = true
 zeroize.workspace = true
+ssh-key.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
