@@ -86,6 +86,23 @@ pub struct IdentityEntry {
     pub subtitle: Option<String>,
 }
 
+/// A non-secret summary of an item with a TOTP secret, for OS `AutoFill` indexing.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct TotpEntry {
+    /// Vault holding the item (or its link).
+    pub vault: String,
+    /// Display name of that vault.
+    pub vault_name: String,
+    /// Item name.
+    pub name: String,
+    /// Username, if present.
+    pub username: Option<String>,
+    /// Primary URL, if present.
+    pub url: Option<String>,
+    /// Additional URL bindings with explicit match rules.
+    pub url_bindings: Vec<UrlBindingEntry>,
+}
+
 #[uniffi::export(async_runtime = "tokio")]
 impl DernClient {
     /// Every item with a `password` field that this device can read, as
@@ -236,6 +253,53 @@ impl DernClient {
                     kind: kind.to_owned(),
                     full_name,
                     subtitle,
+                });
+            }
+        }
+        out.sort_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then_with(|| a.vault_name.cmp(&b.vault_name))
+        });
+        Ok(out)
+    }
+
+    /// Every item with a TOTP secret that this device can read, without
+    /// exposing the TOTP secret itself, for iOS/Android `AutoFill` OTP indexing.
+    pub async fn totp_entries(&self) -> Result<Vec<TotpEntry>> {
+        let engine = self.engine().await?;
+        let mut vaults = engine.trust().known_vaults().await?;
+        if vaults.is_empty() {
+            vaults = engine.list_vaults().await?;
+        }
+        let views = join_all(vaults.iter().map(|v| engine.read_vault(v))).await;
+        let mut out = Vec::new();
+        for (vault, view) in vaults.iter().zip(views) {
+            let Ok(view) = view else {
+                continue;
+            };
+            for (name, item) in view.items() {
+                let pt = if item.plaintext.kind.as_str() == ItemType::LINK {
+                    match engine.read_item(vault, name).await {
+                        Ok(resolved) => resolved.plaintext,
+                        Err(_) => continue,
+                    }
+                } else {
+                    item.plaintext.clone()
+                };
+                if !pt.has_totp() {
+                    continue;
+                }
+                out.push(TotpEntry {
+                    vault: vault.to_string(),
+                    vault_name: view.name.clone(),
+                    name: name.to_owned(),
+                    username: USERNAME_FIELDS
+                        .iter()
+                        .find_map(|k| pt.fields.get(*k))
+                        .cloned(),
+                    url: pt.fields.get(URL_FIELD).cloned(),
+                    url_bindings: url_entries_of(&pt.urls),
                 });
             }
         }
@@ -995,5 +1059,146 @@ mod tests {
             )),
             ["multi"]
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // full offline keyring + Turso snapshot setup for TOTP index
+    async fn totp_entries_lists_items_with_totp_without_exposing_secrets() {
+        use dern_core::crypto::VerifyingKey;
+        use dern_core::device::{DeviceEvent, DeviceState};
+        use dern_core::engine::{Engine, ItemInput, PERSONAL_SKEY};
+        use dern_core::fsm::StateMachine as _;
+        use dern_core::keys::{DeviceKind, LocalIdentity};
+        use dern_core::nsid;
+        use dern_core::ports::memory::{MemoryNetwork, MemoryTrust};
+        use dern_core::ports::{Directory as _, SystemClock, TrustStore as _, VaultTransport as _};
+        use dern_core::vault::VaultRef;
+        use dern_store::{AccountProfile, OAuthSession, SessionConfig};
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mem = MemoryNetwork::new();
+        let did = "did:plc:alicetotpaaaaaaaaaaaaaaa";
+        let (mem_engine, _) = Engine::init_account(
+            mem.client(did, "alice.test"),
+            MemoryTrust::default(),
+            SystemClock,
+            "iphone",
+        )
+        .await
+        .unwrap();
+        let device = mem_engine.identity().device.clone();
+        let vref = VaultRef::parse(&format!(
+            "at:space/{did}/{}/{PERSONAL_SKEY}",
+            nsid::VAULT_SPACE
+        ))
+        .unwrap();
+        mem_engine
+            .put_item(
+                &vref,
+                ItemInput {
+                    name: "GitHub".into(),
+                    kind: ItemType::parse("#Login").unwrap(),
+                    fields: BTreeMap::from([
+                        ("username".into(), "alice".into()),
+                        ("password".into(), "pw-1".into()),
+                        ("url".into(), "https://github.com".into()),
+                        ("totp".into(), "JBSWY3DPEHPK3PXP".into()),
+                    ]),
+                    notes: None,
+                },
+            )
+            .await
+            .unwrap();
+        mem_engine
+            .put_item(
+                &vref,
+                ItemInput {
+                    name: "Plain Login".into(),
+                    kind: ItemType::parse("#Login").unwrap(),
+                    fields: BTreeMap::from([
+                        ("username".into(), "bob".into()),
+                        ("password".into(), "pw-2".into()),
+                        ("url".into(), "https://example.org".into()),
+                    ]),
+                    notes: None,
+                },
+            )
+            .await
+            .unwrap();
+        let _ = mem_engine.open_vault(&vref).await.unwrap();
+        let snap = mem
+            .client(did, "alice.test")
+            .snapshot(&vref, None)
+            .await
+            .unwrap();
+        let recs = mem
+            .client(did, "alice.test")
+            .account_records(did)
+            .await
+            .unwrap();
+        let root_vk = VerifyingKey::from_bytes(&recs.root.as_ref().unwrap().root_key).unwrap();
+
+        let client = DernClient::new(dir.path().to_string_lossy().into_owned());
+        let prot = crate::Protection::Passphrase {
+            passphrase: "pass".into(),
+        };
+        let mut contents = client.keyring(&prot).unwrap().load().unwrap();
+        let state = DeviceState::Fresh
+            .handle(DeviceEvent::InitAccount {
+                did: did.into(),
+                device: device.id(),
+            })
+            .unwrap()
+            .0;
+        let id = LocalIdentity {
+            did: did.into(),
+            device,
+            kind: DeviceKind::Full,
+            name: "iphone".into(),
+            account: None,
+        };
+        let session = SessionConfig {
+            pds: "https://pds.example".into(),
+            identifier: "alice.test".into(),
+            password: String::new(),
+            plc: crate::PLC.into(),
+            oauth: Some(OAuthSession {
+                did: did.into(),
+                pds: "https://pds.example".into(),
+                issuer: "https://pds.example".into(),
+                token_endpoint: "https://pds.example/oauth/token".into(),
+                revocation_endpoint: None,
+                client_id: "http://localhost".into(),
+                dpop_key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE".into(),
+                refresh_token: "rt".into(),
+                access_token: None,
+                expires_at: None,
+            }),
+        };
+        contents
+            .add_profile(AccountProfile::new(
+                "Personal",
+                did,
+                Some(id),
+                state,
+                Some(session),
+            ))
+            .unwrap();
+        contents.switch_profile(did).unwrap();
+        {
+            let store = client.store(&contents).await.unwrap();
+            store.pin_root(did, &root_vk).await.unwrap();
+            store.cache_account(did, &recs).await.unwrap();
+            store.remember_vault(&vref).await.unwrap();
+            store.cache_snapshot(&snap).await.unwrap();
+        }
+        client.keyring(&prot).unwrap().save(&contents).unwrap();
+        client.unlock(prot).await.unwrap();
+
+        let entries = client.totp_entries().await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "GitHub");
+        assert_eq!(entries[0].username.as_deref(), Some("alice"));
     }
 }

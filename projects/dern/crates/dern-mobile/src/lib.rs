@@ -45,6 +45,7 @@ use tokio::sync::Mutex;
 use zeroize::{Zeroize, Zeroizing};
 
 mod autofill;
+mod import_export;
 mod items;
 mod outbox;
 mod passkeys;
@@ -59,7 +60,13 @@ pub use passkeys::{
 };
 
 pub use autofill::{
-    CardEntry, IdentityEntry, LoginEntry, SaveTarget, autofill_matches, autofill_save_target,
+    CardEntry, IdentityEntry, LoginEntry, SaveTarget, TotpEntry, autofill_matches,
+    autofill_save_target,
+};
+pub use import_export::{
+    DernBackupHeaderInfo, ImportApplyResult, ImportConflictInfo, ImportDuplicatePolicy,
+    ImportPreviewInfo, ImportSourceFormat, ImportTypeCount, ImportWarningInfo,
+    PlaintextExportResult, PlannedImportVaultInfo, inspect_dern_backup,
 };
 pub use items::{
     AttachmentSummary, CustomFieldEntry, CustomSectionEntry, FieldSpec, ItemHistoryVersion,

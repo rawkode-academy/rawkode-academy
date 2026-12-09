@@ -508,7 +508,7 @@ impl DernClient {
     }
 }
 
-async fn known_or_listed_vaults(engine: &crate::MobileEngine) -> Result<Vec<VaultRef>> {
+pub(crate) async fn known_or_listed_vaults(engine: &crate::MobileEngine) -> Result<Vec<VaultRef>> {
     let known = engine.trust().known_vaults().await?;
     if known.is_empty() {
         Ok(engine.list_vaults().await?)

@@ -11,7 +11,12 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=DERN_CUE_BRIDGE_ANDROID");
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("android") {
+    let target_os = env::var("CARGO_CFG_TARGET_OS");
+    if target_os.as_deref() == Ok("ios") {
+        println!("cargo:rustc-link-lib=resolv");
+        return;
+    }
+    if target_os.as_deref() != Ok("android") {
         return;
     }
     let Ok(dir) = env::var("DERN_CUE_BRIDGE_ANDROID") else {

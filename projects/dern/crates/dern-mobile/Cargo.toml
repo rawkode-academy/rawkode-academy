@@ -28,6 +28,7 @@ data-encoding.workspace = true
 dern-atproto.workspace = true
 dern-core.workspace = true
 dern-cue.workspace = true
+dern-import.workspace = true
 dern-pairing.workspace = true
 dern-store.workspace = true
 dern-watchtower.workspace = true
