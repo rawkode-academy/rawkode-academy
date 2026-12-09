@@ -30,6 +30,13 @@ import type {
 import type { DesktopApi } from './client';
 import { runSpotlightFilter } from '../utils/fuzzy';
 
+function randomPreviewId(prefix: string): string {
+  const buf = new Uint8Array(6);
+  globalThis.crypto.getRandomValues(buf);
+  const hex = Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${prefix}-${hex}`;
+}
+
 interface InternalItem {
   vault: string;
   vaultName: string;
@@ -1240,7 +1247,7 @@ export function createPreviewHost(): DesktopApi {
       const created: InternalItem = {
         vault: input.vault,
         vaultName: vObj?.name ?? 'Vault',
-        itemId: `item-${Math.random().toString(36).slice(2, 10)}`,
+        itemId: randomPreviewId('item'),
         name: input.name.trim(),
         kind: input.kind.trim(),
         version: 1,
@@ -1410,7 +1417,7 @@ export function createPreviewHost(): DesktopApi {
       requireUnlocked();
       const it = findItem(vault, itemNameOrId);
       const att: AttachmentMeta = {
-        blobId: `blob-${Math.random().toString(36).slice(2, 10)}`,
+        blobId: randomPreviewId('blob'),
         filename,
         mimeType,
         sizeBytes: Math.floor((dataB64.length * 3) / 4),
@@ -1614,7 +1621,7 @@ export function createPreviewHost(): DesktopApi {
 
     async startPairingSponsor(ticket?: string) {
       requireUnlocked();
-      const sessionId = `pair-sp-${Math.random().toString(36).slice(2, 8)}`;
+      const sessionId = randomPreviewId('pair-sp');
       const session: PairingSession = {
         sessionId,
         mode: 'sponsor',
@@ -1633,7 +1640,7 @@ export function createPreviewHost(): DesktopApi {
 
     async startPairingJoiner(deviceName: string, kind: string, ticket?: string) {
       requireUnlocked();
-      const sessionId = `pair-jn-${Math.random().toString(36).slice(2, 8)}`;
+      const sessionId = randomPreviewId('pair-jn');
       const session: PairingSession = {
         sessionId,
         mode: 'joiner',
