@@ -61,6 +61,12 @@ pub enum Error {
         /// The adapter's error message.
         detail: String,
     },
+    /// Travel Mode is active on this device and the vault is excluded.
+    #[error("travel mode is active: vault {vault} is purged and hidden on this device")]
+    TravelModeActive {
+        /// The excluded vault reference.
+        vault: String,
+    },
 }
 
 impl Error {

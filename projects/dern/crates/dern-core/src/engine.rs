@@ -18,12 +18,13 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::audit_log::{AuditAction, AuditChain, AuditEntry};
 use crate::blob::{self, BLOB_CHUNK_PAYLOAD_MAX, BlobContext};
 use crate::bundle::{
     self, Bundle, CrlSigner, IssueCrl, MachinePublic, SealBundle, SignedCrl, TrustAnchor,
 };
 use crate::cert::{self, VerifiedAccount};
-use crate::crypto::{SymmetricKey, VerifyingKey};
+use crate::crypto::{KemKey, SymmetricKey, VerifyingKey};
 use crate::encoding::Bytes;
 use crate::fsm::StateMachine as _;
 use crate::item::{
@@ -49,8 +50,14 @@ use crate::records::{
 use crate::recovery::{self, RecoveryKit, SecretKey};
 use crate::rotation::{Plan, Rotation, RotationEffect, RotationEvent};
 use crate::schema::{self, ConfigModule, Evaluated, Evaluator, ItemData, PassThrough};
+use crate::shamir::{self, RecoveryShareRecord, SealRecoveryShare, ShamirShare};
+use crate::travel::{TravelDisableReport, TravelModePolicy, TravelModeState, TravelPurgeReport};
 use crate::vault::{self, Recipient, VaultKey, VaultRef};
 use crate::view::{self, VaultView, ViewContext, ViewItem};
+use crate::workload::{
+    self, DEFAULT_CLOCK_SKEW_SECS, IssueWorkloadBundle, IssuedWorkloadBundle, JwkSet,
+    WorkloadPolicy,
+};
 use crate::{Error, Result};
 
 /// Space key of every account's personal vault.
@@ -219,6 +226,9 @@ pub struct VaultMetaEntry {
     /// Optional local display label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Whether this vault is marked safe to retain on a device during Travel Mode.
+    #[serde(default)]
+    pub safe_for_travel: bool,
 }
 
 /// Encrypted Personal Account Index synced inside the owner's Personal vault
@@ -1317,6 +1327,11 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         account: &AccountKeys,
         device: &DeviceId,
     ) -> Result<RevokeOutcome> {
+        if self.trust.travel_state().await?.enabled {
+            return Err(Error::TravelModeActive {
+                vault: "account".into(),
+            });
+        }
         if *device == self.me.device.id() {
             return Err(Error::Protocol("a device cannot revoke itself".into()));
         }
@@ -1390,10 +1405,15 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
     // ─── Vaults ─────────────────────────────────────────────────────────────
 
-    /// Lists the vaults this account can see.
+    /// Lists the vaults this account can see (filtered to travel-safe vaults
+    /// when Travel Mode is enabled).
     pub async fn list_vaults(&self) -> Result<Vec<VaultRef>> {
+        let travel = self.trust.travel_state().await?;
         let mut vaults = self.net.list_vaults().await?;
         vaults.extend(self.trust.known_vaults().await?);
+        if travel.enabled {
+            vaults.retain(|v| travel.is_vault_accessible(v));
+        }
         vaults.sort();
         vaults.dedup();
         Ok(vaults)
@@ -1406,6 +1426,11 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         policy: SpacePolicy,
         skey: Option<&str>,
     ) -> Result<VaultRef> {
+        if self.trust.travel_state().await?.enabled {
+            return Err(Error::TravelModeActive {
+                vault: skey.unwrap_or(name).to_owned(),
+            });
+        }
         let vault = self.net.create_vault(skey, policy).await?;
         let key = VaultKey::generate();
         self.wrap_to_members(&vault, 1, &key, std::slice::from_ref(&self.me.did))
@@ -1536,6 +1561,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     /// cursors, and the encrypted item index. Falls back to the cached
     /// snapshot when the network is unreachable.
     pub async fn open_vault(&self, vault: &VaultRef) -> Result<VaultView> {
+        self.require_travel_accessible(vault).await?;
         self.require_confirmed_authority(vault).await?;
         let generation = self.views.lock().expect("lock").generation;
         let mut warnings = Vec::new();
@@ -1613,6 +1639,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     /// pinned roots and high-water marks. `None` if nothing usable is
     /// cached. The result may be stale; [`Engine::open_vault`] syncs.
     pub async fn open_cached(&self, vault: &VaultRef) -> Result<Option<VaultView>> {
+        self.require_travel_accessible(vault).await?;
         {
             let cache = self.views.lock().expect("lock");
             if let Some(view) = cache.views.get(vault) {
@@ -1657,6 +1684,13 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         }
     }
 
+    async fn require_travel_accessible(&self, vault: &VaultRef) -> Result<()> {
+        self.trust
+            .travel_state()
+            .await?
+            .require_vault_accessible(vault)
+    }
+
     async fn require_confirmed_authority(&self, vault: &VaultRef) -> Result<()> {
         let authority = vault.authority();
         if authority != self.me.did && !self.is_confirmed(authority).await? {
@@ -1673,9 +1707,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         snapshot: &VaultSnapshot,
         accounts: &BTreeMap<String, VerifiedAccount>,
     ) -> Result<(VaultView, BTreeMap<String, ItemMark>)> {
+        let travel = self.trust.travel_state().await?;
         let item_hw = self.trust.item_high_water(&snapshot.vault).await?;
         let meta_hw = self.trust.meta_high_water(&snapshot.vault).await?;
-        let view = view::build(
+        let view = view::build_scoped(
             snapshot,
             &ViewContext {
                 me: &self.me,
@@ -1684,6 +1719,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 meta_high_water: meta_hw,
                 now: self.clock.now(),
             },
+            &travel,
         )?;
         Ok((view, item_hw))
     }
@@ -1703,6 +1739,13 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         cache.generation += 1;
         cache.views.remove(vault);
         cache.written.insert(vault.clone());
+    }
+
+    fn forget_all_excluded(&self, policy: &TravelModePolicy) {
+        let mut cache = self.views.lock().expect("lock");
+        cache.generation += 1;
+        cache.views.retain(|v, _| policy.is_safe(v));
+        cache.written.retain(|v| policy.is_safe(v));
     }
 
     async fn put_record(&self, vault: &VaultRef, record: &RawRecord) -> Result<()> {
@@ -1746,6 +1789,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         vault: &VaultRef,
         trust: Option<&TrustAnchor>,
     ) -> Result<VaultView> {
+        self.require_travel_accessible(vault).await?;
         let authority = vault.authority();
         if let Some(anchor) = trust {
             if anchor.did != authority {
@@ -2893,6 +2937,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         item_id: Option<&str>,
         op: OfflineWriteOp,
     ) -> Result<PendingWrite> {
+        self.require_travel_accessible(vault).await?;
         self.require_confirmed_authority(vault).await?;
         if let OfflineWriteOp::Upsert(ref pt) = op
             && (pt.name.starts_with('.') || pt.kind.is_internal())
@@ -2930,7 +2975,15 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     /// Returns all unsynced offline mutations in the outbox (optionally
     /// restricted to `vault`).
     pub async fn pending_writes(&self, vault: Option<&VaultRef>) -> Result<Vec<PendingWrite>> {
-        self.trust.pending_writes(vault).await
+        let travel = self.trust.travel_state().await?;
+        if let Some(v) = vault {
+            travel.require_vault_accessible(v)?;
+        }
+        let mut entries = self.trust.pending_writes(vault).await?;
+        if travel.enabled {
+            entries.retain(|w| travel.is_vault_accessible(&w.vault));
+        }
+        Ok(entries)
     }
 
     /// Flushes queued offline mutations against live vaults using optimistic
@@ -2939,6 +2992,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     /// is never silently overwritten.
     #[allow(clippy::too_many_lines)]
     pub async fn flush_outbox(&self, vault: Option<&VaultRef>) -> Result<OutboxFlushReport> {
+        let travel = self.trust.travel_state().await?;
+        if let Some(v) = vault {
+            travel.require_vault_accessible(v)?;
+        }
         let entries = self.trust.pending_writes(vault).await?;
         let mut report = OutboxFlushReport::default();
         for mut entry in entries {
@@ -3128,7 +3185,15 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
     /// Queries the fast encrypted local item index with structured filters.
     pub async fn query_items(&self, filter: &ItemIndexFilter) -> Result<Vec<IndexedItemMeta>> {
-        self.trust.query_item_index(filter).await
+        let travel = self.trust.travel_state().await?;
+        if let Some(ref v) = filter.vault {
+            travel.require_vault_accessible(v)?;
+        }
+        let mut items = self.trust.query_item_index(filter).await?;
+        if travel.enabled {
+            items.retain(|m| travel.is_vault_accessible(&m.vault));
+        }
+        Ok(items)
     }
 
     /// Searches the fast encrypted local item index by case-insensitive substring.
@@ -3139,9 +3204,18 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         include_archived: bool,
         include_trashed: bool,
     ) -> Result<Vec<IndexedItemMeta>> {
-        self.trust
+        let travel = self.trust.travel_state().await?;
+        if let Some(v) = vault {
+            travel.require_vault_accessible(v)?;
+        }
+        let mut items = self
+            .trust
             .search_item_index(vault, query, include_archived, include_trashed)
-            .await
+            .await?;
+        if travel.enabled {
+            items.retain(|m| travel.is_vault_accessible(&m.vault));
+        }
+        Ok(items)
     }
 
     /// Authority-only compaction of superseded old-epoch records and expired
@@ -3277,6 +3351,8 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     pub async fn sync_account_index(&self) -> Result<AccountIndex> {
         let personal = Self::personal_vault(&self.me.did)?;
         let mut view = self.open_vault(&personal).await?;
+        let travel = self.trust.travel_state().await?;
+        let has_index = view.index_item().is_some();
         let mut index = match view.index_item() {
             Some(item) => match item.plaintext.fields.get("index") {
                 Some(raw) => serde_json::from_str::<AccountIndex>(raw)
@@ -3285,8 +3361,16 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             },
             None => AccountIndex::default(),
         };
+        if has_index && !travel.enabled {
+            let mut next_travel = travel.clone();
+            next_travel.policy = TravelModePolicy::from_account_index(&index);
+            next_travel.updated_at = self.clock.now();
+            self.trust.save_travel_state(&next_travel).await?;
+        }
         for vault in &index.known_vaults {
-            self.trust.remember_vault(vault).await?;
+            if travel.is_vault_accessible(vault) {
+                self.trust.remember_vault(vault).await?;
+            }
         }
         for (did, fp) in &index.verified_contacts {
             let _ = self
@@ -3298,6 +3382,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             if !known.contains(v) {
                 known.push(v.clone());
             }
+        }
+        if travel.enabled {
+            known.retain(|v| travel.is_vault_accessible(v));
         }
         known.sort();
         known.dedup();
@@ -3323,11 +3410,20 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         }
         let personal = Self::personal_vault(&self.me.did)?;
         let view = self.open_vault(&personal).await?;
+        let travel = self.trust.travel_state().await?;
         let now = self.clock.now();
         let mut to_save = index.clone();
         to_save.updated_at = now;
         for v in &to_save.known_vaults {
-            self.trust.remember_vault(v).await?;
+            if travel.is_vault_accessible(v) {
+                self.trust.remember_vault(v).await?;
+            }
+        }
+        if !travel.enabled {
+            let mut next_travel = travel;
+            next_travel.policy = TravelModePolicy::from_account_index(&to_save);
+            next_travel.updated_at = now;
+            self.trust.save_travel_state(&next_travel).await?;
         }
         let encoded =
             serde_json::to_string(&to_save).map_err(|e| Error::malformed("account index", e))?;
@@ -3425,6 +3521,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     /// authority fingerprints and (when already confirmed) verified invite
     /// details without blindly trusting unconfirmed authorities.
     pub async fn discover_invites(&self) -> Result<Vec<DiscoveredInvite>> {
+        if self.trust.travel_state().await?.enabled {
+            return Ok(Vec::new());
+        }
         let known: BTreeSet<VaultRef> = self.trust.known_vaults().await?.into_iter().collect();
         let spaces = self.net.discover_spaces().await?;
         let mut out = Vec::new();
@@ -3837,10 +3936,17 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         vault: Option<&VaultRef>,
         cached: bool,
     ) -> Result<Vec<PasskeyEntry>> {
+        let travel = self.trust.travel_state().await?;
         let target_vaults = match vault {
-            Some(v) => vec![v.clone()],
+            Some(v) => {
+                travel.require_vault_accessible(v)?;
+                vec![v.clone()]
+            }
             None if cached => {
-                let known = self.trust.known_vaults().await?;
+                let mut known = self.trust.known_vaults().await?;
+                if travel.enabled {
+                    known.retain(|v| travel.is_vault_accessible(v));
+                }
                 if known.is_empty() {
                     self.list_vaults().await?
                 } else {
@@ -4750,6 +4856,308 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             },
             now: self.clock.now(),
             ttl,
+        })
+    }
+
+    // ─── Travel Mode & Per-Device Vault Scoping ─────────────────────────────
+
+    /// Returns the current per-device Travel Mode state persisted in the
+    /// encrypted [`TrustStore`].
+    pub async fn travel_status(&self) -> Result<TravelModeState> {
+        self.trust.travel_state().await
+    }
+
+    /// Returns whether `vault` is marked `safe_for_travel = true` on this device.
+    pub async fn is_vault_safe_for_travel(&self, vault: &VaultRef) -> Result<bool> {
+        Ok(self.trust.travel_state().await?.policy.is_safe(vault))
+    }
+
+    /// Marks `vault` as `safe_for_travel` (`true` or `false`), persisting the
+    /// flag locally and (on full devices when the Personal vault is reachable)
+    /// syncing it through the encrypted [`AccountIndex`].
+    ///
+    /// Refuses with [`Error::TravelModeActive`] while Travel Mode is enabled.
+    pub async fn set_vault_safe_for_travel(
+        &self,
+        vault: &VaultRef,
+        safe: bool,
+    ) -> Result<TravelModeState> {
+        let mut state = self.trust.travel_state().await?;
+        if state.enabled {
+            return Err(Error::TravelModeActive {
+                vault: vault.to_string(),
+            });
+        }
+        state.policy.set_safe(vault, safe);
+        state.updated_at = self.clock.now();
+        self.trust.save_travel_state(&state).await?;
+
+        if self.me.kind == DeviceKind::Full
+            && let Ok(personal) = Self::personal_vault(&self.me.did)
+        {
+            match self.open_vault(&personal).await {
+                Ok(view) => {
+                    let mut index = match view.index_item() {
+                        Some(item) => match item.plaintext.fields.get("index") {
+                            Some(raw) => serde_json::from_str::<AccountIndex>(raw)
+                                .map_err(|e| Error::malformed("account index", e))?,
+                            None => AccountIndex::default(),
+                        },
+                        None => AccountIndex::default(),
+                    };
+                    for safe_v in state.policy.safe_vaults() {
+                        index
+                            .vault_meta
+                            .entry(safe_v.to_string())
+                            .or_default()
+                            .safe_for_travel = true;
+                    }
+                    index
+                        .vault_meta
+                        .entry(vault.to_string())
+                        .or_default()
+                        .safe_for_travel = safe;
+                    self.push_account_index(&index).await?;
+                    return self.trust.travel_state().await;
+                }
+                Err(Error::NotFound(_) | Error::Port { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(state)
+    }
+
+    /// Enables Travel Mode on this device and immediately purges all excluded
+    /// (`!safe_for_travel`) vault keys, snapshots, item index rows, outbox
+    /// writes, sync cursors, and pending rotation plans from [`TrustStore`]
+    /// and in-memory view caches.
+    pub async fn enable_travel_mode(&self) -> Result<TravelPurgeReport> {
+        let mut state = self.trust.travel_state().await?;
+        if !state.enabled
+            && let Ok(personal) = Self::personal_vault(&self.me.did)
+            && let Ok(view) = self.open_vault(&personal).await
+            && let Some(item) = view.index_item()
+            && let Some(raw) = item.plaintext.fields.get("index")
+        {
+            let index = serde_json::from_str::<AccountIndex>(raw)
+                .map_err(|e| Error::malformed("account index", e))?;
+            state.policy = TravelModePolicy::from_account_index(&index);
+        }
+
+        let mut all_vaults = self.trust.known_vaults().await?;
+        if let Ok(listed) = self.net.list_vaults().await {
+            all_vaults.extend(listed);
+        }
+        all_vaults.sort();
+        all_vaults.dedup();
+
+        let now = self.clock.now();
+        state.enabled = true;
+        state.updated_at = now;
+        if state.enabled_at.is_none() {
+            state.enabled_at = Some(now);
+        }
+
+        let mut purged_set: BTreeSet<VaultRef> = self
+            .trust
+            .enable_travel_mode_and_purge(&state)
+            .await?
+            .into_iter()
+            .collect();
+        self.forget_all_excluded(&state.policy);
+
+        let mut retained = Vec::new();
+        for v in all_vaults {
+            if state.policy.is_safe(&v) {
+                retained.push(v);
+            } else {
+                purged_set.insert(v);
+            }
+        }
+        Ok(TravelPurgeReport {
+            state,
+            purged_vaults: purged_set.into_iter().collect(),
+            retained_vaults: retained,
+        })
+    }
+
+    /// Disables Travel Mode on this device and re-syncs vaults from the
+    /// network into the local encrypted [`TrustStore`].
+    pub async fn disable_travel_mode(&self) -> Result<TravelDisableReport> {
+        let mut state = self.trust.travel_state().await?;
+        state.enabled = false;
+        state.updated_at = self.clock.now();
+        state.enabled_at = None;
+        self.trust.save_travel_state(&state).await?;
+
+        let _ = self.sync_account_index().await;
+        let state = self.trust.travel_state().await?;
+
+        let mut vaults = match self.list_vaults().await {
+            Ok(v) => v,
+            Err(_) => self.trust.known_vaults().await?,
+        };
+        vaults.sort();
+        vaults.dedup();
+
+        let mut synced_vaults = Vec::new();
+        let mut failed_vaults = Vec::new();
+        for vault in vaults {
+            match self.open_vault(&vault).await {
+                Ok(_) => synced_vaults.push(vault),
+                Err(e) => failed_vaults.push((vault, e.to_string())),
+            }
+        }
+        Ok(TravelDisableReport {
+            state,
+            synced_vaults,
+            failed_vaults,
+        })
+    }
+
+    // ─── Signed Tamper-Evident Team Audit Log ───────────────────────────────
+
+    /// Appends a hash-chained, ML-DSA-65 signed [`AuditEntry`] to `vault`'s
+    /// audit log and publishes it via [`VaultTransport::put_audit_entry`].
+    pub async fn append_audit_event(
+        &self,
+        vault: &VaultRef,
+        action: AuditAction,
+        target: Option<&str>,
+        metadata: BTreeMap<String, String>,
+    ) -> Result<AuditEntry> {
+        self.require_travel_accessible(vault).await?;
+        let mut chain = self.audit_log(vault).await?;
+        chain.append(
+            action,
+            self.clock.now(),
+            &self.author(),
+            self.me.device.signer(),
+            target,
+            metadata,
+        )?;
+        let entry = chain
+            .head()
+            .cloned()
+            .ok_or_else(|| Error::Protocol("missing newly appended audit entry".into()))?;
+        self.net.put_audit_entry(vault, &entry).await?;
+        Ok(entry)
+    }
+
+    /// Fetches and strictly verifies `vault`'s signed, hash-chained audit log
+    /// against the vault's verified membership log and every actor's pinned
+    /// account and certified active device keys.
+    pub async fn audit_log(&self, vault: &VaultRef) -> Result<AuditChain> {
+        self.require_travel_accessible(vault).await?;
+        let view = self.open_vault(vault).await?;
+        let allowed_actors: BTreeSet<&str> = view
+            .log
+            .entries()
+            .iter()
+            .flat_map(|e| e.members.iter().map(|m| m.did.as_str()))
+            .collect();
+        let raw_entries = self.net.list_audit_entries(vault).await?;
+        let mut entries = Vec::with_capacity(raw_entries.len());
+        let mut dids = BTreeSet::new();
+        for (repo_did, entry) in raw_entries {
+            if entry.actor.did != repo_did {
+                return Err(Error::Protocol(format!(
+                    "audit entry seq {} stored outside its actor's repo {repo_did}",
+                    entry.seq
+                )));
+            }
+            if !allowed_actors.contains(entry.actor.did.as_str()) {
+                return Err(Error::NotAuthorized(format!(
+                    "audit entry seq {} actor {} is not a verified member of {vault}",
+                    entry.seq, entry.actor.did
+                )));
+            }
+            dids.insert(entry.actor.did.clone());
+            entries.push(entry);
+        }
+        let did_list: Vec<String> = dids.into_iter().collect();
+        let mut warnings = Vec::new();
+        let accounts = self.accounts(&did_list, &mut warnings).await?;
+        AuditChain::verify_unordered(vault.as_str(), entries, &accounts)
+    }
+
+    /// Fetches, verifies, and exports `vault`'s audit log as SIEM JSONL lines.
+    pub async fn export_audit_jsonl(&self, vault: &VaultRef) -> Result<String> {
+        Ok(self.audit_log(vault).await?.to_jsonl())
+    }
+
+    // ─── Shamir Secret Recovery Shares ────────────────────────────────────────
+
+    /// Seals `share` to confirmed contact `recipient_did`'s X-Wing account key
+    /// and signs the resulting [`RecoveryShareRecord`] with this device.
+    pub async fn seal_recovery_share_for(
+        &self,
+        recipient_did: &str,
+        share: &ShamirShare,
+        generation: u64,
+    ) -> Result<RecoveryShareRecord> {
+        let recipient = self.confirmed_account(recipient_did).await?;
+        let my_device = self.me.device.id();
+        shamir::seal_recovery_share(
+            &SealRecoveryShare {
+                issuer_did: &self.me.did,
+                issuer_device: Some(&my_device),
+                signer: self.me.device.signer(),
+                recipient_did,
+                recipient_device: None,
+                recipient_kem: &recipient.account_key,
+                generation,
+                now: self.clock.now(),
+            },
+            share,
+        )
+    }
+
+    /// Verifies `record` against the issuer's confirmed account and decrypts
+    /// the wrapped [`ShamirShare`] with `recipient_kem`.
+    pub async fn open_recovery_share_from(
+        &self,
+        record: &RecoveryShareRecord,
+        recipient_kem: &KemKey,
+    ) -> Result<ShamirShare> {
+        let issuer = self.confirmed_account(&record.issuer_did).await?;
+        shamir::open_recovery_share_from_account(record, &issuer, &self.me.did, recipient_kem)
+    }
+
+    // ─── OIDC Workload Federation ───────────────────────────────────────────
+
+    /// Verifies `oidc_token` against `jwks` and `policy` and issues a scoped
+    /// ephemeral machine [`Bundle`] for `vault`.
+    pub async fn issue_workload_bundle(
+        &self,
+        policy: &WorkloadPolicy,
+        oidc_token: &str,
+        jwks: &JwkSet,
+        vault: &VaultRef,
+        requested_ttl_secs: Option<u64>,
+    ) -> Result<IssuedWorkloadBundle> {
+        self.require_travel_accessible(vault).await?;
+        let view = self.open_vault(vault).await?;
+        let env = self.env_from_view(&view)?;
+        let (root, chain) = self.my_chain().await?;
+        let (cert, above) = chain
+            .split_first()
+            .ok_or_else(|| Error::NotFound("own device certificate".into()))?;
+        workload::issue_workload_bundle(&IssueWorkloadBundle {
+            policy,
+            oidc_token,
+            jwks,
+            vault,
+            epoch: view.epoch(),
+            env: &env,
+            issuer: &self.me,
+            issuer_root: &root,
+            issuer_device: cert,
+            issuer_chain: above,
+            ephemeral_machine: None,
+            requested_ttl_secs,
+            clock_skew_secs: DEFAULT_CLOCK_SKEW_SECS,
+            now: self.clock.now(),
         })
     }
 }

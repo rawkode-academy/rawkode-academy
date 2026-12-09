@@ -954,4 +954,45 @@ proptest! {
         prop_assert!(strength.effective_bits >= 0.0);
         prop_assert!(strength.shannon_bits >= 0.0);
     }
+
+    #[test]
+    fn shamir_split_and_combine_round_trips_any_threshold_subset(
+        secret in prop::collection::vec(any::<u8>(), 1..128),
+        total in 2u8..=8u8,
+        offset in 0usize..8usize,
+    ) {
+        use dern_core::shamir::{combine_shares, split_secret};
+
+        let threshold = 2 + (u8::try_from(offset).unwrap() % (total - 1));
+        let shares = split_secret(&secret, threshold, total).unwrap();
+        prop_assert_eq!(shares.len(), usize::from(total));
+
+        let k = usize::from(threshold);
+        let tail_start = shares.len() - k;
+        let head_rec = combine_shares(&shares[..k]).unwrap();
+        let tail_rec = combine_shares(&shares[tail_start..]).unwrap();
+        prop_assert_eq!(head_rec.as_slice(), secret.as_slice());
+        prop_assert_eq!(tail_rec.as_slice(), secret.as_slice());
+        prop_assert!(combine_shares(&shares[..k - 1]).is_err());
+
+        let mut dup = shares[..k].to_vec();
+        dup[k - 1] = dup[0].clone();
+        prop_assert!(combine_shares(&dup).is_err());
+    }
+
+    #[test]
+    fn workload_subject_glob_handles_wildcards_safely(
+        prefix in "[a-z0-9:_-]{1,12}",
+        middle in "[a-z0-9:_-]{1,12}",
+        suffix in "[a-z0-9:_-]{1,12}",
+    ) {
+        use dern_core::workload::matches_subject_pattern;
+
+        let subject = format!("{prefix}:{middle}:{suffix}");
+        let pattern = format!("{prefix}:*:{suffix}");
+        prop_assert!(matches_subject_pattern(&pattern, &subject));
+        prop_assert!(matches_subject_pattern(&subject, &subject));
+        prop_assert!(!matches_subject_pattern("", &subject));
+        prop_assert!(!matches_subject_pattern("*", ""));
+    }
 }

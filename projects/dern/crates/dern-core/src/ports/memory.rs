@@ -20,6 +20,7 @@ use crate::nsid;
 use crate::pairing::PairingPost;
 use crate::records::{DeviceRecord, RawRecord, RevocationRecord, RootRecord, RootRotationRecord};
 use crate::rotation::Rotation;
+use crate::travel::TravelModeState;
 use crate::vault::VaultRef;
 use crate::{Error, Result};
 
@@ -863,6 +864,7 @@ struct TrustState {
     sync_cursors: BTreeMap<(VaultRef, String), SyncCursor>,
     generator_history: Vec<(u64, GeneratorHistoryEntry)>,
     gen_seq: u64,
+    travel_state: TravelModeState,
 }
 
 /// An in-memory [`TrustStore`].
@@ -1251,5 +1253,63 @@ impl TrustStore for MemoryTrust {
     async fn clear_generated_history(&self) -> Result<()> {
         self.state.lock().expect("lock").generator_history.clear();
         Ok(())
+    }
+
+    async fn travel_state(&self) -> Result<TravelModeState> {
+        Ok(self.state.lock().expect("lock").travel_state.clone())
+    }
+
+    async fn save_travel_state(&self, state: &TravelModeState) -> Result<()> {
+        self.state.lock().expect("lock").travel_state = state.clone();
+        Ok(())
+    }
+
+    async fn purge_vault_data(&self, vault: &VaultRef) -> Result<()> {
+        let mut guard = self.state.lock().expect("lock");
+        guard.cache.remove(vault);
+        guard.rotations.remove(vault);
+        guard.item_index.retain(|(v, _), _| v != vault);
+        guard.outbox.retain(|w| &w.vault != vault);
+        guard.sync_cursors.retain(|(v, _), _| v != vault);
+        Ok(())
+    }
+
+    async fn enable_travel_mode_and_purge(&self, state: &TravelModeState) -> Result<Vec<VaultRef>> {
+        let mut guard = self.state.lock().expect("lock");
+        let safe = &state.policy.safe_vaults;
+        let mut purged = BTreeSet::new();
+        for v in guard.cache.keys() {
+            if !safe.contains(v) {
+                purged.insert(v.clone());
+            }
+        }
+        for v in guard.rotations.keys() {
+            if !safe.contains(v) {
+                purged.insert(v.clone());
+            }
+        }
+        for (v, _) in guard.item_index.keys() {
+            if !safe.contains(v) {
+                purged.insert(v.clone());
+            }
+        }
+        for w in &guard.outbox {
+            if !safe.contains(&w.vault) {
+                purged.insert(w.vault.clone());
+            }
+        }
+        for (v, _) in guard.sync_cursors.keys() {
+            if !safe.contains(v) {
+                purged.insert(v.clone());
+            }
+        }
+
+        guard.travel_state = state.clone();
+        guard.cache.retain(|v, _| safe.contains(v));
+        guard.rotations.retain(|v, _| safe.contains(v));
+        guard.item_index.retain(|(v, _), _| safe.contains(v));
+        guard.outbox.retain(|w| safe.contains(&w.vault));
+        guard.sync_cursors.retain(|(v, _), _| safe.contains(v));
+        Ok(purged.into_iter().collect())
     }
 }

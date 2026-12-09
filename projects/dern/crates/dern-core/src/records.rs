@@ -733,4 +733,8 @@ pub mod types {
     pub const INDEX: &str = nsid::INDEX;
     /// [`super::InviteRecord`].
     pub const INVITE: &str = nsid::INVITE;
+    /// [`crate::audit_log::AuditEntry`].
+    pub const AUDIT_LOG: &str = nsid::AUDIT_LOG;
+    /// [`crate::shamir::RecoveryShareRecord`].
+    pub const RECOVERY_SHARE: &str = nsid::RECOVERY_SHARE;
 }

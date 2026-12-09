@@ -23,6 +23,7 @@
 //! every device key is certified by the account's root key, and root keys are
 //! pinned on first use. Secrets are encrypted before they leave the device.
 
+pub mod audit_log;
 pub mod blob;
 pub mod bundle;
 pub mod cert;
@@ -45,7 +46,10 @@ pub mod records;
 pub mod recovery;
 pub mod rotation;
 pub mod schema;
+pub mod shamir;
+pub mod travel;
 pub mod vault;
 pub mod view;
+pub mod workload;
 
 pub use error::{Error, Result};

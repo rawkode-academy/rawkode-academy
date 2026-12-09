@@ -24,6 +24,7 @@ use dern_core::ports::{
     PendingWrite, SyncCursor, TrustStore, VaultSnapshot,
 };
 use dern_core::rotation::Rotation;
+use dern_core::travel::TravelModeState;
 use dern_core::vault::VaultRef;
 use dern_core::{Error, Result};
 use serde::Serialize;
@@ -39,6 +40,11 @@ const BUSY_TIMEOUT_MS: u64 = 5000;
 const COL_KEY_CONTEXT: &[u8] = b"dern/v2/turso-col";
 const NONCE_LEN: usize = 24;
 
+const TRAVEL_STATE_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS travel_state (
+  id TEXT PRIMARY KEY,
+  blob BLOB NOT NULL
+)";
+
 const SCHEMA_V4_ONLY_TABLES: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS generator_history (
       seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -48,6 +54,7 @@ const SCHEMA_V4_ONLY_TABLES: &[&str] = &[
     )",
     "CREATE INDEX IF NOT EXISTS idx_generator_history_created_at
       ON generator_history (created_at DESC, seq DESC)",
+    TRAVEL_STATE_TABLE_SQL,
 ];
 
 const SCHEMA_V3_ONLY_TABLES: &[&str] = &[
@@ -371,6 +378,15 @@ fn open_generator_history_row(
         return Err(Error::Decrypt("trust store generator history"));
     }
     Ok(entry)
+}
+
+fn open_travel_state_row(col_key: &SymmetricKey, sealed: &[u8]) -> Result<TravelModeState> {
+    let plain = open_column_blob(col_key, "travel_state", "device", SCHEMA_VERSION, sealed)?;
+    serde_json::from_slice(&plain).map_err(|e| Error::malformed("travel state", e))
+}
+
+async fn ensure_v4_additive_tables(conn: &turso::Connection) -> Result<()> {
+    exec_with(conn, TRAVEL_STATE_TABLE_SQL, vec![]).await
 }
 
 async fn rows_with(
@@ -976,7 +992,7 @@ impl TursoTrustStore {
             LEGACY_SCHEMA_VERSION => migrate_v1_to_v4(&conn, &col_key).await?,
             SCHEMA_V2_VERSION => migrate_v2_to_v4(&conn, &col_key).await?,
             SCHEMA_V3_VERSION => migrate_v3_to_v4(&conn, &col_key).await?,
-            SCHEMA_VERSION => {}
+            SCHEMA_VERSION => ensure_v4_additive_tables(&conn).await?,
             other if other < 0 => {
                 return Err(Error::malformed(
                     "trust store",
@@ -2127,6 +2143,146 @@ impl TrustStore for TursoTrustStore {
 
     async fn clear_generated_history(&self) -> Result<()> {
         self.exec("DELETE FROM generator_history", vec![]).await
+    }
+
+    async fn travel_state(&self) -> Result<TravelModeState> {
+        let rows = self
+            .rows("SELECT blob FROM travel_state WHERE id = 'device'", vec![])
+            .await?;
+        match rows.first() {
+            Some(row) => open_travel_state_row(&self.col_key, &as_blob(&row[0])?),
+            None => Ok(TravelModeState::default()),
+        }
+    }
+
+    async fn save_travel_state(&self, state: &TravelModeState) -> Result<()> {
+        let sealed = seal_json_blob(
+            &self.col_key,
+            "travel_state",
+            "device",
+            "travel state",
+            state,
+        )?;
+        self.exec(
+            "INSERT INTO travel_state (id, blob)
+             VALUES ('device', ?1)
+             ON CONFLICT (id) DO UPDATE SET blob = excluded.blob",
+            vec![Value::Blob(sealed)],
+        )
+        .await
+    }
+
+    async fn purge_vault_data(&self, vault: &VaultRef) -> Result<()> {
+        let _busy = self.busy.lock().await;
+        let tx = self.conn.unchecked_transaction().await.map_err(db_err)?;
+        let vault_str = vault.as_str();
+        let res = async {
+            for sql in [
+                "DELETE FROM snapshots WHERE vault = ?1",
+                "DELETE FROM item_index WHERE vault = ?1",
+                "DELETE FROM write_outbox WHERE vault = ?1",
+                "DELETE FROM sync_cursors WHERE vault = ?1",
+                "DELETE FROM rotation_plans WHERE vault = ?1",
+            ] {
+                exec_with(&self.conn, sql, vec![text(vault_str)]).await?;
+            }
+            Ok(())
+        }
+        .await;
+        match res {
+            Ok(()) => {
+                tx.commit().await.map_err(db_err)?;
+                harden_db_files(&self.path)?;
+                self.index_cache
+                    .write()
+                    .expect("item index cache lock")
+                    .retain(|(v, _), _| v != vault_str);
+                Ok(())
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn enable_travel_mode_and_purge(&self, state: &TravelModeState) -> Result<Vec<VaultRef>> {
+        let sealed = seal_json_blob(
+            &self.col_key,
+            "travel_state",
+            "device",
+            "travel state",
+            state,
+        )?;
+        let safe_strs: BTreeSet<&str> = state
+            .policy
+            .safe_vaults
+            .iter()
+            .map(VaultRef::as_str)
+            .collect();
+        let _busy = self.busy.lock().await;
+        let tx = self.conn.unchecked_transaction().await.map_err(db_err)?;
+        let res = async {
+            exec_with(
+                &self.conn,
+                "INSERT INTO travel_state (id, blob)
+                 VALUES ('device', ?1)
+                 ON CONFLICT (id) DO UPDATE SET blob = excluded.blob",
+                vec![Value::Blob(sealed)],
+            )
+            .await?;
+
+            let mut excluded_raw = BTreeSet::new();
+            for query in [
+                "SELECT DISTINCT vault FROM snapshots",
+                "SELECT DISTINCT vault FROM item_index",
+                "SELECT DISTINCT vault FROM write_outbox",
+                "SELECT DISTINCT vault FROM sync_cursors",
+                "SELECT DISTINCT vault FROM rotation_plans",
+            ] {
+                for row in rows_with(&self.conn, query, vec![]).await? {
+                    let vault_str = as_text(&row[0])?;
+                    if !safe_strs.contains(vault_str.as_str()) {
+                        excluded_raw.insert(vault_str);
+                    }
+                }
+            }
+
+            for vault_str in &excluded_raw {
+                for sql in [
+                    "DELETE FROM snapshots WHERE vault = ?1",
+                    "DELETE FROM item_index WHERE vault = ?1",
+                    "DELETE FROM write_outbox WHERE vault = ?1",
+                    "DELETE FROM sync_cursors WHERE vault = ?1",
+                    "DELETE FROM rotation_plans WHERE vault = ?1",
+                ] {
+                    exec_with(&self.conn, sql, vec![text(vault_str)]).await?;
+                }
+            }
+            Ok(excluded_raw)
+        }
+        .await;
+        match res {
+            Ok(excluded_raw) => {
+                tx.commit().await.map_err(db_err)?;
+                harden_db_files(&self.path)?;
+                self.index_cache
+                    .write()
+                    .expect("item index cache lock")
+                    .retain(|(v, _), _| safe_strs.contains(v.as_str()));
+                let mut purged: Vec<VaultRef> = excluded_raw
+                    .into_iter()
+                    .filter_map(|s| VaultRef::parse(&s).ok())
+                    .collect();
+                purged.sort();
+                purged.dedup();
+                Ok(purged)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
     }
 }
 
@@ -4415,5 +4571,147 @@ mod tests {
                 .as_slice(),
             root_vk.as_slice()
         );
+    }
+
+    async fn seed_vault_cache_for_travel(store: &TursoTrustStore, v: &VaultRef) {
+        use dern_core::item::{ItemPlaintext, ItemType};
+        use dern_core::ports::OfflineWriteOp;
+
+        store
+            .cache_snapshot(&VaultSnapshot {
+                vault: v.clone(),
+                repos: vec![],
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_item_index(v, &[make_indexed_meta(v, 1, IndexFlags::default())])
+            .await
+            .unwrap();
+        store
+            .enqueue_write(&make_pending_write(
+                &format!("w-{}", v.skey()),
+                v,
+                "i-1",
+                OfflineWriteOp::Upsert(ItemPlaintext::new(
+                    "entry",
+                    ItemType::parse("#Login").unwrap(),
+                )),
+                100,
+            ))
+            .await
+            .unwrap();
+        store
+            .save_sync_cursor(&SyncCursor {
+                vault: v.clone(),
+                repo_did: "did:a".into(),
+                rev: Some("rev-1".into()),
+                last_rkeys: BTreeMap::new(),
+                updated_at: 100,
+            })
+            .await
+            .unwrap();
+        store.save_rotation_bytes(v, b"rot-secret").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn travel_mode_persists_encrypted_and_atomically_purges_excluded_vaults() {
+        use dern_core::travel::{TravelModePolicy, TravelModeState};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("travel.db");
+        let key = SymmetricKey::generate();
+        let safe_v = test_vault("safe");
+        let work_v = test_vault("work");
+
+        let store = TursoTrustStore::open(&path, &key).await.unwrap();
+        store
+            .pin_root("did:a", &MlDsaKey::generate().verifying_key())
+            .await
+            .unwrap();
+        store
+            .set_item_high_water(&work_v, &BTreeMap::from([("i-1".into(), mark(4, 2))]))
+            .await
+            .unwrap();
+        store
+            .set_meta_high_water(&work_v, (9, [0x44; 32]))
+            .await
+            .unwrap();
+        seed_vault_cache_for_travel(&store, &safe_v).await;
+        seed_vault_cache_for_travel(&store, &work_v).await;
+
+        let state = TravelModeState {
+            enabled: true,
+            policy: TravelModePolicy::from_safe_vaults([safe_v.clone()]),
+            updated_at: 500,
+            enabled_at: Some(500),
+        };
+        let purged = store.enable_travel_mode_and_purge(&state).await.unwrap();
+        assert_eq!(purged, vec![work_v.clone()]);
+
+        assert!(store.cached_snapshot(&safe_v).await.unwrap().is_some());
+        assert!(store.cached_snapshot(&work_v).await.unwrap().is_none());
+        assert_eq!(
+            store
+                .search_item_index(None, "Service", true, true)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(store.pending_writes(None).await.unwrap().len(), 1);
+        assert!(store.sync_cursor(&work_v, "did:a").await.unwrap().is_none());
+        assert!(
+            store
+                .pending_rotation_bytes(&work_v)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.pinned_root("did:a").await.unwrap().is_some());
+        assert_eq!(
+            store.item_high_water(&work_v).await.unwrap()["i-1"],
+            mark(4, 2)
+        );
+        assert_eq!(
+            store.meta_high_water(&work_v).await.unwrap(),
+            Some((9, [0x44; 32]))
+        );
+
+        let mut raw_blob = cell_blob(
+            &store.conn,
+            "SELECT blob FROM travel_state WHERE id = ?1",
+            "device",
+        )
+        .await;
+        assert!(!raw_blob.windows(4).any(|w| w == b"safe"));
+        *raw_blob.last_mut().unwrap() ^= 0x01;
+        exec_with(
+            &store.conn,
+            "UPDATE travel_state SET blob = ?1 WHERE id = 'device'",
+            vec![Value::Blob(raw_blob)],
+        )
+        .await
+        .unwrap();
+        assert!(store.travel_state().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn v4_db_without_travel_state_upgrades_additively_without_bumping_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy_v4.db");
+        let key = SymmetricKey::generate();
+        {
+            let store = TursoTrustStore::open(&path, &key).await.unwrap();
+            exec_with(&store.conn, "DROP TABLE travel_state", vec![])
+                .await
+                .unwrap();
+        }
+        let reopened = TursoTrustStore::open(&path, &key).await.unwrap();
+        assert!(!reopened.travel_state().await.unwrap().enabled);
+        let uv_rows = rows_with(&reopened.conn, "PRAGMA user_version", vec![])
+            .await
+            .unwrap();
+        assert_eq!(uv_rows[0][0], Value::Integer(SCHEMA_VERSION));
     }
 }

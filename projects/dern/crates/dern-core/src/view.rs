@@ -975,6 +975,16 @@ pub fn build(snapshot: &VaultSnapshot, ctx: &ViewContext<'_>) -> Result<VaultVie
     })
 }
 
+/// Enforces `travel` vault accessibility before building a verified [`VaultView`].
+pub fn build_scoped(
+    snapshot: &VaultSnapshot,
+    ctx: &ViewContext<'_>,
+    travel: &crate::travel::TravelModeState,
+) -> Result<VaultView> {
+    travel.require_vault_accessible(&snapshot.vault)?;
+    build(snapshot, ctx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

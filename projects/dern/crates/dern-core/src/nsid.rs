@@ -37,3 +37,7 @@ pub const BLOB: &str = "academy.rawkode.dern.blob";
 pub const INDEX: &str = "academy.rawkode.dern.index";
 /// Space record: encrypted vault invitation for in-app discovery.
 pub const INVITE: &str = "academy.rawkode.dern.invite";
+/// Space record: hash-chained, ML-DSA-65 signed append-only team audit log entry.
+pub const AUDIT_LOG: &str = "academy.rawkode.dern.audit";
+/// Space record: X-Wing + XChaCha20-Poly1305 wrapped Shamir recovery share.
+pub const RECOVERY_SHARE: &str = "academy.rawkode.dern.recoveryShare";

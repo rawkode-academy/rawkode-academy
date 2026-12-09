@@ -1,0 +1,88 @@
+{
+  "lexicon": 1,
+  "id": "academy.rawkode.dern.audit",
+  "description": "Dern. Byte fields are unpadded base64url strings; signatures cover a length-prefixed transcript, never the JSON.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "description": "Hash-chained, ML-DSA-65 signed append-only team audit log entry. Space record; record key is a<seq>.",
+      "key": "any",
+      "record": {
+        "type": "object",
+        "required": [
+          "vault",
+          "seq",
+          "timestamp",
+          "action",
+          "actor",
+          "sig"
+        ],
+        "properties": {
+          "vault": {
+            "type": "string",
+            "format": "at-uri"
+          },
+          "seq": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "timestamp": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Unix seconds when the event occurred."
+          },
+          "action": {
+            "type": "string",
+            "knownValues": [
+              "itemAccessed",
+              "itemExported",
+              "memberAdded",
+              "memberRevoked",
+              "keyRotated",
+              "travelModeChanged",
+              "recoveryShareIssued",
+              "workloadIssued"
+            ]
+          },
+          "actor": {
+            "type": "ref",
+            "ref": "#author"
+          },
+          "target": {
+            "type": "string",
+            "description": "Optional non-secret target identifier (item id, member DID, workload subject)."
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Optional non-secret structured metadata map."
+          },
+          "prevHash": {
+            "type": "string",
+            "description": "SHA-256 digest of the previous audit entry. Absent when seq is 0. Unpadded base64url."
+          },
+          "sig": {
+            "type": "string",
+            "description": "Actor device ML-DSA-65 signature over the audit entry transcript. Unpadded base64url."
+          }
+        }
+      }
+    },
+    "author": {
+      "type": "object",
+      "required": [
+        "did",
+        "device"
+      ],
+      "properties": {
+        "did": {
+          "type": "string",
+          "format": "did"
+        },
+        "device": {
+          "type": "string",
+          "description": "Device id: hex of the first 16 bytes of SHA-256(signKey || kemKey)."
+        }
+      }
+    }
+  }
+}

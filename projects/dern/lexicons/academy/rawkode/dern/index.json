@@ -20,7 +20,7 @@
         },
         "vaultMeta": {
           "type": "object",
-          "description": "Per-vault ordering and display metadata keyed by vault reference."
+          "description": "Per-vault ordering, display metadata, and safeForTravel policy flag keyed by vault reference."
         },
         "favoriteItems": {
           "type": "array",

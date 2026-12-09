@@ -275,6 +275,18 @@ fn dem_key(shared: &[u8], enc: &[u8], info: &[u8]) -> Zeroizing<[u8; 32]> {
     key
 }
 
+/// Derives the single-use DEM key from an X-Wing shared secret for XChaCha20-Poly1305.
+fn dem_key_xchacha(shared: &[u8], enc: &[u8], info: &[u8]) -> Zeroizing<[u8; 32]> {
+    let hk = Hkdf::<Sha256>::new(Some(enc), shared);
+    let mut key = Zeroizing::new([0u8; 32]);
+    let mut ctx = Vec::with_capacity(info.len() + 24);
+    ctx.extend_from_slice(b"dern/v2/kem-xchacha-dem");
+    ctx.extend_from_slice(info);
+    hk.expand(&ctx, key.as_mut())
+        .expect("32 bytes is a valid HKDF length");
+    key
+}
+
 impl KemPublicKey {
     /// Parses a public key from wire bytes.
     pub fn from_bytes(bytes: &Bytes) -> Result<Self> {
@@ -309,6 +321,25 @@ impl KemPublicKey {
             aad,
             plaintext,
         ))
+    }
+
+    /// Encrypts `plaintext` to this recipient using X-Wing KEM and
+    /// XChaCha20-Poly1305 with a random 192-bit nonce, binding `info` and `aad`.
+    /// Returns `(enc, nonce, ct)`.
+    pub fn seal_xchacha(
+        &self,
+        info: &[u8],
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<(Bytes, Bytes, Bytes)> {
+        let ek = x_wing::EncapsulationKey::try_from(self.0.as_slice())
+            .map_err(|_| Error::malformed("X-Wing public key", "invalid"))?;
+        let (enc, shared) = ek.encapsulate();
+        let shared = Zeroizing::new(shared);
+        let key =
+            SymmetricKey::from_bytes(*dem_key_xchacha(shared.as_slice(), enc.as_slice(), info));
+        let (nonce, ct) = key.seal(aad, plaintext);
+        Ok((Bytes(enc.as_slice().to_vec()), nonce, ct))
     }
 }
 
@@ -384,6 +415,27 @@ impl KemKey {
 
     fn decapsulation_key(&self) -> x_wing::DecapsulationKey {
         x_wing::DecapsulationKey::from(*self.seed)
+    }
+
+    /// Opens an X-Wing + XChaCha20-Poly1305 ciphertext produced by
+    /// [`KemPublicKey::seal_xchacha`].
+    pub fn open_xchacha(
+        &self,
+        what: &'static str,
+        info: &[u8],
+        aad: &[u8],
+        enc: &Bytes,
+        nonce: &Bytes,
+        ct: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let shared = Zeroizing::new(
+            self.decapsulation_key()
+                .decapsulate_slice(enc.as_slice())
+                .map_err(|_| Error::Decrypt(what))?,
+        );
+        let key =
+            SymmetricKey::from_bytes(*dem_key_xchacha(shared.as_slice(), enc.as_slice(), info));
+        key.open(what, nonce, aad, ct)
     }
 }
 

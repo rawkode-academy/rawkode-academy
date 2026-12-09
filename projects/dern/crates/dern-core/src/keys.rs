@@ -118,6 +118,12 @@ impl DeviceKeys {
         &self.kem
     }
 
+    /// The device's underlying X-Wing decapsulation key.
+    #[must_use]
+    pub fn kem_key(&self) -> &KemKey {
+        &self.kem
+    }
+
     /// Serializes both seeds, for machine key files. Handle with care.
     #[must_use]
     pub fn export(&self) -> Zeroizing<Vec<u8>> {
@@ -187,6 +193,12 @@ impl AccountKeys {
     /// The account key that receives a copy of every vault key.
     #[must_use]
     pub fn account(&self) -> &dyn Opener {
+        &self.account
+    }
+
+    /// The underlying X-Wing decapsulation key for the account.
+    #[must_use]
+    pub fn account_kem(&self) -> &KemKey {
         &self.account
     }
 

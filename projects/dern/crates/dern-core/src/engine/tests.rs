@@ -3782,6 +3782,7 @@ async fn encrypted_account_index_and_invite_links_and_discovery() {
                 icon: Some("palette".into()),
                 pinned: true,
                 label: Some("Design Team".into()),
+                safe_for_travel: false,
             },
         )]),
         ..Default::default()
@@ -4036,4 +4037,425 @@ async fn passkey_lifecycle_attach_assertion_shared_rotation_and_cxf_round_trip()
             .unwrap(),
         Vec::new(),
     );
+}
+
+async fn assert_excluded_vault_blocked(alice: &TestEngine, work_v: &VaultRef) {
+    assert!(
+        alice
+            .trust()
+            .cached_snapshot(work_v)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        alice.trust().pending_writes(Some(work_v)).await.unwrap(),
+        Vec::new()
+    );
+    assert_eq!(
+        alice
+            .trust()
+            .search_item_index(Some(work_v), "corp", true, true)
+            .await
+            .unwrap(),
+        Vec::new()
+    );
+    assert!(matches!(
+        alice.open_vault(work_v).await,
+        Err(Error::TravelModeActive { .. })
+    ));
+    assert!(matches!(
+        alice.open_cached(work_v).await,
+        Err(Error::TravelModeActive { .. })
+    ));
+    assert!(matches!(
+        alice.read_vault(work_v).await,
+        Err(Error::TravelModeActive { .. })
+    ));
+    assert!(matches!(
+        alice.sync_account_index().await,
+        Err(Error::TravelModeActive { .. })
+    ));
+    assert!(matches!(
+        alice.set_vault_safe_for_travel(work_v, true).await,
+        Err(Error::TravelModeActive { .. })
+    ));
+}
+
+#[tokio::test]
+async fn travel_mode_purges_excluded_vaults_blocks_access_and_resyncs_on_disable() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let personal_v = personal("did:plc:alice");
+    let work_v = alice
+        .create_vault("Work", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    let travel_v = alice
+        .create_vault("Travel", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+
+    alice
+        .put_item(&personal_v, login("home-bank", "home-pw"))
+        .await
+        .unwrap();
+    alice
+        .put_item(&work_v, login("corp-ssh", "corp-pw"))
+        .await
+        .unwrap();
+    alice
+        .put_item(&travel_v, login("airline", "flight-pw"))
+        .await
+        .unwrap();
+    alice.open_vault(&personal_v).await.unwrap();
+    alice.open_vault(&work_v).await.unwrap();
+    alice.open_vault(&travel_v).await.unwrap();
+    alice
+        .queue_offline_write(
+            &work_v,
+            None,
+            crate::ports::OfflineWriteOp::Upsert(ItemPlaintext::new(
+                "queued-work",
+                ItemType::parse("#Secret").unwrap(),
+            )),
+        )
+        .await
+        .unwrap();
+
+    alice
+        .set_vault_safe_for_travel(&travel_v, true)
+        .await
+        .unwrap();
+    assert!(alice.is_vault_safe_for_travel(&travel_v).await.unwrap());
+    assert!(!alice.is_vault_safe_for_travel(&work_v).await.unwrap());
+
+    let report = alice.enable_travel_mode().await.unwrap();
+    assert!(report.state.enabled);
+    assert!(report.purged_vaults.contains(&work_v));
+    assert!(report.purged_vaults.contains(&personal_v));
+    assert_eq!(report.retained_vaults, vec![travel_v.clone()]);
+
+    assert!(
+        alice
+            .trust()
+            .cached_snapshot(&personal_v)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_excluded_vault_blocked(&alice, &work_v).await;
+
+    assert_eq!(alice.list_vaults().await.unwrap(), vec![travel_v.clone()]);
+    assert_eq!(
+        alice
+            .read_item(&travel_v, "airline")
+            .await
+            .unwrap()
+            .plaintext
+            .fields["password"],
+        "flight-pw"
+    );
+
+    let disabled = alice.disable_travel_mode().await.unwrap();
+    assert!(!disabled.state.enabled);
+    assert_eq!(disabled.failed_vaults, Vec::new());
+    assert!(disabled.synced_vaults.contains(&work_v));
+    assert_eq!(
+        alice
+            .get_item(&work_v, "corp-ssh")
+            .await
+            .unwrap()
+            .plaintext
+            .fields["password"],
+        "corp-pw"
+    );
+}
+
+#[tokio::test]
+async fn team_audit_log_multi_member_verify_and_siem_export() {
+    use crate::audit_log::{AuditAction, SiemAuditRecord};
+
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let (bob, _) = account(&net, "did:plc:bob").await;
+    introduce(&alice, &bob).await;
+
+    let team = alice
+        .create_vault("AuditTeam", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    alice
+        .share(&team, "did:plc:bob", Role::Writer, None)
+        .await
+        .unwrap();
+
+    alice
+        .append_audit_event(
+            &team,
+            AuditAction::MemberAdded,
+            Some("did:plc:bob"),
+            BTreeMap::from([("role".into(), "writer".into())]),
+        )
+        .await
+        .unwrap();
+    bob.append_audit_event(
+        &team,
+        AuditAction::ItemAccessed,
+        Some("prod-db"),
+        BTreeMap::new(),
+    )
+    .await
+    .unwrap();
+
+    let chain = alice.audit_log(&team).await.unwrap();
+    assert_eq!(chain.len(), 2);
+    assert_eq!(chain.entries()[0].action, AuditAction::MemberAdded);
+    assert_eq!(chain.entries()[1].action, AuditAction::ItemAccessed);
+
+    let jsonl = alice.export_audit_jsonl(&team).await.unwrap();
+    let lines: Vec<&str> = jsonl.lines().collect();
+    assert_eq!(lines.len(), 2);
+    let second: SiemAuditRecord = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(second.actor_did, "did:plc:bob");
+    assert_eq!(second.target.as_deref(), Some("prod-db"));
+
+    // Tampering an audit record on the untrusted PDS fails verification!
+    let orig_bob_entry = chain.entries()[1].clone();
+    net.tamper(&team, "did:plc:bob", |recs| {
+        let key = (
+            nsid::AUDIT_LOG.to_owned(),
+            crate::audit_log::AuditEntry::rkey_for(1),
+        );
+        recs.get_mut(&key).unwrap()["target"] = serde_json::json!("forged");
+    });
+    assert!(alice.audit_log(&team).await.is_err());
+
+    // Moving a valid record to a mismatched rkey fails!
+    net.tamper(&team, "did:plc:bob", |recs| {
+        recs.clear();
+        recs.insert(
+            (
+                nsid::AUDIT_LOG.to_owned(),
+                crate::audit_log::AuditEntry::rkey_for(99),
+            ),
+            crate::records::to_value(&orig_bob_entry),
+        );
+    });
+    assert!(matches!(
+        alice.audit_log(&team).await,
+        Err(Error::Protocol(_))
+    ));
+
+    // Restoring Bob's valid record passes, then injecting an outsider actor via a leaky PDS fails!
+    net.tamper(&team, "did:plc:bob", |recs| {
+        recs.clear();
+        recs.insert(
+            (
+                nsid::AUDIT_LOG.to_owned(),
+                crate::audit_log::AuditEntry::rkey_for(1),
+            ),
+            crate::records::to_value(&orig_bob_entry),
+        );
+    });
+    assert_eq!(alice.audit_log(&team).await.unwrap().len(), 2);
+
+    let (eve, _) = account(&net, "did:plc:eve").await;
+    let mut eve_chain = crate::audit_log::AuditChain::new(team.as_str());
+    let eve_author = crate::records::AuthorRef {
+        did: "did:plc:eve".into(),
+        device: eve.identity().device.id(),
+    };
+    eve_chain
+        .append(
+            AuditAction::ItemAccessed,
+            1_700_000_050,
+            &eve_author,
+            eve.identity().device.signer(),
+            Some("secret"),
+            BTreeMap::new(),
+        )
+        .unwrap();
+    net.set_leaky(true);
+    net.client("did:plc:eve", "eve.test")
+        .put_audit_entry(&team, &eve_chain.entries()[0])
+        .await
+        .unwrap();
+    assert!(matches!(
+        alice.audit_log(&team).await,
+        Err(Error::NotAuthorized(_))
+    ));
+}
+
+#[tokio::test]
+async fn shamir_recovery_shares_reconstruct_2skd_account_keys() {
+    use crate::records::Argon2Params;
+    use crate::recovery::{SecretKey, open_recovery, seal_recovery_with_params};
+    use crate::shamir::{combine_shares, open_recovery_share, seal_recovery_share, split_secret};
+
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let (carol_eng, _) = account(&net, "did:plc:carol").await;
+    introduce(&alice, &carol_eng).await;
+
+    let carol_acct = AccountKeys::generate();
+    let dave_acct = AccountKeys::generate();
+    let sk = SecretKey::generate();
+    let alice_acct = AccountKeys::generate();
+    let params = Argon2Params {
+        m_cost: Argon2Params::MIN_M_COST,
+        t_cost: 1,
+        p_cost: 1,
+    };
+    let rec = seal_recovery_with_params(
+        "did:plc:alice",
+        &alice_acct,
+        "alice-master-passphrase",
+        &sk,
+        1_700_000_000,
+        params,
+    )
+    .unwrap();
+
+    let shares = split_secret(sk.expose(), 2, 3).unwrap();
+    let sealed_carol_engine = alice
+        .seal_recovery_share_for("did:plc:carol", &shares[0], 1)
+        .await
+        .unwrap();
+    let alice_verified = carol_eng.confirmed_account("did:plc:alice").await.unwrap();
+    let alice_dev_vk = &alice_verified
+        .device(sealed_carol_engine.issuer_device.as_ref().unwrap())
+        .unwrap()
+        .public
+        .sign;
+    crate::shamir::verify_recovery_share_record(
+        &sealed_carol_engine,
+        "did:plc:alice",
+        alice_dev_vk,
+    )
+    .unwrap();
+
+    let mut sealed = Vec::new();
+    for (share, (did, keys)) in shares
+        .iter()
+        .zip([("did:plc:carol", &carol_acct), ("did:plc:dave", &dave_acct)])
+    {
+        let pub_kem = keys.account().public_key();
+        sealed.push(
+            seal_recovery_share(
+                &crate::shamir::SealRecoveryShare {
+                    issuer_did: "did:plc:alice",
+                    issuer_device: None,
+                    signer: alice_acct.root(),
+                    recipient_did: did,
+                    recipient_device: None,
+                    recipient_kem: &pub_kem,
+                    generation: 1,
+                    now: 1_700_000_000,
+                },
+                share,
+            )
+            .unwrap(),
+        );
+    }
+    let alice_vk = alice_acct.root().verifying_key();
+    let s0 = open_recovery_share(
+        &sealed[0],
+        "did:plc:alice",
+        "did:plc:carol",
+        &alice_vk,
+        carol_acct.account_kem(),
+    )
+    .unwrap();
+    let s1 = open_recovery_share(
+        &sealed[1],
+        "did:plc:alice",
+        "did:plc:dave",
+        &alice_vk,
+        dave_acct.account_kem(),
+    )
+    .unwrap();
+
+    let recovered = combine_shares(&[s0, s1]).unwrap();
+    let recovered_sk = SecretKey::from_bytes(recovered.as_slice().try_into().unwrap());
+    let opened = open_recovery(
+        &rec,
+        "did:plc:alice",
+        &alice_vk,
+        "alice-master-passphrase",
+        &recovered_sk,
+    )
+    .unwrap();
+    assert_eq!(opened.root().verifying_key(), alice_vk);
+}
+
+#[tokio::test]
+async fn oidc_workload_federation_issues_ephemeral_bundle() {
+    use crate::bundle::ReplayGuard;
+    use crate::encoding::b64;
+    use crate::workload::{Jwk, JwkSet, WorkloadPolicy};
+    use p256::ecdsa::SigningKey as P256SigningKey;
+    use p256::ecdsa::signature::Signer as _;
+    use p256::elliptic_curve::Generate as _;
+
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let vault = alice
+        .create_vault("ProdEnv", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    alice
+        .put_item(
+            &vault,
+            ItemInput {
+                name: "prod".into(),
+                kind: ItemType::parse("#Env").unwrap(),
+                fields: BTreeMap::from([("API_SECRET".into(), "s3cr3t".into())]),
+                notes: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let ec_sk = P256SigningKey::generate();
+    let jwks = JwkSet {
+        keys: vec![Jwk::from_p256_verifying_key(Some("k1".into()), ec_sk.verifying_key()).unwrap()],
+    };
+    let now = SystemClock.now();
+    let hdr = b64(br#"{"alg":"ES256","kid":"k1","typ":"JWT"}"#);
+    let pay = b64(&serde_json::to_vec(&serde_json::json!({
+        "iss": "https://oidc.example",
+        "sub": "system:serviceaccount:prod:web",
+        "aud": "dern",
+        "exp": now + 300,
+        "nbf": now.saturating_sub(5),
+    }))
+    .unwrap());
+    let input = format!("{hdr}.{pay}");
+    let sig: p256::ecdsa::Signature = ec_sk.sign(input.as_bytes());
+    let token = format!("{input}.{}", b64(&sig.to_bytes()));
+
+    let policy = WorkloadPolicy {
+        name: "prod-web".into(),
+        issuer: "https://oidc.example".into(),
+        subject_pattern: "system:serviceaccount:prod:*".into(),
+        audience: "dern".into(),
+        allowed_vaults: vec![vault.clone()],
+        max_ttl_secs: 600,
+        required_claims: BTreeMap::new(),
+    };
+
+    let issued = alice
+        .issue_workload_bundle(&policy, &token, &jwks, &vault, Some(300))
+        .await
+        .unwrap();
+    let (env, _) = bundle::open(
+        &issued.bundle,
+        issued.machine_keys.as_ref().unwrap(),
+        &issued.trust_anchor,
+        &ReplayGuard::default(),
+        now,
+    )
+    .unwrap();
+    assert_eq!(env["API_SECRET"], "s3cr3t");
 }

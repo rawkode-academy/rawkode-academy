@@ -10,17 +10,23 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::Result;
+use crate::audit_log::AuditEntry;
 use crate::cert::AccountRecords;
 use crate::crypto::VerifyingKey;
 use crate::generate::GeneratedKind;
 use crate::item::{ItemPlaintext, ItemType};
 use crate::keys::DeviceId;
 use crate::membership::Role;
+use crate::nsid;
 use crate::pairing::PairingPost;
-use crate::records::{DeviceRecord, RawRecord, RevocationRecord, RootRecord, RootRotationRecord};
+use crate::records::{
+    DeviceRecord, RawRecord, RevocationRecord, RootRecord, RootRotationRecord, to_value,
+};
 use crate::rotation::Rotation;
+use crate::shamir::RecoveryShareRecord;
+use crate::travel::TravelModeState;
 use crate::vault::VaultRef;
+use crate::{Error, Result};
 
 pub mod memory;
 
@@ -228,6 +234,75 @@ pub trait VaultTransport: Send + Sync {
         vault: &VaultRef,
         previous: Option<&VaultSnapshot>,
     ) -> Result<VaultSnapshot>;
+    /// Appends a signed audit log entry (`academy.rawkode.dern.audit`) to `vault`
+    /// using an optimistic non-existence precondition (`swapRecord: null`).
+    async fn put_audit_entry(&self, vault: &VaultRef, entry: &AuditEntry) -> Result<()> {
+        let raw = RawRecord {
+            collection: nsid::AUDIT_LOG.into(),
+            rkey: AuditEntry::rkey_for(entry.seq),
+            value: to_value(entry),
+        };
+        self.put_record_if_match(vault, &raw, RecordPrecondition::MustNotExist)
+            .await?;
+        Ok(())
+    }
+    /// Lists parsed `(repo_did, AuditEntry)` pairs from `vault`. Returned entries
+    /// are untrusted until verified by [`crate::audit_log::AuditChain::verify`].
+    async fn list_audit_entries(&self, vault: &VaultRef) -> Result<Vec<(String, AuditEntry)>> {
+        let snap = self.snapshot(vault, None).await?;
+        let mut out = Vec::new();
+        for repo in snap.repos {
+            for raw in repo.records {
+                if raw.collection == nsid::AUDIT_LOG {
+                    let entry: AuditEntry = raw.parse()?;
+                    if raw.rkey != AuditEntry::rkey_for(entry.seq) {
+                        return Err(Error::Protocol(format!(
+                            "audit entry rkey {} does not match seq {}",
+                            raw.rkey, entry.seq
+                        )));
+                    }
+                    out.push((repo.did.clone(), entry));
+                }
+            }
+        }
+        Ok(out)
+    }
+    /// Publishes a sealed Shamir recovery share record (`academy.rawkode.dern.recoveryShare`)
+    /// into `vault`.
+    async fn put_recovery_share(
+        &self,
+        vault: &VaultRef,
+        record: &RecoveryShareRecord,
+    ) -> Result<()> {
+        let raw = RawRecord {
+            collection: nsid::RECOVERY_SHARE.into(),
+            rkey: RecoveryShareRecord::rkey_for(
+                &record.recipient_did,
+                record.generation,
+                record.share_index,
+            ),
+            value: to_value(record),
+        };
+        self.put_record(vault, &raw).await
+    }
+    /// Lists parsed `(repo_did, RecoveryShareRecord)` pairs from `vault`.
+    /// Returned records are untrusted until verified by [`crate::shamir::open_recovery_share`].
+    async fn list_recovery_shares(
+        &self,
+        vault: &VaultRef,
+    ) -> Result<Vec<(String, RecoveryShareRecord)>> {
+        let snap = self.snapshot(vault, None).await?;
+        let mut out = Vec::new();
+        for repo in snap.repos {
+            for raw in repo.records {
+                if raw.collection == nsid::RECOVERY_SHARE {
+                    let rec: RecoveryShareRecord = raw.parse()?;
+                    out.push((repo.did.clone(), rec));
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// A private mailbox on the signed-in account's PDS through which two of its
@@ -589,6 +664,19 @@ pub trait TrustStore: Send + Sync {
     async fn prune_generated_history(&self, cutoff_unix_secs: u64) -> Result<usize>;
     /// Permanently clears all generator history entries.
     async fn clear_generated_history(&self) -> Result<()>;
+    /// Loads the per-device Travel Mode state persisted in this store.
+    async fn travel_state(&self) -> Result<TravelModeState>;
+    /// Persists the per-device Travel Mode state encrypted at rest.
+    async fn save_travel_state(&self, state: &TravelModeState) -> Result<()>;
+    /// Purges all cached keys, snapshots, index rows, outbox writes, sync
+    /// cursors, and pending rotation plans for `vault` while keeping anti-rollback
+    /// high-water marks and trust pins intact.
+    async fn purge_vault_data(&self, vault: &VaultRef) -> Result<()>;
+    /// Atomically persists `state` (`enabled = true`) and purges cached
+    /// snapshots, item index rows, outbox writes, sync cursors, and pending
+    /// rotation plans for every vault not marked safe in `state.policy`.
+    /// Returns the list of purged vault references.
+    async fn enable_travel_mode_and_purge(&self, state: &TravelModeState) -> Result<Vec<VaultRef>>;
 }
 
 /// Everything the engine needs from the network, as one bound.
