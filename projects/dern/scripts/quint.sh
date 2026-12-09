@@ -81,4 +81,11 @@ run_holds rollback.qnt rollback safety 20 8
 run_fails rollback.qnt rollback witnessNoProgress 20 8
 run_fails rollback.qnt rollback witnessBundleNoProgress 20 8
 
+run_holds travel.qnt travel safety 16 8
+run_fails travel.qnt travelWithoutPurge safety 16 8
+run_fails travel.qnt travelWithMutablePolicy safety 16 8
+run_fails travel.qnt travel witnessNoPurge 16 8
+run_fails travel.qnt travel witnessNoBlockedRead 16 8
+run_fails travel.qnt travel witnessNoResyncRollbackGuard 16 8
+
 echo "all specs ok (mode=$MODE)"

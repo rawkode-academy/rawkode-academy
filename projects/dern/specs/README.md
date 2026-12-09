@@ -5,12 +5,13 @@ mistake would be a security bug and where interleavings are easy to get
 wrong. Each models the Rust code it names, plus an attacker.
 
 | Spec | Models | Safety properties |
-|---|---|---|
+| --- | --- | --- |
 | `membership.qnt` | `membership`, 4-step non-atomic `rotation` FSM (`RevokingAccess -> WrappingKeys -> Reencrypting -> Activating`), crash/resume, racing writers during `Reencrypt`, `Engine::share`/`unshare`/`sweep`, and `view` post-expiry checks | the authority stays owner; nobody outside a vault holds its current key; every accepted write comes from a current non-expired writer; a sweep leaves no grant expired at sweep time; pre-Activate re-sync preserves racing writer updates; persisted rotation plans stay consistent |
 | `membershiplog.qnt` | `MembershipLog::verify` for both fresh (`seen = None`) and returning (`seen = Some(...)`) devices, failed post-revocation vault rotations, PDS prefix/entry withholding, `rkey = s<seq>` overwrite races, and attackers forging entries anywhere with ground digests | `noForkAccepted`: a fresh device never follows a branch the authority did not write; `seenNeverRollsBack`: a returning device's accepted head never regresses or switches branches; `freshDeviceSeesHead`: a fresh device sees the authority's latest entry when served and anchored; `returningDeviceSurvivesFailedRotation`: `seen` keeps working until an active device rotates |
-| `pairing.qnt` | `pairing` sponsor/joiner FSMs with `Certifier::Root` and `Certifier::Device` chains, XChaCha20-Poly1305 AEAD wire messages under `PairingSecret`, dual-side SAS approval (`AwaitingApproval`), `expected_did`, authenticated `Reject`, and a network attacker who may hold a leaked ticket | only sponsor-approved keys are certified; sponsor only approves the joiner's keys; joiner enrolls only after joiner-side approval and only for `expected_did` and its own keys; no account secrets cross the wire (verified directly on wire payloads); unauthenticated `Reject`s are ignored |
+| `pairing.qnt` | `pairing` sponsor/joiner FSMs with `Certifier::Root` and `Certifier::Device` chains, XChaCha20-Poly1305 AEAD wire messages under `PairingSecret`, dual-side SAS approval (`AwaitingApproval`), `expected_did`, authenticated `Reject`, and a network attacker who may hold a leaked ticket | only sponsor-approved keys are certified; sponsor only approves the joiner's keys; joiner enrols only after joiner-side approval and only for `expected_did` and its own keys; no account secrets cross the wire (verified directly on wire payloads); unauthenticated `Reject`s are ignored |
 | `certs.qnt` | `VerifiedAccount::verify` with ordered certificate lists (first-valid-wins on duplicate `device_id`), `RootRotationRecord` transitions, PDS revocation withholding + local `remembered`, offline `verify_chain` (`revocations = []`) vs `SignedCrl`, and stolen devices | a revoked or remembered device never counts; once every stolen device's revocation is observed or remembered no attacker key counts; honest un-stolen devices keep counting; forged `RootRotationRecord`s never hijack the pinned root; `verify_chain` rejects conflicting duplicate certificates and CRL-revoked devices |
 | `rollback.qnt` | `view::build` freshness rules, multi-item `item_id` vs `name` shadowing (owner precedence), offline cache fallback (`cachedSnapshot`), and machine bundle `ReplayGuard` `(epoch, issued_at, digest)` monotonicity | item high-water marks only move forward (online and offline); accepted records exist; non-owner writers cannot shadow owner-authored items of the same name; `ReplayGuard` `(epoch, issued_at, digest)` is monotonic and refuses same-second digest swaps |
+| `travel.qnt` | `travel` policy (`safe_for_travel`), locking policy mutations while active, `TrustStore::enable_travel_mode_and_purge` atomic purge of excluded local snapshots/views/index/outbox/rotation plans, preserved `item_marks` across purges, and `view::build_scoped` access blocking | `excludedPurged`: excluded vaults retain no local cached snapshots, views, index rows, outbox entries, or rotation plans while active; `excludedReadBlocked`: open/read never returns an excluded vault while active; `highWaterMonotone` and `noStaleAccept`: preserved rollback marks prevent stale PDS replays after disabling Travel Mode |
 
 Each spec also has checks that must fail, so passing runs are not vacuous:
 `membershipWithoutDemotionRotation` drops key rotation on demotion and leaves a
@@ -26,7 +27,11 @@ CRL, and root key rotation; `pairingCompletes` (`notEnrolled`,
 `notEnrolledViaDeviceChain`) and `pairingLeakyWire` prove pairing completes
 across both certifier modes and `noAccountKeysOnWire` is non-vacuous;
 `witnessNoProgress` and `witnessBundleNoProgress` confirm vault items, offline
-caches, and machine bundle guards advance.
+caches, and machine bundle guards advance; and `travelWithoutPurge`,
+`travelWithMutablePolicy`, `witnessNoPurge`, `witnessNoBlockedRead`, and
+`witnessNoResyncRollbackGuard` confirm Travel Mode purges excluded vaults,
+locks policy changes while active, blocks excluded reads, and preserves
+rollback marks.
 
 ```sh
 npm i -g @informalsystems/quint
