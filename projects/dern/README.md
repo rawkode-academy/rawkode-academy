@@ -56,61 +56,62 @@ reaching a PDS is sealed or signed with the keys above.
 ## Architecture
 
 The design is hexagonal. `dern-core` is sans-IO (pure domain logic, state
-machines and port traits); the remaining 10 workspace crates are adapters,
-bridges, engines and clients, alongside four platform apps (`apps/desktop`,
-`apps/extension`, `android/`, `ios/`).
+machines and narrow `TrustStore` sub-trait ports); the remaining 10 workspace
+crates are adapters, bridges, engines and clients, alongside five platform
+apps (`apps/desktop`, `apps/extension`, `apps/flutter`, `android/`, `ios/`).
 
 ```text
-          ┌────────────── dern (CLI) / apps/desktop / apps/extension / android / ios ──────────────┐
-          │  clap CLI · Tauri v2 UI · MV3 + dern-nmh · Kotlin Compose · SwiftUI + DernKit          │
-          └──────┬──────────────────────┬───────────────────────┬───────────────────────┬──────────┘
+          ┌──────────── dern (CLI) / desktop / extension / flutter / android / ios ─────────────┐
+          │  clap CLI · Tauri v2 · MV3 + dern-nmh · Flutter · Kotlin Compose · SwiftUI/DernKit  │
+          └──────┬──────────────────────┬───────────────────────┬───────────────────────┬───────┘
                  │                      │                       │                       │
      ┌───────────▼──────────┐ ┌─────────▼──────────┐ ┌──────────▼─────────┐ ┌───────────▼──────────┐
      │     dern-atproto     │ │     dern-store     │ │    dern-pairing    │ │      dern-agent      │
      │ Directory, Publisher,│ │ Keyring (v3),      │ │ MailboxChannel,    │ │ IPC daemon, SSH/Git, │
-     │ VaultTransport, OAuth│ │ TursoTrustStore    │ │ Sponsor / Joiner   │ │ OS protectors, NMH   │
-     │ DPoP, Jetstream, SSRF│ │ (AEGIS-256 + v4)   │ │ drivers, tickets   │ │ (`dern-nmh` binary)  │
+     │ VaultTransport, OAuth│ │ TursoTrustStore    │ │ Sponsor / Joiner   │ │ OS protectors, NMH,  │
+     │ DPoP, Jetstream, SSRF│ │ (AEGIS-256 + v4)   │ │ drivers, tickets   │ │ CompanionBridgeServer│
      └───────────┬──────────┘ └─────────┬──────────┘ └──────────┬─────────┘ └───────────┬──────────┘
                  └──────────────────────┴───────────────────────┴───────────────────────┘
                                                 │
                                     ┌───────────▼───────────┐
                                     │       dern-core       │
                                     │ crypto · 2SKD · ports │
-                                    │ engine · view · FSMs  │
+                                    │ engine/* · view · FSMs│
                                     └───────────┬───────────┘
                                                 │
            ┌────────────────────┬───────────────┼───────────────────┬────────────────────┐
            ▼                    ▼               ▼                   ▼                    ▼
      dern-cue +           dern-watchtower  dern-import        dern-mobile          fuzz/ & specs/
   dern-cue-bridge         HIBP k-Anon,     1Password, BW,     UniFFI `DernClient`  8 fuzz targets,
-  Go cue/load Overlay     reuse HMAC,      KDBX, CSV, CXF,    (Android + iOS       6 Quint models
-  (pure in-memory FFI)    2FA/passkeys     `.dern-backup`     via cue-bridge)      (run + verify)
+  Go cue/load Overlay     reuse HMAC,      keepass KDBX,      (Android, iOS &      6 Quint models
+  (pure in-memory FFI)    2FA/passkeys     CSV/CXF/`.dern-backup` Flutter via FFI) (run + verify)
 ```
 
 ### Workspace Crates (11)
 
 | Crate | Path | Responsibility |
 | --- | --- | --- |
-| `dern-core` | `crates/dern-core` | Sans-IO domain model, PQ crypto, `Transcript`, 2SKD, `18` record types, pure `StateMachine`s (`pairing`, `rotation`, `device`), `ports` traits (+ in-memory test doubles), `Engine`, `view::build` / `view::build_scoped`, `bundle` + `env_policy`, `blob`, `passkey`, `generate`, `travel`, `audit_log`, `shamir`, `workload` |
+| `dern-core` | `crates/dern-core` | Sans-IO domain model, PQ crypto, `Transcript`, 2SKD, `18` record types, pure `StateMachine`s (`pairing`, `rotation`, `device`), narrow `TrustStore` sub-trait `ports` (`PinStore`, `RollbackStore`, `VaultCacheStore`, `OutboxStore`, `RotationStore`, `GeneratorHistoryStore`, `TravelStore`), split `engine/*`, `view::build` / `view::build_scoped`, `bundle` + `env_policy`, `blob`, `passkey` (`ML-DSA-44/65/87`, `ES256`, `EdDSA`, `RS256` import via `ciborium`/`coset`/`pkcs8`/`passkey-authenticator`), `totp` (`totp-rs`), `export_auth` (`ExportAuthorization`), `generate`, `travel`, `audit_log`, `shamir` (`vsss-rs`), `workload` |
 | `dern-store` | `crates/dern-store` | `Keyring` (v3 multi-account, `fd-lock`, `O_NOFOLLOW`, `0600` atomic write) with `PassphraseProtector` / `DeviceKeyProtector`; `TursoTrustStore` (Turso AEGIS-256 + schema v4 XChaCha20-Poly1305 column AEAD) |
-| `dern-atproto` | `crates/dern-atproto` | PDS adapter: `AtprotoNetwork`, `Session`, loopback OAuth (`PAR`, `PKCE S256`, `ES256 DPoP`, singleflight refresh), `PlcResolver` (`did:plc:` / `did:web:`), `_dern.<handle>` DNS anchors, RFC 9421 `SpaceCredentials`, SSRF guards, Jetstream `EventStream` |
+| `dern-atproto` | `crates/dern-atproto` | PDS adapter: `AtprotoNetwork`, `Session`, loopback OAuth (`PAR`, `PKCE S256`, `ES256 DPoP`, singleflight refresh), `PlcResolver` (`did:plc:` / `did:web:`), `_dern.<handle>` DNS anchors, RFC 9421 `SpaceCredentials`, SSRF guards, Jetstream `EventStream`, PDS purge inventory/reset |
 | `dern-pairing` | `crates/dern-pairing` | `PairingChannel` (`MailboxChannel` / `MemoryChannel`), `SponsorHooks` / `JoinerHooks`, `drive_sponsor` / `drive_joiner`, and `PairingTicket` (`dernpair:...` + QR) |
 | `dern-cue` | `crates/dern-cue` | `CueEvaluator`, 20 optional built-in `core_types`, `redact_secrets` error scrubbing, and `Workspace` working copy (`pull` / `push`) |
 | `dern-cue-bridge` | `crates/dern-cue-bridge` | Audited C-ABI FFI bridge (`unsafe_code = "deny"`) to Go `cue/load` `Config.Overlay`; evaluates strictly in memory, blocks external registries unless `cue.mod/sum.cue` pinned, enforces depth/node/output/timeout budgets |
-| `dern-agent` | `crates/dern-agent` | Unlock daemon (`AgentServer`/`AgentClient`, idle TTL, sleep-jump/OS lock auto-lock, `Zeroize`), OS `KeyProtector`s (macOS Keychain, Linux Secret Service/`keyctl`, Windows DPAPI, FIDO2 `hmac-secret`), `ConcealedClipboard`, OpenSSH `SSH_AUTH_SOCK` + Git `SSHSIG`, and the `dern-nmh` binary |
+| `dern-agent` | `crates/dern-agent` | Unlock daemon (`AgentServer`/`AgentClient`, idle TTL, sleep-jump/OS lock auto-lock, `Zeroize`), OS `KeyProtector`s (macOS Keychain, Linux Secret Service/`keyctl`, Windows DPAPI, FIDO2 `hmac-secret`), `ConcealedClipboard`, OpenSSH `SSH_AUTH_SOCK` + Git `SSHSIG` (`ssh-key` 0.7 with `ssh-mldsa44-ed25519`, `ssh-ed25519`, `ecdsa-sha2-nistp256`, explicit `no-rsa` deferral), `CompanionBridgeServer` loopback HTTP/CORS bridge (`--web-bridge`), and `dern-nmh` |
 | `dern-watchtower` | `crates/dern-watchtower` | `WatchtowerEngine`: k-Anonymity HIBP `/range` (`Add-Padding: true`), local password strength scorer, ephemeral `HKDF`/`HMAC-SHA256` reuse detector, `http://` checks, offline `2fa.directory` / `passkeys.directory`, lifecycle alerts, and `WatchtowerDismissal`s |
-| `dern-import` | `crates/dern-import` | Importers (`.1pux`, 1P CSV, Bitwarden JSON/CSV, `.kdbx` v3/v4, Apple/Chrome/Edge/Firefox CSV, `.env`, JSON secrets, FIDO CXF), dry-run `ImportPreview` & conflict policies, `.dern-backup` archives, and re-auth-gated plaintext export |
-| `dern-mobile` | `crates/dern-mobile` | `UniFFI` client (`DernClient`) shared by Android and iOS, linking `dern-cue-bridge` (`libcue_bridge_android.so` on Android; static slices in `DernMobileFFI.xcframework` on iOS) |
-| `dern` | `crates/dern-cli` | The `dern` CLI binary (`--home`, `--json`, core-dump suppression, terminal control-char sanitisation, `dern-agent` session reuse) |
+| `dern-import` | `crates/dern-import` | Importers (`.1pux`, 1P CSV, Bitwarden JSON/CSV, `keepass` `.kdbx` v3/v4 with pre-decryption `ImportLimits`, Apple/Chrome/Edge/Firefox CSV, `.env`, JSON secrets, FIDO CXF), dry-run `ImportPreview` & conflict policies, `.dern-backup` archives, and `ExportAuthorization`-gated plaintext CSV/JSON export |
+| `dern-mobile` | `crates/dern-mobile` | `UniFFI` client (`DernClient`) shared by Android, iOS, and Flutter native shells, linking `dern-cue-bridge`, supporting PDS purge (`preview_purge_pds*`/`purge_pds*`), shared `dern-core::totp`, and `Protection`-verified `ExportAuthorization` |
+| `dern` | `crates/dern-cli` | The `dern` CLI binary (`--home`, `--json`, core-dump suppression, terminal control-char sanitisation, `dern-agent` session reuse, `dern account purge-pds`, `dern agent start --web-bridge`) |
 
-### Client Applications (4)
+### Client Applications (5)
 
 | Client | Path | Stack & Key Security Properties |
 | --- | --- | --- |
-| Desktop | `apps/desktop` | Tauri v2 (`src-tauri` + React/TypeScript) with strict `connect-src 'none'` WebView CSP, zero raw secrets crossing WebView IPC, masked inspector fields, `ConcealedClipboard`, and CUE Studio |
+| Desktop | `apps/desktop` | Tauri v2 (`src-tauri` + React/TypeScript) with strict `connect-src 'none'` WebView CSP, zero raw secrets crossing WebView IPC, masked inspector fields, `ConcealedClipboard`, SSH algorithm policy feedback, and CUE Studio |
 | Browser Extension | `apps/extension` | Manifest V3 (Chromium + Firefox `dern@rawkode.academy`), communicating via `dern-nmh` over ephemeral X-Wing + XChaCha20-Poly1305 + 6-digit SAS, zero secrets in `chrome.storage`, closed Shadow DOM autofill, and `MAIN`-world WebAuthn L3 passkey interception |
-| Android | `android/` | Kotlin + Compose over `dern-mobile` (`UniFFI`), StrongBox/Keystore AES-256-GCM wrapping, `FLAG_SECURE`, overlay protection, 5-minute/screen-off lock, `EXTRA_IS_SENSITIVE` clipboard, `AutofillService` + inline suggestions, Android 14+ `CredentialProviderService` (DAL + `BiometricPrompt` `UV=1`), and `IntegrityGuard` |
-| iOS | `ios/` | Native SwiftUI (`DernApp`), `DernKit` framework, and `ASCredentialProviderViewController` (`DernCredentialProvider`) over `DernMobileFFI.xcframework`, Apple Secure Enclave P-256 ECIES (`.biometryCurrentSet`), and App Group `NSFileProtectionCompleteUnlessOpen` storage (see [ios/README.md](ios/README.md)) |
+| Flutter | `apps/flutter` | Multi-platform Flutter (Web via `WebCompanionBridge` loopback HTTP + strict loopback CSP + zero external CDNs; Android/iOS via `MethodChannelBridge` to hardware-wrapped keys & `DernClient` UniFFI), `Random.secure()`, pure-Dart RFC 6238 TOTP, GF(256) Shamir, EFF Diceware, QR matrix encoder, and PDS purge |
+| Android | `android/` | Kotlin + Compose over `dern-mobile` (`UniFFI`), StrongBox/Keystore AES-256-GCM wrapping, `FLAG_SECURE`, overlay protection, 5-minute/screen-off lock, `EXTRA_IS_SENSITIVE` clipboard, `AutofillService` + inline suggestions, Android 14+ `CredentialProviderService` (DAL + `BiometricPrompt` `UV=1`), `IntegrityGuard`, and Danger Zone / fresh-device PDS purge |
+| iOS | `ios/` | Native SwiftUI (`DernApp`), `DernKit` framework, and `ASCredentialProviderViewController` (`DernCredentialProvider`) over `DernMobileFFI.xcframework`, Apple Secure Enclave P-256 ECIES (`.biometryCurrentSet`), App Group `NSFileProtectionCompleteUnlessOpen` storage, `Protection`-verified CXF/plaintext export auth, and Danger Zone / fresh-device PDS purge (see [ios/README.md](ios/README.md)) |
 
 ### State Machines & Trust Rules
 
@@ -202,6 +203,8 @@ dern account list
 dern account current
 dern account switch <did-or-label>
 dern account remove <did-or-label>
+dern account purge-pds --dry-run                # inspect Dern records/spaces on PDS
+dern account purge-pds --confirm <did>          # delete all Dern PDS data (or --handle on fresh device)
 dern anchor                                     # print <did>#<fingerprint> trust anchor
 dern contacts list
 dern contacts sync
@@ -235,7 +238,7 @@ dern item totp Personal github --watch
 dern item generate password --length 24
 dern item generate passphrase --words 6 --case title --include-number
 dern item generate token --token-format base64url --bytes 32 --prefix dern_
-dern item generate ssh --comment "alice@laptop" --save "Git Signing" --vault Personal
+dern item generate ssh --ssh-algorithm ssh-ed25519 --comment "alice@laptop" --save "Git Signing" --vault Personal
 dern item generate --list-history               # local Turso v4 encrypted 30-day history
 
 # History, Trash, conflicts & chunked encrypted attachments (max 32 MiB)
@@ -302,27 +305,29 @@ dern import ./.env --vault api-prod --on-conflict skip
 
 # Encrypted portable `.dern-backup` archives (Argon2id + XChaCha20-Poly1305)
 dern export -o ./backup.dern-backup --format dern-backup
-dern export -o ./passkeys.cxf.json --format cxf
+# Unencrypted CSV/JSON and FIDO CXF exports require keyring re-auth + explicit risk acknowledgement
+dern export -o ./passkeys.cxf.json --format cxf --acknowledge-risk
 ```
 
 ### 5. Local Unlock Agent, SSH Agent, Passkeys, Devices & Machines
 
 ```sh
-# Local unlock daemon (`dern-agent`)
+# Local unlock daemon (`dern-agent`) & optional Flutter Web Companion Bridge
 dern unlock --ttl 15m
+dern agent start --web-bridge 43120 --web-origin http://localhost:8080
 dern agent status
 dern lock
 
-# OpenSSH SSH_AUTH_SOCK agent & Git SSHSIG commit signing
+# OpenSSH SSH_AUTH_SOCK agent & Git SSHSIG (`ssh-mldsa44-ed25519`, `ssh-ed25519`, `ecdsa-sha2-nistp256`; RSA deferred)
 dern ssh-agent start
 dern ssh-agent list -L
 dern ssh-agent git-config "Git Signing" --principal alice@example.com --apply
 git show-ref && dern ssh-agent sign-commit --hash sha256 < payload.txt
 
-# WebAuthn passkeys & FIDO CXF portability
+# WebAuthn passkeys (`ML-DSA-44/65/87`, `ES256`, `EdDSA`) & FIDO CXF portability
 dern passkey list --rp-id github.com
 dern passkey get Personal github
-dern passkey export-cxf --out ./passkeys.cxf.json
+dern passkey export-cxf --acknowledge-risk --out ./passkeys.cxf.json
 dern passkey import-cxf Personal ./passkeys.cxf.json
 dern passkey delete Personal github
 
@@ -356,7 +361,7 @@ dern audit-log verify Team
 dern audit-log list Team --limit 20
 dern audit-log export Team --out-file audit.jsonl
 
-# M-of-N Shamir recovery shares (GF(256)) + X-Wing contact wrapping
+# M-of-N Shamir recovery shares (GF(256) via vsss-rs) + X-Wing contact wrapping
 dern recovery-share split -m 2 -n 3 --kind secret-key --out-dir ./shares
 dern recovery-share seal --to bob.example.com --share ./shares/share-1.dern-share --vault Team -o share-bob.json
 dern recovery-share open --vault Team --key-source account -o unwrapped.dern-share
@@ -397,6 +402,8 @@ dern workload secret-provider --policy policy.json --jwks jwks.json --vault Prod
 - `apps/desktop` — Tauri v2 desktop app (`src-tauri/` + Vite/React UI;
   see [apps/desktop/README.md](apps/desktop/README.md)).
 - `apps/extension` — Manifest V3 Chromium/Firefox browser extension.
+- `apps/flutter` — Multi-platform Flutter app (Web via `CompanionBridgeServer`,
+  Android & iOS via `MethodChannelBridge` + `dern-mobile`).
 - `android/` — Android Kotlin/Compose client & Credential Manager provider.
 - `ios/` — iOS SwiftUI app, `DernKit`, and `DernCredentialProvider`.
 - `lexicons/`, `specs/`, `fuzz/`, `devnet/`, `scripts/`, `flake.nix`,
@@ -430,6 +437,14 @@ cargo deny check advisories sources licenses    # or: cuenv task deny
 
 ```sh
 (cd apps/extension && npm install && npm run check)  # typecheck, vitest run, builds dist/chrome & dist/firefox
+```
+
+### Flutter (`apps/flutter`)
+
+```sh
+scripts/flutter.sh all                          # flutter analyze --fatal-infos, flutter test, release Web CSP build
+scripts/flutter.sh apk [--with-rust-android]    # Android APK (optionally bundles dern-mobile UniFFI)
+scripts/flutter.sh ios [--with-rust-ios]        # macOS: iOS Runner build (optionally bundles DernMobileFFI)
 ```
 
 ### Android (`android/`)
