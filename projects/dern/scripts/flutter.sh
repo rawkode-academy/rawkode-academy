@@ -63,6 +63,8 @@ bundle_rust_android() {
   local bindings="$flutter_dir/android/app/build/generated/uniffi"
   local api=28
   local abis="${DERN_ANDROID_ABIS:-arm64-v8a}"
+  abis="${abis// /,}"
+  export DERN_ANDROID_ABIS="$abis"
 
   if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
     local sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
@@ -72,6 +74,13 @@ bundle_rust_android() {
   if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
     echo "ANDROID_NDK_HOME is not set and no NDK was found." >&2
     exit 1
+  fi
+
+  local host_tag="linux-x86_64"
+  local prebuilt_dir
+  prebuilt_dir="$(ls -d "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/"* 2>/dev/null | head -n 1 || true)"
+  if [[ -n "$prebuilt_dir" ]]; then
+    host_tag="$(basename "$prebuilt_dir")"
   fi
 
   local cue_bridge
@@ -84,6 +93,10 @@ bundle_rust_android() {
   local first_target=""
   IFS=',' read -r -a abi_list <<<"$abis"
   for abi in "${abi_list[@]}"; do
+    abi="${abi// /}"
+    if [[ -z "$abi" ]]; then
+      continue
+    fi
     local rust_target goarch cc_prefix goarm=""
     case "$abi" in
       arm64-v8a)
@@ -121,7 +134,7 @@ bundle_rust_android() {
         "CGO_ENABLED=1"
         "GOOS=android"
         "GOARCH=$goarch"
-        "CC=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/${cc_prefix}${api}-clang"
+        "CC=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$host_tag/bin/${cc_prefix}${api}-clang"
       )
       if [[ -n "$goarm" ]]; then
         env_args+=("GOARM=$goarm")
@@ -152,12 +165,22 @@ bundle_rust_android() {
 run_apk() {
   if [[ "$with_rust_android" == "true" ]]; then
     bundle_rust_android
+    local abis="${DERN_ANDROID_ABIS:-arm64-v8a}"
+    export DERN_ANDROID_ABIS="${abis// /,}"
   fi
   local mode_flag="--debug"
+  local apk_name="app-debug.apk"
   if [[ "${DERN_BUILD_MODE:-debug}" == "release" ]]; then
     mode_flag="--release"
+    apk_name="app-release.apk"
   fi
-  (cd "$flutter_dir" && flutter build apk "$mode_flag")
+  (cd "$flutter_dir" && flutter pub get && flutter build apk "$mode_flag")
+  local apk_path="$flutter_dir/build/app/outputs/flutter-apk/$apk_name"
+  if [[ ! -f "$apk_path" ]]; then
+    echo "Expected APK not found at $apk_path" >&2
+    exit 1
+  fi
+  ls -lh "$apk_path"
 }
 
 run_ios() {

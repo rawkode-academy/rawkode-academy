@@ -24,17 +24,28 @@ android {
             ?: System.getenv("DERN_ANDROID_ABIS")
         if (!abiProp.isNullOrBlank()) {
             ndk {
-                abiFilters.addAll(abiProp.split(",").map { it.trim() }.filter { it.isNotEmpty() })
+                abiFilters.addAll(
+                    abiProp.split(',', ' ').map { it.trim() }.filter { it.isNotEmpty() },
+                )
             }
         }
     }
 
     sourceSets {
         getByName("main") {
-            val uniffiDir = layout.buildDirectory.dir("generated/uniffi").get().asFile
-            if (uniffiDir.exists()) {
+            val uniffiDir = file("build/generated/uniffi")
+            if (uniffiDir.exists() && uniffiDir.walkTopDown().any { it.isFile && it.extension == "kt" }) {
                 java.srcDir(uniffiDir)
+                java.srcDir("src/uniffi/kotlin")
+            } else {
+                java.srcDir("src/stub/kotlin")
             }
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
         }
     }
 
@@ -53,6 +64,7 @@ kotlin {
 
 dependencies {
     implementation("androidx.biometric:biometric:1.1.0")
+    implementation("androidx.browser:browser:1.8.0")
     implementation("androidx.fragment:fragment-ktx:1.8.5")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     implementation("net.java.dev.jna:jna:5.17.0@aar")

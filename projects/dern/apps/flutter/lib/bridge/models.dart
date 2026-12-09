@@ -245,17 +245,36 @@ class PdsPurgePlan {
       ownSpaceRecordCount == 0;
 
   factory PdsPurgePlan.fromJson(Map<String, dynamic> json) {
-    final rawPublic = json['publicRecords'] as Map<String, dynamic>? ?? const <String, dynamic>{};
+    final Map<String, int> publicRecords;
+    final rawPublic = json['publicRecords'];
+    if (rawPublic is Map) {
+      publicRecords = rawPublic.map<String, int>(
+        (k, v) => MapEntry<String, int>(k.toString(), (v as num).toInt()),
+      );
+    } else {
+      final fallbackCount = (json['publicRecordCount'] as num?)?.toInt() ?? 0;
+      publicRecords = fallbackCount > 0
+          ? <String, int>{'academy.rawkode.dern.*': fallbackCount}
+          : const <String, int>{};
+    }
     return PdsPurgePlan(
       did: json['did'] as String? ?? '',
-      publicRecords: rawPublic.map((k, v) => MapEntry(k, (v as num).toInt())),
+      publicRecords: publicRecords,
       ownedVaultSpaces:
-          (json['ownedVaultSpaces'] as List<dynamic>? ?? const <dynamic>[]).cast<String>(),
+          (json['ownedVaultSpaces'] as List<dynamic>? ?? const <dynamic>[])
+              .map((e) => e.toString())
+              .toList(),
       pairingSpaces:
-          (json['pairingSpaces'] as List<dynamic>? ?? const <dynamic>[]).cast<String>(),
+          (json['pairingSpaces'] as List<dynamic>? ?? const <dynamic>[])
+              .map((e) => e.toString())
+              .toList(),
       sharedVaultSpaces:
-          (json['sharedVaultSpaces'] as List<dynamic>? ?? const <dynamic>[]).cast<String>(),
-      ownSpaceRecordCount: (json['ownSpaceRecordCount'] as num?)?.toInt() ?? 0,
+          (json['sharedVaultSpaces'] as List<dynamic>? ?? const <dynamic>[])
+              .map((e) => e.toString())
+              .toList(),
+      ownSpaceRecordCount: (json['ownSpaceRecordCount'] as num?)?.toInt() ??
+          (json['spaceRecordCount'] as num?)?.toInt() ??
+          0,
     );
   }
 }
@@ -287,18 +306,40 @@ class PdsPurgeSummary {
       deletedPairingSpaces.isEmpty &&
       skippedSharedSpaces.isEmpty;
 
-  factory PdsPurgeSummary.fromJson(Map<String, dynamic> json) => PdsPurgeSummary(
-        did: json['did'] as String? ?? '',
-        deletedPublicRecords: (json['deletedPublicRecords'] as num?)?.toInt() ?? 0,
-        deletedSpaceRecords: (json['deletedSpaceRecords'] as num?)?.toInt() ?? 0,
-        deletedVaultSpaces:
-            (json['deletedVaultSpaces'] as List<dynamic>? ?? const <dynamic>[]).cast<String>(),
-        deletedPairingSpaces:
-            (json['deletedPairingSpaces'] as List<dynamic>? ?? const <dynamic>[]).cast<String>(),
-        skippedSharedSpaces:
-            (json['skippedSharedSpaces'] as List<dynamic>? ?? const <dynamic>[]).cast<String>(),
-        localReset: json['localReset'] as bool? ?? false,
-      );
+  factory PdsPurgeSummary.fromJson(Map<String, dynamic> json) {
+    final rawPublic = json['publicRecords'];
+    final mapPublicTotal = rawPublic is Map
+        ? rawPublic.values.whereType<num>().fold<int>(0, (s, n) => s + n.toInt())
+        : null;
+    final deletedPublic = (json['deletedPublicRecords'] as num?)?.toInt() ??
+        (json['publicRecordCount'] as num?)?.toInt() ??
+        mapPublicTotal ??
+        0;
+    final deletedSpace = (json['deletedSpaceRecords'] as num?)?.toInt() ??
+        (json['spaceRecordCount'] as num?)?.toInt() ??
+        0;
+    final rawVaultSpaces =
+        json['deletedVaultSpaces'] as List<dynamic>? ??
+        json['ownedVaultSpaces'] as List<dynamic>? ??
+        const <dynamic>[];
+    final rawPairingSpaces =
+        json['deletedPairingSpaces'] as List<dynamic>? ??
+        json['pairingSpaces'] as List<dynamic>? ??
+        const <dynamic>[];
+    final rawSharedSpaces =
+        json['skippedSharedSpaces'] as List<dynamic>? ??
+        json['sharedVaultSpaces'] as List<dynamic>? ??
+        const <dynamic>[];
+    return PdsPurgeSummary(
+      did: json['did'] as String? ?? '',
+      deletedPublicRecords: deletedPublic,
+      deletedSpaceRecords: deletedSpace,
+      deletedVaultSpaces: rawVaultSpaces.map((e) => e.toString()).toList(),
+      deletedPairingSpaces: rawPairingSpaces.map((e) => e.toString()).toList(),
+      skippedSharedSpaces: rawSharedSpaces.map((e) => e.toString()).toList(),
+      localReset: json['localReset'] as bool? ?? false,
+    );
+  }
 }
 
 /// Summary of an accessible Dern vault.

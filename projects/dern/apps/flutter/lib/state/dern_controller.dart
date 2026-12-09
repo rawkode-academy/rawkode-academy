@@ -676,11 +676,19 @@ class DernController extends ChangeNotifier {
     _allSearchableItems = await _bridge.searchItems('');
     _passkeys = await _bridge.listPasskeys();
     _devices = await _bridge.devices();
-    _travelMode = await _bridge.travelModeState();
+    try {
+      _travelMode = await _bridge.travelModeState();
+    } on DernBridgeException catch (e) {
+      if (!e.isUnsupportedInMode) rethrow;
+    }
     _generatorHistory = await _bridge.generatorHistory(limit: 30);
     _pendingWrites = await _bridge.pendingWrites();
     if (_vaults.isNotEmpty) {
-      _auditChain = await _bridge.auditLog(_vaults.first.reference);
+      try {
+        _auditChain = await _bridge.auditLog(_vaults.first.reference);
+      } on DernBridgeException catch (e) {
+        if (!e.isUnsupportedInMode) rethrow;
+      }
     }
   }
 
