@@ -3,6 +3,7 @@
 //! `SecretKey::parse`, and all ATProto record types.
 #![no_main]
 
+use dern_core::audit_log::AuditEntry;
 use dern_core::bundle::{MachinePublic, SignedCrl, TrustAnchor};
 use dern_core::encoding::unb64;
 use dern_core::env_policy;
@@ -16,7 +17,9 @@ use dern_core::records::{
 };
 use dern_core::recovery::{RecoveryKit, SecretKey};
 use dern_core::schema::{self, ConfigModule};
+use dern_core::shamir::{RecoveryShareRecord, ShamirShare};
 use dern_core::vault::VaultRef;
+use dern_core::workload::{JwkSet, OidcVerificationOptions, verify_oidc_jwt};
 use dern_mobile::totp_now;
 use dern_pairing::PairingTicket;
 use dern_store::{DeviceKeyProtector, PassphraseProtector, open_keyring_bytes};
@@ -50,7 +53,7 @@ fuzz_target!(|data: &[u8]| {
     let Some((&which, rest)) = data.split_first() else {
         return;
     };
-    match which % 16 {
+    match which % 18 {
         0 => {
             if let Ok(s) = std::str::from_utf8(rest)
                 && let Ok(v) = VaultRef::parse(s)
@@ -180,6 +183,26 @@ fuzz_target!(|data: &[u8]| {
                 let _ = generate::shannon_entropy_bits(s);
             }
         }
+        15 => {
+            if let Ok(s) = std::str::from_utf8(rest)
+                && let Ok(share) = ShamirShare::decode(s)
+            {
+                let again = ShamirShare::decode(&share.encode()).unwrap();
+                assert_eq!(again.index, share.index);
+                assert_eq!(again.commitment, share.commitment);
+            }
+        }
+        16 => {
+            if let Ok(s) = std::str::from_utf8(rest) {
+                let mut parts = s.splitn(2, '\n');
+                let raw_jwks = parts.next().unwrap_or("");
+                let raw_jwt = parts.next().unwrap_or(s);
+                let jwks = JwkSet::from_json(raw_jwks).unwrap_or_default();
+                let opts =
+                    OidcVerificationOptions::new("https://iss.example", "dern", 1_700_000_000);
+                let _ = verify_oidc_jwt(raw_jwt, &jwks, &opts);
+            }
+        }
         _ => {
             let Ok(value) = serde_json::from_slice::<serde_json::Value>(rest) else {
                 return;
@@ -199,6 +222,8 @@ fuzz_target!(|data: &[u8]| {
             let _ = raw.parse::<RootRotationRecord>();
             let _ = raw.parse::<BlobRecord>();
             let _ = raw.parse::<InviteRecord>();
+            let _ = raw.parse::<AuditEntry>();
+            let _ = raw.parse::<RecoveryShareRecord>();
             let _ = serde_json::from_value::<SignedCrl>(value);
         }
     }

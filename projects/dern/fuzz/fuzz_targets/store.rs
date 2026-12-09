@@ -47,13 +47,14 @@ fuzz_target!(|data: &[u8]| {
     match mode % 5 {
         0 => {
             // Arbitrary sealed column blobs must never panic and must fail auth.
-            let table = match (mode >> 3) % 6 {
+            let table = match (mode >> 3) % 7 {
                 0 => "snapshots",
                 1 => "rotation_plans",
                 2 => "item_index",
                 3 => "write_outbox",
                 4 => "sync_cursors",
-                _ => "generator_history",
+                5 => "generator_history",
+                _ => "travel_state",
             };
             let schema_ver = match mode & 6 {
                 0 => 4,
@@ -65,14 +66,15 @@ fuzz_target!(|data: &[u8]| {
         }
         1 => {
             // Round-trip + AAD binding + bitflip tamper checks for column AEAD across v2/v3/v4 tables.
-            let table = match mode % 7 {
+            let table = match mode % 8 {
                 0 => "snapshots",
                 1 => "accounts",
                 2 => "rotation_plans",
                 3 => "item_index",
                 4 => "write_outbox",
                 5 => "sync_cursors",
-                _ => "generator_history",
+                6 => "generator_history",
+                _ => "travel_state",
             };
             let schema_ver = 4;
             let row_key = "at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/academy.rawkode.dern.vault/v";
