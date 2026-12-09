@@ -1,5 +1,5 @@
 /** Export the Academy's three monochrome path-only logos without page-wide CSS. */
-export function academyLogoDownload(svg: string, color: "#0c1626" | "#ffffff") {
+export function academyLogoSvg(svg: string, color: "#0c1626" | "#ffffff") {
 	// Strip until stable so a removal cannot reassemble a new style element.
 	let stripped = svg;
 	for (;;) {
@@ -10,5 +10,14 @@ export function academyLogoDownload(svg: string, color: "#0c1626" | "#ffffff") {
 	const solid = stripped
 		.replace(/\s(?:class|fill)=("[^"]*"|'[^']*')/gi, "")
 		.replace(/<svg\b/, `<svg fill="${color}"`);
-	return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(solid)}`;
+	return solid;
+}
+
+export function academyLogoDownload(svg: string, color: "#0c1626" | "#ffffff") {
+	return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(academyLogoSvg(svg, color))}`;
+}
+
+/** File name for a raster brand asset, e.g. `rawkode-academy-icon-ink.webp`. */
+export function brandAssetFile(name: string, color: string, format: string) {
+	return `rawkode-academy-${name}-${color}.${format}`;
 }
