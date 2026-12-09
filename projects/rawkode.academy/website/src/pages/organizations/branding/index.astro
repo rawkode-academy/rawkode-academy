@@ -96,9 +96,9 @@ const logoAssets = [
 								<a class="logo-download-link" href={academyLogoDownload(logo.asset, "#0c1626")} download={logo.downloadName.replace(".svg", "-ink.svg")} aria-label={`Download ${logo.name} in ink (SVG)`}>Ink SVG</a>
 								<a class="logo-download-link" href={academyLogoDownload(logo.asset, "#ffffff")} download={logo.downloadName.replace(".svg", "-white.svg")} aria-label={`Download ${logo.name} in white (SVG)`}>White SVG</a>
 								{["png", "webp"].flatMap((format) => [
-									["ink", "Ink"],
-									["white", "White"],
-								].map(([color, label]) => (
+									{ color: "ink", label: "Ink" },
+									{ color: "white", label: "White" },
+								].map(({ color, label }) => (
 									<a class="logo-download-link" href={`/organizations/branding/files/${brandAssetFile(logo.slug, color, format)}`} download={brandAssetFile(logo.slug, color, format)} aria-label={`Download ${logo.name} in ${color} (${format.toUpperCase()})`}>{label} {format.toUpperCase()}</a>
 								)))}
 							</div>
