@@ -67,6 +67,7 @@ pub fn scope() -> String {
         "atproto repo:{root} repo:{root_rotation} repo:{device} repo:{revocation} \
          space:{space}?authority=*&collection={envelope}&collection={item}\
          &collection={meta}&collection={recovery}&collection={blob}&collection={invite}\
+         &collection={audit}&collection={recovery_share}\
          &manage=create&manage=update&manage=delete \
          space:{pairing}?collection={pairing_message}&manage=create&manage=delete",
         root = nsid::ROOT,
@@ -80,6 +81,8 @@ pub fn scope() -> String {
         recovery = nsid::RECOVERY,
         blob = nsid::BLOB,
         invite = nsid::INVITE,
+        audit = nsid::AUDIT_LOG,
+        recovery_share = nsid::RECOVERY_SHARE,
         pairing = nsid::PAIRING_SPACE,
         pairing_message = nsid::PAIRING_MESSAGE,
     )
@@ -1405,7 +1408,7 @@ mod tests {
         reordered["scope"] = json!(format!(
             "space:{}?manage=delete&manage=create&collection={} \
              repo:{} repo:{} repo:{} repo:{} \
-             space:{}?manage=delete&manage=update&manage=create&collection={}&collection={}&collection={}&collection={}&collection={}&collection={}&authority=* \
+             space:{}?manage=delete&manage=update&manage=create&collection={}&collection={}&collection={}&collection={}&collection={}&collection={}&collection={}&collection={}&authority=* \
              atproto",
             nsid::PAIRING_SPACE,
             nsid::PAIRING_MESSAGE,
@@ -1414,6 +1417,8 @@ mod tests {
             nsid::ROOT_ROTATION,
             nsid::ROOT,
             nsid::VAULT_SPACE,
+            nsid::RECOVERY_SHARE,
+            nsid::AUDIT_LOG,
             nsid::INVITE,
             nsid::BLOB,
             nsid::RECOVERY,

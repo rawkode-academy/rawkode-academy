@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use dern_core::audit_log::AuditEntry;
 use dern_core::cert::AccountRecords;
 use dern_core::encoding::sha256;
 use dern_core::engine::PERSONAL_SKEY;
@@ -17,6 +18,7 @@ use dern_core::ports::{
 use dern_core::records::{
     DeviceRecord, RawRecord, RevocationRecord, RootRecord, RootRotationRecord, to_value,
 };
+use dern_core::shamir::RecoveryShareRecord;
 use dern_core::vault::VaultRef;
 use dern_core::{Error, Result};
 use reqwest::header::HeaderMap;
@@ -907,6 +909,63 @@ impl PairingMailbox for AtprotoNetwork {
     }
 }
 
+impl AtprotoNetwork {
+    /// Publishes an append-only, ML-DSA-65 signed [`AuditEntry`] to `vault`
+    /// (`academy.rawkode.dern.audit`) with an optimistic non-existence check.
+    pub async fn publish_audit_entry(&self, vault: &VaultRef, entry: &AuditEntry) -> Result<()> {
+        VaultTransport::put_audit_entry(self, vault, entry).await
+    }
+
+    /// Fetches all audit log entries (`academy.rawkode.dern.audit`) from
+    /// writers of `vault`, validating repo ownership and rkey matching before
+    /// returning them sorted by sequence number. Callers must still verify the
+    /// chain with [`dern_core::audit_log::AuditChain::verify`].
+    pub async fn fetch_audit_entries(&self, vault: &VaultRef) -> Result<Vec<AuditEntry>> {
+        let snap = self.snapshot(vault, None).await?;
+        let mut entries = Vec::new();
+        for repo in snap.repos {
+            for raw in repo.records {
+                if raw.collection == nsid::AUDIT_LOG {
+                    let entry: AuditEntry = raw.parse()?;
+                    if entry.actor.did != repo.did {
+                        return Err(Error::Protocol(format!(
+                            "audit entry seq {} stored outside actor repo {}",
+                            entry.seq, repo.did
+                        )));
+                    }
+                    if raw.rkey != AuditEntry::rkey_for(entry.seq) {
+                        return Err(Error::Protocol(format!(
+                            "audit entry rkey {} does not match seq {}",
+                            raw.rkey, entry.seq
+                        )));
+                    }
+                    entries.push(entry);
+                }
+            }
+        }
+        entries.sort_by_key(|e| e.seq);
+        Ok(entries)
+    }
+
+    /// Publishes a sealed Shamir [`RecoveryShareRecord`] into `vault`.
+    pub async fn publish_recovery_share(
+        &self,
+        vault: &VaultRef,
+        record: &RecoveryShareRecord,
+    ) -> Result<()> {
+        VaultTransport::put_recovery_share(self, vault, record).await
+    }
+
+    /// Lists all [`RecoveryShareRecord`] entries in `vault`. Callers must
+    /// verify and decrypt each share via [`dern_core::shamir::open_recovery_share`].
+    pub async fn fetch_recovery_shares(
+        &self,
+        vault: &VaultRef,
+    ) -> Result<Vec<(String, RecoveryShareRecord)>> {
+        VaultTransport::list_recovery_shares(self, vault).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -1381,5 +1440,147 @@ mod tests {
         net.delete_record(&vault, nsid::ITEM, "conflict-rkey")
             .await
             .unwrap();
+    }
+
+    async fn spawn_audit_mock_server() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let records: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let records_srv = Arc::clone(&records);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let records = Arc::clone(&records_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let head_end = loop {
+                        let n = s.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break buf.len();
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                    let content_len: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < head_end + content_len {
+                        let n = s.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = &buf[head_end..];
+                    let resp_body = if head.contains("createSession") {
+                        json!({ "did": DID_A, "accessJwt": "tok", "refreshJwt": "ref" })
+                    } else if head.contains("com.atproto.space.putRecord") {
+                        let req: Value = serde_json::from_slice(body).unwrap();
+                        if req["collection"] == nsid::AUDIT_LOG {
+                            assert!(req.get("swapRecord").is_some_and(Value::is_null));
+                        }
+                        records.lock().await.push(json!({
+                            "collection": req["collection"],
+                            "rkey": req["rkey"],
+                            "value": req["record"]
+                        }));
+                        json!({ "cid": "bafyauditcid" })
+                    } else if head.contains("com.atproto.space.listRecords") {
+                        json!({ "records": *records.lock().await })
+                    } else if head.contains("com.atproto.space.getLatestCommit") {
+                        json!({ "commit": { "rev": "rev-1" } })
+                    } else if head.contains("com.atproto.space.getRepo") {
+                        json!({ "did": DID_A, "rev": "rev-1" })
+                    } else {
+                        json!({})
+                    }
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        base
+    }
+
+    #[tokio::test]
+    async fn publish_and_fetch_audit_entries_round_trip() {
+        use dern_core::audit_log::{AuditAction, AuditChain};
+        use dern_core::keys::{AccountKeys, DeviceKeys};
+        use dern_core::records::AuthorRef;
+        use dern_core::shamir::{SealRecoveryShare, seal_recovery_share, split_secret};
+
+        let base = spawn_audit_mock_server().await;
+        let vault_str = format!("at:space/{DID_A}/{}/personal", nsid::VAULT_SPACE);
+        let xrpc = Xrpc::new().with_insecure_local(true);
+        let session = Session::login(xrpc, &base, "alice.test", "pw")
+            .await
+            .unwrap();
+        let net = AtprotoNetwork::new(session, Arc::new(StaticResolver(base)));
+        let vault = VaultRef::parse(&vault_str).unwrap();
+
+        let dev = DeviceKeys::generate();
+        let dev_id = dev.id();
+        let author = AuthorRef {
+            did: DID_A.into(),
+            device: dev_id.clone(),
+        };
+        let mut chain = AuditChain::new(&vault_str);
+        chain
+            .append(
+                AuditAction::WorkloadIssued,
+                1_700_000_000,
+                &author,
+                dev.signer(),
+                Some("sub:ci"),
+                BTreeMap::new(),
+            )
+            .unwrap();
+        net.publish_audit_entry(&vault, &chain.entries()[0])
+            .await
+            .unwrap();
+
+        let fetched = net.fetch_audit_entries(&vault).await.unwrap();
+        assert_eq!(fetched, chain.entries());
+
+        let contact = AccountKeys::generate();
+        let contact_kem = contact.account().public_key();
+        let shares = split_secret(b"recovery-secret-16", 2, 3).unwrap();
+        let rec = seal_recovery_share(
+            &SealRecoveryShare {
+                issuer_did: DID_A,
+                issuer_device: Some(&dev_id),
+                signer: dev.signer(),
+                recipient_did: "did:plc:bob",
+                recipient_device: None,
+                recipient_kem: &contact_kem,
+                generation: 1,
+                now: 1_700_000_001,
+            },
+            &shares[0],
+        )
+        .unwrap();
+        net.publish_recovery_share(&vault, &rec).await.unwrap();
+        let fetched_shares = net.fetch_recovery_shares(&vault).await.unwrap();
+        assert_eq!(fetched_shares, vec![(DID_A.to_owned(), rec)]);
     }
 }
