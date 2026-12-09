@@ -2,34 +2,65 @@
 //!
 //! This module implements passkey credential storage, Rust-side RP ID and
 //! origin validation via the Public Suffix List (`psl`), deterministic CTAP2
-//! canonical CBOR and COSE key encoding, `WebAuthn` `create()` / `get()` ceremony
-//! state outputs, standalone `#Passkey` / `#Login`-attached item conversions,
-//! and FIDO Credential Exchange Format (`CXF`) import/export.
+//! canonical CBOR and COSE key encoding via `ciborium` + `coset`, `WebAuthn`
+//! `create()` / `get()` ceremonies via `passkey-authenticator` +
+//! `passkey-crypto`, standalone `#Passkey` / `#Login`-attached item
+//! conversions, and FIDO Credential Exchange Format (`CXF`) import/export.
 //!
 //! Supported algorithms:
 //!
+//! * `ML-DSA-44` (`-48`, FIPS 204 post-quantum, preferred when advertised)
+//! * `ML-DSA-65` (`-49`, FIPS 204 post-quantum, preferred when advertised)
+//! * `ML-DSA-87` (`-50`, FIPS 204 post-quantum, preferred when advertised)
 //! * `ES256` (`-7`, ECDSA with NIST P-256 and SHA-256, default)
 //! * `EdDSA` (`-8`, Ed25519)
 //! * `RS256` (`-257`, RSASSA-PKCS1-v1_5 with SHA-256, import/assert only)
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::future::Future;
 use std::net::Ipv4Addr;
 
-use base64::Engine as _;
+use ciborium::Value as CborValue;
+use coset::{
+    AsCborValue as _, CborOrdering, CborSerializable as _, CoseKey, CoseKeyBuilder, Label,
+    MlDsaVariant,
+    iana::{self, EnumI64 as _},
+};
+use der::asn1::{AnyRef, BitStringRef, Null, OctetStringRef, UintRef};
+use der::{Decode as _, DecodeValue, Encode as _, EncodeValue, Header, Length, Reader, Writer};
+use der::{SecretDocument, Sequence, pem};
+use futures_util::FutureExt as _;
+use ml_dsa::pkcs8::spki::AssociatedAlgorithmIdentifier as _;
+use ml_dsa::{
+    EncodedVerifyingKey, Keypair as _, MlDsa44, MlDsa65, MlDsa87, MlDsaParams, Seed as MlDsaSeed,
+    Signature as MlDsaSignature, SigningKey as MlDsaSigningKey, VerifyingKey as MlDsaVerifyingKey,
+};
 use p256::ecdsa::signature::{Signer as _, Verifier as _};
 use p256::ecdsa::{DerSignature, SigningKey as P256SigningKey, VerifyingKey as P256VerifyingKey};
-use p256::elliptic_curve::Generate as _;
+use p256::pkcs8::AssociatedOid as _;
+use passkey_authenticator::{
+    Authenticator, CredentialIdLength, CredentialStore, DiscoverabilitySupport, StoreInfo, UiHint,
+    UserCheck, UserValidationMethod,
+};
+use passkey_crypto::rust_crypto::{RustCryptoBackend, RustCryptoPublicKey, RustCryptoSecretKey};
+use passkey_crypto::{Pkcs8 as _, PublicKeyT as _, SecretKeyT as _};
+use passkey_types::ctap2::{
+    Aaguid, AuthenticatorData, Ctap2Error, Flags, StatusCode, get_assertion, make_credential,
+};
+use passkey_types::{Passkey as CtapPasskey, webauthn};
+use pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _, ObjectIdentifier, PrivateKeyInfoRef};
 use ring::rand::SystemRandom;
 use ring::signature::{
     ECDSA_P256_SHA256_ASN1, ED25519, Ed25519KeyPair, KeyPair as _, RSA_PKCS1_2048_8192_SHA256,
     RSA_PKCS1_SHA256, RsaKeyPair, RsaPublicKeyComponents, UnparsedPublicKey,
 };
+use sec1::{EcParameters, EcPrivateKey};
 use serde::{Deserialize, Serialize};
+use spki::{AlgorithmIdentifierRef, SubjectPublicKeyInfoRef};
 use url::{Host, Url};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::crypto::random;
 use crate::encoding::{Bytes, b64, sha256, unb64};
 use crate::item::{
     CustomField, CustomFieldKind, CustomSection, ItemPlaintext, ItemType, PASSKEY_ITEM_TYPE,
@@ -53,36 +84,17 @@ const MAX_CXF_BYTES: usize = 16 * 1024 * 1024;
 
 // WebAuthn authenticatorData flag bits (W3C WebAuthn Level 3 §6.1).
 const FLAG_UP: u8 = 0x01;
-const FLAG_UV: u8 = 0x04;
 const FLAG_BE: u8 = 0x08;
 const FLAG_BS: u8 = 0x10;
 const FLAG_AT: u8 = 0x40;
 
-// Canonical PKCS#8 DER prefixes / templates.
-const ED25519_PKCS8_V2_PREFIX: &[u8] = &[
-    0x30, 0x51, 0x02, 0x01, 0x01, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
-];
-const ED25519_PKCS8_V2_MID: &[u8] = &[0x81, 0x21, 0x00];
-const ED25519_SPKI_PREFIX: &[u8] = &[
-    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-];
-
-const P256_PKCS8_V1_PREFIX: &[u8] = &[
-    0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02,
-    0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x6d, 0x30, 0x6b, 0x02,
-    0x01, 0x01, 0x04, 0x20,
-];
-const P256_PKCS8_V1_MID: &[u8] = &[0xa1, 0x44, 0x03, 0x42, 0x00];
-const P256_SPKI_PREFIX: &[u8] = &[
-    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
-    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
-];
-
-// Raw DER OID value bytes (without tag/length).
-const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
-const OID_PRIME256V1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
-const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
-const OID_RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+const OID_EC_PUBLIC_KEY: ObjectIdentifier = p256::elliptic_curve::ALGORITHM_OID;
+const OID_PRIME256V1: ObjectIdentifier = p256::NistP256::OID;
+const OID_ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
+const OID_RSA_ENCRYPTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+const OID_ML_DSA_44: ObjectIdentifier = MlDsa44::ALGORITHM_IDENTIFIER.oid;
+const OID_ML_DSA_65: ObjectIdentifier = MlDsa65::ALGORITHM_IDENTIFIER.oid;
+const OID_ML_DSA_87: ObjectIdentifier = MlDsa87::ALGORITHM_IDENTIFIER.oid;
 
 /// COSE / `WebAuthn` signature algorithms supported by Dern passkeys.
 #[derive(
@@ -99,6 +111,15 @@ pub enum PasskeyAlgorithm {
     /// RSASSA-PKCS1-v1_5 with SHA-256 (COSE `-257`, import and assertion only).
     #[serde(rename = "RS256")]
     Rs256,
+    /// FIPS 204 `ML-DSA-44` post-quantum signature (COSE `-48`).
+    #[serde(rename = "ML-DSA-44")]
+    MlDsa44,
+    /// FIPS 204 `ML-DSA-65` post-quantum signature (COSE `-49`).
+    #[serde(rename = "ML-DSA-65")]
+    MlDsa65,
+    /// FIPS 204 `ML-DSA-87` post-quantum signature (COSE `-50`).
+    #[serde(rename = "ML-DSA-87")]
+    MlDsa87,
 }
 
 impl PasskeyAlgorithm {
@@ -106,20 +127,36 @@ impl PasskeyAlgorithm {
     #[must_use]
     pub const fn cose_id(self) -> i64 {
         match self {
-            Self::Es256 => -7,
-            Self::EdDsa => -8,
-            Self::Rs256 => -257,
+            Self::Es256 => iana::Algorithm::ES256 as i64,
+            Self::EdDsa => iana::Algorithm::EdDSA as i64,
+            Self::Rs256 => iana::Algorithm::RS256 as i64,
+            Self::MlDsa44 => iana::Algorithm::ML_DSA_44 as i64,
+            Self::MlDsa65 => iana::Algorithm::ML_DSA_65 as i64,
+            Self::MlDsa87 => iana::Algorithm::ML_DSA_87 as i64,
         }
     }
 
     /// Parses an IANA COSE algorithm identifier.
     pub fn from_cose_id(id: i64) -> Result<Self> {
-        match id {
-            -7 => Ok(Self::Es256),
-            -8 => Ok(Self::EdDsa),
-            -257 => Ok(Self::Rs256),
-            _ => Err(Error::Protocol(format!(
+        match iana::Algorithm::from_i64(id) {
+            Some(alg) => Self::from_iana(alg),
+            None => Err(Error::Protocol(format!(
                 "unsupported passkey COSE algorithm: {id}"
+            ))),
+        }
+    }
+
+    fn from_iana(alg: iana::Algorithm) -> Result<Self> {
+        match alg {
+            iana::Algorithm::ES256 => Ok(Self::Es256),
+            iana::Algorithm::EdDSA => Ok(Self::EdDsa),
+            iana::Algorithm::RS256 => Ok(Self::Rs256),
+            iana::Algorithm::ML_DSA_44 => Ok(Self::MlDsa44),
+            iana::Algorithm::ML_DSA_65 => Ok(Self::MlDsa65),
+            iana::Algorithm::ML_DSA_87 => Ok(Self::MlDsa87),
+            other => Err(Error::Protocol(format!(
+                "unsupported passkey COSE algorithm: {}",
+                other as i64
             ))),
         }
     }
@@ -131,10 +168,14 @@ impl PasskeyAlgorithm {
             Self::Es256 => "ES256",
             Self::EdDsa => "EdDSA",
             Self::Rs256 => "RS256",
+            Self::MlDsa44 => "ML-DSA-44",
+            Self::MlDsa65 => "ML-DSA-65",
+            Self::MlDsa87 => "ML-DSA-87",
         }
     }
 
-    /// Parses a name or COSE ID string such as `"ES256"`, `"EdDSA"`, `"RS256"`, or `"-7"`.
+    /// Parses a name or COSE ID string such as `"ES256"`, `"EdDSA"`, `"RS256"`,
+    /// `"ML-DSA-44"`, `"ML-DSA-65"`, `"ML-DSA-87"`, `"-7"`, or `"-49"`.
     pub fn parse(s: &str) -> Result<Self> {
         let trimmed = s.trim();
         if trimmed.eq_ignore_ascii_case("es256") || trimmed == "-7" {
@@ -146,6 +187,21 @@ impl PasskeyAlgorithm {
             Ok(Self::EdDsa)
         } else if trimmed.eq_ignore_ascii_case("rs256") || trimmed == "-257" {
             Ok(Self::Rs256)
+        } else if trimmed.eq_ignore_ascii_case("ml-dsa-44")
+            || trimmed.eq_ignore_ascii_case("mldsa44")
+            || trimmed == "-48"
+        {
+            Ok(Self::MlDsa44)
+        } else if trimmed.eq_ignore_ascii_case("ml-dsa-65")
+            || trimmed.eq_ignore_ascii_case("mldsa65")
+            || trimmed == "-49"
+        {
+            Ok(Self::MlDsa65)
+        } else if trimmed.eq_ignore_ascii_case("ml-dsa-87")
+            || trimmed.eq_ignore_ascii_case("mldsa87")
+            || trimmed == "-50"
+        {
+            Ok(Self::MlDsa87)
         } else {
             Err(Error::malformed(
                 "passkey algorithm",
@@ -349,7 +405,7 @@ impl ZeroizeOnDrop for PasskeyImport {}
 
 impl PasskeyCredential {
     /// Imports and validates a passkey credential from PKCS#8 DER (or raw 32-byte
-    /// P-256 / Ed25519 private key bytes when `algorithm` is specified).
+    /// P-256 / Ed25519 / ML-DSA private key bytes when `algorithm` is specified).
     pub fn from_import(input: &PasskeyImport) -> Result<Self> {
         let rp_id = validate_rp_id_allow_localhost(&input.rp_id, true)?;
         validate_user_and_cred_id(&input.credential_id, &input.user_handle, &input.user_name)?;
@@ -388,7 +444,7 @@ impl PasskeyCredential {
     /// Encodes the credential's public key as an X.509 `SubjectPublicKeyInfo` DER document.
     pub fn public_key_spki(&self) -> Result<Bytes> {
         let parsed = parse_cose_public_key(self.public_key_cose.as_slice())?;
-        Ok(Bytes(parsed.to_spki_der()))
+        Ok(Bytes(parsed.to_spki_der()?))
     }
 
     /// Checks whether this credential matches `rp_id` and (if non-empty) `allow_credentials`.
@@ -559,7 +615,7 @@ pub struct PasskeyCreateRequest {
     pub user_display_name: Option<String>,
     /// RP challenge bytes (non-empty).
     pub challenge: Bytes,
-    /// Ordered COSE algorithm IDs from `pubKeyCredParams` (`-7` `ES256`, `-8` `EdDSA`).
+    /// Ordered COSE algorithm IDs from `pubKeyCredParams` (`-48`..`-50` ML-DSA, `-7` `ES256`, `-8` `EdDSA`).
     pub pub_key_cred_params: Vec<i64>,
     /// Credential IDs that must fail creation if already registered on this authenticator.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -671,7 +727,7 @@ pub struct PasskeyCreateResponse {
     pub public_key_cose: Bytes,
     /// X.509 `SubjectPublicKeyInfo` DER public key.
     pub public_key_spki: Bytes,
-    /// Chosen COSE algorithm identifier (`-7` or `-8`).
+    /// Chosen COSE algorithm identifier (`-48`..`-50`, `-7`, or `-8`).
     pub algorithm: i64,
     /// `WebAuthn` attachment (`"platform"`).
     pub authenticator_attachment: String,
@@ -1089,325 +1145,191 @@ pub fn validate_rp_and_origin(rp_id: &str, origin: &str) -> Result<()> {
     }
 }
 
-// ── CTAP2 Canonical CBOR Codec ───────────────────────────────────────────────
+// ── CTAP2 Canonical CBOR Codec (ciborium) ────────────────────────────────────
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum CborValue {
-    Int(i128),
-    Bytes(Vec<u8>),
-    Text(String),
-    Array(Vec<Self>),
-    Map(Vec<(Self, Self)>),
-    Bool(bool),
-    Null,
-}
-
-fn cbor_encode_uint(major: u8, val: u64, out: &mut Vec<u8>) {
-    let tag = major << 5;
-    if let Ok(small) = u8::try_from(val) {
-        if small < 24 {
-            out.push(tag | small);
-        } else {
-            out.push(tag | 0x18);
-            out.push(small);
-        }
-    } else if let Ok(v16) = u16::try_from(val) {
-        out.push(tag | 0x19);
-        out.extend_from_slice(&v16.to_be_bytes());
-    } else if let Ok(v32) = u32::try_from(val) {
-        out.push(tag | 0x1a);
-        out.extend_from_slice(&v32.to_be_bytes());
-    } else {
-        out.push(tag | 0x1b);
-        out.extend_from_slice(&val.to_be_bytes());
-    }
-}
-
-fn encode_cbor(val: &CborValue) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    encode_cbor_into(val, &mut out, 0)?;
-    Ok(out)
-}
-
-fn encode_cbor_into(val: &CborValue, out: &mut Vec<u8>, depth: usize) -> Result<()> {
+fn validate_ctap2_cbor_value(val: &CborValue, depth: usize) -> Result<()> {
     if depth >= MAX_CBOR_DEPTH {
         return Err(Error::malformed("CBOR", "maximum nesting depth exceeded"));
     }
     match val {
-        CborValue::Int(n) => {
-            if *n >= 0 {
-                let u = u64::try_from(*n)
-                    .map_err(|_| Error::malformed("CBOR", "integer out of u64 range"))?;
-                cbor_encode_uint(0, u, out);
-            } else {
-                let u = u64::try_from(-1 - *n)
-                    .map_err(|_| Error::malformed("CBOR", "negative integer out of range"))?;
-                cbor_encode_uint(1, u, out);
-            }
-        }
-        CborValue::Bytes(b) => {
-            cbor_encode_uint(2, u64::try_from(b.len()).expect("len fits u64"), out);
-            out.extend_from_slice(b);
-        }
-        CborValue::Text(s) => {
-            cbor_encode_uint(3, u64::try_from(s.len()).expect("len fits u64"), out);
-            out.extend_from_slice(s.as_bytes());
-        }
+        CborValue::Integer(_)
+        | CborValue::Bytes(_)
+        | CborValue::Text(_)
+        | CborValue::Bool(_)
+        | CborValue::Null => Ok(()),
         CborValue::Array(items) => {
-            cbor_encode_uint(4, u64::try_from(items.len()).expect("len fits u64"), out);
             for item in items {
-                encode_cbor_into(item, out, depth + 1)?;
+                validate_ctap2_cbor_value(item, depth + 1)?;
             }
+            Ok(())
         }
         CborValue::Map(entries) => {
-            let mut encoded: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(entries.len());
+            let mut prev_key: Option<Vec<u8>> = None;
             for (k, v) in entries {
+                validate_ctap2_cbor_value(k, depth + 1)?;
+                validate_ctap2_cbor_value(v, depth + 1)?;
                 let mut kb = Vec::new();
-                encode_cbor_into(k, &mut kb, depth + 1)?;
-                let mut vb = Vec::new();
-                encode_cbor_into(v, &mut vb, depth + 1)?;
-                encoded.push((kb, vb));
-            }
-            // CTAP2 canonical CBOR: shorter encoded key first, then bytewise lexical order.
-            encoded.sort_by(|(a, _), (b, _)| (a.len(), a.as_slice()).cmp(&(b.len(), b.as_slice())));
-            for pair in encoded.windows(2) {
-                if pair[0].0 == pair[1].0 {
-                    return Err(Error::malformed("CBOR", "duplicate map key"));
-                }
-            }
-            cbor_encode_uint(5, u64::try_from(encoded.len()).expect("len fits u64"), out);
-            for (kb, vb) in encoded {
-                out.extend_from_slice(&kb);
-                out.extend_from_slice(&vb);
-            }
-        }
-        CborValue::Bool(false) => out.push(0xf4),
-        CborValue::Bool(true) => out.push(0xf5),
-        CborValue::Null => out.push(0xf6),
-    }
-    Ok(())
-}
-
-struct CborReader<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> CborReader<'a> {
-    fn take_bytes(&mut self, n: usize) -> Result<&'a [u8]> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .filter(|&e| e <= self.data.len())
-            .ok_or_else(|| Error::malformed("CBOR", "unexpected end of input"))?;
-        let slice = &self.data[self.pos..end];
-        self.pos = end;
-        Ok(slice)
-    }
-
-    fn read_uint_arg(&mut self, ai: u8) -> Result<u64> {
-        match ai {
-            0..=23 => Ok(u64::from(ai)),
-            24 => {
-                let v = self.take_bytes(1)?[0];
-                if v < 24 {
-                    return Err(Error::malformed("CBOR", "non-canonical 1-byte integer"));
-                }
-                Ok(u64::from(v))
-            }
-            25 => {
-                let b: [u8; 2] = self.take_bytes(2)?.try_into().expect("2 bytes");
-                let v = u64::from(u16::from_be_bytes(b));
-                if u8::try_from(v).is_ok() {
-                    return Err(Error::malformed("CBOR", "non-canonical 2-byte integer"));
-                }
-                Ok(v)
-            }
-            26 => {
-                let b: [u8; 4] = self.take_bytes(4)?.try_into().expect("4 bytes");
-                let v = u64::from(u32::from_be_bytes(b));
-                if u16::try_from(v).is_ok() {
-                    return Err(Error::malformed("CBOR", "non-canonical 4-byte integer"));
-                }
-                Ok(v)
-            }
-            27 => {
-                let b: [u8; 8] = self.take_bytes(8)?.try_into().expect("8 bytes");
-                let v = u64::from_be_bytes(b);
-                if u32::try_from(v).is_ok() {
-                    return Err(Error::malformed("CBOR", "non-canonical 8-byte integer"));
-                }
-                Ok(v)
-            }
-            31 => Err(Error::malformed("CBOR", "indefinite length not allowed")),
-            _ => Err(Error::malformed("CBOR", "reserved additional info")),
-        }
-    }
-
-    fn read_value(&mut self, depth: usize) -> Result<CborValue> {
-        if depth >= MAX_CBOR_DEPTH {
-            return Err(Error::malformed("CBOR", "maximum nesting depth exceeded"));
-        }
-        let initial = self.take_bytes(1)?[0];
-        let major = initial >> 5;
-        let ai = initial & 0x1f;
-        match major {
-            0 => Ok(CborValue::Int(i128::from(self.read_uint_arg(ai)?))),
-            1 => {
-                let arg = self.read_uint_arg(ai)?;
-                Ok(CborValue::Int(-1 - i128::from(arg)))
-            }
-            2 => {
-                let len = usize::try_from(self.read_uint_arg(ai)?)
-                    .map_err(|_| Error::malformed("CBOR", "byte string length overflow"))?;
-                Ok(CborValue::Bytes(self.take_bytes(len)?.to_vec()))
-            }
-            3 => {
-                let len = usize::try_from(self.read_uint_arg(ai)?)
-                    .map_err(|_| Error::malformed("CBOR", "text string length overflow"))?;
-                let bytes = self.take_bytes(len)?;
-                let text =
-                    std::str::from_utf8(bytes).map_err(|e| Error::malformed("CBOR text", e))?;
-                Ok(CborValue::Text(text.to_owned()))
-            }
-            4 => {
-                let count = usize::try_from(self.read_uint_arg(ai)?)
-                    .map_err(|_| Error::malformed("CBOR", "array length overflow"))?;
-                if count > self.data.len() - self.pos {
+                ciborium::ser::into_writer(k, &mut kb).map_err(|e| Error::malformed("CBOR", e))?;
+                if let Some(prev) = &prev_key
+                    && (prev.len(), prev.as_slice()) >= (kb.len(), kb.as_slice())
+                {
                     return Err(Error::malformed(
                         "CBOR",
-                        "array count exceeds remaining input",
+                        "map keys are not strictly CTAP2 canonically ordered",
                     ));
                 }
-                let mut items = Vec::with_capacity(count);
-                for _ in 0..count {
-                    items.push(self.read_value(depth + 1)?);
-                }
-                Ok(CborValue::Array(items))
+                prev_key = Some(kb);
             }
-            5 => {
-                let count = usize::try_from(self.read_uint_arg(ai)?)
-                    .map_err(|_| Error::malformed("CBOR", "map length overflow"))?;
-                if count * 2 > self.data.len() - self.pos {
-                    return Err(Error::malformed(
-                        "CBOR",
-                        "map count exceeds remaining input",
-                    ));
-                }
-                let mut prev_key: Option<&[u8]> = None;
-                let mut entries = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let k_start = self.pos;
-                    let key = self.read_value(depth + 1)?;
-                    let k_bytes = &self.data[k_start..self.pos];
-                    if let Some(prev) = prev_key
-                        && (prev.len(), prev) >= (k_bytes.len(), k_bytes)
-                    {
-                        return Err(Error::malformed(
-                            "CBOR",
-                            "map keys are not strictly CTAP2 canonically ordered",
-                        ));
-                    }
-                    prev_key = Some(k_bytes);
-                    let val = self.read_value(depth + 1)?;
-                    entries.push((key, val));
-                }
-                Ok(CborValue::Map(entries))
-            }
-            7 => match ai {
-                20 => Ok(CborValue::Bool(false)),
-                21 => Ok(CborValue::Bool(true)),
-                22 => Ok(CborValue::Null),
-                _ => Err(Error::malformed("CBOR", "unsupported simple value")),
-            },
-            _ => Err(Error::malformed("CBOR", "unsupported CBOR major type")),
+            Ok(())
+        }
+        CborValue::Float(_) | CborValue::Tag(_, _) | _ => {
+            Err(Error::malformed("CBOR", "unsupported CBOR value type"))
         }
     }
 }
 
 fn decode_canonical_cbor(bytes: &[u8]) -> Result<CborValue> {
-    let mut reader = CborReader {
-        data: bytes,
-        pos: 0,
-    };
-    let val = reader.read_value(0)?;
-    if reader.pos != bytes.len() {
+    if bytes.is_empty() {
+        return Err(Error::malformed("CBOR", "unexpected end of input"));
+    }
+    let mut cursor = bytes;
+    let val: CborValue =
+        ciborium::de::from_reader_with_recursion_limit(&mut cursor, MAX_CBOR_DEPTH)
+            .map_err(|e| Error::malformed("CBOR", e))?;
+    if !cursor.is_empty() {
         return Err(Error::malformed("CBOR", "trailing bytes after CBOR value"));
+    }
+    validate_ctap2_cbor_value(&val, 0)?;
+    let mut canonical = Vec::with_capacity(bytes.len());
+    ciborium::ser::into_writer(&val, &mut canonical).map_err(|e| Error::malformed("CBOR", e))?;
+    if canonical != bytes {
+        return Err(Error::malformed("CBOR", "non-canonical CBOR encoding"));
     }
     Ok(val)
 }
 
-// ── COSE Public Key & PKCS#8 Key Handling ────────────────────────────────────
+fn canonicalize_cose_key(mut key: CoseKey) -> Result<Vec<u8>> {
+    key.canonicalize(CborOrdering::LengthFirstLexicographic);
+    let bytes = key.to_vec().map_err(|e| Error::malformed("COSE_Key", e))?;
+    let _ = decode_canonical_cbor(&bytes)?;
+    Ok(bytes)
+}
+
+// ── COSE Public Key & PKCS#8 / SPKI Key Handling ─────────────────────────────
+
+struct RsaPublicKeyAsn1<'a> {
+    modulus: UintRef<'a>,
+    public_exponent: UintRef<'a>,
+}
+
+impl EncodeValue for RsaPublicKeyAsn1<'_> {
+    fn value_len(&self) -> der::Result<Length> {
+        self.modulus.encoded_len()? + self.public_exponent.encoded_len()?
+    }
+
+    fn encode_value(&self, writer: &mut impl Writer) -> der::Result<()> {
+        self.modulus.encode(writer)?;
+        self.public_exponent.encode(writer)?;
+        Ok(())
+    }
+}
+
+impl<'a> DecodeValue<'a> for RsaPublicKeyAsn1<'a> {
+    type Error = der::Error;
+
+    fn decode_value<R: Reader<'a>>(reader: &mut R, _header: Header) -> der::Result<Self> {
+        Ok(Self {
+            modulus: reader.decode()?,
+            public_exponent: reader.decode()?,
+        })
+    }
+}
+
+impl<'a> Sequence<'a> for RsaPublicKeyAsn1<'a> {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ParsedCosePublicKey {
     Es256 { x: [u8; 32], y: [u8; 32] },
     EdDsa { x: [u8; 32] },
     Rs256 { n: Vec<u8>, e: Vec<u8> },
+    MlDsa44 { pk: Vec<u8> },
+    MlDsa65 { pk: Vec<u8> },
+    MlDsa87 { pk: Vec<u8> },
 }
 
 impl ParsedCosePublicKey {
-    fn to_cose_cbor(&self) -> Vec<u8> {
-        let entries = match self {
-            Self::Es256 { x, y } => vec![
-                (CborValue::Int(1), CborValue::Int(2)),
-                (CborValue::Int(3), CborValue::Int(-7)),
-                (CborValue::Int(-1), CborValue::Int(1)),
-                (CborValue::Int(-2), CborValue::Bytes(x.to_vec())),
-                (CborValue::Int(-3), CborValue::Bytes(y.to_vec())),
-            ],
-            Self::EdDsa { x } => vec![
-                (CborValue::Int(1), CborValue::Int(1)),
-                (CborValue::Int(3), CborValue::Int(-8)),
-                (CborValue::Int(-1), CborValue::Int(6)),
-                (CborValue::Int(-2), CborValue::Bytes(x.to_vec())),
-            ],
-            Self::Rs256 { n, e } => vec![
-                (CborValue::Int(1), CborValue::Int(3)),
-                (CborValue::Int(3), CborValue::Int(-257)),
-                (CborValue::Int(-1), CborValue::Bytes(n.clone())),
-                (CborValue::Int(-2), CborValue::Bytes(e.clone())),
-            ],
-        };
-        encode_cbor(&CborValue::Map(entries)).expect("COSE key map encodes deterministically")
-    }
-
-    fn to_spki_der(&self) -> Vec<u8> {
+    fn to_cose_key(&self) -> CoseKey {
         match self {
             Self::Es256 { x, y } => {
-                let mut out = Vec::with_capacity(P256_SPKI_PREFIX.len() + 65);
-                out.extend_from_slice(P256_SPKI_PREFIX);
-                out.push(0x04);
-                out.extend_from_slice(x);
-                out.extend_from_slice(y);
-                out
+                CoseKeyBuilder::new_ec2_pub_key(iana::EllipticCurve::P_256, x.to_vec(), y.to_vec())
+                    .algorithm(iana::Algorithm::ES256)
+                    .build()
             }
-            Self::EdDsa { x } => {
-                let mut out = Vec::with_capacity(ED25519_SPKI_PREFIX.len() + 32);
-                out.extend_from_slice(ED25519_SPKI_PREFIX);
-                out.extend_from_slice(x);
-                out
+            Self::EdDsa { x } => CoseKeyBuilder::new_okp_key()
+                .algorithm(iana::Algorithm::EdDSA)
+                .param(
+                    iana::OkpKeyParameter::Crv.to_i64(),
+                    CborValue::from(iana::EllipticCurve::Ed25519.to_i64()),
+                )
+                .param(
+                    iana::OkpKeyParameter::X.to_i64(),
+                    CborValue::from(x.as_slice()),
+                )
+                .build(),
+            Self::Rs256 { n, e } => CoseKeyBuilder::default()
+                .key_type(iana::KeyType::RSA)
+                .algorithm(iana::Algorithm::RS256)
+                .param(
+                    iana::RsaKeyParameter::N.to_i64(),
+                    CborValue::Bytes(n.clone()),
+                )
+                .param(
+                    iana::RsaKeyParameter::E.to_i64(),
+                    CborValue::Bytes(e.clone()),
+                )
+                .build(),
+            Self::MlDsa44 { pk } => {
+                CoseKeyBuilder::new_mldsa_pub_key(MlDsaVariant::MlDsa44, pk.clone()).build()
             }
+            Self::MlDsa65 { pk } => {
+                CoseKeyBuilder::new_mldsa_pub_key(MlDsaVariant::MlDsa65, pk.clone()).build()
+            }
+            Self::MlDsa87 { pk } => {
+                CoseKeyBuilder::new_mldsa_pub_key(MlDsaVariant::MlDsa87, pk.clone()).build()
+            }
+        }
+    }
+
+    fn to_cose_cbor(&self) -> Vec<u8> {
+        canonicalize_cose_key(self.to_cose_key()).expect("COSE key map encodes deterministically")
+    }
+
+    fn to_spki_der(&self) -> Result<Vec<u8>> {
+        match self {
+            Self::Es256 { .. }
+            | Self::EdDsa { .. }
+            | Self::MlDsa44 { .. }
+            | Self::MlDsa65 { .. }
+            | Self::MlDsa87 { .. } => RustCryptoPublicKey::der_from_cose_key(&self.to_cose_key())
+                .map_err(|_| Error::malformed("COSE_Key", "failed to encode SPKI DER")),
             Self::Rs256 { n, e } => {
-                let mut rsa_pub_seq = Vec::new();
-                der_write_uint(&mut rsa_pub_seq, n);
-                der_write_uint(&mut rsa_pub_seq, e);
-                let rsa_pub = der_wrap(0x30, &rsa_pub_seq);
-
-                let mut bit_string_inner = Vec::with_capacity(1 + rsa_pub.len());
-                bit_string_inner.push(0x00);
-                bit_string_inner.extend_from_slice(&rsa_pub);
-                let bit_string = der_wrap(0x03, &bit_string_inner);
-
-                let mut alg_inner = Vec::new();
-                alg_inner.extend_from_slice(&der_wrap(0x06, OID_RSA_ENCRYPTION));
-                alg_inner.extend_from_slice(&[0x05, 0x00]); // NULL
-                let alg_seq = der_wrap(0x30, &alg_inner);
-
-                let mut spki_inner = Vec::with_capacity(alg_seq.len() + bit_string.len());
-                spki_inner.extend_from_slice(&alg_seq);
-                spki_inner.extend_from_slice(&bit_string);
-                der_wrap(0x30, &spki_inner)
+                let rsa_pub_der = RsaPublicKeyAsn1 {
+                    modulus: UintRef::new(n).map_err(|err| Error::malformed("RSA modulus", err))?,
+                    public_exponent: UintRef::new(e)
+                        .map_err(|err| Error::malformed("RSA exponent", err))?,
+                }
+                .to_der()
+                .map_err(|err| Error::malformed("RSA SPKI", err))?;
+                let spki = SubjectPublicKeyInfoRef {
+                    algorithm: AlgorithmIdentifierRef {
+                        oid: OID_RSA_ENCRYPTION,
+                        parameters: Some(AnyRef::from(Null)),
+                    },
+                    subject_public_key: BitStringRef::from_bytes(&rsa_pub_der)
+                        .map_err(|err| Error::malformed("RSA SPKI", err))?,
+                };
+                spki.to_der()
+                    .map_err(|err| Error::malformed("RSA SPKI", err))
             }
         }
     }
@@ -1436,232 +1358,188 @@ impl ParsedCosePublicKey {
             Self::Rs256 { n, e } => RsaPublicKeyComponents { n, e }
                 .verify(&RSA_PKCS1_2048_8192_SHA256, signed_data, signature)
                 .map_err(|_| Error::BadSignature("passkey RS256 assertion")),
+            Self::MlDsa44 { pk } => verify_ml_dsa_sig::<MlDsa44>(
+                pk,
+                signed_data,
+                signature,
+                "passkey ML-DSA-44 assertion",
+            ),
+            Self::MlDsa65 { pk } => verify_ml_dsa_sig::<MlDsa65>(
+                pk,
+                signed_data,
+                signature,
+                "passkey ML-DSA-65 assertion",
+            ),
+            Self::MlDsa87 { pk } => verify_ml_dsa_sig::<MlDsa87>(
+                pk,
+                signed_data,
+                signature,
+                "passkey ML-DSA-87 assertion",
+            ),
         }
+    }
+}
+
+fn verify_ml_dsa_sig<P: MlDsaParams>(
+    pk_bytes: &[u8],
+    signed_data: &[u8],
+    signature: &[u8],
+    label: &'static str,
+) -> Result<()> {
+    let encoded_vk =
+        EncodedVerifyingKey::<P>::try_from(pk_bytes).map_err(|_| Error::BadSignature(label))?;
+    let vk = MlDsaVerifyingKey::<P>::decode(&encoded_vk);
+    let sig = MlDsaSignature::<P>::try_from(signature).map_err(|_| Error::BadSignature(label))?;
+    vk.verify(signed_data, &sig)
+        .map_err(|_| Error::BadSignature(label))
+}
+
+fn find_cose_int(cose: &CoseKey, label: i64) -> Result<i64> {
+    cose.params
+        .iter()
+        .find_map(|(k, v)| match (k, v) {
+            (Label::Int(ki), CborValue::Integer(vi)) if *ki == label => i64::try_from(*vi).ok(),
+            _ => None,
+        })
+        .ok_or_else(|| Error::malformed("COSE_Key", format!("missing integer field {label}")))
+}
+
+fn find_cose_bytes(cose: &CoseKey, label: i64) -> Result<&[u8]> {
+    cose.params
+        .iter()
+        .find_map(|(k, v)| match (k, v) {
+            (Label::Int(ki), CborValue::Bytes(b)) if *ki == label => Some(b.as_slice()),
+            _ => None,
+        })
+        .ok_or_else(|| Error::malformed("COSE_Key", format!("missing byte field {label}")))
+}
+
+fn parse_cose_ec2(cose: &CoseKey) -> Result<ParsedCosePublicKey> {
+    if cose.params.len() != 3 {
+        return Err(Error::malformed(
+            "COSE_Key",
+            "unexpected parameters in ES256 COSE_Key",
+        ));
+    }
+    if find_cose_int(cose, iana::Ec2KeyParameter::Crv.to_i64())?
+        != iana::EllipticCurve::P_256.to_i64()
+    {
+        return Err(Error::malformed(
+            "COSE_Key",
+            "ES256 key must use curve P-256 (1)",
+        ));
+    }
+    let x: [u8; 32] = find_cose_bytes(cose, iana::Ec2KeyParameter::X.to_i64())?
+        .try_into()
+        .map_err(|_| Error::malformed("COSE_Key", "ES256 x must be 32 bytes"))?;
+    let y: [u8; 32] = find_cose_bytes(cose, iana::Ec2KeyParameter::Y.to_i64())?
+        .try_into()
+        .map_err(|_| Error::malformed("COSE_Key", "ES256 y must be 32 bytes"))?;
+    RustCryptoPublicKey::der_from_cose_key(cose)
+        .map_err(|_| Error::malformed("COSE_Key", "invalid P-256 curve point"))?;
+    Ok(ParsedCosePublicKey::Es256 { x, y })
+}
+
+fn parse_cose_okp(cose: &CoseKey) -> Result<ParsedCosePublicKey> {
+    if cose.params.len() != 2 {
+        return Err(Error::malformed(
+            "COSE_Key",
+            "unexpected parameters in EdDSA COSE_Key",
+        ));
+    }
+    if find_cose_int(cose, iana::OkpKeyParameter::Crv.to_i64())?
+        != iana::EllipticCurve::Ed25519.to_i64()
+    {
+        return Err(Error::malformed(
+            "COSE_Key",
+            "EdDSA key must use curve Ed25519 (6)",
+        ));
+    }
+    let x: [u8; 32] = find_cose_bytes(cose, iana::OkpKeyParameter::X.to_i64())?
+        .try_into()
+        .map_err(|_| Error::malformed("COSE_Key", "Ed25519 x must be 32 bytes"))?;
+    RustCryptoPublicKey::der_from_cose_key(cose)
+        .map_err(|_| Error::malformed("COSE_Key", "invalid Ed25519 public key"))?;
+    Ok(ParsedCosePublicKey::EdDsa { x })
+}
+
+fn parse_cose_rsa(cose: &CoseKey) -> Result<ParsedCosePublicKey> {
+    if cose.params.len() != 2 {
+        return Err(Error::malformed(
+            "COSE_Key",
+            "unexpected parameters in RS256 COSE_Key",
+        ));
+    }
+    let n = find_cose_bytes(cose, iana::RsaKeyParameter::N.to_i64())?;
+    let e = find_cose_bytes(cose, iana::RsaKeyParameter::E.to_i64())?;
+    if n.len() < 256 || n[0] == 0 || e.is_empty() || e[0] == 0 {
+        return Err(Error::malformed(
+            "COSE_Key",
+            "invalid RSA modulus or exponent",
+        ));
+    }
+    Ok(ParsedCosePublicKey::Rs256 {
+        n: n.to_vec(),
+        e: e.to_vec(),
+    })
+}
+
+fn parse_cose_akp(cose: &CoseKey, alg: iana::Algorithm) -> Result<ParsedCosePublicKey> {
+    if cose.params.len() != 1 {
+        return Err(Error::malformed(
+            "COSE_Key",
+            "unexpected parameters in ML-DSA COSE_Key",
+        ));
+    }
+    let pk = find_cose_bytes(cose, iana::AkpKeyParameter::Pub.to_i64())?.to_vec();
+    RustCryptoPublicKey::der_from_cose_key(cose)
+        .map_err(|_| Error::malformed("COSE_Key", "invalid ML-DSA verifying key"))?;
+    match alg {
+        iana::Algorithm::ML_DSA_44 => Ok(ParsedCosePublicKey::MlDsa44 { pk }),
+        iana::Algorithm::ML_DSA_65 => Ok(ParsedCosePublicKey::MlDsa65 { pk }),
+        iana::Algorithm::ML_DSA_87 => Ok(ParsedCosePublicKey::MlDsa87 { pk }),
+        _ => unreachable!("matched ML-DSA variant"),
     }
 }
 
 fn parse_cose_public_key(cose_bytes: &[u8]) -> Result<ParsedCosePublicKey> {
-    let CborValue::Map(entries) = decode_canonical_cbor(cose_bytes)? else {
-        return Err(Error::malformed("COSE_Key", "expected CBOR map"));
+    let val = decode_canonical_cbor(cose_bytes)?;
+    let cose = CoseKey::from_cbor_value(val).map_err(|e| Error::malformed("COSE_Key", e))?;
+    if !cose.key_id.is_empty() || !cose.key_ops.is_empty() || !cose.base_iv.is_empty() {
+        return Err(Error::malformed(
+            "COSE_Key",
+            "unexpected optional COSE key parameters",
+        ));
+    }
+    let Some(coset::Algorithm::Assigned(alg)) = cose.alg else {
+        return Err(Error::malformed(
+            "COSE_Key",
+            "missing or unrecognized COSE algorithm",
+        ));
     };
-    let find_int = |key: i128| -> Result<i64> {
-        entries
-            .iter()
-            .find_map(|(k, v)| match (k, v) {
-                (CborValue::Int(ki), CborValue::Int(vi)) if *ki == key => i64::try_from(*vi).ok(),
-                _ => None,
-            })
-            .ok_or_else(|| Error::malformed("COSE_Key", format!("missing integer field {key}")))
-    };
-    let find_bytes = |key: i128| -> Result<&[u8]> {
-        entries
-            .iter()
-            .find_map(|(k, v)| match (k, v) {
-                (CborValue::Int(ki), CborValue::Bytes(b)) if *ki == key => Some(b.as_slice()),
-                _ => None,
-            })
-            .ok_or_else(|| Error::malformed("COSE_Key", format!("missing byte field {key}")))
+    let coset::KeyType::Assigned(kty) = cose.kty else {
+        return Err(Error::malformed(
+            "COSE_Key",
+            "missing or unrecognized COSE key type",
+        ));
     };
 
-    let kty = find_int(1)?;
-    let alg = find_int(3)?;
     match (kty, alg) {
-        (2, -7) => {
-            if find_int(-1)? != 1 {
-                return Err(Error::malformed(
-                    "COSE_Key",
-                    "ES256 key must use curve P-256 (1)",
-                ));
-            }
-            let x: [u8; 32] = find_bytes(-2)?
-                .try_into()
-                .map_err(|_| Error::malformed("COSE_Key", "ES256 x must be 32 bytes"))?;
-            let y: [u8; 32] = find_bytes(-3)?
-                .try_into()
-                .map_err(|_| Error::malformed("COSE_Key", "ES256 y must be 32 bytes"))?;
-            let mut sec1 = [0u8; 65];
-            sec1[0] = 0x04;
-            sec1[1..33].copy_from_slice(&x);
-            sec1[33..65].copy_from_slice(&y);
-            P256VerifyingKey::from_sec1_bytes(&sec1)
-                .map_err(|_| Error::malformed("COSE_Key", "invalid P-256 curve point"))?;
-            Ok(ParsedCosePublicKey::Es256 { x, y })
-        }
-        (1, -8) => {
-            if find_int(-1)? != 6 {
-                return Err(Error::malformed(
-                    "COSE_Key",
-                    "EdDSA key must use curve Ed25519 (6)",
-                ));
-            }
-            let x: [u8; 32] = find_bytes(-2)?
-                .try_into()
-                .map_err(|_| Error::malformed("COSE_Key", "Ed25519 x must be 32 bytes"))?;
-            Ok(ParsedCosePublicKey::EdDsa { x })
-        }
-        (3, -257) => {
-            let n = find_bytes(-1)?;
-            let e = find_bytes(-2)?;
-            if n.len() < 256 || n[0] == 0 || e.is_empty() || e[0] == 0 {
-                return Err(Error::malformed(
-                    "COSE_Key",
-                    "invalid RSA modulus or exponent",
-                ));
-            }
-            Ok(ParsedCosePublicKey::Rs256 {
-                n: n.to_vec(),
-                e: e.to_vec(),
-            })
-        }
+        (iana::KeyType::EC2, iana::Algorithm::ES256) => parse_cose_ec2(&cose),
+        (iana::KeyType::OKP, iana::Algorithm::EdDSA) => parse_cose_okp(&cose),
+        (iana::KeyType::RSA, iana::Algorithm::RS256) => parse_cose_rsa(&cose),
+        (
+            iana::KeyType::AKP,
+            iana::Algorithm::ML_DSA_44 | iana::Algorithm::ML_DSA_65 | iana::Algorithm::ML_DSA_87,
+        ) => parse_cose_akp(&cose, alg),
         _ => Err(Error::Protocol(format!(
-            "unsupported COSE key type/alg ({kty}, {alg})"
+            "unsupported COSE key type/alg ({}, {})",
+            kty as i64, alg as i64
         ))),
     }
 }
 
-// ── Minimal ASN.1 DER Helpers (for PKCS#8 / SPKI / PKCS#1) ───────────────────
-
-struct DerReader<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> DerReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
-    }
-
-    fn is_end(&self) -> bool {
-        self.pos >= self.data.len()
-    }
-
-    fn peek_tag(&self) -> Option<u8> {
-        self.data.get(self.pos).copied()
-    }
-
-    fn read_tlv(&mut self, expected_tag: u8) -> Result<&'a [u8]> {
-        let (tag, content) = self.read_any_tlv()?;
-        if tag != expected_tag {
-            return Err(Error::malformed(
-                "DER",
-                format!("expected tag 0x{expected_tag:02x}, got 0x{tag:02x}"),
-            ));
-        }
-        Ok(content)
-    }
-
-    fn read_any_tlv(&mut self) -> Result<(u8, &'a [u8])> {
-        let tag = *self
-            .data
-            .get(self.pos)
-            .ok_or_else(|| Error::malformed("DER", "unexpected EOF reading tag"))?;
-        self.pos += 1;
-        let len_first = *self
-            .data
-            .get(self.pos)
-            .ok_or_else(|| Error::malformed("DER", "unexpected EOF reading length"))?;
-        self.pos += 1;
-        let len = if len_first < 0x80 {
-            usize::from(len_first)
-        } else {
-            let num_octets = usize::from(len_first & 0x7f);
-            if num_octets == 0 || num_octets > 4 {
-                return Err(Error::malformed("DER", "invalid length encoding"));
-            }
-            let end = self
-                .pos
-                .checked_add(num_octets)
-                .filter(|&e| e <= self.data.len())
-                .ok_or_else(|| Error::malformed("DER", "truncated length"))?;
-            let octets = &self.data[self.pos..end];
-            if octets[0] == 0 {
-                return Err(Error::malformed("DER", "non-canonical length"));
-            }
-            self.pos = end;
-            let mut acc = 0usize;
-            for &b in octets {
-                acc = (acc << 8) | usize::from(b);
-            }
-            if acc < 0x80 {
-                return Err(Error::malformed("DER", "non-canonical long-form length"));
-            }
-            acc
-        };
-        let end = self
-            .pos
-            .checked_add(len)
-            .filter(|&e| e <= self.data.len())
-            .ok_or_else(|| Error::malformed("DER", "truncated TLV payload"))?;
-        let slice = &self.data[self.pos..end];
-        self.pos = end;
-        Ok((tag, slice))
-    }
-}
-
-fn der_write_len(len: usize, out: &mut Vec<u8>) {
-    if len < 0x80 {
-        out.push(u8::try_from(len).expect("len < 128"));
-    } else {
-        let be = len.to_be_bytes();
-        let first = be.iter().position(|&b| b != 0).unwrap_or(be.len() - 1);
-        let slice = &be[first..];
-        out.push(0x80 | u8::try_from(slice.len()).expect("len octets <= 8"));
-        out.extend_from_slice(slice);
-    }
-}
-
-fn der_wrap(tag: u8, content: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(content.len() + 6);
-    out.push(tag);
-    der_write_len(content.len(), &mut out);
-    out.extend_from_slice(content);
-    out
-}
-
-fn der_write_uint(out: &mut Vec<u8>, bytes_be: &[u8]) {
-    let trimmed = match bytes_be.iter().position(|&b| b != 0) {
-        Some(idx) => &bytes_be[idx..],
-        None => &[0u8][..],
-    };
-    let mut payload = Vec::with_capacity(trimmed.len() + 1);
-    if trimmed[0] & 0x80 != 0 {
-        payload.push(0x00);
-    }
-    payload.extend_from_slice(trimmed);
-    out.extend_from_slice(&der_wrap(0x02, &payload));
-}
-
-fn encode_ed25519_pkcs8_v2(seed: &[u8; 32], pub_key: &[u8; 32]) -> Zeroizing<Vec<u8>> {
-    let mut out = Zeroizing::new(Vec::with_capacity(83));
-    out.extend_from_slice(ED25519_PKCS8_V2_PREFIX);
-    out.extend_from_slice(seed);
-    out.extend_from_slice(ED25519_PKCS8_V2_MID);
-    out.extend_from_slice(pub_key);
-    out
-}
-
-fn encode_p256_pkcs8_v1(scalar: &[u8; 32], sec1_uncompressed: &[u8; 65]) -> Zeroizing<Vec<u8>> {
-    let mut out = Zeroizing::new(Vec::with_capacity(138));
-    out.extend_from_slice(P256_PKCS8_V1_PREFIX);
-    out.extend_from_slice(scalar);
-    out.extend_from_slice(P256_PKCS8_V1_MID);
-    out.extend_from_slice(sec1_uncompressed);
-    out
-}
-
-fn encode_rsa_pkcs8_v1(pkcs1_der: &[u8]) -> Zeroizing<Vec<u8>> {
-    let mut alg_inner = Vec::new();
-    alg_inner.extend_from_slice(&der_wrap(0x06, OID_RSA_ENCRYPTION));
-    alg_inner.extend_from_slice(&[0x05, 0x00]);
-    let alg_seq = der_wrap(0x30, &alg_inner);
-    let priv_octet = der_wrap(0x04, pkcs1_der);
-
-    let mut p8_inner = Zeroizing::new(Vec::with_capacity(3 + alg_seq.len() + priv_octet.len()));
-    p8_inner.extend_from_slice(&[0x02, 0x01, 0x00]);
-    p8_inner.extend_from_slice(&alg_seq);
-    p8_inner.extend_from_slice(&priv_octet);
-    Zeroizing::new(der_wrap(0x30, &p8_inner))
-}
+// ── PKCS#8 / SPKI / SEC1 / PKCS#1 Key Normalization ──────────────────────────
 
 struct ParsedPrivateKey {
     algorithm: PasskeyAlgorithm,
@@ -1669,53 +1547,67 @@ struct ParsedPrivateKey {
     public_key_cose: Vec<u8>,
 }
 
-fn parse_p256_ec_private_key(
-    ec_priv_der: &[u8],
+fn encode_ed25519_pkcs8_v2(seed: &[u8; 32], pub_key: &[u8; 32]) -> Result<Zeroizing<Vec<u8>>> {
+    let seed_octet =
+        OctetStringRef::new(seed).map_err(|e| Error::malformed("Ed25519 PKCS#8", e))?;
+    let inner_der = Zeroizing::new(
+        seed_octet
+            .to_der()
+            .map_err(|e| Error::malformed("Ed25519 PKCS#8", e))?,
+    );
+    let info = PrivateKeyInfoRef {
+        algorithm: AlgorithmIdentifierRef {
+            oid: OID_ED25519,
+            parameters: None,
+        },
+        private_key: OctetStringRef::new(&inner_der)
+            .map_err(|e| Error::malformed("Ed25519 PKCS#8", e))?,
+        public_key: Some(
+            BitStringRef::from_bytes(pub_key).map_err(|e| Error::malformed("Ed25519 PKCS#8", e))?,
+        ),
+    };
+    let doc =
+        SecretDocument::encode_msg(&info).map_err(|e| Error::malformed("Ed25519 PKCS#8", e))?;
+    Ok(Zeroizing::new(doc.as_bytes().to_vec()))
+}
+
+fn encode_rsa_pkcs8_v1(pkcs1_der: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let info = PrivateKeyInfoRef::new(
+        AlgorithmIdentifierRef {
+            oid: OID_RSA_ENCRYPTION,
+            parameters: Some(AnyRef::from(Null)),
+        },
+        OctetStringRef::new(pkcs1_der).map_err(|e| Error::malformed("RSA PKCS#8", e))?,
+    );
+    let doc = SecretDocument::encode_msg(&info).map_err(|e| Error::malformed("RSA PKCS#8", e))?;
+    Ok(Zeroizing::new(doc.as_bytes().to_vec()))
+}
+
+fn decode_pem_if_present(raw: &[u8]) -> Result<Option<(String, Zeroizing<Vec<u8>>)>> {
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return Ok(None);
+    };
+    let trimmed = text.trim();
+    if !trimmed.starts_with("-----BEGIN ") {
+        return Ok(None);
+    }
+    let (label, der_bytes) =
+        pem::decode_vec(trimmed.as_bytes()).map_err(|e| Error::malformed("PEM private key", e))?;
+    Ok(Some((label.to_owned(), Zeroizing::new(der_bytes))))
+}
+
+fn parsed_p256_from_scalar(
+    scalar: &[u8; 32],
+    embedded_pub: Option<&[u8]>,
     outer_pub: Option<&[u8]>,
 ) -> Result<ParsedPrivateKey> {
-    let mut seq = DerReader::new(DerReader::new(ec_priv_der).read_tlv(0x30)?);
-    let ver = seq.read_tlv(0x02)?;
-    if ver != [1] {
-        return Err(Error::malformed("ECPrivateKey", "unsupported version"));
-    }
-    let scalar_raw = seq.read_tlv(0x04)?;
-    if scalar_raw.is_empty() || scalar_raw.len() > 32 {
-        return Err(Error::malformed(
-            "ECPrivateKey",
-            "invalid P-256 scalar length",
-        ));
-    }
-    let mut scalar = Zeroizing::new([0u8; 32]);
-    scalar[32 - scalar_raw.len()..].copy_from_slice(scalar_raw);
-
-    let mut embedded_pub: Option<&[u8]> = None;
-    while !seq.is_end() {
-        let (tag, inner) = seq.read_any_tlv()?;
-        if tag == 0xa0 {
-            let mut param_r = DerReader::new(inner);
-            let oid = param_r.read_tlv(0x06)?;
-            if oid != OID_PRIME256V1 || !param_r.is_end() {
-                return Err(Error::malformed("ECPrivateKey", "curve is not P-256"));
-            }
-        } else if tag == 0xa1 {
-            let mut pub_r = DerReader::new(inner);
-            let bits = pub_r.read_tlv(0x03)?;
-            if bits.first() != Some(&0x00) || !pub_r.is_end() {
-                return Err(Error::malformed("ECPrivateKey", "invalid public key bits"));
-            }
-            embedded_pub = Some(&bits[1..]);
-        } else {
-            return Err(Error::malformed("ECPrivateKey", "unexpected ASN.1 field"));
-        }
-    }
-
-    let signing = P256SigningKey::from_bytes((&*scalar).into())
+    let signing = P256SigningKey::from_bytes(scalar.into())
         .map_err(|_| Error::malformed("P-256 private key", "scalar out of range"))?;
     let point = signing.verifying_key().to_sec1_point(false);
     let sec1: [u8; 65] = point
         .as_bytes()
         .try_into()
-        .map_err(|_| Error::malformed("P-256 public key", "unexpected SEC1 point size"))?;
+        .map_err(|_| Error::malformed("P-256 public key", "unexpected SEC1 point length"))?;
     if let Some(ep) = embedded_pub
         && ep != sec1
     {
@@ -1734,16 +1626,47 @@ fn parse_p256_ec_private_key(
     }
     let x: [u8; 32] = sec1[1..33].try_into().expect("32 bytes");
     let y: [u8; 32] = sec1[33..65].try_into().expect("32 bytes");
-    let cose = ParsedCosePublicKey::Es256 { x, y }.to_cose_cbor();
-    let pkcs8 = encode_p256_pkcs8_v1(&scalar, &sec1);
+    let secret = p256::SecretKey::from_bytes(scalar.into())
+        .map_err(|_| Error::malformed("P-256 private key", "scalar out of range"))?;
+    let doc = secret
+        .to_pkcs8_der()
+        .map_err(|e| Error::malformed("P-256 PKCS#8", e))?;
     Ok(ParsedPrivateKey {
         algorithm: PasskeyAlgorithm::Es256,
-        pkcs8_der: pkcs8,
-        public_key_cose: cose,
+        pkcs8_der: Zeroizing::new(doc.as_bytes().to_vec()),
+        public_key_cose: ParsedCosePublicKey::Es256 { x, y }.to_cose_cbor(),
     })
 }
 
-fn parse_ed25519_pkcs8(pkcs8_der: &[u8]) -> Result<ParsedPrivateKey> {
+fn parse_p256_ec_private_key(
+    ec_priv_der: &[u8],
+    outer_pub: Option<&[u8]>,
+) -> Result<ParsedPrivateKey> {
+    let ec =
+        EcPrivateKey::from_der(ec_priv_der).map_err(|e| Error::malformed("ECPrivateKey", e))?;
+    if let Some(EcParameters::NamedCurve(oid)) = ec.parameters
+        && oid != OID_PRIME256V1
+    {
+        return Err(Error::malformed("ECPrivateKey", "curve is not P-256"));
+    }
+    if ec.private_key.is_empty() || ec.private_key.len() > 32 {
+        return Err(Error::malformed(
+            "ECPrivateKey",
+            "invalid P-256 scalar length",
+        ));
+    }
+    let mut scalar = Zeroizing::new([0u8; 32]);
+    scalar[32 - ec.private_key.len()..].copy_from_slice(ec.private_key);
+    parsed_p256_from_scalar(&scalar, ec.public_key, outer_pub)
+}
+
+fn parse_ed25519_pkcs8(info: &PrivateKeyInfoRef<'_>, pkcs8_der: &[u8]) -> Result<ParsedPrivateKey> {
+    if info.algorithm.parameters.is_some() {
+        return Err(Error::malformed(
+            "Ed25519 PKCS#8",
+            "unexpected algorithm parameters",
+        ));
+    }
     let pair = Ed25519KeyPair::from_pkcs8_maybe_unchecked(pkcs8_der)
         .map_err(|_| Error::malformed("Ed25519 PKCS#8", "invalid key"))?;
     let pub_bytes: [u8; 32] = pair
@@ -1751,268 +1674,289 @@ fn parse_ed25519_pkcs8(pkcs8_der: &[u8]) -> Result<ParsedPrivateKey> {
         .as_ref()
         .try_into()
         .map_err(|_| Error::malformed("Ed25519", "unexpected public key length"))?;
-
-    // Extract the 32-byte seed to re-encode canonically into RFC 8410 v2 DER.
-    let mut top = DerReader::new(DerReader::new(pkcs8_der).read_tlv(0x30)?);
-    let _ver = top.read_tlv(0x02)?;
-    let _alg = top.read_tlv(0x30)?;
-    let priv_wrap = top.read_tlv(0x04)?;
-    let seed_slice = DerReader::new(priv_wrap).read_tlv(0x04)?;
+    if let Some(outer_pk) = info.public_key
+        && outer_pk.as_bytes() != Some(pub_bytes.as_slice())
+    {
+        return Err(Error::malformed(
+            "Ed25519 PKCS#8",
+            "outer public key does not match private key",
+        ));
+    }
+    let seed_octet = <&OctetStringRef>::from_der(info.private_key.as_bytes())
+        .map_err(|e| Error::malformed("Ed25519 PKCS#8", e))?;
     let mut seed = Zeroizing::new([0u8; 32]);
-    let arr: [u8; 32] = seed_slice
+    let arr: [u8; 32] = seed_octet
+        .as_bytes()
         .try_into()
         .map_err(|_| Error::malformed("Ed25519 PKCS#8", "seed must be 32 bytes"))?;
     seed.copy_from_slice(&arr);
 
-    let canonical_pkcs8 = encode_ed25519_pkcs8_v2(&seed, &pub_bytes);
-    let cose = ParsedCosePublicKey::EdDsa { x: pub_bytes }.to_cose_cbor();
+    let canonical = encode_ed25519_pkcs8_v2(&seed, &pub_bytes)?;
     Ok(ParsedPrivateKey {
         algorithm: PasskeyAlgorithm::EdDsa,
-        pkcs8_der: canonical_pkcs8,
-        public_key_cose: cose,
+        pkcs8_der: canonical,
+        public_key_cose: ParsedCosePublicKey::EdDsa { x: pub_bytes }.to_cose_cbor(),
     })
 }
 
-fn parse_rsa_key(pkcs1_or_pkcs8_der: &[u8], is_pkcs8: bool) -> Result<ParsedPrivateKey> {
-    let (pair, pkcs8) = if is_pkcs8 {
-        let mut top = DerReader::new(DerReader::new(pkcs1_or_pkcs8_der).read_tlv(0x30)?);
-        let ver = top.read_tlv(0x02)?;
-        if ver != [0] && ver != [1] {
-            return Err(Error::malformed("RSA PKCS#8", "unsupported version"));
-        }
-        let _alg = top.read_tlv(0x30)?;
-        let pkcs1 = top.read_tlv(0x04)?;
-        let pair = RsaKeyPair::from_der(pkcs1)
-            .map_err(|_| Error::malformed("RSA PKCS#8", "invalid RSA key"))?;
-        (pair, encode_rsa_pkcs8_v1(pkcs1))
-    } else {
-        let pair = RsaKeyPair::from_der(pkcs1_or_pkcs8_der)
-            .map_err(|_| Error::malformed("RSA PKCS#1", "invalid RSA key"))?;
-        (pair, encode_rsa_pkcs8_v1(pkcs1_or_pkcs8_der))
-    };
-
+fn parse_rsa_pkcs1(pkcs1_der: &[u8]) -> Result<ParsedPrivateKey> {
+    let pair = RsaKeyPair::from_der(pkcs1_der)
+        .map_err(|_| Error::malformed("RSA private key", "invalid PKCS#1 DER key"))?;
     let comps = RsaPublicKeyComponents::<Vec<u8>>::from(pair.public());
-    let cose = ParsedCosePublicKey::Rs256 {
-        n: comps.n,
-        e: comps.e,
+    if comps.n.len() < 256 || comps.n[0] == 0 || comps.e.is_empty() || comps.e[0] == 0 {
+        return Err(Error::malformed(
+            "RSA private key",
+            "invalid RSA modulus or exponent",
+        ));
+    }
+    Ok(ParsedPrivateKey {
+        algorithm: PasskeyAlgorithm::Rs256,
+        pkcs8_der: encode_rsa_pkcs8_v1(pkcs1_der)?,
+        public_key_cose: ParsedCosePublicKey::Rs256 {
+            n: comps.n,
+            e: comps.e,
+        }
+        .to_cose_cbor(),
+    })
+}
+
+fn parse_rsa_pkcs8(info: &PrivateKeyInfoRef<'_>) -> Result<ParsedPrivateKey> {
+    if let Some(params) = info.algorithm.parameters
+        && !params.is_null()
+    {
+        return Err(Error::malformed(
+            "RSA PKCS#8",
+            "invalid algorithm parameters",
+        ));
+    }
+    if info.public_key.is_some() {
+        return Err(Error::malformed(
+            "RSA PKCS#8",
+            "unexpected outer public key in RSA PKCS#8",
+        ));
+    }
+    parse_rsa_pkcs1(info.private_key.as_bytes())
+}
+
+fn parse_ml_dsa_seed(seed_bytes: &[u8; 32], alg: PasskeyAlgorithm) -> Result<ParsedPrivateKey> {
+    let seed = MlDsaSeed::from(*seed_bytes);
+    match alg {
+        PasskeyAlgorithm::MlDsa44 => {
+            let sk = MlDsaSigningKey::<MlDsa44>::from_seed(&seed);
+            let pk = sk.verifying_key().encode().as_slice().to_vec();
+            let doc = sk
+                .to_pkcs8_der()
+                .map_err(|e| Error::malformed("ML-DSA-44 PKCS#8", e))?;
+            Ok(ParsedPrivateKey {
+                algorithm: alg,
+                pkcs8_der: Zeroizing::new(doc.as_bytes().to_vec()),
+                public_key_cose: ParsedCosePublicKey::MlDsa44 { pk }.to_cose_cbor(),
+            })
+        }
+        PasskeyAlgorithm::MlDsa65 => {
+            let sk = MlDsaSigningKey::<MlDsa65>::from_seed(&seed);
+            let pk = sk.verifying_key().encode().as_slice().to_vec();
+            let doc = sk
+                .to_pkcs8_der()
+                .map_err(|e| Error::malformed("ML-DSA-65 PKCS#8", e))?;
+            Ok(ParsedPrivateKey {
+                algorithm: alg,
+                pkcs8_der: Zeroizing::new(doc.as_bytes().to_vec()),
+                public_key_cose: ParsedCosePublicKey::MlDsa65 { pk }.to_cose_cbor(),
+            })
+        }
+        PasskeyAlgorithm::MlDsa87 => {
+            let sk = MlDsaSigningKey::<MlDsa87>::from_seed(&seed);
+            let pk = sk.verifying_key().encode().as_slice().to_vec();
+            let doc = sk
+                .to_pkcs8_der()
+                .map_err(|e| Error::malformed("ML-DSA-87 PKCS#8", e))?;
+            Ok(ParsedPrivateKey {
+                algorithm: alg,
+                pkcs8_der: Zeroizing::new(doc.as_bytes().to_vec()),
+                public_key_cose: ParsedCosePublicKey::MlDsa87 { pk }.to_cose_cbor(),
+            })
+        }
+        _ => unreachable!("only ML-DSA algorithms passed here"),
+    }
+}
+
+fn parse_ml_dsa_pkcs8<P>(
+    info: &PrivateKeyInfoRef<'_>,
+    pkcs8_der: &[u8],
+    alg: PasskeyAlgorithm,
+) -> Result<ParsedPrivateKey>
+where
+    P: MlDsaParams + ml_dsa::pkcs8::spki::AssociatedAlgorithmIdentifier<Params = AnyRef<'static>>,
+{
+    if info.algorithm.parameters.is_some() {
+        return Err(Error::malformed(
+            "ML-DSA PKCS#8",
+            "unexpected algorithm parameters",
+        ));
+    }
+    let sk = MlDsaSigningKey::<P>::from_pkcs8_der(pkcs8_der)
+        .map_err(|e| Error::malformed("ML-DSA PKCS#8", e))?;
+    let pk = sk.verifying_key().encode().as_slice().to_vec();
+    if let Some(outer_pk) = info.public_key
+        && outer_pk.as_bytes() != Some(pk.as_slice())
+    {
+        return Err(Error::malformed(
+            "ML-DSA PKCS#8",
+            "outer public key does not match private key",
+        ));
+    }
+    let doc = sk
+        .to_pkcs8_der()
+        .map_err(|e| Error::malformed("ML-DSA PKCS#8", e))?;
+    let cose = match alg {
+        PasskeyAlgorithm::MlDsa44 => ParsedCosePublicKey::MlDsa44 { pk },
+        PasskeyAlgorithm::MlDsa65 => ParsedCosePublicKey::MlDsa65 { pk },
+        PasskeyAlgorithm::MlDsa87 => ParsedCosePublicKey::MlDsa87 { pk },
+        _ => unreachable!("only ML-DSA algorithms passed here"),
     }
     .to_cose_cbor();
     Ok(ParsedPrivateKey {
-        algorithm: PasskeyAlgorithm::Rs256,
-        pkcs8_der: pkcs8,
+        algorithm: alg,
+        pkcs8_der: Zeroizing::new(doc.as_bytes().to_vec()),
         public_key_cose: cose,
     })
-}
-
-fn decode_pem_if_present(raw: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
-    let text = std::str::from_utf8(raw).ok()?.trim();
-    if !text.starts_with("-----BEGIN ") {
-        return None;
-    }
-    let body: Zeroizing<String> = Zeroizing::new(
-        text.lines()
-            .filter(|l| !l.starts_with("-----"))
-            .map(str::trim)
-            .collect(),
-    );
-    base64::engine::general_purpose::STANDARD
-        .decode(body.as_bytes())
-        .ok()
-        .map(Zeroizing::new)
 }
 
 fn parse_raw_32_private_key(
     expected_alg: Option<PasskeyAlgorithm>,
     key_bytes: &[u8],
 ) -> Result<ParsedPrivateKey> {
+    let mut raw = Zeroizing::new([0u8; 32]);
+    raw.copy_from_slice(key_bytes);
     match expected_alg {
-        Some(PasskeyAlgorithm::Es256) => {
-            let mut scalar = Zeroizing::new([0u8; 32]);
-            scalar.copy_from_slice(key_bytes);
-            let signing = P256SigningKey::from_bytes((&*scalar).into())
-                .map_err(|_| Error::malformed("P-256 raw key", "scalar out of range"))?;
-            let point = signing.verifying_key().to_sec1_point(false);
-            let sec1: [u8; 65] = point
-                .as_bytes()
-                .try_into()
-                .map_err(|_| Error::malformed("P-256", "unexpected SEC1 length"))?;
-            let x: [u8; 32] = sec1[1..33].try_into().expect("32 bytes");
-            let y: [u8; 32] = sec1[33..65].try_into().expect("32 bytes");
-            Ok(ParsedPrivateKey {
-                algorithm: PasskeyAlgorithm::Es256,
-                pkcs8_der: encode_p256_pkcs8_v1(&scalar, &sec1),
-                public_key_cose: ParsedCosePublicKey::Es256 { x, y }.to_cose_cbor(),
-            })
-        }
+        Some(PasskeyAlgorithm::Es256) => parsed_p256_from_scalar(&raw, None, None),
         Some(PasskeyAlgorithm::EdDsa) => {
-            let mut seed = Zeroizing::new([0u8; 32]);
-            seed.copy_from_slice(key_bytes);
-            let pair = Ed25519KeyPair::from_seed_unchecked(&*seed)
-                .map_err(|_| Error::malformed("Ed25519 seed", "invalid seed"))?;
+            let pair = Ed25519KeyPair::from_seed_unchecked(&*raw)
+                .map_err(|_| Error::malformed("Ed25519 private key", "invalid 32-byte seed"))?;
             let pub_bytes: [u8; 32] = pair
                 .public_key()
                 .as_ref()
                 .try_into()
                 .map_err(|_| Error::malformed("Ed25519", "unexpected public key length"))?;
+            let pkcs8_der = encode_ed25519_pkcs8_v2(&raw, &pub_bytes)?;
             Ok(ParsedPrivateKey {
                 algorithm: PasskeyAlgorithm::EdDsa,
-                pkcs8_der: encode_ed25519_pkcs8_v2(&seed, &pub_bytes),
+                pkcs8_der,
                 public_key_cose: ParsedCosePublicKey::EdDsa { x: pub_bytes }.to_cose_cbor(),
             })
         }
-        _ => Err(Error::malformed(
+        Some(
+            alg @ (PasskeyAlgorithm::MlDsa44
+            | PasskeyAlgorithm::MlDsa65
+            | PasskeyAlgorithm::MlDsa87),
+        ) => parse_ml_dsa_seed(&raw, alg),
+        Some(PasskeyAlgorithm::Rs256) | None => Err(Error::malformed(
             "passkey private key",
-            "32-byte raw key requires ES256 or EdDSA algorithm",
+            "32-byte raw key requires ES256, EdDSA, or ML-DSA algorithm",
         )),
     }
 }
 
-fn parse_p256_pkcs8_body(top: &mut DerReader<'_>) -> Result<ParsedPrivateKey> {
-    let ec_priv = top.read_tlv(0x04)?;
-    let mut outer_pub = None;
-    while !top.is_end() {
-        let (tag, content) = top.read_any_tlv()?;
-        if tag == 0x81 {
-            if content.first() != Some(&0x00) {
-                return Err(Error::malformed("PKCS#8", "invalid outer public key"));
-            }
-            outer_pub = Some(&content[1..]);
-        } else if tag == 0xa1 {
-            let bits = DerReader::new(content).read_tlv(0x03)?;
-            if bits.first() != Some(&0x00) {
-                return Err(Error::malformed("PKCS#8", "invalid outer public key"));
-            }
-            outer_pub = Some(&bits[1..]);
+fn parse_pkcs8_private_key(key_bytes: &[u8]) -> Result<ParsedPrivateKey> {
+    let info = PrivateKeyInfoRef::from_der(key_bytes)
+        .map_err(|e| Error::malformed("passkey PKCS#8", e))?;
+    match info.algorithm.oid {
+        OID_EC_PUBLIC_KEY => {
+            info.algorithm
+                .assert_parameters_oid(OID_PRIME256V1)
+                .map_err(|_| Error::malformed("PKCS#8 EC", "EC key is not P-256"))?;
+            let outer_pub = match info.public_key {
+                Some(ref bits) => Some(bits.as_bytes().ok_or_else(|| {
+                    Error::malformed("PKCS#8 EC", "non-byte-aligned outer public key")
+                })?),
+                None => None,
+            };
+            parse_p256_ec_private_key(info.private_key.as_bytes(), outer_pub)
         }
+        OID_ED25519 => parse_ed25519_pkcs8(&info, key_bytes),
+        OID_RSA_ENCRYPTION => parse_rsa_pkcs8(&info),
+        OID_ML_DSA_44 => parse_ml_dsa_pkcs8::<MlDsa44>(&info, key_bytes, PasskeyAlgorithm::MlDsa44),
+        OID_ML_DSA_65 => parse_ml_dsa_pkcs8::<MlDsa65>(&info, key_bytes, PasskeyAlgorithm::MlDsa65),
+        OID_ML_DSA_87 => parse_ml_dsa_pkcs8::<MlDsa87>(&info, key_bytes, PasskeyAlgorithm::MlDsa87),
+        _ => Err(Error::Protocol("unsupported PKCS#8 key algorithm".into())),
     }
-    parse_p256_ec_private_key(ec_priv, outer_pub)
+}
+
+fn check_expected_alg(
+    expected_alg: Option<PasskeyAlgorithm>,
+    parsed: ParsedPrivateKey,
+) -> Result<ParsedPrivateKey> {
+    if let Some(exp) = expected_alg
+        && parsed.algorithm != exp
+    {
+        return Err(Error::Protocol(format!(
+            "expected {} private key, got {}",
+            exp, parsed.algorithm
+        )));
+    }
+    Ok(parsed)
 }
 
 fn normalize_private_key(
     expected_alg: Option<PasskeyAlgorithm>,
     raw_bytes: &[u8],
 ) -> Result<ParsedPrivateKey> {
-    let decoded_pem = decode_pem_if_present(raw_bytes);
-    let key_bytes = decoded_pem.as_deref().map_or(raw_bytes, Vec::as_slice);
+    let pem_decoded = decode_pem_if_present(raw_bytes)?;
+    let (pem_label, key_bytes): (Option<&str>, &[u8]) = match pem_decoded.as_ref() {
+        Some((label, der)) => (Some(label.as_str()), der.as_slice()),
+        None => (None, raw_bytes),
+    };
+
+    if let Some(label) = pem_label {
+        let parsed = match label {
+            "PRIVATE KEY" => parse_pkcs8_private_key(key_bytes)?,
+            "EC PRIVATE KEY" => parse_p256_ec_private_key(key_bytes, None)?,
+            "RSA PRIVATE KEY" => parse_rsa_pkcs1(key_bytes)?,
+            _ => {
+                return Err(Error::malformed(
+                    "PEM private key",
+                    format!("unsupported PEM label {label:?}"),
+                ));
+            }
+        };
+        return check_expected_alg(expected_alg, parsed);
+    }
 
     if key_bytes.len() == 32 {
         return parse_raw_32_private_key(expected_alg, key_bytes);
     }
 
-    // Parse PKCS#8 PrivateKeyInfo / OneAsymmetricKey.
-    let mut top = DerReader::new(DerReader::new(key_bytes).read_tlv(0x30)?);
-    let version = top.read_tlv(0x02)?;
-    if version == [0] || version == [1] {
-        if top.peek_tag() == Some(0x30) {
-            let alg_seq_bytes = top.read_tlv(0x30)?;
-            let mut alg_r = DerReader::new(alg_seq_bytes);
-            let oid = alg_r.read_tlv(0x06)?;
-            let parsed = if oid == OID_EC_PUBLIC_KEY {
-                let curve_oid = alg_r.read_tlv(0x06)?;
-                if curve_oid != OID_PRIME256V1 || !alg_r.is_end() {
-                    return Err(Error::malformed(
-                        "PKCS#8 EC",
-                        "only NIST P-256 is supported",
-                    ));
-                }
-                parse_p256_pkcs8_body(&mut top)?
-            } else if oid == OID_ED25519 {
-                parse_ed25519_pkcs8(key_bytes)?
-            } else if oid == OID_RSA_ENCRYPTION {
-                parse_rsa_key(key_bytes, true)?
-            } else {
-                return Err(Error::Protocol("unsupported PKCS#8 key algorithm".into()));
-            };
-            if let Some(exp) = expected_alg
-                && parsed.algorithm != exp
-            {
-                return Err(Error::Protocol(format!(
-                    "expected {} private key, got {}",
-                    exp, parsed.algorithm
-                )));
-            }
-            return Ok(parsed);
-        } else if version == [1] && expected_alg == Some(PasskeyAlgorithm::Es256) {
-            // Bare SEC1 ECPrivateKey fallback.
-            return parse_p256_ec_private_key(key_bytes, None);
+    match parse_pkcs8_private_key(key_bytes) {
+        Ok(parsed) => check_expected_alg(expected_alg, parsed),
+        Err(_) if expected_alg == Some(PasskeyAlgorithm::Es256) => {
+            parse_p256_ec_private_key(key_bytes, None)
         }
-    }
-
-    if expected_alg == Some(PasskeyAlgorithm::Rs256) {
-        return parse_rsa_key(key_bytes, false);
-    }
-    Err(Error::malformed(
-        "passkey private key",
-        "unrecognized PKCS#8 DER key",
-    ))
-}
-
-fn generate_key_pair(algorithm: PasskeyAlgorithm) -> Result<ParsedPrivateKey> {
-    match algorithm {
-        PasskeyAlgorithm::Es256 => {
-            let signing = P256SigningKey::generate();
-            let scalar = Zeroizing::new(<[u8; 32]>::from(signing.to_bytes()));
-            let point = signing.verifying_key().to_sec1_point(false);
-            let sec1: [u8; 65] = point
-                .as_bytes()
-                .try_into()
-                .map_err(|_| Error::malformed("P-256", "unexpected SEC1 point length"))?;
-            let x: [u8; 32] = sec1[1..33].try_into().expect("32 bytes");
-            let y: [u8; 32] = sec1[33..65].try_into().expect("32 bytes");
-            Ok(ParsedPrivateKey {
-                algorithm: PasskeyAlgorithm::Es256,
-                pkcs8_der: encode_p256_pkcs8_v1(&scalar, &sec1),
-                public_key_cose: ParsedCosePublicKey::Es256 { x, y }.to_cose_cbor(),
-            })
-        }
-        PasskeyAlgorithm::EdDsa => {
-            let seed = Zeroizing::new(random::<32>());
-            let pair = Ed25519KeyPair::from_seed_unchecked(&*seed)
-                .map_err(|_| Error::Protocol("Ed25519 key generation failed".into()))?;
-            let pub_bytes: [u8; 32] = pair
-                .public_key()
-                .as_ref()
-                .try_into()
-                .map_err(|_| Error::Protocol("Ed25519 public key length mismatch".into()))?;
-            Ok(ParsedPrivateKey {
-                algorithm: PasskeyAlgorithm::EdDsa,
-                pkcs8_der: encode_ed25519_pkcs8_v2(&seed, &pub_bytes),
-                public_key_cose: ParsedCosePublicKey::EdDsa { x: pub_bytes }.to_cose_cbor(),
-            })
-        }
-        PasskeyAlgorithm::Rs256 => Err(Error::Protocol(
-            "RS256 key generation is not supported; use ES256 or EdDSA".into(),
-        )),
+        Err(_) if expected_alg == Some(PasskeyAlgorithm::Rs256) => parse_rsa_pkcs1(key_bytes),
+        Err(err) => Err(err),
     }
 }
 
-fn sign_with_credential(cred: &PasskeyCredential, signed_data: &[u8]) -> Result<Vec<u8>> {
-    let parsed = normalize_private_key(Some(cred.algorithm), cred.private_key.as_slice())?;
-    if parsed.public_key_cose != cred.public_key_cose.as_slice() {
-        return Err(Error::Protocol(
-            "credential public_key_cose does not match private_key".into(),
-        ));
-    }
-    match cred.algorithm {
+fn sign_with_parsed_key(
+    alg: PasskeyAlgorithm,
+    parsed: &ParsedPrivateKey,
+    signed_data: &[u8],
+) -> Result<Vec<u8>> {
+    match alg {
         PasskeyAlgorithm::Es256 => {
-            let mut top = DerReader::new(DerReader::new(&parsed.pkcs8_der).read_tlv(0x30)?);
-            let _ver = top.read_tlv(0x02)?;
-            let _alg = top.read_tlv(0x30)?;
-            let ec_priv = top.read_tlv(0x04)?;
-            let mut ec_seq = DerReader::new(DerReader::new(ec_priv).read_tlv(0x30)?);
-            let _ec_ver = ec_seq.read_tlv(0x02)?;
-            let scalar_raw = ec_seq.read_tlv(0x04)?;
-            let mut scalar = Zeroizing::new([0u8; 32]);
-            scalar[32 - scalar_raw.len()..].copy_from_slice(scalar_raw);
-            let signing = P256SigningKey::from_bytes((&*scalar).into())
-                .map_err(|_| Error::Protocol("invalid P-256 scalar".into()))?;
+            let secret = p256::SecretKey::from_pkcs8_der(&parsed.pkcs8_der)
+                .map_err(|_| Error::Protocol("invalid P-256 PKCS#8 key".into()))?;
+            let signing = P256SigningKey::from(secret);
             let sig: p256::ecdsa::Signature = signing.sign(signed_data);
             Ok(sig.to_der().as_bytes().to_vec())
         }
-        PasskeyAlgorithm::EdDsa => {
-            let pair = Ed25519KeyPair::from_pkcs8(&parsed.pkcs8_der)
-                .map_err(|_| Error::Protocol("invalid Ed25519 PKCS#8 key".into()))?;
-            Ok(pair.sign(signed_data).as_ref().to_vec())
+        PasskeyAlgorithm::EdDsa
+        | PasskeyAlgorithm::MlDsa44
+        | PasskeyAlgorithm::MlDsa65
+        | PasskeyAlgorithm::MlDsa87 => {
+            let mut secret = RustCryptoSecretKey::from_pkcs8(&parsed.pkcs8_der)
+                .map_err(|_| Error::Protocol("invalid PKCS#8 signing key".into()))?;
+            Ok(secret.sign(signed_data))
         }
         PasskeyAlgorithm::Rs256 => {
             let pair = RsaKeyPair::from_pkcs8(&parsed.pkcs8_der)
@@ -2030,7 +1974,222 @@ fn sign_with_credential(cred: &PasskeyCredential, signed_data: &[u8]) -> Result<
     }
 }
 
-// ── W3C WebAuthn Level 3 Sans-IO Create & Get ────────────────────────────────
+// ── passkey-authenticator Adapter & Sans-IO WebAuthn Create / Get ────────────
+
+fn wipe_ctap_passkey(pk: &mut CtapPasskey) {
+    for (_, val) in &mut pk.key.params {
+        if let CborValue::Bytes(bytes) = val {
+            bytes.zeroize();
+        }
+    }
+    pk.credential_id.zeroize();
+    pk.rp_id.zeroize();
+    if let Some(uh) = &mut pk.user_handle {
+        uh.zeroize();
+    }
+    if let Some(name) = &mut pk.username {
+        name.zeroize();
+    }
+    if let Some(display) = &mut pk.user_display_name {
+        display.zeroize();
+    }
+}
+
+struct DernUserValidation {
+    presence: bool,
+    verification: bool,
+}
+
+#[async_trait::async_trait]
+impl UserValidationMethod for DernUserValidation {
+    type PasskeyItem = CtapPasskey;
+
+    async fn check_user<'a>(
+        &self,
+        hint: UiHint<'a, Self::PasskeyItem>,
+        _presence: bool,
+        _verification: bool,
+    ) -> std::result::Result<UserCheck, Ctap2Error> {
+        match hint {
+            UiHint::InformExcludedCredentialFound(_) => Err(Ctap2Error::CredentialExcluded),
+            UiHint::InformNoCredentialsFound => Err(Ctap2Error::NoCredentials),
+            UiHint::RequestNewCredential(_, _) | UiHint::RequestExistingCredential(_) => {
+                Ok(UserCheck {
+                    presence: self.presence,
+                    verification: self.verification,
+                })
+            }
+        }
+    }
+
+    fn is_presence_enabled(&self) -> bool {
+        self.presence
+    }
+
+    fn is_verification_enabled(&self) -> Option<bool> {
+        Some(self.verification)
+    }
+}
+
+struct DernCredentialStore {
+    credentials: Vec<CtapPasskey>,
+    saved: Option<CtapPasskey>,
+    excluded_ids: Vec<Vec<u8>>,
+}
+
+impl DernCredentialStore {
+    fn new(credentials: Vec<CtapPasskey>, excluded_ids: Vec<Vec<u8>>) -> Self {
+        Self {
+            credentials,
+            saved: None,
+            excluded_ids,
+        }
+    }
+
+    fn take_saved(&mut self) -> Result<CtapPasskey> {
+        self.saved.take().ok_or_else(|| {
+            Error::Protocol("authenticator did not persist created credential".into())
+        })
+    }
+}
+
+impl Drop for DernCredentialStore {
+    fn drop(&mut self) {
+        for pk in &mut self.credentials {
+            wipe_ctap_passkey(pk);
+        }
+        if let Some(pk) = &mut self.saved {
+            wipe_ctap_passkey(pk);
+        }
+        for id in &mut self.excluded_ids {
+            id.zeroize();
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl CredentialStore for DernCredentialStore {
+    type PasskeyItem = CtapPasskey;
+
+    async fn find_credentials(
+        &self,
+        ids: Option<&[webauthn::PublicKeyCredentialDescriptor]>,
+        rp_id: &str,
+        _user_handle: Option<&[u8]>,
+    ) -> std::result::Result<Vec<Self::PasskeyItem>, StatusCode> {
+        let matched: Vec<CtapPasskey> = self
+            .credentials
+            .iter()
+            .filter(|pk| {
+                pk.rp_id.eq_ignore_ascii_case(rp_id)
+                    && match ids {
+                        Some(list) => list.iter().any(|d| {
+                            d.is_known() && d.id.as_slice() == pk.credential_id.as_slice()
+                        }),
+                        None => true,
+                    }
+            })
+            .cloned()
+            .collect();
+        if matched.is_empty() {
+            Err(Ctap2Error::NoCredentials.into())
+        } else {
+            Ok(matched)
+        }
+    }
+
+    async fn save_credential(
+        &mut self,
+        mut cred: CtapPasskey,
+        _user: make_credential::PublicKeyCredentialUserEntity,
+        _rp: make_credential::PublicKeyCredentialRpEntity,
+        _options: make_credential::Options,
+    ) -> std::result::Result<(), StatusCode> {
+        if self
+            .excluded_ids
+            .iter()
+            .any(|id| id.as_slice() == cred.credential_id.as_slice())
+        {
+            wipe_ctap_passkey(&mut cred);
+            return Err(Ctap2Error::CredentialExcluded.into());
+        }
+        if let Some(prev) = &mut self.saved {
+            wipe_ctap_passkey(prev);
+        }
+        self.saved = Some(cred);
+        Ok(())
+    }
+
+    async fn update_credential(
+        &mut self,
+        cred: &Self::PasskeyItem,
+    ) -> std::result::Result<(), StatusCode> {
+        if let Some(existing) = self
+            .credentials
+            .iter_mut()
+            .find(|pk| pk.credential_id.as_slice() == cred.credential_id.as_slice())
+        {
+            existing.counter = cred.counter;
+        }
+        Ok(())
+    }
+
+    async fn get_info(&self) -> StoreInfo {
+        StoreInfo {
+            discoverability: DiscoverabilitySupport::ForcedDiscoverable,
+        }
+    }
+}
+
+fn block_on_ready<F: Future>(fut: F) -> Result<F::Output> {
+    fut.now_or_never().ok_or_else(|| {
+        Error::Protocol("sans-IO passkey authenticator yielded pending future".into())
+    })
+}
+
+fn map_ctap_error(status: StatusCode) -> Error {
+    match status {
+        StatusCode::Known(Ctap2Error::CredentialExcluded) => {
+            Error::Protocol("matching credential already exists in excludeCredentials".into())
+        }
+        StatusCode::Known(Ctap2Error::UnsupportedAlgorithm) => Error::Protocol(
+            "pubKeyCredParams contains no supported passkey algorithm (ML-DSA-44/65/87, ES256, or EdDSA)"
+                .into(),
+        ),
+        StatusCode::Known(Ctap2Error::NoCredentials) => {
+            Error::NotFound("matching credential not found".into())
+        }
+        StatusCode::Known(Ctap2Error::OperationDenied) => {
+            Error::NotAuthorized("passkey operation denied by user validation".into())
+        }
+        other => Error::Protocol(format!("CTAP2 authenticator error: {other:?}")),
+    }
+}
+
+fn build_authenticator(
+    store: DernCredentialStore,
+    user_verified: bool,
+) -> Result<Authenticator<DernCredentialStore, DernUserValidation, RustCryptoBackend>> {
+    let mut auth = Authenticator::new(
+        Aaguid(DERN_AAGUID),
+        store,
+        DernUserValidation {
+            presence: true,
+            verification: user_verified,
+        },
+        RustCryptoBackend,
+    );
+    auth.set_make_credential_id_length(CredentialIdLength::from(32));
+    auth.set_algorithms(&[
+        iana::Algorithm::ML_DSA_44,
+        iana::Algorithm::ML_DSA_65,
+        iana::Algorithm::ML_DSA_87,
+        iana::Algorithm::ES256,
+        iana::Algorithm::EdDSA,
+    ])
+    .map_err(|e| map_ctap_error(e.into()))?;
+    Ok(auth)
+}
 
 #[derive(Clone, Copy)]
 enum BackupState {
@@ -2050,34 +2209,18 @@ impl BackupState {
         })
     }
 
-    const fn flag_bits(self) -> u8 {
-        match self {
-            Self::LocalOnly => 0,
-            Self::Eligible => FLAG_BE,
-            Self::BackedUp => FLAG_BE | FLAG_BS,
+    fn flags(self, user_verified: bool) -> Flags {
+        let mut flags = Flags::UP;
+        if user_verified {
+            flags |= Flags::UV;
         }
+        match self {
+            Self::LocalOnly => {}
+            Self::Eligible => flags |= Flags::BE,
+            Self::BackedUp => flags |= Flags::BE | Flags::BS,
+        }
+        flags
     }
-}
-
-fn build_auth_data_header(
-    rp_id: &str,
-    user_verified: bool,
-    backup: BackupState,
-    attested_credential_data: bool,
-    sign_count: u32,
-) -> Vec<u8> {
-    let mut flags = FLAG_UP | backup.flag_bits();
-    if user_verified {
-        flags |= FLAG_UV;
-    }
-    if attested_credential_data {
-        flags |= FLAG_AT;
-    }
-    let mut out = Vec::with_capacity(37);
-    out.extend_from_slice(&sha256(rp_id.as_bytes()));
-    out.push(flags);
-    out.extend_from_slice(&sign_count.to_be_bytes());
-    out
 }
 
 fn serialize_client_data_json(
@@ -2098,25 +2241,127 @@ fn serialize_client_data_json(
     serde_json::to_string(&data).map_err(|e| Error::malformed("clientDataJSON", e))
 }
 
-fn select_create_algorithm(params: &[i64]) -> Result<PasskeyAlgorithm> {
-    for &id in params {
-        if id == PasskeyAlgorithm::Es256.cose_id() {
-            return Ok(PasskeyAlgorithm::Es256);
-        }
-        if id == PasskeyAlgorithm::EdDsa.cose_id() {
-            return Ok(PasskeyAlgorithm::EdDsa);
-        }
+fn build_ctap_make_credential_request(
+    req: &PasskeyCreateRequest,
+    rp_id: &str,
+    client_data_hash: [u8; 32],
+) -> make_credential::Request {
+    let pub_key_cred_params = req
+        .pub_key_cred_params
+        .iter()
+        .filter_map(|&id| {
+            iana::Algorithm::from_i64(id)
+                .filter(|alg| PasskeyAlgorithm::from_iana(*alg).is_ok())
+                .map(webauthn::PublicKeyCredentialParameters::from)
+        })
+        .collect();
+
+    let exclude_list = (!req.exclude_credentials.is_empty()).then(|| {
+        req.exclude_credentials
+            .iter()
+            .map(|id| webauthn::PublicKeyCredentialDescriptor {
+                ty: webauthn::PublicKeyCredentialType::PublicKey,
+                id: id.as_slice().to_vec().into(),
+                transports: None,
+            })
+            .collect()
+    });
+
+    make_credential::Request {
+        client_data_hash: client_data_hash.to_vec().into(),
+        rp: make_credential::PublicKeyCredentialRpEntity {
+            id: rp_id.to_owned(),
+            name: normalize_opt(req.rp_name.as_deref()),
+        },
+        user: webauthn::PublicKeyCredentialUserEntity {
+            id: req.user_handle.as_slice().to_vec().into(),
+            display_name: normalize_opt(req.user_display_name.as_deref())
+                .unwrap_or_else(|| req.user_name.clone()),
+            name: req.user_name.clone(),
+        },
+        pub_key_cred_params,
+        exclude_list,
+        extensions: None,
+        options: make_credential::Options {
+            rk: true,
+            up: true,
+            uv: req.user_verified,
+        },
+        pin_auth: None,
+        pin_protocol: None,
     }
-    Err(Error::Protocol(
-        "pubKeyCredParams contains no supported passkey algorithm (ES256 or EdDSA)".into(),
-    ))
+}
+
+fn finish_created_credential(
+    req: &PasskeyCreateRequest,
+    rp_id: String,
+    now: u64,
+    client_data_json: String,
+    attachment: webauthn::AuthenticatorAttachment,
+    ctap_resp: &make_credential::Response,
+    created_ctap: &CtapPasskey,
+) -> Result<PasskeyCreateResponse> {
+    let secret_key = RustCryptoSecretKey::from_cose_key(&created_ctap.key)
+        .map_err(|_| Error::Protocol("failed to decode generated passkey".into()))?;
+    let pkcs8_der = Zeroizing::new(
+        secret_key
+            .to_pkcs8()
+            .map_err(|e| Error::Protocol(format!("failed to encode PKCS#8 key: {e}")))?,
+    );
+    let pub_cose = secret_key.public_key().to_cose_key();
+    let algorithm = match pub_cose.alg {
+        Some(coset::Algorithm::Assigned(alg)) => PasskeyAlgorithm::from_iana(alg)?,
+        _ => {
+            return Err(Error::Protocol(
+                "generated key missing COSE algorithm".into(),
+            ));
+        }
+    };
+    let public_key_cose = canonicalize_cose_key(pub_cose)?;
+    let cred_id = Bytes(created_ctap.credential_id.to_vec());
+    let credential = PasskeyCredential {
+        rp_id,
+        rp_name: normalize_opt(req.rp_name.as_deref()),
+        credential_id: cred_id.clone(),
+        user_handle: req.user_handle.clone(),
+        user_name: req.user_name.clone(),
+        user_display_name: normalize_opt(req.user_display_name.as_deref()),
+        algorithm,
+        private_key: Bytes(pkcs8_der.to_vec()),
+        public_key_cose: Bytes(public_key_cose.clone()),
+        sign_count: 0,
+        created_at: now,
+        updated_at: now,
+        backup_eligible: true,
+        backed_up: true,
+    };
+    let public_key_spki = credential.public_key_spki()?;
+    let authenticator_attachment = match attachment {
+        webauthn::AuthenticatorAttachment::Platform => "platform".to_owned(),
+        webauthn::AuthenticatorAttachment::CrossPlatform => "cross-platform".to_owned(),
+    };
+
+    Ok(PasskeyCreateResponse {
+        credential,
+        credential_id: cred_id,
+        attestation_object: Bytes(ctap_resp.as_webauthn_bytes().to_vec()),
+        authenticator_data: Bytes(ctap_resp.auth_data.to_vec()),
+        client_data_json,
+        public_key_cose: Bytes(public_key_cose),
+        public_key_spki,
+        algorithm: algorithm.cose_id(),
+        authenticator_attachment,
+        transports: vec!["internal".to_owned(), "hybrid".to_owned()],
+    })
 }
 
 /// Creates a new W3C `WebAuthn` Level 3 passkey credential and attestation response without IO.
 ///
 /// Enforces `validate_rp_and_origin`, checks `excludeCredentials` against
-/// `existing_credential_ids`, selects the first supported algorithm (`ES256` or `EdDSA`)
-/// from `pubKeyCredParams`, builds deterministic canonical CTAP2 CBOR `attestationObject`
+/// `existing_credential_ids`, prefers post-quantum `ML-DSA` (`-48`/`-49`/`-50`)
+/// whenever advertised in `pubKeyCredParams` (falling back to `ES256`/`EdDSA`),
+/// drives `passkey_authenticator::Authenticator::make_credential` to build
+/// deterministic canonical CTAP2 CBOR `attestationObject`
 /// (`fmt: "none"`, `BE=1, BS=1, UP=1, UV=req.user_verified, AT=1`, `signCount=0`),
 /// and returns `clientDataJSON` with `authenticatorAttachment = "platform"`.
 pub fn create_credential(req: &PasskeyCreateRequest, now: u64) -> Result<PasskeyCreateResponse> {
@@ -2130,91 +2375,124 @@ pub fn create_credential(req: &PasskeyCreateRequest, now: u64) -> Result<Passkey
     if req.user_name.trim().is_empty() {
         return Err(Error::malformed("userName", "must not be empty"));
     }
-    for existing in &req.existing_credential_ids {
-        if req
-            .exclude_credentials
-            .iter()
-            .any(|excl| excl.as_slice() == existing.as_slice())
-        {
-            return Err(Error::Protocol(
-                "matching credential already exists in excludeCredentials".into(),
-            ));
-        }
-    }
-    let algorithm = select_create_algorithm(&req.pub_key_cred_params)?;
+
     let client_data_json = serialize_client_data_json(
         "webauthn.create",
         req.challenge.as_slice(),
         &req.origin,
         req.cross_origin,
     )?;
+    let client_data_hash = sha256(client_data_json.as_bytes());
 
-    let cred_id = loop {
-        let candidate = random::<32>();
-        if !req
-            .exclude_credentials
-            .iter()
-            .any(|excl| excl.as_slice() == candidate.as_slice())
-        {
-            break Bytes(candidate.to_vec());
-        }
-    };
+    let stub_credentials: Vec<CtapPasskey> = req
+        .existing_credential_ids
+        .iter()
+        .map(|id| CtapPasskey {
+            key: CoseKey::default(),
+            rp_id: rp_id.clone(),
+            credential_id: id.as_slice().to_vec().into(),
+            user_handle: Some(req.user_handle.as_slice().to_vec().into()),
+            username: Some(req.user_name.clone()),
+            user_display_name: normalize_opt(req.user_display_name.as_deref()),
+            counter: None,
+            extensions: passkey_types::CredentialExtensions::default(),
+        })
+        .collect();
+    let excluded_ids: Vec<Vec<u8>> = req
+        .exclude_credentials
+        .iter()
+        .map(|b| b.as_slice().to_vec())
+        .collect();
 
-    let key = generate_key_pair(algorithm)?;
-    let mut auth_data =
-        build_auth_data_header(&rp_id, req.user_verified, BackupState::BackedUp, true, 0);
-    auth_data.extend_from_slice(&DERN_AAGUID);
-    let id_len = u16::try_from(cred_id.as_slice().len())
-        .map_err(|_| Error::malformed("credentialId", "length exceeds u16"))?;
-    auth_data.extend_from_slice(&id_len.to_be_bytes());
-    auth_data.extend_from_slice(cred_id.as_slice());
-    auth_data.extend_from_slice(&key.public_key_cose);
+    let store = DernCredentialStore::new(stub_credentials, excluded_ids);
+    let mut auth = build_authenticator(store, req.user_verified)?;
+    let ctap_req = build_ctap_make_credential_request(req, &rp_id, client_data_hash);
+    let ctap_resp = block_on_ready(auth.make_credential(ctap_req))?.map_err(map_ctap_error)?;
+    let attachment = auth.attachment_type();
+    let mut created_ctap = auth.store_mut().take_saved()?;
 
-    let attestation_object = encode_cbor(&CborValue::Map(vec![
-        (
-            CborValue::Text("fmt".into()),
-            CborValue::Text("none".into()),
-        ),
-        (
-            CborValue::Text("attStmt".into()),
-            CborValue::Map(Vec::new()),
-        ),
-        (
-            CborValue::Text("authData".into()),
-            CborValue::Bytes(auth_data.clone()),
-        ),
-    ]))?;
-
-    let credential = PasskeyCredential {
+    let result = finish_created_credential(
+        req,
         rp_id,
-        rp_name: normalize_opt(req.rp_name.as_deref()),
-        credential_id: cred_id.clone(),
-        user_handle: req.user_handle.clone(),
-        user_name: req.user_name.clone(),
-        user_display_name: normalize_opt(req.user_display_name.as_deref()),
-        algorithm,
-        private_key: Bytes(key.pkcs8_der.to_vec()),
-        public_key_cose: Bytes(key.public_key_cose.clone()),
-        sign_count: 0,
-        created_at: now,
-        updated_at: now,
-        backup_eligible: true,
-        backed_up: true,
-    };
-    let public_key_spki = credential.public_key_spki()?;
-
-    Ok(PasskeyCreateResponse {
-        credential,
-        credential_id: cred_id,
-        attestation_object: Bytes(attestation_object),
-        authenticator_data: Bytes(auth_data),
+        now,
         client_data_json,
-        public_key_cose: Bytes(key.public_key_cose),
-        public_key_spki,
-        algorithm: algorithm.cose_id(),
-        authenticator_attachment: "platform".to_owned(),
-        transports: vec!["internal".to_owned(), "hybrid".to_owned()],
-    })
+        attachment,
+        &ctap_resp,
+        &created_ctap,
+    );
+    wipe_ctap_passkey(&mut created_ctap);
+    result
+}
+
+fn sign_assertion_with_authenticator(
+    cred: &PasskeyCredential,
+    req: &PasskeyGetRequest,
+    rp_id: &str,
+    parsed: &ParsedPrivateKey,
+    client_data_hash: [u8; 32],
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let secret_key = RustCryptoSecretKey::from_pkcs8(&parsed.pkcs8_der)
+        .map_err(|_| Error::Protocol("invalid PKCS#8 signing key".into()))?;
+    let ctap_cred = CtapPasskey {
+        key: secret_key.to_cose_key(),
+        rp_id: rp_id.to_owned(),
+        credential_id: cred.credential_id.as_slice().to_vec().into(),
+        user_handle: (!cred.user_handle.as_slice().is_empty())
+            .then(|| cred.user_handle.as_slice().to_vec().into()),
+        username: Some(cred.user_name.clone()),
+        user_display_name: cred.user_display_name.clone(),
+        // Authenticator::get_assertion increments `Some(counter)` by 1.
+        counter: cred.sign_count.checked_sub(1),
+        extensions: passkey_types::CredentialExtensions::default(),
+    };
+    let store = DernCredentialStore::new(vec![ctap_cred], Vec::new());
+    let mut auth = build_authenticator(store, req.user_verified)?;
+    let allow_list = (!req.allow_credentials.is_empty()).then(|| {
+        req.allow_credentials
+            .iter()
+            .map(|id| webauthn::PublicKeyCredentialDescriptor {
+                ty: webauthn::PublicKeyCredentialType::PublicKey,
+                id: id.as_slice().to_vec().into(),
+                transports: None,
+            })
+            .collect()
+    });
+    let ctap_req = get_assertion::Request {
+        rp_id: rp_id.to_owned(),
+        client_data_hash: client_data_hash.to_vec().into(),
+        allow_list,
+        extensions: None,
+        options: get_assertion::Options {
+            up: true,
+            uv: req.user_verified,
+        },
+        pin_auth: None,
+        pin_protocol: None,
+    };
+    let resp = block_on_ready(auth.get_assertion(ctap_req))?.map_err(map_ctap_error)?;
+    Ok((resp.auth_data.to_vec(), resp.signature.to_vec()))
+}
+
+fn sign_assertion_direct(
+    cred: &PasskeyCredential,
+    req: &PasskeyGetRequest,
+    rp_id: &str,
+    backup: BackupState,
+    parsed: &ParsedPrivateKey,
+    client_data_hash: [u8; 32],
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let mut auth = AuthenticatorData::new(
+        rp_id,
+        (cred.sign_count != 0).then_some(cred.sign_count),
+        &RustCryptoBackend,
+    );
+    auth.flags = backup.flags(req.user_verified);
+    let auth_bytes = auth.to_vec();
+    let mut signed_data = Zeroizing::new(Vec::with_capacity(auth_bytes.len() + 32));
+    signed_data.extend_from_slice(&auth_bytes);
+    signed_data.extend_from_slice(&client_data_hash);
+    let sig = sign_with_parsed_key(cred.algorithm, parsed, &signed_data)?;
+    Ok((auth_bytes, sig))
 }
 
 /// Signs a W3C `WebAuthn` Level 3 assertion for `cred` against `req` without IO.
@@ -2222,7 +2500,8 @@ pub fn create_credential(req: &PasskeyCreateRequest, now: u64) -> Result<Passkey
 /// Validates `rp_id` and `origin`, verifies `cred.rp_id == req.rp_id`, honors
 /// `allowCredentials`, constructs `authenticatorData` (`UP=1`, `UV=req.user_verified`,
 /// `BE=cred.backup_eligible`, `BS=cred.backed_up`, `signCount`), and signs
-/// `authData || clientDataHash` using zeroized buffers.
+/// `authData || clientDataHash` via `passkey-authenticator` / `passkey-crypto`
+/// (or `ring` for imported `RS256` keys) using zeroized buffers.
 pub fn get_assertion(
     cred: &PasskeyCredential,
     req: &PasskeyGetRequest,
@@ -2260,14 +2539,20 @@ pub fn get_assertion(
     };
 
     let backup = BackupState::from_flags(cred.backup_eligible, cred.backed_up)?;
-    let auth_data =
-        build_auth_data_header(&rp_id, req.user_verified, backup, false, cred.sign_count);
+    let parsed = normalize_private_key(Some(cred.algorithm), cred.private_key.as_slice())?;
+    if parsed.public_key_cose != cred.public_key_cose.as_slice() {
+        return Err(Error::Protocol(
+            "credential public_key_cose does not match private_key".into(),
+        ));
+    }
 
-    let mut signed_data = Zeroizing::new(Vec::with_capacity(auth_data.len() + 32));
-    signed_data.extend_from_slice(&auth_data);
-    signed_data.extend_from_slice(&client_data_hash);
+    let (auth_data, signature) =
+        if cred.algorithm != PasskeyAlgorithm::Rs256 && cred.backup_eligible && cred.backed_up {
+            sign_assertion_with_authenticator(cred, req, &rp_id, &parsed, client_data_hash)?
+        } else {
+            sign_assertion_direct(cred, req, &rp_id, backup, &parsed, client_data_hash)?
+        };
 
-    let signature = sign_with_credential(cred, &signed_data)?;
     Ok(PasskeyAssertionResponse {
         credential_id: cred.credential_id.clone(),
         rp_id,
@@ -3412,19 +3697,292 @@ mod tests {
 
     #[test]
     fn canonical_cbor_rejects_malformed_and_non_canonical_inputs() {
-        // Empty, truncated, indefinite length, non-canonical integer, duplicate/unsorted map keys.
+        // Empty, truncated, trailing, indefinite length, non-canonical int/len, duplicate/unsorted map keys.
         assert!(decode_canonical_cbor(&[]).is_err());
+        assert!(decode_canonical_cbor(&[0x01, 0x02]).is_err()); // trailing bytes
         assert!(decode_canonical_cbor(&[0x5f, 0xff]).is_err()); // indefinite bytes
+        assert!(decode_canonical_cbor(&[0x9f, 0xff]).is_err()); // indefinite array
+        assert!(decode_canonical_cbor(&[0xbf, 0xff]).is_err()); // indefinite map
         assert!(decode_canonical_cbor(&[0x18, 0x17]).is_err()); // 23 in 2 bytes
+        assert!(decode_canonical_cbor(&[0x58, 0x01, 0xaa]).is_err()); // 1-byte bstr with long len
         assert!(decode_canonical_cbor(&[0x45, 0x01, 0x02]).is_err()); // truncated bytes
+        assert!(decode_canonical_cbor(&[0xf7]).is_err()); // undefined simple value
+        assert!(decode_canonical_cbor(&[0xf9, 0x3c, 0x00]).is_err()); // float
+        assert!(decode_canonical_cbor(&[0xc2, 0x41, 0x01]).is_err()); // tag
         // Map { 2: 1, 1: 1 } -> unsorted keys!
         assert!(decode_canonical_cbor(&[0xa2, 0x02, 0x01, 0x01, 0x01]).is_err());
         // Map { 1: 1, 1: 2 } -> duplicate keys!
         assert!(decode_canonical_cbor(&[0xa2, 0x01, 0x01, 0x01, 0x02]).is_err());
+        // Nesting beyond MAX_CBOR_DEPTH must reject.
+        let mut deep = vec![0x81u8; MAX_CBOR_DEPTH + 1];
+        deep.push(0x00);
+        assert!(decode_canonical_cbor(&deep).is_err());
         // Huge length prefix must reject cleanly without OOM.
         assert!(
             decode_canonical_cbor(&[0x5b, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]).is_err()
         );
+
+        // COSE_Key validation rejects trailing bytes, unsorted/duplicate keys, leaked private keys, wrong crv, kid.
+        let created = create_credential(&sample_create_req(vec![-8]), 1_700_000_000).unwrap();
+        let mut with_trailing = created.public_key_cose.as_slice().to_vec();
+        with_trailing.push(0x00);
+        assert!(parse_cose_public_key(&with_trailing).is_err());
+
+        // Valid Ed25519 COSE key with extra private param `D = -4` (`0x23`).
+        let mut raw_cose = decode_canonical_cbor(created.public_key_cose.as_slice())
+            .unwrap()
+            .into_map()
+            .unwrap();
+        let mut leaked_priv = raw_cose.clone();
+        leaked_priv.push((CborValue::from(-4), CborValue::Bytes(vec![0x11; 32])));
+        let mut leaked_bytes = Vec::new();
+        ciborium::ser::into_writer(&CborValue::Map(leaked_priv), &mut leaked_bytes).unwrap();
+        assert!(parse_cose_public_key(&leaked_bytes).is_err());
+
+        // Optional `kid` (`2`) must be rejected.
+        let mut with_kid = raw_cose.clone();
+        with_kid.insert(1, (CborValue::from(2), CborValue::Bytes(b"k".to_vec())));
+        let mut kid_bytes = Vec::new();
+        ciborium::ser::into_writer(&CborValue::Map(with_kid), &mut kid_bytes).unwrap();
+        assert!(parse_cose_public_key(&kid_bytes).is_err());
+
+        // Wrong curve (`P-256` curve `1` inside OKP EdDSA key).
+        if let Some((_, crv_val)) = raw_cose.iter_mut().find(|(k, _)| *k == CborValue::from(-1)) {
+            *crv_val = CborValue::from(1);
+        }
+        let mut bad_crv_bytes = Vec::new();
+        ciborium::ser::into_writer(&CborValue::Map(raw_cose), &mut bad_crv_bytes).unwrap();
+        assert!(parse_cose_public_key(&bad_crv_bytes).is_err());
+
+        // Duplicate keys in COSE_Key map (`{1: 1, 1: 1, 3: -8, -1: 6, -2: b'...32...'}`).
+        let dup_cose = CborValue::Map(vec![
+            (CborValue::from(1), CborValue::from(1)),
+            (CborValue::from(1), CborValue::from(1)),
+            (CborValue::from(3), CborValue::from(-8)),
+            (CborValue::from(-1), CborValue::from(6)),
+            (CborValue::from(-2), CborValue::Bytes(vec![0x01; 32])),
+        ]);
+        let mut dup_bytes = Vec::new();
+        ciborium::ser::into_writer(&dup_cose, &mut dup_bytes).unwrap();
+        assert!(parse_cose_public_key(&dup_bytes).is_err());
+    }
+
+    fn assert_ml_dsa_create_and_spki(
+        alg: PasskeyAlgorithm,
+        expected_oid: ObjectIdentifier,
+        expected_pk_len: usize,
+    ) -> PasskeyCreateResponse {
+        let mut req = sample_create_req(vec![alg.cose_id()]);
+        req.user_verified = true;
+        let created = create_credential(&req, 1_700_001_000).unwrap();
+        assert_eq!(created.credential.algorithm, alg);
+        assert_eq!(created.algorithm, alg.cose_id());
+        assert_eq!(created.authenticator_attachment, "platform");
+        assert_eq!(created.credential_id.as_slice().len(), 32);
+        assert_eq!(PasskeyAlgorithm::parse(alg.name()).unwrap(), alg);
+        assert_eq!(PasskeyAlgorithm::from_cose_id(alg.cose_id()).unwrap(), alg);
+
+        let att =
+            verify_attestation_object(created.attestation_object.as_slice(), "github.com").unwrap();
+        assert_eq!(att.fmt, "none");
+        assert_eq!(att.flags, 0x5d);
+        assert_eq!(att.credential_id, created.credential_id);
+        assert_eq!(att.public_key_cose, created.public_key_cose);
+        let cose = CoseKey::from_slice(created.public_key_cose.as_slice()).unwrap();
+        assert_eq!(cose.kty, coset::KeyType::Assigned(iana::KeyType::AKP));
+        let pk_bytes = find_cose_bytes(&cose, iana::AkpKeyParameter::Pub.to_i64()).unwrap();
+        assert_eq!(pk_bytes.len(), expected_pk_len);
+
+        let spki = SubjectPublicKeyInfoRef::from_der(created.public_key_spki.as_slice()).unwrap();
+        assert_eq!(spki.algorithm.oid, expected_oid);
+        assert!(spki.algorithm.parameters.is_none());
+        assert_eq!(spki.subject_public_key.as_bytes().unwrap(), pk_bytes);
+
+        let imported_inferred = PasskeyCredential::from_import(&PasskeyImport {
+            rp_id: "github.com".into(),
+            rp_name: Some("GitHub".into()),
+            credential_id: created.credential_id.clone(),
+            user_handle: created.credential.user_handle.clone(),
+            user_name: "alice".into(),
+            user_display_name: Some("Alice Example".into()),
+            algorithm: None,
+            private_key: created.credential.private_key.clone(),
+            sign_count: 0,
+            created_at: 1_700_001_000,
+            updated_at: 1_700_001_000,
+            backup_eligible: true,
+            backed_up: true,
+        })
+        .unwrap();
+        assert_eq!(imported_inferred, created.credential);
+        created
+    }
+
+    fn assert_ml_dsa_seed_and_assertions(alg: PasskeyAlgorithm, created: &PasskeyCreateResponse) {
+        let raw_cred = PasskeyCredential::from_import(&PasskeyImport {
+            rp_id: "example.com".into(),
+            rp_name: None,
+            credential_id: Bytes(vec![0x55; 32]),
+            user_handle: Bytes(vec![0x66; 16]),
+            user_name: "pqc-user".into(),
+            user_display_name: None,
+            algorithm: Some(alg),
+            private_key: Bytes(vec![0x37u8; 32]),
+            sign_count: 3,
+            created_at: 100,
+            updated_at: 200,
+            backup_eligible: false,
+            backed_up: false,
+        })
+        .unwrap();
+        assert_eq!(raw_cred.algorithm, alg);
+        assert_eq!(raw_cred.private_key.as_slice().len(), 54);
+
+        let local_hash = sha256(b"local-only-ml-dsa");
+        let mut local_get =
+            PasskeyGetRequest::new("example.com", "https://example.com", Bytes(Vec::new()));
+        local_get.client_data_hash = Some(local_hash);
+        local_get.user_verified = false;
+        let local_assertion = get_assertion(&raw_cred, &local_get).unwrap();
+        assert_eq!(local_assertion.authenticator_data.as_slice()[32], 0x01);
+        assert_eq!(
+            &local_assertion.authenticator_data.as_slice()[33..37],
+            &3u32.to_be_bytes()
+        );
+        verify_assertion(
+            raw_cred.public_key_cose.as_slice(),
+            "example.com",
+            local_assertion.authenticator_data.as_slice(),
+            &local_hash,
+            local_assertion.signature.as_slice(),
+        )
+        .unwrap();
+
+        let get_challenge = Bytes(b"pqc-webauthn-assertion-challenge".to_vec());
+        let mut get_req =
+            PasskeyGetRequest::new("github.com", "https://github.com", get_challenge.clone());
+        get_req.allow_credentials = vec![created.credential_id.clone()];
+        let assertion = get_assertion(&created.credential, &get_req).unwrap();
+        assert_eq!(assertion.authenticator_data.as_slice()[32], 0x1d);
+        verify_assertion_response(
+            created.public_key_cose.as_slice(),
+            "github.com",
+            "https://github.com",
+            get_challenge.as_slice(),
+            &assertion,
+        )
+        .unwrap();
+
+        let mut tampered = assertion;
+        tampered.signature.0[0] ^= 0xff;
+        assert!(
+            verify_assertion_response(
+                created.public_key_cose.as_slice(),
+                "github.com",
+                "https://github.com",
+                get_challenge.as_slice(),
+                &tampered,
+            )
+            .is_err()
+        );
+
+        let pt = created.credential.to_item_plaintext(None);
+        assert_eq!(
+            PasskeyCredential::from_item_plaintext(&pt).unwrap(),
+            created.credential
+        );
+        let cxf = export_cxf(std::slice::from_ref(&created.credential), 1_700_001_050).unwrap();
+        assert_eq!(import_cxf(&cxf).unwrap(), vec![created.credential.clone()]);
+    }
+
+    #[test]
+    fn create_assert_spki_pkcs8_and_cxf_round_trip_for_ml_dsa_variants() {
+        for (alg, expected_oid, expected_pk_len) in [
+            (PasskeyAlgorithm::MlDsa44, OID_ML_DSA_44, 1312usize),
+            (PasskeyAlgorithm::MlDsa65, OID_ML_DSA_65, 1952usize),
+            (PasskeyAlgorithm::MlDsa87, OID_ML_DSA_87, 2592usize),
+        ] {
+            let created = assert_ml_dsa_create_and_spki(alg, expected_oid, expected_pk_len);
+            assert_ml_dsa_seed_and_assertions(alg, &created);
+        }
+    }
+
+    #[test]
+    fn ml_dsa_is_preferred_when_rp_advertises_ml_dsa_with_classical_algs() {
+        for (params, expected) in [
+            (vec![-7, -48], PasskeyAlgorithm::MlDsa44),
+            (vec![-8, -7, -49], PasskeyAlgorithm::MlDsa65),
+            (vec![-257, -7, -8, -50], PasskeyAlgorithm::MlDsa87),
+            (vec![-49, -48], PasskeyAlgorithm::MlDsa65),
+            (vec![-999, -49, -7], PasskeyAlgorithm::MlDsa65),
+            (vec![-999, -7], PasskeyAlgorithm::Es256),
+            (vec![-7, -8], PasskeyAlgorithm::Es256),
+            (vec![-8, -7], PasskeyAlgorithm::EdDsa),
+        ] {
+            let created = create_credential(&sample_create_req(params), 1_700_000_000).unwrap();
+            assert_eq!(created.credential.algorithm, expected);
+            assert_eq!(created.algorithm, expected.cose_id());
+        }
+
+        // user_verified = false clears UV flag in attestation and assertion.
+        let mut req = sample_create_req(vec![-49]);
+        req.user_verified = false;
+        let created = create_credential(&req, 1_700_000_000).unwrap();
+        assert_eq!(created.authenticator_data.as_slice()[32], 0x59); // UP|BE|BS|AT (no UV)
+        let mut get_req =
+            PasskeyGetRequest::new("github.com", "https://github.com", Bytes(b"c".to_vec()));
+        get_req.user_verified = false;
+        let assertion = get_assertion(&created.credential, &get_req).unwrap();
+        assert_eq!(assertion.authenticator_data.as_slice()[32], 0x19); // UP|BE|BS (no UV)
+    }
+
+    #[test]
+    fn pem_and_pkcs8_v2_and_spki_validation() {
+        // PEM PRIVATE KEY round-trip for P-256 and ML-DSA-65.
+        for alg_id in [-7i64, -49i64] {
+            let created =
+                create_credential(&sample_create_req(vec![alg_id]), 1_700_000_000).unwrap();
+            let pem_str = der::pem::encode_string(
+                "PRIVATE KEY",
+                der::pem::LineEnding::LF,
+                created.credential.private_key.as_slice(),
+            )
+            .unwrap();
+            let imported = PasskeyCredential::from_import(&PasskeyImport {
+                rp_id: "github.com".into(),
+                rp_name: Some("GitHub".into()),
+                credential_id: created.credential_id.clone(),
+                user_handle: created.credential.user_handle.clone(),
+                user_name: "alice".into(),
+                user_display_name: Some("Alice Example".into()),
+                algorithm: None,
+                private_key: Bytes(pem_str.into_bytes()),
+                sign_count: 0,
+                created_at: 1_700_000_000,
+                updated_at: 1_700_000_000,
+                backup_eligible: true,
+                backed_up: true,
+            })
+            .unwrap();
+            assert_eq!(imported, created.credential);
+
+            // Corrupt PKCS#8 v2 outer public key must be rejected.
+            let mut info =
+                PrivateKeyInfoRef::from_der(created.credential.private_key.as_slice()).unwrap();
+            let mut fake_pub = vec![0xaa; 65];
+            fake_pub[0] = 0x04;
+            let fake_bits = BitStringRef::from_bytes(&fake_pub).unwrap();
+            info.public_key = Some(fake_bits);
+            let bad_v2 = info.to_der().unwrap();
+            assert!(normalize_private_key(Some(created.credential.algorithm), &bad_v2).is_err());
+        }
+
+        // Ed25519 PKCS#8 v2 mismatched outer public key must be rejected.
+        let ed = create_credential(&sample_create_req(vec![-8]), 1_700_000_000).unwrap();
+        let mut bad_ed = ed.credential.private_key.as_slice().to_vec();
+        let last = bad_ed.len() - 1;
+        bad_ed[last] ^= 0xff;
+        assert!(normalize_private_key(Some(PasskeyAlgorithm::EdDsa), &bad_ed).is_err());
     }
 
     #[test]
