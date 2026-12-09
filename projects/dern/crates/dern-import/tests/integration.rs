@@ -2890,12 +2890,12 @@ impl Twofish256Test {
 
     fn g_func(&self, word: u32) -> u32 {
         let mut result = 0u32;
-        for byte_idx in 0..4usize {
+        for (byte_idx, qord_row) in TF_QORD.iter().enumerate() {
             let raw = u8::try_from((word >> (8 * byte_idx)) & 0xFF).unwrap();
-            let mut g = tf_sbox(TF_QORD[byte_idx][0], raw);
-            for stage in 1..5usize {
+            let mut g = tf_sbox(qord_row[0], raw);
+            for (stage, &q_idx) in qord_row.iter().enumerate().skip(1) {
                 g ^= self.sbox_key[4 * (stage - 1) + byte_idx];
-                g = tf_sbox(TF_QORD[byte_idx][stage], g);
+                g = tf_sbox(q_idx, g);
             }
             result ^= tf_mds_col(g, byte_idx);
         }
