@@ -8,23 +8,26 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, ValueEnum};
 use dern_core::engine::Engine;
+use dern_core::export_auth::{ExportAuthorization, ExportFormat};
 use dern_core::ports::{Clock, Network, SpacePolicy, SystemClock, TrustStore};
 use dern_core::records::Argon2Params;
 use dern_core::vault::VaultRef;
 use dern_import::{
     ApplyOptions, BackupOptions, ConflictReason, DotEnvMode, DuplicatePolicy, ExistingItemSummary,
     ImportBatch, ImportLimits, ImportPreview, ImportSource, ImportedVault, KdbxCredentials,
-    PLAINTEXT_EXPORT_WARNING, ReauthConfirmation, apply_import, build_preview,
-    collect_engine_batch, export_backup, export_plaintext_csv, export_plaintext_json,
-    import_1password_csv, import_1pux_with_limits, import_apple_passwords_csv,
-    import_backup_with_limits, import_bitwarden_csv, import_bitwarden_json, import_browser_csv,
-    import_chrome_csv, import_cxf_batch, import_dotenv, import_edge_csv, import_firefox_csv,
-    import_json_secrets, import_kdbx_with_limits,
+    PLAINTEXT_EXPORT_WARNING, apply_import, build_preview, collect_engine_batch, export_backup,
+    export_plaintext_csv_authorized, export_plaintext_json_authorized, import_1password_csv,
+    import_1pux_with_limits, import_apple_passwords_csv, import_backup_with_limits,
+    import_bitwarden_csv, import_bitwarden_json, import_browser_csv, import_chrome_csv,
+    import_cxf_batch, import_dotenv, import_edge_csv, import_firefox_csv, import_json_secrets,
+    import_kdbx_with_limits,
 };
+use dern_store::sealed_scheme;
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::context::{
-    Ctx, confirm, print_json, resolve_vault, sanitize_terminal, write_private_atomic,
+    Ctx, confirm, is_passphrase_scheme, print_json, resolve_vault, sanitize_terminal,
+    write_private_atomic,
 };
 
 const MAX_IMPORT_READ_BYTES: usize = 64 * 1024 * 1024;
@@ -167,8 +170,8 @@ pub struct ExportArgs {
     /// Restrict export to a single vault name or reference.
     #[arg(long)]
     pub vault: Option<String>,
-    /// Explicitly acknowledge the plaintext risk for `plaintext-csv` / `plaintext-json`.
-    #[arg(long = "acknowledge-plaintext-risk")]
+    /// Explicitly acknowledge the risk of unencrypted export (`plaintext-csv`, `plaintext-json`, or `cxf`).
+    #[arg(long = "acknowledge-plaintext-risk", alias = "acknowledge-risk")]
     pub acknowledge_plaintext_risk: bool,
 }
 
@@ -586,9 +589,16 @@ pub async fn run_export(ctx: &Ctx, args: &ExportArgs) -> Result<i32> {
             }
         }
         ExportFormatArg::Cxf => {
-            #[allow(deprecated)]
-            // temporary until Wave 7C migrates CLI export to export_passkeys_cxf_authorized
-            let cxf = engine.export_passkeys_cxf(vref.as_ref()).await?;
+            let auth = authorize_sensitive_export(
+                ctx,
+                ExportFormat::FidoCxf,
+                args.acknowledge_plaintext_risk,
+                SystemClock.now(),
+            )
+            .await?;
+            let cxf = engine
+                .export_passkeys_cxf_authorized(vref.as_ref(), &auth)
+                .await?;
             write_private_atomic(&args.out_file, cxf.as_bytes())?;
             if ctx.is_json() {
                 print_json(&serde_json::json!({
@@ -604,42 +614,66 @@ pub async fn run_export(ctx: &Ctx, args: &ExportArgs) -> Result<i32> {
             }
         }
         ExportFormatArg::PlaintextCsv | ExportFormatArg::PlaintextJson => {
-            eprintln!("{PLAINTEXT_EXPORT_WARNING}");
-            let confirmation =
-                verify_plaintext_export_reauth(ctx, args.acknowledge_plaintext_risk, now)?;
-            let mut batch = collect_engine_batch_filtered(&engine, vref.as_ref()).await?;
-            let vault_count = batch.vaults.len();
-            let item_count = batch.total_items();
-            let exported = match args.format {
-                ExportFormatArg::PlaintextCsv => export_plaintext_csv(&batch, &confirmation)?,
-                ExportFormatArg::PlaintextJson => export_plaintext_json(&batch, &confirmation)?,
-                _ => unreachable!(),
-            };
-            batch.zeroize();
-            write_private_atomic(&args.out_file, exported.contents.as_bytes())?;
-            let fmt_name = match args.format {
-                ExportFormatArg::PlaintextCsv => "plaintext-csv",
-                ExportFormatArg::PlaintextJson => "plaintext-json",
-                _ => unreachable!(),
-            };
-            if ctx.is_json() {
-                print_json(&serde_json::json!({
-                    "format": fmt_name,
-                    "outFile": args.out_file.display().to_string(),
-                    "vaultCount": vault_count,
-                    "itemCount": item_count,
-                    "bytes": exported.contents.len(),
-                    "warning": exported.security_warning,
-                }))?;
-            } else {
-                println!(
-                    "Exported {item_count} item(s) across {vault_count} vault(s) ({fmt_name}) to {} (0600).",
-                    args.out_file.display()
-                );
-            }
+            export_plaintext_to_file(ctx, &engine, args, vref.as_ref()).await?;
         }
     }
     Ok(0)
+}
+
+async fn export_plaintext_to_file<N: Network, T: TrustStore, C: Clock>(
+    ctx: &Ctx,
+    engine: &Engine<N, T, C>,
+    args: &ExportArgs,
+    vref: Option<&VaultRef>,
+) -> Result<()> {
+    let export_fmt = match args.format {
+        ExportFormatArg::PlaintextCsv => ExportFormat::PlaintextCsv,
+        ExportFormatArg::PlaintextJson => ExportFormat::PlaintextJson,
+        _ => unreachable!(),
+    };
+    let auth = authorize_sensitive_export(
+        ctx,
+        export_fmt,
+        args.acknowledge_plaintext_risk,
+        SystemClock.now(),
+    )
+    .await?;
+    let mut batch = collect_engine_batch_filtered(engine, vref).await?;
+    let vault_count = batch.vaults.len();
+    let item_count = batch.total_items();
+    let verify_now = SystemClock.now();
+    let exported = match args.format {
+        ExportFormatArg::PlaintextCsv => {
+            export_plaintext_csv_authorized(&batch, &auth, verify_now)?
+        }
+        ExportFormatArg::PlaintextJson => {
+            export_plaintext_json_authorized(&batch, &auth, verify_now)?
+        }
+        _ => unreachable!(),
+    };
+    batch.zeroize();
+    write_private_atomic(&args.out_file, exported.contents.as_bytes())?;
+    let fmt_name = match args.format {
+        ExportFormatArg::PlaintextCsv => "plaintext-csv",
+        ExportFormatArg::PlaintextJson => "plaintext-json",
+        _ => unreachable!(),
+    };
+    if ctx.is_json() {
+        print_json(&serde_json::json!({
+            "format": fmt_name,
+            "outFile": args.out_file.display().to_string(),
+            "vaultCount": vault_count,
+            "itemCount": item_count,
+            "bytes": exported.contents.len(),
+            "warning": exported.security_warning,
+        }))?;
+    } else {
+        println!(
+            "Exported {item_count} item(s) across {vault_count} vault(s) ({fmt_name}) to {} (0600).",
+            args.out_file.display()
+        );
+    }
+    Ok(())
 }
 
 async fn collect_engine_batch_filtered<N: Network, T: TrustStore, C: Clock>(
@@ -656,48 +690,114 @@ async fn collect_engine_batch_filtered<N: Network, T: TrustStore, C: Clock>(
     Ok(batch)
 }
 
-/// Requires explicit plaintext risk acknowledgment and re-authenticates against
-/// the device's encrypted keyring before permitting plaintext export.
-pub fn verify_plaintext_export_reauth(
+/// Requires explicit risk acknowledgment (unless `acknowledge_risk` is `true`)
+/// and cryptographically verifies the local keyring passphrase or protector
+/// before issuing a format-scoped [`ExportAuthorization`].
+pub async fn authorize_sensitive_export(
     ctx: &Ctx,
-    acknowledge_flag: bool,
-    now_secs: u64,
-) -> Result<ReauthConfirmation> {
-    let acknowledged = if acknowledge_flag {
-        true
-    } else if std::io::stdin().is_terminal() {
-        confirm("Proceed with unencrypted plaintext export?")?
-    } else {
-        bail!(
-            "plaintext export refused in non-interactive mode without --acknowledge-plaintext-risk"
-        );
-    };
-    if !acknowledged {
-        bail!("plaintext export cancelled");
+    format: ExportFormat,
+    acknowledge_risk: bool,
+    now: u64,
+) -> Result<ExportAuthorization> {
+    let scheme = sealed_scheme(&ctx.keyring_path())?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "this device is not set up; run `dern init`, `dern recover` or `dern device join`"
+        )
+    })?;
+
+    if format.requires_reauth() {
+        match format {
+            ExportFormat::PlaintextCsv | ExportFormat::PlaintextJson => {
+                eprintln!("{PLAINTEXT_EXPORT_WARNING}");
+            }
+            ExportFormat::FidoCxf => {
+                eprintln!(
+                    "WARNING: FIDO CXF exports contain unencrypted passkey private keys. Store the output securely and delete it after migration."
+                );
+            }
+            ExportFormat::SshPrivateKey => {
+                eprintln!(
+                    "WARNING: SSH private key exports are unencrypted. Store the output securely and delete it after migration."
+                );
+            }
+            ExportFormat::EncryptedBackup => {}
+        }
+
+        let acknowledged = if acknowledge_risk {
+            true
+        } else if !ctx.is_test_mode() && std::io::stdin().is_terminal() {
+            let prompt = match format {
+                ExportFormat::FidoCxf => "Proceed with unencrypted FIDO CXF passkey export?",
+                ExportFormat::SshPrivateKey => "Proceed with unencrypted SSH private key export?",
+                _ => "Proceed with unencrypted plaintext export?",
+            };
+            confirm(prompt)?
+        } else {
+            let flag_hint = if format == ExportFormat::FidoCxf {
+                "--acknowledge-risk"
+            } else {
+                "--acknowledge-plaintext-risk"
+            };
+            bail!(
+                "sensitive export ({format}) refused in non-interactive mode without {flag_hint}"
+            );
+        };
+        if !acknowledged {
+            bail!("sensitive export cancelled");
+        }
     }
 
-    let passphrase = if std::env::var_os("DERN_PASSPHRASE").is_some()
-        || !std::io::stdin().is_terminal()
-    {
-        ctx.passphrase()?
-    } else {
-        let p = Zeroizing::new(
-            rpassword::prompt_password("Re-enter Dern passphrase to authorize plaintext export: ")
+    if is_passphrase_scheme(&scheme) {
+        let passphrase = if ctx.is_test_mode()
+            || std::env::var_os("DERN_PASSPHRASE").is_some()
+            || !std::io::stdin().is_terminal()
+        {
+            ctx.passphrase()?
+        } else {
+            let p = Zeroizing::new(
+                rpassword::prompt_password(
+                    "Re-enter Dern passphrase to authorize sensitive export: ",
+                )
                 .context("reading passphrase for re-authentication")?,
-        );
-        if p.is_empty() {
-            bail!("an empty passphrase is not allowed");
+            );
+            if p.is_empty() {
+                bail!("an empty passphrase is not allowed");
+            }
+            p
+        };
+
+        // Cryptographically verify the passphrase against the sealed keyring on disk.
+        let path = ctx.keyring_path();
+        let mut pass_owned = passphrase;
+        let join = tokio::task::spawn_blocking(move || -> Result<()> {
+            let protector = dern_store::PassphraseProtector::new(std::mem::take(&mut *pass_owned))?;
+            let ring = dern_store::Keyring::new(&path, protector);
+            let _contents = ring
+                .load()
+                .context("re-authentication failed: invalid Dern passphrase")?;
+            Ok(())
+        })
+        .await;
+        match join {
+            Ok(res) => res?,
+            Err(e) => return Err(anyhow::anyhow!("re-authentication task failed: {e}")),
         }
-        p
-    };
+    } else {
+        let sock = dern_agent::socket_path_for_home(ctx.home());
+        let mut client = dern_agent::AgentClient::connect(&sock)
+            .await
+            .with_context(|| {
+                format!(
+                    "re-authentication failed: keyring scheme {:?} requires a running dern-agent",
+                    sanitize_terminal(&scheme)
+                )
+            })?;
+        client.unlock_with_protector(None, None).await.context(
+            "re-authentication failed: OS/hardware keyring protector verification failed",
+        )?;
+    }
 
-    // Cryptographically verify the passphrase against the sealed keyring on disk.
-    let ring = ctx.keyring_with_passphrase(passphrase)?;
-    let _contents = ring
-        .load()
-        .context("re-authentication failed: invalid Dern passphrase")?;
-
-    Ok(ReauthConfirmation::confirm(true, true, now_secs)?)
+    Ok(ExportAuthorization::new(format, true, now, now)?)
 }
 
 fn preview_to_json(p: &ImportPreview) -> serde_json::Value {
@@ -830,6 +930,7 @@ mod tests {
 
     use dern_core::device::{DeviceEvent, DeviceState};
     use dern_core::engine::{Engine, PERSONAL_SKEY};
+    use dern_core::export_auth::ExportFormat;
     use dern_core::fsm::StateMachine as _;
     use dern_core::keys::{DeviceKeys, DeviceKind, LocalIdentity};
     use dern_core::nsid;
@@ -838,13 +939,14 @@ mod tests {
     use dern_core::vault::VaultRef;
     use dern_import::{
         ApplyOptions, BackupOptions, DuplicatePolicy, apply_import, build_preview,
-        collect_engine_batch, export_backup, export_plaintext_csv, import_backup,
+        collect_engine_batch, export_backup, export_plaintext_csv_authorized,
+        export_plaintext_json_authorized, import_backup,
     };
     use dern_store::{AccountProfile, Keyring, PassphraseProtector};
 
     use super::{
-        ConflictPolicyArg, ImportArgs, ImportFormatArg, collect_existing_summaries,
-        detect_import_format, parse_import_batch, verify_plaintext_export_reauth,
+        ConflictPolicyArg, ImportArgs, ImportFormatArg, authorize_sensitive_export,
+        collect_existing_summaries, detect_import_format, parse_import_batch,
     };
     use crate::context::Ctx;
 
@@ -971,8 +1073,16 @@ mod tests {
         assert_eq!(restored.total_items(), 1);
     }
 
-    #[test]
-    fn plaintext_export_requires_ack_and_valid_reauth() {
+    #[tokio::test]
+    async fn sensitive_exports_require_ack_keyring_reauth_and_format_scope() {
+        let missing_dir = tempfile::tempdir().unwrap();
+        let missing_ctx = Ctx::with_test_passphrase(missing_dir.path().to_path_buf(), "pw");
+        assert!(
+            authorize_sensitive_export(&missing_ctx, ExportFormat::PlaintextCsv, true, 100)
+                .await
+                .is_err()
+        );
+
         let dir = tempfile::tempdir().unwrap();
         let pass = "correct-reauth-pw";
         let ring = Keyring::new(
@@ -1009,9 +1119,38 @@ mod tests {
         let good_ctx = Ctx::with_test_passphrase(dir.path().to_path_buf(), pass);
         let bad_ctx = Ctx::with_test_passphrase(dir.path().to_path_buf(), "wrong-pw");
 
-        assert!(verify_plaintext_export_reauth(&good_ctx, false, 100).is_err());
-        assert!(verify_plaintext_export_reauth(&bad_ctx, true, 100).is_err());
-        let conf = verify_plaintext_export_reauth(&good_ctx, true, 100).unwrap();
+        assert!(
+            authorize_sensitive_export(&good_ctx, ExportFormat::PlaintextCsv, false, 100)
+                .await
+                .is_err()
+        );
+        assert!(
+            authorize_sensitive_export(&good_ctx, ExportFormat::FidoCxf, false, 100)
+                .await
+                .is_err()
+        );
+        assert!(
+            authorize_sensitive_export(&bad_ctx, ExportFormat::PlaintextCsv, true, 100)
+                .await
+                .is_err()
+        );
+        assert!(
+            authorize_sensitive_export(&bad_ctx, ExportFormat::FidoCxf, true, 100)
+                .await
+                .is_err()
+        );
+
+        let csv_auth = authorize_sensitive_export(&good_ctx, ExportFormat::PlaintextCsv, true, 100)
+            .await
+            .unwrap();
+        let json_auth =
+            authorize_sensitive_export(&good_ctx, ExportFormat::PlaintextJson, true, 100)
+                .await
+                .unwrap();
+        let cxf_auth = authorize_sensitive_export(&good_ctx, ExportFormat::FidoCxf, true, 100)
+            .await
+            .unwrap();
+
         let batch = parse_import_batch(
             &ImportArgs {
                 file: PathBuf::from(".env"),
@@ -1030,8 +1169,13 @@ mod tests {
             None,
         )
         .unwrap();
-        let exp = export_plaintext_csv(&batch, &conf).unwrap();
-        assert!(exp.security_warning.contains("WARNING"));
-        assert!(exp.contents.contains("API_KEY") || exp.contents.contains("app"));
+        let exp_csv = export_plaintext_csv_authorized(&batch, &csv_auth, 100).unwrap();
+        assert!(exp_csv.security_warning.contains("WARNING"));
+        assert!(exp_csv.contents.contains("API_KEY") || exp_csv.contents.contains("app"));
+        assert!(export_plaintext_json_authorized(&batch, &json_auth, 100).is_ok());
+
+        // Cross-format misuse is refused cleanly.
+        assert!(export_plaintext_csv_authorized(&batch, &cxf_auth, 100).is_err());
+        assert!(export_plaintext_json_authorized(&batch, &csv_auth, 100).is_err());
     }
 }

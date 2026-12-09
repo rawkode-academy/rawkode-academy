@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
-use dern_agent::compute_totp_now;
 use dern_core::blob::MAX_BLOB_PLAINTEXT_BYTES;
 use dern_core::crypto::random;
 use dern_core::encoding::hex;
@@ -22,6 +21,7 @@ use dern_core::item::{
 };
 use dern_core::membership::Role;
 use dern_core::ports::{Clock, GeneratorHistoryEntry, Network, SystemClock, TrustStore};
+use dern_core::totp::{totp_at, validate_totp_secret};
 use dern_core::vault::VaultRef;
 use dern_core::view::VaultView;
 use dern_store::sealed_scheme;
@@ -51,9 +51,27 @@ pub enum GenerateKindArg {
     /// Random API token (`hex`, `base64url`, or `uuidv4`).
     #[value(name = "token", alias = "api-token")]
     Token,
-    /// Unencrypted `Ed25519` `OpenSSH` keypair (`privateKey` + `publicKey`).
+    /// Unencrypted `OpenSSH` keypair (`privateKey` + `publicKey`; generates
+    /// `ssh-ed25519` — `dern ssh-agent` supports `ssh-mldsa44-ed25519` and
+    /// `ssh-ed25519`, while `ssh-rsa` is deferred under Dern's `no-rsa` policy).
     #[value(name = "ssh", alias = "ssh-key")]
     Ssh,
+}
+
+/// SSH key algorithm selector for `dern item generate --kind ssh`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum SshAlgorithmArg {
+    /// Post-quantum hybrid `ssh-mldsa44-ed25519` (supported for signing/agent
+    /// loading in `dern ssh-agent`; store existing keys with `dern item set -t '#SshKey'`).
+    #[value(name = "ssh-mldsa44-ed25519", alias = "mldsa44-ed25519", alias = "pqc")]
+    Mldsa44Ed25519,
+    /// `OpenSSH` `Ed25519` keypair (`ssh-ed25519`, default).
+    #[default]
+    #[value(name = "ssh-ed25519", alias = "ed25519")]
+    Ed25519,
+    /// Legacy RSA (`ssh-rsa`) — explicitly deferred under Dern's `no-rsa` policy.
+    #[value(name = "ssh-rsa", alias = "rsa")]
+    Rsa,
 }
 
 /// Word casing strategy for `dern item generate passphrase`.
@@ -169,9 +187,13 @@ pub struct GenerateArgs {
     #[arg(long)]
     pub prefix: Option<String>,
 
-    /// Optional single-line comment for generated SSH Ed25519 keys.
+    /// Optional single-line comment for generated SSH keys (`ssh-ed25519`).
     #[arg(long, default_value = "")]
     pub comment: String,
+    /// SSH algorithm (`ssh-ed25519` default; `ssh-mldsa44-ed25519` is supported in
+    /// `dern ssh-agent`, and `ssh-rsa` is deferred under Dern's `no-rsa` policy).
+    #[arg(long = "ssh-algorithm", alias = "algorithm", value_enum)]
+    pub ssh_algorithm: Option<SshAlgorithmArg>,
 
     /// Save the generated secret directly into a vault item with this name.
     #[arg(long)]
@@ -312,7 +334,7 @@ pub enum ItemCommand {
         #[arg(long, short = 'w')]
         watch: bool,
     },
-    /// Generate cryptographically random passwords, passphrases, PINs, tokens, or Ed25519 SSH keys.
+    /// Generate cryptographically random passwords, passphrases, PINs, tokens, or `OpenSSH` keys (`ssh-ed25519`).
     Generate(GenerateArgs),
     /// List items in a vault.
     List {
@@ -730,11 +752,12 @@ pub async fn run(ctx: &Ctx, cmd: ItemCommand) -> Result<i32> {
                     Err(ref e) if matches!(e.code(), dern_agent::AgentErrorCode::NotFound)
                 )
             {
-                let parsed_fields = parse_fields(&fields)?;
+                let mut parsed_fields = parse_fields(&fields)?;
                 for f in &mut fields {
                     f.zeroize();
                 }
                 let _ = ItemType::parse(&kind)?;
+                validate_item_totp_fields(&mut parsed_fields, &mut [])?;
                 let payload = dern_agent::PutItemPayload {
                     name: name.clone(),
                     kind: kind.clone(),
@@ -1271,6 +1294,25 @@ async fn blob_download(
     Ok(())
 }
 
+fn validate_item_totp_fields(
+    fields: &mut BTreeMap<String, String>,
+    sections: &mut [CustomSection],
+) -> Result<()> {
+    if let Some(raw) = fields.get_mut("totp")
+        && !raw.trim().is_empty()
+    {
+        *raw = validate_totp_secret(raw)?;
+    }
+    for sec in sections {
+        for cf in &mut sec.fields {
+            if cf.kind == CustomFieldKind::Totp && !cf.value.trim().is_empty() {
+                cf.value = validate_totp_secret(&cf.value)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn set_item(
     engine: &crate::context::DernEngine,
     vault: &str,
@@ -1281,10 +1323,11 @@ async fn set_item(
     json: bool,
 ) -> Result<()> {
     let vault = resolve_vault(engine, vault).await?;
-    let parsed_fields = parse_fields(&fields)?;
+    let mut parsed_fields = parse_fields(&fields)?;
     for f in &mut fields {
         f.zeroize();
     }
+    validate_item_totp_fields(&mut parsed_fields, &mut [])?;
     let input = ItemInput {
         name: name.to_owned(),
         kind: ItemType::parse(kind)?,
@@ -1750,8 +1793,10 @@ async fn run_totp(
         (effective_vault, effective_name, sec)
     };
 
+    let totp_secret = Zeroizing::new(validate_totp_secret(&totp_secret)?);
+
     if !watch {
-        let res = compute_totp_now(&totp_secret, SystemClock.now())?;
+        let res = totp_at(&totp_secret, SystemClock.now())?;
         if ctx.is_json() {
             print_json(&serde_json::json!({
                 "vault": vault_ref,
@@ -1769,7 +1814,7 @@ async fn run_totp(
     let mut last_bucket = u64::MAX;
     loop {
         let now = SystemClock.now();
-        let res = compute_totp_now(&totp_secret, now)?;
+        let res = totp_at(&totp_secret, now)?;
         let bucket = now / res.period.max(1);
         if bucket != last_bucket {
             last_bucket = bucket;
@@ -1808,6 +1853,9 @@ fn build_generator_request(args: &GenerateArgs) -> Result<(GenerateKindArg, Gene
         (Some(k), _) | (_, Some(k)) => k,
         (None, None) => GenerateKindArg::Password,
     };
+    if kind != GenerateKindArg::Ssh && args.ssh_algorithm.is_some() {
+        bail!("`--ssh-algorithm` is only valid with `--kind ssh`");
+    }
     let req = match kind {
         GenerateKindArg::Password => GeneratorRequest::Password(PasswordOptions {
             length: args.length.unwrap_or(20),
@@ -1834,9 +1882,21 @@ fn build_generator_request(args: &GenerateArgs) -> Result<(GenerateKindArg, Gene
             byte_len: args.byte_len,
             prefix: args.prefix.clone(),
         }),
-        GenerateKindArg::Ssh => GeneratorRequest::SshKey(SshKeyOptions {
-            comment: args.comment.clone(),
-        }),
+        GenerateKindArg::Ssh => match args.ssh_algorithm.unwrap_or_default() {
+            SshAlgorithmArg::Ed25519 => GeneratorRequest::SshKey(SshKeyOptions {
+                comment: args.comment.clone(),
+            }),
+            SshAlgorithmArg::Rsa => {
+                bail!(
+                    "RSA SSH keys are deferred under Dern's no-rsa policy; use ssh-mldsa44-ed25519 or ssh-ed25519"
+                );
+            }
+            SshAlgorithmArg::Mldsa44Ed25519 => {
+                bail!(
+                    "post-quantum `ssh-mldsa44-ed25519` generation is not yet available in `dern item generate`; generate `ssh-ed25519` or store an existing `ssh-mldsa44-ed25519` key with `dern item set ... -t '#SshKey'` for `dern ssh-agent`"
+                );
+            }
+        },
     };
     Ok((kind, req))
 }
@@ -2516,6 +2576,8 @@ async fn run_edit(ctx: &Ctx, args: EditArgs) -> Result<i32> {
         }
     }
 
+    validate_item_totp_fields(&mut updated_pt.fields, &mut updated_pt.sections)?;
+
     let renamed = updated_pt.name != original_name;
     if renamed {
         let view = engine.open_vault(&target_vault).await?;
@@ -2881,7 +2943,8 @@ mod tests {
             .unwrap();
         let got = engine.get_item(&personal, "TotpApp").await.unwrap();
         let secret = extract_item_totp_secret(&got.plaintext, None, None).unwrap();
-        let code = dern_agent::compute_totp_now(&secret, 1_700_000_000).unwrap();
+        let validated = dern_core::totp::validate_totp_secret(&secret).unwrap();
+        let code = dern_core::totp::totp_at(&validated, 1_700_000_000).unwrap();
         assert_eq!(code.code.len(), 6);
         assert!(code.remaining > 0 && code.remaining <= 30);
 
@@ -2912,6 +2975,7 @@ mod tests {
                 byte_len: 32,
                 prefix: Some("dern_".into()),
                 comment: "alice@cli".into(),
+                ssh_algorithm: None,
                 save: None,
                 vault: "Personal".into(),
                 item_type: None,
@@ -2964,6 +3028,7 @@ mod tests {
                 None
             },
             comment: String::new(),
+            ssh_algorithm: None,
             save: None,
             vault: "Personal".into(),
             item_type: None,
@@ -3069,5 +3134,62 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    #[test]
+    fn ssh_generator_handles_ed25519_and_surfaces_explicit_rsa_deferral() {
+        let mut args = test_generate_args(Some(GenerateKindArg::Ssh), false, false, false);
+        args.comment = "alice@dern".into();
+        args.ssh_algorithm = Some(super::SshAlgorithmArg::Ed25519);
+        let (_, req) = build_generator_request(&args).unwrap();
+        let generated = dern_core::generate::generate(&req).unwrap();
+        assert!(
+            generated
+                .public_value
+                .as_deref()
+                .is_some_and(|p| p.starts_with("ssh-ed25519 "))
+        );
+
+        args.ssh_algorithm = Some(super::SshAlgorithmArg::Rsa);
+        let rsa_err = build_generator_request(&args).unwrap_err().to_string();
+        assert!(rsa_err.contains("no-rsa"));
+        assert!(rsa_err.contains("ssh-mldsa44-ed25519"));
+        assert!(rsa_err.contains("ssh-ed25519"));
+
+        args.ssh_algorithm = Some(super::SshAlgorithmArg::Mldsa44Ed25519);
+        let pqc_err = build_generator_request(&args).unwrap_err().to_string();
+        assert!(pqc_err.contains("ssh-mldsa44-ed25519"));
+
+        let mut non_ssh = test_generate_args(Some(GenerateKindArg::Password), false, false, false);
+        non_ssh.ssh_algorithm = Some(super::SshAlgorithmArg::Ed25519);
+        assert!(build_generator_request(&non_ssh).is_err());
+    }
+
+    #[test]
+    fn validate_item_totp_fields_normalizes_valid_and_rejects_invalid() {
+        let mut fields = BTreeMap::from([("totp".into(), "  jbsw-y3dp ehpk 3pxp  ".into())]);
+        let mut sections = vec![CustomSection {
+            title: "Backup".into(),
+            fields: vec![CustomField {
+                label: "OTP".into(),
+                value: "otpauth://totp/Acme:alice?secret=JBSWY3DPEHPK3PXP".into(),
+                kind: CustomFieldKind::Totp,
+            }],
+        }];
+        super::validate_item_totp_fields(&mut fields, &mut sections).unwrap();
+        assert_eq!(fields["totp"], "jbsw-y3dp ehpk 3pxp");
+
+        let mut bad_fields = BTreeMap::from([("totp".into(), "not-base32!".into())]);
+        assert!(super::validate_item_totp_fields(&mut bad_fields, &mut []).is_err());
+
+        let mut bad_sections = vec![CustomSection {
+            title: "Backup".into(),
+            fields: vec![CustomField {
+                label: "OTP".into(),
+                value: "otpauth://hotp/Acme:alice?secret=JBSWY3DPEHPK3PXP".into(),
+                kind: CustomFieldKind::Totp,
+            }],
+        }];
+        assert!(super::validate_item_totp_fields(&mut BTreeMap::new(), &mut bad_sections).is_err());
     }
 }

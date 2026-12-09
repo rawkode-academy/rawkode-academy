@@ -7,9 +7,11 @@ use anyhow::{Context as _, Result, bail};
 use clap::Subcommand;
 use dern_core::encoding::{b64, unb64};
 use dern_core::engine::PasskeyEntry;
-use dern_core::ports::{Clock, Network, TrustStore};
+use dern_core::export_auth::{ExportAuthorization, ExportFormat};
+use dern_core::ports::{Clock, Network, SystemClock, TrustStore};
 use zeroize::Zeroizing;
 
+use crate::commands::migrate::authorize_sensitive_export;
 use crate::context::{
     Ctx, print_json, resolve_vault, sanitize_terminal, sanitize_terminal_keep_newlines,
     write_private_new,
@@ -57,6 +59,9 @@ pub enum PasskeyCommand {
         /// Restrict export to one vault name or reference.
         #[arg(long)]
         vault: Option<String>,
+        /// Explicitly acknowledge the security risk of exporting unencrypted passkey private keys.
+        #[arg(long = "acknowledge-risk", alias = "acknowledge-plaintext-risk")]
+        acknowledge_risk: bool,
     },
     /// Import passkeys from a FIDO Alliance CXF JSON file (or `-` for stdin).
     ImportCxf {
@@ -70,7 +75,23 @@ pub enum PasskeyCommand {
 /// Runs `dern passkey ...`.
 pub async fn run(ctx: &Ctx, cmd: PasskeyCommand) -> Result<i32> {
     let (engine, _) = ctx.engine().await?;
-    run_with_engine(&engine, cmd, ctx.is_json()).await
+    let export_auth = if let PasskeyCommand::ExportCxf {
+        acknowledge_risk, ..
+    } = &cmd
+    {
+        Some(
+            authorize_sensitive_export(
+                ctx,
+                ExportFormat::FidoCxf,
+                *acknowledge_risk,
+                SystemClock.now(),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    run_with_engine(&engine, cmd, ctx.is_json(), export_auth.as_ref()).await
 }
 
 #[allow(clippy::too_many_lines)] // flat subcommand dispatcher across passkey commands
@@ -78,6 +99,7 @@ async fn run_with_engine<N: Network, T: TrustStore, C: Clock>(
     engine: &dern_core::engine::Engine<N, T, C>,
     cmd: PasskeyCommand,
     json: bool,
+    export_auth: Option<&ExportAuthorization>,
 ) -> Result<i32> {
     match cmd {
         PasskeyCommand::List { vault, rp_id } => {
@@ -194,14 +216,16 @@ async fn run_with_engine<N: Network, T: TrustStore, C: Clock>(
             println!("Deleted passkey from {}.", sanitize_terminal(&name));
             Ok(0)
         }
-        PasskeyCommand::ExportCxf { out, vault } => {
+        PasskeyCommand::ExportCxf { out, vault, .. } => {
+            let auth =
+                export_auth.context("missing export authorization for FIDO CXF passkey export")?;
             let vref = match vault.as_deref() {
                 Some(v) => Some(resolve_vault(engine, v).await?),
                 None => None,
             };
-            #[allow(deprecated)]
-            // temporary until Wave 7C migrates CLI export to export_passkeys_cxf_authorized
-            let cxf = engine.export_passkeys_cxf(vref.as_ref()).await?;
+            let cxf = engine
+                .export_passkeys_cxf_authorized(vref.as_ref(), auth)
+                .await?;
             if let Some(path) = out {
                 write_private_new(&path, cxf.as_bytes())
                     .with_context(|| format!("writing CXF export to {}", path.display()))?;
@@ -301,8 +325,8 @@ mod tests {
     use dern_core::item::ItemType;
     use dern_core::nsid;
     use dern_core::passkey::PasskeyCreateRequest;
-    use dern_core::ports::SystemClock;
     use dern_core::ports::memory::{MemoryNetwork, MemoryTrust};
+    use dern_core::ports::{Clock as _, SystemClock};
     use dern_core::vault::VaultRef;
 
     use super::{
@@ -372,6 +396,7 @@ mod tests {
                     rp_id: Some("github.com".into()),
                 },
                 false,
+                None,
             )
             .await
             .unwrap(),
@@ -385,6 +410,7 @@ mod tests {
                     rp_id: None,
                 },
                 true,
+                None,
             )
             .await
             .unwrap(),
@@ -399,6 +425,7 @@ mod tests {
                     credential_id: None,
                 },
                 false,
+                None,
             )
             .await
             .unwrap(),
@@ -417,6 +444,53 @@ mod tests {
         assert_eq!(got.credential.rp_id, "github.com");
 
         let dir = tempfile::tempdir().unwrap();
+        let pass = "passkey-cxf-reauth-pw";
+        let ring = dern_store::Keyring::new(
+            dir.path().join("keyring.json"),
+            dern_store::PassphraseProtector::new(pass.to_owned()).unwrap(),
+        );
+        ring.save(&dern_store::KeyringContents::fresh()).unwrap();
+        let good_ctx = crate::context::Ctx::with_test_passphrase(dir.path().to_path_buf(), pass);
+        let bad_ctx =
+            crate::context::Ctx::with_test_passphrase(dir.path().to_path_buf(), "wrong-pw");
+        let now = SystemClock.now();
+        assert!(
+            super::authorize_sensitive_export(&good_ctx, super::ExportFormat::FidoCxf, false, now)
+                .await
+                .is_err()
+        );
+        assert!(
+            super::authorize_sensitive_export(&bad_ctx, super::ExportFormat::FidoCxf, true, now)
+                .await
+                .is_err()
+        );
+        let csv_auth = super::authorize_sensitive_export(
+            &good_ctx,
+            super::ExportFormat::PlaintextCsv,
+            true,
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(
+            run_with_engine(
+                &engine,
+                PasskeyCommand::ExportCxf {
+                    out: None,
+                    vault: Some("Personal".into()),
+                    acknowledge_risk: true,
+                },
+                false,
+                Some(&csv_auth),
+            )
+            .await
+            .is_err()
+        );
+        let cxf_auth =
+            super::authorize_sensitive_export(&good_ctx, super::ExportFormat::FidoCxf, true, now)
+                .await
+                .unwrap();
+
         let out_file = dir.path().join("export.cxf.json");
         assert_eq!(
             run_with_engine(
@@ -424,8 +498,10 @@ mod tests {
                 PasskeyCommand::ExportCxf {
                     out: Some(out_file.clone()),
                     vault: Some("Personal".into()),
+                    acknowledge_risk: true,
                 },
                 false,
+                Some(&cxf_auth),
             )
             .await
             .unwrap(),
@@ -450,6 +526,7 @@ mod tests {
                     credential_id: None,
                 },
                 false,
+                None,
             )
             .await
             .unwrap(),
@@ -469,6 +546,7 @@ mod tests {
                     credential_id: None,
                 },
                 false,
+                None,
             )
             .await
             .unwrap(),
@@ -487,6 +565,7 @@ mod tests {
                     file: out_file,
                 },
                 false,
+                None,
             )
             .await
             .unwrap(),

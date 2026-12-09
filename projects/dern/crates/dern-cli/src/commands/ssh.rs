@@ -1,5 +1,9 @@
 //! `dern ssh-agent ...`: `OpenSSH` `SSH_AUTH_SOCK` status, `#SshKey` listing,
 //! Git commit signing setup (`gpg.format = ssh`), and `SSHSIG` signing.
+//!
+//! Supports `ssh-mldsa44-ed25519` (post-quantum hybrid), `ssh-ed25519`, and
+//! `ecdsa-sha2-nistp256`. RSA SSH keys (`ssh-rsa`) are explicitly deferred
+//! under Dern's `no-rsa` policy.
 
 use std::io::{IsTerminal as _, Read as _};
 use std::path::{Path, PathBuf};
@@ -8,10 +12,10 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use clap::{Subcommand, ValueEnum};
 use dern_agent::{
-    AgentClient, SSH_AGENT_ENV, SshAgentServer, SshIdentity, SshPrivateKey, SshSigHashAlgorithm,
-    SshSignPayload, git_ssh_sign_config, git_ssh_sign_config_snippet, resolve_unique_identity,
-    sign_sshsig_with_key, socket_path_for_home, ssh_agent_request_identities,
-    ssh_socket_path_for_home,
+    AgentClient, AgentErrorCode, SSH_AGENT_ENV, SshAgentServer, SshIdentity, SshPrivateKey,
+    SshSigHashAlgorithm, SshSignPayload, git_ssh_sign_config, git_ssh_sign_config_snippet,
+    resolve_unique_identity, sign_sshsig_with_key, socket_path_for_home,
+    ssh_agent_request_identities, ssh_socket_path_for_home,
 };
 use dern_core::env_policy::is_dern_var;
 use zeroize::Zeroizing;
@@ -43,6 +47,9 @@ impl SshHashArg {
 }
 
 /// SSH agent subcommands (`dern ssh-agent ...`).
+///
+/// Supports `ssh-mldsa44-ed25519` (post-quantum hybrid), `ssh-ed25519`, and
+/// `ecdsa-sha2-nistp256`; RSA keys (`ssh-rsa`) are deferred under `no-rsa`.
 #[derive(Subcommand)]
 pub enum SshAgentCommand {
     /// Start Dern's `OpenSSH` `SSH_AUTH_SOCK` agent (starting `dern-agent` if needed).
@@ -59,13 +66,15 @@ pub enum SshAgentCommand {
     },
     /// Show `dern-agent` SSH agent socket (`SSH_AUTH_SOCK`) status and loaded key count.
     Status,
-    /// List active `#SshKey` identities available to OpenSSH / Git.
+    /// List active `#SshKey` identities (`ssh-mldsa44-ed25519`, `ssh-ed25519`,
+    /// `ecdsa-sha2-nistp256`) available to OpenSSH / Git.
     List {
         /// Print OpenSSH `ssh-add -L` public key lines only.
         #[arg(long, short = 'L')]
         public: bool,
     },
-    /// Generate Git `gpg.format = ssh` signing config (`~/.gitconfig`, shell commands, `allowed_signers`).
+    /// Generate Git `gpg.format = ssh` signing config (`~/.gitconfig`, shell commands,
+    /// `allowed_signers`) for `ssh-mldsa44-ed25519`, `ssh-ed25519`, or `ecdsa-sha2-nistp256`.
     #[command(name = "git-config")]
     GitConfig {
         /// Key selector (item name, item ID, `SHA256:...` fingerprint, or public key line).
@@ -80,7 +89,8 @@ pub enum SshAgentCommand {
         #[arg(long)]
         apply: bool,
     },
-    /// Sign a commit or arbitrary payload into an `OpenSSH` `SSHSIG` armor block.
+    /// Sign a commit or arbitrary payload into an `OpenSSH` `SSHSIG` armor block
+    /// (`ssh-mldsa44-ed25519`, `ssh-ed25519`, `ecdsa-sha2-nistp256`).
     #[command(name = "sign-commit")]
     SignCommit {
         /// Key selector (item name, item ID, or `SHA256:...` fingerprint). Optional if only one `#SshKey` exists.
@@ -372,10 +382,23 @@ async fn status(ctx: &Ctx) -> Result<i32> {
     Ok(0)
 }
 
-async fn load_identities_from_engine(
-    engine: &crate::context::DernEngine,
-) -> Result<Vec<SshIdentity>> {
+#[derive(Debug, Clone)]
+struct DeferredSshKey {
+    item_id: String,
+    item_name: String,
+    reason: String,
+}
+
+async fn load_identities_with_deferred_from_engine<N, T, C>(
+    engine: &dern_core::engine::Engine<N, T, C>,
+) -> Result<(Vec<SshIdentity>, Vec<DeferredSshKey>)>
+where
+    N: dern_core::ports::Network,
+    T: dern_core::ports::TrustStore,
+    C: dern_core::ports::Clock,
+{
     let mut ids = Vec::new();
+    let mut deferred = Vec::new();
     for vref in engine.list_vaults().await? {
         let Ok(view) = engine.open_vault(&vref).await else {
             continue;
@@ -384,47 +407,119 @@ async fn load_identities_from_engine(
             if item.plaintext.kind.as_str() != "#SshKey" {
                 continue;
             }
-            if let Some(priv_pem) = item.plaintext.fields.get("privateKey")
-                && let Ok(parsed) = SshPrivateKey::from_openssh_pem(priv_pem)
-                && let Ok(public_key) = parsed.public_key_line(None)
-            {
-                let comment = if parsed.comment().is_empty() {
-                    item.plaintext.name.clone()
-                } else {
-                    parsed.comment().to_owned()
-                };
-                ids.push(SshIdentity {
-                    vault: vref.as_str().to_owned(),
-                    item_id: item.record.item_id.clone(),
-                    item_name: item.plaintext.name.clone(),
-                    algorithm: parsed.algorithm(),
-                    key_type: parsed.key_type().to_owned(),
-                    comment,
-                    public_blob: parsed.ssh_public_blob().to_vec(),
-                    public_key,
-                    fingerprint_sha256: parsed.fingerprint_sha256(),
-                });
+            let Some(priv_pem) = item.plaintext.fields.get("privateKey") else {
+                continue;
+            };
+            match SshPrivateKey::from_openssh_pem(priv_pem) {
+                Ok(parsed) => {
+                    if let Ok(public_key) = parsed.public_key_line(None) {
+                        let comment = if parsed.comment().is_empty() {
+                            item.plaintext.name.clone()
+                        } else {
+                            parsed.comment().to_owned()
+                        };
+                        ids.push(SshIdentity {
+                            vault: vref.as_str().to_owned(),
+                            item_id: item.record.item_id.clone(),
+                            item_name: item.plaintext.name.clone(),
+                            algorithm: parsed.algorithm(),
+                            key_type: parsed.key_type().to_owned(),
+                            comment,
+                            public_blob: parsed.ssh_public_blob().to_vec(),
+                            public_key,
+                            fingerprint_sha256: parsed.fingerprint_sha256(),
+                        });
+                    }
+                }
+                Err(err) => {
+                    deferred.push(DeferredSshKey {
+                        item_id: item.record.item_id.clone(),
+                        item_name: item.plaintext.name.clone(),
+                        reason: err.to_string(),
+                    });
+                }
             }
         }
     }
-    Ok(ids)
+    Ok((ids, deferred))
 }
 
-async fn load_identities_via_ctx(ctx: &Ctx) -> Result<(Vec<SshIdentity>, Option<PathBuf>)> {
-    if let Some(mut client) = ctx.agent_session().await? {
-        let st = client.status().await?;
-        let sock = st.ssh_socket_path.map(PathBuf::from);
-        let ids = client.list_identities().await?;
-        return Ok((ids, sock));
+async fn resolve_git_config_identity_from_engine<N, T, C>(
+    engine: &dern_core::engine::Engine<N, T, C>,
+    selector: &str,
+) -> Result<SshIdentity>
+where
+    N: dern_core::ports::Network,
+    T: dern_core::ports::TrustStore,
+    C: dern_core::ports::Clock,
+{
+    let (identities, deferred) = load_identities_with_deferred_from_engine(engine).await?;
+    match resolve_unique_identity(&identities, selector) {
+        Ok(id) => Ok(id.clone()),
+        Err(orig_err) => {
+            if let Some(reason) =
+                find_matching_deferred_reason(&deferred, Some(selector), identities.is_empty())
+            {
+                bail!("{reason}");
+            }
+            Err(orig_err.into())
+        }
     }
+}
 
-    let (engine, _) = ctx.engine().await?;
-    let ids = load_identities_from_engine(&engine).await?;
-    Ok((ids, Some(ssh_socket_path_for_home(ctx.home()))))
+async fn find_deferred_ssh_key_via_agent(
+    client: &mut AgentClient,
+    selector: Option<&str>,
+) -> Result<Option<String>> {
+    let query = selector.unwrap_or("");
+    let hits = client.search_items(None, query, false, false).await?;
+    for hit in hits {
+        if hit.kind != "#SshKey" {
+            continue;
+        }
+        if let Some(sel) = selector {
+            let trimmed = sel.trim();
+            if hit.item_id != trimmed && hit.name != trimmed {
+                continue;
+            }
+        }
+        if let Ok(detail) = client.get_item(&hit.vault, &hit.item_id).await
+            && let Some(priv_pem) = detail.fields.get("privateKey")
+            && let Err(err) = SshPrivateKey::from_openssh_pem(priv_pem)
+        {
+            return Ok(Some(err.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+fn find_matching_deferred_reason<'a>(
+    deferred: &'a [DeferredSshKey],
+    selector: Option<&str>,
+    identities_empty: bool,
+) -> Option<&'a str> {
+    if let Some(sel) = selector {
+        let trimmed = sel.trim();
+        deferred
+            .iter()
+            .find(|d| d.item_id == trimmed || d.item_name == trimmed)
+            .map(|d| d.reason.as_str())
+    } else if identities_empty {
+        deferred.first().map(|d| d.reason.as_str())
+    } else {
+        None
+    }
 }
 
 async fn list(ctx: &Ctx, public_only: bool) -> Result<i32> {
-    let (identities, _) = load_identities_via_ctx(ctx).await?;
+    let (identities, deferred) = if let Some(mut client) = ctx.agent_session().await? {
+        let ids = client.list_identities().await?;
+        (ids, Vec::new())
+    } else {
+        let (engine, _) = ctx.engine().await?;
+        load_identities_with_deferred_from_engine(&engine).await?
+    };
+
     if ctx.is_json() {
         let arr: Vec<serde_json::Value> = identities
             .iter()
@@ -436,6 +531,14 @@ async fn list(ctx: &Ctx, public_only: bool) -> Result<i32> {
     if identities.is_empty() {
         if !public_only {
             println!("No active #SshKey items found.");
+            for d in &deferred {
+                eprintln!(
+                    "warning: skipped #SshKey {:?} ({}): {}",
+                    sanitize_terminal(&d.item_name),
+                    sanitize_terminal(&d.item_id),
+                    sanitize_terminal(&d.reason),
+                );
+            }
         }
         return Ok(0);
     }
@@ -453,6 +556,16 @@ async fn list(ctx: &Ctx, public_only: bool) -> Result<i32> {
             );
         }
     }
+    if !public_only {
+        for d in &deferred {
+            eprintln!(
+                "warning: skipped #SshKey {:?} ({}): {}",
+                sanitize_terminal(&d.item_name),
+                sanitize_terminal(&d.item_id),
+                sanitize_terminal(&d.reason),
+            );
+        }
+    }
     Ok(0)
 }
 
@@ -463,8 +576,27 @@ async fn git_config(
     allowed_signers: Option<&Path>,
     apply: bool,
 ) -> Result<i32> {
-    let (identities, ssh_sock) = load_identities_via_ctx(ctx).await?;
-    let identity = resolve_unique_identity(&identities, selector)?.clone();
+    let (identity, ssh_sock) = if let Some(mut client) = ctx.agent_session().await? {
+        let st = client.status().await?;
+        let sock = st.ssh_socket_path.map(PathBuf::from);
+        let identities = client.list_identities().await?;
+        match resolve_unique_identity(&identities, selector) {
+            Ok(id) => (id.clone(), sock),
+            Err(orig_err) => {
+                if let Some(reason) =
+                    find_deferred_ssh_key_via_agent(&mut client, Some(selector)).await?
+                {
+                    bail!("{reason}");
+                }
+                return Err(orig_err.into());
+            }
+        }
+    } else {
+        let (engine, _) = ctx.engine().await?;
+        let id = resolve_git_config_identity_from_engine(&engine, selector).await?;
+        (id, Some(ssh_socket_path_for_home(ctx.home())))
+    };
+
     let cfg = git_ssh_sign_config(
         &identity.public_key,
         principal,
@@ -534,33 +666,121 @@ async fn sign_commit(
     hash: SshHashArg,
 ) -> Result<i32> {
     let payload = read_sign_payload(in_file)?;
+    sign_commit_bytes(ctx, key_selector, &payload, namespace, hash).await
+}
+
+async fn sign_commit_bytes(
+    ctx: &Ctx,
+    key_selector: Option<&str>,
+    payload: &[u8],
+    namespace: &str,
+    hash: SshHashArg,
+) -> Result<i32> {
     let hash_alg = hash.to_agent();
 
     if let Some(mut client) = ctx.agent_session().await? {
         let identities = client.list_identities().await?;
-        let chosen = select_key_or_only(&identities, key_selector)?.clone();
+        let key_ref = match select_key_or_only(&identities, key_selector) {
+            Ok(chosen) => chosen.fingerprint_sha256.clone(),
+            Err(orig_err) => {
+                if let Some(sel) = key_selector {
+                    // Forward selector directly so AgentServer resolves deferred RSA
+                    // keys via `direct_parse_err` or check agent items.
+                    let sign_res = if namespace == "git" {
+                        client
+                            .sign_git_commit_payload(sel, payload, hash_alg)
+                            .await
+                            .map(|sig| (sig, String::new()))
+                    } else {
+                        client
+                            .ssh_sign(SshSignPayload {
+                                key_id: sel.to_owned(),
+                                data_b64: b64_std(payload),
+                                namespace: Some(namespace.to_owned()),
+                            })
+                            .await
+                            .map(|res| (res.signature.clone(), sel.to_owned()))
+                    };
+                    match sign_res {
+                        Ok((sig, fp)) => return emit_signature(ctx, &sig, &fp, namespace),
+                        Err(err) if matches!(err.code(), AgentErrorCode::Unsupported) => {
+                            return Err(err.into());
+                        }
+                        Err(_) => {
+                            if let Some(reason) =
+                                find_deferred_ssh_key_via_agent(&mut client, Some(sel)).await?
+                            {
+                                bail!("{reason}");
+                            }
+                            return Err(orig_err);
+                        }
+                    }
+                }
+                if identities.is_empty()
+                    && let Some(reason) = find_deferred_ssh_key_via_agent(&mut client, None).await?
+                {
+                    bail!("{reason}");
+                }
+                return Err(orig_err);
+            }
+        };
         let (signature, fingerprint) = if namespace == "git" {
             let sig = client
-                .sign_git_commit_payload(&chosen.fingerprint_sha256, &payload, hash_alg)
+                .sign_git_commit_payload(&key_ref, payload, hash_alg)
                 .await?;
-            (sig, chosen.fingerprint_sha256)
+            (sig, key_ref)
         } else {
             let res = client
                 .ssh_sign(SshSignPayload {
-                    key_id: chosen.fingerprint_sha256.clone(),
-                    data_b64: b64_std(&payload),
+                    key_id: key_ref.clone(),
+                    data_b64: b64_std(payload),
                     namespace: Some(namespace.to_owned()),
                 })
                 .await?;
-            (res.signature.clone(), chosen.fingerprint_sha256)
+            (res.signature.clone(), key_ref)
         };
         return emit_signature(ctx, &signature, &fingerprint, namespace);
     }
 
     // Fallback when daemon is not running: sign directly via unlocked Engine.
     let (engine, _) = ctx.engine().await?;
-    let identities = load_identities_from_engine(&engine).await?;
-    let chosen = select_key_or_only(&identities, key_selector)?.clone();
+    sign_commit_with_engine(
+        &engine,
+        ctx.is_json(),
+        key_selector,
+        payload,
+        namespace,
+        hash,
+    )
+    .await
+}
+
+async fn sign_commit_with_engine<N, T, C>(
+    engine: &dern_core::engine::Engine<N, T, C>,
+    json: bool,
+    key_selector: Option<&str>,
+    payload: &[u8],
+    namespace: &str,
+    hash: SshHashArg,
+) -> Result<i32>
+where
+    N: dern_core::ports::Network,
+    T: dern_core::ports::TrustStore,
+    C: dern_core::ports::Clock,
+{
+    let hash_alg = hash.to_agent();
+    let (identities, deferred) = load_identities_with_deferred_from_engine(engine).await?;
+    let chosen = match select_key_or_only(&identities, key_selector) {
+        Ok(id) => id.clone(),
+        Err(orig_err) => {
+            if let Some(reason) =
+                find_matching_deferred_reason(&deferred, key_selector, identities.is_empty())
+            {
+                bail!("{reason}");
+            }
+            return Err(orig_err);
+        }
+    };
     let vref = dern_core::vault::VaultRef::parse(&chosen.vault)?;
     let got = engine.get_item(&vref, &chosen.item_name).await?;
     let priv_pem = got
@@ -569,12 +789,21 @@ async fn sign_commit(
         .get("privateKey")
         .context("selected #SshKey item is missing privateKey")?;
     let parsed_key = SshPrivateKey::from_openssh_pem(priv_pem)?;
-    let signature = sign_sshsig_with_key(&parsed_key, namespace, hash_alg, &payload)?;
-    emit_signature(ctx, &signature, &chosen.fingerprint_sha256, namespace)
+    let signature = sign_sshsig_with_key(&parsed_key, namespace, hash_alg, payload)?;
+    emit_signature_json(json, &signature, &chosen.fingerprint_sha256, namespace)
 }
 
 fn emit_signature(ctx: &Ctx, signature: &str, fingerprint: &str, namespace: &str) -> Result<i32> {
-    if ctx.is_json() {
+    emit_signature_json(ctx.is_json(), signature, fingerprint, namespace)
+}
+
+fn emit_signature_json(
+    json: bool,
+    signature: &str,
+    fingerprint: &str,
+    namespace: &str,
+) -> Result<i32> {
+    if json {
         print_json(&serde_json::json!({
             "namespace": namespace,
             "fingerprint": fingerprint,
@@ -941,6 +1170,543 @@ mod tests {
         );
 
         bridge.wait().await.unwrap();
+        server.shutdown();
+        srv_handle.await.unwrap().unwrap();
+    }
+
+    // Synthetic test fixture generated from deterministic seed `[0x51u8; 64]` (`pqc@dern.test`).
+    const TEST_MLDSA44_ED25519_PEM: &str = "\
+-----BEGIN OPENSSH PRIVATE KEY-----
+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
+-----END OPENSSH PRIVATE KEY-----
+";
+
+    // Minimal structural RSA keypair fixture for verifying explicit `no-rsa` deferral.
+    const TEST_RSA_PEM: &str = "\
+-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAGQAAAAdzc2gtcn
+NhAAAAAwEAAQAAAAMBAAEAAABIAAAAAAAAAAAAAAAHc3NoLXJzYQAAAAMBAAEAAAADAQAB
+AAAAAQMAAAABBQAAAAEHAAAAAQsAAAANcnNhQGRlcm4udGVzdAEC
+-----END OPENSSH PRIVATE KEY-----
+";
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // tests PQC, Ed25519, and RSA deferral across list, git-config, and sign-commit
+    async fn ssh_engine_supports_mldsa44_ed25519_and_ed25519_and_surfaces_rsa_deferral() {
+        use dern_core::engine::{Engine, ItemInput, PERSONAL_SKEY};
+        use dern_core::item::ItemType;
+        use dern_core::nsid;
+        use dern_core::ports::SystemClock;
+        use dern_core::ports::memory::{MemoryNetwork, MemoryTrust};
+        use dern_core::vault::VaultRef;
+
+        let net = MemoryNetwork::new();
+        let (engine, _) = Engine::init_account(
+            net.client("did:plc:alice", "alice.test"),
+            MemoryTrust::default(),
+            SystemClock,
+            "cli",
+        )
+        .await
+        .unwrap();
+        let personal = VaultRef::parse(&format!(
+            "at:space/did:plc:alice/{}/{}",
+            nsid::VAULT_SPACE,
+            PERSONAL_SKEY
+        ))
+        .unwrap();
+
+        let ed_gen = generate(&GeneratorRequest::SshKey(SshKeyOptions {
+            comment: "ed@dern.test".into(),
+        }))
+        .unwrap();
+
+        engine
+            .put_item(
+                &personal,
+                ItemInput {
+                    name: "pqc-key".into(),
+                    kind: ItemType::parse("#SshKey").unwrap(),
+                    fields: BTreeMap::from([(
+                        "privateKey".into(),
+                        TEST_MLDSA44_ED25519_PEM.to_owned(),
+                    )]),
+                    notes: None,
+                },
+            )
+            .await
+            .unwrap();
+        engine
+            .put_item(
+                &personal,
+                ItemInput {
+                    name: "ed-key".into(),
+                    kind: ItemType::parse("#SshKey").unwrap(),
+                    fields: BTreeMap::from([(
+                        "privateKey".into(),
+                        ed_gen.value.as_str().to_owned(),
+                    )]),
+                    notes: None,
+                },
+            )
+            .await
+            .unwrap();
+        engine
+            .put_item(
+                &personal,
+                ItemInput {
+                    name: "rsa-key".into(),
+                    kind: ItemType::parse("#SshKey").unwrap(),
+                    fields: BTreeMap::from([("privateKey".into(), TEST_RSA_PEM.to_owned())]),
+                    notes: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let (ids, deferred) = super::load_identities_with_deferred_from_engine(&engine)
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), 2);
+        assert!(
+            ids.iter()
+                .any(|i| i.algorithm == SshKeyAlgorithm::Mldsa44Ed25519)
+        );
+        assert!(ids.iter().any(|i| i.algorithm == SshKeyAlgorithm::Ed25519));
+        assert_eq!(deferred.len(), 1);
+        assert_eq!(deferred[0].item_name, "rsa-key");
+        assert!(deferred[0].reason.contains("no-rsa"));
+        assert!(deferred[0].reason.contains("ssh-mldsa44-ed25519"));
+        assert!(deferred[0].reason.contains("ssh-ed25519"));
+
+        let pqc_id = super::resolve_git_config_identity_from_engine(&engine, "pqc-key")
+            .await
+            .unwrap();
+        assert_eq!(pqc_id.key_type, "ssh-mldsa44-ed25519");
+        let pqc_git_cfg = git_ssh_sign_config(
+            &pqc_id.public_key,
+            Some("pqc@dern.test"),
+            Some(std::path::Path::new("/tmp/dern/ssh-agent.sock")),
+            None,
+        )
+        .unwrap();
+        assert!(
+            pqc_git_cfg
+                .allowed_signers_entry
+                .as_deref()
+                .unwrap()
+                .starts_with("pqc@dern.test ssh-mldsa44-ed25519 ")
+        );
+
+        assert_eq!(
+            super::sign_commit_with_engine(
+                &engine,
+                false,
+                Some("pqc-key"),
+                b"commit-pqc",
+                "git",
+                super::SshHashArg::Sha512,
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            super::sign_commit_with_engine(
+                &engine,
+                false,
+                Some("ed-key"),
+                b"commit-ed",
+                "git",
+                super::SshHashArg::Sha512,
+            )
+            .await
+            .unwrap(),
+            0
+        );
+
+        // Selecting the stored RSA key explicitly surfaces Dern's no-rsa deferral.
+        let rsa_sign_err = super::sign_commit_with_engine(
+            &engine,
+            false,
+            Some("rsa-key"),
+            b"commit-rsa",
+            "git",
+            super::SshHashArg::Sha512,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(rsa_sign_err.contains("no-rsa"));
+        assert!(rsa_sign_err.contains("ssh-mldsa44-ed25519"));
+
+        let rsa_git_err = super::resolve_git_config_identity_from_engine(&engine, "rsa-key")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(rsa_git_err.contains("no-rsa"));
+
+        // When only an RSA key exists and `--key` is omitted, explicit deferral still surfaces.
+        let (rsa_only_engine, _) = Engine::init_account(
+            net.client("did:plc:bob", "bob.test"),
+            MemoryTrust::default(),
+            SystemClock,
+            "cli",
+        )
+        .await
+        .unwrap();
+        let bob_personal = VaultRef::parse(&format!(
+            "at:space/did:plc:bob/{}/{}",
+            nsid::VAULT_SPACE,
+            PERSONAL_SKEY
+        ))
+        .unwrap();
+        rsa_only_engine
+            .put_item(
+                &bob_personal,
+                ItemInput {
+                    name: "legacy-rsa".into(),
+                    kind: ItemType::parse("#SshKey").unwrap(),
+                    fields: BTreeMap::from([("privateKey".into(), TEST_RSA_PEM.to_owned())]),
+                    notes: None,
+                },
+            )
+            .await
+            .unwrap();
+        let rsa_only_err = super::sign_commit_with_engine(
+            &rsa_only_engine,
+            false,
+            None,
+            b"commit",
+            "git",
+            super::SshHashArg::Sha512,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(rsa_only_err.contains("no-rsa"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // includes inline MultiSshBackend fixture for live AgentClient PQC + RSA tests
+    async fn ssh_agent_cli_signs_pqc_and_surfaces_rsa_deferral_over_ipc() {
+        struct MultiSshFactory {
+            entries: Vec<(SshKeyEntry, String)>,
+        }
+
+        #[async_trait::async_trait]
+        impl AgentBackendFactory for MultiSshFactory {
+            async fn unlock(
+                &self,
+                _method: &UnlockMethod,
+                _profile_did: Option<&str>,
+            ) -> dern_agent::Result<Box<dyn AgentBackend>> {
+                Ok(Box::new(MultiSshBackend {
+                    entries: self.entries.clone(),
+                }))
+            }
+        }
+
+        #[derive(Clone)]
+        struct MultiSshBackend {
+            entries: Vec<(SshKeyEntry, String)>,
+        }
+
+        #[async_trait::async_trait]
+        impl AgentBackend for MultiSshBackend {
+            fn active_did(&self) -> Option<String> {
+                Some("did:plc:alice".into())
+            }
+            fn active_label(&self) -> Option<String> {
+                Some("Personal".into())
+            }
+            fn profile_count(&self) -> usize {
+                1
+            }
+            async fn list_profiles(
+                &self,
+            ) -> dern_agent::Result<(Vec<dern_agent::ProfileInfo>, Option<String>)> {
+                Ok((Vec::new(), Some("did:plc:alice".into())))
+            }
+            async fn switch_profile(&mut self, _did: &str) -> dern_agent::Result<()> {
+                Ok(())
+            }
+            async fn list_vaults(&self) -> dern_agent::Result<Vec<dern_agent::VaultSummary>> {
+                Ok(Vec::new())
+            }
+            async fn search_items(
+                &self,
+                _vault: Option<&str>,
+                query: &str,
+                _include_archived: bool,
+                _include_trashed: bool,
+            ) -> dern_agent::Result<Vec<dern_agent::ItemSearchResult>> {
+                Ok(self
+                    .entries
+                    .iter()
+                    .filter(|(e, _)| query.is_empty() || e.item_name == query || e.item_id == query)
+                    .map(|(e, _)| dern_agent::ItemSearchResult {
+                        vault: e.vault.clone(),
+                        item_id: e.item_id.clone(),
+                        name: e.item_name.clone(),
+                        kind: "#SshKey".into(),
+                        tags: Vec::new(),
+                        urls: Vec::new(),
+                        favorite: false,
+                        archived: false,
+                        trashed: false,
+                        has_totp: false,
+                        updated_at: 0,
+                    })
+                    .collect())
+            }
+            async fn get_item(
+                &self,
+                _vault: &str,
+                name_or_id: &str,
+            ) -> dern_agent::Result<dern_agent::ItemDetail> {
+                let (e, pub_line) = self
+                    .entries
+                    .iter()
+                    .find(|(e, _)| e.item_id == name_or_id || e.item_name == name_or_id)
+                    .ok_or_else(|| dern_agent::AgentError::NotFound(name_or_id.to_owned()))?;
+                let mut fields = BTreeMap::from([(
+                    "privateKey".to_owned(),
+                    e.private_key_pem.as_str().to_owned(),
+                )]);
+                if !pub_line.is_empty() {
+                    fields.insert("publicKey".to_owned(), pub_line.clone());
+                }
+                Ok(dern_agent::ItemDetail {
+                    vault: e.vault.clone(),
+                    item_id: e.item_id.clone(),
+                    name: e.item_name.clone(),
+                    kind: "#SshKey".into(),
+                    version: 1,
+                    fields,
+                    evaluated: serde_json::Value::Null,
+                    notes: None,
+                    tags: Vec::new(),
+                    favorite: false,
+                    archived: false,
+                    needs_rotation: false,
+                    urls: Vec::new(),
+                    sections: Vec::new(),
+                })
+            }
+            async fn put_item(
+                &self,
+                _vault: &str,
+                _item: dern_agent::PutItemPayload,
+            ) -> dern_agent::Result<(String, String, u64)> {
+                Err(dern_agent::AgentError::Unsupported("none".into()))
+            }
+            async fn get_totp(
+                &self,
+                _vault: &str,
+                _name_or_id: &str,
+            ) -> dern_agent::Result<dern_agent::TotpResult> {
+                Err(dern_agent::AgentError::NotFound("none".into()))
+            }
+            async fn env_for_vault(
+                &self,
+                _vault: &str,
+            ) -> dern_agent::Result<dern_agent::EnvResult> {
+                Err(dern_agent::AgentError::NotFound("none".into()))
+            }
+            async fn create_passkey(
+                &self,
+                _vault: &str,
+                _req: dern_agent::PasskeyCreatePayload,
+            ) -> dern_agent::Result<dern_agent::PasskeyCreatedResult> {
+                Err(dern_agent::AgentError::Unsupported("none".into()))
+            }
+            async fn get_passkey_assertion(
+                &self,
+                _vault: Option<&str>,
+                _req: dern_agent::PasskeyAssertionPayload,
+            ) -> dern_agent::Result<dern_agent::PasskeyAssertionResult> {
+                Err(dern_agent::AgentError::NotFound("none".into()))
+            }
+            async fn list_ssh_key_entries(&self) -> dern_agent::Result<Vec<SshKeyEntry>> {
+                Ok(self.entries.iter().map(|(e, _)| e.clone()).collect())
+            }
+            fn zeroize_and_clear(&mut self) {
+                self.entries.clear();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pqc_parsed = SshPrivateKey::from_openssh_pem(TEST_MLDSA44_ED25519_PEM).unwrap();
+        let pqc_pub = pqc_parsed.public_key_line(None).unwrap();
+        let ed_gen = generate(&GeneratorRequest::SshKey(SshKeyOptions {
+            comment: "ed@dern.test".into(),
+        }))
+        .unwrap();
+
+        let entries = vec![
+            (
+                SshKeyEntry {
+                    vault: "at:space/did:plc:alice/academy.rawkode.dern.vault/personal".into(),
+                    item_id: "ssh-pqc".into(),
+                    item_name: "pqc-key".into(),
+                    private_key_pem: Zeroizing::new(TEST_MLDSA44_ED25519_PEM.to_owned()),
+                    public_key_field: Some(pqc_pub.clone()),
+                },
+                pqc_pub,
+            ),
+            (
+                SshKeyEntry {
+                    vault: "at:space/did:plc:alice/academy.rawkode.dern.vault/personal".into(),
+                    item_id: "ssh-ed".into(),
+                    item_name: "ed-key".into(),
+                    private_key_pem: Zeroizing::new(ed_gen.value.as_str().to_owned()),
+                    public_key_field: ed_gen.public_value.clone(),
+                },
+                ed_gen.public_value.clone().unwrap_or_default(),
+            ),
+            (
+                SshKeyEntry {
+                    vault: "at:space/did:plc:alice/academy.rawkode.dern.vault/personal".into(),
+                    item_id: "ssh-rsa".into(),
+                    item_name: "rsa-key".into(),
+                    private_key_pem: Zeroizing::new(TEST_RSA_PEM.to_owned()),
+                    public_key_field: None,
+                },
+                String::new(),
+            ),
+        ];
+
+        let mut cfg = AgentConfig::for_home(dir.path());
+        cfg.ssh_socket_path = None;
+        let ipc_sock = cfg.socket_path.clone();
+
+        let server = Arc::new(AgentServer::with_components(
+            cfg,
+            Arc::new(ManualClockSource::new(100)),
+            ConcealedClipboard::new(
+                Arc::new(MockClipboardBackend::default()),
+                Duration::from_secs(30),
+            ),
+            Arc::new(MultiSshFactory { entries }),
+            Arc::new(DefaultApprovalHandler::default()),
+            Arc::new(NoopLockWatcher),
+            LockTrigger::new(),
+        ));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let srv_clone = Arc::clone(&server);
+        let srv_handle = tokio::spawn(async move { srv_clone.serve_with_ready(Some(tx)).await });
+        rx.await.unwrap();
+
+        let mut client = AgentClient::connect(&ipc_sock).await.unwrap();
+        client.unlock_passphrase("pw", None, None).await.unwrap();
+
+        let ctx = crate::context::Ctx::with_test_passphrase(dir.path().to_path_buf(), "pw");
+        // Verify CLI `sign_commit_bytes` via live `AgentClient` signs PQC & Ed25519 cleanly
+        // and surfaces RSA deferral explicitly.
+        assert_eq!(
+            super::sign_commit_bytes(
+                &ctx,
+                Some("pqc-key"),
+                b"commit-pqc",
+                "git",
+                super::SshHashArg::Sha512,
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            super::sign_commit_bytes(
+                &ctx,
+                Some("ed-key"),
+                b"commit-ed",
+                "git",
+                super::SshHashArg::Sha512,
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        let rsa_sign_err = super::sign_commit_bytes(
+            &ctx,
+            Some("rsa-key"),
+            b"commit-rsa",
+            "git",
+            super::SshHashArg::Sha512,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(rsa_sign_err.contains("no-rsa"));
+        assert!(rsa_sign_err.contains("ssh-mldsa44-ed25519"));
+
+        let rsa_git_err = super::git_config(&ctx, "rsa-key", None, None, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(rsa_git_err.contains("no-rsa"));
+        assert_eq!(
+            super::git_config(&ctx, "pqc-key", Some("pqc@dern.test"), None, false)
+                .await
+                .unwrap(),
+            0
+        );
+
         server.shutdown();
         srv_handle.await.unwrap().unwrap();
     }

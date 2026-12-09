@@ -796,8 +796,9 @@ pub async fn run_command(
         validate_env(&env)?;
         (env, Vec::new())
     } else if let Some(mut client) = ctx.agent_session().await? {
-        resolve_run_env_with_agent(
-            &mut client,
+        let mut source = AgentRunEnvSource::new(&mut client);
+        resolve_run_env(
+            &mut source,
             vaults,
             &parsed_env_files,
             &parsed_env_overrides,
@@ -834,33 +835,153 @@ pub async fn run_command(
     res
 }
 
-async fn resolve_run_env_with_agent(
-    client: &mut dern_agent::AgentClient,
+/// Narrow backend source for resolving vault environment overlays and `dern://`
+/// secret references during `dern run`.
+#[async_trait::async_trait]
+pub trait RunEnvSource {
+    /// Evaluates and returns the validated `env` map for `vault`.
+    async fn vault_env(&mut self, vault: &str) -> Result<BTreeMap<String, String>>;
+
+    /// Resolves a parsed `dern://` [`SecretRef`] at Unix timestamp `now_secs`.
+    async fn resolve_secret_ref(
+        &mut self,
+        secret_ref: &SecretRef,
+        now_secs: u64,
+    ) -> std::result::Result<Zeroizing<String>, ResolveError>;
+}
+
+/// [`RunEnvSource`] backed by an unlocked [`dern_agent::AgentClient`] session.
+pub struct AgentRunEnvSource<'a> {
+    client: &'a mut dern_agent::AgentClient,
+}
+
+impl<'a> AgentRunEnvSource<'a> {
+    /// Creates a [`RunEnvSource`] talking to `client`.
+    pub fn new(client: &'a mut dern_agent::AgentClient) -> Self {
+        Self { client }
+    }
+}
+
+#[async_trait::async_trait]
+impl RunEnvSource for AgentRunEnvSource<'_> {
+    async fn vault_env(&mut self, vault: &str) -> Result<BTreeMap<String, String>> {
+        let mut res = self.client.env_for_vault(vault).await?;
+        validate_env(&res.vars)?;
+        Ok(std::mem::take(&mut res.vars))
+    }
+
+    async fn resolve_secret_ref(
+        &mut self,
+        secret_ref: &SecretRef,
+        now_secs: u64,
+    ) -> std::result::Result<Zeroizing<String>, ResolveError> {
+        resolve_with_agent(self.client, secret_ref, now_secs).await
+    }
+}
+
+/// [`RunEnvSource`] backed by a direct [`dern_core::engine::Engine`] instance.
+pub struct EngineRunEnvSource<'a, N, T, C>
+where
+    N: dern_core::ports::Network,
+    T: dern_core::ports::TrustStore,
+    C: dern_core::ports::Clock,
+{
+    engine: &'a dern_core::engine::Engine<N, T, C>,
+    resolver: EngineSecretResolver<'a, N, T, C>,
+}
+
+impl<'a, N, T, C> EngineRunEnvSource<'a, N, T, C>
+where
+    N: dern_core::ports::Network,
+    T: dern_core::ports::TrustStore,
+    C: dern_core::ports::Clock,
+{
+    /// Creates a [`RunEnvSource`] resolving directly against `engine`.
+    pub fn new(engine: &'a dern_core::engine::Engine<N, T, C>) -> Self {
+        Self {
+            engine,
+            resolver: EngineSecretResolver::new(engine),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl<N, T, C> RunEnvSource for EngineRunEnvSource<'_, N, T, C>
+where
+    N: dern_core::ports::Network,
+    T: dern_core::ports::TrustStore,
+    C: dern_core::ports::Clock,
+{
+    async fn vault_env(&mut self, vault: &str) -> Result<BTreeMap<String, String>> {
+        let vref = resolve_vault(self.engine, vault).await?;
+        let (evaluated, warnings) = self.engine.evaluate_with_warnings(&vref).await?;
+        print_warnings(&warnings);
+        match evaluated.env {
+            Some(env) => {
+                validate_env(&env)?;
+                Ok(env)
+            }
+            None => Ok(self.engine.env(&vref).await?),
+        }
+    }
+
+    async fn resolve_secret_ref(
+        &mut self,
+        secret_ref: &SecretRef,
+        now_secs: u64,
+    ) -> std::result::Result<Zeroizing<String>, ResolveError> {
+        self.resolver.resolve_ref(secret_ref, now_secs).await
+    }
+}
+
+/// Resolves multi-vault overlays, `--env-file` entries, and `--env` overrides
+/// against any [`RunEnvSource`], returning `(final_env, mask_list)`.
+pub async fn resolve_run_env<S: RunEnvSource>(
+    source: &mut S,
     vaults: &[String],
     env_files: &[Vec<(String, Zeroizing<String>)>],
     env_overrides: &[(String, Zeroizing<String>)],
     now_secs: u64,
 ) -> Result<(BTreeMap<String, String>, Vec<Zeroizing<String>>)> {
-    let mut final_env = BTreeMap::new();
-    let mut secret_keys = BTreeMap::new();
+    let mut final_env: BTreeMap<String, String> = BTreeMap::new();
+    let mut secret_keys: BTreeMap<String, Zeroizing<String>> = BTreeMap::new();
     let mut resolved_refs: Vec<Zeroizing<String>> = Vec::new();
 
-    for vault in vaults {
-        let mut res = client.env_for_vault(vault).await?;
-        validate_env(&res.vars)?;
-        for (k, v) in std::mem::take(&mut res.vars) {
-            if !v.is_empty() {
-                secret_keys.insert(k.clone(), Zeroizing::new(v.clone()));
+    let res: Result<()> = async {
+        // 1. Multi-vault overlays in deterministic CLI order (later vaults override earlier ones).
+        for vault_arg in vaults {
+            let env = source.vault_env(vault_arg).await?;
+            for (k, v) in env {
+                if !v.is_empty() {
+                    secret_keys.insert(k.clone(), Zeroizing::new(v.clone()));
+                }
+                final_env.insert(k, v);
             }
-            final_env.insert(k, v);
         }
-    }
-    for entries in env_files {
-        for (k, v) in entries {
+
+        // 2. `--env-file` overlays in deterministic CLI order, resolving `dern://` refs.
+        for entries in env_files {
+            for (k, raw_v) in entries {
+                validate_name(k)?;
+                let mut had_ref = false;
+                let resolved =
+                    resolve_env_value(source, raw_v, &mut resolved_refs, &mut had_ref, now_secs)
+                        .await?;
+                if had_ref {
+                    secret_keys.insert(k.clone(), resolved.clone());
+                } else {
+                    secret_keys.remove(k);
+                }
+                final_env.insert(k.clone(), (*resolved).clone());
+            }
+        }
+
+        // 3. `--env KEY=VAL` overrides (highest precedence).
+        for (k, raw_v) in env_overrides {
             validate_name(k)?;
             let mut had_ref = false;
             let resolved =
-                resolve_env_value_with_agent(client, v, &mut resolved_refs, &mut had_ref, now_secs)
+                resolve_env_value(source, raw_v, &mut resolved_refs, &mut had_ref, now_secs)
                     .await?;
             if had_ref {
                 secret_keys.insert(k.clone(), resolved.clone());
@@ -869,21 +990,17 @@ async fn resolve_run_env_with_agent(
             }
             final_env.insert(k.clone(), (*resolved).clone());
         }
+
+        validate_env(&final_env)?;
+        Ok(())
     }
-    for (k, v) in env_overrides {
-        validate_name(k)?;
-        let mut had_ref = false;
-        let resolved =
-            resolve_env_value_with_agent(client, v, &mut resolved_refs, &mut had_ref, now_secs)
-                .await?;
-        if had_ref {
-            secret_keys.insert(k.clone(), resolved.clone());
-        } else {
-            secret_keys.remove(k);
-        }
-        final_env.insert(k.clone(), (*resolved).clone());
+    .await;
+
+    if let Err(e) = res {
+        zeroize_env_map(&mut final_env);
+        return Err(e);
     }
-    validate_env(&final_env)?;
+
     let mut mask_list: Vec<Zeroizing<String>> = secret_keys.into_values().collect();
     mask_list.extend(resolved_refs);
     Ok((final_env, mask_list))
@@ -902,81 +1019,8 @@ where
     T: dern_core::ports::TrustStore,
     C: dern_core::ports::Clock,
 {
-    let mut final_env: BTreeMap<String, String> = BTreeMap::new();
-    let mut secret_keys: BTreeMap<String, Zeroizing<String>> = BTreeMap::new();
-    let mut resolved_refs: Vec<Zeroizing<String>> = Vec::new();
-
-    // 1. Multi-vault overlays in deterministic CLI order (later vaults override earlier ones).
-    for vault_arg in vaults {
-        let vref = resolve_vault(engine, vault_arg).await?;
-        let (evaluated, warnings) = engine.evaluate_with_warnings(&vref).await?;
-        print_warnings(&warnings);
-        let env = match evaluated.env {
-            Some(env) => {
-                validate_env(&env)?;
-                env
-            }
-            None => engine.env(&vref).await?,
-        };
-        for (k, v) in env {
-            if !v.is_empty() {
-                secret_keys.insert(k.clone(), Zeroizing::new(v.clone()));
-            }
-            final_env.insert(k, v);
-        }
-    }
-
-    // 2. `--env-file` overlays in deterministic CLI order, resolving `dern://` refs.
-    let mut sec_resolver = EngineSecretResolver::new(engine);
-    for entries in env_files {
-        for (k, raw_v) in entries {
-            validate_name(k)?;
-            let mut had_ref = false;
-            let resolved = resolve_env_value_with_engine(
-                &mut sec_resolver,
-                raw_v,
-                &mut resolved_refs,
-                &mut had_ref,
-                now_secs,
-            )
-            .await?;
-            if had_ref {
-                secret_keys.insert(k.clone(), resolved.clone());
-            } else {
-                secret_keys.remove(k);
-            }
-            final_env.insert(k.clone(), (*resolved).clone());
-        }
-    }
-
-    // 3. `--env KEY=VAL` overrides (highest precedence).
-    for (k, raw_v) in env_overrides {
-        validate_name(k)?;
-        let mut had_ref = false;
-        let resolved = resolve_env_value_with_engine(
-            &mut sec_resolver,
-            raw_v,
-            &mut resolved_refs,
-            &mut had_ref,
-            now_secs,
-        )
-        .await?;
-        if had_ref {
-            secret_keys.insert(k.clone(), resolved.clone());
-        } else {
-            secret_keys.remove(k);
-        }
-        final_env.insert(k.clone(), (*resolved).clone());
-    }
-
-    if let Err(e) = validate_env(&final_env) {
-        zeroize_env_map(&mut final_env);
-        return Err(e.into());
-    }
-
-    let mut secrets_to_mask: Vec<Zeroizing<String>> = secret_keys.into_values().collect();
-    secrets_to_mask.extend(resolved_refs);
-    Ok((final_env, secrets_to_mask))
+    let mut source = EngineRunEnvSource::new(engine);
+    resolve_run_env(&mut source, vaults, env_files, env_overrides, now_secs).await
 }
 
 fn has_secret_ref_syntax(raw: &str) -> Result<bool> {
@@ -990,8 +1034,8 @@ fn has_secret_ref_syntax(raw: &str) -> Result<bool> {
     template_has_dern_placeholders(raw)
 }
 
-async fn resolve_env_value_with_agent(
-    client: &mut dern_agent::AgentClient,
+async fn resolve_env_value<S: RunEnvSource>(
+    source: &mut S,
     raw: &str,
     resolved_refs: &mut Vec<Zeroizing<String>>,
     had_ref: &mut bool,
@@ -1004,7 +1048,8 @@ async fn resolve_env_value_with_agent(
     {
         *had_ref = true;
         let parsed = SecretRef::parse(trimmed)?;
-        let val = resolve_with_agent(client, &parsed, now_secs)
+        let val = source
+            .resolve_secret_ref(&parsed, now_secs)
             .await
             .map_err(ResolveError::into_anyhow)?;
         if !val.is_empty() {
@@ -1040,78 +1085,8 @@ async fn resolve_env_value_with_agent(
         }
         *had_ref = true;
         let parsed = SecretRef::parse(inner)?;
-        let val = resolve_with_agent(client, &parsed, now_secs)
-            .await
-            .map_err(ResolveError::into_anyhow)?;
-        if !val.is_empty() {
-            resolved_refs.push(val.clone());
-        }
-        out.push_str(&raw[idx..open]);
-        out.push_str(&val);
-        idx = close + 2;
-    }
-    out.push_str(&raw[idx..]);
-    Ok(out)
-}
-
-async fn resolve_env_value_with_engine<N, T, C>(
-    resolver: &mut EngineSecretResolver<'_, N, T, C>,
-    raw: &str,
-    resolved_refs: &mut Vec<Zeroizing<String>>,
-    had_ref: &mut bool,
-    now_secs: u64,
-) -> Result<Zeroizing<String>>
-where
-    N: dern_core::ports::Network,
-    T: dern_core::ports::TrustStore,
-    C: dern_core::ports::Clock,
-{
-    let trimmed = raw.trim();
-    if trimmed
-        .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case("dern://"))
-    {
-        *had_ref = true;
-        let parsed = SecretRef::parse(trimmed)?;
-        let val = resolver
-            .resolve_ref(&parsed, now_secs)
-            .await
-            .map_err(ResolveError::into_anyhow)?;
-        if !val.is_empty() {
-            resolved_refs.push(val.clone());
-        }
-        return Ok(val);
-    }
-
-    let mut out = Zeroizing::new(String::with_capacity(raw.len()));
-    let mut idx = 0usize;
-    while let Some(rel_open) = raw[idx..].find("{{") {
-        let open = idx + rel_open;
-        let after_open = open + 2;
-        let Some(rel_close) = raw[after_open..].find("}}") else {
-            if raw[after_open..]
-                .trim_start()
-                .get(..7)
-                .is_some_and(|p| p.eq_ignore_ascii_case("dern://"))
-            {
-                bail!("unclosed `{{{{ dern://...` placeholder in environment value");
-            }
-            break;
-        };
-        let close = after_open + rel_close;
-        let inner = raw[after_open..close].trim();
-        if !inner
-            .get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case("dern://"))
-        {
-            out.push_str(&raw[idx..close + 2]);
-            idx = close + 2;
-            continue;
-        }
-        *had_ref = true;
-        let parsed = SecretRef::parse(inner)?;
-        let val = resolver
-            .resolve_ref(&parsed, now_secs)
+        let val = source
+            .resolve_secret_ref(&parsed, now_secs)
             .await
             .map_err(ResolveError::into_anyhow)?;
         if !val.is_empty() {
@@ -1562,5 +1537,241 @@ mod tests {
             let mode = std::fs::metadata(&out_file).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // includes inline DummyAgentBackend fixture for full IPC parity test
+    async fn shared_resolve_run_env_matches_between_agent_and_engine_sources() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use dern_agent::{
+            AgentBackend, AgentBackendFactory, AgentClient, AgentConfig, AgentServer,
+            ConcealedClipboard, DefaultApprovalHandler, LockTrigger, ManualClockSource,
+            MockClipboardBackend, NoopLockWatcher, UnlockMethod,
+        };
+
+        struct DummyAgentFactory;
+
+        #[async_trait::async_trait]
+        impl AgentBackendFactory for DummyAgentFactory {
+            async fn unlock(
+                &self,
+                _method: &UnlockMethod,
+                _profile_did: Option<&str>,
+            ) -> dern_agent::Result<Box<dyn AgentBackend>> {
+                Ok(Box::new(DummyAgentBackend))
+            }
+        }
+
+        struct DummyAgentBackend;
+
+        #[async_trait::async_trait]
+        impl AgentBackend for DummyAgentBackend {
+            fn active_did(&self) -> Option<String> {
+                Some("did:plc:alice".into())
+            }
+            fn active_label(&self) -> Option<String> {
+                Some("Personal".into())
+            }
+            fn profile_count(&self) -> usize {
+                1
+            }
+            async fn list_profiles(
+                &self,
+            ) -> dern_agent::Result<(Vec<dern_agent::ProfileInfo>, Option<String>)> {
+                Ok((Vec::new(), Some("did:plc:alice".into())))
+            }
+            async fn switch_profile(&mut self, _did: &str) -> dern_agent::Result<()> {
+                Ok(())
+            }
+            async fn list_vaults(&self) -> dern_agent::Result<Vec<dern_agent::VaultSummary>> {
+                Ok(vec![
+                    dern_agent::VaultSummary {
+                        vault: "Base".into(),
+                        name: "Base".into(),
+                        epoch: 0,
+                        role: Some("owner".into()),
+                        item_count: 0,
+                    },
+                    dern_agent::VaultSummary {
+                        vault: "Prod".into(),
+                        name: "Prod".into(),
+                        epoch: 0,
+                        role: Some("owner".into()),
+                        item_count: 1,
+                    },
+                ])
+            }
+            async fn search_items(
+                &self,
+                vault: Option<&str>,
+                _query: &str,
+                _include_archived: bool,
+                _include_trashed: bool,
+            ) -> dern_agent::Result<Vec<dern_agent::ItemSearchResult>> {
+                if vault.is_some_and(|v| v != "Prod") {
+                    return Ok(Vec::new());
+                }
+                Ok(vec![dern_agent::ItemSearchResult {
+                    vault: "Prod".into(),
+                    item_id: "stripe-1".into(),
+                    name: "Stripe".into(),
+                    kind: "#ApiKey".into(),
+                    tags: Vec::new(),
+                    urls: Vec::new(),
+                    favorite: false,
+                    archived: false,
+                    trashed: false,
+                    has_totp: false,
+                    updated_at: 0,
+                }])
+            }
+            async fn get_item(
+                &self,
+                _vault: &str,
+                _name_or_id: &str,
+            ) -> dern_agent::Result<dern_agent::ItemDetail> {
+                Ok(dern_agent::ItemDetail {
+                    vault: "Prod".into(),
+                    item_id: "stripe-1".into(),
+                    name: "Stripe".into(),
+                    kind: "#ApiKey".into(),
+                    version: 1,
+                    fields: BTreeMap::from([("key".into(), "sk_live_999888".into())]),
+                    evaluated: serde_json::Value::Null,
+                    notes: None,
+                    tags: Vec::new(),
+                    favorite: false,
+                    archived: false,
+                    needs_rotation: false,
+                    urls: Vec::new(),
+                    sections: Vec::new(),
+                })
+            }
+            async fn put_item(
+                &self,
+                _vault: &str,
+                _item: dern_agent::PutItemPayload,
+            ) -> dern_agent::Result<(String, String, u64)> {
+                Err(dern_agent::AgentError::Unsupported("none".into()))
+            }
+            async fn get_totp(
+                &self,
+                _vault: &str,
+                _name_or_id: &str,
+            ) -> dern_agent::Result<dern_agent::TotpResult> {
+                Err(dern_agent::AgentError::NotFound("none".into()))
+            }
+            async fn env_for_vault(
+                &self,
+                vault: &str,
+            ) -> dern_agent::Result<dern_agent::EnvResult> {
+                let vars = match vault {
+                    "Base" => BTreeMap::from([
+                        ("BASE_ONLY".into(), "base-secret-111".into()),
+                        ("SHARED".into(), "from-base".into()),
+                        ("OVERRIDE_ME".into(), "from-vault".into()),
+                    ]),
+                    "Prod" => BTreeMap::from([("SHARED".into(), "from-prod-222".into())]),
+                    _ => return Err(dern_agent::AgentError::NotFound(vault.to_owned())),
+                };
+                Ok(dern_agent::EnvResult {
+                    vault: vault.to_owned(),
+                    vars,
+                })
+            }
+            async fn create_passkey(
+                &self,
+                _vault: &str,
+                _req: dern_agent::PasskeyCreatePayload,
+            ) -> dern_agent::Result<dern_agent::PasskeyCreatedResult> {
+                Err(dern_agent::AgentError::Unsupported("none".into()))
+            }
+            async fn get_passkey_assertion(
+                &self,
+                _vault: Option<&str>,
+                _req: dern_agent::PasskeyAssertionPayload,
+            ) -> dern_agent::Result<dern_agent::PasskeyAssertionResult> {
+                Err(dern_agent::AgentError::NotFound("none".into()))
+            }
+            async fn list_ssh_key_entries(
+                &self,
+            ) -> dern_agent::Result<Vec<dern_agent::SshKeyEntry>> {
+                Ok(Vec::new())
+            }
+            fn zeroize_and_clear(&mut self) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AgentConfig::for_home(dir.path());
+        cfg.ssh_socket_path = None;
+        let sock = cfg.socket_path.clone();
+        let srv = Arc::new(AgentServer::with_components(
+            cfg,
+            Arc::new(ManualClockSource::new(100)),
+            ConcealedClipboard::new(
+                Arc::new(MockClipboardBackend::default()),
+                Duration::from_secs(30),
+            ),
+            Arc::new(DummyAgentFactory),
+            Arc::new(DefaultApprovalHandler::default()),
+            Arc::new(NoopLockWatcher),
+            LockTrigger::new(),
+        ));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let srv_clone = Arc::clone(&srv);
+        let task = tokio::spawn(async move { srv_clone.serve_with_ready(Some(tx)).await });
+        rx.await.unwrap();
+
+        let mut client = AgentClient::connect(&sock).await.unwrap();
+        client.unlock_passphrase("pw", None, None).await.unwrap();
+
+        let vaults = vec!["Base".to_owned(), "Prod".to_owned()];
+        let env_file_entries = vec![
+            parse_env_file_lines(
+                "FILE_REF=dern://Prod/Stripe/key\nOVERRIDE_ME=from-file\nPLAIN_PORT=8080\n",
+            )
+            .unwrap(),
+        ];
+        let cli_overrides = parse_cli_env_overrides(&[
+            "OVERRIDE_ME=postgres://{{ dern://Prod/Stripe/key }}@db/app".to_owned(),
+        ])
+        .unwrap();
+
+        let mut agent_source = super::AgentRunEnvSource::new(&mut client);
+        let (agent_env, agent_masks) = super::resolve_run_env(
+            &mut agent_source,
+            &vaults,
+            &env_file_entries,
+            &cli_overrides,
+            1_700_000_000,
+        )
+        .await
+        .unwrap();
+
+        let engine = seed_multi_vault_engine().await;
+        let (engine_env, engine_masks) = resolve_run_env_with_engine(
+            &engine,
+            &vaults,
+            &env_file_entries,
+            &cli_overrides,
+            1_700_000_000,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(agent_env, engine_env);
+        let agent_mask_strs: std::collections::BTreeSet<&str> =
+            agent_masks.iter().map(|s| s.as_str()).collect();
+        let engine_mask_strs: std::collections::BTreeSet<&str> =
+            engine_masks.iter().map(|s| s.as_str()).collect();
+        assert_eq!(agent_mask_strs, engine_mask_strs);
+        assert!(agent_mask_strs.contains("sk_live_999888"));
+        assert!(agent_mask_strs.contains("postgres://sk_live_999888@db/app"));
+        assert!(!agent_mask_strs.contains("8080"));
+
+        srv.shutdown();
+        task.await.unwrap().unwrap();
     }
 }

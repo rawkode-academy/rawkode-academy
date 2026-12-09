@@ -13,10 +13,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context as _, Result, bail};
-use dern_agent::{AgentClient, ItemDetail, compute_totp_now};
+use dern_agent::{AgentClient, ItemDetail};
 use dern_core::engine::Engine;
 use dern_core::item::{CustomField, CustomFieldKind, ItemPlaintext, ItemType};
 use dern_core::ports::{Clock, Network, SystemClock, TrustStore};
+use dern_core::totp::{totp_at, validate_totp_secret};
 use dern_core::vault::VaultRef;
 use dern_core::view::{VaultView, ViewItem};
 use url::Url;
@@ -566,13 +567,13 @@ fn resolve_attribute(
     match attr {
         SecretAttribute::Totp => {
             let secret = extract_totp_secret_for_ref(item, r)?;
-            let res = compute_totp_now(&secret, now_secs).map_err(|e| {
+            let mut res = totp_at(&secret, now_secs).map_err(|e| {
                 ResolveError::Other(anyhow::anyhow!(
                     "computing TOTP for {:?}: {e}",
                     sanitize_terminal(item.name)
                 ))
             })?;
-            Ok(Zeroizing::new(res.code.clone()))
+            Ok(Zeroizing::new(std::mem::take(&mut res.code)))
         }
         SecretAttribute::Password => {
             if let Some(sec_title) = r.section.as_deref() {
@@ -642,6 +643,20 @@ fn is_generic_totp_placeholder(field: &str) -> bool {
 }
 
 fn extract_totp_secret_for_ref(
+    item: &ItemSnapshot<'_>,
+    r: &SecretRef,
+) -> std::result::Result<Zeroizing<String>, ResolveError> {
+    let raw = extract_raw_totp_secret_for_ref(item, r)?;
+    let validated = validate_totp_secret(&raw).map_err(|e| {
+        ResolveError::Other(anyhow::anyhow!(
+            "invalid TOTP secret for {:?}: {e}",
+            sanitize_terminal(item.name)
+        ))
+    })?;
+    Ok(Zeroizing::new(validated))
+}
+
+fn extract_raw_totp_secret_for_ref(
     item: &ItemSnapshot<'_>,
     r: &SecretRef,
 ) -> std::result::Result<Zeroizing<String>, ResolveError> {
@@ -1133,7 +1148,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use dern_core::engine::{Engine, ItemInput, PERSONAL_SKEY, RichItemInput};
-    use dern_core::item::{CustomField, CustomFieldKind, CustomSection, ItemType};
+    use dern_core::item::{CustomField, CustomFieldKind, CustomSection, ItemPlaintext, ItemType};
     use dern_core::nsid;
     use dern_core::ports::memory::{MemoryClient, MemoryNetwork, MemoryTrust};
     use dern_core::ports::{SpacePolicy, SystemClock};
@@ -1441,5 +1456,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(direct_val.as_str(), "v1");
+    }
+
+    #[test]
+    fn totp_secret_extraction_validates_and_computes_rfc6238_codes() {
+        let mut pt = ItemPlaintext::new("CorpSso", ItemType::parse("#Login").unwrap());
+        pt.fields.insert(
+            "totp".into(),
+            "  otpauth://totp/Corp:alice?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA&digits=8&algorithm=SHA256  ".into(),
+        );
+        let validated = super::extract_item_totp_secret(&pt, None, None).unwrap();
+        assert!(!validated.starts_with(' '));
+        let snap = super::ItemSnapshot {
+            vault_label: "Personal",
+            name: &pt.name,
+            fields: &pt.fields,
+            evaluated: &serde_json::Value::Null,
+            notes: None,
+            sections: &pt.sections,
+        };
+        let code = super::resolve_item_field(
+            &snap,
+            &SecretRef::parse("dern://Personal/CorpSso?attribute=totp").unwrap(),
+            59,
+        )
+        .unwrap();
+        assert_eq!(code.as_str(), "46119246");
+
+        pt.fields.insert("totp".into(), "not-valid-base32!".into());
+        assert!(super::extract_item_totp_secret(&pt, None, None).is_err());
     }
 }

@@ -50,6 +50,49 @@ pub struct LoginArgs {
     pub plc: String,
 }
 
+/// Optional PDS sign-in parameters for commands that can use either an
+/// enrolled keyring session or a fresh sign-in (`--handle`).
+#[derive(Args, Clone, Default, Zeroize, ZeroizeOnDrop)]
+pub struct OptionalLoginArgs {
+    /// Handle or DID (optional when an enrolled local keyring exists).
+    #[arg(long, env = "DERN_HANDLE")]
+    pub handle: Option<String>,
+    /// PDS base URL. Optional: used to resolve the handle, which otherwise
+    /// resolves over HTTPS or through the public Bluesky resolver.
+    #[arg(long, env = "DERN_PDS")]
+    pub pds: Option<String>,
+    /// Account password, for test networks only. Without it Dern uses OAuth.
+    #[arg(long, env = "DERN_PASSWORD", hide_env_values = true)]
+    pub password: Option<String>,
+    /// PLC directory URL (defaults to `https://plc.directory` on fresh sign-in).
+    #[arg(long, env = "DERN_PLC")]
+    pub plc: Option<String>,
+}
+
+impl OptionalLoginArgs {
+    /// Builds [`LoginArgs`] using `fallback_handle` and `fallback_plc` when
+    /// omitted on the command line.
+    #[must_use]
+    pub fn to_login_args(&self, fallback_handle: &str, fallback_plc: Option<&str>) -> LoginArgs {
+        LoginArgs {
+            handle: self
+                .handle
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback_handle)
+                .to_owned(),
+            pds: self.pds.clone(),
+            password: self.password.clone(),
+            plc: self
+                .plc
+                .clone()
+                .or_else(|| fallback_plc.map(str::to_owned))
+                .unwrap_or_else(|| "https://plc.directory".to_owned()),
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Create Dern keys for a new account, set up this device and a working
@@ -1115,6 +1158,129 @@ mod tests {
             .command,
             Command::Workload(crate::commands::workload::WorkloadCommand::K8sManifest { .. })
         ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "account", "purge-pds", "--dry-run"])
+                .unwrap()
+                .command,
+            Command::Account(crate::commands::account::AccountCommand::PurgePds {
+                dry_run: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dern",
+                "account",
+                "purge-pds",
+                "--handle",
+                "alice.test",
+                "--pds",
+                "http://127.0.0.1:2583",
+                "--password",
+                "pw",
+                "--plc",
+                "http://127.0.0.1:2582",
+                "--keep-local",
+                "--confirm",
+                "did:plc:aliceaaaaaaaaaaaaaaaaaaa",
+            ])
+            .unwrap()
+            .command,
+            Command::Account(crate::commands::account::AccountCommand::PurgePds {
+                dry_run: false,
+                keep_local: true,
+                confirm: Some(_),
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "agent", "start", "--web-bridge"])
+                .unwrap()
+                .command,
+            Command::Agent(crate::commands::agent::AgentCommand::Start {
+                web_bridge: Some(0),
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dern",
+                "agent",
+                "start",
+                "--web-bridge",
+                "8787",
+                "--web-origin",
+                "http://localhost:8080",
+            ])
+            .unwrap()
+            .command,
+            Command::Agent(crate::commands::agent::AgentCommand::Start {
+                web_bridge: Some(8787),
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dern",
+                "agent",
+                "start",
+                "--web-bridge",
+                "--foreground",
+                "--web-bridge-port",
+                "8788",
+            ])
+            .unwrap()
+            .command,
+            Command::Agent(crate::commands::agent::AgentCommand::Start {
+                foreground: true,
+                web_bridge: Some(0),
+                web_bridge_port: Some(8788),
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dern",
+                "passkey",
+                "export-cxf",
+                "--out",
+                "p.cxf.json",
+                "--acknowledge-risk",
+            ])
+            .unwrap()
+            .command,
+            Command::Passkey(crate::commands::passkey::PasskeyCommand::ExportCxf {
+                acknowledge_risk: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dern",
+                "export",
+                "--out-file",
+                "p.cxf.json",
+                "--format",
+                "cxf",
+                "--acknowledge-risk",
+            ])
+            .unwrap()
+            .command,
+            Command::Export(_)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dern",
+                "item",
+                "generate",
+                "ssh",
+                "--ssh-algorithm",
+                "ssh-mldsa44-ed25519",
+            ])
+            .unwrap()
+            .command,
+            Command::Item(ItemCommand::Generate(_))
+        ));
     }
 
     #[test]
@@ -1144,6 +1310,8 @@ mod tests {
                 "set-safe",
                 "combine",
                 "verify-oidc",
+                "purge-pds",
+                "web-bridge",
             ] {
                 assert!(script.contains(kw), "{shell:?} script missing {kw}");
             }

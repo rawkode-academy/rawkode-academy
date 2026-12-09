@@ -34,6 +34,8 @@ pub struct Ctx {
     home: PathBuf,
     passphrase: OnceLock<Zeroizing<String>>,
     json: bool,
+    #[cfg(test)]
+    test_mode: bool,
 }
 
 impl Ctx {
@@ -49,6 +51,8 @@ impl Ctx {
             home,
             passphrase: OnceLock::new(),
             json: false,
+            #[cfg(test)]
+            test_mode: false,
         }
     }
 
@@ -77,6 +81,24 @@ impl Ctx {
         self.home.join("keyring.json")
     }
 
+    /// Whether a passphrase has already been cached on this context.
+    #[must_use]
+    pub fn has_cached_passphrase(&self) -> bool {
+        self.passphrase.get().is_some()
+    }
+
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    pub(crate) const fn is_test_mode(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.test_mode
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn with_test_passphrase(home: PathBuf, passphrase: &str) -> Self {
         let cell = OnceLock::new();
@@ -85,6 +107,7 @@ impl Ctx {
             home,
             passphrase: cell,
             json: false,
+            test_mode: true,
         }
     }
 
