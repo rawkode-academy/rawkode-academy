@@ -167,7 +167,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # Flux on rawkode.cloud follows the latest tag (projects/rawkode.cloud/gitops/tartan).
+      # Tag the image as latest for consumers that follow it.
       - name: Push the gitops artifact
         run: |
           flux push artifact "oci://$IMAGE/gitops:$GITHUB_SHA" \
