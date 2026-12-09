@@ -2,7 +2,7 @@
 
 > **Status:** Prototype — not yet independently audited by an external cryptography firm. Do not rely on it for production high-value secrets until reviewed.
 
-Dern (Scots for *secret* or *hidden*) is a post-quantum, end-to-end encrypted password and secrets manager built on a sans-IO hexagonal core (`dern-core`) with [atproto spaces](https://atproto.com/guides/spaces) as its identity, sharing, and synchronization transport.
+Dern (Scots for *secret* or *hidden*) is a post-quantum, end-to-end encrypted password and secrets manager built on a sans-IO hexagonal core (`dern-core`) with [atproto spaces](https://atproto.com/guides/spaces) as its identity, sharing, and synchronisation transport.
 
 ---
 
@@ -11,30 +11,33 @@ Dern (Scots for *secret* or *hidden*) is a post-quantum, end-to-end encrypted pa
 ### 1.1 Architectural Boundaries
 
 ```text
-                ┌──────────────────────────── dern / Android ──────────────────────────┐
-                │  CLI & Android UI → Engine<AtprotoNetwork, TursoTrustStore, Clock>   │
-                └──────┬──────────────────────┬───────────────────────┬────────────────┘
-                       │                      │                       │
-          ┌────────────▼─────────┐  ┌─────────▼──────────┐  ┌─────────▼──────────┐
-          │     dern-atproto     │  │     dern-store     │  │    dern-pairing    │
-          │ Directory, Publisher,│  │ TursoTrustStore    │  │ MailboxChannel,    │
-          │ VaultTransport, OAuth│  │ (AEGIS-256 + col   │  │ Sponsor/Joiner     │
-          │ DPoP, SSRF guards    │  │  AEAD), Keyring    │  │ drivers            │
-          └────────────┬─────────┘  └─────────┬──────────┘  └─────────┬──────────┘
-                       └──────────────────────┼───────────────────────┘
-                                   ┌──────────▼───────────┐
-                                   │      dern-core       │
-                                   │ crypto · records     │
-                                   │ ports · engine · FSMs│
-                                   └──────────┬───────────┘
-                                              │
-                                   ┌──────────▼───────────┐
-                                   │  dern-cue / bridge   │
-                                   │  Go cue/load Overlay │
-                                   └──────────────────────┘
+          ┌─────────── dern (CLI) / apps/desktop / apps/extension / android / ios ───────────┐
+          │  clap CLI · Tauri v2 UI · MV3 + dern-nmh · Kotlin Compose · SwiftUI + DernKit    │
+          └──────┬──────────────────────┬───────────────────────┬───────────────────────┬────┘
+                 │                      │                       │                       │
+     ┌───────────▼──────────┐ ┌─────────▼──────────┐ ┌──────────▼─────────┐ ┌───────────▼──────────┐
+     │     dern-atproto     │ │     dern-store     │ │    dern-pairing    │ │      dern-agent      │
+     │ Directory, Publisher,│ │ Keyring v3,        │ │ MailboxChannel,    │ │ IPC daemon, SSH/Git, │
+     │ VaultTransport, OAuth│ │ TursoTrustStore    │ │ Sponsor / Joiner   │ │ OS protectors, NMH   │
+     │ DPoP, Jetstream, SSRF│ │ (AEGIS-256 + v4)   │ │ drivers, tickets   │ │ (`dern-nmh` binary)  │
+     └───────────┬──────────┘ └─────────┬──────────┘ └──────────┬─────────┘ └───────────┬──────────┘
+                 └──────────────────────┴───────────────────────┴───────────────────────┘
+                                                │
+                                    ┌───────────▼───────────┐
+                                    │       dern-core       │
+                                    │ crypto · 2SKD · ports │
+                                    │ engine · view · FSMs  │
+                                    └───────────┬───────────┘
+                                                │
+           ┌────────────────────┬───────────────┼───────────────────┬────────────────────┐
+           ▼                    ▼               ▼                   ▼                    ▼
+     dern-cue +           dern-watchtower  dern-import        dern-mobile          fuzz/ & specs/
+  dern-cue-bridge         HIBP k-Anon,     1Password, BW,     UniFFI `DernClient`  8 fuzz targets,
+  Go cue/load Overlay     reuse HMAC,      KDBX, CSV, CXF,    (Android + iOS       6 Quint models
+  (pure in-memory FFI)    2FA/passkeys     `.dern-backup`     via cue-bridge)      (run + verify)
 ```
 
-`dern-core` performs zero network, disk, or clock I/O. Every external dependency sits behind an explicit trait in `dern-core::ports` (`Directory`, `Publisher`, `VaultTransport`, `PairingMailbox`, `TrustStore`, `Evaluator`, `Clock`, `Signer`, `Opener`), allowing deterministic unit, property, and adversarial scenario testing without network dependencies.
+`dern-core` performs zero network, disk, or clock I/O. Every external dependency sits behind an explicit trait in `dern_core::ports` (`Directory`, `Publisher`, `VaultTransport`, `PairingMailbox`, `TrustStore`, `Evaluator`, `Clock`, `Signer`, `Opener`), allowing deterministic unit, property, and adversarial scenario testing without network dependencies.
 
 ### 1.2 Adversary Model & Trust Assumptions
 
@@ -42,12 +45,13 @@ Dern operates under a **zero-trust storage & transport model**:
 
 | Component | Trust Level | Assumed Capabilities / Threats |
 | --- | --- | --- |
-| **PDS & atproto transport** | **Untrusted** | Reads all stored ciphertext and metadata; modifies, reorders, duplicates, backdates, or withholds any record (`RootRecord`, `DeviceRecord`, `RevocationRecord`, `MetaRecord`, `EnvelopeRecord`, `ItemRecord`, `PairingMessage`); serves stale snapshots or removed members' repos ("leaky host"); breaks TLS/ES256/P-256 classical auth (including post-quantum "harvest now, decrypt later"). |
+| **PDS & atproto transport** | **Untrusted** | Reads all stored ciphertext and metadata; modifies, reorders, duplicates, backdates, or withholds any record (`RootRecord`, `RootRotationRecord`, `DeviceRecord`, `RevocationRecord`, `RecoveryRecord`, `MetaRecord`, `EnvelopeRecord`, `ItemRecord`, `BlobRecord`, `InviteRecord`, `AuditEntry`, `RecoveryShareRecord`, `PairingMessage`); serves stale snapshots or removed members' repos ("leaky host"); breaks TLS/ES256/P-256 classical auth (including post-quantum "harvest now, decrypt later"). |
 | **Pairing network / ticket carrier** | **Untrusted** | Observes, drops, replays, reorders, or injects pairing mailbox messages; may observe a leaked pairing QR/ticket out of band. |
+| **Browser page / WebView DOM** | **Untrusted** | Executes arbitrary page JavaScript; inspects regular DOM nodes; calls `navigator.credentials.create/get`; may attempt synthetic clickjacking, origin spoofing, or reading extension storage. |
 | **Vault non-owner writers** | **Constrained** | Hold valid device keys and current vault epoch keys; may write malformed item types, attempt CUE/env injection, collide on owner item names, write after grant expiry, or race concurrent rotations. |
 | **Vault co-owners** | **Constrained** | May wrap keys for members during valid epochs, but only the vault **authority** (the DID in `VaultRef`) may sign `MembershipLog` mutations. |
-| **Local disk / storage engine** | **Untrusted at rest** | Subject to offline filesystem inspection, database page/column inspection, and backup leaks when the device is locked or key material is rotated. |
-| **Client endpoint (while unlocked)** | **Trusted TCB** | The local OS process, memory, and local clock (`SystemClock`) while the user has unlocked the keyring are trusted. Hardened via `unsafe_code = "forbid"` (except audited FFI in `dern-cue-bridge` and UniFFI macro scaffolding in `dern-mobile`), `Zeroize` / `ZeroizeOnDrop`, `PR_SET_DUMPABLE=0`, `RLIMIT_CORE=0`, and strict file permissions (`0700`/`0600`). |
+| **Local disk / storage engine / backups** | **Untrusted at rest** | Subject to offline filesystem inspection, SQLite/Turso page and column inspection, device seizures while locked or in Travel Mode, and backup leaks. |
+| **Client endpoint (while unlocked)** | **Trusted TCB** | The local OS process, memory, and local clock (`SystemClock`) while the user has unlocked the keyring are trusted. Hardened via `unsafe_code = "forbid"` (except audited FFI in `dern-cue-bridge` and UniFFI scaffolding in `dern-mobile`), `Zeroize` / `ZeroizeOnDrop`, `PR_SET_DUMPABLE=0`, `RLIMIT_CORE=0`, strict file permissions (`0700`/`0600`), and hardware key wrapping on mobile and desktop. |
 
 ---
 
@@ -55,34 +59,33 @@ Dern operates under a **zero-trust storage & transport model**:
 
 ### 2.1 Primitives
 
-Dern uses **no classical signatures** anywhere and **only hybrid post-quantum key encapsulation**:
+Dern uses **no classical signatures** anywhere in its own protocol and **only hybrid post-quantum key encapsulation**:
 
 | Role | Primitive & Parameters | Details |
 | --- | --- | --- |
-| **Digital signatures** | **ML-DSA-65** (FIPS 204) | Context string `b"dern/v1"`. Production code signs exclusively via `&dyn Signer` (`Signer::sign`), which invokes FIPS 204 **hedged/randomized signing** (`sign_randomized` with OS CSPRNG) for fault-injection resilience. Inherent `MlDsaKey::sign_deterministic` is preserved solely for known-answer tests (`tests/kat.rs`). |
-| **Key encapsulation (KEM)** | **X-Wing** (`ML-KEM-768` + X25519, IETF draft-06) | Hybrid security: remains IND-CCA2 secure if either ML-KEM-768 or X25519 holds. Single-use symmetric key derived via `HKDF-SHA256` (`dern/v1/kem-dem` + `info`) over `(shared_secret, enc)`, followed by `ChaCha20-Poly1305` with an all-zero 96-bit nonce (safe because each X-Wing encapsulation derives a fresh one-time key). |
+| **Digital signatures** | **ML-DSA-65** (FIPS 204) | Context string `b"dern/v1"`. Production code signs exclusively via `&dyn Signer` (`Signer::sign`), which invokes FIPS 204 **hedged/randomised signing** (`sign_randomized` with OS CSPRNG) for fault-injection resilience. `MlDsaKey::sign_deterministic` is used solely for known-answer tests (`tests/kat.rs`). |
+| **Key encapsulation (KEM)** | **X-Wing** (`ML-KEM-768` + X25519, IETF draft-06) | Hybrid security: remains IND-CCA2 secure if either ML-KEM-768 or X25519 holds. Single-use DEM keys derive via `HKDF-SHA256` (`dern/v1/kem-dem` + `info` with `ChaCha20-Poly1305` and zero 96-bit nonce, or `dern/v2/kem-xchacha-dem` + `info` with `XChaCha20-Poly1305` and random 192-bit nonce). |
 | **Symmetric AEAD** | **XChaCha20-Poly1305** | 256-bit keys and fresh random 192-bit OS-CSPRNG nonces per encryption; preserves 128-bit security margin against Grover's algorithm and eliminates nonce collision risk across devices. |
-| **KDF / Subkey derivation** | **HKDF-SHA256** & **Argon2id** | Domain-separated key derivation (`dern/v1/*`, `dern/v2/*`). Password stretching uses Argon2id (`64 MiB`, `t=3`, `p=1` default; enforced untrusted bounds `16 MiB..=1 GiB`, `t=1..=100`, `p=1..=16`). |
-| **Local database encryption** | **Turso AEGIS-256** + **XChaCha20-Poly1305 column AEAD** | Dual-layer encryption at rest (storage engine + application layer; see Section 7.2). |
+| **KDF / Subkey derivation** | **HKDF-SHA256** & **Argon2id** | Domain-separated key derivation (`dern/v1/*`, `dern/v2/*`, `dern/v3/*`). Password stretching uses Argon2id (`64 MiB`, `t=3`, `p=1` default; enforced untrusted bounds `16 MiB..=1 GiB`, `t=1..=100`, `p=1..=16`, salt `16..=64` bytes). |
+| **Local database encryption** | **Turso AEGIS-256** + **XChaCha20-Poly1305 column AEAD** | Dual-layer encryption at rest across storage engine and schema v4 application columns (Section 4.4). |
 
-### 2.2 Canonical Transcripts & AAD Binding
+### 2.2 Canonical Transcripts & Domain Separation
 
-Dern **never** hashes, signs, or authenticates raw JSON strings. A PDS can re-order JSON keys or re-encode whitespace; therefore every signature and AEAD associated-data tag is computed over a `dern_core::encoding::Transcript`:
+Dern **never** hashes, signs, or authenticates raw JSON strings. A PDS can reorder JSON keys or re-encode whitespace; therefore every signature and AEAD associated-data tag is computed over a `dern_core::encoding::Transcript`:
 
-- A `Transcript` starts with `("domain", <domain_string>)` and appends `(label, value)` pairs where every field is length-prefixed as big-endian `u32`: `u32::to_be_bytes(len) || bytes`.
+- Every `Transcript` starts with `("domain", <domain_string>)` and appends `(label, value)` pairs with big-endian `u32` length prefixes (`u32::to_be_bytes(len) || bytes`).
 - Optional fields use `append_opt` (`tag = 0` for absent, `tag = 1 || len || value` for present), preventing ambiguity between absent and empty values.
-- Domain separators include:
-  - Public identity & recovery: `dern/v1/root`, `dern/v1/device`, `dern/v1/device-vouched`, `dern/v1/revocation`, `dern/v2/root-rotation`, `dern/v2/recovery`, `dern/v2/recovery-aad`
-  - Vaults & KEM: `dern/v1/kem-dem`, `dern/v1/meta-name`, `dern/v1/meta`, `dern/v1/envelope-rkey`, `dern/v1/envelope-context`, `dern/v1/envelope`, `dern/v1/item`, `dern/v1/item-aad`
-  - Pairing: `dern/v1/pairing-session`, `dern/v1/pairing-aead`, `dern/v1/pairing-aad`, `dern/v1/pairing-sas`, `dern/v1/pairing-hello`, `dern/v1/pairing-challenge`, `dern/v1/pairing-welcome`
-  - Machine delivery & CRLs: `dern/v1/bundle-context`, `dern/v1/bundle`, `dern/v2/crl-root`, `dern/v2/crl-device`
-  - Local storage: `dern/v2/turso-col`, `dern/v2/turso-col-aad`, `dern/v2/known-vault-tag`, `dern/v2/keyring`
+- Domain separators across the protocol:
+  - **Identity, recovery & rotation:** `dern/v1/root`, `dern/v1/device`, `dern/v1/device-vouched`, `dern/v1/revocation`, `dern/v1/account`, `dern/v1/account/root+kem`, `dern/v2/root-rotation`, `dern/v2/pwhash`, `dern/v2/muk`, `dern/v2/recovery`, `dern/v2/recovery-aad`
+  - **Vaults, envelopes, items & blobs:** `dern/v1/kem-dem`, `dern/v2/kem-xchacha-dem`, `dern/v1/meta-name`, `dern/v1/meta`, `dern/v1/envelope-rkey`, `dern/v1/envelope-context`, `dern/v1/envelope`, `dern/v1/item-key`, `dern/v1/item`, `dern/v1/item-aad`, `dern/v2/blob`, `dern/v2/blob-chunk-aad`, `dern/v2/invite`, `dern/v2/invite-name`, `dern/v2/invite-rkey`
+  - **Pairing & Native Messaging:** `dern/v2/pairing-ticket`, `dern/v1/pairing-session`, `dern/v1/pairing-aead`, `dern/v1/pairing-aad`, `dern/v1/pairing-sas`, `dern/v1/pair-hello`, `dern/v1/pair-challenge`, `dern/v1/pair-welcome`, `dern/v1/pair-ack`, `dern/v1/nmh-handshake`, `dern/v1/nmh-handshake-aad`, `dern/v1/nmh-sas`, `dern/v1/nmh-c2s`, `dern/v1/nmh-s2c`, `dern/v1/nmh-frame`
+  - **Machines, audit log, Shamir, backups & local storage:** `dern/v1/bundle-context`, `dern/v1/bundle`, `dern/v2/crl-root`, `dern/v2/crl-device`, `dern/v2/audit`, `dern/v2/shamir-commit`, `dern/v2/shamir-share`, `dern/v2/recovery-share`, `dern/v2/recovery-share-aad`, `dern/v2/recovery-share-sig`, `dern/v2/recovery-share-rkey`, `dern/v1/backup-aead`, `dern/watchtower/v1/reuse-hmac`, `dern/watchtower/v1/password-reuse`, `dern/v1/keyring`, `dern/v2/keyring`, `dern/v3/protector`, `dern/v3/protector/dpapi`, `dern/v3/fido2-hmac-kek`, `dern/v3/fido2-wrap`, `dern/v3/fido2-data`, `dern/v2/turso-col`, `dern/v2/turso-col-aad`, `dern/v2/known-vault-tag`
 
 ### 2.3 Key Hierarchy
 
 ```mermaid
 flowchart TD
-    PW["Master Password (memorized)"] --> ARGON["Argon2id (salt = HKDF('dern/v2/pwhash', did || salt))"]
+    PW["Master Password (memorised)"] --> ARGON["Argon2id (salt = HKDF('dern/v2/pwhash', did || salt))"]
     SK["SecretKey DERN-A1-... (128-bit random)"] --> MUK["HKDF-SHA256('dern/v2/muk') -> MUK"]
     ARGON --> MUK
     MUK --> REC["RecoveryRecord (XChaCha20-Poly1305, signed by RootKey)"]
@@ -95,157 +98,213 @@ flowchart TD
     D1 -->|Device KEM receives| ENV_D["Device VaultKey Envelopes"]
     ENV_A --> VK["VaultKey (256-bit symmetric)"]
     ENV_D --> VK
-    VK -->|XChaCha20-Poly1305| ITEM["ItemPlaintext (padded to 256B..64KiB) + Vault Name"]
+    VK -->|XChaCha20-Poly1305| ITEM["ItemPlaintext (padded 256B..256KiB) + Vault Name + BlobKey"]
 ```
 
-Crucially, **enrolled devices never store `AccountKeys`** (`RootKey` or `AccountKey` private halves). A compromised laptop can write to vaults it has envelopes for and can vouch for new devices, **but cannot revoke devices, cannot mint root rotations, and cannot recover other devices' vaults without the recovery secret**.
+**Enrolled devices never store `AccountKeys`** (`RootKey` or `AccountKey` private halves). A compromised laptop can write to vaults it holds envelopes for and vouch for new devices, **but cannot revoke devices, mint root rotations, or recover other devices' vaults without the recovery secret**.
 
 ---
 
-## 3. Two-Secret Key Derivation (2SKD), Emergency Kit & Root Key Rotation
+## 3. Two-Secret Key Derivation (2SKD), Emergency Kit & Root Rotation
 
 ### 3.1 2SKD (`SecretKey` + Master Password)
 
-New accounts protect their `AccountKeys` with **Two-Secret Key Derivation (2SKD)** (`dern_core::recovery`):
+Accounts initialised with `--2skd` (CLI, Desktop, Android, iOS) protect `AccountKeys` with **Two-Secret Key Derivation (`dern_core::recovery`)**:
 
-1. **Secret Key (`SecretKey`)**: 128-bit OS-CSPRNG secret formatted as `DERN-A1-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX` using Crockford Base32 (26 data symbols with verified 2 zero padding bits) and a 30-bit Bech32m BCH checksum (`hrp = "dern-a1"`). The alphabet uses exclusively QR Alphanumeric characters for compact QR encoding and resilient manual entry (`I/L -> 1`, `O -> 0` normalization; invalid checksums or non-canonical padding bits rejected).
-2. **Master Unlock Key (`MUK`)**:
+1. **Secret Key (`SecretKey`):** 128-bit OS-CSPRNG secret formatted as `DERN-A1-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX` using Crockford Base32 (26 data symbols with verified 2 zero padding bits) and a 30-bit Bech32m BCH checksum (`hrp = "dern-a1"`). Only QR Alphanumeric characters are used, and parsing normalises `I/L -> 1` and `O -> 0` while rejecting invalid checksums or non-canonical padding bits.
+2. **Master Unlock Key (`MUK`):**
    ```text
    pwhash_salt = HKDF-SHA256(salt = "dern/v2/pwhash", ikm = Transcript(did, salt), info = "dern/v2/pwhash")
    pwhash      = Argon2id(master_password, pwhash_salt, m_cost, t_cost, p_cost)
    MUK         = HKDF-SHA256(salt = "dern/v2/muk", ikm = pwhash || secret_key, info = "dern/v2/muk")
    ```
-3. **Signed Recovery Record (`academy.rawkode.dern.recovery`)**: `AccountKeys` (64-byte root + KEM seeds) are sealed under `MUK` with XChaCha20-Poly1305, binding `(did, rootKey, createdAt, salt, mCost, tCost, pCost)` in AEAD AAD (`dern/v2/recovery-aad`), and signed by the account's `RootKey` (`dern/v2/recovery`).
-   - **Pre-KDF DoS mitigation**: `open_recovery` verifies `expected_did`, `expected_root`, `Argon2Params::validate()`, and the **ML-DSA-65 signature** *before* executing Argon2id, preventing an untrusted PDS from forcing expensive KDF computations or parameter tampering.
-   - **Password / Secret Key rotation without vault re-encryption**: `rewrap_recovery` and `rewrap_recovery_with_secret_key` unwrap `AccountKeys` with the old `MUK` and seal a fresh `RecoveryRecord` under a new salt and new `MUK`, leaving all vault keys untouched.
-4. **Emergency Kit PDF (`emergency_kit_pdf`)**: Generates a self-contained PDF 1.4 document with handle, DID, root fingerprint, formatted `DERN-A1-...` key, QR code, and a blank hand-write-in box for the Master Password (which is never written digitally into the PDF).
+3. **Zero secrets sent to the PDS:** Neither `SecretKey`, Master Password, nor `MUK` ever leaves the client. The account's Personal vault on the PDS stores only the signed `RecoveryRecord` (`academy.rawkode.dern.recovery`, `rkey = self`), sealing the 64-byte `AccountKeys` seeds under `MUK` with XChaCha20-Poly1305 (`dern/v2/recovery-aad` binding `(did, rootKey, createdAt, salt, mCost, tCost, pCost)`) and signed by `RootKey` (`dern/v2/recovery`).
+   - **Pre-KDF DoS mitigation:** `open_recovery` validates `expected_did`, `expected_root`, `Argon2Params::validate()`, and the **ML-DSA-65 signature** *before* executing Argon2id.
+   - **Credential rotation without vault re-encryption:** `rewrap_recovery` (`dern passwd-master`) and `rewrap_recovery_with_secret_key` unwrap `AccountKeys` with the old `MUK` and seal a fresh `RecoveryRecord` under a fresh salt and `MUK`, leaving all vault keys untouched.
+4. **Emergency Kit PDF (`emergency_kit_pdf` / `dern kit pdf --out`):** Renders a self-contained PDF 1.4 document with handle, DID, root fingerprint, formatted `DERN-A1-...` key, QR code, and a blank hand-write-in box for the Master Password (which is never written digitally into the PDF).
 
 ### 3.2 Root & Account Key Rotation (`RootRotationRecord`)
 
-If `AccountKeys` need rotation (e.g., suspected kit exposure or scheduled hygiene), `Engine::rotate_root_key` / `rotate_root_key_2skd`:
+`Engine::rotate_root_key` / `rotate_root_key_2skd` (`dern device rotate-root`):
 
-1. Signs a `RootRotationRecord` (`academy.rawkode.dern.rootRotation`, `rkey = r<seq>`) using the **old root key**, committing to `(did, seq, old_root_key, new_root_key, new_account_key, rotated_at)`.
-2. Publishes the new `RootRecord`, re-certifies active unrevoked devices under the new root key, re-wraps active vaults' current keys to the new `AccountKey`, and seals a fresh `RecoveryRecord` (for 2SKD).
-3. Verifying clients (`VerifiedAccount::verify`) accept the new `RootRecord` **only** if a valid, unbroken chain of signed `RootRotationRecord` transitions connects the locally pinned `expected_old` root key to `new_root_key`. Once verified, `TrustStore::set_pinned_root(did, expected_old, new_key)` atomically compares-and-swaps the pin (`Error::RootKeyChanged` if the stored pin matches neither `expected_old` nor `new_key`), preserving all locally `remembered` revocations across the rotation.
-
----
-
-## 4. Identity Verification, Certificates & Revocation
-
-### 4.1 Trust Anchors & Out-of-Band Verification
-
-- **No silent TOFU for third parties**: Every account's root key is identified by `<did>#<sha256_hex(root_key)>` (`TrustAnchor`). Sharing a vault or opening a shared vault refuses unconfirmed authorities unless the user explicitly verifies the fingerprint out of band (`confirm_account`, `join_vault --trust`).
-- **DNS TXT anchor verification (`_dern.<handle>`)**: Clients can optionally cross-check fingerprints via DNS-over-HTTPS (`resolve_dns_anchor`, `parse_dns_anchor_txt`), rejecting conflicting TXT records or forbidden DIDs.
-- **Encrypted contact synchronization (`dern.contacts`)**: Confirmed contacts (`did -> root_fingerprint`) are stored in an owner-only internal item (`CONTACTS_ITEM_ID`) inside the user's encrypted Personal vault and automatically imported across the user's devices on sync (`sync_contacts`).
-
-### 4.2 Certificate Chains & Revocations (`cert.rs`)
-
-- **Ordered first-valid-wins admission**: `cert::reachable` processes `DeviceRecord`s in list order; the first valid certificate for a `device_id` whose issuer is anchored (`root` or an already-admitted `DeviceKind::Full` device) wins, preventing an attacker or malicious PDS from injecting conflicting certificates for an existing `device_id`. `verify_chain` additionally checks that the resolved `(public, name, kind)` matches the presented leaf.
-- **Cascading revocation**: Revoking a device (`RevocationRecord` signed by the root key, or any root along a verified rotation chain) revokes that device **and transitively every device it vouched for**, regardless of signing timestamps.
-- **PDS withholding resistance**: Once a client observes a revocation for a confirmed account, it persists it in `TrustStore::remember_revocations`. Even if a compromised PDS later omits the `RevocationRecord`, the client keeps the device revoked forever.
-- **Offline chain check vs CRLs**: `verify_chain` (used by pairing joiners and machine bundle verification) runs offline without PDS access (`revocations = []`). To close this window for machines, owners can issue short-lived `SignedCrl` snapshots (`academy.rawkode.dern.crl`) verified via `bundle::verify_crl` and `bundle::open_with_crl`.
+1. Signs a `RootRotationRecord` (`academy.rawkode.dern.rootRotation`, `rkey = r<seq>`) using `old_root_key`, committing to `(did, seq, old_root_key, new_root_key, new_account_key, rotated_at)`.
+2. Publishes the updated `RootRecord`, re-certifies active unrevoked devices under `new_root_key`, re-wraps active vaults' current keys to `new_account_key`, and seals a fresh `RecoveryRecord` when using 2SKD.
+3. Verifying clients (`VerifiedAccount::verify`) accept the new `RootRecord` **only** if an unbroken chain of signed `RootRotationRecord`s links the locally pinned `expected_old` root key to `new_root_key`. `TrustStore::set_pinned_root(did, expected_old, new_key)` atomically compares-and-swaps the pin (`Error::RootKeyChanged` otherwise) while preserving all `remembered` revocations.
 
 ---
 
-## 5. Vault Confidentiality, Membership Log & Crash-Resumable Rotation
+## 4. Cryptography, Storage Hardening & In-Memory CUE Bridge
 
-### 5.1 Membership Log (`MembershipLog`)
+### 4.1 Trust Anchors, Certificates & Revocation
 
-Each vault's membership and epoch history is a hash-chained log of `MetaRecord` entries (`seq = 0, 1, ...`, `rkey = s<seq>`):
+- **No silent third-party TOFU:** Every account's root key is identified by `<did>#<sha256_hex(root_key)>` (`TrustAnchor`). Sharing or opening a shared vault refuses unconfirmed authorities unless verified out of band (`dern anchor`, `confirm_account`, `join --trust`) or cross-checked via `_dern.<handle>` DNS-over-HTTPS TXT records (`resolve_dns_anchor`). Confirmed contacts sync encrypted via `.dern/contacts` and `.dern/index`.
+- **First-valid-wins certificate chains (`cert::reachable`):** Processes `DeviceRecord`s in list order; the first valid certificate for each `device_id` anchored to the root or an already-admitted `DeviceKind::Full` device wins. `verify_chain` verifies that `(public, name, kind)` matches the leaf.
+- **Cascading revocation & withholding resistance:** Revoking a device transitively revokes every device it vouched for regardless of timestamps. Observed revocations are persisted in `TrustStore::remember_revocations` so a PDS omitting `RevocationRecord`s later cannot restore a revoked device. Offline machine verification accepts `SignedCrl` snapshots (`academy.rawkode.dern.crl`).
 
-- **Authority-only writes**: Only the vault's authority DID (`VaultRef::authority()`) may sign membership log entries (`HARDENED` rule), and entries must live in the authority's own repo with strictly sorted member DIDs. Co-owners can wrap keys for members within an epoch, but cannot fork membership.
-- **Fork resolution & rollback resistance**: When the authority's own devices race or a malicious PDS presents forks, `MembershipLog::verify` selects deterministically:
-  1. Any entry along this device's previously accepted head (`meta_high_water`, `seen`), refusing with `Error::Rollback` if that history is missing or broken.
-  2. Otherwise, the branch anchored by an active unrevoked device with greatest depth (`height`), breaking ties by highest SHA-256 digest.
-  - Because an entry signed by a since-revoked device remains valid once an active device chains over it, revoking a vault's creator device does not brick the vault. If a post-revocation rotation failed partway, returning devices with `seen` keep working until an active device rotates, while fresh devices refuse unanchored revoked heads.
+### 4.2 Vault Confidentiality, Membership Log & Crash-Resumable Rotation
 
-### 5.2 4-Step Non-Atomic Key Rotation & Crash Recovery
+- **Authority-only `MembershipLog`:** Only the vault authority's devices may sign `MetaRecord` entries (`seq = 0, 1, ...`, `rkey = s<seq>`) in the authority's own repo with strictly sorted member DIDs. Deterministic fork resolution prefers the device's `meta_high_water` (`seen`) branch, then an active-device-anchored branch of greatest depth, then highest SHA-256 digest.
+- **4-step crash-resumable `Rotation`:**
+  ```text
+  Planned ─▶ RevokingAccess ─▶ WrappingKeys ─▶ Reencrypting ─▶ Activating ─▶ Done
+  ```
+  `Engine::drive_rotation` persists each `Rotation` state (including `new_key: VaultKey`) encrypted into `TrustStore::save_rotation` before executing its effect. On crash recovery (`resume_rotation` / `rotate` / `unshare` / `sweep`), the persisted plan resumes cleanly. Right before `Activating`, `execute_rotation_step` re-syncs the vault (`open_vault`) and re-encrypts any concurrent old-epoch delta writes (`reencrypt_delta_items`) into `new_epoch` at a strictly higher version.
+- **Items, blobs & rollback protection:** `ItemRecord`s bind `(vault, item_id, epoch, version, prev, created_at, AuthorRef)` in `dern/v1/item-aad`, pad plaintexts to 7 buckets (`256 B`, `1 KiB`, `4 KiB`, `16 KiB`, `64 KiB`, `128 KiB`, `256 KiB`), enforce `created_at` and `ViewContext::now` against grant `expires_at`, resolve same-name collisions in favour of owner-authored items, and pin monotonic `(version, epoch, digest)` marks in `TrustStore`. File attachments (`academy.rawkode.dern.blob`, up to `32 MiB`) stream into fixed `64 KiB` padded chunks (`65,536` bytes: `4`-byte length prefix + payload + zero pad), each encrypted with `XChaCha20-Poly1305` under a fresh `blob_key` binding `(vault, item_id, blob_id, chunk_index, is_final)` in `dern/v2/blob-chunk-aad` and verified against the ciphertext SHA-256 stored inside `ItemPlaintext`.
 
-When removing a member, demoting a writer/co-owner, revoking a device, or sweeping expired grants, `Rotation` advances through four ordered steps:
+### 4.3 Keyring (`dern-store::keyring`) & OS Protectors (`dern-agent::protectors`)
 
-```text
-Planned ─▶ RevokingAccess ─▶ WrappingKeys ─▶ Reencrypting ─▶ Activating ─▶ Done
-```
+- **Atomic `fd-lock` keyring:** `keyring.json` (v3 multi-account `AccountProfile`s) is exclusively locked via `fd-lock`, written to a `0600` temp file and `fsync`ed before atomic rename, and opened with `O_NOFOLLOW` on Unix to refuse symlinks.
+- **Keyring sealing:** Sealed with `PassphraseProtector` (`Argon2id` + `XChaCha20-Poly1305`, binding format version, scheme, and Argon2id parameters in `Transcript("dern/v2/keyring")`) or `DeviceKeyProtector` (hardware/Keystore/Secure Enclave 256-bit key).
+- **Desktop/CLI OS protectors (`dern-agent::protectors`):** Pure-Rust subprocess adapters (`SystemCommandRunner` with `DERN_*` scrubbed from child environments and secrets passed via stdin, zero C-library dependencies) implement:
+  - `MacOsKeychainProtector` (`security`)
+  - `LinuxSecretServiceProtector` (`secret-tool` / kernel `keyctl`)
+  - `WindowsDpapiProtector` (DPAPI `ProtectedData` via PowerShell)
+  - `Fido2HmacSecretProtector` (`fido2-assert` `hmac-secret` extension, binding `dern/v3/fido2-hmac-kek` and `dern/v3/fido2-wrap`)
 
-1. **Crash persistence**: Before executing each effect, `Engine::drive_rotation` persists the `Rotation` state (including the generated `new_key: VaultKey`) into `TrustStore::save_rotation` (encrypted with column AEAD). On restart, `resume_rotation` / `rotate` / `unshare` / `sweep` reloads the persisted plan and resumes from the interrupted step without generating conflicting keys or leaving half-rotated epochs.
-2. **Pre-Activate delta re-sync**: Because writers still hold the old epoch key until `Activating` publishes the new `MetaRecord`, concurrent writes can land under the old epoch while `Reencrypting` is running. Right before publishing the `Activating` entry, `execute_rotation_step` re-syncs the vault (`open_vault`) and re-encrypts any updated items into `new_epoch` at a strictly higher version (`reencrypt_delta_items`), ensuring zero lost writes and preventing version rollbacks across epochs.
+### 4.4 Turso Defence-in-Depth (`dern-store::trust`, Schema v4)
 
-### 5.3 Item Integrity, Expiry, Rollback Protection & CUE Isolation
+`TursoTrustStore` combines two independent cryptographic layers across `0700` state directories and `0600` DB/WAL/SHM/journal files:
 
-- **Per-item version chain**: Every `ItemRecord` is encrypted under the active `VaultKey` (XChaCha20-Poly1305 with `VaultRef`, `item_id`, `epoch`, `version`, `prev`, `created_at`, and `AuthorRef` bound in `dern/v1/item-aad`), padded to fixed buckets (256 B, 1 KiB, 4 KiB, 16 KiB, 64 KiB), and signed by the writing device. Versions must chain by `prev` digest (`version < 2^48`), except owners may rebase during rotation or repair.
-- **Expiry enforcement**: Grants carry `expires_at` in `MetaRecord`. `ItemRecord::created_at` is signed and authenticated inside AEAD AAD; `view::build` compares both `created_at` and the verifier's `ViewContext::now` against member expiries for that epoch, rejecting post-expiry writes even before an owner runs `sweep` / `sweep_auto`.
-- **Name-collision precedence**: `VaultView::items` resolves live items by `item_id` first, then resolves name collisions in favor of **Owner-authored items over non-owner writer items** (breaking ties by lowest `item_id`), preventing a writer from shadowing an owner's item or `.dern/config`.
-- **High-water rollback protection**: `TrustStore` persists `item_marks` `(version, epoch, digest)` and `meta_heads` `(seq, digest)` monotonically. Older versions, epoch rollbacks, or competing digests below the accepted mark are refused.
-- **CUE evaluation & quarantine**: `dern-cue-bridge` evaluates vault configs purely in memory via Go `cue/load` `Config.Overlay` (zero plaintext files on disk; external registry imports off by default and pinned by `cue.mod/sum.cue` when opted in). Item types must be valid CUE definitions (`#Name`) or reserved internal types (`dern.config`, `dern.link`, `dern.contacts`), values reach CUE only via escaped ASCII literals (`cue_string`), secret field values are redacted from CUE error output (`redact_secrets`), and `evaluate_isolated` quarantines malformed non-owner writer items with warnings rather than DoS-ing the vault.
+1. **Storage engine layer:** Turso native **AEGIS-256** database encryption under `db_key`.
+2. **Application-layer column AEAD (schema v4):** A dedicated column subkey `col_key = HKDF-SHA256(db_key, "dern/v2/turso-col")` seals sensitive blobs with `XChaCha20-Poly1305` across all 13 tables (`pins`, `item_marks`, `meta_heads`, `revocations`, `snapshots`, `known_vaults`, `accounts`, `rotation_plans`, `item_index`, `write_outbox`, `sync_cursors`, `generator_history`, and `travel_state`).
+   - Every cell binds `(table, row_key, schema_version)` via `Transcript("dern/v2/turso-col-aad")`, detecting cross-table moves, row swaps, bitflips, and version downgrades.
+   - `item_marks` and `meta_heads` cross-check SQL integer columns against authenticated packed blobs.
+   - `known_vaults` keys rows by a secret keyed tag (`Transcript("dern/v2/known-vault-tag")`), hiding vault URIs even at SQL-column granularity.
+   - Legacy v1/v2/v3 databases upgrade atomically inside a single `Immediate` transaction before updating `PRAGMA user_version = 4`.
 
----
+### 4.5 In-Memory Offline Go CUE Bridge (`dern-cue-bridge` & `dern-cue`)
 
-## 6. Device Pairing & Machine Delivery
-
-### 6.1 Device Pairing (`dern-core::pairing`, `dern-pairing`)
-
-- **Ticket & private mailbox**: A `PairingTicket` (`dernpair:...`) carries a 256-bit `PairingSecret`, optional expiry (`expires_at`), and optional `did_hint`. Devices derive an unlinkable mailbox `session_id = HKDF(secret, "dern/v1/pairing-session")` in space `academy.rawkode.dern.pairing`.
-- **AEAD over every mailbox message**: Every `PairingPayload` (`Hello`, `Challenge`, `Welcome`, `Ack`, and `Reject`) is sealed with XChaCha20-Poly1305 under `HKDF(secret, "dern/v1/pairing-aead")`, binding `(session_id, from, seq)` in `dern/v1/pairing-aad`. A PDS or ticket-less attacker cannot read device metadata, inject messages, or spoof `Reject`.
-- **Challenge-bound SAS & dual-screen confirmation**: The sponsor generates a random 32-byte challenge nonce *after* receiving `Hello` (`Challenge { nonce, hello_digest }`). Both devices display the 8-digit SAS derived via `HKDF(ikm = secret, salt = challenge_transcript.digest(), "dern/v1/pairing-sas")`. **Both** `Sponsor` and `Joiner` transition through explicit `AwaitingApproval` states; `Joiner::on_welcome` verifies `did == expected_did`, `challenge_digest`, and `cert::verify_chain` (supporting both `Certifier::Root` and `Certifier::Device` vouch chains) before persisting identity or pinning the root key.
-
-### 6.2 Machine Bundles & Environment Policy
-
-- **Offline machine trust**: Machines have no atproto account; they hold an ML-DSA-65 + X-Wing keypair (`0600`, non-symlink) and a pinned `TrustAnchor` (`<did>#<fp>`).
-- **Bundle sealing & opening**: Only `DeviceKind::Full` devices may seal `Bundle`s (`academy.rawkode.dern.bundle`, default TTL 1h, max 7d). `bundle::open_with_crl` verifies:
-  1. Optional `SignedCrl` (`verify_crl`, rejecting bundles whose issuer device, issuer chain, or recipient is revoked);
-  2. Optional `allowed_issuers` device ID allowlist;
-  3. Certificate chain to the pinned `TrustAnchor` (`cert::verify_chain`, requiring `Full` issuer);
-  4. ML-DSA-65 signature over `dern/v1/bundle`, expiry/skew bounds (`MAX_SKEW = 300s`), X-Wing KEM decryption, and `env_policy::validate_env`;
-  5. Persistent `ReplayGuard` (under `fd-lock`): locks the machine to its first vault and strictly enforces monotonic `(epoch, issued_at, digest)` (refusing epoch rollbacks, older timestamps, and same-second different-digest swaps).
-- **Environment variable policy (`env_policy`)**: Fail-closed rejection of NUL bytes, invalid identifier names, `DERN_*` variables, and execution-hijacking variables (`PATH`, `HOME`, `LD_*`, `DYLD_*`, `OPENSSL_*`, `GIT_*`, `SSH_*`, `PYTHON*`, `NODE_*`, `CARGO_*`, proxy/TLS overrides, etc., allowing only narrow registry tokens such as `NPM_TOKEN`, `CARGO_REGISTRY_TOKEN`). Secret buffers are zeroized prior to `exec`.
+- **Pure in-memory `Config.Overlay`:** `bridge.go` maps vault modules and `zz_dern_items.cue` into a synthetic virtual root (`/__dern_inmem_overlay__`) via `cue/load`'s `Config.Overlay` with `Env: []string{}`. Zero plaintext secrets or module files touch disk, `/tmp`, `/dev/shm`, or CUE caches.
+- **Offline by default (`allow_registry: false`):** Uses `denyRegistry` to refuse external network/registry fetches unless explicitly opted in, in which case `pinnedRegistry` requires every direct and transitive dependency in `cue.mod/module.cue` to match SHA-256 checksums in `cue.mod/sum.cue`.
+- **Audited FFI & resource budgets:** `unsafe_code = "deny"` is confined to the small C-ABI wrapper in `dern-cue-bridge/src/lib.rs`. C strings allocated by Go are scrubbed (`clear(buf)`) in `cue_free_string` before `free`, Go request/response buffers are cleared on return, and evaluation enforces bounded wall-clock timeouts (`10s` default, `60s` max), JSON nesting depth (`64`), AST/value node count (`250,000`), and serialised output size (`16 MiB` default, `64 MiB` max).
+- **Injection & error isolation:** `items_source` passes item names and values exclusively through `cue_string` (ASCII-escaped literals; `\(` is escaped as data), `redact_secrets` scrubs concrete field values (quoted, unquoted, trimmed, and multiline segments) from CUE error messages, and `Evaluator::evaluate_isolated` quarantines malformed non-owner writer items with warnings rather than breaking vault reads.
 
 ---
 
-## 7. Storage Hardening & Network/Platform Controls
+## 5. Desktop (`apps/desktop`), Local Agent (`dern-agent`) & Extension (`apps/extension`)
 
-### 7.1 Keyring (`dern-store::keyring`)
+### 5.1 Desktop App (`apps/desktop`)
 
-- Keyring files (`keyring.json`) are locked exclusively via `fd-lock`, written via `0600` temp file + atomic rename, and opened refusing symlinks (`O_NOFOLLOW` on Unix).
-- Sealed with `PassphraseProtector` (Argon2id + XChaCha20-Poly1305) or `DeviceKeyProtector` (hardware/Keystore-wrapped 256-bit key + XChaCha20-Poly1305), binding format version (`2`), scheme name, and Argon2id salt/cost parameters via `Transcript("dern/v2/keyring")` in AAD.
+- **Strict WebView CSP:** Configured identically in `src-tauri/tauri.conf.json` and `index.html`:
+  `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'` (`withGlobalTauri: false`). The WebView cannot make network requests directly.
+- **Zero-secret WebView IPC:** All cryptography, `Engine`, keyring, and PDS networking live strictly inside Rust (`src-tauri/src/backend.rs`). Raw `VaultKey`, `DeviceKeys`, `AccountKeys`, Master Passwords, `DERN-A1` Secret Keys, and passkey `privateKey`s never cross Tauri IPC. Item listings and Inspector responses carry masked placeholders (`secret: true`) until an explicit single-field reveal, and copy actions route directly through `dern_agent::ConcealedClipboard` (30-second auto-clear + immediate lock wipe).
 
-### 7.2 Turso Defense-in-Depth (`dern-store::trust`)
+### 5.2 Local Unlock Daemon (`dern-agent`) & Native Messaging (`dern-nmh`)
 
-`TursoTrustStore` combines two independent cryptographic layers:
+- **Authenticated local IPC:** `AgentServer` listens on a `0600` Unix domain socket (inside a `0700` dir under `fd-lock`) or Windows Named Pipe, enforcing same-UID peer credentials (`PeerPolicy`).
+- **Auto-lock & memory hygiene:** Tracks both monotonic (`Instant`) and wall-clock (`SystemTime`) sources to detect suspend/sleep jumps, listens for OS sleep/screen-lock signals (`logind`/macOS/Windows), locks on idle TTL (`15m` default), and zeroises all unlocked keys and caches immediately on lock. Privileged actions (such as SSH signing or NMH pairing) route through explicit `ApprovalHandler` checks.
+- **E2E-encrypted Native Messaging (`dern-nmh`):** Communicates over Chrome/Firefox 4-byte little-endian frames (`<= 1 MiB`), validates the caller against `ExtensionAllowlist` (`dern@rawkode.academy` or `DERN_NMH_ALLOWED_ORIGINS`, rejecting wildcards), performs an ephemeral **X-Wing** key exchange bound to the extension origin and both nonces, requires user confirmation of a matching **6-digit SAS code** (`MAX_SAS_FAILURES = 5`, failing closed with `AgentError::PairingRequired` otherwise), and encrypts all subsequent `AgentRequest` / `AgentResponse` frames with `XChaCha20-Poly1305` under directional keys (`dern/v1/nmh-c2s` / `dern/v1/nmh-s2c`) and monotonic sequence numbers in AAD.
 
-1. **Storage engine layer**: Turso native AEGIS-256 database encryption under `db_key` (`0700` state directory, `0600` DB/WAL/SHM/journal files).
-2. **Application-layer column AEAD (schema v2)**: A dedicated column subkey `col_key = HKDF-SHA256(db_key, "dern/v2/turso-col")` seals sensitive blobs across all tables (`pins`, `item_marks`, `meta_heads`, `revocations`, `snapshots`, `known_vaults`, `accounts`, `rotation_plans`) using XChaCha20-Poly1305 (`nonce || ciphertext+tag`).
-   - Every cell's AAD (`Transcript("dern/v2/turso-col-aad")`) binds `(table, row_key, schema_version)`. Cross-table moves, row swaps between DIDs/vaults, bitflips, or version downgrades fail AEAD authentication.
-   - `item_marks` and `meta_heads` seal `(version, epoch, digest)` and `(seq, digest)` inside the authenticated blob and cross-check them against the SQL integer columns on read, detecting SQL-level integer rollbacks.
-   - `known_vaults` keys rows by a secret keyed digest (`Transcript("dern/v2/known-vault-tag")`) so vault URIs never appear in plaintext.
-   - **Transactional migrations**: Opening a legacy schema v1 database runs `migrate_v1_to_v2` inside a single `Immediate` SQLite transaction, migrating every row to v2 AEAD columns before updating `PRAGMA user_version = 2` (any failure rolls back cleanly leaving v1 intact).
+### 5.3 Manifest V3 Browser Extension (`apps/extension`)
 
-### 7.3 Network, OAuth & Mobile Guards
-
-- **OAuth & XRPC (`dern-atproto`)**: Loopback OAuth client enforcing PAR (`require_pushed_authorization_requests`), PKCE `S256`, ES256 DPoP proofs + nonces, RFC 9207 `iss` verification, singleflight refresh coalescing, `OAuthGrant` subject/scope checks, strict DID (`did:plc:`/`did:web:`) and handle validation, HTTP `Host` + constant-time `state` callback validation, `Policy::none()` (no redirects), bounded response sizes, and an SSRF DNS resolver blocking loopback/private/link-local/cloud-metadata IPs in production (`allow_insecure_local = false`).
-- **Android (`dern-mobile` & Kotlin UI)**: Biometric/credential-gated Android Keystore AES-256-GCM wrapping key (StrongBox when available) with staged alias rotation; `FLAG_SECURE` & overlay protection; 5-minute background and screen-off auto-lock; sensitive clipboard flags with auto-clear; strict autofill matching preserving HTTPS without downgrades, matching ports and PSL eTLD+1 boundaries, and pinning Android apps by `androidapp://<pkg>?sha256=<hex>`.
+- **Zero secrets in browser storage:** `NonSecretPrefsStore` stores only non-secret UI preferences and non-secret pairing status in `chrome.storage.local`, actively rejecting any object containing secret-like keys (`password`, `passphrase`, `secret`, `privateKey`, `vaultKey`, `deviceKey`, `c2s`, `s2c`, `sasCode`, `kemKey`, `decrypted`, etc.). Pending login captures live only in service-worker memory with a 60-second TTL and clear immediately on lock, tab close, or navigation.
+- **Strict extension CSP:** Manifest enforces `script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'` (verified by `scripts/build.mjs`).
+- **Closed Shadow DOM & trusted-event autofill:** Inline UI and dropdowns render inside a `ShadowRoot` with `mode: "closed"` (`ClosedShadowUi`), require `event.isTrusted === true` on user gestures, and validate frame origins strictly (`psl` + IDN homograph checks).
+- **WebAuthn Level 3 interception:** `pageWebAuthn.ts` (`MAIN` world at `document_start`) captures native `navigator.credentials.create` and `get` before page scripts run and bridges `publicKey` requests to `IsolatedWebAuthnBridge` -> service worker -> `dern-nmh` -> `dern-agent`, validating RP ID / origin against the Public Suffix List and delegating transparently to the browser's native authenticator on fallback.
 
 ---
 
-## 8. Verification Matrix & Residual Risks
+## 6. Mobile Platforms (`android/` & `ios/`)
 
-### 8.1 Multi-Layer Verification Matrix
+Both mobile apps bind `crates/dern-mobile` (`DernClient`) via `UniFFI` and evaluate CUE schemas purely in memory through `dern-cue-bridge`.
+
+### 6.1 Android (`android/`)
+
+- **Hardware-gated keyring:** Random 32-byte wrapping key sealed with an AES-256-GCM key in the Android Keystore (StrongBox when available), configured with `setUserAuthenticationRequired(true)`, `setUnlockedDeviceRequired(true)`, fresh per-use authentication (`setUserAuthenticationParameters(0, ...)`), and staged alias rotation (`StagedDeviceKey`) so old aliases are deleted only after keyring persistence succeeds.
+- **Screen, overlay & clipboard protections:** `MainActivity`, `CredentialCreateActivity`, and `CredentialGetActivity` set `FLAG_SECURE` (blocking screenshots/recordings), `setHideOverlayWindows(true)` (API 31+), `filterTouchesWhenObscured = true`, and `IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS`. `DernApplication` locks after 5 minutes in the background and on screen-off (`AlarmManager` / `elapsedRealtime()`). `ClipboardHelper` tags copied secrets `EXTRA_IS_SENSITIVE` and clears after 60 seconds or on lock.
+- **Autofill & browser/app pinning:** `DernAutofillService` offers Android 11+ inline keyboard suggestions and enforces strict URL matching (HTTPS without downgrade, exact port, PSL eTLD+1 boundary without stripping `www.`), `TrustedBrowsers` verification (package name **and** active APK signing certificate SHA-256), and native app pins (`androidapp://<pkg>?sha256=<64-hex>`).
+- **Android 14+ Credential Manager (`DernCredentialProviderService`):** Supports passwords and WebAuthn passkeys without exposing secrets during `onBeginGetCredentialRequest`. `CredentialOriginVerifier` checks `CallingAppInfo.getOrigin` against `TrustedBrowsers` for privileged browsers, verifies `https://<rpId>/.well-known/assetlinks.json` (`verify_android_asset_links` -> `android:apk-key-hash:` origin) for native apps, and binds every passkey ceremony to a fresh `BiometricPrompt.CryptoObject` check (`verifyUserWithCrypto` -> `UV=1`).
+- **Runtime integrity (`IntegrityGuard`):** Inspects debuggable flags, attached debuggers, `test-keys`, `su` paths, and APK signature digests locally, exposing an `AppAttestationProvider` hook for Play Integrity in release builds.
+
+### 6.2 iOS (`ios/`)
+
+- **Secure Enclave key wrapping (`SecureEnclaveVault`):** Seals the 32-byte keyring key using Apple Secure Enclave P-256 ECIES with `SecAccessControlCreateWithFlags` (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, `.privateKeyUsage`, `.biometryCurrentSet` or `.userPresence`) and `kSecAttrSynchronizable = false` (never synced to iCloud Keychain), staged via `StagedDeviceKey`, plus a dedicated Secure Enclave UV key (`verifyUserForPasskeyCeremony`).
+- **AutoFill Credential Provider (`DernCredentialProvider`):** `ASCredentialProviderViewController` provides passwords, WebAuthn passkeys (`ios:webcredentials:<rpId>` + hardware `UV=1`), and iOS 18+ TOTP codes. It refuses `provideCredentialWithoutUserInteraction` (`cancelWithUserInteractionRequired`) so biometric/passphrase verification is always enforced, and locks `DernClient` immediately in `viewDidDisappear`.
+- **App Group & UI hardening:** Shared App Group container (`group.academy.rawkode.dern`) and Keychain Access Group (`academy.rawkode.dern.shared`) enforce `NSFileProtectionCompleteUnlessOpen` and `isExcludedFromBackup = true` (`AppGroupConfig`, never storing secrets in `UserDefaults`). `PrivacyShieldModifier` obscures contents when backgrounded, and `ClipboardManager` clears copied secrets on timeout or lock.
+
+---
+
+## 7. Watchtower, Unified Generator & Migration
+
+### 7.1 Watchtower (`dern-watchtower`)
+
+- **Privacy-preserving HIBP k-Anonymity (`hibp.rs`):** Disabled by default (`--offline`); when opted in (`--online-breach`), hashes passwords locally with SHA-1 in `Zeroizing` memory and sends only the first 5 uppercase hex characters to `GET /range/<prefix>` with `Add-Padding: true` (`2 MiB` response cap). All 35-character suffix comparisons stay local. Custom proxy `base_url`s enforce HTTPS and SSRF IP/hostname checks.
+- **100% local hygiene & reuse (`audit.rs`):**
+  - `audit_password`: checks length, dictionary words (with leetspeak normalisation), keyboard walks, repeat/sequence runs, character-class diversity, and effective entropy.
+  - `ReuseDetector`: generates a fresh ephemeral 256-bit `HKDF-SHA256` key per audit run (`dern/watchtower/v1/reuse-hmac`) and compares `HMAC-SHA256` blinded digests in memory (`ZeroizeOnDrop`) so plaintext passwords or static hashes never cross vault boundaries.
+  - URL & directory checks: flags `http://`-only or missing-HTTPS URLs (`audit_item_urls`) and matches eTLD+1 domains (`psl`) against bundled offline snapshots of `2fa.directory` and `passkeys.directory` (`MissingTwoFactor`, `PasskeyAvailable`) with zero browsing telemetry.
+- **Dern lifecycle alerts:** Surfaces `NeedsRotation` items, `ExpiredDocument` / `ExpiringDocument` (`<= 30` days on cards, passports, driving licences), `ExpiredVaultGrant`, `RevokedDeviceAlert`, `UnconfirmedMember`, and `OAuthExpiring` sessions while honouring synced `WatchtowerDismissal` IDs in `.dern/index`.
+
+### 7.2 Unified Generator & Encrypted History (`dern-core::generate`)
+
+- Uses `OsRng` unbiased rejection sampling inside `Zeroizing` buffers for character passwords (`8..=128`), EFF Diceware passphrases (`3..=12` words), PINs (`4..=16` digits, rejecting sequential/repeated trivial PINs unless requested), API tokens (`hex`, `base64url`, `uuidv4`), and Ed25519 OpenSSH keys.
+- Generated outputs can be recorded in Turso schema v4 `generator_history` (column-AEAD sealed, 30-day TTL `GENERATOR_HISTORY_TTL_SECS`) and inspected or cleared via `dern item generate --list-history` / `--clear-history`.
+
+### 7.3 Importers & Portable `.dern-backup` Archives (`dern-import`)
+
+- Supports 1Password (`.1pux` ZIP & CSV), Bitwarden/Vaultwarden (JSON & CSV), KeePassXC/KeePass2 (`.kdbx` v3/v4 + keyfile), Apple Passwords, Chrome, Edge, Firefox CSVs, `.env`, JSON secrets, FIDO CXF passkeys, and `.dern-backup`, with size/recursion limits (`ImportLimits`), dry-run `ImportPreview`, and conflict policies (`skip`, `rename`, `overwrite`, `merge`).
+- **`.dern-backup` format (`DERNBKP1`):** Seals vaults, items, passkeys, attachments, and history under Argon2id (`Argon2Params::DEFAULT`, bounded validation) + `HKDF-SHA256` (`dern/v1/backup-aead`) + `XChaCha20-Poly1305` with the unencrypted JSON `BackupHeader` bound in AEAD AAD. Plaintext CSV/JSON exports require re-authentication (`ReauthConfirmation`) and explicit risk acknowledgement (`--acknowledge-plaintext-risk`).
+
+---
+
+## 8. Enterprise & Developer Workflows
+
+### 8.1 OpenSSH `SSH_AUTH_SOCK` Agent & Git `SSHSIG` (`dern-agent::ssh`)
+
+- Parses and signs `openssh-key-v1` keys (`Ed25519`, `ECDSA P-256`, `RSA` with `SHA-256`/`SHA-512`) strictly inside `Zeroizing` buffers.
+- Listens on a `0600` UID-checked Unix socket (`~/.local/state/dern/ssh-agent.sock` or `DERN_SSH_AUTH_SOCK`), bounding frames to `1 MiB` (`MAX_SSH_AGENT_FRAME_BYTES`).
+- Returns `0` identities on `SSH_AGENTC_REQUEST_IDENTITIES` while `dern-agent` is locked, gates every `SSH_AGENTC_SIGN_REQUEST` through `SshSignPolicy` (`ApprovalHandler`), and supports `git config gpg.format = ssh` plus `SSHSIG` commit/payload signing (`dern ssh-agent git-config` / `sign-commit`).
+
+### 8.2 Travel Mode (`dern-core::travel`, `specs/travel.qnt`)
+
+- Vaults default to `safe_for_travel = false` (stored in `AccountIndex` and local encrypted `travel_state`).
+- Mutating `safe_for_travel` is refused with `Error::TravelModeActive` while Travel Mode is enabled.
+- `enable_travel_mode` atomically persists `travel_state` (`enabled = true`) and purges `snapshots`, `item_index`, `write_outbox`, `sync_cursors`, `rotation_plans`, in-memory `Engine::views`, and `index_cache` for every `!safe_for_travel` vault inside one database transaction, while blocking all open, sync, read, outbox, audit-log, and workload operations against excluded vaults (`view::build_scoped`).
+- Non-secret `pins`, `item_marks`, `meta_heads`, and `revocations` are deliberately retained so disabling Travel Mode and re-syncing still defeats PDS rollback and revocation-withholding attacks.
+
+### 8.3 Signed Tamper-Evident Audit Log (`dern-core::audit_log`)
+
+- Appends `AuditEntry` records (`academy.rawkode.dern.audit`, `rkey = a<12-digit seq>`) with optimistic non-existence (`swapRecord: null`).
+- Each entry binds `(ty, vault, seq, timestamp, action, actor, target, metadata, prev_hash)` in `Transcript("dern/v2/audit")`, chains `prev_hash = SHA-256(prev_entry_transcript || prev_sig)` (`None` at `seq == 0`), and carries an ML-DSA-65 signature from an active certified device of a vault member in that actor's own repo.
+- `AuditChain::verify` enforces strict `0..N` continuity, vault scope, and actor device validity; `to_siem_record` exports verified SIEM JSONL (`academy.rawkode.dern.audit/v1`).
+
+### 8.4 M-of-N Shamir Recovery Shares (`dern-core::shamir`)
+
+- Splits secrets (`<= 64 KiB`, `2 <= M <= N <= 16`) over `GF(256)` using constant-time AES polynomial (`0x11b`) arithmetic.
+- Generates a 16-byte hiding commitment salt alongside secret shares so `< M` shares reveal zero information about the secret or commitment (`dern/v2/shamir-commit`), attaches per-share SHA-256 digests (`dern/v2/shamir-share`), verifies extra shares against the reconstructed polynomial on `combine_shares`, and supports sealing shares to trusted contacts (`RecoveryShareRecord`, `academy.rawkode.dern.recoveryShare`) with X-Wing + `XChaCha20-Poly1305` (`dern/v2/recovery-share-aad`) + ML-DSA-65 signatures (`dern/v2/recovery-share-sig`).
+
+### 8.5 OIDC Workload Identity Federation & Kubernetes ESO (`dern-core::workload`)
+
+- **Sans-IO JWT verification (`verify_oidc_jwt`):** Verifies `RS256` (`ring`, RSA modulus `>= 2048` bits) and `ES256` (`p256`) JWTs (`<= 64 KiB`) against caller-pinned `JwkSet`s with zero network I/O, rejecting `alg=none`, unsupported `crit` headers, missing/unmatched `kid`, and invalid `iss`/`aud`/`sub`/`exp`/`nbf` claims (`MAX_CLOCK_SKEW_SECS = 300`).
+- **Policy evaluation & delivery:** Matches verified claims against `WorkloadPolicy` rules to mint short-lived ephemeral machine bundles (`issue_workload_bundle`), render Kubernetes External Secrets Operator `SecretStore` and `ExternalSecret` YAML manifests (`k8s-manifest`), and serve `academy.rawkode.dern.workload.v1` JSON webhook payloads (`secret-provider`), always enforcing `env_policy::validate_env`.
+
+---
+
+## 9. Verification Matrix & Residual Risks
+
+### 9.1 Multi-Layer Verification Matrix
 
 | Security Property / Component | Unit & KAT Tests | Scenario & Property Tests | Quint Formal Models (`specs/`) | Fuzz Targets (`fuzz/`) |
 | --- | --- | --- | --- | --- |
-| PQ crypto, transcripts, padding, 2SKD | `dern-core` (`kat.rs`, `crypto.rs`, `recovery.rs`) | `properties.rs` (round-trips, tamper, padding) | — | `parsers` (`SecretKey`, `RecoveryRecord`, unb64) |
-| Cert chains, duplicates, root rotation, CRLs | `cert.rs`, `bundle.rs` | `engine/tests.rs`, `properties.rs` | `certs.qnt` (`CASCADE`, duplicate order, `verifyChain`, `RootRotationRecord`, withholding) | `cert`, `bundle` |
+| PQ crypto, transcripts, padding, 2SKD | `dern-core` (`kat.rs`, `crypto.rs`, `recovery.rs`) | `properties.rs` (round-trips, tamper, padding, 2SKD) | — | `parsers` (`SecretKey`, `RecoveryRecord`, unb64) |
+| Cert chains, duplicates, root rotation, CRLs | `cert.rs`, `bundle.rs` | `engine/tests.rs`, `properties.rs` | `certs.qnt` (`CASCADE`, duplicates, `verifyChain`, `RootRotationRecord`, withholding) | `cert`, `bundle` |
 | Membership log forks, withholding, rkey races | `membership.rs` | `properties.rs` (subset/order independence) | `membershiplog.qnt` (`seen`, failed rotation, PDS withholding, rkey race) | `view` |
 | 4-step key rotation, crash/resume, expiry | `rotation.rs`, `engine/tests.rs` | `engine/tests.rs` (crash/resume, racing writers, expiry) | `membership.qnt` (4-step FSM, crash, racing writes, post-expiry) | `view` |
 | Rollback marks, name shadowing, machine guard | `view.rs`, `bundle.rs` | `engine/tests.rs`, `properties.rs` | `rollback.qnt` (multi-item shadowing, offline cache, `ReplayGuard`) | `view`, `bundle` |
 | Pairing AEAD, SAS, `expected_did`, chains | `pairing.rs`, `dern-pairing` | `pairing.rs`, `dern-pairing` tests | `pairing.qnt` (`Certifier::Device`, dual `AwaitingApproval`, `expected_did`, auth `Reject`) | `pairing`, `parsers` |
+| Travel Mode purge, policy lock, mark retention | `travel.rs`, `engine.rs`, `trust.rs` | `engine/tests.rs`, `travel.rs` CLI tests | `travel.qnt` (`PURGE_ON_ENABLE`, `LOCK_POLICY_WHILE_TRAVELING`, preserved `item_marks`) | `store` (`travel_state`) |
 | CUE in-memory overlay, isolation, redaction | `dern-cue`, `dern-cue-bridge` (`bridge_test.go`) | `evaluator.rs` proptests (`cue_string`) | — | `items` |
-| Turso column AEAD, v1->v2 migration, Keyring | `dern-store` (`trust.rs`, `keyring.rs`) | Migration/corruption/concurrency tests | — | `store`, `parsers` |
-| DID/handle/OAuth/SSRF/DNS anchor/TOTP/env | `dern-atproto`, `env_policy.rs`, `totp.rs` | `dern-atproto` devnet, `scripts/e2e.sh`, `oauth-e2e.mjs` | — | `atproto`, `parsers` |
+| Turso column AEAD, v1->v4 migration, Keyring | `dern-store` (`trust.rs`, `keyring.rs`) | Migration, corruption, concurrency tests | — | `store`, `parsers` |
+| `dern-agent`, SSH/Git, `dern-nmh` X-Wing + SAS | `dern-agent` (`agent_tests`, `nmh_bin`, `ssh`, `protectors`) | Daemon lock/sleep-jump, SSHSIG, NMH handshake tests | — | — |
+| Watchtower, generator, `.dern-backup`, importers | `dern-watchtower`, `dern-import`, `generate.rs` | `dern-import/tests/integration.rs`, HIBP/reuse tests | — | — |
+| Audit log, GF(256) Shamir, OIDC JWT & K8s ESO | `audit_log.rs`, `shamir.rs`, `workload.rs` | `properties.rs`, CLI integration tests | — | `parsers` (`AuditEntry`, `ShamirShare`, `RecoveryShareRecord`, `JwkSet`/`verify_oidc_jwt`) |
+| DID/handle/OAuth/SSRF/DNS anchor/passkeys | `dern-atproto`, `passkey.rs`, `env_policy.rs` | `dern-atproto` devnet, `scripts/e2e.sh`, `oauth-e2e.mjs` | — | `atproto`, `parsers` |
+| Desktop, Extension, Android & iOS clients | `apps/desktop`, `apps/extension` (Vitest), `dern-mobile`, `ios/Tests` | `desktop_backend.rs`, Extension WebAuthn/NMH/Shadow DOM suites | — | — |
 
-### 8.2 Known Limitations & Residual Risks
+### 9.2 Known Limitations & Residual Risks
 
-- **Metadata leakage**: PDS operators still observe account DIDs, space membership lists, record counts, ciphertext bucket sizes (up to 64 KiB), and write timestamps.
-- **No external audit**: The protocol and custom cryptographic bindings have undergone internal review, formal modeling, property testing, and fuzzing, not a third-party cryptographic audit.
-- **Multi-process OAuth refresh**: Concurrent CLI invocations refreshing the same single-use refresh token simultaneously can invalidate the grant, requiring `dern login`.
-- **Out-of-band anchor hygiene**: Trust ultimately hinges on users verifying `TrustAnchor` fingerprints (or `_dern.<handle>` DNS anchors under DNSSEC/trusted DoH) before confirming contacts or joining shared vaults.
-- **Endpoint compromise**: While unlocked in memory, local OS compromises can inspect process memory or hijack inputs; hardware-backed device signing keys (`Signer`/`Opener` traits) are supported architecturally and planned for future Keystore/TPM bindings.
+- **Metadata leakage:** PDS operators still observe account DIDs, space membership lists, record counts, padded ciphertext sizes (up to 256 KiB), and write timestamps.
+- **No external audit:** The protocol, FFI bridge, and client apps have undergone internal review, formal modelling, property testing, and fuzzing, not an external third-party cryptographic audit.
+- **Multi-process OAuth refresh:** Concurrent CLI invocations refreshing the same single-use refresh token simultaneously can invalidate the grant, requiring `dern login`.
+- **Out-of-band anchor hygiene:** Trust ultimately hinges on users verifying `TrustAnchor` fingerprints (or `_dern.<handle>` DNS anchors under DNSSEC/trusted DoH) before confirming contacts or joining shared vaults.
+- **Endpoint compromise:** While unlocked in memory, local OS compromises can inspect process memory or hijack inputs; keyring sealing relies on OS/hardware protectors (Android Keystore/StrongBox, Apple Secure Enclave, OS keychains, FIDO2 `hmac-secret`), while post-quantum `Signer`/`Opener` traits remain modular for future hardware PQ bindings.
