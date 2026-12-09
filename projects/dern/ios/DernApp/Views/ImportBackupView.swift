@@ -1,0 +1,278 @@
+import DernKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+private struct ImportFormatOption: Identifiable, Hashable {
+    let format: ImportSourceFormat
+    let title: String
+    let needsPassword: Bool
+    let supportsKeyfile: Bool
+    var id: String { title }
+}
+
+private let importFormats: [ImportFormatOption] = [
+    ImportFormatOption(format: .dernBackup, title: "Dern Encrypted Backup (.dern-backup)", needsPassword: true, supportsKeyfile: false),
+    ImportFormatOption(format: .onePassword1Pux, title: "1Password Archive (.1pux)", needsPassword: false, supportsKeyfile: false),
+    ImportFormatOption(format: .onePasswordCsv, title: "1Password CSV", needsPassword: false, supportsKeyfile: false),
+    ImportFormatOption(format: .bitwardenJson, title: "Bitwarden / Vaultwarden JSON", needsPassword: false, supportsKeyfile: false),
+    ImportFormatOption(format: .bitwardenCsv, title: "Bitwarden CSV", needsPassword: false, supportsKeyfile: false),
+    ImportFormatOption(format: .keePassKdbx, title: "KeePass Database (.kdbx)", needsPassword: true, supportsKeyfile: true),
+    ImportFormatOption(format: .applePasswordsCsv, title: "Apple Passwords CSV", needsPassword: false, supportsKeyfile: false),
+    ImportFormatOption(format: .browserAutoCsv, title: "Chrome / Edge / Firefox CSV", needsPassword: false, supportsKeyfile: false),
+    ImportFormatOption(format: .fidoCxf, title: "FIDO CXF Passkeys (.json)", needsPassword: false, supportsKeyfile: false),
+    ImportFormatOption(format: .dotEnv, title: "Developer .env", needsPassword: false, supportsKeyfile: false),
+    ImportFormatOption(format: .jsonSecrets, title: "Developer JSON Secrets", needsPassword: false, supportsKeyfile: false),
+]
+
+struct ImportBackupView: View {
+    @Bindable var model: DernAppModel
+
+    @State private var selectedFormat = importFormats[0]
+    @State private var pickedData: Data?
+    @State private var pickedFileName: String?
+    @State private var inspectedHeader: DernBackupHeaderInfo?
+    @State private var keyfileData: Data?
+    @State private var keyfileName: String?
+    @State private var sourcePassword = ""
+    @State private var defaultVaultName = "Personal"
+    @State private var duplicatePolicy: ImportDuplicatePolicy = .merge
+    @State private var sharedNewVaults = false
+    @State private var continueOnError = false
+
+    @State private var pickingMainFile = false
+    @State private var pickingKeyfile = false
+
+    @State private var backupExportPassword = ""
+    @State private var backupExportConfirm = ""
+    @State private var exportedBackupData: Data?
+    @State private var exportingBackupFile = false
+
+    @State private var plaintextFormat = "csv"
+    @State private var acknowledgePlaintextRisk = false
+    @State private var plaintextExport: PlaintextExportResult?
+    @State private var exportingPlaintextFile = false
+
+    var body: some View {
+        List {
+            Section("Import Passwords, Passkeys & Backups") {
+                Picker("Source Format", selection: $selectedFormat) {
+                    ForEach(importFormats) { opt in
+                        Text(opt.title).tag(opt)
+                    }
+                }
+                Button {
+                    pickingMainFile = true
+                } label: {
+                    Label(pickedFileName ?? "Choose Import File", systemImage: "doc.badge.plus")
+                }
+
+                if let header = inspectedHeader {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Archive: \(header.format) v\(header.version) (\(header.kdf) / \(header.cipher))")
+                            .font(.caption.weight(.semibold))
+                        if let did = header.accountDid {
+                            Text("Account: \(did)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Text("Created: \(DernBridge.formatUnixSeconds(header.createdAt))")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if selectedFormat.needsPassword {
+                    SecureField(
+                        selectedFormat.format == .dernBackup ? "Backup Password" : "Database Password",
+                        text: $sourcePassword
+                    )
+                }
+
+                if selectedFormat.supportsKeyfile {
+                    Button {
+                        pickingKeyfile = true
+                    } label: {
+                        Label(keyfileName ?? "Attach Optional Keyfile", systemImage: "key.horizontal")
+                    }
+                }
+
+                if selectedFormat.format == .dotEnv || selectedFormat.format == .jsonSecrets || selectedFormat.format == .fidoCxf {
+                    TextField("Destination Vault", text: $defaultVaultName)
+                }
+
+                Button("Dry-Run Preview") {
+                    guard let data = pickedData else { return }
+                    Task {
+                        await model.previewImport(
+                            data: data,
+                            source: selectedFormat.format,
+                            password: sourcePassword.isEmpty ? nil : sourcePassword,
+                            keyfileBytes: keyfileData,
+                            defaultVaultName: defaultVaultName
+                        )
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(pickedData == nil || model.busy)
+            }
+
+            if let preview = model.importPreview {
+                Section("Dry-Run Preview (\(preview.sourceLabel))") {
+                    LabeledContent("Total Items", value: "\(preview.totalItems)")
+                    LabeledContent("Attachments", value: "\(preview.totalAttachments)")
+                    LabeledContent("Passkeys", value: "\(preview.totalPasskeys)")
+                    if preview.isPlaintextSource {
+                        Label(preview.securityReminder, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+
+                    ForEach(preview.plannedVaults, id: \.name) { vault in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(vault.name)
+                                .font(.subheadline.weight(.semibold))
+                            Text("\(vault.itemCount) items · \(vault.passkeyCount) passkeys · \(vault.attachmentCount) files")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if !preview.conflicts.isEmpty {
+                        Text("\(preview.conflicts.count) duplicate conflict(s) detected:")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.orange)
+                        ForEach(Array(preview.conflicts.prefix(8).enumerated()), id: \.offset) { _, c in
+                            Text("• \(c.importedName) -> \(c.existingName) (\(c.reason))")
+                                .font(.caption2)
+                        }
+                    }
+
+                    Picker("Duplicates", selection: $duplicatePolicy) {
+                        Text("Merge").tag(ImportDuplicatePolicy.merge)
+                        Text("Skip").tag(ImportDuplicatePolicy.skip)
+                        Text("Keep Copy").tag(ImportDuplicatePolicy.createConflictCopy)
+                        Text("Overwrite").tag(ImportDuplicatePolicy.overwrite)
+                    }
+                    Toggle("Allow sharing on newly created vaults", isOn: $sharedNewVaults)
+                    Toggle("Skip malformed items instead of aborting", isOn: $continueOnError)
+
+                    Button("Apply Import") {
+                        guard let data = pickedData else { return }
+                        Task {
+                            await model.applyImport(
+                                data: data,
+                                source: selectedFormat.format,
+                                password: sourcePassword.isEmpty ? nil : sourcePassword,
+                                keyfileBytes: keyfileData,
+                                defaultVaultName: defaultVaultName,
+                                duplicatePolicy: duplicatePolicy,
+                                sharedNewVaults: sharedNewVaults,
+                                continueOnItemError: continueOnError
+                            )
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(model.busy)
+                }
+            }
+
+            if let result = model.importApplyResult {
+                Section("Last Import Summary") {
+                    Text("Written: \(result.writtenItems), Merged: \(result.mergedItems), Skipped: \(result.skippedItems), Passkeys: \(result.importedPasskeys), Attachments: \(result.uploadedAttachments)")
+                        .font(.subheadline)
+                    if !result.warnings.isEmpty {
+                        ForEach(Array(result.warnings.prefix(10).enumerated()), id: \.offset) { _, w in
+                            Text("• \(w.message)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+
+            Section("Encrypted Backup (.dern-backup)") {
+                Text("Exports all vaults, CUE configs, passkeys, and file attachments sealed with Argon2id + XChaCha20-Poly1305.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                SecureField("Backup Password (min 8 chars)", text: $backupExportPassword)
+                SecureField("Confirm Backup Password", text: $backupExportConfirm)
+                Button {
+                    Task {
+                        if let bytes = await model.exportDernBackup(password: backupExportPassword) {
+                            exportedBackupData = bytes
+                            exportingBackupFile = true
+                            backupExportPassword = ""
+                            backupExportConfirm = ""
+                        }
+                    }
+                } label: {
+                    Label("Export Encrypted .dern-backup", systemImage: "lock.doc.fill")
+                }
+                .disabled(backupExportPassword.count < 8 || backupExportPassword != backupExportConfirm || model.busy)
+            }
+
+            Section("Unencrypted Plaintext Export (Dangerous)") {
+                Picker("Format", selection: $plaintextFormat) {
+                    Text("CSV").tag("csv")
+                    Text("JSON").tag("json")
+                }
+                .pickerStyle(.segmented)
+                Toggle("I understand plaintext exports expose all secrets unencrypted on disk.", isOn: $acknowledgePlaintextRisk)
+                Button("Authenticate & Export Plaintext", role: .destructive) {
+                    Task {
+                        if let res = await model.exportPlaintextAfterReauth(
+                            format: plaintextFormat,
+                            acknowledgedRisk: acknowledgePlaintextRisk
+                        ) {
+                            plaintextExport = res
+                            exportingPlaintextFile = true
+                        }
+                    }
+                }
+                .disabled(!acknowledgePlaintextRisk || model.busy)
+            }
+        }
+        .navigationTitle("Import & Backup")
+        .fileImporter(
+            isPresented: $pickingMainFile,
+            allowedContentTypes: [.item]
+        ) { res in
+            guard case .success(let url) = res else { return }
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            guard let bytes = try? Data(contentsOf: url) else { return }
+            pickedData = bytes
+            pickedFileName = url.lastPathComponent
+            model.importPreview = nil
+            inspectedHeader = selectedFormat.format == .dernBackup ? model.inspectBackupHeader(bytes: bytes) : nil
+        }
+        .fileImporter(
+            isPresented: $pickingKeyfile,
+            allowedContentTypes: [.item]
+        ) { res in
+            guard case .success(let url) = res else { return }
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            if let bytes = try? Data(contentsOf: url) {
+                keyfileData = bytes
+                keyfileName = url.lastPathComponent
+            }
+        }
+        .fileExporter(
+            isPresented: $exportingBackupFile,
+            document: BinaryFileDocument(data: exportedBackupData ?? Data()),
+            contentType: .data,
+            defaultFilename: "dern-backup-\(Int(Date().timeIntervalSince1970)).dern-backup"
+        ) { _ in
+            exportedBackupData = nil
+        }
+        .fileExporter(
+            isPresented: $exportingPlaintextFile,
+            document: BinaryFileDocument(data: Data((plaintextExport?.contents ?? "").utf8)),
+            contentType: plaintextFormat == "json" ? .json : .commaSeparatedText,
+            defaultFilename: "dern-export.\(plaintextFormat)"
+        ) { _ in
+            plaintextExport = nil
+        }
+    }
+}

@@ -1,0 +1,152 @@
+import AuthenticationServices
+#if canImport(DernKit)
+@testable import DernKit
+#else
+@testable import DernSupport
+#endif
+import XCTest
+
+private final class MockPasteboardWriter: PasteboardWriting, @unchecked Sendable {
+    struct Entry {
+        let value: String
+        let localOnly: Bool
+        let expirationDate: Date?
+    }
+
+    private let lock = NSLock()
+    var lastEntry: Entry?
+    var clearCount = 0
+
+    func setPlainText(_ value: String, localOnly: Bool, expirationDate: Date?) {
+        lock.lock()
+        defer { lock.unlock() }
+        lastEntry = Entry(value: value, localOnly: localOnly, expirationDate: expirationDate)
+    }
+
+    func currentPlainText() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastEntry?.value
+    }
+
+    func clear() {
+        lock.lock()
+        defer { lock.unlock() }
+        lastEntry = nil
+        clearCount += 1
+    }
+}
+
+final class DernKitTests: XCTestCase {
+    func testCredentialRecordLocatorRoundTripsWithoutSecrets() throws {
+        let locator = CredentialRecordLocator(
+            kind: "pk",
+            vault: "at:space/did:plc:alice/academy.rawkode.dern.vault/personal",
+            item: "item-123",
+            credentialIdB64: "Y3JlZC0x"
+        )
+        let encoded = try XCTUnwrap(locator.encode())
+        XCTAssertFalse(encoded.contains("="))
+        let decoded = CredentialRecordLocator.decode(encoded)
+        XCTAssertEqual(decoded, locator)
+    }
+
+    func testCredentialServiceMatcherPreservesSchemePortsAndDefaultsDomainToHttps() {
+        let domainTarget = CredentialServiceMatcher.webTarget(identifier: "github.com", isURL: false)
+        XCTAssertEqual(domainTarget, CredentialServiceMatcher.WebTarget(domain: "github.com", scheme: "https"))
+
+        let portTarget = CredentialServiceMatcher.webTarget(identifier: "https://app.example.net:8443/login", isURL: true)
+        XCTAssertEqual(portTarget, CredentialServiceMatcher.WebTarget(domain: "app.example.net:8443", scheme: "https"))
+
+        let httpTarget = CredentialServiceMatcher.webTarget(identifier: "http://localhost:8080/oauth", isURL: true)
+        XCTAssertEqual(httpTarget, CredentialServiceMatcher.WebTarget(domain: "localhost:8080", scheme: "http"))
+
+        let svc = ASCredentialServiceIdentifier(identifier: "accounts.google.com", type: .domain)
+        let targets = CredentialServiceMatcher.webTargets(from: [svc])
+        XCTAssertEqual(targets, [CredentialServiceMatcher.WebTarget(domain: "accounts.google.com", scheme: "https")])
+    }
+
+    func testAppGroupSessionStoreExcludesSecretsAndTracksAutoLock() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dern-ios-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try AppGroupConfig.ensureProtectedDirectory(tmp)
+
+        let store = AppGroupSessionStore(containerDir: tmp)
+        let saved = try store.update { state in
+            state.autoLockTimeoutSeconds = 120
+            state.lockOnBackground = true
+            state.lastActiveAccountDid = "did:plc:alice"
+            state.syncedPasswordCount = 4
+            state.syncedPasskeyCount = 2
+            state.syncedTotpCount = 1
+        }
+        XCTAssertEqual(saved.autoLockTimeoutSeconds, 120)
+        XCTAssertEqual(store.load().lastActiveAccountDid, "did:plc:alice")
+
+        let bgTime = Date(timeIntervalSince1970: 1_000_000)
+        store.markBackgrounded(now: bgTime)
+        XCTAssertFalse(store.isAutoLockExpired(now: bgTime.addingTimeInterval(60)))
+        XCTAssertTrue(store.isAutoLockExpired(now: bgTime.addingTimeInterval(120)))
+
+        store.clearBackgrounded()
+        XCTAssertFalse(store.isAutoLockExpired(now: bgTime.addingTimeInterval(500)))
+
+        let jsonURL = tmp.appendingPathComponent("session-state.json")
+        let attrs = try FileManager.default.attributesOfItem(atPath: jsonURL.path)
+        XCTAssertEqual(attrs[.protectionKey] as? FileProtectionType, .completeUnlessOpen)
+    }
+
+    func testClipboardManagerEnforcesLocalOnlyExpirationAndClearsOnLock() {
+        let writer = MockPasteboardWriter()
+        let clipboard = ClipboardManager(writer: writer)
+
+        clipboard.copy("super-secret-password", sensitive: true, expirationSeconds: 60)
+        XCTAssertEqual(writer.lastEntry?.value, "super-secret-password")
+        XCTAssertEqual(writer.lastEntry?.localOnly, true)
+        XCTAssertNotNil(writer.lastEntry?.expirationDate)
+        let delta = writer.lastEntry?.expirationDate?.timeIntervalSinceNow ?? 0
+        XCTAssertGreaterThan(delta, 50)
+        XCTAssertLessThanOrEqual(delta, 61)
+
+        clipboard.clearIfSensitive()
+        XCTAssertNil(writer.lastEntry)
+        XCTAssertEqual(writer.clearCount, 1)
+
+        // Non-sensitive copies do not trigger local-only expiration wipe.
+        clipboard.copy("https://github.com", sensitive: false)
+        XCTAssertEqual(writer.lastEntry?.localOnly, false)
+        XCTAssertNil(writer.lastEntry?.expirationDate)
+        clipboard.clearIfSensitive()
+        XCTAssertEqual(writer.lastEntry?.value, "https://github.com")
+    }
+
+    func testBridgeHelpersFormatFingerprintsKindsAndBase64Url() throws {
+        let fp = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        let grouped = DernBridge.groupFingerprint(fp)
+        XCTAssertEqual(grouped.split(separator: "\n").count, 4)
+        XCTAssertTrue(grouped.hasPrefix("ABCD EF01 2345 6789"))
+
+        XCTAssertEqual(DernBridge.kindLabel("#Login"), "Login")
+        XCTAssertEqual(DernBridge.kindLabel("#Passkey"), "Passkey")
+
+        let bytes = Data([0x01, 0xFE, 0xFF, 0x20, 0x7A])
+        let b64u = bytes.base64URLEncodedString()
+        XCTAssertFalse(b64u.contains("="))
+        XCTAssertFalse(b64u.contains("+"))
+        XCTAssertFalse(b64u.contains("/"))
+        XCTAssertEqual(Data(base64URLEncoded: b64u), bytes)
+    }
+
+    func testWrappedDeviceKeyEnvelopeRoundTrips() throws {
+        let envelope = WrappedDeviceKeyEnvelope(
+            keyTag: "academy.rawkode.dern.se.device-key.test",
+            biometryCurrentSetOnly: true,
+            usesSecureEnclave: true,
+            sealedKey: Data([0x04, 0x11, 0x22, 0x33])
+        )
+        let encoded = try JSONEncoder().encode(envelope)
+        let decoded = try JSONDecoder().decode(WrappedDeviceKeyEnvelope.self, from: encoded)
+        XCTAssertEqual(decoded, envelope)
+    }
+}

@@ -1,0 +1,106 @@
+name: Dern
+options:
+  bundleIdPrefix: academy.rawkode
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_TEAM: ""
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+
+targets:
+  DernKit:
+    type: framework
+    platform: iOS
+    sources:
+      - path: Generated/dern_mobile.swift
+      - path: DernKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: academy.rawkode.dern.kit
+        APPLICATION_EXTENSION_API_ONLY: YES
+        DEFINES_MODULE: YES
+        GENERATE_INFOPLIST_FILE: YES
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lresolv"
+    dependencies:
+      - framework: DernMobileFFI.xcframework
+        embed: false
+        link: true
+      - sdk: Security.framework
+      - sdk: CoreFoundation.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: LocalAuthentication.framework
+      - sdk: AuthenticationServices.framework
+      - sdk: AVFoundation.framework
+      - sdk: CoreImage.framework
+      - sdk: UniformTypeIdentifiers.framework
+
+  Dern:
+    type: application
+    platform: iOS
+    sources:
+      - path: DernApp
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: academy.rawkode.dern
+        INFOPLIST_FILE: DernApp/Info.plist
+        CODE_SIGN_ENTITLEMENTS: DernApp/Dern.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+    dependencies:
+      - target: DernKit
+        embed: true
+      - target: DernCredentialProvider
+        embed: true
+
+  DernCredentialProvider:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: DernCredentialProvider
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: academy.rawkode.dern.CredentialProvider
+        INFOPLIST_FILE: DernCredentialProvider/Info.plist
+        CODE_SIGN_ENTITLEMENTS: DernCredentialProvider/DernCredentialProvider.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+          - "@executable_path/../../Frameworks"
+    dependencies:
+      - target: DernKit
+        embed: false
+
+  DernKitTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests/DernKitTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: academy.rawkode.dern.tests
+        GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - target: DernKit
+
+schemes:
+  Dern:
+    build:
+      targets:
+        Dern: all
+        DernKitTests: [test]
+    test:
+      targets:
+        - DernKitTests

@@ -1,0 +1,209 @@
+import AuthenticationServices
+import DernKit
+import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
+
+/// Presents PDS OAuth browser authentication via `ASWebAuthenticationSession`
+/// while Dern's Rust loopback server listens on `127.0.0.1`, and bridges
+/// UniFFI setup/pairing/re-authorization callbacks onto Swift concurrency.
+public final class OAuthPresentationController: @unchecked Sendable {
+    private let lock = NSLock()
+    #if canImport(UIKit)
+    private var activeSession: ASWebAuthenticationSession?
+    private var anchorProvider: WindowPresentationContextProvider?
+    #endif
+
+    public init() {}
+
+    @MainActor
+    public func openAuthSession(urlString: String, onCancel: (@Sendable () -> Void)? = nil) {
+        guard let url = URL(string: urlString),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" else {
+            return
+        }
+        #if canImport(UIKit)
+        dismissActiveSession()
+        let provider = WindowPresentationContextProvider()
+        // A sentinel scheme lets ASWebAuthenticationSession deliver the
+        // loopback http://127.0.0.1:<port>/callback request directly to Rust's
+        // Loopback listener; we cancel the sheet once Rust receives the code.
+        let session = ASWebAuthenticationSession(
+            url: url,
+            callbackURLScheme: "dern-loopback-sentinel"
+        ) { [weak self] _, error in
+            self?.clearSessionReference()
+            if let authErr = error as? ASWebAuthenticationSessionError,
+               authErr.code == .canceledLogin {
+                onCancel?()
+            }
+        }
+        session.presentationContextProvider = provider
+        session.prefersEphemeralWebBrowserSession = false
+
+        lock.lock()
+        activeSession = session
+        anchorProvider = provider
+        lock.unlock()
+
+        if !session.start() {
+            UIApplication.shared.open(url)
+        }
+        #endif
+    }
+
+    @MainActor
+    public func dismissActiveSession() {
+        #if canImport(UIKit)
+        lock.lock()
+        let session = activeSession
+        activeSession = nil
+        anchorProvider = nil
+        lock.unlock()
+        session?.cancel()
+        #endif
+    }
+
+    private func clearSessionReference() {
+        #if canImport(UIKit)
+        lock.lock()
+        activeSession = nil
+        anchorProvider = nil
+        lock.unlock()
+        #endif
+    }
+}
+
+#if canImport(UIKit)
+private final class WindowPresentationContextProvider: NSObject, ASWebAuthenticationPresentationContextProviding {
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let foregroundScene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        if let keyWindow = foregroundScene?.windows.first(where: { $0.isKeyWindow }) {
+            return keyWindow
+        }
+        if let firstWindow = foregroundScene?.windows.first {
+            return firstWindow
+        }
+        if let foregroundScene {
+            return ASPresentationAnchor(windowScene: foregroundScene)
+        }
+        return ASPresentationAnchor()
+    }
+}
+#endif
+
+/// UniFFI `SetupListener` implementation bridging Rust pairing/sign-in callbacks
+/// to `@MainActor` SwiftUI state and blocking safely on SAS code confirmation.
+public final class IOSSetupListener: SetupListener, @unchecked Sendable {
+    private let onOpenSignIn: @Sendable (String) -> Void
+    private let onShowTicket: @Sendable (String) -> Void
+    private let onRequestApproval: @Sendable (String) -> Void
+    private let decisionLock = NSLock()
+    private var pendingSemaphore: DispatchSemaphore?
+    private var pendingDecision = false
+
+    public init(
+        onOpenSignIn: @escaping @Sendable (String) -> Void,
+        onShowTicket: @escaping @Sendable (String) -> Void,
+        onRequestApproval: @escaping @Sendable (String) -> Void
+    ) {
+        self.onOpenSignIn = onOpenSignIn
+        self.onShowTicket = onShowTicket
+        self.onRequestApproval = onRequestApproval
+    }
+
+    public func openSignIn(url: String) {
+        onOpenSignIn(url)
+    }
+
+    public func showTicket(ticket: String) {
+        onShowTicket(ticket)
+    }
+
+    public func approvePairingCode(code: String) -> Bool {
+        let sem = DispatchSemaphore(value: 0)
+        decisionLock.lock()
+        pendingSemaphore = sem
+        pendingDecision = false
+        decisionLock.unlock()
+
+        onRequestApproval(code)
+        sem.wait()
+
+        decisionLock.lock()
+        let approved = pendingDecision
+        pendingSemaphore = nil
+        decisionLock.unlock()
+        return approved
+    }
+
+    public func resolveApproval(_ approved: Bool) {
+        decisionLock.lock()
+        pendingDecision = approved
+        let sem = pendingSemaphore
+        decisionLock.unlock()
+        sem?.signal()
+    }
+}
+
+/// UniFFI `SignInListener` implementation for re-authorizing an expired PDS session.
+public final class IOSSignInListener: SignInListener, @unchecked Sendable {
+    private let onOpenSignIn: @Sendable (String) -> Void
+
+    public init(onOpenSignIn: @escaping @Sendable (String) -> Void) {
+        self.onOpenSignIn = onOpenSignIn
+    }
+
+    public func openSignIn(url: String) {
+        onOpenSignIn(url)
+    }
+}
+
+/// UniFFI `SponsorListener` implementation for adding a new device from this iPhone.
+public final class IOSSponsorListener: SponsorListener, @unchecked Sendable {
+    private let onShowTicket: @Sendable (String) -> Void
+    private let onRequestApproval: @Sendable (String, String, String) -> Void
+    private let decisionLock = NSLock()
+    private var pendingSemaphore: DispatchSemaphore?
+    private var pendingDecision = false
+
+    public init(
+        onShowTicket: @escaping @Sendable (String) -> Void,
+        onRequestApproval: @escaping @Sendable (String, String, String) -> Void
+    ) {
+        self.onShowTicket = onShowTicket
+        self.onRequestApproval = onRequestApproval
+    }
+
+    public func showTicket(ticket: String) {
+        onShowTicket(ticket)
+    }
+
+    public func approve(name: String, kind: String, code: String) -> Bool {
+        let sem = DispatchSemaphore(value: 0)
+        decisionLock.lock()
+        pendingSemaphore = sem
+        pendingDecision = false
+        decisionLock.unlock()
+
+        onRequestApproval(name, kind, code)
+        sem.wait()
+
+        decisionLock.lock()
+        let approved = pendingDecision
+        pendingSemaphore = nil
+        decisionLock.unlock()
+        return approved
+    }
+
+    public func resolveApproval(_ approved: Bool) {
+        decisionLock.lock()
+        pendingDecision = approved
+        let sem = pendingSemaphore
+        decisionLock.unlock()
+        sem?.signal()
+    }
+}

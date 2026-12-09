@@ -1,0 +1,1383 @@
+import AuthenticationServices
+import DernKit
+import Foundation
+import Observation
+#if canImport(UIKit)
+import UIKit
+#endif
+
+public enum AppLifecycleScreen: Equatable, Sendable {
+    case loading
+    case welcome
+    case emergencyKit(Init2skdResult)
+    case locked
+    case unlocked
+}
+
+public enum ItemFilter: String, CaseIterable, Identifiable, Sendable {
+    case active = "Active"
+    case favorites = "Favorites"
+    case archived = "Archived"
+    case trash = "Trash"
+
+    public var id: String { rawValue }
+}
+
+public struct SetupProgressState: Equatable, Sendable {
+    public var active: Bool = false
+    public var message: String = "Resolving account..."
+    public var signInURL: String?
+    public var ticket: String?
+    public var pairingCode: String?
+    public var awaitingApproval: Bool = false
+}
+
+public struct AddDeviceProgressState: Equatable, Sendable {
+    public var running: Bool = false
+    public var ticket: String?
+    public var peerName: String?
+    public var peerKind: String?
+    public var pairingCode: String?
+    public var addedDevice: DeviceSummary?
+}
+
+public enum SharingPromptState: Identifiable, Equatable {
+    case compareAccount(check: AccountCheck, joining: Bool, reference: String?, vaultRef: String?, role: String?, itemName: String?, expiresIn: UInt64?)
+    case showInvite(invite: ShareInvite, did: String)
+
+    public var id: String {
+        switch self {
+        case .compareAccount(let check, let joining, _, _, _, _, _):
+            return "compare-\(check.did)-\(joining)"
+        case .showInvite(let invite, let did):
+            return "invite-\(did)-\(invite.reference)"
+        }
+    }
+}
+
+#if canImport(dern_mobileFFI)
+@Observable
+@MainActor
+public final class DernAppModel {
+    public let client: DernClient
+    public let enclave: SecureEnclaveVault
+    public let sessionStore: AppGroupSessionStore
+    public let oauthController: OAuthPresentationController
+
+    public var screen: AppLifecycleScreen = .loading
+    public var busy = false
+    public var syncing = false
+    public var errorMessage: String?
+    public var noticeMessage: String?
+    public var sessionExpired = false
+
+    public var setupProgress = SetupProgressState()
+    public var addDeviceState = AddDeviceProgressState()
+    public var sharingPrompt: SharingPromptState?
+
+    public var account: AccountInfo?
+    public var accounts: [AccountProfileSummary] = []
+    public var trustAnchor: String?
+    public var unlockMethod: UnlockMethod?
+    public var sessionPolicy: AppGroupSessionState
+
+    public var vaults: [VaultSummary] = []
+    public var selectedVault: VaultSummary?
+    public var items: [ItemSummary] = []
+    public var archivedItems: [ItemSummary] = []
+    public var trashedItems: [ItemSummary] = []
+    public var itemFilter: ItemFilter = .active
+
+    public var selectedItem: ItemDetail?
+    public var itemTypes: [ItemTypeInfo] = []
+    public var itemHistory: [ItemHistoryVersion] = []
+    public var itemDiff: [ItemVersionDiffEntry] = []
+
+    public var allTrashedItems: [VaultItemSummary] = []
+    public var allArchivedItems: [VaultItemSummary] = []
+    public var searchHits: [SearchItemSummary]?
+    public var allLogins: [LoginEntry] = []
+    public var allPasskeys: [PasskeySummary] = []
+
+    public var members: [MemberInfo] = []
+    public var devices: [DeviceSummary] = []
+    public var revokePreview: RevokePreview?
+    public var lastRevokeResult: RevokeDeviceResult?
+
+    public var pendingWrites: [PendingWriteSummary] = []
+    public var vaultConflicts: [VaultConflictEntry] = []
+    public var outboxFlush: OutboxFlushSummary?
+
+    public var watchtowerReport: WatchtowerReportInfo?
+    public var generatorHistory: [GeneratorHistoryInfo] = []
+
+    public var importPreview: ImportPreviewInfo?
+    public var importApplyResult: ImportApplyResult?
+    public var autoFillEnabled = false
+
+    private var setupTask: Task<Void, Never>?
+    private var setupListener: IOSSetupListener?
+    private var addDeviceTask: Task<Void, Never>?
+    private var sponsorListener: IOSSponsorListener?
+    private var reauthTask: Task<Void, Never>?
+    private var lastActivityDate = Date()
+
+    public var defaultDeviceName: String {
+        #if canImport(UIKit)
+        UIDevice.current.name
+        #else
+        Host.current().localizedName ?? "iPhone"
+        #endif
+    }
+
+    public var deviceAuthAvailable: Bool { enclave.deviceAuthAvailable }
+    public var strongBiometryAvailable: Bool { enclave.strongBiometryAvailable }
+
+    public init() {
+        AppGroupConfig.hardenEnvironment()
+        let rootDir = (try? AppGroupConfig.containerRootURL())
+            ?? FileManager.default.temporaryDirectory
+        let homeDir = (try? AppGroupConfig.vaultHomeURL())
+            ?? rootDir.appendingPathComponent("vault", isDirectory: true)
+        self.client = DernClient(home: homeDir.path)
+        self.enclave = SecureEnclaveVault(containerDir: rootDir)
+        self.sessionStore = AppGroupSessionStore(containerDir: rootDir)
+        self.oauthController = OAuthPresentationController()
+        self.sessionPolicy = self.sessionStore.load()
+    }
+
+    public func bootstrap() async {
+        unlockMethod = try? client.unlockMethod()
+        await refreshAutoFillState()
+        switch await client.status() {
+        case .notSetUp:
+            screen = .welcome
+        case .locked:
+            screen = .locked
+        case .unlocked:
+            screen = .unlocked
+            await loadUnlockedWorkspace(syncNetwork: true)
+        }
+    }
+
+    public func refreshAutoFillState() async {
+        let state = await ASCredentialIdentityStore.shared.state()
+        autoFillEnabled = state.isEnabled
+    }
+
+    // MARK: - Lifecycle & Auto-Lock
+
+    public func recordUserActivity() {
+        lastActivityDate = Date()
+    }
+
+    public func onAppBackgrounded() {
+        sessionStore.markBackgrounded()
+        if sessionPolicy.lockOnBackground && sessionPolicy.autoLockTimeoutSeconds <= 0 {
+            lockNow()
+        }
+    }
+
+    public func checkAutoLockDeadline() {
+        Task { @MainActor in
+            await refreshAutoFillState()
+        }
+        guard screen == .unlocked else { return }
+        let idleExpired = Date().timeIntervalSince(lastActivityDate) >= max(30, sessionPolicy.autoLockTimeoutSeconds)
+        if sessionStore.isAutoLockExpired() || idleExpired {
+            lockNow()
+            return
+        }
+        sessionStore.clearBackgrounded()
+        lastActivityDate = Date()
+    }
+
+    public func lockNow() {
+        setupTask?.cancel()
+        addDeviceTask?.cancel()
+        reauthTask?.cancel()
+        setupListener?.resolveApproval(false)
+        sponsorListener?.resolveApproval(false)
+        oauthController.dismissActiveSession()
+
+        #if canImport(UIKit)
+        ClipboardManager.shared.clearIfSensitive()
+        #endif
+        sessionStore.clearBackgrounded()
+        wipeInMemoryState()
+
+        Task {
+            await client.lock()
+        }
+
+        if screen != .welcome {
+            screen = .locked
+        }
+    }
+
+    private func wipeInMemoryState() {
+        account = nil
+        accounts = []
+        trustAnchor = nil
+        vaults = []
+        selectedVault = nil
+        items = []
+        archivedItems = []
+        trashedItems = []
+        selectedItem = nil
+        itemTypes = []
+        itemHistory = []
+        itemDiff = []
+        allTrashedItems = []
+        allArchivedItems = []
+        searchHits = nil
+        allLogins = []
+        allPasskeys = []
+        members = []
+        devices = []
+        revokePreview = nil
+        lastRevokeResult = nil
+        pendingWrites = []
+        vaultConflicts = []
+        outboxFlush = nil
+        watchtowerReport = nil
+        generatorHistory = []
+        importPreview = nil
+        importApplyResult = nil
+        sharingPrompt = nil
+        sessionExpired = false
+        setupProgress = SetupProgressState()
+        addDeviceState = AddDeviceProgressState()
+    }
+
+    public func updateAutoLockPolicy(timeoutSeconds: TimeInterval, lockOnBackground: Bool) {
+        if let updated = try? sessionStore.update({ state in
+            state.autoLockTimeoutSeconds = timeoutSeconds
+            state.lockOnBackground = lockOnBackground
+        }) {
+            sessionPolicy = updated
+        }
+    }
+
+    // MARK: - Onboarding, Pairing & Recovery
+
+    public func createAccount2skd(
+        handle: String,
+        masterPassword: String,
+        deviceName: String,
+        passphrase: String?,
+        requireCurrentBiometry: Bool
+    ) {
+        setupTask?.cancel()
+        errorMessage = nil
+        setupProgress = SetupProgressState(active: true, message: "Resolving account and starting OAuth...")
+
+        setupTask = Task {
+            var staged: StagedDeviceKey?
+            let listener = makeSetupListener()
+            self.setupListener = listener
+            do {
+                let protection: Protection
+                if let passphrase {
+                    protection = .passphrase(passphrase: passphrase)
+                } else {
+                    let s = try await enclave.createDeviceKey(
+                        requireCurrentBiometry: requireCurrentBiometry,
+                        reason: "Protect your new Dern account on this device"
+                    )
+                    staged = s
+                    protection = .deviceKey(key: s.keyData)
+                }
+
+                let result = try await client.initAccount2skd(
+                    handle: handle.trimmingCharacters(in: .whitespacesAndNewlines),
+                    masterPassword: masterPassword,
+                    deviceName: deviceName.trimmingCharacters(in: .whitespacesAndNewlines),
+                    protection: protection,
+                    listener: listener
+                )
+                try staged?.commit()
+                oauthController.dismissActiveSession()
+                if let updated = try? sessionStore.update({
+                    $0.requireCurrentBiometry = requireCurrentBiometry
+                    $0.lastActiveAccountDid = result.account.did
+                }) {
+                    sessionPolicy = updated
+                }
+                account = result.account
+                unlockMethod = passphrase != nil ? .passphrase : .deviceKey
+                setupProgress = SetupProgressState()
+                screen = .emergencyKit(result)
+            } catch is CancellationError {
+                staged?.rollback()
+                oauthController.dismissActiveSession()
+                setupProgress = SetupProgressState()
+            } catch {
+                staged?.rollback()
+                oauthController.dismissActiveSession()
+                setupProgress = SetupProgressState()
+                errorMessage = DernBridge.message(of: error)
+            }
+            self.setupListener = nil
+        }
+    }
+
+    public func finishEmergencyKit() async {
+        screen = .unlocked
+        await loadUnlockedWorkspace(syncNetwork: true)
+    }
+
+    public func pairDevice(
+        handle: String,
+        deviceName: String,
+        passphrase: String?,
+        requireCurrentBiometry: Bool,
+        ticket: String?
+    ) {
+        runSetup { protection, listener in
+            try await self.client.pair(
+                handle: handle.trimmingCharacters(in: .whitespacesAndNewlines),
+                deviceName: deviceName.trimmingCharacters(in: .whitespacesAndNewlines),
+                protection: protection,
+                ticket: ticket?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+                listener: listener
+            )
+        }
+        passphrase: passphrase
+        requireCurrentBiometry: requireCurrentBiometry
+    }
+
+    public func recover2skd(
+        handle: String,
+        masterPassword: String,
+        secretKey: String,
+        deviceName: String,
+        passphrase: String?,
+        requireCurrentBiometry: Bool
+    ) {
+        runSetup { protection, listener in
+            try await self.client.recover2skd(
+                handle: handle.trimmingCharacters(in: .whitespacesAndNewlines),
+                masterPassword: masterPassword,
+                secretKey: secretKey.trimmingCharacters(in: .whitespacesAndNewlines),
+                deviceName: deviceName.trimmingCharacters(in: .whitespacesAndNewlines),
+                protection: protection,
+                listener: listener
+            )
+        }
+        passphrase: passphrase
+        requireCurrentBiometry: requireCurrentBiometry
+    }
+
+    public func recoverLegacy(
+        handle: String,
+        recoveryKit: String,
+        deviceName: String,
+        passphrase: String?,
+        requireCurrentBiometry: Bool
+    ) {
+        runSetup { protection, listener in
+            try await self.client.recover(
+                handle: handle.trimmingCharacters(in: .whitespacesAndNewlines),
+                recoveryKit: recoveryKit.trimmingCharacters(in: .whitespacesAndNewlines),
+                deviceName: deviceName.trimmingCharacters(in: .whitespacesAndNewlines),
+                protection: protection,
+                listener: listener
+            )
+        }
+        passphrase: passphrase
+        requireCurrentBiometry: requireCurrentBiometry
+    }
+
+    private func runSetup(
+        _ operation: @escaping (Protection, IOSSetupListener) async throws -> AccountInfo,
+        passphrase: String?,
+        requireCurrentBiometry: Bool
+    ) {
+        setupTask?.cancel()
+        errorMessage = nil
+        setupProgress = SetupProgressState(active: true, message: "Resolving account and starting OAuth...")
+
+        setupTask = Task {
+            var staged: StagedDeviceKey?
+            let listener = makeSetupListener()
+            self.setupListener = listener
+            do {
+                let protection: Protection
+                if let passphrase {
+                    protection = .passphrase(passphrase: passphrase)
+                } else {
+                    let s = try await enclave.createDeviceKey(
+                        requireCurrentBiometry: requireCurrentBiometry,
+                        reason: "Protect Dern keys on this device"
+                    )
+                    staged = s
+                    protection = .deviceKey(key: s.keyData)
+                }
+
+                let acct = try await operation(protection, listener)
+                try staged?.commit()
+                oauthController.dismissActiveSession()
+                if let updated = try? sessionStore.update({
+                    $0.requireCurrentBiometry = requireCurrentBiometry
+                    $0.lastActiveAccountDid = acct.did
+                }) {
+                    sessionPolicy = updated
+                }
+                account = acct
+                unlockMethod = passphrase != nil ? .passphrase : .deviceKey
+                setupProgress = SetupProgressState()
+                screen = .unlocked
+                await loadUnlockedWorkspace(syncNetwork: true)
+            } catch is CancellationError {
+                staged?.rollback()
+                oauthController.dismissActiveSession()
+                setupProgress = SetupProgressState()
+            } catch {
+                staged?.rollback()
+                oauthController.dismissActiveSession()
+                setupProgress = SetupProgressState()
+                errorMessage = DernBridge.message(of: error)
+            }
+            self.setupListener = nil
+        }
+    }
+
+    public func approveJoinerPairingCode(_ approved: Bool) {
+        setupProgress.awaitingApproval = false
+        setupListener?.resolveApproval(approved)
+    }
+
+    public func cancelSetup() {
+        setupListener?.resolveApproval(false)
+        setupTask?.cancel()
+        setupTask = nil
+        oauthController.dismissActiveSession()
+        setupProgress = SetupProgressState()
+    }
+
+    private func makeSetupListener() -> IOSSetupListener {
+        IOSSetupListener(
+            onOpenSignIn: { [weak self] url in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.setupProgress.message = "Approve Dern in your browser..."
+                    self.setupProgress.signInURL = url
+                    self.oauthController.openAuthSession(urlString: url)
+                }
+            },
+            onShowTicket: { [weak self] ticket in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.oauthController.dismissActiveSession()
+                    self.setupProgress.signInURL = nil
+                    self.setupProgress.ticket = ticket
+                    self.setupProgress.message = "Scan this ticket on your enrolled device"
+                }
+            },
+            onRequestApproval: { [weak self] code in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.oauthController.dismissActiveSession()
+                    self.setupProgress.pairingCode = code
+                    self.setupProgress.awaitingApproval = true
+                    self.setupProgress.message = "Verify pairing code matches"
+                }
+            }
+        )
+    }
+
+    // MARK: - Unlock & Protection Switching
+
+    public func unlockWithSecureEnclave() async {
+        await performBusyAction {
+            var rawKey = try await enclave.unwrapDeviceKey(reason: "Unlock Dern")
+            defer {
+                if !rawKey.isEmpty {
+                    rawKey.resetBytes(in: 0..<rawKey.count)
+                }
+            }
+            account = try await client.unlock(protection: .deviceKey(key: rawKey))
+            lastActivityDate = Date()
+            sessionStore.clearBackgrounded()
+            screen = .unlocked
+            await loadUnlockedWorkspace(syncNetwork: true)
+        }
+    }
+
+    public func unlockWithPassphrase(_ passphrase: String) async {
+        await performBusyAction {
+            account = try await client.unlock(protection: .passphrase(passphrase: passphrase))
+            lastActivityDate = Date()
+            sessionStore.clearBackgrounded()
+            screen = .unlocked
+            await loadUnlockedWorkspace(syncNetwork: true)
+        }
+    }
+
+    public func switchToSecureEnclave(requireCurrentBiometry: Bool) async {
+        await performBusyAction {
+            let staged = try await enclave.createDeviceKey(
+                requireCurrentBiometry: requireCurrentBiometry,
+                reason: "Protect Dern with Face ID / Touch ID"
+            )
+            do {
+                try await client.changeProtection(protection: .deviceKey(key: staged.keyData))
+                try staged.commit()
+            } catch {
+                staged.rollback()
+                throw error
+            }
+            unlockMethod = .deviceKey
+            if let updated = try? sessionStore.update({ $0.requireCurrentBiometry = requireCurrentBiometry }) {
+                sessionPolicy = updated
+            }
+            noticeMessage = "Switched unlock method to Secure Enclave biometrics."
+        }
+    }
+
+    public func switchToPassphrase(_ passphrase: String) async {
+        await performBusyAction {
+            try await client.changeProtection(protection: .passphrase(passphrase: passphrase))
+            enclave.deleteStoredKey()
+            unlockMethod = .passphrase
+            noticeMessage = "Switched unlock method to local passphrase."
+        }
+    }
+
+    // MARK: - Unlocked Workspace Loading & Sync
+
+    public func loadUnlockedWorkspace(syncNetwork: Bool) async {
+        recordUserActivity()
+        account = try? await client.account()
+        accounts = (try? await client.listAccounts()) ?? []
+        trustAnchor = try? await client.trustAnchor()
+        unlockMethod = try? client.unlockMethod()
+
+        if let cached = try? await client.cachedVaults(), !cached.isEmpty {
+            vaults = cached
+            if selectedVault == nil || !cached.contains(where: { $0.reference == selectedVault?.reference }) {
+                selectedVault = cached.first
+            }
+        }
+        await refreshOutboxAndConflicts()
+        await refreshAutofillAndPasskeyCaches()
+
+        guard syncNetwork else { return }
+        syncing = true
+        defer { syncing = false }
+        do {
+            let fresh = try await client.vaults()
+            sessionExpired = false
+            vaults = fresh
+            if let active = selectedVault,
+               let updated = fresh.first(where: { $0.reference == active.reference }) {
+                selectedVault = updated
+            } else if selectedVault == nil {
+                selectedVault = fresh.first
+            }
+            if let activeVault = selectedVault {
+                await loadVaultContents(activeVault)
+            }
+            await refreshAccountMetadata()
+            await refreshOutboxAndConflicts()
+            await refreshAutofillAndPasskeyCaches()
+        } catch {
+            if DernBridge.isSessionExpired(error) {
+                sessionExpired = true
+            } else {
+                errorMessage = DernBridge.message(of: error)
+            }
+        }
+    }
+
+    public func refreshAccountMetadata() async {
+        accounts = (try? await client.listAccounts()) ?? accounts
+        devices = (try? await client.devices()) ?? devices
+        trustAnchor = (try? await client.trustAnchor()) ?? trustAnchor
+        generatorHistory = (try? await client.generatorHistory(limit: 25)) ?? generatorHistory
+    }
+
+    public func refreshAutofillAndPasskeyCaches() async {
+        let logins = (try? await client.logins()) ?? []
+        let passkeys = (try? await client.listPasskeys(vault: nil, rpId: nil)) ?? []
+        let totps = (try? await client.totpEntries()) ?? []
+        allLogins = logins
+        allPasskeys = passkeys
+        let stats = await CredentialIdentitySync.syncStore(
+            logins: logins,
+            passkeys: passkeys,
+            totpEntries: totps
+        )
+        if let updated = try? sessionStore.update({
+            $0.lastCredentialSyncUnix = Date().timeIntervalSince1970
+            $0.syncedPasswordCount = stats.passwordCount
+            $0.syncedPasskeyCount = stats.passkeyCount
+            $0.syncedTotpCount = stats.totpCount
+        }) {
+            sessionPolicy = updated
+        }
+    }
+
+    public func selectVault(_ vault: VaultSummary) async {
+        recordUserActivity()
+        selectedVault = vault
+        selectedItem = nil
+        itemFilter = .active
+        await loadVaultContents(vault)
+    }
+
+    public func syncSelectedVault(_ vault: VaultSummary) async {
+        await performBusyAction {
+            let updated = try await client.syncVault(vault: vault.reference)
+            sessionExpired = false
+            vaults = vaults.map { $0.reference == updated.reference ? updated : $0 }
+            if selectedVault?.reference == updated.reference {
+                selectedVault = updated
+            }
+            await loadVaultContents(updated)
+            await refreshAutofillAndPasskeyCaches()
+        }
+    }
+
+    public func loadVaultContents(_ vault: VaultSummary) async {
+        do {
+            items = try await client.items(vault: vault.reference)
+            archivedItems = (try? await client.archivedItems(vault: vault.reference)) ?? []
+            trashedItems = (try? await client.trashedItems(vault: vault.reference)) ?? []
+            itemTypes = (try? await client.itemTypes(vault: vault.reference)) ?? []
+        } catch {
+            errorMessage = DernBridge.message(of: error)
+        }
+    }
+
+    public func searchAll(query: String) async {
+        recordUserActivity()
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else {
+            searchHits = nil
+            return
+        }
+        searchHits = try? await client.searchItems(query: q)
+    }
+
+    // MARK: - Item CRUD, History & Attachments
+
+    public func openItem(vaultRef: String, name: String) async {
+        await performBusyAction {
+            if let v = vaults.first(where: { $0.reference == vaultRef }) {
+                selectedVault = v
+            }
+            selectedItem = try await client.item(vault: vaultRef, name: name)
+        }
+    }
+
+    public func saveRichItem(vault: VaultSummary, originalName: String?, input: RichItemInput) async -> Bool {
+        recordUserActivity()
+        busy = true
+        defer { busy = false }
+        let existingId = selectedItem?.itemId.isEmpty == false ? selectedItem?.itemId : nil
+        do {
+            let saved = try await client.putRichItem(vault: vault.reference, input: input)
+            if let originalName, originalName != input.name {
+                try await client.deleteItem(vault: vault.reference, name: originalName)
+            }
+            selectedItem = saved
+            await loadVaultContents(vault)
+            await refreshAutofillAndPasskeyCaches()
+            noticeMessage = "Saved \"\(saved.name)\""
+            return true
+        } catch {
+            if DernBridge.isOfflineNetworkError(error) {
+                do {
+                    _ = try await client.queueOfflineWrite(
+                        vault: vault.reference,
+                        itemId: existingId,
+                        opKind: "upsert",
+                        item: input
+                    )
+                    await refreshOutboxAndConflicts()
+                    noticeMessage = "Offline: queued \"\(input.name)\" in Outbox."
+                    return true
+                } catch let queueErr {
+                    errorMessage = DernBridge.message(of: queueErr)
+                    return false
+                }
+            }
+            handleError(error)
+            return false
+        }
+    }
+
+    public func toggleFavorite(vault: VaultSummary, detail: ItemDetail) async {
+        await performBusyAction {
+            let next = !detail.favorite
+            let idOrName = detail.itemId.isEmpty ? detail.name : detail.itemId
+            try await client.setItemFavorite(vault: vault.reference, nameOrId: idOrName, favorite: next)
+            selectedItem = try await client.item(vault: vault.reference, name: detail.name)
+            await loadVaultContents(vault)
+        }
+    }
+
+    public func toggleArchived(vault: VaultSummary, detail: ItemDetail) async {
+        await performBusyAction {
+            let next = !detail.archived
+            let idOrName = detail.itemId.isEmpty ? detail.name : detail.itemId
+            try await client.setItemArchived(vault: vault.reference, nameOrId: idOrName, archived: next)
+            selectedItem = try await client.item(vault: vault.reference, name: detail.name)
+            await loadVaultContents(vault)
+            noticeMessage = next ? "Moved to Archive" : "Restored from Archive"
+        }
+    }
+
+    public func trashOrUnlinkItem(vault: VaultSummary, detail: ItemDetail) async {
+        await performBusyAction {
+            if detail.vault != vault.reference {
+                try await client.deleteItem(vault: vault.reference, name: detail.name)
+                selectedItem = nil
+                await loadVaultContents(vault)
+                await refreshAutofillAndPasskeyCaches()
+                noticeMessage = "Removed shared item link"
+                return
+            }
+            let idOrName = detail.itemId.isEmpty ? detail.name : detail.itemId
+            do {
+                try await client.trashItem(vault: vault.reference, nameOrId: idOrName)
+                selectedItem = nil
+                await loadVaultContents(vault)
+                await refreshAutofillAndPasskeyCaches()
+                noticeMessage = "Moved to Trash"
+            } catch {
+                if DernBridge.isOfflineNetworkError(error) {
+                    _ = try await client.queueOfflineWrite(
+                        vault: vault.reference,
+                        itemId: idOrName,
+                        opKind: "trash",
+                        item: nil
+                    )
+                    await refreshOutboxAndConflicts()
+                    selectedItem = nil
+                    noticeMessage = "Offline: queued move to Trash in Outbox."
+                } else {
+                    throw error
+                }
+            }
+        }
+    }
+
+    public func loadTrashAndArchive() async {
+        await performBusyAction {
+            allTrashedItems = try await client.allTrashedItems()
+            allArchivedItems = try await client.allArchivedItems()
+        }
+    }
+
+    public func restoreTrashedItem(vaultRef: String, itemId: String) async {
+        await performBusyAction {
+            try await client.restoreTrashedItem(vault: vaultRef, nameOrId: itemId)
+            allTrashedItems = try await client.allTrashedItems()
+            if let v = selectedVault, v.reference == vaultRef {
+                await loadVaultContents(v)
+            }
+            await refreshAutofillAndPasskeyCaches()
+            noticeMessage = "Restored from Trash"
+        }
+    }
+
+    public func purgeTrashedItem(vaultRef: String, itemId: String) async {
+        await performBusyAction {
+            try await client.purgeTrashedItem(vault: vaultRef, nameOrId: itemId)
+            allTrashedItems = try await client.allTrashedItems()
+            if let v = selectedVault, v.reference == vaultRef {
+                await loadVaultContents(v)
+            }
+            await refreshAutofillAndPasskeyCaches()
+            noticeMessage = "Permanently deleted"
+        }
+    }
+
+    public func loadItemHistory(vaultRef: String, name: String) async {
+        await performBusyAction {
+            let versions = try await client.itemHistory(vault: vaultRef, nameOrId: name)
+            itemHistory = versions
+            if versions.count >= 2 {
+                itemDiff = try await client.itemVersionDiff(
+                    vault: vaultRef,
+                    nameOrId: name,
+                    fromVersion: versions[1].version,
+                    toVersion: versions[0].version
+                )
+            } else {
+                itemDiff = []
+            }
+        }
+    }
+
+    public func loadVersionDiff(vaultRef: String, name: String, from: UInt64, to: UInt64) async {
+        await performBusyAction {
+            itemDiff = try await client.itemVersionDiff(
+                vault: vaultRef,
+                nameOrId: name,
+                fromVersion: from,
+                toVersion: to
+            )
+        }
+    }
+
+    public func restoreItemVersion(vault: VaultSummary, name: String, version: UInt64) async {
+        await performBusyAction {
+            let restored = try await client.restoreItemVersion(vault: vault.reference, nameOrId: name, version: version)
+            selectedItem = restored
+            await loadVaultContents(vault)
+            await refreshAutofillAndPasskeyCaches()
+            noticeMessage = "Restored v\(version)"
+        }
+    }
+
+    public func uploadAttachment(vaultRef: String, nameOrId: String, filename: String, mimeType: String, data: Data) async {
+        await performBusyAction {
+            _ = try await client.uploadAttachment(
+                vault: vaultRef,
+                nameOrId: nameOrId,
+                filename: filename,
+                mimeType: mimeType,
+                data: data
+            )
+            selectedItem = try await client.item(vault: vaultRef, name: nameOrId)
+            noticeMessage = "Attached \(filename)"
+        }
+    }
+
+    public func downloadAttachment(vaultRef: String, nameOrId: String, blobId: String) async -> Data? {
+        busy = true
+        defer { busy = false }
+        do {
+            return try await client.downloadAttachment(vault: vaultRef, nameOrId: nameOrId, blobId: blobId)
+        } catch {
+            handleError(error)
+            return nil
+        }
+    }
+
+    public func deleteAttachment(vaultRef: String, nameOrId: String, blobId: String) async {
+        await performBusyAction {
+            try await client.deleteAttachment(vault: vaultRef, nameOrId: nameOrId, blobId: blobId)
+            selectedItem = try await client.item(vault: vaultRef, name: nameOrId)
+            noticeMessage = "Attachment removed"
+        }
+    }
+
+    // MARK: - Vaults, Sharing & Out-of-Band Fingerprint Verification
+
+    public func createVault(name: String, personal: Bool) async {
+        await performBusyAction {
+            let created = try await client.createVault(name: name, personal: personal)
+            vaults = try await client.vaults()
+            selectedVault = created
+            await loadVaultContents(created)
+            noticeMessage = "Created vault \"\(created.name)\""
+        }
+    }
+
+    public func loadMembers(vault: VaultSummary) async {
+        await performBusyAction {
+            members = try await client.members(vault: vault.reference)
+        }
+    }
+
+    public func startJoinVault(reference: String) async {
+        await performBusyAction {
+            let clean = reference.trimmingCharacters(in: .whitespacesAndNewlines)
+            let owner = try await client.checkVaultOwner(reference: clean)
+            if owner.confirmed {
+                let joined = try await client.joinVault(reference: clean, fingerprint: owner.fingerprint)
+                vaults = try await client.vaults()
+                selectedVault = joined
+                await loadVaultContents(joined)
+                await refreshAutofillAndPasskeyCaches()
+                noticeMessage = "Joined \"\(joined.name)\""
+            } else {
+                sharingPrompt = .compareAccount(
+                    check: owner,
+                    joining: true,
+                    reference: clean,
+                    vaultRef: nil,
+                    role: nil,
+                    itemName: nil,
+                    expiresIn: nil
+                )
+            }
+        }
+    }
+
+    public func startShareVault(vault: VaultSummary, accountHandleOrDid: String, role: String, expiresIn: UInt64?) async {
+        await performBusyAction {
+            let check = try await client.checkAccount(account: accountHandleOrDid.trimmingCharacters(in: .whitespacesAndNewlines))
+            if check.confirmed {
+                let invite = try await client.shareVault(vault: vault.reference, did: check.did, role: role, expiresIn: expiresIn)
+                members = try await client.members(vault: vault.reference)
+                sharingPrompt = .showInvite(invite: invite, did: check.did)
+            } else {
+                sharingPrompt = .compareAccount(
+                    check: check,
+                    joining: false,
+                    reference: nil,
+                    vaultRef: vault.reference,
+                    role: role,
+                    itemName: nil,
+                    expiresIn: expiresIn
+                )
+            }
+        }
+    }
+
+    public func startShareItem(vault: VaultSummary, itemName: String, accountHandleOrDid: String, role: String, expiresIn: UInt64?) async {
+        await performBusyAction {
+            let check = try await client.checkAccount(account: accountHandleOrDid.trimmingCharacters(in: .whitespacesAndNewlines))
+            if check.confirmed {
+                let invite = try await client.shareItem(vault: vault.reference, name: itemName, did: check.did, role: role, expiresIn: expiresIn)
+                vaults = try await client.vaults()
+                sharingPrompt = .showInvite(invite: invite, did: check.did)
+            } else {
+                sharingPrompt = .compareAccount(
+                    check: check,
+                    joining: false,
+                    reference: nil,
+                    vaultRef: vault.reference,
+                    role: role,
+                    itemName: itemName,
+                    expiresIn: expiresIn
+                )
+            }
+        }
+    }
+
+    public func confirmSharingFingerprintMatch(_ prompt: SharingPromptState) async {
+        guard case let .compareAccount(check, joining, reference, vaultRef, role, itemName, expiresIn) = prompt else {
+            return
+        }
+        sharingPrompt = nil
+        await performBusyAction {
+            if joining, let reference {
+                let joined = try await client.joinVault(reference: reference, fingerprint: check.fingerprint)
+                vaults = try await client.vaults()
+                selectedVault = joined
+                await loadVaultContents(joined)
+                await refreshAutofillAndPasskeyCaches()
+                noticeMessage = "Joined \"\(joined.name)\""
+                return
+            }
+            try await client.confirmAccount(did: check.did, fingerprint: check.fingerprint)
+            if let vaultRef, let role {
+                if let itemName {
+                    let invite = try await client.shareItem(vault: vaultRef, name: itemName, did: check.did, role: role, expiresIn: expiresIn)
+                    vaults = try await client.vaults()
+                    sharingPrompt = .showInvite(invite: invite, did: check.did)
+                } else {
+                    let invite = try await client.shareVault(vault: vaultRef, did: check.did, role: role, expiresIn: expiresIn)
+                    members = try await client.members(vault: vaultRef)
+                    sharingPrompt = .showInvite(invite: invite, did: check.did)
+                }
+            }
+        }
+    }
+
+    public func removeMember(vault: VaultSummary, did: String) async {
+        await performBusyAction {
+            _ = try await client.unshareVault(vault: vault.reference, did: did)
+            members = try await client.members(vault: vault.reference)
+            noticeMessage = "Removed member and rotated vault key"
+        }
+    }
+
+    public func rotateVaultKey(vault: VaultSummary) async {
+        await performBusyAction {
+            let epoch = try await client.rotateVault(vault: vault.reference)
+            members = try await client.members(vault: vault.reference)
+            noticeMessage = "Rotated vault to epoch \(epoch)"
+        }
+    }
+
+    public func sweepExpiredMembers(vault: VaultSummary) async {
+        await performBusyAction {
+            let removed = try await client.sweepVault(vault: vault.reference)
+            members = try await client.members(vault: vault.reference)
+            noticeMessage = removed.isEmpty ? "No expired grants found" : "Removed \(removed.count) expired member(s)"
+        }
+    }
+
+    // MARK: - Devices, Accounts & Reauthorization
+
+    public func switchAccount(did: String) async {
+        await performBusyAction {
+            account = try await client.switchAccount(did: did)
+            if let updated = try? sessionStore.update({ $0.lastActiveAccountDid = did }) {
+                sessionPolicy = updated
+            }
+            await loadUnlockedWorkspace(syncNetwork: true)
+            noticeMessage = "Switched account"
+        }
+    }
+
+    public func reauthorizeSession() {
+        reauthTask?.cancel()
+        errorMessage = nil
+        busy = true
+        let listener = IOSSignInListener { [weak self] url in
+            Task { @MainActor in
+                self?.oauthController.openAuthSession(urlString: url)
+            }
+        }
+        reauthTask = Task {
+            do {
+                try await client.reauthorize(listener: listener)
+                oauthController.dismissActiveSession()
+                sessionExpired = false
+                await loadUnlockedWorkspace(syncNetwork: true)
+                noticeMessage = "Session refreshed"
+            } catch is CancellationError {
+                oauthController.dismissActiveSession()
+            } catch {
+                oauthController.dismissActiveSession()
+                errorMessage = DernBridge.message(of: error)
+            }
+            busy = false
+            reauthTask = nil
+        }
+    }
+
+    public func startAddDevice(ticket: String?) {
+        addDeviceTask?.cancel()
+        addDeviceState = AddDeviceProgressState(running: true)
+        let listener = IOSSponsorListener(
+            onShowTicket: { [weak self] shown in
+                Task { @MainActor in
+                    self?.addDeviceState.ticket = shown
+                }
+            },
+            onRequestApproval: { [weak self] name, kind, code in
+                Task { @MainActor in
+                    self?.addDeviceState.peerName = name
+                    self?.addDeviceState.peerKind = kind
+                    self?.addDeviceState.pairingCode = code
+                }
+            }
+        )
+        self.sponsorListener = listener
+        addDeviceTask = Task {
+            do {
+                let added = try await client.addDevice(ticket: ticket, listener: listener)
+                addDeviceState = AddDeviceProgressState(running: false, addedDevice: added)
+                devices = (try? await client.devices()) ?? devices
+            } catch is CancellationError {
+                addDeviceState = AddDeviceProgressState()
+            } catch {
+                addDeviceState = AddDeviceProgressState()
+                errorMessage = DernBridge.message(of: error)
+            }
+            self.sponsorListener = nil
+        }
+    }
+
+    public func approveAddDevice(_ approved: Bool) {
+        addDeviceState.pairingCode = nil
+        sponsorListener?.resolveApproval(approved)
+    }
+
+    public func cancelAddDevice() {
+        sponsorListener?.resolveApproval(false)
+        addDeviceTask?.cancel()
+        addDeviceTask = nil
+        addDeviceState = AddDeviceProgressState()
+    }
+
+    public func previewRevokeDevice(deviceId: String) async {
+        revokePreview = nil
+        await performBusyAction {
+            revokePreview = try await client.previewRevokeDevice(deviceId: deviceId)
+        }
+    }
+
+    public func revokeDeviceWith2skd(deviceId: String, masterPassword: String, secretKey: String) async {
+        await performBusyAction {
+            let res = try await client.revokeDeviceWith2skd(
+                deviceId: deviceId,
+                masterPassword: masterPassword,
+                secretKey: secretKey
+            )
+            lastRevokeResult = res
+            revokePreview = nil
+            devices = try await client.devices()
+            noticeMessage = "Revoked device & rotated \(res.rotatedVaults.count) vault(s)"
+        }
+    }
+
+    public func revokeDeviceWithKit(deviceId: String, recoveryKit: String) async {
+        await performBusyAction {
+            let res = try await client.revokeDeviceWithKit(deviceId: deviceId, recoveryKit: recoveryKit)
+            lastRevokeResult = res
+            revokePreview = nil
+            devices = try await client.devices()
+            noticeMessage = "Revoked device & rotated \(res.rotatedVaults.count) vault(s)"
+        }
+    }
+
+    public func exportEmergencyKitPdf(secretKey: String) async -> Data? {
+        busy = true
+        defer { busy = false }
+        do {
+            return try await client.exportEmergencyKitPdf(secretKey: secretKey.trimmingCharacters(in: .whitespacesAndNewlines))
+        } catch {
+            handleError(error)
+            return nil
+        }
+    }
+
+    // MARK: - Outbox & Conflicts
+
+    public func refreshOutboxAndConflicts() async {
+        pendingWrites = (try? await client.pendingWrites(vault: nil)) ?? []
+        var all: [VaultConflictEntry] = []
+        for v in vaults {
+            if let entries = try? await client.vaultConflicts(vault: v.reference) {
+                all.append(contentsOf: entries)
+            }
+        }
+        vaultConflicts = all
+    }
+
+    public func flushOutbox() async {
+        await performBusyAction {
+            let summary = try await client.flushOutbox(vault: nil)
+            outboxFlush = summary
+            await loadUnlockedWorkspace(syncNetwork: true)
+            noticeMessage = "Synced \(summary.syncedCount), conflicts \(summary.conflictCount), deferred \(summary.deferredCount)"
+        }
+    }
+
+    public func dropPendingWrite(writeId: String) async {
+        await performBusyAction {
+            try await client.dropPendingWrite(writeId: writeId)
+            await refreshOutboxAndConflicts()
+        }
+    }
+
+    public func resolveOutboxConflict(writeId: String, keepLocal: Bool) async {
+        await performBusyAction {
+            try await client.resolveOutboxConflict(writeId: writeId, keepLocal: keepLocal)
+            await loadUnlockedWorkspace(syncNetwork: true)
+            noticeMessage = keepLocal ? "Applied your local edit" : "Kept remote version"
+        }
+    }
+
+    public func resolveVaultConflict(vault: String, itemId: String, branchDigestHex: String) async {
+        await performBusyAction {
+            try await client.resolveVaultConflict(vault: vault, itemId: itemId, branchDigestHex: branchDigestHex)
+            await loadUnlockedWorkspace(syncNetwork: true)
+            noticeMessage = "Resolved concurrent edit conflict"
+        }
+    }
+
+    // MARK: - Watchtower & Unified Generator
+
+    public func runWatchtower(checkBreaches: Bool, includeArchived: Bool) async {
+        await performBusyAction {
+            watchtowerReport = try await client.runWatchtower(
+                checkBreaches: checkBreaches,
+                includeArchived: includeArchived
+            )
+        }
+    }
+
+    public func toggleWatchtowerDismissal(
+        dismissalId: String,
+        dismiss: Bool,
+        checkBreaches: Bool,
+        includeArchived: Bool
+    ) async {
+        await performBusyAction {
+            try await client.dismissWatchtowerAlert(dismissalId: dismissalId, dismiss: dismiss)
+            watchtowerReport = try await client.runWatchtower(
+                checkBreaches: checkBreaches,
+                includeArchived: includeArchived
+            )
+        }
+    }
+
+    public func generateSecret(params: GeneratorParams, domain: String?, recordInHistory: Bool) async -> GeneratedSecretInfo? {
+        do {
+            let res = try await client.generateSecret(params: params, domain: domain, recordInHistory: recordInHistory)
+            if recordInHistory {
+                generatorHistory = (try? await client.generatorHistory(limit: 25)) ?? generatorHistory
+            }
+            return res
+        } catch {
+            handleError(error)
+            return nil
+        }
+    }
+
+    public func loadGeneratorHistory() async {
+        generatorHistory = (try? await client.generatorHistory(limit: 25)) ?? []
+    }
+
+    public func clearGeneratorHistory() async {
+        await performBusyAction {
+            try await client.clearGeneratorHistory()
+            generatorHistory = []
+        }
+    }
+
+    // MARK: - Import, .dern-backup & Re-Auth Plaintext Export
+
+    public func inspectBackupHeader(bytes: Data) -> DernBackupHeaderInfo? {
+        do {
+            return try inspectDernBackup(backupBytes: bytes)
+        } catch {
+            errorMessage = DernBridge.message(of: error)
+            return nil
+        }
+    }
+
+    public func previewImport(
+        data: Data,
+        source: ImportSourceFormat,
+        password: String?,
+        keyfileBytes: Data?,
+        defaultVaultName: String?
+    ) async {
+        importApplyResult = nil
+        await performBusyAction {
+            importPreview = try await client.previewImport(
+                data: data,
+                source: source,
+                password: password,
+                keyfileBytes: keyfileBytes,
+                defaultVaultName: defaultVaultName
+            )
+        }
+    }
+
+    public func applyImport(
+        data: Data,
+        source: ImportSourceFormat,
+        password: String?,
+        keyfileBytes: Data?,
+        defaultVaultName: String?,
+        duplicatePolicy: ImportDuplicatePolicy,
+        sharedNewVaults: Bool,
+        continueOnItemError: Bool
+    ) async {
+        await performBusyAction {
+            let res = try await client.applyImport(
+                data: data,
+                source: source,
+                password: password,
+                keyfileBytes: keyfileBytes,
+                defaultVaultName: defaultVaultName,
+                duplicatePolicy: duplicatePolicy,
+                sharedNewVaults: sharedNewVaults,
+                continueOnItemError: continueOnItemError
+            )
+            importApplyResult = res
+            importPreview = nil
+            await loadUnlockedWorkspace(syncNetwork: true)
+            noticeMessage = "Imported \(res.writtenItems) item(s)"
+        }
+    }
+
+    public func exportDernBackup(password: String) async -> Data? {
+        busy = true
+        defer { busy = false }
+        do {
+            return try await client.exportDernBackup(backupPassword: password)
+        } catch {
+            handleError(error)
+            return nil
+        }
+    }
+
+    public func restoreDernBackup(
+        bytes: Data,
+        password: String,
+        duplicatePolicy: ImportDuplicatePolicy,
+        sharedNewVaults: Bool,
+        continueOnItemError: Bool
+    ) async {
+        await performBusyAction {
+            let res = try await client.restoreDernBackup(
+                backupBytes: bytes,
+                backupPassword: password,
+                duplicatePolicy: duplicatePolicy,
+                sharedNewVaults: sharedNewVaults,
+                continueOnItemError: continueOnItemError
+            )
+            importApplyResult = res
+            await loadUnlockedWorkspace(syncNetwork: true)
+            noticeMessage = "Restored \(res.writtenItems) item(s) from backup"
+        }
+    }
+
+    /// Requires a fresh local biometric/device-credential verification via
+    /// `SecureEnclaveVault` immediately before generating a plaintext export.
+    public func exportPlaintextAfterReauth(format: String, acknowledgedRisk: Bool) async -> PlaintextExportResult? {
+        guard acknowledgedRisk else {
+            errorMessage = "Acknowledge the unencrypted plaintext export warning first."
+            return nil
+        }
+        busy = true
+        defer { busy = false }
+        do {
+            var nonce = Data(count: 32)
+            _ = nonce.withUnsafeMutableBytes { buf -> Int32 in
+                guard let addr = buf.baseAddress else { return errSecParam }
+                return SecRandomCopyBytes(kSecRandomDefault, 32, addr)
+            }
+            let verified = try await enclave.verifyUserForPasskeyCeremony(
+                reason: "Confirm your identity before exporting unencrypted vault items",
+                challenge: nonce
+            )
+            guard verified else {
+                errorMessage = "Fresh user verification is required before plaintext export."
+                return nil
+            }
+            return try await client.exportPlaintextReauth(
+                format: format,
+                reauthenticated: true,
+                acknowledgedRisk: acknowledgedRisk
+            )
+        } catch {
+            handleError(error)
+            return nil
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func performBusyAction(_ work: () async throws -> Void) async {
+        recordUserActivity()
+        busy = true
+        defer { busy = false }
+        do {
+            try await work()
+        } catch is CancellationError {
+            // Ignored cleanly.
+        } catch {
+            handleError(error)
+        }
+    }
+
+    private func handleError(_ error: Error) {
+        if DernBridge.isSessionExpired(error) {
+            sessionExpired = true
+        }
+        errorMessage = DernBridge.message(of: error)
+    }
+}
+#endif
+
+private extension String {
+    var nilIfEmpty: String? {
+        isEmpty ? nil : self
+    }
+}
