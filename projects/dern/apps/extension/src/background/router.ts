@@ -19,6 +19,10 @@ import {
   type VaultSummary
 } from "../shared/protocol.js";
 import { buildPutPayloadForSave, findMatchingExistingLogin } from "../shared/saveMerge.js";
+import {
+  summarizeTabWatchtowerRisks,
+  type TabWatchtowerRiskSummary
+} from "../shared/watchtower.js";
 
 export interface AgentRpcClient {
   connect(): Promise<SessionConnectionState>;
@@ -380,6 +384,66 @@ export class ExtensionBackgroundRouter {
           item,
           totp
         });
+      }
+      case "bg.fillGeneratedInActiveTab": {
+        this.requireExtensionPage(sender);
+        await this.ensureUnlockedAndPaired();
+        if (!msg.value || typeof msg.value !== "string") {
+          throw new AgentProtocolError("invalidRequest", "generated secret value is empty");
+        }
+        if (!this.activeTabQuery || !this.activeTabSender) {
+          throw new AgentProtocolError("unsupported", "active tab messaging unavailable");
+        }
+        const tab = await this.activeTabQuery();
+        if (!tab || typeof tab.id !== "number" || !tab.url) {
+          throw new AgentProtocolError("invalidRequest", "no active HTTPS/localhost tab");
+        }
+        const parsed = parseStrictPageOrigin(tab.url);
+        if (!parsed) {
+          throw new AgentProtocolError("unauthorized", "active tab is not a strict HTTPS/localhost page");
+        }
+        return await this.activeTabSender(tab.id, {
+          kind: "content.fillGeneratedSecret",
+          expectedOrigin: parsed.origin,
+          value: msg.value
+        });
+      }
+      case "bg.getTabWatchtowerRisks": {
+        this.requireExtensionPage(sender);
+        await this.ensureUnlockedAndPaired();
+        const queriedTab = this.activeTabQuery
+          ? await this.activeTabQuery().catch(() => null)
+          : null;
+        const targetUrl = queriedTab?.url ?? msg.pageUrl;
+        const parsed = targetUrl ? parseStrictPageOrigin(targetUrl) : null;
+        if (!parsed) {
+          return summarizeTabWatchtowerRisks(null, []);
+        }
+        const hits = await this.searchActiveItems("");
+        const matching = hits.filter(
+          (hit) =>
+            hit.kind === "#Login" &&
+            matchesItemForOrigin(parsed.hrefWithoutHash, {
+              urls: hit.urls,
+              archived: hit.archived,
+              trashed: hit.trashed
+            })
+        );
+        const evaluatedInputs: Array<{ summary: ItemSearchResult; detail: ItemDetail | null }> = [];
+        for (const summary of matching) {
+          let detail: ItemDetail | null = null;
+          try {
+            detail = await this.getItemDetail(summary.vault, summary.itemId);
+          } catch {
+            detail = null;
+          }
+          evaluatedInputs.push({ summary, detail });
+        }
+        const summaryReport: TabWatchtowerRiskSummary = summarizeTabWatchtowerRisks(
+          parsed.origin,
+          evaluatedInputs
+        );
+        return summaryReport;
       }
 
       // ── Frame-isolated Content Script RPCs (strictly scoped to sender.url) ────

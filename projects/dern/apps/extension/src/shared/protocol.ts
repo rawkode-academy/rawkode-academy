@@ -100,6 +100,9 @@ export interface ItemSearchResult {
   trashed: boolean;
   hasTotp: boolean;
   updatedAt: number;
+  needsRotation?: boolean;
+  weakPassword?: boolean;
+  insecureUrl?: boolean;
 }
 
 export interface ItemDetail {
@@ -354,4 +357,6 @@ export type BgRequest =
       vault?: string | null;
       request: Omit<PasskeyAssertionPayload, "origin">;
     }
-  | { kind: "bg.triggerActiveTabFill"; vault: string; itemId: string };
+  | { kind: "bg.triggerActiveTabFill"; vault: string; itemId: string }
+  | { kind: "bg.fillGeneratedInActiveTab"; value: string }
+  | { kind: "bg.getTabWatchtowerRisks"; pageUrl?: string };

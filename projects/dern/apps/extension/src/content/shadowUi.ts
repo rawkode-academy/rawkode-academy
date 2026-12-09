@@ -1,3 +1,17 @@
+import {
+  DEFAULT_API_TOKEN_OPTIONS,
+  DEFAULT_PASSPHRASE_OPTIONS,
+  DEFAULT_PASSWORD_OPTIONS,
+  DEFAULT_PIN_OPTIONS,
+  generateSecret,
+  type ApiTokenFormat,
+  type ApiTokenOptions,
+  type GeneratorPreset,
+  type PassphraseOptions,
+  type PasswordGeneratorOptions,
+  type PinOptions,
+  type WordCase
+} from "../shared/passwordGen.js";
 import type {
   ExtensionMatchSummary,
   PasskeyOptionSummary,
@@ -91,7 +105,7 @@ const SHADOW_STYLES = `
 }
 .dern-body {
   padding: 8px;
-  max-height: 280px;
+  max-height: 400px;
   overflow-y: auto;
 }
 .dern-item-btn {
@@ -212,12 +226,120 @@ const SHADOW_STYLES = `
   word-break: break-all;
   color: #38bdf8;
 }
+.dern-gen-section {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid #27272a;
+}
+.dern-preset-row {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+}
+.dern-preset-btn {
+  border: 1px solid #27272a;
+  background: #181b22;
+  color: #94a3b8;
+  border-radius: 6px;
+  padding: 5px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.dern-preset-btn.active {
+  background: #0c4a6e;
+  border-color: #0284c7;
+  color: #e0f2fe;
+}
+.dern-strength-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+}
+.dern-strength-badge {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.dern-strength-weak {
+  background: #450a0a;
+  color: #fecaca;
+}
+.dern-strength-fair {
+  background: #451a03;
+  color: #fde68a;
+}
+.dern-strength-good {
+  background: #0c4a6e;
+  color: #7dd3fc;
+}
+.dern-strength-strong {
+  background: #064e3b;
+  color: #6ee7b7;
+}
+.dern-strength-track {
+  flex: 1;
+  height: 4px;
+  border-radius: 999px;
+  background: #1e293b;
+  overflow: hidden;
+}
+.dern-strength-fill {
+  height: 100%;
+  background: #38bdf8;
+  transition: width 0.15s ease;
+}
+.dern-gen-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 11px;
+  color: #cbd5e1;
+}
+.dern-gen-range-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.dern-gen-range-row input[type="range"] {
+  flex: 1;
+}
+.dern-gen-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+.dern-gen-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.dern-gen-inline-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.dern-gen-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
 `;
 
 export interface DropdownCallbacks {
   onSelectItem: (item: ExtensionMatchSummary) => void;
   onUseGeneratedPassword?: (password: string) => void;
-  generatePassword: () => string;
+  onFillAndSaveGenerated?: (password: string) => void | Promise<unknown>;
+  generatePassword?: () => string;
 }
 
 export class ClosedShadowUi {
@@ -312,10 +434,17 @@ export class ClosedShadowUi {
 
     const card = this.doc.createElement("div");
     card.className = "dern-card";
+    if (opts.showGenerator) {
+      card.style.width = "336px";
+    }
+    card.addEventListener("click", (e) => e.stopPropagation());
+    card.addEventListener("mousedown", (e) => e.stopPropagation());
     const vw = this.win.innerWidth || 1024;
     const vh = this.win.innerHeight || 768;
-    const left = Math.min(Math.max(8, Math.round(rect.left)), Math.max(8, vw - 328));
-    const top = Math.min(Math.max(8, Math.round(rect.bottom + 6)), Math.max(8, vh - 260));
+    const cardW = opts.showGenerator ? 344 : 328;
+    const cardH = opts.showGenerator ? 360 : 260;
+    const left = Math.min(Math.max(8, Math.round(rect.left)), Math.max(8, vw - cardW));
+    const top = Math.min(Math.max(8, Math.round(rect.bottom + 6)), Math.max(8, vh - cardH));
     card.style.left = `${left}px`;
     card.style.top = `${top}px`;
 
@@ -391,23 +520,366 @@ export class ClosedShadowUi {
       }
     }
 
-    if (opts.showGenerator && !opts.locked && !opts.pairingRequired && opts.callbacks.onUseGeneratedPassword) {
-      let generated = opts.callbacks.generatePassword();
-      const genWrap = this.doc.createElement("div");
-      genWrap.style.marginTop = "6px";
+    if (
+      opts.showGenerator &&
+      !opts.locked &&
+      !opts.pairingRequired &&
+      (opts.callbacks.onUseGeneratedPassword || opts.callbacks.onFillAndSaveGenerated)
+    ) {
+      let activePreset: GeneratorPreset = "password";
+      const pwOpts: PasswordGeneratorOptions = {
+        ...DEFAULT_PASSWORD_OPTIONS,
+        excludeAmbiguous: true,
+        avoidAmbiguous: true
+      };
+      const phraseOpts: PassphraseOptions = { ...DEFAULT_PASSPHRASE_OPTIONS };
+      const pinOpts: PinOptions = { ...DEFAULT_PIN_OPTIONS };
+      const tokenOpts: ApiTokenOptions = { ...DEFAULT_API_TOKEN_OPTIONS };
+
+      let generated = "";
+
+      const genSection = this.doc.createElement("div");
+      genSection.className = "dern-gen-section";
+      genSection.setAttribute("data-dern-inline-generator", "1");
+
+      const presetRow = this.doc.createElement("div");
+      presetRow.className = "dern-preset-row";
+      const presets: Array<{ id: GeneratorPreset; label: string }> = [
+        { id: "password", label: "Password" },
+        { id: "passphrase", label: "Passphrase" },
+        { id: "pin", label: "PIN" },
+        { id: "apiToken", label: "Token" }
+      ];
+      const presetButtons = new Map<GeneratorPreset, HTMLButtonElement>();
+
       const genPreview = this.doc.createElement("div");
       genPreview.className = "dern-gen-box";
-      genPreview.textContent = generated;
+      genPreview.setAttribute("data-gen-output", "1");
+
+      const strengthRow = this.doc.createElement("div");
+      strengthRow.className = "dern-strength-row";
+      const strengthBadge = this.doc.createElement("span");
+      strengthBadge.className = "dern-strength-badge";
+      strengthBadge.setAttribute("data-gen-strength", "1");
+      const strengthTrack = this.doc.createElement("div");
+      strengthTrack.className = "dern-strength-track";
+      const strengthFill = this.doc.createElement("div");
+      strengthFill.className = "dern-strength-fill";
+      strengthTrack.appendChild(strengthFill);
+      strengthRow.append(strengthBadge, strengthTrack);
+
+      const controlsWrap = this.doc.createElement("div");
+      controlsWrap.className = "dern-gen-controls";
+
+      const refreshSecret = (): void => {
+        const res =
+          activePreset === "password"
+            ? generateSecret({ kind: "password", options: pwOpts })
+            : activePreset === "passphrase"
+              ? generateSecret({ kind: "passphrase", options: phraseOpts })
+              : activePreset === "pin"
+                ? generateSecret({ kind: "pin", options: pinOpts })
+                : generateSecret({ kind: "apiToken", options: tokenOpts });
+        generated = res.value;
+        genPreview.textContent = generated;
+        const bits = Math.round(res.strength.effectiveBits);
+        const levelLabel =
+          res.strength.level.charAt(0).toUpperCase() + res.strength.level.slice(1);
+        strengthBadge.textContent = `${levelLabel} • ${bits} bits`;
+        strengthBadge.className = `dern-strength-badge dern-strength-${res.strength.level}`;
+        strengthFill.style.width = `${Math.max(8, Math.min(100, res.strength.score))}%`;
+      };
+
+      const renderPresetControls = (): void => {
+        controlsWrap.replaceChildren();
+        for (const [id, b] of presetButtons.entries()) {
+          b.classList.toggle("active", id === activePreset);
+        }
+
+        if (activePreset === "password") {
+          const lenRow = this.doc.createElement("label");
+          lenRow.className = "dern-gen-range-row";
+          const lenText = this.doc.createElement("span");
+          const lenStrong = this.doc.createElement("strong");
+          lenStrong.setAttribute("data-gen-length-val", "1");
+          lenStrong.textContent = String(pwOpts.length);
+          lenText.append("Length: ", lenStrong);
+          const lenRange = this.doc.createElement("input");
+          lenRange.type = "range";
+          lenRange.min = "8";
+          lenRange.max = "128";
+          lenRange.value = String(pwOpts.length);
+          lenRange.setAttribute("data-gen-length", "1");
+          lenRange.addEventListener("input", () => {
+            pwOpts.length = Number.parseInt(lenRange.value, 10) || 20;
+            lenStrong.textContent = String(pwOpts.length);
+            refreshSecret();
+          });
+          lenRow.append(lenText, lenRange);
+
+          const toggles = this.doc.createElement("div");
+          toggles.className = "dern-gen-toggles";
+          const makeClassCheck = (
+            attr: string,
+            labelText: string,
+            key: "uppercase" | "lowercase" | "digits" | "symbols"
+          ): HTMLLabelElement => {
+            const lbl = this.doc.createElement("label");
+            lbl.className = "dern-gen-check";
+            const cb = this.doc.createElement("input");
+            cb.type = "checkbox";
+            cb.checked = pwOpts[key];
+            cb.setAttribute(attr, "1");
+            cb.addEventListener("change", () => {
+              const nextVal = cb.checked;
+              const enabledCount =
+                Number(key === "uppercase" ? nextVal : pwOpts.uppercase) +
+                Number(key === "lowercase" ? nextVal : pwOpts.lowercase) +
+                Number(key === "digits" ? nextVal : pwOpts.digits) +
+                Number(key === "symbols" ? nextVal : pwOpts.symbols);
+              if (enabledCount === 0) {
+                cb.checked = true;
+                return;
+              }
+              pwOpts[key] = nextVal;
+              refreshSecret();
+            });
+            lbl.append(cb, labelText);
+            return lbl;
+          };
+          toggles.append(
+            makeClassCheck("data-gen-upper", "A-Z", "uppercase"),
+            makeClassCheck("data-gen-lower", "a-z", "lowercase"),
+            makeClassCheck("data-gen-digits", "0-9", "digits"),
+            makeClassCheck("data-gen-symbols", "!#$", "symbols")
+          );
+
+          const ambLabel = this.doc.createElement("label");
+          ambLabel.className = "dern-gen-check";
+          const ambCb = this.doc.createElement("input");
+          ambCb.type = "checkbox";
+          ambCb.checked = Boolean(pwOpts.excludeAmbiguous);
+          ambCb.setAttribute("data-gen-ambiguous", "1");
+          ambCb.addEventListener("change", () => {
+            pwOpts.excludeAmbiguous = ambCb.checked;
+            pwOpts.avoidAmbiguous = ambCb.checked;
+            refreshSecret();
+          });
+          ambLabel.append(ambCb, "Avoid ambiguous (0/O, 1/l/I)");
+
+          controlsWrap.append(lenRow, toggles, ambLabel);
+        } else if (activePreset === "passphrase") {
+          const wordsRow = this.doc.createElement("label");
+          wordsRow.className = "dern-gen-range-row";
+          const wordsText = this.doc.createElement("span");
+          const wordsStrong = this.doc.createElement("strong");
+          wordsStrong.setAttribute("data-gen-words-val", "1");
+          wordsStrong.textContent = String(phraseOpts.words);
+          wordsText.append("Words: ", wordsStrong);
+          const wordsRange = this.doc.createElement("input");
+          wordsRange.type = "range";
+          wordsRange.min = "3";
+          wordsRange.max = "12";
+          wordsRange.value = String(phraseOpts.words);
+          wordsRange.setAttribute("data-gen-words", "1");
+          wordsRange.addEventListener("input", () => {
+            phraseOpts.words = Number.parseInt(wordsRange.value, 10) || 6;
+            wordsStrong.textContent = String(phraseOpts.words);
+            refreshSecret();
+          });
+          wordsRow.append(wordsText, wordsRange);
+
+          const grid = this.doc.createElement("div");
+          grid.className = "dern-gen-inline-grid";
+
+          const sepSelect = this.doc.createElement("select");
+          sepSelect.className = "dern-select";
+          sepSelect.setAttribute("data-gen-separator", "1");
+          for (const [val, lbl] of [
+            ["-", "Hyphen (-)"],
+            [".", "Dot (.)"],
+            ["_", "Underscore (_)"],
+            [" ", "Space ( )"]
+          ] as const) {
+            const o = this.doc.createElement("option");
+            o.value = val;
+            o.textContent = lbl;
+            if (phraseOpts.separator === val) o.selected = true;
+            sepSelect.appendChild(o);
+          }
+          sepSelect.addEventListener("change", () => {
+            phraseOpts.separator = sepSelect.value;
+            refreshSecret();
+          });
+
+          const caseSelect = this.doc.createElement("select");
+          caseSelect.className = "dern-select";
+          caseSelect.setAttribute("data-gen-case", "1");
+          for (const [val, lbl] of [
+            ["lower", "lowercase"],
+            ["title", "Title Case"],
+            ["upper", "UPPERCASE"],
+            ["randomWord", "Random Case"]
+          ] as const) {
+            const o = this.doc.createElement("option");
+            o.value = val;
+            o.textContent = lbl;
+            if (phraseOpts.case === val) o.selected = true;
+            caseSelect.appendChild(o);
+          }
+          caseSelect.addEventListener("change", () => {
+            phraseOpts.case = caseSelect.value as WordCase;
+            refreshSecret();
+          });
+          grid.append(sepSelect, caseSelect);
+
+          const affixes = this.doc.createElement("div");
+          affixes.className = "dern-gen-toggles";
+          const numLbl = this.doc.createElement("label");
+          numLbl.className = "dern-gen-check";
+          const numCb = this.doc.createElement("input");
+          numCb.type = "checkbox";
+          numCb.checked = phraseOpts.includeNumber;
+          numCb.setAttribute("data-gen-phrase-number", "1");
+          numCb.addEventListener("change", () => {
+            phraseOpts.includeNumber = numCb.checked;
+            refreshSecret();
+          });
+          numLbl.append(numCb, "Include digit");
+
+          const symLbl = this.doc.createElement("label");
+          symLbl.className = "dern-gen-check";
+          const symCb = this.doc.createElement("input");
+          symCb.type = "checkbox";
+          symCb.checked = phraseOpts.includeSymbol;
+          symCb.setAttribute("data-gen-phrase-symbol", "1");
+          symCb.addEventListener("change", () => {
+            phraseOpts.includeSymbol = symCb.checked;
+            refreshSecret();
+          });
+          symLbl.append(symCb, "Include symbol");
+          affixes.append(numLbl, symLbl);
+
+          controlsWrap.append(wordsRow, grid, affixes);
+        } else if (activePreset === "pin") {
+          const pinRow = this.doc.createElement("label");
+          pinRow.className = "dern-gen-range-row";
+          const pinText = this.doc.createElement("span");
+          const pinStrong = this.doc.createElement("strong");
+          pinStrong.setAttribute("data-gen-pin-length-val", "1");
+          pinStrong.textContent = String(pinOpts.length);
+          pinText.append("Digits: ", pinStrong);
+          const pinRange = this.doc.createElement("input");
+          pinRange.type = "range";
+          pinRange.min = "4";
+          pinRange.max = "16";
+          pinRange.value = String(pinOpts.length);
+          pinRange.setAttribute("data-gen-pin-length", "1");
+          pinRange.addEventListener("input", () => {
+            pinOpts.length = Number.parseInt(pinRange.value, 10) || 6;
+            pinStrong.textContent = String(pinOpts.length);
+            refreshSecret();
+          });
+          pinRow.append(pinText, pinRange);
+
+          const trivLbl = this.doc.createElement("label");
+          trivLbl.className = "dern-gen-check";
+          const trivCb = this.doc.createElement("input");
+          trivCb.type = "checkbox";
+          trivCb.checked = pinOpts.avoidTrivial;
+          trivCb.setAttribute("data-gen-pin-trivial", "1");
+          trivCb.addEventListener("change", () => {
+            pinOpts.avoidTrivial = trivCb.checked;
+            refreshSecret();
+          });
+          trivLbl.append(trivCb, "Avoid trivial (0000, 1234, 9876)");
+
+          controlsWrap.append(pinRow, trivLbl);
+        } else {
+          const fmtSelect = this.doc.createElement("select");
+          fmtSelect.className = "dern-select";
+          fmtSelect.setAttribute("data-gen-token-format", "1");
+          for (const [val, lbl] of [
+            ["base64Url", "Base64URL"],
+            ["hex", "Hexadecimal"],
+            ["uuidV4", "UUID v4"]
+          ] as const) {
+            const o = this.doc.createElement("option");
+            o.value = val;
+            o.textContent = lbl;
+            if (tokenOpts.format === val) o.selected = true;
+            fmtSelect.appendChild(o);
+          }
+
+          const bytesRow = this.doc.createElement("label");
+          bytesRow.className = "dern-gen-range-row";
+          const bytesText = this.doc.createElement("span");
+          const bytesStrong = this.doc.createElement("strong");
+          bytesStrong.setAttribute("data-gen-token-bytes-val", "1");
+          bytesStrong.textContent = String(tokenOpts.byteLen);
+          bytesText.append("Bytes: ", bytesStrong);
+          const bytesRange = this.doc.createElement("input");
+          bytesRange.type = "range";
+          bytesRange.min = "16";
+          bytesRange.max = "64";
+          bytesRange.value = String(tokenOpts.byteLen);
+          bytesRange.setAttribute("data-gen-token-bytes", "1");
+          bytesRange.addEventListener("input", () => {
+            tokenOpts.byteLen = Number.parseInt(bytesRange.value, 10) || 32;
+            bytesStrong.textContent = String(tokenOpts.byteLen);
+            refreshSecret();
+          });
+          bytesRow.append(bytesText, bytesRange);
+          bytesRow.style.display = tokenOpts.format === "uuidV4" ? "none" : "flex";
+
+          fmtSelect.addEventListener("change", () => {
+            tokenOpts.format = fmtSelect.value as ApiTokenFormat;
+            bytesRow.style.display = tokenOpts.format === "uuidV4" ? "none" : "flex";
+            refreshSecret();
+          });
+
+          const prefixInput = this.doc.createElement("input");
+          prefixInput.type = "text";
+          prefixInput.className = "dern-input";
+          prefixInput.maxLength = 32;
+          prefixInput.placeholder = "Optional prefix (e.g. dern_)";
+          prefixInput.value = tokenOpts.prefix ?? "";
+          prefixInput.setAttribute("data-gen-token-prefix", "1");
+          prefixInput.addEventListener("input", () => {
+            const clean = prefixInput.value.replace(/\s+/g, "").slice(0, 32);
+            tokenOpts.prefix = clean.length > 0 ? clean : null;
+            refreshSecret();
+          });
+
+          controlsWrap.append(fmtSelect, bytesRow, prefixInput);
+        }
+      };
+
+      for (const p of presets) {
+        const btn = this.doc.createElement("button");
+        btn.type = "button";
+        btn.className = "dern-preset-btn";
+        btn.textContent = p.label;
+        btn.setAttribute("data-gen-preset", p.id);
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (!isValidUserGesture(e, this.requireTrusted)) return;
+          activePreset = p.id;
+          renderPresetControls();
+          refreshSecret();
+        });
+        presetButtons.set(p.id, btn);
+        presetRow.appendChild(btn);
+      }
 
       const btnRow = this.doc.createElement("div");
-      btnRow.style.display = "flex";
-      btnRow.style.gap = "6px";
-      btnRow.style.marginTop = "6px";
+      btnRow.className = "dern-gen-actions";
 
       const useBtn = this.doc.createElement("button");
       useBtn.type = "button";
-      useBtn.className = "dern-btn dern-btn-primary";
-      useBtn.textContent = "Use Generated Password";
+      useBtn.className = "dern-btn";
+      useBtn.textContent = "Use Password";
+      useBtn.setAttribute("data-action", "use-generated");
       useBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         if (!isValidUserGesture(e, this.requireTrusted)) return;
@@ -415,20 +887,39 @@ export class ClosedShadowUi {
         opts.callbacks.onUseGeneratedPassword?.(generated);
       });
 
+      const fillAndSaveBtn = this.doc.createElement("button");
+      fillAndSaveBtn.type = "button";
+      fillAndSaveBtn.className = "dern-btn dern-btn-primary";
+      fillAndSaveBtn.textContent = "Fill & Save";
+      fillAndSaveBtn.setAttribute("data-action", "fill-and-save-generated");
+      fillAndSaveBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (!isValidUserGesture(e, this.requireTrusted)) return;
+        this.hideDropdown();
+        if (opts.callbacks.onFillAndSaveGenerated) {
+          void opts.callbacks.onFillAndSaveGenerated(generated);
+        } else {
+          opts.callbacks.onUseGeneratedPassword?.(generated);
+        }
+      });
+
       const regenBtn = this.doc.createElement("button");
       regenBtn.type = "button";
       regenBtn.className = "dern-btn";
       regenBtn.textContent = "Regenerate";
+      regenBtn.setAttribute("data-action", "regenerate");
       regenBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         if (!isValidUserGesture(e, this.requireTrusted)) return;
-        generated = opts.callbacks.generatePassword();
-        genPreview.textContent = generated;
+        refreshSecret();
       });
 
-      btnRow.append(useBtn, regenBtn);
-      genWrap.append(genPreview, btnRow);
-      body.appendChild(genWrap);
+      btnRow.append(useBtn, fillAndSaveBtn, regenBtn);
+      genSection.append(presetRow, genPreview, strengthRow, controlsWrap, btnRow);
+      body.appendChild(genSection);
+
+      renderPresetControls();
+      refreshSecret();
     }
 
     card.appendChild(body);

@@ -263,18 +263,28 @@ describe("Zero-Secrets Browser Storage, Background Router Isolation & Bundle Int
     expect(firefoxManifest.background.scripts).toEqual(["background.js"]);
     expect(firefoxManifest.browser_specific_settings.gecko.id).toBe("dern@rawkode.academy");
 
-    // Verify zero localStorage/indexedDB usage across all source files
-    const srcFiles = [
-      "src/native/crypto.ts",
-      "src/native/nmh.ts",
-      "src/background/router.ts",
-      "src/background/serviceWorker.ts",
-      "src/shared/prefs.ts",
-      "src/popup/popup.ts"
-    ];
-    for (const rel of srcFiles) {
-      const code = fs.readFileSync(path.join(extRoot, rel), "utf8");
-      expect(code).not.toMatch(/\blocalStorage\b|\bsessionStorage\b|\bindexedDB\b/);
+    // Verify zero Math.random() and zero localStorage/sessionStorage/indexedDB usage across ALL src files
+    const srcRoot = path.join(extRoot, "src");
+    const walkTsFiles = (dir: string): string[] => {
+      const out: string[] = [];
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          out.push(...walkTsFiles(full));
+        } else if (entry.isFile() && entry.name.endsWith(".ts")) {
+          out.push(full);
+        }
+      }
+      return out;
+    };
+    const allSrcFiles = walkTsFiles(srcRoot);
+    expect(allSrcFiles.length).toBeGreaterThanOrEqual(10);
+    for (const fullPath of allSrcFiles) {
+      const code = fs.readFileSync(fullPath, "utf8");
+      expect(code, `forbidden web storage in ${fullPath}`).not.toMatch(
+        /\blocalStorage\b|\bsessionStorage\b|\bindexedDB\b/
+      );
+      expect(code, `forbidden Math.random in ${fullPath}`).not.toMatch(/\bMath\.random\b/);
     }
 
     // Verify popup.html has zero inline scripts or styles

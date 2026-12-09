@@ -71,7 +71,13 @@ webauthnBridge.start();
 // Listen for explicit user-triggered fill commands sent from the Extension Popup
 api.runtime.onMessage.addListener((rawMsg, _sender, sendResponse) => {
   if (!rawMsg || typeof rawMsg !== "object") return false;
-  const msg = rawMsg as { kind?: string; expectedOrigin?: string; item?: ItemDetail; totp?: TotpResult | null };
+  const msg = rawMsg as {
+    kind?: string;
+    expectedOrigin?: string;
+    item?: ItemDetail;
+    totp?: TotpResult | null;
+    value?: string;
+  };
   if (msg.kind === "content.performFill" && msg.item) {
     if (msg.expectedOrigin && window.location.origin !== msg.expectedOrigin) {
       sendResponse({ ok: false, error: "origin mismatch" });
@@ -82,6 +88,17 @@ api.runtime.onMessage.addListener((rawMsg, _sender, sendResponse) => {
       .then((result) => sendResponse({ ok: true, result }))
       .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
     return true;
+  }
+  if (msg.kind === "content.fillGeneratedSecret" && typeof msg.value === "string") {
+    if (msg.expectedOrigin && window.location.origin !== msg.expectedOrigin) {
+      sendResponse({ ok: false, error: "origin mismatch" });
+      return false;
+    }
+    const filledCount = autofill.fillGeneratedPassword(autofill.getActiveAnchor(), msg.value, {
+      includeAnchor: false
+    });
+    sendResponse({ ok: true, result: { filledCount } });
+    return false;
   }
   return false;
 });

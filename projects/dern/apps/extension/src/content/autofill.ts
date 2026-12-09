@@ -375,28 +375,100 @@ export class AutofillController {
         },
         onUseGeneratedPassword: (pw) => {
           this.fillGeneratedPassword(anchor, pw);
-        }
+        },
+        onFillAndSaveGenerated: (pw) => this.fillAndStageSaveGenerated(anchor, pw)
       }
     });
   }
 
-  fillGeneratedPassword(anchor: FillableElement, password: string): number {
+  fillGeneratedPassword(
+    anchor: FillableElement | null,
+    password: string,
+    opts?: { includeAnchor?: boolean }
+  ): number {
     const pageUrl = this.win.location?.href ?? "";
     if (!parseStrictPageOrigin(pageUrl)) return 0;
 
+    const scope =
+      anchor && anchor.isConnected
+        ? this.getScopeElements(anchor)
+        : (Array.from(this.doc.querySelectorAll("input, select, textarea")) as FillableElement[]);
+
+    const hasNewOrConfirm = scope.some((ctrl) => {
+      const k = classifyField(ctrl);
+      return (k === "newPassword" || k === "confirmPassword") && isElementFillableAndVisible(ctrl, this.win);
+    });
+    const includeAnchor = opts?.includeAnchor ?? true;
+
     let filledCount = 0;
-    const scope = this.getScopeElements(anchor);
+    let firstFilled: FillableElement | null = null;
     for (const ctrl of scope) {
       const k = classifyField(ctrl);
-      if (k === "newPassword" || k === "confirmPassword" || ctrl === anchor) {
-        if (isElementFillableAndVisible(ctrl, this.win)) {
-          setControlValueSafely(ctrl, password, this.win);
-          filledCount += 1;
-        }
+      const shouldFill =
+        k === "newPassword" ||
+        k === "confirmPassword" ||
+        (!hasNewOrConfirm && k === "password") ||
+        (includeAnchor && anchor !== null && ctrl === anchor);
+      if (shouldFill && isElementFillableAndVisible(ctrl, this.win)) {
+        setControlValueSafely(ctrl, password, this.win);
+        filledCount += 1;
+        if (!firstFilled) firstFilled = ctrl;
       }
     }
-    this.trackCredentialInput(anchor);
+    if (firstFilled) {
+      this.trackCredentialInput(firstFilled);
+    } else if (anchor) {
+      this.trackCredentialInput(anchor);
+    }
     return filledCount;
+  }
+
+  async fillAndStageSaveGenerated(
+    anchor: FillableElement,
+    password: string
+  ): Promise<{ filledCount: number; bannerShown: boolean }> {
+    const pageUrl = this.win.location?.href ?? "";
+    if (!parseStrictPageOrigin(pageUrl) || !password) {
+      return { filledCount: 0, bannerShown: false };
+    }
+
+    const filledCount = this.fillGeneratedPassword(anchor, password);
+    const scope = this.getScopeElements(anchor);
+    let username = "";
+    for (const ctrl of scope) {
+      const k = classifyField(ctrl);
+      if ((k === "username" || k === "idEmail") && ctrl.value.trim()) {
+        username = ctrl.value.trim();
+        break;
+      }
+    }
+    if (!username) {
+      username = this.lastEditedCredentials.get(anchor.form ?? this.doc.body)?.username ?? "";
+    }
+
+    await this.bridge.stageCredentialSave(pageUrl, username, password);
+    const preview = await this.bridge.getPendingSave(pageUrl).catch(() => null);
+    if (!preview) {
+      return { filledCount, bannerShown: false };
+    }
+
+    this.ui.showSaveBanner({
+      preview,
+      onSave: (choice) => {
+        void this.bridge
+          .commitPendingSave(pageUrl, choice.targetVault, choice.mode, choice.customName)
+          .then(() => {
+            this.ui.showToast("Saved login to Dern");
+          })
+          .catch((err) => {
+            this.ui.showToast(`Save failed: ${err instanceof Error ? err.message : String(err)}`);
+          });
+      },
+      onDismiss: () => {
+        void this.bridge.dismissPendingSave().catch(() => undefined);
+      }
+    });
+    return { filledCount, bannerShown: true };
   }
 
   async fillFromUserSelection(

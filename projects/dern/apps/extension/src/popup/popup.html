@@ -92,6 +92,7 @@
               placeholder="Search logins, cards, identities, passkeys..."
             />
           </div>
+          <div id="watchtower-banner" class="alert alert-watchtower hidden" role="status"></div>
           <div id="tab-origin-label" class="section-label"></div>
           <div id="items-list" class="items-list"></div>
 
@@ -111,28 +112,92 @@
           </div>
         </section>
 
-        <!-- Password generator tab -->
+        <!-- Unified secret generator tab -->
         <section id="panel-gen" class="tab-panel hidden">
-          <div class="gen-mode-row">
-            <button id="gen-mode-chars" type="button" class="btn btn-sm btn-primary">Random</button>
-            <button id="gen-mode-words" type="button" class="btn btn-sm">Passphrase</button>
-            <span id="gen-entropy" class="pill pill-info"></span>
+          <div class="gen-preset-tabs" role="group" aria-label="Secret preset">
+            <button id="gen-preset-password" type="button" class="btn btn-xs btn-primary" data-preset="password">Password</button>
+            <button id="gen-preset-passphrase" type="button" class="btn btn-xs" data-preset="passphrase">Passphrase</button>
+            <button id="gen-preset-pin" type="button" class="btn btn-xs" data-preset="pin">PIN</button>
+            <button id="gen-preset-token" type="button" class="btn btn-xs" data-preset="apiToken">Token</button>
           </div>
+
           <div id="gen-output" class="gen-output"></div>
+
+          <div class="gen-strength-row">
+            <span id="gen-entropy" class="pill pill-info"></span>
+            <div class="gen-strength-track">
+              <div id="gen-strength-fill" class="gen-strength-fill"></div>
+            </div>
+          </div>
+
           <div class="gen-actions">
             <button id="gen-regen-btn" type="button" class="btn">Regenerate</button>
-            <button id="gen-copy-btn" type="button" class="btn btn-primary">Copy</button>
+            <button id="gen-copy-btn" type="button" class="btn">Copy</button>
+            <button id="gen-fill-btn" type="button" class="btn btn-primary">Fill in Page</button>
           </div>
-          <div id="gen-char-opts" class="gen-opts">
+
+          <div id="gen-password-opts" class="gen-opts">
             <label class="range-row">
               <span>Length: <strong id="gen-len-val">20</strong></span>
-              <input id="gen-len-range" type="range" min="12" max="64" value="20" />
+              <input id="gen-len-range" type="range" min="8" max="128" value="20" />
             </label>
             <label class="check-row"><input id="gen-upper" type="checkbox" checked /> Uppercase (A-Z)</label>
             <label class="check-row"><input id="gen-lower" type="checkbox" checked /> Lowercase (a-z)</label>
             <label class="check-row"><input id="gen-digits" type="checkbox" checked /> Digits (0-9)</label>
-            <label class="check-row"><input id="gen-symbols" type="checkbox" checked /> Symbols (!@#$)</label>
-            <label class="check-row"><input id="gen-ambiguous" type="checkbox" /> Avoid ambiguous (0/O, 1/l/I)</label>
+            <label class="check-row"><input id="gen-symbols" type="checkbox" checked /> Symbols (!#$%)</label>
+            <label class="check-row"><input id="gen-ambiguous" type="checkbox" checked /> Avoid ambiguous (0/O, 1/l/I)</label>
+          </div>
+
+          <div id="gen-passphrase-opts" class="gen-opts hidden">
+            <label class="range-row">
+              <span>Words: <strong id="gen-words-val">6</strong></span>
+              <input id="gen-words-range" type="range" min="3" max="12" value="6" />
+            </label>
+            <div class="gen-split-row">
+              <div>
+                <label class="field-label" for="gen-phrase-sep">Separator</label>
+                <select id="gen-phrase-sep" class="input">
+                  <option value="-">Hyphen (-)</option>
+                  <option value=".">Dot (.)</option>
+                  <option value="_">Underscore (_)</option>
+                  <option value=" ">Space ( )</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="gen-phrase-case">Word Case</label>
+                <select id="gen-phrase-case" class="input">
+                  <option value="lower">lowercase</option>
+                  <option value="title">Title Case</option>
+                  <option value="upper">UPPERCASE</option>
+                  <option value="randomWord">Random Word</option>
+                </select>
+              </div>
+            </div>
+            <label class="check-row"><input id="gen-phrase-number" type="checkbox" /> Include random digit (0-9)</label>
+            <label class="check-row"><input id="gen-phrase-symbol" type="checkbox" /> Include random symbol (!@#$%)</label>
+          </div>
+
+          <div id="gen-pin-opts" class="gen-opts hidden">
+            <label class="range-row">
+              <span>Digits: <strong id="gen-pin-val">6</strong></span>
+              <input id="gen-pin-range" type="range" min="4" max="16" value="6" />
+            </label>
+            <label class="check-row"><input id="gen-pin-trivial" type="checkbox" checked /> Avoid trivial PINs (0000, 1234, 9876)</label>
+          </div>
+
+          <div id="gen-token-opts" class="gen-opts hidden">
+            <label class="field-label" for="gen-token-format">Token Format</label>
+            <select id="gen-token-format" class="input">
+              <option value="base64Url">Base64URL (unpadded)</option>
+              <option value="hex">Hexadecimal</option>
+              <option value="uuidV4">UUID v4</option>
+            </select>
+            <label id="gen-token-bytes-row" class="range-row">
+              <span>Entropy Bytes: <strong id="gen-token-bytes-val">32</strong></span>
+              <input id="gen-token-bytes-range" type="range" min="16" max="64" value="32" />
+            </label>
+            <label class="field-label" for="gen-token-prefix">Optional Prefix</label>
+            <input id="gen-token-prefix" type="text" class="input" maxlength="32" placeholder="e.g. dern_" />
           </div>
         </section>
 

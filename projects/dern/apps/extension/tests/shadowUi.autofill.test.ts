@@ -287,4 +287,144 @@ describe("Closed Shadow DOM Isolation & User-Gesture Autofill", () => {
     expect((doc.getElementById("new-pw") as HTMLInputElement).value).toBe("Generated!Str0ng#Pass99");
     expect((doc.getElementById("conf-pw") as HTMLInputElement).value).toBe("Generated!Str0ng#Pass99");
   });
+
+  it("opens unified closed-Shadow-DOM inline generator popover with presets, ambiguous toggle, strength meter, Use Password, and Fill & Save", async () => {
+    const dom = new JSDOM(
+      `<!doctype html><html><body>
+        <form id="signup-form">
+          <input id="signup-user" name="username" autocomplete="username" value="alice@example.com" />
+          <input id="signup-new-pw" type="password" autocomplete="new-password" />
+          <input id="signup-conf-pw" type="password" name="confirm_password" />
+        </form>
+      </body></html>`,
+      { url: "https://github.com/signup" }
+    );
+    const doc = dom.window.document;
+    const win = dom.window as unknown as Window;
+    const userEl = doc.getElementById("signup-user") as HTMLInputElement;
+    const newPwEl = doc.getElementById("signup-new-pw") as HTMLInputElement;
+    const confPwEl = doc.getElementById("signup-conf-pw") as HTMLInputElement;
+    setRect(userEl, 20, 20);
+    setRect(newPwEl, 20, 70);
+    setRect(confPwEl, 20, 120);
+
+    const stagedCalls: Array<{ pageUrl: string; username: string; password: string }> = [];
+    const committedCalls: Array<{ pageUrl: string; targetVault: string; mode: string }> = [];
+
+    const bridge: AutofillBridge = {
+      getFrameMatches: vi.fn().mockResolvedValue({
+        locked: false,
+        pairingRequired: false,
+        origin: "https://github.com",
+        idnWarning: null,
+        matches: []
+      }),
+      getItemForFill: vi.fn(),
+      getTotpForFill: vi.fn(),
+      getPrefs: vi.fn().mockResolvedValue({ autoCopyTotp: true, showInlineIcons: true }),
+      stageCredentialSave: vi.fn().mockImplementation(async (pageUrl, username, password) => {
+        stagedCalls.push({ pageUrl, username, password });
+      }),
+      getPendingSave: vi.fn().mockImplementation(async () => ({
+        origin: "https://github.com",
+        url: "https://github.com/signup",
+        username: stagedCalls[stagedCalls.length - 1]?.username ?? "",
+        existingMatch: null,
+        writableVaults: [
+          { vault: "v1", name: "Personal", epoch: 1, role: "owner", itemCount: 1 }
+        ]
+      })),
+      commitPendingSave: vi.fn().mockImplementation(async (pageUrl, targetVault, mode) => {
+        committedCalls.push({ pageUrl, targetVault, mode });
+      }),
+      dismissPendingSave: vi.fn().mockResolvedValue(undefined)
+    };
+
+    const ui = new ClosedShadowUi(doc, win, { requireTrustedEvent: false });
+    const ctrl = new AutofillController(doc, win, ui, bridge);
+    ctrl.scanFrame();
+
+    await ctrl.openSuggestionsForAnchor(newPwEl);
+    const ddHost = doc.querySelector("dern-ui-portal[data-dern-dropdown]");
+    expect(ddHost?.shadowRoot).toBeNull();
+
+    const ddShadow = ui._getInternalShadowsForTest().dropdown!;
+    expect(ddShadow.querySelector("[data-dern-inline-generator]")).not.toBeNull();
+
+    const outputBox = ddShadow.querySelector("[data-gen-output]") as HTMLDivElement;
+    const strengthBadge = ddShadow.querySelector("[data-gen-strength]") as HTMLSpanElement;
+    expect(strengthBadge.textContent).toMatch(/Strong/i);
+
+    // Adjust length slider + toggle ambiguous characters
+    const lenRange = ddShadow.querySelector("[data-gen-length]") as HTMLInputElement;
+    lenRange.value = "28";
+    lenRange.dispatchEvent(new dom.window.Event("input"));
+    expect([...outputBox.textContent!]).toHaveLength(28);
+    expect(/[0O1lI]/.test(outputBox.textContent!)).toBe(false);
+
+    const ambCb = ddShadow.querySelector("[data-gen-ambiguous]") as HTMLInputElement;
+    ambCb.checked = false;
+    ambCb.dispatchEvent(new dom.window.Event("change"));
+
+    // Switch across Passphrase, PIN, and Token presets
+    (ddShadow.querySelector('[data-gen-preset="passphrase"]') as HTMLButtonElement).click();
+    const wordsRange = ddShadow.querySelector("[data-gen-words]") as HTMLInputElement;
+    wordsRange.value = "4";
+    wordsRange.dispatchEvent(new dom.window.Event("input"));
+    expect(outputBox.textContent!.split("-")).toHaveLength(4);
+    expect(strengthBadge.textContent).toMatch(/Fair • 48 bits/i);
+
+    (ddShadow.querySelector('[data-gen-preset="pin"]') as HTMLButtonElement).click();
+    expect(outputBox.textContent!).toMatch(/^\d{6}$/);
+    expect(strengthBadge.textContent).toMatch(/Weak/i);
+
+    (ddShadow.querySelector('[data-gen-preset="apiToken"]') as HTMLButtonElement).click();
+    expect(strengthBadge.textContent).toMatch(/Strong • 256 bits/i);
+
+    // Switch back to Passphrase, click Regenerate, then "Use Password"
+    (ddShadow.querySelector('[data-gen-preset="passphrase"]') as HTMLButtonElement).click();
+    const firstPhrase = outputBox.textContent!;
+    (ddShadow.querySelector('[data-action="regenerate"]') as HTMLButtonElement).click();
+    const secondPhrase = outputBox.textContent!;
+    expect(secondPhrase.split("-")).toHaveLength(4);
+    expect(secondPhrase).not.toBe(firstPhrase);
+
+    (ddShadow.querySelector('[data-action="use-generated"]') as HTMLButtonElement).click();
+    expect(newPwEl.value).toBe(secondPhrase);
+    expect(confPwEl.value).toBe(secondPhrase);
+
+    // Reopen popover -> test one-click "Fill & Save"
+    await ctrl.openSuggestionsForAnchor(newPwEl);
+    const ddShadow2 = ui._getInternalShadowsForTest().dropdown!;
+    const generatedForSave = (ddShadow2.querySelector("[data-gen-output]") as HTMLDivElement).textContent!;
+    (ddShadow2.querySelector('[data-action="fill-and-save-generated"]') as HTMLButtonElement).click();
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(newPwEl.value).toBe(generatedForSave);
+    expect(confPwEl.value).toBe(generatedForSave);
+    expect(stagedCalls).toEqual([
+      {
+        pageUrl: "https://github.com/signup",
+        username: "alice@example.com",
+        password: generatedForSave
+      }
+    ]);
+
+    // Immediate closed-Shadow-DOM save confirmation banner is displayed
+    const bannerHost = doc.querySelector("dern-ui-portal[data-dern-save-banner]");
+    expect(bannerHost?.shadowRoot).toBeNull();
+    const bannerShadow = ui._getInternalShadowsForTest().banner!;
+    expect(bannerShadow.textContent).toContain("alice@example.com");
+
+    const saveBtn = bannerShadow.querySelector(".dern-btn-primary") as HTMLButtonElement;
+    saveBtn.click();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(committedCalls).toEqual([
+      {
+        pageUrl: "https://github.com/signup",
+        targetVault: "v1",
+        mode: "create"
+      }
+    ]);
+  });
 });

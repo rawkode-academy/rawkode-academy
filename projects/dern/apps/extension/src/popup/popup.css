@@ -114,6 +114,26 @@ body {
   color: #7dd3fc;
 }
 
+.pill-weak {
+  background: #450a0a;
+  color: #fecaca;
+}
+
+.pill-fair {
+  background: #451a03;
+  color: #fde68a;
+}
+
+.pill-good {
+  background: #0c4a6e;
+  color: #7dd3fc;
+}
+
+.pill-strong {
+  background: #064e3b;
+  color: #6ee7b7;
+}
+
 .panel {
   background: var(--panel);
   border: 1px solid var(--border);
@@ -154,6 +174,15 @@ body {
   background: var(--warn-bg);
   color: var(--warn-text);
   border: 1px solid #92400e;
+}
+
+.alert-watchtower {
+  background: rgba(120, 53, 15, 0.28);
+  color: #fef08a;
+  border: 1px solid rgba(180, 83, 9, 0.7);
+  font-size: 11px;
+  padding: 7px 10px;
+  line-height: 1.4;
 }
 
 .btn {
@@ -318,6 +347,31 @@ body {
   flex-wrap: wrap;
 }
 
+.item-risks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.risk-pill {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+
+.risk-high {
+  background: rgba(153, 27, 27, 0.45);
+  color: #fecaca;
+  border: 1px solid rgba(220, 38, 38, 0.45);
+}
+
+.risk-medium {
+  background: rgba(146, 64, 14, 0.4);
+  color: #fde68a;
+  border: 1px solid rgba(217, 119, 6, 0.45);
+}
+
 .totp-drawer {
   background: #0f172a;
   border: 1px solid #0284c7;
@@ -361,11 +415,48 @@ body {
   transition: width 0.25s linear;
 }
 
+.gen-preset-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+}
+
 .gen-mode-row,
 .gen-actions {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.gen-actions .btn {
+  flex: 1;
+}
+
+.gen-strength-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.gen-strength-track {
+  flex: 1;
+  height: 5px;
+  border-radius: 999px;
+  background: #1e293b;
+  overflow: hidden;
+}
+
+.gen-strength-fill {
+  height: 100%;
+  width: 100%;
+  background: var(--accent);
+  transition: width 0.15s ease;
+}
+
+.gen-split-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
 }
 
 .gen-output {
