@@ -99,7 +99,7 @@ const logoAssets = [
 									{ color: "ink", label: "Ink" },
 									{ color: "white", label: "White" },
 								].map(({ color, label }) => (
-									<a class="logo-download-link" href={`/organizations/branding/files/${brandAssetFile(logo.slug, color, format)}`} download={brandAssetFile(logo.slug, color, format)} aria-label={`Download ${logo.name} in ${color} (${format.toUpperCase()})`}>{label} {format.toUpperCase()}</a>
+									<a class="logo-download-link" href={`/brand/${brandAssetFile(logo.slug, color, format)}`} download={brandAssetFile(logo.slug, color, format)} aria-label={`Download ${logo.name} in ${color} (${format.toUpperCase()})`}>{label} {format.toUpperCase()}</a>
 								)))}
 							</div>
 						</div>
