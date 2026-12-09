@@ -507,6 +507,7 @@ export type GeneratorInput =
   | {
       kind: 'sshKey';
       comment: string;
+      algorithm?: 'ssh-ed25519' | 'ssh-mldsa44-ed25519' | 'ssh-rsa' | string;
     };
 
 export interface GeneratorStrength {

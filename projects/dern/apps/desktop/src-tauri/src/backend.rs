@@ -22,7 +22,7 @@ use dern_agent::protectors::{
 use dern_agent::{
     AgentKeyringStore, AnyAgentProtector, ClipboardBackend, ClockSource, ConcealedClipboard,
     DEFAULT_CLIPBOARD_TTL, DEFAULT_IDLE_TTL, LockReason, LockTrigger, SystemClipboardBackend,
-    SystemClockSource, compute_totp_now, socket_path_for_home,
+    SystemClockSource, socket_path_for_home,
 };
 use dern_atproto::oauth::{GrantSink, OAuthGrant};
 use dern_atproto::{AtprotoNetwork, PlcResolver, Session, Xrpc, is_loopback_http};
@@ -56,6 +56,7 @@ use dern_core::ports::{
 use dern_core::records::{Argon2Params, DeviceRecord, ItemRecord, RootRecord};
 use dern_core::recovery::{self, RecoveryKit, SecretKey};
 use dern_core::schema::{ConfigModule, Evaluator, ItemData};
+use dern_core::totp::totp_at;
 use dern_core::vault::VaultRef;
 use dern_core::view::{VaultView, ViewItem};
 use dern_cue::CueEvaluator;
@@ -1812,13 +1813,11 @@ impl DesktopBackend {
             .collect();
 
         let live_totp = extract_totp_secret(&cur.plaintext).and_then(|sec| {
-            compute_totp_now(&sec, engine.now_secs())
-                .ok()
-                .map(|t| TotpDto {
-                    code: t.code.clone(),
-                    period: t.period,
-                    remaining: t.remaining,
-                })
+            totp_at(&sec, engine.now_secs()).ok().map(|t| TotpDto {
+                code: t.code.clone(),
+                period: t.period,
+                remaining: t.remaining,
+            })
         });
 
         Ok(ItemDetailDto {
@@ -1927,7 +1926,7 @@ impl DesktopBackend {
         if scope == "totp" {
             let secret = extract_totp_secret(&cur.plaintext)
                 .ok_or_else(|| DesktopError::NotFound("TOTP secret".into()))?;
-            let totp = compute_totp_now(&secret, engine.now_secs())?;
+            let totp = totp_at(&secret, engine.now_secs())?;
             let code = Zeroizing::new(totp.code.clone());
             self.clipboard.copy_secret(code.as_bytes(), None)?;
             return Ok(self.clipboard_status());
@@ -1983,7 +1982,7 @@ impl DesktopBackend {
         let cur = find_any_view_item(&view, name_or_id)?;
         let secret = extract_totp_secret(&cur.plaintext)
             .ok_or_else(|| DesktopError::NotFound(format!("TOTP secret on {name_or_id}")))?;
-        let res = compute_totp_now(&secret, engine.now_secs())?;
+        let res = totp_at(&secret, engine.now_secs())?;
         Ok(TotpDto {
             code: res.code.clone(),
             period: res.period,
@@ -4340,7 +4339,10 @@ fn type_info_from_name(name: &str) -> ItemTypeSpecDto {
             "An SSH key pair.",
             vec![
                 multiline(f("privateKey", true, true)),
-                hinted(f("publicKey", false, false), "ssh-... or ecdsa-..."),
+                hinted(
+                    f("publicKey", false, false),
+                    "ssh-mldsa44-ed25519, ssh-ed25519, or ecdsa-sha2-...",
+                ),
                 f("passphrase", false, true),
             ],
             false,
@@ -4760,9 +4762,37 @@ fn to_generator_request(input: GeneratorInput) -> Result<GeneratorRequest> {
                 prefix,
             }))
         }
-        GeneratorInput::SshKey { comment } => {
-            Ok(GeneratorRequest::SshKey(SshKeyOptions { comment }))
+        GeneratorInput::SshKey { comment, algorithm } => {
+            to_ssh_generator_request(comment, algorithm.as_deref())
         }
+    }
+}
+
+fn to_ssh_generator_request(comment: String, algorithm: Option<&str>) -> Result<GeneratorRequest> {
+    let normalized = algorithm
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ssh-ed25519");
+    if normalized.eq_ignore_ascii_case("ssh-ed25519") || normalized.eq_ignore_ascii_case("ed25519")
+    {
+        Ok(GeneratorRequest::SshKey(SshKeyOptions { comment }))
+    } else if normalized.eq_ignore_ascii_case("ssh-rsa") || normalized.eq_ignore_ascii_case("rsa") {
+        Err(DesktopError::Unsupported(
+            "RSA SSH keys are deferred under Dern's no-rsa policy; use ssh-mldsa44-ed25519 or ssh-ed25519"
+                .into(),
+        ))
+    } else if normalized.eq_ignore_ascii_case("ssh-mldsa44-ed25519")
+        || normalized.eq_ignore_ascii_case("mldsa44-ed25519")
+        || normalized.eq_ignore_ascii_case("pqc")
+    {
+        Err(DesktopError::Unsupported(
+            "post-quantum `ssh-mldsa44-ed25519` generation is not yet available in the generator; generate `ssh-ed25519` or store an existing `ssh-mldsa44-ed25519` `#SshKey` item for the SSH agent"
+                .into(),
+        ))
+    } else {
+        Err(DesktopError::InvalidInput(format!(
+            "unsupported SSH key algorithm {normalized:?}; use ssh-ed25519 or ssh-mldsa44-ed25519"
+        )))
     }
 }
 

@@ -210,9 +210,16 @@ describe('Dern Desktop UI', () => {
       expect(screen.getByLabelText('Generated Secret Output').textContent?.startsWith('dern_')).toBe(true);
     });
 
-    fireEvent.click(screen.getByRole('button', { name: /Ed25519 SSH Key/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^SSH Key$/i }));
     expect(await screen.findByText(/ssh-ed25519 /i)).toBeInTheDocument();
     expect(screen.getByText(/masked — copy concealed or reveal/i)).toBeInTheDocument();
+
+    const sshAlgSelect = screen.getByLabelText('SSH Key Algorithm');
+    fireEvent.change(sshAlgSelect, { target: { value: 'ssh-rsa' } });
+    expect(await screen.findByText(/no-rsa policy; use ssh-mldsa44-ed25519 or ssh-ed25519/i)).toBeInTheDocument();
+
+    fireEvent.change(sshAlgSelect, { target: { value: 'ssh-mldsa44-ed25519' } });
+    expect(await screen.findByText(/store an existing `ssh-mldsa44-ed25519`/i)).toBeInTheDocument();
 
     // Clear history
     fireEvent.click(screen.getByRole('button', { name: /Clear History/i }));

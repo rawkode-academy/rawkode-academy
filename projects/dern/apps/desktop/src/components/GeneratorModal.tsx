@@ -90,6 +90,7 @@ export const GeneratorModal: React.FC<GeneratorModalProps> = ({
 
   // SSH Key options
   const [sshComment, setSshComment] = useState('alice@dern');
+  const [sshAlgorithm, setSshAlgorithm] = useState<'ssh-ed25519' | 'ssh-mldsa44-ed25519' | 'ssh-rsa'>('ssh-ed25519');
 
   const [generated, setGenerated] = useState<GeneratedSecret | null>(null);
   const [showSshPrivate, setShowSshPrivate] = useState(false);
@@ -136,6 +137,7 @@ export const GeneratorModal: React.FC<GeneratorModalProps> = ({
         return {
           kind: 'sshKey',
           comment: sshComment,
+          algorithm: sshAlgorithm,
         };
     }
   }, [
@@ -157,6 +159,7 @@ export const GeneratorModal: React.FC<GeneratorModalProps> = ({
     tokenBytes,
     tokenPrefix,
     sshComment,
+    sshAlgorithm,
   ]);
 
   const refreshHistory = useCallback(async () => {
@@ -253,7 +256,7 @@ export const GeneratorModal: React.FC<GeneratorModalProps> = ({
                 ['passphrase', 'Diceware Passphrase'],
                 ['pin', 'PIN'],
                 ['apiToken', 'API Token'],
-                ['sshKey', 'Ed25519 SSH Key'],
+                ['sshKey', 'SSH Key'],
               ] as Array<[GeneratorPresetKind, string]>
             ).map(([k, label]) => (
               <button
@@ -594,16 +597,46 @@ export const GeneratorModal: React.FC<GeneratorModalProps> = ({
             )}
 
             {preset === 'sshKey' && (
-              <div>
-                <label style={{ fontSize: 11, color: 'var(--text-secondary)', display: 'block', marginBottom: 4 }}>
-                  SSH Key Comment
-                </label>
-                <input
-                  type="text"
-                  className="input mono"
-                  value={sshComment}
-                  onChange={(e) => setSshComment(e.target.value)}
-                />
+              <div className="grid-2">
+                <div>
+                  <label style={{ fontSize: 11, color: 'var(--text-secondary)', display: 'block', marginBottom: 4 }}>
+                    SSH Key Algorithm
+                  </label>
+                  <select
+                    aria-label="SSH Key Algorithm"
+                    className="select mono"
+                    value={sshAlgorithm}
+                    onChange={(e) => {
+                      const next = e.target.value as 'ssh-ed25519' | 'ssh-mldsa44-ed25519' | 'ssh-rsa';
+                      setSshAlgorithm(next);
+                      setBusy(true);
+                      setError(null);
+                      void onGenerateSecret(
+                        { kind: 'sshKey', comment: sshComment, algorithm: next },
+                        domainTag.trim() || undefined,
+                        false,
+                      )
+                        .then((res) => setGenerated(res))
+                        .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+                        .finally(() => setBusy(false));
+                    }}
+                  >
+                    <option value="ssh-ed25519">ssh-ed25519 (Ed25519)</option>
+                    <option value="ssh-mldsa44-ed25519">ssh-mldsa44-ed25519 (Post-Quantum Hybrid)</option>
+                    <option value="ssh-rsa">ssh-rsa (Deferred — no-rsa)</option>
+                  </select>
+                </div>
+                <div>
+                  <label style={{ fontSize: 11, color: 'var(--text-secondary)', display: 'block', marginBottom: 4 }}>
+                    SSH Key Comment
+                  </label>
+                  <input
+                    type="text"
+                    className="input mono"
+                    value={sshComment}
+                    onChange={(e) => setSshComment(e.target.value)}
+                  />
+                </div>
               </div>
             )}
           </div>

@@ -1310,6 +1310,7 @@ async fn unified_generator_and_encrypted_30d_history_never_dumps_secrets_eagerly
         .generate_secret(
             GeneratorInput::SshKey {
                 comment: "alice@desktop".into(),
+                algorithm: None,
             },
             Some("bastion".into()),
             true,
@@ -1324,6 +1325,76 @@ async fn unified_generator_and_encrypted_30d_history_never_dumps_secrets_eagerly
     );
     assert!(ssh.fingerprint.as_deref().unwrap().starts_with("SHA256:"));
     assert!(ssh.value.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
+
+    let ssh_explicit = rig
+        .backend
+        .generate_secret(
+            GeneratorInput::SshKey {
+                comment: "alice@explicit".into(),
+                algorithm: Some("ssh-ed25519".into()),
+            },
+            None,
+            false,
+        )
+        .await
+        .expect("gen explicit ssh-ed25519");
+    assert!(
+        ssh_explicit
+            .public_value
+            .as_deref()
+            .unwrap()
+            .starts_with("ssh-ed25519 ")
+    );
+
+    let ssh_rsa_err = rig
+        .backend
+        .generate_secret(
+            GeneratorInput::SshKey {
+                comment: "legacy".into(),
+                algorithm: Some("ssh-rsa".into()),
+            },
+            None,
+            false,
+        )
+        .await
+        .expect_err("rsa ssh must be deferred");
+    let rsa_msg = ssh_rsa_err.to_string();
+    assert!(
+        rsa_msg.contains("no-rsa") && rsa_msg.contains("ssh-mldsa44-ed25519"),
+        "unexpected RSA deferral message: {rsa_msg}"
+    );
+
+    let ssh_pqc_err = rig
+        .backend
+        .generate_secret(
+            GeneratorInput::SshKey {
+                comment: "pq".into(),
+                algorithm: Some("ssh-mldsa44-ed25519".into()),
+            },
+            None,
+            false,
+        )
+        .await
+        .expect_err("ssh-mldsa44-ed25519 generation not yet available");
+    assert!(
+        ssh_pqc_err.to_string().contains("ssh-mldsa44-ed25519"),
+        "unexpected PQC SSH message: {ssh_pqc_err}"
+    );
+
+    let ssh_schema = rig
+        .backend
+        .list_core_types()
+        .into_iter()
+        .find(|t| t.kind == "#SshKey")
+        .expect("#SshKey schema");
+    assert!(
+        ssh_schema
+            .fields
+            .iter()
+            .find(|f| f.key == "publicKey")
+            .and_then(|f| f.hint.as_deref())
+            .is_some_and(|h| h.contains("ssh-mldsa44-ed25519"))
+    );
 
     let weak_strength = rig.backend.measure_secret_strength("qwerty1234".into());
     assert_eq!(weak_strength.level, "weak");

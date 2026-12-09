@@ -283,7 +283,7 @@ const CORE_TYPES: ItemTypeSpec[] = [
     open: false,
     fields: [
       { key: 'privateKey', required: true, secret: true, multiline: true, hint: 'BEGIN OPENSSH PRIVATE KEY' },
-      { key: 'publicKey', required: false, secret: false, multiline: false, hint: 'ssh-ed25519 ...' },
+      { key: 'publicKey', required: false, secret: false, multiline: false, hint: 'ssh-mldsa44-ed25519, ssh-ed25519, or ecdsa-sha2-...' },
       { key: 'passphrase', required: false, secret: true, multiline: false, hint: null },
     ],
   },
@@ -2255,6 +2255,20 @@ export function createPreviewHost(): DesktopApi {
           }
         }
       } else {
+        const alg = (request.algorithm ?? 'ssh-ed25519').trim().toLowerCase();
+        if (alg === 'ssh-rsa' || alg === 'rsa') {
+          throw new Error(
+            "RSA SSH keys are deferred under Dern's no-rsa policy; use ssh-mldsa44-ed25519 or ssh-ed25519",
+          );
+        }
+        if (alg === 'ssh-mldsa44-ed25519' || alg === 'mldsa44-ed25519' || alg === 'pqc') {
+          throw new Error(
+            'post-quantum `ssh-mldsa44-ed25519` generation is not yet available in the generator; generate `ssh-ed25519` or store an existing `ssh-mldsa44-ed25519` `#SshKey` item for the SSH agent',
+          );
+        }
+        if (alg && alg !== 'ssh-ed25519' && alg !== 'ed25519') {
+          throw new Error(`unsupported SSH key algorithm ${request.algorithm}`);
+        }
         const comment = request.comment.trim();
         const seed = new Uint8Array(32);
         globalThis.crypto.getRandomValues(seed);
