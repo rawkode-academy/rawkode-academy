@@ -9,7 +9,7 @@
 // Needs `npm install` in devnet/ (Playwright) and
 // `npx playwright install chromium`, or DERN_CHROMIUM pointing at a browser.
 import { spawn } from 'node:child_process'
-import { mkdtempSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -115,13 +115,17 @@ while True:
 // Runs dern; approves the first sign-in link it prints and answers the
 // recovery kit confirmation. When ttyApprove is set, wraps execution in a PTY
 // so /dev/tty SAS confirmation succeeds without reading from stdin.
-function dern(args, { approve = true, input, home, onOutput, ttyApprove = false } = {}) {
+function dern(
+  args,
+  { approve = true, input, home, onOutput, ttyApprove = false, omitHandle = false } = {},
+) {
   return new Promise((resolve, reject) => {
     const cmd = ttyApprove ? 'python3' : bin
     const cmdArgs = ttyApprove ? ['-c', PTY_HELPER, bin, ...args] : args
-    const child = spawn(cmd, cmdArgs, {
-      env: home ? { ...env, DERN_HOME: join(work, home) } : env,
-    })
+    const childEnv = { ...env }
+    if (home) childEnv.DERN_HOME = join(work, home)
+    if (omitHandle) delete childEnv.DERN_HANDLE
+    const child = spawn(cmd, cmdArgs, { env: childEnv })
     let out = ''
     let linked = false
     let kit = false
@@ -199,6 +203,42 @@ try {
   await joining
   const read = await ok(['item', 'get', 'Personal', 'api', '--field', 'value'], { home: 'phone' })
   if (!read.includes('s3cret')) throw new Error('the paired device cannot read')
+
+  step('PDS purge with OAuth tokens and fresh OAuth re-init')
+  const dryRun = await ok(['account', 'purge-pds', '--dry-run'], { omitHandle: true })
+  if (!dryRun.includes(dave.did)) {
+    throw new Error(`purge-pds --dry-run did not mention ${dave.did}: ${dryRun}`)
+  }
+  if (!/Owned vault spaces:\s+[1-9]/.test(dryRun)) {
+    throw new Error(`purge-pds --dry-run did not report owned vault spaces: ${dryRun}`)
+  }
+  await ok(['account', 'purge-pds', '--confirm', dave.did], { omitHandle: true })
+  if (existsSync(join(work, 'home', 'keyring.json'))) {
+    throw new Error('purge-pds did not wipe local keyring.json')
+  }
+  const afterPurge = await ok(['account', 'purge-pds', '--dry-run'])
+  if (
+    !afterPurge.includes(dave.did) ||
+    !/Public records:\s+0\b/.test(afterPurge) ||
+    !/Owned vault spaces:\s+0\b/.test(afterPurge) ||
+    !/Pairing spaces:\s+0\b/.test(afterPurge)
+  ) {
+    throw new Error(`PDS was not empty after purge-pds: ${afterPurge}`)
+  }
+  await ok([
+    'init',
+    '--device-name',
+    'laptop-reset',
+    '--dir',
+    join(work, 'cfg-reset'),
+    '--core-types',
+    'Secret',
+  ])
+  await ok(['item', 'set', 'Personal', 'api-reset', '-t', '#Secret', '-f', 'value=-'], {
+    input: 'fresh-s3cret\n',
+  })
+  const gotReset = await ok(['item', 'get', 'Personal', 'api-reset', '--field', 'value'])
+  if (!gotReset.includes('fresh-s3cret')) throw new Error('re-initialized vault did not round-trip')
 
   console.log('\n\x1b[1m== all good\x1b[0m')
 } finally {

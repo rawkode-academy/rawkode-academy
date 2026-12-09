@@ -42,6 +42,10 @@ const PUBLIC_DERN_COLLECTIONS: [&str; 4] = [
     nsid::REVOCATION,
 ];
 
+fn is_dern_space_collection(collection: &str) -> bool {
+    collection.starts_with("academy.rawkode.dern.")
+}
+
 /// Non-destructive inventory of Dern records and spaces on a PDS for one account.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1333,9 +1337,16 @@ impl AtprotoNetwork {
         }
     }
 
-    async fn list_spaces_by_type(&self, space_type: &str) -> Result<Vec<ParsedSpaceRef>> {
+    async fn list_spaces_by_type(
+        &self,
+        space_type: &str,
+        space_did: Option<&str>,
+    ) -> Result<Vec<ParsedSpaceRef>> {
         validate_nsid(space_type)?;
         let allow_local = self.session.xrpc().allow_insecure_local();
+        if let Some(did) = space_did {
+            identity::validate_did(did, allow_local)?;
+        }
         let mut out = Vec::new();
         let mut seen_spaces = HashSet::new();
         let mut cursor = String::new();
@@ -1350,6 +1361,9 @@ impl AtprotoNetwork {
                 )));
             }
             let mut params = vec![("spaceType", space_type), ("limit", "100")];
+            if let Some(did) = space_did {
+                params.push(("spaceDid", did));
+            }
             if !cursor.is_empty() {
                 params.push(("cursor", &cursor));
             }
@@ -1444,6 +1458,9 @@ impl AtprotoNetwork {
                     )));
                 }
                 let pair = extract_space_record_ref(rec, me)?;
+                if !is_dern_space_collection(&pair.0) {
+                    continue;
+                }
                 if seen_refs.insert(pair.clone()) {
                     out.push(pair);
                 }
@@ -1477,7 +1494,15 @@ impl AtprotoNetwork {
         let mut owned_vault_spaces = BTreeMap::new();
         let mut shared_spaces = BTreeMap::new();
         let mut seen_vaults = HashSet::new();
-        for space in self.list_spaces_by_type(nsid::VAULT_SPACE).await? {
+        let vault_spaces = match self.list_spaces_by_type(nsid::VAULT_SPACE, None).await {
+            Ok(spaces) => spaces,
+            Err(Error::NotAuthorized(_)) => {
+                self.list_spaces_by_type(nsid::VAULT_SPACE, Some(&me))
+                    .await?
+            }
+            Err(e) => return Err(e),
+        };
+        for space in vault_spaces {
             if !seen_vaults.insert(space.raw.clone()) {
                 continue;
             }
@@ -1502,7 +1527,10 @@ impl AtprotoNetwork {
         }
 
         let mut pairing_spaces = BTreeMap::new();
-        for space in self.list_spaces_by_type(nsid::PAIRING_SPACE).await? {
+        for space in self
+            .list_spaces_by_type(nsid::PAIRING_SPACE, Some(&me))
+            .await?
+        {
             let records = self
                 .list_own_space_record_refs(&space.raw, false)
                 .await?
@@ -1631,8 +1659,10 @@ impl AtprotoNetwork {
 
         for (space, records) in &inv.owned_vault_spaces {
             for (collection, rkey) in records {
-                if self.delete_space_record(space, collection, rkey).await? {
-                    report.deleted_space_records += 1;
+                match self.delete_space_record(space, collection, rkey).await {
+                    Ok(true) => report.deleted_space_records += 1,
+                    Ok(false) | Err(Error::NotAuthorized(_)) => {}
+                    Err(e) => return Err(e),
                 }
             }
             if self.delete_space_idempotent(space).await? {
@@ -1659,8 +1689,10 @@ impl AtprotoNetwork {
 
         for (space, records) in &inv.pairing_spaces {
             for (collection, rkey) in records {
-                if self.delete_space_record(space, collection, rkey).await? {
-                    report.deleted_space_records += 1;
+                match self.delete_space_record(space, collection, rkey).await {
+                    Ok(true) => report.deleted_space_records += 1,
+                    Ok(false) | Err(Error::NotAuthorized(_)) => {}
+                    Err(e) => return Err(e),
                 }
             }
             if self.delete_space_idempotent(space).await? {
@@ -2292,6 +2324,14 @@ mod tests {
 
     const DID_B: &str = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
 
+    #[derive(Default, Clone, Copy, PartialEq, Eq)]
+    enum MockOAuthScopeMode {
+        #[default]
+        Permissive,
+        EnforcePairingSelf,
+        EnforceVaultAndPairingSelf,
+    }
+
     #[derive(Default)]
     struct MockPurgePdsState {
         public_records: BTreeMap<String, Vec<(String, bool)>>,
@@ -2301,6 +2341,10 @@ mod tests {
         not_found_on_pairing_list: bool,
         not_found_on_deletes: bool,
         empty_records_on_missing_space: bool,
+        scope_mode: MockOAuthScopeMode,
+        rejected_space_record_deletes: HashSet<(String, String, String)>,
+        rejected_delete_spaces: HashSet<String>,
+        list_spaces_calls: Vec<(String, Option<String>)>,
         deleted_public: Vec<(String, String)>,
         deleted_space_records: Vec<(String, String, String)>,
         deleted_spaces: Vec<String>,
@@ -2420,11 +2464,40 @@ mod tests {
     }
 
     fn mock_space_list_spaces(
-        st: &MockPurgePdsState,
+        st: &mut MockPurgePdsState,
         params: &HashMap<String, String>,
         page_size: usize,
     ) -> (u16, String) {
         let ty = params.get("spaceType").map_or("", String::as_str);
+        let space_did = params.get("spaceDid").map(String::as_str);
+        st.list_spaces_calls
+            .push((ty.to_owned(), space_did.map(str::to_owned)));
+        if st.scope_mode != MockOAuthScopeMode::Permissive
+            && ty == nsid::PAIRING_SPACE
+            && space_did != Some(DID_A)
+        {
+            return (
+                403,
+                json!({
+                    "error": "InvalidToken",
+                    "message": "Missing required scope"
+                })
+                .to_string(),
+            );
+        }
+        if st.scope_mode == MockOAuthScopeMode::EnforceVaultAndPairingSelf
+            && ty == nsid::VAULT_SPACE
+            && space_did != Some(DID_A)
+        {
+            return (
+                403,
+                json!({
+                    "error": "InvalidToken",
+                    "message": "Missing required scope"
+                })
+                .to_string(),
+            );
+        }
         if ty == nsid::PAIRING_SPACE && st.not_found_on_pairing_list {
             return (
                 404,
@@ -2435,9 +2508,15 @@ mod tests {
             .spaces
             .keys()
             .filter(|s| !st.unlisted_spaces.contains(*s) && s.contains(&format!("/{ty}/")))
+            .filter(|s| space_did.is_none_or(|did| s.starts_with(&format!("at:space/{did}/"))))
             .cloned()
             .collect();
-        matching.extend(st.extra_listed_spaces.clone());
+        matching.extend(
+            st.extra_listed_spaces
+                .iter()
+                .filter(|s| space_did.is_none_or(|did| s.starts_with(&format!("at:space/{did}/"))))
+                .cloned(),
+        );
         let (slice, next) = paginate_slice(
             &matching,
             params.get("cursor").map(String::as_str),
@@ -2484,6 +2563,22 @@ mod tests {
         let space = req["space"].as_str().unwrap_or_default().to_owned();
         let coll = req["collection"].as_str().unwrap_or_default().to_owned();
         let rkey = req["rkey"].as_str().unwrap_or_default().to_owned();
+        if (st.scope_mode != MockOAuthScopeMode::Permissive && !is_dern_space_collection(&coll))
+            || st.rejected_space_record_deletes.contains(&(
+                space.clone(),
+                coll.clone(),
+                rkey.clone(),
+            ))
+        {
+            return (
+                403,
+                json!({
+                    "error": "InvalidToken",
+                    "message": "Missing required scope"
+                })
+                .to_string(),
+            );
+        }
         if st.not_found_on_deletes {
             return (
                 404,
@@ -2509,6 +2604,16 @@ mod tests {
     fn mock_space_delete_space(st: &mut MockPurgePdsState, body: &[u8]) -> (u16, String) {
         let req: Value = serde_json::from_slice(body).unwrap();
         let space = req["space"].as_str().unwrap_or_default().to_owned();
+        if st.rejected_delete_spaces.contains(&space) {
+            return (
+                403,
+                json!({
+                    "error": "InvalidToken",
+                    "message": "Missing required scope"
+                })
+                .to_string(),
+            );
+        }
         if st.not_found_on_deletes {
             return (
                 404,
@@ -2548,7 +2653,9 @@ mod tests {
             ),
             "/xrpc/com.atproto.repo.listRecords" => mock_repo_list_records(&st, &params, page_size),
             "/xrpc/com.atproto.repo.deleteRecord" => mock_repo_delete_record(&mut st, body),
-            "/xrpc/com.atproto.space.listSpaces" => mock_space_list_spaces(&st, &params, page_size),
+            "/xrpc/com.atproto.space.listSpaces" => {
+                mock_space_list_spaces(&mut st, &params, page_size)
+            }
             "/xrpc/com.atproto.space.listRecords" => {
                 mock_space_list_records(&st, &params, page_size)
             }
@@ -2575,6 +2682,7 @@ mod tests {
                     let reason = match status {
                         200 => "OK",
                         400 => "Bad Request",
+                        403 => "Forbidden",
                         404 => "Not Found",
                         _ => "Error",
                     };
@@ -2836,5 +2944,217 @@ mod tests {
         .await;
         let err = net_cycle.plan_purge_pds().await.unwrap_err();
         assert!(err.to_string().contains("cycle"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn plan_and_purge_pass_space_did_for_pairing_under_oauth_scopes() {
+        let personal = format!("at:space/{DID_A}/{}/{PERSONAL_SKEY}", nsid::VAULT_SPACE);
+        let team_owned = format!("at:space/{DID_A}/{}/team-owned", nsid::VAULT_SPACE);
+        let team_bob = format!("at:space/{DID_B}/{}/team-bob", nsid::VAULT_SPACE);
+        let pairing = format!("at:space/{DID_A}/{}/sess-oauth", nsid::PAIRING_SPACE);
+        let other_app_space = format!("at:space/{DID_A}/app.example.chat/room-1");
+
+        let mut initial = populated_mock_pds_state(
+            &personal,
+            &team_owned,
+            &team_bob,
+            &pairing,
+            &other_app_space,
+        );
+        initial.scope_mode = MockOAuthScopeMode::EnforcePairingSelf;
+        let state = Arc::new(Mutex::new(initial));
+        let net = spawn_mock_purge_pds(Arc::clone(&state)).await;
+
+        let plan = net.plan_purge_pds().await.unwrap();
+        assert_eq!(plan.pairing_spaces, vec![pairing.clone()]);
+        assert_eq!(
+            plan.owned_vault_spaces,
+            vec![personal.clone(), team_owned.clone()]
+        );
+        assert_eq!(plan.shared_vault_spaces, vec![team_bob.clone()]);
+
+        let report = net.purge_all_dern_records().await.unwrap();
+        assert_eq!(report.deleted_pairing_spaces, vec![pairing.clone()]);
+        assert_eq!(
+            report.deleted_vault_spaces,
+            vec![personal.clone(), team_owned.clone()]
+        );
+        assert_eq!(report.skipped_shared_spaces, vec![team_bob]);
+
+        let st = state.lock().await;
+        assert!(
+            st.list_spaces_calls
+                .iter()
+                .filter(|(ty, _)| ty == nsid::PAIRING_SPACE)
+                .all(|(_, did)| did.as_deref() == Some(DID_A)),
+            "expected all pairing listSpaces calls to pass spaceDid={DID_A}: {:?}",
+            st.list_spaces_calls
+        );
+        assert!(!st.spaces.contains_key(&pairing));
+    }
+
+    #[tokio::test]
+    async fn collect_purge_inventory_falls_back_to_space_did_on_vault_list_403() {
+        let personal = format!("at:space/{DID_A}/{}/{PERSONAL_SKEY}", nsid::VAULT_SPACE);
+        let team_owned = format!("at:space/{DID_A}/{}/team-owned", nsid::VAULT_SPACE);
+        let team_bob = format!("at:space/{DID_B}/{}/team-bob", nsid::VAULT_SPACE);
+        let pairing = format!("at:space/{DID_A}/{}/sess-1", nsid::PAIRING_SPACE);
+        let other_app_space = format!("at:space/{DID_A}/app.example.chat/room-1");
+
+        let mut initial = populated_mock_pds_state(
+            &personal,
+            &team_owned,
+            &team_bob,
+            &pairing,
+            &other_app_space,
+        );
+        initial.scope_mode = MockOAuthScopeMode::EnforceVaultAndPairingSelf;
+        let state = Arc::new(Mutex::new(initial));
+        let net = spawn_mock_purge_pds(Arc::clone(&state)).await;
+
+        let plan = net.plan_purge_pds().await.unwrap();
+        assert_eq!(
+            plan.owned_vault_spaces,
+            vec![personal.clone(), team_owned.clone()]
+        );
+        assert_eq!(plan.pairing_spaces, vec![pairing.clone()]);
+        assert_eq!(plan.shared_vault_spaces, Vec::<String>::new());
+
+        let report = net.purge_all_dern_records().await.unwrap();
+        assert_eq!(
+            report.deleted_vault_spaces,
+            vec![personal.clone(), team_owned.clone()]
+        );
+        assert_eq!(report.deleted_pairing_spaces, vec![pairing.clone()]);
+
+        let st = state.lock().await;
+        assert!(
+            st.list_spaces_calls
+                .windows(2)
+                .any(|w| w[0] == (nsid::VAULT_SPACE.into(), None)
+                    && w[1] == (nsid::VAULT_SPACE.into(), Some(DID_A.into()))),
+            "expected fallback from wildcard VAULT_SPACE to spaceDid={DID_A}: {:?}",
+            st.list_spaces_calls
+        );
+        assert!(!st.spaces.contains_key(&personal));
+        assert!(!st.spaces.contains_key(&team_owned));
+        assert!(!st.spaces.contains_key(&pairing));
+    }
+
+    #[tokio::test]
+    async fn purge_ignores_pds_policy_records_and_skips_owned_record_not_authorized() {
+        let personal = format!("at:space/{DID_A}/{}/{PERSONAL_SKEY}", nsid::VAULT_SPACE);
+        let team_owned = format!("at:space/{DID_A}/{}/team-owned", nsid::VAULT_SPACE);
+        let pairing = format!("at:space/{DID_A}/{}/sess-policy", nsid::PAIRING_SPACE);
+
+        let mut initial = MockPurgePdsState {
+            scope_mode: MockOAuthScopeMode::EnforcePairingSelf,
+            ..Default::default()
+        };
+        initial.spaces.insert(
+            personal.clone(),
+            vec![
+                ("com.atproto.personalspace.policy".into(), "self".into()),
+                (nsid::META.into(), "s000000000000".into()),
+                (nsid::ITEM.into(), "item1".into()),
+            ],
+        );
+        initial.spaces.insert(
+            team_owned.clone(),
+            vec![
+                ("com.atproto.space.policy".into(), "self".into()),
+                ("com.atproto.memberspace.member".into(), DID_A.into()),
+                (nsid::META.into(), "s000000000000".into()),
+                (nsid::INDEX.into(), "idx-protected".into()),
+            ],
+        );
+        initial.spaces.insert(
+            pairing.clone(),
+            vec![
+                ("com.atproto.space.policy".into(), "self".into()),
+                (nsid::PAIRING_MESSAGE.into(), "dev1-0".into()),
+                (nsid::PAIRING_MESSAGE.into(), "dev1-locked".into()),
+            ],
+        );
+        initial.rejected_space_record_deletes.insert((
+            team_owned.clone(),
+            nsid::INDEX.into(),
+            "idx-protected".into(),
+        ));
+        initial.rejected_space_record_deletes.insert((
+            pairing.clone(),
+            nsid::PAIRING_MESSAGE.into(),
+            "dev1-locked".into(),
+        ));
+
+        let state = Arc::new(Mutex::new(initial));
+        let net = spawn_mock_purge_pds(Arc::clone(&state)).await;
+
+        let plan = net.plan_purge_pds().await.unwrap();
+        assert_eq!(plan.own_space_record_count, 6);
+        assert_eq!(
+            plan.owned_vault_spaces,
+            vec![personal.clone(), team_owned.clone()]
+        );
+        assert_eq!(plan.pairing_spaces, vec![pairing.clone()]);
+
+        let report = net.purge_all_dern_records().await.unwrap();
+        assert_eq!(report.deleted_space_records, 4);
+        assert_eq!(
+            report.deleted_vault_spaces,
+            vec![personal.clone(), team_owned.clone()]
+        );
+        assert_eq!(report.deleted_pairing_spaces, vec![pairing.clone()]);
+
+        let st = state.lock().await;
+        assert!(
+            st.deleted_space_records
+                .iter()
+                .all(|(_, coll, _)| is_dern_space_collection(coll)),
+            "non-Dern records were passed to deleteRecord: {:?}",
+            st.deleted_space_records
+        );
+        assert!(!st.spaces.contains_key(&personal));
+        assert!(!st.spaces.contains_key(&team_owned));
+        assert!(!st.spaces.contains_key(&pairing));
+    }
+
+    #[tokio::test]
+    async fn purge_propagates_not_authorized_on_shared_spaces_and_delete_space() {
+        let team_bob = format!("at:space/{DID_B}/{}/team-bob", nsid::VAULT_SPACE);
+        let mut shared_err_state = MockPurgePdsState {
+            scope_mode: MockOAuthScopeMode::EnforcePairingSelf,
+            ..Default::default()
+        };
+        shared_err_state.spaces.insert(
+            team_bob.clone(),
+            vec![(nsid::ITEM.into(), "item-shared".into())],
+        );
+        shared_err_state.rejected_space_record_deletes.insert((
+            team_bob,
+            nsid::ITEM.into(),
+            "item-shared".into(),
+        ));
+        let shared_net = spawn_mock_purge_pds(Arc::new(Mutex::new(shared_err_state))).await;
+        assert!(matches!(
+            shared_net.purge_all_dern_records().await,
+            Err(Error::NotAuthorized(_))
+        ));
+
+        let owned = format!("at:space/{DID_A}/{}/team-owned", nsid::VAULT_SPACE);
+        let mut delete_space_err_state = MockPurgePdsState {
+            scope_mode: MockOAuthScopeMode::EnforcePairingSelf,
+            ..Default::default()
+        };
+        delete_space_err_state
+            .spaces
+            .insert(owned.clone(), vec![(nsid::META.into(), "s0".into())]);
+        delete_space_err_state.rejected_delete_spaces.insert(owned);
+        let delete_space_net =
+            spawn_mock_purge_pds(Arc::new(Mutex::new(delete_space_err_state))).await;
+        assert!(matches!(
+            delete_space_net.purge_all_dern_records().await,
+            Err(Error::NotAuthorized(_))
+        ));
     }
 }
