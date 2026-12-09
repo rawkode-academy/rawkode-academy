@@ -752,10 +752,41 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func pair(handle: String, deviceName: String, protection: Protection, ticket: String?, listener: SetupListener) async throws  -> AccountInfo
     
     /**
+     * Inventories all Dern public repo records, owned vault spaces, pairing
+     * spaces, and own records inside shared spaces on the active account's PDS
+     * without modifying or deleting anything.
+     */
+    func previewPurgePds() async throws  -> PdsPurgeSummary
+    
+    /**
+     * Runs OAuth sign-in for `handle` without requiring a local keyring,
+     * inventories all Dern PDS records and spaces, revokes the temporary
+     * OAuth grant, and returns the preview summary.
+     */
+    func previewPurgePdsWithSignIn(handle: String, listener: SignInListener) async throws  -> PdsPurgeSummary
+    
+    /**
      * Previews which devices would be revoked via vouch cascade before
      * revoking `device_id`.
      */
     func previewRevokeDevice(deviceId: String) async throws  -> RevokePreview
+    
+    /**
+     * Permanently deletes all Dern public repo records, owned vault spaces,
+     * pairing spaces, and own records in shared spaces for the active
+     * account on its PDS after verifying `confirm_did` matches the account
+     * DID, revokes its OAuth session best-effort, and optionally clears the
+     * local keyring profile and Turso database (`wipe_local = true`).
+     */
+    func purgePdsAndReset(confirmDid: String, wipeLocal: Bool) async throws  -> PdsPurgeSummary
+    
+    /**
+     * Runs OAuth sign-in for `handle` without requiring a local keyring,
+     * verifies `confirm_did` matches the signed-in DID, permanently deletes
+     * all Dern PDS records and owned spaces, revokes the temporary OAuth
+     * grant, and leaves any uninitialized local store clean.
+     */
+    func purgePdsWithSignIn(handle: String, confirmDid: String, listener: SignInListener) async throws  -> PdsPurgeSummary
     
     /**
      * Re-authenticates the unlocked device's PDS OAuth session in the
@@ -879,9 +910,10 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     
     /**
      * Exports all readable items as unencrypted `csv` or `json`, requiring
-     * explicit fresh user re-authentication and plaintext risk acknowledgement.
+     * fresh local keyring re-authentication (`protection`) and explicit
+     * plaintext risk acknowledgement.
      */
-    func exportPlaintextReauth(format: String, reauthenticated: Bool, acknowledgedRisk: Bool) async throws  -> PlaintextExportResult
+    func exportPlaintextReauth(format: String, protection: Protection, acknowledgedRisk: Bool) async throws  -> PlaintextExportResult
     
     /**
      * Parses an import payload in memory and builds a dry-run preview against
@@ -1060,9 +1092,11 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     
     /**
      * Exports passkey credentials from `vault` (or all vaults when `None`) as
-     * a FIDO Alliance Credential Exchange Format (CXF) JSON document.
+     * a FIDO Alliance Credential Exchange Format (CXF) JSON document, requiring
+     * fresh local keyring re-authentication (`protection`) and explicit risk
+     * acknowledgement.
      */
-    func exportPasskeysCxf(vault: String?) async throws  -> String
+    func exportPasskeysCxf(vault: String?, protection: Protection, acknowledgedRisk: Bool) async throws  -> String
     
     /**
      * Imports passkey credentials from a FIDO Alliance CXF JSON document into
@@ -1486,6 +1520,48 @@ open func pair(handle: String, deviceName: String, protection: Protection, ticke
 }
     
     /**
+     * Inventories all Dern public repo records, owned vault spaces, pairing
+     * spaces, and own records inside shared spaces on the active account's PDS
+     * without modifying or deleting anything.
+     */
+open func previewPurgePds()async throws  -> PdsPurgeSummary  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_preview_purge_pds(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePdsPurgeSummary_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Runs OAuth sign-in for `handle` without requiring a local keyring,
+     * inventories all Dern PDS records and spaces, revokes the temporary
+     * OAuth grant, and returns the preview summary.
+     */
+open func previewPurgePdsWithSignIn(handle: String, listener: SignInListener)async throws  -> PdsPurgeSummary  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_preview_purge_pds_with_sign_in(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(handle),FfiConverterTypeSignInListener_lower(listener)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePdsPurgeSummary_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
      * Previews which devices would be revoked via vouch cascade before
      * revoking `device_id`.
      */
@@ -1501,6 +1577,51 @@ open func previewRevokeDevice(deviceId: String)async throws  -> RevokePreview  {
             completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
             freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeRevokePreview_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Permanently deletes all Dern public repo records, owned vault spaces,
+     * pairing spaces, and own records in shared spaces for the active
+     * account on its PDS after verifying `confirm_did` matches the account
+     * DID, revokes its OAuth session best-effort, and optionally clears the
+     * local keyring profile and Turso database (`wipe_local = true`).
+     */
+open func purgePdsAndReset(confirmDid: String, wipeLocal: Bool)async throws  -> PdsPurgeSummary  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_purge_pds_and_reset(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(confirmDid),FfiConverterBool.lower(wipeLocal)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePdsPurgeSummary_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Runs OAuth sign-in for `handle` without requiring a local keyring,
+     * verifies `confirm_did` matches the signed-in DID, permanently deletes
+     * all Dern PDS records and owned spaces, revokes the temporary OAuth
+     * grant, and leaves any uninitialized local store clean.
+     */
+open func purgePdsWithSignIn(handle: String, confirmDid: String, listener: SignInListener)async throws  -> PdsPurgeSummary  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_purge_pds_with_sign_in(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(handle),FfiConverterString.lower(confirmDid),FfiConverterTypeSignInListener_lower(listener)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePdsPurgeSummary_lift,
             errorHandler: FfiConverterTypeDernError_lift
         )
 }
@@ -1901,14 +2022,15 @@ open func exportDernBackup(backupPassword: String)async throws  -> Data  {
     
     /**
      * Exports all readable items as unencrypted `csv` or `json`, requiring
-     * explicit fresh user re-authentication and plaintext risk acknowledgement.
+     * fresh local keyring re-authentication (`protection`) and explicit
+     * plaintext risk acknowledgement.
      */
-open func exportPlaintextReauth(format: String, reauthenticated: Bool, acknowledgedRisk: Bool)async throws  -> PlaintextExportResult  {
+open func exportPlaintextReauth(format: String, protection: Protection, acknowledgedRisk: Bool)async throws  -> PlaintextExportResult  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_export_plaintext_reauth(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(format),FfiConverterBool.lower(reauthenticated),FfiConverterBool.lower(acknowledgedRisk)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(format),FfiConverterTypeProtection_lower(protection),FfiConverterBool.lower(acknowledgedRisk)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
@@ -2539,14 +2661,16 @@ open func deletePasskey(vault: String, itemNameOrId: String, credentialIdB64: St
     
     /**
      * Exports passkey credentials from `vault` (or all vaults when `None`) as
-     * a FIDO Alliance Credential Exchange Format (CXF) JSON document.
+     * a FIDO Alliance Credential Exchange Format (CXF) JSON document, requiring
+     * fresh local keyring re-authentication (`protection`) and explicit risk
+     * acknowledgement.
      */
-open func exportPasskeysCxf(vault: String?)async throws  -> String  {
+open func exportPasskeysCxf(vault: String?, protection: Protection, acknowledgedRisk: Bool)async throws  -> String  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_export_passkeys_cxf(
-                        self.uniffiCloneHandle(),FfiConverterOptionString.lower(vault)
+                        self.uniffiCloneHandle(),FfiConverterOptionString.lower(vault),FfiConverterTypeProtection_lower(protection),FfiConverterBool.lower(acknowledgedRisk)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
@@ -8319,6 +8443,115 @@ public func FfiConverterTypePasskeySummary_lift(_ buf: RustBuffer) throws -> Pas
 
 
 /**
+ * Summary of Dern public records and spaces discovered or deleted on a PDS.
+ */
+public struct PdsPurgeSummary: Equatable, Hashable {
+    /**
+     * Account DID targeted by the preview or purge.
+     */
+    public var did: String
+    /**
+     * Number of public Dern repo records (`root`, `rootRotation`, `device`, `revocation`).
+     */
+    public var publicRecordCount: UInt32
+    /**
+     * Owned Dern vault space references (`at:space/...`).
+     */
+    public var ownedVaultSpaces: [String]
+    /**
+     * Owned Dern pairing space references (`at:space/...`).
+     */
+    public var pairingSpaces: [String]
+    /**
+     * Shared Dern vault space references owned by other DIDs (kept intact on purge).
+     */
+    public var sharedVaultSpaces: [String]
+    /**
+     * Number of own records across vault and pairing spaces.
+     */
+    public var spaceRecordCount: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Account DID targeted by the preview or purge.
+         */did: String, 
+        /**
+         * Number of public Dern repo records (`root`, `rootRotation`, `device`, `revocation`).
+         */publicRecordCount: UInt32, 
+        /**
+         * Owned Dern vault space references (`at:space/...`).
+         */ownedVaultSpaces: [String], 
+        /**
+         * Owned Dern pairing space references (`at:space/...`).
+         */pairingSpaces: [String], 
+        /**
+         * Shared Dern vault space references owned by other DIDs (kept intact on purge).
+         */sharedVaultSpaces: [String], 
+        /**
+         * Number of own records across vault and pairing spaces.
+         */spaceRecordCount: UInt32) {
+        self.did = did
+        self.publicRecordCount = publicRecordCount
+        self.ownedVaultSpaces = ownedVaultSpaces
+        self.pairingSpaces = pairingSpaces
+        self.sharedVaultSpaces = sharedVaultSpaces
+        self.spaceRecordCount = spaceRecordCount
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension PdsPurgeSummary: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePdsPurgeSummary: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PdsPurgeSummary {
+        return
+            try PdsPurgeSummary(
+                did: FfiConverterString.read(from: &buf), 
+                publicRecordCount: FfiConverterUInt32.read(from: &buf), 
+                ownedVaultSpaces: FfiConverterSequenceString.read(from: &buf), 
+                pairingSpaces: FfiConverterSequenceString.read(from: &buf), 
+                sharedVaultSpaces: FfiConverterSequenceString.read(from: &buf), 
+                spaceRecordCount: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PdsPurgeSummary, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.did, into: &buf)
+        FfiConverterUInt32.write(value.publicRecordCount, into: &buf)
+        FfiConverterSequenceString.write(value.ownedVaultSpaces, into: &buf)
+        FfiConverterSequenceString.write(value.pairingSpaces, into: &buf)
+        FfiConverterSequenceString.write(value.sharedVaultSpaces, into: &buf)
+        FfiConverterUInt32.write(value.spaceRecordCount, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePdsPurgeSummary_lift(_ buf: RustBuffer) throws -> PdsPurgeSummary {
+    return try FfiConverterTypePdsPurgeSummary.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypePdsPurgeSummary_lower(_ value: PdsPurgeSummary) -> RustBuffer {
+    return FfiConverterTypePdsPurgeSummary.lower(value)
+}
+
+
+/**
  * Summary of one queued offline mutation in the encrypted outbox.
  */
 public struct PendingWriteSummary: Equatable, Hashable {
@@ -12461,7 +12694,19 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_pair() != 3052) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_preview_purge_pds() != 47545) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_preview_purge_pds_with_sign_in() != 5866) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_preview_revoke_device() != 37282) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_purge_pds_and_reset() != 49687) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_purge_pds_with_sign_in() != 35131) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_reauthorize() != 58424) {
@@ -12524,7 +12769,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_export_dern_backup() != 10430) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_export_plaintext_reauth() != 51089) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_export_plaintext_reauth() != 41499) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_preview_import() != 60655) {
@@ -12623,7 +12868,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_delete_passkey() != 40814) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_export_passkeys_cxf() != 12611) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_export_passkeys_cxf() != 34281) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_import_passkeys_cxf() != 21654) {

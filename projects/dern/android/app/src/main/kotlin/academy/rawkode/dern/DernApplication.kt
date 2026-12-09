@@ -109,6 +109,18 @@ class DernApplication : Application() {
     }
 
     /**
+     * Synchronously clears cached autofill, pending save, and clipboard state
+     * and bumps [lockEpoch] after a full local account reset (e.g. PDS purge).
+     */
+    fun onAccountReset() {
+        cancelAutoLock()
+        LoginIndex.clear()
+        PendingSaveRegistry.clear()
+        ClipboardHelper.clearIfSensitive(this)
+        _lockEpoch.update { it + 1 }
+    }
+
+    /**
      * Checks whether the background auto-lock deadline has elapsed and locks
      * immediately if so. Returns `true` if a lock was triggered.
      */

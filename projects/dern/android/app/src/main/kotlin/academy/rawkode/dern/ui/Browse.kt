@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Folder
@@ -52,6 +53,7 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -109,8 +111,17 @@ private fun LogoBadge(icon: ImageVector) {
 
 @Composable
 internal fun Welcome(vm: DernViewModel) {
+    var showResetDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(vm.pdsResetBanner) {
+        if (vm.pdsResetBanner != null) showResetDialog = false
+    }
+
     Form {
-        Spacer(Modifier.height(24.dp))
+        vm.pdsResetBanner?.let { banner ->
+            PdsResetConfirmationBanner(banner, onDismiss = vm::dismissPdsResetBanner)
+        }
+        Spacer(Modifier.height(16.dp))
         LogoBadge(Icons.Filled.Key)
         Text("Dern", style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.Bold)
         Text(
@@ -142,6 +153,33 @@ internal fun Welcome(vm: DernViewModel) {
             "Use your Master Password + Secret Key or legacy recovery kit when no other device is to hand.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        OutlinedButton(
+            enabled = !vm.busy,
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            onClick = {
+                vm.dismissPdsResetBanner()
+                showResetDialog = true
+            },
+            modifier = Modifier.fillMaxWidth().height(52.dp),
+        ) {
+            Icon(Icons.Filled.DeleteForever, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Reset existing Dern data on PDS")
+        }
+        Text(
+            "Already used Dern on your atproto account before? Sign in with OAuth to remove old PDS records and start fresh.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+
+    if (showResetDialog) {
+        ResetPdsDataDialog(
+            vm = vm,
+            initialHandle = "",
+            returnToCreateAccount = false,
+            onDismiss = { showResetDialog = false },
         )
     }
 }

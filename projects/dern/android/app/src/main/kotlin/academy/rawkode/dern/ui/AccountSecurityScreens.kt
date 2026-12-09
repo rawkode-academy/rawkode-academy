@@ -18,7 +18,10 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Warning
@@ -37,6 +40,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import academy.rawkode.dern.DernViewModel
 import academy.rawkode.dern.core.DeviceSummary
 import academy.rawkode.dern.core.Init2skdResult
+import academy.rawkode.dern.core.PdsPurgeSummary
 import academy.rawkode.dern.core.RevokePreview
 
 /** 2SKD brand-new Dern account creation screen. */
@@ -78,8 +83,16 @@ internal fun CreateAccountScreen(vm: DernViewModel) {
         masterPassword.length >= 8 &&
         masterPassword == confirmMaster &&
         (effectiveKeystore || (localPassphrase.length >= 8 && localPassphrase == confirmLocal))
+    var showResetDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(vm.pdsResetBanner) {
+        if (vm.pdsResetBanner != null) showResetDialog = false
+    }
 
     Form {
+        vm.pdsResetBanner?.let { banner ->
+            PdsResetConfirmationBanner(banner, onDismiss = vm::dismissPdsResetBanner)
+        }
         Text("Create a new Dern account", style = MaterialTheme.typography.headlineSmall)
         Text(
             "Dern derives your account key locally from your Master Password and a generated Secret Key (2SKD). " +
@@ -138,6 +151,29 @@ internal fun CreateAccountScreen(vm: DernViewModel) {
             },
             modifier = Modifier.fillMaxWidth(),
         ) { Text("Sign in & create account") }
+
+        OutlinedButton(
+            enabled = !vm.busy,
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            onClick = {
+                vm.dismissPdsResetBanner()
+                showResetDialog = true
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Icon(Icons.Filled.DeleteForever, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Reset existing Dern data on PDS")
+        }
+    }
+
+    if (showResetDialog) {
+        ResetPdsDataDialog(
+            vm = vm,
+            initialHandle = handle,
+            returnToCreateAccount = true,
+            onDismiss = { showResetDialog = false },
+        )
     }
 }
 
@@ -385,5 +421,273 @@ internal fun RevokeDeviceDialog(
             ) { Text("Revoke device") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+internal fun isDidConfirmationMatch(typedDid: String, expectedDid: String): Boolean =
+    expectedDid.isNotBlank() && typedDid.trim() == expectedDid
+
+internal fun buildPurgeCompleteBanner(summary: PdsPurgeSummary): String {
+    val spacesDeleted = summary.ownedVaultSpaces.size + summary.pairingSpaces.size
+    return "Deleted ${summary.publicRecordCount} public record(s), $spacesDeleted owned space(s), " +
+        "and ${summary.spaceRecordCount} space record(s) for ${summary.did}. You can now create a fresh account."
+}
+
+@Composable
+internal fun PdsResetConfirmationBanner(message: String, onDismiss: () -> Unit) {
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            Modifier.padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                Icons.Filled.CheckCircle,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+            )
+            Spacer(Modifier.width(10.dp))
+            Text(
+                message,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.weight(1f),
+            )
+            IconButton(onClick = onDismiss) {
+                Icon(
+                    Icons.Filled.Close,
+                    contentDescription = "Dismiss",
+                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Red confirmation dialog displaying the PDS purge inventory and requiring
+ * the user to type their exact account DID before deletion runs.
+ */
+@Composable
+internal fun PdsPurgeConfirmDialog(
+    summary: PdsPurgeSummary,
+    wipeLocal: Boolean,
+    busy: Boolean,
+    onConfirm: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var typedDid by remember(summary.did) { mutableStateOf("") }
+    val valid = isDidConfirmationMatch(typedDid, summary.did)
+
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        icon = {
+            Icon(
+                Icons.Filled.Warning,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error,
+            )
+        },
+        title = {
+            Text(
+                "Delete all Dern data from PDS?",
+                color = MaterialTheme.colorScheme.error,
+            )
+        },
+        text = {
+            Column(
+                Modifier
+                    .heightIn(max = 440.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        if (wipeLocal) {
+                            "This permanently deletes your Dern public records, owned vaults, and pairing spaces " +
+                                "from your PDS, revokes this session, and wipes this phone's local keys and database."
+                        } else {
+                            "This permanently deletes your Dern public records, owned vaults, and pairing spaces " +
+                                "from your PDS so you can set up a fresh Dern account."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(10.dp),
+                    )
+                }
+
+                Text("Account DID", style = MaterialTheme.typography.labelMedium)
+                SelectionContainer {
+                    Text(
+                        summary.did,
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            "Public Dern records: ${summary.publicRecordCount}",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Text(
+                            "Owned vault spaces: ${summary.ownedVaultSpaces.size}",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        summary.ownedVaultSpaces.forEach { space ->
+                            Text(
+                                "  • $space",
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Text(
+                            "Pairing spaces: ${summary.pairingSpaces.size}",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Text(
+                            "Own space records to delete: ${summary.spaceRecordCount}",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Text(
+                            "Shared vault spaces skipped: ${summary.sharedVaultSpaces.size}",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        if (summary.sharedVaultSpaces.isNotEmpty()) {
+                            Text(
+                                "Shared vaults owned by others remain intact; only your own records inside them are deleted.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = typedDid,
+                    onValueChange = { typedDid = it },
+                    label = { Text("Type your account DID to confirm") },
+                    placeholder = { Text(summary.did) },
+                    singleLine = true,
+                    isError = typedDid.isNotEmpty() && !valid,
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Ascii,
+                        imeAction = ImeAction.Done,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = valid && !busy,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError,
+                ),
+                onClick = { onConfirm(typedDid.trim()) },
+            ) { Text("Delete all PDS data") }
+        },
+        dismissButton = {
+            TextButton(enabled = !busy, onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
+/**
+ * Fresh-device flow on Welcome / CreateAccount to sign in with OAuth,
+ * inspect existing Dern data on a PDS, and purge it after typed-DID confirmation.
+ */
+@Composable
+internal fun ResetPdsDataDialog(
+    vm: DernViewModel,
+    initialHandle: String,
+    returnToCreateAccount: Boolean,
+    onDismiss: () -> Unit,
+) {
+    val preview = vm.pdsPurgePreview?.takeIf { vm.pdsPurgeFromSignIn }
+    if (preview != null) {
+        PdsPurgeConfirmDialog(
+            summary = preview,
+            wipeLocal = false,
+            busy = vm.busy,
+            onConfirm = { did -> vm.purgePdsWithSignIn(did) },
+            onDismiss = {
+                vm.clearPdsPurgeState()
+                onDismiss()
+            },
+        )
+        return
+    }
+
+    var handle by rememberSaveable(initialHandle) { mutableStateOf(initialHandle) }
+    AlertDialog(
+        onDismissRequest = {
+            if (!vm.busy) {
+                vm.clearPdsPurgeState()
+                onDismiss()
+            }
+        },
+        icon = {
+            Icon(
+                Icons.Filled.Warning,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error,
+            )
+        },
+        title = { Text("Reset existing Dern data on PDS") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "If this atproto account already has Dern records from an earlier install or lost Recovery Kit, " +
+                        "sign in with OAuth to inspect and remove them before creating a fresh Dern account.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                OutlinedTextField(
+                    value = handle,
+                    onValueChange = { handle = it },
+                    label = { Text("Handle or DID") },
+                    placeholder = { Text("you.bsky.social") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Uri,
+                        imeAction = ImeAction.Done,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = handle.isNotBlank() && !vm.busy,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError,
+                ),
+                onClick = { vm.previewPurgePdsWithSignIn(handle, returnToCreateAccount) },
+            ) { Text("Sign in & inspect") }
+        },
+        dismissButton = {
+            TextButton(
+                enabled = !vm.busy,
+                onClick = {
+                    vm.clearPdsPurgeState()
+                    onDismiss()
+                },
+            ) { Text("Cancel") }
+        },
     )
 }

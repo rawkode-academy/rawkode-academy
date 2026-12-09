@@ -28,6 +28,7 @@ import academy.rawkode.dern.core.ItemTypeInfo
 import academy.rawkode.dern.core.ItemVersionDiffEntry
 import academy.rawkode.dern.core.LoginEntry
 import academy.rawkode.dern.core.OutboxFlushSummary
+import academy.rawkode.dern.core.PdsPurgeSummary
 import academy.rawkode.dern.core.PendingWriteSummary
 import academy.rawkode.dern.core.Protection
 import academy.rawkode.dern.core.RevokeDeviceResult
@@ -42,12 +43,14 @@ import academy.rawkode.dern.core.VaultConflictEntry
 import academy.rawkode.dern.core.VaultItemSummary
 import academy.rawkode.dern.core.VaultSummary
 import academy.rawkode.dern.core.WatchtowerReportInfo
+import academy.rawkode.dern.ui.buildPurgeCompleteBanner
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import java.io.File
 
 /** Where the app is. */
 sealed interface Screen {
@@ -200,6 +203,32 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     private var setupJob: Job? = null
     private var addJob: Job? = null
     private var reauthJob: Job? = null
+    private var pdsPurgeJob: Job? = null
+    private var pdsResetReturnScreen: Screen = Screen.Welcome
+
+    /** Preview of Dern records and spaces on the PDS awaiting typed-DID confirmation. */
+    var pdsPurgePreview by mutableStateOf<PdsPurgeSummary?>(null)
+        private set
+
+    /** True when the active PDS purge flow started from Welcome/CreateAccount via OAuth sign-in. */
+    var pdsPurgeFromSignIn by mutableStateOf(false)
+        private set
+
+    /** Handle or DID entered for the fresh-device PDS reset flow. */
+    var pdsPurgeHandle by mutableStateOf<String?>(null)
+        private set
+
+    /** Browser OAuth URL opened while inspecting or purging PDS data on a fresh device. */
+    var pdsPurgeSignInUrl by mutableStateOf<String?>(null)
+        private set
+
+    /** True while scanning the PDS before the typed-DID confirmation dialog appears. */
+    var pdsPurgeLoading by mutableStateOf(false)
+        private set
+
+    /** Confirmation banner shown on Welcome / CreateAccount after PDS data is purged. */
+    var pdsResetBanner by mutableStateOf<String?>(null)
+        private set
 
     @Volatile
     private var decision: CompletableDeferred<Boolean>? = null
@@ -240,6 +269,8 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
     private fun wipeUiOnLock() {
         reauthJob?.cancel()
         reauthJob = null
+        pdsPurgeJob?.cancel()
+        pdsPurgeJob = null
         joinerDecision?.complete(false)
         decision?.complete(false)
         account = null
@@ -270,6 +301,11 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
         addDevice = AddDeviceState()
         sessionExpired = false
         reauthSignInUrl = null
+        pdsPurgePreview = null
+        pdsPurgeFromSignIn = false
+        pdsPurgeHandle = null
+        pdsPurgeSignInUrl = null
+        pdsPurgeLoading = false
         if (screen != Screen.Welcome &&
             screen !is Screen.SetupForm &&
             screen != Screen.CreateAccount &&
@@ -286,6 +322,21 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissNotice() {
         notice = null
+    }
+
+    fun dismissPdsResetBanner() {
+        pdsResetBanner = null
+    }
+
+    fun clearPdsPurgeState() {
+        pdsPurgeJob?.cancel()
+        pdsPurgeJob = null
+        pdsPurgePreview = null
+        pdsPurgeFromSignIn = false
+        pdsPurgeHandle = null
+        pdsPurgeSignInUrl = null
+        pdsPurgeLoading = false
+        busy = false
     }
 
     fun startSetup(recover: Boolean) {
@@ -306,6 +357,7 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
         invalidateOnNewBiometric: Boolean,
     ) {
         error = null
+        pdsResetBanner = null
         progress = SetupProgress(message = "Resolving your account…")
         screen = Screen.SettingUp
         setupJob = viewModelScope.launch {
@@ -392,6 +444,7 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
 
     fun unlock(passphrase: String) = launchAction {
         account = timed("unlock") { client.unlock(Protection.Passphrase(passphrase)) }
+        pdsResetBanner = null
         app.onUnlocked()
         showVaults()
     }
@@ -403,6 +456,7 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
         } finally {
             key.fill(0)
         }
+        pdsResetBanner = null
         app.onUnlocked()
         showVaults()
     }
@@ -877,6 +931,148 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
         notice = "Device revoked and owned vault keys rotated"
     }
 
+    fun previewPurgePds() {
+        pdsPurgeJob?.cancel()
+        pdsPurgePreview = null
+        pdsPurgeFromSignIn = false
+        pdsPurgeHandle = null
+        pdsPurgeSignInUrl = null
+        pdsPurgeLoading = true
+        error = null
+        pdsPurgeJob = viewModelScope.launch {
+            busy = true
+            try {
+                pdsPurgePreview = timed("preview purge pds") { client.previewPurgePds() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = messageOf(e)
+            } finally {
+                pdsPurgeLoading = false
+                busy = false
+                pdsPurgeJob = null
+            }
+        }
+    }
+
+    fun purgePdsAndReset(confirmDid: String) {
+        pdsPurgeJob?.cancel()
+        error = null
+        pdsPurgeJob = viewModelScope.launch {
+            busy = true
+            try {
+                val summary = timed("purge pds") {
+                    client.purgePdsAndReset(confirmDid, wipeLocal = true)
+                }
+                pdsPurgeJob = null
+                completeLocalResetAfterPurge(summary, Screen.Welcome)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = messageOf(e)
+            } finally {
+                busy = false
+                pdsPurgeJob = null
+            }
+        }
+    }
+
+    fun previewPurgePdsWithSignIn(handle: String, returnToCreateAccount: Boolean = false) {
+        val trimmed = handle.trim()
+        if (trimmed.isEmpty()) {
+            error = "Enter a handle or DID"
+            return
+        }
+        pdsPurgeJob?.cancel()
+        pdsResetReturnScreen = if (returnToCreateAccount) Screen.CreateAccount else Screen.Welcome
+        pdsPurgePreview = null
+        pdsPurgeFromSignIn = true
+        pdsPurgeHandle = trimmed
+        pdsPurgeSignInUrl = null
+        pdsPurgeLoading = true
+        error = null
+        pdsResetBanner = null
+        pdsPurgeJob = viewModelScope.launch {
+            busy = true
+            try {
+                val summary = client.previewPurgePdsWithSignIn(
+                    trimmed,
+                    object : SignInListener {
+                        override fun openSignIn(url: String) = onMain { pdsPurgeSignInUrl = url }
+                    },
+                )
+                pdsPurgeSignInUrl = null
+                pdsPurgePreview = summary
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                pdsPurgeSignInUrl = null
+                pdsPurgeHandle = null
+                pdsPurgeFromSignIn = false
+                error = messageOf(e)
+            } finally {
+                pdsPurgeSignInUrl = null
+                pdsPurgeLoading = false
+                busy = false
+                pdsPurgeJob = null
+            }
+        }
+    }
+
+    fun purgePdsWithSignIn(confirmDid: String) {
+        val handle = pdsPurgeHandle?.trim()
+        if (handle.isNullOrEmpty()) {
+            error = "Enter a handle or DID first"
+            return
+        }
+        pdsPurgeJob?.cancel()
+        pdsPurgeSignInUrl = null
+        error = null
+        pdsPurgeJob = viewModelScope.launch {
+            busy = true
+            try {
+                val summary = client.purgePdsWithSignIn(
+                    handle,
+                    confirmDid,
+                    object : SignInListener {
+                        override fun openSignIn(url: String) = onMain { pdsPurgeSignInUrl = url }
+                    },
+                )
+                pdsPurgeJob = null
+                completeLocalResetAfterPurge(summary, pdsResetReturnScreen)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                pdsPurgeSignInUrl = null
+                error = messageOf(e)
+            } finally {
+                pdsPurgeSignInUrl = null
+                busy = false
+                pdsPurgeJob = null
+            }
+        }
+    }
+
+    private suspend fun completeLocalResetAfterPurge(
+        summary: PdsPurgeSummary,
+        targetScreen: Screen,
+    ) {
+        runCatching { keys?.clear() }
+        KeystoreKey.clearStored(File(app.filesDir, "dern"))
+        unlockMethod = runCatching { client.unlockMethod() }.getOrNull()
+        pdsPurgePreview = null
+        pdsPurgeFromSignIn = false
+        pdsPurgeHandle = null
+        pdsPurgeSignInUrl = null
+        pdsPurgeLoading = false
+        val banner = buildPurgeCompleteBanner(summary)
+        pdsResetBanner = banner
+        notice = banner
+        screen = targetScreen
+        app.onAccountReset()
+        wipeUiOnLock()
+    }
+
     fun startAddDevice() {
         error = null
         addDevice = AddDeviceState()
@@ -1024,6 +1220,7 @@ class DernViewModel(application: Application) : AndroidViewModel(application) {
         action: suspend (Protection) -> AccountInfo,
     ) {
         error = null
+        pdsResetBanner = null
         progress = SetupProgress()
         screen = Screen.SettingUp
         setupJob = viewModelScope.launch {

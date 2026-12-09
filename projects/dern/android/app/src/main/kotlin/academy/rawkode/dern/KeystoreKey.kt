@@ -70,6 +70,9 @@ interface DeviceKeys {
 
     /** Unwraps the stored key after the user authenticates. */
     suspend fun unwrap(): ByteArray
+
+    /** Removes any stored wrapped key file and its Android Keystore alias. */
+    fun clear()
 }
 
 /**
@@ -352,19 +355,63 @@ class KeystoreKey(val activity: FragmentActivity, dir: File) : DeviceKeys {
         return WrappedEnvelope(LEGACY_ALIAS, biometricOnly = false, iv = iv, sealed = sealed)
     }
 
-    private companion object {
-        const val KEYSTORE = "AndroidKeyStore"
-        const val LEGACY_ALIAS = "dern-keyring"
-        const val ALIAS_PREFIX = "dern-keyring-v2"
-        const val UV_ALIAS = "dern-uv-v1"
-        const val TRANSFORMATION = "AES/GCM/NoPadding"
-        val MAGIC_V2 = byteArrayOf('D'.code.toByte(), 'K'.code.toByte(), 'W'.code.toByte(), '2'.code.toByte())
-        const val MIN_IV_LEN = 12
-        const val MAX_IV_LEN = 16
-        const val MIN_GCM_TAG_BYTES = 16
+    override fun clear() {
+        clearStored(file.parentFile ?: return)
+    }
+
+    companion object {
+        private const val KEYSTORE = "AndroidKeyStore"
+        private const val LEGACY_ALIAS = "dern-keyring"
+        private const val ALIAS_PREFIX = "dern-keyring-v2"
+        private const val UV_ALIAS = "dern-uv-v1"
+        private const val TRANSFORMATION = "AES/GCM/NoPadding"
+        private val MAGIC_V2 = byteArrayOf('D'.code.toByte(), 'K'.code.toByte(), 'W'.code.toByte(), '2'.code.toByte())
+        private const val MIN_IV_LEN = 12
+        private const val MAX_IV_LEN = 16
+        private const val MIN_GCM_TAG_BYTES = 16
+
+        /** Removes any wrapped key file and Dern Android Keystore aliases under [dir]. */
+        fun clearStored(dir: File) {
+            val wrapFile = File(dir, "keyring.wrap")
+            val tmpFile = File(wrapFile.path + ".tmp")
+            val storedAlias = runCatching {
+                if (wrapFile.exists()) parseAliasOrNull(wrapFile.readBytes()) else null
+            }.getOrNull()
+            runCatching { wrapFile.delete() }
+            runCatching { tmpFile.delete() }
+            runCatching {
+                val ks = KeyStore.getInstance(KEYSTORE).apply { load(null) }
+                if (storedAlias != null) {
+                    runCatching { ks.deleteEntry(storedAlias) }
+                }
+                runCatching { ks.deleteEntry(LEGACY_ALIAS) }
+                runCatching { ks.deleteEntry(UV_ALIAS) }
+                runCatching {
+                    val aliases = ks.aliases()
+                    while (aliases.hasMoreElements()) {
+                        val alias = aliases.nextElement()
+                        if (alias.startsWith(ALIAS_PREFIX)) {
+                            runCatching { ks.deleteEntry(alias) }
+                        }
+                    }
+                }
+            }
+        }
+
+        private fun parseAliasOrNull(raw: ByteArray): String? {
+            if (raw.size >= MAGIC_V2.size + 4 && raw.copyOfRange(0, MAGIC_V2.size).contentEquals(MAGIC_V2)) {
+                var offset = MAGIC_V2.size
+                val aliasLen = ((raw[offset].toUByte().toInt()) shl 8) or raw[offset + 1].toUByte().toInt()
+                offset += 2
+                if (aliasLen in 1..256 && offset + aliasLen <= raw.size) {
+                    return raw.copyOfRange(offset, offset + aliasLen).toString(Charsets.UTF_8)
+                }
+            }
+            return null
+        }
 
         /** Screen-lock fallback with a crypto object needs Android 11. */
-        fun authenticators(): Int =
+        private fun authenticators(): Int =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) BIOMETRIC_STRONG or DEVICE_CREDENTIAL
             else BIOMETRIC_STRONG
     }

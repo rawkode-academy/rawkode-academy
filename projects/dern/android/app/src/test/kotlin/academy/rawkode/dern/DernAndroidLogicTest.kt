@@ -7,7 +7,10 @@ import academy.rawkode.dern.autofill.LoginForm
 import academy.rawkode.dern.autofill.TrustedBrowsers
 import academy.rawkode.dern.core.PasskeyAssertionResult
 import academy.rawkode.dern.core.PasskeyCreatedResult
+import academy.rawkode.dern.core.PdsPurgeSummary
 import academy.rawkode.dern.credential.WebAuthnJson
+import academy.rawkode.dern.ui.buildPurgeCompleteBanner
+import academy.rawkode.dern.ui.isDidConfirmationMatch
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -16,6 +19,30 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DernAndroidLogicTest {
+    @Test
+    fun pdsPurgeConfirmationRequiresExactDidAndFormatsBanner() {
+        val did = "did:plc:aliceaaaaaaaaaaaaaaaaaaa"
+        assertFalse(isDidConfirmationMatch("", did))
+        assertFalse(isDidConfirmationMatch("did:plc:wrong", did))
+        assertFalse(isDidConfirmationMatch(did, ""))
+        assertTrue(isDidConfirmationMatch(did, did))
+        assertTrue(isDidConfirmationMatch("  $did  ", did))
+
+        val summary = PdsPurgeSummary(
+            did = did,
+            publicRecordCount = 3u,
+            ownedVaultSpaces = listOf("at:space/$did/vault/personal", "at:space/$did/vault/work"),
+            pairingSpaces = listOf("at:space/$did/pair/1"),
+            sharedVaultSpaces = listOf("at:space/did:plc:bob/vault/shared"),
+            spaceRecordCount = 12u,
+        )
+        val banner = buildPurgeCompleteBanner(summary)
+        assertTrue(banner.contains("3 public record(s)"))
+        assertTrue(banner.contains("3 owned space(s)"))
+        assertTrue(banner.contains("12 space record(s)"))
+        assertTrue(banner.contains(did))
+    }
+
     @Test
     fun privilegedAllowlistJsonIsValidAndCoversMajorBrowsers() {
         val raw = TrustedBrowsers.privilegedAllowlistJson()

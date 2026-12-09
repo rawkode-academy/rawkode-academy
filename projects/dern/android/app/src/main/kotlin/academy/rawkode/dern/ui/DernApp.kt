@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Download
@@ -43,6 +44,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -163,6 +165,26 @@ fun DernApp(vm: DernViewModel) {
                 },
                 dismissButton = {
                     TextButton(onClick = vm::cancelReauthorize) {
+                        Text("Cancel")
+                    }
+                },
+            )
+        }
+        LaunchedEffect(vm.pdsPurgeSignInUrl) {
+            vm.pdsPurgeSignInUrl?.let { openLink(context, it) }
+        }
+        vm.pdsPurgeSignInUrl?.let { url ->
+            AlertDialog(
+                onDismissRequest = vm::clearPdsPurgeState,
+                title = { Text("Sign in to reset Dern data") },
+                text = { Text("Approve Dern in your browser to inspect or delete PDS records, then return to Dern.") },
+                confirmButton = {
+                    TextButton(onClick = { openLink(context, url) }) {
+                        Text("Open sign-in page again")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = vm::clearPdsPurgeState) {
                         Text("Cancel")
                     }
                 },
@@ -739,6 +761,41 @@ private fun Account(vm: DernViewModel) {
                 }
             }
         }
+
+        SectionHeader("Danger Zone")
+        Surface(
+            shape = MaterialTheme.shapes.large,
+            color = MaterialTheme.colorScheme.errorContainer,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "Delete all Dern data from PDS",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+                Text(
+                    "Permanently deletes your Dern public records, owned vaults, and pairing spaces from your PDS, " +
+                        "revokes this session, and resets local keys and database on this phone. " +
+                        "Shared vaults owned by others remain intact.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+                Button(
+                    enabled = !vm.busy,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                    onClick = vm::previewPurgePds,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Filled.DeleteForever, contentDescription = null)
+                    Spacer(Modifier.size(8.dp))
+                    Text(if (vm.pdsPurgeLoading) "Inspecting PDS…" else "Delete all Dern data from PDS")
+                }
+            }
+        }
     }
 
     LaunchedEffect(vm.lastRevokeResult) {
@@ -758,6 +815,15 @@ private fun Account(vm: DernViewModel) {
     }
     if (exportingKit) {
         ExportEmergencyKitDialog(vm) { exportingKit = false }
+    }
+    vm.pdsPurgePreview?.takeIf { !vm.pdsPurgeFromSignIn }?.let { summary ->
+        PdsPurgeConfirmDialog(
+            summary = summary,
+            wipeLocal = true,
+            busy = vm.busy,
+            onConfirm = vm::purgePdsAndReset,
+            onDismiss = vm::clearPdsPurgeState,
+        )
     }
 }
 

@@ -3,22 +3,23 @@
 
 use std::collections::BTreeMap;
 
+use dern_core::export_auth::ExportFormat;
 use dern_core::passkey::item_passkeys;
 use dern_core::ports::{Clock as _, SpacePolicy, SystemClock};
 use dern_core::view::VaultView;
 use dern_import::{
     ApplyOptions, BackupOptions, DotEnvMode, DuplicatePolicy, ExistingItemSummary, ImportBatch,
     ImportLimits, ImportSource, ImportedAttachment, ImportedItem, ImportedVault, KdbxCredentials,
-    ReauthConfirmation, apply_import as apply_batch, build_preview, export_backup,
-    export_plaintext_csv, export_plaintext_json, import_1password_csv, import_1pux_with_limits,
+    apply_import as apply_batch, build_preview, export_backup, export_plaintext_csv_authorized,
+    export_plaintext_json_authorized, import_1password_csv, import_1pux_with_limits,
     import_apple_passwords_csv, import_backup_with_limits, import_bitwarden_csv,
     import_bitwarden_json, import_browser_csv, import_chrome_csv, import_cxf_batch, import_dotenv,
     import_edge_csv, import_firefox_csv, import_json_secrets, import_kdbx_with_limits,
     inspect_backup_header,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
-use crate::{DernClient, DernError, MobileEngine, Result};
+use crate::{DernClient, DernError, MobileEngine, Protection, Result};
 
 /// Supported migration and backup input formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -368,28 +369,35 @@ impl DernClient {
     }
 
     /// Exports all readable items as unencrypted `csv` or `json`, requiring
-    /// explicit fresh user re-authentication and plaintext risk acknowledgement.
+    /// fresh local keyring re-authentication (`protection`) and explicit
+    /// plaintext risk acknowledgement.
     pub async fn export_plaintext_reauth(
         &self,
         format: String,
-        reauthenticated: bool,
+        protection: Protection,
         acknowledged_risk: bool,
     ) -> Result<PlaintextExportResult> {
-        let confirmation =
-            ReauthConfirmation::confirm(reauthenticated, acknowledged_risk, SystemClock.now())
-                .map_err(map_import_error)?;
-        let engine = self.engine().await?;
-        let batch = collect_mobile_engine_batch(&engine).await?;
-        let exported = match format.trim().to_ascii_lowercase().as_str() {
-            "csv" => export_plaintext_csv(&batch, &confirmation),
-            "json" => export_plaintext_json(&batch, &confirmation),
+        let export_format = match format.trim().to_ascii_lowercase().as_str() {
+            "csv" => ExportFormat::PlaintextCsv,
+            "json" => ExportFormat::PlaintextJson,
             other => {
                 return Err(DernError::new(format!(
                     "unsupported plaintext export format {other:?}: use csv or json"
                 )));
             }
+        };
+        let (auth, now) = self
+            .authorize_export(export_format, protection, acknowledged_risk)
+            .await?;
+        let engine = self.engine().await?;
+        let mut batch = collect_mobile_engine_batch(&engine).await?;
+        let exported = match export_format {
+            ExportFormat::PlaintextCsv => export_plaintext_csv_authorized(&batch, &auth, now),
+            ExportFormat::PlaintextJson => export_plaintext_json_authorized(&batch, &auth, now),
+            _ => unreachable!(),
         }
         .map_err(map_import_error)?;
+        batch.zeroize();
         Ok(PlaintextExportResult {
             format: match exported.format {
                 dern_import::PlaintextExportFormat::Csv => "csv".to_owned(),
@@ -768,25 +776,103 @@ mod tests {
         assert_eq!(header.format, "dern-backup");
         assert_eq!(header.account_did.as_deref(), Some(did));
 
-        // Plaintext export requires both reauthentication and acknowledgement.
+        // Plaintext export requires both real keyring reauthentication and risk acknowledgement.
         assert!(
             client
-                .export_plaintext_reauth("csv".into(), false, true)
+                .export_plaintext_reauth(
+                    "csv".into(),
+                    Protection::Passphrase {
+                        passphrase: "wrong-pass".into(),
+                    },
+                    true,
+                )
                 .await
                 .is_err()
         );
         assert!(
             client
-                .export_plaintext_reauth("csv".into(), true, false)
+                .export_plaintext_reauth(
+                    "csv".into(),
+                    Protection::DeviceKey { key: vec![7; 32] },
+                    true,
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .export_plaintext_reauth(
+                    "csv".into(),
+                    Protection::Passphrase {
+                        passphrase: "pass".into(),
+                    },
+                    false,
+                )
                 .await
                 .is_err()
         );
         let csv_export = client
-            .export_plaintext_reauth("csv".into(), true, true)
+            .export_plaintext_reauth(
+                "csv".into(),
+                Protection::Passphrase {
+                    passphrase: "pass".into(),
+                },
+                true,
+            )
             .await
             .unwrap();
         assert!(csv_export.contents.contains("Existing Service"));
         assert!(csv_export.security_warning.contains("WARNING"));
+
+        let json_export = client
+            .export_plaintext_reauth(
+                "json".into(),
+                Protection::Passphrase {
+                    passphrase: "pass".into(),
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(json_export.format, "json");
+        assert!(json_export.contents.contains("Existing Service"));
+
+        // Rekey to DeviceKey and verify DeviceKey re-authentication gate.
+        let device_key = Protection::DeviceKey { key: vec![9; 32] };
+        client.change_protection(device_key.clone()).await.unwrap();
+        assert!(
+            client
+                .export_plaintext_reauth(
+                    "csv".into(),
+                    Protection::DeviceKey { key: vec![8; 32] },
+                    true,
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .export_plaintext_reauth(
+                    "csv".into(),
+                    Protection::Passphrase {
+                        passphrase: "pass".into(),
+                    },
+                    true,
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .export_plaintext_reauth("csv".into(), device_key.clone(), false)
+                .await
+                .is_err()
+        );
+        let dk_export = client
+            .export_plaintext_reauth("csv".into(), device_key, true)
+            .await
+            .unwrap();
+        assert!(dk_export.contents.contains("Existing Service"));
 
         // Verify MemoryNetwork engine apply + restore_engine_backup directly.
         let report = apply_batch(

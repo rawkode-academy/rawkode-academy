@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use dern_core::encoding::{Bytes, b64, unb64};
 use dern_core::engine::{Engine, PasskeyEntry};
+use dern_core::export_auth::{ExportAuthorization, ExportFormat};
 use dern_core::passkey::{
     DEFAULT_PUB_KEY_CRED_PARAMS, PasskeyCreateRequest, PasskeyGetRequest, validate_rp_id,
 };
@@ -16,7 +17,7 @@ use dern_core::vault::VaultRef;
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
-use crate::{DernClient, DernError, Result};
+use crate::{DernClient, DernError, Protection, Result};
 
 const ASSET_LINKS_MAX_BYTES: usize = 512 * 1024;
 const ASSET_LINKS_TIMEOUT: Duration = Duration::from_secs(8);
@@ -228,10 +229,20 @@ impl DernClient {
     }
 
     /// Exports passkey credentials from `vault` (or all vaults when `None`) as
-    /// a FIDO Alliance Credential Exchange Format (CXF) JSON document.
-    pub async fn export_passkeys_cxf(&self, vault: Option<String>) -> Result<String> {
+    /// a FIDO Alliance Credential Exchange Format (CXF) JSON document, requiring
+    /// fresh local keyring re-authentication (`protection`) and explicit risk
+    /// acknowledgement.
+    pub async fn export_passkeys_cxf(
+        &self,
+        vault: Option<String>,
+        protection: Protection,
+        acknowledged_risk: bool,
+    ) -> Result<String> {
+        let (auth, _) = self
+            .authorize_export(ExportFormat::FidoCxf, protection, acknowledged_risk)
+            .await?;
         let engine = self.engine().await?;
-        let json = export_passkeys_cxf_with(engine.as_ref(), vault.as_deref(), true).await?;
+        let json = export_passkeys_cxf_with(engine.as_ref(), vault.as_deref(), true, &auth).await?;
         Ok((*json).clone())
     }
 
@@ -749,15 +760,14 @@ pub(crate) async fn export_passkeys_cxf_with<N: Network, T: TrustStore, C: Clock
     engine: &Engine<N, T, C>,
     vault: Option<&str>,
     cached: bool,
+    auth: &ExportAuthorization,
 ) -> Result<Zeroizing<String>> {
     let vref = match vault {
         Some(v) => Some(resolve_vault_arg(engine, v, cached).await?),
         None => None,
     };
-    #[allow(deprecated)]
-    // temporary until Wave 7C migrates mobile export to export_passkeys_cxf_authorized
     let exported = engine
-        .export_passkeys_cxf_mode(vref.as_ref(), cached)
+        .export_passkeys_cxf_mode_authorized(vref.as_ref(), cached, auth)
         .await?;
     Ok(exported)
 }
@@ -938,7 +948,9 @@ mod tests {
         assert_eq!(unverified_auth[32] & 0x04, 0, "UV=0 when unverified");
 
         // CXF export -> import into a second vault.
-        let cxf = export_passkeys_cxf_with(&engine, Some("Personal"), false)
+        let now = dern_core::ports::SystemClock.now();
+        let auth = ExportAuthorization::new(ExportFormat::FidoCxf, true, now, now).unwrap();
+        let cxf = export_passkeys_cxf_with(&engine, Some("Personal"), false, &auth)
             .await
             .unwrap();
         let second = engine
@@ -1107,13 +1119,80 @@ mod tests {
         )
         .unwrap();
 
+        // Wrong passphrase, wrong device key, and unacknowledged risk must all fail cleanly.
+        assert!(
+            client
+                .export_passkeys_cxf(
+                    Some(vault_ref.to_string()),
+                    Protection::Passphrase {
+                        passphrase: "wrong".into(),
+                    },
+                    true,
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .export_passkeys_cxf(
+                    Some(vault_ref.to_string()),
+                    Protection::DeviceKey { key: vec![4; 32] },
+                    true,
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .export_passkeys_cxf(
+                    Some(vault_ref.to_string()),
+                    Protection::Passphrase {
+                        passphrase: "pass".into(),
+                    },
+                    false,
+                )
+                .await
+                .is_err()
+        );
+
         let cxf = client
-            .export_passkeys_cxf(Some(vault_ref.to_string()))
+            .export_passkeys_cxf(
+                Some(vault_ref.to_string()),
+                Protection::Passphrase {
+                    passphrase: "pass".into(),
+                },
+                true,
+            )
             .await
             .unwrap();
         let parsed = dern_core::passkey::import_cxf(&cxf).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].credential_id, created.credential_id);
+
+        // DeviceKey-sealed keyring also enforces DeviceKey re-authentication for CXF export.
+        let device_key = Protection::DeviceKey { key: vec![9; 32] };
+        client.change_protection(device_key.clone()).await.unwrap();
+        assert!(
+            client
+                .export_passkeys_cxf(
+                    Some(vault_ref.to_string()),
+                    Protection::DeviceKey { key: vec![1; 32] },
+                    true,
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .export_passkeys_cxf(Some(vault_ref.to_string()), device_key.clone(), false)
+                .await
+                .is_err()
+        );
+        let cxf_dk = client
+            .export_passkeys_cxf(Some(vault_ref.to_string()), device_key, true)
+            .await
+            .unwrap();
+        assert_eq!(dern_core::passkey::import_cxf(&cxf_dk).unwrap().len(), 1);
     }
 
     #[test]
