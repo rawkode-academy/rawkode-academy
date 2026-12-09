@@ -22,6 +22,7 @@ use dern_core::shamir::RecoveryShareRecord;
 use dern_core::vault::VaultRef;
 use dern_core::{Error, Result};
 use reqwest::header::HeaderMap;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Semaphore};
 
@@ -33,6 +34,315 @@ use crate::xrpc::Session;
 const MAX_PAGES: usize = 1_000;
 const MAX_RECORDS: usize = 100_000;
 const MAX_SNAPSHOT_CONCURRENCY: usize = 8;
+
+const PUBLIC_DERN_COLLECTIONS: [&str; 4] = [
+    nsid::ROOT,
+    nsid::ROOT_ROTATION,
+    nsid::DEVICE,
+    nsid::REVOCATION,
+];
+
+/// Non-destructive inventory of Dern records and spaces on a PDS for one account.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdsPurgePlan {
+    /// Account DID targeted by the plan.
+    pub did: String,
+    /// Number of public Dern records found per collection NSID.
+    pub public_records: BTreeMap<String, usize>,
+    /// Owned Dern vault space references (`at:space/...`) discovered on the PDS.
+    pub owned_vault_spaces: Vec<String>,
+    /// Owned Dern pairing space references (`at:space/...`) discovered on the PDS.
+    pub pairing_spaces: Vec<String>,
+    /// Shared Dern vault space references owned by other DIDs that appear in `listSpaces`.
+    pub shared_vault_spaces: Vec<String>,
+    /// Total number of own records across all discovered vault and pairing spaces.
+    pub own_space_record_count: usize,
+}
+
+impl PdsPurgePlan {
+    /// Total count of public Dern records across all public collections.
+    #[must_use]
+    pub fn total_public_records(&self) -> usize {
+        self.public_records.values().copied().sum()
+    }
+
+    /// Returns `true` when no public records, owned spaces, shared spaces, or
+    /// own space records were found.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.total_public_records() == 0
+            && self.owned_vault_spaces.is_empty()
+            && self.pairing_spaces.is_empty()
+            && self.shared_vault_spaces.is_empty()
+            && self.own_space_record_count == 0
+    }
+}
+
+/// Outcome of purging Dern records and owned spaces from an account's PDS.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdsPurgeReport {
+    /// Account DID whose PDS records and owned spaces were purged.
+    pub did: String,
+    /// Number of public repo records deleted across Dern collections.
+    pub deleted_public_records: usize,
+    /// Number of own records deleted inside vault and pairing spaces.
+    pub deleted_space_records: usize,
+    /// Owned vault space references (`at:space/...`) deleted from the PDS.
+    pub deleted_vault_spaces: Vec<String>,
+    /// Owned pairing space references (`at:space/...`) deleted from the PDS.
+    pub deleted_pairing_spaces: Vec<String>,
+    /// Shared vault space references owned by other DIDs that were left intact.
+    pub skipped_shared_spaces: Vec<String>,
+}
+
+impl PdsPurgeReport {
+    /// Returns `true` when no records or spaces were deleted and no shared spaces
+    /// were skipped.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.deleted_public_records == 0
+            && self.deleted_space_records == 0
+            && self.deleted_vault_spaces.is_empty()
+            && self.deleted_pairing_spaces.is_empty()
+            && self.skipped_shared_spaces.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSpaceRef {
+    raw: String,
+    authority: String,
+}
+
+struct PurgeInventory {
+    did: String,
+    public_records: BTreeMap<String, Vec<String>>,
+    owned_vault_spaces: BTreeMap<String, Vec<(String, String)>>,
+    pairing_spaces: BTreeMap<String, Vec<(String, String)>>,
+    shared_spaces: BTreeMap<String, Vec<(String, String)>>,
+}
+
+fn validate_nsid(nsid: &str) -> Result<()> {
+    if nsid.is_empty()
+        || nsid.len() > 317
+        || !nsid.contains('.')
+        || nsid.starts_with('.')
+        || nsid.ends_with('.')
+        || nsid.contains("..")
+        || !nsid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return Err(Error::malformed(
+            "nsid",
+            format!("invalid collection NSID: {nsid}"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_rkey(rkey: &str) -> Result<()> {
+    if rkey.is_empty()
+        || rkey.len() > 512
+        || rkey == "."
+        || rkey == ".."
+        || rkey.contains("..")
+        || !rkey
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'~' | b'-'))
+    {
+        return Err(Error::malformed("rkey", format!("invalid rkey: {rkey}")));
+    }
+    Ok(())
+}
+
+fn validate_skey(skey: &str) -> Result<()> {
+    if skey.is_empty()
+        || skey.len() > 256
+        || skey == "."
+        || skey.contains("..")
+        || skey
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '\\' | '/'))
+    {
+        return Err(Error::malformed(
+            "space key",
+            format!("invalid space key: {skey}"),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_at_uri(uri: &str) -> Result<(&str, &str, &str)> {
+    let rest = uri
+        .strip_prefix("at://")
+        .ok_or_else(|| Error::malformed("at-uri", format!("must start with at://: {uri}")))?;
+    let parts: Vec<&str> = rest.split('/').collect();
+    let [did, collection, rkey] = parts.as_slice() else {
+        return Err(Error::malformed(
+            "at-uri",
+            format!("expected at://<did>/<collection>/<rkey>: {uri}"),
+        ));
+    };
+    if did.is_empty() || collection.is_empty() || rkey.is_empty() {
+        return Err(Error::malformed(
+            "at-uri",
+            format!("empty component in AT-URI: {uri}"),
+        ));
+    }
+    Ok((*did, *collection, *rkey))
+}
+
+fn extract_public_rkey(
+    rec: &Value,
+    expected_did: &str,
+    expected_collection: &str,
+) -> Result<String> {
+    let uri_rkey = match rec.get("uri") {
+        Some(Value::String(uri)) => {
+            let (did, coll, rkey) = parse_at_uri(uri)?;
+            if did != expected_did {
+                return Err(Error::Protocol(format!(
+                    "listRecords returned record for {did} instead of {expected_did}"
+                )));
+            }
+            if coll != expected_collection {
+                return Err(Error::Protocol(format!(
+                    "listRecords returned collection {coll} instead of {expected_collection}"
+                )));
+            }
+            validate_rkey(rkey)?;
+            Some(rkey.to_owned())
+        }
+        Some(Value::Null) | None => None,
+        Some(_) => return Err(Error::malformed("listRecords", "non-string record uri")),
+    };
+
+    let fallback_rkey = match rec.get("rkey") {
+        Some(Value::String(rkey)) => {
+            validate_rkey(rkey)?;
+            Some(rkey.to_owned())
+        }
+        Some(Value::Null) | None => None,
+        Some(_) => return Err(Error::malformed("listRecords", "non-string record rkey")),
+    };
+
+    match (uri_rkey, fallback_rkey) {
+        (Some(u), Some(r)) if u != r => Err(Error::Protocol(format!(
+            "listRecords record uri rkey {u} disagrees with rkey {r}"
+        ))),
+        (Some(u), _) => Ok(u),
+        (None, Some(r)) => Ok(r),
+        (None, None) => Err(Error::malformed(
+            "listRecords",
+            "record missing uri and rkey",
+        )),
+    }
+}
+
+fn extract_space_record_ref(rec: &Value, expected_did: &str) -> Result<(String, String)> {
+    let explicit = match (rec.get("collection"), rec.get("rkey")) {
+        (Some(Value::String(coll)), Some(Value::String(rkey))) => {
+            validate_nsid(coll)?;
+            validate_rkey(rkey)?;
+            Some((coll.clone(), rkey.clone()))
+        }
+        (Some(Value::Null) | None, Some(Value::Null) | None) => None,
+        _ => {
+            return Err(Error::malformed(
+                "space.listRecords",
+                "invalid or partial collection/rkey fields",
+            ));
+        }
+    };
+
+    if let Some(uri_val) = rec.get("uri")
+        && !uri_val.is_null()
+    {
+        let uri = uri_val
+            .as_str()
+            .ok_or_else(|| Error::malformed("space.listRecords", "non-string record uri"))?;
+        if uri.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(Error::malformed(
+                "space.listRecords",
+                "invalid characters in record uri",
+            ));
+        }
+        if uri.starts_with("at://") {
+            let (did, coll, rkey) = parse_at_uri(uri)?;
+            if did != expected_did {
+                return Err(Error::Protocol(format!(
+                    "space.listRecords returned record for {did} instead of {expected_did}"
+                )));
+            }
+            validate_nsid(coll)?;
+            validate_rkey(rkey)?;
+            if let Some((exp_coll, exp_rkey)) = &explicit {
+                if exp_coll != coll || exp_rkey != rkey {
+                    return Err(Error::Protocol(
+                        "space.listRecords record uri disagrees with collection/rkey".into(),
+                    ));
+                }
+            } else {
+                return Ok((coll.to_owned(), rkey.to_owned()));
+            }
+        } else if explicit.is_none() {
+            if let Some(rest) = uri.strip_prefix("at:space/") {
+                let parts: Vec<&str> = rest.split('/').collect();
+                let [_auth, _space_type, _skey, did, coll, rkey] = parts.as_slice() else {
+                    return Err(Error::malformed("space.listRecords", "invalid space uri"));
+                };
+                if *did != expected_did {
+                    return Err(Error::Protocol(format!(
+                        "space.listRecords returned record for {did} instead of {expected_did}"
+                    )));
+                }
+                validate_nsid(coll)?;
+                validate_rkey(rkey)?;
+                return Ok(((*coll).to_owned(), (*rkey).to_owned()));
+            }
+            return Err(Error::malformed(
+                "space.listRecords",
+                "unsupported record uri without collection/rkey",
+            ));
+        }
+    }
+
+    explicit
+        .ok_or_else(|| Error::malformed("space.listRecords", "record missing collection and rkey"))
+}
+
+fn parse_space_ref(
+    raw: &str,
+    expected_type: &str,
+    allow_insecure_local: bool,
+) -> Result<Option<ParsedSpaceRef>> {
+    let rest = raw
+        .strip_prefix("at:space/")
+        .ok_or_else(|| Error::malformed("space ref", format!("invalid space ref: {raw}")))?;
+    let parts: Vec<&str> = rest.split('/').collect();
+    let [authority, space_type, skey] = parts.as_slice() else {
+        return Err(Error::malformed(
+            "space ref",
+            format!("invalid space ref: {raw}"),
+        ));
+    };
+    identity::validate_did(authority, allow_insecure_local)?;
+    validate_nsid(space_type)?;
+    validate_skey(skey)?;
+    if *space_type != expected_type {
+        return Ok(None);
+    }
+    if expected_type == nsid::VAULT_SPACE {
+        VaultRef::parse(raw)?;
+    }
+    Ok(Some(ParsedSpaceRef {
+        raw: raw.to_owned(),
+        authority: (*authority).to_owned(),
+    }))
+}
 
 /// [`Directory`], [`Publisher`] and [`VaultTransport`] over atproto.
 #[derive(Clone)]
@@ -964,6 +1274,401 @@ impl AtprotoNetwork {
     ) -> Result<Vec<(String, RecoveryShareRecord)>> {
         VaultTransport::list_recovery_shares(self, vault).await
     }
+
+    async fn list_own_public_rkeys(&self, collection: &str) -> Result<Vec<String>> {
+        validate_nsid(collection)?;
+        let me = self.session.did();
+        let mut out = Vec::new();
+        let mut seen_rkeys = HashSet::new();
+        let mut cursor = String::new();
+        let mut seen_cursors = HashSet::new();
+        let mut pages = 0usize;
+        let mut total_seen = 0usize;
+        loop {
+            pages += 1;
+            if pages > MAX_PAGES {
+                return Err(Error::Protocol(format!(
+                    "{collection}: pagination exceeded {MAX_PAGES} pages"
+                )));
+            }
+            let mut params = vec![("repo", me), ("collection", collection), ("limit", "100")];
+            if !cursor.is_empty() {
+                params.push(("cursor", &cursor));
+            }
+            let res = match self
+                .session
+                .query("com.atproto.repo.listRecords", &params)
+                .await
+            {
+                Ok(v) => v,
+                Err(Error::NotFound(_)) if pages == 1 => return Ok(out),
+                Err(e) => return Err(e),
+            };
+            let records = res["records"]
+                .as_array()
+                .ok_or_else(|| Error::malformed("listRecords", "missing records array"))?;
+            for rec in records {
+                total_seen += 1;
+                if total_seen > MAX_RECORDS {
+                    return Err(Error::Protocol(format!(
+                        "{collection}: pagination exceeded {MAX_RECORDS} records"
+                    )));
+                }
+                let rkey = extract_public_rkey(rec, me, collection)?;
+                if seen_rkeys.insert(rkey.clone()) {
+                    out.push(rkey);
+                }
+            }
+            match res["cursor"].as_str() {
+                Some(c) if !c.is_empty() => {
+                    if !seen_cursors.insert(c.to_owned()) {
+                        return Err(Error::Protocol(format!(
+                            "{collection}: pagination cursor cycle detected"
+                        )));
+                    }
+                    c.clone_into(&mut cursor);
+                }
+                _ => return Ok(out),
+            }
+        }
+    }
+
+    async fn list_spaces_by_type(&self, space_type: &str) -> Result<Vec<ParsedSpaceRef>> {
+        validate_nsid(space_type)?;
+        let allow_local = self.session.xrpc().allow_insecure_local();
+        let mut out = Vec::new();
+        let mut seen_spaces = HashSet::new();
+        let mut cursor = String::new();
+        let mut seen_cursors = HashSet::new();
+        let mut pages = 0usize;
+        let mut total_seen = 0usize;
+        loop {
+            pages += 1;
+            if pages > MAX_PAGES {
+                return Err(Error::Protocol(format!(
+                    "space.listSpaces: pagination exceeded {MAX_PAGES} pages"
+                )));
+            }
+            let mut params = vec![("spaceType", space_type), ("limit", "100")];
+            if !cursor.is_empty() {
+                params.push(("cursor", &cursor));
+            }
+            let res = match self
+                .session
+                .query("com.atproto.space.listSpaces", &params)
+                .await
+            {
+                Ok(v) => v,
+                Err(Error::NotFound(_)) if pages == 1 => return Ok(out),
+                Err(e) => return Err(e),
+            };
+            let spaces = res["spaces"]
+                .as_array()
+                .ok_or_else(|| Error::malformed("space.listSpaces", "missing spaces array"))?;
+            for s in spaces {
+                total_seen += 1;
+                if total_seen > MAX_RECORDS {
+                    return Err(Error::Protocol(format!(
+                        "space.listSpaces: pagination exceeded {MAX_RECORDS} records"
+                    )));
+                }
+                let raw = s["space"].as_str().ok_or_else(|| {
+                    Error::malformed("space.listSpaces", "space entry missing string space field")
+                })?;
+                if let Some(parsed) = parse_space_ref(raw, space_type, allow_local)?
+                    && seen_spaces.insert(parsed.raw.clone())
+                {
+                    out.push(parsed);
+                }
+            }
+            match res["cursor"].as_str() {
+                Some(c) if !c.is_empty() => {
+                    if !seen_cursors.insert(c.to_owned()) {
+                        return Err(Error::Protocol(
+                            "space.listSpaces: pagination cursor cycle detected".into(),
+                        ));
+                    }
+                    c.clone_into(&mut cursor);
+                }
+                _ => return Ok(out),
+            }
+        }
+    }
+
+    async fn list_own_space_record_refs(
+        &self,
+        space: &str,
+        allow_space_not_found: bool,
+    ) -> Result<Option<Vec<(String, String)>>> {
+        let me = self.session.did();
+        let mut out = Vec::new();
+        let mut seen_refs = HashSet::new();
+        let mut cursor = String::new();
+        let mut seen_cursors = HashSet::new();
+        let mut pages = 0usize;
+        let mut total_seen = 0usize;
+        loop {
+            pages += 1;
+            if pages > MAX_PAGES {
+                return Err(Error::Protocol(format!(
+                    "space.listRecords: pagination exceeded {MAX_PAGES} pages"
+                )));
+            }
+            let mut params = vec![("space", space), ("repo", me), ("limit", "1000")];
+            if !cursor.is_empty() {
+                params.push(("cursor", &cursor));
+            }
+            let res = match self
+                .session
+                .query("com.atproto.space.listRecords", &params)
+                .await
+            {
+                Ok(v) => v,
+                Err(Error::NotFound(_)) if pages == 1 => {
+                    return Ok(if allow_space_not_found {
+                        None
+                    } else {
+                        Some(out)
+                    });
+                }
+                Err(e) => return Err(e),
+            };
+            let records = res["records"]
+                .as_array()
+                .ok_or_else(|| Error::malformed("space.listRecords", "missing records array"))?;
+            for rec in records {
+                total_seen += 1;
+                if total_seen > MAX_RECORDS {
+                    return Err(Error::Protocol(format!(
+                        "space.listRecords: pagination exceeded {MAX_RECORDS} records"
+                    )));
+                }
+                let pair = extract_space_record_ref(rec, me)?;
+                if seen_refs.insert(pair.clone()) {
+                    out.push(pair);
+                }
+            }
+            match res["cursor"].as_str() {
+                Some(c) if !c.is_empty() => {
+                    if !seen_cursors.insert(c.to_owned()) {
+                        return Err(Error::Protocol(
+                            "space.listRecords: pagination cursor cycle detected".into(),
+                        ));
+                    }
+                    c.clone_into(&mut cursor);
+                }
+                _ => return Ok(Some(out)),
+            }
+        }
+    }
+
+    async fn collect_purge_inventory(&self) -> Result<PurgeInventory> {
+        let me = self.session.did().to_owned();
+        let allow_local = self.session.xrpc().allow_insecure_local();
+
+        let mut public_records = BTreeMap::new();
+        for collection in PUBLIC_DERN_COLLECTIONS {
+            let rkeys = self.list_own_public_rkeys(collection).await?;
+            if !rkeys.is_empty() {
+                public_records.insert(collection.to_owned(), rkeys);
+            }
+        }
+
+        let mut owned_vault_spaces = BTreeMap::new();
+        let mut shared_spaces = BTreeMap::new();
+        let mut seen_vaults = HashSet::new();
+        for space in self.list_spaces_by_type(nsid::VAULT_SPACE).await? {
+            if !seen_vaults.insert(space.raw.clone()) {
+                continue;
+            }
+            let records = self
+                .list_own_space_record_refs(&space.raw, false)
+                .await?
+                .unwrap_or_default();
+            if space.authority == me {
+                owned_vault_spaces.insert(space.raw, records);
+            } else {
+                shared_spaces.insert(space.raw, records);
+            }
+        }
+
+        let personal_raw = format!("at:space/{me}/{}/{PERSONAL_SKEY}", nsid::VAULT_SPACE);
+        let _ = parse_space_ref(&personal_raw, nsid::VAULT_SPACE, allow_local)?;
+        if !seen_vaults.contains(&personal_raw)
+            && let Some(records) = self.list_own_space_record_refs(&personal_raw, true).await?
+        {
+            owned_vault_spaces.insert(personal_raw, records);
+        }
+
+        let mut pairing_spaces = BTreeMap::new();
+        for space in self.list_spaces_by_type(nsid::PAIRING_SPACE).await? {
+            let records = self
+                .list_own_space_record_refs(&space.raw, false)
+                .await?
+                .unwrap_or_default();
+            if space.authority == me {
+                pairing_spaces.insert(space.raw, records);
+            } else {
+                shared_spaces.insert(space.raw, records);
+            }
+        }
+
+        Ok(PurgeInventory {
+            did: me,
+            public_records,
+            owned_vault_spaces,
+            pairing_spaces,
+            shared_spaces,
+        })
+    }
+
+    async fn delete_public_record(&self, collection: &str, rkey: &str) -> Result<bool> {
+        validate_nsid(collection)?;
+        validate_rkey(rkey)?;
+        match self
+            .session
+            .procedure(
+                "com.atproto.repo.deleteRecord",
+                &json!({
+                    "repo": self.session.did(),
+                    "collection": collection,
+                    "rkey": rkey,
+                }),
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(Error::NotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn delete_space_record(&self, space: &str, collection: &str, rkey: &str) -> Result<bool> {
+        validate_nsid(collection)?;
+        validate_rkey(rkey)?;
+        match self
+            .session
+            .procedure(
+                "com.atproto.space.deleteRecord",
+                &json!({
+                    "space": space,
+                    "repo": self.session.did(),
+                    "collection": collection,
+                    "rkey": rkey,
+                }),
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(Error::NotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn delete_space_idempotent(&self, space: &str) -> Result<bool> {
+        match self
+            .session
+            .procedure("com.atproto.space.deleteSpace", &json!({ "space": space }))
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(Error::NotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Inventories all Dern public repo records, owned vault spaces, pairing
+    /// spaces, and own records inside shared vault spaces on the signed-in
+    /// account's PDS without modifying or deleting anything.
+    pub async fn plan_purge_pds(&self) -> Result<PdsPurgePlan> {
+        let inv = self.collect_purge_inventory().await?;
+        let public_records = inv
+            .public_records
+            .iter()
+            .map(|(collection, rkeys)| (collection.clone(), rkeys.len()))
+            .collect();
+        let owned_vault_spaces = inv.owned_vault_spaces.keys().cloned().collect();
+        let pairing_spaces = inv.pairing_spaces.keys().cloned().collect();
+        let shared_vault_spaces = inv.shared_spaces.keys().cloned().collect();
+        let own_space_record_count = inv
+            .owned_vault_spaces
+            .values()
+            .chain(inv.pairing_spaces.values())
+            .chain(inv.shared_spaces.values())
+            .map(Vec::len)
+            .sum();
+        Ok(PdsPurgePlan {
+            did: inv.did,
+            public_records,
+            owned_vault_spaces,
+            pairing_spaces,
+            shared_vault_spaces,
+            own_space_record_count,
+        })
+    }
+
+    /// Deletes all Dern public repo records, own space records, owned vault
+    /// spaces, and owned pairing spaces for the signed-in account on its PDS.
+    ///
+    /// Shared spaces whose authority is another DID are never deleted: only the
+    /// signed-in account's own records inside those spaces are deleted, and the
+    /// space reference is reported in [`PdsPurgeReport::skipped_shared_spaces`].
+    pub async fn purge_all_dern_records(&self) -> Result<PdsPurgeReport> {
+        let inv = self.collect_purge_inventory().await?;
+        let mut report = PdsPurgeReport {
+            did: inv.did,
+            ..Default::default()
+        };
+
+        for (collection, rkeys) in &inv.public_records {
+            for rkey in rkeys {
+                if self.delete_public_record(collection, rkey).await? {
+                    report.deleted_public_records += 1;
+                }
+            }
+        }
+
+        for (space, records) in &inv.owned_vault_spaces {
+            for (collection, rkey) in records {
+                if self.delete_space_record(space, collection, rkey).await? {
+                    report.deleted_space_records += 1;
+                }
+            }
+            if self.delete_space_idempotent(space).await? {
+                report.deleted_vault_spaces.push(space.clone());
+            }
+            if let Ok(vault) = VaultRef::parse(space) {
+                self.policies.lock().await.remove(&vault);
+                self.credentials.invalidate(&vault).await;
+            }
+        }
+
+        for (space, records) in &inv.shared_spaces {
+            for (collection, rkey) in records {
+                if self.delete_space_record(space, collection, rkey).await? {
+                    report.deleted_space_records += 1;
+                }
+            }
+            report.skipped_shared_spaces.push(space.clone());
+            if let Ok(vault) = VaultRef::parse(space) {
+                self.policies.lock().await.remove(&vault);
+                self.credentials.invalidate(&vault).await;
+            }
+        }
+
+        for (space, records) in &inv.pairing_spaces {
+            for (collection, rkey) in records {
+                if self.delete_space_record(space, collection, rkey).await? {
+                    report.deleted_space_records += 1;
+                }
+            }
+            if self.delete_space_idempotent(space).await? {
+                report.deleted_pairing_spaces.push(space.clone());
+            }
+        }
+
+        Ok(report)
+    }
 }
 
 #[cfg(test)]
@@ -1582,5 +2287,541 @@ mod tests {
         net.publish_recovery_share(&vault, &rec).await.unwrap();
         let fetched_shares = net.fetch_recovery_shares(&vault).await.unwrap();
         assert_eq!(fetched_shares, vec![(DID_A.to_owned(), rec)]);
+    }
+
+    const DID_B: &str = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+
+    #[derive(Default)]
+    struct MockPurgePdsState {
+        public_records: BTreeMap<String, Vec<(String, bool)>>,
+        spaces: BTreeMap<String, Vec<(String, String)>>,
+        unlisted_spaces: HashSet<String>,
+        extra_listed_spaces: Vec<String>,
+        not_found_on_pairing_list: bool,
+        not_found_on_deletes: bool,
+        deleted_public: Vec<(String, String)>,
+        deleted_space_records: Vec<(String, String, String)>,
+        deleted_spaces: Vec<String>,
+        page_size: usize,
+    }
+
+    fn parse_query_params(target: &str) -> HashMap<String, String> {
+        let query = target.split_once('?').map_or("", |(_, q)| q);
+        url::form_urlencoded::parse(query.as_bytes())
+            .into_owned()
+            .collect()
+    }
+
+    fn paginate_slice<T: Clone>(
+        items: &[T],
+        cursor: Option<&str>,
+        page_size: usize,
+    ) -> (Vec<T>, Option<String>) {
+        let start = cursor
+            .and_then(|c| c.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(items.len());
+        let step = page_size.max(1);
+        let end = (start + step).min(items.len());
+        let next = (end < items.len()).then(|| end.to_string());
+        (items[start..end].to_vec(), next)
+    }
+
+    async fn read_http_request(s: &mut tokio::net::TcpStream) -> Option<(String, Vec<u8>)> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let head_end = loop {
+            let n = s.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+        let content_len: usize = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < head_end + content_len {
+            let n = s.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        Some((head, buf[head_end..head_end + content_len].to_vec()))
+    }
+
+    fn mock_repo_list_records(
+        st: &MockPurgePdsState,
+        params: &HashMap<String, String>,
+        page_size: usize,
+    ) -> (u16, String) {
+        let coll = params.get("collection").cloned().unwrap_or_default();
+        let all = st.public_records.get(&coll).cloned().unwrap_or_default();
+        let (slice, next) =
+            paginate_slice(&all, params.get("cursor").map(String::as_str), page_size);
+        let records: Vec<Value> = slice
+            .into_iter()
+            .map(|(rkey, use_uri)| {
+                if use_uri {
+                    json!({
+                        "uri": format!("at://{DID_A}/{coll}/{rkey}"),
+                        "cid": "bafyrec",
+                        "value": { "rkey": rkey }
+                    })
+                } else {
+                    json!({ "rkey": rkey, "value": {} })
+                }
+            })
+            .collect();
+        let mut out = json!({ "records": records });
+        if let Some(c) = next {
+            out["cursor"] = json!(c);
+        }
+        (200, out.to_string())
+    }
+
+    fn mock_repo_delete_record(st: &mut MockPurgePdsState, body: &[u8]) -> (u16, String) {
+        let req: Value = serde_json::from_slice(body).unwrap();
+        let coll = req["collection"].as_str().unwrap_or_default().to_owned();
+        let rkey = req["rkey"].as_str().unwrap_or_default().to_owned();
+        if st.not_found_on_deletes {
+            return (
+                400,
+                json!({ "error": "RecordNotFound", "message": "gone" }).to_string(),
+            );
+        }
+        let removed = st.public_records.get_mut(&coll).is_some_and(|vec| {
+            let before = vec.len();
+            vec.retain(|(k, _)| k != &rkey);
+            vec.len() < before
+        });
+        if removed {
+            st.deleted_public.push((coll, rkey));
+            (200, json!({}).to_string())
+        } else {
+            (
+                400,
+                json!({ "error": "RecordNotFound", "message": "missing" }).to_string(),
+            )
+        }
+    }
+
+    fn mock_space_list_spaces(
+        st: &MockPurgePdsState,
+        params: &HashMap<String, String>,
+        page_size: usize,
+    ) -> (u16, String) {
+        let ty = params.get("spaceType").map_or("", String::as_str);
+        if ty == nsid::PAIRING_SPACE && st.not_found_on_pairing_list {
+            return (
+                404,
+                json!({ "error": "SpaceNotFound", "message": "no pairing spaces" }).to_string(),
+            );
+        }
+        let mut matching: Vec<String> = st
+            .spaces
+            .keys()
+            .filter(|s| !st.unlisted_spaces.contains(*s) && s.contains(&format!("/{ty}/")))
+            .cloned()
+            .collect();
+        matching.extend(st.extra_listed_spaces.clone());
+        let (slice, next) = paginate_slice(
+            &matching,
+            params.get("cursor").map(String::as_str),
+            page_size,
+        );
+        let spaces: Vec<Value> = slice.into_iter().map(|s| json!({ "space": s })).collect();
+        let mut out = json!({ "spaces": spaces });
+        if let Some(c) = next {
+            out["cursor"] = json!(c);
+        }
+        (200, out.to_string())
+    }
+
+    fn mock_space_list_records(
+        st: &MockPurgePdsState,
+        params: &HashMap<String, String>,
+        page_size: usize,
+    ) -> (u16, String) {
+        let space = params.get("space").cloned().unwrap_or_default();
+        let Some(all) = st.spaces.get(&space).cloned() else {
+            return (
+                404,
+                json!({ "error": "SpaceNotFound", "message": "missing space" }).to_string(),
+            );
+        };
+        let (slice, next) =
+            paginate_slice(&all, params.get("cursor").map(String::as_str), page_size);
+        let records: Vec<Value> = slice
+            .into_iter()
+            .map(|(coll, rkey)| json!({ "collection": coll, "rkey": rkey, "value": {} }))
+            .collect();
+        let mut out = json!({ "records": records });
+        if let Some(c) = next {
+            out["cursor"] = json!(c);
+        }
+        (200, out.to_string())
+    }
+
+    fn mock_space_delete_record(st: &mut MockPurgePdsState, body: &[u8]) -> (u16, String) {
+        let req: Value = serde_json::from_slice(body).unwrap();
+        let space = req["space"].as_str().unwrap_or_default().to_owned();
+        let coll = req["collection"].as_str().unwrap_or_default().to_owned();
+        let rkey = req["rkey"].as_str().unwrap_or_default().to_owned();
+        if st.not_found_on_deletes {
+            return (
+                404,
+                json!({ "error": "RecordNotFound", "message": "gone" }).to_string(),
+            );
+        }
+        let removed = st.spaces.get_mut(&space).is_some_and(|vec| {
+            let before = vec.len();
+            vec.retain(|(c, k)| !(c == &coll && k == &rkey));
+            vec.len() < before
+        });
+        if removed {
+            st.deleted_space_records.push((space, coll, rkey));
+            (200, json!({}).to_string())
+        } else {
+            (
+                404,
+                json!({ "error": "RecordNotFound", "message": "missing" }).to_string(),
+            )
+        }
+    }
+
+    fn mock_space_delete_space(st: &mut MockPurgePdsState, body: &[u8]) -> (u16, String) {
+        let req: Value = serde_json::from_slice(body).unwrap();
+        let space = req["space"].as_str().unwrap_or_default().to_owned();
+        if st.not_found_on_deletes {
+            return (
+                404,
+                json!({ "error": "SpaceNotFound", "message": "gone" }).to_string(),
+            );
+        }
+        if st.spaces.remove(&space).is_some() {
+            st.deleted_spaces.push(space);
+            (200, json!({}).to_string())
+        } else {
+            (
+                404,
+                json!({ "error": "SpaceNotFound", "message": "missing" }).to_string(),
+            )
+        }
+    }
+
+    async fn handle_mock_purge_request(
+        head: &str,
+        body: &[u8],
+        state: &Arc<Mutex<MockPurgePdsState>>,
+    ) -> (u16, String) {
+        let target = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/");
+        let path = target.split_once('?').map_or(target, |(p, _)| p);
+        let params = parse_query_params(target);
+        let mut st = state.lock().await;
+        let page_size = if st.page_size == 0 { 100 } else { st.page_size };
+
+        match path {
+            "/xrpc/com.atproto.server.createSession" => (
+                200,
+                json!({ "did": DID_A, "accessJwt": "at", "refreshJwt": "rt" }).to_string(),
+            ),
+            "/xrpc/com.atproto.repo.listRecords" => mock_repo_list_records(&st, &params, page_size),
+            "/xrpc/com.atproto.repo.deleteRecord" => mock_repo_delete_record(&mut st, body),
+            "/xrpc/com.atproto.space.listSpaces" => mock_space_list_spaces(&st, &params, page_size),
+            "/xrpc/com.atproto.space.listRecords" => {
+                mock_space_list_records(&st, &params, page_size)
+            }
+            "/xrpc/com.atproto.space.deleteRecord" => mock_space_delete_record(&mut st, body),
+            "/xrpc/com.atproto.space.deleteSpace" => mock_space_delete_space(&mut st, body),
+            _ => (404, json!({ "error": "NotFound" }).to_string()),
+        }
+    }
+
+    async fn spawn_mock_purge_pds(state: Arc<Mutex<MockPurgePdsState>>) -> AtprotoNetwork {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let Some((head, body)) = read_http_request(&mut s).await else {
+                        return;
+                    };
+                    let (status, resp_body) = handle_mock_purge_request(&head, &body, &st).await;
+                    let reason = match status {
+                        200 => "OK",
+                        400 => "Bad Request",
+                        404 => "Not Found",
+                        _ => "Error",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let base = format!("http://localhost:{port}");
+        let xrpc = Xrpc::new().with_insecure_local(true);
+        let session = Session::login(xrpc, &base, "alice.test", "pw")
+            .await
+            .unwrap();
+        AtprotoNetwork::new(session, Arc::new(StaticResolver(base)))
+    }
+
+    fn populated_mock_pds_state(
+        personal: &str,
+        team_owned: &str,
+        team_bob: &str,
+        pairing: &str,
+        other_app_space: &str,
+    ) -> MockPurgePdsState {
+        let mut initial = MockPurgePdsState {
+            page_size: 2,
+            extra_listed_spaces: vec![other_app_space.to_owned()],
+            ..Default::default()
+        };
+        initial
+            .public_records
+            .insert(nsid::ROOT.into(), vec![("self".into(), true)]);
+        initial.public_records.insert(
+            nsid::ROOT_ROTATION.into(),
+            vec![
+                ("r000000000001".into(), true),
+                ("r000000000002".into(), false), // exercises `rec["rkey"]` fallback
+                ("r000000000003".into(), true),
+            ],
+        );
+        initial.public_records.insert(
+            nsid::DEVICE.into(),
+            vec![
+                ("dev1".into(), true),
+                ("dev2".into(), true),
+                ("dev3".into(), true),
+            ],
+        );
+        initial
+            .public_records
+            .insert(nsid::REVOCATION.into(), vec![("dev2".into(), true)]);
+        initial.spaces.insert(
+            personal.to_owned(),
+            vec![
+                (nsid::META.into(), "s000000000000".into()),
+                (nsid::ENVELOPE.into(), "env1".into()),
+                (nsid::ITEM.into(), "item1-0000000001".into()),
+            ],
+        );
+        initial.spaces.insert(
+            team_owned.to_owned(),
+            vec![
+                (nsid::META.into(), "s000000000000".into()),
+                (nsid::AUDIT_LOG.into(), "a000000000000".into()),
+            ],
+        );
+        initial.spaces.insert(
+            team_bob.to_owned(),
+            vec![
+                (nsid::ITEM.into(), "bobitem-0000000001".into()),
+                (nsid::ENVELOPE.into(), "env2".into()),
+            ],
+        );
+        initial.spaces.insert(
+            pairing.to_owned(),
+            vec![
+                (nsid::PAIRING_MESSAGE.into(), "dev1-0".into()),
+                (nsid::PAIRING_MESSAGE.into(), "dev1-1".into()),
+            ],
+        );
+        initial
+    }
+
+    #[tokio::test]
+    async fn plan_and_purge_cover_paginated_public_vaults_pairing_and_skip_shared_spaces() {
+        let personal = format!("at:space/{DID_A}/{}/{PERSONAL_SKEY}", nsid::VAULT_SPACE);
+        let team_owned = format!("at:space/{DID_A}/{}/team-owned", nsid::VAULT_SPACE);
+        let team_bob = format!("at:space/{DID_B}/{}/team-bob", nsid::VAULT_SPACE);
+        let pairing = format!("at:space/{DID_A}/{}/sess-1", nsid::PAIRING_SPACE);
+        let other_app_space = format!("at:space/{DID_A}/app.example.chat/room-1");
+
+        let state = Arc::new(Mutex::new(populated_mock_pds_state(
+            &personal,
+            &team_owned,
+            &team_bob,
+            &pairing,
+            &other_app_space,
+        )));
+        let net = spawn_mock_purge_pds(Arc::clone(&state)).await;
+
+        let plan = net.plan_purge_pds().await.unwrap();
+        assert_eq!(plan.did, DID_A);
+        assert!(!plan.is_empty());
+        assert_eq!(plan.total_public_records(), 8);
+        assert_eq!(plan.public_records.get(nsid::ROOT), Some(&1));
+        assert_eq!(plan.public_records.get(nsid::ROOT_ROTATION), Some(&3));
+        assert_eq!(plan.public_records.get(nsid::DEVICE), Some(&3));
+        assert_eq!(plan.public_records.get(nsid::REVOCATION), Some(&1));
+        assert_eq!(
+            plan.owned_vault_spaces,
+            vec![personal.clone(), team_owned.clone()]
+        );
+        assert_eq!(plan.pairing_spaces, vec![pairing.clone()]);
+        assert_eq!(plan.shared_vault_spaces, vec![team_bob.clone()]);
+        assert_eq!(plan.own_space_record_count, 9);
+
+        let plan_json = serde_json::to_value(&plan).unwrap();
+        assert_eq!(plan_json["ownSpaceRecordCount"], 9);
+        {
+            let st = state.lock().await;
+            assert_eq!(st.deleted_public, Vec::<(String, String)>::new());
+            assert_eq!(
+                st.deleted_space_records,
+                Vec::<(String, String, String)>::new()
+            );
+            assert_eq!(st.deleted_spaces, Vec::<String>::new());
+        }
+
+        let report = net.purge_all_dern_records().await.unwrap();
+        assert_eq!(report.did, DID_A);
+        assert!(!report.is_empty());
+        assert_eq!(report.deleted_public_records, 8);
+        assert_eq!(report.deleted_space_records, 9);
+        assert_eq!(
+            report.deleted_vault_spaces,
+            vec![personal.clone(), team_owned.clone()]
+        );
+        assert_eq!(report.deleted_pairing_spaces, vec![pairing.clone()]);
+        assert_eq!(report.skipped_shared_spaces, vec![team_bob.clone()]);
+
+        let report_json = serde_json::to_value(&report).unwrap();
+        assert_eq!(report_json["deletedPublicRecords"], 8);
+        assert_eq!(report_json["skippedSharedSpaces"], json!([team_bob]));
+
+        let st = state.lock().await;
+        assert!(st.public_records.values().all(Vec::is_empty));
+        assert!(!st.spaces.contains_key(&personal));
+        assert!(!st.spaces.contains_key(&team_owned));
+        assert!(!st.spaces.contains_key(&pairing));
+        assert_eq!(st.spaces.get(&team_bob), Some(&Vec::new()));
+        assert!(!st.deleted_spaces.contains(&team_bob));
+        assert!(!st.deleted_spaces.contains(&other_app_space));
+    }
+
+    #[tokio::test]
+    async fn purge_probes_unlisted_personal_vault_and_handles_not_found_and_empty_account() {
+        // 1. Completely empty account (with 404 on pairing listSpaces & 404 on personal probe).
+        let empty_state = Arc::new(Mutex::new(MockPurgePdsState {
+            not_found_on_pairing_list: true,
+            ..Default::default()
+        }));
+        let empty_net = spawn_mock_purge_pds(empty_state).await;
+        let empty_plan = empty_net.plan_purge_pds().await.unwrap();
+        assert!(empty_plan.is_empty());
+        let empty_report = empty_net.purge_all_dern_records().await.unwrap();
+        assert!(empty_report.is_empty());
+
+        // 2. Unlisted personal vault is discovered by probe, and NotFound on deletes is idempotent.
+        let personal = format!("at:space/{DID_A}/{}/{PERSONAL_SKEY}", nsid::VAULT_SPACE);
+        let mut probe_state = MockPurgePdsState::default();
+        probe_state.unlisted_spaces.insert(personal.clone());
+        probe_state.spaces.insert(
+            personal.clone(),
+            vec![
+                (nsid::META.into(), "s000000000000".into()),
+                (nsid::RECOVERY.into(), "self".into()),
+            ],
+        );
+        let state = Arc::new(Mutex::new(probe_state));
+        let net = spawn_mock_purge_pds(Arc::clone(&state)).await;
+
+        let plan = net.plan_purge_pds().await.unwrap();
+        assert_eq!(plan.owned_vault_spaces, vec![personal.clone()]);
+        assert_eq!(plan.own_space_record_count, 2);
+
+        // Simulate concurrent deletion returning 404 on deleteRecord/deleteSpace.
+        state.lock().await.not_found_on_deletes = true;
+        let report = net.purge_all_dern_records().await.unwrap();
+        assert_eq!(report.deleted_space_records, 0);
+        assert_eq!(report.deleted_vault_spaces, Vec::<String>::new());
+
+        // Normal deletion succeeds cleanly.
+        state.lock().await.not_found_on_deletes = false;
+        let report = net.purge_all_dern_records().await.unwrap();
+        assert_eq!(report.deleted_space_records, 2);
+        assert_eq!(report.deleted_vault_spaces, vec![personal]);
+    }
+
+    #[tokio::test]
+    async fn purge_rejects_malformed_uris_rkeys_spaces_and_cursor_cycles() {
+        // Malformed public record URI / wrong DID / traversal rkey.
+        let bad_rec = json!({
+            "uri": format!("at://{DID_B}/{}/self", nsid::ROOT),
+            "value": {}
+        });
+        assert!(extract_public_rkey(&bad_rec, DID_A, nsid::ROOT).is_err());
+
+        let bad_rkey = json!({ "rkey": "../escape" });
+        assert!(extract_public_rkey(&bad_rkey, DID_A, nsid::ROOT).is_err());
+
+        let bad_space_rec = json!({
+            "collection": "bad..nsid",
+            "rkey": "self"
+        });
+        assert!(extract_space_record_ref(&bad_space_rec, DID_A).is_err());
+
+        // Malformed space ref in listSpaces.
+        assert!(
+            parse_space_ref(
+                "at:space/did:plc:bad/academy.rawkode.dern.vault/x",
+                nsid::VAULT_SPACE,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            parse_space_ref(
+                &format!("at:space/{DID_A}/{}/../evil", nsid::VAULT_SPACE),
+                nsid::VAULT_SPACE,
+                false,
+            )
+            .is_err()
+        );
+
+        // Cursor cycle in listRecords aborts plan_purge_pds cleanly.
+        let (net_cycle, _) = mock_session(|req| {
+            if req.contains("createSession") {
+                (
+                    200,
+                    json!({ "did": DID_A, "accessJwt": "at", "refreshJwt": "rt" }).to_string(),
+                )
+            } else if req.contains("cursor=c1") {
+                (200, json!({ "records": [], "cursor": "c2" }).to_string())
+            } else {
+                (200, json!({ "records": [], "cursor": "c1" }).to_string())
+            }
+        })
+        .await;
+        let err = net_cycle.plan_purge_pds().await.unwrap_err();
+        assert!(err.to_string().contains("cycle"), "{err}");
     }
 }

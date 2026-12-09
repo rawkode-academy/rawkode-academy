@@ -1332,9 +1332,34 @@ mod tests {
     fn scope_names_only_dern_collections() {
         let s = scope();
         assert!(s.starts_with("atproto "));
-        assert!(s.contains("repo:academy.rawkode.dern.root"));
+        for public_nsid in [
+            nsid::ROOT,
+            nsid::ROOT_ROTATION,
+            nsid::DEVICE,
+            nsid::REVOCATION,
+        ] {
+            assert!(
+                s.contains(&format!("repo:{public_nsid}")),
+                "missing repo scope for {public_nsid}: {s}"
+            );
+        }
         assert!(s.contains("space:academy.rawkode.dern.vault?authority=*"));
-        assert!(s.contains("manage=create&manage=update"));
+        for space_coll in [
+            nsid::ENVELOPE,
+            nsid::ITEM,
+            nsid::META,
+            nsid::RECOVERY,
+            nsid::BLOB,
+            nsid::INVITE,
+            nsid::AUDIT_LOG,
+            nsid::RECOVERY_SHARE,
+        ] {
+            assert!(
+                s.contains(&format!("collection={space_coll}")),
+                "missing vault space collection {space_coll}: {s}"
+            );
+        }
+        assert!(s.contains("manage=create&manage=update&manage=delete"));
         assert!(s.contains(
             "space:academy.rawkode.dern.pairing?collection=academy.rawkode.dern.pairingMessage\
              &manage=create&manage=delete"
@@ -1402,6 +1427,10 @@ mod tests {
         let mut narrow = ok.clone();
         narrow["scope"] = json!("atproto repo:academy.rawkode.dern.root");
         assert!(accept_tokens(&narrow, DID_A, &req_scope).is_err());
+
+        let mut missing_delete = ok.clone();
+        missing_delete["scope"] = json!(req_scope.replace("&manage=delete", ""));
+        assert!(accept_tokens(&missing_delete, DID_A, &req_scope).is_err());
 
         // Reordered scope tokens and query parameters still verify.
         let mut reordered = ok;

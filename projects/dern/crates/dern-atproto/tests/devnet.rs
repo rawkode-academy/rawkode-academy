@@ -16,8 +16,9 @@ use dern_core::engine::{Engine, ItemInput, PERSONAL_SKEY};
 use dern_core::item::ItemType;
 use dern_core::membership::Role;
 use dern_core::nsid;
+use dern_core::pairing::{PairingMessage, PairingPost, PairingRole};
 use dern_core::ports::memory::MemoryTrust;
-use dern_core::ports::{Directory as _, SpacePolicy, SystemClock};
+use dern_core::ports::{Directory as _, PairingMailbox as _, SpacePolicy, SystemClock};
 use dern_core::vault::VaultRef;
 
 type DevEngine = Engine<AtprotoNetwork, MemoryTrust, SystemClock>;
@@ -152,4 +153,152 @@ async fn full_flow_against_real_pdses() {
     assert!(view.item("gcp").unwrap().plaintext.needs_rotation);
     assert!(bob.open_vault(&team).await.is_err(), "bob must lose access");
     eprintln!("rotation ok");
+
+    verify_purge_and_reinit(
+        &devnet, &alice, &bob, &alice_did, &bob_did, &personal, &team,
+    )
+    .await;
+}
+
+async fn verify_purge_and_reinit(
+    devnet: &serde_json::Value,
+    alice: &DevEngine,
+    bob: &DevEngine,
+    alice_did: &str,
+    bob_did: &str,
+    personal: &VaultRef,
+    team: &VaultRef,
+) {
+    let bob_report = bob
+        .network()
+        .purge_all_dern_records()
+        .await
+        .expect("bob purge");
+    assert_eq!(bob_report.did, bob_did);
+    assert!(bob_report.deleted_public_records >= 2);
+    assert!(
+        !bob_report
+            .deleted_vault_spaces
+            .contains(&team.as_str().to_owned())
+    );
+    alice
+        .open_vault(team)
+        .await
+        .expect("alice still owns team after bob purge");
+
+    verify_alice_purge(alice, alice_did, personal, team).await;
+    verify_fresh_init_after_purge(devnet, personal, team).await;
+}
+
+async fn verify_alice_purge(
+    alice: &DevEngine,
+    alice_did: &str,
+    personal: &VaultRef,
+    team: &VaultRef,
+) {
+    alice
+        .network()
+        .open_session("purge-test-sess")
+        .await
+        .expect("open pairing space");
+    alice
+        .network()
+        .post(
+            "purge-test-sess",
+            &PairingPost {
+                from: PairingRole::Joiner,
+                seq: 0,
+                message: PairingMessage {
+                    nonce: vec![1u8; 24].into(),
+                    ct: vec![2u8; 16].into(),
+                },
+            },
+        )
+        .await
+        .expect("post pairing message");
+
+    let plan = alice
+        .network()
+        .plan_purge_pds()
+        .await
+        .expect("alice plan_purge_pds");
+    assert!(!plan.is_empty());
+    assert_eq!(plan.did, alice_did);
+    assert!(plan.total_public_records() >= 2);
+    assert!(
+        plan.owned_vault_spaces
+            .contains(&personal.as_str().to_owned())
+    );
+    assert!(plan.owned_vault_spaces.contains(&team.as_str().to_owned()));
+    assert!(
+        plan.pairing_spaces
+            .iter()
+            .any(|s| s.ends_with("/purge-test-sess"))
+    );
+    assert_eq!(plan.shared_vault_spaces, Vec::<String>::new());
+    assert!(plan.own_space_record_count > 0);
+
+    let report = alice
+        .network()
+        .purge_all_dern_records()
+        .await
+        .expect("alice purge_all_dern_records");
+    assert_eq!(report.did, alice_did);
+    assert_eq!(report.deleted_public_records, plan.total_public_records());
+    assert_eq!(report.deleted_space_records, plan.own_space_record_count);
+    assert_eq!(report.deleted_vault_spaces, plan.owned_vault_spaces);
+    assert_eq!(report.deleted_pairing_spaces, plan.pairing_spaces);
+    assert_eq!(report.skipped_shared_spaces, Vec::<String>::new());
+
+    let after = alice
+        .network()
+        .plan_purge_pds()
+        .await
+        .expect("plan after purge");
+    assert!(after.is_empty(), "expected empty PDS plan, got {after:?}");
+    DevEngine::ensure_new_account(alice.network())
+        .await
+        .expect("ensure_new_account after purge");
+    let second = alice
+        .network()
+        .purge_all_dern_records()
+        .await
+        .expect("idempotent second purge");
+    assert!(
+        second.is_empty(),
+        "expected idempotent second purge, got {second:?}"
+    );
+}
+
+async fn verify_fresh_init_after_purge(
+    devnet: &serde_json::Value,
+    personal: &VaultRef,
+    team: &VaultRef,
+) {
+    let (alice_fresh, _): (DevEngine, _) = Engine::init_account(
+        network(devnet, "alice").await,
+        MemoryTrust::default(),
+        SystemClock,
+        "alice-reborn",
+    )
+    .await
+    .expect("fresh init_account after purge");
+    alice_fresh
+        .put_item(personal, secret("reborn", "fresh-pw"))
+        .await
+        .expect("put item after fresh init");
+    let fresh_view = alice_fresh
+        .open_vault(personal)
+        .await
+        .expect("open personal after fresh init");
+    assert_eq!(
+        fresh_view.item("reborn").unwrap().plaintext.fields["value"],
+        "fresh-pw"
+    );
+    assert!(fresh_view.item("github").is_err(), "old item must be gone");
+    assert!(
+        alice_fresh.open_vault(team).await.is_err(),
+        "old team space must be gone"
+    );
+    eprintln!("pds purge + fresh init ok");
 }
