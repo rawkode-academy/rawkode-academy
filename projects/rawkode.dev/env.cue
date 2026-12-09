@@ -18,6 +18,8 @@ let _t = tasks
 // and apply jobs log in.
 _ciInfisicalInfrastructure: true
 
+// wrangler.jsonc and wrangler.preview-migrations.jsonc are generated and
+// gitignored, so they are listed by name: globs skip gitignored files.
 let _buildInputs = [
 	"astro.config.mjs",
 	"package.json",
@@ -33,6 +35,8 @@ let _buildInputs = [
 let _deployInputs = [
 	"astro.config.mjs",
 	"env.cue",
+	"ids.cue",
+	"wrangler.cue",
 	"flake.lock",
 	"flake.nix",
 	"package.json",
@@ -47,6 +51,8 @@ let _deployInputs = [
 
 let _previewInputs = list.Concat([_buildInputs, [
 	"env.cue",
+	"ids.cue",
+	"wrangler.cue",
 	"wrangler.preview-migrations.jsonc",
 ]])
 

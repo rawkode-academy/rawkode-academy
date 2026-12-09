@@ -22,10 +22,10 @@ Alteran is the npm package `@alteran-social/astro`, declared in `package.json`. 
 
 ## Production
 
-`wrangler.jsonc` is the source of truth for the `rawkode-dev` Worker, its bindings, and its every-minute Cron Trigger, which drives Alteran's `scheduled()` handler for ATProto Spaces retries and maintenance. Pushes to `main` run `verify`, which runs `migrate` and `deploy` first, through `.github/workflows/rawkode-dev-default.yml`. Pull requests get a Worker Preview through `.github/workflows/rawkode-dev-pullrequest.yml` (see below).
+`wrangler.cue` is the source of truth for the `rawkode-dev` Worker, its bindings, and its every-minute Cron Trigger. `cuenv sync` generates `wrangler.jsonc` and `wrangler.preview-migrations.jsonc` from it and `ids.cue`, which declares each Cloudflare id once; both files are gitignored, so run `cuenv sync` after a fresh checkout. The Cron Trigger drives Alteran's `scheduled()` handler for ATProto Spaces retries and maintenance. Pushes to `main` run `verify`, which runs `migrate` and `deploy` first, through `.github/workflows/rawkode-dev-default.yml`. Pull requests get a Worker Preview through `.github/workflows/rawkode-dev-pullrequest.yml` (see below).
 
 - `infrastructure.cue` generates the key behind `did:web:rawkode.dev#atproto_kem` (32 bytes from `random_id`) and stores it as `rawkode-dev-repo-kem-key` in the account's Cloudflare Secrets Store. Pull requests get a plan comment and pushes to `main` apply, through the generated `rawkode-dev-infrastructure-*` workflows. The cuenv state in the `cuenv-state` R2 bucket is the only readable copy of the key.
-- `wrangler.jsonc` binds that secret as `REPO_KEM_KEY` through `secrets_store_secrets`. It is the P-256 private scalar as 64 hex characters. Replacing it rotates that key and invalidates in-flight ATProto Spaces credentials.
+- The generated `wrangler.jsonc` binds that secret as `REPO_KEM_KEY` through `secrets_store_secrets`. It is the P-256 private scalar as 64 hex characters. Replacing it rotates that key and invalidates in-flight ATProto Spaces credentials.
 - `migrate` applies Alteran's D1 migrations from `node_modules/@alteran-social/astro/migrations` to `rawkode-dev-pds`. Wrangler records applied migrations in `d1_migrations`, so it only runs new ones.
 - Other Worker secrets (`REPO_SIGNING_KEY` and the rest) were set with `wrangler secret put`. Deploys keep them.
 
