@@ -1,29 +1,86 @@
 //! Every parser of untrusted text and wire envelopes: tickets, Keyring wire/AAD,
 //! `LocalIdentity::from_secret_json`, `totp`, `env_policy`, `validate_module_path`,
-//! `SecretKey::parse`, and all ATProto record types.
+//! `SecretKey::parse`, `passkey` (CBOR/COSE/PKCS#8/ML-DSA/CXF), `shamir` (`vsss-rs`),
+//! `export_auth`, `inspect_dern_backup`, and all ATProto record types.
 #![no_main]
+
+use std::sync::OnceLock;
 
 use dern_core::audit_log::AuditEntry;
 use dern_core::bundle::{MachinePublic, SignedCrl, TrustAnchor};
-use dern_core::encoding::unb64;
+use dern_core::encoding::{Bytes, unb64};
 use dern_core::env_policy;
+use dern_core::export_auth::{
+    ExportAuthorization, ExportFormat, MAX_EXPORT_FUTURE_SKEW_SECS, MAX_EXPORT_REAUTH_AGE_SECS,
+    verify_export_authorization,
+};
 use dern_core::generate;
 use dern_core::item::ItemType;
 use dern_core::keys::LocalIdentity;
-use dern_core::passkey;
+use dern_core::passkey::{
+    self, PasskeyAlgorithm, PasskeyAssertionResponse, PasskeyCreateRequest, PasskeyCreateResponse,
+    PasskeyCredential, PasskeyGetRequest, PasskeyImport,
+};
 use dern_core::records::{
     BlobRecord, DeviceRecord, EnvelopeRecord, InviteRecord, ItemRecord, MetaRecord, RawRecord,
     RecoveryRecord, RevocationRecord, RootRecord, RootRotationRecord,
 };
 use dern_core::recovery::{RecoveryKit, SecretKey};
 use dern_core::schema::{self, ConfigModule};
-use dern_core::shamir::{RecoveryShareRecord, ShamirShare};
+use dern_core::shamir::{self, RecoveryShareRecord, ShamirShare};
+use dern_core::totp;
 use dern_core::vault::VaultRef;
 use dern_core::workload::{JwkSet, OidcVerificationOptions, verify_oidc_jwt};
-use dern_mobile::totp_now;
+use dern_mobile::{inspect_dern_backup, totp_now, validate_totp_secret};
 use dern_pairing::PairingTicket;
 use dern_store::{DeviceKeyProtector, PassphraseProtector, open_keyring_bytes};
 use libfuzzer_sys::fuzz_target;
+
+const PASSKEY_CHALLENGE: &[u8] = b"fuzz-passkey-challenge-32-bytes!";
+
+fn passkey_fixtures() -> &'static [(PasskeyCreateResponse, PasskeyAssertionResponse); 4] {
+    static FIXTURES: OnceLock<[(PasskeyCreateResponse, PasskeyAssertionResponse); 4]> =
+        OnceLock::new();
+    FIXTURES.get_or_init(|| {
+        let make = |alg_id: i64| {
+            let created = passkey::create_credential(
+                &PasskeyCreateRequest {
+                    rp_id: "github.com".into(),
+                    rp_name: Some("GitHub".into()),
+                    origin: "https://github.com".into(),
+                    user_handle: Bytes(vec![1, 2, 3, 4, 5, 6, 7, 8]),
+                    user_name: "alice".into(),
+                    user_display_name: Some("Alice".into()),
+                    challenge: Bytes(PASSKEY_CHALLENGE.to_vec()),
+                    pub_key_cred_params: vec![alg_id],
+                    exclude_credentials: Vec::new(),
+                    existing_credential_ids: Vec::new(),
+                    cross_origin: false,
+                    user_verified: true,
+                },
+                1_700_000_000,
+            )
+            .expect("create_credential fixture");
+            let mut req = PasskeyGetRequest::new(
+                "github.com",
+                "https://github.com",
+                Bytes(PASSKEY_CHALLENGE.to_vec()),
+            );
+            req.allow_credentials = vec![created.credential_id.clone()];
+            let assertion =
+                passkey::get_assertion(&created.credential, &req).expect("get_assertion fixture");
+            (created, assertion)
+        };
+        [make(-48), make(-49), make(-7), make(-8)]
+    })
+}
+
+fn flip_slice_byte(buf: &mut [u8], idx: usize, mask: u8) {
+    if !buf.is_empty() {
+        let pos = idx % buf.len();
+        buf[pos] ^= mask.max(1);
+    }
+}
 
 fn cheap_argon2_wire(raw: &[u8]) -> bool {
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(raw) else {
@@ -49,11 +106,222 @@ fn cheap_argon2_wire(raw: &[u8]) -> bool {
     m_ok && t_ok
 }
 
+fn fuzz_totp_parsers(rest: &[u8]) {
+    if rest.len() > 4096 {
+        return;
+    }
+    let (now_secs, spec_bytes) = if rest.len() > 8 {
+        let mut ts = [0u8; 8];
+        ts.copy_from_slice(&rest[..8]);
+        (u64::from_le_bytes(ts), &rest[8..])
+    } else {
+        (1_700_000_000, rest)
+    };
+    let Ok(s) = std::str::from_utf8(spec_bytes) else {
+        return;
+    };
+
+    let validated = totp::validate_totp_secret(s);
+    if validated.is_ok() {
+        assert!(validate_totp_secret(s.to_owned()).is_ok());
+        let code = totp::totp_at(s, now_secs).expect("validated TOTP spec must generate");
+        assert!((6..=8).contains(&code.code.len()));
+        assert!(code.code.bytes().all(|b| b.is_ascii_digit()));
+        assert!((1..=3600).contains(&code.period));
+        assert!((1..=code.period).contains(&code.remaining));
+    }
+    if let Ok(code) = totp::totp_at(s, now_secs) {
+        assert!((6..=8).contains(&code.code.len()));
+        assert!(code.code.bytes().all(|b| b.is_ascii_digit()));
+        assert!((1..=3600).contains(&code.period));
+        assert!((1..=code.period).contains(&code.remaining));
+    }
+    if let Ok(code) = totp_now(s.to_owned()) {
+        assert!((6..=8).contains(&code.code.len()));
+        assert!((1..=3600).contains(&code.period));
+        assert!((1..=code.period).contains(&code.remaining));
+    }
+}
+
+fn fuzz_passkey_parsers(rest: &[u8]) {
+    // 1. Raw canonical CBOR + COSE public key parsing via attestationObject.
+    let _ = passkey::verify_attestation_object(rest, "github.com");
+
+    // 2. Arbitrary COSE / authData / signature verification.
+    if rest.len() >= 40 {
+        let split_a = usize::from(rest[0]) % rest.len().max(1);
+        let split_b = usize::from(rest[1]) % rest.len().max(1);
+        let (lo, hi) = if split_a <= split_b {
+            (split_a, split_b)
+        } else {
+            (split_b, split_a)
+        };
+        let hash = [0x42u8; 32];
+        let _ =
+            passkey::verify_assertion(&rest[..lo], "github.com", &rest[lo..hi], &hash, &rest[hi..]);
+    }
+
+    // 3. Mutated real ML-DSA-44 / ML-DSA-65 / ES256 / EdDSA attestations & assertions.
+    if let Some((&selector, ops)) = rest.split_first() {
+        let fixtures = passkey_fixtures();
+        let (created, assertion) = &fixtures[usize::from(selector) % fixtures.len()];
+        let mut att = created.attestation_object.0.clone();
+        let mut pk_cose = created.public_key_cose.0.clone();
+        let mut auth_data = assertion.authenticator_data.0.clone();
+        let mut sig = assertion.signature.0.clone();
+
+        for chunk in ops.chunks(3) {
+            let op = chunk[0];
+            let idx = usize::from(*chunk.get(1).unwrap_or(&0));
+            let mask = *chunk.get(2).unwrap_or(&1);
+            match op % 4 {
+                0 => flip_slice_byte(&mut att, idx, mask),
+                1 => flip_slice_byte(&mut pk_cose, idx, mask),
+                2 => flip_slice_byte(&mut auth_data, idx, mask),
+                _ => flip_slice_byte(&mut sig, idx, mask),
+            }
+        }
+        let _ = passkey::verify_attestation_object(&att, "github.com");
+        let _ = passkey::verify_assertion(
+            &pk_cose,
+            "github.com",
+            &auth_data,
+            &assertion.client_data_hash,
+            &sig,
+        );
+
+        let mut mutated_resp = assertion.clone();
+        mutated_resp.authenticator_data = Bytes(auth_data);
+        mutated_resp.signature = Bytes(sig);
+        let _ = passkey::verify_assertion_response(
+            &pk_cose,
+            "github.com",
+            "https://github.com",
+            PASSKEY_CHALLENGE,
+            &mutated_resp,
+        );
+    }
+
+    // 4. Algorithm parser, RP/origin validation, CXF, and JSON PKCS#8 import.
+    if rest.len() >= 8 {
+        let mut alg_bytes = [0u8; 8];
+        alg_bytes.copy_from_slice(&rest[..8]);
+        if let Ok(alg) = PasskeyAlgorithm::from_cose_id(i64::from_le_bytes(alg_bytes)) {
+            assert_eq!(PasskeyAlgorithm::parse(alg.name()).unwrap(), alg);
+        }
+    }
+    if let Ok(s) = std::str::from_utf8(rest) {
+        let _ = PasskeyAlgorithm::parse(s);
+        let mut parts = s.split('\n');
+        let rp = parts.next().unwrap_or("");
+        let origin = parts.next().unwrap_or("");
+        let _ = passkey::validate_rp_id(rp);
+        let _ = passkey::validate_rp_and_origin(rp, origin);
+        if let Ok(creds) = passkey::import_cxf(s)
+            && !creds.is_empty()
+            && creds.len() <= 8
+            && let Ok(cxf) = passkey::export_cxf(&creds, 1_700_000_000)
+        {
+            let reimported = passkey::import_cxf(&cxf).expect("exported CXF reimports");
+            assert_eq!(reimported.len(), creds.len());
+        }
+        if let Ok(imp) = serde_json::from_str::<PasskeyImport>(s)
+            && let Ok(cred) = PasskeyCredential::from_import(&imp)
+        {
+            let item = cred.to_item_plaintext(None);
+            let round = PasskeyCredential::from_item_plaintext(&item).expect("item round-trip");
+            assert_eq!(round.credential_id, cred.credential_id);
+            assert_eq!(round.public_key_cose, cred.public_key_cose);
+        }
+    }
+}
+
+fn fuzz_shamir_parsers(rest: &[u8]) {
+    if let Ok(s) = std::str::from_utf8(rest) {
+        if let Ok(share) = ShamirShare::decode(s) {
+            let again = ShamirShare::decode(&share.encode()).unwrap();
+            assert_eq!(again.index, share.index);
+            assert_eq!(again.commitment, share.commitment);
+        }
+        let decoded: Vec<ShamirShare> = s
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .take(16)
+            .filter_map(|l| ShamirShare::decode(l).ok())
+            .collect();
+        if !decoded.is_empty() {
+            let _ = shamir::combine_shares(&decoded);
+        }
+        if let Ok(shares) = serde_json::from_str::<Vec<ShamirShare>>(s)
+            && shares.len() <= 16
+        {
+            let _ = shamir::combine_shares(&shares);
+        }
+    }
+
+    // Structured split/combine/tamper invariants over vsss-rs GF(256).
+    let Some((&params, payload)) = rest.split_first() else {
+        return;
+    };
+    if payload.is_empty() || payload.len() > 64 {
+        return;
+    }
+    let threshold = 2 + (params % 3); // 2..=4
+    let total = (threshold + ((params >> 2) % 3)).min(6); // threshold..=6
+    let Ok(shares) = shamir::split_secret(payload, threshold, total) else {
+        return;
+    };
+    assert_eq!(shares.len(), usize::from(total));
+    assert!(shamir::combine_shares(&shares[..usize::from(threshold - 1)]).is_err());
+    let reconstructed = shamir::combine_shares(&shares[..usize::from(threshold)]).unwrap();
+    assert_eq!(reconstructed.as_slice(), payload);
+    let all_combined = shamir::combine_shares(&shares).unwrap();
+    assert_eq!(all_combined.as_slice(), payload);
+
+    // Tampering any share byte must be caught by digest or commitment/consistency checks.
+    if let Some(last) = shares.last() {
+        let mut tampered = last.clone();
+        let idx = usize::from(params) % tampered.data.0.len();
+        tampered.data.0[idx] ^= 0x01;
+        let mut bad_set = shares[..usize::from(threshold)].to_vec();
+        bad_set[0] = tampered;
+        assert!(shamir::combine_shares(&bad_set).is_err());
+    }
+}
+
+fn fuzz_export_auth_and_backup(rest: &[u8]) {
+    let _ = inspect_dern_backup(rest.to_vec());
+    if rest.len() >= 18 {
+        let fmt = match rest[0] % 5 {
+            0 => ExportFormat::PlaintextCsv,
+            1 => ExportFormat::PlaintextJson,
+            2 => ExportFormat::FidoCxf,
+            3 => ExportFormat::SshPrivateKey,
+            _ => ExportFormat::EncryptedBackup,
+        };
+        let ack = (rest[1] & 1) != 0;
+        let mut ts_a = [0u8; 8];
+        let mut ts_b = [0u8; 8];
+        ts_a.copy_from_slice(&rest[2..10]);
+        ts_b.copy_from_slice(&rest[10..18]);
+        let reauth_at = u64::from_le_bytes(ts_a);
+        let now = u64::from_le_bytes(ts_b);
+        let res = ExportAuthorization::new(fmt, ack, reauth_at, now);
+        if let Ok(auth) = res {
+            assert!(ack);
+            assert!(reauth_at > 0);
+            assert!(now.saturating_sub(reauth_at) <= MAX_EXPORT_REAUTH_AGE_SECS);
+            assert!(reauth_at.saturating_sub(now) <= MAX_EXPORT_FUTURE_SKEW_SECS);
+            assert!(verify_export_authorization(&auth, fmt, now).is_ok());
+        }
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     let Some((&which, rest)) = data.split_first() else {
         return;
     };
-    match which % 18 {
+    match which % 19 {
         0 => {
             if let Ok(s) = std::str::from_utf8(rest)
                 && let Ok(v) = VaultRef::parse(s)
@@ -148,16 +416,7 @@ fuzz_target!(|data: &[u8]| {
                 assert_eq!(round.device.public(), id.device.public());
             }
         }
-        11 => {
-            if rest.len() <= 4096
-                && let Ok(s) = std::str::from_utf8(rest)
-                && let Ok(code) = totp_now(s.to_owned())
-            {
-                assert!((6..=8).contains(&code.code.len()));
-                assert!((1..=3600).contains(&code.period));
-                assert!((1..=code.period).contains(&code.remaining));
-            }
-        }
+        11 => fuzz_totp_parsers(rest),
         12 => {
             if let Ok(s) = std::str::from_utf8(rest) {
                 if env_policy::validate_name(s).is_ok() {
@@ -167,31 +426,14 @@ fuzz_target!(|data: &[u8]| {
                 let _ = env_policy::validate_value("VAR", s);
             }
         }
-        13 => {
-            if let Ok(s) = std::str::from_utf8(rest) {
-                let mut parts = s.split('\n');
-                let rp = parts.next().unwrap_or("");
-                let origin = parts.next().unwrap_or("");
-                let _ = passkey::validate_rp_id(rp);
-                let _ = passkey::validate_rp_and_origin(rp, origin);
-                let _ = passkey::import_cxf(s);
-            }
-        }
+        13 => fuzz_passkey_parsers(rest),
         14 => {
             if let Ok(s) = std::str::from_utf8(rest) {
                 let _ = generate::measure_strength(s);
                 let _ = generate::shannon_entropy_bits(s);
             }
         }
-        15 => {
-            if let Ok(s) = std::str::from_utf8(rest)
-                && let Ok(share) = ShamirShare::decode(s)
-            {
-                let again = ShamirShare::decode(&share.encode()).unwrap();
-                assert_eq!(again.index, share.index);
-                assert_eq!(again.commitment, share.commitment);
-            }
-        }
+        15 => fuzz_shamir_parsers(rest),
         16 => {
             if let Ok(s) = std::str::from_utf8(rest) {
                 let mut parts = s.splitn(2, '\n');
@@ -203,6 +445,7 @@ fuzz_target!(|data: &[u8]| {
                 let _ = verify_oidc_jwt(raw_jwt, &jwks, &opts);
             }
         }
+        17 => fuzz_export_auth_and_backup(rest),
         _ => {
             let Ok(value) = serde_json::from_slice::<serde_json::Value>(rest) else {
                 return;
