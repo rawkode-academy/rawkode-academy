@@ -1,0 +1,242 @@
+import 'dart:convert';
+import 'dart:ui';
+
+import 'package:dern/bridge/dern_bridge.dart';
+import 'package:dern/bridge/models.dart';
+import 'package:dern/bridge/web_companion_bridge.dart';
+import 'package:dern/security/security_controller.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+
+class _FakeClipboard implements ClipboardPort {
+  String? currentText;
+  bool? lastSensitive;
+  int? lastTtl;
+  int clearCalls = 0;
+
+  @override
+  Future<void> copy(String text, {required bool sensitive, required int ttlSeconds}) async {
+    currentText = text;
+    lastSensitive = sensitive;
+    lastTtl = ttlSeconds;
+  }
+
+  @override
+  Future<String?> readPlainText() async => currentText;
+
+  @override
+  Future<void> clear() async {
+    clearCalls++;
+    currentText = null;
+  }
+}
+
+void main() {
+  group('SecurityController lifecycle, auto-lock, and 60s clipboard expiry', () {
+    test('obscures while inactive/paused when unlocked and wipes clipboard after 60s', () async {
+      var now = DateTime.utc(2026, 12, 9, 10, 0, 0);
+      final clip = _FakeClipboard();
+      var autoLocked = false;
+
+      final sec = SecurityController(
+        clipboard: clip,
+        clock: () => now,
+        idleTtlSeconds: 120,
+        clipboardClearSeconds: 60,
+      );
+      sec.onAutoLockTriggered = () => autoLocked = true;
+
+      // Before unlock, lifecycle inactive does not activate privacy shield.
+      await sec.handleLifecycleChange(AppLifecycleState.inactive);
+      expect(sec.isObscured, isFalse);
+
+      sec.markUnlocked();
+      expect(sec.isUnlocked, isTrue);
+
+      await sec.copyToClipboard('super-secret-password', sensitive: true);
+      expect(clip.currentText, 'super-secret-password');
+      expect(clip.lastSensitive, isTrue);
+      expect(clip.lastTtl, 60);
+
+      // Backgrounding hides content immediately.
+      await sec.handleLifecycleChange(AppLifecycleState.paused);
+      expect(sec.isObscured, isTrue);
+
+      // 65s elapsed: clipboard clears automatically on resume, still before 120s idle TTL.
+      now = now.add(const Duration(seconds: 65));
+      await sec.handleLifecycleChange(AppLifecycleState.resumed);
+      expect(sec.isObscured, isFalse);
+      expect(clip.currentText, isNull);
+      expect(clip.clearCalls, 1);
+      expect(autoLocked, isFalse);
+
+      // If another app replaced the clipboard, clearIfSensitive preserves it.
+      await sec.copyToClipboard('another-secret', sensitive: true);
+      clip.currentText = 'external-paste-value';
+      await sec.clearClipboardIfSensitive();
+      expect(clip.currentText, 'external-paste-value');
+
+      // Idle timeout >= 120s auto-locks cleanly.
+      now = now.add(const Duration(seconds: 121));
+      await sec.checkTimers();
+      expect(sec.isUnlocked, isFalse);
+      expect(autoLocked, isTrue);
+
+      sec.dispose();
+    });
+  });
+
+  group('WebCompanionBridge loopback validation and RPC protocol', () {
+    test('rejects non-loopback hosts, https, userinfo, and paths', () {
+      expect(
+        () => WebCompanionBridge.validateLoopbackBaseUrl('https://127.0.0.1:4100'),
+        throwsA(isA<DernBridgeException>()),
+      );
+      expect(
+        () => WebCompanionBridge.validateLoopbackBaseUrl('http://evil.example:4100'),
+        throwsA(isA<DernBridgeException>()),
+      );
+      expect(
+        () => WebCompanionBridge.validateLoopbackBaseUrl('http://192.168.1.50:4100'),
+        throwsA(isA<DernBridgeException>()),
+      );
+      expect(
+        () => WebCompanionBridge.validateLoopbackBaseUrl('http://user@127.0.0.1:4100'),
+        throwsA(isA<DernBridgeException>()),
+      );
+      expect(
+        () => WebCompanionBridge.validateLoopbackBaseUrl('http://127.0.0.1:4100/v1/rpc'),
+        throwsA(isA<DernBridgeException>()),
+      );
+
+      expect(
+        WebCompanionBridge.validateLoopbackBaseUrl('http://127.0.0.1:4100/'),
+        'http://127.0.0.1:4100',
+      );
+      expect(
+        WebCompanionBridge.validateLoopbackBaseUrl('http://localhost:4123'),
+        'http://localhost:4123',
+      );
+    });
+
+    test('connects via /v1/health and sends bearer RPC calls with Cache-Control: no-store', () async {
+      final recordedOps = <String>[];
+      final mockClient = MockClient((req) async {
+        expect(req.headers['Cache-Control'], 'no-store');
+        if (req.url.path == '/v1/health') {
+          return http.Response(
+            jsonEncode(<String, dynamic>{
+              'ok': true,
+              'protocol': 'dern-companion-v1',
+              'state': 'unlocked',
+            }),
+            200,
+          );
+        }
+        expect(req.url.path, '/v1/rpc');
+        expect(req.headers['Authorization'], 'Bearer test-ephemeral-token');
+        final payload = jsonDecode(req.body) as Map<String, dynamic>;
+        final op = payload['op'] as String;
+        recordedOps.add(op);
+        return switch (op) {
+          'status' => http.Response(
+              jsonEncode(<String, dynamic>{
+                'status': 'status',
+                'unlocked': true,
+                'activeDid': 'did:plc:alicecompanion',
+                'activeLabel': 'Personal',
+                'profileCount': 1,
+                'idleTtlSecs': 300,
+              }),
+              200,
+            ),
+          'listVaults' => http.Response(
+              jsonEncode(<String, dynamic>{
+                'status': 'vaults',
+                'vaults': <Map<String, dynamic>>[
+                  <String, dynamic>{
+                    'vault': 'at:space/did:plc:alicecompanion/academy.rawkode.dern.vault/personal',
+                    'name': 'Personal',
+                    'epoch': 2,
+                    'role': 'owner',
+                    'itemCount': 3,
+                  },
+                ],
+              }),
+              200,
+            ),
+          'searchItems' => http.Response(
+              jsonEncode(<String, dynamic>{
+                'status': 'searchResults',
+                'items': <Map<String, dynamic>>[],
+              }),
+              200,
+            ),
+          _ => http.Response(jsonEncode(<String, dynamic>{'status': 'ok'}), 200),
+        };
+      });
+
+      final bridge = WebCompanionBridge(httpClient: mockClient);
+      final health = await bridge.connect(
+        baseUrl: 'http://127.0.0.1:4100',
+        bearerToken: 'test-ephemeral-token',
+      );
+      expect(health.ok, isTrue);
+      expect(bridge.isConnected, isTrue);
+
+      final vaults = await bridge.vaults();
+      expect(vaults.single.name, 'Personal');
+      expect(vaults.single.itemCount, 3);
+      expect(recordedOps, containsAll(<String>['status', 'listVaults']));
+
+      bridge.disconnect();
+      expect(bridge.isConnected, isFalse);
+      expect(() => bridge.vaults(), throwsA(isA<DernBridgeException>()));
+    });
+  });
+
+  group('ExportAuthorization policy invariants', () {
+    test('rejects unacknowledged risk, expired reauth, future skew, and wrong format', () {
+      final now = DateTime.fromMillisecondsSinceEpoch(1700000000 * 1000, isUtc: true);
+      const t = 1700000000;
+
+      expect(
+        () => ExportAuthorization.issue(
+          format: ExportFormatKind.plaintextCsv,
+          acknowledgedRisk: false,
+          reauthenticatedAt: t,
+          now: now,
+        ),
+        throwsStateError,
+      );
+      expect(
+        () => ExportAuthorization.issue(
+          format: ExportFormatKind.plaintextJson,
+          acknowledgedRisk: true,
+          reauthenticatedAt: t - 301,
+          now: now,
+        ),
+        throwsStateError,
+      );
+      expect(
+        () => ExportAuthorization.issue(
+          format: ExportFormatKind.fidoCxf,
+          acknowledgedRisk: true,
+          reauthenticatedAt: t + 61,
+          now: now,
+        ),
+        throwsStateError,
+      );
+
+      final auth = ExportAuthorization.issue(
+        format: ExportFormatKind.plaintextCsv,
+        acknowledgedRisk: true,
+        reauthenticatedAt: t,
+        now: now,
+      );
+      expect(auth.isValidFor(ExportFormatKind.plaintextCsv, now: now), isTrue);
+      expect(auth.isValidFor(ExportFormatKind.plaintextJson, now: now), isFalse);
+    });
+  });
+}

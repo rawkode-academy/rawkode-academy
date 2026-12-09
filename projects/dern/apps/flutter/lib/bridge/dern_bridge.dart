@@ -1,0 +1,233 @@
+import 'dart:typed_data';
+import 'models.dart';
+
+/// Error raised by any [DernBridge] backend.
+class DernBridgeException implements Exception {
+  const DernBridgeException(
+    this.message, {
+    this.code = 'failed',
+    this.sessionExpired = false,
+    this.isOffline = false,
+    this.isUnsupportedInMode = false,
+  });
+
+  final String message;
+  final String code;
+  final bool sessionExpired;
+  final bool isOffline;
+  final bool isUnsupportedInMode;
+
+  @override
+  String toString() => message;
+}
+
+/// Unified asynchronous backend interface covering every Dern capability across
+/// native Android/iOS UniFFI (`MethodChannelBridge`), local companion HTTP
+/// (`WebCompanionBridge`), and the interactive in-memory `PreviewBridge`.
+abstract class DernBridge {
+  BackendMode get mode;
+
+  // ── Lifecycle, onboarding, 2SKD, and accounts ─────────────────────────────
+  Future<DeviceStatus> status();
+  Future<UnlockMethod?> unlockMethod();
+  Future<Init2skdResult> initAccount2skd({
+    required String handle,
+    required String masterPassword,
+    required String deviceName,
+    required KeyringProtection protection,
+  });
+  Future<Uint8List> exportEmergencyKitPdf(String secretKey);
+  Future<AccountInfo> pair({
+    required String handle,
+    required String deviceName,
+    required KeyringProtection protection,
+    String? ticket,
+  });
+  Future<AccountInfo> recover2skd({
+    required String handle,
+    required String masterPassword,
+    required String secretKey,
+    required String deviceName,
+    required KeyringProtection protection,
+  });
+  Future<AccountInfo> recoverWithKit({
+    required String handle,
+    required String recoveryKit,
+    required String deviceName,
+    required KeyringProtection protection,
+  });
+  Future<AccountInfo> unlock(KeyringProtection protection);
+  Future<void> lock();
+  Future<void> changeProtection(KeyringProtection protection);
+  Future<void> reauthorize();
+  Future<AccountInfo> account();
+  Future<List<AccountProfileSummary>> listAccounts();
+  Future<AccountInfo> switchAccount(String did);
+  Future<String> trustAnchor();
+
+  // ── PDS purge (danger zone & onboarding reset) ────────────────────────────
+  Future<PdsPurgePlan> previewPurgePds();
+  Future<PdsPurgeSummary> purgePdsAndReset(String confirmDid);
+  Future<PdsPurgePlan> previewPurgePdsWithSignIn(String handle);
+  Future<PdsPurgeSummary> purgePdsWithSignIn({
+    required String handle,
+    required String confirmDid,
+  });
+
+  // ── Vaults, items, search, history, attachments, trash/archive, outbox ────
+  Future<List<VaultSummary>> vaults();
+  Future<List<VaultSummary>> cachedVaults();
+  Future<VaultSummary> syncVault(String vault);
+  Future<VaultSummary> createVault({required String name, required bool personal});
+  Future<List<ItemSummary>> items(String vault);
+  Future<List<ItemSummary>> archivedItems(String vault);
+  Future<List<ItemSummary>> trashedItems(String vault);
+  Future<List<SearchItemSummary>> searchItems(String query);
+  Future<ItemDetail> item(String vault, String nameOrId);
+  Future<List<ItemTypeInfo>> itemTypes(String vault);
+  Future<ItemDetail> putRichItem(String vault, RichItemInput input);
+  Future<void> deleteItem(String vault, String name);
+  Future<void> trashItem(String vault, String nameOrId);
+  Future<void> restoreTrashedItem(String vault, String nameOrId);
+  Future<void> purgeTrashedItem(String vault, String nameOrId);
+  Future<void> setItemFavorite(String vault, String nameOrId, bool favorite);
+  Future<void> setItemArchived(String vault, String nameOrId, bool archived);
+  Future<List<ItemHistoryVersion>> itemHistory(String vault, String nameOrId);
+  Future<List<ItemVersionDiffEntry>> itemVersionDiff(
+    String vault,
+    String nameOrId,
+    int fromVersion,
+    int toVersion,
+  );
+  Future<ItemDetail> restoreItemVersion(String vault, String nameOrId, int version);
+  Future<AttachmentSummary> uploadAttachment(
+    String vault,
+    String nameOrId,
+    String filename,
+    String mimeType,
+    Uint8List data,
+  );
+  Future<Uint8List> downloadAttachment(String vault, String nameOrId, String blobId);
+  Future<void> deleteAttachment(String vault, String nameOrId, String blobId);
+  Future<List<PendingWriteSummary>> pendingWrites({String? vault});
+  Future<PendingWriteSummary> queueOfflineWrite({
+    required String vault,
+    String? itemId,
+    required String opKind,
+    RichItemInput? item,
+  });
+  Future<OutboxFlushSummary> flushOutbox({String? vault});
+  Future<void> dropPendingWrite(String writeId);
+  Future<void> resolveOutboxConflict(String writeId, bool keepLocal);
+  Future<List<VaultConflictEntry>> vaultConflicts(String vault);
+  Future<void> resolveVaultConflict(String vault, String itemId, String branchDigestHex);
+
+  // ── Passkeys (including PQC ML-DSA) & re-auth export ──────────────────────
+  Future<List<PasskeySummary>> listPasskeys({String? vault, String? rpId});
+  Future<PasskeySummary> createPasskey(PasskeyCreateParams params);
+  Future<void> deletePasskey(String vault, String itemNameOrId, {String? credentialIdB64});
+  Future<String> exportPasskeysCxf({String? vault, required ExportAuthorization auth});
+  Future<List<PasskeySummary>> importPasskeysCxf(String vault, String cxfJson);
+
+  // ── Watchtower & unified generator ────────────────────────────────────────
+  Future<WatchtowerReportInfo> runWatchtower({
+    bool checkBreaches = true,
+    bool includeArchived = false,
+  });
+  Future<void> dismissWatchtowerAlert(String dismissalId, {required bool dismiss});
+  Future<GeneratedSecretInfo> generateSecret(
+    GeneratorParams params, {
+    String? domain,
+    bool recordInHistory = true,
+  });
+  Future<GeneratorStrengthInfo> measureSecretStrength(String secret);
+  Future<List<GeneratorHistoryInfo>> generatorHistory({int? limit});
+  Future<void> clearGeneratorHistory();
+
+  // ── Importers, .dern-backup, & re-auth-gated plaintext export ─────────────
+  Future<ImportPreviewInfo> previewImport({
+    required Uint8List data,
+    required ImportSourceFormat source,
+    String? password,
+    Uint8List? keyfileBytes,
+    String? defaultVaultName,
+  });
+  Future<ImportApplyResult> applyImport({
+    required Uint8List data,
+    required ImportSourceFormat source,
+    String? password,
+    Uint8List? keyfileBytes,
+    String? defaultVaultName,
+    ImportDuplicatePolicy duplicatePolicy = ImportDuplicatePolicy.merge,
+    bool sharedNewVaults = false,
+    bool continueOnItemError = true,
+  });
+  Future<Uint8List> exportDernBackup(String backupPassword);
+  Future<DernBackupHeaderInfo> inspectDernBackup(Uint8List backupBytes);
+  Future<ImportApplyResult> restoreDernBackup({
+    required Uint8List backupBytes,
+    required String backupPassword,
+    ImportDuplicatePolicy duplicatePolicy = ImportDuplicatePolicy.merge,
+    bool sharedNewVaults = false,
+  });
+  Future<PlaintextExportResult> exportPlaintextAuthorized({
+    required ExportFormatKind format,
+    required ExportAuthorization auth,
+  });
+
+  // ── Devices, vouch cascade, QR pairing, & vault sharing ───────────────────
+  Future<List<DeviceSummary>> devices();
+  Future<RevokePreview> previewRevokeDevice(String deviceId);
+  Future<RevokeDeviceResult> revokeDeviceWith2skd({
+    required String deviceId,
+    required String masterPassword,
+    required String secretKey,
+  });
+  Future<RevokeDeviceResult> revokeDeviceWithKit({
+    required String deviceId,
+    required String recoveryKit,
+  });
+  Future<PairingSessionInfo> startAddDevice({String? ticket});
+  Future<DeviceSummary> approveAddDevice(PairingSessionInfo session, bool approve);
+  Future<AccountCheck> checkAccount(String handleOrDid);
+  Future<AccountCheck> checkVaultOwner(String reference);
+  Future<void> confirmAccount(String did, String fingerprint);
+  Future<ShareInvite> shareVault({
+    required String vault,
+    required String did,
+    required String role,
+    int? expiresInSeconds,
+  });
+  Future<ShareInvite> shareItem({
+    required String vault,
+    required String name,
+    required String did,
+    required String role,
+    int? expiresInSeconds,
+  });
+  Future<VaultSummary> joinVault({required String reference, String? fingerprint});
+  Future<List<MemberInfo>> members(String vault);
+  Future<int> unshareVault(String vault, String did);
+  Future<int> rotateVault(String vault);
+  Future<List<String>> sweepVault(String vault);
+
+  // ── Enterprise: Travel Mode, Audit Log, & Shamir M-of-N ───────────────────
+  Future<TravelModeState> travelModeState();
+  Future<TravelModeState> setVaultSafeForTravel(String vault, {required bool safe});
+  Future<TravelPurgeReport> enableTravelMode();
+  Future<TravelDisableReport> disableTravelMode();
+  Future<AuditChainInfo> auditLog(String vault);
+  Future<AuditEntryInfo> appendAuditEvent({
+    required String vault,
+    required AuditActionKind action,
+    String? target,
+    Map<String, String> metadata = const <String, String>{},
+  });
+  Future<ShamirSplitResult> splitShamirShares({
+    required String secret,
+    required int threshold,
+    required int total,
+    List<String> recipientDids = const <String>[],
+  });
+  Future<ShamirCombineResult> combineShamirShares(List<String> encodedShares);
+}
