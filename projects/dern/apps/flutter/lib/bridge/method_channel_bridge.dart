@@ -1066,6 +1066,38 @@ class MethodChannelBridge implements DernBridge {
   Future<ShamirCombineResult> combineShamirShares(List<String> encodedShares) async =>
       ShamirSharing.combineShares(encodedShares);
 
+  // ── Android Autofill & Credential Manager ──────────────────────────────────
+
+  /// Queries whether Android Autofill is supported on this device and whether
+  /// Dern is currently enabled as the system Autofill / Passkey provider.
+  Future<Map<String, bool>?> autofillStatus() async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>('autofillStatus');
+      if (raw == null) return null;
+      return <String, bool>{
+        'supported': raw['supported'] == true,
+        'enabled': raw['enabled'] == true,
+      };
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  /// Launches Android Settings to select Dern as the system Autofill & Passkey
+  /// provider. Returns `true` if settings opened cleanly.
+  Future<bool> requestSetAutofillService() async {
+    try {
+      final launched = await _channel.invokeMethod<bool>('requestSetAutofillService');
+      return launched ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
   // ── Parsing helpers ────────────────────────────────────────────────────────
 
   static PasskeySummary _parsePasskeySummary(Map<String, dynamic> m) => PasskeySummary(

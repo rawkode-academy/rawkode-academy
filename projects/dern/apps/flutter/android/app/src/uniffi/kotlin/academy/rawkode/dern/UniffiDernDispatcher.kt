@@ -5,8 +5,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.os.Handler
 import android.os.Looper
-import android.system.Os
 import androidx.fragment.app.FragmentActivity
+import academy.rawkode.dern.autofill.LoginIndex
 import academy.rawkode.dern.core.AccountCheck
 import academy.rawkode.dern.core.AccountInfo
 import academy.rawkode.dern.core.AccountProfileSummary
@@ -59,13 +59,12 @@ import java.util.concurrent.CountDownLatch
 
 internal fun createNativeDispatcher(
     activity: FragmentActivity,
-    dataDir: File,
+    @Suppress("UNUSED_PARAMETER") dataDir: File,
     keystore: AndroidKeystoreWrapper,
     openUrl: (String) -> Unit,
     onLock: () -> Unit,
 ): DernNativeDispatcher = UniffiDernDispatcher(
     activity = activity,
-    dataDir = dataDir,
     keystore = keystore,
     openUrl = openUrl,
     onLock = onLock,
@@ -73,7 +72,6 @@ internal fun createNativeDispatcher(
 
 private class UniffiDernDispatcher(
     private val activity: FragmentActivity,
-    private val dataDir: File,
     private val keystore: AndroidKeystoreWrapper,
     private val openUrl: (String) -> Unit,
     private val onLock: () -> Unit,
@@ -82,19 +80,11 @@ private class UniffiDernDispatcher(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val secureRandom = SecureRandom()
 
-    private val client: DernClient by lazy {
-        val cache = activity.cacheDir.path
-        val files = activity.filesDir.path
-        runCatching {
-            Os.setenv("TMPDIR", cache, true)
-            Os.setenv("HOME", files, true)
-            Os.setenv("XDG_CONFIG_HOME", File(activity.filesDir, "config").path, true)
-            Os.setenv("XDG_CACHE_HOME", cache, true)
-            Os.setenv("CUE_CACHE_DIR", File(activity.cacheDir, "cue").path, true)
-        }
-        dataDir.mkdirs()
-        DernClient(dataDir.path)
-    }
+    private val app: DernApplication
+        get() = activity.application as DernApplication
+
+    private val client: DernClient
+        get() = app.client
 
     override suspend fun dispatch(call: MethodCall): Any? {
         return try {
@@ -134,6 +124,8 @@ private class UniffiDernDispatcher(
                         listener = signInOnlySetupListener(),
                     )
                 }
+                LoginIndex.clear()
+                app.onUnlocked()
                 mapOf(
                     "account" to accountMap(res.account),
                     "secretKey" to res.secretKey,
@@ -235,6 +227,8 @@ private class UniffiDernDispatcher(
                             listener = listener,
                         )
                     }
+                    LoginIndex.clear()
+                    app.onUnlocked()
                     accountMap(acc)
                 } finally {
                     dismissTicketDialog()
@@ -256,6 +250,8 @@ private class UniffiDernDispatcher(
                         listener = signInOnlySetupListener(),
                     )
                 }
+                LoginIndex.clear()
+                app.onUnlocked()
                 accountMap(acc)
             }
             "recover" -> {
@@ -272,6 +268,8 @@ private class UniffiDernDispatcher(
                         listener = signInOnlySetupListener(),
                     )
                 }
+                LoginIndex.clear()
+                app.onUnlocked()
                 accountMap(acc)
             }
             "unlock" -> {
@@ -279,10 +277,13 @@ private class UniffiDernDispatcher(
                 val acc = withUnlockProtection(protMap) { prot ->
                     client.unlock(prot)
                 }
+                LoginIndex.clear()
+                app.onUnlocked()
                 accountMap(acc)
             }
             "lock" -> {
                 client.lock()
+                app.lockNow()
                 onLock()
                 null
             }
@@ -305,7 +306,10 @@ private class UniffiDernDispatcher(
             "listAccounts" -> client.listAccounts().map(::accountProfileMap)
             "switchAccount" -> {
                 val did = call.argument<String>("did") ?: ""
-                accountMap(client.switchAccount(did))
+                val acc = client.switchAccount(did)
+                LoginIndex.clear()
+                app.onUnlocked()
+                accountMap(acc)
             }
             "trustAnchor" -> client.trustAnchor()
 
@@ -321,6 +325,7 @@ private class UniffiDernDispatcher(
                 val summary = client.purgePdsAndReset(confirmDid, wipeLocal)
                 if (wipeLocal) {
                     keystore.deleteStoredKey()
+                    app.onAccountReset()
                     onLock()
                 }
                 pdsPurgeSummaryMap(summary, localReset = wipeLocal)
@@ -330,6 +335,7 @@ private class UniffiDernDispatcher(
                 val confirmDid = call.argument<String>("confirmDid") ?: ""
                 val summary = client.purgePdsWithSignIn(handle, confirmDid, signInListener())
                 keystore.deleteStoredKey()
+                app.onAccountReset()
                 onLock()
                 pdsPurgeSummaryMap(summary, localReset = true)
             }
@@ -337,13 +343,19 @@ private class UniffiDernDispatcher(
             // ── Vaults, items, search, history, attachments, trash/archive ───
             "vaults" -> client.vaults().map(::vaultMap)
             "cachedVaults" -> client.cachedVaults().map(::vaultMap)
-            "syncVault" -> vaultMap(client.syncVault(call.argument<String>("vault") ?: ""))
-            "createVault" -> vaultMap(
-                client.createVault(
+            "syncVault" -> {
+                val v = client.syncVault(call.argument<String>("vault") ?: "")
+                LoginIndex.clear()
+                vaultMap(v)
+            }
+            "createVault" -> {
+                val v = client.createVault(
                     name = call.argument<String>("name") ?: "",
                     personal = call.argument<Boolean>("personal") ?: false,
-                ),
-            )
+                )
+                LoginIndex.clear()
+                vaultMap(v)
+            }
             "items" -> client.items(call.argument<String>("vault") ?: "").map(::itemSummaryMap)
             "archivedItems" -> client.archivedItems(call.argument<String>("vault") ?: "").map(::itemSummaryMap)
             "trashedItems" -> client.trashedItems(call.argument<String>("vault") ?: "").map(::itemSummaryMap)
@@ -358,13 +370,16 @@ private class UniffiDernDispatcher(
             "putRichItem" -> {
                 val vault = call.argument<String>("vault") ?: ""
                 val inputMap = argMap(call, "input")
-                itemDetailMap(client.putRichItem(vault, parseRichItemInput(inputMap)))
+                val detail = client.putRichItem(vault, parseRichItemInput(inputMap))
+                LoginIndex.clear()
+                itemDetailMap(detail)
             }
             "deleteItem" -> {
                 client.deleteItem(
                     vault = call.argument<String>("vault") ?: "",
                     name = call.argument<String>("name") ?: "",
                 )
+                LoginIndex.clear()
                 null
             }
             "trashItem" -> {
@@ -372,6 +387,7 @@ private class UniffiDernDispatcher(
                     vault = call.argument<String>("vault") ?: "",
                     nameOrId = call.argument<String>("nameOrId") ?: "",
                 )
+                LoginIndex.clear()
                 null
             }
             "restoreTrashedItem" -> {
@@ -379,6 +395,7 @@ private class UniffiDernDispatcher(
                     vault = call.argument<String>("vault") ?: "",
                     nameOrId = call.argument<String>("nameOrId") ?: "",
                 )
+                LoginIndex.clear()
                 null
             }
             "purgeTrashedItem" -> {
@@ -386,6 +403,7 @@ private class UniffiDernDispatcher(
                     vault = call.argument<String>("vault") ?: "",
                     nameOrId = call.argument<String>("nameOrId") ?: "",
                 )
+                LoginIndex.clear()
                 null
             }
             "setItemFavorite" -> {
@@ -394,6 +412,7 @@ private class UniffiDernDispatcher(
                     nameOrId = call.argument<String>("nameOrId") ?: "",
                     favorite = call.argument<Boolean>("favorite") ?: false,
                 )
+                LoginIndex.clear()
                 null
             }
             "setItemArchived" -> {
@@ -402,6 +421,7 @@ private class UniffiDernDispatcher(
                     nameOrId = call.argument<String>("nameOrId") ?: "",
                     archived = call.argument<Boolean>("archived") ?: false,
                 )
+                LoginIndex.clear()
                 null
             }
             "itemHistory" -> client.itemHistory(
@@ -414,13 +434,15 @@ private class UniffiDernDispatcher(
                 fromVersion = (call.argument<Number>("fromVersion")?.toLong() ?: 0L).coerceAtLeast(0L).toULong(),
                 toVersion = (call.argument<Number>("toVersion")?.toLong() ?: 0L).coerceAtLeast(0L).toULong(),
             ).map(::itemVersionDiffMap)
-            "restoreItemVersion" -> itemDetailMap(
-                client.restoreItemVersion(
+            "restoreItemVersion" -> {
+                val detail = client.restoreItemVersion(
                     vault = call.argument<String>("vault") ?: "",
                     nameOrId = call.argument<String>("nameOrId") ?: "",
                     version = (call.argument<Number>("version")?.toLong() ?: 0L).coerceAtLeast(0L).toULong(),
-                ),
-            )
+                )
+                LoginIndex.clear()
+                itemDetailMap(detail)
+            }
             "uploadAttachment" -> attachmentMap(
                 client.uploadAttachment(
                     vault = call.argument<String>("vault") ?: "",
@@ -448,18 +470,23 @@ private class UniffiDernDispatcher(
             "pendingWrites" -> client.pendingWrites(call.argument<String>("vault")).map(::pendingWriteMap)
             "queueOfflineWrite" -> {
                 val itemMap = call.argument<Map<*, *>>("item")?.let(::castStringKeyMap)
-                pendingWriteMap(
-                    client.queueOfflineWrite(
-                        vault = call.argument<String>("vault") ?: "",
-                        itemId = call.argument<String>("itemId"),
-                        opKind = call.argument<String>("opKind") ?: "upsert",
-                        item = itemMap?.let(::parseRichItemInput),
-                    ),
+                val res = client.queueOfflineWrite(
+                    vault = call.argument<String>("vault") ?: "",
+                    itemId = call.argument<String>("itemId"),
+                    opKind = call.argument<String>("opKind") ?: "upsert",
+                    item = itemMap?.let(::parseRichItemInput),
                 )
+                LoginIndex.clear()
+                pendingWriteMap(res)
             }
-            "flushOutbox" -> outboxFlushMap(client.flushOutbox(call.argument<String>("vault")))
+            "flushOutbox" -> {
+                val res = client.flushOutbox(call.argument<String>("vault"))
+                LoginIndex.clear()
+                outboxFlushMap(res)
+            }
             "dropPendingWrite" -> {
                 client.dropPendingWrite(call.argument<String>("writeId") ?: "")
+                LoginIndex.clear()
                 null
             }
             "resolveOutboxConflict" -> {
@@ -467,6 +494,7 @@ private class UniffiDernDispatcher(
                     writeId = call.argument<String>("writeId") ?: "",
                     keepLocal = call.argument<Boolean>("keepLocal") ?: false,
                 )
+                LoginIndex.clear()
                 null
             }
             "vaultConflicts" -> client.vaultConflicts(call.argument<String>("vault") ?: "").map(::vaultConflictMap)
@@ -476,6 +504,7 @@ private class UniffiDernDispatcher(
                     itemId = call.argument<String>("itemId") ?: "",
                     branchDigestHex = call.argument<String>("branchDigestHex") ?: "",
                 )
+                LoginIndex.clear()
                 null
             }
 
@@ -513,6 +542,7 @@ private class UniffiDernDispatcher(
                     userVerified = true,
                 )
                 val created = client.createPasskey(params)
+                LoginIndex.clear()
                 val found = runCatching {
                     client.listPasskeys(created.vault, created.rpId)
                         .firstOrNull { it.itemId == created.itemId }
@@ -547,6 +577,7 @@ private class UniffiDernDispatcher(
                     itemNameOrId = call.argument<String>("itemNameOrId") ?: "",
                     credentialIdB64 = call.argument<String>("credentialIdB64"),
                 )
+                LoginIndex.clear()
                 null
             }
             "exportPasskeysCxfAuthorized" -> {
@@ -557,10 +588,14 @@ private class UniffiDernDispatcher(
                     client.exportPasskeysCxf(vault, prot, acknowledged)
                 }
             }
-            "importPasskeysCxf" -> client.importPasskeysCxf(
-                vault = call.argument<String>("vault") ?: "",
-                cxfJson = call.argument<String>("cxfJson") ?: "",
-            ).map(::passkeySummaryMap)
+            "importPasskeysCxf" -> {
+                val res = client.importPasskeysCxf(
+                    vault = call.argument<String>("vault") ?: "",
+                    cxfJson = call.argument<String>("cxfJson") ?: "",
+                )
+                LoginIndex.clear()
+                res.map(::passkeySummaryMap)
+            }
 
             // ── Watchtower & generator history ───────────────────────────────
             "runWatchtower" -> watchtowerReportMap(
@@ -595,8 +630,8 @@ private class UniffiDernDispatcher(
                     defaultVaultName = call.argument<String>("defaultVaultName"),
                 ),
             )
-            "applyImport" -> importApplyMap(
-                client.applyImport(
+            "applyImport" -> {
+                val res = client.applyImport(
                     data = asByteArray(call.argument<Any>("data")),
                     source = parseImportSource(call.argument<String>("source") ?: ""),
                     password = call.argument<String>("password"),
@@ -605,21 +640,25 @@ private class UniffiDernDispatcher(
                     duplicatePolicy = parseDuplicatePolicy(call.argument<String>("duplicatePolicy")),
                     sharedNewVaults = call.argument<Boolean>("sharedNewVaults") ?: false,
                     continueOnItemError = call.argument<Boolean>("continueOnItemError") ?: true,
-                ),
-            )
+                )
+                LoginIndex.clear()
+                importApplyMap(res)
+            }
             "exportDernBackup" -> client.exportDernBackup(call.argument<String>("backupPassword") ?: "")
             "inspectDernBackup" -> backupHeaderMap(
                 inspectDernBackup(asByteArray(call.argument<Any>("backupBytes"))),
             )
-            "restoreDernBackup" -> importApplyMap(
-                client.restoreDernBackup(
+            "restoreDernBackup" -> {
+                val res = client.restoreDernBackup(
                     backupBytes = asByteArray(call.argument<Any>("backupBytes")),
                     backupPassword = call.argument<String>("backupPassword") ?: "",
                     duplicatePolicy = parseDuplicatePolicy(call.argument<String>("duplicatePolicy")),
                     sharedNewVaults = call.argument<Boolean>("sharedNewVaults") ?: false,
                     continueOnItemError = call.argument<Boolean>("continueOnItemError") ?: true,
-                ),
-            )
+                )
+                LoginIndex.clear()
+                importApplyMap(res)
+            }
             "exportPlaintextAuthorized" -> {
                 val format = call.argument<String>("format") ?: "csv"
                 val authMap = argMap(call, "auth")
@@ -635,19 +674,23 @@ private class UniffiDernDispatcher(
             "previewRevokeDevice" -> revokePreviewMap(
                 client.previewRevokeDevice(call.argument<String>("deviceId") ?: ""),
             )
-            "revokeDeviceWith2skd" -> revokeDeviceResultMap(
-                client.revokeDeviceWith2skd(
+            "revokeDeviceWith2skd" -> {
+                val res = client.revokeDeviceWith2skd(
                     deviceId = call.argument<String>("deviceId") ?: "",
                     masterPassword = call.argument<String>("masterPassword") ?: "",
                     secretKey = call.argument<String>("secretKey") ?: "",
-                ),
-            )
-            "revokeDeviceWithKit" -> revokeDeviceResultMap(
-                client.revokeDeviceWithKit(
+                )
+                LoginIndex.clear()
+                revokeDeviceResultMap(res)
+            }
+            "revokeDeviceWithKit" -> {
+                val res = client.revokeDeviceWithKit(
                     deviceId = call.argument<String>("deviceId") ?: "",
                     recoveryKit = call.argument<String>("recoveryKit") ?: "",
-                ),
-            )
+                )
+                LoginIndex.clear()
+                revokeDeviceResultMap(res)
+            }
             "checkAccount" -> accountCheckMap(
                 client.checkAccount(call.argument<String>("account") ?: ""),
             )
@@ -678,18 +721,24 @@ private class UniffiDernDispatcher(
                     expiresIn = call.argument<Number>("expiresIn")?.toLong()?.takeIf { it >= 0L }?.toULong(),
                 ),
             )
-            "joinVault" -> vaultMap(
-                client.joinVault(
+            "joinVault" -> {
+                val v = client.joinVault(
                     reference = call.argument<String>("reference") ?: "",
                     fingerprint = call.argument<String>("fingerprint"),
-                ),
-            )
+                )
+                LoginIndex.clear()
+                vaultMap(v)
+            }
             "members" -> client.members(call.argument<String>("vault") ?: "").map(::memberMap)
             "unshareVault" -> client.unshareVault(
                 vault = call.argument<String>("vault") ?: "",
                 did = call.argument<String>("did") ?: "",
             ).toLong()
-            "rotateVault" -> client.rotateVault(call.argument<String>("vault") ?: "").toLong()
+            "rotateVault" -> {
+                val count = client.rotateVault(call.argument<String>("vault") ?: "").toLong()
+                LoginIndex.clear()
+                count
+            }
             "sweepVault" -> client.sweepVault(call.argument<String>("vault") ?: "")
 
             // ── Not yet exported by dern-mobile UniFFI ───────────────────────

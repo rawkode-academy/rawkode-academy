@@ -315,6 +315,26 @@ class DernController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Syncs Flutter state when native Android auto-lock (e.g. screen-off or
+  /// background alarm) locked the shared native `DernClient` while paused.
+  Future<void> syncNativeLockState() async {
+    if (_bridge.mode != BackendMode.nativeMethodChannel ||
+        _status != DeviceStatus.unlocked) {
+      return;
+    }
+    try {
+      final live = await _bridge.status();
+      if (live != DeviceStatus.unlocked) {
+        await security.markLocked();
+        _wipeDecryptedState();
+        _status = live;
+        notifyListeners();
+      }
+    } on DernBridgeException {
+      // Ignore transient bridge errors on lifecycle resume.
+    }
+  }
+
   Future<void> switchAccount(String did) async {
     await _runGuarded(() async {
       _account = await _bridge.switchAccount(did);

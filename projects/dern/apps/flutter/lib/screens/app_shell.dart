@@ -68,6 +68,9 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     unawaited(widget.controller.security.handleLifecycleChange(state));
+    if (state == AppLifecycleState.resumed) {
+      unawaited(widget.controller.syncNativeLockState());
+    }
   }
 
   void _onControllerChanged() {

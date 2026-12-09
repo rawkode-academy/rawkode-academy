@@ -41,7 +41,14 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun onStart() {
         super.onStart()
-        bridgePlugin?.clearClipboardIfExpired()
+        (application as? DernApplication)?.checkAutoLockDeadline()
+        DernClipboard.clearIfExpired(this)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        (application as? DernApplication)?.checkAutoLockDeadline()
+        DernClipboard.clearIfExpired(this)
     }
 
     override fun onDestroy() {

@@ -1,8 +1,12 @@
 import 'package:dern/bridge/dern_bridge.dart';
 import 'package:dern/bridge/method_channel_bridge.dart';
 import 'package:dern/bridge/models.dart';
+import 'package:dern/screens/account_security_screen.dart';
+import 'package:dern/state/dern_controller.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -10,6 +14,7 @@ void main() {
   const channel = MethodChannel(MethodChannelBridge.channelName);
 
   tearDown(() {
+    debugDefaultTargetPlatformOverride = null;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, null);
   });
@@ -175,6 +180,101 @@ void main() {
               .having((e) => e.code, 'code', 'UNIMPLEMENTED'),
         ),
       );
+    });
+  });
+
+  group('Android Autofill & Credential Manager bridge and AccountSecurityScreen', () {
+    test('autofillStatus and requestSetAutofillService invoke expected channel methods', () async {
+      final calls = <MethodCall>[];
+      var enabled = false;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        return switch (call.method) {
+          'autofillStatus' => <String, bool>{
+              'supported': true,
+              'enabled': enabled,
+            },
+          'requestSetAutofillService' => () {
+              enabled = true;
+              return true;
+            }(),
+          _ => null,
+        };
+      });
+
+      final bridge = MethodChannelBridge(channel: channel);
+      final before = await bridge.autofillStatus();
+      expect(before, <String, bool>{'supported': true, 'enabled': false});
+
+      final launched = await bridge.requestSetAutofillService();
+      expect(launched, isTrue);
+
+      final after = await bridge.autofillStatus();
+      expect(after, <String, bool>{'supported': true, 'enabled': true});
+
+      expect(calls.map((c) => c.method).toList(), <String>[
+        'autofillStatus',
+        'requestSetAutofillService',
+        'autofillStatus',
+      ]);
+
+      // Missing plugin returns null / false safely.
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+      expect(await bridge.autofillStatus(), isNull);
+      expect(await bridge.requestSetAutofillService(), isFalse);
+    });
+
+    testWidgets(
+        'AccountSecurityScreen renders Android Autofill card and refreshes status on resume',
+        (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      var enabled = false;
+      final calls = <String>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        calls.add(call.method);
+        return switch (call.method) {
+          'autofillStatus' => <String, bool>{
+              'supported': true,
+              'enabled': enabled,
+            },
+          'requestSetAutofillService' => true,
+          _ => null,
+        };
+      });
+
+      final bridge = MethodChannelBridge(channel: channel);
+      final ctrl = DernController(bridge: bridge);
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        ctrl.dispose();
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AccountSecurityScreen(controller: ctrl),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('System Autofill & Passkeys'), findsOneWidget);
+      expect(find.text('Not enabled'), findsOneWidget);
+      expect(find.text('Set as Android Autofill Provider'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('account_set_autofill_provider_btn')));
+      await tester.pumpAndSettle();
+      expect(calls, contains('requestSetAutofillService'));
+
+      // Returning from Android Settings triggers AppLifecycleState.resumed and refreshes.
+      enabled = true;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(find.text('Enabled'), findsOneWidget);
     });
   });
 }

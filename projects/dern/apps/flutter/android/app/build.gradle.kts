@@ -63,6 +63,10 @@ kotlin {
 }
 
 dependencies {
+    implementation("androidx.core:core-ktx:1.16.0")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.9.1")
+    implementation("androidx.autofill:autofill:1.3.0")
+    implementation("androidx.credentials:credentials:1.5.0")
     implementation("androidx.biometric:biometric:1.1.0")
     implementation("androidx.browser:browser:1.8.0")
     implementation("androidx.fragment:fragment-ktx:1.8.5")

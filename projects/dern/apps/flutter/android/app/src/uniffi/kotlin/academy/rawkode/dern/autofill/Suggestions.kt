@@ -1,0 +1,285 @@
+package academy.rawkode.dern.autofill
+
+import android.annotation.SuppressLint
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.IntentSender
+import android.graphics.drawable.Icon
+import android.os.Build
+import android.service.autofill.Dataset
+import android.service.autofill.Field
+import android.service.autofill.FillResponse
+import android.service.autofill.InlinePresentation
+import android.service.autofill.Presentations
+import android.service.autofill.SaveInfo
+import android.view.View
+import android.view.autofill.AutofillId
+import android.view.autofill.AutofillValue
+import android.view.inputmethod.InlineSuggestionsRequest
+import android.widget.RemoteViews
+import android.widget.inline.InlinePresentationSpec
+import androidx.annotation.RequiresApi
+import androidx.autofill.inline.UiVersions
+import androidx.autofill.inline.v1.InlineSuggestionUi
+import academy.rawkode.dern.MainActivity
+import academy.rawkode.dern.R
+import academy.rawkode.dern.core.CardEntry
+import academy.rawkode.dern.core.IdentityEntry
+import academy.rawkode.dern.core.LoginEntry
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Builds what autofill shows: suggestions in the keyboard where the
+ * keyboard can show them (Android 11 and later, with Gboard and others),
+ * and a dropdown under the field everywhere else.
+ *
+ * No secret, card number, or identity detail leaves Dern until the user
+ * explicitly taps a suggestion and authenticates through [AutofillActivity].
+ */
+class Suggestions(
+    private val context: Context,
+    private val form: LoginForm,
+    private val keyboard: InlineSuggestionsRequest?,
+) {
+    private var used = 0
+
+    /** How many unpinned keyboard suggestions fit, leaving room for the pinned one. */
+    private val room: Int
+        get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && keyboard != null) {
+            (keyboard.maxSuggestionCount - 1).coerceAtLeast(0)
+        } else {
+            Int.MAX_VALUE
+        }
+
+    /** Dern is locked: one suggestion that unlocks it, then offers matching items. */
+    @Suppress("DEPRECATION") // The Presentations API needs Android 13; the app supports 9.
+    fun locked(): FillResponse {
+        val auth = pending(context, AutofillActivity.unlockIntent(context, form, keyboard))
+        val title = context.getString(R.string.autofill_unlock)
+        val menu = menu(title, context.getString(R.string.autofill_unlock_subtitle))
+        val builder = FillResponse.Builder()
+        val chip = chip(title, null, pinned = false)
+        when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
+                builder.setAuthentication(form.allIds.toTypedArray(), auth, presentations(menu, chip))
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && chip != null ->
+                builder.setAuthentication(form.allIds.toTypedArray(), auth, menu, chip)
+            else ->
+                builder.setAuthentication(form.allIds.toTypedArray(), auth, menu)
+        }
+        return builder.withSaveInfo().build()
+    }
+
+    /**
+     * Dern is unlocked: authenticated suggestions for matching logins, cards,
+     * and identities (strictly scoped to their respective field IDs), plus an
+     * authenticated generate-and-save option and Dern's pinned chooser chip.
+     */
+    fun unlocked(
+        matches: List<LoginEntry>,
+        cards: List<CardEntry> = emptyList(),
+        identities: List<IdentityEntry> = emptyList(),
+        canGenerate: Boolean,
+    ): FillResponse {
+        val builder = FillResponse.Builder()
+        val loginTargetIds = form.loginIds.ifEmpty { form.allIds }
+
+        if (form.newPassword && canGenerate && form.passwordIds.isNotEmpty() && used < room) {
+            val intent = AutofillActivity.generateIntent(context, form)
+            builder.addDataset(
+                placeholder(
+                    title = context.getString(R.string.autofill_generate),
+                    subtitle = context.getString(R.string.autofill_generate_subtitle),
+                    auth = pending(context, intent),
+                    ids = loginTargetIds,
+                ),
+            )
+        }
+        matches.take(MAX_DATASETS).forEach { login ->
+            if (used >= room) return@forEach
+            val intent = AutofillActivity.fillIntent(context, form, login.vault, login.name)
+            builder.addDataset(
+                placeholder(
+                    title = login.name,
+                    subtitle = login.username ?: login.vaultName,
+                    auth = pending(context, intent),
+                    ids = loginTargetIds,
+                ),
+            )
+        }
+        if (form.hasCard) {
+            val cardTargetIds = form.cards.allIds
+            cards.take(MAX_CARD_DATASETS).forEach { card ->
+                if (used >= room) return@forEach
+                val intent = AutofillActivity.fillCardIntent(context, form, card.vault, card.name)
+                val subtitle = listOfNotNull(
+                    card.last4?.let { "•••• $it" },
+                    card.expiry,
+                    card.vaultName,
+                ).joinToString(" · ")
+                builder.addDataset(
+                    placeholder(
+                        title = card.name,
+                        subtitle = subtitle,
+                        auth = pending(context, intent),
+                        ids = cardTargetIds,
+                    ),
+                )
+            }
+        }
+        if (form.hasIdentity) {
+            val idTargetIds = form.identity.allIds
+            identities.take(MAX_IDENTITY_DATASETS).forEach { entry ->
+                if (used >= room) return@forEach
+                val intent = AutofillActivity.fillIdentityIntent(context, form, entry.vault, entry.name)
+                val subtitle = listOfNotNull(
+                    entry.fullName,
+                    entry.subtitle,
+                    entry.vaultName,
+                ).joinToString(" · ")
+                builder.addDataset(
+                    placeholder(
+                        title = entry.name,
+                        subtitle = subtitle,
+                        auth = pending(context, intent),
+                        ids = idTargetIds,
+                    ),
+                )
+            }
+        }
+
+        val choose = context.getString(R.string.autofill_choose)
+        builder.addDataset(
+            placeholder(
+                title = choose,
+                subtitle = null,
+                auth = pending(context, AutofillActivity.chooseIntent(context, form)),
+                ids = form.allIds,
+                pinned = true,
+            ),
+        )
+        return builder.withSaveInfo().build()
+    }
+
+    /** An item the user picked, with its values, as the answer to [placeholder]. */
+    fun filled(title: String, subtitle: String?, values: Map<AutofillId, String>): Dataset {
+        val menu = menu(title, subtitle)
+        val chip = chip(title, subtitle, pinned = false)
+        return dataset(menu, chip, values.mapValues { AutofillValue.forText(it.value) }, auth = null)
+    }
+
+    private fun placeholder(
+        title: String,
+        subtitle: String?,
+        auth: IntentSender,
+        ids: List<AutofillId> = form.allIds,
+        pinned: Boolean = false,
+    ): Dataset {
+        val menu = menu(title, subtitle)
+        val chip = chip(title, subtitle, pinned)
+        return dataset(menu, chip, ids.associateWith { null }, auth)
+    }
+
+    @Suppress("DEPRECATION") // The Field API needs Android 13; the app supports 9.
+    private fun dataset(
+        menu: RemoteViews,
+        chip: InlinePresentation?,
+        values: Map<AutofillId, AutofillValue?>,
+        auth: IntentSender?,
+    ): Dataset {
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Dataset.Builder(presentations(menu, chip)).also { b ->
+                values.forEach { (id, value) ->
+                    val field = Field.Builder()
+                    if (value != null) field.setValue(value)
+                    b.setField(id, field.build())
+                }
+            }
+        } else {
+            Dataset.Builder(menu).also { b ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && chip != null) b.setInlinePresentation(chip)
+                values.forEach { (id, value) -> b.setValue(id, value) }
+            }
+        }
+        if (auth != null) builder.setAuthentication(auth)
+        return builder.build()
+    }
+
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private fun presentations(menu: RemoteViews, chip: InlinePresentation?): Presentations =
+        Presentations.Builder()
+            .setMenuPresentation(menu)
+            .apply { if (chip != null) setInlinePresentation(chip) }
+            .build()
+
+    private fun menu(title: String, subtitle: String?): RemoteViews =
+        RemoteViews(context.packageName, R.layout.autofill_item).apply {
+            setTextViewText(R.id.autofill_title, title)
+            setTextViewText(R.id.autofill_subtitle, subtitle.orEmpty())
+            setViewVisibility(R.id.autofill_subtitle, if (subtitle.isNullOrEmpty()) View.GONE else View.VISIBLE)
+        }
+
+    /** A keyboard suggestion, or null when the keyboard shows none or has no room. */
+    private fun chip(title: String, subtitle: String?, pinned: Boolean): InlinePresentation? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return chipR(title, subtitle, pinned)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    @SuppressLint("RestrictedApi")
+    private fun chipR(title: String, subtitle: String?, pinned: Boolean): InlinePresentation? {
+        val request = keyboard ?: return null
+        val specs = request.inlinePresentationSpecs
+        if (specs.isEmpty()) return null
+        if (!pinned && used >= room) return null
+        val spec: InlinePresentationSpec = specs[used.coerceAtMost(specs.size - 1)]
+        if (UiVersions.INLINE_UI_VERSION_1 !in UiVersions.getVersions(spec.style)) return null
+        val attribution = PendingIntent.getActivity(
+            context,
+            ATTRIBUTION_REQUEST,
+            Intent(context, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        val content = InlineSuggestionUi.newContentBuilder(attribution)
+            .setContentDescription(listOfNotNull(title, subtitle).joinToString(", "))
+            .setStartIcon(Icon.createWithResource(context, R.drawable.ic_autofill_key))
+        if (!pinned) {
+            content.setTitle(title)
+            if (!subtitle.isNullOrEmpty()) content.setSubtitle(subtitle)
+        }
+        if (!pinned) used++
+        return InlinePresentation(content.build().slice, spec, pinned)
+    }
+
+    private fun FillResponse.Builder.withSaveInfo(): FillResponse.Builder {
+        if (form.passwordIds.isEmpty()) return this
+        val type = if (form.usernameIds.isEmpty()) {
+            SaveInfo.SAVE_DATA_TYPE_PASSWORD
+        } else {
+            SaveInfo.SAVE_DATA_TYPE_USERNAME or SaveInfo.SAVE_DATA_TYPE_PASSWORD
+        }
+        val info = SaveInfo.Builder(type, form.passwordIds.toTypedArray())
+            .setFlags(SaveInfo.FLAG_SAVE_ON_ALL_VIEWS_INVISIBLE)
+        if (form.usernameIds.isNotEmpty()) info.setOptionalIds(form.usernameIds.toTypedArray())
+        return setSaveInfo(info.build())
+    }
+
+    companion object {
+        private const val ATTRIBUTION_REQUEST = 4
+        private const val MAX_DATASETS = 16
+        private const val MAX_CARD_DATASETS = 6
+        private const val MAX_IDENTITY_DATASETS = 6
+        private val requestCounter = AtomicInteger(100)
+
+        private fun nextRequestCode(): Int =
+            requestCounter.updateAndGet { if (it >= 1_000_000) 100 else it + 1 }
+
+        /** Each suggestion gets a unique request code and an immutable PendingIntent. */
+        fun pending(context: Context, intent: Intent, oneShot: Boolean = false): IntentSender {
+            val flags = (if (oneShot) PendingIntent.FLAG_ONE_SHOT else PendingIntent.FLAG_UPDATE_CURRENT) or
+                PendingIntent.FLAG_IMMUTABLE
+            return PendingIntent.getActivity(context, nextRequestCode(), intent, flags).intentSender
+        }
+    }
+}
