@@ -29,7 +29,6 @@ use dern_store::{
     DeviceKeyProtector, KeyProtector, KeyringContents, OAuthSession, PassphraseProtector,
     SessionConfig, TursoTrustStore,
 };
-use hmac::{Hmac, Mac};
 use tokio::io::AsyncBufReadExt as _;
 use tokio::sync::{Mutex, oneshot, watch};
 use zeroize::{Zeroize, Zeroizing};
@@ -1033,142 +1032,15 @@ fn decode_b64_any(s: &str, what: &'static str) -> Result<Vec<u8>> {
         .map_err(|e| AgentError::InvalidRequest(format!("invalid base64 for {what}: {e}")))
 }
 
-#[derive(Clone, Copy)]
-enum TotpAlg {
-    Sha1,
-    Sha256,
-    Sha512,
-}
-
-fn parse_totp_spec(totp: &str) -> Result<(TotpAlg, u32, u64, Zeroizing<Vec<u8>>)> {
-    let trimmed = totp.trim();
-    if !trimmed
-        .get(..10)
-        .is_some_and(|s| s.eq_ignore_ascii_case("otpauth://"))
-    {
-        return Ok((TotpAlg::Sha1, 6, 30, decode_totp_base32(trimmed)?));
-    }
-    let parsed = url::Url::parse(trimmed)
-        .map_err(|e| AgentError::InvalidRequest(format!("invalid otpauth URI: {e}")))?;
-    if !parsed
-        .host_str()
-        .is_some_and(|h| h.eq_ignore_ascii_case("totp"))
-    {
-        return Err(AgentError::InvalidRequest(
-            "only otpauth://totp URIs are supported".into(),
-        ));
-    }
-    let mut alg = TotpAlg::Sha1;
-    let mut digits = 6u32;
-    let mut period = 30u64;
-    let mut found_secret: Option<Zeroizing<Vec<u8>>> = None;
-    for (k, v) in parsed.query_pairs() {
-        match k.to_ascii_lowercase().as_str() {
-            "secret" => found_secret = Some(decode_totp_base32(&v)?),
-            "algorithm" => {
-                let norm: String = v
-                    .trim()
-                    .chars()
-                    .filter(|c| *c != '-')
-                    .map(|c| c.to_ascii_uppercase())
-                    .collect();
-                alg = match norm.as_str() {
-                    "SHA1" => TotpAlg::Sha1,
-                    "SHA256" => TotpAlg::Sha256,
-                    "SHA512" => TotpAlg::Sha512,
-                    other => {
-                        return Err(AgentError::InvalidRequest(format!(
-                            "unsupported TOTP algorithm {other}"
-                        )));
-                    }
-                };
-            }
-            "digits" => {
-                digits = v
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|d| (6..=8).contains(d))
-                    .ok_or_else(|| {
-                        AgentError::InvalidRequest("TOTP digits must be 6..=8".into())
-                    })?;
-            }
-            "period" => {
-                period = v
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|p| (1..=3600).contains(p))
-                    .ok_or_else(|| AgentError::InvalidRequest("invalid TOTP period".into()))?;
-            }
-            _ => {}
-        }
-    }
-    let secret = found_secret
-        .ok_or_else(|| AgentError::InvalidRequest("otpauth URI missing secret".into()))?;
-    Ok((alg, digits, period, secret))
-}
-
 /// Computes an RFC 6238 TOTP code from an `otpauth://totp/...` URI or base32
-/// secret at `now_secs`.
+/// secret at `now_secs`, delegating to [`dern_core::totp::totp_at`].
 pub fn compute_totp_now(totp: &str, now_secs: u64) -> Result<TotpResult> {
-    let (alg, digits, period, secret) = parse_totp_spec(totp)?;
-    let counter = (now_secs / period).to_be_bytes();
-    let digest: Zeroizing<Vec<u8>> = match alg {
-        TotpAlg::Sha1 => {
-            let mut m = <Hmac<sha1::Sha1> as Mac>::new_from_slice(&secret)
-                .map_err(|_| AgentError::InvalidRequest("empty TOTP secret".into()))?;
-            m.update(&counter);
-            Zeroizing::new(m.finalize().into_bytes().to_vec())
-        }
-        TotpAlg::Sha256 => {
-            let mut m = <Hmac<sha2::Sha256> as Mac>::new_from_slice(&secret)
-                .map_err(|_| AgentError::InvalidRequest("empty TOTP secret".into()))?;
-            m.update(&counter);
-            Zeroizing::new(m.finalize().into_bytes().to_vec())
-        }
-        TotpAlg::Sha512 => {
-            let mut m = <Hmac<sha2::Sha512> as Mac>::new_from_slice(&secret)
-                .map_err(|_| AgentError::InvalidRequest("empty TOTP secret".into()))?;
-            m.update(&counter);
-            Zeroizing::new(m.finalize().into_bytes().to_vec())
-        }
-    };
-    let offset = usize::from(digest[digest.len() - 1] & 0x0f);
-    let bin = u32::from_be_bytes([
-        digest[offset] & 0x7f,
-        digest[offset + 1],
-        digest[offset + 2],
-        digest[offset + 3],
-    ]);
-    let code = bin % 10u32.pow(digits);
+    let mut generated = dern_core::totp::totp_at(totp, now_secs)?;
     Ok(TotpResult {
-        code: format!("{code:0width$}", width = digits as usize),
-        period,
-        remaining: period - (now_secs % period),
+        code: std::mem::take(&mut generated.code),
+        period: generated.period,
+        remaining: generated.remaining,
     })
-}
-
-fn decode_totp_base32(s: &str) -> Result<Zeroizing<Vec<u8>>> {
-    let clean = Zeroizing::new(
-        s.chars()
-            .filter(|c| !c.is_whitespace() && *c != '-' && *c != '=')
-            .map(|c| c.to_ascii_uppercase())
-            .collect::<String>(),
-    );
-    let mut spec = data_encoding::Specification::new();
-    spec.symbols.push_str("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567");
-    spec.check_trailing_bits = false;
-    let encoding = spec
-        .encoding()
-        .map_err(|e| AgentError::InvalidRequest(e.to_string()))?;
-    let bytes = Zeroizing::new(
-        encoding
-            .decode(clean.as_bytes())
-            .map_err(|_| AgentError::InvalidRequest("invalid base32 TOTP secret".into()))?,
-    );
-    if bytes.is_empty() {
-        return Err(AgentError::InvalidRequest("empty TOTP secret".into()));
-    }
-    Ok(bytes)
 }
 
 /// Production [`AgentBackendFactory`] wired to `dern-store` (`Keyring`,
@@ -1891,8 +1763,12 @@ fn resolve_ssh_signing_key(
     };
 
     let effective_flags = explicit_flags.unwrap_or(match priv_key.algorithm() {
-        SshKeyAlgorithm::Rsa => SSH_AGENT_RSA_SHA2_512,
-        SshKeyAlgorithm::Ed25519 | SshKeyAlgorithm::EcdsaNistP256 => 0,
+        SshKeyAlgorithm::Rsa => {
+            return Err(AgentError::Unsupported(crate::ssh::RSA_DEFERRED_MSG.into()));
+        }
+        SshKeyAlgorithm::Mldsa44Ed25519
+        | SshKeyAlgorithm::Ed25519
+        | SshKeyAlgorithm::EcdsaNistP256 => 0,
     });
     let unsupported_flags = effective_flags & !(SSH_AGENT_RSA_SHA2_256 | SSH_AGENT_RSA_SHA2_512);
     if unsupported_flags != 0 {
@@ -1900,13 +1776,8 @@ fn resolve_ssh_signing_key(
             "unsupported SSH agent sign flags: 0x{effective_flags:x}"
         )));
     }
-    if priv_key.algorithm() == SshKeyAlgorithm::Rsa
-        && (effective_flags & (SSH_AGENT_RSA_SHA2_256 | SSH_AGENT_RSA_SHA2_512)) == 0
-    {
-        return Err(AgentError::Unsupported(
-            "legacy SHA-1 ssh-rsa signing is disabled; pass SSH_AGENT_RSA_SHA2_256 or SSH_AGENT_RSA_SHA2_512"
-                .into(),
-        ));
+    if priv_key.algorithm() == SshKeyAlgorithm::Rsa {
+        return Err(AgentError::Unsupported(crate::ssh::RSA_DEFERRED_MSG.into()));
     }
 
     Ok((identity, priv_key, effective_flags))

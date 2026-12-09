@@ -1,22 +1,25 @@
-//! OpenSSH private key parser (`openssh-key-v1`), signer, `SSH_AUTH_SOCK` wire
+//! `OpenSSH` private key parser (`openssh-key-v1`), signer, `SSH_AUTH_SOCK` wire
 //! server (`draft-miller-ssh-agent`), and Git `gpg.format = ssh` (`SSHSIG`)
-//! helpers.
+//! helpers backed by `RustCrypto` `ssh-key`.
 //!
 //! # Security model
 //!
-//! * All private key material (decoded PEM buffers, private sections, `Ed25519`
-//!   seeds, `P-256` scalars, and `RSA` CRT parameters) is strictly wrapped in
-//!   [`Zeroizing`] and wiped immediately on drop.
+//! * Supported signing algorithms are post-quantum hybrid
+//!   `ssh-mldsa44-ed25519`, `ssh-ed25519`, and `ecdsa-sha2-nistp256`. `RSA` SSH
+//!   keys (`ssh-rsa`) are explicitly deferred under Dern's `no-rsa` policy.
+//! * All private key material (decoded PEM buffers, `Ed25519` seeds, `P-256`
+//!   scalars, and `ML-DSA-44` + `Ed25519` seeds) is held in zeroizing memory
+//!   and wiped immediately on drop.
 //! * `SSH_AGENTC_REQUEST_IDENTITIES (11)` exposes ONLY unlocked active vault
 //!   `#SshKey` items and returns an empty list (`0` identities) when the daemon
 //!   is locked.
 //! * Every `SSH_AGENTC_SIGN_REQUEST (13)` and IPC SSH sign request is gated by
 //!   an explicit [`SshSignPolicy`] hook (defaulting to [`crate::ApprovalHandler`]
 //!   with [`crate::ActionKind::SshSign`]).
-//! * The Unix domain socket listener reuses [`crate::ipc::UnixSocketListener`]
-//!   (`0o700` parent directory, `0o600` socket permissions, `.lock` advisory
-//!   file lock, and `peer_cred` same-UID + process verification) and bounds all
-//!   incoming frames to [`MAX_SSH_AGENT_FRAME_BYTES`] (1 MiB).
+//! * The Unix domain socket listener reuses [`crate::ipc`] (`0o700` parent
+//!   directory, `0o600` socket permissions, `.lock` advisory file lock, and
+//!   `peer_cred` same-UID + process verification) and bounds all incoming frames
+//!   to [`MAX_SSH_AGENT_FRAME_BYTES`] (1 MiB).
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -24,19 +27,16 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use base64::engine::general_purpose::{
-    STANDARD as BASE64_STD, STANDARD_NO_PAD as BASE64_STD_NO_PAD,
-};
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use dern_core::encoding::sha256;
 use p256::ecdsa::SigningKey as P256SigningKey;
 use p256::ecdsa::signature::Signer as _;
-use ring::rand::SystemRandom;
-use ring::rsa::{KeyPairComponents, PublicKeyComponents};
-use ring::signature::{
-    Ed25519KeyPair, KeyPair as _, RSA_PKCS1_SHA256, RSA_PKCS1_SHA512, RsaKeyPair,
-};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha512};
+use ssh_key::encoding::{Decode as _, Decoder, Encode as _};
+use ssh_key::{
+    Algorithm, EcdsaCurve, Fingerprint, HashAlg, LineEnding, PrivateKey, PublicKey, Signature,
+    SshSig,
+};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{Mutex, watch};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -47,13 +47,13 @@ use crate::ipc::{PeerIdentity, PeerPolicy};
 use crate::protocol::ActionKind;
 use crate::server::{ApprovalHandler, DefaultApprovalHandler};
 
-/// Environment variable read by OpenSSH clients (`ssh`, `ssh-add`, `ssh-keygen`, `git`).
+/// Environment variable read by `OpenSSH` clients (`ssh`, `ssh-add`, `ssh-keygen`, `git`).
 pub const SSH_AGENT_ENV: &str = "SSH_AUTH_SOCK";
 
 /// Environment variable overriding Dern's default SSH agent socket path.
 pub const DERN_SSH_AUTH_SOCK_ENV: &str = "DERN_SSH_AUTH_SOCK";
 
-/// Maximum OpenSSH agent wire frame size (1 MiB).
+/// Maximum `OpenSSH` agent wire frame size (1 MiB).
 pub const MAX_SSH_AGENT_FRAME_BYTES: usize = 1024 * 1024;
 
 /// Maximum accepted PEM private key size (512 KiB).
@@ -62,40 +62,36 @@ const MAX_OPENSSH_PEM_BYTES: usize = 512 * 1024;
 /// Maximum number of SSH identities answered in one `SSH_AGENT_IDENTITIES_ANSWER`.
 const MAX_IDENTITIES_ANSWER: usize = 1024;
 
-/// OpenSSH agent protocol generic failure (`SSH_AGENT_FAILURE`).
+/// `OpenSSH` agent protocol generic failure (`SSH_AGENT_FAILURE`).
 pub const SSH_AGENT_FAILURE: u8 = 5;
 
-/// OpenSSH agent protocol generic success (`SSH_AGENT_SUCCESS`).
+/// `OpenSSH` agent protocol generic success (`SSH_AGENT_SUCCESS`).
 pub const SSH_AGENT_SUCCESS: u8 = 6;
 
-/// OpenSSH agent request to list identities (`SSH_AGENTC_REQUEST_IDENTITIES`).
+/// `OpenSSH` agent request to list identities (`SSH_AGENTC_REQUEST_IDENTITIES`).
 pub const SSH_AGENTC_REQUEST_IDENTITIES: u8 = 11;
 
-/// OpenSSH agent response listing identities (`SSH_AGENT_IDENTITIES_ANSWER`).
+/// `OpenSSH` agent response listing identities (`SSH_AGENT_IDENTITIES_ANSWER`).
 pub const SSH_AGENT_IDENTITIES_ANSWER: u8 = 12;
 
-/// OpenSSH agent request to sign data (`SSH_AGENTC_SIGN_REQUEST`).
+/// `OpenSSH` agent request to sign data (`SSH_AGENTC_SIGN_REQUEST`).
 pub const SSH_AGENTC_SIGN_REQUEST: u8 = 13;
 
-/// OpenSSH agent signature response (`SSH_AGENT_SIGN_RESPONSE`).
+/// `OpenSSH` agent signature response (`SSH_AGENT_SIGN_RESPONSE`).
 pub const SSH_AGENT_SIGN_RESPONSE: u8 = 14;
 
-/// OpenSSH agent extension request (`SSH_AGENTC_EXTENSION`).
+/// `OpenSSH` agent extension request (`SSH_AGENTC_EXTENSION`).
 pub const SSH_AGENTC_EXTENSION: u8 = 27;
 
-/// Flag requesting `rsa-sha2-256` signature algorithm for `ssh-rsa` keys.
+/// Legacy wire flag requesting `rsa-sha2-256` (retained for wire compatibility).
 pub const SSH_AGENT_RSA_SHA2_256: u32 = 0x02;
 
-/// Flag requesting `rsa-sha2-512` signature algorithm for `ssh-rsa` keys.
+/// Legacy wire flag requesting `rsa-sha2-512` (retained for wire compatibility).
 pub const SSH_AGENT_RSA_SHA2_512: u32 = 0x04;
 
-const OPENSSH_KEY_V1_MAGIC: &[u8] = b"openssh-key-v1\0";
-const OPENSSH_PRIV_BEGIN: &str = "-----BEGIN OPENSSH PRIVATE KEY-----";
-const OPENSSH_PRIV_END: &str = "-----END OPENSSH PRIVATE KEY-----";
-const SSHSIG_BEGIN: &str = "-----BEGIN SSH SIGNATURE-----";
-const SSHSIG_END: &str = "-----END SSH SIGNATURE-----";
 const SSHSIG_MAGIC: &[u8] = b"SSHSIG";
-const SSHSIG_VERSION: u32 = 1;
+pub(crate) const RSA_DEFERRED_MSG: &str =
+    "RSA SSH keys are deferred under Dern's no-rsa policy; use ssh-mldsa44-ed25519 or ssh-ed25519";
 
 /// Returns the default `SSH_AUTH_SOCK` path (`~/.local/state/dern/ssh-agent.sock`
 /// on Unix, or `$DERN_SSH_AUTH_SOCK` if overridden).
@@ -152,11 +148,14 @@ pub fn ssh_socket_path_for_home(home: &Path) -> PathBuf {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SshKeyAlgorithm {
+    /// `ssh-mldsa44-ed25519` (post-quantum hybrid `ML-DSA-44` + `Ed25519`).
+    Mldsa44Ed25519,
     /// `ssh-ed25519` (`Ed25519`).
     Ed25519,
     /// `ecdsa-sha2-nistp256` (`ECDSA` over NIST `P-256`).
     EcdsaNistP256,
-    /// `ssh-rsa` (`RSASSA-PKCS1-v1_5` with `SHA-256` or `SHA-512`).
+    /// `ssh-rsa` (deferred under Dern's `no-rsa` policy; loading or signing
+    /// returns [`AgentError::Unsupported`]).
     Rsa,
 }
 
@@ -165,6 +164,7 @@ impl SshKeyAlgorithm {
     #[must_use]
     pub const fn ssh_name(self) -> &'static str {
         match self {
+            Self::Mldsa44Ed25519 => "ssh-mldsa44-ed25519",
             Self::Ed25519 => "ssh-ed25519",
             Self::EcdsaNistP256 => "ecdsa-sha2-nistp256",
             Self::Rsa => "ssh-rsa",
@@ -198,6 +198,13 @@ impl SshSigHashAlgorithm {
             Self::Sha512 => "sha512",
         }
     }
+
+    const fn to_ssh_key(self) -> HashAlg {
+        match self {
+            Self::Sha256 => HashAlg::Sha256,
+            Self::Sha512 => HashAlg::Sha512,
+        }
+    }
 }
 
 impl fmt::Display for SshSigHashAlgorithm {
@@ -218,7 +225,7 @@ pub struct SshIdentity {
     pub item_name: String,
     /// Parsed SSH key algorithm.
     pub algorithm: SshKeyAlgorithm,
-    /// Canonical key type string (`ssh-ed25519`, `ecdsa-sha2-nistp256`, `ssh-rsa`).
+    /// Canonical key type string (`ssh-mldsa44-ed25519`, `ssh-ed25519`, `ecdsa-sha2-nistp256`).
     pub key_type: String,
     /// Key comment (`openssh-key-v1` comment, `publicKey` comment, or item name).
     pub comment: String,
@@ -305,7 +312,10 @@ impl ZeroizeOnDrop for SshKeyEntry {}
 /// key blob, matching `ssh-keygen -lf` and [`dern_core::generate`].
 #[must_use]
 pub fn ssh_fingerprint_sha256(public_blob: &[u8]) -> String {
-    format!("SHA256:{}", BASE64_STD_NO_PAD.encode(sha256(public_blob)))
+    if let Ok(pk) = PublicKey::from_bytes(public_blob) {
+        return pk.fingerprint(HashAlg::Sha256).to_string();
+    }
+    Fingerprint::Sha256(sha256(public_blob)).to_string()
 }
 
 /// Formats a single-line `OpenSSH` public key (`<type> <base64> [comment]`).
@@ -326,12 +336,17 @@ pub fn format_ssh_public_key_line(
             "SSH key comment must not contain control characters".into(),
         ));
     }
-    let b64 = BASE64_STD.encode(public_blob);
-    if clean_comment.is_empty() {
-        Ok(format!("{kt} {b64}"))
-    } else {
-        Ok(format!("{kt} {b64} {clean_comment}"))
+    let mut pk = PublicKey::from_bytes(public_blob).map_err(|e| {
+        AgentError::InvalidRequest(format!("invalid SSH public key wire blob: {e}"))
+    })?;
+    if pk.algorithm().as_str() != kt {
+        return Err(AgentError::InvalidRequest(
+            "SSH public key type does not match wire blob algorithm".into(),
+        ));
     }
+    pk.set_comment(clean_comment);
+    pk.to_openssh()
+        .map_err(|e| AgentError::InvalidRequest(format!("encoding SSH public key line: {e}")))
 }
 
 /// Parses a single-line `OpenSSH` public key (`<type> <base64> [comment]`),
@@ -343,86 +358,47 @@ pub fn parse_openssh_public_key(line: &str) -> Result<(String, Vec<u8>, String)>
             "SSH public key line must be non-empty single-line text".into(),
         ));
     }
-    let mut parts = trimmed.splitn(3, char::is_whitespace);
+    let mut parts = trimmed.splitn(3, ' ');
     let key_type = parts
         .next()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AgentError::InvalidRequest("missing SSH public key type".into()))?;
-    let blob_b64 = parts
-        .next()
-        .map(str::trim_start)
-        .and_then(|s| s.split_whitespace().next())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| AgentError::InvalidRequest("missing SSH public key payload".into()))?;
-    let after_type = trimmed
-        .strip_prefix(key_type)
-        .map(str::trim_start)
-        .unwrap_or_default();
-    let comment = after_type
-        .strip_prefix(blob_b64)
-        .map_or("", str::trim)
-        .to_owned();
-    let blob = BASE64_STD
-        .decode(blob_b64.as_bytes())
-        .map_err(|e| AgentError::InvalidRequest(format!("invalid base64 SSH public key: {e}")))?;
-
-    let mut cur = blob.as_slice();
-    let inner_type = read_ssh_string(&mut cur)
-        .map_err(|_| AgentError::InvalidRequest("malformed SSH public key wire blob".into()))?;
-    if inner_type != key_type.as_bytes() {
+    let rest_after_type = parts.next().unwrap_or_default().trim_start();
+    let (blob_b64, comment_part) = if let Some((b64, rest)) = rest_after_type.split_once(' ') {
+        (b64, rest.trim())
+    } else {
+        (rest_after_type, "")
+    };
+    if blob_b64.is_empty() {
         return Err(AgentError::InvalidRequest(
-            "SSH public key prefix does not match wire algorithm".into(),
+            "missing SSH public key payload".into(),
         ));
     }
-    Ok((key_type.to_owned(), blob, comment))
-}
-
-#[derive(Clone)]
-struct RsaPrivateMaterial {
-    n: Vec<u8>,
-    e: Vec<u8>,
-    d: Zeroizing<Vec<u8>>,
-    p: Zeroizing<Vec<u8>>,
-    q: Zeroizing<Vec<u8>>,
-    d_p: Zeroizing<Vec<u8>>,
-    d_q: Zeroizing<Vec<u8>>,
-    q_inv: Zeroizing<Vec<u8>>,
-}
-
-impl Zeroize for RsaPrivateMaterial {
-    fn zeroize(&mut self) {
-        self.d.zeroize();
-        self.p.zeroize();
-        self.q.zeroize();
-        self.d_p.zeroize();
-        self.d_q.zeroize();
-        self.q_inv.zeroize();
-    }
-}
-
-enum SshPrivateKeyKind {
-    Ed25519 { seed: Zeroizing<[u8; 32]> },
-    EcdsaNistP256 { scalar: Zeroizing<[u8; 32]> },
-    Rsa(RsaPrivateMaterial),
-}
-
-impl Zeroize for SshPrivateKeyKind {
-    fn zeroize(&mut self) {
-        match self {
-            Self::Ed25519 { seed } => seed.zeroize(),
-            Self::EcdsaNistP256 { scalar } => scalar.zeroize(),
-            Self::Rsa(rsa) => rsa.zeroize(),
-        }
-    }
+    let normalized = if comment_part.is_empty() {
+        format!("{key_type} {blob_b64}")
+    } else {
+        format!("{key_type} {blob_b64} {comment_part}")
+    };
+    let pk = PublicKey::from_openssh(&normalized)
+        .map_err(|e| AgentError::InvalidRequest(format!("invalid OpenSSH public key: {e}")))?;
+    let blob = pk
+        .to_bytes()
+        .map_err(|e| AgentError::InvalidRequest(format!("encoding SSH public key blob: {e}")))?;
+    let comment_raw = pk
+        .comment()
+        .as_str()
+        .map_err(|_| AgentError::InvalidRequest("SSH key comment is not valid UTF-8".into()))?;
+    let comment = decode_comment_str(comment_raw)?;
+    Ok((pk.algorithm().as_str().to_owned(), blob, comment))
 }
 
 /// Parsed unencrypted `openssh-key-v1` private key holding all secret material
-/// strictly in [`Zeroizing`] memory.
+/// in zeroizing memory via `ssh-key`.
 pub struct SshPrivateKey {
     algorithm: SshKeyAlgorithm,
     public_blob: Vec<u8>,
     comment: String,
-    kind: SshPrivateKeyKind,
+    inner: Option<PrivateKey>,
 }
 
 impl fmt::Debug for SshPrivateKey {
@@ -438,7 +414,7 @@ impl fmt::Debug for SshPrivateKey {
 
 impl Zeroize for SshPrivateKey {
     fn zeroize(&mut self) {
-        self.kind.zeroize();
+        self.inner = None;
         self.comment.zeroize();
     }
 }
@@ -452,93 +428,94 @@ impl Drop for SshPrivateKey {
 impl ZeroizeOnDrop for SshPrivateKey {}
 
 impl SshPrivateKey {
-    /// Parses an unencrypted `openssh-key-v1` PEM private key (`ssh-ed25519`,
-    /// `ecdsa-sha2-nistp256`, or `ssh-rsa`).
+    /// Parses an unencrypted `openssh-key-v1` PEM private key (`ssh-mldsa44-ed25519`,
+    /// `ssh-ed25519`, or `ecdsa-sha2-nistp256`).
     pub fn from_openssh_pem(pem: &str) -> Result<Self> {
-        let trimmed = pem.trim();
+        let trimmed = Zeroizing::new(pem.trim().to_owned());
+        if trimmed.is_empty() {
+            return Err(AgentError::InvalidRequest(
+                "empty OpenSSH private key PEM".into(),
+            ));
+        }
         if trimmed.len() > MAX_OPENSSH_PEM_BYTES {
             return Err(AgentError::InvalidRequest(
                 "OpenSSH private key exceeds maximum size".into(),
             ));
         }
-        let after_begin = trimmed
-            .strip_prefix(OPENSSH_PRIV_BEGIN)
-            .ok_or_else(|| {
-                AgentError::InvalidRequest(
-                    "missing -----BEGIN OPENSSH PRIVATE KEY----- header".into(),
-                )
-            })?
-            .trim_start();
-        let body_raw = after_begin.strip_suffix(OPENSSH_PRIV_END).ok_or_else(|| {
-            AgentError::InvalidRequest("missing -----END OPENSSH PRIVATE KEY----- footer".into())
+
+        let private_key = PrivateKey::from_openssh(trimmed.as_bytes()).map_err(|err| match err {
+            ssh_key::Error::Encrypted => AgentError::Unsupported(
+                "passphrase-encrypted OpenSSH private keys are not supported; store an unencrypted openssh-key-v1 PEM"
+                    .into(),
+            ),
+            ssh_key::Error::AlgorithmUnsupported { algorithm } => {
+                if matches!(algorithm, Algorithm::Rsa { .. }) {
+                    AgentError::Unsupported(RSA_DEFERRED_MSG.into())
+                } else {
+                    AgentError::Unsupported(format!("unsupported OpenSSH key type {algorithm}"))
+                }
+            }
+            other => AgentError::InvalidRequest(format!("invalid OpenSSH private key: {other}")),
         })?;
 
-        let b64 = Zeroizing::new(
-            body_raw
-                .chars()
-                .filter(|c| !c.is_ascii_whitespace())
-                .collect::<String>(),
-        );
-        if b64.is_empty() {
-            return Err(AgentError::InvalidRequest(
-                "empty OpenSSH private key payload".into(),
-            ));
-        }
-        let raw = Zeroizing::new(BASE64_STD.decode(b64.as_bytes()).map_err(|e| {
-            AgentError::InvalidRequest(format!("invalid base64 in OpenSSH private key: {e}"))
-        })?);
-
-        let mut cur = raw.as_slice();
-        if !cur.starts_with(OPENSSH_KEY_V1_MAGIC) {
-            return Err(AgentError::InvalidRequest(
-                "missing openssh-key-v1 magic header".into(),
-            ));
-        }
-        cur = &cur[OPENSSH_KEY_V1_MAGIC.len()..];
-
-        let ciphername = read_ssh_string(&mut cur)?;
-        let kdfname = read_ssh_string(&mut cur)?;
-        let kdfoptions = read_ssh_string(&mut cur)?;
-        if ciphername != b"none" || kdfname != b"none" || !kdfoptions.is_empty() {
+        if private_key.is_encrypted() {
             return Err(AgentError::Unsupported(
                 "passphrase-encrypted OpenSSH private keys are not supported; store an unencrypted openssh-key-v1 PEM"
                     .into(),
             ));
         }
 
-        let num_keys = read_u32(&mut cur)?;
-        if num_keys != 1 {
-            return Err(AgentError::InvalidRequest(format!(
-                "expected 1 key in openssh-key-v1 container, got {num_keys}"
-            )));
-        }
-        let outer_pub_blob = read_ssh_string(&mut cur)?;
-        let priv_section = Zeroizing::new(read_ssh_string(&mut cur)?.to_vec());
-        if !cur.is_empty() {
-            return Err(AgentError::InvalidRequest(
-                "trailing bytes after openssh-key-v1 container".into(),
-            ));
-        }
+        let algorithm = match private_key.algorithm() {
+            Algorithm::MlDsa44Ed25519 => SshKeyAlgorithm::Mldsa44Ed25519,
+            Algorithm::Ed25519 => SshKeyAlgorithm::Ed25519,
+            Algorithm::Ecdsa {
+                curve: EcdsaCurve::NistP256,
+            } => {
+                let Some(ssh_key::private::EcdsaKeypair::NistP256 { public, private }) =
+                    private_key.key_data().ecdsa()
+                else {
+                    return Err(AgentError::InvalidRequest(
+                        "malformed NIST P-256 private key".into(),
+                    ));
+                };
+                let signing = P256SigningKey::from_slice(private.as_slice())
+                    .map_err(|_| AgentError::Crypto("invalid NIST P-256 private scalar".into()))?;
+                if signing.verifying_key().to_sec1_point(false).as_bytes() != public.as_ref() {
+                    return Err(AgentError::Crypto(
+                        "P-256 public point does not match private scalar".into(),
+                    ));
+                }
+                SshKeyAlgorithm::EcdsaNistP256
+            }
+            Algorithm::Rsa { .. } => {
+                return Err(AgentError::Unsupported(RSA_DEFERRED_MSG.into()));
+            }
+            other => {
+                return Err(AgentError::Unsupported(format!(
+                    "unsupported OpenSSH key type {other}"
+                )));
+            }
+        };
 
-        let mut pcur = priv_section.as_slice();
-        let checkint1 = read_u32(&mut pcur)?;
-        let checkint2 = read_u32(&mut pcur)?;
-        if checkint1 != checkint2 {
-            return Err(AgentError::InvalidRequest(
-                "openssh-key-v1 checkint mismatch".into(),
-            ));
-        }
+        let comment_raw = private_key
+            .comment()
+            .as_str()
+            .map_err(|_| AgentError::InvalidRequest("SSH key comment is not valid UTF-8".into()))?;
+        let comment = decode_comment_str(comment_raw)?;
+        let public_blob = private_key.public_key().to_bytes().map_err(|e| {
+            AgentError::InvalidRequest(format!("encoding SSH public key blob: {e}"))
+        })?;
 
-        let key_type = read_ssh_string(&mut pcur)?;
-        match key_type {
-            b"ssh-ed25519" => parse_openssh_ed25519(pcur, priv_section.len(), outer_pub_blob),
-            b"ecdsa-sha2-nistp256" => parse_openssh_p256(pcur, priv_section.len(), outer_pub_blob),
-            b"ssh-rsa" => parse_openssh_rsa(pcur, priv_section.len(), outer_pub_blob),
-            other => Err(AgentError::Unsupported(format!(
-                "unsupported OpenSSH key type {}",
-                String::from_utf8_lossy(other)
-            ))),
-        }
+        Ok(Self {
+            algorithm,
+            public_blob,
+            comment,
+            inner: Some(private_key),
+        })
+    }
+
+    fn inner_key(&self) -> Result<&PrivateKey> {
+        self.inner.as_ref().ok_or(AgentError::Locked)
     }
 
     /// Returns the SSH key algorithm.
@@ -586,336 +563,26 @@ impl SshPrivateKey {
                 "unsupported SSH agent sign flags: 0x{flags:x}"
             )));
         }
-        match &self.kind {
-            SshPrivateKeyKind::Ed25519 { seed } => {
-                let pair = Ed25519KeyPair::from_seed_unchecked(&**seed)
-                    .map_err(|_| AgentError::Crypto("invalid Ed25519 key seed".into()))?;
-                let sig = pair.sign(data);
-                let mut out = Vec::with_capacity(4 + 11 + 4 + sig.as_ref().len());
-                write_ssh_string(&mut out, b"ssh-ed25519");
-                write_ssh_string(&mut out, sig.as_ref());
-                Ok(out)
-            }
-            SshPrivateKeyKind::EcdsaNistP256 { scalar } => {
-                let signing = P256SigningKey::from_bytes((&**scalar).into())
-                    .map_err(|_| AgentError::Crypto("invalid P-256 signing key".into()))?;
-                let sig: p256::ecdsa::Signature = signing.sign(data);
-                let raw = sig.to_bytes();
-                let (r, s) = raw.split_at(32);
-                let mut inner = Vec::with_capacity(4 + 33 + 4 + 33);
-                write_ssh_mpint(&mut inner, r);
-                write_ssh_mpint(&mut inner, s);
-                let mut out = Vec::with_capacity(4 + 19 + 4 + inner.len());
-                write_ssh_string(&mut out, b"ecdsa-sha2-nistp256");
-                write_ssh_string(&mut out, &inner);
-                Ok(out)
-            }
-            SshPrivateKeyKind::Rsa(material) => {
-                let (padding, alg_name): (&'static dyn ring::signature::RsaEncoding, &[u8]) =
-                    if (flags & SSH_AGENT_RSA_SHA2_512) != 0 {
-                        (&RSA_PKCS1_SHA512, b"rsa-sha2-512")
-                    } else if (flags & SSH_AGENT_RSA_SHA2_256) != 0 {
-                        (&RSA_PKCS1_SHA256, b"rsa-sha2-256")
-                    } else {
-                        return Err(AgentError::Unsupported(
-                            "legacy SHA-1 ssh-rsa signing is disabled; pass SSH_AGENT_RSA_SHA2_256 or SSH_AGENT_RSA_SHA2_512"
-                                .into(),
-                        ));
-                    };
-                let pair = build_ring_rsa_keypair(material)?;
-                let mut sig = vec![0u8; pair.public().modulus_len()];
-                pair.sign(padding, &SystemRandom::new(), data, &mut sig)
-                    .map_err(|_| AgentError::Crypto("RSA signature generation failed".into()))?;
-                let mut out = Vec::with_capacity(4 + alg_name.len() + 4 + sig.len());
-                write_ssh_string(&mut out, alg_name);
-                write_ssh_string(&mut out, &sig);
-                Ok(out)
-            }
+        if self.algorithm == SshKeyAlgorithm::Rsa {
+            return Err(AgentError::Unsupported(RSA_DEFERRED_MSG.into()));
         }
+        let key = self.inner_key()?;
+        let signature = key
+            .try_sign(data)
+            .map_err(|e| AgentError::Crypto(format!("SSH signature generation failed: {e}")))?;
+        signature
+            .encode_vec()
+            .map_err(|e| AgentError::Crypto(format!("encoding SSH signature blob: {e}")))
     }
 }
 
-fn parse_openssh_ed25519(
-    mut pcur: &[u8],
-    priv_section_len: usize,
-    outer_pub_blob: &[u8],
-) -> Result<SshPrivateKey> {
-    let pub_bytes = read_ssh_string(&mut pcur)?;
-    let sk64 = Zeroizing::new(read_ssh_string(&mut pcur)?.to_vec());
-    let comment_raw = read_ssh_string(&mut pcur)?;
-    verify_openssh_padding(pcur, priv_section_len)?;
-
-    if pub_bytes.len() != 32 || sk64.len() != 64 || &sk64[32..] != pub_bytes {
-        return Err(AgentError::InvalidRequest(
-            "malformed ssh-ed25519 private key material".into(),
-        ));
-    }
-    let mut seed = Zeroizing::new([0u8; 32]);
-    seed.copy_from_slice(&sk64[..32]);
-    let pair = Ed25519KeyPair::from_seed_unchecked(&*seed)
-        .map_err(|_| AgentError::Crypto("invalid Ed25519 private key seed".into()))?;
-    if pair.public_key().as_ref() != pub_bytes {
-        return Err(AgentError::Crypto(
-            "Ed25519 public key does not match private seed".into(),
-        ));
-    }
-    let mut expected_pub_blob = Vec::with_capacity(4 + 11 + 4 + 32);
-    write_ssh_string(&mut expected_pub_blob, b"ssh-ed25519");
-    write_ssh_string(&mut expected_pub_blob, pub_bytes);
-    if outer_pub_blob != expected_pub_blob.as_slice() {
-        return Err(AgentError::InvalidRequest(
-            "outer OpenSSH public key does not match Ed25519 private key".into(),
-        ));
-    }
-    let comment = decode_comment(comment_raw)?;
-    Ok(SshPrivateKey {
-        algorithm: SshKeyAlgorithm::Ed25519,
-        public_blob: expected_pub_blob,
-        comment,
-        kind: SshPrivateKeyKind::Ed25519 { seed },
-    })
-}
-
-fn parse_openssh_p256(
-    mut pcur: &[u8],
-    priv_section_len: usize,
-    outer_pub_blob: &[u8],
-) -> Result<SshPrivateKey> {
-    let curve = read_ssh_string(&mut pcur)?;
-    if curve != b"nistp256" {
-        return Err(AgentError::Unsupported(format!(
-            "unsupported ECDSA curve {}; only nistp256 is supported",
-            String::from_utf8_lossy(curve)
-        )));
-    }
-    let q = read_ssh_string(&mut pcur)?;
-    if q.len() != 65 || q[0] != 0x04 {
-        return Err(AgentError::InvalidRequest(
-            "malformed uncompressed NIST P-256 public point".into(),
-        ));
-    }
-    let d_mpint = Zeroizing::new(read_ssh_string(&mut pcur)?.to_vec());
-    let comment_raw = read_ssh_string(&mut pcur)?;
-    verify_openssh_padding(pcur, priv_section_len)?;
-
-    let d_min = parse_positive_mpint(&d_mpint, "P-256 scalar")?;
-    if d_min.len() > 32 {
-        return Err(AgentError::InvalidRequest(
-            "P-256 private scalar exceeds 32 bytes".into(),
-        ));
-    }
-    let mut scalar = Zeroizing::new([0u8; 32]);
-    let offset = 32 - d_min.len();
-    scalar[offset..].copy_from_slice(&d_min);
-    let signing = P256SigningKey::from_bytes((&*scalar).into())
-        .map_err(|_| AgentError::Crypto("invalid NIST P-256 private scalar".into()))?;
-    if signing.verifying_key().to_sec1_point(false).as_bytes() != q {
-        return Err(AgentError::Crypto(
-            "P-256 public point does not match private scalar".into(),
-        ));
-    }
-    let mut expected_pub_blob = Vec::with_capacity(4 + 19 + 4 + 8 + 4 + 65);
-    write_ssh_string(&mut expected_pub_blob, b"ecdsa-sha2-nistp256");
-    write_ssh_string(&mut expected_pub_blob, b"nistp256");
-    write_ssh_string(&mut expected_pub_blob, q);
-    if outer_pub_blob != expected_pub_blob.as_slice() {
-        return Err(AgentError::InvalidRequest(
-            "outer OpenSSH public key does not match P-256 private key".into(),
-        ));
-    }
-    let comment = decode_comment(comment_raw)?;
-    Ok(SshPrivateKey {
-        algorithm: SshKeyAlgorithm::EcdsaNistP256,
-        public_blob: expected_pub_blob,
-        comment,
-        kind: SshPrivateKeyKind::EcdsaNistP256 { scalar },
-    })
-}
-
-fn parse_openssh_rsa(
-    mut pcur: &[u8],
-    priv_section_len: usize,
-    outer_pub_blob: &[u8],
-) -> Result<SshPrivateKey> {
-    let n_raw = read_ssh_string(&mut pcur)?;
-    let e_raw = read_ssh_string(&mut pcur)?;
-    let d_raw = Zeroizing::new(read_ssh_string(&mut pcur)?.to_vec());
-    let iqmp_raw = Zeroizing::new(read_ssh_string(&mut pcur)?.to_vec());
-    let p_raw = Zeroizing::new(read_ssh_string(&mut pcur)?.to_vec());
-    let q_raw = Zeroizing::new(read_ssh_string(&mut pcur)?.to_vec());
-    let comment_raw = read_ssh_string(&mut pcur)?;
-    verify_openssh_padding(pcur, priv_section_len)?;
-
-    let modulus_n = parse_positive_mpint(n_raw, "RSA modulus n")?.to_vec();
-    let pub_exp_e = parse_positive_mpint(e_raw, "RSA exponent e")?.to_vec();
-    let priv_exp_d = parse_positive_mpint(&d_raw, "RSA private exponent d")?;
-    let q_inv = parse_positive_mpint(&iqmp_raw, "RSA CRT iqmp")?;
-    let prime_p = parse_positive_mpint(&p_raw, "RSA prime p")?;
-    let prime_q = parse_positive_mpint(&q_raw, "RSA prime q")?;
-
-    let p_minus_1 = big_sub_one(&prime_p)?;
-    let q_minus_1 = big_sub_one(&prime_q)?;
-    let d_p = big_mod(&priv_exp_d, &p_minus_1)?;
-    let d_q = big_mod(&priv_exp_d, &q_minus_1)?;
-
-    let material = RsaPrivateMaterial {
-        n: modulus_n,
-        e: pub_exp_e,
-        d: priv_exp_d,
-        p: prime_p,
-        q: prime_q,
-        d_p,
-        d_q,
-        q_inv,
-    };
-    let _pair = build_ring_rsa_keypair(&material)?;
-
-    let mut expected_pub_blob = Vec::with_capacity(16 + material.e.len() + material.n.len());
-    write_ssh_string(&mut expected_pub_blob, b"ssh-rsa");
-    write_ssh_mpint(&mut expected_pub_blob, &material.e);
-    write_ssh_mpint(&mut expected_pub_blob, &material.n);
-    if outer_pub_blob != expected_pub_blob.as_slice() {
-        return Err(AgentError::InvalidRequest(
-            "outer OpenSSH public key does not match RSA private key".into(),
-        ));
-    }
-    let comment = decode_comment(comment_raw)?;
-    Ok(SshPrivateKey {
-        algorithm: SshKeyAlgorithm::Rsa,
-        public_blob: expected_pub_blob,
-        comment,
-        kind: SshPrivateKeyKind::Rsa(material),
-    })
-}
-
-fn build_ring_rsa_keypair(mat: &RsaPrivateMaterial) -> Result<RsaKeyPair> {
-    let comps = KeyPairComponents {
-        public_key: PublicKeyComponents {
-            n: mat.n.as_slice(),
-            e: mat.e.as_slice(),
-        },
-        d: mat.d.as_slice(),
-        p: mat.p.as_slice(),
-        q: mat.q.as_slice(),
-        dP: mat.d_p.as_slice(),
-        dQ: mat.d_q.as_slice(),
-        qInv: mat.q_inv.as_slice(),
-    };
-    RsaKeyPair::from_components(&comps).map_err(|e| {
-        AgentError::InvalidRequest(format!("invalid RSA key components for ring: {e}"))
-    })
-}
-
-fn decode_comment(raw: &[u8]) -> Result<String> {
-    let s = std::str::from_utf8(raw)
-        .map_err(|_| AgentError::InvalidRequest("SSH key comment is not valid UTF-8".into()))?;
-    if s.chars().any(char::is_control) {
+fn decode_comment_str(raw: &str) -> Result<String> {
+    if raw.chars().any(char::is_control) {
         return Err(AgentError::InvalidRequest(
             "SSH key comment must not contain control characters".into(),
         ));
     }
-    Ok(s.trim().to_owned())
-}
-
-fn verify_openssh_padding(pad: &[u8], priv_section_len: usize) -> Result<()> {
-    if !priv_section_len.is_multiple_of(8) || pad.len() >= 8 {
-        return Err(AgentError::InvalidRequest(
-            "invalid openssh-key-v1 private section padding length".into(),
-        ));
-    }
-    for (idx, &byte) in pad.iter().enumerate() {
-        let expected = u8::try_from(idx + 1).expect("padding length < 8");
-        if byte != expected {
-            return Err(AgentError::InvalidRequest(
-                "invalid openssh-key-v1 private section padding bytes".into(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn parse_positive_mpint(raw: &[u8], label: &str) -> Result<Zeroizing<Vec<u8>>> {
-    if raw.is_empty() {
-        return Err(AgentError::InvalidRequest(format!(
-            "{label} mpint must be positive"
-        )));
-    }
-    if (raw[0] & 0x80) != 0 {
-        return Err(AgentError::InvalidRequest(format!(
-            "{label} mpint must not be negative"
-        )));
-    }
-    let stripped = match raw.iter().position(|&b| b != 0) {
-        Some(pos) => &raw[pos..],
-        None => {
-            return Err(AgentError::InvalidRequest(format!(
-                "{label} mpint must be non-zero"
-            )));
-        }
-    };
-    Ok(Zeroizing::new(stripped.to_vec()))
-}
-
-fn big_sub_one(val: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    if val.is_empty() || val.iter().all(|&b| b == 0) {
-        return Err(AgentError::InvalidRequest(
-            "RSA prime must be greater than 1".into(),
-        ));
-    }
-    let mut out = Zeroizing::new(val.to_vec());
-    for slot in out.iter_mut().rev() {
-        if *slot > 0 {
-            *slot -= 1;
-            break;
-        }
-        *slot = 0xff;
-    }
-    let first_nz = out
-        .iter()
-        .position(|&b| b != 0)
-        .ok_or_else(|| AgentError::InvalidRequest("RSA prime must be greater than 1".into()))?;
-    if first_nz > 0 {
-        let trimmed = Zeroizing::new(out[first_nz..].to_vec());
-        return Ok(trimmed);
-    }
-    Ok(out)
-}
-
-fn big_mod(dividend: &[u8], modulus: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    if modulus.is_empty() || modulus.iter().all(|&b| b == 0) {
-        return Err(AgentError::InvalidRequest(
-            "RSA modulus/prime is zero".into(),
-        ));
-    }
-    let mut rem = Zeroizing::new(vec![0u8; modulus.len()]);
-    for &byte in dividend {
-        for bit_idx in (0..8).rev() {
-            let mut carry = (byte >> bit_idx) & 1;
-            for slot in rem.iter_mut().rev() {
-                let next_carry = *slot >> 7;
-                *slot = (*slot << 1) | carry;
-                carry = next_carry;
-            }
-            if carry != 0 || rem.as_slice() >= modulus {
-                let mut borrow = 0i16;
-                for (r, &m) in rem.iter_mut().rev().zip(modulus.iter().rev()) {
-                    let diff = i16::from(*r) - i16::from(m) - borrow;
-                    if diff < 0 {
-                        *r = u8::try_from(diff + 256).expect("remainder byte in range");
-                        borrow = 1;
-                    } else {
-                        *r = u8::try_from(diff).expect("remainder byte in range");
-                        borrow = 0;
-                    }
-                }
-            }
-        }
-    }
-    let first_nz = rem.iter().position(|&b| b != 0);
-    match first_nz {
-        Some(pos) => Ok(Zeroizing::new(rem[pos..].to_vec())),
-        None => Ok(Zeroizing::new(vec![0])),
-    }
+    Ok(raw.trim().to_owned())
 }
 
 fn read_u32(cur: &mut &[u8]) -> Result<u32> {
@@ -948,44 +615,26 @@ fn write_ssh_string(buf: &mut Vec<u8>, data: &[u8]) {
     buf.extend_from_slice(data);
 }
 
-fn write_ssh_mpint(buf: &mut Vec<u8>, unsigned_be: &[u8]) {
-    let Some(first_nz) = unsigned_be.iter().position(|&b| b != 0) else {
-        buf.extend_from_slice(&0u32.to_be_bytes());
-        return;
-    };
-    let sig = &unsigned_be[first_nz..];
-    let needs_pad = (sig[0] & 0x80) != 0;
-    let total = sig.len() + usize::from(needs_pad);
-    let len = u32::try_from(total).expect("mpint fits u32");
-    buf.extend_from_slice(&len.to_be_bytes());
-    if needs_pad {
-        buf.push(0x00);
-    }
-    buf.extend_from_slice(sig);
-}
-
 /// Inspects an incoming `SSH_AGENTC_SIGN_REQUEST` payload to check whether it is
 /// an `OpenSSH` `SSHSIG` preamble, returning the namespace (such as `"git"`).
 #[must_use]
 pub fn inspect_sshsig_namespace(data: &[u8]) -> Option<String> {
-    let mut cur = data.strip_prefix(SSHSIG_MAGIC)?;
-    let ns = read_ssh_string(&mut cur).ok()?;
-    let reserved = read_ssh_string(&mut cur).ok()?;
-    let hash_alg = read_ssh_string(&mut cur).ok()?;
-    let digest = read_ssh_string(&mut cur).ok()?;
-    if !cur.is_empty() || !reserved.is_empty() {
+    let rest = data.strip_prefix(SSHSIG_MAGIC)?;
+    let mut decoder = Decoder::from_bytes(rest).ok()?;
+    let ns = String::decode(&mut decoder).ok()?;
+    let reserved = Vec::<u8>::decode(&mut decoder).ok()?;
+    let hash_alg = HashAlg::decode(&mut decoder).ok()?;
+    let digest = Vec::<u8>::decode(&mut decoder).ok()?;
+    if !decoder.is_finished() || !reserved.is_empty() {
         return None;
     }
-    match hash_alg {
-        b"sha256" if digest.len() == 32 => {}
-        b"sha512" if digest.len() == 64 => {}
-        _ => return None,
-    }
-    let ns_str = std::str::from_utf8(ns).ok()?;
-    if ns_str.is_empty() || ns_str.chars().any(char::is_control) {
+    if digest.len() != hash_alg.digest_size() {
         return None;
     }
-    Some(ns_str.to_owned())
+    if ns.is_empty() || ns.chars().any(char::is_control) {
+        return None;
+    }
+    Some(ns)
 }
 
 /// Builds the exact byte buffer signed by an SSH key when creating an `SSHSIG`
@@ -996,17 +645,8 @@ pub fn build_sshsig_signed_data(
     payload: &[u8],
 ) -> Result<Vec<u8>> {
     validate_sshsig_namespace(namespace)?;
-    let digest: Vec<u8> = match hash_alg {
-        SshSigHashAlgorithm::Sha256 => sha256(payload).to_vec(),
-        SshSigHashAlgorithm::Sha512 => Sha512::digest(payload).to_vec(),
-    };
-    let mut out = Vec::with_capacity(SSHSIG_MAGIC.len() + 32 + namespace.len() + digest.len());
-    out.extend_from_slice(SSHSIG_MAGIC);
-    write_ssh_string(&mut out, namespace.as_bytes());
-    write_ssh_string(&mut out, b"");
-    write_ssh_string(&mut out, hash_alg.as_str().as_bytes());
-    write_ssh_string(&mut out, &digest);
-    Ok(out)
+    SshSig::signed_data(namespace, hash_alg.to_ssh_key(), payload)
+        .map_err(|e| AgentError::InvalidRequest(format!("building SSHSIG signed data: {e}")))
 }
 
 /// Packages an `OpenSSH` wire signature blob into standard `-----BEGIN SSH SIGNATURE-----`
@@ -1023,28 +663,25 @@ pub fn create_ssh_sig_armor(
             "SSHSIG requires non-empty public key and signature blobs".into(),
         ));
     }
-    let mut body = Vec::with_capacity(
-        SSHSIG_MAGIC.len() + 4 + 24 + public_blob.len() + namespace.len() + signature_blob.len(),
-    );
-    body.extend_from_slice(SSHSIG_MAGIC);
-    body.extend_from_slice(&SSHSIG_VERSION.to_be_bytes());
-    write_ssh_string(&mut body, public_blob);
-    write_ssh_string(&mut body, namespace.as_bytes());
-    write_ssh_string(&mut body, b"");
-    write_ssh_string(&mut body, hash_alg.as_str().as_bytes());
-    write_ssh_string(&mut body, signature_blob);
-
-    let encoded = BASE64_STD.encode(&body);
-    let mut pem = String::with_capacity(encoded.len() + 80);
-    pem.push_str(SSHSIG_BEGIN);
-    pem.push('\n');
-    for chunk in encoded.as_bytes().chunks(70) {
-        pem.push_str(std::str::from_utf8(chunk).expect("base64 is valid ASCII"));
-        pem.push('\n');
+    let public_key = PublicKey::from_bytes(public_blob).map_err(|e| {
+        AgentError::InvalidRequest(format!("invalid public key blob for SSHSIG: {e}"))
+    })?;
+    let signature = Signature::try_from(signature_blob).map_err(|e| {
+        AgentError::InvalidRequest(format!("invalid signature blob for SSHSIG: {e}"))
+    })?;
+    if public_key.algorithm().is_rsa() || signature.algorithm().is_rsa() {
+        return Err(AgentError::Unsupported(RSA_DEFERRED_MSG.into()));
     }
-    pem.push_str(SSHSIG_END);
-    pem.push('\n');
-    Ok(pem)
+    let sshsig = SshSig::new(
+        public_key.into(),
+        namespace,
+        hash_alg.to_ssh_key(),
+        signature,
+    )
+    .map_err(|e| AgentError::InvalidRequest(format!("building SSHSIG envelope: {e}")))?;
+    sshsig
+        .to_pem(LineEnding::LF)
+        .map_err(|e| AgentError::Crypto(format!("encoding SSHSIG PEM armor: {e}")))
 }
 
 fn validate_sshsig_namespace(namespace: &str) -> Result<()> {
@@ -1064,16 +701,15 @@ pub fn sign_sshsig_with_key(
     hash_alg: SshSigHashAlgorithm,
     payload: &[u8],
 ) -> Result<String> {
-    let signed_data = build_sshsig_signed_data(namespace, hash_alg, payload)?;
-    let flags = match key.algorithm() {
-        SshKeyAlgorithm::Rsa => match hash_alg {
-            SshSigHashAlgorithm::Sha256 => SSH_AGENT_RSA_SHA2_256,
-            SshSigHashAlgorithm::Sha512 => SSH_AGENT_RSA_SHA2_512,
-        },
-        SshKeyAlgorithm::Ed25519 | SshKeyAlgorithm::EcdsaNistP256 => 0,
-    };
-    let sig_blob = key.sign_wire(&signed_data, flags)?;
-    create_ssh_sig_armor(key.ssh_public_blob(), namespace, hash_alg, &sig_blob)
+    validate_sshsig_namespace(namespace)?;
+    if key.algorithm() == SshKeyAlgorithm::Rsa {
+        return Err(AgentError::Unsupported(RSA_DEFERRED_MSG.into()));
+    }
+    let sshsig = SshSig::sign(key.inner_key()?, namespace, hash_alg.to_ssh_key(), payload)
+        .map_err(|e| AgentError::Crypto(format!("signing SSHSIG payload: {e}")))?;
+    sshsig
+        .to_pem(LineEnding::LF)
+        .map_err(|e| AgentError::Crypto(format!("encoding SSHSIG PEM armor: {e}")))
 }
 
 /// Signs a Git commit or tag payload via an unlocked [`AgentClient`] session,
@@ -1595,11 +1231,10 @@ impl SshAgentHandle {
         let identity = resolve_unique_identity(&identities, key_id)?;
         let signed_data = build_sshsig_signed_data("git", hash_alg, payload)?;
         let flags = match identity.algorithm {
-            SshKeyAlgorithm::Rsa => match hash_alg {
-                SshSigHashAlgorithm::Sha256 => SSH_AGENT_RSA_SHA2_256,
-                SshSigHashAlgorithm::Sha512 => SSH_AGENT_RSA_SHA2_512,
-            },
-            SshKeyAlgorithm::Ed25519 | SshKeyAlgorithm::EcdsaNistP256 => 0,
+            SshKeyAlgorithm::Rsa => return Err(AgentError::Unsupported(RSA_DEFERRED_MSG.into())),
+            SshKeyAlgorithm::Mldsa44Ed25519
+            | SshKeyAlgorithm::Ed25519
+            | SshKeyAlgorithm::EcdsaNistP256 => 0,
         };
         let sig_blob = self
             .sign_with_key(&identity.fingerprint_sha256, &signed_data, flags)
@@ -1966,9 +1601,12 @@ mod tests {
     use p256::ecdsa::signature::Verifier as _;
     use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256VerifyingKey};
     use proptest::prelude::*;
-    use ring::signature::{
-        ED25519, RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_2048_8192_SHA512, UnparsedPublicKey,
+    use ssh_key::Mpint;
+    use ssh_key::private::{
+        EcdsaKeypair, EcdsaPrivateKey, KeypairData, MlDsa44Ed25519Keypair, RsaKeypair,
+        RsaPrivateKey,
     };
+    use ssh_key::public::RsaPublicKey;
 
     use super::*;
 
@@ -1986,46 +1624,47 @@ mod tests {
 
     fn encode_openssh_p256_pem(signing: &P256SigningKey, comment: &str) -> String {
         let q = signing.verifying_key().to_sec1_point(false);
-        let q_bytes = q.as_bytes();
-        let scalar = Zeroizing::new(signing.to_bytes());
+        let mut scalar_bytes = Zeroizing::new([0u8; 32]);
+        scalar_bytes.copy_from_slice(&signing.to_bytes());
+        let keypair = EcdsaKeypair::NistP256 {
+            public: (*q.as_bytes()).try_into().unwrap(),
+            private: EcdsaPrivateKey::from(*scalar_bytes),
+        };
+        PrivateKey::new(KeypairData::Ecdsa(keypair), comment)
+            .unwrap()
+            .to_openssh(LineEnding::LF)
+            .unwrap()
+            .as_str()
+            .to_owned()
+    }
 
-        let mut pub_blob = Vec::new();
-        write_ssh_string(&mut pub_blob, b"ecdsa-sha2-nistp256");
-        write_ssh_string(&mut pub_blob, b"nistp256");
-        write_ssh_string(&mut pub_blob, q_bytes);
+    fn encode_openssh_mldsa44_ed25519_pem(seed: [u8; 64], comment: &str) -> String {
+        let kp = MlDsa44Ed25519Keypair::from_seed(&seed).unwrap();
+        PrivateKey::new(KeypairData::MlDsa44Ed25519(kp), comment)
+            .unwrap()
+            .to_openssh(LineEnding::LF)
+            .unwrap()
+            .as_str()
+            .to_owned()
+    }
 
-        let mut priv_sec = Zeroizing::new(Vec::new());
-        let checkint = [0x12u8, 0x34, 0x56, 0x78];
-        priv_sec.extend_from_slice(&checkint);
-        priv_sec.extend_from_slice(&checkint);
-        write_ssh_string(&mut priv_sec, b"ecdsa-sha2-nistp256");
-        write_ssh_string(&mut priv_sec, b"nistp256");
-        write_ssh_string(&mut priv_sec, q_bytes);
-        write_ssh_mpint(&mut priv_sec, scalar.as_slice());
-        write_ssh_string(&mut priv_sec, comment.as_bytes());
-        let mut pad = 1u8;
-        while !priv_sec.len().is_multiple_of(8) {
-            priv_sec.push(pad);
-            pad = pad.wrapping_add(1);
-        }
-
-        let mut outer = Zeroizing::new(Vec::new());
-        outer.extend_from_slice(OPENSSH_KEY_V1_MAGIC);
-        write_ssh_string(&mut outer, b"none");
-        write_ssh_string(&mut outer, b"none");
-        write_ssh_string(&mut outer, b"");
-        outer.extend_from_slice(&1u32.to_be_bytes());
-        write_ssh_string(&mut outer, &pub_blob);
-        write_ssh_string(&mut outer, &priv_sec);
-
-        let b64 = Zeroizing::new(BASE64_STD.encode(&*outer));
-        let mut pem = String::from("-----BEGIN OPENSSH PRIVATE KEY-----\n");
-        for chunk in b64.as_bytes().chunks(70) {
-            pem.push_str(std::str::from_utf8(chunk).unwrap());
-            pem.push('\n');
-        }
-        pem.push_str("-----END OPENSSH PRIVATE KEY-----\n");
-        pem
+    fn encode_test_rsa_openssh_pem(comment: &str) -> String {
+        // Minimal structural RSA keypair fixture for verifying explicit deferral on load.
+        let modulus_n = Mpint::from_bytes(&[0x01, 0x00, 0x01]).unwrap();
+        let exponent_e = Mpint::from_bytes(&[0x01, 0x00, 0x01]).unwrap();
+        let priv_d = Mpint::from_bytes(&[0x03]).unwrap();
+        let iqmp = Mpint::from_bytes(&[0x05]).unwrap();
+        let prime_p = Mpint::from_bytes(&[0x07]).unwrap();
+        let prime_q = Mpint::from_bytes(&[0x0b]).unwrap();
+        let pub_rsa = RsaPublicKey::new(exponent_e, modulus_n).unwrap();
+        let priv_rsa = RsaPrivateKey::new(priv_d, iqmp, prime_p, prime_q).unwrap();
+        let kp = RsaKeypair::new(pub_rsa, priv_rsa).unwrap();
+        PrivateKey::new(KeypairData::Rsa(kp), comment)
+            .unwrap()
+            .to_openssh(LineEnding::LF)
+            .unwrap()
+            .as_str()
+            .to_owned()
     }
 
     #[test]
@@ -2041,17 +1680,11 @@ mod tests {
 
         let msg = b"git commit payload";
         let sig_blob = parsed.sign_wire(msg, 0).unwrap();
-        let mut cur = sig_blob.as_slice();
-        assert_eq!(read_ssh_string(&mut cur).unwrap(), b"ssh-ed25519");
-        let sig_raw = read_ssh_string(&mut cur).unwrap();
-        assert_eq!(cur, b"");
+        let sig = Signature::try_from(sig_blob.as_slice()).unwrap();
+        assert_eq!(sig.algorithm(), Algorithm::Ed25519);
 
-        let mut pcur = parsed.ssh_public_blob();
-        assert_eq!(read_ssh_string(&mut pcur).unwrap(), b"ssh-ed25519");
-        let pk_raw = read_ssh_string(&mut pcur).unwrap();
-        UnparsedPublicKey::new(&ED25519, pk_raw)
-            .verify(msg, sig_raw)
-            .unwrap();
+        let pk = PublicKey::from_bytes(parsed.ssh_public_blob()).unwrap();
+        pk.key_data().verify(msg, &sig).unwrap();
     }
 
     #[test]
@@ -2064,162 +1697,61 @@ mod tests {
 
         let msg = b"ecdsa-ssh-test";
         let sig_blob = parsed.sign_wire(msg, 0).unwrap();
-        let mut cur = sig_blob.as_slice();
-        assert_eq!(read_ssh_string(&mut cur).unwrap(), b"ecdsa-sha2-nistp256");
-        let mut inner = read_ssh_string(&mut cur).unwrap();
-        assert_eq!(cur, b"");
-        let r_mpint = read_ssh_string(&mut inner).unwrap();
-        let s_mpint = read_ssh_string(&mut inner).unwrap();
-        assert_eq!(inner, b"");
-
-        let r_min = parse_positive_mpint(r_mpint, "r").unwrap();
-        let s_min = parse_positive_mpint(s_mpint, "s").unwrap();
-        let mut sig64 = [0u8; 64];
-        sig64[32 - r_min.len()..32].copy_from_slice(&r_min);
-        sig64[64 - s_min.len()..64].copy_from_slice(&s_min);
-        let sig = P256Signature::from_slice(&sig64).unwrap();
-        let vk = P256VerifyingKey::from(&signing);
-        vk.verify(msg, &sig).unwrap();
-    }
-
-    fn encode_test_rsa_openssh_pem(comment: &str) -> (String, Vec<u8>, Vec<u8>) {
-        const RSA_PKCS1_B64: &str = concat!(
-            "MIIEpAIBAAKCAQEAzqgEdTJMHcg0eCeBjaWLrAadNBnGFKbqGsajtRDc1yzFFpVJ",
-            "Ben++QjUXhMAat8n1Gen2DwRHRpd8V7yk3ca77kgAypbuYn45PXhsFCT0/Ew+YTA",
-            "encqNoP03G+yipaBWzISPM3ROVTxnVuLJKED53GjTDKHVcZe1k4ZJP/QTTCyFCzC",
-            "YvbgBI/vbbxlLyFHnqHEsdZtKPTUbvcYXjkMv6LgI4BYLzGIu5TrvwXTFIegmv8B",
-            "/LtM1L/R8Kgzs4wRgTyENgu1PH1EgQMcQLrYcTu2uDXLCAmO0VujHuS6coqMjhD3",
-            "KU4bQWO3ruVyd7/Ygab51D4CxpJao6BD+3+3jQIDJgRFAoIBAAmXY0xHfBoDnUTI",
-            "ELKqo8eGKwuI03CCcuHhX2b8k4lwn4oR8+pqWvfv+i0BwYnFDw1by+P6Jy5Wz8Sk",
-            "4dOIqdzWXfhiiQJVbItrtqZBcJtaNd0mIsc9RkC/oTWdDnbh8hn44z65vQtZ7BmO",
-            "svzKrgNGvYtAHhLjxny2KVacGFouDzWi90FkTBzKXrsTnXeomilT/F4wBIwOYZ8H",
-            "yNIdHla4rwcZPQ/fP0nNSfLvMTi1E4hi8UcL0tFuNKK553d6bIyNTLlLTotdYWzV",
-            "OTdT57DzHMfaVZuo6Y2IiRTjNHc7r0mK2I2WMetf4y5TpBRb8LpUi/KwpQxj9nsU",
-            "45ijSw0CgYEA82ThbvEgF+yVsZIwjAHgh87mGatQpdU3zAGEHckrMLzvDZ8sa71d",
-            "wQvfW59sNUpPnyEFIMqnK09cNrjTPxAyTFWVYUGJHkW4S0n1nqW/rG/6OJAKylCZ",
-            "r80C9qglfEHOW7LkFTgytcIvkes4n6IDXDz5szdFMcSDyzDOsAclmx0CgYEA2VwJ",
-            "lfq9/LzP5j4PMmL4BoaatXHheT6XI0y7m9S2hyp2lTiZVc9s5yRTRaXfgCH32VGV",
-            "Y6+8Jmf1MR+tCT3iwCzQaRCbYw1o4792f4p4imrderGZ8tj2pAt8GRDZ2rUqyA0N",
-            "MzqsqzIakwnciE3dTbY3oMERWuPAjvpoP5nrczECgYEA1Pfvn5vpR7qdGzvOWeVg",
-            "iDmh5GRVPhttET0PY2dYu7RzqJ+ZSYNurUC28xTu46wiRNe283noPzDhd4OtaNUI",
-            "aJeInAUcJuFVikoiC/wkKZWGBkS116PvUTrGErnGwKICG7a5zefb0h/lhYdGx5Vj",
-            "6bq30GtDqrQ6Clyvq0UZpmECgYA9sjhvF08uo+9La9FgF0nOLWr6i+NfBRF4Yh8W",
-            "ojrTbroDwHMTY4kkGWnluH7bD8vPGgvW4a7pe64fLZeqvhmxfb59lJLNtooIl/Vy",
-            "NQ6EbGaWYNyXjFBo2lmFJPyooTY1jT5fj2rVz3jZCJyT9HMYkWLOD4xJAqGZArYz",
-            "s+aSbQKBgQDdyXEYPc80UMQ+Broq8yN57t6y1nhRP7cGt1oAYJgVQEH0sJ5r44XU",
-            "sl2A7CQciZ5KmGoXsKEh2quRoeT8WhgCpwdN8/s/dmHw4cl3meNtId6TfMQglYXb",
-            "MKVq8KIo4AEDbteSYl5TaM4QFXSi6XZ/BzOJSfCv3zWM7NGMbW8/VQ=="
+        let sig = Signature::try_from(sig_blob.as_slice()).unwrap();
+        assert_eq!(
+            sig.algorithm(),
+            Algorithm::Ecdsa {
+                curve: EcdsaCurve::NistP256
+            }
         );
-        fn der_tlv<'a>(cur: &mut &'a [u8], tag: u8) -> &'a [u8] {
-            assert_eq!(cur[0], tag);
-            let b = cur[1];
-            let (len, hdr) = if b & 0x80 == 0 {
-                (usize::from(b), 2)
-            } else {
-                let n = usize::from(b & 0x7f);
-                let mut v = 0usize;
-                for &x in &cur[2..2 + n] {
-                    v = (v << 8) | usize::from(x);
-                }
-                (v, 2 + n)
-            };
-            let out = &cur[hdr..hdr + len];
-            *cur = &cur[hdr + len..];
-            out
-        }
-        let der = Zeroizing::new(BASE64_STD.decode(RSA_PKCS1_B64).unwrap());
-        let mut seq = der_tlv(&mut der.as_slice(), 0x30);
-        let _ver = der_tlv(&mut seq, 0x02);
-        let modulus_n = der_tlv(&mut seq, 0x02);
-        let pub_exp_e = der_tlv(&mut seq, 0x02);
-        let priv_exp_d = der_tlv(&mut seq, 0x02);
-        let prime_p = der_tlv(&mut seq, 0x02);
-        let prime_q = der_tlv(&mut seq, 0x02);
-        let _dp = der_tlv(&mut seq, 0x02);
-        let _dq = der_tlv(&mut seq, 0x02);
-        let iqmp = der_tlv(&mut seq, 0x02);
 
-        let mut pub_blob = Vec::new();
-        write_ssh_string(&mut pub_blob, b"ssh-rsa");
-        write_ssh_mpint(&mut pub_blob, pub_exp_e);
-        write_ssh_mpint(&mut pub_blob, modulus_n);
+        let pk = PublicKey::from_bytes(parsed.ssh_public_blob()).unwrap();
+        pk.key_data().verify(msg, &sig).unwrap();
 
-        let mut priv_sec = Zeroizing::new(Vec::new());
-        let checkint = [0xaa, 0xbb, 0xcc, 0xdd];
-        priv_sec.extend_from_slice(&checkint);
-        priv_sec.extend_from_slice(&checkint);
-        write_ssh_string(&mut priv_sec, b"ssh-rsa");
-        write_ssh_mpint(&mut priv_sec, modulus_n);
-        write_ssh_mpint(&mut priv_sec, pub_exp_e);
-        write_ssh_mpint(&mut priv_sec, priv_exp_d);
-        write_ssh_mpint(&mut priv_sec, iqmp);
-        write_ssh_mpint(&mut priv_sec, prime_p);
-        write_ssh_mpint(&mut priv_sec, prime_q);
-        write_ssh_string(&mut priv_sec, comment.as_bytes());
-        let mut pad = 1u8;
-        while !priv_sec.len().is_multiple_of(8) {
-            priv_sec.push(pad);
-            pad = pad.wrapping_add(1);
-        }
-
-        let mut outer = Zeroizing::new(Vec::new());
-        outer.extend_from_slice(OPENSSH_KEY_V1_MAGIC);
-        write_ssh_string(&mut outer, b"none");
-        write_ssh_string(&mut outer, b"none");
-        write_ssh_string(&mut outer, b"");
-        outer.extend_from_slice(&1u32.to_be_bytes());
-        write_ssh_string(&mut outer, &pub_blob);
-        write_ssh_string(&mut outer, &priv_sec);
-        let b64 = Zeroizing::new(BASE64_STD.encode(&*outer));
-        let mut pem = String::from("-----BEGIN OPENSSH PRIVATE KEY-----\n");
-        for chunk in b64.as_bytes().chunks(70) {
-            pem.push_str(std::str::from_utf8(chunk).unwrap());
-            pem.push('\n');
-        }
-        pem.push_str("-----END OPENSSH PRIVATE KEY-----\n");
-        (
-            pem,
-            modulus_n.iter().skip_while(|&&b| b == 0).copied().collect(),
-            pub_exp_e.iter().skip_while(|&&b| b == 0).copied().collect(),
-        )
+        let p256_sig = P256Signature::try_from(&sig).unwrap();
+        let vk = P256VerifyingKey::from(&signing);
+        vk.verify(msg, &p256_sig).unwrap();
     }
 
     #[test]
-    fn rsa_openssh_pem_parses_and_signs_sha256_and_sha512_without_rsa_crate() {
-        let (pem, modulus_n, pub_exp_e) = encode_test_rsa_openssh_pem("rsa@dern");
+    fn mldsa44_ed25519_openssh_pem_parses_signs_and_verifies_sshsig() {
+        let pem = encode_openssh_mldsa44_ed25519_pem([0x29u8; 64], "pqc@dern");
         let parsed = SshPrivateKey::from_openssh_pem(&pem).unwrap();
-        assert_eq!(parsed.algorithm(), SshKeyAlgorithm::Rsa);
-        assert_eq!(parsed.key_type(), "ssh-rsa");
+        assert_eq!(parsed.algorithm(), SshKeyAlgorithm::Mldsa44Ed25519);
+        assert_eq!(parsed.key_type(), "ssh-mldsa44-ed25519");
+        assert_eq!(parsed.comment(), "pqc@dern");
 
-        // Legacy SHA-1 (flags == 0) is cleanly refused.
-        assert!(matches!(
-            parsed.sign_wire(b"rsa-msg", 0),
-            Err(AgentError::Unsupported(_))
-        ));
+        let pub_line = parsed.public_key_line(None).unwrap();
+        assert!(pub_line.starts_with("ssh-mldsa44-ed25519 "));
+        let pk = PublicKey::from_openssh(&pub_line).unwrap();
+        assert_eq!(
+            pk.fingerprint(HashAlg::Sha256).to_string(),
+            parsed.fingerprint_sha256()
+        );
 
-        let msg = b"rsa-ssh-signing-payload";
-        let sig256 = parsed.sign_wire(msg, SSH_AGENT_RSA_SHA2_256).unwrap();
-        let mut c256 = sig256.as_slice();
-        assert_eq!(read_ssh_string(&mut c256).unwrap(), b"rsa-sha2-256");
-        let raw256 = read_ssh_string(&mut c256).unwrap();
-        assert_eq!(c256, b"");
+        let msg = b"post-quantum ssh wire challenge";
+        let sig_blob = parsed.sign_wire(msg, 0).unwrap();
+        let sig = Signature::try_from(sig_blob.as_slice()).unwrap();
+        assert_eq!(sig.algorithm(), Algorithm::MlDsa44Ed25519);
+        pk.key_data().verify(msg, &sig).unwrap();
+        assert!(pk.key_data().verify(b"tampered", &sig).is_err());
 
-        let sig512 = parsed.sign_wire(msg, SSH_AGENT_RSA_SHA2_512).unwrap();
-        let mut c512 = sig512.as_slice();
-        assert_eq!(read_ssh_string(&mut c512).unwrap(), b"rsa-sha2-512");
-        let raw512 = read_ssh_string(&mut c512).unwrap();
-        assert_eq!(c512, b"");
+        for hash_alg in [SshSigHashAlgorithm::Sha256, SshSigHashAlgorithm::Sha512] {
+            let armor = sign_sshsig_with_key(&parsed, "git", hash_alg, msg).unwrap();
+            let sshsig = SshSig::from_pem(&armor).unwrap();
+            assert_eq!(sshsig.algorithm(), Algorithm::MlDsa44Ed25519);
+            pk.verify("git", msg, &sshsig).unwrap();
+        }
+    }
 
-        let pub_comps = PublicKeyComponents {
-            n: modulus_n,
-            e: pub_exp_e,
-        };
-        pub_comps
-            .verify(&RSA_PKCS1_2048_8192_SHA256, msg, raw256)
-            .unwrap();
-        pub_comps
-            .verify(&RSA_PKCS1_2048_8192_SHA512, msg, raw512)
-            .unwrap();
+    #[test]
+    fn rsa_openssh_pem_is_explicitly_rejected_under_no_rsa_policy() {
+        let pem = encode_test_rsa_openssh_pem("rsa@dern");
+        let err = SshPrivateKey::from_openssh_pem(&pem).unwrap_err();
+        assert!(
+            matches!(err, AgentError::Unsupported(ref msg) if msg.contains("no-rsa")),
+            "expected explicit RSA deferral error, got {err:?}"
+        );
     }
 
     #[test]
@@ -2227,41 +1759,20 @@ mod tests {
         let (pem, _, _) = test_ed25519_pem("git@dern");
         let parsed = SshPrivateKey::from_openssh_pem(&pem).unwrap();
         let payload = b"tree 0000\nauthor Alice <alice@example.com> 1700000000 +0000\n\ninit\n";
+        let pk = PublicKey::from_bytes(parsed.ssh_public_blob()).unwrap();
 
         for hash_alg in [SshSigHashAlgorithm::Sha256, SshSigHashAlgorithm::Sha512] {
             let armor = sign_sshsig_with_key(&parsed, "git", hash_alg, payload).unwrap();
-            assert!(armor.starts_with(SSHSIG_BEGIN));
-            assert!(armor.trim_end().ends_with(SSHSIG_END));
+            assert!(armor.starts_with("-----BEGIN SSH SIGNATURE-----"));
+            assert!(armor.trim_end().ends_with("-----END SSH SIGNATURE-----"));
             let signed_data = build_sshsig_signed_data("git", hash_alg, payload).unwrap();
             assert_eq!(
                 inspect_sshsig_namespace(&signed_data).as_deref(),
                 Some("git")
             );
-
-            let inner_b64: String = armor.lines().filter(|l| !l.starts_with("-----")).collect();
-            let raw = BASE64_STD.decode(inner_b64).unwrap();
-            assert!(raw.starts_with(SSHSIG_MAGIC));
-            let ver = u32::from_be_bytes([raw[6], raw[7], raw[8], raw[9]]);
-            assert_eq!(ver, 1);
-            let mut cur = &raw[10..];
-            assert_eq!(read_ssh_string(&mut cur).unwrap(), parsed.ssh_public_blob());
-            assert_eq!(read_ssh_string(&mut cur).unwrap(), b"git");
-            assert_eq!(read_ssh_string(&mut cur).unwrap(), b"");
-            assert_eq!(
-                read_ssh_string(&mut cur).unwrap(),
-                hash_alg.as_str().as_bytes()
-            );
-            let sig_blob = read_ssh_string(&mut cur).unwrap();
-            assert_eq!(cur, b"");
-            let mut scur = sig_blob;
-            assert_eq!(read_ssh_string(&mut scur).unwrap(), b"ssh-ed25519");
-            let raw_sig = read_ssh_string(&mut scur).unwrap();
-            let mut pcur = parsed.ssh_public_blob();
-            let _ = read_ssh_string(&mut pcur).unwrap();
-            let pk = read_ssh_string(&mut pcur).unwrap();
-            UnparsedPublicKey::new(&ED25519, pk)
-                .verify(&signed_data, raw_sig)
-                .unwrap();
+            let sshsig = SshSig::from_pem(&armor).unwrap();
+            assert_eq!(sshsig.namespace(), "git");
+            pk.verify("git", payload, &sshsig).unwrap();
         }
 
         let id = SshIdentity {
@@ -2343,16 +1854,6 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, AgentError::Protocol(_)));
-    }
-
-    #[test]
-    fn big_mod_matches_exact_modulus_arithmetic() {
-        let p = [0x01, 0x00, 0x03]; // 65539
-        let p_minus_1 = big_sub_one(&p).unwrap();
-        assert_eq!(p_minus_1.as_slice(), &[0x01, 0x00, 0x02]); // 65538
-        let d = [0x02, 0x00, 0x07]; // 131079 = 2*65538 + 3
-        let rem = big_mod(&d, &p_minus_1).unwrap();
-        assert_eq!(rem.as_slice(), &[3]);
     }
 
     proptest! {

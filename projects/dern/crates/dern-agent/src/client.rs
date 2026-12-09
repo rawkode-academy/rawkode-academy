@@ -17,8 +17,8 @@ use crate::protocol::{
     VaultSummary,
 };
 use crate::ssh::{
-    SSH_AGENT_RSA_SHA2_256, SSH_AGENT_RSA_SHA2_512, SshIdentity, SshKeyAlgorithm,
-    SshSigHashAlgorithm, build_sshsig_signed_data, create_ssh_sig_armor, resolve_unique_identity,
+    RSA_DEFERRED_MSG, SshIdentity, SshKeyAlgorithm, SshSigHashAlgorithm, build_sshsig_signed_data,
+    create_ssh_sig_armor, resolve_unique_identity,
 };
 
 /// IPC client talking to [`crate::AgentServer`].
@@ -440,11 +440,10 @@ impl AgentClient {
         let identity = resolve_unique_identity(&identities, &selector)?.clone();
         let signed_data = build_sshsig_signed_data("git", hash_alg, payload)?;
         let flags = match identity.algorithm {
-            SshKeyAlgorithm::Rsa => match hash_alg {
-                SshSigHashAlgorithm::Sha256 => SSH_AGENT_RSA_SHA2_256,
-                SshSigHashAlgorithm::Sha512 => SSH_AGENT_RSA_SHA2_512,
-            },
-            SshKeyAlgorithm::Ed25519 | SshKeyAlgorithm::EcdsaNistP256 => 0,
+            SshKeyAlgorithm::Rsa => return Err(AgentError::Unsupported(RSA_DEFERRED_MSG.into())),
+            SshKeyAlgorithm::Mldsa44Ed25519
+            | SshKeyAlgorithm::Ed25519
+            | SshKeyAlgorithm::EcdsaNistP256 => 0,
         };
         let sig_blob = self
             .sign_with_key(&identity.fingerprint_sha256, &signed_data, flags)

@@ -1,0 +1,1316 @@
+//! Authenticated loopback HTTP/1.1 companion bridge for Flutter Web.
+//!
+//! # Security model
+//!
+//! * **Loopback only:** Binding fails closed unless `bind_addr` is a loopback
+//!   address (`127.0.0.1` or `::1`), and HTTP `Host` headers are restricted to
+//!   loopback hostnames (`localhost`, `127.0.0.1`, `[::1]`) to prevent DNS
+//!   rebinding.
+//! * **Constant-time bearer authentication:** Every [`CompanionBridgeServer`]
+//!   generates a fresh ephemeral 256-bit base64url bearer token (`OsRng`) on
+//!   bind and verifies `Authorization: Bearer <token>` on every `POST /v1/rpc`
+//!   request in constant time via `HMAC-SHA256` (`hmac::Mac::verify_slice`)
+//!   keyed by an ephemeral per-server 256-bit key.
+//! * **Strict CORS allowlist:** Wildcard `*`, `"null"`, and non-allowlisted
+//!   origins are rejected with `403 Forbidden` (without emitting
+//!   `Access-Control-Allow-Origin`). When `allowed_origins` is empty, only
+//!   exact `http://localhost:<port>`, `http://127.0.0.1:<port>`, and
+//!   `http://[::1]:<port>` origins are allowed; when configured, only exact
+//!   matches from `allowed_origins` are accepted.
+//! * **Bounded & zeroized I/O:** Headers are capped at 16 KiB, request bodies
+//!   are bounded to `<= 1 MiB` ([`MAX_COMPANION_BODY_BYTES`]), `Transfer-Encoding`
+//!   and duplicate `Content-Length`/`Authorization`/`Origin` headers are
+//!   rejected, responses include `Cache-Control: no-store` and
+//!   `X-Content-Type-Options: nosniff`, and request/response payloads and the
+//!   ephemeral bearer token are wrapped in [`Zeroizing`] / zeroized on drop.
+
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL;
+use dern_core::crypto::random;
+use hmac::{Hmac, Mac as _};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex, watch};
+use url::Url;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::client::AgentClient;
+use crate::error::{AgentError, Result};
+use crate::protocol::{AgentRequest, AgentResponse};
+use crate::server::AgentServer;
+
+/// Companion bridge protocol identifier reported by `GET /v1/health`.
+pub const COMPANION_PROTOCOL_VERSION: &str = "dern-companion-v1";
+
+/// Maximum request body size accepted by `POST /v1/rpc` (1 MiB).
+pub const MAX_COMPANION_BODY_BYTES: usize = 1024 * 1024;
+
+/// Maximum HTTP request header block size (16 KiB).
+const MAX_COMPANION_HEADER_BYTES: usize = 16 * 1024;
+
+/// Maximum number of HTTP headers accepted in a single request.
+const MAX_COMPANION_HEADERS: usize = 64;
+
+/// Per-connection I/O timeout for local HTTP requests.
+const COMPANION_IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Configuration for [`CompanionBridgeServer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompanionBridgeConfig {
+    /// Loopback socket address to bind (defaults to `127.0.0.1:0`).
+    pub bind_addr: SocketAddr,
+    /// Optional explicit CORS origin allowlist.
+    ///
+    /// When empty (default), only exact `http://localhost:<port>`,
+    /// `http://127.0.0.1:<port>`, and `http://[::1]:<port>` origins are
+    /// accepted. When non-empty, only exact matches against these validated
+    /// origins are accepted. Wildcards (`*`) are always rejected.
+    pub allowed_origins: Vec<String>,
+}
+
+impl Default for CompanionBridgeConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CompanionBridgeConfig {
+    /// Creates a default configuration binding `127.0.0.1:0` with strict
+    /// loopback origin matching.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            allowed_origins: Vec::new(),
+        }
+    }
+
+    /// Sets the loopback socket address to bind.
+    #[must_use]
+    pub fn with_bind_addr(mut self, bind_addr: SocketAddr) -> Self {
+        self.bind_addr = bind_addr;
+        self
+    }
+
+    /// Sets an explicit CORS origin allowlist.
+    #[must_use]
+    pub fn with_allowed_origins(
+        mut self,
+        origins: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.allowed_origins = origins.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Validates this configuration and returns the normalized origin policy.
+    pub fn validate(&self) -> Result<CompanionCorsPolicy> {
+        if !self.bind_addr.ip().is_loopback() {
+            return Err(AgentError::InvalidRequest(format!(
+                "companion bridge must bind to a loopback address (127.0.0.1 or ::1), got {}",
+                self.bind_addr.ip()
+            )));
+        }
+        CompanionCorsPolicy::from_allowed_origins(&self.allowed_origins)
+    }
+}
+
+/// Validated strict CORS origin allowlist for [`CompanionBridgeServer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompanionCorsPolicy {
+    explicit_origins: Vec<String>,
+}
+
+impl CompanionCorsPolicy {
+    /// Builds a CORS policy from an optional list of configured origins,
+    /// rejecting wildcards (`*`), `"null"`, control characters, userinfo, paths,
+    /// queries, and fragments.
+    pub fn from_allowed_origins(origins: &[String]) -> Result<Self> {
+        let mut explicit_origins = Vec::with_capacity(origins.len());
+        for raw in origins {
+            let norm = validate_configured_origin(raw)?;
+            if !explicit_origins.contains(&norm) {
+                explicit_origins.push(norm);
+            }
+        }
+        Ok(Self { explicit_origins })
+    }
+
+    /// Validates an incoming HTTP `Origin` header against this policy, returning
+    /// the exact canonical origin string to echo in `Access-Control-Allow-Origin`.
+    pub fn validate_origin(&self, origin: &str) -> Result<String> {
+        let trimmed = origin.trim();
+        if self.explicit_origins.is_empty() {
+            validate_loopback_origin(trimmed)
+        } else {
+            let norm = validate_configured_origin(trimmed)?;
+            if self.explicit_origins.iter().any(|allowed| allowed == &norm) {
+                Ok(norm)
+            } else {
+                Err(AgentError::Unauthorized(format!(
+                    "origin {norm:?} is not in companion allowlist"
+                )))
+            }
+        }
+    }
+}
+
+/// Non-secret health payload returned by `GET /v1/health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionHealth {
+    /// Whether the companion bridge and agent backend are healthy.
+    pub ok: bool,
+    /// Protocol identifier (`"dern-companion-v1"`).
+    pub protocol: String,
+    /// Non-secret agent state (`"locked"`, `"unlocked"`, or `"unavailable"`).
+    pub state: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HttpErrorBody<'a> {
+    error: &'a str,
+    message: &'a str,
+}
+
+enum CompanionBackend {
+    Direct(Arc<AgentServer>),
+    Ipc {
+        ipc_path: PathBuf,
+        client: Mutex<Option<AgentClient>>,
+    },
+}
+
+impl CompanionBackend {
+    async fn dispatch(&self, req: AgentRequest) -> Result<AgentResponse> {
+        match self {
+            Self::Direct(server) => Ok(server.handle_request(req, None).await),
+            Self::Ipc { ipc_path, client } => {
+                let mut guard = client.lock().await;
+                if guard.is_none() {
+                    *guard = Some(AgentClient::connect(ipc_path).await?);
+                }
+                match guard
+                    .as_mut()
+                    .expect("client initialized")
+                    .request(req.clone())
+                    .await
+                {
+                    Ok(resp) => Ok(resp),
+                    Err(AgentError::Ipc(_)) => {
+                        *guard = None;
+                        let mut reconnected = AgentClient::connect(ipc_path).await?;
+                        let resp = reconnected.request(req).await;
+                        *guard = Some(reconnected);
+                        resp
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        }
+    }
+}
+
+/// Pure-Tokio authenticated loopback HTTP/1.1 companion bridge for Flutter Web.
+pub struct CompanionBridgeServer {
+    listener: TcpListener,
+    addr: SocketAddr,
+    bearer_token: Zeroizing<String>,
+    cors: CompanionCorsPolicy,
+    backend: Arc<CompanionBackend>,
+}
+
+impl fmt::Debug for CompanionBridgeServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompanionBridgeServer")
+            .field("addr", &self.addr)
+            .field("bearer_token", &"[REDACTED]")
+            .field("cors", &self.cors)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CompanionBridgeServer {
+    /// Binds a loopback HTTP/1.1 companion server directly backed by an in-process
+    /// [`AgentServer`] handle.
+    pub async fn bind(config: CompanionBridgeConfig, server: Arc<AgentServer>) -> Result<Self> {
+        Self::bind_backend(config, Arc::new(CompanionBackend::Direct(server))).await
+    }
+
+    /// Binds a loopback HTTP/1.1 companion server that forwards requests over
+    /// OS-authenticated local IPC to the running `dern-agent` at `agent_ipc_path`.
+    pub async fn connect_to_agent(
+        config: CompanionBridgeConfig,
+        agent_ipc_path: impl AsRef<Path>,
+    ) -> Result<Self> {
+        let ipc_path = agent_ipc_path.as_ref().to_path_buf();
+        if ipc_path.as_os_str().is_empty() {
+            return Err(AgentError::InvalidRequest(
+                "agent IPC path must not be empty".into(),
+            ));
+        }
+        Self::bind_backend(
+            config,
+            Arc::new(CompanionBackend::Ipc {
+                ipc_path,
+                client: Mutex::new(None),
+            }),
+        )
+        .await
+    }
+
+    async fn bind_backend(
+        config: CompanionBridgeConfig,
+        backend: Arc<CompanionBackend>,
+    ) -> Result<Self> {
+        let cors = config.validate()?;
+        let listener = TcpListener::bind(config.bind_addr).await.map_err(|e| {
+            AgentError::Ipc(format!(
+                "binding companion loopback listener on {}: {e}",
+                config.bind_addr
+            ))
+        })?;
+        let addr = listener.local_addr().map_err(|e| {
+            AgentError::Ipc(format!("reading companion listener local address: {e}"))
+        })?;
+        if !addr.ip().is_loopback() {
+            return Err(AgentError::InvalidRequest(
+                "companion bridge bound address is not loopback".into(),
+            ));
+        }
+        let token_bytes = Zeroizing::new(random::<32>());
+        let bearer_token = Zeroizing::new(BASE64_URL.encode(*token_bytes));
+        Ok(Self {
+            listener,
+            addr,
+            bearer_token,
+            cors,
+            backend,
+        })
+    }
+
+    /// Returns the bound loopback socket address (`127.0.0.1:<port>` or `[::1]:<port>`).
+    #[must_use]
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Returns the HTTP base URL for this companion listener.
+    #[must_use]
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    /// Returns the ephemeral 256-bit base64url bearer token required on `POST /v1/rpc`.
+    #[must_use]
+    pub fn bearer_token(&self) -> &str {
+        &self.bearer_token
+    }
+
+    /// Runs the HTTP/1.1 accept loop until `shutdown` becomes `true`.
+    pub async fn serve(self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+        let state = Arc::new(CompanionSharedState {
+            bearer_token: self.bearer_token,
+            auth_hmac_key: Zeroizing::new(random::<32>()),
+            cors: self.cors,
+            backend: self.backend,
+        });
+        loop {
+            tokio::select! {
+                accept_res = self.listener.accept() => {
+                    if let Ok((stream, peer_addr)) = accept_res && peer_addr.ip().is_loopback() {
+                        let shared = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            let _ = handle_connection(stream, &shared).await;
+                        });
+                    }
+                }
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Spawns the companion HTTP/1.1 server on a Tokio background task and returns
+    /// a [`CompanionBridgeHandle`].
+    #[must_use]
+    pub fn spawn(self) -> CompanionBridgeHandle {
+        let addr = self.addr;
+        let bearer_token = self.bearer_token.clone();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(async move { self.serve(shutdown_rx).await });
+        CompanionBridgeHandle {
+            addr,
+            bearer_token,
+            shutdown_tx,
+            task: Some(task),
+        }
+    }
+}
+
+/// Handle to a background [`CompanionBridgeServer`] task.
+pub struct CompanionBridgeHandle {
+    addr: SocketAddr,
+    bearer_token: Zeroizing<String>,
+    shutdown_tx: watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<Result<()>>>,
+}
+
+impl fmt::Debug for CompanionBridgeHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompanionBridgeHandle")
+            .field("addr", &self.addr)
+            .field("bearer_token", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
+impl CompanionBridgeHandle {
+    /// Returns the bound loopback socket address.
+    #[must_use]
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Returns the HTTP base URL for this companion listener.
+    #[must_use]
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    /// Returns the ephemeral 256-bit base64url bearer token required on `POST /v1/rpc`.
+    #[must_use]
+    pub fn bearer_token(&self) -> &str {
+        &self.bearer_token
+    }
+
+    /// Signals the companion HTTP/1.1 server to shut down gracefully.
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Signals shutdown and awaits background task completion.
+    pub async fn wait(mut self) -> Result<()> {
+        self.shutdown();
+        if let Some(task) = self.task.take() {
+            task.await
+                .map_err(|e| AgentError::Ipc(format!("companion bridge task panicked: {e}")))??;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CompanionBridgeHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        self.bearer_token.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for CompanionBridgeHandle {}
+
+struct CompanionSharedState {
+    bearer_token: Zeroizing<String>,
+    auth_hmac_key: Zeroizing<[u8; 32]>,
+    cors: CompanionCorsPolicy,
+    backend: Arc<CompanionBackend>,
+}
+
+fn validate_loopback_origin(raw: &str) -> Result<String> {
+    if raw.is_empty()
+        || raw == "*"
+        || raw.contains('*')
+        || raw.eq_ignore_ascii_case("null")
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+        || raw.contains('?')
+        || raw.contains('#')
+        || raw.contains('@')
+        || raw.ends_with('/')
+    {
+        return Err(AgentError::Unauthorized(
+            "malformed or wildcard companion origin".into(),
+        ));
+    }
+
+    let rest = raw
+        .strip_prefix("http://")
+        .ok_or_else(|| AgentError::Unauthorized("companion origin must use http://".into()))?;
+    let (host, port_str) = if let Some(after_v6) = rest.strip_prefix("[::1]:") {
+        ("[::1]", after_v6)
+    } else if let Some((h, p)) = rest.split_once(':') {
+        (h, p)
+    } else {
+        return Err(AgentError::Unauthorized(
+            "companion origin must include an explicit loopback port".into(),
+        ));
+    };
+
+    if !matches!(host, "localhost" | "127.0.0.1" | "[::1]") {
+        return Err(AgentError::Unauthorized(format!(
+            "companion origin host {host:?} is not loopback"
+        )));
+    }
+    if port_str.is_empty()
+        || port_str.starts_with('0')
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(AgentError::Unauthorized(
+            "companion origin port must be a canonical integer 1..=65535".into(),
+        ));
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| AgentError::Unauthorized("companion origin port out of range".into()))?;
+    if port == 0 {
+        return Err(AgentError::Unauthorized(
+            "companion origin port must be non-zero".into(),
+        ));
+    }
+    Ok(format!("http://{host}:{port}"))
+}
+
+fn validate_configured_origin(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "*"
+        || trimmed.contains('*')
+        || trimmed.eq_ignore_ascii_case("null")
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('@')
+        || trimmed.ends_with('/')
+    {
+        return Err(AgentError::Unauthorized(
+            "malformed or wildcard configured companion origin".into(),
+        ));
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| {
+        AgentError::Unauthorized(format!("invalid companion origin {trimmed:?}: {e}"))
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AgentError::Unauthorized(
+            "companion origin scheme must be http or https".into(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AgentError::Unauthorized(
+            "companion origin must not contain credentials".into(),
+        ));
+    }
+    if parsed.path() != "/" || parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(AgentError::Unauthorized(
+            "companion origin must not contain a path, query, or fragment".into(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| AgentError::Unauthorized("companion origin missing host".into()))?;
+    if let Some(port) = parsed.port() {
+        Ok(format!("{}://{host}:{port}", parsed.scheme()))
+    } else {
+        Ok(format!("{}://{host}", parsed.scheme()))
+    }
+}
+
+fn is_loopback_host_header(raw_host: &str) -> bool {
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case("localhost") || trimmed == "127.0.0.1" || trimmed == "[::1]" {
+        return true;
+    }
+    if let Some(port_str) = trimmed.strip_prefix("[::1]:") {
+        return !port_str.is_empty() && port_str.parse::<u16>().is_ok_and(|p| p > 0);
+    }
+    if let Some((host, port_str)) = trimmed.split_once(':') {
+        let valid_host = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1";
+        return valid_host && !port_str.is_empty() && port_str.parse::<u16>().is_ok_and(|p| p > 0);
+    }
+    false
+}
+
+struct ParsedHttpHead {
+    method: String,
+    path: String,
+    host: Option<String>,
+    origin: Option<String>,
+    authorization: Option<String>,
+    content_type: Option<String>,
+    content_length: Option<usize>,
+    has_transfer_encoding: bool,
+    duplicate_critical_header: bool,
+    oversized_content_length: bool,
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn parse_request_line(request_line: &str) -> Result<(String, String)> {
+    let mut parts = request_line.split(' ');
+    let method = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AgentError::Protocol("missing HTTP method".into()))?;
+    let target = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AgentError::Protocol("missing HTTP request target".into()))?;
+    let version = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AgentError::Protocol("missing HTTP version".into()))?;
+    if parts.next().is_some() || !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+        return Err(AgentError::Protocol(
+            "malformed HTTP request line or unsupported HTTP version".into(),
+        ));
+    }
+    if target.chars().any(char::is_control)
+        || !target.starts_with('/')
+        || target.contains("..")
+        || target.contains('\\')
+    {
+        return Err(AgentError::Protocol("malformed HTTP request path".into()));
+    }
+    let path = target.split('?').next().unwrap_or(target).to_owned();
+    Ok((method.to_owned(), path))
+}
+
+fn parse_http_head(header_bytes: &[u8]) -> Result<ParsedHttpHead> {
+    let text = std::str::from_utf8(header_bytes)
+        .map_err(|_| AgentError::Protocol("HTTP headers must be valid UTF-8".into()))?;
+    let mut lines = text.split("\r\n");
+    let request_line = lines
+        .next()
+        .ok_or_else(|| AgentError::Protocol("missing HTTP request line".into()))?;
+    let (method, path) = parse_request_line(request_line)?;
+
+    let mut host = None;
+    let mut origin = None;
+    let mut authorization = None;
+    let mut content_type = None;
+    let mut content_length = None;
+    let mut has_transfer_encoding = false;
+    let mut duplicate_critical_header = false;
+    let mut oversized_content_length = false;
+
+    for (idx, line) in lines.enumerate() {
+        if idx >= MAX_COMPANION_HEADERS {
+            return Err(AgentError::Protocol("too many HTTP headers".into()));
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(AgentError::Protocol("malformed HTTP header line".into()));
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || value.chars().any(char::is_control)
+        {
+            return Err(AgentError::Protocol(
+                "invalid HTTP header characters".into(),
+            ));
+        }
+        if name.eq_ignore_ascii_case("host") {
+            if host.is_some() {
+                duplicate_critical_header = true;
+            }
+            host = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case("origin") {
+            if origin.is_some() {
+                duplicate_critical_header = true;
+            }
+            origin = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case("authorization") {
+            if authorization.is_some() {
+                duplicate_critical_header = true;
+            }
+            authorization = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case("content-type") {
+            if content_type.is_some() {
+                duplicate_critical_header = true;
+            }
+            content_type = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                duplicate_critical_header = true;
+            }
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(AgentError::Protocol("invalid Content-Length header".into()));
+            }
+            match value.parse::<usize>() {
+                Ok(n) if n <= MAX_COMPANION_BODY_BYTES => {
+                    content_length = Some(n);
+                }
+                Ok(_) | Err(_) => {
+                    oversized_content_length = true;
+                }
+            }
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            has_transfer_encoding = true;
+        }
+    }
+
+    Ok(ParsedHttpHead {
+        method,
+        path,
+        host,
+        origin,
+        authorization,
+        content_type,
+        content_length,
+        has_transfer_encoding,
+        duplicate_critical_header,
+        oversized_content_length,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+async fn handle_connection(mut stream: TcpStream, state: &CompanionSharedState) -> Result<()> {
+    let mut raw = Zeroizing::new(Vec::with_capacity(2048));
+    let mut chunk = Zeroizing::new([0u8; 2048]);
+    let header_end = loop {
+        let read_res = tokio::time::timeout(COMPANION_IO_TIMEOUT, stream.read(&mut *chunk)).await;
+        let n = match read_res {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => {
+                send_error_response(
+                    &mut stream,
+                    408,
+                    "Request Timeout",
+                    None,
+                    "timeout",
+                    "request timed out",
+                    &[],
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        if n == 0 {
+            if raw.is_empty() {
+                return Ok(());
+            }
+            send_error_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                None,
+                "bad_request",
+                "unexpected EOF in HTTP headers",
+                &[],
+            )
+            .await?;
+            return Ok(());
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = find_header_end(&raw) {
+            break pos;
+        }
+        if raw.len() > MAX_COMPANION_HEADER_BYTES {
+            send_error_response(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                None,
+                "headers_too_large",
+                "HTTP headers exceed 16 KiB limit",
+                &[],
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    let head = match parse_http_head(&raw[..header_end]) {
+        Ok(h) => h,
+        Err(e) => {
+            send_error_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                None,
+                "bad_request",
+                &e.to_string(),
+                &[],
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    if head.duplicate_critical_header || head.has_transfer_encoding {
+        send_error_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            None,
+            "bad_request",
+            "Transfer-Encoding and duplicate critical headers are not permitted",
+            &[],
+        )
+        .await?;
+        return Ok(());
+    }
+
+    if !head.host.as_deref().is_some_and(is_loopback_host_header) {
+        send_error_response(
+            &mut stream,
+            403,
+            "Forbidden",
+            None,
+            "forbidden",
+            "Host header must target a loopback interface",
+            &[],
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let cors_origin = if let Some(raw_origin) = head.origin.as_deref() {
+        if let Ok(canonical) = state.cors.validate_origin(raw_origin) {
+            Some(canonical)
+        } else {
+            send_error_response(
+                &mut stream,
+                403,
+                "Forbidden",
+                None,
+                "forbidden",
+                "CORS origin not allowed",
+                &[],
+            )
+            .await?;
+            return Ok(());
+        }
+    } else {
+        None
+    };
+
+    if head.oversized_content_length {
+        send_error_response(
+            &mut stream,
+            413,
+            "Payload Too Large",
+            cors_origin.as_deref(),
+            "payload_too_large",
+            "request body exceeds 1 MiB limit",
+            &[],
+        )
+        .await?;
+        return Ok(());
+    }
+
+    if head.method == "OPTIONS" {
+        if !matches!(head.path.as_str(), "/v1/health" | "/v1/rpc") {
+            send_error_response(
+                &mut stream,
+                404,
+                "Not Found",
+                cors_origin.as_deref(),
+                "not_found",
+                "unknown companion route",
+                &[],
+            )
+            .await?;
+            return Ok(());
+        }
+        let Some(allowed_origin) = cors_origin.as_deref() else {
+            send_error_response(
+                &mut stream,
+                403,
+                "Forbidden",
+                None,
+                "forbidden",
+                "CORS preflight requires an allowed Origin header",
+                &[],
+            )
+            .await?;
+            return Ok(());
+        };
+        if head.content_length.unwrap_or(0) > 0 {
+            send_error_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                Some(allowed_origin),
+                "bad_request",
+                "OPTIONS preflight must not have a body",
+                &[],
+            )
+            .await?;
+            return Ok(());
+        }
+        send_http_response(
+            &mut stream,
+            204,
+            "No Content",
+            Some(allowed_origin),
+            &[
+                ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
+                (
+                    "Access-Control-Allow-Headers",
+                    "Authorization, Content-Type",
+                ),
+                ("Access-Control-Max-Age", "600"),
+            ],
+            None,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    match (head.method.as_str(), head.path.as_str()) {
+        ("GET", "/v1/health") => {
+            if head.content_length.unwrap_or(0) > 0 {
+                send_error_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    cors_origin.as_deref(),
+                    "bad_request",
+                    "GET /v1/health must not carry a request body",
+                    &[],
+                )
+                .await?;
+                return Ok(());
+            }
+            let (status_code, status_text, health) =
+                match state.backend.dispatch(AgentRequest::Status).await {
+                    Ok(AgentResponse::Status(st)) => (
+                        200,
+                        "OK",
+                        CompanionHealth {
+                            ok: true,
+                            protocol: COMPANION_PROTOCOL_VERSION.to_owned(),
+                            state: if st.unlocked {
+                                "unlocked".to_owned()
+                            } else {
+                                "locked".to_owned()
+                            },
+                        },
+                    ),
+                    _ => (
+                        503,
+                        "Service Unavailable",
+                        CompanionHealth {
+                            ok: false,
+                            protocol: COMPANION_PROTOCOL_VERSION.to_owned(),
+                            state: "unavailable".to_owned(),
+                        },
+                    ),
+                };
+            let body = serde_json::to_vec(&health)?;
+            send_http_response(
+                &mut stream,
+                status_code,
+                status_text,
+                cors_origin.as_deref(),
+                &[],
+                Some(&body),
+            )
+            .await?;
+        }
+        ("POST", "/v1/rpc") => {
+            if !verify_bearer_auth(
+                head.authorization.as_deref(),
+                &state.bearer_token,
+                &state.auth_hmac_key,
+            ) {
+                send_error_response(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    cors_origin.as_deref(),
+                    "unauthorized",
+                    "missing or invalid bearer token",
+                    &[("WWW-Authenticate", "Bearer")],
+                )
+                .await?;
+                return Ok(());
+            }
+            if !is_json_content_type(head.content_type.as_deref()) {
+                send_error_response(
+                    &mut stream,
+                    415,
+                    "Unsupported Media Type",
+                    cors_origin.as_deref(),
+                    "unsupported_media_type",
+                    "Content-Type must be application/json",
+                    &[],
+                )
+                .await?;
+                return Ok(());
+            }
+            let Some(content_len) = head.content_length else {
+                send_error_response(
+                    &mut stream,
+                    411,
+                    "Length Required",
+                    cors_origin.as_deref(),
+                    "length_required",
+                    "Content-Length header is required",
+                    &[],
+                )
+                .await?;
+                return Ok(());
+            };
+            if content_len == 0 {
+                send_error_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    cors_origin.as_deref(),
+                    "bad_request",
+                    "RPC request body must not be empty",
+                    &[],
+                )
+                .await?;
+                return Ok(());
+            }
+
+            let body_start = header_end + 4;
+            let already_read = raw.len().saturating_sub(body_start);
+            if already_read > content_len {
+                send_error_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    cors_origin.as_deref(),
+                    "bad_request",
+                    "request body exceeded declared Content-Length",
+                    &[],
+                )
+                .await?;
+                return Ok(());
+            }
+
+            let mut body_buf = Zeroizing::new(vec![0u8; content_len]);
+            body_buf[..already_read].copy_from_slice(&raw[body_start..]);
+            raw.zeroize();
+            if already_read < content_len {
+                let read_rest = tokio::time::timeout(
+                    COMPANION_IO_TIMEOUT,
+                    stream.read_exact(&mut body_buf[already_read..]),
+                )
+                .await;
+                if !matches!(read_rest, Ok(Ok(_))) {
+                    send_error_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        cors_origin.as_deref(),
+                        "bad_request",
+                        "incomplete or timed out request body",
+                        &[],
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
+
+            let mut req: AgentRequest = match serde_json::from_slice(&body_buf) {
+                Ok(req) => req,
+                Err(err) => {
+                    body_buf.zeroize();
+                    send_error_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        cors_origin.as_deref(),
+                        "bad_request",
+                        &format!("invalid AgentRequest JSON: {err}"),
+                        &[],
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+            body_buf.zeroize();
+
+            let mut resp = match state.backend.dispatch(req.clone()).await {
+                Ok(resp) => resp,
+                Err(err) => AgentResponse::Error {
+                    code: err.code(),
+                    message: err.to_string(),
+                },
+            };
+            req.zeroize();
+
+            let resp_bytes = Zeroizing::new(serde_json::to_vec(&resp)?);
+            resp.zeroize();
+            send_http_response(
+                &mut stream,
+                200,
+                "OK",
+                cors_origin.as_deref(),
+                &[],
+                Some(&resp_bytes),
+            )
+            .await?;
+        }
+        (_, "/v1/health") => {
+            send_error_response(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                cors_origin.as_deref(),
+                "method_not_allowed",
+                "only GET or OPTIONS is allowed on /v1/health",
+                &[("Allow", "GET, OPTIONS")],
+            )
+            .await?;
+        }
+        (_, "/v1/rpc") => {
+            send_error_response(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                cors_origin.as_deref(),
+                "method_not_allowed",
+                "only POST or OPTIONS is allowed on /v1/rpc",
+                &[("Allow", "POST, OPTIONS")],
+            )
+            .await?;
+        }
+        _ => {
+            send_error_response(
+                &mut stream,
+                404,
+                "Not Found",
+                cors_origin.as_deref(),
+                "not_found",
+                "unknown companion route",
+                &[],
+            )
+            .await?;
+        }
+    }
+
+    Ok(())
+}
+
+fn verify_bearer_auth(
+    auth_header: Option<&str>,
+    expected_token: &str,
+    hmac_key: &[u8; 32],
+) -> bool {
+    let Some(header) = auth_header else {
+        return false;
+    };
+    let Some(provided) = header.strip_prefix("Bearer ") else {
+        return false;
+    };
+    let Ok(mut expected_mac) = <Hmac<Sha256>>::new_from_slice(hmac_key) else {
+        return false;
+    };
+    expected_mac.update(expected_token.as_bytes());
+    let expected_tag: Zeroizing<[u8; 32]> =
+        Zeroizing::new(expected_mac.finalize().into_bytes().into());
+
+    let Ok(mut provided_mac) = <Hmac<Sha256>>::new_from_slice(hmac_key) else {
+        return false;
+    };
+    provided_mac.update(provided.as_bytes());
+    provided_mac.verify_slice(expected_tag.as_slice()).is_ok()
+}
+
+fn is_json_content_type(ct: Option<&str>) -> bool {
+    let Some(raw) = ct else {
+        return false;
+    };
+    let media_type = raw.split(';').next().map(str::trim).unwrap_or_default();
+    media_type.eq_ignore_ascii_case("application/json")
+}
+
+async fn send_error_response(
+    stream: &mut TcpStream,
+    status_code: u16,
+    status_text: &str,
+    cors_origin: Option<&str>,
+    error: &str,
+    message: &str,
+    extra_headers: &[(&str, &str)],
+) -> Result<()> {
+    let body = serde_json::to_vec(&HttpErrorBody { error, message })?;
+    send_http_response(
+        stream,
+        status_code,
+        status_text,
+        cors_origin,
+        extra_headers,
+        Some(&body),
+    )
+    .await
+}
+
+async fn send_http_response(
+    stream: &mut TcpStream,
+    status_code: u16,
+    status_text: &str,
+    cors_origin: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> Result<()> {
+    use std::fmt::Write as _;
+
+    let body_len = body.map_or(0, <[u8]>::len);
+    let mut head = String::with_capacity(256);
+    let _ = write!(head, "HTTP/1.1 {status_code} {status_text}\r\n");
+    head.push_str("Cache-Control: no-store\r\n");
+    head.push_str("X-Content-Type-Options: nosniff\r\n");
+    head.push_str("Connection: close\r\n");
+    if let Some(origin) = cors_origin {
+        let _ = write!(head, "Access-Control-Allow-Origin: {origin}\r\n");
+        head.push_str("Vary: Origin\r\n");
+    }
+    for (k, v) in extra_headers {
+        let _ = write!(head, "{k}: {v}\r\n");
+    }
+    if body.is_some() {
+        head.push_str("Content-Type: application/json; charset=utf-8\r\n");
+    }
+    let _ = write!(head, "Content-Length: {body_len}\r\n\r\n");
+
+    let mut payload = Zeroizing::new(Vec::with_capacity(head.len() + body_len));
+    payload.extend_from_slice(head.as_bytes());
+    if let Some(bytes) = body {
+        payload.extend_from_slice(bytes);
+    }
+    stream.write_all(&payload).await?;
+    stream.flush().await?;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cors_policy_rejects_wildcards_null_and_spoofed_loopback_hosts() {
+        assert!(
+            CompanionBridgeConfig::new()
+                .with_allowed_origins(["*"])
+                .validate()
+                .is_err()
+        );
+        assert!(
+            CompanionBridgeConfig::new()
+                .with_allowed_origins(["http://localhost:*"])
+                .validate()
+                .is_err()
+        );
+        assert!(
+            CompanionBridgeConfig::new()
+                .with_allowed_origins(["http://localhost:8080/path"])
+                .validate()
+                .is_err()
+        );
+        assert!(
+            CompanionBridgeConfig::new()
+                .with_bind_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+                .validate()
+                .is_err()
+        );
+
+        let default_policy = CompanionBridgeConfig::new().validate().unwrap();
+        assert_eq!(
+            default_policy
+                .validate_origin("http://localhost:8080")
+                .unwrap(),
+            "http://localhost:8080"
+        );
+        assert_eq!(
+            default_policy
+                .validate_origin("http://127.0.0.1:3000")
+                .unwrap(),
+            "http://127.0.0.1:3000"
+        );
+        assert_eq!(
+            default_policy.validate_origin("http://[::1]:5173").unwrap(),
+            "http://[::1]:5173"
+        );
+
+        for bad in [
+            "*",
+            "null",
+            "http://localhost",
+            "http://localhost:0",
+            "http://localhost:8080/",
+            "http://localhost.evil.com:8080",
+            "http://127.0.0.1.nip.io:8080",
+            "https://evil.example",
+            "http://user@localhost:8080",
+            "http://localhost:8080?x=1",
+        ] {
+            assert!(
+                default_policy.validate_origin(bad).is_err(),
+                "expected origin {bad:?} to be rejected"
+            );
+        }
+
+        let explicit = CompanionBridgeConfig::new()
+            .with_allowed_origins(["http://localhost:4200"])
+            .validate()
+            .unwrap();
+        assert_eq!(
+            explicit.validate_origin("http://localhost:4200").unwrap(),
+            "http://localhost:4200"
+        );
+        assert!(explicit.validate_origin("http://localhost:8080").is_err());
+    }
+
+    #[test]
+    fn loopback_host_header_validation_blocks_dns_rebinding() {
+        assert!(is_loopback_host_header("localhost"));
+        assert!(is_loopback_host_header("localhost:8080"));
+        assert!(is_loopback_host_header("127.0.0.1:4200"));
+        assert!(is_loopback_host_header("[::1]:5173"));
+        assert!(!is_loopback_host_header("evil.example:8080"));
+        assert!(!is_loopback_host_header("localhost.evil.example:8080"));
+        assert!(!is_loopback_host_header("127.0.0.1:0"));
+        assert!(!is_loopback_host_header(""));
+    }
+
+    #[test]
+    fn bearer_auth_checks_exact_token_only() {
+        let token = "abcDEF0123456789_-";
+        let key = [0x42u8; 32];
+        assert!(verify_bearer_auth(
+            Some("Bearer abcDEF0123456789_-"),
+            token,
+            &key
+        ));
+        assert!(!verify_bearer_auth(None, token, &key));
+        assert!(!verify_bearer_auth(
+            Some("bearer abcDEF0123456789_-"),
+            token,
+            &key
+        ));
+        assert!(!verify_bearer_auth(
+            Some("Bearer abcDEF0123456789_- "),
+            token,
+            &key
+        ));
+        assert!(!verify_bearer_auth(Some("Bearer wrong"), token, &key));
+    }
+}

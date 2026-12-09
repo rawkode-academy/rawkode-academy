@@ -30,11 +30,12 @@ use dern_agent::server::{
     EngineBuilder, LockTrigger, ManualClockSource, NoopLockWatcher, parse_logind_line,
 };
 use dern_agent::{
-    ActionKind, AgentClient, AgentError, AgentRequest, AgentResponse, LockReason,
-    MAX_SSH_AGENT_FRAME_BYTES, NmhWireMessage, PairingCodeAction, PasskeyAssertionPayload,
-    PasskeyCreatePayload, PutItemPayload, SSH_AGENT_FAILURE, SSH_AGENT_RSA_SHA2_256,
-    SSH_AGENT_RSA_SHA2_512, SSH_AGENTC_EXTENSION, SshAgentServer, SshKeyAlgorithm, SshPrivateKey,
-    SshSigHashAlgorithm, SshSignPayload, SshSignPolicy, SshSignPolicyRequest, UnlockMethod,
+    ActionKind, AgentClient, AgentError, AgentRequest, AgentResponse, COMPANION_PROTOCOL_VERSION,
+    CompanionBridgeConfig, CompanionBridgeServer, CompanionHealth, LockReason,
+    MAX_COMPANION_BODY_BYTES, MAX_SSH_AGENT_FRAME_BYTES, NmhWireMessage, PairingCodeAction,
+    PasskeyAssertionPayload, PasskeyCreatePayload, PutItemPayload, SSH_AGENT_FAILURE,
+    SSH_AGENTC_EXTENSION, SshAgentServer, SshKeyAlgorithm, SshPrivateKey, SshSigHashAlgorithm,
+    SshSignPayload, SshSignPolicy, SshSignPolicyRequest, UnlockMethod, compute_totp_now,
     git_ssh_sign_config, git_ssh_sign_config_snippet, read_ssh_agent_frame,
     sign_git_commit_payload, ssh_agent_request_identities, ssh_agent_sign_request,
     ssh_socket_path_for_home, write_ssh_agent_frame,
@@ -52,6 +53,7 @@ use dern_store::{AccountProfile, KeyProtector, KeyringContents, PassphraseProtec
 use p256::ecdsa::signature::Verifier as _;
 use p256::ecdsa::{Signature, VerifyingKey};
 use p256::elliptic_curve::pkcs8::DecodePublicKey as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::oneshot;
 use zeroize::Zeroize as _;
 
@@ -1648,21 +1650,6 @@ fn ssh_write_string(buf: &mut Vec<u8>, data: &[u8]) {
     buf.extend_from_slice(data);
 }
 
-fn ssh_write_mpint(buf: &mut Vec<u8>, unsigned_be: &[u8]) {
-    let Some(first_nz) = unsigned_be.iter().position(|&b| b != 0) else {
-        buf.extend_from_slice(&0u32.to_be_bytes());
-        return;
-    };
-    let sig = &unsigned_be[first_nz..];
-    let pad = usize::from((sig[0] & 0x80) != 0);
-    let len = u32::try_from(sig.len() + pad).unwrap();
-    buf.extend_from_slice(&len.to_be_bytes());
-    if pad == 1 {
-        buf.push(0x00);
-    }
-    buf.extend_from_slice(sig);
-}
-
 fn ssh_read_string<'a>(cur: &mut &'a [u8]) -> &'a [u8] {
     let len = u32::from_be_bytes([cur[0], cur[1], cur[2], cur[3]]) as usize;
     let out = &cur[4..4 + len];
@@ -1673,139 +1660,46 @@ fn ssh_read_string<'a>(cur: &mut &'a [u8]) -> &'a [u8] {
 fn test_p256_openssh_pem(comment: &str) -> String {
     let signing = p256::ecdsa::SigningKey::from_slice(&[0x45u8; 32]).unwrap();
     let q = signing.verifying_key().to_sec1_point(false);
-    let q_bytes = q.as_bytes();
-    let scalar = zeroize::Zeroizing::new(signing.to_bytes());
+    let mut scalar = zeroize::Zeroizing::new([0u8; 32]);
+    scalar.copy_from_slice(&signing.to_bytes());
+    let keypair = ssh_key::private::EcdsaKeypair::NistP256 {
+        public: (*q.as_bytes()).try_into().unwrap(),
+        private: ssh_key::private::EcdsaPrivateKey::from(*scalar),
+    };
+    ssh_key::PrivateKey::new(ssh_key::private::KeypairData::Ecdsa(keypair), comment)
+        .unwrap()
+        .to_openssh(ssh_key::LineEnding::LF)
+        .unwrap()
+        .as_str()
+        .to_owned()
+}
 
-    let mut pub_blob = Vec::new();
-    ssh_write_string(&mut pub_blob, b"ecdsa-sha2-nistp256");
-    ssh_write_string(&mut pub_blob, b"nistp256");
-    ssh_write_string(&mut pub_blob, q_bytes);
-
-    let mut priv_sec = zeroize::Zeroizing::new(Vec::new());
-    priv_sec.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x11, 0x22, 0x33, 0x44]);
-    ssh_write_string(&mut priv_sec, b"ecdsa-sha2-nistp256");
-    ssh_write_string(&mut priv_sec, b"nistp256");
-    ssh_write_string(&mut priv_sec, q_bytes);
-    ssh_write_mpint(&mut priv_sec, scalar.as_slice());
-    ssh_write_string(&mut priv_sec, comment.as_bytes());
-    let mut pad = 1u8;
-    while !priv_sec.len().is_multiple_of(8) {
-        priv_sec.push(pad);
-        pad = pad.wrapping_add(1);
-    }
-
-    let mut outer = zeroize::Zeroizing::new(Vec::new());
-    outer.extend_from_slice(b"openssh-key-v1\0");
-    ssh_write_string(&mut outer, b"none");
-    ssh_write_string(&mut outer, b"none");
-    ssh_write_string(&mut outer, b"");
-    outer.extend_from_slice(&1u32.to_be_bytes());
-    ssh_write_string(&mut outer, &pub_blob);
-    ssh_write_string(&mut outer, &priv_sec);
-    let b64 = zeroize::Zeroizing::new(BASE64_STD.encode(&*outer));
-    let mut pem = String::from("-----BEGIN OPENSSH PRIVATE KEY-----\n");
-    for chunk in b64.as_bytes().chunks(70) {
-        pem.push_str(std::str::from_utf8(chunk).unwrap());
-        pem.push('\n');
-    }
-    pem.push_str("-----END OPENSSH PRIVATE KEY-----\n");
-    pem
+fn test_mldsa44_ed25519_openssh_pem(comment: &str) -> String {
+    let kp = ssh_key::private::MlDsa44Ed25519Keypair::from_seed(&[0x51u8; 64]).unwrap();
+    ssh_key::PrivateKey::new(ssh_key::private::KeypairData::MlDsa44Ed25519(kp), comment)
+        .unwrap()
+        .to_openssh(ssh_key::LineEnding::LF)
+        .unwrap()
+        .as_str()
+        .to_owned()
 }
 
 fn test_rsa_openssh_pem(comment: &str) -> String {
-    const RSA_PKCS1_B64: &str = concat!(
-        "MIIEpAIBAAKCAQEAzqgEdTJMHcg0eCeBjaWLrAadNBnGFKbqGsajtRDc1yzFFpVJ",
-        "Ben++QjUXhMAat8n1Gen2DwRHRpd8V7yk3ca77kgAypbuYn45PXhsFCT0/Ew+YTA",
-        "encqNoP03G+yipaBWzISPM3ROVTxnVuLJKED53GjTDKHVcZe1k4ZJP/QTTCyFCzC",
-        "YvbgBI/vbbxlLyFHnqHEsdZtKPTUbvcYXjkMv6LgI4BYLzGIu5TrvwXTFIegmv8B",
-        "/LtM1L/R8Kgzs4wRgTyENgu1PH1EgQMcQLrYcTu2uDXLCAmO0VujHuS6coqMjhD3",
-        "KU4bQWO3ruVyd7/Ygab51D4CxpJao6BD+3+3jQIDJgRFAoIBAAmXY0xHfBoDnUTI",
-        "ELKqo8eGKwuI03CCcuHhX2b8k4lwn4oR8+pqWvfv+i0BwYnFDw1by+P6Jy5Wz8Sk",
-        "4dOIqdzWXfhiiQJVbItrtqZBcJtaNd0mIsc9RkC/oTWdDnbh8hn44z65vQtZ7BmO",
-        "svzKrgNGvYtAHhLjxny2KVacGFouDzWi90FkTBzKXrsTnXeomilT/F4wBIwOYZ8H",
-        "yNIdHla4rwcZPQ/fP0nNSfLvMTi1E4hi8UcL0tFuNKK553d6bIyNTLlLTotdYWzV",
-        "OTdT57DzHMfaVZuo6Y2IiRTjNHc7r0mK2I2WMetf4y5TpBRb8LpUi/KwpQxj9nsU",
-        "45ijSw0CgYEA82ThbvEgF+yVsZIwjAHgh87mGatQpdU3zAGEHckrMLzvDZ8sa71d",
-        "wQvfW59sNUpPnyEFIMqnK09cNrjTPxAyTFWVYUGJHkW4S0n1nqW/rG/6OJAKylCZ",
-        "r80C9qglfEHOW7LkFTgytcIvkes4n6IDXDz5szdFMcSDyzDOsAclmx0CgYEA2VwJ",
-        "lfq9/LzP5j4PMmL4BoaatXHheT6XI0y7m9S2hyp2lTiZVc9s5yRTRaXfgCH32VGV",
-        "Y6+8Jmf1MR+tCT3iwCzQaRCbYw1o4792f4p4imrderGZ8tj2pAt8GRDZ2rUqyA0N",
-        "MzqsqzIakwnciE3dTbY3oMERWuPAjvpoP5nrczECgYEA1Pfvn5vpR7qdGzvOWeVg",
-        "iDmh5GRVPhttET0PY2dYu7RzqJ+ZSYNurUC28xTu46wiRNe283noPzDhd4OtaNUI",
-        "aJeInAUcJuFVikoiC/wkKZWGBkS116PvUTrGErnGwKICG7a5zefb0h/lhYdGx5Vj",
-        "6bq30GtDqrQ6Clyvq0UZpmECgYA9sjhvF08uo+9La9FgF0nOLWr6i+NfBRF4Yh8W",
-        "ojrTbroDwHMTY4kkGWnluH7bD8vPGgvW4a7pe64fLZeqvhmxfb59lJLNtooIl/Vy",
-        "NQ6EbGaWYNyXjFBo2lmFJPyooTY1jT5fj2rVz3jZCJyT9HMYkWLOD4xJAqGZArYz",
-        "s+aSbQKBgQDdyXEYPc80UMQ+Broq8yN57t6y1nhRP7cGt1oAYJgVQEH0sJ5r44XU",
-        "sl2A7CQciZ5KmGoXsKEh2quRoeT8WhgCpwdN8/s/dmHw4cl3meNtId6TfMQglYXb",
-        "MKVq8KIo4AEDbteSYl5TaM4QFXSi6XZ/BzOJSfCv3zWM7NGMbW8/VQ=="
-    );
-    fn der_tlv<'a>(cur: &mut &'a [u8], tag: u8) -> &'a [u8] {
-        assert_eq!(cur[0], tag);
-        let b = cur[1];
-        let (len, hdr) = if b & 0x80 == 0 {
-            (usize::from(b), 2)
-        } else {
-            let n = usize::from(b & 0x7f);
-            let mut v = 0usize;
-            for &x in &cur[2..2 + n] {
-                v = (v << 8) | usize::from(x);
-            }
-            (v, 2 + n)
-        };
-        let out = &cur[hdr..hdr + len];
-        *cur = &cur[hdr + len..];
-        out
-    }
-    let der = zeroize::Zeroizing::new(BASE64_STD.decode(RSA_PKCS1_B64).unwrap());
-    let mut seq = der_tlv(&mut der.as_slice(), 0x30);
-    let _ver = der_tlv(&mut seq, 0x02);
-    let modulus_n = der_tlv(&mut seq, 0x02);
-    let pub_exp_e = der_tlv(&mut seq, 0x02);
-    let priv_exp_d = der_tlv(&mut seq, 0x02);
-    let prime_p = der_tlv(&mut seq, 0x02);
-    let prime_q = der_tlv(&mut seq, 0x02);
-    let _dp = der_tlv(&mut seq, 0x02);
-    let _dq = der_tlv(&mut seq, 0x02);
-    let iqmp = der_tlv(&mut seq, 0x02);
-
-    let mut pub_blob = Vec::new();
-    ssh_write_string(&mut pub_blob, b"ssh-rsa");
-    ssh_write_mpint(&mut pub_blob, pub_exp_e);
-    ssh_write_mpint(&mut pub_blob, modulus_n);
-
-    let mut priv_sec = zeroize::Zeroizing::new(Vec::new());
-    priv_sec.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xaa, 0xbb, 0xcc, 0xdd]);
-    ssh_write_string(&mut priv_sec, b"ssh-rsa");
-    ssh_write_mpint(&mut priv_sec, modulus_n);
-    ssh_write_mpint(&mut priv_sec, pub_exp_e);
-    ssh_write_mpint(&mut priv_sec, priv_exp_d);
-    ssh_write_mpint(&mut priv_sec, iqmp);
-    ssh_write_mpint(&mut priv_sec, prime_p);
-    ssh_write_mpint(&mut priv_sec, prime_q);
-    ssh_write_string(&mut priv_sec, comment.as_bytes());
-    let mut pad = 1u8;
-    while !priv_sec.len().is_multiple_of(8) {
-        priv_sec.push(pad);
-        pad = pad.wrapping_add(1);
-    }
-
-    let mut outer = zeroize::Zeroizing::new(Vec::new());
-    outer.extend_from_slice(b"openssh-key-v1\0");
-    ssh_write_string(&mut outer, b"none");
-    ssh_write_string(&mut outer, b"none");
-    ssh_write_string(&mut outer, b"");
-    outer.extend_from_slice(&1u32.to_be_bytes());
-    ssh_write_string(&mut outer, &pub_blob);
-    ssh_write_string(&mut outer, &priv_sec);
-    let b64 = zeroize::Zeroizing::new(BASE64_STD.encode(&*outer));
-    let mut pem = String::from("-----BEGIN OPENSSH PRIVATE KEY-----\n");
-    for chunk in b64.as_bytes().chunks(70) {
-        pem.push_str(std::str::from_utf8(chunk).unwrap());
-        pem.push('\n');
-    }
-    pem.push_str("-----END OPENSSH PRIVATE KEY-----\n");
-    pem
+    let modulus_n = ssh_key::Mpint::from_bytes(&[0x01, 0x00, 0x01]).unwrap();
+    let exponent_e = ssh_key::Mpint::from_bytes(&[0x01, 0x00, 0x01]).unwrap();
+    let priv_d = ssh_key::Mpint::from_bytes(&[0x03]).unwrap();
+    let iqmp = ssh_key::Mpint::from_bytes(&[0x05]).unwrap();
+    let prime_p = ssh_key::Mpint::from_bytes(&[0x07]).unwrap();
+    let prime_q = ssh_key::Mpint::from_bytes(&[0x0b]).unwrap();
+    let pub_rsa = ssh_key::public::RsaPublicKey::new(exponent_e, modulus_n).unwrap();
+    let priv_rsa = ssh_key::private::RsaPrivateKey::new(priv_d, iqmp, prime_p, prime_q).unwrap();
+    let kp = ssh_key::private::RsaKeypair::new(pub_rsa, priv_rsa).unwrap();
+    ssh_key::PrivateKey::new(ssh_key::private::KeypairData::Rsa(kp), comment)
+        .unwrap()
+        .to_openssh(ssh_key::LineEnding::LF)
+        .unwrap()
+        .as_str()
+        .to_owned()
 }
 
 async fn store_ssh_key(
@@ -1846,6 +1740,7 @@ async fn populate_test_ssh_keys(client: &mut AgentClient, vault: &str) -> String
     })
     .unwrap();
     let p256_pem = test_p256_openssh_pem("ecdsa@dern");
+    let pqc_pem = test_mldsa44_ed25519_openssh_pem("pqc@dern");
     let rsa_pem = test_rsa_openssh_pem("rsa@dern");
     let archived_kp = generate_ssh_ed25519(&SshKeyOptions {
         comment: "archived@dern".into(),
@@ -1862,6 +1757,7 @@ async fn populate_test_ssh_keys(client: &mut AgentClient, vault: &str) -> String
     )
     .await;
     store_ssh_key(client, vault, "p256-key", &p256_pem, None, false).await;
+    store_ssh_key(client, vault, "pqc-key", &pqc_pem, None, false).await;
     store_ssh_key(client, vault, "rsa-key", &rsa_pem, None, false).await;
     store_ssh_key(
         client,
@@ -1877,7 +1773,7 @@ async fn populate_test_ssh_keys(client: &mut AgentClient, vault: &str) -> String
 
 #[cfg(unix)]
 #[tokio::test]
-async fn ssh_agent_socket_lists_signs_ed25519_p256_rsa_and_hides_keys_when_locked() {
+async fn ssh_agent_socket_lists_signs_pqc_ed25519_p256_and_hides_keys_when_locked() {
     use std::os::unix::fs::PermissionsExt as _;
 
     assert_eq!(
@@ -1907,7 +1803,11 @@ async fn ssh_agent_socket_lists_signs_ed25519_p256_rsa_and_hides_keys_when_locke
     let ed_fp = populate_test_ssh_keys(&mut client, &vault).await;
 
     let ids = client.list_identities().await.unwrap();
-    assert_eq!(ids.len(), 3, "archived SSH key must not be listed");
+    assert_eq!(
+        ids.len(),
+        3,
+        "archived and deferred RSA SSH keys must not be listed"
+    );
     let wire_ids = ssh_agent_request_identities(&ssh_sock).await.unwrap();
     assert_eq!(wire_ids.len(), 3);
     for id in &ids {
@@ -1927,13 +1827,24 @@ async fn ssh_agent_socket_lists_signs_ed25519_p256_rsa_and_hides_keys_when_locke
         .iter()
         .find(|i| i.algorithm == SshKeyAlgorithm::EcdsaNistP256)
         .unwrap();
-    let rsa_id = ids
+    let pqc_id = ids
         .iter()
-        .find(|i| i.algorithm == SshKeyAlgorithm::Rsa)
+        .find(|i| i.algorithm == SshKeyAlgorithm::Mldsa44Ed25519)
         .unwrap();
 
+    // Selecting the stored RSA key item explicitly reports Dern's no-rsa deferral.
+    let rsa_err = client
+        .ssh_sign(SshSignPayload {
+            key_id: "rsa-key".into(),
+            data_b64: BASE64_STD.encode(b"rsa-test"),
+            namespace: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(rsa_err, AgentError::Unsupported(_)));
+
     let challenge = b"ssh-agent-wire-challenge";
-    verify_wire_ssh_signatures(&ssh_sock, ed_id, p256_id, rsa_id, challenge).await;
+    verify_wire_ssh_signatures(&ssh_sock, ed_id, p256_id, pqc_id, challenge).await;
     verify_extension_and_oversized_frame(&ssh_sock).await;
 
     client.lock().await.unwrap();
@@ -1976,20 +1887,18 @@ async fn verify_wire_ssh_signatures(
     ssh_sock: &std::path::Path,
     ed_id: &dern_agent::SshIdentity,
     p256_id: &dern_agent::SshIdentity,
-    rsa_id: &dern_agent::SshIdentity,
+    pqc_id: &dern_agent::SshIdentity,
     challenge: &[u8],
 ) {
     let ed_sig = ssh_agent_sign_request(ssh_sock, &ed_id.public_blob, challenge, 0)
         .await
         .unwrap();
-    let mut ecur = ed_sig.as_slice();
-    assert_eq!(ssh_read_string(&mut ecur), b"ssh-ed25519");
-    let ed_raw = ssh_read_string(&mut ecur);
-    assert_eq!(ecur, b"");
-    let mut epk = ed_id.public_blob.as_slice();
-    let _ = ssh_read_string(&mut epk);
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, ssh_read_string(&mut epk))
-        .verify(challenge, ed_raw)
+    let parsed_ed_sig = ssh_key::Signature::try_from(ed_sig.as_slice()).unwrap();
+    assert_eq!(parsed_ed_sig.algorithm(), ssh_key::Algorithm::Ed25519);
+    let parsed_ed_pk = ssh_key::PublicKey::from_bytes(&ed_id.public_blob).unwrap();
+    parsed_ed_pk
+        .key_data()
+        .verify(challenge, &parsed_ed_sig)
         .unwrap();
 
     let p256_sig = ssh_agent_sign_request(ssh_sock, &p256_id.public_blob, challenge, 0)
@@ -2023,65 +1932,19 @@ async fn verify_wire_ssh_signatures(
     vk.verify(challenge, &Signature::from_slice(&sig64).unwrap())
         .unwrap();
 
-    let rsa_sig_256 = ssh_agent_sign_request(
-        ssh_sock,
-        &rsa_id.public_blob,
-        challenge,
-        SSH_AGENT_RSA_SHA2_256,
-    )
-    .await
-    .unwrap();
-    let mut rcur256 = rsa_sig_256.as_slice();
-    assert_eq!(ssh_read_string(&mut rcur256), b"rsa-sha2-256");
-    let rsa_raw_256 = ssh_read_string(&mut rcur256);
-    assert_eq!(rcur256, b"");
-
-    let rsa_sig_512 = ssh_agent_sign_request(
-        ssh_sock,
-        &rsa_id.public_blob,
-        challenge,
-        SSH_AGENT_RSA_SHA2_512,
-    )
-    .await
-    .unwrap();
-    let mut rcur512 = rsa_sig_512.as_slice();
-    assert_eq!(ssh_read_string(&mut rcur512), b"rsa-sha2-512");
-    let rsa_raw_512 = ssh_read_string(&mut rcur512);
-    assert_eq!(rcur512, b"");
-
-    let mut rpk = rsa_id.public_blob.as_slice();
-    let _ = ssh_read_string(&mut rpk);
-    let rsa_e = ssh_read_string(&mut rpk)
-        .iter()
-        .skip_while(|&&b| b == 0)
-        .copied()
-        .collect::<Vec<u8>>();
-    let rsa_n = ssh_read_string(&mut rpk)
-        .iter()
-        .skip_while(|&&b| b == 0)
-        .copied()
-        .collect::<Vec<u8>>();
-    let pub_comps = ring::rsa::PublicKeyComponents { n: rsa_n, e: rsa_e };
-    pub_comps
-        .verify(
-            &ring::signature::RSA_PKCS1_2048_8192_SHA256,
-            challenge,
-            rsa_raw_256,
-        )
+    let pqc_sig = ssh_agent_sign_request(ssh_sock, &pqc_id.public_blob, challenge, 0)
+        .await
         .unwrap();
-    pub_comps
-        .verify(
-            &ring::signature::RSA_PKCS1_2048_8192_SHA512,
-            challenge,
-            rsa_raw_512,
-        )
+    let parsed_pqc_sig = ssh_key::Signature::try_from(pqc_sig.as_slice()).unwrap();
+    assert_eq!(
+        parsed_pqc_sig.algorithm(),
+        ssh_key::Algorithm::MlDsa44Ed25519
+    );
+    let parsed_pqc_pk = ssh_key::PublicKey::from_bytes(&pqc_id.public_blob).unwrap();
+    parsed_pqc_pk
+        .key_data()
+        .verify(challenge, &parsed_pqc_sig)
         .unwrap();
-
-    // Legacy SHA-1 RSA (flags == 0) must fail cleanly on the wire.
-    assert!(matches!(
-        ssh_agent_sign_request(ssh_sock, &rsa_id.public_blob, challenge, 0).await,
-        Err(AgentError::ActionDenied(_))
-    ));
 }
 
 #[cfg(unix)]
@@ -2259,7 +2122,7 @@ async fn standalone_ssh_agent_handle_and_real_openssh_git_interoperability() {
     })
     .unwrap();
     let p256_pem = test_p256_openssh_pem("alice-p256@dern.example");
-    let rsa_pem = test_rsa_openssh_pem("alice-rsa@dern.example");
+    let pqc_pem = test_mldsa44_ed25519_openssh_pem("alice-pqc@dern.example");
 
     store_ssh_key(
         &mut client,
@@ -2271,7 +2134,7 @@ async fn standalone_ssh_agent_handle_and_real_openssh_git_interoperability() {
     )
     .await;
     store_ssh_key(&mut client, &vault, "git-p256", &p256_pem, None, false).await;
-    store_ssh_key(&mut client, &vault, "git-rsa", &rsa_pem, None, false).await;
+    store_ssh_key(&mut client, &vault, "git-pqc", &pqc_pem, None, false).await;
 
     let work_dir = tempfile::tempdir().unwrap();
     let custom_ssh_sock = work_dir.path().join(".local/state/dern/ssh-agent.sock");
@@ -2292,9 +2155,9 @@ async fn standalone_ssh_agent_handle_and_real_openssh_git_interoperability() {
         .find(|i| i.item_name == "git-p256")
         .unwrap()
         .clone();
-    let rsa_id = handle_ids
+    let pqc_id = handle_ids
         .iter()
-        .find(|i| i.item_name == "git-rsa")
+        .find(|i| i.item_name == "git-pqc")
         .unwrap()
         .clone();
 
@@ -2324,9 +2187,9 @@ async fn standalone_ssh_agent_handle_and_real_openssh_git_interoperability() {
         .sign_git_commit_payload("git-p256", payload, SshSigHashAlgorithm::Sha256)
         .await
         .unwrap();
-    let rsa_armor = client
+    let pqc_armor = client
         .ssh_sign(SshSignPayload {
-            key_id: rsa_id.fingerprint_sha256.clone(),
+            key_id: pqc_id.fingerprint_sha256.clone(),
             data_b64: BASE64_STD.encode(payload),
             namespace: Some("git".into()),
         })
@@ -2334,25 +2197,35 @@ async fn standalone_ssh_agent_handle_and_real_openssh_git_interoperability() {
         .unwrap()
         .signature
         .clone();
+    let pqc_sshsig = ssh_key::SshSig::from_pem(&pqc_armor).unwrap();
+    ssh_key::PublicKey::from_openssh(&pqc_id.public_key)
+        .unwrap()
+        .verify("git", payload, &pqc_sshsig)
+        .unwrap();
 
     verify_openssh_and_git_cli(
         work_dir.path(),
         &custom_ssh_sock,
         &ed_id,
         &p256_id,
-        &rsa_id,
         payload,
-        (&ed_armor, &p256_armor, &rsa_armor),
+        (&ed_armor, &p256_armor),
     )
     .await;
-
-    let parsed_rsa = SshPrivateKey::from_openssh_pem(&rsa_pem).unwrap();
-    assert_eq!(parsed_rsa.algorithm(), SshKeyAlgorithm::Rsa);
 
     handle.wait().await.unwrap();
     assert!(!custom_ssh_sock.exists());
     srv.server.shutdown();
     srv.task.await.unwrap().unwrap();
+}
+
+#[test]
+fn openssh_rsa_pem_is_explicitly_rejected() {
+    let rsa_pem = test_rsa_openssh_pem("alice-rsa@dern.example");
+    assert!(matches!(
+        SshPrivateKey::from_openssh_pem(&rsa_pem),
+        Err(AgentError::Unsupported(ref msg)) if msg.contains("no-rsa")
+    ));
 }
 
 #[cfg(unix)]
@@ -2361,9 +2234,8 @@ async fn verify_openssh_and_git_cli(
     ssh_sock: &std::path::Path,
     ed_id: &dern_agent::SshIdentity,
     p256_id: &dern_agent::SshIdentity,
-    rsa_id: &dern_agent::SshIdentity,
     payload: &[u8],
-    armors: (&str, &str, &str),
+    armors: (&str, &str),
 ) {
     let has_ssh_keygen = std::process::Command::new("ssh-keygen")
         .arg("-?")
@@ -2373,6 +2245,13 @@ async fn verify_openssh_and_git_cli(
         .arg("-V")
         .output()
         .is_ok();
+
+    let wire_blobs = ssh_agent_request_identities(ssh_sock).await.unwrap();
+    assert_eq!(wire_blobs.len(), 3);
+    assert!(wire_blobs.iter().any(|(blob, _)| {
+        ssh_key::PublicKey::from_bytes(blob)
+            .is_ok_and(|pk| pk.algorithm() == ssh_key::Algorithm::MlDsa44Ed25519)
+    }));
 
     if has_ssh_add {
         let sock_clone = ssh_sock.to_path_buf();
@@ -2393,18 +2272,17 @@ async fn verify_openssh_and_git_cli(
         let listed = String::from_utf8_lossy(&out.stdout);
         assert!(listed.contains("ssh-ed25519 "));
         assert!(listed.contains("ecdsa-sha2-nistp256 "));
-        assert!(listed.contains("ssh-rsa "));
     }
 
     if has_ssh_keygen {
         let signers_path = work_dir.join("allowed_signers");
         let signers_body = format!(
-            "alice@example.com {}\nalice@example.com {}\nalice@example.com {}\n",
-            ed_id.public_key, p256_id.public_key, rsa_id.public_key
+            "alice@example.com {}\nalice@example.com {}\n",
+            ed_id.public_key, p256_id.public_key
         );
         std::fs::write(&signers_path, signers_body).unwrap();
 
-        for (label, armor) in [("ed25519", armors.0), ("p256", armors.1), ("rsa", armors.2)] {
+        for (label, armor) in [("ed25519", armors.0), ("p256", armors.1)] {
             let sig_path = work_dir.join(format!("{label}.sig"));
             std::fs::write(&sig_path, armor).unwrap();
             let signers_clone = signers_path.clone();
@@ -2522,7 +2400,7 @@ async fn verify_git_commit_signing(
 
 #[cfg(unix)]
 #[test]
-fn openssh_keygen_native_ed25519_p256_and_rsa_keys_round_trip() {
+fn openssh_keygen_native_ed25519_p256_round_trip_and_rsa_rejection() {
     use std::io::Write as _;
 
     if std::process::Command::new("ssh-keygen")
@@ -2541,7 +2419,6 @@ fn openssh_keygen_native_ed25519_p256_and_rsa_keys_round_trip() {
             &["-t", "ecdsa", "-b", "256"],
             SshKeyAlgorithm::EcdsaNistP256,
         ),
-        ("id_rsa", &["-t", "rsa", "-b", "2048"], SshKeyAlgorithm::Rsa),
     ];
 
     for (name, args, expected_alg) in specs {
@@ -2610,4 +2487,246 @@ fn openssh_keygen_native_ed25519_p256_and_rsa_keys_round_trip() {
             String::from_utf8_lossy(&verify.stderr)
         );
     }
+
+    verify_rsa_keygen_rejection(dir.path());
+}
+
+#[cfg(unix)]
+fn verify_rsa_keygen_rejection(dir: &std::path::Path) {
+    let rsa_path = dir.join("id_rsa");
+    let rsa_out = std::process::Command::new("ssh-keygen")
+        .args([
+            "-t",
+            "rsa",
+            "-b",
+            "2048",
+            "-N",
+            "",
+            "-C",
+            "rsa@dern.test",
+            "-f",
+        ])
+        .arg(&rsa_path)
+        .output()
+        .unwrap();
+    assert!(rsa_out.status.success());
+    let rsa_pem = zeroize::Zeroizing::new(std::fs::read_to_string(&rsa_path).unwrap());
+    assert!(matches!(
+        SshPrivateKey::from_openssh_pem(&rsa_pem),
+        Err(AgentError::Unsupported(ref msg)) if msg.contains("no-rsa")
+    ));
+}
+
+#[test]
+fn compute_totp_now_delegates_to_core_totp_rfc6238_vectors() {
+    let sha1_uri =
+        "otpauth://totp/Acme:alice?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&algorithm=SHA1";
+    let sha256_uri = "otpauth://totp/Acme:alice?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA&digits=8&algorithm=SHA256";
+    let sha512_uri = "otpauth://totp/Acme:alice?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNA&digits=8&algorithm=SHA512";
+
+    assert_eq!(compute_totp_now(sha1_uri, 59).unwrap().code, "94287082");
+    assert_eq!(compute_totp_now(sha256_uri, 59).unwrap().code, "46119246");
+    assert_eq!(compute_totp_now(sha512_uri, 59).unwrap().code, "90693936");
+    assert_eq!(
+        compute_totp_now("JBSWY3DPEHPK3PXP", 59).unwrap().code,
+        "996554"
+    );
+    assert!(compute_totp_now("otpauth://hotp/x?secret=JBSWY3DPEHPK3PXP", 59).is_err());
+}
+
+async fn raw_http_request(
+    addr: std::net::SocketAddr,
+    raw_req: &[u8],
+) -> (u16, BTreeMap<String, String>, Vec<u8>) {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream.write_all(raw_req).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await.unwrap();
+    let header_end = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = std::str::from_utf8(&resp[..header_end]).unwrap();
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap();
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        let (k, v) = line.split_once(':').unwrap();
+        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+    }
+    (status_code, headers, resp[header_end + 4..].to_vec())
+}
+
+#[tokio::test]
+async fn companion_bridge_enforces_cors_dns_rebinding_bearer_and_body_limit() {
+    let srv = spawn_test_server().await;
+    let bridge = CompanionBridgeServer::connect_to_agent(
+        CompanionBridgeConfig::new().with_allowed_origins(["http://localhost:8080"]),
+        &srv.sock_path,
+    )
+    .await
+    .unwrap()
+    .spawn();
+    let addr = bridge.addr();
+    let token = bridge.bearer_token().to_owned();
+    assert_eq!(token.len(), 43);
+    assert!(!format!("{bridge:?}").contains(&token));
+
+    for bad_origin in [
+        "https://evil.example",
+        "http://localhost:9999",
+        "*",
+        "null",
+        "http://localhost.evil.com:8080",
+    ] {
+        let req = format!(
+            "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {bad_origin}\r\n\r\n",
+            addr.port()
+        );
+        let (code, hdrs, _) = raw_http_request(addr, req.as_bytes()).await;
+        assert_eq!(code, 403, "expected 403 for origin {bad_origin}");
+        assert!(!hdrs.contains_key("access-control-allow-origin"));
+    }
+
+    let rebind_req = "GET /v1/health HTTP/1.1\r\nHost: evil.example:8080\r\n\r\n";
+    let (rebind_code, _, _) = raw_http_request(addr, rebind_req.as_bytes()).await;
+    assert_eq!(rebind_code, 403);
+
+    let preflight = format!(
+        "OPTIONS /v1/rpc HTTP/1.1\r\nHost: localhost:{}\r\nOrigin: http://localhost:8080\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization,content-type\r\n\r\n",
+        addr.port()
+    );
+    let (pf_code, pf_hdrs, pf_body) = raw_http_request(addr, preflight.as_bytes()).await;
+    assert_eq!(pf_code, 204);
+    assert_eq!(pf_body, b"");
+    assert_eq!(
+        pf_hdrs
+            .get("access-control-allow-origin")
+            .map(String::as_str),
+        Some("http://localhost:8080")
+    );
+    assert_eq!(
+        pf_hdrs.get("cache-control").map(String::as_str),
+        Some("no-store")
+    );
+    assert_eq!(
+        pf_hdrs.get("x-content-type-options").map(String::as_str),
+        Some("nosniff")
+    );
+
+    let rpc_status_body = serde_json::to_vec(&AgentRequest::Status).unwrap();
+    let unauth_req = format!(
+        "POST /v1/rpc HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://localhost:8080\r\nContent-Type: application/json\r\nAuthorization: Bearer wrong-token\r\nContent-Length: {}\r\n\r\n{}",
+        addr.port(),
+        rpc_status_body.len(),
+        std::str::from_utf8(&rpc_status_body).unwrap()
+    );
+    let (u_code, u_hdrs, _) = raw_http_request(addr, unauth_req.as_bytes()).await;
+    assert_eq!(u_code, 401);
+    assert_eq!(
+        u_hdrs.get("www-authenticate").map(String::as_str),
+        Some("Bearer")
+    );
+
+    let huge_req = format!(
+        "POST /v1/rpc HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://localhost:8080\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        addr.port(),
+        MAX_COMPANION_BODY_BYTES + 1
+    );
+    let (big_code, _, _) = raw_http_request(addr, huge_req.as_bytes()).await;
+    assert_eq!(big_code, 413);
+
+    bridge.wait().await.unwrap();
+    srv.server.shutdown();
+    srv.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn companion_bridge_forwards_rpc_and_supports_direct_loopback_mode() {
+    let srv = spawn_test_server().await;
+    let bridge = CompanionBridgeServer::connect_to_agent(
+        CompanionBridgeConfig::new().with_allowed_origins(["http://localhost:8080"]),
+        &srv.sock_path,
+    )
+    .await
+    .unwrap()
+    .spawn();
+    let addr = bridge.addr();
+    let token = bridge.bearer_token().to_owned();
+
+    let health_req = format!(
+        "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://localhost:8080\r\n\r\n",
+        addr.port()
+    );
+    let (h_code, h_hdrs, h_body) = raw_http_request(addr, health_req.as_bytes()).await;
+    assert_eq!(h_code, 200);
+    assert_eq!(
+        h_hdrs
+            .get("access-control-allow-origin")
+            .map(String::as_str),
+        Some("http://localhost:8080")
+    );
+    let health: CompanionHealth = serde_json::from_slice(&h_body).unwrap();
+    assert!(health.ok);
+    assert_eq!(health.protocol, COMPANION_PROTOCOL_VERSION);
+    assert_eq!(health.state, "locked");
+
+    let unlock_json = serde_json::to_vec(&AgentRequest::Unlock {
+        method: UnlockMethod::Passphrase {
+            passphrase: "correct-horse-battery".into(),
+        },
+        profile_did: None,
+        idle_ttl_secs: None,
+    })
+    .unwrap();
+    let unlock_http = format!(
+        "POST /v1/rpc HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://localhost:8080\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+        addr.port(),
+        unlock_json.len(),
+        std::str::from_utf8(&unlock_json).unwrap()
+    );
+    let (ok_code, ok_hdrs, ok_body) = raw_http_request(addr, unlock_http.as_bytes()).await;
+    assert_eq!(ok_code, 200);
+    assert_eq!(
+        ok_hdrs.get("cache-control").map(String::as_str),
+        Some("no-store")
+    );
+    let unlock_resp: AgentResponse = serde_json::from_slice(&ok_body).unwrap();
+    assert!(matches!(unlock_resp, AgentResponse::Status(s) if s.unlocked));
+
+    let (_, _, h_body2) = raw_http_request(addr, health_req.as_bytes()).await;
+    let health2: CompanionHealth = serde_json::from_slice(&h_body2).unwrap();
+    assert_eq!(health2.state, "unlocked");
+    bridge.wait().await.unwrap();
+
+    let direct_bridge =
+        CompanionBridgeServer::bind(CompanionBridgeConfig::new(), Arc::clone(&srv.server))
+            .await
+            .unwrap()
+            .spawn();
+    let d_addr = direct_bridge.addr();
+    for origin in [
+        "http://localhost:3000",
+        "http://127.0.0.1:4200",
+        "http://[::1]:5173",
+    ] {
+        let req = format!(
+            "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {origin}\r\n\r\n",
+            d_addr.port()
+        );
+        let (code, hdrs, _) = raw_http_request(d_addr, req.as_bytes()).await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            hdrs.get("access-control-allow-origin").map(String::as_str),
+            Some(origin)
+        );
+    }
+
+    direct_bridge.wait().await.unwrap();
+    srv.server.shutdown();
+    srv.task.await.unwrap().unwrap();
 }

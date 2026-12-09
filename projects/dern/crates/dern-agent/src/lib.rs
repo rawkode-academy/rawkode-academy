@@ -14,12 +14,17 @@
 //! * [`nmh`]: Chrome/Firefox 4-byte LE Native Messaging framing (max 1 MiB),
 //!   extension-origin validation, and [`NmhChannel`] with ephemeral X-Wing +
 //!   `XChaCha20-Poly1305` + 6-digit SAS pairing confirmation.
-//! * [`ssh`]: `openssh-key-v1` parser/signer (`Ed25519`, `ECDSA P-256`, `RSA`),
-//!   `OpenSSH` `SSH_AUTH_SOCK` agent (`SshAgentServer`), [`SshSignPolicy`]
-//!   authorization hook, and Git `gpg.format = ssh` (`SSHSIG`) helpers.
+//! * [`ssh`]: `openssh-key-v1` parser/signer (`ssh-mldsa44-ed25519`,
+//!   `Ed25519`, `ECDSA P-256`) backed by `ssh-key`, `OpenSSH` `SSH_AUTH_SOCK`
+//!   agent (`SshAgentServer`), [`SshSignPolicy`] authorization hook, and Git
+//!   `gpg.format = ssh` (`SSHSIG`) helpers.
+//! * [`companion`]: Authenticated loopback HTTP/1.1 companion bridge for
+//!   Flutter Web with constant-time 256-bit bearer auth and strict CORS
+//!   origin allowlisting.
 
 pub mod client;
 pub mod clipboard;
+pub mod companion;
 pub mod error;
 pub mod ipc;
 pub mod nmh;
@@ -32,6 +37,10 @@ pub use client::AgentClient;
 pub use clipboard::{
     ClipboardBackend, ConcealedClipboard, DEFAULT_CLIPBOARD_TTL, MockClipboardBackend,
     SystemClipboardBackend,
+};
+pub use companion::{
+    COMPANION_PROTOCOL_VERSION, CompanionBridgeConfig, CompanionBridgeHandle,
+    CompanionBridgeServer, CompanionCorsPolicy, CompanionHealth, MAX_COMPANION_BODY_BYTES,
 };
 pub use error::{AgentError, AgentErrorCode, Result};
 pub use ipc::{
