@@ -2,11 +2,22 @@ import type {
   AccountCheck,
   ApprovalRequest,
   AttachmentMeta,
+  BackupExportSummary,
+  BackupHeader,
   ClipboardStatus,
   CueEvalPreview,
   DesktopStatus,
   DeviceTree,
   EmergencyKitSummary,
+  GeneratedSecret,
+  GeneratorHistorySummary,
+  GeneratorInput,
+  GeneratorStrength,
+  ImportApplyReport,
+  ImportConflictPolicy,
+  ImportOverrideInput,
+  ImportPreview,
+  ImportPreviewInput,
   ItemConflict,
   ItemDetail,
   ItemSummary,
@@ -17,12 +28,14 @@ import type {
   PairingSession,
   PutItemInput,
   RevealedField,
+  RevealedGeneratorEntry,
   RootAuthInput,
   SampleCueItemInput,
   TotpResult,
   UnlockInput,
   VaultConfig,
   VaultSummary,
+  WatchtowerReport,
 } from '../types';
 import { createPreviewHost } from './previewHost';
 
@@ -113,6 +126,40 @@ export interface DesktopApi {
   listApprovals(): Promise<ApprovalRequest[]>;
   resolveApproval(id: string, approved: boolean, confirmCode?: string): Promise<ApprovalRequest>;
   validateUrl(url: string): Promise<string>;
+
+  runWatchtower(checkBreaches: boolean, includeArchived?: boolean): Promise<WatchtowerReport>;
+  dismissWatchtowerAlert(dismissalId: string, dismiss: boolean): Promise<void>;
+
+  generateSecret(
+    request: GeneratorInput,
+    domain?: string,
+    recordInHistory?: boolean,
+  ): Promise<GeneratedSecret>;
+  measureSecretStrength(secret: string): Promise<GeneratorStrength>;
+  listGeneratorHistory(limit?: number): Promise<GeneratorHistorySummary[]>;
+  revealGeneratorHistoryEntry(id: string): Promise<RevealedGeneratorEntry>;
+  copyGeneratorHistoryEntry(id: string): Promise<ClipboardStatus>;
+  copyGeneratedSecret(secret: string): Promise<ClipboardStatus>;
+  clearGeneratorHistory(): Promise<void>;
+
+  previewImport(input: ImportPreviewInput): Promise<ImportPreview>;
+  commitImport(
+    previewId: string,
+    defaultPolicy: ImportConflictPolicy,
+    overrides: ImportOverrideInput[],
+    newVaultPersonal: boolean,
+    continueOnItemError: boolean,
+  ): Promise<ImportApplyReport>;
+  cancelImport(previewId: string): Promise<void>;
+  inspectDernBackup(dataB64?: string, filePath?: string): Promise<BackupHeader>;
+  exportDernBackup(backupPassword: string, outputPath?: string): Promise<BackupExportSummary>;
+  restoreDernBackup(
+    backupPassword: string,
+    defaultPolicy: ImportConflictPolicy,
+    newVaultPersonal: boolean,
+    dataB64?: string,
+    filePath?: string,
+  ): Promise<ImportApplyReport>;
 }
 
 interface TauriInternals {
@@ -234,6 +281,45 @@ export function createTauriApi(): DesktopApi {
     resolveApproval: (id, approved, confirmCode) =>
       tauriInvoke('resolve_approval', { id, approved, confirmCode }),
     validateUrl: (url) => tauriInvoke('validate_url', { url }),
+
+    runWatchtower: (checkBreaches, includeArchived = false) =>
+      tauriInvoke('run_watchtower', { checkBreaches, includeArchived }),
+    dismissWatchtowerAlert: (dismissalId, dismiss) =>
+      tauriInvoke('dismiss_watchtower_alert', { dismissalId, dismiss }),
+
+    generateSecret: (request, domain, recordInHistory = true) =>
+      tauriInvoke('generate_secret', { request, domain, recordInHistory }),
+    measureSecretStrength: (secret) => tauriInvoke('measure_secret_strength', { secret }),
+    listGeneratorHistory: (limit) => tauriInvoke('list_generator_history', { limit }),
+    revealGeneratorHistoryEntry: (id) =>
+      tauriInvoke('reveal_generator_history_entry', { id }),
+    copyGeneratorHistoryEntry: (id) =>
+      tauriInvoke('copy_generator_history_entry', { id }),
+    copyGeneratedSecret: (secret) => tauriInvoke('copy_generated_secret', { secret }),
+    clearGeneratorHistory: () => tauriInvoke('clear_generator_history'),
+
+    previewImport: (input) => tauriInvoke('preview_import', { input }),
+    commitImport: (previewId, defaultPolicy, overrides, newVaultPersonal, continueOnItemError) =>
+      tauriInvoke('commit_import', {
+        previewId,
+        defaultPolicy,
+        overrides,
+        newVaultPersonal,
+        continueOnItemError,
+      }),
+    cancelImport: (previewId) => tauriInvoke('cancel_import', { previewId }),
+    inspectDernBackup: (dataB64, filePath) =>
+      tauriInvoke('inspect_dern_backup', { dataB64, filePath }),
+    exportDernBackup: (backupPassword, outputPath) =>
+      tauriInvoke('export_dern_backup', { backupPassword, outputPath }),
+    restoreDernBackup: (backupPassword, defaultPolicy, newVaultPersonal, dataB64, filePath) =>
+      tauriInvoke('restore_dern_backup', {
+        dataB64,
+        filePath,
+        backupPassword,
+        defaultPolicy,
+        newVaultPersonal,
+      }),
   };
 }
 

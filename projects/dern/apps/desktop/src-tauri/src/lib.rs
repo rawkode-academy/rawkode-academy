@@ -108,6 +108,21 @@ pub fn run_tauri_app() -> std::result::Result<(), Box<dyn std::error::Error>> {
             commands::tauri_commands::list_approvals,
             commands::tauri_commands::resolve_approval,
             commands::tauri_commands::validate_url,
+            commands::tauri_commands::run_watchtower,
+            commands::tauri_commands::dismiss_watchtower_alert,
+            commands::tauri_commands::generate_secret,
+            commands::tauri_commands::measure_secret_strength,
+            commands::tauri_commands::list_generator_history,
+            commands::tauri_commands::reveal_generator_history_entry,
+            commands::tauri_commands::copy_generator_history_entry,
+            commands::tauri_commands::copy_generated_secret,
+            commands::tauri_commands::clear_generator_history,
+            commands::tauri_commands::preview_import,
+            commands::tauri_commands::commit_import,
+            commands::tauri_commands::cancel_import,
+            commands::tauri_commands::inspect_dern_backup,
+            commands::tauri_commands::export_dern_backup,
+            commands::tauri_commands::restore_dern_backup,
         ])
         .run(tauri::generate_context!())?;
     Ok(())

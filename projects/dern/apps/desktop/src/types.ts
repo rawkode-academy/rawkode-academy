@@ -399,3 +399,269 @@ export interface ApprovalRequest {
   createdAt: number;
   status: 'pending' | 'approved' | 'denied';
 }
+
+export type WatchtowerSeverity = 'info' | 'low' | 'medium' | 'high' | 'critical';
+
+export type WatchtowerCategory =
+  | 'breachedPassword'
+  | 'weakPassword'
+  | 'reusedPassword'
+  | 'insecureUrl'
+  | 'missingTwoFactor'
+  | 'passkeyAvailable'
+  | 'needsRotation'
+  | 'expiredDocument'
+  | 'expiringDocument'
+  | 'expiredVaultGrant'
+  | 'revokedDeviceAlert'
+  | 'unconfirmedMember'
+  | 'oauthExpiring';
+
+export interface WatchtowerSummary {
+  overallScore: number;
+  totalItemsAudited: number;
+  totalPasswordsAudited: number;
+  breachedPasswords: number;
+  hibpUnavailable: boolean;
+  weakPasswords: number;
+  reusedPasswords: number;
+  insecureUrls: number;
+  missingTwoFactor: number;
+  passkeyUpgrades: number;
+  needsRotation: number;
+  expiredOrExpiringDocuments: number;
+  expiredVaultGrants: number;
+  revocationAlerts: number;
+  unconfirmedMembers: number;
+  expiringOauthSessions: number;
+  dismissedCount: number;
+}
+
+export interface WatchtowerRelatedItem {
+  vault: string;
+  vaultName: string;
+  itemId: string;
+  itemName: string;
+}
+
+export interface WatchtowerFinding {
+  dismissalId: string;
+  category: WatchtowerCategory;
+  severity: WatchtowerSeverity;
+  title: string;
+  detail: string;
+  recommendation: string;
+  vault: string | null;
+  vaultName: string | null;
+  itemId: string | null;
+  itemName: string | null;
+  itemKind: string | null;
+  maskedHint: string | null;
+  subjectDid: string | null;
+  serviceDomain: string | null;
+  documentationUrl: string | null;
+  breachCount: number | null;
+  expiresAt: number | null;
+  reuseGroup: number | null;
+  relatedItems: WatchtowerRelatedItem[];
+}
+
+export interface WatchtowerReport {
+  auditedAt: number;
+  summary: WatchtowerSummary;
+  findings: WatchtowerFinding[];
+  dismissedFindings: WatchtowerFinding[];
+  warnings: string[];
+}
+
+export type GeneratorInput =
+  | {
+      kind: 'password';
+      length: number;
+      uppercase: boolean;
+      lowercase: boolean;
+      digits: boolean;
+      symbols: boolean;
+      excludeAmbiguous: boolean;
+      customCharset?: string | null;
+    }
+  | {
+      kind: 'passphrase';
+      words: number;
+      separator: string;
+      caseStyle: 'lower' | 'title' | 'upper' | 'randomWord';
+      includeNumber: boolean;
+      includeSymbol: boolean;
+    }
+  | {
+      kind: 'pin';
+      length: number;
+      avoidTrivial: boolean;
+    }
+  | {
+      kind: 'apiToken';
+      format: 'hex' | 'base64Url' | 'uuidV4';
+      byteLen: number;
+      prefix?: string | null;
+    }
+  | {
+      kind: 'sshKey';
+      comment: string;
+    };
+
+export interface GeneratorStrength {
+  theoreticalBits: number;
+  shannonBits: number;
+  effectiveBits: number;
+  level: 'weak' | 'fair' | 'good' | 'strong';
+  poolSize: number;
+}
+
+export interface GeneratedSecret {
+  historyId: string | null;
+  kind: 'password' | 'passphrase' | 'pin' | 'apiToken' | 'sshKey' | string;
+  value: string;
+  publicValue: string | null;
+  fingerprint: string | null;
+  strength: GeneratorStrength;
+}
+
+export interface GeneratorHistorySummary {
+  id: string;
+  kind: string;
+  maskedPreview: string;
+  valueLen: number;
+  domain: string | null;
+  createdAt: number;
+}
+
+export interface RevealedGeneratorEntry {
+  id: string;
+  kind: string;
+  value: string;
+  domain: string | null;
+  createdAt: number;
+}
+
+export type ImportFormat =
+  | 'onePux'
+  | 'onePasswordCsv'
+  | 'bitwardenJson'
+  | 'bitwardenCsv'
+  | 'kdbx'
+  | 'applePasswordsCsv'
+  | 'chromeCsv'
+  | 'edgeCsv'
+  | 'firefoxCsv'
+  | 'browserCsv'
+  | 'dotEnv'
+  | 'jsonSecrets'
+  | 'fidoCxf'
+  | 'dernBackup';
+
+export type ImportConflictPolicy = 'skip' | 'merge' | 'rename' | 'overwrite';
+
+export interface ImportPreviewInput {
+  format: ImportFormat;
+  dataB64?: string | null;
+  filePath?: string | null;
+  password?: string | null;
+  keyfileB64?: string | null;
+  keyfilePath?: string | null;
+  vaultName?: string | null;
+  itemName?: string | null;
+  smartSplit?: boolean | null;
+}
+
+export interface ImportPlannedVault {
+  name: string;
+  itemCount: number;
+  attachmentCount: number;
+  passkeyCount: number;
+  typeCounts: Record<string, number>;
+  requiredCoreTypes: string[];
+}
+
+export interface ImportConflict {
+  vaultName: string;
+  itemIndex: number;
+  importedName: string;
+  importedKind: string;
+  existingItemId: string;
+  existingName: string;
+  reason: 'sameName' | 'sameCredentialId' | 'sameUrlAndUsername' | string;
+  suggestedPolicy: ImportConflictPolicy;
+}
+
+export interface ImportWarning {
+  vaultName: string | null;
+  itemName: string | null;
+  code: string;
+  message: string;
+}
+
+export interface ImportItemPreview {
+  vaultName: string;
+  itemIndex: number;
+  name: string;
+  kind: string;
+  tags: string[];
+  hasTotp: boolean;
+  passkeyCount: number;
+  attachmentCount: number;
+}
+
+export interface ImportPreview {
+  previewId: string;
+  source: string;
+  plannedVaults: ImportPlannedVault[];
+  totalItems: number;
+  totalAttachments: number;
+  totalAttachmentBytes: number;
+  totalPasskeys: number;
+  typeBreakdown: Record<string, number>;
+  conflicts: ImportConflict[];
+  warnings: ImportWarning[];
+  items: ImportItemPreview[];
+  securityReminder: string;
+}
+
+export interface ImportOverrideInput {
+  vaultName: string;
+  itemName: string;
+  policy: ImportConflictPolicy;
+}
+
+export interface ImportApplyReport {
+  createdVaults: string[];
+  writtenItems: number;
+  skippedItems: number;
+  mergedItems: number;
+  uploadedAttachments: number;
+  importedPasskeys: number;
+  warnings: ImportWarning[];
+}
+
+export interface BackupHeader {
+  format: string;
+  version: number;
+  createdAt: number;
+  accountDid: string | null;
+  kdf: string;
+  mCost: number;
+  tCost: number;
+  pCost: number;
+  cipher: string;
+}
+
+export interface BackupExportSummary {
+  did: string;
+  createdAt: number;
+  savedPath: string | null;
+  sizeBytes: number;
+  vaultCount: number;
+  itemCount: number;
+  attachmentCount: number;
+  dataB64: string;
+}
+

@@ -2,6 +2,8 @@ import type {
   AccountCheck,
   ApprovalRequest,
   AttachmentMeta,
+  BackupExportSummary,
+  BackupHeader,
   ClipboardStatus,
   ConfigFileDiff,
   CueEvalPreview,
@@ -9,6 +11,16 @@ import type {
   DeviceTree,
   DeviceTreeNode,
   EmergencyKitSummary,
+  GeneratedSecret,
+  GeneratorHistorySummary,
+  GeneratorInput,
+  GeneratorStrength,
+  ImportApplyReport,
+  ImportConflict,
+  ImportConflictPolicy,
+  ImportOverrideInput,
+  ImportPreview,
+  ImportPreviewInput,
   ItemConflict,
   ItemDetail,
   ItemField,
@@ -21,11 +33,14 @@ import type {
   ProfileSummary,
   PutItemInput,
   RevealedField,
+  RevealedGeneratorEntry,
   SampleCueItemInput,
   TotpResult,
   UnlockInput,
   VaultConfig,
   VaultSummary,
+  WatchtowerFinding,
+  WatchtowerReport,
 } from '../types';
 import type { DesktopApi } from './client';
 import { runSpotlightFilter } from '../utils/fuzzy';
@@ -35,6 +50,92 @@ function randomPreviewId(prefix: string): string {
   globalThis.crypto.getRandomValues(buf);
   const hex = Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
   return `${prefix}-${hex}`;
+}
+
+function randomIndex(maxExclusive: number): number {
+  const limit = Math.floor(0x1_0000_0000 / maxExclusive) * maxExclusive;
+  const buf = new Uint32Array(1);
+  while (true) {
+    globalThis.crypto.getRandomValues(buf);
+    const val = buf[0] ?? 0;
+    if (val < limit) return val % maxExclusive;
+  }
+}
+
+const PREVIEW_EFF_WORDS = [
+  'acorn', 'amber', 'anchor', 'apple', 'arctic', 'aspen', 'atlas', 'aurora',
+  'badge', 'bamboo', 'beacon', 'berry', 'bison', 'bloom', 'breeze', 'bridge',
+  'brook', 'canyon', 'cedar', 'cipher', 'cloud', 'clover', 'cobalt', 'comet',
+  'coral', 'crane', 'creek', 'crest', 'cypress', 'dawn', 'delta', 'dune',
+  'eagle', 'echo', 'ember', 'emerald', 'falcon', 'fern', 'fjord', 'flame',
+  'flint', 'forest', 'frost', 'galaxy', 'garden', 'glacier', 'granite', 'grove',
+  'harbor', 'haven', 'hazel', 'horizon', 'indigo', 'island', 'ivory', 'jasper',
+  'juniper', 'kayak', 'kestrel', 'lagoon', 'lantern', 'larch', 'laurel', 'lemon',
+  'lichen', 'linden', 'lotus', 'lunar', 'maple', 'marble', 'meadow', 'mesa',
+  'meteor', 'mist', 'monarch', 'moss', 'nebula', 'nectar', 'north', 'oak',
+  'oasis', 'obsidian', 'ocean', 'olive', 'onyx', 'opal', 'orbit', 'orchid',
+  'osprey', 'otter', 'palm', 'panther', 'pebble', 'pelican', 'pepper', 'petal',
+  'phoenix', 'pine', 'planet', 'plume', 'poplar', 'prairie', 'prism', 'quartz',
+  'quail', 'rain', 'raven', 'redwood', 'reef', 'ridge', 'river', 'robin',
+  'rowan', 'ruby', 'saffron', 'sage', 'salmon', 'sand', 'sapphire', 'scarlet',
+  'sequoia', 'shadow', 'shell', 'sierra', 'silver', 'sky', 'slate', 'snow',
+  'solar', 'sparrow', 'spruce', 'star', 'stone', 'storm', 'stream', 'summit',
+  'sunlit', 'swift', 'thistle', 'thunder', 'tiger', 'timber', 'topaz', 'trail',
+  'tundra', 'tulip', 'umber', 'valley', 'velvet', 'vernal', 'violet', 'walnut',
+  'wave', 'whisper', 'willow', 'wind', 'winter', 'wren', 'zenith', 'zephyr',
+];
+
+function measurePreviewStrength(secret: string): GeneratorStrength {
+  const chars = Array.from(secret);
+  if (chars.length === 0) {
+    return { theoreticalBits: 0, shannonBits: 0, effectiveBits: 0, level: 'weak', poolSize: 0 };
+  }
+  const hasLower = chars.some((c) => c >= 'a' && c <= 'z');
+  const hasUpper = chars.some((c) => c >= 'A' && c <= 'Z');
+  const hasDigit = chars.some((c) => c >= '0' && c <= '9');
+  const hasSymbol = chars.some((c) => !/[a-zA-Z0-9]/.test(c));
+  let poolSize = 0;
+  if (hasLower) poolSize += 26;
+  if (hasUpper) poolSize += 26;
+  if (hasDigit) poolSize += 10;
+  if (hasSymbol) poolSize += 32;
+  const theoreticalBits = poolSize > 1 ? chars.length * Math.log2(poolSize) : 0;
+
+  const counts = new Map<string, number>();
+  for (const ch of chars) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  let hPerChar = 0;
+  for (const cnt of counts.values()) {
+    const p = cnt / chars.length;
+    hPerChar -= p * Math.log2(p);
+  }
+  const shannonBits = Math.max(0, hPerChar * chars.length);
+  const lower = secret.toLowerCase();
+  const weakPattern =
+    lower.includes('password') ||
+    lower.includes('qwerty') ||
+    lower.includes('1234') ||
+    /(.)\1{2,}/.test(secret);
+  const diversity = counts.size / chars.length;
+  const effectiveBits = weakPattern
+    ? Math.min(shannonBits, 32)
+    : Math.max(shannonBits, theoreticalBits * (0.45 + 0.55 * Math.sqrt(diversity)));
+  const level: GeneratorStrength['level'] =
+    effectiveBits < 40 ? 'weak' : effectiveBits < 60 ? 'fair' : effectiveBits < 80 ? 'good' : 'strong';
+  return { theoreticalBits, shannonBits, effectiveBits, level, poolSize };
+}
+
+function decodeBase64ToText(b64: string): string {
+  const bin = atob(b64.trim());
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
+function encodeTextToBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
 }
 
 interface InternalItem {
@@ -229,6 +330,34 @@ export function createPreviewHost(): DesktopApi {
   let activeDid = 'did:plc:personal001';
   let clipGeneration = 0;
   let clipActive = false;
+
+  const watchtowerDismissals = new Set<string>();
+  interface PreviewGeneratorEntry {
+    id: string;
+    kind: string;
+    value: string;
+    domain: string | null;
+    createdAt: number;
+  }
+  const generatorHistory: PreviewGeneratorEntry[] = [];
+  interface StagedPreviewBatch {
+    source: string;
+    parsedItems: Array<{
+      vaultName: string;
+      name: string;
+      kind: string;
+      fields: Record<string, string>;
+      urls: Array<{ url: string; mode: 'domain' | 'host' | 'exact' | 'startsWith' | 'never'; label?: string | null }>;
+      tags: string[];
+      notes: string | null;
+      hasTotp: boolean;
+      passkeyCount: number;
+      attachmentCount: number;
+    }>;
+    warnings: Array<{ vaultName: string | null; itemName: string | null; code: string; message: string }>;
+    securityReminder: string;
+  }
+  const stagedImports = new Map<string, StagedPreviewBatch>();
 
   const profiles: ProfileSummary[] = [
     {
@@ -1074,6 +1203,7 @@ export function createPreviewHost(): DesktopApi {
       unlocked = false;
       lastLockReason = reason;
       clipActive = false;
+      stagedImports.clear();
       return currentStatus();
     },
     async touchActivity() {
@@ -1795,6 +1925,845 @@ export function createPreviewHost(): DesktopApi {
         throw new Error('unsafe URL scheme');
       }
       return u.toString();
+    },
+
+    async runWatchtower(checkBreaches: boolean, includeArchived = false): Promise<WatchtowerReport> {
+      requireUnlocked();
+      const allowedVaults = new Set((vaultsByDid[activeDid] ?? []).map((v) => v.vault));
+      const allFindings: WatchtowerFinding[] = [];
+      let totalItemsAudited = 0;
+      let totalPasswordsAudited = 0;
+
+      const pwMap = new Map<string, InternalItem[]>();
+      const knownBreached = new Set(['password', '123456', 'db-super-secret-password']);
+
+      for (const it of items) {
+        if (!allowedVaults.has(it.vault) || it.trashed || (!includeArchived && it.archived)) {
+          continue;
+        }
+        totalItemsAudited += 1;
+        const pw = it.fields.password;
+        if (pw) {
+          totalPasswordsAudited += 1;
+          const list = pwMap.get(pw) ?? [];
+          list.push(it);
+          pwMap.set(pw, list);
+
+          const strength = measurePreviewStrength(pw);
+          if (strength.level === 'weak' || strength.level === 'fair') {
+            allFindings.push({
+              dismissalId: `weak:${it.vault}:${it.itemId}`,
+              category: 'weakPassword',
+              severity: strength.level === 'weak' ? 'high' : 'medium',
+              title: `Weak password on ${it.name}`,
+              detail: `Estimated effective entropy is ${Math.round(strength.effectiveBits)} bits (${strength.level}).`,
+              recommendation: 'Replace with a 20+ character generated password or 6-word Diceware passphrase.',
+              vault: it.vault,
+              vaultName: it.vaultName,
+              itemId: it.itemId,
+              itemName: it.name,
+              itemKind: it.kind,
+              maskedHint: `${it.fields.username || it.fields.user || it.name} · ••••••••••••`,
+              subjectDid: null,
+              serviceDomain: null,
+              documentationUrl: null,
+              breachCount: null,
+              expiresAt: null,
+              reuseGroup: null,
+              relatedItems: [],
+            });
+          }
+
+          if (checkBreaches && knownBreached.has(pw)) {
+            allFindings.push({
+              dismissalId: `breached:${it.vault}:${it.itemId}`,
+              category: 'breachedPassword',
+              severity: 'critical',
+              title: `Breached password on ${it.name}`,
+              detail: 'This password appeared 42 time(s) in known data breaches (verified via k-Anonymity).',
+              recommendation: 'Generate and save a new unique password immediately.',
+              vault: it.vault,
+              vaultName: it.vaultName,
+              itemId: it.itemId,
+              itemName: it.name,
+              itemKind: it.kind,
+              maskedHint: `${it.fields.username || it.fields.user || it.name} · ••••••••••••`,
+              subjectDid: null,
+              serviceDomain: null,
+              documentationUrl: null,
+              breachCount: 42,
+              expiresAt: null,
+              reuseGroup: null,
+              relatedItems: [],
+            });
+          }
+        }
+
+        if (it.needsRotation) {
+          allFindings.push({
+            dismissalId: `needs_rotation:${it.vault}:${it.itemId}`,
+            category: 'needsRotation',
+            severity: 'high',
+            title: `Secret rotation required for ${it.name}`,
+            detail: 'This item is flagged needs_rotation after a member removal or device revocation.',
+            recommendation: 'Rotate this credential at its upstream service and clear the rotation flag.',
+            vault: it.vault,
+            vaultName: it.vaultName,
+            itemId: it.itemId,
+            itemName: it.name,
+            itemKind: it.kind,
+            maskedHint: `${it.fields.username || it.fields.user || it.name} · ••••••••••••`,
+            subjectDid: null,
+            serviceDomain: null,
+            documentationUrl: null,
+            breachCount: null,
+            expiresAt: null,
+            reuseGroup: null,
+            relatedItems: [],
+          });
+        }
+
+        for (const u of [...it.urls.map((b) => b.url), it.fields.url ?? ''].filter(Boolean)) {
+          if (u.startsWith('http://') && !u.startsWith('http://localhost') && !u.startsWith('http://127.0.0.1')) {
+            allFindings.push({
+              dismissalId: `insecure_url:${it.vault}:${it.itemId}:${u}`,
+              category: 'insecureUrl',
+              severity: 'high',
+              title: `Insecure HTTP URL on ${it.name}`,
+              detail: `URL "${u}" allows plaintext HTTP matching.`,
+              recommendation: 'Upgrade the saved URL to https:// so credentials never autofill over HTTP.',
+              vault: it.vault,
+              vaultName: it.vaultName,
+              itemId: it.itemId,
+              itemName: it.name,
+              itemKind: it.kind,
+              maskedHint: `${it.fields.username || it.name} · ••••••••••••`,
+              subjectDid: null,
+              serviceDomain: null,
+              documentationUrl: null,
+              breachCount: null,
+              expiresAt: null,
+              reuseGroup: null,
+              relatedItems: [],
+            });
+          }
+        }
+      }
+
+      let reuseGroup = 1;
+      for (const groupItems of pwMap.values()) {
+        if (groupItems.length >= 2) {
+          const gid = reuseGroup++;
+          for (const it of groupItems) {
+            allFindings.push({
+              dismissalId: `reused:${it.vault}:${it.itemId}`,
+              category: 'reusedPassword',
+              severity: 'high',
+              title: `Reused password on ${it.name}`,
+              detail: `Shared across ${groupItems.length} items.`,
+              recommendation: 'Generate a unique password for each account.',
+              vault: it.vault,
+              vaultName: it.vaultName,
+              itemId: it.itemId,
+              itemName: it.name,
+              itemKind: it.kind,
+              maskedHint: `${it.fields.username || it.fields.user || it.name} · ••••••••••••`,
+              subjectDid: null,
+              serviceDomain: null,
+              documentationUrl: null,
+              breachCount: null,
+              expiresAt: null,
+              reuseGroup: gid,
+              relatedItems: groupItems
+                .filter((p) => !(p.vault === it.vault && p.itemId === it.itemId))
+                .map((p) => ({
+                  vault: p.vault,
+                  vaultName: p.vaultName,
+                  itemId: p.itemId,
+                  itemName: p.name,
+                })),
+            });
+          }
+        }
+      }
+
+      for (const v of vaultsByDid[activeDid] ?? []) {
+        for (const m of membersByVault[v.vault] ?? []) {
+          if (m.expired) {
+            allFindings.push({
+              dismissalId: `expired_grant:${v.vault}:${m.did}`,
+              category: 'expiredVaultGrant',
+              severity: 'high',
+              title: `Expired vault grant in ${v.name}`,
+              detail: `Member ${m.did} access expired and is pending sweep.`,
+              recommendation: 'Sweep expired members and rotate the vault key.',
+              vault: v.vault,
+              vaultName: v.name,
+              itemId: null,
+              itemName: null,
+              itemKind: null,
+              maskedHint: null,
+              subjectDid: m.did,
+              serviceDomain: null,
+              documentationUrl: null,
+              breachCount: null,
+              expiresAt: m.expiresAt,
+              reuseGroup: null,
+              relatedItems: [],
+            });
+          }
+        }
+      }
+
+      const activeFindings = allFindings.filter((f) => !watchtowerDismissals.has(f.dismissalId));
+      const dismissedFindings = allFindings.filter((f) => watchtowerDismissals.has(f.dismissalId));
+
+      let penalty = 0;
+      for (const f of activeFindings) {
+        if (f.severity === 'critical') penalty += 25;
+        else if (f.severity === 'high') penalty += 15;
+        else if (f.severity === 'medium') penalty += 8;
+        else if (f.severity === 'low') penalty += 3;
+      }
+
+      return {
+        auditedAt: Math.floor(Date.now() / 1000),
+        summary: {
+          overallScore: Math.max(0, 100 - penalty),
+          totalItemsAudited,
+          totalPasswordsAudited,
+          breachedPasswords: activeFindings.filter((f) => f.category === 'breachedPassword').length,
+          hibpUnavailable: !checkBreaches,
+          weakPasswords: activeFindings.filter((f) => f.category === 'weakPassword').length,
+          reusedPasswords: activeFindings.filter((f) => f.category === 'reusedPassword').length,
+          insecureUrls: activeFindings.filter((f) => f.category === 'insecureUrl').length,
+          missingTwoFactor: activeFindings.filter((f) => f.category === 'missingTwoFactor').length,
+          passkeyUpgrades: activeFindings.filter((f) => f.category === 'passkeyAvailable').length,
+          needsRotation: activeFindings.filter((f) => f.category === 'needsRotation').length,
+          expiredOrExpiringDocuments: activeFindings.filter(
+            (f) => f.category === 'expiredDocument' || f.category === 'expiringDocument',
+          ).length,
+          expiredVaultGrants: activeFindings.filter((f) => f.category === 'expiredVaultGrant').length,
+          revocationAlerts: activeFindings.filter((f) => f.category === 'revokedDeviceAlert').length,
+          unconfirmedMembers: activeFindings.filter((f) => f.category === 'unconfirmedMember').length,
+          expiringOauthSessions: activeFindings.filter((f) => f.category === 'oauthExpiring').length,
+          dismissedCount: dismissedFindings.length,
+        },
+        findings: activeFindings,
+        dismissedFindings,
+        warnings: checkBreaches ? [] : ['Online HIBP k-Anonymity check disabled; local Watchtower checks only.'],
+      };
+    },
+
+    async dismissWatchtowerAlert(dismissalId: string, dismiss: boolean) {
+      requireUnlocked();
+      if (dismiss) {
+        watchtowerDismissals.add(dismissalId);
+      } else {
+        watchtowerDismissals.delete(dismissalId);
+      }
+    },
+
+    async generateSecret(
+      request: GeneratorInput,
+      domain?: string,
+      recordInHistory = true,
+    ): Promise<GeneratedSecret> {
+      let value = '';
+      let publicValue: string | null = null;
+      let fingerprint: string | null = null;
+
+      if (request.kind === 'password') {
+        const len = Math.max(8, Math.min(128, request.length));
+        const amb = new Set(['0', 'O', '1', 'l', 'I']);
+        const filt = (s: string) =>
+          request.excludeAmbiguous ? Array.from(s).filter((c) => !amb.has(c)).join('') : s;
+        const classes: string[] = [];
+        if (request.uppercase) classes.push(filt('ABCDEFGHIJKLMNOPQRSTUVWXYZ'));
+        if (request.lowercase) classes.push(filt('abcdefghijklmnopqrstuvwxyz'));
+        if (request.digits) classes.push(filt('0123456789'));
+        if (request.symbols) classes.push(filt('!#$%&()*+,-./:;<=>?@[]^_{|}~'));
+        if (request.customCharset) classes.push(filt(request.customCharset));
+        const valid = classes.filter((c) => c.length > 0);
+        if (valid.length === 0) throw new Error('at least one character class must be enabled');
+        const pool = valid.join('');
+        const out: string[] = valid.map((c) => c[randomIndex(c.length)]!);
+        while (out.length < len) out.push(pool[randomIndex(pool.length)]!);
+        for (let i = out.length - 1; i > 0; i--) {
+          const j = randomIndex(i + 1);
+          [out[i], out[j]] = [out[j]!, out[i]!];
+        }
+        value = out.join('');
+      } else if (request.kind === 'passphrase') {
+        const count = Math.max(3, Math.min(12, request.words));
+        const chosen: string[] = [];
+        for (let i = 0; i < count; i++) {
+          const w = PREVIEW_EFF_WORDS[randomIndex(PREVIEW_EFF_WORDS.length)]!;
+          if (request.caseStyle === 'title') {
+            chosen.push(w[0]!.toUpperCase() + w.slice(1));
+          } else if (request.caseStyle === 'upper') {
+            chosen.push(w.toUpperCase());
+          } else if (request.caseStyle === 'randomWord') {
+            chosen.push(randomIndex(2) === 1 ? w[0]!.toUpperCase() + w.slice(1) : w);
+          } else {
+            chosen.push(w);
+          }
+        }
+        if (request.includeNumber) {
+          const idx = randomIndex(chosen.length);
+          chosen[idx] = `${chosen[idx]}${randomIndex(10)}`;
+        }
+        if (request.includeSymbol) {
+          const syms = '!@#$%&*+=?';
+          const idx = randomIndex(chosen.length);
+          chosen[idx] = `${chosen[idx]}${syms[randomIndex(syms.length)]}`;
+        }
+        value = chosen.join(request.separator);
+      } else if (request.kind === 'pin') {
+        const len = Math.max(4, Math.min(16, request.length));
+        while (true) {
+          const digits = Array.from({ length: len }, () => String(randomIndex(10)));
+          const pin = digits.join('');
+          const allSame = digits.every((d) => d === digits[0]);
+          const seqAsc = digits.every((d, idx) => idx === 0 || (Number(digits[idx - 1]) + 1) % 10 === Number(d));
+          const seqDesc = digits.every((d, idx) => idx === 0 || (Number(d) + 1) % 10 === Number(digits[idx - 1]));
+          if (!request.avoidTrivial || (!allSame && !seqAsc && !seqDesc)) {
+            value = pin;
+            break;
+          }
+        }
+      } else if (request.kind === 'apiToken') {
+        const prefix = request.prefix?.trim() || '';
+        if (request.format === 'uuidV4') {
+          const bytes = new Uint8Array(16);
+          globalThis.crypto.getRandomValues(bytes);
+          bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40;
+          bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+          const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+          value = `${prefix}${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+        } else {
+          const byteLen = Math.max(16, Math.min(64, request.byteLen));
+          const bytes = new Uint8Array(byteLen);
+          globalThis.crypto.getRandomValues(bytes);
+          if (request.format === 'hex') {
+            value = `${prefix}${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`;
+          } else {
+            let bin = '';
+            for (const b of bytes) bin += String.fromCharCode(b);
+            const b64 = btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+            value = `${prefix}${b64}`;
+          }
+        }
+      } else {
+        const comment = request.comment.trim();
+        const seed = new Uint8Array(32);
+        globalThis.crypto.getRandomValues(seed);
+        let bin = '';
+        for (const b of seed) bin += String.fromCharCode(b);
+        const pubB64 = btoa(bin);
+        publicValue = comment ? `ssh-ed25519 ${pubB64} ${comment}` : `ssh-ed25519 ${pubB64}`;
+        fingerprint = `SHA256:${pubB64.slice(0, 43)}`;
+        value = `-----BEGIN OPENSSH PRIVATE KEY-----\n${pubB64}\n-----END OPENSSH PRIVATE KEY-----\n`;
+      }
+
+      const strength = measurePreviewStrength(value);
+      let historyId: string | null = null;
+      if (recordInHistory) {
+        requireUnlocked();
+        historyId = randomPreviewId('gen');
+        generatorHistory.unshift({
+          id: historyId,
+          kind: request.kind,
+          value,
+          domain: domain?.trim() || null,
+          createdAt: Math.floor(Date.now() / 1000),
+        });
+      }
+      return { historyId, kind: request.kind, value, publicValue, fingerprint, strength };
+    },
+
+    async measureSecretStrength(secret: string) {
+      return measurePreviewStrength(secret);
+    },
+
+    async listGeneratorHistory(limit?: number): Promise<GeneratorHistorySummary[]> {
+      requireUnlocked();
+      const slice = limit ? generatorHistory.slice(0, limit) : generatorHistory;
+      return slice.map((e) => ({
+        id: e.id,
+        kind: e.kind,
+        maskedPreview: '••••••••••••',
+        valueLen: e.value.length,
+        domain: e.domain,
+        createdAt: e.createdAt,
+      }));
+    },
+
+    async revealGeneratorHistoryEntry(id: string): Promise<RevealedGeneratorEntry> {
+      requireUnlocked();
+      const found = generatorHistory.find((e) => e.id === id);
+      if (!found) throw new Error(`not found: generator history entry ${id}`);
+      return { ...found };
+    },
+
+    async copyGeneratorHistoryEntry(id: string): Promise<ClipboardStatus> {
+      requireUnlocked();
+      const found = generatorHistory.find((e) => e.id === id);
+      if (!found) throw new Error(`not found: generator history entry ${id}`);
+      clipActive = true;
+      clipGeneration += 1;
+      return { active: true, remainingSecs: 30, generation: clipGeneration };
+    },
+
+    async copyGeneratedSecret(secret: string): Promise<ClipboardStatus> {
+      if (!secret) throw new Error('secret is empty');
+      clipActive = true;
+      clipGeneration += 1;
+      return { active: true, remainingSecs: 30, generation: clipGeneration };
+    },
+
+    async clearGeneratorHistory() {
+      requireUnlocked();
+      generatorHistory.length = 0;
+    },
+
+    async previewImport(input: ImportPreviewInput): Promise<ImportPreview> {
+      requireUnlocked();
+      const rawText = input.dataB64 ? decodeBase64ToText(input.dataB64) : '';
+      const parsedItems: StagedPreviewBatch['parsedItems'] = [];
+      const warnings: StagedPreviewBatch['warnings'] = [];
+      const defaultVault = input.vaultName?.trim() || 'Personal';
+
+      if (input.format === 'dotEnv') {
+        const envFields: Record<string, string> = {};
+        for (const line of rawText.split(/\r?\n/)) {
+          const t = line.trim();
+          if (!t || t.startsWith('#')) continue;
+          const eq = t.indexOf('=');
+          if (eq > 0) {
+            const k = t.slice(0, eq).trim();
+            const v = t.slice(eq + 1).trim().replace(/^["']|["']$/g, '');
+            if (input.smartSplit && k.includes('DATABASE_URL')) {
+              parsedItems.push({
+                vaultName: defaultVault,
+                name: k.toLowerCase(),
+                kind: '#Database',
+                fields: { host: 'db.imported.local', user: 'app', password: v, scheme: 'postgres', port: '5432', name: 'app' },
+                urls: [],
+                tags: ['imported'],
+                notes: null,
+                hasTotp: false,
+                passkeyCount: 0,
+                attachmentCount: 0,
+              });
+            } else {
+              envFields[k] = v;
+            }
+          }
+        }
+        if (Object.keys(envFields).length > 0) {
+          parsedItems.push({
+            vaultName: defaultVault,
+            name: input.itemName?.trim() || 'env',
+            kind: '#Env',
+            fields: envFields,
+            urls: [],
+            tags: ['imported'],
+            notes: null,
+            hasTotp: false,
+            passkeyCount: 0,
+            attachmentCount: 0,
+          });
+        }
+      } else if (input.format === 'jsonSecrets') {
+        const obj = JSON.parse(rawText) as Record<string, unknown>;
+        const envFields: Record<string, string> = {};
+        for (const [k, v] of Object.entries(obj)) {
+          if (v !== null && v !== undefined) envFields[k] = String(v);
+        }
+        parsedItems.push({
+          vaultName: defaultVault,
+          name: input.itemName?.trim() || 'secrets',
+          kind: '#Env',
+          fields: envFields,
+          urls: [],
+          tags: ['imported'],
+          notes: null,
+          hasTotp: false,
+          passkeyCount: 0,
+          attachmentCount: 0,
+        });
+      } else if (input.format === 'bitwardenJson') {
+        const doc = JSON.parse(rawText) as {
+          items?: Array<{ name?: string; login?: { username?: string; password?: string; totp?: string; uris?: Array<{ uri?: string }> }; notes?: string }>;
+        };
+        for (const it of doc.items ?? []) {
+          const url = it.login?.uris?.[0]?.uri ?? '';
+          parsedItems.push({
+            vaultName: 'Personal',
+            name: it.name || 'Imported Login',
+            kind: '#Login',
+            fields: {
+              username: it.login?.username ?? '',
+              password: it.login?.password ?? '',
+              ...(url ? { url } : {}),
+              ...(it.login?.totp ? { totp: it.login.totp } : {}),
+            },
+            urls: url ? [{ url, mode: 'domain' }] : [],
+            tags: ['bitwarden'],
+            notes: it.notes ?? null,
+            hasTotp: Boolean(it.login?.totp),
+            passkeyCount: 0,
+            attachmentCount: 0,
+          });
+        }
+      } else if (input.format === 'dernBackup') {
+        if (!input.password) throw new Error('backup password is required for .dern-backup');
+        const payload = JSON.parse(rawText) as {
+          vaults?: Array<{ name: string; items: Array<{ name: string; kind: string; fields: Record<string, string>; notes?: string | null; tags?: string[] }> }>;
+        };
+        for (const v of payload.vaults ?? []) {
+          for (const it of v.items ?? []) {
+            parsedItems.push({
+              vaultName: v.name,
+              name: it.name,
+              kind: it.kind,
+              fields: it.fields ?? {},
+              urls: it.fields?.url ? [{ url: it.fields.url, mode: 'domain' }] : [],
+              tags: it.tags ?? [],
+              notes: it.notes ?? null,
+              hasTotp: Boolean(it.fields?.totp),
+              passkeyCount: it.kind === '#Passkey' ? 1 : 0,
+              attachmentCount: 0,
+            });
+          }
+        }
+      } else {
+        // Generic CSV / archive preview fallback for browser preview
+        const lines = rawText.split(/\r?\n/).filter((l) => l.trim().length > 0);
+        const startIdx = lines[0]?.toLowerCase().includes('username') || lines[0]?.toLowerCase().includes('url') ? 1 : 0;
+        for (let i = startIdx; i < lines.length; i++) {
+          const cols = lines[i]!.split(',').map((c) => c.trim().replace(/^"|"$/g, ''));
+          if (cols.length >= 2) {
+            const name = cols[0] || `Imported Item ${i}`;
+            const url = cols.find((c) => c.startsWith('http')) ?? '';
+            parsedItems.push({
+              vaultName: defaultVault,
+              name,
+              kind: '#Login',
+              fields: {
+                username: cols[2] || cols[1] || '',
+                password: cols[3] || cols[2] || 'imported-secret',
+                ...(url ? { url } : {}),
+              },
+              urls: url ? [{ url, mode: 'domain' }] : [],
+              tags: ['imported'],
+              notes: null,
+              hasTotp: false,
+              passkeyCount: 0,
+              attachmentCount: 0,
+            });
+          }
+        }
+        if (parsedItems.length === 0) {
+          parsedItems.push({
+            vaultName: defaultVault,
+            name: `Imported ${input.format} Item`,
+            kind: '#Login',
+            fields: { username: 'imported@example.com', password: 'preview-imported-password' },
+            urls: [{ url: 'https://example.com', mode: 'domain' }],
+            tags: ['imported'],
+            notes: null,
+            hasTotp: false,
+            passkeyCount: 0,
+            attachmentCount: 0,
+          });
+        }
+      }
+
+      const previewId = randomPreviewId('imp');
+      stagedImports.set(previewId, {
+        source: input.format,
+        parsedItems,
+        warnings,
+        securityReminder:
+          input.format === 'kdbx' || input.format === 'dernBackup'
+            ? 'Reminder: verify your imported vaults in Dern before archiving the encrypted source file.'
+            : 'Security reminder: your source export file is unencrypted plaintext on disk. Securely delete it after verifying items in Dern.',
+      });
+
+      const vaultMap = new Map<string, StagedPreviewBatch['parsedItems']>();
+      const typeBreakdown: Record<string, number> = {};
+      const conflicts: ImportConflict[] = [];
+      for (const it of parsedItems) {
+        const arr = vaultMap.get(it.vaultName) ?? [];
+        const idx = arr.length;
+        arr.push(it);
+        vaultMap.set(it.vaultName, arr);
+        typeBreakdown[it.kind] = (typeBreakdown[it.kind] ?? 0) + 1;
+
+        const existing = items.find(
+          (e) =>
+            !e.trashed &&
+            e.vaultName.toLowerCase() === it.vaultName.toLowerCase() &&
+            e.name.toLowerCase() === it.name.toLowerCase(),
+        );
+        if (existing) {
+          conflicts.push({
+            vaultName: it.vaultName,
+            itemIndex: idx,
+            importedName: it.name,
+            importedKind: it.kind,
+            existingItemId: existing.itemId,
+            existingName: existing.name,
+            reason: 'sameName',
+            suggestedPolicy: 'merge',
+          });
+        }
+      }
+
+      return {
+        previewId,
+        source: input.format,
+        plannedVaults: Array.from(vaultMap.entries()).map(([name, vItems]) => {
+          const tc: Record<string, number> = {};
+          for (const x of vItems) tc[x.kind] = (tc[x.kind] ?? 0) + 1;
+          return {
+            name,
+            itemCount: vItems.length,
+            attachmentCount: vItems.reduce((s, x) => s + x.attachmentCount, 0),
+            passkeyCount: vItems.reduce((s, x) => s + x.passkeyCount, 0),
+            typeCounts: tc,
+            requiredCoreTypes: Object.keys(tc).map((k) => k.replace(/^#/, '')),
+          };
+        }),
+        totalItems: parsedItems.length,
+        totalAttachments: parsedItems.reduce((s, x) => s + x.attachmentCount, 0),
+        totalAttachmentBytes: 0,
+        totalPasskeys: parsedItems.reduce((s, x) => s + x.passkeyCount, 0),
+        typeBreakdown,
+        conflicts,
+        warnings,
+        items: parsedItems.map((it, idx) => ({
+          vaultName: it.vaultName,
+          itemIndex: idx,
+          name: it.name,
+          kind: it.kind,
+          tags: it.tags,
+          hasTotp: it.hasTotp,
+          passkeyCount: it.passkeyCount,
+          attachmentCount: it.attachmentCount,
+        })),
+        securityReminder: stagedImports.get(previewId)!.securityReminder,
+      };
+    },
+
+    async commitImport(
+      previewId: string,
+      defaultPolicy: ImportConflictPolicy,
+      overrides: ImportOverrideInput[],
+    ): Promise<ImportApplyReport> {
+      requireUnlocked();
+      const batch = stagedImports.get(previewId);
+      if (!batch) throw new Error(`not found: staged import ${previewId}`);
+      stagedImports.delete(previewId);
+
+      const createdVaults: string[] = [];
+      let writtenItems = 0;
+      let skippedItems = 0;
+      let mergedItems = 0;
+
+      for (const it of batch.parsedItems) {
+        let targetVault = (vaultsByDid[activeDid] ?? []).find(
+          (v) => v.name.toLowerCase() === it.vaultName.toLowerCase(),
+        );
+        if (!targetVault) {
+          targetVault = {
+            vault: `at:space/${activeDid}/academy.rawkode.dern.vault/${it.vaultName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+            name: it.vaultName,
+            epoch: 1,
+            role: 'owner',
+            itemCount: 0,
+            trashedCount: 0,
+            archivedCount: 0,
+            conflictCount: 0,
+            expiredGrantCount: 0,
+            revocationAlertCount: 0,
+            hasConfig: true,
+            warnings: [],
+          };
+          vaultsByDid[activeDid] = [...(vaultsByDid[activeDid] ?? []), targetVault];
+          createdVaults.push(it.vaultName);
+        }
+
+        const existing = items.find(
+          (e) =>
+            !e.trashed &&
+            e.vault === targetVault!.vault &&
+            e.name.toLowerCase() === it.name.toLowerCase(),
+        );
+        const ov = overrides.find(
+          (o) => o.vaultName === it.vaultName && o.itemName === it.name,
+        );
+        const policy = ov?.policy ?? defaultPolicy;
+
+        if (existing) {
+          if (policy === 'skip') {
+            skippedItems += 1;
+            continue;
+          }
+          if (policy === 'merge') {
+            mergedItems += 1;
+            writtenItems += 1;
+            for (const u of it.urls) {
+              if (!existing.urls.some((eu) => eu.url === u.url)) existing.urls.push(u);
+            }
+            for (const t of it.tags) {
+              if (!existing.tags.includes(t)) existing.tags.push(t);
+            }
+            existing.version += 1;
+            continue;
+          }
+          if (policy === 'overwrite') {
+            existing.fields = { ...it.fields };
+            existing.notes = it.notes;
+            existing.tags = [...it.tags];
+            existing.urls = [...it.urls];
+            existing.version += 1;
+            writtenItems += 1;
+            continue;
+          }
+        }
+
+        const finalName = existing && policy === 'rename' ? `${it.name} (imported)` : it.name;
+        items.push({
+          vault: targetVault.vault,
+          vaultName: targetVault.name,
+          itemId: randomPreviewId('item'),
+          name: finalName,
+          kind: it.kind,
+          version: 1,
+          fields: { ...it.fields },
+          notes: it.notes,
+          tags: [...it.tags],
+          favorite: false,
+          archived: false,
+          trashed: false,
+          needsRotation: false,
+          urls: [...it.urls],
+          sections: [],
+          passkeys: [],
+          attachments: [],
+          createdAt: Math.floor(Date.now() / 1000),
+          updatedAt: Math.floor(Date.now() / 1000),
+          deletedAt: null,
+          history: [],
+        });
+        targetVault.itemCount += 1;
+        writtenItems += 1;
+      }
+
+      return {
+        createdVaults,
+        writtenItems,
+        skippedItems,
+        mergedItems,
+        uploadedAttachments: 0,
+        importedPasskeys: batch.parsedItems.reduce((s, x) => s + x.passkeyCount, 0),
+        warnings: batch.warnings,
+      };
+    },
+
+    async cancelImport(previewId: string) {
+      requireUnlocked();
+      stagedImports.delete(previewId);
+    },
+
+    async inspectDernBackup(dataB64?: string): Promise<BackupHeader> {
+      const ts = Math.floor(Date.now() / 1000);
+      if (dataB64) {
+        try {
+          const parsed = JSON.parse(decodeBase64ToText(dataB64)) as {
+            header?: BackupHeader;
+          };
+          if (parsed.header) return parsed.header;
+        } catch {
+          // Fall through to default preview header
+        }
+      }
+      return {
+        format: 'dern-backup',
+        version: 1,
+        createdAt: ts,
+        accountDid: activeDid,
+        kdf: 'argon2id-v19',
+        mCost: 65536,
+        tCost: 3,
+        pCost: 1,
+        cipher: 'xchacha20-poly1305',
+      };
+    },
+
+    async exportDernBackup(backupPassword: string, outputPath?: string): Promise<BackupExportSummary> {
+      requireUnlocked();
+      if (!backupPassword) throw new Error('backup password must not be empty');
+      const ts = Math.floor(Date.now() / 1000);
+      const activeVaults = vaultsByDid[activeDid] ?? [];
+      const vaultIds = new Set(activeVaults.map((v) => v.vault));
+      const exportVaults = activeVaults.map((v) => ({
+        name: v.name,
+        items: items
+          .filter((i) => i.vault === v.vault && !i.trashed)
+          .map((i) => ({
+            name: i.name,
+            kind: i.kind,
+            fields: i.fields,
+            notes: i.notes,
+            tags: i.tags,
+          })),
+      }));
+      const header: BackupHeader = {
+        format: 'dern-backup',
+        version: 1,
+        createdAt: ts,
+        accountDid: activeDid,
+        kdf: 'argon2id-v19',
+        mCost: 65536,
+        tCost: 3,
+        pCost: 1,
+        cipher: 'xchacha20-poly1305',
+      };
+      const payload = JSON.stringify({ header, vaults: exportVaults });
+      const dataB64 = encodeTextToBase64(payload);
+      const count = items.filter((i) => vaultIds.has(i.vault) && !i.trashed).length;
+      return {
+        did: activeDid,
+        createdAt: ts,
+        savedPath: outputPath || `/Users/alice/.dern/dern-backup-${ts}.dern-backup`,
+        sizeBytes: payload.length,
+        vaultCount: activeVaults.length,
+        itemCount: count,
+        attachmentCount: 0,
+        dataB64,
+      };
+    },
+
+    async restoreDernBackup(
+      backupPassword: string,
+      defaultPolicy: ImportConflictPolicy,
+      newVaultPersonal: boolean,
+      dataB64?: string,
+      filePath?: string,
+    ): Promise<ImportApplyReport> {
+      requireUnlocked();
+      if (!backupPassword) throw new Error('backup password must not be empty');
+      const preview = await this.previewImport({
+        format: 'dernBackup',
+        dataB64,
+        filePath,
+        password: backupPassword,
+      });
+      return this.commitImport(preview.previewId, defaultPolicy, [], newVaultPersonal, false);
     },
   };
 }

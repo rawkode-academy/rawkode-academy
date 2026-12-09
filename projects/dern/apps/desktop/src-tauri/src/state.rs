@@ -42,6 +42,12 @@ pub enum DesktopError {
     /// Agent error.
     #[error("{0}")]
     Agent(#[from] dern_agent::AgentError),
+    /// Watchtower audit error.
+    #[error("{0}")]
+    Watchtower(#[from] dern_watchtower::Error),
+    /// Importer / backup error.
+    #[error("{0}")]
+    Import(#[from] dern_import::ImportError),
     /// I/O or internal backend error.
     #[error("{0}")]
     Internal(String),
@@ -1210,4 +1216,563 @@ pub fn redact_evaluated_value(
         }
         other => other.clone(),
     }
+}
+
+/// Aggregate counts and security health score (`0..=100`) returned by Watchtower.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchtowerSummaryDto {
+    /// Overall security health score from `0` (critical risk) to `100` (clean).
+    pub overall_score: u8,
+    /// Total non-internal items audited.
+    pub total_items_audited: usize,
+    /// Total password fields audited.
+    pub total_passwords_audited: usize,
+    /// Breached passwords detected via k-Anonymity HIBP.
+    pub breached_passwords: usize,
+    /// `true` when HIBP breach check was disabled or offline.
+    pub hibp_unavailable: bool,
+    /// Weak passwords flagged by the local scorer.
+    pub weak_passwords: usize,
+    /// Reused passwords across items or vaults.
+    pub reused_passwords: usize,
+    /// Insecure `http://`-only or missing-HTTPS URLs.
+    pub insecure_urls: usize,
+    /// Items on `2fa.directory` services lacking TOTP.
+    pub missing_two_factor: usize,
+    /// Items on `passkeys.directory` services lacking a passkey.
+    pub passkey_upgrades: usize,
+    /// Items flagged `needs_rotation`.
+    pub needs_rotation: usize,
+    /// Expired or soon-to-expire (`<= 30d`) cards, passports, or licences.
+    pub expired_or_expiring_documents: usize,
+    /// Expired shared-vault member TTL grants awaiting sweep.
+    pub expired_vault_grants: usize,
+    /// Revoked member device alerts awaiting vault key rotation.
+    pub revocation_alerts: usize,
+    /// Shared-vault members lacking a pinned root fingerprint.
+    pub unconfirmed_members: usize,
+    /// OAuth sessions expiring soon or needing re-authentication.
+    pub expiring_oauth_sessions: usize,
+    /// Findings suppressed by synced `AccountIndex::watchtower_dismissals`.
+    pub dismissed_count: usize,
+}
+
+/// Non-secret item reference inside a reused-password Watchtower finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchtowerRelatedItemDto {
+    /// Vault `at:space/...` reference.
+    pub vault: String,
+    /// Vault display name.
+    pub vault_name: String,
+    /// Item identifier.
+    pub item_id: String,
+    /// Item display name.
+    pub item_name: String,
+}
+
+/// One actionable non-secret Watchtower finding (never exposes plaintext secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchtowerFindingDto {
+    /// Deterministic dismissal identifier synced via `AccountIndex`.
+    pub dismissal_id: String,
+    /// Category (`breachedPassword`, `weakPassword`, `reusedPassword`, etc.).
+    pub category: String,
+    /// Severity (`critical`, `high`, `medium`, `low`, `info`).
+    pub severity: String,
+    /// Short finding heading.
+    pub title: String,
+    /// Detailed non-secret explanation.
+    pub detail: String,
+    /// Recommended remediation action.
+    pub recommendation: String,
+    /// Vault reference, if item/vault scoped.
+    pub vault: Option<String>,
+    /// Vault display name, if item/vault scoped.
+    pub vault_name: Option<String>,
+    /// Item identifier, if item scoped.
+    pub item_id: Option<String>,
+    /// Item display name, if item scoped.
+    pub item_name: Option<String>,
+    /// Item type (`#Login`, `#CreditCard`, ...), if item scoped.
+    pub item_kind: Option<String>,
+    /// Non-secret masked item hint (e.g. `username · ••••••••••••`).
+    pub masked_hint: Option<String>,
+    /// Account DID subject, if member/session scoped.
+    pub subject_did: Option<String>,
+    /// Matched domain for 2FA/passkey/URL findings.
+    pub service_domain: Option<String>,
+    /// Documentation URL for 2FA/passkey setup.
+    pub documentation_url: Option<String>,
+    /// HIBP breach count when breached.
+    pub breach_count: Option<u64>,
+    /// Expiry Unix timestamp in seconds when applicable.
+    pub expires_at: Option<u64>,
+    /// Ephemeral reuse group index.
+    pub reuse_group: Option<u32>,
+    /// Peer items sharing the same reused password.
+    pub related_items: Vec<WatchtowerRelatedItemDto>,
+}
+
+/// Complete Watchtower audit report safe for `WebView` display.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchtowerReportDto {
+    /// Audit timestamp in Unix seconds.
+    pub audited_at: u64,
+    /// Aggregate summary counts and health score.
+    pub summary: WatchtowerSummaryDto,
+    /// Active non-dismissed findings ordered by severity descending.
+    pub findings: Vec<WatchtowerFindingDto>,
+    /// Findings suppressed by synced dismissals.
+    pub dismissed_findings: Vec<WatchtowerFindingDto>,
+    /// Non-fatal warnings (such as offline HIBP fallback).
+    pub warnings: Vec<String>,
+}
+
+/// Unified secret generator input options.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[allow(clippy::struct_excessive_bools)]
+pub enum GeneratorInput {
+    /// Random password (`8..=128` characters).
+    #[serde(rename_all = "camelCase")]
+    Password {
+        /// Target character length.
+        length: usize,
+        /// Include `A..=Z`.
+        uppercase: bool,
+        /// Include `a..=z`.
+        lowercase: bool,
+        /// Include `0..=9`.
+        digits: bool,
+        /// Include punctuation symbols.
+        symbols: bool,
+        /// Exclude ambiguous characters (`0O1lI`).
+        exclude_ambiguous: bool,
+        /// Optional extra character set.
+        #[serde(default)]
+        custom_charset: Option<String>,
+    },
+    /// EFF Diceware passphrase (`3..=12` words).
+    #[serde(rename_all = "camelCase")]
+    Passphrase {
+        /// Number of wordlist words.
+        words: usize,
+        /// Word separator (e.g. `"-"` or `" "`).
+        separator: String,
+        /// Word casing: `lower`, `title`, `upper`, or `randomWord`.
+        case_style: String,
+        /// Append a random digit to one word.
+        include_number: bool,
+        /// Append a random symbol to one word.
+        include_symbol: bool,
+    },
+    /// Numeric PIN (`4..=16` digits).
+    #[serde(rename_all = "camelCase")]
+    Pin {
+        /// Number of digits.
+        length: usize,
+        /// Reject identical (`0000`) and sequential (`1234`, `9876`) PINs.
+        avoid_trivial: bool,
+    },
+    /// API token or RFC 4122 `UUIDv4`.
+    #[serde(rename_all = "camelCase")]
+    ApiToken {
+        /// Output format: `hex`, `base64Url`, or `uuidV4`.
+        format: String,
+        /// Random byte length (`16..=64`; ignored for `uuidV4`).
+        byte_len: usize,
+        /// Optional non-secret prefix (e.g. `"dern_"`).
+        #[serde(default)]
+        prefix: Option<String>,
+    },
+    /// `Ed25519` `OpenSSH` keypair (`private_key_pem` + `ssh-ed25519` public key).
+    #[serde(rename_all = "camelCase")]
+    SshKey {
+        /// Optional key comment (e.g. `"alice@desktop"`).
+        #[serde(default)]
+        comment: String,
+    },
+}
+
+/// Live entropy and strength metrics for a generated or typed secret.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeneratorStrengthDto {
+    /// Ideal pool entropy in bits.
+    pub theoretical_bits: f64,
+    /// Observed Shannon entropy in bits.
+    pub shannon_bits: f64,
+    /// Pattern-adjusted effective entropy in bits.
+    pub effective_bits: f64,
+    /// Qualitative rating: `weak`, `fair`, `good`, or `strong`.
+    pub level: String,
+    /// Effective symbol or word pool size.
+    pub pool_size: usize,
+}
+
+/// Newly generated secret output (zeroized on drop, redacted in `Debug`).
+#[derive(Clone, PartialEq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(rename_all = "camelCase")]
+pub struct GeneratedSecretDto {
+    /// Optional history entry identifier when recorded in encrypted Turso history.
+    pub history_id: Option<String>,
+    /// Secret kind (`password`, `passphrase`, `pin`, `apiToken`, `sshKey`).
+    pub kind: String,
+    /// Generated secret string (or `OpenSSH` private key PEM for `sshKey`).
+    pub value: String,
+    /// `ssh-ed25519` public key line for `sshKey`.
+    pub public_value: Option<String>,
+    /// `SHA256:...` fingerprint for `sshKey`.
+    pub fingerprint: Option<String>,
+    /// Strength breakdown.
+    #[zeroize(skip)]
+    pub strength: GeneratorStrengthDto,
+}
+
+impl std::fmt::Debug for GeneratedSecretDto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeneratedSecretDto")
+            .field("history_id", &self.history_id)
+            .field("kind", &self.kind)
+            .field("value", &"[REDACTED]")
+            .field("public_value", &self.public_value)
+            .field("fingerprint", &self.fingerprint)
+            .field("strength", &self.strength)
+            .finish()
+    }
+}
+
+/// Non-secret summary of a locally stored encrypted generator history entry.
+/// Raw values stay encrypted in Rust and require explicit reveal/copy by `id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeneratorHistorySummaryDto {
+    /// Entry identifier.
+    pub id: String,
+    /// Secret kind (`password`, `passphrase`, `pin`, `apiToken`, `sshKey`).
+    pub kind: String,
+    /// Masked placeholder (never exposes raw secret).
+    pub masked_preview: String,
+    /// Character length of the underlying secret.
+    pub value_len: usize,
+    /// Optional associated domain or label.
+    pub domain: Option<String>,
+    /// Creation timestamp in Unix seconds.
+    pub created_at: u64,
+}
+
+/// Single revealed generator history entry returned on explicit user reveal.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(rename_all = "camelCase")]
+pub struct RevealedGeneratorEntryDto {
+    /// Entry identifier.
+    pub id: String,
+    /// Secret kind.
+    pub kind: String,
+    /// Revealed secret value.
+    pub value: String,
+    /// Optional associated domain or label.
+    pub domain: Option<String>,
+    /// Creation timestamp in Unix seconds.
+    pub created_at: u64,
+}
+
+impl std::fmt::Debug for RevealedGeneratorEntryDto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RevealedGeneratorEntryDto")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("value", &"[REDACTED]")
+            .field("domain", &self.domain)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
+/// Supported import file formats for Import & Backup Studio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ImportFormatDto {
+    /// 1Password `.1pux` ZIP export.
+    OnePux,
+    /// 1Password CSV export.
+    OnePasswordCsv,
+    /// Bitwarden or Vaultwarden JSON export.
+    BitwardenJson,
+    /// Bitwarden or Vaultwarden CSV export.
+    BitwardenCsv,
+    /// `KeePassXC` / `KeePass2` encrypted `.kdbx` v3 or v4 database.
+    Kdbx,
+    /// Apple Passwords CSV export.
+    ApplePasswordsCsv,
+    /// Google Chrome CSV password export.
+    ChromeCsv,
+    /// Microsoft Edge CSV password export.
+    EdgeCsv,
+    /// Mozilla Firefox CSV password export.
+    FirefoxCsv,
+    /// Auto-detected browser password CSV export.
+    BrowserCsv,
+    /// Developer `.env` file.
+    DotEnv,
+    /// Developer JSON secret map.
+    JsonSecrets,
+    /// FIDO Alliance Credential Exchange Format (`CXF`) passkey batch.
+    FidoCxf,
+    /// Dern encrypted `.dern-backup` archive.
+    DernBackup,
+}
+
+/// Duplicate conflict resolution strategy during import commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ImportConflictPolicyDto {
+    /// Keep the existing vault item untouched and skip the duplicate.
+    Skip,
+    /// Non-destructively merge non-conflicting URLs, tags, TOTP, custom sections, and passkeys.
+    #[default]
+    Merge,
+    /// Rename imported duplicate (`"<name> (imported)"`) so both are preserved.
+    Rename,
+    /// Replace the existing item with the imported item.
+    Overwrite,
+}
+
+/// Input payload for dry-run import parsing and preview.
+#[derive(Clone, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportPreviewInput {
+    /// Source import format.
+    #[zeroize(skip)]
+    pub format: ImportFormatDto,
+    /// Base64-encoded file bytes (when uploaded via `WebView` file picker).
+    #[serde(default)]
+    pub data_b64: Option<String>,
+    /// Optional local file path (for native/test invocation).
+    #[serde(default)]
+    pub file_path: Option<String>,
+    /// Optional master password (for `.kdbx` or `.dern-backup`).
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Optional Base64-encoded `.kdbx` keyfile bytes.
+    #[serde(default)]
+    pub keyfile_b64: Option<String>,
+    /// Optional `.kdbx` keyfile path on disk.
+    #[serde(default)]
+    pub keyfile_path: Option<String>,
+    /// Target vault display name (used by `.env`, `jsonSecrets`, `fidoCxf`).
+    #[serde(default)]
+    pub vault_name: Option<String>,
+    /// Target item display name (used by `.env`, `jsonSecrets`).
+    #[serde(default)]
+    pub item_name: Option<String>,
+    /// When `true` for `.env`, splits `DATABASE_URL` and API keys into `#Database` / `#ApiKey`.
+    #[serde(default)]
+    pub smart_split: Option<bool>,
+}
+
+impl std::fmt::Debug for ImportPreviewInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportPreviewInput")
+            .field("format", &self.format)
+            .field("has_data_b64", &self.data_b64.is_some())
+            .field("file_path", &self.file_path)
+            .field("has_password", &self.password.is_some())
+            .field(
+                "has_keyfile",
+                &(self.keyfile_b64.is_some() || self.keyfile_path.is_some()),
+            )
+            .field("vault_name", &self.vault_name)
+            .field("item_name", &self.item_name)
+            .field("smart_split", &self.smart_split)
+            .finish()
+    }
+}
+
+/// Per-vault summary inside a dry-run import preview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportPlannedVaultDto {
+    /// Target vault name.
+    pub name: String,
+    /// Number of items queued into this vault.
+    pub item_count: usize,
+    /// Number of attachments queued for upload.
+    pub attachment_count: usize,
+    /// Number of passkeys queued for creation/attachment.
+    pub passkey_count: usize,
+    /// Item count grouped by CUE type.
+    pub type_counts: BTreeMap<String, usize>,
+    /// Required CUE core type names.
+    pub required_core_types: Vec<String>,
+}
+
+/// Detected conflict between an imported item and an existing vault item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportConflictDto {
+    /// Target vault name.
+    pub vault_name: String,
+    /// Zero-based item index within the planned vault.
+    pub item_index: usize,
+    /// Imported item name.
+    pub imported_name: String,
+    /// Imported CUE type.
+    pub imported_kind: String,
+    /// Existing matching item ID.
+    pub existing_item_id: String,
+    /// Existing matching item name.
+    pub existing_name: String,
+    /// Match reason (`sameName`, `sameCredentialId`, `sameUrlAndUsername`).
+    pub reason: String,
+    /// Recommended resolution strategy.
+    pub suggested_policy: ImportConflictPolicyDto,
+}
+
+/// Non-fatal import parsing or commit warning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportWarningDto {
+    /// Vault name, if applicable.
+    pub vault_name: Option<String>,
+    /// Item name, if applicable.
+    pub item_name: Option<String>,
+    /// Machine-readable warning code.
+    pub code: String,
+    /// Plain-language warning explanation.
+    pub message: String,
+}
+
+/// Non-secret per-item preview entry (never exposes passwords or private keys).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportItemPreviewDto {
+    /// Target vault name.
+    pub vault_name: String,
+    /// Zero-based index inside target vault.
+    pub item_index: usize,
+    /// Display name.
+    pub name: String,
+    /// CUE item type (`#Login`, `#Database`, ...).
+    pub kind: String,
+    /// Tags.
+    pub tags: Vec<String>,
+    /// Whether item holds a TOTP seed.
+    pub has_totp: bool,
+    /// Number of passkeys on item.
+    pub passkey_count: usize,
+    /// Number of attachments on item.
+    pub attachment_count: usize,
+}
+
+/// Dry-run preview summary returned before committing any imported items.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportPreviewDto {
+    /// Staged batch identifier for `commit_import` / `cancel_import`.
+    pub preview_id: String,
+    /// Human-readable source label.
+    pub source: String,
+    /// Planned target vaults.
+    pub planned_vaults: Vec<ImportPlannedVaultDto>,
+    /// Total items across all planned vaults.
+    pub total_items: usize,
+    /// Total attachments across all planned vaults.
+    pub total_attachments: usize,
+    /// Total attachment bytes across all planned vaults.
+    pub total_attachment_bytes: u64,
+    /// Total passkeys across all planned vaults.
+    pub total_passkeys: usize,
+    /// Item counts grouped by CUE type.
+    pub type_breakdown: BTreeMap<String, usize>,
+    /// Detected duplicate/conflict items against existing vaults.
+    pub conflicts: Vec<ImportConflictDto>,
+    /// Non-fatal warnings.
+    pub warnings: Vec<ImportWarningDto>,
+    /// Non-secret item previews.
+    pub items: Vec<ImportItemPreviewDto>,
+    /// Security guidance (e.g. plaintext cleanup reminder).
+    pub security_reminder: String,
+}
+
+/// Per-item conflict resolution override submitted to `commit_import`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportOverrideInput {
+    /// Vault name.
+    pub vault_name: String,
+    /// Item name.
+    pub item_name: String,
+    /// Override conflict strategy.
+    pub policy: ImportConflictPolicyDto,
+}
+
+/// Commit summary returned after applying a staged import or backup restore.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportApplyReportDto {
+    /// Newly created vault display names.
+    pub created_vaults: Vec<String>,
+    /// Number of items written (created, merged, overwritten, or renamed).
+    pub written_items: usize,
+    /// Number of duplicate items skipped.
+    pub skipped_items: usize,
+    /// Number of existing items merged non-destructively.
+    pub merged_items: usize,
+    /// Number of attachments encrypted and uploaded.
+    pub uploaded_attachments: usize,
+    /// Number of passkeys imported.
+    pub imported_passkeys: usize,
+    /// Non-fatal warnings emitted during commit.
+    pub warnings: Vec<ImportWarningDto>,
+}
+
+/// Unencrypted authenticated metadata header of a `.dern-backup` archive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupHeaderDto {
+    /// Magic format string (`"dern-backup"`).
+    pub format: String,
+    /// Format version (`1`).
+    pub version: u16,
+    /// Archive creation timestamp in Unix seconds.
+    pub created_at: u64,
+    /// Optional owning account DID.
+    pub account_did: Option<String>,
+    /// KDF identifier (`"argon2id-v19"`).
+    pub kdf: String,
+    /// Argon2id memory cost in KiB.
+    pub m_cost: u32,
+    /// Argon2id iteration count.
+    pub t_cost: u32,
+    /// Argon2id lane count.
+    pub p_cost: u32,
+    /// AEAD cipher identifier (`"xchacha20-poly1305"`).
+    pub cipher: String,
+}
+
+/// Summary returned after exporting an encrypted `.dern-backup` archive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupExportSummaryDto {
+    /// Account DID exported.
+    pub did: String,
+    /// Export timestamp in Unix seconds.
+    pub created_at: u64,
+    /// Output path written on disk with `0600` permissions (if written).
+    pub saved_path: Option<String>,
+    /// Encrypted archive byte length.
+    pub size_bytes: usize,
+    /// Number of vaults included.
+    pub vault_count: usize,
+    /// Number of items included.
+    pub item_count: usize,
+    /// Number of encrypted attachments included.
+    pub attachment_count: usize,
+    /// Base64-encoded encrypted `.dern-backup` archive (ciphertext only).
+    pub data_b64: String,
 }

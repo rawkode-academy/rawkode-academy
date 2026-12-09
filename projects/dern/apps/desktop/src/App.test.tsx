@@ -137,4 +137,173 @@ describe('Dern Desktop UI', () => {
       expect(screen.getAllByText('approved').length).toBeGreaterThanOrEqual(1);
     });
   });
+
+  it('runs Watchtower audit with opt-in HIBP toggle, dismiss/restore, and jump-to-item', async () => {
+    const api = createPreviewHost();
+    render(<App api={api} />);
+
+    const pwInput = await screen.findByLabelText('Master Passphrase');
+    fireEvent.change(pwInput, { target: { value: 'test-passphrase' } });
+    fireEvent.click(screen.getByRole('button', { name: /Unlock with Passphrase/i }));
+    await screen.findByText('GitHub');
+
+    // Open Watchtower tab
+    fireEvent.click(screen.getByRole('button', { name: /^Watchtower$/i }));
+    await screen.findByText('Watchtower Security Audit');
+    expect(await screen.findByText(/Offline Local Checks Only/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Secret rotation required for Analytics Postgres/i)).toBeInTheDocument();
+
+    // Opt-in HIBP online breach check
+    const hibpToggle = screen.getByLabelText(/HIBP Online Scan/i);
+    fireEvent.click(hibpToggle);
+    expect(await screen.findByText(/Breached password on Analytics Postgres/i)).toBeInTheDocument();
+    expect(screen.queryByText('db-super-secret-password')).not.toBeInTheDocument();
+
+    // Dismiss alert & verify it moves to Dismissed Alerts
+    const dismissButtons = screen.getAllByRole('button', { name: /^Dismiss$/i });
+    fireEvent.click(dismissButtons[0]);
+    expect(await screen.findByText(/Dismissed Alerts \(1\)/i)).toBeInTheDocument();
+
+    // Jump directly to flagged item in Vaults workspace
+    const jumpButtons = screen.getAllByRole('button', { name: /Jump to Item/i });
+    fireEvent.click(jumpButtons[0]);
+    expect(await screen.findByRole('heading', { name: 'Analytics Postgres' })).toBeInTheDocument();
+  });
+
+  it('generates passwords, passphrases, PINs, API tokens, and SSH keys with masked 30-day history', async () => {
+    const api = createPreviewHost();
+    render(<App api={api} />);
+
+    const pwInput = await screen.findByLabelText('Master Passphrase');
+    fireEvent.change(pwInput, { target: { value: 'test-passphrase' } });
+    fireEvent.click(screen.getByRole('button', { name: /Unlock with Passphrase/i }));
+    await screen.findByText('GitHub');
+
+    // Open Unified Secret Generator
+    fireEvent.click(screen.getByRole('button', { name: /Open Generator/i }));
+    await screen.findByRole('dialog', { name: 'Unified Secret Generator' });
+
+    // Save a Diceware Passphrase to encrypted history
+    fireEvent.click(screen.getByRole('button', { name: /Diceware Passphrase/i }));
+    await waitFor(() => {
+      expect(screen.getByLabelText('Generated Secret Output').textContent).toContain('-');
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Generate & Save History/i }));
+    await screen.findByText(/Encrypted 30-Day Generator History \(1\)/i);
+
+    // History item is masked by default; reveal shows secret on explicit click
+    expect(screen.getByText('••••••••••••')).toBeInTheDocument();
+    const revealBtn = screen.getByRole('button', { name: /Reveal history/i });
+    fireEvent.click(revealBtn);
+    await waitFor(() => {
+      expect(screen.queryByText('••••••••••••')).not.toBeInTheDocument();
+    });
+
+    // Switch to PIN, API Token, and Ed25519 SSH Key presets
+    fireEvent.click(screen.getByRole('button', { name: /^PIN$/i }));
+    await waitFor(() => {
+      expect(screen.getByLabelText('Generated Secret Output').textContent).toMatch(/^\d{6}$/);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /API Token/i }));
+    await waitFor(() => {
+      expect(screen.getByLabelText('Generated Secret Output').textContent?.startsWith('dern_')).toBe(true);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Ed25519 SSH Key/i }));
+    expect(await screen.findByText(/ssh-ed25519 /i)).toBeInTheDocument();
+    expect(screen.getByText(/masked — copy concealed or reveal/i)).toBeInTheDocument();
+
+    // Clear history
+    fireEvent.click(screen.getByRole('button', { name: /Clear History/i }));
+    expect(await screen.findByText(/Encrypted 30-Day Generator History \(0\)/i)).toBeInTheDocument();
+  });
+
+  it('runs dry-run migration import preview/commit and .dern-backup export/inspect/restore', async () => {
+    const api = createPreviewHost();
+    render(<App api={api} />);
+
+    const pwInput = await screen.findByLabelText('Master Passphrase');
+    fireEvent.change(pwInput, { target: { value: 'test-passphrase' } });
+    fireEvent.click(screen.getByRole('button', { name: /Unlock with Passphrase/i }));
+    await screen.findByText('GitHub');
+
+    // Open Import & Backup Studio
+    fireEvent.click(screen.getByRole('button', { name: /Import & Backup/i }));
+    await screen.findByText('Import & Encrypted Backup Studio');
+
+    // Select Bitwarden JSON format and upload a sample export with a duplicate GitHub + new Proton
+    fireEvent.change(screen.getByLabelText(/Source Format/i), {
+      target: { value: 'bitwardenJson' },
+    });
+    const bwPayload = JSON.stringify({
+      items: [
+        { name: 'GitHub', login: { username: 'alice@rawkode.academy', password: 'bw-secret-no-leak', uris: [{ uri: 'https://github.com' }] } },
+        { name: 'Proton', login: { username: 'alice@proton.me', password: 'bw-proton-secret', uris: [{ uri: 'https://account.proton.me' }] } },
+      ],
+    });
+    const file = new File([bwPayload], 'bitwarden.json', { type: 'application/json' });
+    Object.defineProperty(file, 'arrayBuffer', {
+      value: async () => new TextEncoder().encode(bwPayload).buffer,
+    });
+    fireEvent.change(screen.getByLabelText(/Import File/i), { target: { files: [file] } });
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Run Dry-Run Preview/i })).not.toBeDisabled();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Run Dry-Run Preview/i }));
+
+    expect(await screen.findByText(/Dry-Run Preview \(bitwardenJson\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Detected Conflicts \(1\)/i)).toBeInTheDocument();
+    // Never leak imported secrets in preview DOM
+    expect(screen.queryByText('bw-secret-no-leak')).not.toBeInTheDocument();
+    expect(screen.queryByText('bw-proton-secret')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Commit Import/i }));
+    expect(await screen.findByText(/Import Committed Cleanly/i)).toBeInTheDocument();
+
+    // Export encrypted .dern-backup
+    fireEvent.change(screen.getByLabelText(/Backup Encryption Password/i), {
+      target: { value: 'ExportVaultPass!88' },
+    });
+    fireEvent.change(screen.getByLabelText(/Confirm Backup Password/i), {
+      target: { value: 'ExportVaultPass!88' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Export Encrypted Backup/i }));
+    expect(await screen.findByText(/Encrypted Archive Ready/i)).toBeInTheDocument();
+
+    // Inspect & Restore .dern-backup
+    const backupJson = JSON.stringify({
+      header: {
+        format: 'dern-backup',
+        version: 1,
+        createdAt: 1700000000,
+        accountDid: 'did:plc:personal001',
+        kdf: 'argon2id-v19',
+        mCost: 65536,
+        tCost: 3,
+        pCost: 1,
+        cipher: 'xchacha20-poly1305',
+      },
+      vaults: [
+        {
+          name: 'Personal',
+          items: [{ name: 'Restored Vault Item', kind: '#Login', fields: { username: 'restored', password: 'restored-secret-no-leak' }, tags: [] }],
+        },
+      ],
+    });
+    const backupFile = new File([backupJson], 'snapshot.dern-backup', { type: 'application/octet-stream' });
+    Object.defineProperty(backupFile, 'arrayBuffer', {
+      value: async () => new TextEncoder().encode(backupJson).buffer,
+    });
+    fireEvent.change(screen.getByLabelText(/Select `\.dern-backup` File/i), {
+      target: { files: [backupFile] },
+    });
+    expect(await screen.findByText(/dern-backup v1 · argon2id-v19 · xchacha20-poly1305/i)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/Archive Password/i), {
+      target: { value: 'ExportVaultPass!88' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Decrypt & Restore Backup/i }));
+    expect(await screen.findByText(/merged, \d+ skipped\)/i)).toBeInTheDocument();
+  });
 });

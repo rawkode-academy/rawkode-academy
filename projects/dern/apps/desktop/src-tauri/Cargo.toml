@@ -31,6 +31,8 @@ dern-cue = { path = "../../../crates/dern-cue" }
 dern-atproto = { path = "../../../crates/dern-atproto" }
 dern-pairing = { path = "../../../crates/dern-pairing" }
 dern-agent = { path = "../../../crates/dern-agent" }
+dern-watchtower = { path = "../../../crates/dern-watchtower" }
+dern-import = { path = "../../../crates/dern-import" }
 
 async-trait = "0.1"
 base64 = "0.22"

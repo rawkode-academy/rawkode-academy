@@ -24,6 +24,7 @@ interface SpotlightModalProps {
   onGeneratePassword: (length: number, symbols: boolean) => Promise<string>;
   onCopyGeneratedPassword: (password: string) => Promise<ClipboardStatus>;
   onLaunchUrl: (url: string) => Promise<void>;
+  onOpenFullGenerator?: () => void;
 }
 
 export const SpotlightModal: React.FC<SpotlightModalProps> = ({
@@ -35,6 +36,7 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({
   onGeneratePassword,
   onCopyGeneratedPassword,
   onLaunchUrl,
+  onOpenFullGenerator,
 }) => {
   const [tab, setTab] = useState<'search' | 'generator'>('search');
   const [query, setQuery] = useState('');
@@ -312,7 +314,7 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({
                   setGeneratedPw(next);
                 }}
               />
-              <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
                 <input
                   type="checkbox"
                   checked={pwSymbols}
@@ -325,6 +327,21 @@ export const SpotlightModal: React.FC<SpotlightModalProps> = ({
                 />
                 Include symbols (`!#$%&...`, excluding ambiguous `0O1lI`)
               </label>
+              {onOpenFullGenerator && (
+                <div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      onClose();
+                      onOpenFullGenerator();
+                    }}
+                  >
+                    <Dices size={13} />
+                    Open Passphrase / PIN / Token / SSH Studio
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         )}

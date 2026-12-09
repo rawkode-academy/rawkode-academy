@@ -10,19 +10,21 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use dern_agent::{
     ActionKind, ApprovalHandler, ClipboardBackend, ClockSource, ConcealedClipboard, LockReason,
 };
 use dern_core::bundle::TrustAnchor;
 use dern_core::cert::{self, certify_device, sign_root, vouch_for_device};
 use dern_core::device::{DeviceEvent, DeviceState};
+use dern_core::encoding::Bytes;
 use dern_core::engine::{Engine, RichItemInput};
 use dern_core::fsm::StateMachine as _;
 use dern_core::item::{
     CustomField, CustomFieldKind, CustomSection, ItemType, UrlBinding, UrlMatchMode,
 };
 use dern_core::keys::{AccountKeys, DeviceKeys, DeviceKind, LocalIdentity};
-use dern_core::passkey::PasskeyCreateRequest;
+use dern_core::passkey::{PasskeyCreateRequest, create_credential, export_cxf};
 use dern_core::ports::memory::{MemoryClient, MemoryNetwork, MemoryTrust};
 use dern_core::ports::{Directory as _, Publisher as _, SpacePolicy, SystemClock, TrustStore as _};
 use dern_core::recovery::{self, RecoveryKit, SecretKey};
@@ -31,8 +33,12 @@ use dern_cue::core_types;
 use dern_desktop_lib::backend::{
     DesktopBackend, EnginePort, InMemoryDesktopFactory, RootAuthInput, SampleCueItemInput,
 };
-use dern_desktop_lib::state::{ApprovalKindDto, LockReasonDto, PutItemInput, UnlockInput};
+use dern_desktop_lib::state::{
+    ApprovalKindDto, DesktopError, GeneratorInput, ImportConflictPolicyDto, ImportFormatDto,
+    ImportPreviewInput, LockReasonDto, PutItemInput, UnlockInput,
+};
 use dern_store::{AccountProfile, KeyringContents};
+use dern_watchtower::hibp::{BreachChecker, BreachStatus};
 use zeroize::Zeroizing;
 
 struct ManualClock {
@@ -1039,4 +1045,591 @@ async fn authorization_host_handles_nmh_sas_passkey_and_ssh() {
             .status,
         "denied"
     );
+}
+
+struct MockBreachChecker;
+
+#[async_trait::async_trait]
+impl BreachChecker for MockBreachChecker {
+    async fn check_password(&self, password: &str) -> BreachStatus {
+        if password == "P@ssw0rd!" {
+            BreachStatus::Breached { count: 17 }
+        } else {
+            BreachStatus::Clean
+        }
+    }
+}
+
+#[tokio::test]
+async fn watchtower_audit_hibp_offline_fallback_dismissals_and_zero_secret_leakage() {
+    let mut rig = build_rig().await;
+    rig.backend = rig.backend.with_breach_checker(Arc::new(MockBreachChecker));
+
+    rig.backend
+        .unlock(
+            UnlockInput::Passphrase {
+                passphrase: "desktop-passphrase".into(),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("unlock");
+
+    // Seed items with weak/breached password, HTTP URL, missing 2FA, and reused password.
+    rig.backend
+        .put_item(PutItemInput {
+            vault: rig.personal_vault.clone(),
+            name: "Legacy Cloudflare".into(),
+            kind: "#Login".into(),
+            fields: BTreeMap::from([
+                ("username".into(), "legacy@test.org".into()),
+                ("password".into(), "P@ssw0rd!".into()),
+                ("url".into(), "http://dash.cloudflare.com/login".into()),
+            ]),
+            notes: None,
+            tags: vec![],
+            favorite: false,
+            archived: false,
+            urls: vec![UrlBinding {
+                url: "http://dash.cloudflare.com/login".into(),
+                mode: UrlMatchMode::Domain,
+                label: None,
+            }],
+            sections: vec![],
+            keep_attachment_blob_ids: vec![],
+        })
+        .await
+        .expect("put Legacy Cloudflare");
+
+    for suffix in ["Alpha", "Beta"] {
+        rig.backend
+            .put_item(PutItemInput {
+                vault: rig.personal_vault.clone(),
+                name: format!("Reused Login {suffix}"),
+                kind: "#Login".into(),
+                fields: BTreeMap::from([
+                    ("username".into(), format!("user-{suffix}@example.com")),
+                    ("password".into(), "ReusedUnique#2025!99".into()),
+                    ("url".into(), "https://example.org".into()),
+                ]),
+                notes: None,
+                tags: vec![],
+                favorite: false,
+                archived: false,
+                urls: vec![UrlBinding {
+                    url: "https://example.org".into(),
+                    mode: UrlMatchMode::Domain,
+                    label: None,
+                }],
+                sections: vec![],
+                keep_attachment_blob_ids: vec![],
+            })
+            .await
+            .expect("put Reused Login");
+    }
+
+    // 1) Offline local audit (no HIBP requests)
+    let offline = rig
+        .backend
+        .run_watchtower(false, false)
+        .await
+        .expect("offline watchtower");
+    assert!(offline.summary.hibp_unavailable);
+    assert!(offline.summary.weak_passwords >= 1);
+    assert!(offline.summary.reused_passwords >= 2);
+    assert!(offline.summary.insecure_urls >= 1);
+    assert!(offline.summary.missing_two_factor >= 1);
+    assert!(offline.summary.overall_score < 100);
+
+    // Zero secrets leak across WatchtowerReportDto JSON
+    let offline_json = serde_json::to_string(&offline).unwrap();
+    for secret in [
+        "P@ssw0rd!",
+        "ReusedUnique#2025!99",
+        "correct-horse-battery-staple-99!",
+        "db-super-secret-password",
+    ] {
+        assert!(
+            !offline_json.contains(secret),
+            "Watchtower report leaked secret {secret:?}"
+        );
+    }
+
+    // 2) Opt-in HIBP k-Anonymity check
+    let online = rig
+        .backend
+        .run_watchtower(true, false)
+        .await
+        .expect("online watchtower");
+    assert!(!online.summary.hibp_unavailable);
+    assert_eq!(online.summary.breached_passwords, 1);
+    let breached = online
+        .findings
+        .iter()
+        .find(|f| f.category == "breachedPassword")
+        .expect("breached finding");
+    assert_eq!(breached.breach_count, Some(17));
+    assert!(breached.masked_hint.is_some());
+    assert!(
+        !serde_json::to_string(&online)
+            .unwrap()
+            .contains("P@ssw0rd!")
+    );
+
+    // 3) Dismiss and restore alert in encrypted AccountIndex (dern.index)
+    let target_id = breached.dismissal_id.clone();
+    rig.backend
+        .dismiss_watchtower_alert(&target_id, true)
+        .await
+        .expect("dismiss");
+    let after_dismiss = rig
+        .backend
+        .run_watchtower(true, false)
+        .await
+        .expect("after dismiss");
+    assert_eq!(after_dismiss.summary.dismissed_count, 1);
+    assert!(
+        after_dismiss
+            .dismissed_findings
+            .iter()
+            .any(|f| f.dismissal_id == target_id)
+    );
+    assert!(
+        !after_dismiss
+            .findings
+            .iter()
+            .any(|f| f.dismissal_id == target_id)
+    );
+
+    rig.backend
+        .dismiss_watchtower_alert(&target_id, false)
+        .await
+        .expect("restore dismissal");
+    let after_restore = rig
+        .backend
+        .run_watchtower(true, false)
+        .await
+        .expect("after restore");
+    assert_eq!(after_restore.summary.dismissed_count, 0);
+    assert!(
+        after_restore
+            .findings
+            .iter()
+            .any(|f| f.dismissal_id == target_id)
+    );
+}
+
+#[tokio::test]
+async fn unified_generator_and_encrypted_30d_history_never_dumps_secrets_eagerly() {
+    let rig = build_rig().await;
+    rig.backend
+        .unlock(
+            UnlockInput::Passphrase {
+                passphrase: "desktop-passphrase".into(),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("unlock");
+
+    let pw = rig
+        .backend
+        .generate_secret(
+            GeneratorInput::Password {
+                length: 20,
+                uppercase: true,
+                lowercase: true,
+                digits: true,
+                symbols: true,
+                exclude_ambiguous: true,
+                custom_charset: None,
+            },
+            Some("github.com".into()),
+            true,
+        )
+        .await
+        .expect("gen pw");
+    assert_eq!(pw.value.chars().count(), 20);
+    assert!(!pw.value.chars().any(|c| "0O1lI".contains(c)));
+    assert_eq!(pw.strength.level, "strong");
+    assert!(pw.history_id.is_some());
+
+    let phrase = rig
+        .backend
+        .generate_secret(
+            GeneratorInput::Passphrase {
+                words: 6,
+                separator: "-".into(),
+                case_style: "title".into(),
+                include_number: true,
+                include_symbol: true,
+            },
+            Some("proton.me".into()),
+            true,
+        )
+        .await
+        .expect("gen phrase");
+    assert_eq!(phrase.value.split('-').count(), 6);
+    assert!(phrase.value.chars().any(|c| c.is_ascii_digit()));
+
+    let pin = rig
+        .backend
+        .generate_secret(
+            GeneratorInput::Pin {
+                length: 6,
+                avoid_trivial: true,
+            },
+            None,
+            true,
+        )
+        .await
+        .expect("gen pin");
+    assert_eq!(pin.value.len(), 6);
+    assert!(pin.value.bytes().all(|b| b.is_ascii_digit()));
+
+    let token = rig
+        .backend
+        .generate_secret(
+            GeneratorInput::ApiToken {
+                format: "hex".into(),
+                byte_len: 24,
+                prefix: Some("dern_".into()),
+            },
+            Some("api.dern.test".into()),
+            true,
+        )
+        .await
+        .expect("gen token");
+    assert!(token.value.starts_with("dern_"));
+    assert_eq!(token.value.len(), 5 + 48);
+
+    let ssh = rig
+        .backend
+        .generate_secret(
+            GeneratorInput::SshKey {
+                comment: "alice@desktop".into(),
+            },
+            Some("bastion".into()),
+            true,
+        )
+        .await
+        .expect("gen ssh");
+    assert!(
+        ssh.public_value
+            .as_deref()
+            .unwrap()
+            .starts_with("ssh-ed25519 ")
+    );
+    assert!(ssh.fingerprint.as_deref().unwrap().starts_with("SHA256:"));
+    assert!(ssh.value.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
+
+    let weak_strength = rig.backend.measure_secret_strength("qwerty1234".into());
+    assert_eq!(weak_strength.level, "weak");
+
+    // Encrypted 30-day history summary MUST mask all secret values and never dump plaintext eagerly
+    let history = rig
+        .backend
+        .list_generator_history(None)
+        .await
+        .expect("list history");
+    assert_eq!(history.len(), 5);
+    let history_json = serde_json::to_string(&history).unwrap();
+    for secret in [
+        &pw.value,
+        &phrase.value,
+        &pin.value,
+        &token.value,
+        &ssh.value,
+    ] {
+        assert!(
+            !history_json.contains(secret.as_str()),
+            "list_generator_history leaked secret into IPC JSON"
+        );
+    }
+    assert!(history.iter().all(|h| h.masked_preview == "••••••••••••"));
+
+    // Explicit per-entry reveal + direct concealed clipboard copy
+    let pw_id = pw.history_id.as_ref().unwrap();
+    let revealed = rig
+        .backend
+        .reveal_generator_history_entry(pw_id)
+        .await
+        .expect("reveal history entry");
+    assert_eq!(revealed.value, pw.value);
+
+    rig.backend
+        .copy_generator_history_entry(pw_id)
+        .await
+        .expect("copy history entry");
+    assert_eq!(rig.clip_backend.text(), pw.value);
+
+    rig.backend
+        .clear_generator_history()
+        .await
+        .expect("clear history");
+    let after_clear = rig
+        .backend
+        .list_generator_history(None)
+        .await
+        .expect("empty history");
+    assert_eq!(after_clear.len(), 0);
+}
+
+#[tokio::test]
+async fn importer_dry_run_preview_conflict_policies_and_encrypted_dern_backup() {
+    let rig = build_rig().await;
+    rig.backend
+        .unlock(
+            UnlockInput::Passphrase {
+                passphrase: "desktop-passphrase".into(),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("unlock");
+
+    // 1) Bitwarden JSON dry-run preview (includes duplicate "GitHub" conflict + new item)
+    let bw_json = serde_json::json!({
+        "encrypted": false,
+        "folders": [],
+        "collections": [],
+        "items": [
+            {
+                "type": 1,
+                "name": "GitHub",
+                "login": {
+                    "username": "alice@rawkode.academy",
+                    "password": "imported-bw-conflict-secret",
+                    "uris": [{ "uri": "https://enterprise.github.com" }]
+                }
+            },
+            {
+                "type": 1,
+                "name": "Fastmail",
+                "login": {
+                    "username": "alice@fastmail.com",
+                    "password": "imported-fastmail-secret",
+                    "uris": [{ "uri": "https://app.fastmail.com" }]
+                }
+            }
+        ]
+    })
+    .to_string();
+
+    let bw_preview = rig
+        .backend
+        .preview_import(ImportPreviewInput {
+            format: ImportFormatDto::BitwardenJson,
+            data_b64: Some(BASE64_STD.encode(bw_json.as_bytes())),
+            file_path: None,
+            password: None,
+            keyfile_b64: None,
+            keyfile_path: None,
+            vault_name: None,
+            item_name: None,
+            smart_split: None,
+        })
+        .await
+        .expect("preview bitwarden");
+    assert_eq!(bw_preview.total_items, 2);
+    assert_eq!(bw_preview.conflicts.len(), 1);
+    assert_eq!(bw_preview.conflicts[0].imported_name, "GitHub");
+
+    // Zero secrets leak inside ImportPreviewDto!
+    let preview_json = serde_json::to_string(&bw_preview).unwrap();
+    assert!(!preview_json.contains("imported-bw-conflict-secret"));
+    assert!(!preview_json.contains("imported-fastmail-secret"));
+
+    // Commit using Rename policy so existing GitHub is untouched and duplicate becomes "GitHub (imported)"
+    let commit = rig
+        .backend
+        .commit_import(
+            &bw_preview.preview_id,
+            ImportConflictPolicyDto::Rename,
+            vec![],
+            true,
+            false,
+        )
+        .await
+        .expect("commit bitwarden");
+    assert_eq!(commit.written_items, 2);
+
+    let listed = rig
+        .backend
+        .list_items(Some(&rig.personal_vault), false, false)
+        .await
+        .expect("list after import");
+    assert!(listed.iter().any(|i| i.name == "Fastmail"));
+    assert!(listed.iter().any(|i| i.name == "GitHub (imported)"));
+
+    // 2) .env smart-split preview + cancel + lock wipe
+    let dotenv = "DATABASE_URL=postgres://svc:env-db-pass@db.env.test:5432/prod\nSTRIPE_API_KEY=sk_live_env_999\nPORT=8080\n";
+    let env_preview = rig
+        .backend
+        .preview_import(ImportPreviewInput {
+            format: ImportFormatDto::DotEnv,
+            data_b64: Some(BASE64_STD.encode(dotenv.as_bytes())),
+            file_path: None,
+            password: None,
+            keyfile_b64: None,
+            keyfile_path: None,
+            vault_name: Some("Personal".into()),
+            item_name: Some("app-env".into()),
+            smart_split: Some(true),
+        })
+        .await
+        .expect("preview dotenv");
+    assert_eq!(env_preview.total_items, 3);
+    assert!(
+        !serde_json::to_string(&env_preview)
+            .unwrap()
+            .contains("sk_live_env_999")
+    );
+    rig.backend
+        .cancel_import(&env_preview.preview_id)
+        .await
+        .expect("cancel preview");
+    let missing_commit = rig
+        .backend
+        .commit_import(
+            &env_preview.preview_id,
+            ImportConflictPolicyDto::Merge,
+            vec![],
+            true,
+            false,
+        )
+        .await;
+    assert!(matches!(missing_commit, Err(DesktopError::NotFound(_))));
+
+    // 3) FIDO CXF passkey batch preview & commit + Chrome CSV
+    let created_pk = create_credential(
+        &PasskeyCreateRequest::new(
+            "cloudflare.com",
+            "https://dash.cloudflare.com",
+            Bytes(vec![0x44; 32]),
+            "alice@rawkode.academy",
+            Bytes(vec![0x55; 16]),
+        ),
+        1_700_000_000,
+    )
+    .unwrap();
+    let cxf_json = export_cxf(std::slice::from_ref(&created_pk.credential), 1_700_000_000).unwrap();
+    let cxf_preview = rig
+        .backend
+        .preview_import(ImportPreviewInput {
+            format: ImportFormatDto::FidoCxf,
+            data_b64: Some(BASE64_STD.encode(cxf_json.as_bytes())),
+            file_path: None,
+            password: None,
+            keyfile_b64: None,
+            keyfile_path: None,
+            vault_name: Some("Personal".into()),
+            item_name: None,
+            smart_split: None,
+        })
+        .await
+        .expect("preview cxf");
+    assert_eq!(cxf_preview.total_passkeys, 1);
+    let cxf_commit = rig
+        .backend
+        .commit_import(
+            &cxf_preview.preview_id,
+            ImportConflictPolicyDto::Merge,
+            vec![],
+            true,
+            false,
+        )
+        .await
+        .expect("commit cxf");
+    assert_eq!(cxf_commit.imported_passkeys, 1);
+
+    // 4) Staged preview is automatically wiped on lock_now
+    let chrome_csv = "name,url,username,password\nLinear,https://linear.app,alice@linear.app,linear-csv-secret\n";
+    let csv_preview = rig
+        .backend
+        .preview_import(ImportPreviewInput {
+            format: ImportFormatDto::ChromeCsv,
+            data_b64: Some(BASE64_STD.encode(chrome_csv.as_bytes())),
+            file_path: None,
+            password: None,
+            keyfile_b64: None,
+            keyfile_path: None,
+            vault_name: None,
+            item_name: None,
+            smart_split: None,
+        })
+        .await
+        .expect("preview chrome csv");
+    rig.backend
+        .lock_now(LockReasonDto::Manual)
+        .await
+        .expect("lock");
+    rig.backend
+        .unlock(
+            UnlockInput::Passphrase {
+                passphrase: "desktop-passphrase".into(),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("re-unlock");
+    let wiped = rig
+        .backend
+        .commit_import(
+            &csv_preview.preview_id,
+            ImportConflictPolicyDto::Merge,
+            vec![],
+            true,
+            false,
+        )
+        .await;
+    assert!(matches!(wiped, Err(DesktopError::NotFound(_))));
+
+    // 5) Encrypted .dern-backup export, header inspect, wrong password rejection, and restore
+    let backup_path = rig.tmp.path().join("vault-snapshot.dern-backup");
+    let exported = rig
+        .backend
+        .export_dern_backup("BackupPassphrase!99".into(), Some(backup_path.clone()))
+        .await
+        .expect("export backup");
+    assert_eq!(exported.did, rig.personal_did);
+    assert!(exported.item_count >= 5);
+
+    let header = rig
+        .backend
+        .inspect_dern_backup(None, Some(backup_path.to_str().unwrap()))
+        .expect("inspect backup header");
+    assert_eq!(header.format, "dern-backup");
+    assert_eq!(header.kdf, "argon2id-v19");
+    assert_eq!(header.cipher, "xchacha20-poly1305");
+
+    assert!(
+        rig.backend
+            .restore_dern_backup(
+                None,
+                Some(backup_path.to_str().unwrap()),
+                "wrong-backup-pw".into(),
+                ImportConflictPolicyDto::Skip,
+                true,
+            )
+            .await
+            .is_err()
+    );
+
+    let restored = rig
+        .backend
+        .restore_dern_backup(
+            None,
+            Some(backup_path.to_str().unwrap()),
+            "BackupPassphrase!99".into(),
+            ImportConflictPolicyDto::Skip,
+            true,
+        )
+        .await
+        .expect("restore backup");
+    assert_eq!(restored.skipped_items, exported.item_count);
 }

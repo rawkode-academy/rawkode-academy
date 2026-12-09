@@ -5,11 +5,13 @@ import {
   ChevronDown,
   Clock,
   Code2,
+  Dices,
   FolderPlus,
   KeyRound,
   Lock,
   Plus,
   Search,
+  ShieldAlert,
   ShieldCheck,
   Star,
   Tag,
@@ -22,10 +24,13 @@ import { getDesktopApi, type DesktopApi } from './api/client';
 import { AuthHostView } from './components/AuthHostView';
 import { CueStudioView } from './components/CueStudioView';
 import { DevicesTeamView } from './components/DevicesTeamView';
+import { GeneratorModal } from './components/GeneratorModal';
+import { ImportBackupView } from './components/ImportBackupView';
 import { ItemEditorModal } from './components/ItemEditorModal';
 import { ItemWorkspace } from './components/ItemWorkspace';
 import { SpotlightModal } from './components/SpotlightModal';
 import { UnlockScreen } from './components/UnlockScreen';
+import { WatchtowerView } from './components/WatchtowerView';
 import type {
   ApprovalRequest,
   ClipboardStatus,
@@ -41,7 +46,13 @@ import type {
 } from './types';
 import { formatDuration, isSafeLaunchUrl } from './utils/format';
 
-type WorkspaceMode = 'vaults' | 'cueStudio' | 'devicesTeam' | 'authHost';
+type WorkspaceMode =
+  | 'vaults'
+  | 'watchtower'
+  | 'cueStudio'
+  | 'devicesTeam'
+  | 'importBackup'
+  | 'authHost';
 type SmartFilter = 'all' | 'favorites' | 'rotation' | 'passkeys' | 'archived' | 'trash';
 
 interface AppProps {
@@ -67,6 +78,7 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
   const [selectedItem, setSelectedItem] = useState<ItemDetail | null>(null);
 
   const [spotlightOpen, setSpotlightOpen] = useState(false);
+  const [generatorOpen, setGeneratorOpen] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<ItemDetail | null>(null);
   const [newVaultOpen, setNewVaultOpen] = useState(false);
@@ -196,6 +208,7 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
 
   async function handleLock(reason: LockReason = 'manual') {
     setSpotlightOpen(false);
+    setGeneratorOpen(false);
     setEditorOpen(false);
     setSelectedItem(null);
     setAllItems([]);
@@ -393,6 +406,14 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
           </button>
           <button
             type="button"
+            className={`btn btn-sm ${mode === 'watchtower' ? 'btn-primary' : ''}`}
+            onClick={() => setMode('watchtower')}
+          >
+            <ShieldAlert size={13} />
+            Watchtower
+          </button>
+          <button
+            type="button"
             className={`btn btn-sm ${mode === 'cueStudio' ? 'btn-primary' : ''}`}
             onClick={() => setMode('cueStudio')}
           >
@@ -409,6 +430,14 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
           </button>
           <button
             type="button"
+            className={`btn btn-sm ${mode === 'importBackup' ? 'btn-primary' : ''}`}
+            onClick={() => setMode('importBackup')}
+          >
+            <Archive size={13} />
+            Import &amp; Backup
+          </button>
+          <button
+            type="button"
             className={`btn btn-sm ${mode === 'authHost' ? 'btn-primary' : ''}`}
             onClick={() => setMode('authHost')}
           >
@@ -419,6 +448,15 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
                 {pendingAuthCount}
               </span>
             )}
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => setGeneratorOpen(true)}
+            aria-label="Open Generator"
+          >
+            <Dices size={13} />
+            Generator
           </button>
 
           {idleRemaining !== null && (
@@ -829,6 +867,32 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
           />
         )}
 
+        {mode === 'watchtower' && (
+          <WatchtowerView
+            onRunWatchtower={(checkBreaches, includeArchived) =>
+              api.runWatchtower(checkBreaches, includeArchived)
+            }
+            onDismissAlert={(id, dismiss) => api.dismissWatchtowerAlert(id, dismiss)}
+            onJumpToItem={openItemDetail}
+          />
+        )}
+
+        {mode === 'importBackup' && (
+          <ImportBackupView
+            onPreviewImport={(input) => api.previewImport(input)}
+            onCommitImport={(id, policy, ov, personal, cont) =>
+              api.commitImport(id, policy, ov, personal, cont)
+            }
+            onCancelImport={(id) => api.cancelImport(id)}
+            onInspectBackup={(b64, path) => api.inspectDernBackup(b64, path)}
+            onExportBackup={(pw, out) => api.exportDernBackup(pw, out)}
+            onRestoreBackup={(pw, policy, personal, b64, path) =>
+              api.restoreDernBackup(pw, policy, personal, b64, path)
+            }
+            onWorkspaceChanged={loadWorkspaceData}
+          />
+        )}
+
         {mode === 'authHost' && (
           <AuthHostView
             approvals={approvals}
@@ -856,6 +920,32 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
         onGeneratePassword={(len, sym) => api.generatePassword(len, sym)}
         onCopyGeneratedPassword={handleCopyGenerated}
         onLaunchUrl={handleLaunchUrl}
+        onOpenFullGenerator={() => setGeneratorOpen(true)}
+      />
+
+      {/* Unified Secret Generator Modal */}
+      <GeneratorModal
+        open={generatorOpen}
+        onClose={() => setGeneratorOpen(false)}
+        onGenerateSecret={(req, domain, record) => api.generateSecret(req, domain, record)}
+        onCopySecret={async (secret) => {
+          const st = await api.copyGeneratedSecret(secret);
+          setClipboard(st);
+          showToast(`Copied concealed secret (${st.remainingSecs}s auto-clear)`);
+          return st;
+        }}
+        onListHistory={(limit) => api.listGeneratorHistory(limit)}
+        onRevealHistoryEntry={async (id) => {
+          const res = await api.revealGeneratorHistoryEntry(id);
+          return res.value;
+        }}
+        onCopyHistoryEntry={async (id) => {
+          const st = await api.copyGeneratorHistoryEntry(id);
+          setClipboard(st);
+          showToast(`Copied concealed secret (${st.remainingSecs}s auto-clear)`);
+          return st;
+        }}
+        onClearHistory={() => api.clearGeneratorHistory()}
       />
 
       {/* Item Editor Modal */}

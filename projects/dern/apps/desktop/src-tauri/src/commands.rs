@@ -9,10 +9,14 @@ use dern_core::schema::ConfigModule;
 
 use crate::backend::{DesktopBackend, RootAuthInput, SampleCueItemInput};
 use crate::state::{
-    AccountCheckDto, ApprovalRequestDto, AttachmentMetaDto, ClipboardStatusDto, CueEvalPreviewDto,
-    DesktopStatusDto, DeviceTreeDto, EmergencyKitSummaryDto, ItemConflictDto, ItemDetailDto,
-    ItemSummaryDto, ItemTypeSpecDto, ItemVersionDto, LockReasonDto, MemberDto, PairingSessionDto,
-    PutItemInput, RevealedFieldDto, TotpDto, UnlockInput, VaultConfigDto, VaultSummaryDto,
+    AccountCheckDto, ApprovalRequestDto, AttachmentMetaDto, BackupExportSummaryDto,
+    BackupHeaderDto, ClipboardStatusDto, CueEvalPreviewDto, DesktopStatusDto, DeviceTreeDto,
+    EmergencyKitSummaryDto, GeneratedSecretDto, GeneratorHistorySummaryDto, GeneratorInput,
+    GeneratorStrengthDto, ImportApplyReportDto, ImportConflictPolicyDto, ImportOverrideInput,
+    ImportPreviewDto, ImportPreviewInput, ItemConflictDto, ItemDetailDto, ItemSummaryDto,
+    ItemTypeSpecDto, ItemVersionDto, LockReasonDto, MemberDto, PairingSessionDto, PutItemInput,
+    RevealedFieldDto, RevealedGeneratorEntryDto, TotpDto, UnlockInput, VaultConfigDto,
+    VaultSummaryDto, WatchtowerReportDto,
 };
 
 /// Shared application state managed by Tauri (or held directly in headless tests).
@@ -576,6 +580,176 @@ pub async fn dispatch_resolve_approval(
     )
 }
 
+/// Runs Watchtower security audit across unlocked vaults and OAuth sessions.
+pub async fn dispatch_run_watchtower(
+    backend: &DesktopBackend,
+    check_breaches: bool,
+    include_archived: bool,
+) -> std::result::Result<WatchtowerReportDto, String> {
+    map_err(
+        backend
+            .run_watchtower(check_breaches, include_archived)
+            .await,
+    )
+}
+
+/// Dismisses or restores a Watchtower alert in encrypted `AccountIndex`.
+pub async fn dispatch_dismiss_watchtower_alert(
+    backend: &DesktopBackend,
+    dismissal_id: String,
+    dismiss: bool,
+) -> std::result::Result<(), String> {
+    map_err(
+        backend
+            .dismiss_watchtower_alert(&dismissal_id, dismiss)
+            .await,
+    )
+}
+
+/// Generates a secret via unified `dern_core::generate` and optionally records
+/// it in encrypted 30-day Turso `generator_history`.
+pub async fn dispatch_generate_secret(
+    backend: &DesktopBackend,
+    request: GeneratorInput,
+    domain: Option<String>,
+    record_in_history: bool,
+) -> std::result::Result<GeneratedSecretDto, String> {
+    map_err(
+        backend
+            .generate_secret(request, domain, record_in_history)
+            .await,
+    )
+}
+
+/// Measures live Shannon and effective entropy metrics for a candidate secret.
+pub fn dispatch_measure_secret_strength(
+    backend: &DesktopBackend,
+    secret: String,
+) -> GeneratorStrengthDto {
+    backend.measure_secret_strength(secret)
+}
+
+/// Lists encrypted generator history summaries (masked by default).
+pub async fn dispatch_list_generator_history(
+    backend: &DesktopBackend,
+    limit: Option<usize>,
+) -> std::result::Result<Vec<GeneratorHistorySummaryDto>, String> {
+    map_err(backend.list_generator_history(limit).await)
+}
+
+/// Explicitly reveals one generator history entry by ID.
+pub async fn dispatch_reveal_generator_history_entry(
+    backend: &DesktopBackend,
+    id: String,
+) -> std::result::Result<RevealedGeneratorEntryDto, String> {
+    map_err(backend.reveal_generator_history_entry(&id).await)
+}
+
+/// Copies a single generator history entry directly via concealed clipboard.
+pub async fn dispatch_copy_generator_history_entry(
+    backend: &DesktopBackend,
+    id: String,
+) -> std::result::Result<ClipboardStatusDto, String> {
+    map_err(backend.copy_generator_history_entry(&id).await)
+}
+
+/// Copies a newly generated secret directly to concealed clipboard.
+pub fn dispatch_copy_generated_secret(
+    backend: &DesktopBackend,
+    secret: &str,
+) -> std::result::Result<ClipboardStatusDto, String> {
+    map_err(backend.copy_generated_secret(secret))
+}
+
+/// Permanently clears all locally recorded encrypted generator history.
+pub async fn dispatch_clear_generator_history(
+    backend: &DesktopBackend,
+) -> std::result::Result<(), String> {
+    map_err(backend.clear_generator_history().await)
+}
+
+/// Parses an import file and builds a non-secret dry-run preview & conflict list.
+pub async fn dispatch_preview_import(
+    backend: &DesktopBackend,
+    input: ImportPreviewInput,
+) -> std::result::Result<ImportPreviewDto, String> {
+    map_err(backend.preview_import(input).await)
+}
+
+/// Commits a staged dry-run import batch with the selected conflict policy.
+pub async fn dispatch_commit_import(
+    backend: &DesktopBackend,
+    preview_id: String,
+    default_policy: ImportConflictPolicyDto,
+    overrides: Vec<ImportOverrideInput>,
+    new_vault_personal: bool,
+    continue_on_item_error: bool,
+) -> std::result::Result<ImportApplyReportDto, String> {
+    map_err(
+        backend
+            .commit_import(
+                &preview_id,
+                default_policy,
+                overrides,
+                new_vault_personal,
+                continue_on_item_error,
+            )
+            .await,
+    )
+}
+
+/// Cancels and zeroizes a staged dry-run import batch.
+pub async fn dispatch_cancel_import(
+    backend: &DesktopBackend,
+    preview_id: String,
+) -> std::result::Result<(), String> {
+    map_err(backend.cancel_import(&preview_id).await)
+}
+
+/// Inspects the authenticated metadata header of a `.dern-backup` archive.
+pub fn dispatch_inspect_dern_backup(
+    backend: &DesktopBackend,
+    data_b64: Option<&str>,
+    file_path: Option<&str>,
+) -> std::result::Result<BackupHeaderDto, String> {
+    map_err(backend.inspect_dern_backup(data_b64, file_path))
+}
+
+/// Exports all readable vaults into an encrypted `.dern-backup` archive.
+pub async fn dispatch_export_dern_backup(
+    backend: &DesktopBackend,
+    backup_password: String,
+    output_path: Option<String>,
+) -> std::result::Result<BackupExportSummaryDto, String> {
+    map_err(
+        backend
+            .export_dern_backup(backup_password, output_path.map(PathBuf::from))
+            .await,
+    )
+}
+
+/// Decrypts and restores a `.dern-backup` archive into the active account.
+pub async fn dispatch_restore_dern_backup(
+    backend: &DesktopBackend,
+    data_b64: Option<String>,
+    file_path: Option<String>,
+    backup_password: String,
+    default_policy: ImportConflictPolicyDto,
+    new_vault_personal: bool,
+) -> std::result::Result<ImportApplyReportDto, String> {
+    map_err(
+        backend
+            .restore_dern_backup(
+                data_b64.as_deref(),
+                file_path.as_deref(),
+                backup_password,
+                default_policy,
+                new_vault_personal,
+            )
+            .await,
+    )
+}
+
 #[cfg(feature = "tauri-desktop")]
 pub mod tauri_commands {
     //! Native Tauri v2 `#[tauri::command]` bindings delegating directly to
@@ -1060,5 +1234,154 @@ pub mod tauri_commands {
     #[tauri::command]
     pub fn validate_url(url: String) -> std::result::Result<String, String> {
         validate_launch_url(&url)
+    }
+
+    #[tauri::command]
+    pub async fn run_watchtower(
+        state: State<'_, AppState>,
+        check_breaches: bool,
+        include_archived: bool,
+    ) -> std::result::Result<WatchtowerReportDto, String> {
+        dispatch_run_watchtower(&state.backend, check_breaches, include_archived).await
+    }
+
+    #[tauri::command]
+    pub async fn dismiss_watchtower_alert(
+        state: State<'_, AppState>,
+        dismissal_id: String,
+        dismiss: bool,
+    ) -> std::result::Result<(), String> {
+        dispatch_dismiss_watchtower_alert(&state.backend, dismissal_id, dismiss).await
+    }
+
+    #[tauri::command]
+    pub async fn generate_secret(
+        state: State<'_, AppState>,
+        request: GeneratorInput,
+        domain: Option<String>,
+        record_in_history: bool,
+    ) -> std::result::Result<GeneratedSecretDto, String> {
+        dispatch_generate_secret(&state.backend, request, domain, record_in_history).await
+    }
+
+    #[tauri::command]
+    pub fn measure_secret_strength(
+        state: State<'_, AppState>,
+        secret: String,
+    ) -> GeneratorStrengthDto {
+        dispatch_measure_secret_strength(&state.backend, secret)
+    }
+
+    #[tauri::command]
+    pub async fn list_generator_history(
+        state: State<'_, AppState>,
+        limit: Option<usize>,
+    ) -> std::result::Result<Vec<GeneratorHistorySummaryDto>, String> {
+        dispatch_list_generator_history(&state.backend, limit).await
+    }
+
+    #[tauri::command]
+    pub async fn reveal_generator_history_entry(
+        state: State<'_, AppState>,
+        id: String,
+    ) -> std::result::Result<RevealedGeneratorEntryDto, String> {
+        dispatch_reveal_generator_history_entry(&state.backend, id).await
+    }
+
+    #[tauri::command]
+    pub async fn copy_generator_history_entry(
+        state: State<'_, AppState>,
+        id: String,
+    ) -> std::result::Result<ClipboardStatusDto, String> {
+        dispatch_copy_generator_history_entry(&state.backend, id).await
+    }
+
+    #[tauri::command]
+    pub fn copy_generated_secret(
+        state: State<'_, AppState>,
+        secret: String,
+    ) -> std::result::Result<ClipboardStatusDto, String> {
+        dispatch_copy_generated_secret(&state.backend, &secret)
+    }
+
+    #[tauri::command]
+    pub async fn clear_generator_history(
+        state: State<'_, AppState>,
+    ) -> std::result::Result<(), String> {
+        dispatch_clear_generator_history(&state.backend).await
+    }
+
+    #[tauri::command]
+    pub async fn preview_import(
+        state: State<'_, AppState>,
+        input: ImportPreviewInput,
+    ) -> std::result::Result<ImportPreviewDto, String> {
+        dispatch_preview_import(&state.backend, input).await
+    }
+
+    #[tauri::command]
+    pub async fn commit_import(
+        state: State<'_, AppState>,
+        preview_id: String,
+        default_policy: ImportConflictPolicyDto,
+        overrides: Vec<ImportOverrideInput>,
+        new_vault_personal: bool,
+        continue_on_item_error: bool,
+    ) -> std::result::Result<ImportApplyReportDto, String> {
+        dispatch_commit_import(
+            &state.backend,
+            preview_id,
+            default_policy,
+            overrides,
+            new_vault_personal,
+            continue_on_item_error,
+        )
+        .await
+    }
+
+    #[tauri::command]
+    pub async fn cancel_import(
+        state: State<'_, AppState>,
+        preview_id: String,
+    ) -> std::result::Result<(), String> {
+        dispatch_cancel_import(&state.backend, preview_id).await
+    }
+
+    #[tauri::command]
+    pub fn inspect_dern_backup(
+        state: State<'_, AppState>,
+        data_b64: Option<String>,
+        file_path: Option<String>,
+    ) -> std::result::Result<BackupHeaderDto, String> {
+        dispatch_inspect_dern_backup(&state.backend, data_b64.as_deref(), file_path.as_deref())
+    }
+
+    #[tauri::command]
+    pub async fn export_dern_backup(
+        state: State<'_, AppState>,
+        backup_password: String,
+        output_path: Option<String>,
+    ) -> std::result::Result<BackupExportSummaryDto, String> {
+        dispatch_export_dern_backup(&state.backend, backup_password, output_path).await
+    }
+
+    #[tauri::command]
+    pub async fn restore_dern_backup(
+        state: State<'_, AppState>,
+        data_b64: Option<String>,
+        file_path: Option<String>,
+        backup_password: String,
+        default_policy: ImportConflictPolicyDto,
+        new_vault_personal: bool,
+    ) -> std::result::Result<ImportApplyReportDto, String> {
+        dispatch_restore_dern_backup(
+            &state.backend,
+            data_b64,
+            file_path,
+            backup_password,
+            default_policy,
+            new_vault_personal,
+        )
+        .await
     }
 }

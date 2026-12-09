@@ -28,11 +28,18 @@ use dern_atproto::oauth::{GrantSink, OAuthGrant};
 use dern_atproto::{AtprotoNetwork, PlcResolver, Session, Xrpc, is_loopback_http};
 use dern_core::bundle::TrustAnchor;
 use dern_core::cert::{self, VerifiedAccount};
+use dern_core::crypto::random;
 use dern_core::device::{DeviceEvent, DeviceState};
 use dern_core::encoding::hex;
-use dern_core::engine::{Engine, ItemConflict, ResolvedItem, RichItemInput, VaultConfig};
+use dern_core::engine::{
+    AccountIndex, Engine, ItemConflict, ResolvedItem, RichItemInput, VaultConfig,
+};
 use dern_core::env_policy::validate_env;
 use dern_core::fsm::StateMachine as _;
+use dern_core::generate::{
+    ApiTokenFormat, ApiTokenOptions, GeneratorRequest, GeneratorStrength, PassphraseOptions,
+    PasswordOptions, PinOptions, SshKeyOptions, WordCase, generate, measure_strength,
+};
 use dern_core::item::{
     AttachmentRef, CustomField, CustomFieldKind, CustomSection, ItemPlaintext, ItemType,
 };
@@ -43,21 +50,36 @@ use dern_core::pairing::{
 };
 use dern_core::passkey;
 use dern_core::ports::{
-    Clock, IndexedItemMeta, Network, PairingMailbox, SpacePolicy, SystemClock, TrustStore,
+    Clock, GeneratorHistoryEntry, IndexedItemMeta, Network, PairingMailbox, SpacePolicy,
+    SystemClock, TrustStore,
 };
-use dern_core::records::{DeviceRecord, ItemRecord, RootRecord};
+use dern_core::records::{Argon2Params, DeviceRecord, ItemRecord, RootRecord};
 use dern_core::recovery::{self, RecoveryKit, SecretKey};
 use dern_core::schema::{ConfigModule, Evaluator, ItemData};
 use dern_core::vault::VaultRef;
 use dern_core::view::{VaultView, ViewItem};
 use dern_cue::CueEvaluator;
 use dern_cue::core_types;
+use dern_import::{
+    ApplyOptions, ApplyReport, BackupHeader, BackupOptions, ConflictReason, DotEnvMode,
+    DuplicatePolicy, ExistingItemSummary, ImportBatch, ImportLimits, ImportPreview,
+    KdbxCredentials, WarningCode, apply_import, build_preview, collect_engine_batch, export_backup,
+    import_1password_csv, import_1pux_with_limits, import_apple_passwords_csv, import_backup,
+    import_bitwarden_csv, import_bitwarden_json, import_browser_csv, import_chrome_csv,
+    import_cxf_batch, import_dotenv, import_edge_csv, import_firefox_csv, import_json_secrets,
+    import_kdbx_with_limits, inspect_backup_header, restore_engine_backup,
+};
 use dern_pairing::{
     JoinerHooks, MailboxChannel, PairingTicket, SponsorHooks, drive_joiner, drive_sponsor,
 };
 use dern_store::{
     AccountProfile, KeyringContents, OAuthSession, PassphraseProtector, SessionConfig,
     TursoTrustStore, sealed_scheme,
+};
+use dern_watchtower::hibp::BreachChecker;
+use dern_watchtower::{
+    OAuthSessionStatus, VaultAuditInput, WatchtowerCategory, WatchtowerConfig, WatchtowerEngine,
+    WatchtowerFinding, WatchtowerInput, WatchtowerReport, WatchtowerSeverity,
 };
 use qrcode::QrCode;
 use qrcode::render::svg;
@@ -69,19 +91,27 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::state::{
     AccountCheckDto, ApprovalCoordinator, ApprovalKindDto, ApprovalRequestDto, AttachmentMetaDto,
-    ClipboardStatusDto, ConfigFileDiffDto, ConflictBranchDto, CueEvalPreviewDto, CustomFieldDto,
-    CustomSectionDto, DesktopError, DesktopStatusDto, DeviceTreeDto, DeviceTreeNodeDto,
-    EmergencyKitSummaryDto, FieldDiffDto, FieldSpecDto, ItemConflictDto, ItemDetailDto,
+    BackupExportSummaryDto, BackupHeaderDto, ClipboardStatusDto, ConfigFileDiffDto,
+    ConflictBranchDto, CueEvalPreviewDto, CustomFieldDto, CustomSectionDto, DesktopError,
+    DesktopStatusDto, DeviceTreeDto, DeviceTreeNodeDto, EmergencyKitSummaryDto, FieldDiffDto,
+    FieldSpecDto, GeneratedSecretDto, GeneratorHistorySummaryDto, GeneratorInput,
+    GeneratorStrengthDto, ImportApplyReportDto, ImportConflictDto, ImportConflictPolicyDto,
+    ImportFormatDto, ImportItemPreviewDto, ImportOverrideInput, ImportPlannedVaultDto,
+    ImportPreviewDto, ImportPreviewInput, ImportWarningDto, ItemConflictDto, ItemDetailDto,
     ItemFieldDto, ItemSummaryDto, ItemTypeSpecDto, ItemVersionDto, LockReasonDto, MemberDto,
     PairingSessionDto, PasskeySummaryDto, ProfileSummaryDto, ProtectorKind, PutItemInput, Result,
-    RevealedFieldDto, TotpDto, UnlockInput, VaultConfigDto, VaultSummaryDto, is_secret_field_key,
-    is_unrevealable_field, mask_secret_preview, redact_evaluated_value,
+    RevealedFieldDto, RevealedGeneratorEntryDto, TotpDto, UnlockInput, VaultConfigDto,
+    VaultSummaryDto, WatchtowerFindingDto, WatchtowerRelatedItemDto, WatchtowerReportDto,
+    WatchtowerSummaryDto, is_secret_field_key, is_unrevealable_field, mask_secret_preview,
+    redact_evaluated_value,
 };
 
 const LOWER: &str = "abcdefghijkmnopqrstuvwxyz";
 const UPPER: &str = "ABCDEFGHJKLMNPQRSTUVWXYZ";
 const DIGITS: &str = "23456789";
 const SYMBOLS: &str = "!#$%&()*+,-./:;<=>?@[]^_{|}~";
+const MAX_IMPORT_FILE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_IMPORT_B64_BYTES: usize = 96 * 1024 * 1024;
 
 /// Object-safe engine boundary abstracting `Engine<N, T, C>` for both live
 /// PDS/Turso production runtime and deterministic in-memory cryptographic tests.
@@ -261,6 +291,39 @@ pub trait EnginePort: Send + Sync {
         master_password: &str,
         secret_key: &SecretKey,
     ) -> Result<AccountKeys>;
+    /// Lists cached/known vault references from the local encrypted trust store.
+    async fn known_vaults(&self) -> Result<Vec<VaultRef>>;
+    /// Syncs the encrypted `AccountIndex` (`dern.index`) from the Personal vault.
+    async fn sync_account_index(&self) -> Result<AccountIndex>;
+    /// Writes `index` into the encrypted `AccountIndex` (`dern.index`).
+    async fn push_account_index(&self, index: &AccountIndex) -> Result<()>;
+    /// Records one generated secret in the encrypted local generator history.
+    async fn record_generated(&self, entry: &GeneratorHistoryEntry) -> Result<()>;
+    /// Lists locally generated secrets from encrypted Turso history (pruned past 30d).
+    async fn generated_history(
+        &self,
+        now: u64,
+        limit: Option<usize>,
+    ) -> Result<Vec<GeneratorHistoryEntry>>;
+    /// Permanently clears all locally recorded generator history.
+    async fn clear_generated_history(&self) -> Result<()>;
+    /// Builds a [`VaultAuditInput`] from a verified [`VaultView`].
+    async fn vault_audit_input(&self, view: &VaultView) -> Result<VaultAuditInput>;
+    /// Applies a parsed [`ImportBatch`] into this engine.
+    async fn apply_import(
+        &self,
+        batch: &ImportBatch,
+        options: &ApplyOptions,
+    ) -> Result<ApplyReport>;
+    /// Collects all readable vaults, items, passkeys, and decrypted attachments into an [`ImportBatch`].
+    async fn collect_backup_batch(&self) -> Result<ImportBatch>;
+    /// Restores a `.dern-backup` archive into this engine.
+    async fn restore_engine_backup(
+        &self,
+        backup_bytes: &[u8],
+        backup_password: &str,
+        options: &ApplyOptions,
+    ) -> Result<(BackupHeader, ApplyReport)>;
 }
 
 #[async_trait]
@@ -581,6 +644,60 @@ where
             secret_key,
         )?)
     }
+
+    async fn known_vaults(&self) -> Result<Vec<VaultRef>> {
+        Ok(self.trust().known_vaults().await?)
+    }
+
+    async fn sync_account_index(&self) -> Result<AccountIndex> {
+        Ok(Engine::sync_account_index(self).await?)
+    }
+
+    async fn push_account_index(&self, index: &AccountIndex) -> Result<()> {
+        let _ = Engine::push_account_index(self, index).await?;
+        Ok(())
+    }
+
+    async fn record_generated(&self, entry: &GeneratorHistoryEntry) -> Result<()> {
+        Ok(self.trust().record_generated(entry).await?)
+    }
+
+    async fn generated_history(
+        &self,
+        now: u64,
+        limit: Option<usize>,
+    ) -> Result<Vec<GeneratorHistoryEntry>> {
+        Ok(self.trust().generated_history(now, limit).await?)
+    }
+
+    async fn clear_generated_history(&self) -> Result<()> {
+        Ok(self.trust().clear_generated_history().await?)
+    }
+
+    async fn vault_audit_input(&self, view: &VaultView) -> Result<VaultAuditInput> {
+        Ok(VaultAuditInput::from_view(view, self.did(), self.trust()).await?)
+    }
+
+    async fn apply_import(
+        &self,
+        batch: &ImportBatch,
+        options: &ApplyOptions,
+    ) -> Result<ApplyReport> {
+        Ok(apply_import(self, batch, options).await?)
+    }
+
+    async fn collect_backup_batch(&self) -> Result<ImportBatch> {
+        Ok(collect_engine_batch(self).await?)
+    }
+
+    async fn restore_engine_backup(
+        &self,
+        backup_bytes: &[u8],
+        backup_password: &str,
+        options: &ApplyOptions,
+    ) -> Result<(BackupHeader, ApplyReport)> {
+        Ok(restore_engine_backup(self, backup_bytes, backup_password, options).await?)
+    }
 }
 
 /// Unlocked per-account engine session stored in Rust memory only.
@@ -593,6 +710,10 @@ pub struct UnlockedSession {
     secret_keys: BTreeMap<String, SecretKey>,
     /// Optional per-DID test/recovery account keys (never exported over IPC).
     account_keys: BTreeMap<String, AccountKeys>,
+    /// Parsed import batches staged for dry-run preview (wiped & zeroized on lock).
+    staged_imports: BTreeMap<String, ImportBatch>,
+    /// Cached `AccountIndex::watchtower_dismissals` for offline resilience.
+    cached_dismissals: BTreeSet<String>,
     /// Optional explicit factory rebuild hook for `LiveDesktopFactory`.
     live_db_path: Option<PathBuf>,
     idle_ttl: Duration,
@@ -634,6 +755,8 @@ impl UnlockedSession {
         self.keyring_store = None;
         self.secret_keys.clear();
         self.account_keys.clear();
+        self.staged_imports.clear();
+        self.cached_dismissals.clear();
     }
 }
 
@@ -952,6 +1075,8 @@ impl DesktopFactory for LiveDesktopFactory {
             keyring_store: Some(store),
             secret_keys: BTreeMap::new(),
             account_keys: BTreeMap::new(),
+            staged_imports: BTreeMap::new(),
+            cached_dismissals: BTreeSet::new(),
             live_db_path: Some(db_path),
             idle_ttl: DEFAULT_IDLE_TTL,
             last_activity_mono: now_mono,
@@ -1052,6 +1177,7 @@ pub struct DesktopBackend {
     pulled_configs: Mutex<BTreeMap<String, (u64, ConfigModule)>>,
     pairing_sessions: Mutex<BTreeMap<String, ActivePairingHandle>>,
     nmh_pairings: Mutex<BTreeMap<String, bool>>,
+    breach_checker: Option<Arc<dyn BreachChecker>>,
     clipboard_ttl: Duration,
     idle_ttl: Duration,
     on_lock: std::sync::Mutex<Option<LockHook>>,
@@ -1101,10 +1227,19 @@ impl DesktopBackend {
             pulled_configs: Mutex::new(BTreeMap::new()),
             pairing_sessions: Mutex::new(BTreeMap::new()),
             nmh_pairings: Mutex::new(BTreeMap::new()),
+            breach_checker: None,
             clipboard_ttl,
             idle_ttl,
             on_lock: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Attaches a custom [`BreachChecker`] used when `check_breaches == true`
+    /// (for deterministic Watchtower k-Anonymity tests).
+    #[must_use]
+    pub fn with_breach_checker(mut self, checker: Arc<dyn BreachChecker>) -> Self {
+        self.breach_checker = Some(checker);
+        self
     }
 
     /// Registers a callback invoked when the session auto-locks or locks.
@@ -1345,6 +1480,8 @@ impl DesktopBackend {
             if let (Some(store), Some(prot)) = (&rt.keyring_store, &rt.protector) {
                 let _ = store.switch_profile(prot.as_ref(), did)?;
             }
+            rt.staged_imports.clear();
+            rt.cached_dismissals.clear();
         }
         self.touch_activity().await;
         self.status().await
@@ -2902,6 +3039,422 @@ impl DesktopBackend {
         })
     }
 
+    // ─── Watchtower Security Audit ────────────────────────────────────────────
+
+    /// Runs a Watchtower security audit across all unlocked vaults, OAuth
+    /// sessions, and synced `AccountIndex::watchtower_dismissals`.
+    ///
+    /// When `check_breaches` is `true`, HIBP k-Anonymity (`/range/<5-char>`)
+    /// runs strictly inside the Rust backend (never via the `WebView`).
+    pub async fn run_watchtower(
+        &self,
+        check_breaches: bool,
+        include_archived: bool,
+    ) -> Result<WatchtowerReportDto> {
+        let engine = self.active_engine().await?;
+        let now = engine.now_secs();
+        let (oauth_sessions, cached_dismissals) = {
+            let guard = self.session.lock().await;
+            let rt = guard.as_ref().ok_or(DesktopError::Locked)?;
+            let mut sessions = Vec::new();
+            for profile in rt.contents.0.profiles().values() {
+                if let Some(sess) = &profile.session
+                    && let Some(oauth) = &sess.oauth
+                {
+                    sessions.push(OAuthSessionStatus {
+                        did: profile.did.clone(),
+                        handle: (!sess.identifier.is_empty()).then(|| sess.identifier.clone()),
+                        expires_at: oauth.expires_at,
+                        has_refresh_token: !oauth.refresh_token.is_empty(),
+                        refresh_expires_at: None,
+                        needs_reauthorization: false,
+                    });
+                }
+            }
+            (sessions, rt.cached_dismissals.clone())
+        };
+
+        let mut vault_refs = BTreeSet::new();
+        for v in engine.known_vaults().await.unwrap_or_default() {
+            vault_refs.insert(v);
+        }
+        for v in engine.list_vaults().await.unwrap_or_default() {
+            vault_refs.insert(v);
+        }
+
+        let mut vault_inputs = Vec::new();
+        let mut masked_hints: BTreeMap<(String, String), String> = BTreeMap::new();
+        for vref in vault_refs {
+            let Ok(view) = engine.read_vault(&vref).await else {
+                continue;
+            };
+            for (item_id, item) in &view.latest {
+                if let Some(hint) = build_masked_item_hint(&item.plaintext) {
+                    masked_hints.insert((vref.as_str().to_owned(), item_id.clone()), hint);
+                }
+            }
+            if let Ok(audit_in) = engine.vault_audit_input(&view).await {
+                vault_inputs.push(audit_in);
+            }
+        }
+
+        let dismissals = match engine.sync_account_index().await {
+            Ok(idx) => {
+                let mut guard = self.session.lock().await;
+                if let Some(rt) = guard.as_mut() {
+                    rt.cached_dismissals.clone_from(&idx.watchtower_dismissals);
+                }
+                idx.watchtower_dismissals
+            }
+            Err(_) => cached_dismissals,
+        };
+
+        let input = WatchtowerInput {
+            vaults: vault_inputs,
+            oauth_sessions,
+            dismissals,
+            now,
+        };
+        let cfg = WatchtowerConfig {
+            check_breaches,
+            include_archived,
+            ..WatchtowerConfig::default()
+        };
+        let report = if check_breaches {
+            if let Some(checker) = &self.breach_checker {
+                WatchtowerEngine::with_checker(cfg, Arc::clone(checker))
+                    .audit(&input)
+                    .await
+            } else {
+                WatchtowerEngine::new(cfg)?.audit(&input).await
+            }
+        } else {
+            WatchtowerEngine::new(cfg)?.audit(&input).await
+        };
+
+        self.touch_activity().await;
+        Ok(map_watchtower_report(&report, &masked_hints))
+    }
+
+    /// Persists or restores a `WatchtowerDismissal` ID in the encrypted
+    /// `AccountIndex` (`dern.index`) for the active account.
+    pub async fn dismiss_watchtower_alert(&self, dismissal_id: &str, dismiss: bool) -> Result<()> {
+        let id = dismissal_id.trim();
+        if id.is_empty() {
+            return Err(DesktopError::InvalidInput(
+                "dismissal_id cannot be empty".into(),
+            ));
+        }
+        let engine = self.active_engine().await?;
+        let mut idx = engine.sync_account_index().await?;
+        if dismiss {
+            idx.watchtower_dismissals.insert(id.to_owned());
+        } else {
+            idx.watchtower_dismissals.remove(id);
+        }
+        engine.push_account_index(&idx).await?;
+        {
+            let mut guard = self.session.lock().await;
+            if let Some(rt) = guard.as_mut() {
+                rt.cached_dismissals = idx.watchtower_dismissals;
+            }
+        }
+        self.touch_activity().await;
+        Ok(())
+    }
+
+    // ─── Unified Secret Generator & Encrypted 30-Day History ──────────────────
+
+    /// Generates a password, EFF Diceware passphrase, PIN, API token, or
+    /// `Ed25519` `OpenSSH` keypair using `OsRng` rejection sampling, optionally
+    /// recording it in encrypted Turso `generator_history`.
+    pub async fn generate_secret(
+        &self,
+        input: GeneratorInput,
+        domain: Option<String>,
+        record_in_history: bool,
+    ) -> Result<GeneratedSecretDto> {
+        let req = to_generator_request(input)?;
+        let out = generate(&req)?;
+        let mut history_id = None;
+        if record_in_history {
+            let engine = self.active_engine().await?;
+            let id = format!("gen-{}", hex(&random::<12>()));
+            let clean_domain = domain
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let entry = GeneratorHistoryEntry::new(
+                id.clone(),
+                out.kind,
+                Zeroizing::new(out.value.as_str().to_owned()),
+                clean_domain,
+                engine.now_secs(),
+            );
+            engine.record_generated(&entry).await?;
+            history_id = Some(id);
+            self.touch_activity().await;
+        }
+        Ok(GeneratedSecretDto {
+            history_id,
+            kind: out.kind.as_str().to_owned(),
+            value: out.value.as_str().to_owned(),
+            public_value: out.public_value.clone(),
+            fingerprint: out.fingerprint.clone(),
+            strength: map_strength(&out.strength),
+        })
+    }
+
+    /// Computes live Shannon and effective entropy metrics for a candidate secret.
+    #[must_use]
+    pub fn measure_secret_strength(&self, secret: String) -> GeneratorStrengthDto {
+        let buf = Zeroizing::new(secret);
+        let st = measure_strength(&buf);
+        map_strength(&st)
+    }
+
+    /// Lists locally generated secret history entries (30-day retention) with
+    /// secret values masked — raw secrets require explicit reveal or direct copy.
+    pub async fn list_generator_history(
+        &self,
+        limit: Option<usize>,
+    ) -> Result<Vec<GeneratorHistorySummaryDto>> {
+        let engine = self.active_engine().await?;
+        let entries = engine.generated_history(engine.now_secs(), limit).await?;
+        self.touch_activity().await;
+        Ok(entries
+            .into_iter()
+            .map(|e| GeneratorHistorySummaryDto {
+                id: e.id.clone(),
+                kind: e.kind.as_str().to_owned(),
+                masked_preview: mask_secret_preview(&e.value),
+                value_len: e.value.chars().count(),
+                domain: e.domain.clone(),
+                created_at: e.created_at,
+            })
+            .collect())
+    }
+
+    /// Explicitly reveals a single generator history entry by `id`.
+    pub async fn reveal_generator_history_entry(
+        &self,
+        id: &str,
+    ) -> Result<RevealedGeneratorEntryDto> {
+        let engine = self.active_engine().await?;
+        let entries = engine.generated_history(engine.now_secs(), None).await?;
+        let found = entries
+            .into_iter()
+            .find(|e| e.id == id)
+            .ok_or_else(|| DesktopError::NotFound(format!("generator history entry {id}")))?;
+        self.touch_activity().await;
+        Ok(RevealedGeneratorEntryDto {
+            id: found.id.clone(),
+            kind: found.kind.as_str().to_owned(),
+            value: found.value.as_str().to_owned(),
+            domain: found.domain.clone(),
+            created_at: found.created_at,
+        })
+    }
+
+    /// Copies a single generator history entry directly to the concealed OS
+    /// clipboard inside Rust without transmitting the secret to JS.
+    pub async fn copy_generator_history_entry(&self, id: &str) -> Result<ClipboardStatusDto> {
+        let engine = self.active_engine().await?;
+        let entries = engine.generated_history(engine.now_secs(), None).await?;
+        let found = entries
+            .into_iter()
+            .find(|e| e.id == id)
+            .ok_or_else(|| DesktopError::NotFound(format!("generator history entry {id}")))?;
+        self.clipboard.copy_secret(found.value.as_bytes(), None)?;
+        self.touch_activity().await;
+        Ok(self.clipboard_status())
+    }
+
+    /// Copies a generated secret directly to concealed OS clipboard (30s TTL).
+    pub fn copy_generated_secret(&self, secret: &str) -> Result<ClipboardStatusDto> {
+        let buf = Zeroizing::new(secret.to_owned());
+        self.clipboard.copy_secret(buf.as_bytes(), None)?;
+        Ok(self.clipboard_status())
+    }
+
+    /// Permanently clears all locally recorded encrypted generator history.
+    pub async fn clear_generator_history(&self) -> Result<()> {
+        let engine = self.active_engine().await?;
+        engine.clear_generated_history().await?;
+        self.touch_activity().await;
+        Ok(())
+    }
+
+    // ─── Import & Encrypted Backup Studio ─────────────────────────────────────
+
+    /// Parses an import file (`.1pux`, Bitwarden JSON/CSV, `.kdbx` v3/v4,
+    /// Apple/Chrome/Edge/Firefox CSV, `.env`, JSON secrets, FIDO CXF, or
+    /// `.dern-backup`), computes a dry-run preview & conflict matrix, and stages
+    /// the zeroizing batch in Rust memory for `commit_import`.
+    pub async fn preview_import(&self, input: ImportPreviewInput) -> Result<ImportPreviewDto> {
+        let engine = self.active_engine().await?;
+        let batch = parse_import_input(&input)?;
+
+        let mut existing = Vec::new();
+        for vref in engine.list_vaults().await? {
+            if let Ok(view) = engine.read_vault(&vref).await {
+                existing.extend(ExistingItemSummary::from_vault_view(&view));
+            }
+        }
+        let preview = build_preview(&batch, &existing);
+        let preview_id = format!("imp-{}", hex(&random::<8>()));
+        let dto = map_import_preview(&preview_id, &batch, &preview);
+
+        {
+            let mut guard = self.session.lock().await;
+            let rt = guard.as_mut().ok_or(DesktopError::Locked)?;
+            rt.staged_imports.insert(preview_id, batch);
+        }
+        self.touch_activity().await;
+        Ok(dto)
+    }
+
+    /// Commits a previously staged dry-run import batch using `default_policy`
+    /// (`Skip | Rename | Overwrite | Merge`) and optional per-item overrides.
+    pub async fn commit_import(
+        &self,
+        preview_id: &str,
+        default_policy: ImportConflictPolicyDto,
+        overrides: Vec<ImportOverrideInput>,
+        new_vault_personal: bool,
+        continue_on_item_error: bool,
+    ) -> Result<ImportApplyReportDto> {
+        let engine = self.active_engine().await?;
+        let batch = {
+            let mut guard = self.session.lock().await;
+            let rt = guard.as_mut().ok_or(DesktopError::Locked)?;
+            rt.staged_imports
+                .remove(preview_id)
+                .ok_or_else(|| DesktopError::NotFound(format!("staged import {preview_id}")))?
+        };
+        let mut per_item_overrides = BTreeMap::new();
+        for ov in overrides {
+            per_item_overrides.insert(
+                (ov.vault_name, ov.item_name),
+                map_conflict_policy(ov.policy),
+            );
+        }
+        let options = ApplyOptions {
+            duplicate_policy: map_conflict_policy(default_policy),
+            per_item_overrides,
+            new_vault_policy: if new_vault_personal {
+                SpacePolicy::Personal
+            } else {
+                SpacePolicy::Members
+            },
+            continue_on_item_error,
+        };
+        let report = engine.apply_import(&batch, &options).await?;
+        drop(batch);
+        self.touch_activity().await;
+        Ok(map_apply_report(&report))
+    }
+
+    /// Discards and zeroizes a staged dry-run import batch without committing.
+    pub async fn cancel_import(&self, preview_id: &str) -> Result<()> {
+        let mut guard = self.session.lock().await;
+        let rt = guard.as_mut().ok_or(DesktopError::Locked)?;
+        let _ = rt.staged_imports.remove(preview_id);
+        Ok(())
+    }
+
+    /// Inspects the authenticated unencrypted header of a `.dern-backup` archive
+    /// without running Argon2id key derivation.
+    pub fn inspect_dern_backup(
+        &self,
+        data_b64: Option<&str>,
+        file_path: Option<&str>,
+    ) -> Result<BackupHeaderDto> {
+        let bytes = read_import_bytes(data_b64, file_path)?;
+        let header = inspect_backup_header(&bytes)?;
+        Ok(map_backup_header(&header))
+    }
+
+    /// Exports all readable vaults, CUE configs, rich items, passkeys, and
+    /// attachments into an Argon2id + XChaCha20-Poly1305 `.dern-backup` archive.
+    pub async fn export_dern_backup(
+        &self,
+        backup_password: String,
+        output_path: Option<PathBuf>,
+    ) -> Result<BackupExportSummaryDto> {
+        let pw = Zeroizing::new(backup_password);
+        if pw.is_empty() {
+            return Err(DesktopError::InvalidInput(
+                "backup password must not be empty".into(),
+            ));
+        }
+        let engine = self.active_engine().await?;
+        let did = engine.did().to_owned();
+        let now = engine.now_secs();
+        let batch = engine.collect_backup_batch().await?;
+        let vault_count = batch.vaults.len();
+        let item_count = batch.total_items();
+        let attachment_count = batch.total_attachments();
+        let bytes = export_backup(
+            &batch,
+            &pw,
+            &BackupOptions {
+                account_did: Some(did.clone()),
+                created_at: now,
+                argon2: Argon2Params::DEFAULT,
+            },
+        )?;
+        let target =
+            output_path.unwrap_or_else(|| self.home.join(format!("dern-backup-{now}.dern-backup")));
+        write_private_file(&target, &bytes)?;
+        let data_b64 = BASE64_STD.encode(&bytes);
+        self.touch_activity().await;
+        Ok(BackupExportSummaryDto {
+            did,
+            created_at: now,
+            saved_path: Some(target.display().to_string()),
+            size_bytes: bytes.len(),
+            vault_count,
+            item_count,
+            attachment_count,
+            data_b64,
+        })
+    }
+
+    /// Decrypts and restores a `.dern-backup` archive directly into the unlocked
+    /// account using `default_policy`.
+    pub async fn restore_dern_backup(
+        &self,
+        data_b64: Option<&str>,
+        file_path: Option<&str>,
+        backup_password: String,
+        default_policy: ImportConflictPolicyDto,
+        new_vault_personal: bool,
+    ) -> Result<ImportApplyReportDto> {
+        let pw = Zeroizing::new(backup_password);
+        if pw.is_empty() {
+            return Err(DesktopError::InvalidInput(
+                "backup password must not be empty".into(),
+            ));
+        }
+        let bytes = read_import_bytes(data_b64, file_path)?;
+        let engine = self.active_engine().await?;
+        let options = ApplyOptions {
+            duplicate_policy: map_conflict_policy(default_policy),
+            per_item_overrides: BTreeMap::new(),
+            new_vault_policy: if new_vault_personal {
+                SpacePolicy::Personal
+            } else {
+                SpacePolicy::Members
+            },
+            continue_on_item_error: false,
+        };
+        let (_header, report) = engine.restore_engine_backup(&bytes, &pw, &options).await?;
+        self.touch_activity().await;
+        Ok(map_apply_report(&report))
+    }
+
     /// Lists all pending and historical Authorization Host requests.
     #[must_use]
     pub fn list_approvals(&self) -> Vec<ApprovalRequestDto> {
@@ -3181,6 +3734,8 @@ impl DesktopFactory for InMemoryDesktopFactory {
             keyring_store: None,
             secret_keys: self.secret_keys.clone(),
             account_keys: self.account_keys.clone(),
+            staged_imports: BTreeMap::new(),
+            cached_dismissals: BTreeSet::new(),
             live_db_path: None,
             idle_ttl: DEFAULT_IDLE_TTL,
             last_activity_mono: now_mono,
@@ -3987,5 +4542,507 @@ fn type_info_from_name(name: &str) -> ItemTypeSpecDto {
         description: desc.to_owned(),
         fields,
         open,
+    }
+}
+
+fn build_masked_item_hint(pt: &ItemPlaintext) -> Option<String> {
+    match pt.kind.as_str() {
+        "#Login" => pt
+            .fields
+            .get("username")
+            .or_else(|| pt.fields.get("email"))
+            .filter(|s| !s.is_empty())
+            .map(|u| format!("{u} · ••••••••••••"))
+            .or_else(|| {
+                pt.fields
+                    .get("password")
+                    .filter(|s| !s.is_empty())
+                    .map(|_| "••••••••••••".to_owned())
+            }),
+        "#Database" => {
+            let user = pt.fields.get("user").map_or("", String::as_str);
+            let host = pt.fields.get("host").map_or("", String::as_str);
+            (!user.is_empty() || !host.is_empty()).then(|| format!("{user}@{host} · ••••••••••••"))
+        }
+        "#CreditCard" => pt
+            .fields
+            .get("expiry")
+            .filter(|s| !s.is_empty())
+            .map(|exp| format!("•••• •••• · exp {exp}")),
+        _ => pt
+            .fields
+            .get("service")
+            .or_else(|| pt.fields.get("userName"))
+            .or_else(|| pt.fields.get("rpId"))
+            .filter(|s| !s.is_empty())
+            .map(|v| format!("{v} · ••••••••••••")),
+    }
+}
+
+const fn watchtower_category_str(cat: WatchtowerCategory) -> &'static str {
+    match cat {
+        WatchtowerCategory::BreachedPassword => "breachedPassword",
+        WatchtowerCategory::WeakPassword => "weakPassword",
+        WatchtowerCategory::ReusedPassword => "reusedPassword",
+        WatchtowerCategory::InsecureUrl => "insecureUrl",
+        WatchtowerCategory::MissingTwoFactor => "missingTwoFactor",
+        WatchtowerCategory::PasskeyAvailable => "passkeyAvailable",
+        WatchtowerCategory::NeedsRotation => "needsRotation",
+        WatchtowerCategory::ExpiredDocument => "expiredDocument",
+        WatchtowerCategory::ExpiringDocument => "expiringDocument",
+        WatchtowerCategory::ExpiredVaultGrant => "expiredVaultGrant",
+        WatchtowerCategory::RevokedDeviceAlert => "revokedDeviceAlert",
+        WatchtowerCategory::UnconfirmedMember => "unconfirmedMember",
+        WatchtowerCategory::OAuthExpiring => "oauthExpiring",
+    }
+}
+
+const fn watchtower_severity_str(sev: WatchtowerSeverity) -> &'static str {
+    match sev {
+        WatchtowerSeverity::Info => "info",
+        WatchtowerSeverity::Low => "low",
+        WatchtowerSeverity::Medium => "medium",
+        WatchtowerSeverity::High => "high",
+        WatchtowerSeverity::Critical => "critical",
+    }
+}
+
+fn map_watchtower_finding(
+    f: &WatchtowerFinding,
+    masked_hints: &BTreeMap<(String, String), String>,
+) -> WatchtowerFindingDto {
+    let vault_str = f.vault.as_ref().map(|v| v.as_str().to_owned());
+    let masked_hint = match (&vault_str, &f.item_id) {
+        (Some(vs), Some(iid)) => masked_hints.get(&(vs.clone(), iid.clone())).cloned(),
+        _ => None,
+    };
+    WatchtowerFindingDto {
+        dismissal_id: f.dismissal_id.clone(),
+        category: watchtower_category_str(f.category).to_owned(),
+        severity: watchtower_severity_str(f.severity).to_owned(),
+        title: f.title.clone(),
+        detail: f.detail.clone(),
+        recommendation: f.recommendation.clone(),
+        vault: vault_str,
+        vault_name: f.vault_name.clone(),
+        item_id: f.item_id.clone(),
+        item_name: f.item_name.clone(),
+        item_kind: f.item_kind.clone(),
+        masked_hint,
+        subject_did: f.subject_did.clone(),
+        service_domain: f.service_domain.clone(),
+        documentation_url: f.documentation_url.clone(),
+        breach_count: f.breach_count,
+        expires_at: f.expires_at,
+        reuse_group: f.reuse_group,
+        related_items: f
+            .related_items
+            .iter()
+            .map(|r| WatchtowerRelatedItemDto {
+                vault: r.vault.as_str().to_owned(),
+                vault_name: r.vault_name.clone(),
+                item_id: r.item_id.clone(),
+                item_name: r.item_name.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn map_watchtower_report(
+    report: &WatchtowerReport,
+    masked_hints: &BTreeMap<(String, String), String>,
+) -> WatchtowerReportDto {
+    WatchtowerReportDto {
+        audited_at: report.audited_at,
+        summary: WatchtowerSummaryDto {
+            overall_score: report.summary.overall_score,
+            total_items_audited: report.summary.total_items_audited,
+            total_passwords_audited: report.summary.total_passwords_audited,
+            breached_passwords: report.summary.breached_passwords,
+            hibp_unavailable: report.summary.hibp_unavailable,
+            weak_passwords: report.summary.weak_passwords,
+            reused_passwords: report.summary.reused_passwords,
+            insecure_urls: report.summary.insecure_urls,
+            missing_two_factor: report.summary.missing_two_factor,
+            passkey_upgrades: report.summary.passkey_upgrades,
+            needs_rotation: report.summary.needs_rotation,
+            expired_or_expiring_documents: report.summary.expired_or_expiring_documents,
+            expired_vault_grants: report.summary.expired_vault_grants,
+            revocation_alerts: report.summary.revocation_alerts,
+            unconfirmed_members: report.summary.unconfirmed_members,
+            expiring_oauth_sessions: report.summary.expiring_oauth_sessions,
+            dismissed_count: report.summary.dismissed_count,
+        },
+        findings: report
+            .findings
+            .iter()
+            .map(|f| map_watchtower_finding(f, masked_hints))
+            .collect(),
+        dismissed_findings: report
+            .dismissed_findings
+            .iter()
+            .map(|f| map_watchtower_finding(f, masked_hints))
+            .collect(),
+        warnings: report.warnings.clone(),
+    }
+}
+
+fn to_generator_request(input: GeneratorInput) -> Result<GeneratorRequest> {
+    match input {
+        GeneratorInput::Password {
+            length,
+            uppercase,
+            lowercase,
+            digits,
+            symbols,
+            exclude_ambiguous,
+            custom_charset,
+        } => Ok(GeneratorRequest::Password(PasswordOptions {
+            length,
+            uppercase,
+            lowercase,
+            digits,
+            symbols,
+            custom_charset,
+            exclude_ambiguous,
+        })),
+        GeneratorInput::Passphrase {
+            words,
+            separator,
+            case_style,
+            include_number,
+            include_symbol,
+        } => {
+            let case = match case_style.trim().to_ascii_lowercase().as_str() {
+                "lower" => WordCase::Lower,
+                "title" => WordCase::Title,
+                "upper" => WordCase::Upper,
+                "randomword" | "random_word" | "random-word" | "random" => WordCase::RandomWord,
+                other => {
+                    return Err(DesktopError::InvalidInput(format!(
+                        "unknown passphrase case style {other:?}"
+                    )));
+                }
+            };
+            Ok(GeneratorRequest::Passphrase(PassphraseOptions {
+                words,
+                separator,
+                case,
+                include_number,
+                include_symbol,
+            }))
+        }
+        GeneratorInput::Pin {
+            length,
+            avoid_trivial,
+        } => Ok(GeneratorRequest::Pin(PinOptions {
+            length,
+            avoid_trivial,
+        })),
+        GeneratorInput::ApiToken {
+            format,
+            byte_len,
+            prefix,
+        } => {
+            let fmt = match format.trim().to_ascii_lowercase().as_str() {
+                "hex" => ApiTokenFormat::Hex,
+                "base64url" | "base64_url" | "b64" => ApiTokenFormat::Base64Url,
+                "uuidv4" | "uuid_v4" | "uuid" => ApiTokenFormat::UuidV4,
+                other => {
+                    return Err(DesktopError::InvalidInput(format!(
+                        "unknown API token format {other:?}"
+                    )));
+                }
+            };
+            Ok(GeneratorRequest::ApiToken(ApiTokenOptions {
+                format: fmt,
+                byte_len,
+                prefix,
+            }))
+        }
+        GeneratorInput::SshKey { comment } => {
+            Ok(GeneratorRequest::SshKey(SshKeyOptions { comment }))
+        }
+    }
+}
+
+fn map_strength(st: &GeneratorStrength) -> GeneratorStrengthDto {
+    GeneratorStrengthDto {
+        theoretical_bits: st.theoretical_bits,
+        shannon_bits: st.shannon_bits,
+        effective_bits: st.effective_bits,
+        level: st.level.as_str().to_owned(),
+        pool_size: st.pool_size,
+    }
+}
+
+fn read_import_bytes(
+    data_b64: Option<&str>,
+    file_path: Option<&str>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    if let Some(b64) = data_b64.filter(|s| !s.trim().is_empty()) {
+        let trimmed = b64.trim();
+        if trimmed.len() > MAX_IMPORT_B64_BYTES {
+            return Err(DesktopError::InvalidInput(
+                "import payload exceeds 64 MiB limit".into(),
+            ));
+        }
+        let decoded = Zeroizing::new(
+            BASE64_STD
+                .decode(trimmed)
+                .map_err(|e| DesktopError::InvalidInput(format!("invalid base64 import: {e}")))?,
+        );
+        if decoded.len() > MAX_IMPORT_FILE_BYTES {
+            return Err(DesktopError::InvalidInput(
+                "import payload exceeds 64 MiB limit".into(),
+            ));
+        }
+        return Ok(decoded);
+    }
+    if let Some(path) = file_path.filter(|s| !s.trim().is_empty()) {
+        let meta = std::fs::metadata(path).map_err(|e| {
+            DesktopError::InvalidInput(format!("reading import file metadata: {e}"))
+        })?;
+        if meta.len() > MAX_IMPORT_FILE_BYTES as u64 {
+            return Err(DesktopError::InvalidInput(
+                "import file exceeds 64 MiB limit".into(),
+            ));
+        }
+        let bytes = Zeroizing::new(
+            std::fs::read(path)
+                .map_err(|e| DesktopError::InvalidInput(format!("reading import file: {e}")))?,
+        );
+        return Ok(bytes);
+    }
+    Err(DesktopError::InvalidInput(
+        "provide either base64 file contents or a local file path".into(),
+    ))
+}
+
+fn read_optional_bytes(
+    data_b64: Option<&str>,
+    file_path: Option<&str>,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    if data_b64.is_some_and(|s| !s.trim().is_empty())
+        || file_path.is_some_and(|s| !s.trim().is_empty())
+    {
+        Ok(Some(read_import_bytes(data_b64, file_path)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn utf8_from_bytes(bytes: &[u8]) -> Result<Zeroizing<String>> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| DesktopError::InvalidInput("import file is not valid UTF-8 text".into()))?;
+    Ok(Zeroizing::new(text.to_owned()))
+}
+
+fn parse_import_input(input: &ImportPreviewInput) -> Result<ImportBatch> {
+    let bytes = read_import_bytes(input.data_b64.as_deref(), input.file_path.as_deref())?;
+    let limits = ImportLimits::default();
+    let vname = input
+        .vault_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Personal");
+    let iname = input
+        .item_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let batch = match input.format {
+        ImportFormatDto::OnePux => import_1pux_with_limits(&bytes, &limits)?,
+        ImportFormatDto::OnePasswordCsv => import_1password_csv(&utf8_from_bytes(&bytes)?)?,
+        ImportFormatDto::BitwardenJson => import_bitwarden_json(&utf8_from_bytes(&bytes)?)?,
+        ImportFormatDto::BitwardenCsv => import_bitwarden_csv(&utf8_from_bytes(&bytes)?)?,
+        ImportFormatDto::Kdbx => {
+            let keyfile =
+                read_optional_bytes(input.keyfile_b64.as_deref(), input.keyfile_path.as_deref())?;
+            let creds = KdbxCredentials {
+                password: input.password.as_deref().filter(|p| !p.is_empty()),
+                keyfile: keyfile.as_deref().map(Vec::as_slice),
+            };
+            import_kdbx_with_limits(&bytes, &creds, &limits)?
+        }
+        ImportFormatDto::ApplePasswordsCsv => {
+            import_apple_passwords_csv(&utf8_from_bytes(&bytes)?)?
+        }
+        ImportFormatDto::ChromeCsv => import_chrome_csv(&utf8_from_bytes(&bytes)?)?,
+        ImportFormatDto::EdgeCsv => import_edge_csv(&utf8_from_bytes(&bytes)?)?,
+        ImportFormatDto::FirefoxCsv => import_firefox_csv(&utf8_from_bytes(&bytes)?)?,
+        ImportFormatDto::BrowserCsv => import_browser_csv(&utf8_from_bytes(&bytes)?)?,
+        ImportFormatDto::DotEnv => {
+            let mode = if input.smart_split.unwrap_or(true) {
+                DotEnvMode::SmartSplit
+            } else {
+                DotEnvMode::SingleEnvItem
+            };
+            import_dotenv(
+                &utf8_from_bytes(&bytes)?,
+                vname,
+                iname.unwrap_or("env"),
+                mode,
+            )?
+        }
+        ImportFormatDto::JsonSecrets => {
+            import_json_secrets(&utf8_from_bytes(&bytes)?, vname, iname.unwrap_or("secrets"))?
+        }
+        ImportFormatDto::FidoCxf => import_cxf_batch(&utf8_from_bytes(&bytes)?, vname)?,
+        ImportFormatDto::DernBackup => {
+            let pw = input
+                .password
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .ok_or_else(|| {
+                    DesktopError::InvalidInput(
+                        "backup password is required for .dern-backup".into(),
+                    )
+                })?;
+            let (_header, batch) = import_backup(&bytes, pw)?;
+            batch
+        }
+    };
+    Ok(batch)
+}
+
+const fn map_conflict_policy(policy: ImportConflictPolicyDto) -> DuplicatePolicy {
+    match policy {
+        ImportConflictPolicyDto::Skip => DuplicatePolicy::Skip,
+        ImportConflictPolicyDto::Merge => DuplicatePolicy::Merge,
+        ImportConflictPolicyDto::Rename => DuplicatePolicy::CreateConflictCopy,
+        ImportConflictPolicyDto::Overwrite => DuplicatePolicy::Overwrite,
+    }
+}
+
+const fn map_duplicate_policy_to_dto(policy: DuplicatePolicy) -> ImportConflictPolicyDto {
+    match policy {
+        DuplicatePolicy::Skip => ImportConflictPolicyDto::Skip,
+        DuplicatePolicy::Merge => ImportConflictPolicyDto::Merge,
+        DuplicatePolicy::CreateConflictCopy => ImportConflictPolicyDto::Rename,
+        DuplicatePolicy::Overwrite => ImportConflictPolicyDto::Overwrite,
+    }
+}
+
+const fn map_warning_code(code: WarningCode) -> &'static str {
+    match code {
+        WarningCode::NormalizedField => "normalizedField",
+        WarningCode::MalformedField => "malformedField",
+        WarningCode::UnsupportedFeature => "unsupportedFeature",
+        WarningCode::OversizedEntrySkipped => "oversizedEntrySkipped",
+        WarningCode::FallbackType => "fallbackType",
+        WarningCode::DuplicateInBatch => "duplicateInBatch",
+        WarningCode::EmptySecret => "emptySecret",
+    }
+}
+
+fn map_warning_dto(w: &dern_import::ImportWarning) -> ImportWarningDto {
+    ImportWarningDto {
+        vault_name: w.vault_name.clone(),
+        item_name: w.item_name.clone(),
+        code: map_warning_code(w.code).to_owned(),
+        message: w.message.clone(),
+    }
+}
+
+fn map_import_preview(
+    preview_id: &str,
+    batch: &ImportBatch,
+    preview: &ImportPreview,
+) -> ImportPreviewDto {
+    let mut items = Vec::new();
+    for v in &batch.vaults {
+        for (idx, it) in v.items.iter().enumerate() {
+            let pk_count = if it.plaintext.kind.as_str() == "#Passkey" && it.passkeys.is_empty() {
+                1
+            } else {
+                it.passkeys.len()
+            };
+            items.push(ImportItemPreviewDto {
+                vault_name: v.name.clone(),
+                item_index: idx,
+                name: it.plaintext.name.clone(),
+                kind: it.plaintext.kind.as_str().to_owned(),
+                tags: it.plaintext.tags.clone(),
+                has_totp: it.plaintext.has_totp(),
+                passkey_count: pk_count,
+                attachment_count: it.attachments.len(),
+            });
+        }
+    }
+
+    ImportPreviewDto {
+        preview_id: preview_id.to_owned(),
+        source: preview.source.label().to_owned(),
+        planned_vaults: preview
+            .planned_vaults
+            .iter()
+            .map(|pv| ImportPlannedVaultDto {
+                name: pv.name.clone(),
+                item_count: pv.item_count,
+                attachment_count: pv.attachment_count,
+                passkey_count: pv.passkey_count,
+                type_counts: pv.type_counts.clone(),
+                required_core_types: pv.required_core_types.clone(),
+            })
+            .collect(),
+        total_items: preview.total_items,
+        total_attachments: preview.total_attachments,
+        total_attachment_bytes: preview.total_attachment_bytes,
+        total_passkeys: preview.total_passkeys,
+        type_breakdown: preview.type_breakdown.clone(),
+        conflicts: preview
+            .conflicts
+            .iter()
+            .map(|c| ImportConflictDto {
+                vault_name: c.vault_name.clone(),
+                item_index: c.item_index,
+                imported_name: c.imported_name.clone(),
+                imported_kind: c.imported_kind.clone(),
+                existing_item_id: c.existing_item_id.clone(),
+                existing_name: c.existing_name.clone(),
+                reason: match c.reason {
+                    ConflictReason::SameName => "sameName".to_owned(),
+                    ConflictReason::SameCredentialId => "sameCredentialId".to_owned(),
+                    ConflictReason::SameUrlAndUsername => "sameUrlAndUsername".to_owned(),
+                },
+                suggested_policy: map_duplicate_policy_to_dto(c.suggested_policy),
+            })
+            .collect(),
+        warnings: preview.warnings.iter().map(map_warning_dto).collect(),
+        items,
+        security_reminder: preview.security_reminder.clone(),
+    }
+}
+
+fn map_apply_report(report: &ApplyReport) -> ImportApplyReportDto {
+    ImportApplyReportDto {
+        created_vaults: report
+            .created_vaults
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect(),
+        written_items: report.written_items,
+        skipped_items: report.skipped_items,
+        merged_items: report.merged_items,
+        uploaded_attachments: report.uploaded_attachments,
+        imported_passkeys: report.imported_passkeys,
+        warnings: report.warnings.iter().map(map_warning_dto).collect(),
+    }
+}
+
+fn map_backup_header(header: &BackupHeader) -> BackupHeaderDto {
+    BackupHeaderDto {
+        format: header.format.clone(),
+        version: header.version,
+        created_at: header.created_at,
+        account_did: header.account_did.clone(),
+        kdf: header.kdf.clone(),
+        m_cost: header.m_cost,
+        t_cost: header.t_cost,
+        p_cost: header.p_cost,
+        cipher: header.cipher.clone(),
     }
 }
