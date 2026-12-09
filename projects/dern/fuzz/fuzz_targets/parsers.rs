@@ -6,8 +6,10 @@
 use dern_core::bundle::{MachinePublic, SignedCrl, TrustAnchor};
 use dern_core::encoding::unb64;
 use dern_core::env_policy;
+use dern_core::generate;
 use dern_core::item::ItemType;
 use dern_core::keys::LocalIdentity;
+use dern_core::passkey;
 use dern_core::records::{
     BlobRecord, DeviceRecord, EnvelopeRecord, InviteRecord, ItemRecord, MetaRecord, RawRecord,
     RecoveryRecord, RevocationRecord, RootRecord, RootRotationRecord,
@@ -48,7 +50,7 @@ fuzz_target!(|data: &[u8]| {
     let Some((&which, rest)) = data.split_first() else {
         return;
     };
-    match which % 14 {
+    match which % 16 {
         0 => {
             if let Ok(s) = std::str::from_utf8(rest)
                 && let Ok(v) = VaultRef::parse(s)
@@ -160,6 +162,22 @@ fuzz_target!(|data: &[u8]| {
                     assert!(!env_policy::is_dern_var(s));
                 }
                 let _ = env_policy::validate_value("VAR", s);
+            }
+        }
+        13 => {
+            if let Ok(s) = std::str::from_utf8(rest) {
+                let mut parts = s.split('\n');
+                let rp = parts.next().unwrap_or("");
+                let origin = parts.next().unwrap_or("");
+                let _ = passkey::validate_rp_id(rp);
+                let _ = passkey::validate_rp_and_origin(rp, origin);
+                let _ = passkey::import_cxf(s);
+            }
+        }
+        14 => {
+            if let Ok(s) = std::str::from_utf8(rest) {
+                let _ = generate::measure_strength(s);
+                let _ = generate::shannon_entropy_bits(s);
             }
         }
         _ => {

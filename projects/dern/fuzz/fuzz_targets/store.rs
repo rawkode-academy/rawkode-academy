@@ -47,28 +47,34 @@ fuzz_target!(|data: &[u8]| {
     match mode % 5 {
         0 => {
             // Arbitrary sealed column blobs must never panic and must fail auth.
-            let table = match (mode >> 3) % 5 {
+            let table = match (mode >> 3) % 6 {
                 0 => "snapshots",
                 1 => "rotation_plans",
                 2 => "item_index",
                 3 => "write_outbox",
-                _ => "sync_cursors",
+                4 => "sync_cursors",
+                _ => "generator_history",
             };
-            let schema_ver = if mode & 4 == 0 { 3 } else { 2 };
+            let schema_ver = match mode & 6 {
+                0 => 4,
+                2 => 3,
+                _ => 2,
+            };
             let row_key = String::from_utf8_lossy(&rest[..rest.len().min(64)]);
             let _ = open_column_blob(&col_key, table, &row_key, schema_ver, rest);
         }
         1 => {
-            // Round-trip + AAD binding + bitflip tamper checks for column AEAD across v2/v3 tables.
-            let table = match mode % 6 {
+            // Round-trip + AAD binding + bitflip tamper checks for column AEAD across v2/v3/v4 tables.
+            let table = match mode % 7 {
                 0 => "snapshots",
                 1 => "accounts",
                 2 => "rotation_plans",
                 3 => "item_index",
                 4 => "write_outbox",
-                _ => "sync_cursors",
+                5 => "sync_cursors",
+                _ => "generator_history",
             };
-            let schema_ver = 3;
+            let schema_ver = 4;
             let row_key = "at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/academy.rawkode.dern.vault/v";
             let sealed = seal_column_blob(&col_key, table, row_key, schema_ver, rest);
             let opened = open_column_blob(&col_key, table, row_key, schema_ver, &sealed).unwrap();
@@ -80,6 +86,7 @@ fuzz_target!(|data: &[u8]| {
                 open_column_blob(&col_key, "other_table", row_key, schema_ver, &sealed).is_err()
             );
             assert!(open_column_blob(&col_key, table, "other-row", schema_ver, &sealed).is_err());
+            assert!(open_column_blob(&col_key, table, row_key, 3, &sealed).is_err());
             assert!(open_column_blob(&col_key, table, row_key, 2, &sealed).is_err());
             assert!(open_column_blob(&col_key, table, row_key, 1, &sealed).is_err());
 

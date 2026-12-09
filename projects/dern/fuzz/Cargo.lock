@@ -847,11 +847,13 @@ dependencies = [
  "dern-cue",
  "dern-pairing",
  "dern-store",
+ "dern-watchtower",
  "futures-util",
  "hmac 0.12.1",
  "psl",
  "rand 0.8.8",
  "reqwest",
+ "serde",
  "serde_json",
  "sha1",
  "sha2 0.10.9",
@@ -888,6 +890,26 @@ dependencies = [
  "tempfile",
  "thiserror",
  "turso",
+ "zeroize",
+]
+
+[[package]]
+name = "dern-watchtower"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "dern-core",
+ "hkdf",
+ "hmac 0.12.1",
+ "psl",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.10.9",
+ "thiserror",
+ "tokio",
+ "url",
  "zeroize",
 ]
 
