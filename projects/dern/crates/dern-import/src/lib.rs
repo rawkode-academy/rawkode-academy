@@ -30,7 +30,8 @@ pub use apply::{
 };
 pub use backup::{
     BackupHeader, BackupOptions, PLAINTEXT_EXPORT_WARNING, PlaintextExport, PlaintextExportFormat,
-    ReauthConfirmation, export_backup, export_plaintext_csv, export_plaintext_json, import_backup,
+    ReauthConfirmation, export_backup, export_plaintext_csv, export_plaintext_csv_authorized,
+    export_plaintext_json, export_plaintext_json_authorized, import_backup,
     import_backup_with_limits, inspect_backup_header,
 };
 pub use bitwarden::{import_bitwarden_csv, import_bitwarden_json};

@@ -8,6 +8,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use dern_core::crypto::random;
+use dern_core::export_auth::{ExportAuthorization, ExportFormat, verify_export_authorization};
 use dern_core::item::ItemPlaintext;
 use dern_core::passkey::PasskeyCredential;
 use dern_core::records::Argon2Params;
@@ -465,8 +466,10 @@ fn derive_backup_key(
     Ok(key)
 }
 
-/// Proof that the user re-authenticated and explicitly acknowledged the risk of
-/// writing unencrypted secrets to CSV or JSON.
+/// Legacy confirmation wrapper bridged onto [`ExportAuthorization`].
+///
+/// Prefer passing an [`ExportAuthorization`] directly to
+/// [`export_plaintext_csv_authorized`] or [`export_plaintext_json_authorized`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReauthConfirmation {
     reauthenticated: bool,
@@ -476,7 +479,8 @@ pub struct ReauthConfirmation {
 
 impl ReauthConfirmation {
     /// Creates an explicit confirmation gate; fails with [`ImportError::ReauthRequired`]
-    /// unless both `reauthenticated` and `acknowledged_plaintext_risk` are `true`.
+    /// unless both `reauthenticated` and `acknowledged_plaintext_risk` are `true`
+    /// and `confirmed_at` satisfies [`ExportAuthorization::new`].
     pub fn confirm(
         reauthenticated: bool,
         acknowledged_plaintext_risk: bool,
@@ -485,6 +489,13 @@ impl ReauthConfirmation {
         if !reauthenticated || !acknowledged_plaintext_risk {
             return Err(ImportError::ReauthRequired("plaintext secret export"));
         }
+        ExportAuthorization::new(
+            ExportFormat::PlaintextCsv,
+            acknowledged_plaintext_risk,
+            confirmed_at,
+            confirmed_at,
+        )
+        .map_err(|_| ImportError::ReauthRequired("plaintext secret export"))?;
         Ok(Self {
             reauthenticated,
             acknowledged_plaintext_risk,
@@ -498,11 +509,22 @@ impl ReauthConfirmation {
         self.confirmed_at
     }
 
-    fn verify(&self) -> Result<()> {
+    /// Converts this confirmation into a format-scoped [`ExportAuthorization`]
+    /// verified against `now`.
+    pub fn to_export_authorization(
+        &self,
+        format: ExportFormat,
+        now: u64,
+    ) -> Result<ExportAuthorization> {
         if !self.reauthenticated || !self.acknowledged_plaintext_risk {
             return Err(ImportError::ReauthRequired("plaintext secret export"));
         }
-        Ok(())
+        Ok(ExportAuthorization::new(
+            format,
+            self.acknowledged_plaintext_risk,
+            self.confirmed_at,
+            now,
+        )?)
     }
 }
 
@@ -551,12 +573,49 @@ impl Drop for PlaintextExport {
 
 impl ZeroizeOnDrop for PlaintextExport {}
 
+/// Exports `batch` as unencrypted CSV, gated by [`ExportAuthorization`] for
+/// [`ExportFormat::PlaintextCsv`] at Unix timestamp `now`.
+pub fn export_plaintext_csv_authorized(
+    batch: &ImportBatch,
+    auth: &ExportAuthorization,
+    now: u64,
+) -> Result<PlaintextExport> {
+    verify_export_authorization(auth, ExportFormat::PlaintextCsv, now)?;
+    export_plaintext_csv_inner(batch)
+}
+
+/// Exports `batch` as unencrypted structured JSON, gated by [`ExportAuthorization`]
+/// for [`ExportFormat::PlaintextJson`] at Unix timestamp `now`.
+pub fn export_plaintext_json_authorized(
+    batch: &ImportBatch,
+    auth: &ExportAuthorization,
+    now: u64,
+) -> Result<PlaintextExport> {
+    verify_export_authorization(auth, ExportFormat::PlaintextJson, now)?;
+    export_plaintext_json_inner(batch, now)
+}
+
 /// Exports `batch` as unencrypted CSV, gated by [`ReauthConfirmation`].
 pub fn export_plaintext_csv(
     batch: &ImportBatch,
     confirmation: &ReauthConfirmation,
 ) -> Result<PlaintextExport> {
-    confirmation.verify()?;
+    let auth = confirmation
+        .to_export_authorization(ExportFormat::PlaintextCsv, confirmation.confirmed_at())?;
+    export_plaintext_csv_authorized(batch, &auth, confirmation.confirmed_at())
+}
+
+/// Exports `batch` as unencrypted structured JSON, gated by [`ReauthConfirmation`].
+pub fn export_plaintext_json(
+    batch: &ImportBatch,
+    confirmation: &ReauthConfirmation,
+) -> Result<PlaintextExport> {
+    let auth = confirmation
+        .to_export_authorization(ExportFormat::PlaintextJson, confirmation.confirmed_at())?;
+    export_plaintext_json_authorized(batch, &auth, confirmation.confirmed_at())
+}
+
+fn export_plaintext_csv_inner(batch: &ImportBatch) -> Result<PlaintextExport> {
     let mut wtr = csv::Writer::from_writer(Vec::new());
     wtr.write_record([
         "vault", "name", "type", "username", "password", "url", "totp", "notes", "tags",
@@ -617,15 +676,10 @@ pub fn export_plaintext_csv(
     })
 }
 
-/// Exports `batch` as unencrypted structured JSON, gated by [`ReauthConfirmation`].
-pub fn export_plaintext_json(
-    batch: &ImportBatch,
-    confirmation: &ReauthConfirmation,
-) -> Result<PlaintextExport> {
-    confirmation.verify()?;
+fn export_plaintext_json_inner(batch: &ImportBatch, created_at: u64) -> Result<PlaintextExport> {
     let payload = BackupPayload {
         version: BACKUP_VERSION,
-        created_at: confirmation.confirmed_at(),
+        created_at,
         account_did: None,
         vaults: batch
             .vaults
@@ -664,4 +718,98 @@ pub fn export_plaintext_json(
         contents: json,
         security_warning: PLAINTEXT_EXPORT_WARNING.to_owned(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use dern_core::export_auth::{
+        ExportAuthorization, ExportFormat, MAX_EXPORT_FUTURE_SKEW_SECS, MAX_EXPORT_REAUTH_AGE_SECS,
+    };
+    use dern_core::item::{ItemPlaintext, ItemType};
+
+    use super::*;
+
+    fn sample_batch() -> ImportBatch {
+        let mut batch = ImportBatch::new(ImportSource::BitwardenJson);
+        let mut pt = ItemPlaintext::new("GitHub", ItemType::parse("#Login").unwrap());
+        pt.fields.insert("username".into(), "alice".into());
+        pt.fields.insert("password".into(), "hunter2".into());
+        batch.push_item(ImportedItem::new("Personal", pt));
+        batch
+    }
+
+    #[test]
+    fn authorized_plaintext_exports_enforce_format_and_freshness() {
+        let batch = sample_batch();
+        let issued = 1_700_000_000u64;
+
+        let csv_auth =
+            ExportAuthorization::new(ExportFormat::PlaintextCsv, true, issued, issued).unwrap();
+        let csv_ok =
+            export_plaintext_csv_authorized(&batch, &csv_auth, issued + MAX_EXPORT_REAUTH_AGE_SECS)
+                .unwrap();
+        assert_eq!(csv_ok.format, PlaintextExportFormat::Csv);
+        assert!(csv_ok.contents.contains("hunter2"));
+
+        // Mismatched format rejected.
+        assert!(matches!(
+            export_plaintext_json_authorized(&batch, &csv_auth, issued),
+            Err(ImportError::Core(dern_core::Error::NotAuthorized(_)))
+        ));
+        let cxf_auth =
+            ExportAuthorization::new(ExportFormat::FidoCxf, true, issued, issued).unwrap();
+        assert!(matches!(
+            export_plaintext_csv_authorized(&batch, &cxf_auth, issued),
+            Err(ImportError::Core(dern_core::Error::NotAuthorized(_)))
+        ));
+
+        // Expired authorization rejected.
+        assert!(matches!(
+            export_plaintext_csv_authorized(
+                &batch,
+                &csv_auth,
+                issued + MAX_EXPORT_REAUTH_AGE_SECS + 1,
+            ),
+            Err(ImportError::Core(dern_core::Error::NotAuthorized(_)))
+        ));
+
+        // Excessive future skew rejected.
+        let skew_auth = ExportAuthorization::new(
+            ExportFormat::PlaintextJson,
+            true,
+            issued + MAX_EXPORT_FUTURE_SKEW_SECS,
+            issued,
+        )
+        .unwrap();
+        assert!(matches!(
+            export_plaintext_json_authorized(&batch, &skew_auth, issued - 1),
+            Err(ImportError::Core(dern_core::Error::NotAuthorized(_)))
+        ));
+
+        let json_auth =
+            ExportAuthorization::new(ExportFormat::PlaintextJson, true, issued, issued).unwrap();
+        let json_ok = export_plaintext_json_authorized(&batch, &json_auth, issued + 10).unwrap();
+        assert_eq!(json_ok.format, PlaintextExportFormat::Json);
+        assert!(json_ok.contents.contains("hunter2"));
+    }
+
+    #[test]
+    fn reauth_confirmation_bridges_to_export_authorization() {
+        assert!(matches!(
+            ReauthConfirmation::confirm(true, true, 0),
+            Err(ImportError::ReauthRequired(_))
+        ));
+        let conf = ReauthConfirmation::confirm(true, true, 1_700_000_000).unwrap();
+        assert!(
+            conf.to_export_authorization(ExportFormat::PlaintextCsv, 1_700_000_050)
+                .is_ok()
+        );
+        assert!(matches!(
+            conf.to_export_authorization(
+                ExportFormat::PlaintextCsv,
+                1_700_000_000 + MAX_EXPORT_REAUTH_AGE_SECS + 1,
+            ),
+            Err(ImportError::Core(dern_core::Error::NotAuthorized(_)))
+        ));
+    }
 }

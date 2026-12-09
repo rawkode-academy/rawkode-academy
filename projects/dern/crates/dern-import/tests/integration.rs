@@ -18,6 +18,7 @@ use cbc::Encryptor as CbcEncryptor;
 use chacha20::ChaCha20;
 use dern_core::encoding::Bytes;
 use dern_core::engine::{Engine, PERSONAL_SKEY};
+use dern_core::export_auth::{ExportAuthorization, ExportFormat, MAX_EXPORT_REAUTH_AGE_SECS};
 use dern_core::item::{CustomFieldKind, ItemType, UrlMatchMode};
 use dern_core::nsid;
 use dern_core::passkey::{
@@ -27,6 +28,7 @@ use dern_core::passkey::{
 use dern_core::ports::SystemClock;
 use dern_core::ports::memory::{MemoryClient, MemoryNetwork, MemoryTrust};
 use dern_core::records::Argon2Params;
+use dern_core::totp::totp_at;
 use dern_core::vault::VaultRef;
 use dern_cue::CueEvaluator;
 use dern_cue::core_types;
@@ -35,10 +37,11 @@ use dern_import::{
     ImportError, ImportLimits, ImportSource, KdbxCredentials, PLAINTEXT_CLEANUP_REMINDER,
     PLAINTEXT_EXPORT_WARNING, PlaintextExportFormat, ReauthConfirmation, WarningCode, apply_import,
     build_preview, export_backup, export_engine_backup, export_plaintext_csv,
-    export_plaintext_json, import_1password_csv, import_1pux, import_1pux_with_limits,
-    import_apple_passwords_csv, import_backup, import_bitwarden_csv, import_bitwarden_json,
-    import_browser_csv, import_chrome_csv, import_cxf_batch, import_dotenv, import_edge_csv,
-    import_firefox_csv, import_json_secrets, import_kdbx, inspect_backup_header,
+    export_plaintext_csv_authorized, export_plaintext_json, export_plaintext_json_authorized,
+    import_1password_csv, import_1pux, import_1pux_with_limits, import_apple_passwords_csv,
+    import_backup, import_bitwarden_csv, import_bitwarden_json, import_browser_csv,
+    import_chrome_csv, import_cxf_batch, import_dotenv, import_edge_csv, import_firefox_csv,
+    import_json_secrets, import_kdbx, import_kdbx_with_limits, inspect_backup_header,
     restore_engine_backup,
 };
 use flate2::Compression;
@@ -975,12 +978,392 @@ fn kdbx_v3_and_v4_decrypt_keyfiles_attachments_history_and_tamper_rejection() {
         ..ImportLimits::default()
     };
     assert!(matches!(
-        dern_import::import_kdbx_with_limits(
+        import_kdbx_with_limits(
             &kdbx4_argon2id,
             &KdbxCredentials::with_password_and_keyfile("kdbx4-pw", v2_xml_keyfile.as_bytes()),
             &tight_kdf,
         ),
         Err(ImportError::Security { .. })
+    ));
+}
+
+#[allow(clippy::too_many_lines)]
+// Comprehensive KDBX v3/v4 cipher, KDF, compression, keyfile, TOTP, and Recycle Bin compatibility matrix.
+#[test]
+fn kdbx_v3_and_v4_comprehensive_compatibility_matrix() {
+    // Verify Twofish-256 test cipher key schedule against Schneier's 256-bit KAT intermediate vector.
+    let kat_tf = Twofish256Test::new(&[
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32,
+        0x10, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD,
+        0xEE, 0xFF,
+    ]);
+    assert_eq!(
+        kat_tf.sbox_key,
+        [
+            0xF2, 0xF6, 0x9F, 0xB8, 0x4B, 0xBC, 0x55, 0xB2, 0x61, 0x10, 0x66, 0x45, 0xF7, 0x47,
+            0x44, 0x8E,
+        ]
+    );
+    assert_eq!(kat_tf.subkeys[0], 0x5EC7_69BF);
+    assert_eq!(kat_tf.subkeys[39], 0xF0D5_4DCD);
+
+    let raw_key = [0x6Bu8; 32];
+    let v1_key = [0x7Cu8; 32];
+    let v1_xml_keyfile = make_v1_xml_keyfile(&v1_key);
+    let v2_key = [0x8Du8; 32];
+    let v2_xml_keyfile = make_v2_xml_keyfile(&v2_key);
+    let hex_key = [0x9Eu8; 32];
+    let hex_keyfile = hex_str(&hex_key);
+    let bare_keyfile = b"arbitrary-bare-keyfile-contents-for-sha256-derivation";
+    let bare_key_hash: [u8; 32] = Sha256::digest(bare_keyfile).into();
+
+    // 1. KDBX 3.1: password-only, AES-256-CBC, AES-KDF, Gzip, Salsa20 inner stream,
+    //    nested groups, Recycle Bin, history, compressed & uncompressed attachments,
+    //    custom fields, otpauth:// + TOTP Seed/Settings, and SSH key.
+    let kdbx3_pw = build_kdbx3_custom(
+        TestOuterCipher::Aes256Cbc,
+        true,
+        TestInnerCipher::Salsa20,
+        16,
+        composite_key(Some("pw-only-3"), None),
+        |protected_key, inner_kind| build_rich_kdbx_xml(protected_key, inner_kind, true, false),
+    );
+    let b3_pw = import_kdbx(&kdbx3_pw, &KdbxCredentials::with_password("pw-only-3")).unwrap();
+    assert_rich_kdbx_batch(&b3_pw);
+
+    // 2. KDBX 3.1: uncompressed XML (CompressionFlags = 0) + ChaCha20 inner stream + XML v1 keyfile + password.
+    let kdbx3_uncompressed = build_kdbx3_custom(
+        TestOuterCipher::Aes256Cbc,
+        false,
+        TestInnerCipher::ChaCha20,
+        16,
+        composite_key(Some("pw-v1"), Some(&v1_key)),
+        |protected_key, inner_kind| build_rich_kdbx_xml(protected_key, inner_kind, true, false),
+    );
+    let b3_uncomp = import_kdbx(
+        &kdbx3_uncompressed,
+        &KdbxCredentials::with_password_and_keyfile("pw-v1", v1_xml_keyfile.as_bytes()),
+    )
+    .unwrap();
+    assert_rich_kdbx_batch(&b3_uncomp);
+
+    // 3. KDBX 3.1: Twofish-256-CBC + keyfile-only (64-char ASCII hex keyfile) + Gzip.
+    let kdbx3_twofish = build_kdbx3_custom(
+        TestOuterCipher::TwofishCbc,
+        true,
+        TestInnerCipher::Salsa20,
+        16,
+        composite_key(None, Some(&hex_key)),
+        |protected_key, inner_kind| build_rich_kdbx_xml(protected_key, inner_kind, true, false),
+    );
+    let b3_tf = import_kdbx(
+        &kdbx3_twofish,
+        &KdbxCredentials::with_keyfile(hex_keyfile.as_bytes()),
+    )
+    .unwrap();
+    assert_rich_kdbx_batch(&b3_tf);
+
+    // 4. KDBX 3.1: ChaCha20 outer cipher + bare keyfile + password + Plain inner stream.
+    let kdbx3_chacha = build_kdbx3_custom(
+        TestOuterCipher::ChaCha20,
+        true,
+        TestInnerCipher::Plain,
+        16,
+        composite_key(Some("pw-bare"), Some(&bare_key_hash)),
+        |protected_key, inner_kind| build_rich_kdbx_xml(protected_key, inner_kind, true, false),
+    );
+    let b3_cc = import_kdbx(
+        &kdbx3_chacha,
+        &KdbxCredentials::with_password_and_keyfile("pw-bare", bare_keyfile),
+    )
+    .unwrap();
+    assert_rich_kdbx_batch(&b3_cc);
+
+    // 5. KDBX 4.0: Argon2id + ChaCha20 + ChaCha20 inner stream + XML v2 keyfile + Gzip.
+    let v4_chacha_id = build_kdbx4_custom(
+        TestOuterCipher::ChaCha20,
+        true,
+        TestKdbx4Kdf::Argon2id,
+        1,
+        u64::from(Argon2Params::MIN_M_COST) * 1024,
+        1,
+        composite_key(Some("pw-v2-4"), Some(&v2_key)),
+        build_rich_kdbx4_inner_payload(TestInnerCipher::ChaCha20),
+    );
+    let batch_v4_id = import_kdbx(
+        &v4_chacha_id,
+        &KdbxCredentials::with_password_and_keyfile("pw-v2-4", v2_xml_keyfile.as_bytes()),
+    )
+    .unwrap();
+    assert_rich_kdbx_batch(&batch_v4_id);
+
+    // 6. KDBX 4.0: Argon2d + AES-256-CBC + password-only + Gzip.
+    let v4_aes_d = build_kdbx4_custom(
+        TestOuterCipher::Aes256Cbc,
+        true,
+        TestKdbx4Kdf::Argon2d,
+        1,
+        u64::from(Argon2Params::MIN_M_COST) * 1024,
+        1,
+        composite_key(Some("pw-4d"), None),
+        build_rich_kdbx4_inner_payload(TestInnerCipher::Salsa20),
+    );
+    let argon2d_batch = import_kdbx(&v4_aes_d, &KdbxCredentials::with_password("pw-4d")).unwrap();
+    assert_rich_kdbx_batch(&argon2d_batch);
+
+    // 7. KDBX 4.0: Twofish-256-CBC + AES-KDF (KDBX4 UUID 7c02bb82...) + uncompressed + raw 32-byte keyfile (keyfile-only).
+    let kdbx4_twofish_uncomp = build_kdbx4_custom(
+        TestOuterCipher::TwofishCbc,
+        false,
+        TestKdbx4Kdf::AesKdf4Uuid,
+        16,
+        0,
+        0,
+        composite_key(None, Some(&raw_key)),
+        build_rich_kdbx4_inner_payload(TestInnerCipher::ChaCha20),
+    );
+    let b4_tf = import_kdbx(
+        &kdbx4_twofish_uncomp,
+        &KdbxCredentials::with_keyfile(&raw_key),
+    )
+    .unwrap();
+    assert_rich_kdbx_batch(&b4_tf);
+
+    // 8. KDBX 4.0: Twofish-256-CBC + AES-KDF (legacy UUID c9d9f39a...) + Gzip + XML v1 keyfile (keyfile-only).
+    let kdbx4_aes_legacy = build_kdbx4_custom(
+        TestOuterCipher::TwofishCbc,
+        true,
+        TestKdbx4Kdf::AesKdfLegacyUuid,
+        16,
+        0,
+        0,
+        composite_key(None, Some(&v1_key)),
+        build_rich_kdbx4_inner_payload(TestInnerCipher::Plain),
+    );
+    let b4_leg = import_kdbx(
+        &kdbx4_aes_legacy,
+        &KdbxCredentials::with_keyfile(v1_xml_keyfile.as_bytes()),
+    )
+    .unwrap();
+    assert_rich_kdbx_batch(&b4_leg);
+}
+
+#[test]
+fn kdbx_rejects_header_and_kdf_dos_limits() {
+    let valid_kdbx3 = build_kdbx3_custom(
+        TestOuterCipher::Aes256Cbc,
+        true,
+        TestInnerCipher::Salsa20,
+        16,
+        composite_key(Some("pw"), None),
+        |protected_key, inner_kind| build_rich_kdbx_xml(protected_key, inner_kind, true, false),
+    );
+    let valid_kdbx4 = build_kdbx4_custom(
+        TestOuterCipher::ChaCha20,
+        true,
+        TestKdbx4Kdf::Argon2id,
+        1,
+        u64::from(Argon2Params::MIN_M_COST) * 1024,
+        1,
+        composite_key(Some("pw"), None),
+        build_rich_kdbx4_inner_payload(TestInnerCipher::ChaCha20),
+    );
+
+    // 1. File size exceeding max_total_decompressed_bytes rejected before KDF.
+    let tiny_file_limit = ImportLimits {
+        max_total_decompressed_bytes: 256,
+        ..ImportLimits::default()
+    };
+    assert!(matches!(
+        import_kdbx_with_limits(
+            &valid_kdbx4,
+            &KdbxCredentials::with_password("pw"),
+            &tiny_file_limit
+        ),
+        Err(ImportError::Security { .. })
+    ));
+    assert!(matches!(
+        import_kdbx_with_limits(
+            &valid_kdbx3,
+            &KdbxCredentials::with_password("pw"),
+            &tiny_file_limit
+        ),
+        Err(ImportError::Security { .. })
+    ));
+
+    // 2. Argon2 memory > max_kdf_memory_bytes (e.g. 4 GiB header) rejected immediately before Argon2 runs.
+    let huge_mem_kdbx4 =
+        build_kdbx4_header_only_for_dos(TestKdbx4Kdf::Argon2id, 2, 4 * 1024 * 1024 * 1024u64, 1);
+    assert!(matches!(
+        import_kdbx(&huge_mem_kdbx4, &KdbxCredentials::with_password("pw")),
+        Err(ImportError::Security { .. })
+    ));
+
+    // 3. Argon2 iterations > max_argon2_iterations rejected before Argon2 runs.
+    let huge_iters_kdbx4 =
+        build_kdbx4_header_only_for_dos(TestKdbx4Kdf::Argon2d, 1_000_000, 64 * 1024, 1);
+    assert!(matches!(
+        import_kdbx(&huge_iters_kdbx4, &KdbxCredentials::with_password("pw")),
+        Err(ImportError::Security { .. })
+    ));
+
+    // 4. Argon2 parallelism (lanes > 64 or 0) rejected before Argon2 runs.
+    let huge_lanes_kdbx4 =
+        build_kdbx4_header_only_for_dos(TestKdbx4Kdf::Argon2id, 1, 64 * 1024, 512);
+    assert!(matches!(
+        import_kdbx(&huge_lanes_kdbx4, &KdbxCredentials::with_password("pw")),
+        Err(ImportError::Security { .. })
+    ));
+    let zero_lanes_kdbx4 = build_kdbx4_header_only_for_dos(TestKdbx4Kdf::Argon2id, 1, 64 * 1024, 0);
+    assert!(matches!(
+        import_kdbx(&zero_lanes_kdbx4, &KdbxCredentials::with_password("pw")),
+        Err(ImportError::Security { .. })
+    ));
+
+    // 5. AES-KDF rounds > max_aes_kdf_rounds rejected before AES loop runs (both KDBX3 & KDBX4).
+    let huge_rounds_kdbx3 = build_kdbx3_header_only_for_dos(1_000_000_000);
+    assert!(matches!(
+        import_kdbx(&huge_rounds_kdbx3, &KdbxCredentials::with_password("pw")),
+        Err(ImportError::Security { .. })
+    ));
+    let huge_rounds_kdbx4 =
+        build_kdbx4_header_only_for_dos(TestKdbx4Kdf::AesKdf4Uuid, 1_000_000_000, 0, 0);
+    assert!(matches!(
+        import_kdbx(&huge_rounds_kdbx4, &KdbxCredentials::with_password("pw")),
+        Err(ImportError::Security { .. })
+    ));
+}
+
+#[test]
+fn kdbx_rejects_inner_payload_and_attachment_limits() {
+    let valid_kdbx4 = build_kdbx4_custom(
+        TestOuterCipher::ChaCha20,
+        true,
+        TestKdbx4Kdf::Argon2id,
+        1,
+        u64::from(Argon2Params::MIN_M_COST) * 1024,
+        1,
+        composite_key(Some("pw"), None),
+        build_rich_kdbx4_inner_payload(TestInnerCipher::ChaCha20),
+    );
+
+    // 6. Inner metadata payload exceeding max_metadata_bytes rejected cleanly.
+    let tight_meta = ImportLimits {
+        max_metadata_bytes: 128,
+        ..ImportLimits::default()
+    };
+    assert!(matches!(
+        import_kdbx_with_limits(
+            &valid_kdbx4,
+            &KdbxCredentials::with_password("pw"),
+            &tight_meta
+        ),
+        Err(ImportError::Security { .. })
+    ));
+
+    // 7. Entry count exceeding max_archive_entries rejected cleanly.
+    let tight_entries = ImportLimits {
+        max_archive_entries: 2,
+        ..ImportLimits::default()
+    };
+    assert!(matches!(
+        import_kdbx_with_limits(
+            &valid_kdbx4,
+            &KdbxCredentials::with_password("pw"),
+            &tight_entries
+        ),
+        Err(ImportError::Security { .. })
+    ));
+
+    // 8. Oversized single attachment skipped with WarningCode::OversizedEntrySkipped.
+    let tight_att = ImportLimits {
+        max_attachment_bytes: 4,
+        ..ImportLimits::default()
+    };
+    let skipped = import_kdbx_with_limits(
+        &valid_kdbx4,
+        &KdbxCredentials::with_password("pw"),
+        &tight_att,
+    )
+    .unwrap();
+    let portal = skipped
+        .vaults
+        .iter()
+        .flat_map(|v| &v.items)
+        .find(|i| i.plaintext.name == "Prod Portal")
+        .unwrap();
+    assert_eq!(portal.attachments.len(), 0);
+    assert!(
+        skipped
+            .warnings
+            .iter()
+            .any(|w| w.code == WarningCode::OversizedEntrySkipped)
+    );
+
+    // 9. Total payload + attachments exceeding max_total_decompressed_bytes rejected cleanly.
+    let huge_att_xml = build_kdbx4_inner_payload_with_attachment(&vec![0xAB; 16 * 1024]);
+    let db_big_att = build_kdbx4_custom(
+        TestOuterCipher::ChaCha20,
+        true,
+        TestKdbx4Kdf::Argon2id,
+        1,
+        u64::from(Argon2Params::MIN_M_COST) * 1024,
+        1,
+        composite_key(Some("pw"), None),
+        huge_att_xml,
+    );
+    let tight_total = ImportLimits {
+        max_total_decompressed_bytes: 4096,
+        ..ImportLimits::default()
+    };
+    assert!(matches!(
+        import_kdbx_with_limits(
+            &db_big_att,
+            &KdbxCredentials::with_password("pw"),
+            &tight_total
+        ),
+        Err(ImportError::Security { .. })
+    ));
+}
+
+#[test]
+fn kdbx_rejects_malformed_variant_dictionary() {
+    // Malformed VariantDictionary integer lengths rejected cleanly without panic.
+    let mut bad_vd = Vec::new();
+    bad_vd.extend_from_slice(&0x0100u16.to_le_bytes());
+    push_vd_entry(
+        &mut bad_vd,
+        0x42,
+        "$UUID",
+        &[
+            0x9E, 0x29, 0x8B, 0x19, 0x56, 0xDB, 0x47, 0x73, 0xB2, 0x3D, 0xFC, 0x3E, 0xC6, 0xF0,
+            0xA1, 0xE6,
+        ],
+    );
+    push_vd_entry(&mut bad_vd, 0x04, "P", &[1, 2]); // truncated u32 (2 bytes instead of 4)
+    bad_vd.push(0x00);
+    let mut bad_kdbx4 = Vec::new();
+    bad_kdbx4.extend_from_slice(&[0x03, 0xD9, 0xA2, 0x9A, 0x67, 0xFB, 0x4B, 0xB5]);
+    bad_kdbx4.extend_from_slice(&0u16.to_le_bytes());
+    bad_kdbx4.extend_from_slice(&4u16.to_le_bytes());
+    push_kdbx4_tlv(
+        &mut bad_kdbx4,
+        2,
+        &[
+            0x31, 0xC1, 0xF2, 0xE6, 0xBF, 0x71, 0x43, 0x50, 0xBE, 0x58, 0x05, 0x21, 0x6A, 0xFC,
+            0x5A, 0xFF,
+        ],
+    );
+    push_kdbx4_tlv(&mut bad_kdbx4, 3, &1u32.to_le_bytes());
+    push_kdbx4_tlv(&mut bad_kdbx4, 4, &[0x11; 32]);
+    push_kdbx4_tlv(&mut bad_kdbx4, 7, &[0x22; 16]);
+    push_kdbx4_tlv(&mut bad_kdbx4, 11, &bad_vd);
+    push_kdbx4_tlv(&mut bad_kdbx4, 0, b"\r\n\r\n");
+    bad_kdbx4.extend_from_slice(&Sha256::digest(&bad_kdbx4));
+    bad_kdbx4.extend_from_slice(&[0u8; 32]);
+    assert!(matches!(
+        import_kdbx(&bad_kdbx4, &KdbxCredentials::with_password("pw")),
+        Err(ImportError::Malformed { .. })
     ));
 }
 
@@ -1224,6 +1607,39 @@ async fn dern_backup_round_trip_tamper_and_reauth_export() {
     assert!(json_out.contents.contains("new-pw"));
 }
 
+#[tokio::test]
+async fn dern_authorized_plaintext_export_policy() {
+    let (_net, _engine, _personal, batch) = seed_github_engine().await;
+    let issued_at = 1_700_000_000u64;
+    let csv_auth =
+        ExportAuthorization::new(ExportFormat::PlaintextCsv, true, issued_at, issued_at).unwrap();
+    let json_auth =
+        ExportAuthorization::new(ExportFormat::PlaintextJson, true, issued_at, issued_at).unwrap();
+    let auth_csv =
+        export_plaintext_csv_authorized(&batch, &csv_auth, issued_at + MAX_EXPORT_REAUTH_AGE_SECS)
+            .unwrap();
+    assert!(auth_csv.contents.contains("incoming-pw"));
+    let auth_json = export_plaintext_json_authorized(&batch, &json_auth, issued_at + 10).unwrap();
+    assert!(auth_json.contents.contains("new-pw"));
+
+    assert!(matches!(
+        export_plaintext_csv_authorized(&batch, &json_auth, issued_at),
+        Err(ImportError::Core(dern_core::Error::NotAuthorized(_)))
+    ));
+    assert!(matches!(
+        export_plaintext_json_authorized(&batch, &csv_auth, issued_at),
+        Err(ImportError::Core(dern_core::Error::NotAuthorized(_)))
+    ));
+    assert!(matches!(
+        export_plaintext_csv_authorized(
+            &batch,
+            &csv_auth,
+            issued_at + MAX_EXPORT_REAUTH_AGE_SECS + 1,
+        ),
+        Err(ImportError::Core(dern_core::Error::NotAuthorized(_)))
+    ));
+}
+
 #[test]
 fn backup_round_trip_preserves_standalone_passkeys_and_attachments() {
     let (_raw, pkcs8) = sample_p256_raw_and_pkcs8();
@@ -1300,6 +1716,11 @@ fn kdbx3_sample_xml(header_hash_b64: &str, protected_key: &[u8; 32]) -> String {
     att_gz.write_all(b"kdbx3-attachment").unwrap();
     let att_b64 = BASE64_STD.encode(att_gz.finish().unwrap());
 
+    let root_uuid = BASE64_STD.encode([0xA1u8; 16]);
+    let notes_uuid = BASE64_STD.encode([0xA2u8; 16]);
+    let e1_uuid = BASE64_STD.encode([0xB1u8; 16]);
+    let e2_uuid = BASE64_STD.encode([0xB2u8; 16]);
+
     format!(
         r#"<?xml version="1.0" encoding="utf-8" standalone="yes"?>
 <KeePassFile>
@@ -1312,9 +1733,10 @@ fn kdbx3_sample_xml(header_hash_b64: &str, protected_key: &[u8; 32]) -> String {
   </Meta>
   <Root>
     <Group>
+      <UUID>{root_uuid}</UUID>
       <Name>KeeVault</Name>
       <Entry>
-        <UUID>entry-1</UUID>
+        <UUID>{e1_uuid}</UUID>
         <Tags>import;kdbx</Tags>
         <Times><CreationTime>2024-01-01T00:00:00Z</CreationTime><LastModificationTime>2024-02-01T00:00:00Z</LastModificationTime></Times>
         <String><Key>Title</Key><Value>Keepass Login</Value></String>
@@ -1324,15 +1746,17 @@ fn kdbx3_sample_xml(header_hash_b64: &str, protected_key: &[u8; 32]) -> String {
         <Binary><Key>secret.txt</Key><Value Ref="0"/></Binary>
         <History>
           <Entry>
+            <UUID>{e1_uuid}</UUID>
             <String><Key>Title</Key><Value>Keepass Login</Value></String>
             <String><Key>Password</Key><Value Protected="True">{old_pw_enc}</Value></String>
           </Entry>
         </History>
       </Entry>
       <Group>
+        <UUID>{notes_uuid}</UUID>
         <Name>Notes</Name>
         <Entry>
-          <UUID>entry-2</UUID>
+          <UUID>{e2_uuid}</UUID>
           <String><Key>Title</Key><Value>Plain Note</Value></String>
           <String><Key>Notes</Key><Value>Note body</Value></String>
         </Entry>
@@ -1447,6 +1871,9 @@ fn kdbx4_sample_inner_payload() -> Vec<u8> {
         "otpauth://totp/KDBX4?secret=JBSWY3DPEHPK3PXP",
     );
     let time_b64 = BASE64_STD.encode((62_135_596_800i64 + 1_700_000_000i64).to_le_bytes());
+    let root_uuid = BASE64_STD.encode([0xC1u8; 16]);
+    let e1_uuid = BASE64_STD.encode([0xD1u8; 16]);
+    let e2_uuid = BASE64_STD.encode([0xD2u8; 16]);
 
     let mut inner_payload = Vec::new();
     push_kdbx4_tlv(&mut inner_payload, 0x01, &3u32.to_le_bytes());
@@ -1462,9 +1889,10 @@ fn kdbx4_sample_inner_payload() -> Vec<u8> {
   <Meta><DatabaseName>Kdbx4Vault</DatabaseName></Meta>
   <Root>
     <Group>
+      <UUID>{root_uuid}</UUID>
       <Name>Kdbx4Vault</Name>
       <Entry>
-        <UUID>k4-1</UUID>
+        <UUID>{e1_uuid}</UUID>
         <Times><CreationTime>{time_b64}</CreationTime><LastModificationTime>{time_b64}</LastModificationTime></Times>
         <String><Key>Title</Key><Value>KDBX4 Entry</Value></String>
         <String><Key>UserName</Key><Value>alice</Value></String>
@@ -1474,7 +1902,7 @@ fn kdbx4_sample_inner_payload() -> Vec<u8> {
         <Binary><Key>inner.bin</Key><Value Ref="0"/></Binary>
       </Entry>
       <Entry>
-        <UUID>k4-2</UUID>
+        <UUID>{e2_uuid}</UUID>
         <String><Key>Title</Key><Value>Secret Note</Value></String>
         <String><Key>Notes</Key><Value>Inside KDBX4</Value></String>
       </Entry>
@@ -1619,4 +2047,912 @@ fn append_kdbx4_hmac_block(out: &mut Vec<u8>, hmac_base: &[u8; 64], idx: u64, ct
     out.extend_from_slice(&mac.finalize().into_bytes());
     out.extend_from_slice(&len_bytes);
     out.extend_from_slice(ct);
+}
+
+#[derive(Clone, Copy)]
+enum TestOuterCipher {
+    Aes256Cbc,
+    ChaCha20,
+    TwofishCbc,
+}
+
+impl TestOuterCipher {
+    fn uuid(self) -> [u8; 16] {
+        match self {
+            Self::Aes256Cbc => [
+                0x31, 0xC1, 0xF2, 0xE6, 0xBF, 0x71, 0x43, 0x50, 0xBE, 0x58, 0x05, 0x21, 0x6A, 0xFC,
+                0x5A, 0xFF,
+            ],
+            Self::ChaCha20 => [
+                0xD6, 0x03, 0x8A, 0x2B, 0x8B, 0x6F, 0x4C, 0xB5, 0xA5, 0x24, 0x33, 0x9A, 0x31, 0xDB,
+                0xB5, 0x9A,
+            ],
+            Self::TwofishCbc => [
+                0xAD, 0x68, 0xF2, 0x9F, 0x57, 0x6F, 0x4B, 0xB9, 0xA3, 0x6A, 0xD4, 0x7A, 0xF9, 0x65,
+                0x34, 0x6C,
+            ],
+        }
+    }
+
+    fn iv(self) -> Vec<u8> {
+        match self {
+            Self::ChaCha20 => vec![0x41u8; 12],
+            Self::Aes256Cbc | Self::TwofishCbc => vec![0x41u8; 16],
+        }
+    }
+
+    fn encrypt(self, key: &[u8; 32], iv: &[u8], plaintext: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Aes256Cbc => {
+                let mut buf = plaintext.to_vec();
+                let pt_len = buf.len();
+                buf.resize(pt_len + 16, 0);
+                let enc_len = CbcEncryptor::<Aes256>::new_from_slices(key, iv)
+                    .unwrap()
+                    .encrypt_padded_mut::<Pkcs7>(&mut buf, pt_len)
+                    .unwrap()
+                    .len();
+                buf.truncate(enc_len);
+                buf
+            }
+            Self::ChaCha20 => {
+                let mut buf = plaintext.to_vec();
+                ChaCha20::new_from_slices(key, iv)
+                    .unwrap()
+                    .apply_keystream(&mut buf);
+                buf
+            }
+            Self::TwofishCbc => Twofish256Test::new(key).cbc_pkcs7_encrypt(iv, plaintext),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TestInnerCipher {
+    Plain,
+    Salsa20,
+    ChaCha20,
+}
+
+impl TestInnerCipher {
+    fn id(self) -> u32 {
+        match self {
+            Self::Plain => 0,
+            Self::Salsa20 => 2,
+            Self::ChaCha20 => 3,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TestKdbx4Kdf {
+    Argon2d,
+    Argon2id,
+    AesKdfLegacyUuid,
+    AesKdf4Uuid,
+}
+
+impl TestKdbx4Kdf {
+    fn uuid(self) -> [u8; 16] {
+        match self {
+            Self::Argon2d => [
+                0xEF, 0x63, 0x6D, 0xDF, 0x8C, 0x29, 0x44, 0x4B, 0x91, 0xF7, 0xA9, 0xA4, 0x03, 0xE3,
+                0x0A, 0x0C,
+            ],
+            Self::Argon2id => [
+                0x9E, 0x29, 0x8B, 0x19, 0x56, 0xDB, 0x47, 0x73, 0xB2, 0x3D, 0xFC, 0x3E, 0xC6, 0xF0,
+                0xA1, 0xE6,
+            ],
+            Self::AesKdfLegacyUuid => [
+                0xC9, 0xD9, 0xF3, 0x9A, 0x62, 0x8A, 0x44, 0x60, 0xBF, 0x74, 0x0D, 0x08, 0xC1, 0x8A,
+                0x4F, 0xEA,
+            ],
+            Self::AesKdf4Uuid => [
+                0x7C, 0x02, 0xBB, 0x82, 0x79, 0xA7, 0x4A, 0xC0, 0x92, 0x7D, 0x11, 0x4A, 0x00, 0x64,
+                0x82, 0x38,
+            ],
+        }
+    }
+}
+
+enum InnerProtectHelper {
+    Plain,
+    Salsa20(Salsa20),
+    ChaCha20(ChaCha20),
+}
+
+impl InnerProtectHelper {
+    fn new(kind: TestInnerCipher, key: &[u8]) -> Self {
+        match kind {
+            TestInnerCipher::Plain => Self::Plain,
+            TestInnerCipher::Salsa20 => {
+                let s_key: [u8; 32] = Sha256::digest(key).into();
+                let s_iv = [0xE8, 0x30, 0x09, 0x4B, 0x97, 0x20, 0x5D, 0x2A];
+                Self::Salsa20(Salsa20::new(
+                    GenericArray::from_slice(&s_key),
+                    GenericArray::from_slice(&s_iv),
+                ))
+            }
+            TestInnerCipher::ChaCha20 => {
+                let digest: [u8; 64] = Sha512::digest(key).into();
+                Self::ChaCha20(ChaCha20::new(
+                    GenericArray::from_slice(&digest[..32]),
+                    GenericArray::from_slice(&digest[32..44]),
+                ))
+            }
+        }
+    }
+
+    fn protect_b64(&mut self, plain: &str) -> String {
+        let mut bytes = plain.as_bytes().to_vec();
+        match self {
+            Self::Plain => {}
+            Self::Salsa20(stream) => stream.apply_keystream(&mut bytes),
+            Self::ChaCha20(stream) => stream.apply_keystream(&mut bytes),
+        }
+        BASE64_STD.encode(bytes)
+    }
+}
+
+fn make_v1_xml_keyfile(key: &[u8; 32]) -> String {
+    let b64 = BASE64_STD.encode(key);
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+         <KeyFile><Meta><Version>1.00</Version></Meta>\
+         <Key><Data>\n  {b64}\n</Data></Key></KeyFile>"
+    )
+}
+
+fn make_v2_xml_keyfile(key: &[u8; 32]) -> String {
+    let hash = &Sha256::digest(key)[..4];
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+         <KeyFile><Meta><Version>2.0</Version></Meta>\
+         <Key><Data Hash=\"{}\">{}</Data></Key></KeyFile>",
+        hex_str(hash),
+        hex_str(key),
+    )
+}
+
+fn composite_key(password: Option<&str>, keyfile_32: Option<&[u8; 32]>) -> [u8; 32] {
+    let mut parts = Vec::new();
+    if let Some(pw) = password {
+        parts.extend_from_slice(&Sha256::digest(pw.as_bytes()));
+    }
+    if let Some(kf) = keyfile_32 {
+        parts.extend_from_slice(kf);
+    }
+    Sha256::digest(&parts).into()
+}
+
+fn build_rich_kdbx_binaries_xml(include_meta_binaries: bool) -> String {
+    if !include_meta_binaries {
+        return String::new();
+    }
+    let mut cert_gz = GzEncoder::new(Vec::new(), Compression::default());
+    cert_gz.write_all(b"-----BEGIN CERTIFICATE-----").unwrap();
+    let cert_gz_b64 = BASE64_STD.encode(cert_gz.finish().unwrap());
+    let raw_att_b64 = BASE64_STD.encode(b"raw-key-blob");
+    format!(
+        "<Binaries>\
+           <Binary ID=\"0\" Compressed=\"True\">{cert_gz_b64}</Binary>\
+           <Binary ID=\"1\" Compressed=\"False\">{raw_att_b64}</Binary>\
+         </Binaries>"
+    )
+}
+
+fn build_rich_kdbx_xml(
+    protected_key: &[u8],
+    inner_kind: TestInnerCipher,
+    include_meta_binaries: bool,
+    binary_timestamps: bool,
+) -> String {
+    let mut helper = InnerProtectHelper::new(inner_kind, protected_key);
+    let pw_portal = helper.protect_b64("p@ss!root");
+    let otp_portal =
+        helper.protect_b64("otpauth://totp/Portal?secret=JBSWY3DPEHPK3PXP&period=30&digits=6");
+    let tok_portal = helper.protect_b64("tok-999");
+    let old_portal = helper.protect_b64("old-portal-pw");
+    let pw_keeotp = helper.protect_b64("bob-pw");
+    let seed_keeotp = helper.protect_b64("GEZDGNBVGY3TQOJQ");
+    let ssh_priv = helper
+        .protect_b64("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----");
+    let pw_retired = helper.protect_b64("retired-pw");
+
+    let binaries_xml = build_rich_kdbx_binaries_xml(include_meta_binaries);
+
+    let ts = if binary_timestamps {
+        BASE64_STD.encode((62_135_596_800i64 + 1_700_000_000i64).to_le_bytes())
+    } else {
+        "2023-11-14T22:13:20Z".to_owned()
+    };
+
+    let root_uuid = BASE64_STD.encode([0x10u8; 16]);
+    let eng_uuid = BASE64_STD.encode([0x11u8; 16]);
+    let infra_uuid = BASE64_STD.encode([0x12u8; 16]);
+    let recycle_uuid = BASE64_STD.encode([0x99u8; 16]);
+    let e_portal = BASE64_STD.encode([0x21u8; 16]);
+    let e_keeotp = BASE64_STD.encode([0x22u8; 16]);
+    let e_ssh = BASE64_STD.encode([0x23u8; 16]);
+    let e_retired = BASE64_STD.encode([0x24u8; 16]);
+
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<KeePassFile>
+  <Meta>
+    <DatabaseName>CorporateVault</DatabaseName>
+    <RecycleBinEnabled>True</RecycleBinEnabled>
+    <RecycleBinUUID>{recycle_uuid}</RecycleBinUUID>
+    {binaries_xml}
+  </Meta>
+  <Root>
+    <Group>
+      <UUID>{root_uuid}</UUID>
+      <Name>CorporateVault</Name>
+      <Entry>
+        <UUID>{e_portal}</UUID>
+        <Tags>prod;portal</Tags>
+        <Times><CreationTime>{ts}</CreationTime><LastModificationTime>{ts}</LastModificationTime></Times>
+        <String><Key>Title</Key><Value>Prod Portal</Value></String>
+        <String><Key>UserName</Key><Value>ops@corp</Value></String>
+        <String><Key>Password</Key><Value Protected="True">{pw_portal}</Value></String>
+        <String><Key>URL</Key><Value>https://portal.corp.example</Value></String>
+        <String><Key>otp</Key><Value Protected="True">{otp_portal}</Value></String>
+        <String><Key>API_Token</Key><Value Protected="True">{tok_portal}</Value></String>
+        <String><Key>Environment</Key><Value>production</Value></String>
+        <Binary><Key>cert.pem</Key><Value Ref="0"/></Binary>
+        <Binary><Key>raw.key</Key><Value Ref="1"/></Binary>
+        <History>
+          <Entry>
+            <UUID>{e_portal}</UUID>
+            <String><Key>Title</Key><Value>Prod Portal</Value></String>
+            <String><Key>Password</Key><Value Protected="True">{old_portal}</Value></String>
+          </Entry>
+        </History>
+      </Entry>
+      <Group>
+        <UUID>{eng_uuid}</UUID>
+        <Name>Engineering</Name>
+        <Group>
+          <UUID>{infra_uuid}</UUID>
+          <Name>Infra</Name>
+          <Entry>
+            <UUID>{e_keeotp}</UUID>
+            <String><Key>Title</Key><Value>KeeOtp Entry</Value></String>
+            <String><Key>UserName</Key><Value>bob</Value></String>
+            <String><Key>Password</Key><Value Protected="True">{pw_keeotp}</Value></String>
+            <String><Key>URL</Key><Value>https://sso.infra.example</Value></String>
+            <String><Key>TOTP Seed</Key><Value Protected="True">{seed_keeotp}</Value></String>
+            <String><Key>TOTP Settings</Key><Value>60;8;SHA256</Value></String>
+            <String><Key>BackupOTP</Key><Value>123456</Value></String>
+          </Entry>
+          <Entry>
+            <UUID>{e_ssh}</UUID>
+            <String><Key>Title</Key><Value>Deploy SSH</Value></String>
+            <String><Key>SSHPrivateKey</Key><Value Protected="True">{ssh_priv}</Value></String>
+          </Entry>
+        </Group>
+      </Group>
+      <Group>
+        <UUID>{recycle_uuid}</UUID>
+        <Name>Recycle Bin</Name>
+        <Entry>
+          <UUID>{e_retired}</UUID>
+          <String><Key>Title</Key><Value>Old Retired Account</Value></String>
+          <String><Key>UserName</Key><Value>old</Value></String>
+          <String><Key>Password</Key><Value Protected="True">{pw_retired}</Value></String>
+          <String><Key>URL</Key><Value>https://old.example.com</Value></String>
+        </Entry>
+      </Group>
+    </Group>
+  </Root>
+</KeePassFile>"#
+    )
+}
+
+fn build_rich_kdbx4_inner_payload(inner_kind: TestInnerCipher) -> Vec<u8> {
+    let inner_key = [0x65u8; 64];
+    let mut inner_payload = Vec::new();
+    push_kdbx4_tlv(&mut inner_payload, 0x01, &inner_kind.id().to_le_bytes());
+    push_kdbx4_tlv(&mut inner_payload, 0x02, &inner_key);
+    let mut bin0 = vec![0x00u8];
+    bin0.extend_from_slice(b"-----BEGIN CERTIFICATE-----");
+    push_kdbx4_tlv(&mut inner_payload, 0x03, &bin0);
+    let mut bin1 = vec![0x01u8];
+    bin1.extend_from_slice(b"raw-key-blob");
+    push_kdbx4_tlv(&mut inner_payload, 0x03, &bin1);
+    push_kdbx4_tlv(&mut inner_payload, 0x00, &[]);
+    let xml = build_rich_kdbx_xml(&inner_key, inner_kind, false, true);
+    inner_payload.extend_from_slice(xml.as_bytes());
+    inner_payload
+}
+
+fn build_kdbx4_inner_payload_with_attachment(att_bytes: &[u8]) -> Vec<u8> {
+    let inner_key = [0x66u8; 64];
+    let mut helper = InnerProtectHelper::new(TestInnerCipher::ChaCha20, &inner_key);
+    let pw = helper.protect_b64("pw");
+    let root_uuid = BASE64_STD.encode([0x71u8; 16]);
+    let entry_uuid = BASE64_STD.encode([0x72u8; 16]);
+
+    let mut inner_payload = Vec::new();
+    push_kdbx4_tlv(&mut inner_payload, 0x01, &3u32.to_le_bytes());
+    push_kdbx4_tlv(&mut inner_payload, 0x02, &inner_key);
+    let mut bin0 = vec![0x00u8];
+    bin0.extend_from_slice(att_bytes);
+    push_kdbx4_tlv(&mut inner_payload, 0x03, &bin0);
+    push_kdbx4_tlv(&mut inner_payload, 0x00, &[]);
+
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<KeePassFile>
+  <Meta><DatabaseName>BigAttVault</DatabaseName></Meta>
+  <Root>
+    <Group>
+      <UUID>{root_uuid}</UUID>
+      <Name>BigAttVault</Name>
+      <Entry>
+        <UUID>{entry_uuid}</UUID>
+        <String><Key>Title</Key><Value>Big Attachment</Value></String>
+        <String><Key>UserName</Key><Value>alice</Value></String>
+        <String><Key>Password</Key><Value Protected="True">{pw}</Value></String>
+        <Binary><Key>huge.bin</Key><Value Ref="0"/></Binary>
+      </Entry>
+    </Group>
+  </Root>
+</KeePassFile>"#
+    );
+    inner_payload.extend_from_slice(xml.as_bytes());
+    inner_payload
+}
+
+fn build_kdbx3_custom(
+    cipher: TestOuterCipher,
+    compressed: bool,
+    inner_cipher: TestInnerCipher,
+    rounds: u64,
+    composite: [u8; 32],
+    make_xml: impl FnOnce(&[u8], TestInnerCipher) -> String,
+) -> Vec<u8> {
+    let master_seed = [0x12u8; 32];
+    let transform_seed = [0x23u8; 32];
+    let iv = cipher.iv();
+    let protected_key = [0x45u8; 32];
+    let stream_start = [0x56u8; 32];
+    let comp_flag = u32::from(compressed);
+
+    let mut header = Vec::new();
+    header.extend_from_slice(&[0x03, 0xD9, 0xA2, 0x9A, 0x67, 0xFB, 0x4B, 0xB5]);
+    header.extend_from_slice(&1u16.to_le_bytes());
+    header.extend_from_slice(&3u16.to_le_bytes());
+    push_kdbx3_tlv(&mut header, 2, &cipher.uuid());
+    push_kdbx3_tlv(&mut header, 3, &comp_flag.to_le_bytes());
+    push_kdbx3_tlv(&mut header, 4, &master_seed);
+    push_kdbx3_tlv(&mut header, 5, &transform_seed);
+    push_kdbx3_tlv(&mut header, 6, &rounds.to_le_bytes());
+    push_kdbx3_tlv(&mut header, 7, &iv);
+    push_kdbx3_tlv(&mut header, 8, &protected_key);
+    push_kdbx3_tlv(&mut header, 9, &stream_start);
+    push_kdbx3_tlv(&mut header, 10, &inner_cipher.id().to_le_bytes());
+    push_kdbx3_tlv(&mut header, 0, b"\r\n\r\n");
+
+    let xml = make_xml(&protected_key, inner_cipher);
+    let block_payload = if compressed {
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(xml.as_bytes()).unwrap();
+        gz.finish().unwrap()
+    } else {
+        xml.into_bytes()
+    };
+
+    let mut blocks = Vec::new();
+    blocks.extend_from_slice(&stream_start);
+    blocks.extend_from_slice(&0u32.to_le_bytes());
+    blocks.extend_from_slice(&Sha256::digest(&block_payload));
+    blocks.extend_from_slice(&u32::try_from(block_payload.len()).unwrap().to_le_bytes());
+    blocks.extend_from_slice(&block_payload);
+    blocks.extend_from_slice(&1u32.to_le_bytes());
+    blocks.extend_from_slice(&[0u8; 32]);
+    blocks.extend_from_slice(&0u32.to_le_bytes());
+
+    let transformed = aes_kdf_derive(composite, &transform_seed, rounds);
+    let mut m_in = Vec::new();
+    m_in.extend_from_slice(&master_seed);
+    m_in.extend_from_slice(&transformed);
+    let master_key: [u8; 32] = Sha256::digest(&m_in).into();
+
+    let encrypted = cipher.encrypt(&master_key, &iv, &blocks);
+    let mut out = header;
+    out.extend_from_slice(&encrypted);
+    out
+}
+
+#[allow(clippy::too_many_arguments)] // Test builder parameterizes cipher, compression, KDF, bounds, and inner payload independently.
+fn build_kdbx4_custom(
+    cipher: TestOuterCipher,
+    compressed: bool,
+    kdf: TestKdbx4Kdf,
+    rounds_or_iters: u64,
+    mem_bytes: u64,
+    lanes: u32,
+    composite: [u8; 32],
+    inner_payload: Vec<u8>,
+) -> Vec<u8> {
+    let master_seed = [0x24u8; 32];
+    let salt = [0x34u8; 32];
+    let iv = cipher.iv();
+    let comp_flag = u32::from(compressed);
+
+    let mut kdf_dict = Vec::new();
+    kdf_dict.extend_from_slice(&0x0100u16.to_le_bytes());
+    push_vd_entry(&mut kdf_dict, 0x42, "$UUID", &kdf.uuid());
+    match kdf {
+        TestKdbx4Kdf::Argon2d | TestKdbx4Kdf::Argon2id => {
+            push_vd_entry(&mut kdf_dict, 0x42, "S", &salt);
+            push_vd_entry(&mut kdf_dict, 0x04, "P", &lanes.to_le_bytes());
+            push_vd_entry(&mut kdf_dict, 0x05, "M", &mem_bytes.to_le_bytes());
+            push_vd_entry(&mut kdf_dict, 0x05, "I", &rounds_or_iters.to_le_bytes());
+            push_vd_entry(&mut kdf_dict, 0x04, "V", &0x13u32.to_le_bytes());
+        }
+        TestKdbx4Kdf::AesKdfLegacyUuid | TestKdbx4Kdf::AesKdf4Uuid => {
+            push_vd_entry(&mut kdf_dict, 0x42, "S", &salt);
+            push_vd_entry(&mut kdf_dict, 0x05, "R", &rounds_or_iters.to_le_bytes());
+        }
+    }
+    kdf_dict.push(0x00);
+
+    let mut header = Vec::new();
+    header.extend_from_slice(&[0x03, 0xD9, 0xA2, 0x9A, 0x67, 0xFB, 0x4B, 0xB5]);
+    header.extend_from_slice(&0u16.to_le_bytes());
+    header.extend_from_slice(&4u16.to_le_bytes());
+    push_kdbx4_tlv(&mut header, 2, &cipher.uuid());
+    push_kdbx4_tlv(&mut header, 3, &comp_flag.to_le_bytes());
+    push_kdbx4_tlv(&mut header, 4, &master_seed);
+    push_kdbx4_tlv(&mut header, 7, &iv);
+    push_kdbx4_tlv(&mut header, 11, &kdf_dict);
+    push_kdbx4_tlv(&mut header, 0, b"\r\n\r\n");
+
+    let transformed = match kdf {
+        TestKdbx4Kdf::Argon2d | TestKdbx4Kdf::Argon2id => {
+            let alg = if matches!(kdf, TestKdbx4Kdf::Argon2d) {
+                Algorithm::Argon2d
+            } else {
+                Algorithm::Argon2id
+            };
+            let m_kib = u32::try_from(mem_bytes / 1024).unwrap();
+            let t_cost = u32::try_from(rounds_or_iters).unwrap();
+            let params = Params::new(m_kib, t_cost, lanes, Some(32)).unwrap();
+            let mut out = [0u8; 32];
+            Argon2::new(alg, Version::V0x13, params)
+                .hash_password_into(&composite, &salt, &mut out)
+                .unwrap();
+            out
+        }
+        TestKdbx4Kdf::AesKdfLegacyUuid | TestKdbx4Kdf::AesKdf4Uuid => {
+            aes_kdf_derive(composite, &salt, rounds_or_iters)
+        }
+    };
+
+    let mut key_in = Vec::new();
+    key_in.extend_from_slice(&master_seed);
+    key_in.extend_from_slice(&transformed);
+    let master_key: [u8; 32] = Sha256::digest(&key_in).into();
+    key_in.push(0x01);
+    let hmac_base: [u8; 64] = Sha512::digest(&key_in).into();
+
+    let header_sha: [u8; 32] = Sha256::digest(&header).into();
+    let hdr_hmac_key: [u8; 64] =
+        Sha512::digest([u64::MAX.to_le_bytes().as_slice(), &hmac_base].concat()).into();
+    let mut hmac = <Hmac<Sha256> as Mac>::new_from_slice(&hdr_hmac_key).unwrap();
+    hmac.update(&header);
+    let header_hmac = hmac.finalize().into_bytes();
+
+    let payload_to_encrypt = if compressed {
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&inner_payload).unwrap();
+        gz.finish().unwrap()
+    } else {
+        inner_payload
+    };
+
+    let encrypted = cipher.encrypt(&master_key, &iv, &payload_to_encrypt);
+    let mut block_stream = Vec::new();
+    append_kdbx4_hmac_block(&mut block_stream, &hmac_base, 0, &encrypted);
+    append_kdbx4_hmac_block(&mut block_stream, &hmac_base, 1, &[]);
+
+    let mut out = header;
+    out.extend_from_slice(&header_sha);
+    out.extend_from_slice(&header_hmac);
+    out.extend_from_slice(&block_stream);
+    out
+}
+
+fn build_kdbx3_header_only_for_dos(rounds: u64) -> Vec<u8> {
+    let mut header = Vec::new();
+    header.extend_from_slice(&[0x03, 0xD9, 0xA2, 0x9A, 0x67, 0xFB, 0x4B, 0xB5]);
+    header.extend_from_slice(&1u16.to_le_bytes());
+    header.extend_from_slice(&3u16.to_le_bytes());
+    push_kdbx3_tlv(&mut header, 2, &TestOuterCipher::Aes256Cbc.uuid());
+    push_kdbx3_tlv(&mut header, 3, &1u32.to_le_bytes());
+    push_kdbx3_tlv(&mut header, 4, &[0x11; 32]);
+    push_kdbx3_tlv(&mut header, 5, &[0x22; 32]);
+    push_kdbx3_tlv(&mut header, 6, &rounds.to_le_bytes());
+    push_kdbx3_tlv(&mut header, 7, &[0x33; 16]);
+    push_kdbx3_tlv(&mut header, 8, &[0x44; 32]);
+    push_kdbx3_tlv(&mut header, 9, &[0x55; 32]);
+    push_kdbx3_tlv(&mut header, 10, &2u32.to_le_bytes());
+    push_kdbx3_tlv(&mut header, 0, b"\r\n\r\n");
+    header.extend_from_slice(&[0u8; 32]);
+    header
+}
+
+fn build_kdbx4_header_only_for_dos(
+    kdf: TestKdbx4Kdf,
+    rounds_or_iters: u64,
+    mem_bytes: u64,
+    lanes: u32,
+) -> Vec<u8> {
+    let mut kdf_dict = Vec::new();
+    kdf_dict.extend_from_slice(&0x0100u16.to_le_bytes());
+    push_vd_entry(&mut kdf_dict, 0x42, "$UUID", &kdf.uuid());
+    push_vd_entry(&mut kdf_dict, 0x42, "S", &[0x34; 32]);
+    match kdf {
+        TestKdbx4Kdf::Argon2d | TestKdbx4Kdf::Argon2id => {
+            push_vd_entry(&mut kdf_dict, 0x04, "P", &lanes.to_le_bytes());
+            push_vd_entry(&mut kdf_dict, 0x05, "M", &mem_bytes.to_le_bytes());
+            push_vd_entry(&mut kdf_dict, 0x05, "I", &rounds_or_iters.to_le_bytes());
+            push_vd_entry(&mut kdf_dict, 0x04, "V", &0x13u32.to_le_bytes());
+        }
+        TestKdbx4Kdf::AesKdfLegacyUuid | TestKdbx4Kdf::AesKdf4Uuid => {
+            push_vd_entry(&mut kdf_dict, 0x05, "R", &rounds_or_iters.to_le_bytes());
+        }
+    }
+    kdf_dict.push(0x00);
+
+    let mut header = Vec::new();
+    header.extend_from_slice(&[0x03, 0xD9, 0xA2, 0x9A, 0x67, 0xFB, 0x4B, 0xB5]);
+    header.extend_from_slice(&0u16.to_le_bytes());
+    header.extend_from_slice(&4u16.to_le_bytes());
+    push_kdbx4_tlv(&mut header, 2, &TestOuterCipher::Aes256Cbc.uuid());
+    push_kdbx4_tlv(&mut header, 3, &1u32.to_le_bytes());
+    push_kdbx4_tlv(&mut header, 4, &[0x24; 32]);
+    push_kdbx4_tlv(&mut header, 7, &[0x41; 16]);
+    push_kdbx4_tlv(&mut header, 11, &kdf_dict);
+    push_kdbx4_tlv(&mut header, 0, b"\r\n\r\n");
+
+    let sha: [u8; 32] = Sha256::digest(&header).into();
+    header.extend_from_slice(&sha);
+    header.extend_from_slice(&[0u8; 32]);
+    header
+}
+
+fn aes_kdf_derive(mut comp: [u8; 32], seed: &[u8; 32], rounds: u64) -> [u8; 32] {
+    let aes_kdf = Aes256::new_from_slice(seed).unwrap();
+    let (left, right) = comp.split_at_mut(16);
+    for _ in 0..rounds {
+        aes_kdf.encrypt_block(GenericArray::from_mut_slice(left));
+        aes_kdf.encrypt_block(GenericArray::from_mut_slice(right));
+    }
+    Sha256::digest(comp).into()
+}
+
+fn assert_rich_kdbx_batch(batch: &dern_import::ImportBatch) {
+    assert_eq!(batch.source, ImportSource::KeePassKdbx);
+    assert_eq!(batch.total_items(), 4);
+
+    let find_item = |name: &str| {
+        batch
+            .vaults
+            .iter()
+            .flat_map(|v| &v.items)
+            .find(|i| i.plaintext.name == name)
+            .unwrap_or_else(|| panic!("missing imported KDBX item {name}"))
+    };
+
+    let portal = find_item("Prod Portal");
+    assert_eq!(portal.vault_name, "CorporateVault");
+    assert_eq!(portal.plaintext.kind.as_str(), "#Login");
+    assert_eq!(portal.plaintext.fields["username"], "ops@corp");
+    assert_eq!(portal.plaintext.fields["password"], "p@ss!root");
+    assert_eq!(portal.plaintext.tags, vec!["prod", "portal"]);
+    assert!(portal.plaintext.created_at > 1_600_000_000);
+    assert!(portal.plaintext.has_totp());
+    let portal_otp = totp_at(&portal.plaintext.fields["totp"], 1_700_000_000).unwrap();
+    assert_eq!(portal_otp.code.len(), 6);
+    assert_eq!(portal_otp.period, 30);
+    assert_eq!(portal.history.len(), 1);
+    assert_eq!(portal.history[0].fields["password"], "old-portal-pw");
+    assert_eq!(portal.attachments.len(), 2);
+    assert!(
+        portal
+            .attachments
+            .iter()
+            .any(|a| a.filename == "cert.pem"
+                && a.bytes.as_slice() == b"-----BEGIN CERTIFICATE-----")
+    );
+    assert!(
+        portal
+            .attachments
+            .iter()
+            .any(|a| a.filename == "raw.key" && a.bytes.as_slice() == b"raw-key-blob")
+    );
+    let custom = &portal.plaintext.sections[0].fields;
+    assert!(custom.iter().any(|f| {
+        f.label == "API_Token" && f.value == "tok-999" && f.kind == CustomFieldKind::Concealed
+    }));
+    assert!(custom.iter().any(|f| {
+        f.label == "Environment" && f.value == "production" && f.kind == CustomFieldKind::Text
+    }));
+
+    let keeotp = find_item("KeeOtp Entry");
+    assert_eq!(keeotp.vault_name, "Engineering / Infra");
+    assert_eq!(keeotp.plaintext.fields["username"], "bob");
+    assert_eq!(keeotp.plaintext.fields["password"], "bob-pw");
+    assert!(keeotp.plaintext.has_totp());
+    let keeotp_code = totp_at(&keeotp.plaintext.fields["totp"], 1_700_000_000).unwrap();
+    assert_eq!(keeotp_code.period, 60);
+    assert_eq!(keeotp_code.code.len(), 8);
+    assert!(
+        keeotp
+            .plaintext
+            .sections
+            .iter()
+            .flat_map(|s| &s.fields)
+            .any(|f| f.label == "BackupOTP" && f.value == "123456")
+    );
+    assert!(
+        !keeotp
+            .plaintext
+            .sections
+            .iter()
+            .flat_map(|s| &s.fields)
+            .any(|f| f.label == "TOTP Settings")
+    );
+
+    let ssh = find_item("Deploy SSH");
+    assert_eq!(ssh.vault_name, "Engineering / Infra");
+    assert_eq!(ssh.plaintext.kind.as_str(), "#SshKey");
+    assert!(ssh.plaintext.fields["privateKey"].contains("BEGIN OPENSSH PRIVATE KEY"));
+
+    let retired = find_item("Old Retired Account");
+    assert!(retired.plaintext.is_trashed());
+    assert!(
+        batch
+            .warnings
+            .iter()
+            .any(|w| w.item_name.as_deref() == Some("Old Retired Account")
+                && w.message.contains("Recycle Bin"))
+    );
+}
+
+// ── Minimal Pure-Rust Twofish-256 CBC Helper for Synthetic KDBX Fixtures ──────
+
+const TF_QORD: [[usize; 5]; 4] = [
+    [1, 1, 0, 0, 1],
+    [0, 1, 1, 0, 0],
+    [0, 0, 0, 1, 1],
+    [1, 0, 1, 1, 0],
+];
+
+const TF_QBOX: [[[u8; 16]; 4]; 2] = [
+    [
+        [
+            0x8, 0x1, 0x7, 0xD, 0x6, 0xF, 0x3, 0x2, 0x0, 0xB, 0x5, 0x9, 0xE, 0xC, 0xA, 0x4,
+        ],
+        [
+            0xE, 0xC, 0xB, 0x8, 0x1, 0x2, 0x3, 0x5, 0xF, 0x4, 0xA, 0x6, 0x7, 0x0, 0x9, 0xD,
+        ],
+        [
+            0xB, 0xA, 0x5, 0xE, 0x6, 0xD, 0x9, 0x0, 0xC, 0x8, 0xF, 0x3, 0x2, 0x4, 0x7, 0x1,
+        ],
+        [
+            0xD, 0x7, 0xF, 0x4, 0x1, 0x2, 0x6, 0xE, 0x9, 0xB, 0x3, 0x0, 0x8, 0x5, 0xC, 0xA,
+        ],
+    ],
+    [
+        [
+            0x2, 0x8, 0xB, 0xD, 0xF, 0x7, 0x6, 0xE, 0x3, 0x1, 0x9, 0x4, 0x0, 0xA, 0xC, 0x5,
+        ],
+        [
+            0x1, 0xE, 0x2, 0xB, 0x4, 0xC, 0x3, 0x7, 0x6, 0xD, 0xA, 0x5, 0xF, 0x9, 0x0, 0x8,
+        ],
+        [
+            0x4, 0xC, 0x7, 0x5, 0x1, 0x6, 0x9, 0xA, 0x0, 0xE, 0xD, 0x8, 0x2, 0xB, 0x3, 0xF,
+        ],
+        [
+            0xB, 0x9, 0x5, 0x1, 0xC, 0x3, 0xD, 0xE, 0x6, 0x4, 0x7, 0xF, 0x2, 0x0, 0x8, 0xA,
+        ],
+    ],
+];
+
+const TF_RS: [[u8; 8]; 4] = [
+    [0x01, 0xA4, 0x55, 0x87, 0x5A, 0x58, 0xDB, 0x9E],
+    [0xA4, 0x56, 0x82, 0xF3, 0x1E, 0xC6, 0x68, 0xE5],
+    [0x02, 0xA1, 0xFC, 0xC1, 0x47, 0xAE, 0x3D, 0x19],
+    [0xA4, 0x55, 0x87, 0x5A, 0x58, 0xDB, 0x9E, 0x03],
+];
+
+fn tf_gf_mult(mut left: u8, mut right: u8, poly: u8) -> u8 {
+    let mut acc = 0u8;
+    while left > 0 {
+        if left & 1 == 1 {
+            acc ^= right;
+        }
+        left >>= 1;
+        if right & 0x80 == 0x80 {
+            right = (right << 1) ^ poly;
+        } else {
+            right <<= 1;
+        }
+    }
+    acc
+}
+
+fn tf_sbox(idx: usize, val: u8) -> u8 {
+    let (a0, b0) = ((val >> 4) & 15, val & 15);
+    let a1 = a0 ^ b0;
+    let b1 = (a0 ^ ((b0 << 3) | (b0 >> 1)) ^ (a0 << 3)) & 15;
+    let (a2, b2) = (
+        TF_QBOX[idx][0][usize::from(a1)],
+        TF_QBOX[idx][1][usize::from(b1)],
+    );
+    let a3 = a2 ^ b2;
+    let b3 = (a2 ^ ((b2 << 3) | (b2 >> 1)) ^ (a2 << 3)) & 15;
+    let (a4, b4) = (
+        TF_QBOX[idx][2][usize::from(a3)],
+        TF_QBOX[idx][3][usize::from(b3)],
+    );
+    (b4 << 4) + a4
+}
+
+fn tf_mds_col(byte_val: u8, col: usize) -> u32 {
+    let x5b = tf_gf_mult(byte_val, 0x5B, 0x69);
+    let xef = tf_gf_mult(byte_val, 0xEF, 0x69);
+    let vec = match col {
+        0 => [byte_val, x5b, xef, xef],
+        1 => [xef, xef, x5b, byte_val],
+        2 => [x5b, xef, byte_val, xef],
+        _ => [x5b, byte_val, xef, x5b],
+    };
+    u32::from_le_bytes(vec)
+}
+
+fn tf_mds_mult(bytes: [u8; 4]) -> u32 {
+    bytes
+        .iter()
+        .enumerate()
+        .fold(0u32, |acc, (idx, &b)| acc ^ tf_mds_col(b, idx))
+}
+
+fn tf_h(input: u32, key: &[u8; 32], offset: usize) -> u32 {
+    let mut y = input.to_le_bytes();
+    let idx6 = 4 * (6 + offset);
+    y[0] = tf_sbox(1, y[0]) ^ key[idx6];
+    y[1] = tf_sbox(0, y[1]) ^ key[idx6 + 1];
+    y[2] = tf_sbox(0, y[2]) ^ key[idx6 + 2];
+    y[3] = tf_sbox(1, y[3]) ^ key[idx6 + 3];
+
+    let idx4 = 4 * (4 + offset);
+    y[0] = tf_sbox(1, y[0]) ^ key[idx4];
+    y[1] = tf_sbox(1, y[1]) ^ key[idx4 + 1];
+    y[2] = tf_sbox(0, y[2]) ^ key[idx4 + 2];
+    y[3] = tf_sbox(0, y[3]) ^ key[idx4 + 3];
+
+    let idx2 = 4 * (2 + offset);
+    let idx0 = 4 * offset;
+    y[0] = tf_sbox(1, tf_sbox(0, tf_sbox(0, y[0]) ^ key[idx2]) ^ key[idx0]);
+    y[1] = tf_sbox(
+        0,
+        tf_sbox(0, tf_sbox(1, y[1]) ^ key[idx2 + 1]) ^ key[idx0 + 1],
+    );
+    y[2] = tf_sbox(
+        1,
+        tf_sbox(1, tf_sbox(0, y[2]) ^ key[idx2 + 2]) ^ key[idx0 + 2],
+    );
+    y[3] = tf_sbox(
+        0,
+        tf_sbox(1, tf_sbox(1, y[3]) ^ key[idx2 + 3]) ^ key[idx0 + 3],
+    );
+
+    tf_mds_mult(y)
+}
+
+struct Twofish256Test {
+    sbox_key: [u8; 16],
+    subkeys: [u32; 40],
+}
+
+impl Twofish256Test {
+    fn new(key: &[u8; 32]) -> Self {
+        let mut subkeys = [0u32; 40];
+        let rho = 0x0101_0101u32;
+        for step in 0..20usize {
+            let step_u32 = u32::try_from(step).unwrap();
+            let half_a = tf_h(rho * (2 * step_u32), key, 0);
+            let half_b = tf_h(rho * (2 * step_u32 + 1), key, 1).rotate_left(8);
+            let mixed = half_a.wrapping_add(half_b);
+            subkeys[2 * step] = mixed;
+            subkeys[2 * step + 1] = mixed.wrapping_add(half_b).rotate_left(9);
+        }
+
+        let mut sbox_key = [0u8; 16];
+        for (chunk_idx, out_chunk) in sbox_key.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let key_chunk = &key[chunk_idx * 8..(chunk_idx + 1) * 8];
+            for (row_idx, out_byte) in out_chunk.iter_mut().enumerate() {
+                let mut acc = 0u8;
+                for (col_idx, &k_byte) in key_chunk.iter().enumerate() {
+                    acc ^= tf_gf_mult(k_byte, TF_RS[row_idx][col_idx], 0x4D);
+                }
+                *out_byte = acc;
+            }
+        }
+        Self { sbox_key, subkeys }
+    }
+
+    fn g_func(&self, word: u32) -> u32 {
+        let mut result = 0u32;
+        for byte_idx in 0..4usize {
+            let raw = u8::try_from((word >> (8 * byte_idx)) & 0xFF).unwrap();
+            let mut g = tf_sbox(TF_QORD[byte_idx][0], raw);
+            for stage in 1..5usize {
+                g ^= self.sbox_key[4 * (stage - 1) + byte_idx];
+                g = tf_sbox(TF_QORD[byte_idx][stage], g);
+            }
+            result ^= tf_mds_col(g, byte_idx);
+        }
+        result
+    }
+
+    fn encrypt_block(&self, block: [u8; 16]) -> [u8; 16] {
+        let mut words = [
+            u32::from_le_bytes(block[0..4].try_into().unwrap()) ^ self.subkeys[0],
+            u32::from_le_bytes(block[4..8].try_into().unwrap()) ^ self.subkeys[1],
+            u32::from_le_bytes(block[8..12].try_into().unwrap()) ^ self.subkeys[2],
+            u32::from_le_bytes(block[12..16].try_into().unwrap()) ^ self.subkeys[3],
+        ];
+        for round in 0..8usize {
+            let k_base = 4 * round + 8;
+            let t1 = self.g_func(words[1].rotate_left(8));
+            let t0 = self.g_func(words[0]).wrapping_add(t1);
+            words[2] = (words[2] ^ t0.wrapping_add(self.subkeys[k_base])).rotate_right(1);
+            let t2 = t1.wrapping_add(t0).wrapping_add(self.subkeys[k_base + 1]);
+            words[3] = words[3].rotate_left(1) ^ t2;
+
+            let t1 = self.g_func(words[3].rotate_left(8));
+            let t0 = self.g_func(words[2]).wrapping_add(t1);
+            words[0] = (words[0] ^ t0.wrapping_add(self.subkeys[k_base + 2])).rotate_right(1);
+            let t2 = t1.wrapping_add(t0).wrapping_add(self.subkeys[k_base + 3]);
+            words[1] = words[1].rotate_left(1) ^ t2;
+        }
+        words[2] ^= self.subkeys[4];
+        words[3] ^= self.subkeys[5];
+        words[0] ^= self.subkeys[6];
+        words[1] ^= self.subkeys[7];
+
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&words[2].to_le_bytes());
+        out[4..8].copy_from_slice(&words[3].to_le_bytes());
+        out[8..12].copy_from_slice(&words[0].to_le_bytes());
+        out[12..16].copy_from_slice(&words[1].to_le_bytes());
+        out
+    }
+
+    fn cbc_pkcs7_encrypt(&self, iv: &[u8], plaintext: &[u8]) -> Vec<u8> {
+        let mut padded = plaintext.to_vec();
+        let pad_len = 16 - (padded.len() % 16);
+        let pad_byte = u8::try_from(pad_len).unwrap();
+        padded.resize(padded.len() + pad_len, pad_byte);
+
+        let mut prev: [u8; 16] = iv.try_into().unwrap();
+        let mut out = Vec::with_capacity(padded.len());
+        for chunk in padded.as_chunks::<16>().0 {
+            let mut block = [0u8; 16];
+            for idx in 0..16 {
+                block[idx] = chunk[idx] ^ prev[idx];
+            }
+            let ct = self.encrypt_block(block);
+            out.extend_from_slice(&ct);
+            prev = ct;
+        }
+        out
+    }
 }
