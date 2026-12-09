@@ -957,8 +957,10 @@ dependencies = [
  "dern-atproto",
  "dern-core",
  "dern-cue",
+ "dern-import",
  "dern-pairing",
  "dern-store",
+ "dern-watchtower",
  "fd-lock",
  "proptest",
  "qrcode",
@@ -967,6 +969,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "url",
  "zeroize",
 ]
 
@@ -985,6 +988,8 @@ dependencies = [
  "hmac 0.12.1",
  "p256",
  "proptest",
+ "rand 0.8.8",
+ "ring",
  "rustix 1.1.6",
  "serde",
  "serde_json",

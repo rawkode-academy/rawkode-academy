@@ -21,6 +21,9 @@ dern-cue.workspace = true
 dern-store.workspace = true
 hkdf.workspace = true
 hmac.workspace = true
+p256.workspace = true
+rand.workspace = true
+ring.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -32,7 +35,6 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-p256.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 

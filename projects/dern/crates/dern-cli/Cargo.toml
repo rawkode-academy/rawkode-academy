@@ -19,15 +19,18 @@ dern-agent.workspace = true
 dern-atproto.workspace = true
 dern-core.workspace = true
 dern-cue.workspace = true
+dern-import.workspace = true
 dern-pairing.workspace = true
 qrcode.workspace = true
 dern-store.workspace = true
+dern-watchtower.workspace = true
 fd-lock.workspace = true
 rpassword.workspace = true
 rustix.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["signal"] }
+url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
