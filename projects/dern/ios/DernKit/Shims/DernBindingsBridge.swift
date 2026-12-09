@@ -79,6 +79,39 @@ public enum DernBridge {
         let date = Date(timeIntervalSince1970: TimeInterval(seconds))
         return date.formatted(date: .abbreviated, time: .shortened)
     }
+
+    /// Returns `true` only when `typedDid` (trimmed of whitespace/newlines)
+    /// matches a non-empty `expectedDid` exactly.
+    public static func isDidConfirmationMatch(_ typedDid: String, expectedDid: String) -> Bool {
+        let expected = expectedDid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !expected.isEmpty else { return false }
+        return typedDid.trimmingCharacters(in: .whitespacesAndNewlines) == expected
+    }
+
+    /// Builds a plain-language summary banner describing completed PDS purge totals.
+    public static func pdsPurgeCompletionBanner(
+        did: String,
+        publicRecordCount: UInt32,
+        ownedVaultSpaceCount: Int,
+        pairingSpaceCount: Int,
+        spaceRecordCount: UInt32
+    ) -> String {
+        let spacesDeleted = ownedVaultSpaceCount + pairingSpaceCount
+        return "Deleted \(publicRecordCount) public record(s), \(spacesDeleted) owned space(s), and \(spaceRecordCount) space record(s) for \(did). You can now create a fresh account."
+    }
+
+    #if canImport(dern_mobileFFI)
+    /// Builds a plain-language summary banner from a UniFFI `PdsPurgeSummary`.
+    public static func pdsPurgeCompletionBanner(summary: PdsPurgeSummary) -> String {
+        pdsPurgeCompletionBanner(
+            did: summary.did,
+            publicRecordCount: summary.publicRecordCount,
+            ownedVaultSpaceCount: summary.ownedVaultSpaces.count,
+            pairingSpaceCount: summary.pairingSpaces.count,
+            spaceRecordCount: summary.spaceRecordCount
+        )
+    }
+    #endif
 }
 
 public extension Data {

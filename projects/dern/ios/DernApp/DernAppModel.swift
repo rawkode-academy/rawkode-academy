@@ -115,11 +115,18 @@ public final class DernAppModel {
     public var importApplyResult: ImportApplyResult?
     public var autoFillEnabled = false
 
+    public var pdsPurgePreview: PdsPurgeSummary?
+    public var pdsPurgeFromSignIn = false
+    public var pdsPurgeHandle: String?
+    public var pdsPurgeLoading = false
+    public var pdsResetBanner: String?
+
     private var setupTask: Task<Void, Never>?
     private var setupListener: IOSSetupListener?
     private var addDeviceTask: Task<Void, Never>?
     private var sponsorListener: IOSSponsorListener?
     private var reauthTask: Task<Void, Never>?
+    private var pdsPurgeTask: Task<Void, Never>?
     private var lastActivityDate = Date()
 
     public var defaultDeviceName: String {
@@ -196,6 +203,7 @@ public final class DernAppModel {
         setupTask?.cancel()
         addDeviceTask?.cancel()
         reauthTask?.cancel()
+        pdsPurgeTask?.cancel()
         setupListener?.resolveApproval(false)
         sponsorListener?.resolveApproval(false)
         oauthController.dismissActiveSession()
@@ -245,6 +253,10 @@ public final class DernAppModel {
         importPreview = nil
         importApplyResult = nil
         sharingPrompt = nil
+        pdsPurgePreview = nil
+        pdsPurgeFromSignIn = false
+        pdsPurgeHandle = nil
+        pdsPurgeLoading = false
         sessionExpired = false
         setupProgress = SetupProgressState()
         addDeviceState = AddDeviceProgressState()
@@ -1318,38 +1330,286 @@ public final class DernAppModel {
         }
     }
 
-    /// Requires a fresh local biometric/device-credential verification via
-    /// `SecureEnclaveVault` immediately before generating a plaintext export.
-    public func exportPlaintextAfterReauth(format: String, acknowledgedRisk: Bool) async -> PlaintextExportResult? {
+    /// Re-verifies local keyring credentials (`SecureEnclaveVault` unwrap for
+    /// `.deviceKey` or user-supplied unlock passphrase for `.passphrase`), then
+    /// runs `body` with a real `Protection` value (zeroing device key bytes on exit).
+    private func withReauthorizedProtection<T: Sendable>(
+        passphrase: String?,
+        reason: String,
+        _ body: (Protection) async throws -> T
+    ) async throws -> T {
+        let method = unlockMethod ?? (try? client.unlockMethod())
+        if method == .deviceKey {
+            var rawKey = try await enclave.unwrapDeviceKey(reason: reason)
+            defer {
+                if !rawKey.isEmpty {
+                    rawKey.resetBytes(in: 0..<rawKey.count)
+                }
+            }
+            return try await body(.deviceKey(key: rawKey))
+        }
+        guard let passphrase, !passphrase.isEmpty else {
+            throw SecureEnclaveError.userVerificationFailed(
+                "Enter your local unlock passphrase to authorize this export."
+            )
+        }
+        return try await body(.passphrase(passphrase: passphrase))
+    }
+
+    /// Requires a fresh local biometric/Secure Enclave unwrap or passphrase
+    /// verification immediately before generating an unencrypted plaintext export.
+    public func exportPlaintextAfterReauth(
+        format: String,
+        passphrase: String? = nil,
+        acknowledgedRisk: Bool
+    ) async -> PlaintextExportResult? {
         guard acknowledgedRisk else {
-            errorMessage = "Acknowledge the unencrypted plaintext export warning first."
+            errorMessage = "Acknowledge the unencrypted export warning first."
             return nil
         }
+        recordUserActivity()
         busy = true
         defer { busy = false }
         do {
-            var nonce = Data(count: 32)
-            _ = nonce.withUnsafeMutableBytes { buf -> Int32 in
-                guard let addr = buf.baseAddress else { return errSecParam }
-                return SecRandomCopyBytes(kSecRandomDefault, 32, addr)
+            return try await withReauthorizedProtection(
+                passphrase: passphrase,
+                reason: "Confirm your identity before exporting unencrypted vault items"
+            ) { protection in
+                try await client.exportPlaintextReauth(
+                    format: format,
+                    protection: protection,
+                    acknowledgedRisk: acknowledgedRisk
+                )
             }
-            let verified = try await enclave.verifyUserForPasskeyCeremony(
-                reason: "Confirm your identity before exporting unencrypted vault items",
-                challenge: nonce
-            )
-            guard verified else {
-                errorMessage = "Fresh user verification is required before plaintext export."
-                return nil
-            }
-            return try await client.exportPlaintextReauth(
-                format: format,
-                reauthenticated: true,
-                acknowledgedRisk: acknowledgedRisk
-            )
         } catch {
             handleError(error)
             return nil
         }
+    }
+
+    /// Requires a fresh local biometric/Secure Enclave unwrap or passphrase
+    /// verification immediately before exporting passkeys in FIDO CXF JSON.
+    public func exportPasskeysCxfAfterReauth(
+        vault: String? = nil,
+        passphrase: String? = nil,
+        acknowledgedRisk: Bool
+    ) async -> String? {
+        guard acknowledgedRisk else {
+            errorMessage = "Acknowledge the passkey credential export warning first."
+            return nil
+        }
+        recordUserActivity()
+        busy = true
+        defer { busy = false }
+        do {
+            return try await withReauthorizedProtection(
+                passphrase: passphrase,
+                reason: "Confirm your identity before exporting passkey credentials"
+            ) { protection in
+                try await client.exportPasskeysCxf(
+                    vault: vault,
+                    protection: protection,
+                    acknowledgedRisk: acknowledgedRisk
+                )
+            }
+        } catch {
+            handleError(error)
+            return nil
+        }
+    }
+
+    // MARK: - PDS Purge & Account Reset
+
+    /// Inventories all Dern records and spaces on the active account's PDS
+    /// without modifying or deleting anything.
+    public func previewPurgePds() async {
+        pdsPurgeTask?.cancel()
+        pdsPurgePreview = nil
+        pdsPurgeFromSignIn = false
+        pdsPurgeHandle = nil
+        pdsPurgeLoading = true
+        errorMessage = nil
+        recordUserActivity()
+        busy = true
+        defer {
+            pdsPurgeLoading = false
+            busy = false
+        }
+        do {
+            pdsPurgePreview = try await client.previewPurgePds()
+        } catch is CancellationError {
+            // Ignored cleanly.
+        } catch {
+            handleError(error)
+        }
+    }
+
+    /// Permanently deletes all Dern data on the active account's PDS after
+    /// verifying `confirmDid`, revokes its session, and resets local state.
+    public func purgePdsAndReset(confirmDid: String) async {
+        let trimmed = confirmDid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            errorMessage = "Type your account DID to confirm PDS deletion."
+            return
+        }
+        pdsPurgeTask?.cancel()
+        errorMessage = nil
+        recordUserActivity()
+        busy = true
+        defer { busy = false }
+        do {
+            let summary = try await client.purgePdsAndReset(confirmDid: trimmed, wipeLocal: true)
+            await completeLocalResetAfterPurge(summary: summary)
+        } catch is CancellationError {
+            // Ignored cleanly.
+        } catch {
+            handleError(error)
+        }
+    }
+
+    /// Runs fresh OAuth sign-in for `handle` without requiring a local keyring
+    /// and inventories existing Dern PDS records and spaces.
+    public func previewPurgePdsWithSignIn(handle: String) {
+        let trimmed = handle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            errorMessage = "Enter a handle or DID"
+            return
+        }
+        pdsPurgeTask?.cancel()
+        pdsPurgePreview = nil
+        pdsPurgeFromSignIn = true
+        pdsPurgeHandle = trimmed
+        pdsPurgeLoading = true
+        errorMessage = nil
+        pdsResetBanner = nil
+        busy = true
+
+        let listener = IOSSignInListener { [weak self] url in
+            Task { @MainActor in
+                self?.oauthController.openAuthSession(urlString: url) {
+                    Task { @MainActor in
+                        self?.cancelPdsPurgeSignIn()
+                    }
+                }
+            }
+        }
+        pdsPurgeTask = Task {
+            defer {
+                oauthController.dismissActiveSession()
+                pdsPurgeLoading = false
+                busy = false
+                pdsPurgeTask = nil
+            }
+            do {
+                let summary = try await client.previewPurgePdsWithSignIn(
+                    handle: trimmed,
+                    listener: listener
+                )
+                pdsPurgePreview = summary
+            } catch is CancellationError {
+                // Ignored cleanly.
+            } catch {
+                pdsPurgeHandle = nil
+                pdsPurgeFromSignIn = false
+                errorMessage = DernBridge.message(of: error)
+            }
+        }
+    }
+
+    /// Runs fresh OAuth sign-in for `pdsPurgeHandle`, verifies `confirmDid`,
+    /// permanently deletes all Dern PDS data, and resets uninitialized local state.
+    public func purgePdsWithSignIn(confirmDid: String) {
+        let trimmedDid = confirmDid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let handle = pdsPurgeHandle?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !handle.isEmpty else {
+            errorMessage = "Enter a handle or DID first"
+            return
+        }
+        guard !trimmedDid.isEmpty else {
+            errorMessage = "Type the account DID to confirm PDS deletion."
+            return
+        }
+        pdsPurgeTask?.cancel()
+        errorMessage = nil
+        busy = true
+
+        let listener = IOSSignInListener { [weak self] url in
+            Task { @MainActor in
+                self?.oauthController.openAuthSession(urlString: url) {
+                    Task { @MainActor in
+                        self?.cancelPdsPurgeSignIn()
+                    }
+                }
+            }
+        }
+        pdsPurgeTask = Task {
+            defer {
+                oauthController.dismissActiveSession()
+                busy = false
+                pdsPurgeTask = nil
+            }
+            do {
+                let summary = try await client.purgePdsWithSignIn(
+                    handle: handle,
+                    confirmDid: trimmedDid,
+                    listener: listener
+                )
+                await completeLocalResetAfterPurge(summary: summary)
+            } catch is CancellationError {
+                // Ignored cleanly.
+            } catch {
+                errorMessage = DernBridge.message(of: error)
+            }
+        }
+    }
+
+    /// Cancels any active PDS purge inspection/reset and dismisses OAuth UI.
+    public func clearPdsPurgeState() {
+        pdsPurgeTask?.cancel()
+        pdsPurgeTask = nil
+        oauthController.dismissActiveSession()
+        pdsPurgePreview = nil
+        pdsPurgeFromSignIn = false
+        pdsPurgeHandle = nil
+        pdsPurgeLoading = false
+        busy = false
+    }
+
+    private func cancelPdsPurgeSignIn() {
+        pdsPurgeTask?.cancel()
+        pdsPurgeTask = nil
+        pdsPurgePreview = nil
+        pdsPurgeFromSignIn = false
+        pdsPurgeHandle = nil
+        pdsPurgeLoading = false
+        busy = false
+    }
+
+    private func completeLocalResetAfterPurge(summary: PdsPurgeSummary) async {
+        #if canImport(UIKit)
+        ClipboardManager.shared.clearIfSensitive()
+        #endif
+        let nextStatus = await client.status()
+        if nextStatus == .notSetUp {
+            enclave.deleteStoredKey()
+        }
+        if let updated = try? sessionStore.update({ state in
+            state.lastActiveAccountDid = nil
+            state.lastCredentialSyncUnix = nil
+            state.syncedPasswordCount = 0
+            state.syncedPasskeyCount = 0
+            state.syncedTotpCount = 0
+        }) {
+            sessionPolicy = updated
+        }
+        sessionStore.clearBackgrounded()
+        _ = await CredentialIdentitySync.syncStore(logins: [], passkeys: [], totpEntries: [])
+        unlockMethod = try? client.unlockMethod()
+        wipeInMemoryState()
+        let banner = DernBridge.pdsPurgeCompletionBanner(summary: summary)
+        pdsResetBanner = banner
+        noticeMessage = banner
+        screen = (nextStatus == .notSetUp) ? .welcome : .locked
     }
 
     // MARK: - Helpers

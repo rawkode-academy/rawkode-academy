@@ -186,6 +186,27 @@ struct AccountAndDevicesView: View {
                     Label("Trash & Archive", systemImage: "trash")
                 }
             }
+
+            Section("Danger Zone") {
+                Text("Permanently removes Dern public records, owned vaults, and pairing spaces from your PDS, revokes this session, and wipes this iPhone's local keys if no other account remains.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button(role: .destructive) {
+                    Task { await model.previewPurgePds() }
+                } label: {
+                    HStack {
+                        Label(
+                            model.pdsPurgeLoading ? "Inspecting PDS..." : "Delete All Dern Data from PDS",
+                            systemImage: "exclamationmark.triangle.fill"
+                        )
+                        Spacer()
+                        if model.pdsPurgeLoading {
+                            ProgressView()
+                        }
+                    }
+                }
+                .disabled(model.pdsPurgeLoading || model.busy)
+            }
         }
         .navigationTitle("Account & Devices")
         .task {
@@ -200,6 +221,22 @@ struct AccountAndDevicesView: View {
         }
         .sheet(isPresented: $showingEmergencyPdfSheet) {
             EmergencyKitExportSheet(model: model)
+        }
+        .sheet(isPresented: Binding(
+            get: { model.pdsPurgePreview != nil && !model.pdsPurgeFromSignIn },
+            set: { if !$0 { model.clearPdsPurgeState() } }
+        )) {
+            if let preview = model.pdsPurgePreview {
+                PdsPurgeConfirmSheet(
+                    summary: preview,
+                    wipeLocal: true,
+                    busy: model.busy,
+                    onConfirm: { did in
+                        Task { await model.purgePdsAndReset(confirmDid: did) }
+                    },
+                    onDismiss: { model.clearPdsPurgeState() }
+                )
+            }
         }
         .sheet(item: Binding(
             get: { revokingDevice.map { RevokeSheetItem(device: $0) } },
@@ -524,6 +561,89 @@ private struct RevokeDeviceSheet: View {
                     Button("Cancel") { dismiss() }
                 }
             }
+        }
+    }
+}
+
+struct PdsPurgeConfirmSheet: View {
+    let summary: PdsPurgeSummary
+    let wipeLocal: Bool
+    let busy: Bool
+    let onConfirm: (String) -> Void
+    let onDismiss: () -> Void
+
+    @State private var typedDid = ""
+
+    private var confirmationMatches: Bool {
+        DernBridge.isDidConfirmationMatch(typedDid, expectedDid: summary.did)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Label {
+                        Text(
+                            wipeLocal
+                                ? "This permanently deletes your Dern public records, owned vaults, and pairing spaces from your PDS, revokes this session, and wipes this iPhone's local account keys."
+                                : "This permanently deletes your Dern public records, owned vaults, and pairing spaces from your PDS so you can set up a fresh Dern account."
+                        )
+                        .font(.footnote)
+                    } icon: {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                    }
+                }
+
+                Section("Account DID") {
+                    Text(summary.did)
+                        .font(.system(.footnote, design: .monospaced))
+                        .textSelection(.enabled)
+                }
+
+                Section("PDS Inventory to Delete") {
+                    LabeledContent("Public Dern records", value: "\(summary.publicRecordCount)")
+                    LabeledContent("Owned vault spaces", value: "\(summary.ownedVaultSpaces.count)")
+                    ForEach(summary.ownedVaultSpaces, id: \.self) { space in
+                        Text(space)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    LabeledContent("Pairing spaces", value: "\(summary.pairingSpaces.count)")
+                    LabeledContent("Own space records to delete", value: "\(summary.spaceRecordCount)")
+                    LabeledContent("Shared vault spaces skipped", value: "\(summary.sharedVaultSpaces.count)")
+                    if !summary.sharedVaultSpaces.isEmpty {
+                        Text("Shared vaults owned by others stay intact; only your own records inside them are deleted.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Section("Type Account DID to Confirm") {
+                    TextField(summary.did, text: $typedDid)
+                        .font(.system(.footnote, design: .monospaced))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    if !typedDid.isEmpty && !confirmationMatches {
+                        Text("DID does not match \(summary.did)")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                    Button("Delete All PDS Data", role: .destructive) {
+                        onConfirm(typedDid.trimmingCharacters(in: .whitespacesAndNewlines))
+                    }
+                    .disabled(!confirmationMatches || busy)
+                }
+            }
+            .navigationTitle("Delete PDS Data?")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { onDismiss() }
+                        .disabled(busy)
+                }
+            }
+            .interactiveDismissDisabled(busy)
         }
     }
 }

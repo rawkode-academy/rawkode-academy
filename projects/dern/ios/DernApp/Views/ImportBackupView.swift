@@ -47,10 +47,12 @@ struct ImportBackupView: View {
     @State private var exportedBackupData: Data?
     @State private var exportingBackupFile = false
 
-    @State private var plaintextFormat = "csv"
+    @State private var sensitiveExportFormat = "csv"
     @State private var acknowledgePlaintextRisk = false
-    @State private var plaintextExport: PlaintextExportResult?
-    @State private var exportingPlaintextFile = false
+    @State private var sensitiveExportData: Data?
+    @State private var exportingSensitiveFile = false
+    @State private var showingPassphrasePrompt = false
+    @State private var reauthPassphrase = ""
 
     var body: some View {
         List {
@@ -211,28 +213,57 @@ struct ImportBackupView: View {
                 .disabled(backupExportPassword.count < 8 || backupExportPassword != backupExportConfirm || model.busy)
             }
 
-            Section("Unencrypted Plaintext Export (Dangerous)") {
-                Picker("Format", selection: $plaintextFormat) {
+            Section("Unencrypted Plaintext & Passkey Export (Dangerous)") {
+                Picker("Format", selection: $sensitiveExportFormat) {
                     Text("CSV").tag("csv")
                     Text("JSON").tag("json")
+                    Text("Passkeys (CXF)").tag("cxf")
                 }
                 .pickerStyle(.segmented)
-                Toggle("I understand plaintext exports expose all secrets unencrypted on disk.", isOn: $acknowledgePlaintextRisk)
-                Button("Authenticate & Export Plaintext", role: .destructive) {
-                    Task {
-                        if let res = await model.exportPlaintextAfterReauth(
-                            format: plaintextFormat,
-                            acknowledgedRisk: acknowledgePlaintextRisk
-                        ) {
-                            plaintextExport = res
-                            exportingPlaintextFile = true
-                        }
+                Toggle("I understand this export exposes unencrypted secrets or passkey private keys on disk.", isOn: $acknowledgePlaintextRisk)
+                Button("Authenticate & Export", role: .destructive) {
+                    if model.unlockMethod == .deviceKey {
+                        Task { await runSensitiveExport(passphrase: nil) }
+                    } else {
+                        reauthPassphrase = ""
+                        showingPassphrasePrompt = true
                     }
                 }
                 .disabled(!acknowledgePlaintextRisk || model.busy)
             }
         }
         .navigationTitle("Import & Backup")
+        .sheet(isPresented: $showingPassphrasePrompt) {
+            NavigationStack {
+                Form {
+                    Section {
+                        Text("Enter your local unlock passphrase to authorize this unencrypted export.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        SecureField("Local Passphrase", text: $reauthPassphrase)
+                    }
+                }
+                .navigationTitle("Re-Authenticate Export")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") {
+                            reauthPassphrase = ""
+                            showingPassphrasePrompt = false
+                        }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Export", role: .destructive) {
+                            let entered = reauthPassphrase
+                            reauthPassphrase = ""
+                            showingPassphrasePrompt = false
+                            Task { await runSensitiveExport(passphrase: entered) }
+                        }
+                        .disabled(reauthPassphrase.isEmpty || model.busy)
+                    }
+                }
+            }
+        }
         .fileImporter(
             isPresented: $pickingMainFile,
             allowedContentTypes: [.item]
@@ -267,12 +298,32 @@ struct ImportBackupView: View {
             exportedBackupData = nil
         }
         .fileExporter(
-            isPresented: $exportingPlaintextFile,
-            document: BinaryFileDocument(data: Data((plaintextExport?.contents ?? "").utf8)),
-            contentType: plaintextFormat == "json" ? .json : .commaSeparatedText,
-            defaultFilename: "dern-export.\(plaintextFormat)"
+            isPresented: $exportingSensitiveFile,
+            document: BinaryFileDocument(data: sensitiveExportData ?? Data()),
+            contentType: sensitiveExportFormat == "csv" ? .commaSeparatedText : .json,
+            defaultFilename: sensitiveExportFormat == "cxf" ? "dern-passkeys.cxf.json" : "dern-export.\(sensitiveExportFormat)"
         ) { _ in
-            plaintextExport = nil
+            sensitiveExportData = nil
+        }
+    }
+
+    private func runSensitiveExport(passphrase: String?) async {
+        if sensitiveExportFormat == "cxf" {
+            if let cxf = await model.exportPasskeysCxfAfterReauth(
+                vault: nil,
+                passphrase: passphrase,
+                acknowledgedRisk: acknowledgePlaintextRisk
+            ) {
+                sensitiveExportData = Data(cxf.utf8)
+                exportingSensitiveFile = true
+            }
+        } else if let res = await model.exportPlaintextAfterReauth(
+            format: sensitiveExportFormat,
+            passphrase: passphrase,
+            acknowledgedRisk: acknowledgePlaintextRisk
+        ) {
+            sensitiveExportData = Data(res.contents.utf8)
+            exportingSensitiveFile = true
         }
     }
 }

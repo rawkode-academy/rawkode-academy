@@ -149,4 +149,28 @@ final class DernKitTests: XCTestCase {
         let decoded = try JSONDecoder().decode(WrappedDeviceKeyEnvelope.self, from: encoded)
         XCTAssertEqual(decoded, envelope)
     }
+
+    func testDidConfirmationMatchingRequiresExactTrimmedDid() {
+        let target = "did:plc:alice000000000000000001"
+        XCTAssertTrue(DernBridge.isDidConfirmationMatch(target, expectedDid: target))
+        XCTAssertTrue(DernBridge.isDidConfirmationMatch("  \(target)\n ", expectedDid: target))
+        XCTAssertFalse(DernBridge.isDidConfirmationMatch("", expectedDid: target))
+        XCTAssertFalse(DernBridge.isDidConfirmationMatch("   ", expectedDid: ""))
+        XCTAssertFalse(DernBridge.isDidConfirmationMatch("did:plc:alice", expectedDid: target))
+        XCTAssertFalse(DernBridge.isDidConfirmationMatch(target.uppercased(), expectedDid: target))
+    }
+
+    func testPdsPurgeCompletionBannerFormatsInventoryTotals() {
+        let msg = DernBridge.pdsPurgeCompletionBanner(
+            did: "did:plc:alice000000000000000001",
+            publicRecordCount: 4,
+            ownedVaultSpaceCount: 2,
+            pairingSpaceCount: 1,
+            spaceRecordCount: 19
+        )
+        XCTAssertTrue(msg.contains("4 public record(s)"))
+        XCTAssertTrue(msg.contains("3 owned space(s)"))
+        XCTAssertTrue(msg.contains("19 space record(s)"))
+        XCTAssertTrue(msg.contains("did:plc:alice000000000000000001"))
+    }
 }

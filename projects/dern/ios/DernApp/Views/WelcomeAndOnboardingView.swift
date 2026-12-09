@@ -11,11 +11,18 @@ private enum OnboardingRoute: Hashable {
 struct WelcomeAndOnboardingView: View {
     @Bindable var model: DernAppModel
     @State private var path: [OnboardingRoute] = []
+    @State private var showingResetPds = false
 
     var body: some View {
         NavigationStack(path: $path) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
+                    if let banner = model.pdsResetBanner {
+                        PdsResetBannerView(message: banner) {
+                            model.pdsResetBanner = nil
+                        }
+                    }
+
                     Image(systemName: "key.fill")
                         .font(.system(size: 40))
                         .foregroundStyle(.tint)
@@ -32,6 +39,7 @@ struct WelcomeAndOnboardingView: View {
 
                     VStack(spacing: 12) {
                         Button {
+                            model.pdsResetBanner = nil
                             path.append(.create2skd)
                         } label: {
                             Label("Create a New Dern Account", systemImage: "person.badge.plus")
@@ -46,6 +54,7 @@ struct WelcomeAndOnboardingView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
 
                         Button {
+                            model.pdsResetBanner = nil
                             path.append(.pair)
                         } label: {
                             Label("Pair With Another Device", systemImage: "qrcode.viewfinder")
@@ -55,9 +64,19 @@ struct WelcomeAndOnboardingView: View {
                         .controlSize(.large)
 
                         Button {
+                            model.pdsResetBanner = nil
                             path.append(.recover)
                         } label: {
                             Label("Recover With Secret Key or Kit", systemImage: "lifepreserver")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+
+                        Button(role: .destructive) {
+                            showingResetPds = true
+                        } label: {
+                            Label("Reset Existing PDS Data", systemImage: "trash.slash")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.bordered)
@@ -78,6 +97,11 @@ struct WelcomeAndOnboardingView: View {
                 }
             }
         }
+        .sheet(isPresented: $showingResetPds, onDismiss: {
+            model.clearPdsPurgeState()
+        }) {
+            ResetPdsDataSheet(model: model, initialHandle: "")
+        }
         .sheet(isPresented: Binding(
             get: { model.setupProgress.active },
             set: { if !$0 { model.cancelSetup() } }
@@ -97,6 +121,7 @@ private struct CreateAccount2skdView: View {
     @State private var requireCurrentBiometry = false
     @State private var localPassphrase = ""
     @State private var confirmLocal = ""
+    @State private var showingResetPds = false
 
     private var effectiveEnclave: Bool {
         model.deviceAuthAvailable && useSecureEnclave
@@ -112,6 +137,13 @@ private struct CreateAccount2skdView: View {
 
     var body: some View {
         Form {
+            if let banner = model.pdsResetBanner {
+                Section {
+                    PdsResetBannerView(message: banner) {
+                        model.pdsResetBanner = nil
+                    }
+                }
+            }
             Section {
                 Text("Dern derives your account key locally from your Master Password and a generated Secret Key (2SKD). Neither ever leaves this iPhone.")
                     .font(.footnote)
@@ -152,11 +184,24 @@ private struct CreateAccount2skdView: View {
                 }
                 .disabled(!ready || model.setupProgress.active)
             }
+            Section("Need to Start Fresh?") {
+                Button("Reset Existing PDS Data", role: .destructive) {
+                    showingResetPds = true
+                }
+                Text("Removes stale Dern records from a prior install on your PDS after OAuth verification and typed-DID confirmation.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .navigationTitle("Create Account")
         .onAppear {
             if deviceName.isEmpty { deviceName = model.defaultDeviceName }
             useSecureEnclave = model.deviceAuthAvailable
+        }
+        .sheet(isPresented: $showingResetPds, onDismiss: {
+            model.clearPdsPurgeState()
+        }) {
+            ResetPdsDataSheet(model: model, initialHandle: handle)
         }
     }
 }
@@ -577,5 +622,107 @@ struct BinaryFileDocument: FileDocument {
 
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
         FileWrapper(regularFileWithContents: data)
+    }
+}
+
+struct PdsResetBannerView: View {
+    let message: String
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.primary)
+            Spacer()
+            Button {
+                onDismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.bold())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(12)
+        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+}
+
+struct ResetPdsDataSheet: View {
+    @Bindable var model: DernAppModel
+    let initialHandle: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var handle = ""
+
+    var body: some View {
+        Group {
+            if let preview = model.pdsPurgePreview, model.pdsPurgeFromSignIn {
+                PdsPurgeConfirmSheet(
+                    summary: preview,
+                    wipeLocal: false,
+                    busy: model.busy,
+                    onConfirm: { did in
+                        model.purgePdsWithSignIn(confirmDid: did)
+                    },
+                    onDismiss: {
+                        model.clearPdsPurgeState()
+                        dismiss()
+                    }
+                )
+            } else {
+                NavigationStack {
+                    Form {
+                        Section {
+                            Text("If this atproto account already holds Dern records from a prior install or lost Emergency Kit, sign in with OAuth to inspect and remove them before creating a fresh Dern account.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        Section("atproto Account") {
+                            TextField("Handle or DID (e.g. you.bsky.social)", text: $handle)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .keyboardType(.URL)
+                        }
+                        Section {
+                            Button("Sign In & Inspect PDS", role: .destructive) {
+                                model.previewPurgePdsWithSignIn(handle: handle)
+                            }
+                            .disabled(handle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.busy)
+                            if model.pdsPurgeLoading {
+                                HStack(spacing: 10) {
+                                    ProgressView()
+                                    Text("Waiting for OAuth sign-in and PDS inspection...")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                    .navigationTitle("Reset PDS Data")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Cancel") {
+                                model.clearPdsPurgeState()
+                                dismiss()
+                            }
+                        }
+                    }
+                    .interactiveDismissDisabled(model.busy)
+                    .onAppear {
+                        if handle.isEmpty {
+                            handle = initialHandle
+                        }
+                    }
+                }
+            }
+        }
+        .onChange(of: model.pdsResetBanner) { _, next in
+            if next != nil {
+                dismiss()
+            }
+        }
     }
 }

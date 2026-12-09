@@ -12,6 +12,7 @@ public final class OAuthPresentationController: @unchecked Sendable {
     private let lock = NSLock()
     #if canImport(UIKit)
     private var activeSession: ASWebAuthenticationSession?
+    private var activeSessionToken: UUID?
     private var anchorProvider: WindowPresentationContextProvider?
     #endif
 
@@ -27,6 +28,7 @@ public final class OAuthPresentationController: @unchecked Sendable {
         #if canImport(UIKit)
         dismissActiveSession()
         let provider = WindowPresentationContextProvider()
+        let token = UUID()
         // A sentinel scheme lets ASWebAuthenticationSession deliver the
         // loopback http://127.0.0.1:<port>/callback request directly to Rust's
         // Loopback listener; we cancel the sheet once Rust receives the code.
@@ -34,8 +36,9 @@ public final class OAuthPresentationController: @unchecked Sendable {
             url: url,
             callbackURLScheme: "dern-loopback-sentinel"
         ) { [weak self] _, error in
-            self?.clearSessionReference()
-            if let authErr = error as? ASWebAuthenticationSessionError,
+            let wasActive = self?.clearSessionIfMatching(token) ?? false
+            if wasActive,
+               let authErr = error as? ASWebAuthenticationSessionError,
                authErr.code == .canceledLogin {
                 onCancel?()
             }
@@ -45,10 +48,12 @@ public final class OAuthPresentationController: @unchecked Sendable {
 
         lock.lock()
         activeSession = session
+        activeSessionToken = token
         anchorProvider = provider
         lock.unlock()
 
         if !session.start() {
+            _ = clearSessionIfMatching(token)
             UIApplication.shared.open(url)
         }
         #endif
@@ -60,18 +65,26 @@ public final class OAuthPresentationController: @unchecked Sendable {
         lock.lock()
         let session = activeSession
         activeSession = nil
+        activeSessionToken = nil
         anchorProvider = nil
         lock.unlock()
         session?.cancel()
         #endif
     }
 
-    private func clearSessionReference() {
+    private func clearSessionIfMatching(_ token: UUID) -> Bool {
         #if canImport(UIKit)
         lock.lock()
+        defer { lock.unlock() }
+        guard activeSessionToken == token else {
+            return false
+        }
         activeSession = nil
+        activeSessionToken = nil
         anchorProvider = nil
-        lock.unlock()
+        return true
+        #else
+        return false
         #endif
     }
 }

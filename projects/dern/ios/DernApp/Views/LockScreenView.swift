@@ -12,6 +12,14 @@ struct LockScreenView: View {
 
     var body: some View {
         VStack(spacing: 20) {
+            if let banner = model.pdsResetBanner {
+                PdsResetBannerView(message: banner) {
+                    model.pdsResetBanner = nil
+                }
+                .padding(.horizontal)
+                .padding(.top, 12)
+            }
+
             Spacer()
 
             Image(systemName: "lock.fill")
