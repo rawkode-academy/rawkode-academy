@@ -1,0 +1,58 @@
+//! Error and result types for `dern-import`.
+
+/// Result alias for import and backup operations.
+pub type Result<T, E = ImportError> = std::result::Result<T, E>;
+
+/// Errors produced while parsing, validating, importing, or backing up vaults.
+#[derive(Debug, thiserror::Error)]
+pub enum ImportError {
+    /// Input syntax or structure was malformed.
+    #[error("malformed {what}: {detail}")]
+    Malformed {
+        /// What was being parsed.
+        what: &'static str,
+        /// Why parsing failed.
+        detail: String,
+    },
+    /// Security boundary rejected the input (zip-slip, zip bomb, symlink, unsafe KDF).
+    #[error("security policy rejected {what}: {detail}")]
+    Security {
+        /// Which security rule triggered.
+        what: &'static str,
+        /// Details about the violation.
+        detail: String,
+    },
+    /// Decryption or authentication failed (wrong password, keyfile, or tampered bytes).
+    #[error("decryption failed for {0}")]
+    Decrypt(&'static str),
+    /// The input uses an unsupported format, cipher, or encrypted export variant.
+    #[error("unsupported {0}")]
+    Unsupported(String),
+    /// A dangerous plaintext export was requested without explicit re-authentication.
+    #[error("re-authentication confirmation required before {0}")]
+    ReauthRequired(&'static str),
+    /// Error from `dern-core`.
+    #[error("core error: {0}")]
+    Core(#[from] dern_core::Error),
+    /// Underlying I/O error.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl ImportError {
+    /// Constructs a [`Self::Malformed`] error.
+    pub fn malformed(what: &'static str, detail: impl std::fmt::Display) -> Self {
+        Self::Malformed {
+            what,
+            detail: detail.to_string(),
+        }
+    }
+
+    /// Constructs a [`Self::Security`] error.
+    pub fn security(what: &'static str, detail: impl std::fmt::Display) -> Self {
+        Self::Security {
+            what,
+            detail: detail.to_string(),
+        }
+    }
+}
