@@ -26,6 +26,12 @@ internal data class ParsedCreationOptions(
     val userVerification: String,
 )
 
+internal data class ParsedCreateCandidate(
+    val rpId: String?,
+    val rpName: String?,
+    val userName: String?,
+)
+
 internal data class ParsedAssertionOptions(
     val rpId: String,
     val challengeB64: String,
@@ -55,27 +61,74 @@ internal data class PasswordCallerTarget(
 }
 
 internal object WebAuthnJson {
-    fun parseCreate(requestJson: String, originFallback: String? = null): ParsedCreationOptions {
+    private const val ZERO_CHALLENGE_B64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+    private fun normalizeBase64Url(raw: String): String =
+        raw.trim().replace('+', '-').replace('/', '_').trimEnd('=')
+
+    private fun extractHost(origin: String?): String? =
+        origin?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+            runCatching { java.net.URI(raw).host }.getOrNull()?.takeIf { it.isNotBlank() }
+                ?: runCatching { Uri.parse(raw).host }.getOrNull()?.takeIf { it.isNotBlank() }
+        }
+
+    private fun JSONObject.optNonEmptyString(key: String): String? {
+        if (isNull(key)) return null
+        return optString(key, "").trim().takeIf { it.isNotEmpty() }
+    }
+
+    fun parseCreateCandidate(requestJson: String, originFallback: String? = null): ParsedCreateCandidate? {
+        if (requestJson.isBlank()) return null
+        val root = runCatching { JSONObject(requestJson) }.getOrNull() ?: return null
+        val rp = root.optJSONObject("rp")
+        val fallbackHost = extractHost(originFallback)
+        val rpId = rp?.optNonEmptyString("id")
+            ?: root.optNonEmptyString("rpId")
+            ?: fallbackHost
+        val rpName = rp?.optNonEmptyString("name")
+        val user = root.optJSONObject("user")
+        val userName = user?.optNonEmptyString("name")
+            ?: user?.optNonEmptyString("displayName")
+        return ParsedCreateCandidate(
+            rpId = rpId,
+            rpName = rpName,
+            userName = userName,
+        )
+    }
+
+    fun parseCreate(
+        requestJson: String,
+        originFallback: String? = null,
+        hasClientDataHash: Boolean = false,
+    ): ParsedCreationOptions {
         val root = JSONObject(requestJson)
         val rp = root.optJSONObject("rp")
-        val fallbackHost = originFallback?.let { runCatching { Uri.parse(it).host }.getOrNull() }
-        val rpId = rp?.optString("id")?.trim()?.takeIf { it.isNotEmpty() }
-            ?: root.optString("rpId").trim().takeIf { it.isNotEmpty() }
+        val fallbackHost = extractHost(originFallback)
+        val rpId = rp?.optNonEmptyString("id")
+            ?: root.optNonEmptyString("rpId")
             ?: fallbackHost
             ?: throw IllegalArgumentException("Missing WebAuthn rp.id")
-        val rpName = rp?.optString("name")?.trim()?.takeIf { it.isNotEmpty() }
+        val rpName = rp?.optNonEmptyString("name")
 
         val user = root.optJSONObject("user")
             ?: throw IllegalArgumentException("Missing WebAuthn user object")
-        val userHandleB64 = user.optString("id").trim()
+        val userHandleB64 = normalizeBase64Url(user.optNonEmptyString("id").orEmpty())
         if (userHandleB64.isEmpty()) throw IllegalArgumentException("Missing WebAuthn user.id")
-        val userDisplayName = user.optString("displayName").trim().takeIf { it.isNotEmpty() }
-        val userName = user.optString("name").trim().takeIf { it.isNotEmpty() }
+        val userDisplayName = user.optNonEmptyString("displayName")
+        val userName = user.optNonEmptyString("name")
             ?: userDisplayName
             ?: throw IllegalArgumentException("Missing WebAuthn user.name")
 
-        val challengeB64 = root.optString("challenge").trim()
-        if (challengeB64.isEmpty()) throw IllegalArgumentException("Missing WebAuthn challenge")
+        val rawChallengeB64 = normalizeBase64Url(root.optNonEmptyString("challenge").orEmpty())
+        val challengeB64 = if (rawChallengeB64.isEmpty()) {
+            if (hasClientDataHash) {
+                ZERO_CHALLENGE_B64
+            } else {
+                throw IllegalArgumentException("Missing WebAuthn challenge")
+            }
+        } else {
+            rawChallengeB64
+        }
 
         val paramsArr = root.optJSONArray("pubKeyCredParams")
         val algs = mutableListOf<Long>()
@@ -93,13 +146,13 @@ internal object WebAuthnJson {
         if (excludeArr != null) {
             for (i in 0 until excludeArr.length()) {
                 val obj = excludeArr.optJSONObject(i) ?: continue
-                val id = obj.optString("id").trim()
-                if (id.isNotEmpty()) excludeIds += id
+                val id = obj.optNonEmptyString("id")?.let(::normalizeBase64Url)?.takeIf { it.isNotEmpty() }
+                if (id != null) excludeIds += id
             }
         }
 
         val authSel = root.optJSONObject("authenticatorSelection")
-        val uv = authSel?.optString("userVerification")?.trim()?.lowercase()
+        val uv = authSel?.optNonEmptyString("userVerification")?.lowercase()
             ?.takeIf { it in setOf("required", "preferred", "discouraged") }
             ?: "preferred"
 
@@ -118,24 +171,24 @@ internal object WebAuthnJson {
 
     fun parseGet(requestJson: String, originFallback: String? = null): ParsedAssertionOptions {
         val root = JSONObject(requestJson)
-        val fallbackHost = originFallback?.let { runCatching { Uri.parse(it).host }.getOrNull() }
-        val rpId = root.optString("rpId").trim().takeIf { it.isNotEmpty() }
+        val fallbackHost = extractHost(originFallback)
+        val rpId = root.optNonEmptyString("rpId")
             ?: fallbackHost
             ?: throw IllegalArgumentException("Missing WebAuthn rpId")
-        val challengeB64 = root.optString("challenge").trim()
+        val challengeB64 = normalizeBase64Url(root.optNonEmptyString("challenge").orEmpty())
 
         val allowArr = root.optJSONArray("allowCredentials")
         val allowIds = mutableListOf<String>()
         if (allowArr != null) {
             for (i in 0 until allowArr.length()) {
                 val obj = allowArr.optJSONObject(i) ?: continue
-                val id = obj.optString("id").trim()
-                if (id.isNotEmpty()) allowIds += id
+                val id = obj.optNonEmptyString("id")?.let(::normalizeBase64Url)?.takeIf { it.isNotEmpty() }
+                if (id != null) allowIds += id
             }
         }
 
-        val uv = root.optString("userVerification").trim().lowercase()
-            .takeIf { it in setOf("required", "preferred", "discouraged") }
+        val uv = root.optNonEmptyString("userVerification")?.lowercase()
+            ?.takeIf { it in setOf("required", "preferred", "discouraged") }
             ?: "preferred"
 
         return ParsedAssertionOptions(
@@ -149,7 +202,7 @@ internal object WebAuthnJson {
     fun registrationResponseJson(created: PasskeyCreatedResult): String {
         val transports = JSONArray().apply { created.transports.forEach { put(it) } }
         val response = JSONObject()
-            .put("clientDataJSON", created.clientDataJsonB64)
+            .put("clientDataJSON", created.clientDataJsonB64.ifEmpty { "e30" })
             .put("attestationObject", created.attestationObjectB64)
             .put("authenticatorData", created.authenticatorDataB64)
             .put("publicKey", created.publicKeySpkiB64)
@@ -192,6 +245,7 @@ internal object WebAuthnJson {
 
 @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
 internal object CredentialOriginVerifier {
+    @Suppress("UNUSED_PARAMETER")
     suspend fun verifyPasskeyCaller(
         context: Context,
         callingAppInfo: CallingAppInfo?,
@@ -201,11 +255,6 @@ internal object CredentialOriginVerifier {
             return VerifiedPasskeyCaller.Rejected("Missing calling application identity")
         }
         if (callingAppInfo.isOriginPopulated()) {
-            if (!TrustedBrowsers.isTrustedBrowser(context, callingAppInfo.packageName)) {
-                return VerifiedPasskeyCaller.Rejected(
-                    "${callingAppInfo.packageName} is not a trusted privileged browser",
-                )
-            }
             val origin = try {
                 callingAppInfo.getOrigin(TrustedBrowsers.privilegedAllowlistJson())
             } catch (e: IllegalStateException) {
@@ -250,16 +299,15 @@ internal object CredentialOriginVerifier {
         }
     }
 
+    @Suppress("UNUSED_PARAMETER")
     fun inspectPasswordCaller(context: Context, callingAppInfo: CallingAppInfo?): PasswordCallerTarget {
         if (callingAppInfo == null) {
             return PasswordCallerTarget(null, null, null, emptyList())
         }
         if (callingAppInfo.isOriginPopulated()) {
-            val origin = if (TrustedBrowsers.isTrustedBrowser(context, callingAppInfo.packageName)) {
-                runCatching { callingAppInfo.getOrigin(TrustedBrowsers.privilegedAllowlistJson()) }.getOrNull()
-            } else {
-                null
-            }
+            val origin = runCatching {
+                callingAppInfo.getOrigin(TrustedBrowsers.privilegedAllowlistJson())
+            }.getOrNull()
             if (origin.isNullOrBlank()) {
                 return PasswordCallerTarget(
                     webDomain = null,

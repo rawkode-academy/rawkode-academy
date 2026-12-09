@@ -109,9 +109,7 @@ class CredentialCreateActivity : FragmentActivity() {
     ) {
         scaffold.showLoading()
         lifecycleScope.launch {
-            val originHint = if (providerRequest.callingAppInfo.isOriginPopulated() &&
-                TrustedBrowsers.isTrustedBrowser(this@CredentialCreateActivity, providerRequest.callingAppInfo.packageName)
-            ) {
+            val originHint = if (providerRequest.callingAppInfo.isOriginPopulated()) {
                 runCatching {
                     providerRequest.callingAppInfo.getOrigin(TrustedBrowsers.privilegedAllowlistJson())
                 }.getOrNull()
@@ -119,7 +117,11 @@ class CredentialCreateActivity : FragmentActivity() {
                 null
             }
             val opts = try {
-                WebAuthnJson.parseCreate(pkRequest.requestJson, originHint)
+                WebAuthnJson.parseCreate(
+                    pkRequest.requestJson,
+                    originHint,
+                    hasClientDataHash = pkRequest.clientDataHash != null,
+                )
             } catch (e: Exception) {
                 failAndFinish(
                     CreatePublicKeyCredentialDomException(

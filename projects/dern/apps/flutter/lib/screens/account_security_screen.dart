@@ -86,6 +86,18 @@ class _AccountSecurityScreenState extends State<AccountSecurityScreen>
     }
   }
 
+  Future<void> _openCredentialProviderSettings(MethodChannelBridge bridge) async {
+    final launched = await bridge.requestOpenCredentialProviderSettings();
+    if (!launched && mounted) {
+      widget.controller.setError(
+        'Could not open Android Passwords & Passkeys settings on this device.',
+      );
+    }
+    if (mounted) {
+      await _refreshAutofillStatus();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final controller = widget.controller;
@@ -335,20 +347,37 @@ class _AccountSecurityScreenState extends State<AccountSecurityScreen>
               ],
             ),
             const SizedBox(height: 8),
-            if (enabled)
-              FilledButton.tonalIcon(
-                key: const Key('account_set_autofill_provider_btn'),
-                onPressed: supported ? () => _requestAutofillProvider(androidBridge) : null,
-                icon: const Icon(Icons.password),
-                label: const Text('Set as Android Autofill Provider'),
-              )
-            else
-              FilledButton.icon(
-                key: const Key('account_set_autofill_provider_btn'),
-                onPressed: supported ? () => _requestAutofillProvider(androidBridge) : null,
-                icon: const Icon(Icons.password),
-                label: const Text('Set as Android Autofill Provider'),
-              ),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: <Widget>[
+                if (enabled)
+                  FilledButton.tonalIcon(
+                    key: const Key('account_set_autofill_provider_btn'),
+                    onPressed: supported ? () => _requestAutofillProvider(androidBridge) : null,
+                    icon: const Icon(Icons.password),
+                    label: const Text('Set as Android Autofill Provider'),
+                  )
+                else
+                  FilledButton.icon(
+                    key: const Key('account_set_autofill_provider_btn'),
+                    onPressed: supported ? () => _requestAutofillProvider(androidBridge) : null,
+                    icon: const Icon(Icons.password),
+                    label: const Text('Set as Android Autofill Provider'),
+                  ),
+                OutlinedButton.icon(
+                  key: const Key('account_open_credential_provider_settings_btn'),
+                  onPressed: () => _openCredentialProviderSettings(androidBridge),
+                  icon: const Icon(Icons.key_outlined),
+                  label: const Text('Passwords & Passkeys Settings'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Text(
+              'Using Chrome? Enable Chrome → Settings → Autofill services → Autofill using another service so passkeys route to Dern.',
+              style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 12),
+            ),
           ],
         ),
       ),

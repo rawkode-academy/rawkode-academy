@@ -155,9 +155,7 @@ class CredentialGetActivity : FragmentActivity() {
         credentialIdB64: String?,
     ) {
         lifecycleScope.launch {
-            val originHint = if (getRequest.callingAppInfo.isOriginPopulated() &&
-                TrustedBrowsers.isTrustedBrowser(this@CredentialGetActivity, getRequest.callingAppInfo.packageName)
-            ) {
+            val originHint = if (getRequest.callingAppInfo.isOriginPopulated()) {
                 runCatching {
                     getRequest.callingAppInfo.getOrigin(TrustedBrowsers.privilegedAllowlistJson())
                 }.getOrNull()

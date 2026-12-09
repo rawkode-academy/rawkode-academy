@@ -2,6 +2,7 @@ package academy.rawkode.dern
 
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -98,6 +99,9 @@ class DernBridgePlugin(
             "requestSetAutofillService" -> {
                 result.success(requestSetAutofillService())
             }
+            "requestOpenCredentialProviderSettings" -> {
+                result.success(requestOpenCredentialProviderSettings())
+            }
             else -> {
                 scope.launch {
                     try {
@@ -145,6 +149,18 @@ class DernBridgePlugin(
             activity.startActivity(Intent(Settings.ACTION_SETTINGS))
             true
         }.getOrDefault(false)
+    }
+
+    private fun requestOpenCredentialProviderSettings(): Boolean {
+        if (activity.isFinishing || activity.isDestroyed) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val opened = runCatching {
+                activity.startActivity(Intent("android.settings.CREDENTIAL_PROVIDER"))
+                true
+            }.getOrDefault(false)
+            if (opened) return true
+        }
+        return requestSetAutofillService()
     }
 
     internal fun openSignInUrl(url: String) {

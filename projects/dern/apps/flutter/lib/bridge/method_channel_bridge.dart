@@ -1098,6 +1098,20 @@ class MethodChannelBridge implements DernBridge {
     }
   }
 
+  /// Launches Android 14+ Credential Provider ("Passwords, passkeys & autofill")
+  /// settings, falling back to Autofill / System Settings on older versions.
+  Future<bool> requestOpenCredentialProviderSettings() async {
+    try {
+      final launched =
+          await _channel.invokeMethod<bool>('requestOpenCredentialProviderSettings');
+      return launched ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
   // ── Parsing helpers ────────────────────────────────────────────────────────
 
   static PasskeySummary _parsePasskeySummary(Map<String, dynamic> m) => PasskeySummary(

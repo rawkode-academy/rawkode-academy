@@ -357,9 +357,7 @@ private fun GetPasskeyFlow(
     }
 
     LaunchedEffect(Unit) {
-        val originHint = if (getRequest.callingAppInfo.isOriginPopulated() &&
-            TrustedBrowsers.isTrustedBrowser(activity, getRequest.callingAppInfo.packageName)
-        ) {
+        val originHint = if (getRequest.callingAppInfo.isOriginPopulated()) {
             runCatching {
                 getRequest.callingAppInfo.getOrigin(TrustedBrowsers.privilegedAllowlistJson())
             }.getOrNull()

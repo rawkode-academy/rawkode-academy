@@ -184,7 +184,9 @@ void main() {
   });
 
   group('Android Autofill & Credential Manager bridge and AccountSecurityScreen', () {
-    test('autofillStatus and requestSetAutofillService invoke expected channel methods', () async {
+    test(
+        'autofillStatus, requestSetAutofillService, and requestOpenCredentialProviderSettings invoke expected channel methods',
+        () async {
       final calls = <MethodCall>[];
       var enabled = false;
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -199,6 +201,7 @@ void main() {
               enabled = true;
               return true;
             }(),
+          'requestOpenCredentialProviderSettings' => true,
           _ => null,
         };
       });
@@ -210,12 +213,16 @@ void main() {
       final launched = await bridge.requestSetAutofillService();
       expect(launched, isTrue);
 
+      final openedCredSettings = await bridge.requestOpenCredentialProviderSettings();
+      expect(openedCredSettings, isTrue);
+
       final after = await bridge.autofillStatus();
       expect(after, <String, bool>{'supported': true, 'enabled': true});
 
       expect(calls.map((c) => c.method).toList(), <String>[
         'autofillStatus',
         'requestSetAutofillService',
+        'requestOpenCredentialProviderSettings',
         'autofillStatus',
       ]);
 
@@ -224,6 +231,7 @@ void main() {
           .setMockMethodCallHandler(channel, null);
       expect(await bridge.autofillStatus(), isNull);
       expect(await bridge.requestSetAutofillService(), isFalse);
+      expect(await bridge.requestOpenCredentialProviderSettings(), isFalse);
     });
 
     testWidgets(
@@ -241,6 +249,7 @@ void main() {
               'enabled': enabled,
             },
           'requestSetAutofillService' => true,
+          'requestOpenCredentialProviderSettings' => true,
           _ => null,
         };
       });
@@ -265,10 +274,21 @@ void main() {
       expect(find.text('System Autofill & Passkeys'), findsOneWidget);
       expect(find.text('Not enabled'), findsOneWidget);
       expect(find.text('Set as Android Autofill Provider'), findsOneWidget);
+      expect(find.text('Passwords & Passkeys Settings'), findsOneWidget);
+      expect(
+        find.text(
+          'Using Chrome? Enable Chrome → Settings → Autofill services → Autofill using another service so passkeys route to Dern.',
+        ),
+        findsOneWidget,
+      );
 
       await tester.tap(find.byKey(const Key('account_set_autofill_provider_btn')));
       await tester.pumpAndSettle();
       expect(calls, contains('requestSetAutofillService'));
+
+      await tester.tap(find.byKey(const Key('account_open_credential_provider_settings_btn')));
+      await tester.pumpAndSettle();
+      expect(calls, contains('requestOpenCredentialProviderSettings'));
 
       // Returning from Android Settings triggers AppLifecycleState.resumed and refreshes.
       enabled = true;

@@ -14,6 +14,8 @@ import academy.rawkode.dern.ui.isDidConfirmationMatch
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -48,10 +50,11 @@ class DernAndroidLogicTest {
         val raw = TrustedBrowsers.privilegedAllowlistJson()
         val root = JSONObject(raw)
         val apps = root.getJSONArray("apps")
-        assertTrue(apps.length() >= 10)
+        assertTrue(apps.length() >= 20)
 
         val sha256ColonHex = Regex("^[0-9A-F]{2}(:[0-9A-F]{2}){31}$")
         val packages = mutableSetOf<String>()
+        val buildsByPackage = mutableMapOf<String, MutableSet<String>>()
         for (i in 0 until apps.length()) {
             val app = apps.getJSONObject(i)
             assertEquals("android", app.getString("type"))
@@ -61,16 +64,26 @@ class DernAndroidLogicTest {
             packages += pkg
             val sigs = info.getJSONArray("signatures")
             assertTrue(sigs.length() >= 1)
+            val builds = buildsByPackage.getOrPut(pkg) { mutableSetOf() }
             for (j in 0 until sigs.length()) {
-                val fp = sigs.getJSONObject(j).getString("cert_fingerprint_sha256")
+                val sigObj = sigs.getJSONObject(j)
+                val build = sigObj.getString("build")
+                assertTrue("Unexpected build type for $pkg: $build", build == "release" || build == "userdebug")
+                builds += build
+                val fp = sigObj.getString("cert_fingerprint_sha256")
                 assertTrue("Invalid fingerprint format for $pkg: $fp", sha256ColonHex.matches(fp))
             }
         }
         assertTrue("com.android.chrome" in packages)
-        assertTrue("com.brave.browser" in packages)
+        assertTrue("com.google.android.gms" in packages)
+        assertTrue("app.vanadium.browser" in packages)
         assertTrue("org.mozilla.firefox" in packages)
+        assertTrue("com.brave.browser" in packages)
         assertTrue("com.microsoft.emmx" in packages)
         assertTrue("com.sec.android.app.sbrowser" in packages)
+        assertEquals(setOf("release", "userdebug"), buildsByPackage["com.android.chrome"])
+        assertEquals(setOf("release", "userdebug"), buildsByPackage["org.chromium.chrome"])
+        assertEquals(setOf("release", "userdebug"), buildsByPackage["com.google.android.gms"])
     }
 
     @Test
@@ -194,5 +207,96 @@ class DernAndroidLogicTest {
         assertFalse(emptyForm.hasCard)
         assertFalse(emptyForm.hasIdentity)
         assertTrue(emptyForm.isEmpty)
+    }
+
+    @Test
+    fun parseCreateCandidateHandlesRedactedAndroidCredentialManagerRequests() {
+        assertNull(WebAuthnJson.parseCreateCandidate(""))
+        assertNull(WebAuthnJson.parseCreateCandidate("   "))
+        assertNull(WebAuthnJson.parseCreateCandidate("not json"))
+
+        val emptyObj = WebAuthnJson.parseCreateCandidate("{}")
+        assertNotNull(emptyObj)
+        assertNull(emptyObj!!.rpId)
+        assertNull(emptyObj.rpName)
+        assertNull(emptyObj.userName)
+
+        val fallbackOnly = WebAuthnJson.parseCreateCandidate("{}", originFallback = "https://passkeys.io")
+        assertNotNull(fallbackOnly)
+        assertEquals("passkeys.io", fallbackOnly!!.rpId)
+
+        val rpOnly = WebAuthnJson.parseCreateCandidate("""{"rp":{"id":"passkeys.io"}}""")
+        assertNotNull(rpOnly)
+        assertEquals("passkeys.io", rpOnly!!.rpId)
+        assertNull(rpOnly.rpName)
+        assertNull(rpOnly.userName)
+
+        val paramsOnly = WebAuthnJson.parseCreateCandidate("""{"pubKeyCredParams":[{"type":"public-key","alg":-7}]}""")
+        assertNotNull(paramsOnly)
+        assertNull(paramsOnly!!.rpId)
+        assertNull(paramsOnly.rpName)
+        assertNull(paramsOnly.userName)
+
+        val fullCandidate = WebAuthnJson.parseCreateCandidate(
+            """{"rp":{"id":"passkeys.io","name":"Passkeys.io"},"user":{"displayName":"Alice"}}""",
+        )
+        assertNotNull(fullCandidate)
+        assertEquals("passkeys.io", fullCandidate!!.rpId)
+        assertEquals("Passkeys.io", fullCandidate.rpName)
+        assertEquals("Alice", fullCandidate.userName)
+    }
+
+    @Test
+    fun parseCreateAllowsMissingChallengeOnlyWithClientDataHashAndNormalizesBase64Url() {
+        val noChallenge = """
+            {
+              "user": {"id": "dXNlci+x/w==", "name": "alice@example.com"},
+              "excludeCredentials": [{"type": "public-key", "id": "ZXhjbHVkZSs/=="}]
+            }
+        """.trimIndent()
+
+        assertThrows(IllegalArgumentException::class.java) {
+            WebAuthnJson.parseCreate(noChallenge, originFallback = "https://passkeys.io", hasClientDataHash = false)
+        }
+
+        val withHash = WebAuthnJson.parseCreate(
+            noChallenge,
+            originFallback = "https://passkeys.io",
+            hasClientDataHash = true,
+        )
+        assertEquals("passkeys.io", withHash.rpId)
+        assertEquals("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", withHash.challengeB64)
+        assertEquals("dXNlci-x_w", withHash.userHandleB64)
+        assertEquals(listOf("ZXhjbHVkZSs_"), withHash.excludeCredentialsB64)
+
+        val getParsed = WebAuthnJson.parseGet(
+            """{"challenge":"AQID+w/=","allowCredentials":[{"type":"public-key","id":"Y3JlZC+1/w=="}]}""",
+            originFallback = "https://passkeys.io",
+        )
+        assertEquals("passkeys.io", getParsed.rpId)
+        assertEquals("AQID-w_", getParsed.challengeB64)
+        assertEquals(listOf("Y3JlZC-1_w"), getParsed.allowCredentialsB64)
+
+        val regWithEmptyClientData = JSONObject(
+            WebAuthnJson.registrationResponseJson(
+                PasskeyCreatedResult(
+                    vault = "at:space/did:plc:x/vault/1",
+                    itemId = "item-1",
+                    itemName = "passkeys.io (alice)",
+                    rpId = "passkeys.io",
+                    credentialIdB64 = "Y3JlZC0x",
+                    attestationObjectB64 = "YXR0ZXN0",
+                    authenticatorDataB64 = "YXV0aA",
+                    clientDataJson = "",
+                    clientDataJsonB64 = "",
+                    publicKeyCoseB64 = "Y29zZQ",
+                    publicKeySpkiB64 = "c3BraQ",
+                    algorithm = -7L,
+                    authenticatorAttachment = "platform",
+                    transports = listOf("internal", "hybrid"),
+                ),
+            ),
+        )
+        assertEquals("e30", regWithEmptyClientData.getJSONObject("response").getString("clientDataJSON"))
     }
 }

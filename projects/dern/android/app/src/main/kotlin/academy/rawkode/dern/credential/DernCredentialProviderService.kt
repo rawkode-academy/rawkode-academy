@@ -42,6 +42,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -152,16 +153,20 @@ class DernCredentialProviderService : CredentialProviderService() {
         when (request) {
             is BeginCreatePublicKeyCredentialRequest -> {
                 val originHint = privilegedOriginOrNull(request.callingAppInfo)
-                val opts = runCatching { WebAuthnJson.parseCreate(request.requestJson, originHint) }.getOrNull()
-                    ?: return null
+                val candidateJson = request.requestJson.ifBlank {
+                    request.candidateQueryData.getString("androidx.credentials.BUNDLE_KEY_REQUEST_JSON").orEmpty()
+                }
+                val candidate = WebAuthnJson.parseCreateCandidate(candidateJson, originHint) ?: return null
                 val entries = mutableListOf<CreateEntry>()
+                val now = Instant.now()
                 if (unlocked) {
                     val writable = runCatching {
                         client.cachedVaults().filter { it.role == "owner" || it.role == "writer" }
                     }.getOrDefault(emptyList())
-                    writable.forEach { v ->
-                        entries += CreateEntry.Builder(
-                            accountName = "${opts.userName} · ${v.name}",
+                    val preferredIndex = writable.indexOfFirst { it.name == "Personal" }.takeIf { it >= 0 } ?: 0
+                    writable.forEachIndexed { index, v ->
+                        val builder = CreateEntry.Builder(
+                            accountName = v.name,
                             pendingIntent = createPendingIntent(
                                 CredentialCreateActivity.createIntent(
                                     applicationContext,
@@ -170,14 +175,20 @@ class DernCredentialProviderService : CredentialProviderService() {
                                 ),
                             ),
                         )
-                            .setDescription("Save passkey for ${opts.rpId} in ${v.name}")
+                            .setDescription(
+                                candidate.rpId?.let { "Save passkey for $it in ${v.name}" }
+                                    ?: "Save passkey in ${v.name}",
+                            )
                             .setIcon(icon)
-                            .build()
+                        if (index == preferredIndex) {
+                            builder.setLastUsedTime(now)
+                        }
+                        entries += builder.build()
                     }
                 }
                 if (entries.isEmpty()) {
                     entries += CreateEntry.Builder(
-                        accountName = opts.userName,
+                        accountName = "Dern",
                         pendingIntent = createPendingIntent(
                             CredentialCreateActivity.createIntent(
                                 applicationContext,
@@ -187,9 +198,15 @@ class DernCredentialProviderService : CredentialProviderService() {
                         ),
                     )
                         .setDescription(
-                            if (unlocked) "Save passkey for ${opts.rpId} in Dern"
-                            else "Unlock Dern to save passkey for ${opts.rpId}",
+                            if (unlocked) {
+                                candidate.rpId?.let { "Save passkey for $it in Dern" }
+                                    ?: "Save passkey in Dern"
+                            } else {
+                                candidate.rpId?.let { "Unlock Dern to save passkey for $it" }
+                                    ?: "Unlock Dern to save passkey"
+                            },
                         )
+                        .setLastUsedTime(now)
                         .setIcon(icon)
                         .build()
                 }
@@ -198,12 +215,14 @@ class DernCredentialProviderService : CredentialProviderService() {
 
             is BeginCreatePasswordCredentialRequest -> {
                 val entries = mutableListOf<CreateEntry>()
+                val now = Instant.now()
                 if (unlocked) {
                     val writable = runCatching {
                         client.cachedVaults().filter { it.role == "owner" || it.role == "writer" }
                     }.getOrDefault(emptyList())
-                    writable.forEach { v ->
-                        entries += CreateEntry.Builder(
+                    val preferredIndex = writable.indexOfFirst { it.name == "Personal" }.takeIf { it >= 0 } ?: 0
+                    writable.forEachIndexed { index, v ->
+                        val builder = CreateEntry.Builder(
                             accountName = v.name,
                             pendingIntent = createPendingIntent(
                                 CredentialCreateActivity.createIntent(
@@ -215,7 +234,10 @@ class DernCredentialProviderService : CredentialProviderService() {
                         )
                             .setDescription("Save password in ${v.name}")
                             .setIcon(icon)
-                            .build()
+                        if (index == preferredIndex) {
+                            builder.setLastUsedTime(now)
+                        }
+                        entries += builder.build()
                     }
                 }
                 if (entries.isEmpty()) {
@@ -230,6 +252,7 @@ class DernCredentialProviderService : CredentialProviderService() {
                         ),
                     )
                         .setDescription("Save password in Dern")
+                        .setLastUsedTime(now)
                         .setIcon(icon)
                         .build()
                 }
@@ -242,7 +265,6 @@ class DernCredentialProviderService : CredentialProviderService() {
 
     private fun privilegedOriginOrNull(callingAppInfo: CallingAppInfo?): String? {
         if (callingAppInfo == null || !callingAppInfo.isOriginPopulated()) return null
-        if (!TrustedBrowsers.isTrustedBrowser(this, callingAppInfo.packageName)) return null
         return runCatching { callingAppInfo.getOrigin(TrustedBrowsers.privilegedAllowlistJson()) }.getOrNull()
     }
 
@@ -270,10 +292,7 @@ class DernCredentialProviderService : CredentialProviderService() {
             val icon = Icon.createWithResource(serviceContext, R.drawable.ic_autofill_key)
             val entries = mutableListOf<CredentialEntry>()
 
-            val privilegedOrigin = if (callingInfo != null &&
-                callingInfo.isOriginPopulated() &&
-                TrustedBrowsers.isTrustedBrowser(serviceContext, callingInfo.packageName)
-            ) {
+            val privilegedOrigin = if (callingInfo != null && callingInfo.isOriginPopulated()) {
                 runCatching {
                     callingInfo.getOrigin(TrustedBrowsers.privilegedAllowlistJson())
                 }.getOrNull()
