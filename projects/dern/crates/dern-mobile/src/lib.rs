@@ -19,18 +19,22 @@ use std::time::Duration;
 use async_trait::async_trait;
 use dern_atproto::oauth::{self, GrantSink, Loopback, OAuthGrant};
 use dern_atproto::{AtprotoNetwork, PlcResolver, Session, Xrpc, resolve_identity};
+use dern_core::cert::VerifiedAccount;
 use dern_core::crypto::VerifyingKey;
 use dern_core::device::{DeviceEvent, DeviceState};
-use dern_core::engine::Engine;
+use dern_core::engine::{Engine, PERSONAL_SKEY};
 use dern_core::fsm::StateMachine as _;
-use dern_core::keys::{DeviceKeys, DeviceKind, LocalIdentity};
+use dern_core::keys::{DeviceId, DeviceKeys, DeviceKind, LocalIdentity};
+use dern_core::nsid;
 use dern_core::pairing::{Joiner, JoinerContext, PairingRole};
-use dern_core::ports::{Publisher as _, SystemClock, TrustStore as _};
-use dern_core::records::RootRecord;
-use dern_core::recovery::RecoveryKit;
+use dern_core::ports::{
+    Directory as _, Publisher as _, SystemClock, TrustStore as _, VaultTransport as _,
+};
+use dern_core::records::{RecoveryRecord, RootRecord};
+use dern_core::recovery::{RecoveryKit, SecretKey};
 use dern_core::vault::VaultRef;
-use dern_core::view::VaultView;
-use dern_cue::CueEvaluator;
+use dern_core::view::{VaultView, ViewItem};
+use dern_cue::{CueEvaluator, core_types as cue_core_types};
 use dern_pairing::{JoinerHooks, MailboxChannel, PairingTicket, drive_joiner};
 use dern_store::{
     AccountProfile, AnyProtector, DeviceKeyProtector, Keyring, KeyringContents, OAuthSession,
@@ -42,21 +46,37 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod autofill;
 mod items;
+mod outbox;
 mod passkeys;
 mod sponsor;
 mod totp;
 mod vaults;
+mod watchtower;
 
 pub use passkeys::{
-    PasskeyAssertionParams, PasskeyAssertionResult, PasskeyCreateParams, PasskeyCreatedResult,
-    PasskeySummary,
+    AssetLinksResult, PasskeyAssertionParams, PasskeyAssertionResult, PasskeyCreateParams,
+    PasskeyCreatedResult, PasskeySummary, android_apk_key_hash_origin, verify_android_asset_links,
 };
 
-pub use autofill::{LoginEntry, SaveTarget, autofill_matches, autofill_save_target};
-pub use items::{FieldSpec, ItemInput, ItemTypeInfo};
+pub use autofill::{
+    CardEntry, IdentityEntry, LoginEntry, SaveTarget, autofill_matches, autofill_save_target,
+};
+pub use items::{
+    AttachmentSummary, CustomFieldEntry, CustomSectionEntry, FieldSpec, ItemHistoryVersion,
+    ItemInput, ItemTypeInfo, ItemVersionDiffEntry, RichItemInput, UrlBindingEntry,
+    VaultItemSummary,
+};
+pub use outbox::{
+    ConflictBranch, OutboxConflictEntry, OutboxFlushSummary, PendingWriteSummary,
+    VaultConflictEntry,
+};
 pub use sponsor::SponsorListener;
-pub use totp::{TotpCode, totp_now};
+pub use totp::{TotpCode, totp_now, validate_totp_secret};
 pub use vaults::{AccountCheck, MemberInfo, ShareInvite};
+pub use watchtower::{
+    GeneratedSecretInfo, GeneratorHistoryInfo, GeneratorParams, GeneratorStrengthInfo,
+    WatchtowerFindingInfo, WatchtowerRelatedItem, WatchtowerReportInfo, WatchtowerSummaryInfo,
+};
 
 uniffi::setup_scaffolding!();
 
@@ -187,6 +207,19 @@ pub struct AccountInfo {
     pub device_name: String,
 }
 
+/// Output of initializing a brand-new Dern account using 2SKD.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct Init2skdResult {
+    /// Account and device summary.
+    pub account: AccountInfo,
+    /// Formatted `DERN-A1-...` Secret Key. Show once for offline backup.
+    pub secret_key: String,
+    /// Printable Emergency Kit PDF bytes containing the Secret Key QR code.
+    pub emergency_kit_pdf: Vec<u8>,
+    /// Account trust anchor (`<did>#<fingerprint>`).
+    pub trust_anchor: String,
+}
+
 /// One account profile enrolled in this device's keyring.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct AccountProfileSummary {
@@ -250,18 +283,37 @@ pub struct VaultSummary {
 }
 
 /// An item in a vault listing.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ItemSummary {
+    /// Stable item identifier.
+    pub item_id: String,
     /// Name, unique within the vault.
     pub name: String,
     /// Type, such as `#Login`.
     pub kind: String,
     /// Someone who could read it lost access: rotate it at its source.
     pub needs_rotation: bool,
+    /// User-defined tags.
+    pub tags: Vec<String>,
+    /// Whether the item is pinned as a favourite.
+    pub favorite: bool,
+    /// Whether the item is archived.
+    pub archived: bool,
+    /// Whether the item is in Trash.
+    pub trashed: bool,
+    /// Whether the item carries a TOTP secret.
+    pub has_totp: bool,
+    /// Whether the item carries a passkey.
+    pub has_passkey: bool,
+    /// Last modification timestamp in Unix seconds.
+    pub updated_at: u64,
+    /// Soft-delete timestamp in Unix seconds if in Trash.
+    pub deleted_at: Option<u64>,
 }
 
 /// One named field of an item.
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ItemField {
     /// Field name, such as `username`.
     pub key: String,
@@ -273,8 +325,11 @@ pub struct ItemField {
 }
 
 /// An item, decrypted.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ItemDetail {
+    /// Stable item identifier.
+    pub item_id: String,
     /// Name.
     pub name: String,
     /// Type, such as `#Login`.
@@ -290,6 +345,26 @@ pub struct ItemDetail {
     pub notes: Option<String>,
     /// Someone who could read it lost access: rotate it at its source.
     pub needs_rotation: bool,
+    /// User-defined tags.
+    pub tags: Vec<String>,
+    /// Favourite flag.
+    pub favorite: bool,
+    /// Archived flag.
+    pub archived: bool,
+    /// Soft-deleted into Trash.
+    pub trashed: bool,
+    /// Multi-URL bindings.
+    pub urls: Vec<UrlBindingEntry>,
+    /// Custom sections.
+    pub sections: Vec<CustomSectionEntry>,
+    /// Encrypted file attachments.
+    pub attachments: Vec<AttachmentSummary>,
+    /// Creation timestamp in Unix seconds.
+    pub created_at: u64,
+    /// Last modification timestamp in Unix seconds.
+    pub updated_at: u64,
+    /// Soft-delete timestamp in Unix seconds if in Trash.
+    pub deleted_at: Option<u64>,
 }
 
 /// A device of this account.
@@ -303,6 +378,36 @@ pub struct DeviceSummary {
     pub kind: String,
     /// Whether it is the device the app runs on.
     pub this_device: bool,
+    /// Device id that vouched for this device, or `None` if root-certified.
+    pub issuer_id: Option<String>,
+    /// Name of the vouching device, if known.
+    pub issuer_name: Option<String>,
+    /// Whether this device has been revoked.
+    pub revoked: bool,
+}
+
+/// Impact preview before revoking a device.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct RevokePreview {
+    /// Target device id.
+    pub target_id: String,
+    /// Target device name.
+    pub target_name: String,
+    /// Other active devices that would also be revoked via vouch cascade.
+    pub cascade_revoked: Vec<DeviceSummary>,
+    /// `true` if revoking the target would also revoke this phone itself.
+    pub would_revoke_this_device: bool,
+}
+
+/// Result of revoking a device and rotating owned vaults.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct RevokeDeviceResult {
+    /// Owned vault references whose keys were rotated.
+    pub rotated_vaults: Vec<String>,
+    /// Vault references that could not be rotated (`vault: reason`).
+    pub failed_vaults: Vec<String>,
+    /// Other devices revoked by vouch cascade.
+    pub cascade_revoked_ids: Vec<String>,
 }
 
 /// What the app shows while it sets the device up. Called from Rust's
@@ -634,6 +739,95 @@ impl DernClient {
         }
     }
 
+    /// Creates a brand-new Dern account using Two-Secret Key Derivation (2SKD),
+    /// installs the core item types into the Personal vault, seals this phone's
+    /// keyring with `protection`, and returns the `DERN-A1-...` Secret Key plus
+    /// printable Emergency Kit PDF bytes.
+    pub async fn init_account_2skd(
+        &self,
+        handle: String,
+        master_password: String,
+        device_name: String,
+        protection: Protection,
+        listener: Arc<dyn SetupListener>,
+    ) -> Result<Init2skdResult> {
+        let master_password = Zeroizing::new(master_password);
+        if master_password.chars().count() < 8 {
+            return Err(DernError::new(
+                "Master Password must be at least 8 characters",
+            ));
+        }
+        let protection = Zeroizing::new(protection);
+        let (_, mut contents) = self.fresh_keyring(&protection)?;
+        let fresh_device = contents.profiles().is_empty() && contents.identity.is_none();
+        let net = sign_in(&handle, listener.as_ref()).await?;
+        let did = net.did().to_owned();
+        if contents.profile(&did).is_some_and(|p| p.identity.is_some()) {
+            return Err(DernError::new(
+                "this account is already set up on this device",
+            ));
+        }
+        let session = session_config(&net, &handle).await;
+        let store = self.store(&contents).await?;
+        let (engine, secret_key) =
+            Engine::init_account_2skd(net, store, SystemClock, &master_password, &device_name)
+                .await?;
+        drop(master_password);
+        let engine = engine.with_evaluator(Arc::new(CueEvaluator));
+        let personal = VaultRef::parse(&format!(
+            "at:space/{did}/{}/{PERSONAL_SKEY}",
+            nsid::VAULT_SPACE
+        ))?;
+        let module = cue_core_types::module_with(&cue_core_types::names()).map_err(|unknown| {
+            DernError::new(format!("unknown core types: {}", unknown.join(", ")))
+        })?;
+        engine.put_config(&personal, module, None).await?;
+
+        let me = engine.identity().clone();
+        let next_state = DeviceState::Fresh
+            .handle(DeviceEvent::InitAccount {
+                did: me.did.clone(),
+                device: me.device.id(),
+            })?
+            .0;
+        let label = default_profile_label(Some(&session), fresh_device);
+        let resolved_handle = if session.identifier.trim().is_empty() {
+            did.clone()
+        } else {
+            session.identifier.clone()
+        };
+        contents.add_profile(AccountProfile::new(
+            label,
+            me.did.clone(),
+            Some(me),
+            next_state,
+            Some(session),
+        ))?;
+        contents.switch_profile(&did)?;
+        {
+            let path = self.keyring_path();
+            let protector = protection.protector()?;
+            let to_save = contents.clone();
+            tokio::task::spawn_blocking(move || Keyring::new(&path, protector).save(&to_save))
+                .await
+                .map_err(|e| DernError::new(format!("keyring save task failed: {e}")))??;
+        }
+        let emergency_kit_pdf = engine
+            .export_emergency_kit_pdf(&resolved_handle, &secret_key)
+            .await?;
+        let trust_anchor = engine.trust_anchor().await?.to_string();
+        let secret_key_display = (*secret_key.display()).clone();
+        drop(secret_key);
+        drop(engine);
+        let account = self.activate(contents, protection).await?;
+        Ok(Init2skdResult {
+            account,
+            secret_key: secret_key_display,
+            emergency_kit_pdf: emergency_kit_pdf.to_vec(),
+            trust_anchor,
+        })
+    }
+
     /// Sets this device up from the recovery kit: signs in to `handle`'s
     /// PDS with OAuth and certifies a new device with the kit. The keyring
     /// is sealed with `protection`.
@@ -689,6 +883,89 @@ impl DernClient {
         }
         drop(engine);
         self.activate(contents, protection).await
+    }
+
+    /// Sets this device up using 2SKD (`master_password` + `DERN-A1-...`
+    /// `secret_key`): signs in to `handle`'s PDS with OAuth, opens the sealed
+    /// `RecoveryRecord` locally, certifies this device, and re-wraps vaults.
+    pub async fn recover_2skd(
+        &self,
+        handle: String,
+        master_password: String,
+        secret_key: String,
+        device_name: String,
+        protection: Protection,
+        listener: Arc<dyn SetupListener>,
+    ) -> Result<AccountInfo> {
+        let protection = Zeroizing::new(protection);
+        let master_password = Zeroizing::new(master_password);
+        let secret_key_raw = Zeroizing::new(secret_key);
+        let sk = SecretKey::parse(&secret_key_raw)?;
+        drop(secret_key_raw);
+        let (_, mut contents) = self.fresh_keyring(&protection)?;
+        let fresh_device = contents.profiles().is_empty() && contents.identity.is_none();
+        let net = sign_in(&handle, listener.as_ref()).await?;
+        let did = net.did().to_owned();
+        if contents.profile(&did).is_some_and(|p| p.identity.is_some()) {
+            return Err(DernError::new(
+                "this account is already set up on this device",
+            ));
+        }
+        let session = session_config(&net, &handle).await;
+        let store = self.store(&contents).await?;
+        let (engine, _failed) =
+            Engine::recover_2skd(net, store, SystemClock, &master_password, &sk, &device_name)
+                .await?;
+        drop(master_password);
+        drop(sk);
+        let me = engine.identity().clone();
+        let next_state = DeviceState::Fresh
+            .handle(DeviceEvent::InitAccount {
+                did: me.did.clone(),
+                device: me.device.id(),
+            })?
+            .0;
+        let label = default_profile_label(Some(&session), fresh_device);
+        contents.add_profile(AccountProfile::new(
+            label,
+            me.did.clone(),
+            Some(me),
+            next_state,
+            Some(session),
+        ))?;
+        contents.switch_profile(&did)?;
+        {
+            let path = self.keyring_path();
+            let protector = protection.protector()?;
+            let to_save = contents.clone();
+            tokio::task::spawn_blocking(move || Keyring::new(&path, protector).save(&to_save))
+                .await
+                .map_err(|e| DernError::new(format!("keyring save task failed: {e}")))??;
+        }
+        drop(engine);
+        self.activate(contents, protection).await
+    }
+
+    /// Exports a printable Emergency Kit PDF containing the account's handle,
+    /// DID, root fingerprint, and `secret_key` QR code.
+    pub async fn export_emergency_kit_pdf(&self, secret_key: String) -> Result<Vec<u8>> {
+        let secret_key_raw = Zeroizing::new(secret_key);
+        let sk = SecretKey::parse(&secret_key_raw)?;
+        drop(secret_key_raw);
+        let (engine, handle) = {
+            let guard = self.unlocked.lock().await;
+            let unlocked = guard.as_ref().ok_or_else(locked)?;
+            let handle = unlocked
+                .contents
+                .session
+                .as_ref()
+                .map(|s| s.identifier.clone())
+                .filter(|h| !h.is_empty())
+                .unwrap_or_else(|| unlocked.engine.identity().did.clone());
+            (Arc::clone(&unlocked.engine), handle)
+        };
+        let pdf = engine.export_emergency_kit_pdf(&handle, &sk).await?;
+        Ok(pdf.to_vec())
     }
 
     /// The account and device the app is unlocked as.
@@ -792,21 +1069,162 @@ impl DernClient {
         Ok(engine.trust_anchor().await?.to_string())
     }
 
-    /// This account's devices.
+    /// This account's devices (active and revoked, with vouch lineage).
     pub async fn devices(&self) -> Result<Vec<DeviceSummary>> {
         let engine = self.engine().await?;
         let me = engine.identity().device.id();
         let account = engine.devices().await?;
-        Ok(account
-            .devices
-            .iter()
-            .map(|(id, d)| DeviceSummary {
+        let mut out = Vec::with_capacity(account.devices.len() + account.revoked.len());
+        for (id, d) in &account.devices {
+            let issuer_id = d.issuer.as_ref().map(ToString::to_string);
+            let issuer_name = d.issuer.as_ref().and_then(|iss| {
+                account
+                    .devices
+                    .get(iss)
+                    .or_else(|| account.revoked_devices.get(iss))
+                    .map(|parent| parent.name.clone())
+            });
+            out.push(DeviceSummary {
                 id: id.to_string(),
                 name: d.name.clone(),
                 kind: d.kind.as_str().to_owned(),
                 this_device: *id == me,
+                issuer_id,
+                issuer_name,
+                revoked: false,
+            });
+        }
+        for id in &account.revoked {
+            let d = account.revoked_devices.get(id);
+            let issuer_id = d
+                .and_then(|dev| dev.issuer.as_ref())
+                .map(ToString::to_string);
+            let issuer_name = d.and_then(|dev| dev.issuer.as_ref()).and_then(|iss| {
+                account
+                    .devices
+                    .get(iss)
+                    .or_else(|| account.revoked_devices.get(iss))
+                    .map(|parent| parent.name.clone())
+            });
+            out.push(DeviceSummary {
+                id: id.to_string(),
+                name: d.map_or_else(|| id.to_string(), |dev| dev.name.clone()),
+                kind: d.map_or_else(|| "full".into(), |dev| dev.kind.as_str().to_owned()),
+                this_device: false,
+                issuer_id,
+                issuer_name,
+                revoked: true,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Previews which devices would be revoked via vouch cascade before
+    /// revoking `device_id`.
+    pub async fn preview_revoke_device(&self, device_id: String) -> Result<RevokePreview> {
+        let engine = self.engine().await?;
+        let me = engine.identity().device.id();
+        let did = engine.identity().did.clone();
+        let target = DeviceId(device_id);
+        let records = engine.network().account_records(&did).await?;
+        let pinned = engine.trust().pinned_root(&did).await?;
+        let remembered = engine.trust().revocations(&did).await?;
+        let before = VerifiedAccount::verify(&did, &records, pinned.as_ref(), &remembered)?;
+        let target_dev = before
+            .devices
+            .get(&target)
+            .ok_or_else(|| DernError::new(format!("active device {target} not found")))?;
+        let mut simulated = remembered;
+        simulated.insert(target.clone());
+        let after = VerifiedAccount::verify(&did, &records, pinned.as_ref(), &simulated)?;
+        let would_revoke_this_device = !after.devices.contains_key(&me);
+        let cascade_revoked = before
+            .devices
+            .iter()
+            .filter(|(id, _)| **id != target && !after.devices.contains_key(*id))
+            .map(|(id, d)| {
+                let issuer_name = d.issuer.as_ref().and_then(|iss| {
+                    before
+                        .devices
+                        .get(iss)
+                        .or_else(|| before.revoked_devices.get(iss))
+                        .map(|p| p.name.clone())
+                });
+                DeviceSummary {
+                    id: id.to_string(),
+                    name: d.name.clone(),
+                    kind: d.kind.as_str().to_owned(),
+                    this_device: *id == me,
+                    issuer_id: d.issuer.as_ref().map(ToString::to_string),
+                    issuer_name,
+                    revoked: false,
+                }
             })
-            .collect())
+            .collect();
+        Ok(RevokePreview {
+            target_id: target.to_string(),
+            target_name: target_dev.name.clone(),
+            cascade_revoked,
+            would_revoke_this_device,
+        })
+    }
+
+    /// Revokes `device_id` (and every device it vouched for) using 2SKD
+    /// credentials (`master_password` + `DERN-A1-...` `secret_key`), rotating
+    /// every owned vault key.
+    pub async fn revoke_device_with_2skd(
+        &self,
+        device_id: String,
+        master_password: String,
+        secret_key: String,
+    ) -> Result<RevokeDeviceResult> {
+        let master_password = Zeroizing::new(master_password);
+        let secret_key_raw = Zeroizing::new(secret_key);
+        let sk = SecretKey::parse(&secret_key_raw)?;
+        drop(secret_key_raw);
+        let engine = self.engine().await?;
+        let did = engine.identity().did.clone();
+        let personal = VaultRef::parse(&format!(
+            "at:space/{did}/{}/{PERSONAL_SKEY}",
+            nsid::VAULT_SPACE
+        ))?;
+        let _ = engine.open_vault(&personal).await?;
+        let verified = engine.verified_account(&did).await?;
+        let snapshot = engine.network().snapshot(&personal, None).await?;
+        let raw_rec = snapshot
+            .repos
+            .iter()
+            .filter(|r| r.did == did)
+            .flat_map(|r| r.records.iter())
+            .find(|rec| rec.collection == nsid::RECOVERY && rec.rkey == RecoveryRecord::RKEY)
+            .ok_or_else(|| DernError::new(format!("2SKD recovery record for {did} not found")))?;
+        let recovery_rec: RecoveryRecord = raw_rec.parse()?;
+        let account = dern_core::recovery::open_recovery(
+            &recovery_rec,
+            &did,
+            &verified.root,
+            &master_password,
+            &sk,
+        )?;
+        drop(master_password);
+        drop(sk);
+        revoke_with_account(&engine, &account, &device_id).await
+    }
+
+    /// Revokes `device_id` (and every device it vouched for) using a legacy
+    /// `DERN-...` recovery kit, rotating every owned vault key.
+    pub async fn revoke_device_with_kit(
+        &self,
+        device_id: String,
+        recovery_kit: String,
+    ) -> Result<RevokeDeviceResult> {
+        let kit_raw = Zeroizing::new(recovery_kit);
+        let kit = RecoveryKit::parse(&kit_raw)?;
+        drop(kit_raw);
+        let engine = self.engine().await?;
+        let account = kit.account_keys();
+        drop(kit);
+        revoke_with_account(&engine, &account, &device_id).await
     }
 
     /// The vaults this device can open, synced with the network, all at
@@ -851,28 +1269,79 @@ impl DernClient {
         Ok(view
             .items()
             .values()
-            .map(|i| ItemSummary {
-                name: i.plaintext.name.clone(),
-                kind: i.plaintext.kind.as_str().to_owned(),
-                needs_rotation: i.plaintext.needs_rotation,
-            })
+            .copied()
+            .map(summary_of_view_item)
             .collect())
     }
 
-    /// One item, decrypted. A shared item's link is followed.
+    /// One item, decrypted. A shared item's link is followed. Also opens
+    /// archived and trashed items by name or item ID.
     pub async fn item(&self, vault: String, name: String) -> Result<ItemDetail> {
         let engine = self.engine().await?;
-        let item = engine.read_item(&VaultRef::parse(&vault)?, &name).await?;
-        Ok(ItemDetail {
-            name: item.plaintext.name.clone(),
-            kind: item.plaintext.kind.as_str().to_owned(),
-            vault: item.vault.to_string(),
-            version: item.version,
-            fields: fields_of(&item.plaintext.fields, &item.value),
-            notes: item.plaintext.notes.clone(),
-            needs_rotation: item.plaintext.needs_rotation,
-        })
+        let vref = VaultRef::parse(&vault)?;
+        if let Ok(item) = engine.read_item(&vref, &name).await {
+            let view = engine.read_vault(&item.vault).await.ok();
+            let found = view
+                .as_ref()
+                .and_then(|v| items::find_item_including_archived_trashed(v, &item.plaintext.name));
+            let item_id = found.map_or_else(String::new, |vi| vi.record.item_id.clone());
+            Ok(ItemDetail {
+                item_id,
+                name: item.plaintext.name.clone(),
+                kind: item.plaintext.kind.as_str().to_owned(),
+                vault: item.vault.to_string(),
+                version: item.version,
+                fields: fields_of(&item.plaintext.fields, &item.value),
+                notes: item.plaintext.notes.clone(),
+                needs_rotation: item.plaintext.needs_rotation,
+                tags: item.plaintext.tags.clone(),
+                favorite: item.plaintext.favorite,
+                archived: item.plaintext.archived,
+                trashed: item.plaintext.is_trashed(),
+                urls: items::url_entries_of(&item.plaintext.urls),
+                sections: items::section_entries_of(&item.plaintext.sections),
+                attachments: items::attachment_summaries_of(&item.plaintext.attachments),
+                created_at: item.plaintext.created_at,
+                updated_at: item.plaintext.updated_at,
+                deleted_at: item.plaintext.deleted_at,
+            })
+        } else {
+            let view = engine.read_vault(&vref).await?;
+            let vi = items::find_item_including_archived_trashed(&view, &name)
+                .ok_or_else(|| DernError::new(format!("item {name:?} not found")))?;
+            Ok(detail_of_view_item(
+                &view.vault,
+                vi,
+                &serde_json::Value::Null,
+            ))
+        }
     }
+}
+
+async fn revoke_with_account(
+    engine: &MobileEngine,
+    account: &dern_core::keys::AccountKeys,
+    device_id: &str,
+) -> Result<RevokeDeviceResult> {
+    let before = engine.devices().await?;
+    let target = DeviceId(device_id.to_owned());
+    let outcome = engine.revoke_device(account, &target).await?;
+    let after = engine.devices().await?;
+    let cascade_revoked_ids: Vec<String> = before
+        .devices
+        .keys()
+        .filter(|id| **id != target && !after.devices.contains_key(*id))
+        .map(ToString::to_string)
+        .collect();
+    Ok(RevokeDeviceResult {
+        rotated_vaults: outcome.rotated.into_iter().map(|v| v.to_string()).collect(),
+        failed_vaults: outcome
+            .failed
+            .into_iter()
+            .map(|(v, reason)| format!("{v}: {reason}"))
+            .collect(),
+        cascade_revoked_ids,
+    })
 }
 
 impl DernClient {
@@ -1042,6 +1511,52 @@ fn fields_of(
         }
     }
     out
+}
+
+pub(crate) fn summary_of_view_item(i: &ViewItem) -> ItemSummary {
+    let pt = &i.plaintext;
+    ItemSummary {
+        item_id: i.record.item_id.clone(),
+        name: pt.name.clone(),
+        kind: pt.kind.as_str().to_owned(),
+        needs_rotation: pt.needs_rotation,
+        tags: pt.tags.clone(),
+        favorite: pt.favorite,
+        archived: pt.archived,
+        trashed: pt.is_trashed(),
+        has_totp: pt.has_totp(),
+        has_passkey: pt.has_passkey(),
+        updated_at: pt.updated_at,
+        deleted_at: pt.deleted_at,
+    }
+}
+
+pub(crate) fn detail_of_view_item(
+    vault: &VaultRef,
+    i: &ViewItem,
+    evaluated: &serde_json::Value,
+) -> ItemDetail {
+    let pt = &i.plaintext;
+    ItemDetail {
+        item_id: i.record.item_id.clone(),
+        name: pt.name.clone(),
+        kind: pt.kind.as_str().to_owned(),
+        vault: vault.to_string(),
+        version: i.record.version,
+        fields: fields_of(&pt.fields, evaluated),
+        notes: pt.notes.clone(),
+        needs_rotation: pt.needs_rotation,
+        tags: pt.tags.clone(),
+        favorite: pt.favorite,
+        archived: pt.archived,
+        trashed: pt.is_trashed(),
+        urls: items::url_entries_of(&pt.urls),
+        sections: items::section_entries_of(&pt.sections),
+        attachments: items::attachment_summaries_of(&pt.attachments),
+        created_at: pt.created_at,
+        updated_at: pt.updated_at,
+        deleted_at: pt.deleted_at,
+    }
 }
 
 /// Summaries of the vaults that opened, sorted by name.
@@ -1597,6 +2112,296 @@ mod tests {
         let after = client.list_accounts().await.unwrap();
         assert!(after.iter().find(|p| p.did == bob_did).unwrap().active);
         assert!(!after.iter().find(|p| p.did == alice_did).unwrap().active);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // full end-to-end 2SKD, PDF kit, vouch cascade, rich items, history, and outbox check
+    async fn two_skd_emergency_kit_vouch_cascade_rich_items_and_outbox_work() {
+        use dern_core::cert;
+        use dern_core::item::{
+            CustomField, CustomFieldKind, CustomSection, ItemType, UrlBinding, UrlMatchMode,
+        };
+        use dern_core::ports::memory::MemoryNetwork;
+        use dern_core::ports::{Clock as _, SpacePolicy};
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let net = MemoryNetwork::new();
+        let did = "did:plc:twoskdaliceaaaaaaaaaaaaa";
+        let (eng1, sk1) = Engine::init_account_2skd(
+            net.client(did, "alice.test"),
+            TursoTrustStore::open(&dir.path().join("eng1.db"), &SymmetricKey::generate())
+                .await
+                .unwrap(),
+            SystemClock,
+            "correct horse battery staple",
+            "laptop",
+        )
+        .await
+        .unwrap();
+        let eng1 = eng1.with_evaluator(Arc::new(CueEvaluator));
+        assert!(sk1.display().starts_with("DERN-A1-"));
+
+        // Export Emergency Kit PDF and verify PDF header.
+        let pdf = eng1
+            .export_emergency_kit_pdf("alice.test", &sk1)
+            .await
+            .unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+
+        // Vouch device 2 from device 1, and device 3 from device 2.
+        let acc_recs = net
+            .client(did, "alice.test")
+            .account_records(did)
+            .await
+            .unwrap();
+        let root_rec = acc_recs.root.clone().unwrap();
+        let d2 = DeviceKeys::generate();
+        let d3 = DeviceKeys::generate();
+        let cert2 = cert::vouch_for_device(
+            did,
+            &eng1.identity().device,
+            &d2.public(),
+            "tablet",
+            DeviceKind::Full,
+            SystemClock.now(),
+        )
+        .unwrap();
+        let cert3 = cert::vouch_for_device(
+            did,
+            &d2,
+            &d3.public(),
+            "watch",
+            DeviceKind::Full,
+            SystemClock.now(),
+        )
+        .unwrap();
+        net.client(did, "alice.test")
+            .publish_device(&cert2)
+            .await
+            .unwrap();
+        net.client(did, "alice.test")
+            .publish_device(&cert3)
+            .await
+            .unwrap();
+
+        // Simulate vouch cascade: revoking tablet (d2) cascades to watch (d3).
+        let all_recs = net
+            .client(did, "alice.test")
+            .account_records(did)
+            .await
+            .unwrap();
+        let pinned_vk = VerifyingKey::from_bytes(&root_rec.root_key).unwrap();
+        let before = VerifiedAccount::verify(
+            did,
+            &all_recs,
+            Some(&pinned_vk),
+            &std::collections::BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(before.devices.contains_key(&d2.id()));
+        assert!(before.devices.contains_key(&d3.id()));
+        let mut sim_revoked = std::collections::BTreeSet::new();
+        sim_revoked.insert(d2.id());
+        let after_sim =
+            VerifiedAccount::verify(did, &all_recs, Some(&pinned_vk), &sim_revoked).unwrap();
+        assert!(!after_sim.devices.contains_key(&d2.id()));
+        assert!(!after_sim.devices.contains_key(&d3.id()));
+
+        // Recover via 2SKD on a fresh device store.
+        let (eng_rec, failed) = Engine::recover_2skd(
+            net.client(did, "alice.test"),
+            TursoTrustStore::open(&dir.path().join("eng_rec.db"), &SymmetricKey::generate())
+                .await
+                .unwrap(),
+            SystemClock,
+            "correct horse battery staple",
+            &sk1,
+            "pixel-phone",
+        )
+        .await
+        .unwrap();
+        assert_eq!(failed, vec![]);
+
+        // Populate rich item (v1 -> v2) + Passport identity + Trash/Archive in a vault.
+        let eng_rec = eng_rec.with_evaluator(Arc::new(CueEvaluator));
+        let vref = eng_rec
+            .create_vault("Rich Vault", SpacePolicy::Members, None)
+            .await
+            .unwrap();
+        eng_rec
+            .put_rich_item(
+                &vref,
+                dern_core::engine::RichItemInput {
+                    name: "Bank Login".into(),
+                    kind: ItemType::parse("#Login").unwrap(),
+                    fields: BTreeMap::from([
+                        ("username".into(), "alice".into()),
+                        ("password".into(), "old-secret-value-1".into()),
+                    ]),
+                    notes: Some("v1 notes".into()),
+                    tags: vec!["finance".into()],
+                    favorite: true,
+                    archived: false,
+                    urls: vec![UrlBinding {
+                        url: "https://bank.example".into(),
+                        mode: UrlMatchMode::Host,
+                        label: Some("Web".into()),
+                    }],
+                    sections: vec![CustomSection {
+                        title: "Support".into(),
+                        fields: vec![CustomField {
+                            label: "PIN".into(),
+                            value: "8421".into(),
+                            kind: CustomFieldKind::Concealed,
+                        }],
+                    }],
+                    attachments: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        eng_rec
+            .put_rich_item(
+                &vref,
+                dern_core::engine::RichItemInput {
+                    name: "Bank Login".into(),
+                    kind: ItemType::parse("#Login").unwrap(),
+                    fields: BTreeMap::from([
+                        ("username".into(), "alice".into()),
+                        ("password".into(), "new-secret-value-2".into()),
+                    ]),
+                    notes: Some("v2 notes".into()),
+                    tags: vec!["finance".into(), "2fa".into()],
+                    favorite: true,
+                    archived: false,
+                    urls: vec![],
+                    sections: vec![],
+                    attachments: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        eng_rec
+            .put_rich_item(
+                &vref,
+                dern_core::engine::RichItemInput {
+                    name: "UK Passport".into(),
+                    kind: ItemType::parse("#Passport").unwrap(),
+                    fields: BTreeMap::from([
+                        ("givenNames".into(), "Alice".into()),
+                        ("surname".into(), "Example".into()),
+                        ("number".into(), "555123456".into()),
+                        ("country".into(), "GBR".into()),
+                    ]),
+                    notes: None,
+                    tags: vec![],
+                    favorite: false,
+                    archived: false,
+                    urls: vec![],
+                    sections: vec![],
+                    attachments: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        eng_rec.trash_item(&vref, "UK Passport").await.unwrap();
+
+        // Hydrate a DernClient with cached snapshot and exercise mobile APIs.
+        let client = DernClient::new(dir.path().join("client").to_string_lossy().into_owned());
+        let prot = pass("pass");
+        let mut contents = client.keyring(&prot).unwrap().load().unwrap();
+        let dev = eng_rec.identity().device.clone();
+        let state = DeviceState::Fresh
+            .handle(DeviceEvent::InitAccount {
+                did: did.into(),
+                device: dev.id(),
+            })
+            .unwrap()
+            .0;
+        let id = LocalIdentity {
+            did: did.into(),
+            device: dev,
+            kind: DeviceKind::Full,
+            name: "pixel-phone".into(),
+            account: None,
+        };
+        let session = SessionConfig {
+            pds: "https://pds.example".into(),
+            identifier: "alice.test".into(),
+            password: String::new(),
+            plc: PLC.into(),
+            oauth: Some(OAuthSession {
+                did: did.into(),
+                pds: "https://pds.example".into(),
+                issuer: "https://pds.example".into(),
+                token_endpoint: "https://pds.example/oauth/token".into(),
+                revocation_endpoint: None,
+                client_id: "http://localhost".into(),
+                dpop_key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE".into(),
+                refresh_token: "rt-1".into(),
+                access_token: None,
+                expires_at: None,
+            }),
+        };
+        contents
+            .add_profile(AccountProfile::new(
+                "Personal",
+                did,
+                Some(id),
+                state,
+                Some(session),
+            ))
+            .unwrap();
+        contents.switch_profile(did).unwrap();
+        let snap = net
+            .client(did, "alice.test")
+            .snapshot(&vref, None)
+            .await
+            .unwrap();
+        let recs = net
+            .client(did, "alice.test")
+            .account_records(did)
+            .await
+            .unwrap();
+        {
+            let store = client.store(&contents).await.unwrap();
+            store.pin_root(did, &pinned_vk).await.unwrap();
+            store.cache_account(did, &recs).await.unwrap();
+            store.remember_vault(&vref).await.unwrap();
+            store.cache_snapshot(&snap).await.unwrap();
+        }
+        client.keyring(&prot).unwrap().save(&contents).unwrap();
+        client.unlock(prot).await.unwrap();
+
+        let listed = client.items(vref.to_string()).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].favorite);
+        let trashed = client.trashed_items(vref.to_string()).await.unwrap();
+        assert_eq!(trashed.len(), 1);
+        assert_eq!(trashed[0].name, "UK Passport");
+
+        let detail = client
+            .item(vref.to_string(), "Bank Login".into())
+            .await
+            .unwrap();
+        assert_eq!(detail.version, 2);
+        assert_eq!(detail.tags, vec!["finance", "2fa"]);
+
+        // Test offline write outbox queuing & dropping.
+        let queued = client
+            .queue_offline_write(
+                vref.to_string(),
+                Some(detail.item_id.clone()),
+                "trash".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(queued.op_kind, "trash");
+        assert_eq!(client.pending_writes(None).await.unwrap().len(), 1);
+        client.drop_pending_write(queued.id).await.unwrap();
+        assert_eq!(client.pending_writes(None).await.unwrap(), vec![]);
     }
 
     fn pass(p: &str) -> Protection {

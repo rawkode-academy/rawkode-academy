@@ -1,14 +1,42 @@
 //! Mobile `WebAuthn` Level 3 passkeys and FIDO Alliance CXF portability APIs
 //! for Android Credential Manager and iOS `ASCredentialProviderViewController`.
 
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
 use dern_core::encoding::{Bytes, b64, unb64};
 use dern_core::engine::{Engine, PasskeyEntry};
-use dern_core::passkey::{DEFAULT_PUB_KEY_CRED_PARAMS, PasskeyCreateRequest, PasskeyGetRequest};
+use dern_core::passkey::{
+    DEFAULT_PUB_KEY_CRED_PARAMS, PasskeyCreateRequest, PasskeyGetRequest, validate_rp_id,
+};
 use dern_core::ports::{Clock, Network, TrustStore};
 use dern_core::vault::VaultRef;
+use serde::Deserialize;
 use zeroize::Zeroizing;
 
 use crate::{DernClient, DernError, Result};
+
+const ASSET_LINKS_MAX_BYTES: usize = 512 * 1024;
+const ASSET_LINKS_TIMEOUT: Duration = Duration::from_secs(8);
+const ASSET_LINKS_CACHE_TTL: Duration = Duration::from_secs(600);
+const ASSET_LINKS_CACHE_MAX: usize = 128;
+const ASSET_LINKS_RELATION: &str = "delegate_permission/common.get_login_creds";
+
+/// Result of verifying `https://<rpId>/.well-known/assetlinks.json` for a
+/// native Android caller and computing its `android:apk-key-hash:` origin.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AssetLinksResult {
+    /// Whether the app and signing certificate are authorized for `rp_id`.
+    pub authorized: bool,
+    /// Canonical `android:apk-key-hash:<b64url>` origin for the active signer.
+    pub origin: String,
+    /// Normalized 64-hex SHA-256 certificate digest that matched, if authorized.
+    pub matched_fingerprint: Option<String>,
+    /// Human-readable rejection reason when `authorized` is `false`.
+    pub reason: Option<String>,
+}
 
 /// Non-secret summary of a stored passkey credential (`#Passkey` or attached
 /// to `#Login`) for Credential Manager / `ASCredentialIdentityStore` indexing.
@@ -75,6 +103,8 @@ pub struct PasskeyCreateParams {
     pub item_name: Option<String>,
     /// Optional existing `#Login` item name or ID to attach the passkey onto.
     pub attach_to_login: Option<String>,
+    /// Whether hardware `BiometricPrompt` `CryptoObject` user verification succeeded (`UV=1`).
+    pub user_verified: bool,
 }
 
 /// `WebAuthn` registration output produced by [`DernClient::create_passkey`].
@@ -127,6 +157,8 @@ pub struct PasskeyAssertionParams {
     pub client_data_hash_b64: Option<String>,
     /// Optional item name or ID to disambiguate matching credentials.
     pub item_name_or_id: Option<String>,
+    /// Whether hardware `BiometricPrompt` `CryptoObject` user verification succeeded (`UV=1`).
+    pub user_verified: bool,
 }
 
 /// `WebAuthn` assertion output produced by [`DernClient::assert_passkey`].
@@ -236,6 +268,273 @@ impl DernClient {
     }
 }
 
+/// Computes the canonical `android:apk-key-hash:<base64url>` origin from a
+/// 64-hex (or colon-separated) APK signing certificate SHA-256 digest.
+#[uniffi::export]
+#[allow(clippy::needless_pass_by_value)] // UniFFI passes String arguments by value.
+pub fn android_apk_key_hash_origin(cert_sha256_hex: String) -> Result<String> {
+    let bytes = decode_sha256_hex(&cert_sha256_hex)?;
+    Ok(format!("android:apk-key-hash:{}", b64(&bytes)))
+}
+
+/// Verifies `https://<rp_id>/.well-known/assetlinks.json` for a native Android
+/// app caller (`package_name` + active/historical APK signing certificate
+/// SHA-256 digests) before creating or asserting a passkey.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn verify_android_asset_links(
+    rp_id: String,
+    package_name: String,
+    cert_sha256s: Vec<String>,
+    require_all_signers: bool,
+) -> Result<AssetLinksResult> {
+    let rp = validate_rp_id(&rp_id)?;
+    let pkg = package_name.trim().to_owned();
+    if pkg.is_empty() {
+        return Err(DernError::new("calling package_name must not be empty"));
+    }
+    let normalized_certs = normalize_cert_list(&cert_sha256s)?;
+    let origin = android_apk_key_hash_origin(normalized_certs[0].clone())?;
+    let cache_key = (
+        rp.clone(),
+        pkg.clone(),
+        normalized_certs.clone(),
+        require_all_signers,
+    );
+    if let Some(matched) = cached_asset_links_lookup(&cache_key) {
+        return Ok(AssetLinksResult {
+            authorized: true,
+            origin,
+            matched_fingerprint: Some(matched),
+            reason: None,
+        });
+    }
+
+    let url = format!("https://{rp}/.well-known/assetlinks.json");
+    let json_str = match fetch_asset_links_body(&url).await {
+        Ok(s) => s,
+        Err(reason) => {
+            return Ok(AssetLinksResult {
+                authorized: false,
+                origin,
+                matched_fingerprint: None,
+                reason: Some(reason),
+            });
+        }
+    };
+    match verify_asset_links_json(&json_str, &pkg, &normalized_certs, require_all_signers) {
+        Ok(Some(matched)) => {
+            cached_asset_links_insert(cache_key, matched.clone());
+            Ok(AssetLinksResult {
+                authorized: true,
+                origin,
+                matched_fingerprint: Some(matched),
+                reason: None,
+            })
+        }
+        Ok(None) => Ok(AssetLinksResult {
+            authorized: false,
+            origin,
+            matched_fingerprint: None,
+            reason: Some(format!(
+                "package {pkg} and its signing certificate are not authorized for {rp} in assetlinks.json"
+            )),
+        }),
+        Err(e) => Ok(AssetLinksResult {
+            authorized: false,
+            origin,
+            matched_fingerprint: None,
+            reason: Some(e.to_string()),
+        }),
+    }
+}
+
+async fn fetch_asset_links_body(url: &str) -> std::result::Result<String, String> {
+    let client = reqwest::Client::builder()
+        .timeout(ASSET_LINKS_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 4 {
+                return attempt.error("too many redirects fetching assetlinks.json");
+            }
+            let next = attempt.url();
+            if next.scheme() != "https" || !is_safe_public_host(next.host_str()) {
+                return attempt.error("disallowed redirect target for assetlinks.json");
+            }
+            attempt.follow()
+        }))
+        .build()
+        .map_err(|e| format!("building HTTP client for assetlinks: {e}"))?;
+
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("failed to fetch {url}: {e}"))?;
+    if resp.url().scheme() != "https" || !is_safe_public_host(resp.url().host_str()) {
+        return Err("assetlinks.json resolved to an untrusted origin".into());
+    }
+    if !resp.status().is_success() {
+        return Err(format!("{url} returned HTTP {}", resp.status().as_u16()));
+    }
+    if resp
+        .content_length()
+        .is_some_and(|n| n > ASSET_LINKS_MAX_BYTES as u64)
+    {
+        return Err("assetlinks.json exceeds size limit".into());
+    }
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("reading {url}: {e}"))?;
+    if body.len() > ASSET_LINKS_MAX_BYTES {
+        return Err("assetlinks.json exceeds 512 KiB limit".into());
+    }
+    let Ok(json_str) = std::str::from_utf8(&body) else {
+        return Err("assetlinks.json is not valid UTF-8".into());
+    };
+    Ok(json_str.to_owned())
+}
+
+type AssetLinksCacheKey = (String, String, Vec<String>, bool);
+
+fn asset_links_cache() -> &'static Mutex<HashMap<AssetLinksCacheKey, (String, Instant)>> {
+    static CACHE: OnceLock<Mutex<HashMap<AssetLinksCacheKey, (String, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_asset_links_lookup(key: &AssetLinksCacheKey) -> Option<String> {
+    let mut guard = asset_links_cache().lock().ok()?;
+    let now = Instant::now();
+    guard.retain(|_, (_, exp)| *exp > now);
+    guard.get(key).map(|(fp, _)| fp.clone())
+}
+
+fn cached_asset_links_insert(key: AssetLinksCacheKey, matched: String) {
+    if let Ok(mut guard) = asset_links_cache().lock() {
+        let now = Instant::now();
+        guard.retain(|_, (_, exp)| *exp > now);
+        if guard.len() >= ASSET_LINKS_CACHE_MAX
+            && let Some(oldest) = guard.keys().next().cloned()
+        {
+            guard.remove(&oldest);
+        }
+        guard.insert(key, (matched, now + ASSET_LINKS_CACHE_TTL));
+    }
+}
+
+fn is_safe_public_host(host: Option<&str>) -> bool {
+    let Some(h) = host.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let lower = h.trim_end_matches('.').to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.parse::<IpAddr>().is_ok()
+        || (lower.starts_with('[') && lower.ends_with(']'))
+    {
+        return false;
+    }
+    psl::domain_str(&lower).is_some()
+}
+
+fn normalize_sha256_hex(raw: &str) -> Option<String> {
+    let compact: String = raw
+        .trim()
+        .chars()
+        .filter(|c| *c != ':')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    (compact.len() == 64 && compact.bytes().all(|b| b.is_ascii_hexdigit())).then_some(compact)
+}
+
+fn decode_sha256_hex(raw: &str) -> Result<[u8; 32]> {
+    let norm = normalize_sha256_hex(raw).ok_or_else(|| {
+        DernError::new("expected a 64-character SHA-256 hex certificate fingerprint")
+    })?;
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&norm[i * 2..i * 2 + 2], 16)
+            .map_err(|e| DernError::new(format!("invalid hex fingerprint: {e}")))?;
+    }
+    Ok(out)
+}
+
+fn normalize_cert_list(certs: &[String]) -> Result<Vec<String>> {
+    let mut out = Vec::with_capacity(certs.len());
+    for raw in certs {
+        let norm = normalize_sha256_hex(raw)
+            .ok_or_else(|| DernError::new("invalid APK signing certificate SHA-256 fingerprint"))?;
+        if !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    if out.is_empty() {
+        return Err(DernError::new(
+            "at least one APK signing certificate fingerprint is required",
+        ));
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Deserialize)]
+struct AssetLinkStatement {
+    #[serde(default)]
+    relation: Vec<String>,
+    target: Option<AssetLinkTarget>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AssetLinkTarget {
+    #[serde(default)]
+    namespace: String,
+    #[serde(default)]
+    package_name: String,
+    #[serde(default)]
+    sha256_cert_fingerprints: Vec<String>,
+}
+
+/// Verifies a `/.well-known/assetlinks.json` payload against a calling Android
+/// `package_name` and its normalized `cert_sha256s` (`require_all_signers` when
+/// `SigningInfo.hasMultipleSigners()` is true). Returns the matched normalized
+/// SHA-256 fingerprint on authorization, or `None` if not authorized.
+pub(crate) fn verify_asset_links_json(
+    json_str: &str,
+    package_name: &str,
+    cert_sha256s: &[String],
+    require_all_signers: bool,
+) -> Result<Option<String>> {
+    let normalized_caller = normalize_cert_list(cert_sha256s)?;
+    let statements: Vec<AssetLinkStatement> = serde_json::from_str(json_str)
+        .map_err(|e| DernError::new(format!("malformed assetlinks.json: {e}")))?;
+
+    for stmt in statements {
+        if !stmt.relation.iter().any(|rel| rel == ASSET_LINKS_RELATION) {
+            continue;
+        }
+        let Some(target) = stmt.target else {
+            continue;
+        };
+        if target.namespace != "android_app" || target.package_name != package_name {
+            continue;
+        }
+        let allowed: Vec<String> = target
+            .sha256_cert_fingerprints
+            .iter()
+            .filter_map(|fp| normalize_sha256_hex(fp))
+            .collect();
+        if allowed.is_empty() {
+            continue;
+        }
+        if require_all_signers {
+            if normalized_caller.iter().all(|c| allowed.contains(c)) {
+                return Ok(Some(normalized_caller[0].clone()));
+            }
+        } else if let Some(found) = normalized_caller.iter().find(|c| allowed.contains(c)) {
+            return Ok(Some(found.clone()));
+        }
+    }
+    Ok(None)
+}
+
 fn decode_b64_any(raw: &str, what: &'static str) -> Result<Vec<u8>> {
     let trimmed = raw.trim();
     if let Ok(bytes) = unb64(trimmed) {
@@ -329,6 +628,7 @@ pub(crate) async fn create_passkey_with<N: Network, T: TrustStore, C: Clock>(
     );
     req.rp_name = params.rp_name;
     req.user_display_name = params.user_display_name;
+    req.user_verified = params.user_verified;
     if params.pub_key_cred_params.is_empty() {
         req.pub_key_cred_params = DEFAULT_PUB_KEY_CRED_PARAMS.to_vec();
     } else {
@@ -416,6 +716,7 @@ pub(crate) async fn assert_passkey_with<N: Network, T: TrustStore, C: Clock>(
     let mut req = PasskeyGetRequest::new(params.rp_id, params.origin, challenge);
     req.allow_credentials = allow;
     req.client_data_hash = client_data_hash;
+    req.user_verified = params.user_verified;
 
     let (entry, resp) = if cached {
         engine
@@ -527,12 +828,15 @@ mod tests {
                 exclude_credentials_b64: vec![],
                 item_name: Some("GitHub Passkey".into()),
                 attach_to_login: None,
+                user_verified: true,
             },
         )
         .await
         .unwrap();
         assert_eq!(created.rp_id, "github.com");
         assert_eq!(created.algorithm, -7);
+        let created_auth = unb64(&created.authenticator_data_b64).unwrap();
+        assert_ne!(created_auth[32] & 0x04, 0, "UV=1 must be set");
 
         // Attach a passkey onto an existing #Login item too.
         engine
@@ -566,6 +870,7 @@ mod tests {
                 exclude_credentials_b64: vec![],
                 item_name: None,
                 attach_to_login: Some("Acme Login".into()),
+                user_verified: true,
             },
         )
         .await
@@ -586,11 +891,12 @@ mod tests {
             PasskeyAssertionParams {
                 vault: None,
                 rp_id: "acme.example".into(),
-                origin: android_origin,
+                origin: android_origin.clone(),
                 challenge_b64: b64(challenge),
                 allow_credentials_b64: vec![attached.credential_id_b64.clone()],
                 client_data_hash_b64: None,
                 item_name_or_id: None,
+                user_verified: true,
             },
             false,
         )
@@ -600,12 +906,33 @@ mod tests {
 
         let cose_bytes = unb64(&attached.public_key_cose_b64).unwrap();
         let auth_data = unb64(&assertion.authenticator_data_b64).unwrap();
+        assert_ne!(auth_data[32] & 0x04, 0, "UV=1 must be set on assertion");
         let cd_hash: [u8; 32] = unb64(&assertion.client_data_hash_b64)
             .unwrap()
             .try_into()
             .unwrap();
         let sig = unb64(&assertion.signature_b64).unwrap();
         verify_assertion(&cose_bytes, "acme.example", &auth_data, &cd_hash, &sig).unwrap();
+
+        // When user_verified is false, UV bit must remain 0.
+        let unverified = assert_passkey_with(
+            &engine,
+            PasskeyAssertionParams {
+                vault: None,
+                rp_id: "acme.example".into(),
+                origin: android_origin,
+                challenge_b64: b64(challenge),
+                allow_credentials_b64: vec![attached.credential_id_b64.clone()],
+                client_data_hash_b64: None,
+                item_name_or_id: None,
+                user_verified: false,
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        let unverified_auth = unb64(&unverified.authenticator_data_b64).unwrap();
+        assert_eq!(unverified_auth[32] & 0x04, 0, "UV=0 when unverified");
 
         // CXF export -> import into a second vault.
         let cxf = export_passkeys_cxf_with(&engine, Some("Personal"), false)
@@ -749,6 +1076,7 @@ mod tests {
                 allow_credentials_b64: vec![list[0].credential_id_b64.clone()],
                 client_data_hash_b64: None,
                 item_name_or_id: None,
+                user_verified: true,
             })
             .await
             .unwrap();
@@ -783,5 +1111,79 @@ mod tests {
         let parsed = dern_core::passkey::import_cxf(&cxf).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].credential_id, created.credential_id);
+    }
+
+    #[test]
+    fn asset_links_verification_enforces_relation_package_and_cert_rotation() {
+        let cert_old = "14:6D:E9:83:C5:73:06:50:D8:EE:B9:95:2F:34:FC:64:16:A0:83:42:E6:1D:BE:A8:8A:04:96:B2:3F:CF:44:E5";
+        let cert_new = "f0fd6c5b410f25cb25c3b53346c8972fae30f8ee7411df910480ad6b2d60db83";
+        let cert_evil = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+        let json = format!(
+            r#"[
+                {{
+                    "relation": ["delegate_permission/common.handle_all_urls"],
+                    "target": {{
+                        "namespace": "android_app",
+                        "package_name": "com.example.evil",
+                        "sha256_cert_fingerprints": ["{cert_evil}"]
+                    }}
+                }},
+                {{
+                    "relation": ["delegate_permission/common.handle_all_urls", "delegate_permission/common.get_login_creds"],
+                    "target": {{
+                        "namespace": "android_app",
+                        "package_name": "com.example.bank",
+                        "sha256_cert_fingerprints": ["{cert_old}"]
+                    }}
+                }}
+            ]"#
+        );
+
+        // Matches active or rotated certificate history.
+        let matched = verify_asset_links_json(
+            &json,
+            "com.example.bank",
+            &[cert_new.into(), cert_old.into()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(matched, Some(normalize_sha256_hex(cert_old).unwrap()));
+
+        // Multi-signer requires ALL signers to match.
+        assert_eq!(
+            verify_asset_links_json(
+                &json,
+                "com.example.bank",
+                &[cert_new.into(), cert_old.into()],
+                true,
+            )
+            .unwrap(),
+            None
+        );
+
+        // Missing common.get_login_creds relation fails closed even when package + cert match.
+        assert_eq!(
+            verify_asset_links_json(&json, "com.example.evil", &[cert_evil.into()], false).unwrap(),
+            None
+        );
+
+        // Wrong package fails closed.
+        assert_eq!(
+            verify_asset_links_json(&json, "com.other.app", &[cert_old.into()], false).unwrap(),
+            None
+        );
+
+        // Malformed JSON fails with error.
+        assert!(
+            verify_asset_links_json("{not json", "com.example.bank", &[cert_old.into()], false)
+                .is_err()
+        );
+
+        // Canonical android:apk-key-hash origin uses unpadded base64url.
+        let origin = android_apk_key_hash_origin(cert_new.into()).unwrap();
+        assert!(origin.starts_with("android:apk-key-hash:"));
+        assert!(!origin.contains('='));
+        dern_core::passkey::validate_rp_and_origin("example.com", &origin).unwrap();
     }
 }

@@ -32,6 +32,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import academy.rawkode.dern.DernViewModel
+import academy.rawkode.dern.core.DernException
+import academy.rawkode.dern.core.validateTotpSecret
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
@@ -68,7 +70,7 @@ internal fun QrCode(text: String, modifier: Modifier = Modifier) {
     }
 }
 
-/** Returns a function that opens the camera and hands back a scanned `dernpair:` ticket. */
+/** Returns a function that opens the FLAG_SECURE camera and hands back a scanned `dernpair:` ticket. */
 @Composable
 internal fun rememberTicketScanner(onTicket: (String) -> Unit): () -> Unit {
     val launcher = rememberLauncherForActivityResult(ScanContract()) { result ->
@@ -77,8 +79,57 @@ internal fun rememberTicketScanner(onTicket: (String) -> Unit): () -> Unit {
     return {
         launcher.launch(
             ScanOptions()
+                .setCaptureActivity(SecureCaptureActivity::class.java)
                 .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
                 .setPrompt("Scan the Dern pairing code on the other device")
+                .setBeepEnabled(false)
+                .setOrientationLocked(false),
+        )
+    }
+}
+
+/** Returns a function that opens the FLAG_SECURE camera to scan an `otpauth://totp/...` QR code. */
+@Composable
+internal fun rememberTotpScanner(
+    onSecret: (String) -> Unit,
+    onError: (String) -> Unit,
+): () -> Unit {
+    val launcher = rememberLauncherForActivityResult(ScanContract()) { result ->
+        val raw = result.contents?.trim() ?: return@rememberLauncherForActivityResult
+        try {
+            val validated = validateTotpSecret(raw)
+            onSecret(validated)
+        } catch (e: DernException) {
+            val msg = (e as? DernException.Failed)?.reason ?: e.message ?: "Invalid TOTP QR code"
+            onError(msg)
+        } catch (e: Exception) {
+            onError(e.message ?: "Invalid TOTP QR code")
+        }
+    }
+    return {
+        launcher.launch(
+            ScanOptions()
+                .setCaptureActivity(SecureCaptureActivity::class.java)
+                .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                .setPrompt("Scan an authenticator otpauth:// QR code")
+                .setBeepEnabled(false)
+                .setOrientationLocked(false),
+        )
+    }
+}
+
+/** Returns a function that opens the FLAG_SECURE camera to scan a `DERN-A1-...` Secret Key QR code. */
+@Composable
+internal fun rememberSecretKeyScanner(onSecretKey: (String) -> Unit): () -> Unit {
+    val launcher = rememberLauncherForActivityResult(ScanContract()) { result ->
+        result.contents?.trim()?.takeIf { it.startsWith("DERN-", ignoreCase = true) }?.let(onSecretKey)
+    }
+    return {
+        launcher.launch(
+            ScanOptions()
+                .setCaptureActivity(SecureCaptureActivity::class.java)
+                .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                .setPrompt("Scan your Dern Emergency Kit Secret Key QR code")
                 .setBeepEnabled(false)
                 .setOrientationLocked(false),
         )

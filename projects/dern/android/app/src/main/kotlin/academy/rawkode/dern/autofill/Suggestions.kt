@@ -1,5 +1,6 @@
 package academy.rawkode.dern.autofill
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
@@ -23,6 +24,8 @@ import androidx.autofill.inline.UiVersions
 import androidx.autofill.inline.v1.InlineSuggestionUi
 import academy.rawkode.dern.MainActivity
 import academy.rawkode.dern.R
+import academy.rawkode.dern.core.CardEntry
+import academy.rawkode.dern.core.IdentityEntry
 import academy.rawkode.dern.core.LoginEntry
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -31,9 +34,8 @@ import java.util.concurrent.atomic.AtomicInteger
  * keyboard can show them (Android 11 and later, with Gboard and others),
  * and a dropdown under the field everywhere else.
  *
- * [keyboard] is the keyboard's request, or null when it shows none. Each
- * suggestion takes the next of its specs, and the keyboard's limit is kept:
- * a pinned Dern chip, to choose any login, is always last and always fits.
+ * No secret, card number, or identity detail leaves Dern until the user
+ * explicitly taps a suggestion and authenticates through [AutofillActivity].
  */
 class Suggestions(
     private val context: Context,
@@ -50,7 +52,7 @@ class Suggestions(
             Int.MAX_VALUE
         }
 
-    /** Dern is locked: one suggestion that unlocks it, then offers its logins. */
+    /** Dern is locked: one suggestion that unlocks it, then offers matching items. */
     @Suppress("DEPRECATION") // The Presentations API needs Android 13; the app supports 9.
     fun locked(): FillResponse {
         val auth = pending(context, AutofillActivity.unlockIntent(context, form, keyboard))
@@ -70,13 +72,19 @@ class Suggestions(
     }
 
     /**
-     * Dern is unlocked: one suggestion per login in [matches], an authenticated
-     * generate-and-save option when [canGenerate] is true on a sign-up form,
-     * and Dern's own chip to choose any login. No secret leaves Dern until
-     * the user explicitly picks a suggestion.
+     * Dern is unlocked: authenticated suggestions for matching logins, cards,
+     * and identities (strictly scoped to their respective field IDs), plus an
+     * authenticated generate-and-save option and Dern's pinned chooser chip.
      */
-    fun unlocked(matches: List<LoginEntry>, canGenerate: Boolean): FillResponse {
+    fun unlocked(
+        matches: List<LoginEntry>,
+        cards: List<CardEntry> = emptyList(),
+        identities: List<IdentityEntry> = emptyList(),
+        canGenerate: Boolean,
+    ): FillResponse {
         val builder = FillResponse.Builder()
+        val loginTargetIds = form.loginIds.ifEmpty { form.allIds }
+
         if (form.newPassword && canGenerate && form.passwordIds.isNotEmpty() && used < room) {
             val intent = AutofillActivity.generateIntent(context, form)
             builder.addDataset(
@@ -84,6 +92,7 @@ class Suggestions(
                     title = context.getString(R.string.autofill_generate),
                     subtitle = context.getString(R.string.autofill_generate_subtitle),
                     auth = pending(context, intent),
+                    ids = loginTargetIds,
                 ),
             )
         }
@@ -95,32 +104,81 @@ class Suggestions(
                     title = login.name,
                     subtitle = login.username ?: login.vaultName,
                     auth = pending(context, intent),
+                    ids = loginTargetIds,
                 ),
             )
         }
+        if (form.hasCard) {
+            val cardTargetIds = form.cards.allIds
+            cards.take(MAX_CARD_DATASETS).forEach { card ->
+                if (used >= room) return@forEach
+                val intent = AutofillActivity.fillCardIntent(context, form, card.vault, card.name)
+                val subtitle = listOfNotNull(
+                    card.last4?.let { "•••• $it" },
+                    card.expiry,
+                    card.vaultName,
+                ).joinToString(" · ")
+                builder.addDataset(
+                    placeholder(
+                        title = card.name,
+                        subtitle = subtitle,
+                        auth = pending(context, intent),
+                        ids = cardTargetIds,
+                    ),
+                )
+            }
+        }
+        if (form.hasIdentity) {
+            val idTargetIds = form.identity.allIds
+            identities.take(MAX_IDENTITY_DATASETS).forEach { entry ->
+                if (used >= room) return@forEach
+                val intent = AutofillActivity.fillIdentityIntent(context, form, entry.vault, entry.name)
+                val subtitle = listOfNotNull(
+                    entry.fullName,
+                    entry.subtitle,
+                    entry.vaultName,
+                ).joinToString(" · ")
+                builder.addDataset(
+                    placeholder(
+                        title = entry.name,
+                        subtitle = subtitle,
+                        auth = pending(context, intent),
+                        ids = idTargetIds,
+                    ),
+                )
+            }
+        }
+
         val choose = context.getString(R.string.autofill_choose)
         builder.addDataset(
             placeholder(
                 title = choose,
                 subtitle = null,
                 auth = pending(context, AutofillActivity.chooseIntent(context, form)),
+                ids = form.allIds,
                 pinned = true,
             ),
         )
         return builder.withSaveInfo().build()
     }
 
-    /** A login the user picked, with its values, as the answer to [placeholder]. */
+    /** An item the user picked, with its values, as the answer to [placeholder]. */
     fun filled(title: String, subtitle: String?, values: Map<AutofillId, String>): Dataset {
         val menu = menu(title, subtitle)
         val chip = chip(title, subtitle, pinned = false)
         return dataset(menu, chip, values.mapValues { AutofillValue.forText(it.value) }, auth = null)
     }
 
-    private fun placeholder(title: String, subtitle: String?, auth: IntentSender, pinned: Boolean = false): Dataset {
+    private fun placeholder(
+        title: String,
+        subtitle: String?,
+        auth: IntentSender,
+        ids: List<AutofillId> = form.allIds,
+        pinned: Boolean = false,
+    ): Dataset {
         val menu = menu(title, subtitle)
         val chip = chip(title, subtitle, pinned)
-        return dataset(menu, chip, form.allIds.associateWith { null }, auth)
+        return dataset(menu, chip, ids.associateWith { null }, auth)
     }
 
     @Suppress("DEPRECATION") // The Field API needs Android 13; the app supports 9.
@@ -169,6 +227,7 @@ class Suggestions(
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
+    @SuppressLint("RestrictedApi")
     private fun chipR(title: String, subtitle: String?, pinned: Boolean): InlinePresentation? {
         val request = keyboard ?: return null
         val specs = request.inlinePresentationSpecs
@@ -211,7 +270,9 @@ class Suggestions(
 
     companion object {
         private const val ATTRIBUTION_REQUEST = 4
-        private const val MAX_DATASETS = 20
+        private const val MAX_DATASETS = 16
+        private const val MAX_CARD_DATASETS = 6
+        private const val MAX_IDENTITY_DATASETS = 6
         private val requestCounter = AtomicInteger(100)
 
         private fun nextRequestCode(): Int =

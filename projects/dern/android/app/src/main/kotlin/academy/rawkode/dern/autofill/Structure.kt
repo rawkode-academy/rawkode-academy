@@ -6,7 +6,54 @@ import android.text.InputType
 import android.view.View
 import android.view.autofill.AutofillId
 
-/** The login fields of a screen, and what was typed in them. */
+/** Payment card fields detected on the screen. */
+data class CardFields(
+    val holderIds: List<AutofillId> = emptyList(),
+    val numberIds: List<AutofillId> = emptyList(),
+    val expiryIds: List<AutofillId> = emptyList(),
+    val expiryMonthIds: List<AutofillId> = emptyList(),
+    val expiryYearIds: List<AutofillId> = emptyList(),
+    val cvcIds: List<AutofillId> = emptyList(),
+) {
+    val isEmpty: Boolean
+        get() = holderIds.isEmpty() && numberIds.isEmpty() && expiryIds.isEmpty() &&
+            expiryMonthIds.isEmpty() && expiryYearIds.isEmpty() && cvcIds.isEmpty()
+
+    val allIds: List<AutofillId>
+        get() = holderIds + numberIds + expiryIds + expiryMonthIds + expiryYearIds + cvcIds
+}
+
+/** Identity, contact, address, and travel-document fields detected on the screen. */
+data class IdentityFields(
+    val fullNameIds: List<AutofillId> = emptyList(),
+    val firstNameIds: List<AutofillId> = emptyList(),
+    val lastNameIds: List<AutofillId> = emptyList(),
+    val emailIds: List<AutofillId> = emptyList(),
+    val phoneIds: List<AutofillId> = emptyList(),
+    val streetIds: List<AutofillId> = emptyList(),
+    val cityIds: List<AutofillId> = emptyList(),
+    val regionIds: List<AutofillId> = emptyList(),
+    val postalCodeIds: List<AutofillId> = emptyList(),
+    val countryIds: List<AutofillId> = emptyList(),
+    val birthDateIds: List<AutofillId> = emptyList(),
+    val companyIds: List<AutofillId> = emptyList(),
+    val docNumberIds: List<AutofillId> = emptyList(),
+    val docExpiryIds: List<AutofillId> = emptyList(),
+) {
+    val isEmpty: Boolean
+        get() = fullNameIds.isEmpty() && firstNameIds.isEmpty() && lastNameIds.isEmpty() &&
+            emailIds.isEmpty() && phoneIds.isEmpty() && streetIds.isEmpty() &&
+            cityIds.isEmpty() && regionIds.isEmpty() && postalCodeIds.isEmpty() &&
+            countryIds.isEmpty() && birthDateIds.isEmpty() && companyIds.isEmpty() &&
+            docNumberIds.isEmpty() && docExpiryIds.isEmpty()
+
+    val allIds: List<AutofillId>
+        get() = fullNameIds + firstNameIds + lastNameIds + emailIds + phoneIds +
+            streetIds + cityIds + regionIds + postalCodeIds + countryIds +
+            birthDateIds + companyIds + docNumberIds + docExpiryIds
+}
+
+/** The autofill fields of a screen, and what was typed in login fields. */
 data class LoginForm(
     val usernameIds: List<AutofillId>,
     val passwordIds: List<AutofillId>,
@@ -21,9 +68,15 @@ data class LoginForm(
     val conflictingWebDomain: Boolean,
     val username: String?,
     val password: String?,
+    val cards: CardFields = CardFields(),
+    val identity: IdentityFields = IdentityFields(),
 ) {
-    val isEmpty get() = passwordIds.isEmpty() && usernameIds.isEmpty() && otpIds.isEmpty()
-    val allIds get() = usernameIds + passwordIds + otpIds
+    val hasLogin get() = passwordIds.isNotEmpty() || usernameIds.isNotEmpty() || otpIds.isNotEmpty()
+    val hasCard get() = !cards.isEmpty
+    val hasIdentity get() = !identity.isEmpty
+    val isEmpty get() = !hasLogin && !hasCard && !hasIdentity
+    val loginIds get() = usernameIds + passwordIds + otpIds
+    val allIds get() = (loginIds + cards.allIds + identity.allIds).distinct()
 }
 
 private val USERNAME_WORDS = Regex("(?i)user|e-?mail|login|account|identifier")
@@ -35,10 +88,35 @@ private val USERNAME_HINTS = setOf(View.AUTOFILL_HINT_USERNAME, View.AUTOFILL_HI
 private val OTP_HINTS = setOf("one-time-code", "smsotpcode", "otp", "2facode")
 private val HIDDEN_CSS_PATTERN = Regex("(?i)(display\\s*:\\s*none|visibility\\s*:\\s*hidden)")
 
-private enum class Kind { USERNAME, PASSWORD, NEW_PASSWORD, OTP, OTHER_TEXT, NONE }
+private val CC_NUMBER_WORDS = Regex("(?i)card.?number|cc.?num|credit.?card.?num|debit.?card")
+private val CC_HOLDER_WORDS = Regex("(?i)card.?holder|name.?on.?card|cc.?name")
+private val CC_EXPIRY_WORDS = Regex("(?i)expir|exp.?date|mm\\s*/\\s*yy|cc.?exp")
+private val CC_CVC_WORDS = Regex("(?i)\\b(cvc|cvv|csc|cid)\\b|security.?code|card.?code")
+
+private val FIRST_NAME_WORDS = Regex("(?i)first.?name|given.?name|fname")
+private val LAST_NAME_WORDS = Regex("(?i)last.?name|family.?name|surname|lname")
+private val FULL_NAME_WORDS = Regex("(?i)\\bfull.?name\\b|\\byour.?name\\b")
+private val PHONE_WORDS = Regex("(?i)\\bphone\\b|mobile|telephone|\\btel\\b")
+private val STREET_WORDS = Regex("(?i)street|address.?line|addr1")
+private val CITY_WORDS = Regex("(?i)\\bcity\\b|town|locality")
+private val REGION_WORDS = Regex("(?i)\\bstate\\b|province|region")
+private val POSTAL_WORDS = Regex("(?i)postal|zip.?code|\\bzip\\b|postcode")
+private val COUNTRY_WORDS = Regex("(?i)\\bcountry\\b")
+private val BDAY_WORDS = Regex("(?i)birth.?date|date.?of.?birth|\\bdob\\b|\\bbday\\b")
+private val COMPANY_WORDS = Regex("(?i)company|organization|organisation|employer")
+private val DOC_NUMBER_WORDS = Regex("(?i)passport.?num|licen[cs]e.?num|document.?num")
+
+private enum class Kind {
+    USERNAME, PASSWORD, NEW_PASSWORD, OTP,
+    CC_HOLDER, CC_NUMBER, CC_EXPIRY, CC_EXP_MONTH, CC_EXP_YEAR, CC_CVC,
+    ID_FULL_NAME, ID_FIRST_NAME, ID_LAST_NAME, ID_EMAIL, ID_PHONE,
+    ID_STREET, ID_CITY, ID_REGION, ID_POSTAL, ID_COUNTRY, ID_BDAY,
+    ID_COMPANY, ID_DOC_NUMBER, ID_DOC_EXPIRY,
+    OTHER_TEXT, NONE,
+}
 
 /**
- * Finds the username, password and one-time code fields of [structure].
+ * Finds the login, payment card, and identity fields of [structure].
  *
  * When [allowHidden] is `false` (all fill requests), invisible, zero-alpha,
  * `View.GONE`, `View.INVISIBLE`, and zero-dimension views are excluded.
@@ -117,7 +195,7 @@ fun parseLoginForm(
     val webScheme = if (trustedBrowser && !conflicting && webDomain != null) seenSchemes.firstOrNull() else null
 
     val passwords = ordered.filter { it.second == Kind.PASSWORD || it.second == Kind.NEW_PASSWORD }.map { it.first }
-    val usernames = ordered.filter { it.second == Kind.USERNAME }.map { it.first }.toMutableList()
+    val usernames = ordered.filter { it.second == Kind.USERNAME || it.second == Kind.ID_EMAIL }.map { it.first }.toMutableList()
     val otps = ordered.filter { it.second == Kind.OTP }.map { it.first }
     // No field says it is the username: take the text field just before the
     // first password field.
@@ -125,12 +203,58 @@ fun parseLoginForm(
         val first = ordered.indexOfFirst { it.second == Kind.PASSWORD || it.second == Kind.NEW_PASSWORD }
         ordered.subList(0, first).lastOrNull { it.second == Kind.OTHER_TEXT }?.let { usernames += it.first }
     }
-    // Two password fields one after the other are a password and its
-    // confirmation, as on a sign-up page.
     val newPassword = ordered.any { it.second == Kind.NEW_PASSWORD } ||
         ordered.zipWithNext().any { (a, b) -> a.second == Kind.PASSWORD && b.second == Kind.PASSWORD }
+
+    fun idsOf(kind: Kind): List<AutofillId> =
+        ordered.filter { it.second == kind }.mapNotNull { it.first.autofillId }
+
+    val cardFields = CardFields(
+        holderIds = idsOf(Kind.CC_HOLDER),
+        numberIds = idsOf(Kind.CC_NUMBER),
+        expiryIds = idsOf(Kind.CC_EXPIRY),
+        expiryMonthIds = idsOf(Kind.CC_EXP_MONTH),
+        expiryYearIds = idsOf(Kind.CC_EXP_YEAR),
+        cvcIds = idsOf(Kind.CC_CVC),
+    )
+
+    // Email nodes belong to identity ONLY when the form has no password field
+    // OR already has other identity/address fields, while always remaining
+    // strictly separated at delivery time (deliverLogin vs deliverIdentity).
+    val emailIdentityIds = ordered
+        .filter {
+            it.second == Kind.ID_EMAIL ||
+                (it.second == Kind.USERNAME && passwords.isEmpty() && isEmailNode(it.first))
+        }
+        .mapNotNull { it.first.autofillId }
+
+    val identityFields = IdentityFields(
+        fullNameIds = idsOf(Kind.ID_FULL_NAME),
+        firstNameIds = idsOf(Kind.ID_FIRST_NAME),
+        lastNameIds = idsOf(Kind.ID_LAST_NAME),
+        emailIds = emailIdentityIds,
+        phoneIds = idsOf(Kind.ID_PHONE),
+        streetIds = idsOf(Kind.ID_STREET),
+        cityIds = idsOf(Kind.ID_CITY),
+        regionIds = idsOf(Kind.ID_REGION),
+        postalCodeIds = idsOf(Kind.ID_POSTAL),
+        countryIds = idsOf(Kind.ID_COUNTRY),
+        birthDateIds = idsOf(Kind.ID_BDAY),
+        companyIds = idsOf(Kind.ID_COMPANY),
+        docNumberIds = idsOf(Kind.ID_DOC_NUMBER),
+        docExpiryIds = idsOf(Kind.ID_DOC_EXPIRY),
+    )
+
+    // Only keep usernameIds when there is actually a login password or explicit username/email login field
+    // (avoid classifying a checkout form's shipping email alone as a login form unless it has password or username hint).
+    val effectiveUsernameIds = if (passwords.isNotEmpty() || otps.isNotEmpty()) {
+        usernames.mapNotNull { it.autofillId }
+    } else {
+        ordered.filter { it.second == Kind.USERNAME }.mapNotNull { it.first.autofillId }
+    }
+
     return LoginForm(
-        usernameIds = usernames.mapNotNull { it.autofillId },
+        usernameIds = effectiveUsernameIds,
         passwordIds = passwords.mapNotNull { it.autofillId },
         otpIds = otps.mapNotNull { it.autofillId },
         newPassword = newPassword,
@@ -141,7 +265,19 @@ fun parseLoginForm(
         conflictingWebDomain = conflicting,
         username = usernames.firstNotNullOfOrNull { it.textValue() },
         password = passwords.firstNotNullOfOrNull { it.textValue() },
+        cards = cardFields,
+        identity = identityFields,
     )
+}
+
+private fun isEmailNode(node: AssistStructure.ViewNode): Boolean {
+    val hints = node.autofillHints.orEmpty().map { it.lowercase() }
+    if (hints.any { it == View.AUTOFILL_HINT_EMAIL_ADDRESS || it == "email" }) return true
+    val htmlType = node.htmlInfo?.attributes?.firstOrNull { it.first.equals("type", true) }?.second
+    if (htmlType.equals("email", true)) return true
+    val ac = node.htmlInfo?.attributes?.firstOrNull { it.first.equals("autocomplete", true) }?.second
+    if (ac.equals("email", true)) return true
+    return false
 }
 
 private fun AssistStructure.ViewNode.textValue(): String? =
@@ -152,7 +288,14 @@ private fun kindOf(node: AssistStructure.ViewNode): Kind {
     if (hints.any { it in NEW_PASSWORD_HINTS }) return Kind.NEW_PASSWORD
     if (hints.any { it in PASSWORD_HINTS }) return Kind.PASSWORD
     if (hints.any { it in OTP_HINTS }) return Kind.OTP
-    if (hints.any { it in USERNAME_HINTS }) return Kind.USERNAME
+    hintKind(hints)?.let { return it }
+    if (hints.any { it in USERNAME_HINTS }) {
+        return if (hints.any { it == View.AUTOFILL_HINT_EMAIL_ADDRESS || it == "email" }) {
+            Kind.ID_EMAIL
+        } else {
+            Kind.USERNAME
+        }
+    }
 
     val html = node.htmlInfo
     if (html != null) {
@@ -160,16 +303,19 @@ private fun kindOf(node: AssistStructure.ViewNode): Kind {
         val attrs = html.attributes.orEmpty().associate { it.first.lowercase() to (it.second ?: "") }
         val type = attrs["type"]?.lowercase() ?: "text"
         val autocomplete = attrs["autocomplete"]?.lowercase().orEmpty()
-        val words = listOf("name", "id", "autocomplete").map { attrs[it].orEmpty() }
+        val words = listOf("name", "id", "autocomplete", "placeholder", "aria-label").map { attrs[it].orEmpty() }
+        if (type == "hidden") return Kind.NONE
+        autocompleteKind(autocomplete)?.let { return it }
         return when {
-            type == "hidden" -> Kind.NONE
             "one-time-code" in autocomplete -> Kind.OTP
             type == "password" && "new-password" in autocomplete -> Kind.NEW_PASSWORD
             type == "password" && words.any { NEW_PASSWORD_WORDS.containsMatchIn(it) } -> Kind.NEW_PASSWORD
             type == "password" -> Kind.PASSWORD
-            type == "email" -> Kind.USERNAME
-            type != "text" && type != "tel" && type != "number" -> Kind.NONE
+            type == "email" -> Kind.ID_EMAIL
+            type == "tel" -> classifyWords(words, default = Kind.ID_PHONE) ?: Kind.ID_PHONE
+            type != "text" && type != "number" -> Kind.NONE
             words.any { OTP_WORDS.containsMatchIn(it) } -> Kind.OTP
+            classifyWords(words) != null -> classifyWords(words)!!
             type == "number" -> Kind.NONE
             words.any { USERNAME_WORDS.containsMatchIn(it) } -> Kind.USERNAME
             else -> Kind.OTHER_TEXT
@@ -185,14 +331,95 @@ private fun kindOf(node: AssistStructure.ViewNode): Kind {
             InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ->
                 return if (words.any { NEW_PASSWORD_WORDS.containsMatchIn(it) }) Kind.NEW_PASSWORD else Kind.PASSWORD
             InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
-            InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS -> return Kind.USERNAME
+            InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS -> return Kind.ID_EMAIL
+            InputType.TYPE_TEXT_VARIATION_POSTAL_ADDRESS -> return Kind.ID_STREET
+            InputType.TYPE_TEXT_VARIATION_PERSON_NAME ->
+                return classifyWords(words, default = Kind.ID_FULL_NAME) ?: Kind.ID_FULL_NAME
         }
+    }
+    if (input and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_PHONE) {
+        return Kind.ID_PHONE
     }
     if (input and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_NUMBER) {
         if (input and InputType.TYPE_MASK_VARIATION == InputType.TYPE_NUMBER_VARIATION_PASSWORD) return Kind.PASSWORD
-        return if (words.any { OTP_WORDS.containsMatchIn(it) }) Kind.OTP else Kind.NONE
+        if (words.any { OTP_WORDS.containsMatchIn(it) }) return Kind.OTP
+        classifyWords(words)?.let { return it }
+        return Kind.NONE
     }
     if (words.any { OTP_WORDS.containsMatchIn(it) }) return Kind.OTP
+    classifyWords(words)?.let { return it }
     if (words.any { USERNAME_WORDS.containsMatchIn(it) }) return Kind.USERNAME
     return if (node.className?.contains("EditText") == true) Kind.OTHER_TEXT else Kind.NONE
+}
+
+private fun hintKind(hints: List<String>): Kind? {
+    for (h in hints) {
+        when (h) {
+            View.AUTOFILL_HINT_CREDIT_CARD_NUMBER.lowercase(), "cc-number" -> return Kind.CC_NUMBER
+            View.AUTOFILL_HINT_CREDIT_CARD_SECURITY_CODE.lowercase(), "cc-csc" -> return Kind.CC_CVC
+            View.AUTOFILL_HINT_CREDIT_CARD_EXPIRATION_DATE.lowercase(), "cc-exp" -> return Kind.CC_EXPIRY
+            View.AUTOFILL_HINT_CREDIT_CARD_EXPIRATION_MONTH.lowercase(), "cc-exp-month" -> return Kind.CC_EXP_MONTH
+            View.AUTOFILL_HINT_CREDIT_CARD_EXPIRATION_YEAR.lowercase(), "cc-exp-year" -> return Kind.CC_EXP_YEAR
+            "cc-name" -> return Kind.CC_HOLDER
+            View.AUTOFILL_HINT_NAME.lowercase(), "name" -> return Kind.ID_FULL_NAME
+            "given-name" -> return Kind.ID_FIRST_NAME
+            "family-name" -> return Kind.ID_LAST_NAME
+            View.AUTOFILL_HINT_PHONE.lowercase(), "tel" -> return Kind.ID_PHONE
+            View.AUTOFILL_HINT_POSTAL_ADDRESS.lowercase(), "street-address", "address-line1" -> return Kind.ID_STREET
+            "address-level2" -> return Kind.ID_CITY
+            "address-level1" -> return Kind.ID_REGION
+            View.AUTOFILL_HINT_POSTAL_CODE.lowercase(), "postal-code" -> return Kind.ID_POSTAL
+            "country", "country-name" -> return Kind.ID_COUNTRY
+            "bday" -> return Kind.ID_BDAY
+            "organization" -> return Kind.ID_COMPANY
+        }
+    }
+    return null
+}
+
+private fun autocompleteKind(ac: String): Kind? {
+    val tokens = ac.split(' ').filter { it.isNotBlank() }
+    for (t in tokens) {
+        when (t) {
+            "cc-name" -> return Kind.CC_HOLDER
+            "cc-number" -> return Kind.CC_NUMBER
+            "cc-exp" -> return Kind.CC_EXPIRY
+            "cc-exp-month" -> return Kind.CC_EXP_MONTH
+            "cc-exp-year" -> return Kind.CC_EXP_YEAR
+            "cc-csc" -> return Kind.CC_CVC
+            "name" -> return Kind.ID_FULL_NAME
+            "given-name" -> return Kind.ID_FIRST_NAME
+            "family-name" -> return Kind.ID_LAST_NAME
+            "email" -> return Kind.ID_EMAIL
+            "tel" -> return Kind.ID_PHONE
+            "street-address", "address-line1" -> return Kind.ID_STREET
+            "address-level2" -> return Kind.ID_CITY
+            "address-level1" -> return Kind.ID_REGION
+            "postal-code" -> return Kind.ID_POSTAL
+            "country", "country-name" -> return Kind.ID_COUNTRY
+            "bday" -> return Kind.ID_BDAY
+            "organization" -> return Kind.ID_COMPANY
+        }
+    }
+    return null
+}
+
+private fun classifyWords(words: List<String>, default: Kind? = null): Kind? = when {
+    words.any { CC_NUMBER_WORDS.containsMatchIn(it) } -> Kind.CC_NUMBER
+    words.any { CC_CVC_WORDS.containsMatchIn(it) } -> Kind.CC_CVC
+    words.any { CC_EXPIRY_WORDS.containsMatchIn(it) } -> Kind.CC_EXPIRY
+    words.any { CC_HOLDER_WORDS.containsMatchIn(it) } -> Kind.CC_HOLDER
+    words.any { DOC_NUMBER_WORDS.containsMatchIn(it) } -> Kind.ID_DOC_NUMBER
+    words.any { FIRST_NAME_WORDS.containsMatchIn(it) } -> Kind.ID_FIRST_NAME
+    words.any { LAST_NAME_WORDS.containsMatchIn(it) } -> Kind.ID_LAST_NAME
+    words.any { FULL_NAME_WORDS.containsMatchIn(it) } -> Kind.ID_FULL_NAME
+    words.any { PHONE_WORDS.containsMatchIn(it) } -> Kind.ID_PHONE
+    words.any { STREET_WORDS.containsMatchIn(it) } -> Kind.ID_STREET
+    words.any { CITY_WORDS.containsMatchIn(it) } -> Kind.ID_CITY
+    words.any { REGION_WORDS.containsMatchIn(it) } -> Kind.ID_REGION
+    words.any { POSTAL_WORDS.containsMatchIn(it) } -> Kind.ID_POSTAL
+    words.any { COUNTRY_WORDS.containsMatchIn(it) } -> Kind.ID_COUNTRY
+    words.any { BDAY_WORDS.containsMatchIn(it) } -> Kind.ID_BDAY
+    words.any { COMPANY_WORDS.containsMatchIn(it) } -> Kind.ID_COMPANY
+    else -> default
 }

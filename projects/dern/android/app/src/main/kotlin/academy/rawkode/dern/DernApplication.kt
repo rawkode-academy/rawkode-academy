@@ -8,6 +8,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.system.Os
@@ -17,6 +18,8 @@ import academy.rawkode.dern.autofill.AutofillSaveActivity
 import academy.rawkode.dern.autofill.LoginIndex
 import academy.rawkode.dern.autofill.PendingSaveRegistry
 import academy.rawkode.dern.core.DernClient
+import academy.rawkode.dern.credential.CredentialCreateActivity
+import academy.rawkode.dern.credential.CredentialGetActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -171,9 +174,11 @@ class DernApplication : Application() {
                     scheduleAutoLock()
                 }
             }
-            // If an autofill sheet stops while MainActivity is backgrounded and
-            // no deadline was active yet, arm one so autofill stays bounded.
-            if ((activity is AutofillActivity || activity is AutofillSaveActivity) &&
+            // If an autofill or credential sheet stops while MainActivity is
+            // backgrounded and no deadline was active yet, arm one so it stays bounded.
+            val isCredentialSheet = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                (activity is CredentialCreateActivity || activity is CredentialGetActivity)
+            if ((activity is AutofillActivity || activity is AutofillSaveActivity || isCredentialSheet) &&
                 mainForegroundCount == 0 &&
                 lockDeadlineMs == 0L
             ) {

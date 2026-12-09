@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- The PDS (which also carries pairing) and the PLC directory. -->
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- Scanning pairing QR codes. Asked for only when the user scans. -->
+    <!-- Scanning pairing and TOTP QR codes. Asked for only when the user scans. -->
     <uses-permission android:name="android.permission.CAMERA" />
     <!-- Block non-system overlay windows above sensitive activities (API 31+). -->
     <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
@@ -55,7 +56,7 @@
             </intent-filter>
         </activity>
 
-        <!-- Offers Dern's logins to other apps and pages, and saves new ones. -->
+        <!-- Offers Dern's logins, cards, and identities to other apps and pages, and saves new ones. -->
         <service
             android:name=".autofill.DernAutofillService"
             android:exported="true"
@@ -68,6 +69,41 @@
                 android:name="android.autofill"
                 android:resource="@xml/autofill_service" />
         </service>
+
+        <!-- Android 14+ Credential Manager provider for WebAuthn passkeys and passwords. -->
+        <service
+            android:name=".credential.DernCredentialProviderService"
+            android:enabled="@bool/credential_provider_enabled"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:label="@string/credential_provider_label"
+            android:permission="android.permission.BIND_CREDENTIAL_PROVIDER_SERVICE"
+            tools:targetApi="upside_down_cake">
+            <intent-filter>
+                <action android:name="android.service.credentials.CredentialProviderService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.credentials.provider"
+                android:resource="@xml/credential_provider" />
+        </service>
+
+        <activity
+            android:name=".credential.CredentialCreateActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:taskAffinity=""
+            android:theme="@style/Theme.Dern.Autofill"
+            android:windowSoftInputMode="adjustResize"
+            tools:targetApi="upside_down_cake" />
+
+        <activity
+            android:name=".credential.CredentialGetActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:taskAffinity=""
+            android:theme="@style/Theme.Dern.Autofill"
+            android:windowSoftInputMode="adjustResize"
+            tools:targetApi="upside_down_cake" />
 
         <activity
             android:name=".autofill.AutofillActivity"
@@ -84,6 +120,14 @@
             android:exported="false"
             android:taskAffinity=""
             android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".ui.SecureCaptureActivity"
+            android:exported="false"
+            android:screenOrientation="fullSensor"
+            android:stateNotNeeded="true"
+            android:theme="@style/zxing_CaptureTheme"
+            android:windowSoftInputMode="stateAlwaysHidden" />
 
         <receiver
             android:name=".AutoLockReceiver"

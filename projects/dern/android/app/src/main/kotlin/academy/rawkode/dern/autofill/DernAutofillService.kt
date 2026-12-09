@@ -19,10 +19,11 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /**
- * Offers Dern's logins to other apps and web pages, in the keyboard where
- * it can show them, and offers to save new ones. No secret leaves Dern
- * until the user picks a login: each choice opens [AutofillActivity], which
- * unlocks Dern if needed and reads the item then.
+ * Offers Dern's logins, payment cards, and identities to other apps and web
+ * pages, in the keyboard where it can show them, and offers to save new logins.
+ * No secret, card number, or identity detail leaves Dern until the user picks
+ * an entry in [AutofillActivity], which unlocks Dern if needed and reads the
+ * item then.
  */
 class DernAutofillService : AutofillService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -43,14 +44,25 @@ class DernAutofillService : AutofillService() {
             val response = try {
                 val suggestions = Suggestions(this@DernAutofillService, form, keyboard)
                 if (client.status() == DeviceStatus.UNLOCKED) {
-                    val matches = autofillMatches(
-                        LoginIndex.get(client),
-                        form.webDomain,
-                        form.webScheme,
-                        form.packageName,
-                        certs,
+                    val matches = if (form.hasLogin) {
+                        autofillMatches(
+                            LoginIndex.get(client),
+                            form.webDomain,
+                            form.webScheme,
+                            form.packageName,
+                            certs,
+                        )
+                    } else {
+                        emptyList()
+                    }
+                    val cards = if (form.hasCard) LoginIndex.cards(client) else emptyList()
+                    val identities = if (form.hasIdentity) LoginIndex.identities(client) else emptyList()
+                    suggestions.unlocked(
+                        matches = matches,
+                        cards = cards,
+                        identities = identities,
+                        canGenerate = true,
                     )
-                    suggestions.unlocked(matches, canGenerate = true)
                 } else {
                     suggestions.locked()
                 }

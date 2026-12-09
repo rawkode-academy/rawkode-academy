@@ -17,11 +17,12 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use dern_core::item::ItemType;
+use dern_core::item::{ItemType, UrlMatchMode};
 use dern_core::ports::TrustStore as _;
 use futures_util::future::join_all;
 use url::{Host, Url};
 
+use crate::items::{UrlBindingEntry, parse_url_mode, url_entries_of};
 use crate::{DernClient, Result};
 
 /// The field that holds a login's address.
@@ -45,6 +46,44 @@ pub struct LoginEntry {
     pub username: Option<String>,
     /// Its `url`, if it has one.
     pub url: Option<String>,
+    /// Additional URL bindings with explicit match rules.
+    pub url_bindings: Vec<UrlBindingEntry>,
+}
+
+/// A payment card summary for autofill selection, without its number, CVC,
+/// or PIN.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CardEntry {
+    /// Vault holding the card item (or its link).
+    pub vault: String,
+    /// Display name of that vault.
+    pub vault_name: String,
+    /// Item name.
+    pub name: String,
+    /// Cardholder name, if present.
+    pub holder: Option<String>,
+    /// Last 4 digits of the card number for display only.
+    pub last4: Option<String>,
+    /// Expiry (`MM/YY`), if present.
+    pub expiry: Option<String>,
+}
+
+/// An identity, passport, or driving licence summary for autofill selection,
+/// without sensitive document numbers.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct IdentityEntry {
+    /// Vault holding the item (or its link).
+    pub vault: String,
+    /// Display name of that vault.
+    pub vault_name: String,
+    /// Item name.
+    pub name: String,
+    /// Item kind (`#Identity`, `#Passport`, or `#DrivingLicence`).
+    pub kind: String,
+    /// Person's display name (`firstName lastName` or `givenNames surname`).
+    pub full_name: Option<String>,
+    /// Non-secret subtitle (such as `email` or `country`).
+    pub subtitle: Option<String>,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -67,26 +106,144 @@ impl DernClient {
                 continue;
             };
             for (name, item) in view.items() {
-                let fields = if item.plaintext.kind.as_str() == ItemType::LINK {
+                let pt = if item.plaintext.kind.as_str() == ItemType::LINK {
                     match engine.read_item(vault, name).await {
-                        Ok(resolved) => resolved.plaintext.fields.clone(),
+                        Ok(resolved) => resolved.plaintext,
                         Err(_) => continue,
                     }
                 } else {
-                    item.plaintext.fields.clone()
+                    item.plaintext.clone()
                 };
-                if !fields.contains_key("password") {
+                if !pt.fields.contains_key("password") {
                     continue;
                 }
                 out.push(LoginEntry {
                     vault: vault.to_string(),
                     vault_name: view.name.clone(),
                     name: name.to_owned(),
-                    username: USERNAME_FIELDS.iter().find_map(|k| fields.get(*k)).cloned(),
-                    url: fields.get(URL_FIELD).cloned(),
+                    username: USERNAME_FIELDS
+                        .iter()
+                        .find_map(|k| pt.fields.get(*k))
+                        .cloned(),
+                    url: pt.fields.get(URL_FIELD).cloned(),
+                    url_bindings: url_entries_of(&pt.urls),
                 });
             }
         }
+        Ok(out)
+    }
+
+    /// Every `#CreditCard` item this device can read, without its card number,
+    /// CVC, or PIN.
+    pub async fn credit_cards(&self) -> Result<Vec<CardEntry>> {
+        let engine = self.engine().await?;
+        let mut vaults = engine.trust().known_vaults().await?;
+        if vaults.is_empty() {
+            vaults = engine.list_vaults().await?;
+        }
+        let views = join_all(vaults.iter().map(|v| engine.read_vault(v))).await;
+        let mut out = Vec::new();
+        for (vault, view) in vaults.iter().zip(views) {
+            let Ok(view) = view else {
+                continue;
+            };
+            for (name, item) in view.items() {
+                let pt = if item.plaintext.kind.as_str() == ItemType::LINK {
+                    match engine.read_item(vault, name).await {
+                        Ok(resolved) => resolved.plaintext,
+                        Err(_) => continue,
+                    }
+                } else {
+                    item.plaintext.clone()
+                };
+                if pt.kind.as_str() != "#CreditCard" {
+                    continue;
+                }
+                let digits: String = pt
+                    .fields
+                    .get("number")
+                    .map(|n| n.chars().filter(char::is_ascii_digit).collect())
+                    .unwrap_or_default();
+                let last4 = (digits.len() >= 4).then(|| digits[digits.len() - 4..].to_owned());
+                out.push(CardEntry {
+                    vault: vault.to_string(),
+                    vault_name: view.name.clone(),
+                    name: name.to_owned(),
+                    holder: pt.fields.get("holder").cloned(),
+                    last4,
+                    expiry: pt.fields.get("expiry").cloned(),
+                });
+            }
+        }
+        out.sort_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then_with(|| a.vault_name.cmp(&b.vault_name))
+        });
+        Ok(out)
+    }
+
+    /// Every `#Identity`, `#Passport`, and `#DrivingLicence` item this device
+    /// can read, without document numbers.
+    pub async fn identities(&self) -> Result<Vec<IdentityEntry>> {
+        let engine = self.engine().await?;
+        let mut vaults = engine.trust().known_vaults().await?;
+        if vaults.is_empty() {
+            vaults = engine.list_vaults().await?;
+        }
+        let views = join_all(vaults.iter().map(|v| engine.read_vault(v))).await;
+        let mut out = Vec::new();
+        for (vault, view) in vaults.iter().zip(views) {
+            let Ok(view) = view else {
+                continue;
+            };
+            for (name, item) in view.items() {
+                let pt = if item.plaintext.kind.as_str() == ItemType::LINK {
+                    match engine.read_item(vault, name).await {
+                        Ok(resolved) => resolved.plaintext,
+                        Err(_) => continue,
+                    }
+                } else {
+                    item.plaintext.clone()
+                };
+                let kind = pt.kind.as_str();
+                if !matches!(kind, "#Identity" | "#Passport" | "#DrivingLicence") {
+                    continue;
+                }
+                let full_name = if kind == "#Identity" {
+                    join_non_empty(
+                        pt.fields.get("firstName").map(String::as_str),
+                        pt.fields.get("lastName").map(String::as_str),
+                    )
+                } else {
+                    join_non_empty(
+                        pt.fields.get("givenNames").map(String::as_str),
+                        pt.fields.get("surname").map(String::as_str),
+                    )
+                };
+                let subtitle = if kind == "#Identity" {
+                    pt.fields
+                        .get("email")
+                        .or_else(|| pt.fields.get("city"))
+                        .cloned()
+                } else {
+                    pt.fields.get("country").cloned()
+                };
+                out.push(IdentityEntry {
+                    vault: vault.to_string(),
+                    vault_name: view.name.clone(),
+                    name: name.to_owned(),
+                    kind: kind.to_owned(),
+                    full_name,
+                    subtitle,
+                });
+            }
+        }
+        out.sort_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then_with(|| a.vault_name.cmp(&b.vault_name))
+        });
         Ok(out)
     }
 
@@ -99,6 +256,16 @@ impl DernClient {
             .filter(|v| v.role == "owner" || v.role == "writer")
             .collect())
     }
+}
+
+fn join_non_empty(first: Option<&str>, second: Option<&str>) -> Option<String> {
+    let parts: Vec<&str> = [first, second]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
 }
 
 /// The logins in `entries` that fit a web page on `web_scheme://web_domain`,
@@ -144,7 +311,16 @@ pub fn autofill_matches(
 
     let mut out: Vec<LoginEntry> = entries
         .into_iter()
-        .filter(|e| e.url.as_deref().is_some_and(|url| target.accepts(url)))
+        .filter(|e| {
+            let primary = e
+                .url
+                .as_deref()
+                .is_some_and(|url| target.accepts_with_mode(url, UrlMatchMode::Domain));
+            let bound = e.url_bindings.iter().any(|b| {
+                parse_url_mode(&b.mode).is_ok_and(|mode| target.accepts_with_mode(&b.url, mode))
+            });
+            primary || bound
+        })
         .collect();
     out.sort_by(|a, b| {
         a.name
@@ -210,11 +386,18 @@ enum Target {
 }
 
 impl Target {
-    fn accepts(&self, url: &str) -> bool {
+    fn accepts_with_mode(&self, url: &str, mode: UrlMatchMode) -> bool {
+        if mode == UrlMatchMode::Never {
+            return false;
+        }
         match self {
-            Self::Web(page) => {
-                parse_saved_origin(url).is_some_and(|saved| web_origin_matches(page, &saved))
-            }
+            Self::Web(page) => parse_saved_origin(url).is_some_and(|saved| match mode {
+                UrlMatchMode::Domain => web_origin_matches(page, &saved),
+                UrlMatchMode::Host | UrlMatchMode::Exact | UrlMatchMode::StartsWith => {
+                    web_origin_exact_host_matches(page, &saved)
+                }
+                UrlMatchMode::Never => false,
+            }),
             Self::App { package, certs } => app_matches(package, certs, url),
         }
     }
@@ -393,6 +576,18 @@ fn web_origin_matches(page: &WebOrigin, saved: &WebOrigin) -> bool {
     }
 }
 
+fn web_origin_exact_host_matches(page: &WebOrigin, saved: &WebOrigin) -> bool {
+    let scheme_port_ok = match (page.scheme.as_str(), saved.scheme.as_str()) {
+        ("https", "https") | ("http", "http") => page.port == saved.port,
+        ("https", "http") => page.port == 443 && saved.port == 80,
+        _ => false,
+    };
+    if !scheme_port_ok {
+        return false;
+    }
+    page.host == saved.host
+}
+
 /// Checks whether a page on `page` may use a login saved for `saved`.
 ///
 /// Uses the Public Suffix List so public suffixes (`com`, `co.uk`,
@@ -483,6 +678,7 @@ mod tests {
             name: name.into(),
             username: Some("me".into()),
             url: Some(url.into()),
+            url_bindings: vec![],
         }
     }
 
@@ -726,6 +922,78 @@ mod tests {
         assert_eq!(
             autofill_save_target(None, None, Some("com.example.bank".into()), None).url,
             "androidapp://com.example.bank"
+        );
+    }
+
+    #[test]
+    fn url_bindings_respect_match_modes() {
+        let e = LoginEntry {
+            vault: "at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/academy.rawkode.dern.vault/personal"
+                .into(),
+            vault_name: "Personal".into(),
+            name: "multi".into(),
+            username: Some("alice".into()),
+            url: None,
+            url_bindings: vec![
+                UrlBindingEntry {
+                    url: "https://never.example.com".into(),
+                    mode: "never".into(),
+                    label: None,
+                },
+                UrlBindingEntry {
+                    url: "https://auth.example.com".into(),
+                    mode: "host".into(),
+                    label: Some("SSO".into()),
+                },
+                UrlBindingEntry {
+                    url: "https://corp.org".into(),
+                    mode: "domain".into(),
+                    label: None,
+                },
+            ],
+        };
+        // Never mode does not match.
+        assert_eq!(
+            autofill_matches(
+                vec![e.clone()],
+                Some("never.example.com".into()),
+                Some("https".into()),
+                None,
+                vec![],
+            ),
+            Vec::<LoginEntry>::new()
+        );
+        // Host mode matches exact host, not subdomains.
+        assert_eq!(
+            names(&autofill_matches(
+                vec![e.clone()],
+                Some("auth.example.com".into()),
+                Some("https".into()),
+                None,
+                vec![],
+            )),
+            ["multi"]
+        );
+        assert_eq!(
+            autofill_matches(
+                vec![e.clone()],
+                Some("sub.auth.example.com".into()),
+                Some("https".into()),
+                None,
+                vec![],
+            ),
+            Vec::<LoginEntry>::new()
+        );
+        // Domain mode matches subdomains.
+        assert_eq!(
+            names(&autofill_matches(
+                vec![e],
+                Some("portal.corp.org".into()),
+                Some("https".into()),
+                None,
+                vec![],
+            )),
+            ["multi"]
         );
     }
 }

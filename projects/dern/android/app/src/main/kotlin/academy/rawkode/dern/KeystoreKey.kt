@@ -160,6 +160,47 @@ class KeystoreKey(val activity: FragmentActivity, dir: File) : DeviceKeys {
         ).doFinal(envelope.sealed)
     }
 
+    /**
+     * Performs a fresh hardware-backed [BiometricPrompt.CryptoObject] user
+     * verification check for WebAuthn ceremonies (`UV=1`). Returns `true` only
+     * when the Android Keystore cipher is unlocked by user authentication in
+     * this ceremony.
+     */
+    suspend fun verifyUserWithCrypto(title: String, subtitle: String?): Boolean {
+        if (!available) return false
+        val cipher = prepareUvCipher()
+        val authed = authenticate(
+            cipher = cipher,
+            title = title,
+            subtitle = subtitle,
+            biometricOnly = false,
+        )
+        val nonce = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        val sealed = authed.doFinal(nonce)
+        nonce.fill(0)
+        return sealed.isNotEmpty()
+    }
+
+    private fun prepareUvCipher(): Cipher {
+        val ks = keyStore()
+        val existing = runCatching { ks.getKey(UV_ALIAS, null) as? SecretKey }.getOrNull()
+        if (existing != null) {
+            try {
+                return Cipher.getInstance(TRANSFORMATION).apply {
+                    init(Cipher.ENCRYPT_MODE, existing)
+                }
+            } catch (_: KeyPermanentlyInvalidatedException) {
+                runCatching { ks.deleteEntry(UV_ALIAS) }
+            } catch (_: Exception) {
+                runCatching { ks.deleteEntry(UV_ALIAS) }
+            }
+        }
+        val fresh = newWrappingKey(UV_ALIAS, biometricOnly = false)
+        return Cipher.getInstance(TRANSFORMATION).apply {
+            init(Cipher.ENCRYPT_MODE, fresh)
+        }
+    }
+
     private fun keyStore() = KeyStore.getInstance(KEYSTORE).apply { load(null) }
 
     private fun wrappingKey(alias: String): SecretKey =
@@ -315,6 +356,7 @@ class KeystoreKey(val activity: FragmentActivity, dir: File) : DeviceKeys {
         const val KEYSTORE = "AndroidKeyStore"
         const val LEGACY_ALIAS = "dern-keyring"
         const val ALIAS_PREFIX = "dern-keyring-v2"
+        const val UV_ALIAS = "dern-uv-v1"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
         val MAGIC_V2 = byteArrayOf('D'.code.toByte(), 'K'.code.toByte(), 'W'.code.toByte(), '2'.code.toByte())
         const val MIN_IV_LEN = 12

@@ -1,0 +1,171 @@
+package academy.rawkode.dern
+
+import android.view.autofill.AutofillId
+import academy.rawkode.dern.autofill.CardFields
+import academy.rawkode.dern.autofill.IdentityFields
+import academy.rawkode.dern.autofill.LoginForm
+import academy.rawkode.dern.autofill.TrustedBrowsers
+import academy.rawkode.dern.core.PasskeyAssertionResult
+import academy.rawkode.dern.core.PasskeyCreatedResult
+import academy.rawkode.dern.credential.WebAuthnJson
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class DernAndroidLogicTest {
+    @Test
+    fun privilegedAllowlistJsonIsValidAndCoversMajorBrowsers() {
+        val raw = TrustedBrowsers.privilegedAllowlistJson()
+        val root = JSONObject(raw)
+        val apps = root.getJSONArray("apps")
+        assertTrue(apps.length() >= 10)
+
+        val sha256ColonHex = Regex("^[0-9A-F]{2}(:[0-9A-F]{2}){31}$")
+        val packages = mutableSetOf<String>()
+        for (i in 0 until apps.length()) {
+            val app = apps.getJSONObject(i)
+            assertEquals("android", app.getString("type"))
+            val info = app.getJSONObject("info")
+            val pkg = info.getString("package_name")
+            assertTrue(pkg.isNotBlank())
+            packages += pkg
+            val sigs = info.getJSONArray("signatures")
+            assertTrue(sigs.length() >= 1)
+            for (j in 0 until sigs.length()) {
+                val fp = sigs.getJSONObject(j).getString("cert_fingerprint_sha256")
+                assertTrue("Invalid fingerprint format for $pkg: $fp", sha256ColonHex.matches(fp))
+            }
+        }
+        assertTrue("com.android.chrome" in packages)
+        assertTrue("com.brave.browser" in packages)
+        assertTrue("org.mozilla.firefox" in packages)
+        assertTrue("com.microsoft.emmx" in packages)
+        assertTrue("com.sec.android.app.sbrowser" in packages)
+    }
+
+    @Test
+    fun webAuthnJsonParsesCreateAndGetAndSerializesResponses() {
+        val createMissingRpId = """
+            {
+              "challenge": "AQIDBAUGBwgJCgsMDQ4PEA",
+              "rp": {"name": "GitHub"},
+              "user": {"id": "dXNlci0x", "name": "alice@example.com", "displayName": "Alice"},
+              "pubKeyCredParams": [{"type": "public-key", "alg": -7}],
+              "authenticatorSelection": {"userVerification": "required"}
+            }
+        """.trimIndent()
+        assertThrows(IllegalArgumentException::class.java) {
+            WebAuthnJson.parseCreate(createMissingRpId, originFallback = null)
+        }
+
+        val createValid = """
+            {
+              "challenge": "AQIDBAUGBwgJCgsMDQ4PEA",
+              "rp": {"id": "github.com", "name": "GitHub"},
+              "user": {"id": "dXNlci0x", "name": "alice@example.com", "displayName": "Alice"},
+              "pubKeyCredParams": [{"type": "public-key", "alg": -7}, {"type": "public-key", "alg": -8}],
+              "excludeCredentials": [{"type": "public-key", "id": "ZXhjbHVkZQ"}],
+              "authenticatorSelection": {"userVerification": "required"}
+            }
+        """.trimIndent()
+        val parsedCreate = WebAuthnJson.parseCreate(createValid)
+        assertEquals("github.com", parsedCreate.rpId)
+        assertEquals("GitHub", parsedCreate.rpName)
+        assertEquals("alice@example.com", parsedCreate.userName)
+        assertEquals("required", parsedCreate.userVerification)
+        assertEquals(listOf(-7L, -8L), parsedCreate.pubKeyCredParams)
+        assertEquals(listOf("ZXhjbHVkZQ"), parsedCreate.excludeCredentialsB64)
+
+        val regJson = JSONObject(
+            WebAuthnJson.registrationResponseJson(
+                PasskeyCreatedResult(
+                    vault = "at:space/did:plc:x/vault/1",
+                    itemId = "item-1",
+                    itemName = "GitHub (alice@example.com)",
+                    rpId = "github.com",
+                    credentialIdB64 = "Y3JlZC0x",
+                    attestationObjectB64 = "YXR0ZXN0",
+                    authenticatorDataB64 = "YXV0aA",
+                    clientDataJson = "{}",
+                    clientDataJsonB64 = "Y2xpZW50",
+                    publicKeyCoseB64 = "Y29zZQ",
+                    publicKeySpkiB64 = "c3BraQ",
+                    algorithm = -7L,
+                    authenticatorAttachment = "platform",
+                    transports = listOf("internal", "hybrid"),
+                ),
+            ),
+        )
+        assertEquals("public-key", regJson.getString("type"))
+        assertEquals("Y3JlZC0x", regJson.getString("id"))
+        assertEquals("platform", regJson.getString("authenticatorAttachment"))
+        val regResp = regJson.getJSONObject("response")
+        assertEquals("Y2xpZW50", regResp.getString("clientDataJSON"))
+        assertEquals("YXR0ZXN0", regResp.getString("attestationObject"))
+        assertEquals(2, regResp.getJSONArray("transports").length())
+
+        val getJson = """
+            {
+              "challenge": "AQIDBAUGBwgJCgsMDQ4PEA",
+              "rpId": "example.com",
+              "allowCredentials": [{"type": "public-key", "id": "Y3JlZC0x"}],
+              "userVerification": "preferred"
+            }
+        """.trimIndent()
+        val parsedGet = WebAuthnJson.parseGet(getJson)
+        assertEquals("example.com", parsedGet.rpId)
+        assertEquals(listOf("Y3JlZC0x"), parsedGet.allowCredentialsB64)
+        assertEquals("preferred", parsedGet.userVerification)
+
+        val assertOut = JSONObject(
+            WebAuthnJson.assertionResponseJson(
+                PasskeyAssertionResult(
+                    vault = "at:space/did:plc:x/vault/1",
+                    itemId = "item-1",
+                    itemName = "Example",
+                    rpId = "example.com",
+                    credentialIdB64 = "Y3JlZC0x",
+                    userHandleB64 = "dXNlci0x",
+                    authenticatorDataB64 = "YXV0aA",
+                    clientDataJson = "{}",
+                    clientDataJsonB64 = "Y2xpZW50",
+                    clientDataHashB64 = "aGFzaA",
+                    signatureB64 = "c2ln",
+                    signCount = 1u,
+                    authenticatorAttachment = "platform",
+                ),
+            ),
+        )
+        assertEquals("public-key", assertOut.getString("type"))
+        assertEquals("dXNlci0x", assertOut.getJSONObject("response").getString("userHandle"))
+    }
+
+    @Test
+    fun cardAndIdentityFieldsPartitionCleanlyInLoginForm() {
+        val emptyForm = LoginForm(
+            usernameIds = emptyList(),
+            passwordIds = emptyList(),
+            otpIds = emptyList(),
+            newPassword = false,
+            webDomain = "shop.example",
+            webScheme = "https",
+            packageName = "com.android.chrome",
+            trustedBrowser = true,
+            conflictingWebDomain = false,
+            username = null,
+            password = null,
+            cards = CardFields(
+                holderIds = emptyList(),
+                numberIds = emptyList<AutofillId>(),
+            ),
+            identity = IdentityFields(),
+        )
+        assertFalse(emptyForm.hasLogin)
+        assertFalse(emptyForm.hasCard)
+        assertFalse(emptyForm.hasIdentity)
+        assertTrue(emptyForm.isEmpty)
+    }
+}

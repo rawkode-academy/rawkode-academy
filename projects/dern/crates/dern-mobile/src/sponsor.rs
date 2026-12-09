@@ -102,11 +102,16 @@ impl DernClient {
         )
         .await;
         let device = outcome.map_err(DernError::from)?;
+        let me_id = engine.identity().device.id().to_string();
+        let me_name = engine.identity().name.clone();
         Ok(DeviceSummary {
             id: device.public.id.to_string(),
             name: device.name,
             kind: device.kind.as_str().to_owned(),
             this_device: false,
+            issuer_id: Some(me_id),
+            issuer_name: Some(me_name),
+            revoked: false,
         })
     }
 }

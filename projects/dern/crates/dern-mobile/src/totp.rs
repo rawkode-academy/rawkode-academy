@@ -59,6 +59,16 @@ pub fn totp_now(totp: String) -> Result<TotpCode> {
     code_at(&parse(&totp)?, now)
 }
 
+/// Validates a scanned `otpauth://totp/...` URI or bare base32 secret and
+/// returns the trimmed secret string.
+#[uniffi::export]
+#[allow(clippy::needless_pass_by_value)] // UniFFI passes arguments by value.
+pub fn validate_totp_secret(totp: String) -> Result<String> {
+    let trimmed = totp.trim();
+    let _ = parse(trimmed)?;
+    Ok(trimmed.to_owned())
+}
+
 fn code_at(p: &Params, now: u64) -> Result<TotpCode> {
     let counter = (now / p.period).to_be_bytes();
     let digest = match p.algorithm {

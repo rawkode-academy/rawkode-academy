@@ -16,6 +16,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -29,7 +31,9 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Badge
 import androidx.compose.material.icons.filled.Casino
+import androidx.compose.material.icons.filled.CreditCard
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Visibility
@@ -39,6 +43,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -57,9 +62,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.activity.compose.LocalActivity
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -70,9 +75,11 @@ import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import academy.rawkode.dern.DernApplication
 import academy.rawkode.dern.KeystoreKey
+import academy.rawkode.dern.core.CardEntry
 import academy.rawkode.dern.core.DernClient
 import academy.rawkode.dern.core.DernException
 import academy.rawkode.dern.core.DeviceStatus
+import academy.rawkode.dern.core.IdentityEntry
 import academy.rawkode.dern.core.ItemDetail
 import academy.rawkode.dern.core.ItemField
 import academy.rawkode.dern.core.ItemInput
@@ -92,12 +99,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /**
- * Where autofill asks the user. The window is see-through: picking a login
- * while Dern is unlocked fills it without a screen in between. A sheet
- * rises over the app being filled only when the user has to unlock Dern,
- * choose a login, confirm TOTP or domain mismatch, or save a generated password.
- *
- * Secrets are read only here, once the user has picked a login.
+ * Where autofill asks the user. Secrets, payment card numbers, and identity
+ * details are read only here, after the user explicitly picks an item, and
+ * login/card/identity fields are never mixed into the same fill dataset.
  */
 class AutofillActivity : FragmentActivity() {
     private lateinit var app: DernApplication
@@ -128,6 +132,31 @@ class AutofillActivity : FragmentActivity() {
         val webScheme = intent.getStringExtra(EXTRA_WEB_SCHEME)?.takeIf { trustedBrowser && webDomain != null }
         certs = TrustedBrowsers.apkCertSha256s(this, pkg)
 
+        val cards = CardFields(
+            holderIds = ids(EXTRA_CC_HOLDER_IDS),
+            numberIds = ids(EXTRA_CC_NUMBER_IDS),
+            expiryIds = ids(EXTRA_CC_EXPIRY_IDS),
+            expiryMonthIds = ids(EXTRA_CC_EXP_MONTH_IDS),
+            expiryYearIds = ids(EXTRA_CC_EXP_YEAR_IDS),
+            cvcIds = ids(EXTRA_CC_CVC_IDS),
+        )
+        val identity = IdentityFields(
+            fullNameIds = ids(EXTRA_ID_FULL_NAME_IDS),
+            firstNameIds = ids(EXTRA_ID_FIRST_NAME_IDS),
+            lastNameIds = ids(EXTRA_ID_LAST_NAME_IDS),
+            emailIds = ids(EXTRA_ID_EMAIL_IDS),
+            phoneIds = ids(EXTRA_ID_PHONE_IDS),
+            streetIds = ids(EXTRA_ID_STREET_IDS),
+            cityIds = ids(EXTRA_ID_CITY_IDS),
+            regionIds = ids(EXTRA_ID_REGION_IDS),
+            postalCodeIds = ids(EXTRA_ID_POSTAL_IDS),
+            countryIds = ids(EXTRA_ID_COUNTRY_IDS),
+            birthDateIds = ids(EXTRA_ID_BDAY_IDS),
+            companyIds = ids(EXTRA_ID_COMPANY_IDS),
+            docNumberIds = ids(EXTRA_ID_DOC_NUMBER_IDS),
+            docExpiryIds = ids(EXTRA_ID_DOC_EXPIRY_IDS),
+        )
+
         form = LoginForm(
             usernameIds = ids(EXTRA_USERNAME_IDS),
             passwordIds = ids(EXTRA_PASSWORD_IDS),
@@ -140,12 +169,15 @@ class AutofillActivity : FragmentActivity() {
             conflictingWebDomain = false,
             username = null,
             password = null,
+            cards = cards,
+            identity = identity,
         )
         keyboard = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) parcel<InlineSuggestionsRequest>(EXTRA_KEYBOARD) else null
         wholeResponse = intent.getBooleanExtra(EXTRA_WHOLE_RESPONSE, false)
         generateMode = intent.getBooleanExtra(EXTRA_GENERATE, false)
         val vault = intent.getStringExtra(EXTRA_VAULT)
         val name = intent.getStringExtra(EXTRA_NAME)
+        val fillKind = intent.getStringExtra(EXTRA_FILL_KIND) ?: KIND_LOGIN
         val targetDisplay = buildTargetDisplay(form)
 
         setResult(Activity.RESULT_CANCELED)
@@ -156,13 +188,15 @@ class AutofillActivity : FragmentActivity() {
                     client = client,
                     form = form,
                     certSha256 = certs.firstOrNull(),
-                    picked = if (vault != null && name != null) vault to name else null,
+                    picked = if (vault != null && name != null) PickedTarget(vault, name, fillKind) else null,
                     generateMode = generateMode,
                     targetDisplay = targetDisplay,
                     matchesOf = { autofillMatches(it, form.webDomain, form.webScheme, form.packageName, certs) },
                     onUnlocked = ::afterUnlock,
                     onCancel = ::finish,
-                    onDeliver = ::deliver,
+                    onDeliverLogin = ::deliverLogin,
+                    onDeliverCard = ::deliverCard,
+                    onDeliverIdentity = ::deliverIdentity,
                     onFillGenerated = ::deliverGenerated,
                 )
             }
@@ -192,12 +226,23 @@ class AutofillActivity : FragmentActivity() {
 
     /**
      * Dern was locked when the form asked. Now that it is unlocked, answer
-     * with the logins that fit, as suggestions to pick from like any other.
-     * Returns false when none fit, and the user chooses in the sheet.
+     * with authenticated suggestion placeholders when logins match (never
+     * silently auto-filling credit cards without an explicit user tap).
      */
-    private fun afterUnlock(matches: List<LoginEntry>): Boolean {
-        if (!wholeResponse || matches.isEmpty()) return false
-        val response = Suggestions(this, form, keyboard).unlocked(matches, canGenerate = true)
+    private fun afterUnlock(
+        matches: List<LoginEntry>,
+        cards: List<CardEntry>,
+        identities: List<IdentityEntry>,
+    ): Boolean {
+        if (!wholeResponse) return false
+        if (form.hasCard && !form.hasLogin) return false
+        if (matches.isEmpty() && (!form.hasIdentity || identities.isEmpty())) return false
+        val response = Suggestions(this, form, keyboard).unlocked(
+            matches = matches,
+            cards = cards,
+            identities = identities,
+            canGenerate = true,
+        )
         setResult(Activity.RESULT_OK, Intent().putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, response))
         finish()
         return true
@@ -213,11 +258,7 @@ class AutofillActivity : FragmentActivity() {
         finish()
     }
 
-    /**
-     * Hands [item]'s user name, password and (when allowed/confirmed) one-time
-     * code to the app being filled.
-     */
-    private fun deliver(item: ItemDetail, includeTotp: Boolean?): DeliverOutcome {
+    private fun deliverLogin(item: ItemDetail, includeTotp: Boolean?): DeliverOutcome {
         val fields = item.fields.associate { it.key to it.value }
         val username = listOf("username", "email", "user").firstNotNullOfOrNull { fields[it] }
         val password = fields["password"]
@@ -251,6 +292,90 @@ class AutofillActivity : FragmentActivity() {
             return DeliverOutcome.Error(msg)
         }
         val dataset = Suggestions(this, form, keyboard).filled(item.name, username, values)
+        finishWithDataset(dataset)
+        return DeliverOutcome.Delivered
+    }
+
+    private fun deliverCard(item: ItemDetail, allowHttp: Boolean): DeliverOutcome {
+        if (!form.hasCard) {
+            return DeliverOutcome.Error("No payment card fields detected on this screen.")
+        }
+        if (!allowHttp && form.webScheme == "http") {
+            return DeliverOutcome.ConfirmHttpCard(item)
+        }
+        val fields = item.fields.associate { it.key to it.value }
+        val holder = fields["holder"]
+        val number = fields["number"]
+        val expiry = fields["expiry"]
+        val cvc = fields["cvc"]
+        val (expMonth, expYear) = splitExpiry(expiry)
+
+        val values = buildMap {
+            if (!holder.isNullOrBlank()) form.cards.holderIds.forEach { put(it, holder) }
+            if (!number.isNullOrBlank()) form.cards.numberIds.forEach { put(it, number) }
+            if (!expiry.isNullOrBlank()) form.cards.expiryIds.forEach { put(it, expiry) }
+            if (!expMonth.isNullOrBlank()) form.cards.expiryMonthIds.forEach { put(it, expMonth) }
+            if (!expYear.isNullOrBlank()) form.cards.expiryYearIds.forEach { put(it, expYear) }
+            if (!cvc.isNullOrBlank()) form.cards.cvcIds.forEach { put(it, cvc) }
+        }
+        if (values.isEmpty()) {
+            return DeliverOutcome.Error("${item.name} has no card fields that match this form.")
+        }
+        val dataset = Suggestions(this, form, keyboard).filled(item.name, holder, values)
+        finishWithDataset(dataset)
+        return DeliverOutcome.Delivered
+    }
+
+    private fun deliverIdentity(item: ItemDetail): DeliverOutcome {
+        if (!form.hasIdentity) {
+            return DeliverOutcome.Error("No identity or address fields detected on this screen.")
+        }
+        val fields = item.fields.associate { it.key to it.value }
+        val firstName = fields["firstName"] ?: fields["givenNames"]
+        val lastName = fields["lastName"] ?: fields["surname"]
+        val fullName = listOfNotNull(firstName, lastName)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString(" ")
+            .takeIf { it.isNotEmpty() }
+            ?: fields["name"]
+        val email = fields["email"]
+        val phone = fields["phone"]
+        val street = fields["street"]
+        val city = fields["city"]
+        val region = fields["region"]
+        val postalCode = fields["postalCode"]
+        val country = fields["country"]
+        val bday = fields["birthDate"] ?: fields["dateOfBirth"]
+        val company = fields["company"]
+        val docNumber = fields["number"]
+        val docExpiry = fields["expires"]
+
+        val values = buildMap {
+            if (!fullName.isNullOrBlank()) form.identity.fullNameIds.forEach { put(it, fullName) }
+            if (!firstName.isNullOrBlank()) form.identity.firstNameIds.forEach { put(it, firstName) }
+            if (!lastName.isNullOrBlank()) form.identity.lastNameIds.forEach { put(it, lastName) }
+            if (!email.isNullOrBlank()) form.identity.emailIds.forEach { put(it, email) }
+            if (!phone.isNullOrBlank()) form.identity.phoneIds.forEach { put(it, phone) }
+            if (!street.isNullOrBlank()) form.identity.streetIds.forEach { put(it, street) }
+            if (!city.isNullOrBlank()) form.identity.cityIds.forEach { put(it, city) }
+            if (!region.isNullOrBlank()) form.identity.regionIds.forEach { put(it, region) }
+            if (!postalCode.isNullOrBlank()) form.identity.postalCodeIds.forEach { put(it, postalCode) }
+            if (!country.isNullOrBlank()) form.identity.countryIds.forEach { put(it, country) }
+            if (!bday.isNullOrBlank()) form.identity.birthDateIds.forEach { put(it, bday) }
+            if (!company.isNullOrBlank()) form.identity.companyIds.forEach { put(it, company) }
+            if (!docNumber.isNullOrBlank()) form.identity.docNumberIds.forEach { put(it, docNumber) }
+            if (!docExpiry.isNullOrBlank()) form.identity.docExpiryIds.forEach { put(it, docExpiry) }
+        }
+        if (values.isEmpty()) {
+            return DeliverOutcome.Error("${item.name} has no fields that match this form.")
+        }
+        val dataset = Suggestions(this, form, keyboard).filled(item.name, fullName ?: email, values)
+        finishWithDataset(dataset)
+        return DeliverOutcome.Delivered
+    }
+
+    private fun finishWithDataset(dataset: android.service.autofill.Dataset) {
         val result: Parcelable = if (wholeResponse) {
             android.service.autofill.FillResponse.Builder().addDataset(dataset).build()
         } else {
@@ -258,19 +383,53 @@ class AutofillActivity : FragmentActivity() {
         }
         setResult(Activity.RESULT_OK, Intent().putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, result))
         finish()
-        return DeliverOutcome.Delivered
+    }
+
+    private fun splitExpiry(expiry: String?): Pair<String?, String?> {
+        val clean = expiry?.trim()?.takeIf { it.isNotEmpty() } ?: return null to null
+        val parts = clean.split('/', '-').map { it.trim() }.filter { it.isNotEmpty() }
+        if (parts.size != 2) return null to null
+        val mm = parts[0].padStart(2, '0')
+        val yy = parts[1]
+        return mm to yy
     }
 
     companion object {
+        const val KIND_LOGIN = "login"
+        const val KIND_CARD = "card"
+        const val KIND_IDENTITY = "identity"
+
         private const val EXTRA_USERNAME_IDS = "usernameIds"
         private const val EXTRA_PASSWORD_IDS = "passwordIds"
         private const val EXTRA_OTP_IDS = "otpIds"
+        private const val EXTRA_CC_HOLDER_IDS = "ccHolderIds"
+        private const val EXTRA_CC_NUMBER_IDS = "ccNumberIds"
+        private const val EXTRA_CC_EXPIRY_IDS = "ccExpiryIds"
+        private const val EXTRA_CC_EXP_MONTH_IDS = "ccExpMonthIds"
+        private const val EXTRA_CC_EXP_YEAR_IDS = "ccExpYearIds"
+        private const val EXTRA_CC_CVC_IDS = "ccCvcIds"
+        private const val EXTRA_ID_FULL_NAME_IDS = "idFullNameIds"
+        private const val EXTRA_ID_FIRST_NAME_IDS = "idFirstNameIds"
+        private const val EXTRA_ID_LAST_NAME_IDS = "idLastNameIds"
+        private const val EXTRA_ID_EMAIL_IDS = "idEmailIds"
+        private const val EXTRA_ID_PHONE_IDS = "idPhoneIds"
+        private const val EXTRA_ID_STREET_IDS = "idStreetIds"
+        private const val EXTRA_ID_CITY_IDS = "idCityIds"
+        private const val EXTRA_ID_REGION_IDS = "idRegionIds"
+        private const val EXTRA_ID_POSTAL_IDS = "idPostalIds"
+        private const val EXTRA_ID_COUNTRY_IDS = "idCountryIds"
+        private const val EXTRA_ID_BDAY_IDS = "idBdayIds"
+        private const val EXTRA_ID_COMPANY_IDS = "idCompanyIds"
+        private const val EXTRA_ID_DOC_NUMBER_IDS = "idDocNumberIds"
+        private const val EXTRA_ID_DOC_EXPIRY_IDS = "idDocExpiryIds"
+
         private const val EXTRA_NEW_PASSWORD = "newPassword"
         private const val EXTRA_WEB_DOMAIN = "webDomain"
         private const val EXTRA_WEB_SCHEME = "webScheme"
         private const val EXTRA_PACKAGE = "package"
         private const val EXTRA_VAULT = "vault"
         private const val EXTRA_NAME = "name"
+        private const val EXTRA_FILL_KIND = "fillKind"
         private const val EXTRA_WHOLE_RESPONSE = "wholeResponse"
         private const val EXTRA_KEYBOARD = "keyboard"
         private const val EXTRA_GENERATE = "generate"
@@ -280,36 +439,71 @@ class AutofillActivity : FragmentActivity() {
                 .putParcelableArrayListExtra(EXTRA_USERNAME_IDS, ArrayList(form.usernameIds))
                 .putParcelableArrayListExtra(EXTRA_PASSWORD_IDS, ArrayList(form.passwordIds))
                 .putParcelableArrayListExtra(EXTRA_OTP_IDS, ArrayList(form.otpIds))
+                .putParcelableArrayListExtra(EXTRA_CC_HOLDER_IDS, ArrayList(form.cards.holderIds))
+                .putParcelableArrayListExtra(EXTRA_CC_NUMBER_IDS, ArrayList(form.cards.numberIds))
+                .putParcelableArrayListExtra(EXTRA_CC_EXPIRY_IDS, ArrayList(form.cards.expiryIds))
+                .putParcelableArrayListExtra(EXTRA_CC_EXP_MONTH_IDS, ArrayList(form.cards.expiryMonthIds))
+                .putParcelableArrayListExtra(EXTRA_CC_EXP_YEAR_IDS, ArrayList(form.cards.expiryYearIds))
+                .putParcelableArrayListExtra(EXTRA_CC_CVC_IDS, ArrayList(form.cards.cvcIds))
+                .putParcelableArrayListExtra(EXTRA_ID_FULL_NAME_IDS, ArrayList(form.identity.fullNameIds))
+                .putParcelableArrayListExtra(EXTRA_ID_FIRST_NAME_IDS, ArrayList(form.identity.firstNameIds))
+                .putParcelableArrayListExtra(EXTRA_ID_LAST_NAME_IDS, ArrayList(form.identity.lastNameIds))
+                .putParcelableArrayListExtra(EXTRA_ID_EMAIL_IDS, ArrayList(form.identity.emailIds))
+                .putParcelableArrayListExtra(EXTRA_ID_PHONE_IDS, ArrayList(form.identity.phoneIds))
+                .putParcelableArrayListExtra(EXTRA_ID_STREET_IDS, ArrayList(form.identity.streetIds))
+                .putParcelableArrayListExtra(EXTRA_ID_CITY_IDS, ArrayList(form.identity.cityIds))
+                .putParcelableArrayListExtra(EXTRA_ID_REGION_IDS, ArrayList(form.identity.regionIds))
+                .putParcelableArrayListExtra(EXTRA_ID_POSTAL_IDS, ArrayList(form.identity.postalCodeIds))
+                .putParcelableArrayListExtra(EXTRA_ID_COUNTRY_IDS, ArrayList(form.identity.countryIds))
+                .putParcelableArrayListExtra(EXTRA_ID_BDAY_IDS, ArrayList(form.identity.birthDateIds))
+                .putParcelableArrayListExtra(EXTRA_ID_COMPANY_IDS, ArrayList(form.identity.companyIds))
+                .putParcelableArrayListExtra(EXTRA_ID_DOC_NUMBER_IDS, ArrayList(form.identity.docNumberIds))
+                .putParcelableArrayListExtra(EXTRA_ID_DOC_EXPIRY_IDS, ArrayList(form.identity.docExpiryIds))
                 .putExtra(EXTRA_NEW_PASSWORD, form.newPassword)
                 .putExtra(EXTRA_WEB_DOMAIN, form.webDomain)
                 .putExtra(EXTRA_WEB_SCHEME, form.webScheme)
                 .putExtra(EXTRA_PACKAGE, form.packageName)
 
-        /**
-         * Dern is locked: unlock, then answer the whole request. [keyboard]
-         * comes along so the answer can be keyboard suggestions too.
-         */
         fun unlockIntent(context: Context, form: LoginForm, keyboard: InlineSuggestionsRequest?): Intent =
             base(context, form)
                 .putExtra(EXTRA_WHOLE_RESPONSE, true)
-                .apply { if (keyboard != null) putExtra(EXTRA_KEYBOARD, keyboard) }
+                .apply {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && keyboard != null) {
+                        putExtra(EXTRA_KEYBOARD, keyboard)
+                    }
+                }
 
-        /** Fill this login. */
         fun fillIntent(context: Context, form: LoginForm, vault: String, name: String): Intent =
-            base(context, form).putExtra(EXTRA_VAULT, vault).putExtra(EXTRA_NAME, name)
+            base(context, form)
+                .putExtra(EXTRA_VAULT, vault)
+                .putExtra(EXTRA_NAME, name)
+                .putExtra(EXTRA_FILL_KIND, KIND_LOGIN)
 
-        /** Generate, save, and fill a strong password. */
+        fun fillCardIntent(context: Context, form: LoginForm, vault: String, name: String): Intent =
+            base(context, form)
+                .putExtra(EXTRA_VAULT, vault)
+                .putExtra(EXTRA_NAME, name)
+                .putExtra(EXTRA_FILL_KIND, KIND_CARD)
+
+        fun fillIdentityIntent(context: Context, form: LoginForm, vault: String, name: String): Intent =
+            base(context, form)
+                .putExtra(EXTRA_VAULT, vault)
+                .putExtra(EXTRA_NAME, name)
+                .putExtra(EXTRA_FILL_KIND, KIND_IDENTITY)
+
         fun generateIntent(context: Context, form: LoginForm): Intent =
             base(context, form).putExtra(EXTRA_GENERATE, true)
 
-        /** Let the user choose any login. */
         fun chooseIntent(context: Context, form: LoginForm): Intent = base(context, form)
     }
 }
 
+private data class PickedTarget(val vault: String, val name: String, val kind: String)
+
 private sealed interface DeliverOutcome {
     data object Delivered : DeliverOutcome
     data class ConfirmTotp(val item: ItemDetail) : DeliverOutcome
+    data class ConfirmHttpCard(val item: ItemDetail) : DeliverOutcome
     data class Error(val message: String) : DeliverOutcome
 }
 
@@ -334,13 +528,15 @@ private fun AutofillFlow(
     client: DernClient,
     form: LoginForm,
     certSha256: String?,
-    picked: Pair<String, String>?,
+    picked: PickedTarget?,
     generateMode: Boolean,
     targetDisplay: String,
     matchesOf: (List<LoginEntry>) -> List<LoginEntry>,
-    onUnlocked: (List<LoginEntry>) -> Boolean,
+    onUnlocked: (List<LoginEntry>, List<CardEntry>, List<IdentityEntry>) -> Boolean,
     onCancel: () -> Unit,
-    onDeliver: (ItemDetail, Boolean?) -> DeliverOutcome,
+    onDeliverLogin: (ItemDetail, Boolean?) -> DeliverOutcome,
+    onDeliverCard: (ItemDetail, Boolean) -> DeliverOutcome,
+    onDeliverIdentity: (ItemDetail) -> DeliverOutcome,
     onFillGenerated: (name: String, username: String?, password: String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -349,23 +545,36 @@ private fun AutofillFlow(
     var unlocked by remember { mutableStateOf<Boolean?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var logins by remember { mutableStateOf<List<LoginEntry>?>(null) }
+    var cards by remember { mutableStateOf<List<CardEntry>>(emptyList()) }
+    var identities by remember { mutableStateOf<List<IdentityEntry>>(emptyList()) }
     var justUnlocked by remember { mutableStateOf(false) }
     var confirmTotpItem by remember { mutableStateOf<ItemDetail?>(null) }
+    var confirmHttpCardItem by remember { mutableStateOf<ItemDetail?>(null) }
 
     LaunchedEffect(lockEpoch) {
         if (lockEpoch != seenEpoch.value) {
             seenEpoch.value = lockEpoch
             unlocked = false
             logins = null
+            cards = emptyList()
+            identities = emptyList()
             confirmTotpItem = null
+            confirmHttpCardItem = null
         }
     }
 
-    fun open(vault: String, name: String) = scope.launch {
+    fun openPicked(target: PickedTarget) = scope.launch {
         try {
-            when (val outcome = onDeliver(client.item(vault, name), null)) {
+            val detail = client.item(target.vault, target.name)
+            val outcome = when (target.kind) {
+                AutofillActivity.KIND_CARD -> onDeliverCard(detail, false)
+                AutofillActivity.KIND_IDENTITY -> onDeliverIdentity(detail)
+                else -> onDeliverLogin(detail, null)
+            }
+            when (outcome) {
                 DeliverOutcome.Delivered -> {}
                 is DeliverOutcome.ConfirmTotp -> confirmTotpItem = outcome.item
+                is DeliverOutcome.ConfirmHttpCard -> confirmHttpCardItem = outcome.item
                 is DeliverOutcome.Error -> error = outcome.message
             }
         } catch (e: CancellationException) {
@@ -380,13 +589,17 @@ private fun AutofillFlow(
         if (unlocked != true) return@LaunchedEffect
         if (generateMode) return@LaunchedEffect
         if (picked != null) {
-            open(picked.first, picked.second)
+            openPicked(picked)
             return@LaunchedEffect
         }
         try {
-            val all = LoginIndex.get(client)
-            if (justUnlocked && onUnlocked(matchesOf(all))) return@LaunchedEffect
-            logins = all
+            val allLogins = if (form.hasLogin) LoginIndex.get(client) else emptyList()
+            val allCards = if (form.hasCard) LoginIndex.cards(client) else emptyList()
+            val allIdentities = if (form.hasIdentity) LoginIndex.identities(client) else emptyList()
+            if (justUnlocked && onUnlocked(matchesOf(allLogins), allCards, allIdentities)) return@LaunchedEffect
+            logins = allLogins
+            cards = allCards
+            identities = allIdentities
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -394,12 +607,11 @@ private fun AutofillFlow(
         }
     }
 
-    // Nothing to show while Dern works out what to do, or fills a picked
-    // login: the app being filled stays in view.
     val quiet = unlocked == null || (
         unlocked == true &&
             error == null &&
             confirmTotpItem == null &&
+            confirmHttpCardItem == null &&
             !generateMode &&
             (picked != null || logins == null)
         )
@@ -408,6 +620,7 @@ private fun AutofillFlow(
     Sheet(onDismiss = onCancel) {
         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         val totpItem = confirmTotpItem
+        val httpCardItem = confirmHttpCardItem
         when {
             unlocked == false -> Unlock(
                 app = app,
@@ -421,17 +634,28 @@ private fun AutofillFlow(
             totpItem != null -> ConfirmTotpFill(
                 item = totpItem,
                 onPasswordOnly = {
-                    when (val res = onDeliver(totpItem, false)) {
+                    when (val res = onDeliverLogin(totpItem, false)) {
                         is DeliverOutcome.Error -> error = res.message
                         else -> {}
                     }
                 },
                 onBoth = {
-                    when (val res = onDeliver(totpItem, true)) {
+                    when (val res = onDeliverLogin(totpItem, true)) {
                         is DeliverOutcome.Error -> error = res.message
                         else -> {}
                     }
                 },
+            )
+            httpCardItem != null -> ConfirmHttpCardFill(
+                item = httpCardItem,
+                targetDisplay = targetDisplay,
+                onConfirm = {
+                    when (val res = onDeliverCard(httpCardItem, true)) {
+                        is DeliverOutcome.Error -> error = res.message
+                        else -> {}
+                    }
+                },
+                onBack = { confirmHttpCardItem = null },
             )
             unlocked == true && generateMode -> GenerateAndSaveSheet(
                 client = client,
@@ -443,14 +667,47 @@ private fun AutofillFlow(
             unlocked == true && logins != null -> Chooser(
                 all = logins.orEmpty(),
                 matches = matchesOf(logins.orEmpty()),
+                cards = cards,
+                identities = identities,
                 form = form,
                 targetDisplay = targetDisplay,
-                onPick = { open(it.vault, it.name) },
+                onPickLogin = { openPicked(PickedTarget(it.vault, it.name, AutofillActivity.KIND_LOGIN)) },
+                onPickCard = { openPicked(PickedTarget(it.vault, it.name, AutofillActivity.KIND_CARD)) },
+                onPickIdentity = { openPicked(PickedTarget(it.vault, it.name, AutofillActivity.KIND_IDENTITY)) },
             )
             error == null -> CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
         }
         TextButton(onClick = onCancel, modifier = Modifier.align(Alignment.End)) { Text("Cancel") }
     }
+}
+
+@Composable
+private fun ColumnScope.ConfirmHttpCardFill(
+    item: ItemDetail,
+    targetDisplay: String,
+    onConfirm: () -> Unit,
+    onBack: () -> Unit,
+) {
+    Text(
+        "Unencrypted HTTP page",
+        style = MaterialTheme.typography.titleLarge,
+        color = MaterialTheme.colorScheme.error,
+    )
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.errorContainer,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text(
+            "\"${item.name}\" is about to be filled into ${targetDisplay.ifEmpty { "an unencrypted page" }}, " +
+                "which uses http:// instead of https://. Payment card numbers sent over HTTP are not encrypted.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onErrorContainer,
+            modifier = Modifier.padding(12.dp),
+        )
+    }
+    Button(onClick = onConfirm, modifier = Modifier.fillMaxWidth()) { Text("Fill card anyway") }
+    OutlinedButton(onClick = onBack, modifier = Modifier.fillMaxWidth()) { Text("Cancel") }
 }
 
 @Composable
@@ -612,7 +869,7 @@ internal fun ColumnScope.Unlock(
     var passphrase by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf<String?>(null) }
-    val activity = LocalContext.current as FragmentActivity
+    val activity = LocalActivity.current as FragmentActivity
     val method = remember { runCatching { client.unlockMethod() }.getOrNull() }
     fun attempt(protection: suspend () -> Protection) {
         if (busy) return
@@ -684,25 +941,29 @@ internal fun ColumnScope.Unlock(
     }
 }
 
+private enum class ChooserTab { LOGINS, CARDS, IDENTITIES }
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ColumnScope.Chooser(
     all: List<LoginEntry>,
     matches: List<LoginEntry>,
+    cards: List<CardEntry>,
+    identities: List<IdentityEntry>,
     form: LoginForm,
     targetDisplay: String,
-    onPick: (LoginEntry) -> Unit,
+    onPickLogin: (LoginEntry) -> Unit,
+    onPickCard: (CardEntry) -> Unit,
+    onPickIdentity: (IdentityEntry) -> Unit,
 ) {
+    val defaultTab = when {
+        form.hasCard && !form.hasLogin -> ChooserTab.CARDS
+        form.hasIdentity && !form.hasLogin && !form.hasCard -> ChooserTab.IDENTITIES
+        else -> ChooserTab.LOGINS
+    }
+    var tab by remember { mutableStateOf(defaultTab) }
     var query by remember { mutableStateOf("") }
     var confirmMismatch by remember { mutableStateOf<LoginEntry?>(null) }
-    val matchedSet = remember(matches) { matches.map { it.vault + "\n" + it.name }.toSet() }
-    val q = query.trim().lowercase()
-    val shown = if (q.isEmpty()) {
-        matches + (all - matches.toSet())
-    } else {
-        all.filter { e ->
-            listOfNotNull(e.name, e.username, e.url, e.vaultName).any { it.lowercase().contains(q) }
-        }
-    }
 
     val mismatchEntry = confirmMismatch
     if (mismatchEntry != null) {
@@ -729,7 +990,7 @@ private fun ColumnScope.Chooser(
         Button(
             onClick = {
                 confirmMismatch = null
-                onPick(mismatchEntry)
+                onPickLogin(mismatchEntry)
             },
             modifier = Modifier.fillMaxWidth(),
         ) { Text("Fill anyway") }
@@ -739,7 +1000,41 @@ private fun ColumnScope.Chooser(
         return
     }
 
-    Text("Choose a login", style = MaterialTheme.typography.titleLarge)
+    Text(
+        when (tab) {
+            ChooserTab.LOGINS -> "Choose a login"
+            ChooserTab.CARDS -> "Choose a payment card"
+            ChooserTab.IDENTITIES -> "Choose an identity"
+        },
+        style = MaterialTheme.typography.titleLarge,
+    )
+    val tabsCount = listOf(form.hasLogin, form.hasCard, form.hasIdentity).count { it }
+    if (tabsCount > 1) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (form.hasLogin) {
+                FilterChip(
+                    selected = tab == ChooserTab.LOGINS,
+                    onClick = { tab = ChooserTab.LOGINS },
+                    label = { Text("Logins") },
+                )
+            }
+            if (form.hasCard) {
+                FilterChip(
+                    selected = tab == ChooserTab.CARDS,
+                    onClick = { tab = ChooserTab.CARDS },
+                    label = { Text("Cards") },
+                )
+            }
+            if (form.hasIdentity) {
+                FilterChip(
+                    selected = tab == ChooserTab.IDENTITIES,
+                    onClick = { tab = ChooserTab.IDENTITIES },
+                    label = { Text("Identities") },
+                )
+            }
+        }
+    }
+
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
         modifier = Modifier.fillMaxWidth(),
@@ -765,51 +1060,130 @@ private fun ColumnScope.Chooser(
             }
         }
     }
-    if (targetDisplay.isNotEmpty()) {
-        Text(
-            if (matches.isEmpty()) "Nothing saved for $targetDisplay yet." else "Saved for $targetDisplay shown first.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
+
     OutlinedTextField(
         value = query,
         onValueChange = { query = it },
-        placeholder = { Text("Search logins") },
+        placeholder = { Text("Search") },
         leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
         singleLine = true,
         shape = MaterialTheme.shapes.extraLarge,
         modifier = Modifier.fillMaxWidth(),
     )
-    if (shown.isEmpty()) {
-        Text("No logins match.", modifier = Modifier.padding(vertical = 16.dp))
-        return
-    }
-    LazyColumn(Modifier.heightIn(max = 420.dp).weight(1f, fill = false)) {
-        items(shown, key = { it.vault + "\n" + it.name }) { e ->
-            val isMatch = (e.vault + "\n" + e.name) in matchedSet
-            val subtitle = buildList {
-                e.username?.let { add(it) }
-                add(e.vaultName)
-                if (!isMatch) add("Different site/app")
-            }.joinToString(" · ")
-            ListRow(
-                title = e.name,
-                subtitle = subtitle,
-                leading = { ItemAvatar(e.name) },
-                trailing = if (!isMatch) {
-                    { Icon(Icons.Filled.Warning, contentDescription = "Different site or app", tint = MaterialTheme.colorScheme.error) }
-                } else {
-                    null
-                },
-                onClick = {
-                    if (isMatch) {
-                        onPick(e)
-                    } else {
-                        confirmMismatch = e
-                    }
-                },
-            )
+
+    val q = query.trim().lowercase()
+    when (tab) {
+        ChooserTab.LOGINS -> {
+            val matchedSet = remember(matches) { matches.map { it.vault + "\n" + it.name }.toSet() }
+            val shown = if (q.isEmpty()) {
+                matches + (all - matches.toSet())
+            } else {
+                all.filter { e ->
+                    listOfNotNull(e.name, e.username, e.url, e.vaultName).any { it.lowercase().contains(q) }
+                }
+            }
+            if (shown.isEmpty()) {
+                Text("No logins match.", modifier = Modifier.padding(vertical = 16.dp))
+                return
+            }
+            LazyColumn(Modifier.heightIn(max = 420.dp).weight(1f, fill = false)) {
+                items(shown, key = { it.vault + "\n" + it.name }) { e ->
+                    val isMatch = (e.vault + "\n" + e.name) in matchedSet
+                    val subtitle = buildList {
+                        e.username?.let { add(it) }
+                        add(e.vaultName)
+                        if (!isMatch) add("Different site/app")
+                    }.joinToString(" · ")
+                    ListRow(
+                        title = e.name,
+                        subtitle = subtitle,
+                        leading = { ItemAvatar(e.name) },
+                        trailing = if (!isMatch) {
+                            { Icon(Icons.Filled.Warning, contentDescription = "Different site or app", tint = MaterialTheme.colorScheme.error) }
+                        } else {
+                            null
+                        },
+                        onClick = {
+                            if (isMatch) {
+                                onPickLogin(e)
+                            } else {
+                                confirmMismatch = e
+                            }
+                        },
+                    )
+                }
+            }
+        }
+
+        ChooserTab.CARDS -> {
+            val shown = if (q.isEmpty()) {
+                cards
+            } else {
+                cards.filter { c ->
+                    listOfNotNull(c.name, c.holder, c.last4, c.vaultName).any { it.lowercase().contains(q) }
+                }
+            }
+            if (shown.isEmpty()) {
+                Text("No payment cards saved.", modifier = Modifier.padding(vertical = 16.dp))
+                return
+            }
+            LazyColumn(Modifier.heightIn(max = 420.dp).weight(1f, fill = false)) {
+                items(shown, key = { it.vault + "\n" + it.name }) { card ->
+                    val subtitle = listOfNotNull(
+                        card.last4?.let { "•••• $it" },
+                        card.expiry,
+                        card.holder,
+                        card.vaultName,
+                    ).joinToString(" · ")
+                    ListRow(
+                        title = card.name,
+                        subtitle = subtitle,
+                        leading = {
+                            Icon(
+                                Icons.Filled.CreditCard,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        },
+                        onClick = { onPickCard(card) },
+                    )
+                }
+            }
+        }
+
+        ChooserTab.IDENTITIES -> {
+            val shown = if (q.isEmpty()) {
+                identities
+            } else {
+                identities.filter { id ->
+                    listOfNotNull(id.name, id.fullName, id.subtitle, id.vaultName).any { it.lowercase().contains(q) }
+                }
+            }
+            if (shown.isEmpty()) {
+                Text("No identities saved.", modifier = Modifier.padding(vertical = 16.dp))
+                return
+            }
+            LazyColumn(Modifier.heightIn(max = 420.dp).weight(1f, fill = false)) {
+                items(shown, key = { it.vault + "\n" + it.name }) { entry ->
+                    val subtitle = listOfNotNull(
+                        entry.fullName,
+                        entry.subtitle,
+                        entry.vaultName,
+                    ).joinToString(" · ")
+                    ListRow(
+                        title = entry.name,
+                        subtitle = subtitle,
+                        leading = {
+                            Icon(
+                                Icons.Filled.Badge,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        },
+                        onClick = { onPickIdentity(entry) },
+                    )
+                }
+            }
         }
     }
 }

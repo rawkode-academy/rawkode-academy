@@ -30,11 +30,13 @@ dern-core.workspace = true
 dern-cue.workspace = true
 dern-pairing.workspace = true
 dern-store.workspace = true
+dern-watchtower.workspace = true
 hmac.workspace = true
 psl.workspace = true
 rand.workspace = true
 # Android has no root store that rustls-native-certs can read, so the app
 # also trusts the Mozilla roots that webpki-roots carries.
+serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
 sha2.workspace = true

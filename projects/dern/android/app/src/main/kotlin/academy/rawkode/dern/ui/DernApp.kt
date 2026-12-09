@@ -3,6 +3,7 @@ package academy.rawkode.dern.ui
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
@@ -24,17 +25,22 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.GroupAdd
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -73,12 +79,14 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.credentials.CredentialManager
 import academy.rawkode.dern.ClipboardHelper
 import academy.rawkode.dern.DernViewModel
 import academy.rawkode.dern.Screen
 import academy.rawkode.dern.core.DeviceSummary
 import academy.rawkode.dern.core.UnlockMethod
 import academy.rawkode.dern.core.VaultSummary
+import academy.rawkode.dern.security.IntegrityGuard
 
 @Composable
 fun DernApp(vm: DernViewModel) {
@@ -122,15 +130,21 @@ fun DernApp(vm: DernViewModel) {
                     Screen.Loading -> Centered { CircularProgressIndicator() }
                     Screen.Welcome -> Welcome(vm)
                     is Screen.SetupForm -> SetupForm(vm, screen.recover)
+                    Screen.CreateAccount -> CreateAccountScreen(vm)
+                    is Screen.EmergencyKit -> EmergencyKitScreen(vm, screen.result)
                     Screen.SettingUp -> SettingUp(vm)
                     Screen.Locked -> Locked(vm)
                     Screen.Vaults -> Vaults(vm)
                     is Screen.Items -> Items(vm, screen.vault)
-                    is Screen.Item -> ItemScreen(screen.vault, vm.item)
+                    is Screen.Item -> ItemScreen(vm, screen.vault, vm.item)
                     is Screen.EditItem -> ItemEditor(vm, screen.vault, screen.name)
+                    is Screen.ItemHistory -> ItemHistoryScreen(vm, screen.vault, screen.name)
                     is Screen.Members -> MembersScreen(vm, screen.vault)
                     Screen.Account -> Account(vm)
                     Screen.AddDevice -> AddDevice(vm)
+                    Screen.TrashArchive -> TrashArchiveScreen(vm)
+                    Screen.Outbox -> OutboxScreen(vm)
+                    Screen.Watchtower -> WatchtowerScreen(vm)
                 }
             }
         }
@@ -159,6 +173,11 @@ fun DernApp(vm: DernViewModel) {
             snackbar.showSnackbar(message, actionLabel = "OK", duration = SnackbarDuration.Long)
             vm.dismissError()
         }
+        LaunchedEffect(vm.notice) {
+            val message = vm.notice ?: return@LaunchedEffect
+            snackbar.showSnackbar(message, duration = SnackbarDuration.Short)
+            vm.dismissNotice()
+        }
         SharingDialogs(vm)
         if (newVault) {
             NewVaultDialog(onDismiss = { newVault = false }) { name, personal ->
@@ -170,8 +189,10 @@ fun DernApp(vm: DernViewModel) {
 }
 
 private fun Screen.canGoBack() = when (this) {
-    is Screen.Item, is Screen.EditItem, is Screen.Items, is Screen.Members, Screen.Account,
-    Screen.AddDevice, is Screen.SetupForm, Screen.SettingUp -> true
+    is Screen.Item, is Screen.EditItem, is Screen.ItemHistory, is Screen.Items,
+    is Screen.Members, Screen.Account, Screen.AddDevice, is Screen.SetupForm,
+    Screen.CreateAccount, Screen.SettingUp, Screen.TrashArchive, Screen.Outbox,
+    Screen.Watchtower -> true
     else -> false
 }
 
@@ -189,11 +210,17 @@ private fun TopBar(vm: DernViewModel, screen: Screen) {
         is Screen.Items -> screen.vault.name
         is Screen.Item -> screen.name
         is Screen.EditItem -> screen.name ?: "New item"
+        is Screen.ItemHistory -> "${screen.name} · history"
         is Screen.Members -> "${screen.vault.name} · members"
         Screen.Account -> "Account"
         Screen.AddDevice -> "Add a device"
         is Screen.SetupForm -> if (screen.recover) "Recover" else "Pair"
+        Screen.CreateAccount -> "Create account"
+        is Screen.EmergencyKit -> "Emergency Kit"
         Screen.SettingUp -> "Setting up"
+        Screen.TrashArchive -> "Trash & Archive"
+        Screen.Outbox -> "Offline Outbox"
+        Screen.Watchtower -> "Watchtower"
         else -> "Dern"
     }
     TopAppBar(
@@ -239,7 +266,10 @@ private fun ItemActions(vm: DernViewModel, screen: Screen.Item) {
     var sharing by remember(screen) { mutableStateOf(false) }
     val item = vm.item ?: return
     val canWrite = screen.vault.role == "owner" || screen.vault.role == "writer"
-    if (screen.vault.role == "owner") {
+    IconButton(onClick = { vm.openItemHistory(screen.vault, screen.name) }) {
+        Icon(Icons.Filled.History, contentDescription = "Version history")
+    }
+    if (screen.vault.role == "owner" && !item.trashed) {
         IconButton(onClick = { sharing = true }) {
             Icon(Icons.Filled.PersonAdd, contentDescription = "Share")
         }
@@ -254,12 +284,12 @@ private fun ItemActions(vm: DernViewModel, screen: Screen.Item) {
             vm.sharing.shareItem(screen.vault, screen.name, account, role, expiresIn)
         }
     }
-    if (canWrite) {
+    if (canWrite && !item.trashed) {
         IconButton(onClick = { vm.editItem(screen.vault, screen.name) }) {
             Icon(Icons.Filled.Edit, contentDescription = "Edit")
         }
         IconButton(onClick = { confirming = true }) {
-            Icon(Icons.Filled.Delete, contentDescription = "Delete")
+            Icon(Icons.Filled.Delete, contentDescription = "Move to Trash")
         }
     }
     if (confirming) {
@@ -268,7 +298,11 @@ private fun ItemActions(vm: DernViewModel, screen: Screen.Item) {
             shared = item.vault != screen.vault.reference,
             onConfirm = {
                 confirming = false
-                vm.deleteItem(screen.vault, screen.name)
+                if (item.vault != screen.vault.reference) {
+                    vm.deleteItem(screen.vault, screen.name)
+                } else {
+                    vm.trashItem(screen.vault, item.itemId.ifEmpty { screen.name })
+                }
             },
             onDismiss = { confirming = false },
         )
@@ -300,20 +334,30 @@ internal fun Form(content: @Composable () -> Unit) {
 private fun SetupForm(vm: DernViewModel, recover: Boolean) {
     var handle by rememberSaveable { mutableStateOf("") }
     var deviceName by rememberSaveable { mutableStateOf(vm.defaultDeviceName) }
+    var use2skdRecover by rememberSaveable { mutableStateOf(true) }
+    var masterPassword by remember { mutableStateOf("") }
+    var secretKey by remember { mutableStateOf("") }
     var kit by remember { mutableStateOf("") }
     var passphrase by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf("") }
     var ticket by remember { mutableStateOf<String?>(null) }
     val scan = rememberTicketScanner { ticket = it }
+    val scanSecretKey = rememberSecretKeyScanner { secretKey = it }
     val keystoreAvailable = remember { vm.keystoreAvailable }
     val strongBiometricAvailable = remember { vm.strongBiometricAvailable }
     var useKeystore by rememberSaveable { mutableStateOf(keystoreAvailable) }
     var invalidateOnNewBiometric by rememberSaveable { mutableStateOf(false) }
     val effectiveKeystore = keystoreAvailable && useKeystore
     val mismatch = confirm.isNotEmpty() && confirm != passphrase
+    val recoverReady = if (use2skdRecover) {
+        masterPassword.isNotEmpty() && secretKey.isNotBlank()
+    } else {
+        kit.isNotBlank()
+    }
     val ready = handle.isNotBlank() && deviceName.isNotBlank() &&
         (effectiveKeystore || (passphrase.length >= 8 && passphrase == confirm)) &&
-        (!recover || kit.isNotBlank())
+        (!recover || recoverReady)
+
     Form {
         OutlinedTextField(
             value = handle,
@@ -332,7 +376,35 @@ private fun SetupForm(vm: DernViewModel, recover: Boolean) {
             modifier = Modifier.fillMaxWidth(),
         )
         if (recover) {
-            SecretField(kit, { kit = it }, "Recovery kit")
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = use2skdRecover,
+                    onClick = { use2skdRecover = true },
+                    label = { Text("Master Password + Secret Key") },
+                )
+                FilterChip(
+                    selected = !use2skdRecover,
+                    onClick = { use2skdRecover = false },
+                    label = { Text("Legacy Recovery Kit") },
+                )
+            }
+            if (use2skdRecover) {
+                SecretField(masterPassword, { masterPassword = it }, "Master Password")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = secretKey,
+                        onValueChange = { secretKey = it },
+                        label = { Text("Secret Key (DERN-A1-...)") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    IconButton(onClick = scanSecretKey) {
+                        Icon(Icons.Filled.QrCodeScanner, contentDescription = "Scan Secret Key QR")
+                    }
+                }
+            } else {
+                SecretField(kit, { kit = it }, "Recovery kit")
+            }
         } else if (ticket == null) {
             OutlinedButton(onClick = scan, modifier = Modifier.fillMaxWidth()) {
                 Icon(Icons.Filled.QrCodeScanner, contentDescription = null)
@@ -397,10 +469,13 @@ private fun SetupForm(vm: DernViewModel, recover: Boolean) {
             enabled = ready,
             onClick = {
                 val secret = if (effectiveKeystore) null else passphrase
-                if (recover) {
-                    vm.recover(handle, kit, deviceName, secret, invalidateOnNewBiometric)
-                } else {
-                    vm.pair(handle, deviceName, secret, invalidateOnNewBiometric, ticket)
+                when {
+                    recover && use2skdRecover ->
+                        vm.recover2skd(handle, masterPassword, secretKey.trim(), deviceName, secret, invalidateOnNewBiometric)
+                    recover ->
+                        vm.recover(handle, kit, deviceName, secret, invalidateOnNewBiometric)
+                    else ->
+                        vm.pair(handle, deviceName, secret, invalidateOnNewBiometric, ticket)
                 }
             },
             modifier = Modifier.fillMaxWidth(),
@@ -491,16 +566,20 @@ private fun SettingUp(vm: DernViewModel) {
 @Composable
 private fun Account(vm: DernViewModel) {
     val context = LocalContext.current
-    // Re-read when the user comes back from the system's autofill settings.
     var autofillOn by remember { mutableStateOf(isAutofillService(context)) }
+    val tamperReport = remember { IntegrityGuard.inspect(context) }
+    var revokingDevice by remember { mutableStateOf<DeviceSummary?>(null) }
+    var exportingKit by remember { mutableStateOf(false) }
+
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(lifecycle) {
         lifecycle.currentStateFlow.collect {
             if (it == androidx.lifecycle.Lifecycle.State.RESUMED) autofillOn = isAutofillService(context)
         }
     }
+
     Form {
-        SectionHeader("Autofill")
+        SectionHeader("Autofill & Passkeys")
         Surface(
             shape = MaterialTheme.shapes.large,
             color = if (autofillOn) MaterialTheme.colorScheme.surfaceContainerLow else MaterialTheme.colorScheme.primaryContainer,
@@ -508,36 +587,104 @@ private fun Account(vm: DernViewModel) {
         ) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    if (autofillOn) "Dern fills your logins" else "Let Dern fill your logins",
+                    if (autofillOn) "Dern fills logins, cards, and identities" else "Let Dern fill your credentials",
                     style = MaterialTheme.typography.titleMedium,
                 )
                 Text(
                     if (autofillOn) {
-                        "Logins show in your keyboard's suggestions, or under the field. In Chrome, " +
+                        "Logins, payment cards, and identities appear in your keyboard or dropdown. In Chrome, " +
                             "also choose Settings › Autofill services › Autofill using another service."
                     } else {
-                        "Dern suggests logins in your keyboard as you sign in to apps and sites, " +
-                            "and offers to save new ones."
+                        "Dern suggests logins, cards, and identities without revealing secrets until you tap."
                     },
                     style = MaterialTheme.typography.bodyMedium,
                 )
-                if (!autofillOn) {
-                    Button(onClick = { chooseAutofillService(context) }) { Text("Turn on autofill") }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!autofillOn) {
+                        Button(onClick = { chooseAutofillService(context) }) { Text("Turn on autofill") }
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        OutlinedButton(onClick = { openCredentialProviderSettings(context) }) {
+                            Icon(Icons.Filled.Key, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.size(6.dp))
+                            Text("Passkey provider settings")
+                        }
+                    }
                 }
             }
         }
+
         UnlockSettings(vm)
+
+        if (vm.accounts.size > 1) {
+            SectionHeader("Accounts on this device")
+            vm.accounts.forEach { profile ->
+                ListRow(
+                    title = profile.label + if (profile.active) " (active)" else "",
+                    subtitle = profile.handle ?: profile.did,
+                    leading = { Icon(Icons.Filled.AccountCircle, contentDescription = null) },
+                    onClick = if (profile.active) null else {
+                        { vm.switchAccount(profile.did) }
+                    },
+                )
+            }
+        }
+
         SectionHeader("Devices")
-        vm.devices.forEach { DeviceRow(it) }
+        vm.devices.forEach { dev ->
+            DeviceRow(
+                device = dev,
+                onRevoke = if (!dev.thisDevice && !dev.revoked) {
+                    {
+                        revokingDevice = dev
+                        vm.previewRevokeDevice(dev.id)
+                    }
+                } else {
+                    null
+                },
+            )
+        }
         OutlinedButton(onClick = vm::startAddDevice, modifier = Modifier.fillMaxWidth()) {
             Icon(Icons.Filled.Add, contentDescription = null)
             Spacer(Modifier.size(8.dp))
             Text("Add a device")
         }
-        SectionHeader("Account")
+
+        SectionHeader("Backup & Emergency Kit")
+        OutlinedButton(onClick = { exportingKit = true }, modifier = Modifier.fillMaxWidth()) {
+            Icon(Icons.Filled.Download, contentDescription = null)
+            Spacer(Modifier.size(8.dp))
+            Text("Export Emergency Kit PDF")
+        }
+
+        SectionHeader("Account & Integrity")
         vm.account?.let { a ->
             Labelled("Account", a.did)
             Labelled("This device", "${a.deviceName} (${a.deviceId})")
+        }
+        Surface(
+            shape = MaterialTheme.shapes.medium,
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.VerifiedUser, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.size(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        if (tamperReport.clean) "Runtime integrity check passed" else "Runtime notes: ${tamperReport.issues.joinToString(", ")}",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    tamperReport.signatureDigestSha256?.let { sig ->
+                        Text(
+                            "APK SHA-256: ${sig.take(16)}…",
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
         }
         OutlinedButton(
             enabled = !vm.busy,
@@ -570,12 +717,66 @@ private fun Account(vm: DernViewModel) {
                 Text("Copy trust anchor")
             }
         }
+        vm.lastRevokeResult?.let { res ->
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        "Device revoked · ${res.rotatedVaults.size} vault key(s) rotated" +
+                            if (res.cascadeRevokedIds.isNotEmpty()) " · ${res.cascadeRevokedIds.size} dependent device(s) cascaded" else "",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    if (res.failedVaults.isNotEmpty()) {
+                        Text(
+                            "Failed rotations: ${res.failedVaults.joinToString(", ")}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(vm.lastRevokeResult) {
+        if (vm.lastRevokeResult != null) revokingDevice = null
+    }
+
+    revokingDevice?.let { target ->
+        RevokeDeviceDialog(
+            vm = vm,
+            device = target,
+            preview = vm.revokePreview?.takeIf { it.targetId == target.id },
+            onDismiss = {
+                revokingDevice = null
+                vm.clearRevokeState()
+            },
+        )
+    }
+    if (exportingKit) {
+        ExportEmergencyKitDialog(vm) { exportingKit = false }
     }
 }
 
 /** Whether Dern is the phone's autofill service. */
 private fun isAutofillService(context: Context): Boolean =
     context.getSystemService(android.view.autofill.AutofillManager::class.java)?.hasEnabledAutofillServices() == true
+
+private fun openCredentialProviderSettings(context: Context) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+    try {
+        CredentialManager.create(context).createSettingsPendingIntent().send()
+    } catch (_: Exception) {
+        runCatching {
+            context.startActivity(Intent("android.settings.CREDENTIAL_PROVIDER"))
+        }.onFailure {
+            context.startActivity(Intent(android.provider.Settings.ACTION_SETTINGS))
+        }
+    }
+}
 
 /** Switches between the passphrase and the fingerprint or screen lock. */
 @Composable
@@ -651,16 +852,31 @@ private fun Labelled(label: String, value: String) {
 }
 
 @Composable
-private fun DeviceRow(device: DeviceSummary) {
+private fun DeviceRow(device: DeviceSummary, onRevoke: (() -> Unit)?) {
+    val lineage = when {
+        device.revoked -> "Revoked"
+        device.issuerName != null -> "Added by ${device.issuerName}"
+        device.issuerId != null -> "Added by ${device.issuerId}"
+        else -> "Root-certified"
+    }
     ListRow(
         title = device.name + if (device.thisDevice) " (this phone)" else "",
-        subtitle = "${device.kind} · ${device.id}",
+        subtitle = "${device.kind} · $lineage · ${device.id}",
         leading = {
             Icon(
-                if (device.kind == "machine") Icons.Filled.Dns else Icons.Filled.Devices,
+                when {
+                    device.revoked -> Icons.Filled.Block
+                    device.kind == "machine" -> Icons.Filled.Dns
+                    else -> Icons.Filled.Devices
+                },
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = if (device.revoked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        },
+        trailing = if (onRevoke != null) {
+            { TextButton(onClick = onRevoke) { Text("Revoke", color = MaterialTheme.colorScheme.error) } }
+        } else {
+            null
         },
         onClick = null,
     )
@@ -681,7 +897,6 @@ private fun openLink(context: Context, url: String) {
     val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return
     if (uri.scheme?.lowercase() != "https") return
     val intent = Intent(Intent.ACTION_VIEW, uri).apply {
-        // Chrome Custom Tabs hint (opens an in-app Custom Tab in supporting browsers).
         putExtras(Bundle().apply { putBinder("android.support.customtabs.extra.SESSION", null) })
     }
     try {
