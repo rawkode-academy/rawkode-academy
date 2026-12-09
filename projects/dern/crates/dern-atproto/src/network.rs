@@ -1496,6 +1496,7 @@ impl AtprotoNetwork {
         let _ = parse_space_ref(&personal_raw, nsid::VAULT_SPACE, allow_local)?;
         if !seen_vaults.contains(&personal_raw)
             && let Some(records) = self.list_own_space_record_refs(&personal_raw, true).await?
+            && !records.is_empty()
         {
             owned_vault_spaces.insert(personal_raw, records);
         }
@@ -2299,6 +2300,7 @@ mod tests {
         extra_listed_spaces: Vec<String>,
         not_found_on_pairing_list: bool,
         not_found_on_deletes: bool,
+        empty_records_on_missing_space: bool,
         deleted_public: Vec<(String, String)>,
         deleted_space_records: Vec<(String, String, String)>,
         deleted_spaces: Vec<String>,
@@ -2456,6 +2458,9 @@ mod tests {
     ) -> (u16, String) {
         let space = params.get("space").cloned().unwrap_or_default();
         let Some(all) = st.spaces.get(&space).cloned() else {
+            if st.empty_records_on_missing_space {
+                return (200, json!({ "records": [] }).to_string());
+            }
             return (
                 404,
                 json!({ "error": "SpaceNotFound", "message": "missing space" }).to_string(),
@@ -2769,6 +2774,14 @@ mod tests {
         let report = net.purge_all_dern_records().await.unwrap();
         assert_eq!(report.deleted_space_records, 2);
         assert_eq!(report.deleted_vault_spaces, vec![personal]);
+
+        // 3. Real PDS returns `200 {"records": []}` for deleted/missing personal spaces when
+        // `listSpaces` omits them; follow-up plan and purge must both report empty.
+        state.lock().await.empty_records_on_missing_space = true;
+        let post_purge_plan = net.plan_purge_pds().await.unwrap();
+        assert!(post_purge_plan.is_empty());
+        let post_purge_report = net.purge_all_dern_records().await.unwrap();
+        assert!(post_purge_report.is_empty());
     }
 
     #[tokio::test]
