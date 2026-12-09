@@ -18,14 +18,24 @@ dern-cue = { path = "crates/dern-cue" }
 dern-cue-bridge = { path = "crates/dern-cue-bridge" }
 dern-mobile = { path = "crates/dern-mobile" }
 dern-agent = { path = "crates/dern-agent" }
+dern-watchtower = { path = "crates/dern-watchtower" }
+dern-import = { path = "crates/dern-import" }
 
+aes = "0.8"
 anyhow = "1"
 argon2 = "0.5"
 async-trait = "0.1"
 base64 = "0.22"
 bs58 = "0.5"
+cbc = { version = "0.1", features = ["zeroize"] }
+chacha20 = { version = "0.9", features = ["zeroize"] }
 chacha20poly1305 = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
+csv = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+quick-xml = "0.42"
+salsa20 = { version = "0.10", features = ["zeroize"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2", "zeroize"] }
 # Pre-1.0 post-quantum crates are pinned exactly: account keys are derived
 # deterministically through them, so any change to seed expansion would stop
 # existing envelopes and recovery kits opening. Bump only with an explicit

@@ -8,6 +8,12 @@ use dern_core::crypto::{KemKey, MlDsaKey, Opener as _, Signer as _, SymmetricKey
 use dern_core::device::{DeviceEvent, DeviceState};
 use dern_core::encoding::{Bytes, Transcript, b64, unb64};
 use dern_core::fsm::StateMachine as _;
+use dern_core::generate::{
+    API_TOKEN_MAX_BYTES, API_TOKEN_MIN_BYTES, ApiTokenFormat, ApiTokenOptions, EFF_WORDLIST,
+    PASSPHRASE_MAX_WORDS, PASSPHRASE_MIN_WORDS, PASSWORD_MAX_LEN, PASSWORD_MIN_LEN, PIN_MAX_LEN,
+    PIN_MIN_LEN, PassphraseOptions, PasswordOptions, PinOptions, WordCase, generate_api_token,
+    generate_passphrase, generate_password, generate_pin, measure_strength,
+};
 use dern_core::item::{
     self, AttachmentRef, CustomField, CustomFieldKind, CustomSection, ItemPlaintext, ItemType,
     SealItem, UrlBinding, UrlMatchMode,
@@ -840,5 +846,112 @@ proptest! {
 
         let cxf = export_cxf(std::slice::from_ref(&created.credential), now).unwrap();
         prop_assert_eq!(import_cxf(&cxf).unwrap(), vec![created.credential.clone()]);
+    }
+}
+
+proptest! {
+    #![proptest_config(config(64))]
+
+    #[test]
+    fn generator_passwords_respect_length_classes_and_ambiguity(
+        length in PASSWORD_MIN_LEN..=PASSWORD_MAX_LEN,
+        uppercase in any::<bool>(),
+        lowercase in any::<bool>(),
+        digits in any::<bool>(),
+        symbols in any::<bool>(),
+        exclude_ambiguous in any::<bool>(),
+        custom in prop::option::of("[a-zA-Z0-9!@#]{1,8}"),
+    ) {
+        let opts = PasswordOptions {
+            length,
+            uppercase,
+            lowercase,
+            digits,
+            symbols,
+            custom_charset: custom.clone(),
+            exclude_ambiguous,
+        };
+        let custom_empty_after_filter = custom.as_deref().is_some_and(|c| {
+            !c.is_empty() && exclude_ambiguous && c.chars().all(|ch| "0O1lI".contains(ch))
+        });
+        let has_any = !custom_empty_after_filter
+            && (uppercase || lowercase || digits || symbols || custom.is_some());
+        let res = generate_password(&opts);
+        if has_any {
+            let pw = res.unwrap();
+            prop_assert_eq!(pw.chars().count(), length);
+            if exclude_ambiguous {
+                prop_assert!(!pw.chars().any(|c| "0O1lI".contains(c)));
+            }
+            if uppercase {
+                prop_assert!(pw.chars().any(|c| c.is_ascii_uppercase()));
+            }
+            if lowercase {
+                prop_assert!(pw.chars().any(|c| c.is_ascii_lowercase()));
+            }
+            if digits {
+                prop_assert!(pw.chars().any(|c| c.is_ascii_digit()));
+            }
+            if symbols {
+                let has_sym = pw.chars().any(|c| "!#$%&()*+,-./:;<=>?@[]^_{|}~".contains(c));
+                prop_assert!(has_sym);
+            }
+        } else {
+            prop_assert!(res.is_err());
+        }
+    }
+
+    #[test]
+    fn generator_passphrases_pins_tokens_and_strength_invariants(
+        words in PASSPHRASE_MIN_WORDS..=PASSPHRASE_MAX_WORDS,
+        case_idx in 0usize..4,
+        include_number in any::<bool>(),
+        include_symbol in any::<bool>(),
+        pin_len in PIN_MIN_LEN..=PIN_MAX_LEN,
+        avoid_trivial in any::<bool>(),
+        token_bytes in API_TOKEN_MIN_BYTES..=API_TOKEN_MAX_BYTES,
+        fmt_idx in 0usize..3,
+        arbitrary in ".*",
+    ) {
+        let case = [WordCase::Lower, WordCase::Title, WordCase::Upper, WordCase::RandomWord][case_idx];
+        let phrase = generate_passphrase(&PassphraseOptions {
+            words,
+            separator: "-".into(),
+            case,
+            include_number,
+            include_symbol,
+        }).unwrap();
+        let parts: Vec<&str> = phrase.split('-').collect();
+        prop_assert_eq!(parts.len(), words);
+        for part in parts {
+            let clean: String = part.chars().filter(char::is_ascii_alphabetic).collect();
+            let lower = clean.to_ascii_lowercase();
+            prop_assert!(EFF_WORDLIST.binary_search(&lower.as_str()).is_ok());
+        }
+        if include_number {
+            prop_assert!(phrase.chars().any(|c| c.is_ascii_digit()));
+        }
+
+        let pin = generate_pin(&PinOptions { length: pin_len, avoid_trivial }).unwrap();
+        prop_assert_eq!(pin.len(), pin_len);
+        prop_assert!(pin.bytes().all(|b| b.is_ascii_digit()));
+
+        let format = [ApiTokenFormat::Hex, ApiTokenFormat::Base64Url, ApiTokenFormat::UuidV4][fmt_idx];
+        let tok = generate_api_token(&ApiTokenOptions {
+            format,
+            byte_len: token_bytes,
+            prefix: None,
+        }).unwrap();
+        match format {
+            ApiTokenFormat::Hex => prop_assert_eq!(tok.len(), token_bytes * 2),
+            ApiTokenFormat::Base64Url => {
+                prop_assert_eq!(unb64(&tok).unwrap().len(), token_bytes);
+            }
+            ApiTokenFormat::UuidV4 => prop_assert_eq!(tok.len(), 36),
+        }
+
+        let strength = measure_strength(&arbitrary);
+        prop_assert!(strength.effective_bits >= 0.0);
+        prop_assert!(strength.shannon_bits >= 0.0);
     }
 }

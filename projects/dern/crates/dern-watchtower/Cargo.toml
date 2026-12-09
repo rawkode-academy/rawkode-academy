@@ -1,0 +1,27 @@
+[package]
+name = "dern-watchtower"
+description = "Security health audit, breach checks, and hygiene engine for Dern vaults."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+dern-core.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+psl.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

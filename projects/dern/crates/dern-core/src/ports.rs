@@ -4,14 +4,16 @@
 //! In-memory implementations for tests live in [`memory`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::Result;
 use crate::cert::AccountRecords;
 use crate::crypto::VerifyingKey;
+use crate::generate::GeneratedKind;
 use crate::item::{ItemPlaintext, ItemType};
 use crate::keys::DeviceId;
 use crate::membership::Role;
@@ -420,6 +422,76 @@ impl Drop for PendingWrite {
 
 impl ZeroizeOnDrop for PendingWrite {}
 
+/// Retention window for locally stored generator history (30 days in Unix seconds).
+pub const GENERATOR_HISTORY_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// One generated secret recorded locally in the encrypted [`TrustStore`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeneratorHistoryEntry {
+    /// Unique history entry identifier.
+    pub id: String,
+    /// Kind of generated secret.
+    pub kind: GeneratedKind,
+    /// Generated secret value, zeroized on drop and redacted in `Debug`.
+    pub value: String,
+    /// Optional target domain or label associated with the secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    /// Creation timestamp in Unix seconds.
+    pub created_at: u64,
+}
+
+impl GeneratorHistoryEntry {
+    /// Creates a history entry by moving `value` out of a [`Zeroizing`] buffer.
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        kind: GeneratedKind,
+        mut value: Zeroizing<String>,
+        domain: Option<String>,
+        created_at: u64,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            kind,
+            value: std::mem::take(&mut *value),
+            domain,
+            created_at,
+        }
+    }
+}
+
+impl fmt::Debug for GeneratorHistoryEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeneratorHistoryEntry")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("value", &"<redacted>")
+            .field("domain", &self.domain)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
+impl Zeroize for GeneratorHistoryEntry {
+    fn zeroize(&mut self) {
+        self.id.zeroize();
+        self.kind.zeroize();
+        self.value.zeroize();
+        self.domain.zeroize();
+        self.created_at.zeroize();
+    }
+}
+
+impl Drop for GeneratorHistoryEntry {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for GeneratorHistoryEntry {}
+
 /// Local, encrypted-at-rest state that protects against a lying network.
 #[async_trait]
 pub trait TrustStore: Send + Sync {
@@ -502,6 +574,21 @@ pub trait TrustStore: Send + Sync {
     async fn save_sync_cursor(&self, cursor: &SyncCursor) -> Result<()>;
     /// Loads the saved incremental delta sync cursor for `(vault, repo_did)`.
     async fn sync_cursor(&self, vault: &VaultRef, repo_did: &str) -> Result<Option<SyncCursor>>;
+    /// Records a generated secret in encrypted local history, auto-pruning
+    /// entries older than [`GENERATOR_HISTORY_TTL_SECS`] relative to `entry.created_at`.
+    async fn record_generated(&self, entry: &GeneratorHistoryEntry) -> Result<()>;
+    /// Lists encrypted generator history entries (newest first), auto-pruning
+    /// entries older than [`GENERATOR_HISTORY_TTL_SECS`] relative to `now` when `now > 0`.
+    async fn generated_history(
+        &self,
+        now: u64,
+        limit: Option<usize>,
+    ) -> Result<Vec<GeneratorHistoryEntry>>;
+    /// Deletes generator history entries strictly older than `cutoff_unix_secs`,
+    /// returning the count of removed entries.
+    async fn prune_generated_history(&self, cutoff_unix_secs: u64) -> Result<usize>;
+    /// Permanently clears all generator history entries.
+    async fn clear_generated_history(&self) -> Result<()>;
 }
 
 /// Everything the engine needs from the network, as one bound.

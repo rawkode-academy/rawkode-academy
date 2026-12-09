@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 
 use super::{
-    Directory, IndexedItemMeta, ItemIndexFilter, ItemMark, PairingMailbox, PendingWrite, Publisher,
-    RecordPrecondition, RepoDelta, RepoSnapshot, SpacePolicy, SyncCursor, TrustStore, UploadedBlob,
-    VaultSnapshot, VaultTransport,
+    Directory, GENERATOR_HISTORY_TTL_SECS, GeneratorHistoryEntry, IndexedItemMeta, ItemIndexFilter,
+    ItemMark, PairingMailbox, PendingWrite, Publisher, RecordPrecondition, RepoDelta, RepoSnapshot,
+    SpacePolicy, SyncCursor, TrustStore, UploadedBlob, VaultSnapshot, VaultTransport,
 };
 use crate::cert::AccountRecords;
 use crate::crypto::VerifyingKey;
@@ -861,6 +861,8 @@ struct TrustState {
     item_index: BTreeMap<(VaultRef, String), IndexedItemMeta>,
     outbox: Vec<PendingWrite>,
     sync_cursors: BTreeMap<(VaultRef, String), SyncCursor>,
+    generator_history: Vec<(u64, GeneratorHistoryEntry)>,
+    gen_seq: u64,
 }
 
 /// An in-memory [`TrustStore`].
@@ -1195,5 +1197,59 @@ impl TrustStore for MemoryTrust {
             .sync_cursors
             .get(&(vault.clone(), repo_did.to_owned()))
             .cloned())
+    }
+
+    async fn record_generated(&self, entry: &GeneratorHistoryEntry) -> Result<()> {
+        let mut guard = self.state.lock().expect("lock");
+        guard.gen_seq = guard.gen_seq.saturating_add(1);
+        let seq = guard.gen_seq;
+        if let Some(pos) = guard
+            .generator_history
+            .iter()
+            .position(|(_, e)| e.id == entry.id)
+        {
+            guard.generator_history[pos] = (seq, entry.clone());
+        } else {
+            guard.generator_history.push((seq, entry.clone()));
+        }
+        let cutoff = entry.created_at.saturating_sub(GENERATOR_HISTORY_TTL_SECS);
+        guard
+            .generator_history
+            .retain(|(_, e)| e.created_at >= cutoff);
+        Ok(())
+    }
+
+    async fn generated_history(
+        &self,
+        now: u64,
+        limit: Option<usize>,
+    ) -> Result<Vec<GeneratorHistoryEntry>> {
+        let mut guard = self.state.lock().expect("lock");
+        if now > 0 {
+            let cutoff = now.saturating_sub(GENERATOR_HISTORY_TTL_SECS);
+            guard
+                .generator_history
+                .retain(|(_, e)| e.created_at >= cutoff);
+        }
+        let mut sorted: Vec<(u64, GeneratorHistoryEntry)> = guard.generator_history.clone();
+        sorted.sort_by_key(|(seq, e)| (Reverse(e.created_at), Reverse(*seq)));
+        if let Some(max) = limit {
+            sorted.truncate(max);
+        }
+        Ok(sorted.into_iter().map(|(_, e)| e).collect())
+    }
+
+    async fn prune_generated_history(&self, cutoff_unix_secs: u64) -> Result<usize> {
+        let mut guard = self.state.lock().expect("lock");
+        let before = guard.generator_history.len();
+        guard
+            .generator_history
+            .retain(|(_, e)| e.created_at >= cutoff_unix_secs);
+        Ok(before - guard.generator_history.len())
+    }
+
+    async fn clear_generated_history(&self) -> Result<()> {
+        self.state.lock().expect("lock").generator_history.clear();
+        Ok(())
     }
 }

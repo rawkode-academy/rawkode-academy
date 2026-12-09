@@ -20,7 +20,8 @@ use dern_core::crypto::{SymmetricKey, VerifyingKey};
 use dern_core::encoding::{Bytes, Transcript, hex};
 use dern_core::keys::DeviceId;
 use dern_core::ports::{
-    IndexedItemMeta, ItemIndexFilter, ItemMark, PendingWrite, SyncCursor, TrustStore, VaultSnapshot,
+    GENERATOR_HISTORY_TTL_SECS, GeneratorHistoryEntry, IndexedItemMeta, ItemIndexFilter, ItemMark,
+    PendingWrite, SyncCursor, TrustStore, VaultSnapshot,
 };
 use dern_core::rotation::Rotation;
 use dern_core::vault::VaultRef;
@@ -32,10 +33,22 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const LEGACY_SCHEMA_VERSION: i64 = 1;
 const SCHEMA_V2_VERSION: i64 = 2;
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_V3_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const BUSY_TIMEOUT_MS: u64 = 5000;
 const COL_KEY_CONTEXT: &[u8] = b"dern/v2/turso-col";
 const NONCE_LEN: usize = 24;
+
+const SCHEMA_V4_ONLY_TABLES: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS generator_history (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      id TEXT NOT NULL UNIQUE,
+      created_at INTEGER NOT NULL,
+      blob BLOB NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_generator_history_created_at
+      ON generator_history (created_at DESC, seq DESC)",
+];
 
 const SCHEMA_V3_ONLY_TABLES: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS item_index (
@@ -242,15 +255,16 @@ fn seal_json_blob<T: Serialize>(
     ))
 }
 
-fn open_item_index_row(
+fn open_item_index_row_ver(
     col_key: &SymmetricKey,
     vault: &str,
     item_id: &str,
     sql_updated_at: u64,
+    schema_version: i64,
     sealed: &[u8],
 ) -> Result<IndexedItemMeta> {
     let row_key = composite_row_key(vault, item_id);
-    let plain = open_column_blob(col_key, "item_index", &row_key, SCHEMA_VERSION, sealed)?;
+    let plain = open_column_blob(col_key, "item_index", &row_key, schema_version, sealed)?;
     let meta: IndexedItemMeta =
         serde_json::from_slice(&plain).map_err(|e| Error::malformed("item index", e))?;
     if meta.vault.as_str() != vault || meta.item_id != item_id || meta.updated_at != sql_updated_at
@@ -260,15 +274,33 @@ fn open_item_index_row(
     Ok(meta)
 }
 
-fn open_outbox_row(
+fn open_item_index_row(
+    col_key: &SymmetricKey,
+    vault: &str,
+    item_id: &str,
+    sql_updated_at: u64,
+    sealed: &[u8],
+) -> Result<IndexedItemMeta> {
+    open_item_index_row_ver(
+        col_key,
+        vault,
+        item_id,
+        sql_updated_at,
+        SCHEMA_VERSION,
+        sealed,
+    )
+}
+
+fn open_outbox_row_ver(
     col_key: &SymmetricKey,
     sql_id: &str,
     sql_vault: &str,
     sql_item_id: &str,
     sql_created_at: u64,
+    schema_version: i64,
     sealed: &[u8],
 ) -> Result<PendingWrite> {
-    let plain = open_column_blob(col_key, "write_outbox", sql_id, SCHEMA_VERSION, sealed)?;
+    let plain = open_column_blob(col_key, "write_outbox", sql_id, schema_version, sealed)?;
     let entry: PendingWrite =
         serde_json::from_slice(&plain).map_err(|e| Error::malformed("write outbox", e))?;
     if entry.id != sql_id
@@ -281,20 +313,64 @@ fn open_outbox_row(
     Ok(entry)
 }
 
-fn open_sync_cursor_row(
+fn open_outbox_row(
+    col_key: &SymmetricKey,
+    sql_id: &str,
+    sql_vault: &str,
+    sql_item_id: &str,
+    sql_created_at: u64,
+    sealed: &[u8],
+) -> Result<PendingWrite> {
+    open_outbox_row_ver(
+        col_key,
+        sql_id,
+        sql_vault,
+        sql_item_id,
+        sql_created_at,
+        SCHEMA_VERSION,
+        sealed,
+    )
+}
+
+fn open_sync_cursor_row_ver(
     col_key: &SymmetricKey,
     vault: &str,
     repo_did: &str,
+    schema_version: i64,
     sealed: &[u8],
 ) -> Result<SyncCursor> {
     let row_key = composite_row_key(vault, repo_did);
-    let plain = open_column_blob(col_key, "sync_cursors", &row_key, SCHEMA_VERSION, sealed)?;
+    let plain = open_column_blob(col_key, "sync_cursors", &row_key, schema_version, sealed)?;
     let cursor: SyncCursor =
         serde_json::from_slice(&plain).map_err(|e| Error::malformed("sync cursor", e))?;
     if cursor.vault.as_str() != vault || cursor.repo_did != repo_did {
         return Err(Error::Decrypt("trust store sync cursor"));
     }
     Ok(cursor)
+}
+
+fn open_sync_cursor_row(
+    col_key: &SymmetricKey,
+    vault: &str,
+    repo_did: &str,
+    sealed: &[u8],
+) -> Result<SyncCursor> {
+    open_sync_cursor_row_ver(col_key, vault, repo_did, SCHEMA_VERSION, sealed)
+}
+
+fn open_generator_history_row(
+    col_key: &SymmetricKey,
+    sql_id: &str,
+    sql_created_at: u64,
+    sealed: &[u8],
+) -> Result<GeneratorHistoryEntry> {
+    let plain = open_column_blob(col_key, "generator_history", sql_id, SCHEMA_VERSION, sealed)?;
+    let entry: GeneratorHistoryEntry =
+        serde_json::from_slice(&plain).map_err(|e| Error::malformed("generator history", e))?;
+    if entry.id != sql_id || entry.created_at != sql_created_at {
+        return Err(Error::Decrypt("trust store generator history"));
+    }
+    Ok(entry)
 }
 
 async fn rows_with(
@@ -318,10 +394,14 @@ async fn exec_with(conn: &turso::Connection, sql: &str, params: Vec<Value>) -> R
     conn.execute(sql, params).await.map(|_| ()).map_err(db_err)
 }
 
-async fn create_v3_schema(conn: &turso::Connection) -> Result<()> {
+async fn create_v4_schema(conn: &turso::Connection) -> Result<()> {
     let tx = conn.unchecked_transaction().await.map_err(db_err)?;
     let res = async {
-        for stmt in SCHEMA_V2_TABLES.iter().chain(SCHEMA_V3_ONLY_TABLES.iter()) {
+        for stmt in SCHEMA_V2_TABLES
+            .iter()
+            .chain(SCHEMA_V3_ONLY_TABLES.iter())
+            .chain(SCHEMA_V4_ONLY_TABLES.iter())
+        {
             exec_with(conn, stmt, vec![]).await?;
         }
         conn.pragma_update("user_version", SCHEMA_VERSION)
@@ -462,7 +542,7 @@ async fn migrate_v1_cache_tables(conn: &turso::Connection, col_key: &SymmetricKe
     Ok(())
 }
 
-async fn migrate_v1_to_v3(conn: &turso::Connection, col_key: &SymmetricKey) -> Result<()> {
+async fn migrate_v1_to_v4(conn: &turso::Connection, col_key: &SymmetricKey) -> Result<()> {
     let tx = conn.unchecked_transaction().await.map_err(db_err)?;
     let res = async {
         for stmt in [
@@ -501,7 +581,10 @@ async fn migrate_v1_to_v3(conn: &turso::Connection, col_key: &SymmetricKey) -> R
         ] {
             exec_with(conn, stmt, vec![]).await?;
         }
-        for stmt in SCHEMA_V3_ONLY_TABLES {
+        for stmt in SCHEMA_V3_ONLY_TABLES
+            .iter()
+            .chain(SCHEMA_V4_ONLY_TABLES.iter())
+        {
             exec_with(conn, stmt, vec![]).await?;
         }
         conn.pragma_update("user_version", SCHEMA_VERSION)
@@ -522,6 +605,7 @@ async fn migrate_v1_to_v3(conn: &turso::Connection, col_key: &SymmetricKey) -> R
 async fn reseal_single_key_table(
     conn: &turso::Connection,
     col_key: &SymmetricKey,
+    from_version: i64,
     table: &str,
     key_col: &str,
     blob_col: &str,
@@ -530,7 +614,7 @@ async fn reseal_single_key_table(
     let update_sql = format!("UPDATE {table} SET {blob_col} = ?1 WHERE {key_col} = ?2");
     for r in rows_with(conn, &select_sql, vec![]).await? {
         let key = as_text(&r[0])?;
-        let plain = open_column_blob(col_key, table, &key, SCHEMA_V2_VERSION, &as_blob(&r[1])?)?;
+        let plain = open_column_blob(col_key, table, &key, from_version, &as_blob(&r[1])?)?;
         if table == "pins" {
             VerifyingKey::from_bytes(&Bytes(plain.to_vec()))?;
         } else if table == "known_vaults" {
@@ -543,7 +627,11 @@ async fn reseal_single_key_table(
     Ok(())
 }
 
-async fn reseal_v2_tables(conn: &turso::Connection, col_key: &SymmetricKey) -> Result<()> {
+async fn reseal_v2_tables_from(
+    conn: &turso::Connection,
+    col_key: &SymmetricKey,
+    from_version: i64,
+) -> Result<()> {
     for (table, key_col, blob_col) in [
         ("pins", "did", "root_key"),
         ("revocations", "did", "body"),
@@ -552,7 +640,7 @@ async fn reseal_v2_tables(conn: &turso::Connection, col_key: &SymmetricKey) -> R
         ("accounts", "did", "body"),
         ("rotation_plans", "vault", "plan"),
     ] {
-        reseal_single_key_table(conn, col_key, table, key_col, blob_col).await?;
+        reseal_single_key_table(conn, col_key, from_version, table, key_col, blob_col).await?;
     }
 
     for r in rows_with(
@@ -571,7 +659,7 @@ async fn reseal_v2_tables(conn: &turso::Connection, col_key: &SymmetricKey) -> R
             col_key,
             "item_marks",
             &row_key,
-            SCHEMA_V2_VERSION,
+            from_version,
             &as_blob(&r[4])?,
         )?;
         let _ = unpack_item_mark(&plain, version, epoch)?;
@@ -591,7 +679,7 @@ async fn reseal_v2_tables(conn: &turso::Connection, col_key: &SymmetricKey) -> R
             col_key,
             "meta_heads",
             &vault,
-            SCHEMA_V2_VERSION,
+            from_version,
             &as_blob(&r[2])?,
         )?;
         let _ = unpack_meta_head(&plain, seq)?;
@@ -606,7 +694,93 @@ async fn reseal_v2_tables(conn: &turso::Connection, col_key: &SymmetricKey) -> R
     Ok(())
 }
 
-async fn migrate_v2_to_v3(conn: &turso::Connection, col_key: &SymmetricKey) -> Result<()> {
+async fn reseal_v3_only_tables(conn: &turso::Connection, col_key: &SymmetricKey) -> Result<()> {
+    for r in rows_with(
+        conn,
+        "SELECT vault, item_id, updated_at, blob FROM item_index",
+        vec![],
+    )
+    .await?
+    {
+        let vault = as_text(&r[0])?;
+        let item_id = as_text(&r[1])?;
+        let updated_at = as_int(&r[2])?;
+        let meta = open_item_index_row_ver(
+            col_key,
+            &vault,
+            &item_id,
+            updated_at,
+            SCHEMA_V3_VERSION,
+            &as_blob(&r[3])?,
+        )?;
+        let row_key = composite_row_key(&vault, &item_id);
+        let resealed = seal_json_blob(col_key, "item_index", &row_key, "item index", &meta)?;
+        exec_with(
+            conn,
+            "UPDATE item_index SET blob = ?1 WHERE vault = ?2 AND item_id = ?3",
+            vec![Value::Blob(resealed), text(&vault), text(&item_id)],
+        )
+        .await?;
+    }
+
+    for r in rows_with(
+        conn,
+        "SELECT id, vault, item_id, created_at, blob FROM write_outbox",
+        vec![],
+    )
+    .await?
+    {
+        let id = as_text(&r[0])?;
+        let vault = as_text(&r[1])?;
+        let item_id = as_text(&r[2])?;
+        let created_at = as_int(&r[3])?;
+        let entry = open_outbox_row_ver(
+            col_key,
+            &id,
+            &vault,
+            &item_id,
+            created_at,
+            SCHEMA_V3_VERSION,
+            &as_blob(&r[4])?,
+        )?;
+        let resealed = seal_json_blob(col_key, "write_outbox", &id, "write outbox", &entry)?;
+        exec_with(
+            conn,
+            "UPDATE write_outbox SET blob = ?1 WHERE id = ?2",
+            vec![Value::Blob(resealed), text(&id)],
+        )
+        .await?;
+    }
+
+    for r in rows_with(
+        conn,
+        "SELECT vault, repo_did, blob FROM sync_cursors",
+        vec![],
+    )
+    .await?
+    {
+        let vault = as_text(&r[0])?;
+        let repo_did = as_text(&r[1])?;
+        let cursor = open_sync_cursor_row_ver(
+            col_key,
+            &vault,
+            &repo_did,
+            SCHEMA_V3_VERSION,
+            &as_blob(&r[2])?,
+        )?;
+        let row_key = composite_row_key(&vault, &repo_did);
+        let resealed = seal_json_blob(col_key, "sync_cursors", &row_key, "sync cursor", &cursor)?;
+        exec_with(
+            conn,
+            "UPDATE sync_cursors SET blob = ?1 WHERE vault = ?2 AND repo_did = ?3",
+            vec![Value::Blob(resealed), text(&vault), text(&repo_did)],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn migrate_v2_to_v4(conn: &turso::Connection, col_key: &SymmetricKey) -> Result<()> {
     let tx = conn.unchecked_transaction().await.map_err(db_err)?;
     let res = async {
         exec_with(
@@ -615,8 +789,34 @@ async fn migrate_v2_to_v3(conn: &turso::Connection, col_key: &SymmetricKey) -> R
             vec![],
         )
         .await?;
-        reseal_v2_tables(conn, col_key).await?;
-        for stmt in SCHEMA_V3_ONLY_TABLES {
+        reseal_v2_tables_from(conn, col_key, SCHEMA_V2_VERSION).await?;
+        for stmt in SCHEMA_V3_ONLY_TABLES
+            .iter()
+            .chain(SCHEMA_V4_ONLY_TABLES.iter())
+        {
+            exec_with(conn, stmt, vec![]).await?;
+        }
+        conn.pragma_update("user_version", SCHEMA_VERSION)
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+    .await;
+    match res {
+        Ok(()) => tx.commit().await.map_err(db_err),
+        Err(e) => {
+            let _ = tx.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+async fn migrate_v3_to_v4(conn: &turso::Connection, col_key: &SymmetricKey) -> Result<()> {
+    let tx = conn.unchecked_transaction().await.map_err(db_err)?;
+    let res = async {
+        reseal_v2_tables_from(conn, col_key, SCHEMA_V3_VERSION).await?;
+        reseal_v3_only_tables(conn, col_key).await?;
+        for stmt in SCHEMA_V4_ONLY_TABLES {
             exec_with(conn, stmt, vec![]).await?;
         }
         conn.pragma_update("user_version", SCHEMA_VERSION)
@@ -727,8 +927,8 @@ pub struct TursoTrustStore {
 
 impl TursoTrustStore {
     /// Opens (or creates) the database at `path`, encrypted under `key`,
-    /// migrating legacy schema v1 and v2 databases to v3 column AEAD atomically
-    /// inside a transaction.
+    /// migrating legacy schema v1, v2, and v3 databases to v4 column AEAD
+    /// atomically inside a transaction.
     pub async fn open(path: &Path, key: &SymmetricKey) -> Result<Self> {
         let path_str = path
             .to_str()
@@ -772,9 +972,10 @@ impl TursoTrustStore {
         };
 
         match user_version {
-            0 => create_v3_schema(&conn).await?,
-            LEGACY_SCHEMA_VERSION => migrate_v1_to_v3(&conn, &col_key).await?,
-            SCHEMA_V2_VERSION => migrate_v2_to_v3(&conn, &col_key).await?,
+            0 => create_v4_schema(&conn).await?,
+            LEGACY_SCHEMA_VERSION => migrate_v1_to_v4(&conn, &col_key).await?,
+            SCHEMA_V2_VERSION => migrate_v2_to_v4(&conn, &col_key).await?,
+            SCHEMA_V3_VERSION => migrate_v3_to_v4(&conn, &col_key).await?,
             SCHEMA_VERSION => {}
             other if other < 0 => {
                 return Err(Error::malformed(
@@ -1808,6 +2009,124 @@ impl TrustStore for TursoTrustStore {
                 open_sync_cursor_row(&self.col_key, vault.as_str(), repo_did, &as_blob(&r[0])?)
             })
             .transpose()
+    }
+
+    async fn record_generated(&self, entry: &GeneratorHistoryEntry) -> Result<()> {
+        let sql_created_at = int(entry.created_at)?;
+        let prune_cutoff = int(entry.created_at.saturating_sub(GENERATOR_HISTORY_TTL_SECS))?;
+        let sealed = seal_json_blob(
+            &self.col_key,
+            "generator_history",
+            &entry.id,
+            "generator history",
+            entry,
+        )?;
+        let _busy = self.busy.lock().await;
+        let tx = self.conn.unchecked_transaction().await.map_err(db_err)?;
+        let res = async {
+            exec_with(
+                &self.conn,
+                "DELETE FROM generator_history WHERE created_at < ?1 OR id = ?2",
+                vec![prune_cutoff, text(&entry.id)],
+            )
+            .await?;
+            exec_with(
+                &self.conn,
+                "INSERT INTO generator_history (id, created_at, blob) VALUES (?1, ?2, ?3)",
+                vec![text(&entry.id), sql_created_at, Value::Blob(sealed)],
+            )
+            .await
+        }
+        .await;
+        match res {
+            Ok(()) => {
+                tx.commit().await.map_err(db_err)?;
+                harden_db_files(&self.path)?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn generated_history(
+        &self,
+        now: u64,
+        limit: Option<usize>,
+    ) -> Result<Vec<GeneratorHistoryEntry>> {
+        let _busy = self.busy.lock().await;
+        if now > 0 {
+            let cutoff = int(now.saturating_sub(GENERATOR_HISTORY_TTL_SECS))?;
+            let deleted = self
+                .conn
+                .execute(
+                    "DELETE FROM generator_history WHERE created_at < ?1",
+                    vec![cutoff],
+                )
+                .await
+                .map_err(db_err)?;
+            if deleted > 0 {
+                harden_db_files(&self.path)?;
+            }
+        }
+        if limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        let rows = match limit {
+            Some(max) => {
+                let lim = i64::try_from(max).unwrap_or(i64::MAX);
+                rows_with(
+                    &self.conn,
+                    "SELECT id, created_at, blob FROM generator_history
+                     ORDER BY created_at DESC, seq DESC LIMIT ?1",
+                    vec![Value::Integer(lim)],
+                )
+                .await?
+            }
+            None => {
+                rows_with(
+                    &self.conn,
+                    "SELECT id, created_at, blob FROM generator_history
+                     ORDER BY created_at DESC, seq DESC",
+                    vec![],
+                )
+                .await?
+            }
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let id = as_text(&r[0])?;
+            let created_at = as_int(&r[1])?;
+            let blob = as_blob(&r[2])?;
+            out.push(open_generator_history_row(
+                &self.col_key,
+                &id,
+                created_at,
+                &blob,
+            )?);
+        }
+        Ok(out)
+    }
+
+    async fn prune_generated_history(&self, cutoff_unix_secs: u64) -> Result<usize> {
+        let cutoff = int(cutoff_unix_secs)?;
+        let _busy = self.busy.lock().await;
+        let deleted = self
+            .conn
+            .execute(
+                "DELETE FROM generator_history WHERE created_at < ?1",
+                vec![cutoff],
+            )
+            .await
+            .map_err(db_err)?;
+        harden_db_files(&self.path)?;
+        Ok(usize::try_from(deleted).unwrap_or(usize::MAX))
+    }
+
+    async fn clear_generated_history(&self) -> Result<()> {
+        self.exec("DELETE FROM generator_history", vec![]).await
     }
 }
 
@@ -3641,6 +3960,457 @@ mod tests {
             cell_blob(&conn, "SELECT root_key FROM pins WHERE did = ?1", "did:a").await;
         assert_eq!(
             open_column_blob(&col_key, "pins", "did:a", SCHEMA_V2_VERSION, &original_pin)
+                .unwrap()
+                .as_slice(),
+            root_vk.as_slice()
+        );
+    }
+
+    #[tokio::test]
+    async fn generator_history_encrypts_orders_and_detects_tampering() {
+        use dern_core::generate::GeneratedKind;
+        use dern_core::ports::memory::MemoryTrust;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gen_hist.db");
+        let key = SymmetricKey::generate();
+        let store = TursoTrustStore::open(&path, &key).await.unwrap();
+        let mem = MemoryTrust::default();
+
+        let base = 1_700_000_000u64;
+        let e1 = GeneratorHistoryEntry::new(
+            "g-1",
+            GeneratedKind::Password,
+            Zeroizing::new("super-secret-generated-pw-1".to_owned()),
+            Some("example.com".into()),
+            base,
+        );
+        let e2 = GeneratorHistoryEntry::new(
+            "g-2",
+            GeneratedKind::Passphrase,
+            Zeroizing::new("acorn-amber-ankle-apple".to_owned()),
+            None,
+            base + 100,
+        );
+        let e3 = GeneratorHistoryEntry::new(
+            "g-3",
+            GeneratedKind::ApiToken,
+            Zeroizing::new("tok_live_secret_value".to_owned()),
+            Some("api.example.com".into()),
+            base + 100,
+        );
+
+        for entry in [&e1, &e2, &e3] {
+            store.record_generated(entry).await.unwrap();
+            mem.record_generated(entry).await.unwrap();
+        }
+
+        // Column blob and on-disk DB must not expose plaintext secret or domain.
+        let raw_blob = cell_blob(
+            &store.conn,
+            "SELECT blob FROM generator_history WHERE id = ?1",
+            "g-1",
+        )
+        .await;
+        assert!(!raw_blob.windows(16).any(|w| w == b"super-secret-gen"));
+        assert!(!raw_blob.windows(11).any(|w| w == b"example.com"));
+
+        let listed_store = store.generated_history(base + 200, Some(2)).await.unwrap();
+        let listed_mem = mem.generated_history(base + 200, Some(2)).await.unwrap();
+        assert_eq!(listed_store, vec![e3.clone(), e2.clone()]);
+        assert_eq!(listed_mem, vec![e3, e2]);
+
+        // Tampering SQL created_at fails AEAD verification.
+        exec_with(
+            &store.conn,
+            "UPDATE generator_history SET created_at = ?1 WHERE id = ?2",
+            vec![int(base + 999).unwrap(), text("g-1")],
+        )
+        .await
+        .unwrap();
+        assert!(store.generated_history(base + 1000, None).await.is_err());
+
+        // Restore g-1 created_at, then test row-swap across IDs fails AAD.
+        exec_with(
+            &store.conn,
+            "UPDATE generator_history SET created_at = ?1 WHERE id = ?2",
+            vec![int(base).unwrap(), text("g-1")],
+        )
+        .await
+        .unwrap();
+        let g2_blob = cell_blob(
+            &store.conn,
+            "SELECT blob FROM generator_history WHERE id = ?1",
+            "g-2",
+        )
+        .await;
+        exec_with(
+            &store.conn,
+            "UPDATE generator_history SET blob = ?1 WHERE id = ?2",
+            vec![Value::Blob(g2_blob), text("g-1")],
+        )
+        .await
+        .unwrap();
+        assert!(store.generated_history(base + 1000, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn generator_history_auto_prunes_after_30_days_and_clears() {
+        use dern_core::generate::GeneratedKind;
+        use dern_core::ports::memory::MemoryTrust;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gen_hist_prune.db");
+        let key = SymmetricKey::generate();
+        let store = TursoTrustStore::open(&path, &key).await.unwrap();
+        let mem = MemoryTrust::default();
+
+        let base = 1_700_000_000u64;
+        let e1 = GeneratorHistoryEntry::new(
+            "g-1",
+            GeneratedKind::Password,
+            Zeroizing::new("first-secret".to_owned()),
+            None,
+            base,
+        );
+        let e2 = GeneratorHistoryEntry::new(
+            "g-2",
+            GeneratedKind::Passphrase,
+            Zeroizing::new("second-secret".to_owned()),
+            None,
+            base + 100,
+        );
+        store.record_generated(&e1).await.unwrap();
+        mem.record_generated(&e1).await.unwrap();
+        store.record_generated(&e2).await.unwrap();
+        mem.record_generated(&e2).await.unwrap();
+
+        let e4 = GeneratorHistoryEntry::new(
+            "g-4",
+            GeneratedKind::Pin,
+            Zeroizing::new("849201".to_owned()),
+            None,
+            base + GENERATOR_HISTORY_TTL_SECS + 50,
+        );
+        store.record_generated(&e4).await.unwrap();
+        mem.record_generated(&e4).await.unwrap();
+
+        let after_auto = store
+            .generated_history(base + GENERATOR_HISTORY_TTL_SECS + 50, None)
+            .await
+            .unwrap();
+        let after_mem = mem
+            .generated_history(base + GENERATOR_HISTORY_TTL_SECS + 50, None)
+            .await
+            .unwrap();
+        assert_eq!(after_auto, vec![e4.clone(), e2.clone()]);
+        assert_eq!(after_mem, vec![e4, e2]);
+
+        let pruned = store
+            .prune_generated_history(base + GENERATOR_HISTORY_TTL_SECS + 1)
+            .await
+            .unwrap();
+        assert_eq!(pruned, 1);
+        assert_eq!(store.generated_history(0, None).await.unwrap().len(), 1);
+
+        store.clear_generated_history().await.unwrap();
+        mem.clear_generated_history().await.unwrap();
+        assert_eq!(store.generated_history(0, None).await.unwrap(), []);
+        assert_eq!(mem.generated_history(0, None).await.unwrap(), []);
+    }
+
+    async fn seed_v3_only_rows(conn: &turso::Connection, col_key: &SymmetricKey, vault: &VaultRef) {
+        let seal_v3 = |table: &str, row_key: &str, data: &[u8]| {
+            seal_column_blob(col_key, table, row_key, SCHEMA_V3_VERSION, data)
+        };
+        let meta = make_indexed_meta(vault, 7, IndexFlags::default());
+        let idx_rk = composite_row_key(vault.as_str(), &meta.item_id);
+        exec_with(
+            conn,
+            "INSERT INTO item_index (vault, item_id, updated_at, blob) VALUES (?1, ?2, ?3, ?4)",
+            vec![
+                text(vault.as_str()),
+                text(&meta.item_id),
+                int(meta.updated_at).unwrap(),
+                Value::Blob(seal_v3(
+                    "item_index",
+                    &idx_rk,
+                    &serde_json::to_vec(&meta).unwrap(),
+                )),
+            ],
+        )
+        .await
+        .unwrap();
+
+        let pending = make_pending_write(
+            "w-v3",
+            vault,
+            "item-v3",
+            dern_core::ports::OfflineWriteOp::Trash,
+            1_700_000_123,
+        );
+        exec_with(
+            conn,
+            "INSERT INTO write_outbox (id, vault, item_id, created_at, blob) VALUES (?1, ?2, ?3, ?4, ?5)",
+            vec![
+                text(&pending.id),
+                text(vault.as_str()),
+                text(&pending.item_id),
+                int(pending.created_at).unwrap(),
+                Value::Blob(seal_v3(
+                    "write_outbox",
+                    &pending.id,
+                    &serde_json::to_vec(&pending).unwrap(),
+                )),
+            ],
+        )
+        .await
+        .unwrap();
+
+        let cursor = SyncCursor {
+            vault: vault.clone(),
+            repo_did: "did:a".into(),
+            rev: Some("rev-v3".into()),
+            last_rkeys: BTreeMap::new(),
+            updated_at: 888,
+        };
+        let cur_rk = composite_row_key(vault.as_str(), "did:a");
+        exec_with(
+            conn,
+            "INSERT INTO sync_cursors (vault, repo_did, blob) VALUES (?1, ?2, ?3)",
+            vec![
+                text(vault.as_str()),
+                text("did:a"),
+                Value::Blob(seal_v3(
+                    "sync_cursors",
+                    &cur_rk,
+                    &serde_json::to_vec(&cursor).unwrap(),
+                )),
+            ],
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn seed_v3_db(
+        path: &Path,
+        key: &SymmetricKey,
+        vault: &VaultRef,
+        root_vk: &VerifyingKey,
+        snapshot: &VaultSnapshot,
+        acct_records: &AccountRecords,
+    ) {
+        let col_key = derive_column_key(key);
+        let hexkey = Zeroizing::new(hex(key.expose()));
+        let db = turso::Builder::new_local(path.to_str().unwrap())
+            .experimental_encryption(true)
+            .with_encryption(turso::EncryptionOpts {
+                cipher: "aegis256".into(),
+                hexkey: (*hexkey).clone(),
+            })
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        for stmt in SCHEMA_V2_TABLES.iter().chain(SCHEMA_V3_ONLY_TABLES.iter()) {
+            exec_with(&conn, stmt, vec![]).await.unwrap();
+        }
+        let seal_v3 = |table: &str, row_key: &str, data: &[u8]| {
+            seal_column_blob(&col_key, table, row_key, SCHEMA_V3_VERSION, data)
+        };
+        exec_with(
+            &conn,
+            "INSERT INTO pins (did, root_key) VALUES (?1, ?2)",
+            vec![
+                text("did:a"),
+                Value::Blob(seal_v3("pins", "did:a", root_vk.as_slice())),
+            ],
+        )
+        .await
+        .unwrap();
+        exec_with(
+            &conn,
+            "INSERT INTO snapshots (vault, body) VALUES (?1, ?2)",
+            vec![
+                text(vault.as_str()),
+                Value::Blob(seal_v3(
+                    "snapshots",
+                    vault.as_str(),
+                    &serde_json::to_vec(snapshot).unwrap(),
+                )),
+            ],
+        )
+        .await
+        .unwrap();
+        exec_with(
+            &conn,
+            "INSERT INTO accounts (did, body) VALUES (?1, ?2)",
+            vec![
+                text("did:a"),
+                Value::Blob(seal_v3(
+                    "accounts",
+                    "did:a",
+                    &serde_json::to_vec(acct_records).unwrap(),
+                )),
+            ],
+        )
+        .await
+        .unwrap();
+        seed_v3_only_rows(&conn, &col_key, vault).await;
+        conn.pragma_update("user_version", SCHEMA_V3_VERSION)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn migrates_v3_database_to_v4_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v3_to_v4.db");
+        let key = SymmetricKey::generate();
+        let vault = test_vault("v3");
+        let account = AccountKeys::generate();
+        let root_vk = account.root().verifying_key();
+        let snapshot = VaultSnapshot {
+            vault: vault.clone(),
+            repos: vec![dern_core::ports::RepoSnapshot {
+                did: "did:a".into(),
+                records: vec![],
+                rev: Some("rev-v3".into()),
+            }],
+        };
+        let acct_records = AccountRecords {
+            root: Some(sign_root("did:a", &account, 101)),
+            devices: vec![],
+            revocations: vec![],
+            root_rotations: vec![],
+        };
+
+        seed_v3_db(&path, &key, &vault, &root_vk, &snapshot, &acct_records).await;
+
+        let store = TursoTrustStore::open(&path, &key).await.unwrap();
+        let uv_rows = rows_with(&store.conn, "PRAGMA user_version", vec![])
+            .await
+            .unwrap();
+        assert_eq!(uv_rows[0][0], Value::Integer(SCHEMA_VERSION));
+
+        assert_eq!(store.pinned_root("did:a").await.unwrap(), Some(root_vk));
+        assert_eq!(store.cached_snapshot(&vault).await.unwrap(), Some(snapshot));
+        assert_eq!(
+            store
+                .search_item_index(Some(&vault), "0007", false, false)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(store.pending_writes(None).await.unwrap().len(), 1);
+        assert_eq!(
+            store
+                .sync_cursor(&vault, "did:a")
+                .await
+                .unwrap()
+                .unwrap()
+                .rev
+                .as_deref(),
+            Some("rev-v3")
+        );
+
+        let cur_blob = rows_with(
+            &store.conn,
+            "SELECT blob FROM sync_cursors WHERE vault = ?1 AND repo_did = 'did:a'",
+            vec![text(vault.as_str())],
+        )
+        .await
+        .unwrap()[0][0]
+            .clone();
+        let cur_rk = composite_row_key(vault.as_str(), "did:a");
+        assert!(
+            open_column_blob(
+                &store.col_key,
+                "sync_cursors",
+                &cur_rk,
+                SCHEMA_V3_VERSION,
+                &as_blob(&cur_blob).unwrap()
+            )
+            .is_err()
+        );
+
+        let entry = GeneratorHistoryEntry::new(
+            "g-v4",
+            dern_core::generate::GeneratedKind::Password,
+            Zeroizing::new("post-migration-secret".into()),
+            None,
+            1_700_000_500,
+        );
+        store.record_generated(&entry).await.unwrap();
+        assert_eq!(
+            store.generated_history(1_700_000_500, None).await.unwrap(),
+            vec![entry]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_v3_migration_rolls_back_leaving_v3_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_path = dir.path().join("bad_v3.db");
+        let key = SymmetricKey::generate();
+        let vault = test_vault("v3bad");
+        let account = AccountKeys::generate();
+        let root_vk = account.root().verifying_key();
+        let snapshot = VaultSnapshot {
+            vault: vault.clone(),
+            repos: vec![],
+        };
+        let acct_records = AccountRecords {
+            root: Some(sign_root("did:a", &account, 101)),
+            devices: vec![],
+            revocations: vec![],
+            root_rotations: vec![],
+        };
+
+        seed_v3_db(&bad_path, &key, &vault, &root_vk, &snapshot, &acct_records).await;
+        {
+            let hexkey = Zeroizing::new(hex(key.expose()));
+            let db = turso::Builder::new_local(bad_path.to_str().unwrap())
+                .experimental_encryption(true)
+                .with_encryption(turso::EncryptionOpts {
+                    cipher: "aegis256".into(),
+                    hexkey: (*hexkey).clone(),
+                })
+                .build()
+                .await
+                .unwrap();
+            let conn = db.connect().unwrap();
+            exec_with(
+                &conn,
+                "UPDATE sync_cursors SET blob = ?1 WHERE vault = ?2 AND repo_did = 'did:a'",
+                vec![Value::Blob(vec![0xff; 64]), text(vault.as_str())],
+            )
+            .await
+            .unwrap();
+        }
+        assert!(TursoTrustStore::open(&bad_path, &key).await.is_err());
+
+        let hexkey = Zeroizing::new(hex(key.expose()));
+        let db = turso::Builder::new_local(bad_path.to_str().unwrap())
+            .experimental_encryption(true)
+            .with_encryption(turso::EncryptionOpts {
+                cipher: "aegis256".into(),
+                hexkey: (*hexkey).clone(),
+            })
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        let uv = rows_with(&conn, "PRAGMA user_version", vec![])
+            .await
+            .unwrap();
+        assert_eq!(uv[0][0], Value::Integer(SCHEMA_V3_VERSION));
+        let col_key = derive_column_key(&key);
+        let original_pin =
+            cell_blob(&conn, "SELECT root_key FROM pins WHERE did = ?1", "did:a").await;
+        assert_eq!(
+            open_column_blob(&col_key, "pins", "did:a", SCHEMA_V3_VERSION, &original_pin)
                 .unwrap()
                 .as_slice(),
             root_vk.as_slice()

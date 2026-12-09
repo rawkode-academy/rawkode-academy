@@ -33,6 +33,7 @@ pub mod engine;
 pub mod env_policy;
 pub mod error;
 pub mod fsm;
+pub mod generate;
 pub mod item;
 pub mod keys;
 pub mod membership;
