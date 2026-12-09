@@ -20,7 +20,9 @@ use zeroize::Zeroizing;
 
 use crate::LoginArgs;
 use crate::commands::config::report_pull;
-use crate::context::{self, Ctx, DernEngine, format_fingerprint, sanitize_terminal, wire};
+use crate::context::{
+    self, Ctx, DernEngine, format_fingerprint, print_json, sanitize_terminal, wire,
+};
 
 /// Multi-account profile subcommands (`dern account ...`).
 #[derive(Subcommand)]
@@ -96,7 +98,11 @@ pub async fn run_account(ctx: &Ctx, cmd: AccountCommand) -> Result<i32> {
     if sealed_scheme(&ctx.keyring_path())?.is_none() {
         match cmd {
             AccountCommand::List => {
-                println!("No account profiles configured.");
+                if ctx.is_json() {
+                    print_json(&serde_json::json!([]))?;
+                } else {
+                    println!("No account profiles configured.");
+                }
                 return Ok(0);
             }
             AccountCommand::Current
@@ -113,6 +119,24 @@ pub async fn run_account(ctx: &Ctx, cmd: AccountCommand) -> Result<i32> {
         AccountCommand::List => {
             let mut contents = ring.load()?;
             contents.sync_active_profile();
+            if ctx.is_json() {
+                let arr: Vec<serde_json::Value> = contents
+                    .profiles()
+                    .iter()
+                    .map(|(did, profile)| {
+                        serde_json::json!({
+                            "did": did,
+                            "label": profile.label,
+                            "handle": profile.session.as_ref().map(|s| s.identifier.as_str()).filter(|s| !s.is_empty()),
+                            "deviceId": profile.identity.as_ref().map(|id| id.device.id().0),
+                            "state": profile.state.state_name(),
+                            "active": contents.active_did.as_deref() == Some(did.as_str()),
+                        })
+                    })
+                    .collect();
+                print_json(&serde_json::Value::Array(arr))?;
+                return Ok(0);
+            }
             if contents.profiles().is_empty() {
                 println!("No account profiles configured.");
                 return Ok(0);
@@ -150,6 +174,18 @@ pub async fn run_account(ctx: &Ctx, cmd: AccountCommand) -> Result<i32> {
             let profile = contents.active_profile().context(
                 "no active account profile; run `dern init`, `dern recover` or `dern device join`",
             )?;
+            if ctx.is_json() {
+                print_json(&serde_json::json!({
+                    "did": profile.did,
+                    "label": profile.label,
+                    "handle": profile.session.as_ref().map(|s| s.identifier.as_str()).filter(|s| !s.is_empty()),
+                    "pds": profile.session.as_ref().map(|s| s.pds.as_str()),
+                    "deviceName": profile.identity.as_ref().map(|id| id.name.as_str()),
+                    "deviceId": profile.identity.as_ref().map(|id| id.device.id().0),
+                    "state": profile.state.state_name(),
+                }))?;
+                return Ok(0);
+            }
             println!("DID:    {}", sanitize_terminal(&profile.did));
             println!("Label:  {}", sanitize_terminal(&profile.label));
             if let Some(session) = &profile.session {
@@ -572,9 +608,18 @@ pub async fn passwd_master(ctx: &Ctx) -> Result<i32> {
 pub async fn anchor(ctx: &Ctx) -> Result<i32> {
     let (engine, _) = ctx.engine().await?;
     let anchor = engine.trust_anchor().await?;
-    println!("{anchor}");
-    if std::io::stderr().is_terminal() {
-        eprintln!("Fingerprint: {}", format_fingerprint(&anchor.fingerprint));
+    if ctx.is_json() {
+        print_json(&serde_json::json!({
+            "anchor": anchor.to_string(),
+            "did": anchor.did,
+            "fingerprint": anchor.fingerprint,
+            "formattedFingerprint": format_fingerprint(&anchor.fingerprint),
+        }))?;
+    } else {
+        println!("{anchor}");
+        if std::io::stderr().is_terminal() {
+            eprintln!("Fingerprint: {}", format_fingerprint(&anchor.fingerprint));
+        }
     }
     Ok(0)
 }
@@ -620,6 +665,19 @@ pub async fn kit_pdf(ctx: &Ctx, out: &Path, handle: Option<&str>) -> Result<i32>
 pub async fn contacts_list(ctx: &Ctx) -> Result<i32> {
     let (engine, _) = ctx.engine().await?;
     let contacts = engine.synced_contacts().await?;
+    if ctx.is_json() {
+        let mut arr = Vec::new();
+        for (did, fp) in &contacts {
+            let confirmed = engine.is_confirmed(did).await?;
+            arr.push(serde_json::json!({
+                "did": did,
+                "fingerprint": fp,
+                "confirmed": confirmed,
+            }));
+        }
+        print_json(&serde_json::Value::Array(arr))?;
+        return Ok(0);
+    }
     for (did, fp) in &contacts {
         let confirmed = if engine.is_confirmed(did).await? {
             "pinned"

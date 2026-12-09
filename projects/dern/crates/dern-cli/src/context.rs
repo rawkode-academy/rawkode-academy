@@ -33,6 +33,7 @@ pub type DernEngine = Engine<AtprotoNetwork, TursoTrustStore, SystemClock>;
 pub struct Ctx {
     home: PathBuf,
     passphrase: OnceLock<Zeroizing<String>>,
+    json: bool,
 }
 
 impl Ctx {
@@ -47,7 +48,21 @@ impl Ctx {
         Self {
             home,
             passphrase: OnceLock::new(),
+            json: false,
         }
+    }
+
+    /// Configures whether commands should emit structured JSON output.
+    #[must_use]
+    pub fn with_json(mut self, json: bool) -> Self {
+        self.json = json;
+        self
+    }
+
+    /// Whether structured JSON output was requested (`--json`).
+    #[must_use]
+    pub const fn is_json(&self) -> bool {
+        self.json
     }
 
     /// Base state directory for this Dern install (`~/.dern` or `--home`).
@@ -69,6 +84,7 @@ impl Ctx {
         Self {
             home,
             passphrase: cell,
+            json: false,
         }
     }
 
@@ -486,6 +502,100 @@ pub fn write_private_new(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let mut f = opts.open(path)?;
     f.write_all(contents)?;
     f.sync_all()
+}
+
+/// Ensures `dir` exists with `0o700` permissions on Unix.
+pub fn ensure_private_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder
+            .create(dir)
+            .with_context(|| format!("creating {}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Atomically writes `contents` to `path` with mode `0o600` on Unix, refusing
+/// symlinks and non-regular files at the destination.
+pub fn write_private_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to write through symlink {}", path.display());
+            }
+            if !meta.is_file() {
+                bail!("destination {} is not a regular file", path.display());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("checking {}", path.display())),
+    }
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    ensure_private_dir(parent)?;
+
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".dern-tmp-").suffix(".tmp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    let mut tmp = builder
+        .tempfile_in(parent)
+        .with_context(|| format!("creating temporary file in {}", parent.display()))?;
+    tmp.write_all(contents)?;
+    tmp.as_file().sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))?;
+    }
+    tmp.persist(path)
+        .map_err(|e| anyhow::Error::new(e.error).context(format!("writing {}", path.display())))?;
+    #[cfg(unix)]
+    {
+        if let Ok(dir_file) = std::fs::File::open(parent) {
+            let _ = dir_file.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Prints a JSON value prettily to stdout, sanitizing terminal controls on a TTY.
+pub fn print_json(value: &serde_json::Value) -> Result<()> {
+    use std::io::IsTerminal as _;
+    let pretty = Zeroizing::new(serde_json::to_string_pretty(value)?);
+    if std::io::stdout().is_terminal() {
+        println!("{}", sanitize_terminal_keep_newlines(&pretty));
+    } else {
+        println!("{}", pretty.as_str());
+    }
+    Ok(())
+}
+
+/// Converts a JSON value to a displayable scalar string (or compact JSON for objects/arrays).
+#[must_use]
+pub fn json_value_to_string_opt(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        other => Some(other.to_string()),
+    }
 }
 
 fn to_grant(o: &OAuthSession) -> OAuthGrant {

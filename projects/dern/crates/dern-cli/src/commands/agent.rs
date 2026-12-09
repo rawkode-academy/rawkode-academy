@@ -9,7 +9,7 @@ use clap::Subcommand;
 use dern_agent::{AgentClient, AgentConfig, AgentErrorCode, AgentServer, socket_path_for_home};
 use dern_store::sealed_scheme;
 
-use crate::context::{Ctx, parse_duration, sanitize_terminal};
+use crate::context::{Ctx, parse_duration, print_json, sanitize_terminal};
 
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(5);
 const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -28,6 +28,12 @@ pub enum AgentCommand {
         /// Override the IPC socket or Named Pipe path.
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Override the `OpenSSH` `SSH_AUTH_SOCK` socket path.
+        #[arg(long = "ssh-sock", conflicts_with = "no_ssh")]
+        ssh_sock: Option<PathBuf>,
+        /// Disable the `OpenSSH` `SSH_AUTH_SOCK` listener on the daemon.
+        #[arg(long = "no-ssh")]
+        no_ssh: bool,
     },
     /// Show the running daemon's lock and session status.
     Status,
@@ -35,7 +41,13 @@ pub enum AgentCommand {
     Lock,
 }
 
-fn build_config(ctx: &Ctx, idle_ttl: Option<&str>, socket: Option<PathBuf>) -> Result<AgentConfig> {
+pub(crate) fn build_config_with_ssh(
+    ctx: &Ctx,
+    idle_ttl: Option<&str>,
+    socket: Option<PathBuf>,
+    ssh_sock: Option<PathBuf>,
+    no_ssh: bool,
+) -> Result<AgentConfig> {
     let mut config = AgentConfig::for_home(ctx.home());
     if let Some(raw) = idle_ttl {
         let secs = parse_duration(raw)?;
@@ -44,10 +56,15 @@ fn build_config(ctx: &Ctx, idle_ttl: Option<&str>, socket: Option<PathBuf>) -> R
     if let Some(sock) = socket {
         config.socket_path = sock;
     }
+    if no_ssh {
+        config.ssh_socket_path = None;
+    } else if let Some(s) = ssh_sock {
+        config.ssh_socket_path = Some(s);
+    }
     Ok(config)
 }
 
-async fn run_foreground(config: AgentConfig) -> Result<i32> {
+pub(crate) async fn run_foreground(config: AgentConfig) -> Result<i32> {
     let server = Arc::new(AgentServer::new(config, None));
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
 
@@ -89,12 +106,14 @@ async fn run_foreground(config: AgentConfig) -> Result<i32> {
     Ok(0)
 }
 
-async fn start_background(
+pub(crate) async fn start_background(
     ctx: &Ctx,
     idle_ttl: Option<&str>,
     socket: Option<&PathBuf>,
+    ssh_sock: Option<&PathBuf>,
+    no_ssh: bool,
 ) -> Result<PathBuf> {
-    let config = build_config(ctx, idle_ttl, socket.cloned())?;
+    let config = build_config_with_ssh(ctx, idle_ttl, socket.cloned(), ssh_sock.cloned(), no_ssh)?;
     let sock = config.socket_path.clone();
     if let Ok(mut client) = AgentClient::connect(&sock).await
         && client.status().await.is_ok()
@@ -114,6 +133,11 @@ async fn start_background(
     }
     if let Some(s) = socket {
         cmd.arg("--socket").arg(s);
+    }
+    if no_ssh {
+        cmd.arg("--no-ssh");
+    } else if let Some(s) = ssh_sock {
+        cmd.arg("--ssh-sock").arg(s);
     }
     for var in [
         "DERN_PASSPHRASE",
@@ -166,9 +190,12 @@ pub async fn run(ctx: &Ctx, cmd: AgentCommand) -> Result<i32> {
             foreground,
             idle_ttl,
             socket,
+            ssh_sock,
+            no_ssh,
         } => {
             if foreground {
-                let config = build_config(ctx, idle_ttl.as_deref(), socket)?;
+                let config =
+                    build_config_with_ssh(ctx, idle_ttl.as_deref(), socket, ssh_sock, no_ssh)?;
                 run_foreground(config).await
             } else {
                 let sock = socket_path_for_home(ctx.home());
@@ -182,7 +209,14 @@ pub async fn run(ctx: &Ctx, cmd: AgentCommand) -> Result<i32> {
                     );
                     return Ok(0);
                 }
-                let bound = start_background(ctx, idle_ttl.as_deref(), socket.as_ref()).await?;
+                let bound = start_background(
+                    ctx,
+                    idle_ttl.as_deref(),
+                    socket.as_ref(),
+                    ssh_sock.as_ref(),
+                    no_ssh,
+                )
+                .await?;
                 println!(
                     "dern-agent started ({}).",
                     sanitize_terminal(&bound.display().to_string())
@@ -201,12 +235,16 @@ pub async fn status(ctx: &Ctx) -> Result<i32> {
     let mut client = AgentClient::connect(&sock)
         .await
         .with_context(|| format!("connecting to dern-agent at {}", sock.display()))?;
-    print_status(&mut client).await?;
+    print_status(&mut client, ctx.is_json()).await?;
     Ok(0)
 }
 
-async fn print_status(client: &mut AgentClient) -> Result<()> {
+async fn print_status(client: &mut AgentClient, json: bool) -> Result<()> {
     let status = client.status().await?;
+    if json {
+        print_json(&serde_json::to_value(&status)?)?;
+        return Ok(());
+    }
     println!(
         "State:   {}",
         if status.unlocked {
@@ -233,6 +271,9 @@ async fn print_status(client: &mut AgentClient) -> Result<()> {
     }
     println!("NMH sessions: {}", status.paired_nmh_sessions);
     println!("Socket:  {}", sanitize_terminal(&status.socket_path));
+    if let Some(ssh_sock) = &status.ssh_socket_path {
+        println!("SSH sock: {}", sanitize_terminal(ssh_sock));
+    }
     Ok(())
 }
 
@@ -258,7 +299,7 @@ pub async fn unlock(
                     sock.display()
                 )));
             }
-            let started = start_background(ctx, ttl, None).await?;
+            let started = start_background(ctx, ttl, None, None, false).await?;
             AgentClient::connect(&started).await?
         }
     };
@@ -350,7 +391,7 @@ mod tests {
     use dern_core::keys::{DeviceKeys, DeviceKind, LocalIdentity};
     use dern_store::{AccountProfile, Keyring, OAuthSession, PassphraseProtector, SessionConfig};
 
-    use super::{build_config, lock, unlock_with_client};
+    use super::{build_config_with_ssh, lock, unlock_with_client};
     use crate::context::Ctx;
 
     struct DummyFactory {
@@ -526,7 +567,7 @@ mod tests {
             .unwrap();
         ring.save(&contents).unwrap();
 
-        let cfg = build_config(&ctx, Some("10m"), None).unwrap();
+        let cfg = build_config_with_ssh(&ctx, Some("10m"), None, None, false).unwrap();
         assert_eq!(cfg.idle_ttl, Duration::from_secs(600));
         let sock = cfg.socket_path.clone();
 

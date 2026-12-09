@@ -502,6 +502,29 @@ async fn list(ctx: &Ctx) -> Result<i32> {
     let (engine, _) = ctx.engine().await?;
     let account = engine.devices().await?;
     let me = engine.identity().device.id();
+    if ctx.is_json() {
+        let active: Vec<serde_json::Value> = account
+            .devices
+            .iter()
+            .map(|(id, d)| {
+                serde_json::json!({
+                    "deviceId": id.0,
+                    "kind": d.kind.as_str(),
+                    "name": d.name,
+                    "isCurrentDevice": *id == me,
+                    "issuer": d.issuer.as_ref().map(|i| &i.0),
+                    "revoked": false,
+                })
+            })
+            .collect();
+        let revoked: Vec<String> = account.revoked.iter().map(|id| id.0.clone()).collect();
+        context::print_json(&serde_json::json!({
+            "did": account.did,
+            "devices": active,
+            "revoked": revoked,
+        }))?;
+        return Ok(0);
+    }
     for (id, d) in &account.devices {
         let marker = if *id == me { "  (this device)" } else { "" };
         let added = d

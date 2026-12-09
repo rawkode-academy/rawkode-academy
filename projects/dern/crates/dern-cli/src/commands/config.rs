@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::Result;
 use dern_cue::{PullOutcome, PushOutcome, core_types};
 
-use crate::context::{Ctx, sanitize_terminal};
+use crate::context::{Ctx, print_json, sanitize_terminal};
 
 /// Prints what a pull did.
 pub fn report_pull(outcomes: &[PullOutcome]) {
@@ -74,10 +74,17 @@ pub async fn push(ctx: &Ctx, dir: Option<&Path>) -> Result<i32> {
 }
 
 /// Lists the core types.
-#[allow(clippy::unnecessary_wraps)] // every command returns a Result
-pub fn types() -> Result<i32> {
-    for name in core_types::names() {
-        println!("#{name}");
+pub fn types(ctx: &Ctx) -> Result<i32> {
+    if ctx.is_json() {
+        let names: Vec<String> = core_types::names()
+            .into_iter()
+            .map(|n| format!("#{n}"))
+            .collect();
+        print_json(&serde_json::json!(names))?;
+    } else {
+        for name in core_types::names() {
+            println!("#{name}");
+        }
     }
     Ok(0)
 }

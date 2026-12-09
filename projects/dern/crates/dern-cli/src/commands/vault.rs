@@ -9,7 +9,7 @@ use dern_core::vault::VaultRef;
 
 use crate::context::{
     Ctx, DernEngine, authority_anchor_with_dns, confirm_account_with_dns, parse_duration,
-    print_join, print_warnings, resolve_account, resolve_vault, sanitize_terminal,
+    print_join, print_json, print_warnings, resolve_account, resolve_vault, sanitize_terminal,
 };
 
 /// Vault subcommands.
@@ -155,19 +155,35 @@ pub async fn run_outbox(ctx: &Ctx, cmd: OutboxCommand) -> Result<i32> {
                 None => None,
             };
             let writes = engine.pending_writes(vault_ref.as_ref()).await?;
-            for w in writes {
-                let conflict = w
-                    .conflict
-                    .as_deref()
-                    .map(|c| format!("  [CONFLICT: {}]", sanitize_terminal(c)))
-                    .unwrap_or_default();
-                println!(
-                    "{}  {}  item={}  created={}{conflict}",
-                    sanitize_terminal(&w.id),
-                    sanitize_terminal(w.vault.as_str()),
-                    sanitize_terminal(&w.item_id),
-                    w.created_at,
-                );
+            if ctx.is_json() {
+                let arr: Vec<serde_json::Value> = writes
+                    .iter()
+                    .map(|w| {
+                        serde_json::json!({
+                            "id": w.id,
+                            "vault": w.vault.as_str(),
+                            "itemId": w.item_id,
+                            "createdAt": w.created_at,
+                            "conflict": w.conflict,
+                        })
+                    })
+                    .collect();
+                print_json(&serde_json::Value::Array(arr))?;
+            } else {
+                for w in writes {
+                    let conflict = w
+                        .conflict
+                        .as_deref()
+                        .map(|c| format!("  [CONFLICT: {}]", sanitize_terminal(c)))
+                        .unwrap_or_default();
+                    println!(
+                        "{}  {}  item={}  created={}{conflict}",
+                        sanitize_terminal(&w.id),
+                        sanitize_terminal(w.vault.as_str()),
+                        sanitize_terminal(&w.item_id),
+                        w.created_at,
+                    );
+                }
             }
             Ok(0)
         }
@@ -177,26 +193,50 @@ pub async fn run_outbox(ctx: &Ctx, cmd: OutboxCommand) -> Result<i32> {
                 None => None,
             };
             let report = engine.flush_outbox(vault_ref.as_ref()).await?;
-            println!(
-                "Outbox flush: {} synced, {} conflict(s), {} deferred.",
-                report.synced.len(),
-                report.conflicts.len(),
-                report.deferred.len(),
-            );
-            for c in &report.conflicts {
-                eprintln!(
-                    "conflict: {} ({}) -> {}",
-                    sanitize_terminal(&c.write_id),
-                    sanitize_terminal(&c.item_id),
-                    sanitize_terminal(&c.reason),
+            if ctx.is_json() {
+                let conflicts: Vec<serde_json::Value> = report
+                    .conflicts
+                    .iter()
+                    .map(|c| {
+                        serde_json::json!({
+                            "writeId": c.write_id,
+                            "itemId": c.item_id,
+                            "reason": c.reason,
+                        })
+                    })
+                    .collect();
+                let deferred: Vec<serde_json::Value> = report
+                    .deferred
+                    .iter()
+                    .map(|(id, why)| serde_json::json!({ "writeId": id, "reason": why }))
+                    .collect();
+                print_json(&serde_json::json!({
+                    "synced": report.synced,
+                    "conflicts": conflicts,
+                    "deferred": deferred,
+                }))?;
+            } else {
+                println!(
+                    "Outbox flush: {} synced, {} conflict(s), {} deferred.",
+                    report.synced.len(),
+                    report.conflicts.len(),
+                    report.deferred.len(),
                 );
-            }
-            for (id, why) in &report.deferred {
-                eprintln!(
-                    "deferred: {} -> {}",
-                    sanitize_terminal(id),
-                    sanitize_terminal(why),
-                );
+                for c in &report.conflicts {
+                    eprintln!(
+                        "conflict: {} ({}) -> {}",
+                        sanitize_terminal(&c.write_id),
+                        sanitize_terminal(&c.item_id),
+                        sanitize_terminal(&c.reason),
+                    );
+                }
+                for (id, why) in &report.deferred {
+                    eprintln!(
+                        "deferred: {} -> {}",
+                        sanitize_terminal(id),
+                        sanitize_terminal(why),
+                    );
+                }
             }
             Ok(i32::from(!report.conflicts.is_empty()))
         }
@@ -211,43 +251,71 @@ pub async fn run_sync(ctx: &Ctx) -> Result<i32> {
     let outbox = engine.flush_outbox(None).await?;
     let mut synced_vaults = 0usize;
     let mut failed = !outbox.conflicts.is_empty();
+    let mut errors = Vec::new();
     for vault in engine.list_vaults().await? {
         match engine.open_vault(&vault).await {
             Ok(_) => synced_vaults += 1,
             Err(e) => {
                 failed = true;
-                eprintln!(
-                    "{}: {}",
-                    sanitize_terminal(vault.as_str()),
-                    sanitize_terminal(&e.to_string()),
-                );
+                errors.push((vault.as_str().to_owned(), e.to_string()));
+                if !ctx.is_json() {
+                    eprintln!(
+                        "{}: {}",
+                        sanitize_terminal(vault.as_str()),
+                        sanitize_terminal(&e.to_string()),
+                    );
+                }
             }
         }
     }
-    println!(
-        "Synced {synced_vaults} vault(s) ({} indexed contact(s)); outbox: {} synced, {} conflict(s), {} deferred.",
-        index.verified_contacts.len(),
-        outbox.synced.len(),
-        outbox.conflicts.len(),
-        outbox.deferred.len(),
-    );
+    if ctx.is_json() {
+        let errs: Vec<serde_json::Value> = errors
+            .into_iter()
+            .map(|(v, e)| serde_json::json!({ "vault": v, "error": e }))
+            .collect();
+        print_json(&serde_json::json!({
+            "syncedVaults": synced_vaults,
+            "indexedContacts": index.verified_contacts.len(),
+            "outboxSynced": outbox.synced.len(),
+            "outboxConflicts": outbox.conflicts.len(),
+            "outboxDeferred": outbox.deferred.len(),
+            "errors": errs,
+        }))?;
+    } else {
+        println!(
+            "Synced {synced_vaults} vault(s) ({} indexed contact(s)); outbox: {} synced, {} conflict(s), {} deferred.",
+            index.verified_contacts.len(),
+            outbox.synced.len(),
+            outbox.conflicts.len(),
+            outbox.deferred.len(),
+        );
+    }
     Ok(i32::from(failed))
 }
 
 /// Runs a vault subcommand.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines)] // flat subcommand dispatcher across vault lifecycle and sharing commands
 pub async fn run(ctx: &Ctx, cmd: VaultCommand) -> Result<i32> {
     if matches!(cmd, VaultCommand::List)
         && let Some(mut client) = ctx.agent_session().await?
     {
-        for v in client.list_vaults().await? {
-            println!(
-                "{:<20} epoch {:<3} {} item(s)  {}",
-                sanitize_terminal(&v.name),
-                v.epoch,
-                v.item_count,
-                sanitize_terminal(&v.vault)
-            );
+        let vaults = client.list_vaults().await?;
+        if ctx.is_json() {
+            let arr: Vec<serde_json::Value> = vaults
+                .iter()
+                .map(serde_json::to_value)
+                .collect::<std::result::Result<_, _>>()?;
+            print_json(&serde_json::Value::Array(arr))?;
+        } else {
+            for v in vaults {
+                println!(
+                    "{:<20} epoch {:<3} {} item(s)  {}",
+                    sanitize_terminal(&v.name),
+                    v.epoch,
+                    v.item_count,
+                    sanitize_terminal(&v.vault)
+                );
+            }
         }
         return Ok(0);
     }
@@ -261,10 +329,18 @@ pub async fn run(ctx: &Ctx, cmd: VaultCommand) -> Result<i32> {
             };
             let vault = engine.create_vault(&name, policy, None).await?;
             copy_personal_config(&engine, &vault).await?;
-            println!("{vault}");
-            println!("Run `dern pull` to edit its config.");
+            if ctx.is_json() {
+                print_json(&serde_json::json!({
+                    "vault": vault.as_str(),
+                    "name": name,
+                    "personal": personal,
+                }))?;
+            } else {
+                println!("{vault}");
+                println!("Run `dern pull` to edit its config.");
+            }
         }
-        VaultCommand::List => list_vaults(&engine).await?,
+        VaultCommand::List => list_vaults(&engine, ctx.is_json()).await?,
         VaultCommand::Join {
             vault,
             trust,
@@ -281,7 +357,7 @@ pub async fn run(ctx: &Ctx, cmd: VaultCommand) -> Result<i32> {
             );
             print_warnings(&view.warnings);
         }
-        VaultCommand::Members { vault } => members(&engine, &vault).await?,
+        VaultCommand::Members { vault } => members(&engine, &vault, ctx.is_json()).await?,
         VaultCommand::Share {
             vault,
             account,
@@ -370,58 +446,107 @@ pub async fn run(ctx: &Ctx, cmd: VaultCommand) -> Result<i32> {
             print_warnings(&view.warnings);
         }
         VaultCommand::Invites => {
-            for inv in engine.discover_invites().await? {
-                let status = if inv.confirmed {
-                    "confirmed"
-                } else {
-                    "verify-fingerprint"
-                };
-                let name = inv.vault_name.as_deref().unwrap_or("(encrypted)");
-                println!(
-                    "{}  {:<20}  authority={}  fp={}  [{status}]",
-                    sanitize_terminal(inv.vault.as_str()),
-                    sanitize_terminal(name),
-                    sanitize_terminal(&inv.authority),
-                    sanitize_terminal(&inv.fingerprint),
-                );
+            let invites = engine.discover_invites().await?;
+            if ctx.is_json() {
+                let arr: Vec<serde_json::Value> = invites
+                    .iter()
+                    .map(|inv| {
+                        serde_json::json!({
+                            "vault": inv.vault.as_str(),
+                            "vaultName": inv.vault_name,
+                            "authority": inv.authority,
+                            "fingerprint": inv.fingerprint,
+                            "confirmed": inv.confirmed,
+                            "role": inv.role.map(Role::as_str),
+                            "expiresAt": inv.expires_at,
+                        })
+                    })
+                    .collect();
+                print_json(&serde_json::Value::Array(arr))?;
+            } else {
+                for inv in invites {
+                    let status = if inv.confirmed {
+                        "confirmed"
+                    } else {
+                        "verify-fingerprint"
+                    };
+                    let name = inv.vault_name.as_deref().unwrap_or("(encrypted)");
+                    println!(
+                        "{}  {:<20}  authority={}  fp={}  [{status}]",
+                        sanitize_terminal(inv.vault.as_str()),
+                        sanitize_terminal(name),
+                        sanitize_terminal(&inv.authority),
+                        sanitize_terminal(&inv.fingerprint),
+                    );
+                }
             }
         }
     }
     Ok(0)
 }
 
-async fn list_vaults(engine: &DernEngine) -> Result<()> {
+async fn list_vaults(engine: &DernEngine, json: bool) -> Result<()> {
     let mut fatal = None;
+    let mut entries = Vec::new();
     for vault in engine.list_vaults().await? {
         match engine.open_vault(&vault).await {
             Ok(view) => {
-                println!(
-                    "{:<20} epoch {:<3} {} item(s)  {}",
-                    sanitize_terminal(&view.name),
-                    view.epoch(),
-                    view.items().len(),
-                    sanitize_terminal(vault.as_str())
-                );
-                print_warnings(&view.warnings);
+                if json {
+                    entries.push(serde_json::json!({
+                        "vault": vault.as_str(),
+                        "name": view.name,
+                        "epoch": view.epoch(),
+                        "itemCount": view.items().len(),
+                        "warnings": view.warnings,
+                    }));
+                } else {
+                    println!(
+                        "{:<20} epoch {:<3} {} item(s)  {}",
+                        sanitize_terminal(&view.name),
+                        view.epoch(),
+                        view.items().len(),
+                        sanitize_terminal(vault.as_str())
+                    );
+                    print_warnings(&view.warnings);
+                }
             }
             Err(e @ (dern_core::Error::Rollback(_) | dern_core::Error::RootKeyChanged { .. })) => {
-                eprintln!(
-                    "{:<20} {}  {}",
-                    "(unreadable)",
-                    sanitize_terminal(&e.to_string()),
-                    sanitize_terminal(vault.as_str())
-                );
+                if json {
+                    entries.push(serde_json::json!({
+                        "vault": vault.as_str(),
+                        "error": e.to_string(),
+                    }));
+                } else {
+                    eprintln!(
+                        "{:<20} {}  {}",
+                        "(unreadable)",
+                        sanitize_terminal(&e.to_string()),
+                        sanitize_terminal(vault.as_str())
+                    );
+                }
                 if fatal.is_none() {
                     fatal = Some(e);
                 }
             }
-            Err(e) => println!(
-                "{:<20} {}  {}",
-                "(unreadable)",
-                sanitize_terminal(&e.to_string()),
-                sanitize_terminal(vault.as_str())
-            ),
+            Err(e) => {
+                if json {
+                    entries.push(serde_json::json!({
+                        "vault": vault.as_str(),
+                        "error": e.to_string(),
+                    }));
+                } else {
+                    println!(
+                        "{:<20} {}  {}",
+                        "(unreadable)",
+                        sanitize_terminal(&e.to_string()),
+                        sanitize_terminal(vault.as_str())
+                    );
+                }
+            }
         }
+    }
+    if json {
+        print_json(&serde_json::Value::Array(entries))?;
     }
     if let Some(e) = fatal {
         return Err(e.into());
@@ -429,30 +554,46 @@ async fn list_vaults(engine: &DernEngine) -> Result<()> {
     Ok(())
 }
 
-async fn members(engine: &DernEngine, vault: &str) -> Result<()> {
+async fn members(engine: &DernEngine, vault: &str, json: bool) -> Result<()> {
     let view = engine
         .open_vault(&resolve_vault(engine, vault).await?)
         .await?;
     let expiries = view.log.expiries();
     let now = SystemClock.now();
-    for (did, role) in view.log.members() {
-        let until = expiries.get(&did).map_or_else(String::new, |at| {
-            if *at <= now {
-                "  (expired; `dern vault sweep`)".to_owned()
+    if json {
+        let mut arr = Vec::new();
+        for (did, role) in view.log.members() {
+            let expires_at = expiries.get(&did).copied();
+            let confirmed = engine.is_confirmed(&did).await? || did == engine.identity().did;
+            arr.push(serde_json::json!({
+                "did": did,
+                "role": role.as_str(),
+                "expiresAt": expires_at,
+                "expired": expires_at.is_some_and(|at| at <= now),
+                "confirmed": confirmed,
+            }));
+        }
+        print_json(&serde_json::Value::Array(arr))?;
+    } else {
+        for (did, role) in view.log.members() {
+            let until = expiries.get(&did).map_or_else(String::new, |at| {
+                if *at <= now {
+                    "  (expired; `dern vault sweep`)".to_owned()
+                } else {
+                    format!("  (for {}s more)", at - now)
+                }
+            });
+            let unconfirmed = if engine.is_confirmed(&did).await? || did == engine.identity().did {
+                ""
             } else {
-                format!("  (for {}s more)", at - now)
-            }
-        });
-        let unconfirmed = if engine.is_confirmed(&did).await? || did == engine.identity().did {
-            ""
-        } else {
-            "  (fingerprint not confirmed)"
-        };
-        println!(
-            "{}  {}{until}{unconfirmed}",
-            sanitize_terminal(&did),
-            role.as_str()
-        );
+                "  (fingerprint not confirmed)"
+            };
+            println!(
+                "{}  {}{until}{unconfirmed}",
+                sanitize_terminal(&did),
+                role.as_str()
+            );
+        }
     }
     print_warnings(&view.warnings);
     Ok(())

@@ -1,12 +1,15 @@
 //! `dern`: the command-line client.
 
 mod commands;
+mod completions;
 mod context;
+mod masking;
+mod secret_ref;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory as _, Parser, Subcommand};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Dern: a post-quantum, end-to-end encrypted password and secrets manager
@@ -17,6 +20,9 @@ struct Cli {
     /// State directory.
     #[arg(long, env = "DERN_HOME", global = true)]
     home: Option<PathBuf>,
+    /// Emit structured JSON output instead of human-readable text.
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -130,24 +136,92 @@ enum Command {
     /// Manage items in a vault.
     #[command(subcommand)]
     Item(commands::item::ItemCommand),
+    /// Resolve a single `dern://<vault>/<item>/<field>` secret reference.
+    Read {
+        /// Secret reference (`dern://<vault>/<item>/<field>[#section][?attribute=...]`).
+        reference: String,
+        /// Write resolved secret atomically to this file (mode 0600) instead of stdout.
+        #[arg(long = "out-file", short = 'o')]
+        out_file: Option<PathBuf>,
+        /// Omit trailing newline on stdout.
+        #[arg(long = "no-newline", short = 'n')]
+        no_newline: bool,
+    },
+    /// Render a template file or stdin replacing `{{ dern://... }}` references.
+    Inject {
+        /// Optional input template path (reads stdin if omitted or `-`).
+        #[arg(conflicts_with = "in_file")]
+        template: Option<PathBuf>,
+        /// Input template file (reads stdin if omitted or `-`).
+        #[arg(long = "in-file", short = 'i')]
+        in_file: Option<PathBuf>,
+        /// Output file path (written atomically with mode 0600). Writes stdout if omitted.
+        #[arg(long = "out-file", short = 'o')]
+        out_file: Option<PathBuf>,
+        /// Template format (`auto`, `raw`, `env`, `yaml`, `json`, `toml`).
+        #[arg(long, value_enum, default_value = "auto")]
+        format: commands::secret::InjectFormat,
+        /// Replace unresolved secret references with an empty string instead of failing.
+        #[arg(long)]
+        allow_empty: bool,
+    },
     /// Manage queued offline item mutations.
     #[command(subcommand)]
     Outbox(commands::vault::OutboxCommand),
     /// Sync the account index, flush the offline outbox, and refresh vaults.
     Sync,
-    /// Run a command with a vault's environment.
+    /// Run a command with secrets injected via `--vault` overlays, `--env-file`, and `--env`.
     Run {
-        /// Vault name or reference.
-        #[arg(long)]
-        vault: String,
-        /// Start the command with only the vault's variables and `PATH`, not
+        /// Vault name or reference (repeatable; later vaults override earlier ones).
+        #[arg(long = "vault")]
+        vaults: Vec<String>,
+        /// `.env` file whose `KEY=dern://...` or `{{ dern://... }}` values are resolved (repeatable).
+        #[arg(long = "env-file")]
+        env_files: Vec<PathBuf>,
+        /// Explicit environment override (`KEY=VAL` or `KEY=dern://...`, repeatable).
+        #[arg(long = "env")]
+        env_overrides: Vec<String>,
+        /// Start the command with only the resolved variables and `PATH`, not
         /// the rest of this shell's environment.
         #[arg(long)]
         clean: bool,
+        /// Disable `<concealed by dern>` masking on child `stdout` and `stderr`.
+        #[arg(long = "no-masking")]
+        no_masking: bool,
         /// Command and arguments.
         #[arg(trailing_var_arg = true, required = true)]
         command: Vec<String>,
     },
+    /// Run a Watchtower security audit across unlocked vaults.
+    Audit(commands::audit::AuditArgs),
+    /// Import items from 1Password, Bitwarden, `KeePass`, browsers, `.env`, JSON, CXF, or `.dern-backup`.
+    Import(commands::migrate::ImportArgs),
+    /// Export vaults to `.dern-backup`, FIDO CXF passkeys, or re-authenticated plaintext.
+    Export(commands::migrate::ExportArgs),
+    /// Generate shell completion scripts (`bash`, `zsh`, `fish`, `powershell`).
+    Completions {
+        /// Target shell.
+        #[arg(value_enum)]
+        shell: completions::CompletionShell,
+    },
+    /// Configure and execute scoped shell plugins (`aws`, `gh`, `stripe`).
+    #[command(subcommand)]
+    Plugin(commands::plugin::PluginCommand),
+    /// Manage Dern's `OpenSSH` `SSH_AUTH_SOCK` agent and Git SSH commit signing.
+    #[command(name = "ssh-agent", subcommand)]
+    SshAgent(commands::ssh::SshAgentCommand),
+    /// Manage Travel Mode vault scoping and local cache purging.
+    #[command(subcommand)]
+    Travel(commands::travel::TravelCommand),
+    /// Inspect, verify, append, and export signed tamper-evident team audit logs.
+    #[command(name = "audit-log", subcommand)]
+    AuditLog(commands::audit_log::AuditLogCommand),
+    /// Split, seal, open, and reconstruct M-of-N Shamir recovery shares.
+    #[command(name = "recovery-share", subcommand)]
+    RecoveryShare(commands::recovery_share::RecoveryShareCommand),
+    /// OIDC workload identity federation and Kubernetes External Secrets helpers.
+    #[command(subcommand)]
+    Workload(commands::workload::WorkloadCommand),
     /// Deliver secrets to machines.
     #[command(subcommand)]
     Machine(commands::machine::MachineCommand),
@@ -235,8 +309,18 @@ fn main() -> ExitCode {
 
 async fn async_main() -> ExitCode {
     let cli = Cli::parse();
-    let ctx = context::Ctx::new(cli.home);
-    let result = match cli.command {
+    let ctx = context::Ctx::new(cli.home).with_json(cli.json);
+    match dispatch_command(ctx, cli.command).await {
+        Ok(code) => u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from),
+        Err(e) => {
+            eprintln!("error: {}", context::sanitize_terminal(&format!("{e:#}")));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn dispatch_command(ctx: context::Ctx, command: Command) -> anyhow::Result<i32> {
+    match command {
         Command::Init {
             login,
             device_name,
@@ -255,7 +339,7 @@ async fn async_main() -> ExitCode {
         Command::PasswdMaster => commands::account::passwd_master(&ctx).await,
         Command::Pull { dir, force } => commands::config::pull(&ctx, dir.as_deref(), force).await,
         Command::Push { dir } => commands::config::push(&ctx, dir.as_deref()).await,
-        Command::Types => commands::config::types(),
+        Command::Types => commands::config::types(&ctx),
         Command::Kit(KitCommand::Verify) => commands::account::kit_verify(&ctx).await,
         Command::Kit(KitCommand::Pdf { out, handle }) => {
             commands::account::kit_pdf(&ctx, &out, handle.as_deref()).await
@@ -267,13 +351,62 @@ async fn async_main() -> ExitCode {
         Command::Device(cmd) => commands::device::run(&ctx, cmd).await,
         Command::Vault(cmd) => commands::vault::run(&ctx, cmd).await,
         Command::Item(cmd) => commands::item::run(&ctx, cmd).await,
+        Command::Read {
+            reference,
+            out_file,
+            no_newline,
+        } => commands::secret::read(&ctx, &reference, out_file.as_deref(), no_newline).await,
+        Command::Inject {
+            template,
+            in_file,
+            out_file,
+            format,
+            allow_empty,
+        } => {
+            let effective_in = in_file.or(template);
+            commands::secret::inject(
+                &ctx,
+                effective_in.as_deref(),
+                out_file.as_deref(),
+                format,
+                allow_empty,
+            )
+            .await
+        }
         Command::Outbox(cmd) => commands::vault::run_outbox(&ctx, cmd).await,
         Command::Sync => commands::vault::run_sync(&ctx).await,
         Command::Run {
-            vault,
+            vaults,
+            env_files,
+            env_overrides,
             clean,
+            no_masking,
             command,
-        } => commands::item::exec(ctx, &vault, clean, &command).await,
+        } => {
+            commands::secret::run_command(
+                ctx,
+                &vaults,
+                &env_files,
+                &env_overrides,
+                clean,
+                no_masking,
+                &command,
+            )
+            .await
+        }
+        Command::Audit(args) => commands::audit::run(&ctx, &args).await,
+        Command::Import(args) => commands::migrate::run_import(&ctx, &args).await,
+        Command::Export(args) => commands::migrate::run_export(&ctx, &args).await,
+        Command::Completions { shell } => {
+            print!("{}", completions::render(&Cli::command(), shell));
+            Ok(0)
+        }
+        Command::Plugin(cmd) => commands::plugin::run(&ctx, cmd).await,
+        Command::SshAgent(cmd) => commands::ssh::run(&ctx, cmd).await,
+        Command::Travel(cmd) => commands::travel::run(&ctx, cmd).await,
+        Command::AuditLog(cmd) => commands::audit_log::run(&ctx, cmd).await,
+        Command::RecoveryShare(cmd) => commands::recovery_share::run(&ctx, cmd).await,
+        Command::Workload(cmd) => commands::workload::run(&ctx, cmd).await,
         Command::Machine(cmd) => commands::machine::run(ctx, cmd).await,
         Command::Agent(cmd) => commands::agent::run(&ctx, cmd).await,
         Command::Unlock { ttl, did, no_start } => {
@@ -281,13 +414,6 @@ async fn async_main() -> ExitCode {
         }
         Command::Lock => commands::agent::lock(&ctx, false).await,
         Command::Passkey(cmd) => commands::passkey::run(&ctx, cmd).await,
-    };
-    match result {
-        Ok(code) => u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from),
-        Err(e) => {
-            eprintln!("error: {}", context::sanitize_terminal(&format!("{e:#}")));
-            ExitCode::FAILURE
-        }
     }
 }
 
@@ -316,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines)] // comprehensive CLI parser regression suite across all subcommands
     fn cli_flags_match_security_hardening() {
         assert!(matches!(
             Cli::try_parse_from(["dern", "passwd"]).unwrap().command,
@@ -609,5 +735,418 @@ mod tests {
                 .command,
             Command::Machine(MachineCommand::Crl { .. })
         ));
+
+        let r = Cli::try_parse_from(["dern", "--json", "read", "dern://Personal/GitHub/password"])
+            .unwrap();
+        assert!(r.json);
+        assert!(matches!(r.command, Command::Read { .. }));
+
+        let inj = Cli::try_parse_from([
+            "dern",
+            "inject",
+            "--in-file",
+            "tpl.yaml",
+            "--out-file",
+            "out.yaml",
+            "--format",
+            "yaml",
+            "--allow-empty",
+        ])
+        .unwrap();
+        assert!(matches!(
+            inj.command,
+            Command::Inject {
+                allow_empty: true,
+                ..
+            }
+        ));
+
+        let run_cmd = Cli::try_parse_from([
+            "dern",
+            "run",
+            "--vault",
+            "Base",
+            "--vault",
+            "Prod",
+            "--env-file",
+            ".env",
+            "--env",
+            "API_KEY=dern://Prod/Stripe/key",
+            "--no-masking",
+            "--",
+            "env",
+        ])
+        .unwrap();
+        assert!(matches!(
+            run_cmd.command,
+            Command::Run {
+                no_masking: true,
+                ..
+            }
+        ));
+
+        let audit_cmd = Cli::try_parse_from([
+            "dern",
+            "audit",
+            "--online-breach",
+            "--vault",
+            "Personal",
+            "--fail-on",
+            "high",
+            "--json",
+        ])
+        .unwrap();
+        assert!(audit_cmd.json);
+        assert!(matches!(audit_cmd.command, Command::Audit(_)));
+
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dern",
+                "import",
+                "vault.kdbx",
+                "--keyfile",
+                "db.key",
+                "--on-conflict",
+                "rename",
+                "--dry-run"
+            ])
+            .unwrap()
+            .command,
+            Command::Import(_)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dern",
+                "export",
+                "--out-file",
+                "backup.dern-backup",
+                "--format",
+                "dern-backup"
+            ])
+            .unwrap()
+            .command,
+            Command::Export(_)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dern", "plugin", "init", "aws", "--vault", "Personal", "--item", "AWS"
+            ])
+            .unwrap()
+            .command,
+            Command::Plugin(crate::commands::plugin::PluginCommand::Init { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "plugin", "run", "gh", "--", "pr", "list"])
+                .unwrap()
+                .command,
+            Command::Plugin(crate::commands::plugin::PluginCommand::Run { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "item", "totp", "Personal", "GitHub", "--watch"])
+                .unwrap()
+                .command,
+            Command::Item(ItemCommand::Totp { watch: true, .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dern",
+                "item",
+                "generate",
+                "passphrase",
+                "--words",
+                "7",
+                "--save",
+                "MyPass"
+            ])
+            .unwrap()
+            .command,
+            Command::Item(ItemCommand::Generate(_))
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dern",
+                "item",
+                "edit",
+                "Personal",
+                "GitHub",
+                "--field",
+                "username=alice",
+                "--tag",
+                "prod",
+                "--favorite",
+                "--editor"
+            ])
+            .unwrap()
+            .command,
+            Command::Item(ItemCommand::Edit(_))
+        ));
+
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "agent", "start", "--ssh-sock", "/tmp/ssh.sock"])
+                .unwrap()
+                .command,
+            Command::Agent(crate::commands::agent::AgentCommand::Start {
+                ssh_sock: Some(_),
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "ssh-agent", "status"])
+                .unwrap()
+                .command,
+            Command::SshAgent(crate::commands::ssh::SshAgentCommand::Status)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dern",
+                "ssh-agent",
+                "start",
+                "--foreground",
+                "--ssh-sock",
+                "/tmp/ssh.sock",
+                "--idle-ttl",
+                "10m"
+            ])
+            .unwrap()
+            .command,
+            Command::SshAgent(crate::commands::ssh::SshAgentCommand::Start {
+                foreground: true,
+                ssh_sock: Some(_),
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "ssh-agent", "list", "-L"])
+                .unwrap()
+                .command,
+            Command::SshAgent(crate::commands::ssh::SshAgentCommand::List { public: true })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dern",
+                "ssh-agent",
+                "git-config",
+                "Git Signing",
+                "--principal",
+                "alice@example.com",
+                "--apply"
+            ])
+            .unwrap()
+            .command,
+            Command::SshAgent(crate::commands::ssh::SshAgentCommand::GitConfig { apply: true, .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "ssh-agent", "sign-commit", "--hash", "sha256"])
+                .unwrap()
+                .command,
+            Command::SshAgent(crate::commands::ssh::SshAgentCommand::SignCommit { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "travel", "mark-safe", "TravelSafe"])
+                .unwrap()
+                .command,
+            Command::Travel(crate::commands::travel::TravelCommand::MarkSafe { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "travel", "set-safe", "TravelSafe", "--unsafe"])
+                .unwrap()
+                .command,
+            Command::Travel(crate::commands::travel::TravelCommand::SetSafe {
+                unsafe_flag: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "travel", "set-safe", "TravelSafe", "--safe=false"])
+                .unwrap()
+                .command,
+            Command::Travel(crate::commands::travel::TravelCommand::SetSafe {
+                safe: Some(false),
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "travel", "enable"])
+                .unwrap()
+                .command,
+            Command::Travel(crate::commands::travel::TravelCommand::Enable)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "travel", "disable"])
+                .unwrap()
+                .command,
+            Command::Travel(crate::commands::travel::TravelCommand::Disable)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "travel", "status"])
+                .unwrap()
+                .command,
+            Command::Travel(crate::commands::travel::TravelCommand::Status)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "audit-log", "list", "Team", "--limit", "10"])
+                .unwrap()
+                .command,
+            Command::AuditLog(crate::commands::audit_log::AuditLogCommand::List {
+                limit: Some(10),
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "audit-log", "verify", "Team"])
+                .unwrap()
+                .command,
+            Command::AuditLog(crate::commands::audit_log::AuditLogCommand::Verify { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dern",
+                "audit-log",
+                "export",
+                "Team",
+                "--out-file",
+                "audit.jsonl"
+            ])
+            .unwrap()
+            .command,
+            Command::AuditLog(crate::commands::audit_log::AuditLogCommand::Export { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dern",
+                "recovery-share",
+                "split",
+                "--threshold",
+                "2",
+                "--total",
+                "3"
+            ])
+            .unwrap()
+            .command,
+            Command::RecoveryShare(
+                crate::commands::recovery_share::RecoveryShareCommand::Split {
+                    threshold: 2,
+                    total: 3,
+                    ..
+                }
+            )
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dern",
+                "recovery-share",
+                "reconstruct",
+                "--share",
+                "s1",
+                "--share",
+                "s2"
+            ])
+            .unwrap()
+            .command,
+            Command::RecoveryShare(
+                crate::commands::recovery_share::RecoveryShareCommand::Reconstruct { .. }
+            )
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "recovery-share", "combine", "s1", "s2"])
+                .unwrap()
+                .command,
+            Command::RecoveryShare(
+                crate::commands::recovery_share::RecoveryShareCommand::Reconstruct { .. }
+            )
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "recovery-share", "verify", "dern-share:abc"])
+                .unwrap()
+                .command,
+            Command::RecoveryShare(
+                crate::commands::recovery_share::RecoveryShareCommand::Verify { .. }
+            )
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dern",
+                "workload",
+                "verify-jwt",
+                "--jwks",
+                "jwks.json",
+                "--issuer",
+                "https://iss.example",
+                "--audience",
+                "dern"
+            ])
+            .unwrap()
+            .command,
+            Command::Workload(crate::commands::workload::WorkloadCommand::VerifyJwt { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dern",
+                "workload",
+                "verify-oidc",
+                "--jwks",
+                "jwks.json",
+                "--issuer",
+                "https://iss.example",
+                "--audience",
+                "dern"
+            ])
+            .unwrap()
+            .command,
+            Command::Workload(crate::commands::workload::WorkloadCommand::VerifyJwt { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dern",
+                "workload",
+                "k8s-manifest",
+                "--namespace",
+                "prod",
+                "--target-secret-name",
+                "app-secret",
+                "--vault",
+                "Prod",
+                "--provider-url",
+                "https://dern.internal/secrets",
+                "--service-account",
+                "app-sa"
+            ])
+            .unwrap()
+            .command,
+            Command::Workload(crate::commands::workload::WorkloadCommand::K8sManifest { .. })
+        ));
+    }
+
+    #[test]
+    fn shell_completions_cover_all_top_level_commands() {
+        use clap::CommandFactory as _;
+        let cmd = Cli::command();
+        for shell in [
+            crate::completions::CompletionShell::Bash,
+            crate::completions::CompletionShell::Zsh,
+            crate::completions::CompletionShell::Fish,
+            crate::completions::CompletionShell::Powershell,
+        ] {
+            let script = crate::completions::render(&cmd, shell);
+            for kw in [
+                "read",
+                "inject",
+                "audit",
+                "import",
+                "export",
+                "plugin",
+                "completions",
+                "ssh-agent",
+                "travel",
+                "audit-log",
+                "recovery-share",
+                "workload",
+                "set-safe",
+                "combine",
+                "verify-oidc",
+            ] {
+                assert!(script.contains(kw), "{shell:?} script missing {kw}");
+            }
+        }
     }
 }

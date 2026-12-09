@@ -1,0 +1,1035 @@
+//! `dern import` and `dern export`: migration importers, dry-run previews,
+//! encrypted `.dern-backup` archives, FIDO CXF, and re-auth-gated plaintext exports.
+
+use std::collections::BTreeMap;
+use std::io::{IsTerminal as _, Read as _};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, Result, bail};
+use clap::{Args, ValueEnum};
+use dern_core::engine::Engine;
+use dern_core::ports::{Clock, Network, SpacePolicy, SystemClock, TrustStore};
+use dern_core::records::Argon2Params;
+use dern_core::vault::VaultRef;
+use dern_import::{
+    ApplyOptions, BackupOptions, ConflictReason, DotEnvMode, DuplicatePolicy, ExistingItemSummary,
+    ImportBatch, ImportLimits, ImportPreview, ImportSource, ImportedVault, KdbxCredentials,
+    PLAINTEXT_EXPORT_WARNING, ReauthConfirmation, apply_import, build_preview,
+    collect_engine_batch, export_backup, export_plaintext_csv, export_plaintext_json,
+    import_1password_csv, import_1pux_with_limits, import_apple_passwords_csv,
+    import_backup_with_limits, import_bitwarden_csv, import_bitwarden_json, import_browser_csv,
+    import_chrome_csv, import_cxf_batch, import_dotenv, import_edge_csv, import_firefox_csv,
+    import_json_secrets, import_kdbx_with_limits,
+};
+use zeroize::{Zeroize as _, Zeroizing};
+
+use crate::context::{
+    Ctx, confirm, print_json, resolve_vault, sanitize_terminal, write_private_atomic,
+};
+
+const MAX_IMPORT_READ_BYTES: usize = 64 * 1024 * 1024;
+
+/// Supported import formats for `dern import`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum ImportFormatArg {
+    /// Detect format automatically from extension, magic bytes, or headers.
+    #[default]
+    Auto,
+    /// 1Password `.1pux` archive.
+    #[value(name = "1pux", alias = "onepux")]
+    OnePux,
+    /// 1Password CSV export.
+    #[value(name = "1p-csv", alias = "1password-csv")]
+    OnePasswordCsv,
+    /// Bitwarden / Vaultwarden JSON export.
+    #[value(name = "bitwarden-json")]
+    BitwardenJson,
+    /// Bitwarden / Vaultwarden CSV export.
+    #[value(name = "bitwarden-csv")]
+    BitwardenCsv,
+    /// `KeePassXC` / `KeePass2` encrypted `.kdbx` v3/v4 database.
+    Kdbx,
+    /// Apple Passwords CSV export.
+    #[value(name = "apple-csv")]
+    AppleCsv,
+    /// Google Chrome CSV export.
+    #[value(name = "chrome-csv")]
+    ChromeCsv,
+    /// Microsoft Edge CSV export.
+    #[value(name = "edge-csv")]
+    EdgeCsv,
+    /// Mozilla Firefox CSV export.
+    #[value(name = "firefox-csv")]
+    FirefoxCsv,
+    /// Auto-detected browser CSV export.
+    #[value(name = "browser-csv", alias = "csv")]
+    BrowserCsv,
+    /// Developer `.env` file.
+    #[value(name = "dotenv", alias = "env")]
+    DotEnv,
+    /// Developer JSON secrets file.
+    #[value(name = "json", alias = "json-secrets")]
+    JsonSecrets,
+    /// FIDO Alliance Credential Exchange Format (CXF) passkeys.
+    #[value(name = "cxf", alias = "fido-cxf")]
+    Cxf,
+    /// Dern encrypted `.dern-backup` archive.
+    #[value(name = "dern-backup", alias = "backup")]
+    DernBackup,
+}
+
+/// Duplicate conflict policy for `dern import --on-conflict`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum ConflictPolicyArg {
+    /// Keep existing item and skip duplicate.
+    Skip,
+    /// Import duplicate as `"<name> (imported)"`.
+    Rename,
+    /// Replace existing item in place.
+    Overwrite,
+    /// Non-destructively merge missing fields, URLs, tags, TOTP, and passkeys.
+    #[default]
+    Merge,
+}
+
+impl ConflictPolicyArg {
+    const fn to_import(self) -> DuplicatePolicy {
+        match self {
+            Self::Skip => DuplicatePolicy::Skip,
+            Self::Rename => DuplicatePolicy::CreateConflictCopy,
+            Self::Overwrite => DuplicatePolicy::Overwrite,
+            Self::Merge => DuplicatePolicy::Merge,
+        }
+    }
+}
+
+/// Supported export formats for `dern export`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum ExportFormatArg {
+    /// Encrypted Argon2id + XChaCha20-Poly1305 `.dern-backup` archive.
+    #[default]
+    #[value(name = "dern-backup", alias = "backup")]
+    DernBackup,
+    /// FIDO Alliance Credential Exchange Format (CXF) passkey JSON.
+    Cxf,
+    /// Unencrypted CSV export (requires re-authentication + explicit risk acknowledgment).
+    #[value(name = "plaintext-csv")]
+    PlaintextCsv,
+    /// Unencrypted JSON export (requires re-authentication + explicit risk acknowledgment).
+    #[value(name = "plaintext-json")]
+    PlaintextJson,
+}
+
+/// Arguments for `dern import`.
+#[derive(Debug, Clone, Args)]
+#[allow(clippy::struct_excessive_bools)] // CLI boolean flags map directly to import options
+pub struct ImportArgs {
+    /// Source file path (or `-` to read UTF-8 text formats from stdin).
+    pub file: PathBuf,
+    /// Source format (`auto` detects from extension, magic bytes, and headers).
+    #[arg(long, value_enum, default_value = "auto")]
+    pub format: ImportFormatArg,
+    /// Override or target vault name for imported items.
+    #[arg(long)]
+    pub vault: Option<String>,
+    /// Target item name (for `.env` and JSON secrets imports).
+    #[arg(long)]
+    pub item_name: Option<String>,
+    /// Optional keyfile path when unlocking a `.kdbx` database.
+    #[arg(long)]
+    pub keyfile: Option<PathBuf>,
+    /// Policy for handling items colliding with existing vault entries.
+    #[arg(long = "on-conflict", value_enum, default_value = "merge")]
+    pub on_conflict: ConflictPolicyArg,
+    /// Preview planned vaults, item counts, conflicts, and warnings without writing.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Keep all `.env` keys inside a single `#Env` item instead of smart-splitting.
+    #[arg(long)]
+    pub single_env_item: bool,
+    /// Create new vaults with `Personal` policy instead of `Members`.
+    #[arg(long)]
+    pub personal: bool,
+    /// Skip items rejected by a vault's CUE schema as warnings instead of aborting.
+    #[arg(long)]
+    pub continue_on_error: bool,
+}
+
+/// Arguments for `dern export`.
+#[derive(Debug, Clone, Args)]
+pub struct ExportArgs {
+    /// Output file path (written atomically with mode 0600).
+    #[arg(long = "out-file", short = 'o')]
+    pub out_file: PathBuf,
+    /// Export format (`dern-backup`, `cxf`, `plaintext-csv`, `plaintext-json`).
+    #[arg(long, value_enum, default_value = "dern-backup")]
+    pub format: ExportFormatArg,
+    /// Restrict export to a single vault name or reference.
+    #[arg(long)]
+    pub vault: Option<String>,
+    /// Explicitly acknowledge the plaintext risk for `plaintext-csv` / `plaintext-json`.
+    #[arg(long = "acknowledge-plaintext-risk")]
+    pub acknowledge_plaintext_risk: bool,
+}
+
+fn read_file_bytes_bounded(path: &Path, what: &str) -> Result<Zeroizing<Vec<u8>>> {
+    if path == Path::new("-") {
+        let mut buf = Zeroizing::new(Vec::new());
+        let limit = u64::try_from(MAX_IMPORT_READ_BYTES + 1).expect("fits u64");
+        std::io::stdin()
+            .take(limit)
+            .read_to_end(&mut buf)
+            .with_context(|| format!("reading {what} from stdin"))?;
+        if buf.len() > MAX_IMPORT_READ_BYTES {
+            bail!("{what} input exceeds {MAX_IMPORT_READ_BYTES} bytes");
+        }
+        return Ok(buf);
+    }
+    let meta =
+        std::fs::symlink_metadata(path).with_context(|| format!("checking {}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!("refusing symlink for {what} file {}", path.display());
+    }
+    if !meta.is_file() {
+        bail!("{what} path {} is not a regular file", path.display());
+    }
+    if meta.len() > u64::try_from(MAX_IMPORT_READ_BYTES).expect("fits u64") {
+        bail!(
+            "{what} file {} exceeds {MAX_IMPORT_READ_BYTES} bytes",
+            path.display()
+        );
+    }
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    Ok(Zeroizing::new(bytes))
+}
+
+fn read_import_password(prompt: &str, allow_empty: bool) -> Result<Option<Zeroizing<String>>> {
+    if let Ok(pw) = std::env::var("DERN_IMPORT_PASSWORD") {
+        let z = Zeroizing::new(pw);
+        if z.is_empty() && !allow_empty {
+            bail!("DERN_IMPORT_PASSWORD cannot be empty");
+        }
+        return Ok(if z.is_empty() { None } else { Some(z) });
+    }
+    let pw = Zeroizing::new(rpassword::prompt_password(prompt).context("reading import password")?);
+    if pw.is_empty() {
+        if allow_empty {
+            return Ok(None);
+        }
+        bail!("password cannot be empty");
+    }
+    Ok(Some(pw))
+}
+
+fn read_new_backup_password() -> Result<Zeroizing<String>> {
+    if let Ok(pw) = std::env::var("DERN_BACKUP_PASSWORD") {
+        let z = Zeroizing::new(pw);
+        if z.is_empty() {
+            bail!("DERN_BACKUP_PASSWORD cannot be empty");
+        }
+        return Ok(z);
+    }
+    let p = Zeroizing::new(
+        rpassword::prompt_password("New backup password: ").context("reading backup password")?,
+    );
+    if p.is_empty() {
+        bail!("backup password cannot be empty");
+    }
+    let confirm_pw = Zeroizing::new(
+        rpassword::prompt_password("Confirm backup password: ")
+            .context("reading backup password confirmation")?,
+    );
+    if *p != *confirm_pw {
+        bail!("backup passwords do not match");
+    }
+    Ok(p)
+}
+
+/// Infers [`ImportFormatArg`] from file path, magic bytes, and UTF-8 headers.
+#[must_use]
+pub fn detect_import_format(path: &Path, bytes: &[u8]) -> ImportFormatArg {
+    if bytes.starts_with(b"DERNBKP1") {
+        return ImportFormatArg::DernBackup;
+    }
+    if bytes.starts_with(&[0x03, 0xD9, 0xA2, 0x9A, 0x67, 0xFB, 0x4B, 0xB5]) {
+        return ImportFormatArg::Kdbx;
+    }
+    if bytes.starts_with(b"PK\x03\x04") {
+        return ImportFormatArg::OnePux;
+    }
+
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if ext.eq_ignore_ascii_case("1pux") {
+            return ImportFormatArg::OnePux;
+        }
+        if ext.eq_ignore_ascii_case("kdbx") {
+            return ImportFormatArg::Kdbx;
+        }
+        if ext.eq_ignore_ascii_case("dern-backup") {
+            return ImportFormatArg::DernBackup;
+        }
+        if ext.eq_ignore_ascii_case("env") {
+            return ImportFormatArg::DotEnv;
+        }
+        if ext.eq_ignore_ascii_case("csv") {
+            return detect_csv_format(bytes);
+        }
+        if ext.eq_ignore_ascii_case("json") {
+            return detect_json_format(bytes);
+        }
+    }
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if lower == ".env" || lower.starts_with(".env.") {
+            return ImportFormatArg::DotEnv;
+        }
+    }
+
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let trimmed = text.trim_start();
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            return detect_json_format(bytes);
+        }
+        if let Some(first_line) = trimmed.lines().next() {
+            if first_line.contains(',') && !first_line.contains('=') {
+                return detect_csv_format(bytes);
+            }
+            if first_line.contains('=') {
+                return ImportFormatArg::DotEnv;
+            }
+        }
+    }
+    ImportFormatArg::DotEnv
+}
+
+fn detect_csv_format(bytes: &[u8]) -> ImportFormatArg {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return ImportFormatArg::BrowserCsv;
+    };
+    let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let header_lower = clean.lines().next().unwrap_or("").to_ascii_lowercase();
+    if header_lower.contains("login_uri") || header_lower.contains("login_username") {
+        return ImportFormatArg::BitwardenCsv;
+    }
+    if header_lower.contains("favorite")
+        || header_lower.contains("archived")
+        || (header_lower.contains("tags") && header_lower.contains("type"))
+    {
+        return ImportFormatArg::OnePasswordCsv;
+    }
+    ImportFormatArg::BrowserCsv
+}
+
+fn detect_json_format(bytes: &[u8]) -> ImportFormatArg {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return ImportFormatArg::JsonSecrets;
+    };
+    if let Some(obj) = val.as_object() {
+        if obj.contains_key("accounts")
+            && obj.get("header").and_then(|h| h.get("version")).is_some()
+        {
+            return ImportFormatArg::Cxf;
+        }
+        if obj.contains_key("items")
+            && (obj.contains_key("encrypted")
+                || obj.contains_key("folders")
+                || obj.contains_key("collections"))
+        {
+            return ImportFormatArg::BitwardenJson;
+        }
+    }
+    ImportFormatArg::JsonSecrets
+}
+
+/// Parses raw import bytes into an [`ImportBatch`] using `args` and optional credentials.
+pub fn parse_import_batch(
+    args: &ImportArgs,
+    bytes: &[u8],
+    password: Option<&str>,
+    keyfile: Option<&[u8]>,
+) -> Result<ImportBatch> {
+    let limits = ImportLimits::default();
+    let format = match args.format {
+        ImportFormatArg::Auto => detect_import_format(&args.file, bytes),
+        explicit => explicit,
+    };
+    let vault_name = args
+        .vault
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Personal");
+    let item_name = args
+        .item_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let as_utf8 = || -> Result<Zeroizing<String>> {
+        let s = std::str::from_utf8(bytes)
+            .map_err(|_| anyhow::anyhow!("import file must be valid UTF-8"))?;
+        Ok(Zeroizing::new(s.to_owned()))
+    };
+
+    let mut batch = match format {
+        ImportFormatArg::Auto => unreachable!("resolved above"),
+        ImportFormatArg::OnePux => import_1pux_with_limits(bytes, &limits)?,
+        ImportFormatArg::OnePasswordCsv => import_1password_csv(&as_utf8()?)?,
+        ImportFormatArg::BitwardenJson => import_bitwarden_json(&as_utf8()?)?,
+        ImportFormatArg::BitwardenCsv => import_bitwarden_csv(&as_utf8()?)?,
+        ImportFormatArg::Kdbx => {
+            let creds = KdbxCredentials {
+                password: password.filter(|p| !p.is_empty()),
+                keyfile,
+            };
+            import_kdbx_with_limits(bytes, &creds, &limits)?
+        }
+        ImportFormatArg::AppleCsv => import_apple_passwords_csv(&as_utf8()?)?,
+        ImportFormatArg::ChromeCsv => import_chrome_csv(&as_utf8()?)?,
+        ImportFormatArg::EdgeCsv => import_edge_csv(&as_utf8()?)?,
+        ImportFormatArg::FirefoxCsv => import_firefox_csv(&as_utf8()?)?,
+        ImportFormatArg::BrowserCsv => import_browser_csv(&as_utf8()?)?,
+        ImportFormatArg::DotEnv => {
+            let mode = if args.single_env_item {
+                DotEnvMode::SingleEnvItem
+            } else {
+                DotEnvMode::SmartSplit
+            };
+            import_dotenv(&as_utf8()?, vault_name, item_name.unwrap_or("env"), mode)?
+        }
+        ImportFormatArg::JsonSecrets => {
+            import_json_secrets(&as_utf8()?, vault_name, item_name.unwrap_or("secrets"))?
+        }
+        ImportFormatArg::Cxf => import_cxf_batch(&as_utf8()?, vault_name)?,
+        ImportFormatArg::DernBackup => {
+            let pw = password
+                .filter(|p| !p.is_empty())
+                .context("backup password is required for .dern-backup")?;
+            let (_header, b) = import_backup_with_limits(bytes, pw, &limits)?;
+            b
+        }
+    };
+
+    if let Some(target_vault) = args
+        .vault
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        remap_batch_vault(&mut batch, target_vault);
+    }
+
+    Ok(batch)
+}
+
+fn remap_batch_vault(batch: &mut ImportBatch, target_vault: &str) {
+    let mut merged = ImportedVault::new(target_vault);
+    for mut v in batch.vaults.drain(..) {
+        if merged.config.is_none() {
+            merged.config = v.config.take();
+        }
+        for mut item in v.items.drain(..) {
+            target_vault.clone_into(&mut item.vault_name);
+            merged.items.push(item);
+        }
+    }
+    if !merged.items.is_empty() {
+        batch.vaults.push(merged);
+    }
+}
+
+/// Collects existing item summaries across readable vaults for dry-run preview.
+pub async fn collect_existing_summaries<N: Network, T: TrustStore, C: Clock>(
+    engine: &Engine<N, T, C>,
+) -> Result<Vec<ExistingItemSummary>> {
+    let mut existing = Vec::new();
+    for vref in engine.list_vaults().await? {
+        if let Ok(view) = engine.open_vault(&vref).await {
+            existing.extend(ExistingItemSummary::from_vault_view(&view));
+        }
+    }
+    Ok(existing)
+}
+
+/// Runs `dern import`.
+pub async fn run_import(ctx: &Ctx, args: &ImportArgs) -> Result<i32> {
+    let bytes = read_file_bytes_bounded(&args.file, "import")?;
+    let detected_format = match args.format {
+        ImportFormatArg::Auto => detect_import_format(&args.file, &bytes),
+        explicit => explicit,
+    };
+
+    let keyfile = args
+        .keyfile
+        .as_deref()
+        .map(|p| read_file_bytes_bounded(p, "keyfile"))
+        .transpose()?;
+
+    let password = match detected_format {
+        ImportFormatArg::Kdbx => read_import_password(
+            "KeePass master password (leave blank if keyfile-only): ",
+            keyfile.is_some(),
+        )?,
+        ImportFormatArg::DernBackup => read_import_password("Dern backup password: ", false)?,
+        _ => None,
+    };
+
+    let mut batch = parse_import_batch(
+        args,
+        &bytes,
+        password.as_deref().map(String::as_str),
+        keyfile.as_deref().map(Vec::as_slice),
+    )?;
+    drop(bytes);
+    drop(password);
+    drop(keyfile);
+
+    let (engine, _) = ctx.engine().await?;
+
+    if args.dry_run {
+        let existing = collect_existing_summaries(&engine).await?;
+        let preview = build_preview(&batch, &existing);
+        batch.zeroize();
+        if ctx.is_json() {
+            print_json(&preview_to_json(&preview))?;
+        } else {
+            print_preview_human(&preview);
+        }
+        return Ok(0);
+    }
+
+    let options = ApplyOptions {
+        duplicate_policy: args.on_conflict.to_import(),
+        per_item_overrides: BTreeMap::new(),
+        new_vault_policy: if args.personal {
+            SpacePolicy::Personal
+        } else {
+            SpacePolicy::Members
+        },
+        continue_on_item_error: args.continue_on_error,
+    };
+
+    let source = batch.source;
+    let report = apply_import(&engine, &batch, &options).await?;
+    batch.zeroize();
+
+    if ctx.is_json() {
+        print_json(&apply_report_to_json(source, &report))?;
+    } else {
+        println!(
+            "Imported from {}: {} item(s) written, {} merged, {} skipped, {} attachment(s), {} passkey(s).",
+            source.label(),
+            report.written_items,
+            report.merged_items,
+            report.skipped_items,
+            report.uploaded_attachments,
+            report.imported_passkeys,
+        );
+        for (name, vref) in &report.created_vaults {
+            println!(
+                "  created vault: {} ({})",
+                sanitize_terminal(name),
+                sanitize_terminal(vref.as_str())
+            );
+        }
+        for w in &report.warnings {
+            eprintln!("warning: {}", sanitize_terminal(&w.message));
+        }
+        if source.is_plaintext_file() {
+            eprintln!("{}", dern_import::PLAINTEXT_CLEANUP_REMINDER);
+        }
+    }
+    Ok(0)
+}
+
+/// Runs `dern export`.
+pub async fn run_export(ctx: &Ctx, args: &ExportArgs) -> Result<i32> {
+    let (engine, _) = ctx.engine().await?;
+    let now = SystemClock.now();
+    let vref: Option<VaultRef> = match args.vault.as_deref() {
+        Some(v) => Some(resolve_vault(&engine, v).await?),
+        None => None,
+    };
+
+    match args.format {
+        ExportFormatArg::DernBackup => {
+            let pw = read_new_backup_password()?;
+            let mut batch = collect_engine_batch_filtered(&engine, vref.as_ref()).await?;
+            let vault_count = batch.vaults.len();
+            let item_count = batch.total_items();
+            let att_count = batch.total_attachments();
+            let bytes = Zeroizing::new(export_backup(
+                &batch,
+                &pw,
+                &BackupOptions {
+                    account_did: Some(engine.identity().did.clone()),
+                    created_at: now,
+                    argon2: Argon2Params::DEFAULT,
+                },
+            )?);
+            batch.zeroize();
+            write_private_atomic(&args.out_file, &bytes)?;
+            if ctx.is_json() {
+                print_json(&serde_json::json!({
+                    "format": "dern-backup",
+                    "outFile": args.out_file.display().to_string(),
+                    "vaultCount": vault_count,
+                    "itemCount": item_count,
+                    "attachmentCount": att_count,
+                    "bytes": bytes.len(),
+                }))?;
+            } else {
+                println!(
+                    "Exported encrypted .dern-backup ({vault_count} vault(s), {item_count} item(s), {att_count} attachment(s)) to {} (0600).",
+                    args.out_file.display()
+                );
+            }
+        }
+        ExportFormatArg::Cxf => {
+            let cxf = engine.export_passkeys_cxf(vref.as_ref()).await?;
+            write_private_atomic(&args.out_file, cxf.as_bytes())?;
+            if ctx.is_json() {
+                print_json(&serde_json::json!({
+                    "format": "cxf",
+                    "outFile": args.out_file.display().to_string(),
+                    "bytes": cxf.len(),
+                }))?;
+            } else {
+                println!(
+                    "Exported passkeys (FIDO CXF) to {} (0600).",
+                    args.out_file.display()
+                );
+            }
+        }
+        ExportFormatArg::PlaintextCsv | ExportFormatArg::PlaintextJson => {
+            eprintln!("{PLAINTEXT_EXPORT_WARNING}");
+            let confirmation =
+                verify_plaintext_export_reauth(ctx, args.acknowledge_plaintext_risk, now)?;
+            let mut batch = collect_engine_batch_filtered(&engine, vref.as_ref()).await?;
+            let vault_count = batch.vaults.len();
+            let item_count = batch.total_items();
+            let exported = match args.format {
+                ExportFormatArg::PlaintextCsv => export_plaintext_csv(&batch, &confirmation)?,
+                ExportFormatArg::PlaintextJson => export_plaintext_json(&batch, &confirmation)?,
+                _ => unreachable!(),
+            };
+            batch.zeroize();
+            write_private_atomic(&args.out_file, exported.contents.as_bytes())?;
+            let fmt_name = match args.format {
+                ExportFormatArg::PlaintextCsv => "plaintext-csv",
+                ExportFormatArg::PlaintextJson => "plaintext-json",
+                _ => unreachable!(),
+            };
+            if ctx.is_json() {
+                print_json(&serde_json::json!({
+                    "format": fmt_name,
+                    "outFile": args.out_file.display().to_string(),
+                    "vaultCount": vault_count,
+                    "itemCount": item_count,
+                    "bytes": exported.contents.len(),
+                    "warning": exported.security_warning,
+                }))?;
+            } else {
+                println!(
+                    "Exported {item_count} item(s) across {vault_count} vault(s) ({fmt_name}) to {} (0600).",
+                    args.out_file.display()
+                );
+            }
+        }
+    }
+    Ok(0)
+}
+
+async fn collect_engine_batch_filtered<N: Network, T: TrustStore, C: Clock>(
+    engine: &Engine<N, T, C>,
+    vault_filter: Option<&VaultRef>,
+) -> Result<ImportBatch> {
+    let mut batch = collect_engine_batch(engine).await?;
+    if let Some(target_ref) = vault_filter {
+        let view = engine.open_vault(target_ref).await?;
+        batch
+            .vaults
+            .retain(|v| v.name.eq_ignore_ascii_case(&view.name));
+    }
+    Ok(batch)
+}
+
+/// Requires explicit plaintext risk acknowledgment and re-authenticates against
+/// the device's encrypted keyring before permitting plaintext export.
+pub fn verify_plaintext_export_reauth(
+    ctx: &Ctx,
+    acknowledge_flag: bool,
+    now_secs: u64,
+) -> Result<ReauthConfirmation> {
+    let acknowledged = if acknowledge_flag {
+        true
+    } else if std::io::stdin().is_terminal() {
+        confirm("Proceed with unencrypted plaintext export?")?
+    } else {
+        bail!(
+            "plaintext export refused in non-interactive mode without --acknowledge-plaintext-risk"
+        );
+    };
+    if !acknowledged {
+        bail!("plaintext export cancelled");
+    }
+
+    let passphrase = if std::env::var_os("DERN_PASSPHRASE").is_some()
+        || !std::io::stdin().is_terminal()
+    {
+        ctx.passphrase()?
+    } else {
+        let p = Zeroizing::new(
+            rpassword::prompt_password("Re-enter Dern passphrase to authorize plaintext export: ")
+                .context("reading passphrase for re-authentication")?,
+        );
+        if p.is_empty() {
+            bail!("an empty passphrase is not allowed");
+        }
+        p
+    };
+
+    // Cryptographically verify the passphrase against the sealed keyring on disk.
+    let ring = ctx.keyring_with_passphrase(passphrase)?;
+    let _contents = ring
+        .load()
+        .context("re-authentication failed: invalid Dern passphrase")?;
+
+    Ok(ReauthConfirmation::confirm(true, true, now_secs)?)
+}
+
+fn preview_to_json(p: &ImportPreview) -> serde_json::Value {
+    let vaults: Vec<serde_json::Value> = p
+        .planned_vaults
+        .iter()
+        .map(|v| {
+            serde_json::json!({
+                "name": v.name,
+                "itemCount": v.item_count,
+                "attachmentCount": v.attachment_count,
+                "passkeyCount": v.passkey_count,
+                "typeCounts": v.type_counts,
+                "requiredCoreTypes": v.required_core_types,
+            })
+        })
+        .collect();
+    let conflicts: Vec<serde_json::Value> = p
+        .conflicts
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "vaultName": c.vault_name,
+                "itemIndex": c.item_index,
+                "importedName": c.imported_name,
+                "importedKind": c.imported_kind,
+                "existingItemId": c.existing_item_id,
+                "existingName": c.existing_name,
+                "reason": match c.reason {
+                    ConflictReason::SameName => "sameName",
+                    ConflictReason::SameCredentialId => "sameCredentialId",
+                    ConflictReason::SameUrlAndUsername => "sameUrlAndUsername",
+                },
+            })
+        })
+        .collect();
+    let warnings: Vec<serde_json::Value> = p
+        .warnings
+        .iter()
+        .map(|w| {
+            serde_json::json!({
+                "vaultName": w.vault_name,
+                "itemName": w.item_name,
+                "message": w.message,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "dryRun": true,
+        "source": p.source.label(),
+        "plannedVaults": vaults,
+        "totalItems": p.total_items,
+        "totalAttachments": p.total_attachments,
+        "totalAttachmentBytes": p.total_attachment_bytes,
+        "totalPasskeys": p.total_passkeys,
+        "typeBreakdown": p.type_breakdown,
+        "conflicts": conflicts,
+        "warnings": warnings,
+        "securityReminder": p.security_reminder,
+    })
+}
+
+fn apply_report_to_json(
+    source: ImportSource,
+    report: &dern_import::ApplyReport,
+) -> serde_json::Value {
+    let created: Vec<serde_json::Value> = report
+        .created_vaults
+        .iter()
+        .map(|(n, v)| serde_json::json!({ "name": n, "vault": v.as_str() }))
+        .collect();
+    let warnings: Vec<serde_json::Value> = report
+        .warnings
+        .iter()
+        .map(|w| {
+            serde_json::json!({
+                "vaultName": w.vault_name,
+                "itemName": w.item_name,
+                "message": w.message,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "source": source.label(),
+        "createdVaults": created,
+        "writtenItems": report.written_items,
+        "mergedItems": report.merged_items,
+        "skippedItems": report.skipped_items,
+        "uploadedAttachments": report.uploaded_attachments,
+        "importedPasskeys": report.imported_passkeys,
+        "warnings": warnings,
+    })
+}
+
+fn print_preview_human(p: &ImportPreview) {
+    println!("Dry-run preview for {}:", p.source.label());
+    println!(
+        "  Total: {} item(s), {} attachment(s) ({} bytes), {} passkey(s)",
+        p.total_items, p.total_attachments, p.total_attachment_bytes, p.total_passkeys
+    );
+    for pv in &p.planned_vaults {
+        println!(
+            "  vault {:<20} {} item(s), {} attachment(s), {} passkey(s)",
+            sanitize_terminal(&pv.name),
+            pv.item_count,
+            pv.attachment_count,
+            pv.passkey_count
+        );
+    }
+    if !p.conflicts.is_empty() {
+        println!("  Conflicts ({}):", p.conflicts.len());
+        for c in &p.conflicts {
+            println!(
+                "    - {}/{} matches existing {}",
+                sanitize_terminal(&c.vault_name),
+                sanitize_terminal(&c.imported_name),
+                sanitize_terminal(&c.existing_name)
+            );
+        }
+    }
+    for w in &p.warnings {
+        eprintln!("warning: {}", sanitize_terminal(&w.message));
+    }
+    eprintln!("{}", p.security_reminder);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use dern_core::device::{DeviceEvent, DeviceState};
+    use dern_core::engine::{Engine, PERSONAL_SKEY};
+    use dern_core::fsm::StateMachine as _;
+    use dern_core::keys::{DeviceKeys, DeviceKind, LocalIdentity};
+    use dern_core::nsid;
+    use dern_core::ports::SystemClock;
+    use dern_core::ports::memory::{MemoryNetwork, MemoryTrust};
+    use dern_core::vault::VaultRef;
+    use dern_import::{
+        ApplyOptions, BackupOptions, DuplicatePolicy, apply_import, build_preview,
+        collect_engine_batch, export_backup, export_plaintext_csv, import_backup,
+    };
+    use dern_store::{AccountProfile, Keyring, PassphraseProtector};
+
+    use super::{
+        ConflictPolicyArg, ImportArgs, ImportFormatArg, collect_existing_summaries,
+        detect_import_format, parse_import_batch, verify_plaintext_export_reauth,
+    };
+    use crate::context::Ctx;
+
+    #[test]
+    fn auto_detects_supported_import_formats() {
+        assert_eq!(
+            detect_import_format(PathBuf::from("export.1pux").as_path(), b"PK\x03\x04dummy"),
+            ImportFormatArg::OnePux
+        );
+        assert_eq!(
+            detect_import_format(PathBuf::from("db.kdbx").as_path(), b""),
+            ImportFormatArg::Kdbx
+        );
+        assert_eq!(
+            detect_import_format(PathBuf::from("arc.bin").as_path(), b"DERNBKP1"),
+            ImportFormatArg::DernBackup
+        );
+        assert_eq!(
+            detect_import_format(
+                PathBuf::from("bw.csv").as_path(),
+                b"folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n"
+            ),
+            ImportFormatArg::BitwardenCsv
+        );
+        assert_eq!(
+            detect_import_format(
+                PathBuf::from("chrome.csv").as_path(),
+                b"name,url,username,password,note\n"
+            ),
+            ImportFormatArg::BrowserCsv
+        );
+        assert_eq!(
+            detect_import_format(
+                PathBuf::from("bw.json").as_path(),
+                br#"{"encrypted":false,"folders":[],"items":[]}"#
+            ),
+            ImportFormatArg::BitwardenJson
+        );
+        assert_eq!(
+            detect_import_format(PathBuf::from(".env.prod").as_path(), b"API_KEY=secret\n"),
+            ImportFormatArg::DotEnv
+        );
+    }
+
+    #[tokio::test]
+    async fn import_preview_conflict_resolution_and_backup_round_trip() {
+        let net = MemoryNetwork::new();
+        let (engine, _) = Engine::init_account(
+            net.client("did:plc:alice", "alice.test"),
+            MemoryTrust::default(),
+            SystemClock,
+            "cli",
+        )
+        .await
+        .unwrap();
+        let personal = VaultRef::parse(&format!(
+            "at:space/did:plc:alice/{}/{}",
+            nsid::VAULT_SPACE,
+            PERSONAL_SKEY
+        ))
+        .unwrap();
+
+        let csv_data =
+            b"name,url,username,password,note\nGitHub,https://github.com,alice,pw-1,dev\n";
+        let args = ImportArgs {
+            file: PathBuf::from("chrome.csv"),
+            format: ImportFormatArg::Auto,
+            vault: Some("Personal".into()),
+            item_name: None,
+            keyfile: None,
+            on_conflict: ConflictPolicyArg::Skip,
+            dry_run: true,
+            single_env_item: false,
+            personal: true,
+            continue_on_error: false,
+        };
+        let batch = parse_import_batch(&args, csv_data, None, None).unwrap();
+        let existing = collect_existing_summaries(&engine).await.unwrap();
+        let preview = build_preview(&batch, &existing);
+        assert_eq!(preview.total_items, 1);
+        assert_eq!(preview.conflicts.len(), 0);
+
+        // Dry run wrote nothing.
+        assert!(
+            engine
+                .open_vault(&personal)
+                .await
+                .unwrap()
+                .items()
+                .is_empty()
+        );
+
+        // Apply import, then re-import with conflict detection (`Skip`).
+        let report = apply_import(
+            &engine,
+            &batch,
+            &ApplyOptions {
+                duplicate_policy: DuplicatePolicy::Skip,
+                ..ApplyOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.written_items, 1);
+
+        let existing2 = collect_existing_summaries(&engine).await.unwrap();
+        let preview2 = build_preview(&batch, &existing2);
+        assert_eq!(preview2.conflicts.len(), 1);
+
+        // Export encrypted `.dern-backup` and verify decryption.
+        let collected = collect_engine_batch(&engine).await.unwrap();
+        let backup_bytes = export_backup(
+            &collected,
+            "backup-pass-123",
+            &BackupOptions {
+                account_did: Some("did:plc:alice".into()),
+                created_at: 1_700_000_000,
+                argon2: dern_core::records::Argon2Params::DEFAULT,
+            },
+        )
+        .unwrap();
+        let (hdr, restored) = import_backup(&backup_bytes, "backup-pass-123").unwrap();
+        assert_eq!(hdr.account_did.as_deref(), Some("did:plc:alice"));
+        assert_eq!(restored.total_items(), 1);
+    }
+
+    #[test]
+    fn plaintext_export_requires_ack_and_valid_reauth() {
+        let dir = tempfile::tempdir().unwrap();
+        let pass = "correct-reauth-pw";
+        let ring = Keyring::new(
+            dir.path().join("keyring.json"),
+            PassphraseProtector::new(pass.to_owned()).unwrap(),
+        );
+        let mut contents = ring.load().unwrap();
+        let dev = DeviceKeys::generate();
+        let did = "did:plc:aliceaaaaaaaaaaaaaaaaaaa";
+        let state = DeviceState::Fresh
+            .handle(DeviceEvent::InitAccount {
+                did: did.into(),
+                device: dev.id(),
+            })
+            .unwrap()
+            .0;
+        contents
+            .add_profile(AccountProfile::new(
+                "Personal",
+                did,
+                Some(LocalIdentity {
+                    did: did.into(),
+                    device: dev,
+                    kind: DeviceKind::Full,
+                    name: "cli".into(),
+                    account: None,
+                }),
+                state,
+                None,
+            ))
+            .unwrap();
+        ring.save(&contents).unwrap();
+
+        let good_ctx = Ctx::with_test_passphrase(dir.path().to_path_buf(), pass);
+        let bad_ctx = Ctx::with_test_passphrase(dir.path().to_path_buf(), "wrong-pw");
+
+        assert!(verify_plaintext_export_reauth(&good_ctx, false, 100).is_err());
+        assert!(verify_plaintext_export_reauth(&bad_ctx, true, 100).is_err());
+        let conf = verify_plaintext_export_reauth(&good_ctx, true, 100).unwrap();
+        let batch = parse_import_batch(
+            &ImportArgs {
+                file: PathBuf::from(".env"),
+                format: ImportFormatArg::DotEnv,
+                vault: Some("Personal".into()),
+                item_name: Some("app".into()),
+                keyfile: None,
+                on_conflict: ConflictPolicyArg::Merge,
+                dry_run: false,
+                single_env_item: true,
+                personal: true,
+                continue_on_error: false,
+            },
+            b"API_KEY=secret-123\n",
+            None,
+            None,
+        )
+        .unwrap();
+        let exp = export_plaintext_csv(&batch, &conf).unwrap();
+        assert!(exp.security_warning.contains("WARNING"));
+        assert!(exp.contents.contains("API_KEY") || exp.contents.contains("app"));
+    }
+}

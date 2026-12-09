@@ -11,7 +11,8 @@ use dern_core::ports::{Clock, Network, TrustStore};
 use zeroize::Zeroizing;
 
 use crate::context::{
-    Ctx, resolve_vault, sanitize_terminal, sanitize_terminal_keep_newlines, write_private_new,
+    Ctx, print_json, resolve_vault, sanitize_terminal, sanitize_terminal_keep_newlines,
+    write_private_new,
 };
 
 const MAX_CXF_INPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -69,13 +70,14 @@ pub enum PasskeyCommand {
 /// Runs `dern passkey ...`.
 pub async fn run(ctx: &Ctx, cmd: PasskeyCommand) -> Result<i32> {
     let (engine, _) = ctx.engine().await?;
-    run_with_engine(&engine, cmd).await
+    run_with_engine(&engine, cmd, ctx.is_json()).await
 }
 
 #[allow(clippy::too_many_lines)] // flat subcommand dispatcher across passkey commands
 async fn run_with_engine<N: Network, T: TrustStore, C: Clock>(
     engine: &dern_core::engine::Engine<N, T, C>,
     cmd: PasskeyCommand,
+    json: bool,
 ) -> Result<i32> {
     match cmd {
         PasskeyCommand::List { vault, rp_id } => {
@@ -84,6 +86,31 @@ async fn run_with_engine<N: Network, T: TrustStore, C: Clock>(
                 None => None,
             };
             let entries = list_filtered(engine, vref.as_ref(), rp_id.as_deref()).await?;
+            if json {
+                let arr: Vec<serde_json::Value> = entries
+                    .iter()
+                    .map(|e| {
+                        serde_json::json!({
+                            "vault": e.vault.as_str(),
+                            "targetVault": e.target_vault.as_str(),
+                            "vaultName": e.vault_name,
+                            "itemId": e.item_id,
+                            "itemName": e.item_name,
+                            "itemType": e.item_kind.as_str(),
+                            "attached": e.attached,
+                            "needsRotation": e.needs_rotation,
+                            "rpId": e.credential.rp_id,
+                            "rpName": e.credential.rp_name,
+                            "userName": e.credential.user_name,
+                            "credentialId": e.credential.credential_id_b64(),
+                            "algorithm": e.credential.algorithm.name(),
+                            "signCount": e.credential.sign_count,
+                        })
+                    })
+                    .collect();
+                print_json(&serde_json::Value::Array(arr))?;
+                return Ok(0);
+            }
             for entry in entries {
                 let mut tags = Vec::new();
                 if entry.attached {
@@ -341,7 +368,21 @@ mod tests {
                 PasskeyCommand::List {
                     vault: Some("Personal".into()),
                     rp_id: Some("github.com".into()),
-                }
+                },
+                false,
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            run_with_engine(
+                &engine,
+                PasskeyCommand::List {
+                    vault: Some("Personal".into()),
+                    rp_id: None,
+                },
+                true,
             )
             .await
             .unwrap(),
@@ -354,7 +395,8 @@ mod tests {
                     vault: "Personal".into(),
                     name: "GitHub Passkey".into(),
                     credential_id: None,
-                }
+                },
+                false,
             )
             .await
             .unwrap(),
@@ -380,7 +422,8 @@ mod tests {
                 PasskeyCommand::ExportCxf {
                     out: Some(out_file.clone()),
                     vault: Some("Personal".into()),
-                }
+                },
+                false,
             )
             .await
             .unwrap(),
@@ -403,7 +446,8 @@ mod tests {
                     vault: "Personal".into(),
                     name: "Linear".into(),
                     credential_id: None,
-                }
+                },
+                false,
             )
             .await
             .unwrap(),
@@ -421,7 +465,8 @@ mod tests {
                     vault: "Personal".into(),
                     name: "GitHub Passkey".into(),
                     credential_id: None,
-                }
+                },
+                false,
             )
             .await
             .unwrap(),
@@ -438,7 +483,8 @@ mod tests {
                 PasskeyCommand::ImportCxf {
                     vault: "Personal".into(),
                     file: out_file,
-                }
+                },
+                false,
             )
             .await
             .unwrap(),
