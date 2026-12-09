@@ -43,7 +43,14 @@ use crate::protocol::{
     ActionApproval, ActionKind, AgentRequest, AgentResponse, AgentStatus, EnvResult, ItemDetail,
     ItemSearchResult, LockReason, NmhWireMessage, PairingCodeAction, PasskeyAssertionPayload,
     PasskeyAssertionResult, PasskeyCreatePayload, PasskeyCreatedResult, PendingPairing,
-    ProfileInfo, PutItemPayload, TotpResult, UnlockMethod, VaultSummary,
+    ProfileInfo, PutItemPayload, SshSignResult, TotpResult, UnlockMethod, VaultSummary,
+};
+use crate::ssh::{
+    ApprovalHandlerSshPolicy, SSH_AGENT_RSA_SHA2_256, SSH_AGENT_RSA_SHA2_512, SshAgentBackend,
+    SshAgentServer, SshIdentity, SshKeyAlgorithm, SshKeyEntry, SshPrivateKey, SshSigHashAlgorithm,
+    SshSignPolicy, SshSignPolicyRequest, build_sshsig_signed_data, create_ssh_sig_armor,
+    inspect_sshsig_namespace, parse_ssh_key_entry, resolve_unique_identity,
+    ssh_socket_path_for_home,
 };
 
 /// Default idle auto-lock TTL (15 minutes).
@@ -461,6 +468,28 @@ pub trait AgentBackend: Send + Sync {
         vault: Option<&str>,
         req: PasskeyAssertionPayload,
     ) -> Result<PasskeyAssertionResult>;
+    /// Lists decrypted active `#SshKey` entries in the unlocked profile's vaults.
+    async fn list_ssh_key_entries(&self) -> Result<Vec<SshKeyEntry>> {
+        let hits = self.search_items(None, "", false, false).await?;
+        let mut out = Vec::new();
+        for hit in hits {
+            if hit.kind != "#SshKey" || hit.archived || hit.trashed {
+                continue;
+            }
+            if let Ok(detail) = self.get_item(&hit.vault, &hit.item_id).await
+                && let Some(priv_pem) = detail.fields.get("privateKey")
+            {
+                out.push(SshKeyEntry {
+                    vault: detail.vault.clone(),
+                    item_id: detail.item_id.clone(),
+                    item_name: detail.name.clone(),
+                    private_key_pem: Zeroizing::new(priv_pem.clone()),
+                    public_key_field: detail.fields.get("publicKey").cloned(),
+                });
+            }
+        }
+        Ok(out)
+    }
     /// Immediately clears and zeroizes all unlocked keys, `KeyringContents`,
     /// `Engine` views, and caches.
     fn zeroize_and_clear(&mut self);
@@ -945,6 +974,31 @@ where
         )))
     }
 
+    async fn list_ssh_key_entries(&self) -> Result<Vec<SshKeyEntry>> {
+        let engine = self.engine()?;
+        let mut entries = Vec::new();
+        for vref in engine.list_vaults().await? {
+            let Ok(view) = engine.read_vault(&vref).await else {
+                continue;
+            };
+            for item in view.items().into_values() {
+                if item.plaintext.kind.as_str() != "#SshKey" {
+                    continue;
+                }
+                if let Some(priv_pem) = item.plaintext.fields.get("privateKey") {
+                    entries.push(SshKeyEntry {
+                        vault: vref.as_str().to_owned(),
+                        item_id: item.record.item_id.clone(),
+                        item_name: item.plaintext.name.clone(),
+                        private_key_pem: Zeroizing::new(priv_pem.clone()),
+                        public_key_field: item.plaintext.fields.get("publicKey").cloned(),
+                    });
+                }
+            }
+        }
+        Ok(entries)
+    }
+
     fn zeroize_and_clear(&mut self) {
         self.contents.0.zeroize();
         for view in self.view_cache.values_mut() {
@@ -1350,6 +1404,9 @@ pub struct AgentConfig {
     pub home: PathBuf,
     /// Bound IPC socket path (Unix) or Named Pipe address (Windows).
     pub socket_path: PathBuf,
+    /// Optional `OpenSSH` `SSH_AUTH_SOCK` Unix socket path served alongside
+    /// local IPC (Unix only).
+    pub ssh_socket_path: Option<PathBuf>,
     /// Idle auto-lock timeout.
     pub idle_ttl: Duration,
     /// Periodic check interval for idle TTL and suspend/sleep-jump detection.
@@ -1370,9 +1427,14 @@ impl AgentConfig {
     pub fn for_home(home: impl Into<PathBuf>) -> Self {
         let home = home.into();
         let socket_path = socket_path_for_home(&home);
+        #[cfg(unix)]
+        let ssh_socket_path = Some(ssh_socket_path_for_home(&home));
+        #[cfg(not(unix))]
+        let ssh_socket_path = None;
         Self {
             home,
             socket_path,
+            ssh_socket_path,
             idle_ttl: DEFAULT_IDLE_TTL,
             sleep_check_interval: DEFAULT_SLEEP_CHECK_INTERVAL,
             clipboard_ttl: DEFAULT_CLIPBOARD_TTL,
@@ -1380,6 +1442,14 @@ impl AgentConfig {
             peer_policy: PeerPolicy::default(),
             require_nmh_pairing: true,
         }
+    }
+
+    /// Overrides the `OpenSSH` `SSH_AUTH_SOCK` path (`None` disables the
+    /// standalone SSH agent listener on [`AgentServer`]).
+    #[must_use]
+    pub fn with_ssh_socket_path(mut self, path: Option<PathBuf>) -> Self {
+        self.ssh_socket_path = path;
+        self
     }
 }
 
@@ -1402,14 +1472,15 @@ struct DaemonState {
 }
 
 /// Local unlock daemon managing unlocked keyring/engine state, auto-lock,
-/// sleep-jump detection, OS lock watchers, concealed clipboard, and E2E Native
-/// Messaging sessions.
+/// sleep-jump detection, OS lock watchers, concealed clipboard, `OpenSSH`
+/// agent (`SSH_AUTH_SOCK`), and E2E Native Messaging sessions.
 pub struct AgentServer {
     config: AgentConfig,
     clock: Arc<dyn ClockSource>,
     clipboard: Arc<ConcealedClipboard>,
     factory: Arc<dyn AgentBackendFactory>,
     approval: Arc<dyn ApprovalHandler>,
+    ssh_sign_policy: Arc<dyn SshSignPolicy>,
     lock_trigger: LockTrigger,
     watcher: Arc<dyn OsLockWatcher>,
     state: Arc<Mutex<DaemonState>>,
@@ -1447,12 +1518,15 @@ impl AgentServer {
         lock_trigger: LockTrigger,
     ) -> Self {
         let (shutdown_tx, _rx) = watch::channel(false);
+        let ssh_sign_policy: Arc<dyn SshSignPolicy> =
+            Arc::new(ApprovalHandlerSshPolicy::new(Arc::clone(&approval)));
         Self {
             config,
             clock,
             clipboard: Arc::new(clipboard),
             factory,
             approval,
+            ssh_sign_policy,
             lock_trigger,
             watcher,
             state: Arc::new(Mutex::new(DaemonState::default())),
@@ -1480,6 +1554,14 @@ impl AgentServer {
         )
     }
 
+    /// Attaches a custom [`SshSignPolicy`] gating every SSH sign request
+    /// (replacing the default [`ApprovalHandlerSshPolicy`] bridge).
+    #[must_use]
+    pub fn with_ssh_sign_policy(mut self, policy: Arc<dyn SshSignPolicy>) -> Self {
+        self.ssh_sign_policy = policy;
+        self
+    }
+
     /// Returns the daemon's [`LockTrigger`] handle.
     #[must_use]
     pub fn lock_trigger(&self) -> LockTrigger {
@@ -1496,6 +1578,30 @@ impl AgentServer {
     #[must_use]
     pub fn socket_path(&self) -> &Path {
         &self.config.socket_path
+    }
+
+    /// Returns the configured `OpenSSH` `SSH_AUTH_SOCK` path, if enabled.
+    #[must_use]
+    pub fn ssh_socket_path(&self) -> Option<&Path> {
+        self.config.ssh_socket_path.as_deref()
+    }
+
+    /// Returns an [`SshAgentBackend`] backed directly by this daemon's unlocked state.
+    #[must_use]
+    pub fn ssh_backend(&self) -> Arc<dyn SshAgentBackend> {
+        Arc::new(AgentServerSshBackend(self.clone_handles()))
+    }
+
+    /// Lists unlocked active `#SshKey` identities directly from the daemon.
+    pub async fn list_identities(&self) -> Result<Vec<SshIdentity>> {
+        self.clone_handles().list_ssh_identities().await
+    }
+
+    /// Signs `data` with the unlocked `#SshKey` matching `key_id` directly on the daemon.
+    pub async fn sign_with_key(&self, key_id: &str, data: &[u8], flags: u32) -> Result<Vec<u8>> {
+        self.clone_handles()
+            .sign_ssh_raw_by_selector(key_id, data, flags, None)
+            .await
     }
 
     /// Signals the daemon server loop to lock and shut down gracefully.
@@ -1585,8 +1691,9 @@ impl AgentServer {
         }
     }
 
-    /// Starts the OS-authenticated IPC server, background idle/sleep-jump
-    /// ticker, and OS lock watcher until [`Self::shutdown`] is invoked.
+    /// Starts the OS-authenticated IPC server, optional `SSH_AUTH_SOCK` server,
+    /// background idle/sleep-jump ticker, and OS lock watcher until [`Self::shutdown`]
+    /// is invoked.
     pub async fn serve(&self) -> Result<()> {
         self.serve_with_ready(None).await
     }
@@ -1596,9 +1703,29 @@ impl AgentServer {
     pub async fn serve_with_ready(&self, ready_tx: Option<oneshot::Sender<PathBuf>>) -> Result<()> {
         let mut listener =
             IpcListener::bind(&self.config.socket_path, self.config.peer_policy.clone())?;
+        let ssh_server = if let Some(ssh_path) = &self.config.ssh_socket_path {
+            if ssh_path == &self.config.socket_path {
+                return Err(AgentError::InvalidRequest(
+                    "ssh_socket_path must differ from IPC socket_path".into(),
+                ));
+            }
+            Some(SshAgentServer::with_peer_policy(
+                ssh_path,
+                self.ssh_backend(),
+                self.config.peer_policy.clone(),
+            )?)
+        } else {
+            None
+        };
+
         if let Some(tx) = ready_tx {
             let _ = tx.send(listener.address().to_path_buf());
         }
+
+        let ssh_handle = ssh_server.map(|srv| {
+            let ssh_shutdown = self.shutdown_tx.subscribe();
+            tokio::spawn(async move { srv.serve(ssh_shutdown).await })
+        });
 
         let watcher_shutdown = self.shutdown_tx.subscribe();
         let watcher_trigger = self.lock_trigger.clone();
@@ -1647,6 +1774,9 @@ impl AgentServer {
             }
         }
         watcher_handle.abort();
+        if let Some(h) = ssh_handle {
+            let _ = h.await;
+        }
         Ok(())
     }
 
@@ -1657,6 +1787,7 @@ impl AgentServer {
             clipboard: Arc::clone(&self.clipboard),
             factory: Arc::clone(&self.factory),
             approval: Arc::clone(&self.approval),
+            ssh_sign_policy: Arc::clone(&self.ssh_sign_policy),
             lock_trigger: self.lock_trigger.clone(),
             state: Arc::clone(&self.state),
         }
@@ -1672,6 +1803,31 @@ impl AgentServer {
     }
 }
 
+struct AgentServerSshBackend(ServerConnHandles);
+
+#[async_trait]
+impl SshAgentBackend for AgentServerSshBackend {
+    async fn list_identities(&self) -> Result<Vec<SshIdentity>> {
+        match self.0.list_ssh_identities().await {
+            Ok(list) => Ok(list),
+            Err(AgentError::Locked) => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn sign_raw(
+        &self,
+        public_blob: &[u8],
+        data: &[u8],
+        flags: u32,
+        peer: Option<&PeerIdentity>,
+    ) -> Result<Vec<u8>> {
+        self.0
+            .sign_ssh_raw_by_blob(public_blob, data, flags, peer)
+            .await
+    }
+}
+
 #[derive(Clone)]
 struct ServerConnHandles {
     config: AgentConfig,
@@ -1679,8 +1835,81 @@ struct ServerConnHandles {
     clipboard: Arc<ConcealedClipboard>,
     factory: Arc<dyn AgentBackendFactory>,
     approval: Arc<dyn ApprovalHandler>,
+    ssh_sign_policy: Arc<dyn SshSignPolicy>,
     lock_trigger: LockTrigger,
     state: Arc<Mutex<DaemonState>>,
+}
+
+#[derive(Clone, Copy)]
+enum SshKeyLookup<'a> {
+    Selector(&'a str),
+    PublicBlob(&'a [u8]),
+}
+
+fn resolve_ssh_signing_key(
+    entries: Vec<SshKeyEntry>,
+    lookup: SshKeyLookup<'_>,
+    explicit_flags: Option<u32>,
+) -> Result<(SshIdentity, SshPrivateKey, u32)> {
+    let mut parsed: Vec<(SshIdentity, SshPrivateKey)> = Vec::with_capacity(entries.len());
+    let mut direct_parse_err: Option<AgentError> = None;
+    for entry in entries {
+        match parse_ssh_key_entry(&entry) {
+            Ok(pair) => parsed.push(pair),
+            Err(e) => {
+                if let SshKeyLookup::Selector(sel) = lookup
+                    && (entry.item_id == sel.trim() || entry.item_name == sel.trim())
+                {
+                    direct_parse_err = Some(e);
+                }
+            }
+        }
+    }
+
+    let (identity, priv_key) = match lookup {
+        SshKeyLookup::Selector(sel) => {
+            let ids: Vec<SshIdentity> = parsed.iter().map(|(id, _)| id.clone()).collect();
+            match resolve_unique_identity(&ids, sel) {
+                Ok(chosen) => {
+                    let fp = chosen.fingerprint_sha256.clone();
+                    let item_id = chosen.item_id.clone();
+                    parsed
+                        .into_iter()
+                        .find(|(id, _)| id.fingerprint_sha256 == fp && id.item_id == item_id)
+                        .ok_or_else(|| AgentError::NotFound(format!("SSH key {sel:?}")))?
+                }
+                Err(AgentError::NotFound(_)) if direct_parse_err.is_some() => {
+                    return Err(direct_parse_err.expect("checked is_some"));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        SshKeyLookup::PublicBlob(blob) => parsed
+            .into_iter()
+            .find(|(id, _)| id.public_blob == blob)
+            .ok_or_else(|| AgentError::NotFound("SSH key for requested public blob".into()))?,
+    };
+
+    let effective_flags = explicit_flags.unwrap_or(match priv_key.algorithm() {
+        SshKeyAlgorithm::Rsa => SSH_AGENT_RSA_SHA2_512,
+        SshKeyAlgorithm::Ed25519 | SshKeyAlgorithm::EcdsaNistP256 => 0,
+    });
+    let unsupported_flags = effective_flags & !(SSH_AGENT_RSA_SHA2_256 | SSH_AGENT_RSA_SHA2_512);
+    if unsupported_flags != 0 {
+        return Err(AgentError::Unsupported(format!(
+            "unsupported SSH agent sign flags: 0x{effective_flags:x}"
+        )));
+    }
+    if priv_key.algorithm() == SshKeyAlgorithm::Rsa
+        && (effective_flags & (SSH_AGENT_RSA_SHA2_256 | SSH_AGENT_RSA_SHA2_512)) == 0
+    {
+        return Err(AgentError::Unsupported(
+            "legacy SHA-1 ssh-rsa signing is disabled; pass SSH_AGENT_RSA_SHA2_256 or SSH_AGENT_RSA_SHA2_512"
+                .into(),
+        ));
+    }
+
+    Ok((identity, priv_key, effective_flags))
 }
 
 impl ServerConnHandles {
@@ -1710,12 +1939,134 @@ impl ServerConnHandles {
         })
     }
 
+    async fn list_ssh_identities(&self) -> Result<Vec<SshIdentity>> {
+        let entries = {
+            let mut guard = self.state.lock().await;
+            if guard.shutdown {
+                return Err(AgentError::Locked);
+            }
+            AgentServer::check_auto_lock_state(
+                &mut guard,
+                self.clock.as_ref(),
+                &self.clipboard,
+                &self.lock_trigger,
+            );
+            let rt = guard.unlocked.as_mut().ok_or(AgentError::Locked)?;
+            let entries = rt.backend.list_ssh_key_entries().await?;
+            AgentServer::touch_activity_state(&mut guard, self.clock.as_ref());
+            entries
+        };
+        let mut identities = Vec::new();
+        for entry in entries {
+            if let Ok((id, priv_key)) = parse_ssh_key_entry(&entry) {
+                drop(priv_key);
+                identities.push(id);
+            }
+        }
+        Ok(identities)
+    }
+
+    async fn sign_ssh_raw_by_selector(
+        &self,
+        selector: &str,
+        data: &[u8],
+        flags: u32,
+        peer: Option<&PeerIdentity>,
+    ) -> Result<Vec<u8>> {
+        let (_id, sig) = self
+            .sign_ssh_common(SshKeyLookup::Selector(selector), data, Some(flags), peer)
+            .await?;
+        Ok(sig)
+    }
+
+    async fn sign_ssh_raw_by_blob(
+        &self,
+        public_blob: &[u8],
+        data: &[u8],
+        flags: u32,
+        peer: Option<&PeerIdentity>,
+    ) -> Result<Vec<u8>> {
+        let (_id, sig) = self
+            .sign_ssh_common(
+                SshKeyLookup::PublicBlob(public_blob),
+                data,
+                Some(flags),
+                peer,
+            )
+            .await?;
+        Ok(sig)
+    }
+
+    async fn sign_ssh_common(
+        &self,
+        lookup: SshKeyLookup<'_>,
+        data: &[u8],
+        explicit_flags: Option<u32>,
+        peer: Option<&PeerIdentity>,
+    ) -> Result<(SshIdentity, Vec<u8>)> {
+        let entries = {
+            let mut guard = self.state.lock().await;
+            if guard.shutdown {
+                return Err(AgentError::Locked);
+            }
+            AgentServer::check_auto_lock_state(
+                &mut guard,
+                self.clock.as_ref(),
+                &self.clipboard,
+                &self.lock_trigger,
+            );
+            let rt = guard.unlocked.as_mut().ok_or(AgentError::Locked)?;
+            rt.backend.list_ssh_key_entries().await?
+        };
+
+        let (identity, priv_key, effective_flags) =
+            resolve_ssh_signing_key(entries, lookup, explicit_flags)?;
+
+        let policy_req = SshSignPolicyRequest {
+            vault: identity.vault.clone(),
+            item_id: identity.item_id.clone(),
+            item_name: identity.item_name.clone(),
+            key_type: identity.key_type.clone(),
+            fingerprint_sha256: identity.fingerprint_sha256.clone(),
+            sshsig_namespace: inspect_sshsig_namespace(data),
+            flags: effective_flags,
+            payload_len: data.len(),
+            peer: peer.cloned(),
+        };
+        if !self.ssh_sign_policy.authorize_ssh_sign(&policy_req).await? {
+            return Err(AgentError::ActionDenied(
+                "SSH signature denied by approval policy".into(),
+            ));
+        }
+
+        {
+            let mut guard = self.state.lock().await;
+            if guard.shutdown {
+                return Err(AgentError::Locked);
+            }
+            AgentServer::check_auto_lock_state(
+                &mut guard,
+                self.clock.as_ref(),
+                &self.clipboard,
+                &self.lock_trigger,
+            );
+            if guard.unlocked.is_none() {
+                return Err(AgentError::Locked);
+            }
+            AgentServer::touch_activity_state(&mut guard, self.clock.as_ref());
+        }
+
+        let sig = priv_key.sign_wire(data, effective_flags)?;
+        drop(priv_key);
+        Ok((identity, sig))
+    }
+
     // Exhaustive request dispatch across all `AgentRequest` variants in one place.
     #[allow(clippy::too_many_lines)]
     async fn dispatch(
         &self,
         req: AgentRequest,
-        _peer: Option<&PeerIdentity>,
+        peer: Option<&PeerIdentity>,
     ) -> Result<AgentResponse> {
         // Check auto-lock (idle TTL, sleep-jump, OS lock trigger) before any op.
         {
@@ -1763,6 +2114,11 @@ impl ServerConnHandles {
                         .filter(|s| s.is_paired())
                         .count(),
                     socket_path: self.config.socket_path.display().to_string(),
+                    ssh_socket_path: self
+                        .config
+                        .ssh_socket_path
+                        .as_ref()
+                        .map(|p| p.display().to_string()),
                     version: env!("CARGO_PKG_VERSION").to_owned(),
                 }))
             }
@@ -1813,6 +2169,11 @@ impl ServerConnHandles {
                         last_lock_reason: None,
                         paired_nmh_sessions: paired,
                         socket_path: self.config.socket_path.display().to_string(),
+                        ssh_socket_path: self
+                            .config
+                            .ssh_socket_path
+                            .as_ref()
+                            .map(|p| p.display().to_string()),
                         version: env!("CARGO_PKG_VERSION").to_owned(),
                     }
                 };
@@ -1994,9 +2355,57 @@ impl ServerConnHandles {
                     approved,
                 }))
             }
-            AgentRequest::SshSign(_payload) => Err(AgentError::Unsupported(
-                "SSH agent signing (SshSign) is stubbed for Phase 7".into(),
-            )),
+            AgentRequest::ListSshIdentities => {
+                let identities = self.list_ssh_identities().await?;
+                Ok(AgentResponse::SshIdentities { identities })
+            }
+            AgentRequest::SshSign(payload) => {
+                let raw_data = Zeroizing::new(decode_b64_any(&payload.data_b64, "SSH sign data")?);
+                if let Some(ns) = payload.namespace.as_deref() {
+                    let signed_data =
+                        build_sshsig_signed_data(ns, SshSigHashAlgorithm::Sha512, &raw_data)?;
+                    let (identity, sig_blob) = self
+                        .sign_ssh_common(
+                            SshKeyLookup::Selector(&payload.key_id),
+                            &signed_data,
+                            None,
+                            peer,
+                        )
+                        .await?;
+                    let armor = create_ssh_sig_armor(
+                        &identity.public_blob,
+                        ns,
+                        SshSigHashAlgorithm::Sha512,
+                        &sig_blob,
+                    )?;
+                    Ok(AgentResponse::SshSign(SshSignResult { signature: armor }))
+                } else {
+                    let (_identity, sig_blob) = self
+                        .sign_ssh_common(
+                            SshKeyLookup::Selector(&payload.key_id),
+                            &raw_data,
+                            None,
+                            peer,
+                        )
+                        .await?;
+                    Ok(AgentResponse::SshSign(SshSignResult {
+                        signature: BASE64_STD.encode(&sig_blob),
+                    }))
+                }
+            }
+            AgentRequest::SshSignRaw {
+                key_id,
+                data_b64,
+                flags,
+            } => {
+                let data = Zeroizing::new(decode_b64_any(&data_b64, "SSH raw sign data")?);
+                let sig = self
+                    .sign_ssh_raw_by_selector(&key_id, &data, flags, peer)
+                    .await?;
+                Ok(AgentResponse::SshSignRaw {
+                    signature_b64: BASE64_STD.encode(&sig),
+                })
+            }
             AgentRequest::NmhExchange { origin, message } => {
                 self.handle_nmh_exchange(&origin, message).await
             }
@@ -2108,9 +2517,15 @@ impl ServerConnHandles {
                 Err(e) => return Err(e),
             }
         };
-        if matches!(inner_req, AgentRequest::NmhExchange { .. }) {
-            return Err(AgentError::Protocol(
-                "nested NmhExchange is not permitted".into(),
+        if matches!(
+            inner_req,
+            AgentRequest::NmhExchange { .. }
+                | AgentRequest::ListSshIdentities
+                | AgentRequest::SshSign(_)
+                | AgentRequest::SshSignRaw { .. }
+        ) {
+            return Err(AgentError::Unauthorized(
+                "operation is not permitted over browser Native Messaging".into(),
             ));
         }
         let inner_resp = self.handle_request(inner_req, None).await;

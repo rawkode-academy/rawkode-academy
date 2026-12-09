@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::AgentErrorCode;
+use crate::ssh::SshIdentity;
 
 /// Reason the agent daemon locked or cleared unlocked memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +60,9 @@ pub struct AgentStatus {
     pub paired_nmh_sessions: usize,
     /// Bound IPC socket path or named pipe address.
     pub socket_path: String,
+    /// Bound OpenSSH `SSH_AUTH_SOCK` socket path, if active on this daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_socket_path: Option<String>,
     /// Daemon crate version string.
     pub version: String,
 }
@@ -797,15 +801,17 @@ impl Zeroize for ActionApproval {
     }
 }
 
-/// Payload for `SshSign` (stubbed cleanly for Phase 7).
+/// Payload for `SshSign`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SshSignPayload {
-    /// Target SSH key item name or fingerprint.
+    /// Target SSH key item name, item ID, `SHA256:...` fingerprint, or public key.
     pub key_id: String,
     /// Base64-encoded challenge/payload to sign.
     pub data_b64: String,
-    /// Optional SSHSIG namespace.
+    /// Optional `SSHSIG` namespace (for example `"git"`). When present, returns
+    /// standard `-----BEGIN SSH SIGNATURE-----` armor; otherwise returns a
+    /// base64-encoded `OpenSSH` wire signature blob.
     #[serde(default)]
     pub namespace: Option<String>,
 }
@@ -835,11 +841,12 @@ impl Drop for SshSignPayload {
 
 impl ZeroizeOnDrop for SshSignPayload {}
 
-/// Response payload for `SshSign` (reserved for Phase 7).
+/// Response payload for `SshSign`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SshSignResult {
-    /// SSH signature string.
+    /// Armored `SSHSIG` signature (`-----BEGIN SSH SIGNATURE-----...`) when
+    /// `namespace` was supplied, or base64-encoded SSH wire signature blob.
     pub signature: String,
 }
 
@@ -1126,8 +1133,22 @@ pub enum AgentRequest {
         #[serde(default)]
         confirm_code: Option<String>,
     },
-    /// SSH agent signing request (stubbed cleanly for Phase 7).
+    /// Lists unlocked active `#SshKey` identities visible to the SSH agent.
+    ListSshIdentities,
+    /// SSH agent signing request (`SSHSIG` when `namespace` is `Some`, or raw
+    /// SSH wire signature otherwise).
     SshSign(SshSignPayload),
+    /// Raw `OpenSSH` agent signing request preserving `SSH_AGENTC_SIGN_REQUEST`
+    /// flags (such as `SSH_AGENT_RSA_SHA2_256` / `SSH_AGENT_RSA_SHA2_512`).
+    SshSignRaw {
+        /// Target SSH key item name, item ID, fingerprint, or base64 public blob.
+        key_id: String,
+        /// Base64-encoded challenge/payload to sign.
+        data_b64: String,
+        /// `OpenSSH` wire signature flags.
+        #[serde(default)]
+        flags: u32,
+    },
     /// Relayed E2E-encrypted Native Messaging frame from `dern-nmh`.
     NmhExchange {
         /// Validated caller extension origin.
@@ -1218,7 +1239,13 @@ impl std::fmt::Debug for AgentRequest {
                 .field("vault", vault)
                 .field("item", item)
                 .finish_non_exhaustive(),
+            Self::ListSshIdentities => f.write_str("AgentRequest::ListSshIdentities"),
             Self::SshSign(p) => f.debug_tuple("AgentRequest::SshSign").field(p).finish(),
+            Self::SshSignRaw { key_id, flags, .. } => f
+                .debug_struct("AgentRequest::SshSignRaw")
+                .field("key_id", key_id)
+                .field("flags", flags)
+                .finish_non_exhaustive(),
             Self::NmhExchange { origin, message } => f
                 .debug_struct("AgentRequest::NmhExchange")
                 .field("origin", origin)
@@ -1231,7 +1258,11 @@ impl std::fmt::Debug for AgentRequest {
 impl Zeroize for AgentRequest {
     fn zeroize(&mut self) {
         match self {
-            Self::Status | Self::Lock | Self::ListProfiles | Self::ListVaults => {}
+            Self::Status
+            | Self::Lock
+            | Self::ListProfiles
+            | Self::ListVaults
+            | Self::ListSshIdentities => {}
             Self::Unlock {
                 method,
                 profile_did,
@@ -1287,6 +1318,15 @@ impl Zeroize for AgentRequest {
                 confirm_code.zeroize();
             }
             Self::SshSign(payload) => payload.zeroize(),
+            Self::SshSignRaw {
+                key_id,
+                data_b64,
+                flags,
+            } => {
+                key_id.zeroize();
+                data_b64.zeroize();
+                flags.zeroize();
+            }
             Self::NmhExchange { origin, message } => {
                 origin.zeroize();
                 message.zeroize();
@@ -1348,8 +1388,18 @@ pub enum AgentResponse {
     },
     /// Result of an explicit action approval query.
     Approval(ActionApproval),
-    /// SSH signature result (Phase 7).
+    /// Unlocked SSH identities.
+    SshIdentities {
+        /// Non-secret public SSH identities.
+        identities: Vec<SshIdentity>,
+    },
+    /// SSH signature result.
     SshSign(SshSignResult),
+    /// Raw `OpenSSH` wire signature result.
+    SshSignRaw {
+        /// Base64-encoded SSH wire signature blob.
+        signature_b64: String,
+    },
     /// Relayed E2E Native Messaging wire response.
     NmhExchange(NmhWireMessage),
     /// Typed error response.
@@ -1409,7 +1459,12 @@ impl std::fmt::Debug for AgentResponse {
                 .field("confirmed", confirmed)
                 .finish(),
             Self::Approval(a) => f.debug_tuple("AgentResponse::Approval").field(a).finish(),
+            Self::SshIdentities { identities } => f
+                .debug_struct("AgentResponse::SshIdentities")
+                .field("count", &identities.len())
+                .finish(),
             Self::SshSign(s) => f.debug_tuple("AgentResponse::SshSign").field(s).finish(),
+            Self::SshSignRaw { .. } => f.write_str("AgentResponse::SshSignRaw([REDACTED])"),
             Self::NmhExchange(m) => f
                 .debug_tuple("AgentResponse::NmhExchange")
                 .field(m)
@@ -1458,7 +1513,9 @@ impl Zeroize for AgentResponse {
                 confirmed.zeroize();
             }
             Self::Approval(a) => a.zeroize(),
+            Self::SshIdentities { identities } => identities.clear(),
             Self::SshSign(s) => s.zeroize(),
+            Self::SshSignRaw { signature_b64 } => signature_b64.zeroize(),
             Self::NmhExchange(m) => m.zeroize(),
         }
     }

@@ -299,7 +299,7 @@ pub async fn connect_ipc(address: impl AsRef<Path>) -> Result<IpcStream> {
 }
 
 #[cfg(unix)]
-struct PlatformListener {
+pub(crate) struct UnixSocketListener {
     listener: tokio::net::UnixListener,
     socket_path: PathBuf,
     lock_path: PathBuf,
@@ -307,7 +307,7 @@ struct PlatformListener {
 }
 
 #[cfg(unix)]
-impl Drop for PlatformListener {
+impl Drop for UnixSocketListener {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.socket_path);
         let _ = std::fs::remove_file(&self.lock_path);
@@ -315,46 +315,8 @@ impl Drop for PlatformListener {
 }
 
 #[cfg(unix)]
-fn socket_lock_path(socket_path: &Path) -> PathBuf {
-    let mut os = socket_path.as_os_str().to_owned();
-    os.push(".lock");
-    PathBuf::from(os)
-}
-
-#[cfg(unix)]
-fn ensure_secure_socket_dir(dir: &Path) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
-
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true).mode(0o700);
-    builder
-        .create(dir)
-        .map_err(|e| AgentError::Ipc(format!("creating socket dir {}: {e}", dir.display())))?;
-
-    let meta = std::fs::symlink_metadata(dir)
-        .map_err(|e| AgentError::Ipc(format!("checking socket dir {}: {e}", dir.display())))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(AgentError::Ipc(format!(
-            "socket directory {} must be a real directory, not a symlink",
-            dir.display()
-        )));
-    }
-    let my_uid = rustix::process::geteuid().as_raw();
-    if meta.uid() != my_uid {
-        return Err(AgentError::Unauthorized(format!(
-            "socket directory {} is owned by uid {}, expected {my_uid}",
-            dir.display(),
-            meta.uid()
-        )));
-    }
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-        .map_err(|e| AgentError::Ipc(format!("chmod 0700 {}: {e}", dir.display())))?;
-    Ok(())
-}
-
-#[cfg(unix)]
-impl PlatformListener {
-    fn bind(socket_path: &Path) -> Result<Self> {
+impl UnixSocketListener {
+    pub(crate) fn bind(socket_path: &Path) -> Result<Self> {
         use std::os::unix::fs::{
             FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
         };
@@ -387,9 +349,10 @@ impl PlatformListener {
             .map_err(|e| AgentError::Ipc(format!("chmod {}: {e}", lock_path.display())))?;
 
         lock_file.try_lock().map_err(|e| match e {
-            std::fs::TryLockError::WouldBlock => {
-                AgentError::Ipc("another dern-agent instance is already running".into())
-            }
+            std::fs::TryLockError::WouldBlock => AgentError::Ipc(format!(
+                "socket {} is already in use",
+                socket_path.display()
+            )),
             std::fs::TryLockError::Error(err) => {
                 AgentError::Ipc(format!("locking {}: {err}", lock_path.display()))
             }
@@ -442,7 +405,14 @@ impl PlatformListener {
         })
     }
 
-    async fn accept(&mut self, policy: &PeerPolicy) -> Result<IpcStream> {
+    pub(crate) fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    pub(crate) async fn accept_verified(
+        &mut self,
+        policy: &PeerPolicy,
+    ) -> Result<(tokio::net::UnixStream, PeerIdentity)> {
         let (stream, _addr) = self
             .listener
             .accept()
@@ -450,6 +420,59 @@ impl PlatformListener {
             .map_err(|e| AgentError::Ipc(format!("accepting unix connection: {e}")))?;
         let peer = verify_unix_peer(&stream)?;
         policy.check(&peer)?;
+        Ok((stream, peer))
+    }
+}
+
+#[cfg(unix)]
+struct PlatformListener(UnixSocketListener);
+
+#[cfg(unix)]
+fn socket_lock_path(socket_path: &Path) -> PathBuf {
+    let mut os = socket_path.as_os_str().to_owned();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+#[cfg(unix)]
+fn ensure_secure_socket_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder
+        .create(dir)
+        .map_err(|e| AgentError::Ipc(format!("creating socket dir {}: {e}", dir.display())))?;
+
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|e| AgentError::Ipc(format!("checking socket dir {}: {e}", dir.display())))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(AgentError::Ipc(format!(
+            "socket directory {} must be a real directory, not a symlink",
+            dir.display()
+        )));
+    }
+    let my_uid = rustix::process::geteuid().as_raw();
+    if meta.uid() != my_uid {
+        return Err(AgentError::Unauthorized(format!(
+            "socket directory {} is owned by uid {}, expected {my_uid}",
+            dir.display(),
+            meta.uid()
+        )));
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| AgentError::Ipc(format!("chmod 0700 {}: {e}", dir.display())))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+impl PlatformListener {
+    fn bind(socket_path: &Path) -> Result<Self> {
+        Ok(Self(UnixSocketListener::bind(socket_path)?))
+    }
+
+    async fn accept(&mut self, policy: &PeerPolicy) -> Result<IpcStream> {
+        let (stream, peer) = self.0.accept_verified(policy).await?;
         Ok(IpcStream {
             inner: PlatformStream::Unix(stream),
             peer,
@@ -463,31 +486,7 @@ struct PlatformClient;
 #[cfg(unix)]
 impl PlatformClient {
     async fn connect(socket_path: &Path) -> Result<IpcStream> {
-        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
-
-        let meta = std::fs::symlink_metadata(socket_path).map_err(|e| {
-            AgentError::Ipc(format!("socket {} unavailable: {e}", socket_path.display()))
-        })?;
-        if !meta.file_type().is_socket() {
-            return Err(AgentError::Ipc(format!(
-                "{} is not a Unix domain socket",
-                socket_path.display()
-            )));
-        }
-        let my_uid = rustix::process::geteuid().as_raw();
-        if meta.uid() != my_uid {
-            return Err(AgentError::Unauthorized(format!(
-                "socket {} is owned by uid {}, expected {my_uid}",
-                socket_path.display(),
-                meta.uid()
-            )));
-        }
-        let stream = tokio::net::UnixStream::connect(socket_path)
-            .await
-            .map_err(|e| {
-                AgentError::Ipc(format!("connecting to {}: {e}", socket_path.display()))
-            })?;
-        let peer = verify_unix_peer(&stream)?;
+        let (stream, peer) = connect_verified_unix_socket(socket_path).await?;
         Ok(IpcStream {
             inner: PlatformStream::Unix(stream),
             peer,
@@ -496,7 +495,37 @@ impl PlatformClient {
 }
 
 #[cfg(unix)]
-fn verify_unix_peer(stream: &tokio::net::UnixStream) -> Result<PeerIdentity> {
+pub(crate) async fn connect_verified_unix_socket(
+    socket_path: &Path,
+) -> Result<(tokio::net::UnixStream, PeerIdentity)> {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+
+    let meta = std::fs::symlink_metadata(socket_path).map_err(|e| {
+        AgentError::Ipc(format!("socket {} unavailable: {e}", socket_path.display()))
+    })?;
+    if !meta.file_type().is_socket() {
+        return Err(AgentError::Ipc(format!(
+            "{} is not a Unix domain socket",
+            socket_path.display()
+        )));
+    }
+    let my_uid = rustix::process::geteuid().as_raw();
+    if meta.uid() != my_uid {
+        return Err(AgentError::Unauthorized(format!(
+            "socket {} is owned by uid {}, expected {my_uid}",
+            socket_path.display(),
+            meta.uid()
+        )));
+    }
+    let stream = tokio::net::UnixStream::connect(socket_path)
+        .await
+        .map_err(|e| AgentError::Ipc(format!("connecting to {}: {e}", socket_path.display())))?;
+    let peer = verify_unix_peer(&stream)?;
+    Ok((stream, peer))
+}
+
+#[cfg(unix)]
+pub(crate) fn verify_unix_peer(stream: &tokio::net::UnixStream) -> Result<PeerIdentity> {
     let cred = stream
         .peer_cred()
         .map_err(|e| AgentError::Unauthorized(format!("reading peer credentials: {e}")))?;

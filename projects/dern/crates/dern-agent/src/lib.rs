@@ -14,6 +14,9 @@
 //! * [`nmh`]: Chrome/Firefox 4-byte LE Native Messaging framing (max 1 MiB),
 //!   extension-origin validation, and [`NmhChannel`] with ephemeral X-Wing +
 //!   `XChaCha20-Poly1305` + 6-digit SAS pairing confirmation.
+//! * [`ssh`]: `openssh-key-v1` parser/signer (`Ed25519`, `ECDSA P-256`, `RSA`),
+//!   `OpenSSH` `SSH_AUTH_SOCK` agent (`SshAgentServer`), [`SshSignPolicy`]
+//!   authorization hook, and Git `gpg.format = ssh` (`SSHSIG`) helpers.
 
 pub mod client;
 pub mod clipboard;
@@ -23,6 +26,7 @@ pub mod nmh;
 pub mod protectors;
 pub mod protocol;
 pub mod server;
+pub mod ssh;
 
 pub use client::AgentClient;
 pub use clipboard::{
@@ -58,4 +62,18 @@ pub use server::{
     DEFAULT_IDLE_TTL, DEFAULT_SLEEP_CHECK_INTERVAL, DefaultApprovalHandler, DefaultOsLockWatcher,
     DernBackendFactory, EngineBackend, EngineBuilder, LockTrigger, ManualClockSource,
     NoopLockWatcher, OsLockWatcher, SystemClockSource, compute_totp_now, parse_logind_line,
+};
+pub use ssh::{
+    AgentClientSshBackend, ApprovalHandlerSshPolicy, DERN_SSH_AUTH_SOCK_ENV, GitSshSignConfig,
+    MAX_SSH_AGENT_FRAME_BYTES, SSH_AGENT_ENV, SSH_AGENT_FAILURE, SSH_AGENT_IDENTITIES_ANSWER,
+    SSH_AGENT_RSA_SHA2_256, SSH_AGENT_RSA_SHA2_512, SSH_AGENT_SIGN_RESPONSE, SSH_AGENT_SUCCESS,
+    SSH_AGENTC_EXTENSION, SSH_AGENTC_REQUEST_IDENTITIES, SSH_AGENTC_SIGN_REQUEST, SshAgentBackend,
+    SshAgentHandle, SshAgentServer, SshIdentity, SshKeyAlgorithm, SshKeyEntry, SshPrivateKey,
+    SshSigHashAlgorithm, SshSignPolicy, SshSignPolicyRequest, build_sshsig_signed_data,
+    create_ssh_sig_armor, default_ssh_socket_path, format_ssh_public_key_line, git_ssh_sign_config,
+    git_ssh_sign_config_snippet, handle_ssh_agent_stream, inspect_sshsig_namespace,
+    parse_openssh_public_key, read_ssh_agent_frame, resolve_unique_identity,
+    sign_git_commit_payload, sign_sshsig_with_key, ssh_agent_request_identities,
+    ssh_agent_sign_request, ssh_fingerprint_sha256, ssh_socket_path_for_home,
+    write_ssh_agent_frame,
 };

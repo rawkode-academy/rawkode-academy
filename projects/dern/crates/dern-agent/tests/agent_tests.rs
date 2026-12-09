@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL;
+use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_URL};
 use dern_agent::clipboard::{ConcealedClipboard, MockClipboardBackend};
 use dern_agent::ipc::{IpcListener, PeerPolicy, connect_ipc};
 use dern_agent::nmh::{
@@ -30,13 +30,19 @@ use dern_agent::server::{
     EngineBuilder, LockTrigger, ManualClockSource, NoopLockWatcher, parse_logind_line,
 };
 use dern_agent::{
-    ActionKind, AgentClient, AgentError, AgentRequest, AgentResponse, LockReason, NmhWireMessage,
-    PairingCodeAction, PasskeyAssertionPayload, PasskeyCreatePayload, PutItemPayload,
-    SshSignPayload, UnlockMethod,
+    ActionKind, AgentClient, AgentError, AgentRequest, AgentResponse, LockReason,
+    MAX_SSH_AGENT_FRAME_BYTES, NmhWireMessage, PairingCodeAction, PasskeyAssertionPayload,
+    PasskeyCreatePayload, PutItemPayload, SSH_AGENT_FAILURE, SSH_AGENT_RSA_SHA2_256,
+    SSH_AGENT_RSA_SHA2_512, SSH_AGENTC_EXTENSION, SshAgentServer, SshKeyAlgorithm, SshPrivateKey,
+    SshSigHashAlgorithm, SshSignPayload, SshSignPolicy, SshSignPolicyRequest, UnlockMethod,
+    git_ssh_sign_config, git_ssh_sign_config_snippet, read_ssh_agent_frame,
+    sign_git_commit_payload, ssh_agent_request_identities, ssh_agent_sign_request,
+    ssh_socket_path_for_home, write_ssh_agent_frame,
 };
 use dern_core::crypto::{MlDsaKey, Signer as _};
 use dern_core::device::DeviceState;
 use dern_core::engine::Engine;
+use dern_core::generate::{SshKeyOptions, generate_ssh_ed25519};
 use dern_core::item::{ItemPlaintext, ItemType};
 use dern_core::keys::{DeviceKeys, DeviceKind, LocalIdentity};
 use dern_core::ports::memory::{MemoryClient, MemoryNetwork, MemoryTrust};
@@ -58,9 +64,23 @@ impl Clock for FixedClock {
     }
 }
 
+struct PersistedTestAccount {
+    did: String,
+    handle: String,
+    identity: LocalIdentity,
+    trust: MemoryTrust,
+}
+
+struct PersistedTestState {
+    net: MemoryNetwork,
+    alice: PersistedTestAccount,
+    work: PersistedTestAccount,
+}
+
 struct TestBackendFactory {
     zeroized_flag: Arc<AtomicBool>,
     expected_passphrase: String,
+    persisted: tokio::sync::Mutex<Option<PersistedTestState>>,
 }
 
 impl TestBackendFactory {
@@ -69,26 +89,89 @@ impl TestBackendFactory {
         let factory = Self {
             zeroized_flag: Arc::clone(&zeroized_flag),
             expected_passphrase: expected_passphrase.to_owned(),
+            persisted: tokio::sync::Mutex::new(None),
         };
         (factory, zeroized_flag)
+    }
+
+    async fn open_or_init_engines(
+        &self,
+        did_alice: &str,
+        did_work: &str,
+    ) -> dern_agent::Result<(
+        MemoryNetwork,
+        Engine<MemoryClient, MemoryTrust, FixedClock>,
+        Engine<MemoryClient, MemoryTrust, FixedClock>,
+    )> {
+        let mut guard = self.persisted.lock().await;
+        if let Some(st) = guard.as_ref() {
+            return Ok((
+                st.net.clone(),
+                reopen_test_engine(&st.net, &st.alice),
+                reopen_test_engine(&st.net, &st.work),
+            ));
+        }
+        let net = MemoryNetwork::new();
+        let alice_trust = MemoryTrust::default();
+        let work_trust = MemoryTrust::default();
+        let alice_engine =
+            init_test_engine(&net, alice_trust.clone(), did_alice, "alice.test", "laptop").await?;
+        let work_engine = init_test_engine(
+            &net,
+            work_trust.clone(),
+            did_work,
+            "work.test",
+            "work-laptop",
+        )
+        .await?;
+        *guard = Some(PersistedTestState {
+            net: net.clone(),
+            alice: PersistedTestAccount {
+                did: did_alice.to_owned(),
+                handle: "alice.test".to_owned(),
+                identity: alice_engine.identity().clone(),
+                trust: alice_trust,
+            },
+            work: PersistedTestAccount {
+                did: did_work.to_owned(),
+                handle: "work.test".to_owned(),
+                identity: work_engine.identity().clone(),
+                trust: work_trust,
+            },
+        });
+        Ok((net, alice_engine, work_engine))
     }
 }
 
 async fn init_test_engine(
     net: &MemoryNetwork,
+    trust: MemoryTrust,
     did: &str,
     handle: &str,
     device_name: &str,
 ) -> dern_agent::Result<Engine<MemoryClient, MemoryTrust, FixedClock>> {
     let client = net.client(did, handle);
-    let trust = MemoryTrust::default();
     let (engine, _kit) =
         Engine::init_account(client, trust, FixedClock(1_700_000_000), device_name).await?;
     let engine = engine.with_evaluator(Arc::new(CueEvaluator));
     let personal = engine.list_vaults().await?[0].clone();
-    let selected = core_types::module_with(&["Login", "Passkey", "Env", "Secret"]).unwrap();
+    let selected =
+        core_types::module_with(&["Login", "Passkey", "Env", "Secret", "SshKey"]).unwrap();
     engine.put_config(&personal, selected, None).await?;
     Ok(engine)
+}
+
+fn reopen_test_engine(
+    net: &MemoryNetwork,
+    acct: &PersistedTestAccount,
+) -> Engine<MemoryClient, MemoryTrust, FixedClock> {
+    Engine::new(
+        net.client(&acct.did, &acct.handle),
+        acct.trust.clone(),
+        FixedClock(1_700_000_000),
+        acct.identity.clone(),
+    )
+    .with_evaluator(Arc::new(CueEvaluator))
 }
 
 #[async_trait]
@@ -109,12 +192,10 @@ impl AgentBackendFactory for TestBackendFactory {
 
         self.zeroized_flag.store(false, Ordering::SeqCst);
 
-        let net = MemoryNetwork::new();
         let did_alice = "did:plc:alice000000000000000001";
         let did_work = "did:plc:alicework0000000000000002";
-
-        let alice_engine = init_test_engine(&net, did_alice, "alice.test", "laptop").await?;
-        let work_engine = init_test_engine(&net, did_work, "work.test", "work-laptop").await?;
+        let (net, alice_engine, work_engine) =
+            self.open_or_init_engines(did_alice, did_work).await?;
 
         let me = alice_engine.identity().clone();
         let work_me = work_engine.identity().clone();
@@ -172,7 +253,14 @@ impl AgentBackendFactory for TestBackendFactory {
                     {
                         return Ok(existing);
                     }
-                    init_test_engine(&net, &did, "switched.test", "switched").await
+                    init_test_engine(
+                        &net,
+                        MemoryTrust::default(),
+                        &did,
+                        "switched.test",
+                        "switched",
+                    )
+                    .await
                 })
             });
 
@@ -782,7 +870,7 @@ async fn ipc_passkeys_attached_to_login() {
 }
 
 #[tokio::test]
-async fn ipc_ssh_stub_and_manual_lock_wipe_memory() {
+async fn ipc_ssh_missing_key_and_manual_lock_wipe_memory() {
     let srv = spawn_test_server().await;
     let mut client = AgentClient::connect(&srv.sock_path).await.unwrap();
     client
@@ -798,7 +886,7 @@ async fn ipc_ssh_stub_and_manual_lock_wipe_memory() {
                 namespace: Some("git".into()),
             })
             .await,
-        Err(AgentError::Unsupported(_))
+        Err(AgentError::NotFound(_))
     ));
 
     srv.server
@@ -1552,4 +1640,974 @@ async fn approve_action_and_any_protector_cover_all_variants() {
     let sealed = any.seal(b"hello-any").unwrap();
     assert_eq!(any.open(&sealed).unwrap().as_slice(), b"hello-any");
     any.clear_cached_keys();
+}
+
+fn ssh_write_string(buf: &mut Vec<u8>, data: &[u8]) {
+    let len = u32::try_from(data.len()).unwrap();
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(data);
+}
+
+fn ssh_write_mpint(buf: &mut Vec<u8>, unsigned_be: &[u8]) {
+    let Some(first_nz) = unsigned_be.iter().position(|&b| b != 0) else {
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        return;
+    };
+    let sig = &unsigned_be[first_nz..];
+    let pad = usize::from((sig[0] & 0x80) != 0);
+    let len = u32::try_from(sig.len() + pad).unwrap();
+    buf.extend_from_slice(&len.to_be_bytes());
+    if pad == 1 {
+        buf.push(0x00);
+    }
+    buf.extend_from_slice(sig);
+}
+
+fn ssh_read_string<'a>(cur: &mut &'a [u8]) -> &'a [u8] {
+    let len = u32::from_be_bytes([cur[0], cur[1], cur[2], cur[3]]) as usize;
+    let out = &cur[4..4 + len];
+    *cur = &cur[4 + len..];
+    out
+}
+
+fn test_p256_openssh_pem(comment: &str) -> String {
+    let signing = p256::ecdsa::SigningKey::from_slice(&[0x45u8; 32]).unwrap();
+    let q = signing.verifying_key().to_sec1_point(false);
+    let q_bytes = q.as_bytes();
+    let scalar = zeroize::Zeroizing::new(signing.to_bytes());
+
+    let mut pub_blob = Vec::new();
+    ssh_write_string(&mut pub_blob, b"ecdsa-sha2-nistp256");
+    ssh_write_string(&mut pub_blob, b"nistp256");
+    ssh_write_string(&mut pub_blob, q_bytes);
+
+    let mut priv_sec = zeroize::Zeroizing::new(Vec::new());
+    priv_sec.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x11, 0x22, 0x33, 0x44]);
+    ssh_write_string(&mut priv_sec, b"ecdsa-sha2-nistp256");
+    ssh_write_string(&mut priv_sec, b"nistp256");
+    ssh_write_string(&mut priv_sec, q_bytes);
+    ssh_write_mpint(&mut priv_sec, scalar.as_slice());
+    ssh_write_string(&mut priv_sec, comment.as_bytes());
+    let mut pad = 1u8;
+    while !priv_sec.len().is_multiple_of(8) {
+        priv_sec.push(pad);
+        pad = pad.wrapping_add(1);
+    }
+
+    let mut outer = zeroize::Zeroizing::new(Vec::new());
+    outer.extend_from_slice(b"openssh-key-v1\0");
+    ssh_write_string(&mut outer, b"none");
+    ssh_write_string(&mut outer, b"none");
+    ssh_write_string(&mut outer, b"");
+    outer.extend_from_slice(&1u32.to_be_bytes());
+    ssh_write_string(&mut outer, &pub_blob);
+    ssh_write_string(&mut outer, &priv_sec);
+    let b64 = zeroize::Zeroizing::new(BASE64_STD.encode(&*outer));
+    let mut pem = String::from("-----BEGIN OPENSSH PRIVATE KEY-----\n");
+    for chunk in b64.as_bytes().chunks(70) {
+        pem.push_str(std::str::from_utf8(chunk).unwrap());
+        pem.push('\n');
+    }
+    pem.push_str("-----END OPENSSH PRIVATE KEY-----\n");
+    pem
+}
+
+fn test_rsa_openssh_pem(comment: &str) -> String {
+    const RSA_PKCS1_B64: &str = concat!(
+        "MIIEpAIBAAKCAQEAzqgEdTJMHcg0eCeBjaWLrAadNBnGFKbqGsajtRDc1yzFFpVJ",
+        "Ben++QjUXhMAat8n1Gen2DwRHRpd8V7yk3ca77kgAypbuYn45PXhsFCT0/Ew+YTA",
+        "encqNoP03G+yipaBWzISPM3ROVTxnVuLJKED53GjTDKHVcZe1k4ZJP/QTTCyFCzC",
+        "YvbgBI/vbbxlLyFHnqHEsdZtKPTUbvcYXjkMv6LgI4BYLzGIu5TrvwXTFIegmv8B",
+        "/LtM1L/R8Kgzs4wRgTyENgu1PH1EgQMcQLrYcTu2uDXLCAmO0VujHuS6coqMjhD3",
+        "KU4bQWO3ruVyd7/Ygab51D4CxpJao6BD+3+3jQIDJgRFAoIBAAmXY0xHfBoDnUTI",
+        "ELKqo8eGKwuI03CCcuHhX2b8k4lwn4oR8+pqWvfv+i0BwYnFDw1by+P6Jy5Wz8Sk",
+        "4dOIqdzWXfhiiQJVbItrtqZBcJtaNd0mIsc9RkC/oTWdDnbh8hn44z65vQtZ7BmO",
+        "svzKrgNGvYtAHhLjxny2KVacGFouDzWi90FkTBzKXrsTnXeomilT/F4wBIwOYZ8H",
+        "yNIdHla4rwcZPQ/fP0nNSfLvMTi1E4hi8UcL0tFuNKK553d6bIyNTLlLTotdYWzV",
+        "OTdT57DzHMfaVZuo6Y2IiRTjNHc7r0mK2I2WMetf4y5TpBRb8LpUi/KwpQxj9nsU",
+        "45ijSw0CgYEA82ThbvEgF+yVsZIwjAHgh87mGatQpdU3zAGEHckrMLzvDZ8sa71d",
+        "wQvfW59sNUpPnyEFIMqnK09cNrjTPxAyTFWVYUGJHkW4S0n1nqW/rG/6OJAKylCZ",
+        "r80C9qglfEHOW7LkFTgytcIvkes4n6IDXDz5szdFMcSDyzDOsAclmx0CgYEA2VwJ",
+        "lfq9/LzP5j4PMmL4BoaatXHheT6XI0y7m9S2hyp2lTiZVc9s5yRTRaXfgCH32VGV",
+        "Y6+8Jmf1MR+tCT3iwCzQaRCbYw1o4792f4p4imrderGZ8tj2pAt8GRDZ2rUqyA0N",
+        "MzqsqzIakwnciE3dTbY3oMERWuPAjvpoP5nrczECgYEA1Pfvn5vpR7qdGzvOWeVg",
+        "iDmh5GRVPhttET0PY2dYu7RzqJ+ZSYNurUC28xTu46wiRNe283noPzDhd4OtaNUI",
+        "aJeInAUcJuFVikoiC/wkKZWGBkS116PvUTrGErnGwKICG7a5zefb0h/lhYdGx5Vj",
+        "6bq30GtDqrQ6Clyvq0UZpmECgYA9sjhvF08uo+9La9FgF0nOLWr6i+NfBRF4Yh8W",
+        "ojrTbroDwHMTY4kkGWnluH7bD8vPGgvW4a7pe64fLZeqvhmxfb59lJLNtooIl/Vy",
+        "NQ6EbGaWYNyXjFBo2lmFJPyooTY1jT5fj2rVz3jZCJyT9HMYkWLOD4xJAqGZArYz",
+        "s+aSbQKBgQDdyXEYPc80UMQ+Broq8yN57t6y1nhRP7cGt1oAYJgVQEH0sJ5r44XU",
+        "sl2A7CQciZ5KmGoXsKEh2quRoeT8WhgCpwdN8/s/dmHw4cl3meNtId6TfMQglYXb",
+        "MKVq8KIo4AEDbteSYl5TaM4QFXSi6XZ/BzOJSfCv3zWM7NGMbW8/VQ=="
+    );
+    fn der_tlv<'a>(cur: &mut &'a [u8], tag: u8) -> &'a [u8] {
+        assert_eq!(cur[0], tag);
+        let b = cur[1];
+        let (len, hdr) = if b & 0x80 == 0 {
+            (usize::from(b), 2)
+        } else {
+            let n = usize::from(b & 0x7f);
+            let mut v = 0usize;
+            for &x in &cur[2..2 + n] {
+                v = (v << 8) | usize::from(x);
+            }
+            (v, 2 + n)
+        };
+        let out = &cur[hdr..hdr + len];
+        *cur = &cur[hdr + len..];
+        out
+    }
+    let der = zeroize::Zeroizing::new(BASE64_STD.decode(RSA_PKCS1_B64).unwrap());
+    let mut seq = der_tlv(&mut der.as_slice(), 0x30);
+    let _ver = der_tlv(&mut seq, 0x02);
+    let modulus_n = der_tlv(&mut seq, 0x02);
+    let pub_exp_e = der_tlv(&mut seq, 0x02);
+    let priv_exp_d = der_tlv(&mut seq, 0x02);
+    let prime_p = der_tlv(&mut seq, 0x02);
+    let prime_q = der_tlv(&mut seq, 0x02);
+    let _dp = der_tlv(&mut seq, 0x02);
+    let _dq = der_tlv(&mut seq, 0x02);
+    let iqmp = der_tlv(&mut seq, 0x02);
+
+    let mut pub_blob = Vec::new();
+    ssh_write_string(&mut pub_blob, b"ssh-rsa");
+    ssh_write_mpint(&mut pub_blob, pub_exp_e);
+    ssh_write_mpint(&mut pub_blob, modulus_n);
+
+    let mut priv_sec = zeroize::Zeroizing::new(Vec::new());
+    priv_sec.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xaa, 0xbb, 0xcc, 0xdd]);
+    ssh_write_string(&mut priv_sec, b"ssh-rsa");
+    ssh_write_mpint(&mut priv_sec, modulus_n);
+    ssh_write_mpint(&mut priv_sec, pub_exp_e);
+    ssh_write_mpint(&mut priv_sec, priv_exp_d);
+    ssh_write_mpint(&mut priv_sec, iqmp);
+    ssh_write_mpint(&mut priv_sec, prime_p);
+    ssh_write_mpint(&mut priv_sec, prime_q);
+    ssh_write_string(&mut priv_sec, comment.as_bytes());
+    let mut pad = 1u8;
+    while !priv_sec.len().is_multiple_of(8) {
+        priv_sec.push(pad);
+        pad = pad.wrapping_add(1);
+    }
+
+    let mut outer = zeroize::Zeroizing::new(Vec::new());
+    outer.extend_from_slice(b"openssh-key-v1\0");
+    ssh_write_string(&mut outer, b"none");
+    ssh_write_string(&mut outer, b"none");
+    ssh_write_string(&mut outer, b"");
+    outer.extend_from_slice(&1u32.to_be_bytes());
+    ssh_write_string(&mut outer, &pub_blob);
+    ssh_write_string(&mut outer, &priv_sec);
+    let b64 = zeroize::Zeroizing::new(BASE64_STD.encode(&*outer));
+    let mut pem = String::from("-----BEGIN OPENSSH PRIVATE KEY-----\n");
+    for chunk in b64.as_bytes().chunks(70) {
+        pem.push_str(std::str::from_utf8(chunk).unwrap());
+        pem.push('\n');
+    }
+    pem.push_str("-----END OPENSSH PRIVATE KEY-----\n");
+    pem
+}
+
+async fn store_ssh_key(
+    client: &mut AgentClient,
+    vault: &str,
+    name: &str,
+    private_pem: &str,
+    public_key: Option<&str>,
+    archived: bool,
+) {
+    let mut fields = BTreeMap::from([("privateKey".to_owned(), private_pem.to_owned())]);
+    if let Some(pk) = public_key {
+        fields.insert("publicKey".to_owned(), pk.to_owned());
+    }
+    client
+        .put_item(
+            vault,
+            PutItemPayload {
+                name: name.to_owned(),
+                kind: "#SshKey".to_owned(),
+                fields,
+                notes: None,
+                tags: Vec::new(),
+                favorite: false,
+                archived,
+                urls: Vec::new(),
+                sections: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+}
+
+#[cfg(unix)]
+async fn populate_test_ssh_keys(client: &mut AgentClient, vault: &str) -> String {
+    let ed_kp = generate_ssh_ed25519(&SshKeyOptions {
+        comment: "ed@dern".into(),
+    })
+    .unwrap();
+    let p256_pem = test_p256_openssh_pem("ecdsa@dern");
+    let rsa_pem = test_rsa_openssh_pem("rsa@dern");
+    let archived_kp = generate_ssh_ed25519(&SshKeyOptions {
+        comment: "archived@dern".into(),
+    })
+    .unwrap();
+
+    store_ssh_key(
+        client,
+        vault,
+        "ed-key",
+        &ed_kp.private_key_pem,
+        Some(&ed_kp.public_key),
+        false,
+    )
+    .await;
+    store_ssh_key(client, vault, "p256-key", &p256_pem, None, false).await;
+    store_ssh_key(client, vault, "rsa-key", &rsa_pem, None, false).await;
+    store_ssh_key(
+        client,
+        vault,
+        "old-archived-key",
+        &archived_kp.private_key_pem,
+        Some(&archived_kp.public_key),
+        true,
+    )
+    .await;
+    ed_kp.fingerprint_sha256.clone()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ssh_agent_socket_lists_signs_ed25519_p256_rsa_and_hides_keys_when_locked() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    assert_eq!(
+        ssh_socket_path_for_home(std::path::Path::new("/tmp/dern-home")),
+        PathBuf::from("/tmp/dern-home/ssh-agent.sock")
+    );
+    let srv = spawn_test_server().await;
+    let ssh_sock = srv.server.ssh_socket_path().unwrap().to_path_buf();
+    assert_eq!(
+        std::fs::metadata(&ssh_sock).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let locked_ids = ssh_agent_request_identities(&ssh_sock).await.unwrap();
+    assert_eq!(locked_ids.len(), 0);
+
+    let mut client = AgentClient::connect(&srv.sock_path).await.unwrap();
+    let status = client
+        .unlock_passphrase("correct-horse-battery", None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        status.ssh_socket_path.as_deref(),
+        Some(ssh_sock.to_string_lossy().as_ref())
+    );
+    let vault = client.list_vaults().await.unwrap()[0].vault.clone();
+    let ed_fp = populate_test_ssh_keys(&mut client, &vault).await;
+
+    let ids = client.list_identities().await.unwrap();
+    assert_eq!(ids.len(), 3, "archived SSH key must not be listed");
+    let wire_ids = ssh_agent_request_identities(&ssh_sock).await.unwrap();
+    assert_eq!(wire_ids.len(), 3);
+    for id in &ids {
+        assert!(
+            wire_ids
+                .iter()
+                .any(|(blob, c)| blob == &id.public_blob && c == &id.comment)
+        );
+    }
+
+    let ed_id = ids
+        .iter()
+        .find(|i| i.algorithm == SshKeyAlgorithm::Ed25519)
+        .unwrap();
+    assert_eq!(ed_id.fingerprint_sha256, ed_fp);
+    let p256_id = ids
+        .iter()
+        .find(|i| i.algorithm == SshKeyAlgorithm::EcdsaNistP256)
+        .unwrap();
+    let rsa_id = ids
+        .iter()
+        .find(|i| i.algorithm == SshKeyAlgorithm::Rsa)
+        .unwrap();
+
+    let challenge = b"ssh-agent-wire-challenge";
+    verify_wire_ssh_signatures(&ssh_sock, ed_id, p256_id, rsa_id, challenge).await;
+    verify_extension_and_oversized_frame(&ssh_sock).await;
+
+    client.lock().await.unwrap();
+    assert_eq!(
+        ssh_agent_request_identities(&ssh_sock).await.unwrap().len(),
+        0
+    );
+    assert!(matches!(
+        ssh_agent_sign_request(&ssh_sock, &ed_id.public_blob, challenge, 0).await,
+        Err(AgentError::ActionDenied(_))
+    ));
+    assert!(matches!(
+        client.list_identities().await,
+        Err(AgentError::Locked)
+    ));
+
+    client
+        .unlock_passphrase("correct-horse-battery", None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        ssh_agent_request_identities(&ssh_sock).await.unwrap().len(),
+        3
+    );
+    srv.server
+        .lock_trigger()
+        .trigger_lock(LockReason::OsScreenLock);
+    assert_eq!(
+        ssh_agent_request_identities(&ssh_sock).await.unwrap().len(),
+        0
+    );
+
+    srv.server.shutdown();
+    srv.task.await.unwrap().unwrap();
+    assert!(!ssh_sock.exists());
+}
+
+#[cfg(unix)]
+async fn verify_wire_ssh_signatures(
+    ssh_sock: &std::path::Path,
+    ed_id: &dern_agent::SshIdentity,
+    p256_id: &dern_agent::SshIdentity,
+    rsa_id: &dern_agent::SshIdentity,
+    challenge: &[u8],
+) {
+    let ed_sig = ssh_agent_sign_request(ssh_sock, &ed_id.public_blob, challenge, 0)
+        .await
+        .unwrap();
+    let mut ecur = ed_sig.as_slice();
+    assert_eq!(ssh_read_string(&mut ecur), b"ssh-ed25519");
+    let ed_raw = ssh_read_string(&mut ecur);
+    assert_eq!(ecur, b"");
+    let mut epk = ed_id.public_blob.as_slice();
+    let _ = ssh_read_string(&mut epk);
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, ssh_read_string(&mut epk))
+        .verify(challenge, ed_raw)
+        .unwrap();
+
+    let p256_sig = ssh_agent_sign_request(ssh_sock, &p256_id.public_blob, challenge, 0)
+        .await
+        .unwrap();
+    let mut pcur = p256_sig.as_slice();
+    assert_eq!(ssh_read_string(&mut pcur), b"ecdsa-sha2-nistp256");
+    let mut inner = ssh_read_string(&mut pcur);
+    assert_eq!(pcur, b"");
+    let r_raw = ssh_read_string(&mut inner);
+    let s_raw = ssh_read_string(&mut inner);
+    assert_eq!(inner, b"");
+    let r_sig = r_raw
+        .iter()
+        .skip_while(|&&b| b == 0)
+        .copied()
+        .collect::<Vec<u8>>();
+    let s_sig = s_raw
+        .iter()
+        .skip_while(|&&b| b == 0)
+        .copied()
+        .collect::<Vec<u8>>();
+    let mut sig64 = [0u8; 64];
+    sig64[32 - r_sig.len()..32].copy_from_slice(&r_sig);
+    sig64[64 - s_sig.len()..64].copy_from_slice(&s_sig);
+    let mut ppk = p256_id.public_blob.as_slice();
+    let _ = ssh_read_string(&mut ppk);
+    let _ = ssh_read_string(&mut ppk);
+    let q_sec1 = ssh_read_string(&mut ppk);
+    let vk = VerifyingKey::from_sec1_bytes(q_sec1).unwrap();
+    vk.verify(challenge, &Signature::from_slice(&sig64).unwrap())
+        .unwrap();
+
+    let rsa_sig_256 = ssh_agent_sign_request(
+        ssh_sock,
+        &rsa_id.public_blob,
+        challenge,
+        SSH_AGENT_RSA_SHA2_256,
+    )
+    .await
+    .unwrap();
+    let mut rcur256 = rsa_sig_256.as_slice();
+    assert_eq!(ssh_read_string(&mut rcur256), b"rsa-sha2-256");
+    let rsa_raw_256 = ssh_read_string(&mut rcur256);
+    assert_eq!(rcur256, b"");
+
+    let rsa_sig_512 = ssh_agent_sign_request(
+        ssh_sock,
+        &rsa_id.public_blob,
+        challenge,
+        SSH_AGENT_RSA_SHA2_512,
+    )
+    .await
+    .unwrap();
+    let mut rcur512 = rsa_sig_512.as_slice();
+    assert_eq!(ssh_read_string(&mut rcur512), b"rsa-sha2-512");
+    let rsa_raw_512 = ssh_read_string(&mut rcur512);
+    assert_eq!(rcur512, b"");
+
+    let mut rpk = rsa_id.public_blob.as_slice();
+    let _ = ssh_read_string(&mut rpk);
+    let rsa_e = ssh_read_string(&mut rpk)
+        .iter()
+        .skip_while(|&&b| b == 0)
+        .copied()
+        .collect::<Vec<u8>>();
+    let rsa_n = ssh_read_string(&mut rpk)
+        .iter()
+        .skip_while(|&&b| b == 0)
+        .copied()
+        .collect::<Vec<u8>>();
+    let pub_comps = ring::rsa::PublicKeyComponents { n: rsa_n, e: rsa_e };
+    pub_comps
+        .verify(
+            &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+            challenge,
+            rsa_raw_256,
+        )
+        .unwrap();
+    pub_comps
+        .verify(
+            &ring::signature::RSA_PKCS1_2048_8192_SHA512,
+            challenge,
+            rsa_raw_512,
+        )
+        .unwrap();
+
+    // Legacy SHA-1 RSA (flags == 0) must fail cleanly on the wire.
+    assert!(matches!(
+        ssh_agent_sign_request(ssh_sock, &rsa_id.public_blob, challenge, 0).await,
+        Err(AgentError::ActionDenied(_))
+    ));
+}
+
+#[cfg(unix)]
+async fn verify_extension_and_oversized_frame(ssh_sock: &std::path::Path) {
+    let mut ext_stream = tokio::net::UnixStream::connect(ssh_sock).await.unwrap();
+    let mut ext = vec![SSH_AGENTC_EXTENSION];
+    ssh_write_string(&mut ext, b"session-bind@openssh.com");
+    write_ssh_agent_frame(&mut ext_stream, &ext).await.unwrap();
+    let reply = read_ssh_agent_frame(&mut ext_stream)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.as_slice(), &[SSH_AGENT_FAILURE]);
+
+    // Oversized (> 1 MiB) frame must cause the server to reject and close the stream cleanly.
+    let mut bad_stream = tokio::net::UnixStream::connect(ssh_sock).await.unwrap();
+    let bad_len = u32::try_from(MAX_SSH_AGENT_FRAME_BYTES + 1).unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut bad_stream, &bad_len.to_be_bytes())
+        .await
+        .unwrap();
+    let oversized_reply = read_ssh_agent_frame(&mut bad_stream).await;
+    assert!(
+        matches!(oversized_reply, Ok(None) | Err(_)),
+        "expected closed/errored stream on oversized frame, got {oversized_reply:?}"
+    );
+    assert_eq!(
+        ssh_agent_request_identities(ssh_sock).await.unwrap().len(),
+        3
+    );
+}
+
+#[cfg(unix)]
+struct GatedSshPolicy {
+    allow_sign: AtomicBool,
+    hold_until_notified: AtomicBool,
+    entered_tx: Mutex<Option<oneshot::Sender<SshSignPolicyRequest>>>,
+    resume_rx: tokio::sync::Mutex<Option<oneshot::Receiver<bool>>>,
+}
+
+#[cfg(unix)]
+#[async_trait]
+impl SshSignPolicy for GatedSshPolicy {
+    async fn authorize_ssh_sign(&self, req: &SshSignPolicyRequest) -> dern_agent::Result<bool> {
+        if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+            let _ = tx.send(req.clone());
+        }
+        if self.hold_until_notified.load(Ordering::SeqCst)
+            && let Some(rx) = self.resume_rx.lock().await.take()
+        {
+            return Ok(rx.await.unwrap_or(false));
+        }
+        Ok(self.allow_sign.load(Ordering::SeqCst))
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ssh_sign_policy_and_approval_handler_gate_without_deadlocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("agent.sock");
+    let ssh_sock = dir.path().join("ssh-agent.sock");
+    let cfg = AgentConfig::for_home(dir.path()).with_ssh_socket_path(Some(ssh_sock.clone()));
+    let clock = Arc::new(ManualClockSource::new(1_700_000_000));
+    let clip = ConcealedClipboard::new(Arc::new(MockClipboardBackend::new()), cfg.clipboard_ttl);
+    let (factory, _flag) = TestBackendFactory::new("pw");
+
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (resume_tx, resume_rx) = oneshot::channel();
+    let policy = Arc::new(GatedSshPolicy {
+        allow_sign: AtomicBool::new(false),
+        hold_until_notified: AtomicBool::new(true),
+        entered_tx: Mutex::new(Some(entered_tx)),
+        resume_rx: tokio::sync::Mutex::new(Some(resume_rx)),
+    });
+
+    let server = Arc::new(
+        AgentServer::with_components(
+            cfg,
+            clock,
+            clip,
+            Arc::new(factory),
+            Arc::new(InteractiveTestApproval),
+            Arc::new(NoopLockWatcher),
+            LockTrigger::new(),
+        )
+        .with_ssh_sign_policy(Arc::clone(&policy) as Arc<_>),
+    );
+
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let srv_task = {
+        let srv = Arc::clone(&server);
+        tokio::spawn(async move { srv.serve_with_ready(Some(ready_tx)).await })
+    };
+    ready_rx.await.unwrap();
+
+    let mut client = AgentClient::connect(&sock_path).await.unwrap();
+    client.unlock_passphrase("pw", None, None).await.unwrap();
+    let vault = client.list_vaults().await.unwrap()[0].vault.clone();
+    let ed_kp = generate_ssh_ed25519(&SshKeyOptions {
+        comment: "policy@dern".into(),
+    })
+    .unwrap();
+    store_ssh_key(
+        &mut client,
+        &vault,
+        "policy-key",
+        &ed_kp.private_key_pem,
+        Some(&ed_kp.public_key),
+        false,
+    )
+    .await;
+    let ed_id = client.list_identities().await.unwrap().pop().unwrap();
+
+    let commit_bytes = b"tree 1234\nauthor Alice <alice@example.com> 1700000000 +0000\n\ntest\n";
+    let mut client2 = AgentClient::connect(&sock_path).await.unwrap();
+    let sign_task = tokio::spawn(async move {
+        sign_git_commit_payload(
+            &mut client2,
+            "policy-key",
+            commit_bytes,
+            SshSigHashAlgorithm::Sha512,
+        )
+        .await
+    });
+
+    let seen_req = entered_rx.await.unwrap();
+    assert_eq!(seen_req.item_name, "policy-key");
+    assert_eq!(seen_req.sshsig_namespace.as_deref(), Some("git"));
+    assert_eq!(seen_req.fingerprint_sha256, ed_kp.fingerprint_sha256);
+
+    let st = client.status().await.unwrap();
+    assert!(st.unlocked);
+
+    resume_tx.send(false).unwrap();
+    assert!(matches!(
+        sign_task.await.unwrap(),
+        Err(AgentError::ActionDenied(_))
+    ));
+
+    policy.hold_until_notified.store(false, Ordering::SeqCst);
+    policy.allow_sign.store(false, Ordering::SeqCst);
+    assert!(matches!(
+        ssh_agent_sign_request(&ssh_sock, &ed_id.public_blob, b"deny-me", 0).await,
+        Err(AgentError::ActionDenied(_))
+    ));
+
+    policy.allow_sign.store(true, Ordering::SeqCst);
+    let armor = sign_git_commit_payload(
+        &mut client,
+        "policy-key",
+        commit_bytes,
+        SshSigHashAlgorithm::Sha256,
+    )
+    .await
+    .unwrap();
+    assert!(armor.contains("BEGIN SSH SIGNATURE"));
+
+    server.shutdown();
+    srv_task.await.unwrap().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn standalone_ssh_agent_handle_and_real_openssh_git_interoperability() {
+    let srv = spawn_test_server().await;
+    let mut client = AgentClient::connect(&srv.sock_path).await.unwrap();
+    client
+        .unlock_passphrase("correct-horse-battery", None, None)
+        .await
+        .unwrap();
+    let vault = client.list_vaults().await.unwrap()[0].vault.clone();
+
+    let ed_kp = generate_ssh_ed25519(&SshKeyOptions {
+        comment: "alice@dern.example".into(),
+    })
+    .unwrap();
+    let p256_pem = test_p256_openssh_pem("alice-p256@dern.example");
+    let rsa_pem = test_rsa_openssh_pem("alice-rsa@dern.example");
+
+    store_ssh_key(
+        &mut client,
+        &vault,
+        "git-ed",
+        &ed_kp.private_key_pem,
+        Some(&ed_kp.public_key),
+        false,
+    )
+    .await;
+    store_ssh_key(&mut client, &vault, "git-p256", &p256_pem, None, false).await;
+    store_ssh_key(&mut client, &vault, "git-rsa", &rsa_pem, None, false).await;
+
+    let work_dir = tempfile::tempdir().unwrap();
+    let custom_ssh_sock = work_dir.path().join(".local/state/dern/ssh-agent.sock");
+    let handle = SshAgentServer::connect_to_agent(&custom_ssh_sock, &srv.sock_path)
+        .unwrap()
+        .spawn();
+    assert_eq!(handle.socket_path(), custom_ssh_sock);
+
+    let handle_ids = handle.list_identities().await.unwrap();
+    assert_eq!(handle_ids.len(), 3);
+    let ed_id = handle_ids
+        .iter()
+        .find(|i| i.item_name == "git-ed")
+        .unwrap()
+        .clone();
+    let p256_id = handle_ids
+        .iter()
+        .find(|i| i.item_name == "git-p256")
+        .unwrap()
+        .clone();
+    let rsa_id = handle_ids
+        .iter()
+        .find(|i| i.item_name == "git-rsa")
+        .unwrap()
+        .clone();
+
+    let cfg = git_ssh_sign_config(
+        &ed_id.public_key,
+        Some("alice@example.com"),
+        Some(&custom_ssh_sock),
+        Some(&work_dir.path().join("allowed_signers")),
+    )
+    .unwrap();
+    assert!(cfg.gitconfig.contains("format = ssh"));
+    assert!(
+        cfg.allowed_signers_entry
+            .as_deref()
+            .unwrap()
+            .starts_with("alice@example.com ssh-ed25519 ")
+    );
+    let snippet = git_ssh_sign_config_snippet(&ed_id, Some(&custom_ssh_sock), None).unwrap();
+    assert!(snippet.contains("SSH_AUTH_SOCK="));
+
+    let payload = b"commit-object-body\n";
+    let ed_armor = handle
+        .sign_git_commit_payload("git-ed", payload, SshSigHashAlgorithm::Sha512)
+        .await
+        .unwrap();
+    let p256_armor = client
+        .sign_git_commit_payload("git-p256", payload, SshSigHashAlgorithm::Sha256)
+        .await
+        .unwrap();
+    let rsa_armor = client
+        .ssh_sign(SshSignPayload {
+            key_id: rsa_id.fingerprint_sha256.clone(),
+            data_b64: BASE64_STD.encode(payload),
+            namespace: Some("git".into()),
+        })
+        .await
+        .unwrap()
+        .signature
+        .clone();
+
+    verify_openssh_and_git_cli(
+        work_dir.path(),
+        &custom_ssh_sock,
+        &ed_id,
+        &p256_id,
+        &rsa_id,
+        payload,
+        (&ed_armor, &p256_armor, &rsa_armor),
+    )
+    .await;
+
+    let parsed_rsa = SshPrivateKey::from_openssh_pem(&rsa_pem).unwrap();
+    assert_eq!(parsed_rsa.algorithm(), SshKeyAlgorithm::Rsa);
+
+    handle.wait().await.unwrap();
+    assert!(!custom_ssh_sock.exists());
+    srv.server.shutdown();
+    srv.task.await.unwrap().unwrap();
+}
+
+#[cfg(unix)]
+async fn verify_openssh_and_git_cli(
+    work_dir: &std::path::Path,
+    ssh_sock: &std::path::Path,
+    ed_id: &dern_agent::SshIdentity,
+    p256_id: &dern_agent::SshIdentity,
+    rsa_id: &dern_agent::SshIdentity,
+    payload: &[u8],
+    armors: (&str, &str, &str),
+) {
+    let has_ssh_keygen = std::process::Command::new("ssh-keygen")
+        .arg("-?")
+        .output()
+        .is_ok();
+    let has_ssh_add = std::process::Command::new("ssh-add")
+        .arg("-V")
+        .output()
+        .is_ok();
+
+    if has_ssh_add {
+        let sock_clone = ssh_sock.to_path_buf();
+        let out = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("ssh-add")
+                .arg("-L")
+                .env("SSH_AUTH_SOCK", &sock_clone)
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(
+            out.status.success(),
+            "ssh-add -L failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let listed = String::from_utf8_lossy(&out.stdout);
+        assert!(listed.contains("ssh-ed25519 "));
+        assert!(listed.contains("ecdsa-sha2-nistp256 "));
+        assert!(listed.contains("ssh-rsa "));
+    }
+
+    if has_ssh_keygen {
+        let signers_path = work_dir.join("allowed_signers");
+        let signers_body = format!(
+            "alice@example.com {}\nalice@example.com {}\nalice@example.com {}\n",
+            ed_id.public_key, p256_id.public_key, rsa_id.public_key
+        );
+        std::fs::write(&signers_path, signers_body).unwrap();
+
+        for (label, armor) in [("ed25519", armors.0), ("p256", armors.1), ("rsa", armors.2)] {
+            let sig_path = work_dir.join(format!("{label}.sig"));
+            std::fs::write(&sig_path, armor).unwrap();
+            let signers_clone = signers_path.clone();
+            let sig_clone = sig_path.clone();
+            let payload_vec = payload.to_vec();
+            let out = tokio::task::spawn_blocking(move || {
+                use std::io::Write as _;
+                let mut child = std::process::Command::new("ssh-keygen")
+                    .args([
+                        "-Y",
+                        "verify",
+                        "-f",
+                        signers_clone.to_str().unwrap(),
+                        "-I",
+                        "alice@example.com",
+                        "-n",
+                        "git",
+                        "-s",
+                        sig_clone.to_str().unwrap(),
+                    ])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                child.stdin.take().unwrap().write_all(&payload_vec).unwrap();
+                child.wait_with_output().unwrap()
+            })
+            .await
+            .unwrap();
+            assert!(
+                out.status.success(),
+                "ssh-keygen -Y verify failed for {label}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
+            verify_git_commit_signing(work_dir, ssh_sock, &signers_path, &ed_id.public_key).await;
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn verify_git_commit_signing(
+    work_dir: &std::path::Path,
+    ssh_sock: &std::path::Path,
+    signers_path: &std::path::Path,
+    ed_pub: &str,
+) {
+    let repo = work_dir.join("git-repo");
+    let sock_clone = ssh_sock.to_path_buf();
+    let signers_clone = signers_path.to_path_buf();
+    let ed_pub = ed_pub.to_owned();
+    let (commit_out, verify_out) = tokio::task::spawn_blocking(move || {
+        let init = std::process::Command::new("git")
+            .arg("init")
+            .arg(&repo)
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        let commit = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "-c",
+                "user.name=Alice",
+                "-c",
+                "user.email=alice@example.com",
+                "-c",
+                "gpg.format=ssh",
+                "-c",
+                &format!("user.signingkey={ed_pub}"),
+                "-c",
+                &format!("gpg.ssh.allowedSignersFile={}", signers_clone.display()),
+                "commit",
+                "--allow-empty",
+                "-S",
+                "-m",
+                "signed via dern ssh-agent",
+            ])
+            .env("SSH_AUTH_SOCK", &sock_clone)
+            .output()
+            .unwrap();
+        let verify = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "-c",
+                &format!("gpg.ssh.allowedSignersFile={}", signers_clone.display()),
+                "verify-commit",
+                "HEAD",
+            ])
+            .output()
+            .unwrap();
+        (commit, verify)
+    })
+    .await
+    .unwrap();
+    assert!(
+        commit_out.status.success(),
+        "git commit -S failed: {}",
+        String::from_utf8_lossy(&commit_out.stderr)
+    );
+    assert!(
+        verify_out.status.success(),
+        "git verify-commit failed: {}",
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn openssh_keygen_native_ed25519_p256_and_rsa_keys_round_trip() {
+    use std::io::Write as _;
+
+    if std::process::Command::new("ssh-keygen")
+        .arg("-?")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let payload = b"openssh-native-key-roundtrip\n";
+    let specs: &[(&str, &[&str], SshKeyAlgorithm)] = &[
+        ("id_ed25519", &["-t", "ed25519"], SshKeyAlgorithm::Ed25519),
+        (
+            "id_ecdsa",
+            &["-t", "ecdsa", "-b", "256"],
+            SshKeyAlgorithm::EcdsaNistP256,
+        ),
+        ("id_rsa", &["-t", "rsa", "-b", "2048"], SshKeyAlgorithm::Rsa),
+    ];
+
+    for (name, args, expected_alg) in specs {
+        let key_path = dir.path().join(name);
+        let comment = format!("{name}@dern.test");
+        let keygen_out = std::process::Command::new("ssh-keygen")
+            .args(*args)
+            .args(["-N", "", "-C", &comment, "-f"])
+            .arg(&key_path)
+            .output()
+            .unwrap();
+        assert!(
+            keygen_out.status.success(),
+            "ssh-keygen failed for {name}: {}",
+            String::from_utf8_lossy(&keygen_out.stderr)
+        );
+
+        let pem = zeroize::Zeroizing::new(std::fs::read_to_string(&key_path).unwrap());
+        let parsed = SshPrivateKey::from_openssh_pem(&pem).unwrap();
+        assert_eq!(parsed.algorithm(), *expected_alg);
+        assert_eq!(parsed.comment(), comment);
+
+        let pub_path = dir.path().join(format!("{name}.pub"));
+        let fp_out = std::process::Command::new("ssh-keygen")
+            .args(["-lf"])
+            .arg(&pub_path)
+            .output()
+            .unwrap();
+        assert!(fp_out.status.success());
+        let fp_text = String::from_utf8_lossy(&fp_out.stdout);
+        let expected_fp = fp_text.split_whitespace().nth(1).unwrap();
+        assert_eq!(parsed.fingerprint_sha256(), expected_fp);
+
+        let armor =
+            dern_agent::sign_sshsig_with_key(&parsed, "git", SshSigHashAlgorithm::Sha512, payload)
+                .unwrap();
+        let pub_line = parsed.public_key_line(None).unwrap();
+        let signers_path = dir.path().join(format!("{name}.allowed_signers"));
+        std::fs::write(&signers_path, format!("alice@example.com {pub_line}\n")).unwrap();
+        let sig_path = dir.path().join(format!("{name}.sig"));
+        std::fs::write(&sig_path, &armor).unwrap();
+
+        let mut child = std::process::Command::new("ssh-keygen")
+            .args([
+                "-Y",
+                "verify",
+                "-f",
+                signers_path.to_str().unwrap(),
+                "-I",
+                "alice@example.com",
+                "-n",
+                "git",
+                "-s",
+                sig_path.to_str().unwrap(),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(payload).unwrap();
+        let verify = child.wait_with_output().unwrap();
+        assert!(
+            verify.status.success(),
+            "ssh-keygen -Y verify failed for {name}: {}",
+            String::from_utf8_lossy(&verify.stderr)
+        );
+    }
 }

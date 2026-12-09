@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL;
+use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_URL};
 use zeroize::Zeroizing;
 
 use crate::error::{AgentError, Result};
@@ -15,6 +15,10 @@ use crate::protocol::{
     PasskeyAssertionResult, PasskeyCreatePayload, PasskeyCreatedResult, PendingPairing,
     ProfileInfo, PutItemPayload, SshSignPayload, SshSignResult, TotpResult, UnlockMethod,
     VaultSummary,
+};
+use crate::ssh::{
+    SSH_AGENT_RSA_SHA2_256, SSH_AGENT_RSA_SHA2_512, SshIdentity, SshKeyAlgorithm,
+    SshSigHashAlgorithm, build_sshsig_signed_data, create_ssh_sig_armor, resolve_unique_identity,
 };
 
 /// IPC client talking to [`crate::AgentServer`].
@@ -374,7 +378,19 @@ impl AgentClient {
         }
     }
 
-    /// Requests an SSH signature (stubbed for Phase 7).
+    /// Lists unlocked active `#SshKey` identities visible to the SSH agent.
+    pub async fn list_identities(&mut self) -> Result<Vec<SshIdentity>> {
+        match self.request(AgentRequest::ListSshIdentities).await? {
+            AgentResponse::SshIdentities { identities } => Ok(identities),
+            AgentResponse::Error { code, message } => Err(AgentError::from_wire(code, message)),
+            other => Err(AgentError::Protocol(format!(
+                "unexpected response to ListSshIdentities: {other:?}"
+            ))),
+        }
+    }
+
+    /// Requests an SSH signature (`SSHSIG` armor when `namespace` is `Some`,
+    /// or raw base64 SSH wire signature blob otherwise).
     pub async fn ssh_sign(&mut self, payload: SshSignPayload) -> Result<SshSignResult> {
         match self.request(AgentRequest::SshSign(payload)).await? {
             AgentResponse::SshSign(s) => Ok(s),
@@ -383,6 +399,57 @@ impl AgentClient {
                 "unexpected response to SshSign: {other:?}"
             ))),
         }
+    }
+
+    /// Signs raw challenge bytes using the `#SshKey` matching `key_id` (item
+    /// name, item ID, `SHA256:...` fingerprint, or base64 public blob) and
+    /// `OpenSSH` wire `flags`, returning the raw SSH wire signature blob.
+    pub async fn sign_with_key(
+        &mut self,
+        key_id: impl Into<String>,
+        data: &[u8],
+        flags: u32,
+    ) -> Result<Vec<u8>> {
+        let data_b64 = Zeroizing::new(BASE64_STD.encode(data));
+        let req = AgentRequest::SshSignRaw {
+            key_id: key_id.into(),
+            data_b64: (*data_b64).clone(),
+            flags,
+        };
+        match self.request(req).await? {
+            AgentResponse::SshSignRaw { signature_b64 } => BASE64_STD
+                .decode(signature_b64.as_bytes())
+                .map_err(|e| AgentError::Protocol(format!("invalid base64 SSH signature: {e}"))),
+            AgentResponse::Error { code, message } => Err(AgentError::from_wire(code, message)),
+            other => Err(AgentError::Protocol(format!(
+                "unexpected response to SshSignRaw: {other:?}"
+            ))),
+        }
+    }
+
+    /// Signs a Git commit/tag payload through the agent, returning standard
+    /// `-----BEGIN SSH SIGNATURE-----` (`SSHSIG` v1, namespace `"git"`).
+    pub async fn sign_git_commit_payload(
+        &mut self,
+        key_id: impl Into<String>,
+        payload: &[u8],
+        hash_alg: SshSigHashAlgorithm,
+    ) -> Result<String> {
+        let selector = key_id.into();
+        let identities = self.list_identities().await?;
+        let identity = resolve_unique_identity(&identities, &selector)?.clone();
+        let signed_data = build_sshsig_signed_data("git", hash_alg, payload)?;
+        let flags = match identity.algorithm {
+            SshKeyAlgorithm::Rsa => match hash_alg {
+                SshSigHashAlgorithm::Sha256 => SSH_AGENT_RSA_SHA2_256,
+                SshSigHashAlgorithm::Sha512 => SSH_AGENT_RSA_SHA2_512,
+            },
+            SshKeyAlgorithm::Ed25519 | SshKeyAlgorithm::EcdsaNistP256 => 0,
+        };
+        let sig_blob = self
+            .sign_with_key(&identity.fingerprint_sha256, &signed_data, flags)
+            .await?;
+        create_ssh_sig_armor(&identity.public_blob, "git", hash_alg, &sig_blob)
     }
 
     /// Relays an E2E-encrypted Native Messaging frame to the daemon.
