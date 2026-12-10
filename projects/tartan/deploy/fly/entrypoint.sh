@@ -14,6 +14,16 @@ if [[ "$(stat -c %u "$data")" != "$uid" ]]; then
 	chown -R "$uid:$gid" "$data"
 fi
 
+# The Rivet engine writes its output to files on the volume, not to the machine's log. Show
+# the end of the previous run's, so a crash loop's cause reaches `fly logs`.
+engine_logs="$data/.rivetkit/var/logs/rivet-engine"
+if [[ -d "$engine_logs" ]]; then
+	for log in $(ls -t "$engine_logs" 2>/dev/null | head -n 2); do
+		echo "--- previous rivet engine log: $log (last 40 lines)"
+		tail -n 40 "$engine_logs/$log" || true
+	done
+fi
+
 if [[ -n "${TARTAN_OAUTH_KEYS_B64:-}" ]]; then
 	keys="${TARTAN_OAUTH_KEYS_FILE:-$data/oauth-keys.json}"
 	(umask 077 && printf '%s' "$TARTAN_OAUTH_KEYS_B64" | base64 -d >"$keys")

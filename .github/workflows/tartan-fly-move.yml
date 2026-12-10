@@ -11,8 +11,12 @@ on:
       action:
         description: "move: fork the volume and clone the machine onto it; status: show machines and their events; cleanup: destroy stopped machines when one is started"
         type: choice
-        options: [status, logs, move, cleanup]
+        options: [status, logs, move, cleanup, destroy]
         default: status
+      machine:
+        description: "destroy: the id of the stopped machine to destroy (its volume is kept)"
+        type: string
+        required: false
       recipient:
         description: "logs: base64 of an RSA public key (PEM); the logs are uploaded encrypted to it, since this repository's runs are public"
         type: string
@@ -102,6 +106,19 @@ jobs:
           name: fly-logs
           path: fly-logs
           retention-days: 1
+      - name: Destroy one stopped machine
+        if: inputs.action == 'destroy'
+        env:
+          MACHINE: ${{ inputs.machine }}
+        run: |
+          set -euo pipefail
+          [[ "$MACHINE" =~ ^[0-9a-f]{14}$ ]] || { echo "::error::machine must be a Fly machine id" >&2; exit 1; }
+          state="$(flyctl machine status "$MACHINE" --app "$FLY_APP" --json 2>/dev/null | jq -r '.state // empty' || true)"
+          [ -z "$state" ] && state="$(flyctl machines list --app "$FLY_APP" --json | jq -r --arg m "$MACHINE" '.[] | select(.id == $m) | .state')"
+          [ "$state" = stopped ] || { echo "::error::machine $MACHINE is ${state:-missing}, not stopped" >&2; exit 1; }
+          flyctl machine destroy "$MACHINE" --app "$FLY_APP" --force
+          flyctl machines list --app "$FLY_APP"
+          flyctl volumes list --app "$FLY_APP"
       - name: Destroy stopped machines once one is started
         if: inputs.action == 'cleanup'
         run: |
