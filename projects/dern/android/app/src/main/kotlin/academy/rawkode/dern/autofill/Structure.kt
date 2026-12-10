@@ -24,7 +24,10 @@ data class LoginForm(
 
 private val USERNAME_WORDS = Regex("(?i)user|e-?mail|login|account|identifier")
 private val OTP_WORDS = Regex("(?i)one.?time|otp|totp|2fa|mfa|two.?factor|verification.?code|auth.?code")
-private val NEW_PASSWORD_WORDS = Regex("(?i)new.?pass|confirm|sign.?up|register|create")
+private val NEW_PASSWORD_WORDS =
+    Regex("(?i)new.?pass|confirm|re-?type|repeat|sign.?up|register|(create|choose|set|make).{0,12}pass")
+/** A field that asks for a person's name: seen next to a password, it is a sign-up form. */
+private val PERSON_NAME_WORDS = Regex("(?i)^\\s*(full|first|last|display|your)?\\s*name\\s*$|full.?name|first.?name|last.?name|display.?name")
 private val PASSWORD_HINTS = setOf(View.AUTOFILL_HINT_PASSWORD, "current-password", "password")
 private val NEW_PASSWORD_HINTS = setOf("new-password", "newpassword")
 private val USERNAME_HINTS = setOf(View.AUTOFILL_HINT_USERNAME, View.AUTOFILL_HINT_EMAIL_ADDRESS, "username", "email")
@@ -60,7 +63,8 @@ fun parseLoginForm(structure: AssistStructure): LoginForm {
     // Two password fields one after the other are a password and its
     // confirmation, as on a sign-up page.
     val newPassword = ordered.any { it.second == Kind.NEW_PASSWORD } ||
-        ordered.zipWithNext().any { (a, b) -> a.second == Kind.PASSWORD && b.second == Kind.PASSWORD }
+        ordered.zipWithNext().any { (a, b) -> a.second == Kind.PASSWORD && b.second == Kind.PASSWORD } ||
+        (passwords.isNotEmpty() && looksLikeSignUp(ordered))
     return LoginForm(
         usernameIds = usernames.mapNotNull { it.autofillId },
         passwordIds = passwords.mapNotNull { it.autofillId },
@@ -71,6 +75,35 @@ fun parseLoginForm(structure: AssistStructure): LoginForm {
         username = usernames.firstNotNullOfOrNull { it.textValue() },
         password = passwords.firstNotNullOfOrNull { it.textValue() },
     )
+}
+
+/**
+ * A lone password field next to a field for the person's name, or next to
+ * three or more other text fields, is an account being made: a log-in form
+ * never asks for those. Sign-up pages often have only one password field
+ * and no `autocomplete` to say so.
+ */
+private fun looksLikeSignUp(fields: List<Pair<AssistStructure.ViewNode, Kind>>): Boolean {
+    val text = fields.filter { it.second == Kind.USERNAME || it.second == Kind.OTHER_TEXT }
+    if (text.any { (node, kind) -> kind == Kind.OTHER_TEXT && labelsOf(node).any { PERSON_NAME_WORDS.containsMatchIn(it) } }) {
+        return true
+    }
+    return text.size >= 3
+}
+
+/** Everything a field says about itself: hints, labels and HTML attributes. */
+private fun labelsOf(node: AssistStructure.ViewNode): List<String> {
+    val html = node.htmlInfo?.attributes.orEmpty().associate { it.first.lowercase() to (it.second ?: "") }
+    return listOfNotNull(
+        node.idEntry,
+        node.hint?.toString(),
+        node.contentDescription?.toString(),
+        html["name"],
+        html["id"],
+        html["placeholder"],
+        html["aria-label"],
+        html["autocomplete"],
+    ).filter { it.isNotBlank() }
 }
 
 private fun AssistStructure.ViewNode.textValue(): String? =
@@ -89,7 +122,7 @@ private fun kindOf(node: AssistStructure.ViewNode): Kind {
         val attrs = html.attributes.orEmpty().associate { it.first.lowercase() to (it.second ?: "") }
         val type = attrs["type"]?.lowercase() ?: "text"
         val autocomplete = attrs["autocomplete"]?.lowercase().orEmpty()
-        val words = listOf("name", "id", "autocomplete").map { attrs[it].orEmpty() }
+        val words = labelsOf(node)
         return when {
             type == "hidden" -> Kind.NONE
             "one-time-code" in autocomplete -> Kind.OTP
@@ -105,7 +138,7 @@ private fun kindOf(node: AssistStructure.ViewNode): Kind {
         }
     }
 
-    val words = listOfNotNull(node.idEntry, node.hint?.toString())
+    val words = labelsOf(node)
     val input = node.inputType
     if (input and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_TEXT) {
         when (input and InputType.TYPE_MASK_VARIATION) {

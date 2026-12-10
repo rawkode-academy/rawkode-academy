@@ -72,9 +72,18 @@ class Suggestions(
      * Dern is unlocked: one suggestion per login in [matches], a strong new
      * password where the form asks for one, and Dern's own chip to choose
      * any login. No secret is read until the user picks a login.
+     *
+     * On a sign-up form, [emails] (addresses Dern already holds, no secrets)
+     * are offered for the email field, ahead of the new password.
      */
-    fun unlocked(matches: List<LoginEntry>, generate: (() -> String)?): FillResponse {
+    fun unlocked(matches: List<LoginEntry>, generate: (() -> String)?, emails: List<String> = emptyList()): FillResponse {
         val builder = FillResponse.Builder()
+        if (form.usernameIds.isNotEmpty() && (form.newPassword || matches.isEmpty())) {
+            emails.take(MAX_EMAILS).forEach { email ->
+                if (used >= room) return@forEach
+                builder.addDataset(email(email))
+            }
+        }
         if (form.newPassword && generate != null && form.passwordIds.isNotEmpty() && used < room) {
             builder.addDataset(generated(generate()))
         }
@@ -106,6 +115,15 @@ class Suggestions(
         val menu = menu(title, subtitle)
         val chip = chip(title, subtitle, pinned = false)
         return dataset(menu, chip, values.mapValues { AutofillValue.forText(it.value) }, auth = null)
+    }
+
+    private fun email(address: String): Dataset {
+        val title = address
+        val subtitle = context.getString(R.string.autofill_email_subtitle)
+        val menu = menu(title, subtitle)
+        val chip = chip(title, subtitle, pinned = false)
+        val value = AutofillValue.forText(address)
+        return dataset(menu, chip, form.usernameIds.associateWith { value }, auth = null)
     }
 
     private fun generated(password: String): Dataset {
@@ -216,6 +234,7 @@ class Suggestions(
         private const val ATTRIBUTION_REQUEST = 4
         private const val FILL_REQUEST = 100
         private const val MAX_DATASETS = 20
+        private const val MAX_EMAILS = 3
 
         /** Each request code is its own PendingIntent, so extras never mix. */
         fun pending(context: Context, intent: Intent, request: Int): IntentSender =

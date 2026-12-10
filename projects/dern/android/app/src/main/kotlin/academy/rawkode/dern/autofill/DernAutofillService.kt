@@ -40,8 +40,9 @@ class DernAutofillService : AutofillService() {
             val response = try {
                 val suggestions = Suggestions(this@DernAutofillService, form, keyboard)
                 if (client.status() == DeviceStatus.UNLOCKED) {
-                    val matches = autofillMatches(LoginIndex.get(client), form.webDomain, form.packageName)
-                    suggestions.unlocked(matches) { client.generatePassword(GENERATED_LENGTH, true) }
+                    val logins = LoginIndex.get(client)
+                    val matches = autofillMatches(logins, form.webDomain, form.packageName)
+                    suggestions.unlocked(matches, { client.generatePassword(GENERATED_LENGTH, true) }, emailsOf(logins))
                 } else {
                     suggestions.locked()
                 }
