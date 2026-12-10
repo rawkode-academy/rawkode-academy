@@ -38,6 +38,8 @@ pub enum Command {
     Status(StatusArgs),
     /// Manage the forge access tokens of the signed-in person.
     Token(TokenArgs),
+    /// Manage the forge's groups and repositories.
+    Repo(RepoArgs),
     /// Resolve and verify ATProto identities.
     Identity(IdentityArgs),
     /// Sign and verify Git objects with ATProto records; set up Git; manage the queue.
@@ -116,6 +118,31 @@ pub struct TokenArgs {
     /// The token command.
     #[command(subcommand)]
     pub command: TokenCommand,
+}
+
+/// `tt repo`.
+#[derive(Debug, Args)]
+pub struct RepoArgs {
+    /// The forge (default: `TT_FORGE`, then the default forge).
+    #[arg(long, global = true)]
+    pub forge: Option<String>,
+    /// The repository command.
+    #[command(subcommand)]
+    pub command: RepoCommand,
+}
+
+/// `tt repo` commands.
+#[derive(Debug, Subcommand)]
+pub enum RepoCommand {
+    /// Delete a repository, with its Git history and its extensions' data (issues, boards), or
+    /// an empty group. This cannot be undone.
+    Delete {
+        /// The path, such as `acme/platform/api`.
+        path: String,
+        /// Delete without asking to type the path again.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 /// `tt token` commands.

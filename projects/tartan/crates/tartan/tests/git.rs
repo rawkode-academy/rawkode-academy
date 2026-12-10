@@ -969,5 +969,78 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         "{created}"
     );
 
+    // Deleting the repository drops its Git storage on walgit and its Issues data, and frees
+    // its path for a new, empty repository.
+    let location = repo["git_location"].as_str().expect("location").to_owned();
+    let on_walgit = format!("http://127.0.0.1:{walgit_port}/{location}/api");
+    let stored = http
+        .get(&on_walgit)
+        .bearer_auth(GIT_HOST_TOKEN)
+        .send()
+        .await
+        .expect("walgit answers");
+    assert!(stored.status().is_success(), "{}", stored.status());
+    let deleted = http
+        .delete(format!("{base}/-/api/tree/acme/platform/api"))
+        .bearer_auth(token())
+        .send()
+        .await
+        .expect("answers");
+    assert_eq!(deleted.status().as_u16(), 204);
+    let gone = http
+        .get(&on_walgit)
+        .bearer_auth(GIT_HOST_TOKEN)
+        .send()
+        .await
+        .expect("walgit answers");
+    assert_eq!(gone.status().as_u16(), 404, "walgit dropped the repository");
+    let missing = http
+        .get(format!("{base}/-/api/tree/acme/platform/api"))
+        .bearer_auth(token())
+        .send()
+        .await
+        .expect("answers");
+    assert_eq!(missing.status().as_u16(), 404);
+    let again = api(
+        &http,
+        &base,
+        "/-/api/tree/acme/platform",
+        json!({"kind": "repo", "slug": "api"}),
+    )
+    .await;
+    assert_ne!(again["git_location"], repo["git_location"]);
+    let listed: Value = http
+        .get(format!("{base}/-/api/tree/acme/platform/api/-/extensions"))
+        .bearer_auth(token())
+        .send()
+        .await
+        .expect("answers")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(listed, json!([]), "the new repository installs nothing");
+    let fresh = work.join("fresh");
+    let cloned = Command::new("git")
+        .args(["-c", &auth, "clone", "--quiet", &clone_url])
+        .arg(&fresh)
+        .output()
+        .await
+        .expect("git runs");
+    assert!(
+        cloned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cloned.stderr)
+    );
+    let log = Command::new("git")
+        .args(["log", "--oneline"])
+        .current_dir(&fresh)
+        .output()
+        .await
+        .expect("git runs");
+    assert!(
+        !log.status.success() || log.stdout.is_empty(),
+        "the new repository has none of the old history"
+    );
+
     actors.shutdown().await;
 }

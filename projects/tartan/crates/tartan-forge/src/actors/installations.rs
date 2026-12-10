@@ -453,6 +453,22 @@ pub(crate) async fn ready<A: Actor>(
         .map(|row| row.info))
 }
 
+/// Every installation, disabled ones included.
+pub(crate) async fn all<A: Actor>(ctx: &Ctx<A>) -> Result<Vec<InstallationInfo>> {
+    let result = ctx
+        .sql()
+        .query(
+            format!("SELECT {ROW_COLUMNS} FROM installations ORDER BY extension_id"),
+            None,
+        )
+        .await?;
+    result
+        .rows
+        .iter()
+        .map(|r| row_from(r).map(|row| row.info))
+        .collect()
+}
+
 /// Every enabled installation.
 pub(crate) async fn list<A: Actor>(ctx: &Ctx<A>) -> Result<Vec<InstallationInfo>> {
     Ok(enabled_rows(ctx)

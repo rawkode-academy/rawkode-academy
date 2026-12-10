@@ -113,6 +113,9 @@ pub(crate) async fn create_child(
         CreateChildReply::PathTooLong => Err(ApiError::BadRequest(
             "the path would be longer than 1024 bytes".to_owned(),
         )),
+        CreateChildReply::Closed => {
+            Err(ApiError::Conflict("the group is being deleted".to_owned()))
+        }
     }
 }
 

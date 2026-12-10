@@ -13,7 +13,8 @@ use tartan_atproto::handle::{Handle, HandleVerdict};
 use tartan_identity_api::{CLI_SESSION_PREFIX, MAX_DEVICE_CHARS, TOKEN_PREFIX};
 
 use crate::cli::{
-    ClientChoice, LoginArgs, LogoutArgs, StatusArgs, TokenArgs, TokenCommand, TokenCreateArgs,
+    ClientChoice, LoginArgs, LogoutArgs, RepoArgs, RepoCommand, StatusArgs, TokenArgs,
+    TokenCommand, TokenCreateArgs,
 };
 use crate::config::{Config, Offered};
 use crate::credentials::Store;
@@ -560,6 +561,53 @@ pub async fn token(ctx: &Ctx, args: TokenArgs) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+/// `tt repo`.
+pub async fn repo(ctx: &Ctx, args: RepoArgs) -> Result<i32> {
+    let config = Config::load(&ctx.dirs.config)?;
+    let Some(origin) = forge::choose(ctx, args.forge.as_deref(), &config)? else {
+        bail!("no forge configured: run `tt login --forge <url>`");
+    };
+    let client = Forge::new(ctx, &origin)?;
+    client.require_credential()?;
+    match args.command {
+        RepoCommand::Delete { path, yes } => {
+            let path = path.trim_matches('/').to_owned();
+            if path.is_empty() {
+                bail!("name the group or repository to delete, such as acme/api");
+            }
+            if !yes {
+                confirm_delete(&origin, &path)?;
+            }
+            let target = path.split('/').map(percent).collect::<Vec<_>>().join("/");
+            client
+                .send(Method::DELETE, &format!("/-/api/tree/{target}"), None)
+                .await?;
+            println!("Deleted {path}.");
+        }
+    }
+    Ok(0)
+}
+
+/// Asks to type `path` again on a terminal; without one, `--yes` is needed.
+fn confirm_delete(origin: &str, path: &str) -> Result<()> {
+    use std::io::{BufRead as _, IsTerminal as _, Write as _};
+    if !std::io::stdin().is_terminal() {
+        bail!("deleting {path} cannot be undone: pass --yes to delete it without a terminal");
+    }
+    eprintln!(
+        "This deletes {path} on {origin}: its Git history and its extensions' data, such as \
+         issues. It cannot be undone."
+    );
+    eprint!("Type {path} to delete it: ");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer)?;
+    if answer.trim() != path {
+        bail!("not deleted: the path typed does not match");
+    }
+    Ok(())
 }
 
 /// The JSON body of a token request.

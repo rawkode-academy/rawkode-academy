@@ -32,6 +32,36 @@ pub(crate) const REPO: &str = "repo";
 /// The registered name of the [`subscriber::Subscriber`] actor type.
 pub(crate) const SUBSCRIBER: &str = "subscriber";
 
+/// Stops an actor for good and drops its state (spec forge-tree, *Deleting*). Sent last, once
+/// nothing refers to the actor any more; its answer can be lost as the actor stops, so a sender
+/// does not wait on it to succeed.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Destroy {}
+
+impl rivetkit::prelude::Action for Destroy {
+    type Output = ();
+
+    const NAME: &'static str = "destroy";
+}
+
+/// Sends [`Destroy`] to an actor that may be gone already: a failure is logged, never returned,
+/// because the actor stopping can lose the answer.
+pub(crate) async fn destroy_quietly<A>(
+    handle: Result<rivetkit::TypedActorHandle<A>>,
+    what: &str,
+    id: &str,
+) where
+    A: rivetkit::prelude::Actor + rivetkit::Handler<Destroy>,
+{
+    let sent = match handle {
+        Ok(handle) => handle.send(Destroy {}).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = sent {
+        tracing::warn!(%what, %id, %error, "could not destroy a deleted actor; its state stays");
+    }
+}
+
 /// Runs each `;`-separated statement of `schema`.
 pub(crate) async fn apply_schema(db: &SqliteDb, schema: &str) -> Result<()> {
     for statement in schema.split(';') {

@@ -394,6 +394,11 @@ export const createClient = (options: ClientOptions) => {
 		/** Creates a group or repository in the group at `parent` (empty: the top level). */
 		createChild: (parent: string, kind: "group" | "repo", slug: string) =>
 			request<TreeNode>("POST", treePath(parent), { kind, slug }, undefined, "admin"),
+		/**
+		 * Deletes the repository at `path`, with its Git history and its extensions' data, or the
+		 * empty group there (owners only). It cannot be undone.
+		 */
+		deleteNode: (path: string) => request<void>("DELETE", treePath(path), undefined, undefined, "admin"),
 		/** Starts importing a repository from GitHub: code, issues or both (owners only). */
 		startImport: (body: ImportRequest) => request<ImportJob>("POST", "/-/api/imports", body, undefined, "admin"),
 		/** One of the caller's imports, as it runs. */

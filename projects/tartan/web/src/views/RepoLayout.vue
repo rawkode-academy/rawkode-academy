@@ -12,6 +12,8 @@ import MissingNotice from "../components/ui/MissingNotice.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import CommandMenu from "../components/ext/CommandMenu.vue";
 import PageDialog from "../components/ext/PageDialog.vue";
+import DeleteNodeDialog from "../components/DeleteNodeDialog.vue";
+import { hasRight } from "../lib/account.ts";
 import RepoOverview from "./RepoOverview.vue";
 import { isNotFound } from "../lib/api.ts";
 import { client, registry } from "../lib/client.ts";
@@ -63,6 +65,7 @@ watch(
 
 const tabStyles = tabsRecipe();
 const cloneOpen = ref(false);
+const deleting = ref(false);
 const styles = {
 	head: css({ mb: { base: "5", md: "6" }, display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: { base: "3", md: "4" } }),
 	titleRow: css({ display: "flex", alignItems: "center", gap: "3", minW: 0 }),
@@ -181,6 +184,11 @@ const styles = {
 							<p :class="styles.cloneHint">Clone with <code>jj git clone</code> or <code>git clone</code>.</p>
 						</div>
 					</Popover>
+					<DeleteNodeDialog v-if="info.data.value && hasRight('admin')" v-model:open="deleting" :path="joinPath(props.org, props.repo)" kind="repo">
+						<template #trigger>
+							<Button size="sm" variant="danger" icon="trash" data-testid="delete-repo">Delete</Button>
+						</template>
+					</DeleteNodeDialog>
 				</div>
 			</div>
 			<div :class="styles.tabRow">

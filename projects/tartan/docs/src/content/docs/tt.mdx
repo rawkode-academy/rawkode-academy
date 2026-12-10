@@ -27,6 +27,7 @@ Put it on your `PATH`. Git runs it by name when `gpg.x509.program` is `tt`, so a
 | `tt status [--json]` | The forge you are signed in to (account, linked handle and DID, rights), each signing session with its client and when it ends, queued signature records and paused windows, records reported by a drain, and the last signing failure. |
 | `tt token create --name <n> --scopes <list> [--repos <list>] --expires-in-days <d>` | Create an access token (see [Access tokens](/tokens/)); the secret is printed once. |
 | `tt token list`, `tt token revoke <id>` | List or revoke your access tokens. |
+| `tt repo delete <path> [--yes]` | Delete a repository, with its Git history and its extensions' data, or an empty group ([Deleting](/tree/#deleting)). It asks you to type the path again unless `--yes` is given, which a script without a terminal needs. Needs `admin`. |
 | `tt identity resolve <handle-or-DID>` | Print the DID, the verified handle and the PDS, verified as the forge verifies them. Needs no forge. |
 | `tt sign --login [--handle <h>] [--forge <url>] [--client localhost \| --client-metadata-url <https URL>] [--no-open] [--port <n>] [--set-default]` | Sign in to your PDS for signing. |
 | `tt sign --setup [--global] [--did <DID>] [--program <path>] [--no-tags] [--verify-only] [--hook] [--hooks-path-ok]` | Configure Git to sign and verify with `tt`. |

@@ -21,7 +21,7 @@ use crate::actors::signing::{
     self, BranchSignatures, CONFIG_BRANCH, ConfigStatusQuery, Gate, ProofReferenced,
     RecheckSignature, RefSignatures, SIGNING_SCHEMA, SignatureQuery, Verify, VerifySchedules,
 };
-use crate::actors::{apply_schema, key_id, table_exists};
+use crate::actors::{Destroy, apply_schema, destroy_quietly, key_id, table_exists};
 use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, ReadRecentEvents, append, read, read_recent};
 use crate::outbox::{Flush, FlushTree, Outbox, SubscriberSource};
 use crate::rollup::{self, ChildCount, PushOpenIssues, ROLLUP_SCHEMA, ReportOpenIssues};
@@ -164,6 +164,23 @@ impl Action for RecordRefEvents {
     const NAME: &'static str = "recordRefEvents";
 }
 
+/// Deletes what the repository holds outside its own actor (spec forge-tree, *Deleting*): its
+/// installations stop receiving events and are destroyed, and the Git host drops its storage.
+/// Sent by its parent group before it removes the child; repeating it changes nothing. The
+/// actor itself is destroyed last, with [`Destroy`](crate::actors::Destroy).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DeleteRepo {
+    /// The Git host's `owner/name`, from the parent's row: a repository whose [`Init`] never
+    /// finished has no node to read it from.
+    pub git_location: Option<String>,
+}
+
+impl Action for DeleteRepo {
+    type Output = ();
+
+    const NAME: &'static str = "deleteRepo";
+}
+
 /// What and where the repository actor is.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RepoStatusQuery {}
@@ -197,6 +214,8 @@ crate::actors::action_set!(
         ProofReferenced,
         VerifySchedules,
         ChangeRevisions,
+        DeleteRepo,
+        Destroy,
     ]
 );
 
@@ -583,6 +602,50 @@ impl tartan_config::ConfigSource for HostSource {
             .git_host
             .read_file(&self.owner, &self.name, &self.rev, path)
             .await
+    }
+}
+
+impl Handler<DeleteRepo> for Repo {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: DeleteRepo) -> Result<()> {
+        // No configuration is applied while the installations are removed.
+        let _reconciling = self.reconciling.lock().await;
+        let client = ctx.client()?;
+        let forge = crate::forge_handle(&client)?;
+        let pool = ctx.inner().client_pool_name().map(str::to_owned);
+        for installation in installations::all(&ctx).await? {
+            forge
+                .send(crate::SubscribeInstallation {
+                    installation_id: installation.installation_id.clone(),
+                    patterns: Vec::new(),
+                    repo_id: self.id.clone(),
+                    pool: pool.clone(),
+                })
+                .await?;
+            destroy_quietly(
+                client.get_typed::<crate::Extension>(
+                    crate::actors::EXTENSION,
+                    [installation.installation_id.as_str()],
+                    rivetkit::client::GetOptions::default(),
+                ),
+                "installation",
+                &installation.installation_id,
+            )
+            .await;
+        }
+        let location = match action.git_location {
+            Some(location) => Some(location),
+            None => self.node(&ctx).await.ok().map(|node| node.git_location()),
+        };
+        if let Some((owner, name)) = location.as_deref().and_then(|l| l.split_once('/')) {
+            services()?.git_host.delete_repo(owner, name).await?;
+        }
+        Ok(())
+    }
+}
+
+impl Handler<Destroy> for Repo {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Destroy) -> Result<()> {
+        ctx.destroy()
     }
 }
 

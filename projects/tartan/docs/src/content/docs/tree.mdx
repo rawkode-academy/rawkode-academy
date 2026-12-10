@@ -7,7 +7,7 @@ sidebar:
 
 A forge holds one tree. Its top level holds groups and repositories, a group holds groups and repositories, and a repository holds nothing. A node's path is its ancestors' slugs and its own, joined by `/`: `acme/platform/api` is the repository `api` in the group `platform` in the top-level group `acme`, and `notes` is a repository at the top level.
 
-A slug is 1 to 64 lowercase letters, digits and `-`, and does not start or end with `-`. Slugs are unique among one parent's children, groups and repositories together. The tree has no depth limit, and a path is at most 1024 bytes. Nodes are never renamed, moved or deleted, so a path keeps naming the same node.
+A slug is 1 to 64 lowercase letters, digits and `-`, and does not start or end with `-`. Slugs are unique among one parent's children, groups and repositories together. The tree has no depth limit, and a path is at most 1024 bytes. Nodes are never renamed or moved, so a path keeps naming the same node until it is deleted ([Deleting](#deleting)).
 
 ## The tree API
 
@@ -18,6 +18,7 @@ A slug is 1 to 64 lowercase letters, digits and `-`, and does not start or end w
 | `GET /-/api/tree/<path>` | the group, with its `children`, or the repository, with its `clone_url`; each with its `open_issues` |
 | `POST /-/api/tree` | creates a top-level group or repository from `{"kind": "group" \| "repo", "slug": …}` |
 | `POST /-/api/tree/<group path>` | creates a group or repository in that group |
+| `DELETE /-/api/tree/<path>` | deletes the repository, or the empty group, there (204) |
 
 ```sh
 curl -X POST -H "Authorization: Bearer $TOKEN" localhost:8080/-/api/tree \
@@ -45,13 +46,23 @@ A repository's resources follow its path after `/-/`, which no path contains bec
 | `GET …/-/activity[?before=<seq>&n=<count>]` | its event log, newest first, `{ events, more }` (see [Events](/events/#activity)) |
 | `GET …/-/code/<rest>` | its files, history and diffs, read from the Git host: `refs`, `tree/…`, `blob/…`, `commits`, `commit/<rev>`, and from the forge `revisions/<change id>` and `search/<sha>?q=` |
 
+## Deleting
+
+`DELETE /-/api/tree/<path>`, `tt repo delete <path>` or the **Delete** button on a repository (and on an empty group) removes the node. It cannot be undone:
+
+- A repository goes with its Git history (the Git host deletes its storage) and with every installation's data, such as its issues and boards. Its installations stop receiving events and their actors are destroyed, its open issues stop counting toward its groups, and its Git host location is forgotten, so a late ref event for it is ignored.
+- A group goes only when it is empty: one that still holds groups or repositories answers 409, so delete what it holds first. Once a deletion starts, the group accepts no new children.
+- The top level cannot be deleted (400), and an unknown path answers 404.
+
+The parent records `repo.deleted` or `group.deleted` ([Events](/events/)). The path is free afterwards: a node created there later is a new one, with a new id and a new Git host location, and nothing of the old one. Notifications and signature records that named the old repository keep its path. Only an owner with `admin`, from a session or an access token not limited to some repositories, deletes nodes. A deletion that fails part way leaves the node listed; deleting it again resumes it.
+
 ## Open-issue counts
 
 Every listing gives each child's `open_issues`: a repository's open issues, and a group's summed over every repository below it; the top level gives the forge's total. A repository counts its installations' issues from the snapshot events they emit, `issue.created` and `issue.updated` with the issue's `number`, `state` and `version`, so any extension that emits them, such as [Issues](/issues/), is counted, and a removed installation's issues stop counting. Each node keeps one row per child, a count and its version, and reports its sum to its parent whenever it changes; a report that fails is retried, and an older report never replaces a newer one, so counts converge, usually within seconds. An installation from before counts were kept is counted from its event log the first time its actor starts.
 
 ## Who may read and change the tree
 
-Owners create groups and repositories. Readers (the deployment's `readers`) read every listing and repository; participants (`participants`) read too, and may also open issues and comment through the tools Issues declares `participate`, but change nothing in the tree. An access token limited to some repositories reads only those and the groups above them. See [Deploying](/deploying/#owners-readers-and-participants) and [Access tokens](/tokens/).
+Owners create and delete groups and repositories. Readers (the deployment's `readers`) read every listing and repository; participants (`participants`) read too, and may also open issues and comment through the tools Issues declares `participate`, but change nothing in the tree. An access token limited to some repositories reads only those and the groups above them. See [Deploying](/deploying/#owners-readers-and-participants) and [Access tokens](/tokens/).
 
 ## Clone URLs
 

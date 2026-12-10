@@ -15,8 +15,8 @@ use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tartan_forge::{
-    GroupStatusQuery, ListChildren, NodeInfo, NodeKind, NodePath, RepoStatusQuery, Slug,
-    group_handle, repo_handle,
+    DeleteChild, DeleteChildReply, GroupStatusQuery, ListChildren, NodeInfo, NodeKind, NodePath,
+    RepoStatusQuery, Slug, group_handle, repo_handle,
 };
 
 use crate::ApiError;
@@ -307,6 +307,7 @@ async fn handle(
             }
             Method::GET | Method::HEAD => read_node(state, &path).await,
             Method::POST => create(state, &path, &body).await,
+            Method::DELETE => delete(state, &path).await,
             _ => Err(method_not_allowed()),
         };
     }
@@ -517,6 +518,41 @@ async fn create(state: &GatewayState, path: &NodePath, body: &Bytes) -> Result<R
     let node = create_child(state, parent.as_ref(), body.kind, slug).await?;
     state.tree.remember(&node);
     Ok((StatusCode::CREATED, Json(node_view(&node))).into_response())
+}
+
+/// `DELETE /-/api/tree/<path>` (spec forge-tree, *Deleting*): deletes a repository, with its
+/// installations' data and its Git history, or an empty group. Answers 204; 409 for a group
+/// that still has children.
+async fn delete(state: &GatewayState, path: &NodePath) -> Result<Response, ApiError> {
+    let (Some(parent_path), Some(slug)) = (path.parent(), path.slug().cloned()) else {
+        return Err(ApiError::BadRequest(
+            "the top level cannot be deleted".to_owned(),
+        ));
+    };
+    let (group_id, pool) = if parent_path.is_root() {
+        (state.tree.root_id(&state.client).await?, None)
+    } else {
+        let parent = state
+            .tree
+            .resolve(&state.client, &parent_path)
+            .await?
+            .filter(|node| node.kind == NodeKind::Group)
+            .ok_or_else(|| ApiError::NotFound(format!("{path}")))?;
+        (parent.id, parent.pool)
+    };
+    let reply = group_handle(&state.client, &group_id, pool)?
+        .send(DeleteChild { slug })
+        .await?;
+    match reply {
+        DeleteChildReply::Deleted(_) => {
+            state.tree.forget(path);
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        DeleteChildReply::NotFound => Err(ApiError::NotFound(format!("{path}"))),
+        DeleteChildReply::NotEmpty => Err(ApiError::Conflict(format!(
+            "{path} still holds groups or repositories; delete them first"
+        ))),
+    }
 }
 
 #[cfg(test)]

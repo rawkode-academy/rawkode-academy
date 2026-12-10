@@ -18,6 +18,10 @@ pub trait GitHost: Send + Sync {
     /// Creates the repository `owner/name`; creating one that exists succeeds.
     async fn create_repo(&self, owner: &str, name: &str) -> Result<()>;
 
+    /// Deletes the repository `owner/name` and everything stored for it; deleting one that does
+    /// not exist succeeds.
+    async fn delete_repo(&self, owner: &str, name: &str) -> Result<()>;
+
     /// The URL of `owner/name` on the Git host itself. Clients clone at the forge's public URL
     /// instead ([`Services::clone_url`]); this one keeps working for remotes made before.
     fn clone_url(&self, owner: &str, name: &str) -> String;

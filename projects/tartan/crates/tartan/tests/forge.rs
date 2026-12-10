@@ -32,12 +32,21 @@ fn token() -> &'static str {
 #[derive(Default)]
 struct FakeGitHost {
     created: Mutex<Vec<String>>,
+    deleted: Mutex<Vec<String>>,
 }
 
 #[async_trait]
 impl GitHost for FakeGitHost {
     async fn create_repo(&self, owner: &str, name: &str) -> Result<()> {
         self.created
+            .lock()
+            .expect("the lock is never poisoned")
+            .push(format!("{owner}/{name}"));
+        Ok(())
+    }
+
+    async fn delete_repo(&self, owner: &str, name: &str) -> Result<()> {
+        self.deleted
             .lock()
             .expect("the lock is never poisoned")
             .push(format!("{owner}/{name}"));
@@ -123,6 +132,10 @@ impl Forge {
 
     async fn get(&self, path: &str) -> (u16, Value) {
         self.call(reqwest::Method::GET, path, None).await
+    }
+
+    async fn delete(&self, path: &str) -> (u16, Value) {
+        self.call(reqwest::Method::DELETE, path, None).await
     }
 
     async fn post_hook(&self, body: &[u8], signature: &str) -> u16 {
@@ -271,11 +284,73 @@ async fn forge_end_to_end() {
     the_api_requires_a_credential(&forge).await;
     let location = orgs_and_repositories_emit_events(&forge, &git_host).await;
     the_tree_nests(&forge, &git_host).await;
+    deleting_frees_the_path(&forge, &git_host).await;
     ref_events_are_recorded_once_and_filtered_by_pattern(&forge, &location).await;
     placement_puts_actors_in_their_pool(&forge, &dedicated_pool).await;
 
     shutdown.cancel();
     actors.shutdown().await;
+}
+
+/// Spec forge-tree, *Deleting*: a repository goes with its Git host storage, a group only once
+/// it is empty, and the path can be created again as a new node.
+async fn deleting_frees_the_path(forge: &Forge, git_host: &FakeGitHost) {
+    let (status, body) = forge
+        .post("/-/api/tree", json!({"kind": "group", "slug": "attic"}))
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let (status, old) = forge
+        .post("/-/api/tree/attic", json!({"kind": "repo", "slug": "old"}))
+        .await;
+    assert_eq!(status, 201, "{old}");
+    let location = old["git_location"].as_str().expect("location").to_owned();
+
+    let (status, body) = forge.delete("/-/api/tree/attic").await;
+    assert_eq!(status, 409, "a group with a repository stays: {body}");
+    let (status, body) = forge.delete("/-/api/tree").await;
+    assert_eq!(status, 400, "the top level stays: {body}");
+
+    let (status, body) = forge.delete("/-/api/tree/attic/old").await;
+    assert_eq!(status, 204, "{body}");
+    assert!(
+        git_host
+            .deleted
+            .lock()
+            .expect("the lock is never poisoned")
+            .contains(&location),
+        "the Git host drops the repository"
+    );
+    let (status, _) = forge.get("/-/api/tree/attic/old").await;
+    assert_eq!(status, 404);
+    let (status, _) = forge.get("/-/api/tree/attic/old/-/extensions").await;
+    assert_eq!(status, 404);
+    let (status, attic) = forge.get("/-/api/tree/attic").await;
+    assert_eq!((status, attic["children"].clone()), (200, json!([])));
+    let (status, _) = forge.delete("/-/api/tree/attic/old").await;
+    assert_eq!(status, 404, "deleting twice finds nothing");
+
+    // The path is free: a repository made there is a new one, at a new Git host location.
+    let (status, again) = forge
+        .post("/-/api/tree/attic", json!({"kind": "repo", "slug": "old"}))
+        .await;
+    assert_eq!(status, 201, "{again}");
+    assert_ne!(again["id"], old["id"]);
+    assert_ne!(again["git_location"], old["git_location"]);
+    let (status, _) = forge.get("/-/api/tree/attic/old/-/extensions").await;
+    assert_eq!(status, 200, "the new repository answers");
+
+    let (status, body) = forge.delete("/-/api/tree/attic/old").await;
+    assert_eq!(status, 204, "{body}");
+    let (status, body) = forge.delete("/-/api/tree/attic").await;
+    assert_eq!(status, 204, "an empty group goes: {body}");
+    let (status, _) = forge.get("/-/api/tree/attic").await;
+    assert_eq!(status, 404);
+    let (status, top) = forge.get("/-/api/tree").await;
+    assert_eq!(status, 200);
+    assert!(
+        !top.to_string().contains("\"attic\""),
+        "the top level no longer lists it: {top}"
+    );
 }
 
 /// The scenarios of spec forge-tree: nested groups, a top-level repository, names shared across

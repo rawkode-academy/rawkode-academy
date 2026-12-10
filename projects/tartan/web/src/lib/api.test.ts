@@ -88,6 +88,7 @@ describe("requests", () => {
 		["listRepos", (c: ReturnType<typeof createClient>) => c.listRepos("acme"), "GET", "/-/api/tree/acme"],
 		["createRepo", (c: ReturnType<typeof createClient>) => c.createRepo("acme", "api"), "POST", "/-/api/tree/acme"],
 		["getRepo", (c: ReturnType<typeof createClient>) => c.getRepo("acme", "api"), "GET", "/-/api/tree/acme/api"],
+		["deleteNode", (c: ReturnType<typeof createClient>) => c.deleteNode("acme/api"), "DELETE", "/-/api/tree/acme/api"],
 		[
 			"listExtensions",
 			(c: ReturnType<typeof createClient>) => c.listExtensions("acme", "api"),
@@ -275,6 +276,18 @@ describe("against the sandbox gateway", () => {
 			{ slug: "web", path: "globex/web", clone_url: repo.clone_url },
 		]);
 		expect(await c.listExtensions("globex", "web")).toEqual([]);
+	});
+
+	test("deletes a repository, then its emptied group", async () => {
+		const c = client();
+		await c.createOrg("globex");
+		await c.createRepo("globex", "web");
+		await expect(c.deleteNode("globex")).rejects.toMatchObject({ status: 409 });
+		await c.deleteNode("globex/web");
+		await expect(c.getRepo("globex", "web")).rejects.toMatchObject({ status: 404 });
+		await c.deleteNode("globex");
+		expect((await c.listOrgs()).map((o) => o.slug)).toEqual(["acme"]);
+		await expect(c.deleteNode("")).rejects.toMatchObject({ status: 400 });
 	});
 
 	test("refuses an invalid slug and an unknown org", async () => {

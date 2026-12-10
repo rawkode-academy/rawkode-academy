@@ -75,6 +75,7 @@ async fn run(args: Vec<String>) -> i32 {
         Command::Logout(logout) => account::logout(&ctx, logout).await,
         Command::Status(status) => account::status(&ctx, status).await,
         Command::Token(token) => account::token(&ctx, token).await,
+        Command::Repo(repo) => account::repo(&ctx, repo).await,
         Command::Identity(identity) => match identity.command {
             IdentityCommand::Resolve { who } => account::resolve(&ctx, &who).await,
         },
