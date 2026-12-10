@@ -1,5 +1,5 @@
 <script setup lang="ts">
-/** The top of the forge's tree: its top-level groups and repositories, and creating a group. */
+/** The top of the forge's tree: its top-level groups and repositories, and creating either. */
 import { ref } from "vue";
 import { RouterLink, useRouter } from "vue-router";
 import { css } from "styled-system/css";
@@ -21,13 +21,15 @@ import { treeNav } from "../lib/tree-nav.ts";
 
 const router = useRouter();
 const orgs = useResource((signal) => client.children("", signal), [() => settings.sandbox]);
-const creating = ref(false);
+const creating = ref<"group" | "repo" | null>(null);
+const toggle = (kind: "group" | "repo") => (creating.value = creating.value === kind ? null : kind);
 
 const create = async (slug: string) => {
-	const org = await client.createOrg(slug);
-	notify(`Created group ${org.slug}`, "success");
+	const kind = creating.value ?? "group";
+	const made = await client.createChild("", kind, slug);
+	notify(`Created ${kind === "group" ? "group" : "repository"} ${made.path}`, "success");
 	treeNav.invalidate("");
-	await router.push(nodeLocation(org.slug));
+	await router.push(nodeLocation(made.path));
 };
 
 const cardStyles = card();
@@ -91,25 +93,23 @@ const styles = {
 		description="The top of the forge's tree: groups hold repositories and other groups. Repositories configure their own extensions in committed CUE."
 	>
 		<template #actions>
-			<Button
-				v-if="hasRight('admin')"
-				variant="solid"
-				icon="plus"
-				:aria-expanded="creating"
-				@click="creating = !creating"
-			>
-				New group
-			</Button>
+			<template v-if="hasRight('admin')">
+				<Button icon="org" :aria-expanded="creating === 'group'" @click="toggle('group')">New group</Button>
+				<Button variant="solid" icon="plus" :aria-expanded="creating === 'repo'" @click="toggle('repo')">
+					New repository
+				</Button>
+			</template>
 		</template>
 	</PageHeader>
 
 	<div v-if="creating && hasRight('admin')" :class="styles.create">
 		<CreateSlugForm
-			label="Group name"
-			placeholder="acme"
-			submit="Create group"
+			:key="creating"
+			:label="creating === 'group' ? 'Group name' : 'Repository name'"
+			:placeholder="creating === 'group' ? 'acme' : 'handbook'"
+			:submit="creating === 'group' ? 'Create group' : 'Create repository'"
 			:create="create"
-			@cancel="creating = false"
+			@cancel="creating = null"
 		/>
 	</div>
 
@@ -120,14 +120,14 @@ const styles = {
 			<EmptyState
 				icon="org"
 				title="Nothing here yet"
-				description="Create a group, add a repository to it, then push a tartan.cue that installs Issues and Kanban."
+				description="Create a repository, at the top level or in a group, then push a tartan.cue that installs Issues and Kanban."
 			>
-				<Button v-if="hasRight('admin')" variant="solid" icon="plus" @click="creating = true">Create your first group</Button>
+				<Button v-if="hasRight('admin')" variant="solid" icon="plus" @click="creating = 'repo'">Create your first repository</Button>
 			</EmptyState>
 			<section :class="cardStyles.root" aria-labelledby="how-title">
 				<div :class="cardStyles.header"><h2 id="how-title" :class="cardStyles.title">How it fits together</h2></div>
 				<ol :class="[cardStyles.body, styles.steps]">
-					<li><span :class="stepNumber()">1</span><span><b>Create a group</b> and a repository in it.</span></li>
+					<li><span :class="stepNumber()">1</span><span><b>Create a repository</b>, here or in a group.</span></li>
 					<li><span :class="stepNumber()">2</span><span><b>Push a <code>tartan.cue</code></b> that imports the extension modules this forge serves.</span></li>
 					<li><span :class="stepNumber()">3</span><span><b>Use the extensions</b>: file issues with typed properties and drag them across boards.</span></li>
 				</ol>
