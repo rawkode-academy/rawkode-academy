@@ -58,6 +58,38 @@ pub const PACKAGE: &str = "tartan";
 /// The file that makes a directory a CUE module.
 const MODULE_FILE: &str = "cue.mod/module.cue";
 
+/// The newest CUE language version the evaluator (cuengine, CUE v0.18) takes. The evaluator
+/// leaves out a package whose module declares a newer one without saying why, so the forge
+/// checks it first and says so.
+pub const LANGUAGE_VERSION: &str = "v0.18.0";
+
+static LANGUAGE_FIELD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?s)\blanguage\s*:\s*(?:\{[^}]*?\bversion|version)\s*:\s*"([^"]+)""#)
+        .expect("valid regex")
+});
+
+/// The language version `cue.mod/module.cue` declares.
+fn language_version(module: &str) -> Option<String> {
+    LANGUAGE_FIELD
+        .captures(module)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_owned())
+}
+
+/// Whether semantic version `a` is newer than `b`, by major, minor and patch.
+fn newer(a: &str, b: &str) -> bool {
+    let parse = |v: &str| -> Option<(u64, u64, u64)> {
+        let core = v.strip_prefix('v')?.split(['-', '+']).next()?;
+        let mut parts = core.split('.').map(str::parse::<u64>);
+        Some((
+            parts.next()?.ok()?,
+            parts.next()?.ok()?,
+            parts.next()?.ok()?,
+        ))
+    };
+    matches!((parse(a), parse(b)), (Some(a), Some(b)) if a > b)
+}
+
 /// An evaluated configuration.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Config {
@@ -108,6 +140,14 @@ pub async fn evaluate(files: ConfigFiles) -> Result<Config, ConfigError> {
         return Err(ConfigError::Invalid(format!(
             "the package {PACKAGE} is not in a CUE module: commit {MODULE_FILE} (`cue mod init`) \
              beside it, as `cue export` of the package with its imports needs"
+        )));
+    }
+    if let Some(declared) = files.get(MODULE_FILE).and_then(language_version)
+        && newer(&declared, LANGUAGE_VERSION)
+    {
+        return Err(ConfigError::Invalid(format!(
+            "{MODULE_FILE} declares CUE language version {declared}, newer than this forge \
+             evaluates ({LANGUAGE_VERSION})"
         )));
     }
     tokio::task::spawn_blocking(move || evaluate_blocking(&files))
@@ -164,6 +204,9 @@ pub(crate) fn evaluate_module_package(
     let options = cuengine::ModuleEvalOptions {
         package_name: Some(package.to_owned()),
         target_dir: target.map(|dir| dir.display().to_string()),
+        // A package that does not evaluate is an error with CUE's message, as with `cue export`,
+        // not an instance left out of the result.
+        instance_failures: cuengine::InstanceFailures::Fail,
         ..cuengine::ModuleEvalOptions::default()
     };
     let result =
@@ -330,6 +373,57 @@ mod tests {
 
     fn one(source: &str) -> ConfigFiles {
         files(&[("tartan.cue", source)])
+    }
+
+    /// A module declaring `language` version `version`, beside a cuenv `env.cue` as in the
+    /// rawkode-academy monorepo.
+    fn declaring(version: &str) -> ConfigFiles {
+        ConfigFiles::from_iter([
+            (
+                "cue.mod/module.cue".to_owned(),
+                format!("module: \"example.com/acme\"\nlanguage: version: \"{version}\"\n"),
+            ),
+            ("env.cue".to_owned(), "package cuenv\nname: \"acme\"\n".to_owned()),
+            (
+                "tartan.cue".to_owned(),
+                "package tartan\nextensions: \"issues.tartan.rawkode.academy\": version: \"0.10.0\"\n"
+                    .to_owned(),
+            ),
+        ])
+    }
+
+    #[tokio::test]
+    async fn evaluates_modules_declaring_cue_v0_18() {
+        let config = evaluate(declaring("v0.18.0")).await.expect("valid");
+        assert_eq!(
+            config.extensions["issues.tartan.rawkode.academy"].version,
+            "0.10.0"
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_a_language_version_newer_than_the_evaluator() {
+        let error = evaluate(declaring("v0.99.0"))
+            .await
+            .expect_err("too new")
+            .to_string();
+        assert!(error.contains("v0.99.0"), "{error}");
+    }
+
+    #[test]
+    fn reads_the_declared_language_version() {
+        assert_eq!(
+            language_version("language: version: \"v0.14.1\"\n").as_deref(),
+            Some("v0.14.1")
+        );
+        assert_eq!(
+            language_version("module: \"a.b/c\"\nlanguage: {\n\tversion: \"v0.18.0\"\n}\n")
+                .as_deref(),
+            Some("v0.18.0")
+        );
+        assert!(newer("v0.19.0", LANGUAGE_VERSION));
+        assert!(!newer("v0.18.0", LANGUAGE_VERSION));
+        assert!(!newer("v0.18.0-rc.1", LANGUAGE_VERSION));
     }
 
     #[tokio::test]

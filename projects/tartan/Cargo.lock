@@ -1348,14 +1348,10 @@ dependencies = [
 
 [[package]]
 name = "cuengine"
-version = "0.40.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "362041d5247f767697fe29f2e40f896ff672715faee60544dc2440e550b53c03"
+version = "0.88.1"
+source = "git+https://github.com/cuenv/cuenv?tag=0.88.1#e0073321e601bfc37e34324fc9bfff8012bfe909"
 dependencies = [
- "cc",
  "libc",
- "lru",
- "parking_lot",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -4299,15 +4295,6 @@ dependencies = [
  "scoped-tls",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "lru"
-version = "0.16.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f66e8d5d03f609abc3a39e6f08e4164ebf1447a732906d39eb9b99b7919ef39"
-dependencies = [
- "hashbrown 0.16.1",
 ]
 
 [[package]]
