@@ -1,0 +1,85 @@
+# Run by hand when Fly cannot start the forge's machine on its host ("insufficient memory
+# available to fulfill request on the current host"). The volume pins a machine to its host,
+# so this forks the volume into another zone, clones the machine onto the copy, and destroys
+# the stuck machine. The old volume stays, unattached, as a backup: delete it once the moved
+# forge is healthy.
+name: tartan-fly-move
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  move:
+    name: move the Fly machine to another host
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: tartan-fly
+      cancel-in-progress: false
+    env:
+      INFISICAL_API: https://app.infisical.com
+      INFISICAL_PROJECT: 6575a392d7a5ef0555ade86b
+      INFISICAL_ENVIRONMENT: production
+      FLY_APP: rawkode-academy-tartan
+    steps:
+      - name: Read the Fly token from Infisical
+        env:
+          INFISICAL_MACHINE_IDENTITY_ID: ${{ vars.INFISICAL_MACHINE_IDENTITY_ID }}
+        run: |
+          set -euo pipefail
+          jwt="$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -r '.value // empty')"
+          [ -n "$jwt" ] || { echo "::error::GitHub Actions returned no OIDC token" >&2; exit 1; }
+          echo "::add-mask::$jwt"
+          token="$(jq -n --arg id "$INFISICAL_MACHINE_IDENTITY_ID" --arg jwt "$jwt" '{identityId: $id, jwt: $jwt}' \
+            | curl -fsS -X POST -H 'Content-Type: application/json' --data @- "$INFISICAL_API/api/v1/auth/oidc-auth/login" \
+            | jq -r '.accessToken // empty')"
+          [ -n "$token" ] || { echo "::error::Infisical refused the github-actions login" >&2; exit 1; }
+          echo "::add-mask::$token"
+          fly="$(curl -fsS -G -H "Authorization: Bearer $token" \
+            --data-urlencode "projectId=$INFISICAL_PROJECT" \
+            --data-urlencode "environment=$INFISICAL_ENVIRONMENT" \
+            --data-urlencode "secretPath=/projects/code-rawkode-academy" \
+            --data-urlencode "expandSecretReferences=false" \
+            "$INFISICAL_API/api/v4/secrets/FLY_API_TOKEN" | jq -r '.secret.secretValue // empty')"
+          [ -n "$fly" ] || { echo "::error::FLY_API_TOKEN is empty or unreadable in Infisical" >&2; exit 1; }
+          echo "::add-mask::$fly"
+          delimiter="ghadelimiter_$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+          printf 'FLY_API_TOKEN<<%s\n%s\n%s\n' "$delimiter" "$fly" "$delimiter" >> "$GITHUB_ENV"
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Fork the volume and move the machine onto it
+        run: |
+          set -euo pipefail
+          flyctl machines list --app "$FLY_APP"
+          flyctl volumes list --app "$FLY_APP"
+          machines="$(flyctl machines list --app "$FLY_APP" --json)"
+          [ "$(jq length <<<"$machines")" = 1 ] || { echo "::error::expected exactly one machine" >&2; exit 1; }
+          machine="$(jq -r '.[0].id' <<<"$machines")"
+          volume="$(flyctl volumes list --app "$FLY_APP" --json \
+            | jq -r --arg m "$machine" '.[] | select(.attached_machine_id == $m) | .id')"
+          [ -n "$volume" ] || { echo "::error::machine $machine has no volume" >&2; exit 1; }
+          echo "machine $machine, volume $volume"
+
+          # A stopped machine leaves the engine's files consistent for the copy.
+          flyctl machine stop "$machine" --app "$FLY_APP" || true
+
+          copy="$(flyctl volumes fork "$volume" --app "$FLY_APP" --require-unique-zone --json | jq -r '.id')"
+          [ -n "$copy" ] && [ "$copy" != null ] || { echo "::error::the volume fork returned no id" >&2; exit 1; }
+          echo "copy $copy"
+          for _ in $(seq 1 60); do
+            state="$(flyctl volumes show "$copy" --app "$FLY_APP" --json | jq -r '.state')"
+            echo "copy state: $state"
+            [ "$state" = created ] && break
+            sleep 10
+          done
+
+          flyctl machine clone "$machine" --app "$FLY_APP" --attach-volume "$copy:/var/lib/tartan"
+          flyctl machine destroy "$machine" --app "$FLY_APP" --force
+          flyctl machines list --app "$FLY_APP"
+          flyctl volumes list --app "$FLY_APP"
