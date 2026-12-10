@@ -14,28 +14,23 @@ import {
 	vodIdentityMatchesMarker,
 } from "./contracts.js";
 import {
-	CloudRunDispatchPendingError,
 	createStudioDispatchToken,
-	runTranscodingJob,
-	type CloudRunConfig,
-} from "./google.js";
+	startTranscodingJob,
+	type VideoProcessingService,
+} from "./processing.js";
 
 export interface Env {
 	DB: D1Database;
 	RECORDINGS: R2Bucket;
-	GCP_PROJECT_ID: string;
-	GCP_REGION: string;
-	GCP_TRANSCODING_JOB: string;
-	// Secrets Store binding in production; a plain string in local dev and tests.
-	GCP_SERVICE_ACCOUNT_JSON: SecretsStoreSecret | string;
+	/** platform/video-processing: transcodes a claimed recording in a Cloudflare Container. */
+	VIDEO_PROCESSING: VideoProcessingService;
 }
 
 interface HandleR2EventOptions {
-	runTranscodingJob?: typeof runTranscodingJob;
+	startTranscodingJob?: typeof startTranscodingJob;
 }
 
 const eventProcessingLeaseSeconds = 120;
-const dispatchVisibilityWindowSeconds = 600;
 
 class EventProcessingLeaseLostError extends Error {
 	constructor() {
@@ -45,7 +40,7 @@ class EventProcessingLeaseLostError extends Error {
 }
 
 interface StudioRecordingVodClaimRow {
-	cloud_run_execution: string | null;
+	job_reference: string | null;
 	dispatch_attempted_at: number | null;
 	dispatch_token: string | null;
 	video_id: string;
@@ -60,7 +55,7 @@ interface StudioRecordingVodClaimRow {
 }
 
 type CanonicalStateCheck =
-	| { accepted: true; complete: boolean }
+	| { accepted: true; complete: boolean; hasStatus: boolean }
 	| { accepted: false; reason: string };
 
 type RecordingSourceCheck =
@@ -220,7 +215,7 @@ async function checkCanonicalState(
 					accepted: false,
 					reason: `canonical stream exists without attributable transcode status: ${streamKey}`,
 				}
-			: { accepted: true, complete: false };
+			: { accepted: true, complete: false, hasStatus: false };
 	}
 
 	let status: unknown;
@@ -253,6 +248,7 @@ async function checkCanonicalState(
 	return {
 		accepted: true,
 		complete: statusName === "complete" && Boolean(streamObject),
+		hasStatus: true,
 	};
 }
 
@@ -301,7 +297,7 @@ async function getVodClaimByVideoId(
 		        ready_marker_key,
 		        dispatch_token,
 		        dispatch_attempted_at,
-		        cloud_run_execution
+		        job_reference
 		   FROM studio_recording_vod_claims
 		  WHERE video_id = ?
 		  LIMIT 1`,
@@ -326,7 +322,7 @@ async function getVodClaimByRecordingId(
 		        ready_marker_key,
 		        dispatch_token,
 		        dispatch_attempted_at,
-		        cloud_run_execution
+		        job_reference
 		   FROM studio_recording_vod_claims
 		  WHERE recording_id = ?
 		  LIMIT 1`,
@@ -335,118 +331,57 @@ async function getVodClaimByRecordingId(
 		.first<StudioRecordingVodClaimRow>();
 }
 
-interface CanonicalDispatchPlan {
-	allowCreate: boolean;
-	existingExecution: string | null;
-	retryAfterSeconds: number;
-}
-
-async function planCanonicalDispatch(
+/** Records that this recording's dispatch token has been used. The token is unique per recording, so two recordings can never share a job. */
+async function recordCanonicalDispatch(
 	env: Env,
 	marker: StudioRecordingReadyMarker,
 	dispatchToken: string,
-): Promise<CanonicalDispatchPlan> {
-	const now = Math.floor(Date.now() / 1000);
+): Promise<StudioRecordingVodClaimRow> {
 	const existing = await getVodClaimByVideoId(env, marker.videoId);
 	if (
 		!existing ||
 		!vodIdentityMatchesMarker(rowToVodIdentity(existing), marker)
 	) {
-		throw new Error(
-			"canonical VOD claim disappeared before Cloud Run dispatch",
-		);
+		throw new Error("canonical VOD claim disappeared before dispatch");
 	}
 	if (existing.dispatch_token && existing.dispatch_token !== dispatchToken) {
 		throw new Error("canonical VOD claim has a different dispatch token");
 	}
-	if (existing.cloud_run_execution) {
-		return {
-			allowCreate: false,
-			existingExecution: existing.cloud_run_execution,
-			retryAfterSeconds: 1,
-		};
-	}
-
-	const eligibleBefore = now - dispatchVisibilityWindowSeconds;
-	const claimed = await env.DB.prepare(
-		`UPDATE studio_recording_vod_claims
-		    SET dispatch_token = ?,
-		        dispatch_attempted_at = unixepoch()
-		  WHERE video_id = ?
-		    AND recording_id = ?
-		    AND cloud_run_execution IS NULL
-		    AND (dispatch_token IS NULL OR dispatch_token = ?)
-		    AND (
-		      dispatch_attempted_at IS NULL
-		      OR dispatch_attempted_at <= ?
-		    )`,
-	)
-		.bind(
-			dispatchToken,
-			marker.videoId,
-			marker.recordingId,
-			dispatchToken,
-			eligibleBefore,
+	if (!existing.dispatch_token) {
+		await env.DB.prepare(
+			`UPDATE studio_recording_vod_claims
+			    SET dispatch_token = ?,
+			        dispatch_attempted_at = unixepoch()
+			  WHERE video_id = ?
+			    AND recording_id = ?
+			    AND dispatch_token IS NULL`,
 		)
-		.run();
-	if (claimed.meta.changes > 0) {
-		return {
-			allowCreate: true,
-			existingExecution: null,
-			retryAfterSeconds: dispatchVisibilityWindowSeconds,
-		};
+			.bind(dispatchToken, marker.videoId, marker.recordingId)
+			.run();
 	}
-
-	const current = await getVodClaimByVideoId(env, marker.videoId);
-	if (
-		!current ||
-		!vodIdentityMatchesMarker(rowToVodIdentity(current), marker)
-	) {
-		throw new Error(
-			"canonical VOD claim disappeared while planning Cloud Run dispatch",
-		);
-	}
-	if (current.dispatch_token && current.dispatch_token !== dispatchToken) {
-		throw new Error("canonical VOD claim has a different dispatch token");
-	}
-	if (current.cloud_run_execution) {
-		return {
-			allowCreate: false,
-			existingExecution: current.cloud_run_execution,
-			retryAfterSeconds: 1,
-		};
-	}
-	const attemptedAt = current.dispatch_attempted_at ?? now;
-	return {
-		allowCreate: false,
-		existingExecution: null,
-		retryAfterSeconds: Math.max(
-			1,
-			attemptedAt + dispatchVisibilityWindowSeconds - now + 1,
-		),
-	};
+	return (await getVodClaimByVideoId(env, marker.videoId)) ?? existing;
 }
 
-async function saveCanonicalDispatchExecution(
+async function saveCanonicalDispatchJob(
 	env: Env,
 	marker: StudioRecordingReadyMarker,
 	dispatchToken: string,
-	execution: string,
+	jobReference: string,
 ): Promise<void> {
 	await env.DB.prepare(
 		`UPDATE studio_recording_vod_claims
-		    SET cloud_run_execution = ?
+		    SET job_reference = ?
 		  WHERE video_id = ?
 		    AND recording_id = ?
 		    AND dispatch_token = ?
-		    AND (cloud_run_execution IS NULL OR cloud_run_execution = ?)`,
+		    AND (job_reference IS NULL OR job_reference = ?)`,
 	)
 		.bind(
-			execution,
+			jobReference,
 			marker.videoId,
 			marker.recordingId,
 			dispatchToken,
-			execution,
+			jobReference,
 		)
 		.run();
 	const persisted = await getVodClaimByVideoId(env, marker.videoId);
@@ -454,9 +389,9 @@ async function saveCanonicalDispatchExecution(
 		!persisted ||
 		!vodIdentityMatchesMarker(rowToVodIdentity(persisted), marker) ||
 		persisted.dispatch_token !== dispatchToken ||
-		persisted.cloud_run_execution !== execution
+		persisted.job_reference !== jobReference
 	) {
-		throw new Error("canonical VOD dispatch execution could not be persisted");
+		throw new Error("canonical VOD dispatch job could not be persisted");
 	}
 }
 
@@ -511,7 +446,7 @@ async function markEvent(
 	owner: string,
 	status: string,
 	fields: {
-		cloudRunExecution?: string;
+		jobReference?: string;
 		error?: string;
 		recordingId?: string;
 		studioSessionId?: string;
@@ -522,7 +457,7 @@ async function markEvent(
 	const result = await env.DB.prepare(
 		`UPDATE studio_recording_ingest_events
 		 SET status = ?,
-		     cloud_run_execution = COALESCE(?, cloud_run_execution),
+		     job_reference = COALESCE(?, job_reference),
 		     error = ?,
 		     recording_id = COALESCE(?, recording_id),
 		     studio_session_id = COALESCE(?, studio_session_id),
@@ -539,7 +474,7 @@ async function markEvent(
 	)
 		.bind(
 			status,
-			fields.cloudRunExecution ?? null,
+			fields.jobReference ?? null,
 			fields.error ?? null,
 			fields.recordingId ?? null,
 			fields.studioSessionId ?? null,
@@ -554,29 +489,6 @@ async function markEvent(
 	if (result.meta.changes < 1) {
 		throw new EventProcessingLeaseLostError();
 	}
-}
-
-async function readServiceAccountJson(env: Env): Promise<string> {
-	const secret = env.GCP_SERVICE_ACCOUNT_JSON;
-	return typeof secret === "string" ? secret : await secret.get();
-}
-
-async function getCloudRunConfig(env: Env): Promise<CloudRunConfig> {
-	const serviceAccountJson = await readServiceAccountJson(env);
-	let serviceAccount: CloudRunConfig["serviceAccount"];
-	try {
-		serviceAccount = JSON.parse(serviceAccountJson);
-	} catch {
-		// JSON.parse errors quote the input, and handleR2Event persists error
-		// messages to D1 and the content bucket, so never surface the cause.
-		throw new Error("GCP_SERVICE_ACCOUNT_JSON is not valid JSON");
-	}
-	return {
-		projectId: env.GCP_PROJECT_ID,
-		location: env.GCP_REGION,
-		jobName: env.GCP_TRANSCODING_JOB,
-		serviceAccount,
-	};
 }
 
 async function writeTranscodeStatus(
@@ -709,36 +621,27 @@ export async function handleR2Event(
 		}
 
 		const dispatchToken = await createStudioDispatchToken(marker);
-		const dispatch = await planCanonicalDispatch(env, marker, dispatchToken);
-		const cloudRunConfig = await getCloudRunConfig(env);
+		const claim = await recordCanonicalDispatch(env, marker, dispatchToken);
 		dispatchAttempted = true;
-		if (dispatch.allowCreate) {
-			await writeTranscodeStatus(env, marker, {
-				status: "queued",
-				queuedAt: new Date().toISOString(),
-			});
-		}
-		const cloudRunExecution =
-			dispatch.existingExecution ??
-			(await (options.runTranscodingJob ?? runTranscodingJob)(
-				cloudRunConfig,
+		let jobReference = claim.job_reference;
+		if (!jobReference) {
+			// Never over an existing status: a redelivery may find the job already running.
+			if (!canonicalState.hasStatus) {
+				await writeTranscodeStatus(env, marker, {
+					status: "queued",
+					queuedAt: new Date().toISOString(),
+				});
+			}
+			// Idempotent in video-processing: the token is the job id, so a repeat returns the job already started.
+			jobReference = await (options.startTranscodingJob ?? startTranscodingJob)(
+				env.VIDEO_PROCESSING,
 				marker,
-				{
-					allowCreate: dispatch.allowCreate,
-					dispatchToken,
-					retryAfterSeconds: dispatch.retryAfterSeconds,
-				},
-			));
-		await saveCanonicalDispatchExecution(
-			env,
-			marker,
-			dispatchToken,
-			cloudRunExecution,
-		);
-		await markEvent(env, eventId, eventOwner, "triggered", {
-			cloudRunExecution,
-		});
-		return { eventId, cloudRunExecution };
+				dispatchToken,
+			);
+		}
+		await saveCanonicalDispatchJob(env, marker, dispatchToken, jobReference);
+		await markEvent(env, eventId, eventOwner, "triggered", { jobReference });
+		return { eventId, jobReference };
 	} catch (error) {
 		if (error instanceof EventProcessingLeaseLostError) throw error;
 		const errorMessage = error instanceof Error ? error.message : String(error);
@@ -770,11 +673,7 @@ export default {
 				message.ack();
 			} catch (error) {
 				console.error("studio recording ingest failed", error);
-				message.retry(
-					error instanceof CloudRunDispatchPendingError
-						? { delaySeconds: error.retryAfterSeconds }
-						: undefined,
-				);
+				message.retry();
 			}
 		}
 	},

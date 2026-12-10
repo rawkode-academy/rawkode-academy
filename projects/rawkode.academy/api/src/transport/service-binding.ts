@@ -29,6 +29,7 @@ export const SUBGRAPH_BINDING_MAP: Record<string, keyof Env> = {
 	testimonials: "TESTIMONIALS",
 	courses: "COURSES",
 	supporters: "SUPPORTERS",
+	"show-seasons": "SHOW_SEASONS",
 	// User interaction services (dynamic data)
 	"emoji-reactions": "EMOJI_REACTIONS",
 	"email-preferences": "EMAIL_PREFERENCES",

@@ -164,6 +164,9 @@ object LoginIndex {
         loaded
     }
 
+    /** What is loaded now, or nothing. */
+    fun cached(): List<LoginEntry> = entries.orEmpty()
+
     /** Forgets all cached autofill entries: on lock, and after anything is written. */
     fun clear() {
         generation.incrementAndGet()
@@ -179,3 +182,13 @@ object LoginIndex {
         allItemsLoadedAt = 0L
     }
 }
+
+/** The email addresses among [logins]' user names, most used first. No secrets. */
+fun emailsOf(logins: List<LoginEntry>): List<String> =
+    logins.mapNotNull { it.username?.trim() }
+        .filter { it.matches(EMAIL) }
+        .groupingBy { it.lowercase() }.eachCount()
+        .entries.sortedByDescending { it.value }
+        .map { it.key }
+
+private val EMAIL = Regex("[^@\\s]+@[^@\\s]+\\.[^@\\s]+")

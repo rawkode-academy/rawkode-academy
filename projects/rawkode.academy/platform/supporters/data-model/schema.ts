@@ -1,4 +1,5 @@
 import {
+	index,
 	integer,
 	primaryKey,
 	sqliteTable,
@@ -30,5 +31,22 @@ export const supporterTechnologiesTable = sqliteTable(
 	(table) => [
 		primaryKey({ columns: [table.supporterId, table.technologyId] }),
 		uniqueIndex("supporter_technologies_technology_idx").on(table.technologyId),
+	],
+);
+
+// The show seasons a supporter is credited on. season_id is a ShowSeason id
+// from the show-seasons service. Earlier seasons and episodes of a show are
+// not covered unless they are listed here.
+export const supporterSeasonsTable = sqliteTable(
+	"supporter_seasons",
+	{
+		supporterId: text("supporter_id")
+			.notNull()
+			.references(() => supportersTable.id, { onDelete: "cascade" }),
+		seasonId: text("season_id").notNull(),
+	},
+	(table) => [
+		primaryKey({ columns: [table.supporterId, table.seasonId] }),
+		index("supporter_seasons_season_idx").on(table.seasonId),
 	],
 );

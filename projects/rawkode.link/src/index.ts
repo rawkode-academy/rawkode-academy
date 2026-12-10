@@ -39,8 +39,11 @@ export default {
 
 		const domain = own(redirects.domains, hostname);
 		const link = domain && own(domain.redirects, path);
-		const destination =
+		const target =
 			link?.to ?? domain?.defaultRedirect ?? redirects.defaultRedirect;
+		const destination = domain?.preserveQuery
+			? withQuery(target, requestUrl.search)
+			: target;
 
 		// Every hit is recorded; bots are labelled, not dropped. Unmatched paths
 		// are scanners probing for wp-includes/ and .env (46 of 31,989 hits
@@ -60,6 +63,14 @@ export default {
 
 		return Response.redirect(destination);
 	},
+};
+
+export const withQuery = (target: string, search: string): string => {
+	if (!search) return target;
+	const url = new URL(target);
+	if (url.search) return target;
+	url.search = search;
+	return url.toString();
 };
 
 // Paths come from the request, so a path like "constructor" must not match

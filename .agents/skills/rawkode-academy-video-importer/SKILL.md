@@ -13,7 +13,7 @@ Separate evidence for each stage:
 
 - Import/upload complete means the importer state has `completed` and the original R2 assets return `200`.
 - The video exists means the importer state has `d1_written` and `videoByID` returns it from `https://api.rawkode.academy`.
-- Transcoding complete means `https://content.rawkode.academy/videos/<cuid>/stream.m3u8` returns `200`, or Cloud Run shows the execution completed successfully.
+- Transcoding complete means `https://content.rawkode.academy/videos/<cuid>/stream.m3u8` returns `200`, or the job's `transcode-status.json` at `videos/<cuid>/transcode-status.json` says `complete`.
 - Transcription complete means `https://content.rawkode.academy/videos/<cuid>/captions/en.vtt` returns `200`.
 
 Do not say transcoding or transcription completed just because the job/workflow was triggered.
@@ -56,7 +56,7 @@ find /Users/rawkode/Downloads -maxdepth 1 -type f \( -iname '*.mp4' -o -iname '*
 cuenv exec -e production uv run python youtube_to_r2.py <youtube-id> --local-video /absolute/path/to/video.mp4
 ```
 
-The importer downloads or prepares the video, extracts MP3 audio, uploads `original.mkv`, `original.mp3`, and `thumbnail.webp` to `rawkode-academy-content`, triggers Cloud Run `transcoding-job` (unless `--skip-cloud-run`), inserts the video row into the `platform-videos` D1 database, calls the website's cache invalidation endpoint for `videos:<cuid>`, and prints the CUID plus the SQL it wrote. The row holds `title`, `subtitle` (first description line), `slug` (from the title), `description` (plain text), `description_doc` (the same text as a TipTap document), `duration`, `publishedAt` (YouTube upload date, Unix seconds), `youtube_id` and `updated_at`. An existing row is never overwritten.
+The importer downloads or prepares the video, extracts MP3 audio, uploads `original.mkv`, `original.mp3`, and `thumbnail.webp` to `rawkode-academy-content`, queues a transcode on the `platform-video-processing` Cloudflare Queue (unless `--skip-transcode`), inserts the video row into the `platform-videos` D1 database, calls the website's cache invalidation endpoint for `videos:<cuid>`, and prints the CUID plus the SQL it wrote. The row holds `title`, `subtitle` (first description line), `slug` (from the title), `description` (plain text), `description_doc` (the same text as a TipTap document), `duration`, `publishedAt` (YouTube upload date, Unix seconds), `youtube_id` and `updated_at`. An existing row is never overwritten.
 
 D1 needs `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` (provided by `cuenv exec -e production`). `CACHE_INVALIDATION_TOKEN` is optional: without it the importer warns, leaves `cache_invalidated` incomplete, and the website shows the video after its hourly change detection.
 
@@ -167,22 +167,15 @@ Check the public HLS playlist first:
 curl -fsS -I https://content.rawkode.academy/videos/<cuid>/stream.m3u8
 ```
 
-If it is `404`, check Cloud Run executions:
+If it is `404`, read the job status:
 
 ```bash
-gcloud run jobs executions list \
-  --job=transcoding-job \
-  --region=europe-west2 \
-  --project=rawkode-academy-production \
-  --limit=10 \
-  --format=json
+curl -fsS https://content.rawkode.academy/videos/<cuid>/transcode-status.json
 ```
 
-Find the execution whose container env has `VIDEO_ID=<cuid>`.
-
-- `status.conditions[]` with `type: Completed`, `status: True` means transcoding completed.
-- `status.runningCount: 1` and `Completed` status `Unknown` means it is still running.
-- `Completed` status `False` or failed task counts mean it failed; inspect the execution logs before retrying.
+- `status: complete` means transcoding finished.
+- `queued` or `running` means it is still going (a multi-hour source takes roughly its own duration).
+- `failed` carries an `error`; read the `platform-video-processing` Worker logs before retrying with `--force-transcode`.
 
 ## Transcription
 

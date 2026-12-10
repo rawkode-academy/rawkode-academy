@@ -1,3 +1,4 @@
+import { BANDS, type AudioFingerprint } from "./audio-fingerprint.ts";
 import { COLS, FRAME_BYTES, ROWS, type Fingerprint } from "./fingerprint.ts";
 
 // Finds what changed between two cuts of a video from their fingerprints.
@@ -11,7 +12,8 @@ import { COLS, FRAME_BYTES, ROWS, type Fingerprint } from "./fingerprint.ts";
 // moment of the old cut to the new one, which is what lets a comment pinned at
 // 21:04 in cut 1 open cut 2 where that moment now is.
 
-export type SegmentKind = "same" | "edited" | "replaced" | "removed" | "added" | "changed";
+/** "sound": the picture is the same but the audio is not. */
+export type SegmentKind = "same" | "edited" | "replaced" | "removed" | "added" | "changed" | "sound";
 
 export interface Segment {
 	kind: SegmentKind;
@@ -326,4 +328,77 @@ export const mapToLater = (diff: CutDiff, beforeMs: number): number | null => {
 		return Math.min(afterFrom + (beforeMs - from), Math.max(afterTo - 1, afterFrom));
 	}
 	return null;
+};
+
+/** A second's sound differs when its band levels are, on average, this many dB apart (a level or tone change)... */
+const SOUND_MEAN_DB = 5;
+/** ...or when any one band is this far apart (a hum removed, a click or a beep added). A 64 kbps re-encode of real speech peaks near 4 dB mean and 6 dB in one band, so it stays under both. */
+const SOUND_BAND_DB = 24;
+/** Sound changes with no more than this many matching seconds between them are one change. */
+const SOUND_MERGE_S = 2;
+
+const soundDiffers = (a: AudioFingerprint, i: number, b: AudioFingerprint, j: number) => {
+	let sum = 0;
+	let widest = 0;
+	for (let k = 0; k < BANDS; k++) {
+		const gap = Math.abs(a.bands[i * BANDS + k]! - b.bands[j * BANDS + k]!);
+		sum += gap;
+		widest = Math.max(widest, gap);
+	}
+	return (sum / BANDS) * (100 / 255) > SOUND_MEAN_DB || widest * (100 / 255) > SOUND_BAND_DB;
+};
+
+/**
+ * Adds the stretches where the picture is unchanged but the sound is. The video
+ * alignment says which second of one cut is which second of the other, so the
+ * audio of aligned seconds is compared. Nothing is added when either cut has no
+ * audio fingerprint, or no sound at all.
+ */
+export const withSoundChanges = (diff: CutDiff, earlier: AudioFingerprint | null, later: AudioFingerprint | null): CutDiff => {
+	if (!earlier || !later || earlier.count === 0 || later.count === 0) return diff;
+	const segments: Segment[] = [];
+	for (const segment of diff.segments) {
+		if (segment.kind !== "same") {
+			segments.push(segment);
+			continue;
+		}
+		const step = earlier.intervalMs;
+		const first = Math.round(segment.before[0] / step);
+		const firstAfter = Math.round(segment.after[0] / later.intervalMs);
+		const seconds = Math.round((segment.before[1] - segment.before[0]) / step);
+		const differs: boolean[] = [];
+		for (let k = 0; k < seconds; k++) {
+			const i = first + k;
+			const j = firstAfter + k;
+			differs.push(i < earlier.count && j < later.count && soundDiffers(earlier, i, later, j));
+		}
+		// Runs of differing seconds, folding together runs a couple of seconds apart.
+		const runs: [number, number][] = [];
+		for (let k = 0; k < seconds; ) {
+			if (!differs[k]) {
+				k++;
+				continue;
+			}
+			let end = k;
+			while (end < seconds && differs[end]) end++;
+			const last = runs.at(-1);
+			if (last && k - last[1] <= SOUND_MERGE_S) last[1] = end;
+			else runs.push([k, end]);
+			k = end;
+		}
+		if (runs.length === 0) {
+			segments.push(segment);
+			continue;
+		}
+		let at = 0;
+		const piece = (kind: SegmentKind, from: number, to: number) =>
+			segments.push({ kind, before: [segment.before[0] + from * step, segment.before[0] + to * step], after: [segment.after[0] + from * later.intervalMs, segment.after[0] + to * later.intervalMs] });
+		for (const [from, to] of runs) {
+			if (from > at) piece("same", at, from);
+			piece("sound", from, to);
+			at = to;
+		}
+		if (at < seconds) piece("same", at, seconds);
+	}
+	return { ...diff, segments, changed: segments.filter((x) => x.kind !== "same") };
 };

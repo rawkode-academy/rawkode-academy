@@ -89,7 +89,10 @@ private val NON_TEXT_HTML_INPUT_TYPES = setOf(
 
 private val USERNAME_WORDS = Regex("(?i)user|e-?mail|login|account|identifier")
 private val OTP_WORDS = Regex("(?i)one.?time|otp|totp|2fa|mfa|two.?factor|verification.?code|auth.?code")
-private val NEW_PASSWORD_WORDS = Regex("(?i)new.?pass|confirm|sign.?up|register|create")
+private val NEW_PASSWORD_WORDS =
+    Regex("(?i)new.?pass|confirm|re-?type|repeat|sign.?up|register|(create|choose|set|make).{0,12}pass")
+/** A field that asks for a person's name: seen next to a password, it is a sign-up form. */
+private val PERSON_NAME_WORDS = Regex("(?i)^\\s*(full|first|last|display|your)?\\s*name\\s*$|full.?name|first.?name|last.?name|display.?name")
 private val PASSWORD_HINTS = setOf(View.AUTOFILL_HINT_PASSWORD, "current-password", "password")
 private val NEW_PASSWORD_HINTS = setOf("new-password", "newpassword")
 private val USERNAME_HINTS = setOf(View.AUTOFILL_HINT_USERNAME, View.AUTOFILL_HINT_EMAIL_ADDRESS, "username", "email")
@@ -226,7 +229,8 @@ fun parseLoginForm(
         ordered.subList(0, first).lastOrNull { it.second == Kind.OTHER_TEXT }?.let { usernames += it.first }
     }
     val newPassword = ordered.any { it.second == Kind.NEW_PASSWORD } ||
-        ordered.zipWithNext().any { (a, b) -> a.second == Kind.PASSWORD && b.second == Kind.PASSWORD }
+        ordered.zipWithNext().any { (a, b) -> a.second == Kind.PASSWORD && b.second == Kind.PASSWORD } ||
+        (passwords.isNotEmpty() && looksLikeSignUp(ordered))
 
     fun idsOf(kind: Kind): List<AutofillId> =
         ordered.filter { it.second == kind }.mapNotNull { it.first.autofillId }
@@ -287,7 +291,6 @@ fun parseLoginForm(
     } else {
         emptyList()
     }
-
     return LoginForm(
         usernameIds = effectiveUsernameIds,
         passwordIds = passwordIds,
@@ -332,6 +335,51 @@ private fun isEmailNode(node: AssistStructure.ViewNode): Boolean {
     return false
 }
 
+/**
+ * A lone password field next to a field for the person's name, or next to
+ * three or more other text fields, is an account being made: a log-in form
+ * never asks for those. Sign-up pages often have only one password field
+ * and no `autocomplete` to say so.
+ */
+private fun looksLikeSignUp(fields: List<Pair<AssistStructure.ViewNode, Kind>>): Boolean {
+    if (fields.any { (_, kind) ->
+            kind == Kind.ID_FULL_NAME || kind == Kind.ID_FIRST_NAME || kind == Kind.ID_LAST_NAME
+        }
+    ) {
+        return true
+    }
+    val text = fields.filter {
+        it.second == Kind.USERNAME || it.second == Kind.ID_EMAIL || it.second == Kind.OTHER_TEXT
+    }
+    if (text.any { (node, kind) -> kind == Kind.OTHER_TEXT && labelsOf(node).any { PERSON_NAME_WORDS.containsMatchIn(it) } }) {
+        return true
+    }
+    val nonLoginText = fields.count { (_, kind) ->
+        kind == Kind.USERNAME ||
+            kind == Kind.ID_EMAIL ||
+            kind == Kind.ID_PHONE ||
+            kind == Kind.ID_COMPANY ||
+            kind == Kind.ID_BDAY ||
+            kind == Kind.OTHER_TEXT
+    }
+    return nonLoginText >= 3
+}
+
+/** Everything a field says about itself: hints, labels and HTML attributes. */
+private fun labelsOf(node: AssistStructure.ViewNode): List<String> {
+    val html = node.htmlInfo?.attributes.orEmpty().associate { it.first.lowercase() to (it.second ?: "") }
+    return listOfNotNull(
+        node.idEntry,
+        node.hint?.toString(),
+        node.contentDescription?.toString(),
+        html["name"],
+        html["id"],
+        html["placeholder"],
+        html["aria-label"],
+        html["autocomplete"],
+    ).filter { it.isNotBlank() }
+}
+
 private fun AssistStructure.ViewNode.textValue(): String? =
     autofillValue?.takeIf { it.isText }?.textValue?.toString()?.takeIf { it.isNotEmpty() }
 
@@ -355,7 +403,7 @@ private fun kindOf(node: AssistStructure.ViewNode): Kind {
         val attrs = html.attributes.orEmpty().associate { it.first.lowercase() to (it.second ?: "") }
         val type = attrs["type"]?.lowercase() ?: "text"
         val autocomplete = attrs["autocomplete"]?.lowercase().orEmpty()
-        val words = listOf("name", "id", "autocomplete", "placeholder", "aria-label").map { attrs[it].orEmpty() }
+        val words = labelsOf(node)
         if (type == "hidden") return Kind.NONE
         autocompleteKind(autocomplete)?.let { return it }
         return when {
@@ -374,7 +422,7 @@ private fun kindOf(node: AssistStructure.ViewNode): Kind {
         }
     }
 
-    val words = listOfNotNull(node.idEntry, node.hint?.toString())
+    val words = labelsOf(node)
     val input = node.inputType
     if (input and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_TEXT) {
         when (input and InputType.TYPE_MASK_VARIATION) {

@@ -12,6 +12,7 @@ const PLATFORM_SERVICES = [
 	"people",
 	"technologies",
 	"shows",
+	"show-seasons",
 	"videos",
 	// Content relationships
 	"video-guests",

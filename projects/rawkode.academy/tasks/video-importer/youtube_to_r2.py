@@ -22,6 +22,7 @@ import json
 import time
 from content_api import (
     D1Client,
+    enqueue_transcode,
     insert_video_sql,
     invalidate_cache,
     video_row,
@@ -30,7 +31,6 @@ from content_api import (
 
 # Create a cuid generator instance
 cuid_generator = Cuid()
-from google.cloud import run_v2
 
 logging.basicConfig(
     level=logging.INFO,
@@ -49,6 +49,7 @@ class ProcessingState:
         'video_uploaded_content',
         'audio_uploaded_content',
         'thumbnail_webp_uploaded_content',
+        # Named for the Cloud Run job it used to start; kept so saved state files still resume.
         'cloud_run_triggered',
         'd1_written',
         'cache_invalidated',
@@ -168,12 +169,8 @@ class ProcessingState:
 
 
 class YouTubeToR2:
-    def __init__(self, content_endpoint, content_access_key, content_secret_key, content_bucket,
-                 gcp_project, gcp_location, gcp_job_name):
+    def __init__(self, content_endpoint, content_access_key, content_secret_key, content_bucket):
         self.content_bucket = content_bucket
-        self.gcp_project = gcp_project
-        self.gcp_location = gcp_location
-        self.gcp_job_name = gcp_job_name
 
         # R2 client for content bucket
         self.content_client = boto3.client(
@@ -183,9 +180,6 @@ class YouTubeToR2:
             aws_secret_access_key=content_secret_key,
             region_name='auto'
         )
-
-        # Cloud Run Jobs client, created on first use so --skip-cloud-run works without GCP credentials
-        self.jobs_client = None
 
     def fetch_metadata_only(self, youtube_id, cookies_from_browser=None):
         """Fetch YouTube video metadata without downloading the video."""
@@ -369,7 +363,7 @@ class YouTubeToR2:
                     else:
                         raise Exception(f"Downloaded file not found: {filename}")
 
-                    # Convert to mkv for Cloud Run compatibility (handles any format)
+                    # Convert to mkv for transcode compatibility (handles any format)
                     filename = self.ensure_mkv_format(filename, output_dir)
 
                     return filename, info
@@ -456,7 +450,7 @@ class YouTubeToR2:
         mkv_path = os.path.join(output_dir, f"{base_name}.mkv")
 
         source_format = os.path.splitext(video_path)[1].lstrip('.')
-        logger.info(f"Converting {source_format.upper()} to MKV for Cloud Run compatibility...")
+        logger.info(f"Converting {source_format.upper()} to MKV for transcode compatibility...")
 
         input_stream = ffmpeg.input(video_path)
 
@@ -610,49 +604,10 @@ class YouTubeToR2:
             logger.error(f"Error uploading to R2: {str(e)}")
             raise
 
-    def trigger_cloud_run_job(self, video_cuid):
-        """Trigger Google Cloud Run job with VIDEO_ID environment variable."""
-        try:
-            # Construct the full job name
-            job_name = f"projects/{self.gcp_project}/locations/{self.gcp_location}/jobs/{self.gcp_job_name}"
-
-            logger.info(f"Triggering Cloud Run job: {job_name}")
-
-            # Create execution request with environment override
-            request = run_v2.RunJobRequest(
-                name=job_name,
-                overrides=run_v2.types.RunJobRequest.Overrides(
-                    container_overrides=[
-                        run_v2.types.RunJobRequest.Overrides.ContainerOverride(
-                            env=[
-                                run_v2.types.EnvVar(
-                                    name="VIDEO_ID",
-                                    value=video_cuid
-                                )
-                            ]
-                        )
-                    ]
-                )
-            )
-
-            # Execute the job
-            if self.jobs_client is None:
-                self.jobs_client = run_v2.JobsClient()
-            operation = self.jobs_client.run_job(request=request)
-
-            # Get the operation name from the response
-            if hasattr(operation, 'name'):
-                operation_name = operation.name
-            else:
-                # For long-running operations, extract the name differently
-                operation_name = str(operation)
-                logger.info(f"Cloud Run job triggered successfully. Operation: {operation_name}")
-            
-            return operation_name
-
-        except Exception as e:
-            logger.error(f"Error triggering Cloud Run job: {str(e)}")
-            raise
+    def trigger_transcode_job(self, video_cuid):
+        """Queue the transcode (platform/video-processing, a Cloudflare Container). Returns its job id."""
+        logger.info(f"Queueing transcode job for {video_cuid}")
+        return enqueue_transcode(video_cuid)
 
     def build_video_row(self, cuid, youtube_id, video_info):
         """The platform-videos row; description_doc is the TipTap document."""
@@ -798,21 +753,21 @@ class YouTubeToR2:
                     else:
                         logger.info("Skipping WebP thumbnail upload to content bucket - already completed")
 
-                # Trigger Cloud Run job
+                # Trigger transcode job
                 if skip_cloud_run and not force_cloud_run:
-                    logger.info("Skipping Cloud Run job trigger as requested")
+                    logger.info("Skipping transcode job trigger as requested")
                     operation_name = None
                 elif not state.is_step_completed('cloud_run_triggered') or force_cloud_run:
                     if state.is_step_completed('cloud_run_triggered') and force_cloud_run:
-                        logger.info("Forcing Cloud Run job trigger (already completed previously)")
-                    operation_name = self.trigger_cloud_run_job(video_cuid)
+                        logger.info("Forcing transcode job trigger (already completed previously)")
+                    operation_name = self.trigger_transcode_job(video_cuid)
                     state.set_artifact('cloud_run_operation', operation_name)
                     state.set_artifact('cloud_run_triggered_at', datetime.now().isoformat())
                     state.mark_step_completed('cloud_run_triggered')
                 else:
                     previous_trigger = state.get_artifact('cloud_run_triggered_at')
-                    logger.info(f"Cloud Run job already triggered at {previous_trigger}")
-                    logger.info("Use --force-cloud-run to trigger again or --skip-cloud-run to skip")
+                    logger.info(f"transcode job already triggered at {previous_trigger}")
+                    logger.info("Use --force-transcode to trigger again or --skip-transcode to skip")
                     operation_name = state.get_artifact('cloud_run_operation')
 
                 # Create the platform-videos row, then tell the website
@@ -866,8 +821,8 @@ def main():
     parser.add_argument('--no-resume', action='store_true', help='Start fresh, ignoring any saved state')
     parser.add_argument('--cleanup-state', action='store_true', help='Remove saved state for this video')
     parser.add_argument('--show-state', action='store_true', help='Show current state and exit')
-    parser.add_argument('--skip-cloud-run', action='store_true', help='Skip Cloud Run job trigger even if not completed')
-    parser.add_argument('--force-cloud-run', action='store_true', help='Force Cloud Run job trigger even if already completed')
+    parser.add_argument('--skip-transcode', '--skip-transcode', action='store_true', help='Skip transcode job trigger even if not completed')
+    parser.add_argument('--force-transcode', '--force-transcode', action='store_true', help='Force transcode job trigger even if already completed')
     parser.add_argument('--skip-d1', action='store_true',
                         help='Do not create the platform-videos row (or invalidate the website cache); only print the SQL')
     parser.add_argument('--local-video', help='Path to local video file (skip YouTube download, fetch metadata only)')
@@ -903,10 +858,10 @@ def main():
             for step in resume_info['remaining_steps']:
                 print(f"  ○ {step}")
             
-            # Show Cloud Run artifacts if available
+            # Show transcode artifacts if available
             operation = state.get_artifact('cloud_run_operation')
             if operation:
-                print(f"\nCloud Run Operation: {operation}")
+                print(f"\ntranscode Operation: {operation}")
         else:
             print(f"No saved state found for YouTube ID: {args.youtube_id}")
         sys.exit(0)
@@ -922,11 +877,6 @@ def main():
     content_access_key = os.environ.get('CONTENT_ACCESS_KEY')
     content_secret_key = os.environ.get('CONTENT_SECRET_KEY')
     content_bucket = os.environ.get('CONTENT_BUCKET')
-
-    # GCP configuration
-    gcp_project = os.environ.get('GCP_PROJECT', 'rawkode-academy-production')
-    gcp_location = os.environ.get('GCP_LOCATION', 'europe-west2')
-    gcp_job_name = os.environ.get('GCP_JOB_NAME', 'transcoding-job')
 
     # Validate required environment variables
     missing_vars = []
@@ -958,17 +908,14 @@ def main():
             content_endpoint,
             content_access_key,
             content_secret_key,
-            content_bucket,
-            gcp_project,
-            gcp_location,
-            gcp_job_name
+            content_bucket
         )
 
         result = processor.process_video(
             args.youtube_id,
             resume=not args.no_resume,
-            skip_cloud_run=args.skip_cloud_run,
-            force_cloud_run=args.force_cloud_run,
+            skip_cloud_run=args.skip_transcode,
+            force_cloud_run=args.force_transcode,
             local_video_path=args.local_video,
             cookies_from_browser=args.cookies_from_browser,
             d1_client=d1_client
@@ -983,7 +930,7 @@ def main():
         print(f"  Audio: {result['content_paths']['audio']}")
         print(f"  Thumbnail: {result['content_paths']['thumbnail']}")
         if result.get('cloud_run_operation'):
-            print(f"\nCloud Run Job:")
+            print(f"\ntranscode Job:")
             print(f"  Operation: {result['cloud_run_operation']}")
             state = ProcessingState(args.youtube_id)
             triggered_at = state.get_artifact('cloud_run_triggered_at')

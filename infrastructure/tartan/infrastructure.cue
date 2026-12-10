@@ -21,9 +21,9 @@ import (
 //   the forge reaches it, with one API token scoped to this bucket alone.
 // - the forge's ES256 key for linking ATProto accounts, as the private JWKS
 //   TARTAN_OAUTH_KEYS_FILE holds, made by oauth-keygen.ts and written
-//   write-only, so it never reaches state. The R2 credentials do reach state:
-//   the token's value is an output, and write-only arguments take secrets,
-//   not outputs.
+//   write-only, so it never reaches state. The R2 secret key is written
+//   write-only too, from the token's output: only the token's own record
+//   holds its value, as the provider returns it.
 //
 // infrastructure/bootstrap creates the Infisical folder and lets this
 // project's apply write it. Merging creates the bucket and the token.
@@ -143,8 +143,11 @@ infrastructure: {
 		}
 		secret_key: infisical_secret.#Resource & {
 			configuration: _tartanSecret & {
-				name:  "TARTAN_S3_SECRET_KEY"
-				value: schema.#Sha256 & {of: infrastructure.resources.token.outputs.value}
+				name: "TARTAN_S3_SECRET_KEY"
+				// Resolved at apply and never stored here. Bump value_wo_version
+				// after replacing the token so the new key reaches Infisical.
+				value_wo:         schema.#Sha256 & {of: infrastructure.resources.token.outputs.value}
+				value_wo_version: 1
 			}
 		}
 

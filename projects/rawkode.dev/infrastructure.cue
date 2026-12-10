@@ -7,11 +7,10 @@ import (
 	random_id "registry.terraform.io/hashicorp/random/resources/random_id"
 )
 
-// REPO_KEM_KEY lives in the account's Cloudflare Secrets Store and reaches the
-// Worker through `secrets_store_secrets` in wrangler.jsonc, which must name the
-// same store and secret.
+// REPO_KEM_KEY lives in the account's Cloudflare Secrets Store (_secretsStoreId,
+// declared in ids.cue) and reaches the Worker through `secrets_store_secrets`
+// in the generated wrangler.jsonc, which uses the same store id and secret name.
 _account:              "0aeb879de8e3cdde5fb3d413025222ce"
-_secretsStoreId:       "492e5e40b9d64ebeac7e7a77db91ff6e" // default_secrets_store
 _repoKemKeySecretName: "rawkode-dev-repo-kem-key"
 
 infrastructure: {

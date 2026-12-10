@@ -66,8 +66,10 @@ _projectSecretPaths: {
 	youtubeSync: "/projects/rawkode-academy/platform/youtube-sync"
 	// The partner portal's S3 credentials for its private drafts bucket.
 	collab: "/projects/collab-rawkode-academy"
-	// Tartan's S3 credentials for its R2 bucket, which the cluster reads.
+	// Tartan's S3 credentials for its R2 bucket, which the cluster and the Fly.io deploy read.
 	tartan: "/projects/tartan"
+	// The Fly.io API token the code.rawkode.academy deploy uses (made by hand).
+	codeRawkodeAcademy: "/projects/code-rawkode-academy"
 }
 // Every folder the collector's infrastructure writes BASIN_SQL_TOKEN into
 // (youtube-control's verify tasks query Basin too).
@@ -116,6 +118,7 @@ _permissionNames: {
 	massURLRedirectsRead: "Mass URL Redirects Read"
 	dynamicURLRedirectsRead: "Dynamic URL Redirects Read"
 	secretsStoreRead: "Secrets Store Read"
+	d1Read: "D1 Read"
 }
 
 // Permission group IDs by name, read from Cloudflare.
@@ -651,6 +654,7 @@ infrastructure: {
 						{id: _permissions.massURLRedirectsRead},
 						{id: _permissions.dynamicURLRedirectsRead},
 						{id: _permissions.secretsStoreRead},
+						{id: _permissions.d1Read},
 					]
 				}]
 			}

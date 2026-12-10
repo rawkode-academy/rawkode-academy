@@ -8,10 +8,12 @@ const KLUSTERED_HOSTS = new Set(["klustered.live", "www.klustered.live"]);
 const CANONICAL_ORIGIN = "https://rawkode.academy";
 const SHOW_BASE = "/shows/klustered";
 
-function mapPath(pathname: string): string {
+export function mapPath(pathname: string): string {
 	if (pathname === "/schedule.ics") return "/api/shows/klustered/schedule.ics";
-	if (/^\/(seasons|brackets|schedule|apply)\/?$/.test(pathname)) {
-		return `${SHOW_BASE}/${pathname.replace(/^\/|\/$/g, "")}`;
+	if (/^\/apply\/?$/.test(pathname)) return `${SHOW_BASE}/apply`;
+	// The bracket pages are disabled; schedule links land on the season section.
+	if (/^\/(seasons|brackets|schedule)\/?$/.test(pathname)) {
+		return `${SHOW_BASE}`;
 	}
 	// Everything else (home, about, rules, sponsors, episodes/*) lands on the hub.
 	return SHOW_BASE;
@@ -25,7 +27,9 @@ export const klusteredRedirectMiddleware: MiddlewareHandler = async (
 		return next();
 	}
 
-	const target = `${CANONICAL_ORIGIN}${mapPath(context.url.pathname)}${context.url.search}`;
+	const path = mapPath(context.url.pathname);
+	const hash = /^\/(seasons|brackets|schedule)\/?$/.test(context.url.pathname) ? "#season" : "";
+	const target = `${CANONICAL_ORIGIN}${path}${context.url.search}${hash}`;
 	return new Response(null, {
 		status: 301,
 		headers: { Location: target, "Cache-Control": "public, max-age=3600" },

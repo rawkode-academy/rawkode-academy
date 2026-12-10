@@ -55,6 +55,7 @@ class DernAutofillService : AutofillService() {
                     val totpMatches: List<TotpEntry>
                     val matches: List<academy.rawkode.dern.core.LoginEntry>
                     val totpKeys: Set<Pair<String, String>>
+                    val emails: List<String>
                     if (isOtpOnly) {
                         val allTotps = LoginIndex.totps(client)
                         val byKey = allTotps.associateBy { it.vault to it.name }
@@ -67,9 +68,11 @@ class DernAutofillService : AutofillService() {
                         ).mapNotNull { byKey[it.vault to it.name] }
                         matches = emptyList()
                         totpKeys = emptySet()
+                        emails = emptyList()
                     } else if (form.hasLogin) {
+                        val logins = LoginIndex.get(client)
                         matches = autofillMatches(
-                            LoginIndex.get(client),
+                            logins,
                             form.webDomain,
                             form.webScheme,
                             form.packageName,
@@ -77,10 +80,12 @@ class DernAutofillService : AutofillService() {
                         )
                         totpKeys = LoginIndex.totps(client).map { it.vault to it.name }.toSet()
                         totpMatches = emptyList()
+                        emails = emailsOf(logins)
                     } else {
                         matches = emptyList()
                         totpMatches = emptyList()
                         totpKeys = emptySet()
+                        emails = emptyList()
                     }
                     val cards = if (form.hasCard) LoginIndex.cards(client) else emptyList()
                     val identities = if (form.hasIdentity) LoginIndex.identities(client) else emptyList()
@@ -91,6 +96,7 @@ class DernAutofillService : AutofillService() {
                         totpMatches = totpMatches,
                         totpKeys = totpKeys,
                         canGenerate = true,
+                        emails = emails,
                     )
                 } else {
                     suggestions.locked()

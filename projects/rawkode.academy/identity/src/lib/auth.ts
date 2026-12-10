@@ -15,6 +15,7 @@ import {
 import { getUserAccessClaims, getUserOrganisationClaims } from "./access-claims";
 import { captureAuthEvent } from "./analytics";
 import { claimPendingMemberships } from "./org-github-members";
+import { standardProfileClaims } from "./standard-claims";
 
 export interface AuthEnv {
 	DB: D1Database;
@@ -166,7 +167,7 @@ export const createAuth = async (env: AuthEnv) => {
 						"https://rawkode.academy/orgs",
 					],
 				},
-				getAdditionalUserInfoClaim: async (user, _scopes, client) => {
+				getAdditionalUserInfoClaim: async (user, scopes, client) => {
 					const [accessClaims, userRecord] = await Promise.all([
 						getUserAccessClaims(db, user.id, client.clientId),
 						db.query.user.findFirst({
@@ -206,6 +207,7 @@ export const createAuth = async (env: AuthEnv) => {
 							? await getUserOrganisationClaims(db, user.id)
 							: {};
 					return {
+						...standardProfileClaims(user, scopes),
 						...accessClaims,
 						...organisationClaims,
 						...(username

@@ -1,0 +1,233 @@
+---
+import { academyDocument, button } from "@rawkodeacademy/design-system";
+import type { ContentEntry } from "@/lib/live-content";
+import { supporterLogo } from "@/lib/supporter-logos";
+import { nextEpisode } from "@/lib/show-seasons";
+
+interface Props {
+	showId: string;
+	season: ContentEntry<"showSeasons">;
+	/** Supporters credited on this season. */
+	partners: ReadonlyArray<ContentEntry<"supporters">>;
+	canApply: boolean;
+}
+
+const { showId, season, partners, canApply } = Astro.props;
+const doc = academyDocument();
+const now = new Date();
+const episodes = season.data.episodes;
+const next = nextEpisode(season, now);
+const finale = episodes[episodes.length - 1]?.number;
+const long = new Intl.DateTimeFormat("en-GB", {
+	weekday: "long",
+	day: "numeric",
+	month: "long",
+	year: "numeric",
+	timeZone: "UTC",
+});
+const dayOnly = new Intl.DateTimeFormat("en-GB", { day: "numeric", timeZone: "UTC" });
+const monthOnly = new Intl.DateTimeFormat("en-GB", { month: "short", timeZone: "UTC" });
+const range = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
+const time = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: "UTC" });
+const first = episodes[0];
+const last = episodes[episodes.length - 1];
+const upcoming = episodes.filter((e) => e.endsAt > now);
+const past = episodes.filter((e) => e.endsAt <= now);
+const calendarHref = `/api/shows/${showId}/schedule.ics`;
+---
+
+<section class={doc.section} id="season">
+	<div class={[doc.container, doc.stack].join(" ")}>
+		{partners.length > 0 && (
+			<div class="season-partners">
+				<p class={doc.kicker}>In partnership with</p>
+				{partners.map((partner) => {
+					const logo = supporterLogo(partner);
+					return (
+						<a class="season-partner" href={partner.data.websiteUrl} rel="noopener noreferrer">
+							{logo ? <img src={logo.src} alt={partner.data.name} height="54" /> : <span>{partner.data.name}</span>}
+						</a>
+					);
+				})}
+			</div>
+		)}
+		<h2 class={doc.sectionTitle}>{season.data.name}</h2>
+		{first && last && (
+			<p class={doc.lede}>
+				{episodes.length} episodes, {range.format(first.startsAt)} to {range.format(last.startsAt)}.
+				Every episode starts at {time.format(first.startsAt)} GMT.
+			</p>
+		)}
+
+		{next && (
+			<div class={doc.stack}>
+				<p class={doc.kicker}>Next episode</p>
+				<h3 class={doc.cardTitle}>
+					Episode {next.number}: <time datetime={next.startsAt.toISOString()}>{long.format(next.startsAt)}, {time.format(next.startsAt)} GMT</time>
+				</h3>
+				<div class={doc.actions}>
+					{next.watchUrl && <a class={button({ variant: "solid" })} href={next.watchUrl} rel="noopener noreferrer">Watch live</a>}
+					<a class={button({ variant: next.watchUrl ? "outline" : "solid" })} href={calendarHref}>Add to calendar</a>
+					<a class={button({ variant: "outline" })} href="#episode-updates">Get episode updates</a>
+					{canApply && <a class={button({ variant: "outline" })} href={`/shows/${showId}/apply`}>Apply to compete</a>}
+				</div>
+			</div>
+		)}
+
+		{upcoming.length > 0 && (
+			<>
+				<h3 class={doc.cardTitle}>Upcoming schedule</h3>
+				<ol class="season-schedule">
+					{upcoming.map((e) => (
+						<li class:list={["season-ep", e.number === finale && "season-ep--finale"]}>
+							<time class="season-ep__date" datetime={e.startsAt.toISOString()}>
+								<span class="season-ep__day">{dayOnly.format(e.startsAt)}</span>
+								<span class="season-ep__month">{monthOnly.format(e.startsAt)}</span>
+							</time>
+							<div class="season-ep__body">
+								<p class="season-ep__title">
+									Episode {e.number}
+									{e.number === finale && <span class="season-ep__badge">Season finale</span>}
+								</p>
+								<p class="season-ep__meta">{time.format(e.startsAt)}–{time.format(e.endsAt)} GMT</p>
+								{(e.watchUrl || e.labUrl) && (
+									<p class="season-ep__links">
+										{e.watchUrl && <a class={doc.link} href={e.watchUrl} rel="noopener noreferrer">Watch live</a>}
+										{e.labUrl && <a class={doc.link} href={e.labUrl} rel="noopener noreferrer">Try the lab</a>}
+									</p>
+								)}
+							</div>
+						</li>
+					))}
+				</ol>
+			</>
+		)}
+
+		{past.length > 0 && (
+			<>
+				<h3 class={doc.cardTitle}>Past episodes</h3>
+				<ol class="season-schedule">
+					{past.map((e) => (
+						<li class="season-ep">
+							<time class="season-ep__date" datetime={e.startsAt.toISOString()}>
+								<span class="season-ep__day">{dayOnly.format(e.startsAt)}</span>
+								<span class="season-ep__month">{monthOnly.format(e.startsAt)}</span>
+							</time>
+							<div class="season-ep__body">
+								<p class="season-ep__title">
+									Episode {e.number}
+									{e.number === finale && <span class="season-ep__badge">Season finale</span>}
+								</p>
+								{(e.replayUrl || e.labUrl) && (
+									<p class="season-ep__links">
+										{e.replayUrl && <a class={doc.link} href={e.replayUrl} rel="noopener noreferrer">Watch replay</a>}
+										{e.labUrl && <a class={doc.link} href={e.labUrl} rel="noopener noreferrer">Try the lab</a>}
+									</p>
+								)}
+							</div>
+						</li>
+					))}
+				</ol>
+			</>
+		)}
+	</div>
+</section>
+
+<style>
+	/* The mark is one ink on a transparent ground: set it in the text colour. */
+	.season-partners {
+		display: flex;
+		flex-direction: column;
+		gap: 0.5rem;
+	}
+	.season-partner {
+		display: inline-block;
+		width: fit-content;
+	}
+	.season-partner img {
+		display: block;
+		width: auto;
+		height: 2.25rem;
+		filter: brightness(0);
+		opacity: 0.85;
+	}
+	:global(html.dark) .season-partner img {
+		filter: brightness(0) invert(1);
+	}
+
+	.season-schedule {
+		display: grid;
+		grid-template-columns: repeat(auto-fill, minmax(min(100%, 15rem), 1fr));
+		gap: 0.75rem;
+		margin: 0;
+		padding: 0;
+		list-style: none;
+	}
+	.season-ep {
+		display: flex;
+		align-items: center;
+		gap: 1rem;
+		padding: 0.875rem 1rem;
+		border: 1px solid var(--colors-academy-border);
+		border-radius: var(--radii-academy-m);
+		background: var(--colors-academy-panel);
+	}
+	.season-ep--finale {
+		border-color: var(--colors-academy-accent);
+	}
+	.season-ep__date {
+		display: flex;
+		flex: none;
+		flex-direction: column;
+		align-items: center;
+		min-width: 3rem;
+		line-height: 1;
+	}
+	.season-ep__day {
+		font-family: var(--fonts-academy-display);
+		font-size: 1.75rem;
+		font-weight: 800;
+	}
+	.season-ep__month {
+		margin-top: 0.25rem;
+		font-family: var(--fonts-academy-mono);
+		font-size: 0.75rem;
+		letter-spacing: 0.08em;
+		text-transform: uppercase;
+		color: var(--colors-academy-text-muted);
+	}
+	.season-ep__body {
+		min-width: 0;
+	}
+	.season-ep__body > p {
+		margin: 0;
+	}
+	.season-ep__title {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.25rem 0.5rem;
+		font-weight: 700;
+	}
+	.season-ep__badge {
+		padding: 0.1rem 0.45rem;
+		border-radius: 999px;
+		background: var(--colors-academy-accent);
+		color: var(--colors-academy-accent-foreground);
+		font-family: var(--fonts-academy-mono);
+		font-size: 0.6875rem;
+		font-weight: 600;
+		letter-spacing: 0.06em;
+		text-transform: uppercase;
+	}
+	.season-ep__meta {
+		color: var(--colors-academy-text-muted);
+		font-size: 0.875rem;
+	}
+	.season-ep__links {
+		display: flex;
+		gap: 0.75rem;
+		margin-top: 0.25rem !important;
+		font-size: 0.875rem;
+	}
+</style>

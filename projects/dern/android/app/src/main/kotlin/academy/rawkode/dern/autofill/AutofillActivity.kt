@@ -260,7 +260,11 @@ class AutofillActivity : FragmentActivity() {
             return true
         }
         if (form.hasCard && !form.hasLogin) return false
-        if (matches.isEmpty() && (!form.hasIdentity || identities.isEmpty())) return false
+        val emails = emailsOf(LoginIndex.cached())
+        val offersMore = form.newPassword ||
+            (emails.isNotEmpty() && form.usernameIds.isNotEmpty()) ||
+            (form.hasIdentity && identities.isNotEmpty())
+        if (matches.isEmpty() && !offersMore) return false
         val response = Suggestions(this, form, keyboard).unlocked(
             matches = matches,
             cards = cards,
@@ -268,6 +272,7 @@ class AutofillActivity : FragmentActivity() {
             totpMatches = emptyList(),
             totpKeys = totpKeys,
             canGenerate = true,
+            emails = emails,
         )
         setResult(Activity.RESULT_OK, Intent().putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, response))
         finish()

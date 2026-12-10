@@ -82,6 +82,10 @@ class Suggestions(
      * Dern is unlocked: authenticated suggestions for matching logins, OTPs,
      * cards, and identities (strictly scoped to their respective field IDs),
      * manual-fill launcher, generate-and-save option, and Dern's chooser chip.
+     *
+     * On a sign-up form or when no login matches, [emails] (addresses Dern
+     * already holds, no secrets) are offered for the email/username field,
+     * ahead of the new password.
      */
     fun unlocked(
         matches: List<LoginEntry>,
@@ -90,6 +94,7 @@ class Suggestions(
         totpMatches: List<TotpEntry> = emptyList(),
         totpKeys: Set<Pair<String, String>> = emptySet(),
         canGenerate: Boolean,
+        emails: List<String> = emptyList(),
     ): FillResponse {
         val builder = FillResponse.Builder()
         if (form.hasManual && !form.hasLogin && !form.hasCard && !form.hasIdentity) {
@@ -107,6 +112,13 @@ class Suggestions(
         }
 
         val loginTargetIds = form.loginIds.ifEmpty { form.allIds }
+
+        if (!form.isOtpOnly && form.usernameIds.isNotEmpty() && (form.newPassword || matches.isEmpty())) {
+            emails.take(MAX_EMAILS).forEach { address ->
+                if (used >= room) return@forEach
+                builder.addDataset(email(address))
+            }
+        }
 
         if (form.newPassword && canGenerate && form.passwordIds.isNotEmpty() && used < room) {
             val intent = AutofillActivity.generateIntent(context, form)
@@ -243,6 +255,20 @@ class Suggestions(
             tooltip = null,
             values = values.mapValues { AutofillValue.forText(it.value) },
             filters = emptyMap(),
+            auth = null,
+        )
+    }
+
+    private fun email(address: String): Dataset {
+        val title = address
+        val subtitle = context.getString(R.string.autofill_email_subtitle)
+        val menu = menu(title, subtitle)
+        val chip = chip(title, subtitle, pinned = false, startIconRes = R.drawable.ic_autofill_identity)
+        val value = AutofillValue.forText(address)
+        return dataset(
+            menu = menu,
+            chip = chip,
+            values = form.usernameIds.associateWith { value },
             auth = null,
         )
     }
@@ -421,6 +447,7 @@ class Suggestions(
         private const val MAX_DATASETS = 16
         private const val MAX_CARD_DATASETS = 6
         private const val MAX_IDENTITY_DATASETS = 6
+        private const val MAX_EMAILS = 3
         private val requestCounter = AtomicInteger(100)
 
         private fun nextRequestCode(): Int =

@@ -20,6 +20,7 @@ const subgraph = {
 
 const supporters = s.supportersTable;
 const links = s.supporterTechnologiesTable;
+const seasonLinks = s.supporterSeasonsTable;
 
 // Started, and not yet ended.
 const isActive = (now: Date) =>
@@ -40,6 +41,11 @@ export const getSchema = (env: { DB: D1Database }): GraphQLSchema => {
 		builder.selection<{ id: string }>("id"),
 	);
 
+	const ShowSeasonRef = builder.externalRef(
+		"ShowSeason",
+		builder.selection<{ id: string }>("id"),
+	);
+
 	const SupporterRef = builder.objectRef<s.Supporter>("Supporter");
 	builder.objectType(SupporterRef, {
 		fields: (t) => ({
@@ -47,6 +53,17 @@ export const getSchema = (env: { DB: D1Database }): GraphQLSchema => {
 			name: t.exposeString("name"),
 			websiteUrl: t.exposeString("websiteUrl"),
 			logoUrl: t.string({ nullable: true, resolve: (r) => r.logoUrl }),
+			// Show seasons the supporter is credited on; empty means site-wide only.
+			seasons: t.field({
+				type: [ShowSeasonRef],
+				resolve: (supporter) =>
+					db
+						.select({ id: seasonLinks.seasonId })
+						.from(seasonLinks)
+						.where(eq(seasonLinks.supporterId, supporter.id))
+						.orderBy(asc(seasonLinks.seasonId))
+						.all(),
+			}),
 			technologies: t.field({
 				type: [TechnologyRef],
 				resolve: (supporter) =>
@@ -88,6 +105,28 @@ export const getSchema = (env: { DB: D1Database }): GraphQLSchema => {
 						.get();
 
 					return row?.supporter ?? null;
+				},
+			}),
+		}),
+	});
+
+	ShowSeasonRef.implement({
+		externalFields: (f) => ({ id: f.id() }),
+		fields: (f) => ({
+			// Active supporters credited on this season, longest-standing first.
+			supporters: f.field({
+				type: [SupporterRef],
+				resolve: async (season) => {
+					const rows = await db
+						.select({ supporter: supporters })
+						.from(seasonLinks)
+						.innerJoin(supporters, eq(seasonLinks.supporterId, supporters.id))
+						.where(
+							and(eq(seasonLinks.seasonId, String(season.id)), isActive(new Date())),
+						)
+						.orderBy(asc(supporters.startedAt), asc(supporters.id))
+						.all();
+					return rows.map((row) => row.supporter);
 				},
 			}),
 		}),

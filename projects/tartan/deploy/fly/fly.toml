@@ -1,0 +1,59 @@
+# code.rawkode.academy on Fly.io: one always-on Machine running walgit and the forge side by side,
+# with the Rivet engine's data (the forge's database) on a Fly volume. Git objects, the CUE
+# registry and extension packages live in the R2 bucket. The engine is a single node, so this app
+# runs exactly one Machine and a deploy replaces it.
+#
+# Deployed by .github/workflows/tartan-container.yml after each image published from main, with
+# secrets from Infisical: TARTAN_S3_ACCESS_KEY, TARTAN_S3_SECRET_KEY and TARTAN_OAUTH_KEYS_B64.
+
+app = "rawkode-academy-tartan"
+primary_region = "lhr"
+kill_signal = "SIGTERM"
+kill_timeout = 60
+
+[build]
+dockerfile = "Dockerfile"
+
+[deploy]
+strategy = "immediate"
+
+[env]
+TARTAN_PUBLIC_URL = "https://code.rawkode.academy"
+TARTAN_CONFIG = "/etc/tartan/forge.cue"
+TARTAN_OAUTH_KEYS_FILE = "/var/lib/tartan/oauth-keys.json"
+# Fly's proxy reaches the Machine from its private ranges.
+TARTAN_TRUSTED_PROXIES = "172.16.0.0/12,fdaa::/16"
+TARTAN_S3_ENDPOINT = "https://0aeb879de8e3cdde5fb3d413025222ce.r2.cloudflarestorage.com"
+TARTAN_S3_BUCKET = "rawkode-academy-tartan"
+TARTAN_S3_REGION = "auto"
+# The caches share the volume with the engine's data.
+WALGIT__CACHE__MAX_BYTES = "2GiB"
+
+# The deployment configuration (package forge), shared with the cluster deployment.
+[[files]]
+guest_path = "/etc/tartan/forge.cue"
+local_path = "../../gitops/forge.cue"
+
+[[mounts]]
+source = "tartan_data"
+destination = "/var/lib/tartan"
+initial_size = "10gb"
+snapshot_retention = 14
+
+[http_service]
+internal_port = 8080
+force_https = true
+auto_stop_machines = "off"
+auto_start_machines = false
+min_machines_running = 1
+
+[[http_service.checks]]
+method = "GET"
+path = "/-/health"
+interval = "30s"
+timeout = "5s"
+grace_period = "120s"
+
+[[vm]]
+size = "shared-cpu-1x"
+memory = "1gb"
