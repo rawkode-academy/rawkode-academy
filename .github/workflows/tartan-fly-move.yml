@@ -11,8 +11,12 @@ on:
       action:
         description: "move: fork the volume and clone the machine onto it; status: show machines and their events; cleanup: destroy stopped machines when one is started"
         type: choice
-        options: [status, move, cleanup]
+        options: [status, logs, move, cleanup]
         default: status
+      recipient:
+        description: "logs: base64 of an RSA public key (PEM); the logs are uploaded encrypted to it, since this repository's runs are public"
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -69,6 +73,29 @@ jobs:
             # Events and checks only: the app's own logs stay out of this public run.
             flyctl machine status "$machine" --app "$FLY_APP"
           done
+      - name: Fetch the recent logs, encrypted to the recipient's key
+        if: inputs.action == 'logs'
+        env:
+          RECIPIENT: ${{ inputs.recipient }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s' "$RECIPIENT" | base64 -d > "$RUNNER_TEMP/recipient.pem"
+          openssl pkey -pubin -in "$RUNNER_TEMP/recipient.pem" -noout
+          mkdir -p fly-logs
+          flyctl logs --app "$FLY_APP" --no-tail > "$RUNNER_TEMP/logs.txt" 2>&1 || true
+          openssl rand -out "$RUNNER_TEMP/key.bin" 32
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in "$RUNNER_TEMP/logs.txt" -out fly-logs/logs.enc -pass "file:$RUNNER_TEMP/key.bin"
+          openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/recipient.pem" -pkeyopt rsa_padding_mode:oaep \
+            -in "$RUNNER_TEMP/key.bin" -out fly-logs/key.enc
+          rm -f "$RUNNER_TEMP/logs.txt" "$RUNNER_TEMP/key.bin"
+      - name: Upload the encrypted logs
+        if: inputs.action == 'logs'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fly-logs
+          path: fly-logs
+          retention-days: 1
       - name: Destroy stopped machines once one is started
         if: inputs.action == 'cleanup'
         run: |
