@@ -2,228 +2,506 @@
 /**
  * Dern device pairing (`dern_core::pairing`) against a network attacker.
  *
- * One device shows a ticket (the pairing secret) and the other scans it;
- * they meet in a mailbox on their PDS. The sponsor, an enrolled full device
- * (vouching with its own key, or with the recovery kit entered), certifies
- * the joiner's keys once its user has compared the 8-digit code on both
- * screens. The attacker controls the network, the PDS included: it can drop,
- * replay and reorder anything, and if the ticket leaked (a photographed QR
- * code) it can also forge MACed messages, including a Hello with its own
- * keys.
- *
- * Codes are modelled as injective in (hello, challenge nonce): the real code
- * is 8 digits, so this abstracts away a 1-in-10^8 guess, which the nonce
- * (chosen after the hello is fixed) keeps an attacker from grinding.
+ * Models:
+ *  - `Certifier::Root` and `Certifier::Device` (vouched device chains);
+ *  - XChaCha20-Poly1305 authenticated messages under `PairingSecret`
+ *    (including authenticated `Reject` — unauthenticated `Reject` is ignored);
+ *  - dual-side 8-digit SAS confirmation (`Joiner::AwaitingApproval` and
+ *    `Sponsor::AwaitingApproval`), in either approval order;
+ *  - `expected_did` enforcement on `Joiner::on_welcome`;
+ *  - non-vacuous `noAccountKeysOnWire` checked directly over wire messages.
  *
  * Run:
- *   quint run specs/pairing.qnt --main=pairing --invariant=safety --max-steps=12 --max-samples=20000
+ *   quint run specs/pairing.qnt --main=pairing --invariant=safety --max-steps=16 --max-samples=20000
+ *   quint verify specs/pairing.qnt --main=pairing --invariant=safety --max-steps=10
  */
 module pairingSpec {
   // Whether the sponsor mixes its fresh nonce into the code, as Dern does.
   const CHALLENGE: bool
+  // Whether Welcome ever leaks secret account keys (false in Dern).
+  const LEAK_ACCOUNT_KEYS: bool
 
+  pure val EXPECTED_DID = "did:alice"
+  pure val OTHER_DID = "did:mallory"
+  pure val DIDS = Set(EXPECTED_DID, OTHER_DID)
   pure val JOINER_KEY = "joiner"
+  pure val SPONSOR_DEV = "laptop"
   pure val ATTACKER_KEYS = Set("mallory1", "mallory2")
   pure val NONCES = Set(1, 2)
+  pure val ROOT_KEY = "root"
 
-  type Msg =
-    | Hello(str)                // device keys
-    | Challenge(int)            // sponsor nonce
-    | Welcome(str)              // certificate for these keys
-    | Ack
+  type DeviceKind = Full | Machine
+
+  type Cert = {
+    dev: str,
+    issuer: str,
+    kind: DeviceKind,
+  }
+
+  type WirePayload =
+    | Hello(str)
+    | Challenge({ nonce: int, helloKey: str })
+    | Welcome({
+        did: str,
+        root: str,
+        cert: Cert,
+        chain: List[Cert],
+        challengeNonce: int,
+        carriesAccountSecret: bool,
+      })
+    | Ack(int)
+    | Reject({ from: str, reason: str })
+
+  // `authValid` models XChaCha20-Poly1305 AEAD verification with AAD
+  // `(session, from, seq)` under `PairingSecret`.
+  type WireMsg = {
+    payload: WirePayload,
+    from: str,
+    seq: int,
+    authValid: bool,
+  }
 
   type SponsorState =
     | SAwaitingHello
     | SAwaitingApproval({ hello: str, nonce: int })
-    | SAwaitingAck(str)
+    | SAwaitingAck({ dev: str, nonce: int })
     | SDone(str)
-    | SFailed
+    | SFailed(str)
 
   type JoinerState =
     | JStart
     | JAwaitingChallenge
+    | JAwaitingApproval(int)
     | JAwaitingWelcome(int)
-    | JEnrolled(str)
-    | JFailed
+    | JEnrolled({ did: str, dev: str, viaDeviceChain: bool })
+    | JFailed(str)
 
   var sponsor: SponsorState
   var joiner: JoinerState
-  // Messages on the wire, each tagged with its direction.
-  var toSponsor: Set[Msg]
-  var toJoiner: Set[Msg]
+  var sponsorViaDevice: bool
+  var toSponsor: Set[WireMsg]
+  var toJoiner: Set[WireMsg]
   var ticketLeaked: bool
-  // Keys the sponsor's user approved.
-  var approved: Set[str]
-  // Did any message ever carry account keys? (None does in Dern.)
-  var accountKeysOnWire: bool
+  var sponsorScreen: Set[(str, int)]
+  var joinerScreen: Set[(str, int)]
+  var approvedBySponsor: Set[str]
+  var joinerApproved: bool
+  var sponsorRejected: bool
+  var joinerRejected: bool
 
-  // What each screen shows. With CHALLENGE, the code depends on the nonce
-  // too; without it, an attacker could pick keys whose code collides.
-  pure def code(hello: str, nonce: int): (str, int) = if (CHALLENGE) (hello, nonce) else (hello, 0)
+  pure def code(hello: str, nonce: int): (str, int) =
+    if (CHALLENGE) (hello, nonce) else (hello, 0)
 
-  def sponsorCode: Set[(str, int)] = match sponsor {
-    | SAwaitingApproval(p) => Set(code(p.hello, p.nonce))
-    | _ => Set()
+  // Models `cert::verify_chain` on the Welcome's `(root, chain, cert)`.
+  pure def validWelcomeChain(root: str, chain: List[Cert], leaf: Cert): bool = {
+    val allCerts = chain.append(leaf)
+    val anchored = 1.to(3).fold(Set(), (known, _) =>
+      known.union(allCerts.foldl(Set(), (acc, c) =>
+        if (c.issuer == root) acc.union(Set(c.dev))
+        else if (c.issuer != c.dev and known.contains(c.issuer) and
+          allCerts.foldl(false, (ok, p) => ok or (p.dev == c.issuer and p.kind == Full)))
+          acc.union(Set(c.dev))
+        else acc
+      ))
+    )
+    anchored.contains(leaf.dev)
   }
-  def joinerCode: Set[(str, int)] = match joiner {
-    | JAwaitingWelcome(n) => Set(code(JOINER_KEY, n))
-    | _ => Set()
+
+  pure def carriesSecret(w: WireMsg): bool = match w.payload {
+    | Welcome(p) => p.carriesAccountSecret
+    | _ => false
   }
 
-  action unchangedExcept(s: SponsorState, j: JoinerState, ts: Set[Msg], tj: Set[Msg], a: Set[str]): bool = all {
-    sponsor' = s, joiner' = j, toSponsor' = ts, toJoiner' = tj,
-    ticketLeaked' = ticketLeaked, approved' = a, accountKeysOnWire' = accountKeysOnWire,
+  action unchangedAll(
+    s: SponsorState,
+    j: JoinerState,
+    ts: Set[WireMsg],
+    tj: Set[WireMsg],
+    sc: Set[(str, int)],
+    jc: Set[(str, int)],
+    appS: Set[str],
+    appJ: bool,
+    rejS: bool,
+    rejJ: bool
+  ): bool = all {
+    sponsor' = s,
+    joiner' = j,
+    toSponsor' = ts,
+    toJoiner' = tj,
+    sponsorScreen' = sc,
+    joinerScreen' = jc,
+    approvedBySponsor' = appS,
+    joinerApproved' = appJ,
+    sponsorRejected' = rejS,
+    joinerRejected' = rejJ,
+    sponsorViaDevice' = sponsorViaDevice,
+    ticketLeaked' = ticketLeaked,
   }
 
-  // A disabled action with the same effects as the others.
-  action stuck = all { false, unchangedExcept(sponsor, joiner, toSponsor, toJoiner, approved) }
+  action stuck = all {
+    false,
+    unchangedAll(
+      sponsor, joiner, toSponsor, toJoiner, sponsorScreen, joinerScreen,
+      approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected
+    ),
+  }
 
   action init = all {
     sponsor' = SAwaitingHello,
     joiner' = JStart,
+    nondet viaDev = Set(true, false).oneOf()
+    sponsorViaDevice' = viaDev,
     toSponsor' = Set(),
     toJoiner' = Set(),
     nondet leaked = Set(true, false).oneOf()
     ticketLeaked' = leaked,
-    approved' = Set(),
-    accountKeysOnWire' = false,
+    sponsorScreen' = Set(),
+    joinerScreen' = Set(),
+    approvedBySponsor' = Set(),
+    joinerApproved' = false,
+    sponsorRejected' = false,
+    joinerRejected' = false,
   }
 
   action joinerBegin = all {
     joiner == JStart,
-    unchangedExcept(sponsor, JAwaitingChallenge, toSponsor.union(Set(Hello(JOINER_KEY))), toJoiner, approved),
+    unchangedAll(
+      sponsor,
+      JAwaitingChallenge,
+      toSponsor.union(Set({ payload: Hello(JOINER_KEY), from: "joiner", seq: 0, authValid: true })),
+      toJoiner,
+      sponsorScreen,
+      joinerScreen,
+      approvedBySponsor,
+      joinerApproved,
+      sponsorRejected,
+      joinerRejected
+    ),
   }
 
-  action joinerReceive(m: Msg): bool = all {
-    toJoiner.contains(m),
+  action joinerReceive(w: WireMsg): bool = all {
+    toJoiner.contains(w),
+    // Unauthenticated AEAD packets (including forged Rejects) are dropped.
+    w.authValid,
     match joiner {
-      | JAwaitingChallenge => match m {
-          | Challenge(n) => unchangedExcept(sponsor, JAwaitingWelcome(n), toSponsor, toJoiner, approved)
-          | _ => unchangedExcept(sponsor, JFailed, toSponsor, toJoiner, approved)
-        }
-      | JAwaitingWelcome(_) => match m {
-          // The joiner checks the certificate is for its own keys.
-          | Welcome(k) =>
-              if (k == JOINER_KEY)
-                unchangedExcept(sponsor, JEnrolled(k), toSponsor.union(Set(Ack)), toJoiner, approved)
-              else unchangedExcept(sponsor, JFailed, toSponsor, toJoiner, approved)
-          | _ => unchangedExcept(sponsor, JFailed, toSponsor, toJoiner, approved)
-        }
+      | JAwaitingChallenge =>
+          if (w.from == "sponsor" and w.seq == 0) match w.payload {
+            | Challenge(c) =>
+                if (c.helloKey == JOINER_KEY)
+                  unchangedAll(
+                    sponsor,
+                    JAwaitingApproval(c.nonce),
+                    toSponsor,
+                    toJoiner,
+                    sponsorScreen,
+                    Set(code(JOINER_KEY, c.nonce)),
+                    approvedBySponsor,
+                    joinerApproved,
+                    sponsorRejected,
+                    joinerRejected
+                  )
+                else
+                  unchangedAll(sponsor, JFailed("bad challenge digest"), toSponsor, toJoiner, sponsorScreen, Set(), approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected)
+            | Reject(r) =>
+                unchangedAll(sponsor, JFailed(r.reason), toSponsor, toJoiner, sponsorScreen, Set(), approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected)
+            | _ => stuck
+          } else stuck
+      | JAwaitingApproval(_) =>
+          if (w.from == "sponsor" and w.seq == 1) match w.payload {
+            | Reject(r) =>
+                unchangedAll(sponsor, JFailed(r.reason), toSponsor, toJoiner, sponsorScreen, Set(), approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected)
+            | _ => stuck
+          } else stuck
+      | JAwaitingWelcome(nonce) =>
+          if (w.from == "sponsor" and w.seq == 1) match w.payload {
+            | Welcome(p) =>
+                if (
+                  p.challengeNonce == nonce
+                  and p.did == EXPECTED_DID
+                  and p.cert.dev == JOINER_KEY
+                  and validWelcomeChain(p.root, p.chain, p.cert)
+                )
+                  unchangedAll(
+                    sponsor,
+                    JEnrolled({
+                      did: p.did,
+                      dev: p.cert.dev,
+                      viaDeviceChain: p.cert.issuer != p.root,
+                    }),
+                    toSponsor.union(Set({ payload: Ack(nonce), from: "joiner", seq: 1, authValid: true })),
+                    toJoiner,
+                    sponsorScreen,
+                    joinerScreen,
+                    approvedBySponsor,
+                    joinerApproved,
+                    sponsorRejected,
+                    joinerRejected
+                  )
+                else
+                  unchangedAll(sponsor, JFailed("welcome rejected"), toSponsor, toJoiner, sponsorScreen, Set(), approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected)
+            | Reject(r) =>
+                unchangedAll(sponsor, JFailed(r.reason), toSponsor, toJoiner, sponsorScreen, Set(), approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected)
+            | _ => stuck
+          } else stuck
       | _ => stuck
     }
   }
 
-  action sponsorReceive(m: Msg): bool = all {
-    toSponsor.contains(m),
+  action sponsorReceive(w: WireMsg): bool = all {
+    toSponsor.contains(w),
+    w.authValid,
     match sponsor {
-      | SAwaitingHello => match m {
-          | Hello(k) =>
-              nondet n = NONCES.oneOf()
-              unchangedExcept(SAwaitingApproval({ hello: k, nonce: n }), joiner, toSponsor, toJoiner.union(Set(Challenge(n))), approved)
-          | _ => unchangedExcept(SFailed, joiner, toSponsor, toJoiner, approved)
-        }
-      | SAwaitingAck(k) => match m {
-          | Ack => unchangedExcept(SDone(k), joiner, toSponsor, toJoiner, approved)
-          | _ => unchangedExcept(SFailed, joiner, toSponsor, toJoiner, approved)
-        }
+      | SAwaitingHello =>
+          if (w.from == "joiner" and w.seq == 0) match w.payload {
+            | Hello(k) =>
+                nondet n = NONCES.oneOf()
+                unchangedAll(
+                  SAwaitingApproval({ hello: k, nonce: n }),
+                  joiner,
+                  toSponsor,
+                  toJoiner.union(Set({ payload: Challenge({ nonce: n, helloKey: k }), from: "sponsor", seq: 0, authValid: true })),
+                  Set(code(k, n)),
+                  joinerScreen,
+                  approvedBySponsor,
+                  joinerApproved,
+                  sponsorRejected,
+                  joinerRejected
+                )
+            | Reject(r) =>
+                unchangedAll(SFailed(r.reason), joiner, toSponsor, toJoiner, Set(), joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected)
+            | _ => stuck
+          } else stuck
+      | SAwaitingApproval(_) =>
+          if (w.from == "joiner" and w.seq == 1) match w.payload {
+            | Reject(r) =>
+                unchangedAll(SFailed(r.reason), joiner, toSponsor, toJoiner, Set(), joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected)
+            | _ => stuck
+          } else stuck
+      | SAwaitingAck(a) =>
+          if (w.from == "joiner" and w.seq == 1) match w.payload {
+            | Ack(n) =>
+                if (n == a.nonce)
+                  unchangedAll(SDone(a.dev), joiner, toSponsor, toJoiner, sponsorScreen, joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected)
+                else stuck
+            | Reject(r) =>
+                unchangedAll(SFailed(r.reason), joiner, toSponsor, toJoiner, Set(), joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected)
+            | _ => stuck
+          } else stuck
       | _ => stuck
     }
   }
 
-  // The user compares the two screens and approves only if they match.
-  action userApproves = all {
-    sponsorCode.size() > 0,
-    sponsorCode == joinerCode,
+  // Sponsor's user compares the two screens and approves only if they match.
+  action userApprovesSponsor = all {
+    sponsorScreen.size() > 0,
+    joinerScreen.size() > 0,
+    sponsorScreen == joinerScreen,
     match sponsor {
-      | SAwaitingApproval(p) =>
-          unchangedExcept(SAwaitingAck(p.hello), joiner, toSponsor, toJoiner.union(Set(Welcome(p.hello))), approved.union(Set(p.hello)))
+      | SAwaitingApproval(p) => {
+          val cert =
+            if (sponsorViaDevice) { dev: p.hello, issuer: SPONSOR_DEV, kind: Full }
+            else { dev: p.hello, issuer: ROOT_KEY, kind: Full }
+          val chain =
+            if (sponsorViaDevice) List({ dev: SPONSOR_DEV, issuer: ROOT_KEY, kind: Full })
+            else List()
+          unchangedAll(
+            SAwaitingAck({ dev: p.hello, nonce: p.nonce }),
+            joiner,
+            toSponsor,
+            toJoiner.union(Set({
+              payload: Welcome({
+                did: EXPECTED_DID,
+                root: ROOT_KEY,
+                cert: cert,
+                chain: chain,
+                challengeNonce: p.nonce,
+                carriesAccountSecret: LEAK_ACCOUNT_KEYS,
+              }),
+              from: "sponsor",
+              seq: 1,
+              authValid: true,
+            })),
+            sponsorScreen,
+            joinerScreen,
+            approvedBySponsor.union(Set(p.hello)),
+            joinerApproved,
+            sponsorRejected,
+            joinerRejected
+          )
+        }
       | _ => stuck
     }
   }
 
-  action userRejects = all {
-    sponsorCode.size() > 0,
-    sponsorCode != joinerCode,
-    unchangedExcept(SFailed, joiner, toSponsor, toJoiner, approved),
+  // Joiner's user independently compares SAS in `JAwaitingApproval` before
+  // allowing `Welcome` to be accepted or `StoreIdentity` to run.
+  action userApprovesJoiner = all {
+    sponsorScreen.size() > 0,
+    joinerScreen.size() > 0,
+    sponsorScreen == joinerScreen,
+    match joiner {
+      | JAwaitingApproval(n) =>
+          unchangedAll(sponsor, JAwaitingWelcome(n), toSponsor, toJoiner, sponsorScreen, joinerScreen, approvedBySponsor, true, sponsorRejected, joinerRejected)
+      | _ => stuck
+    }
   }
 
-  // With the ticket, the attacker forges any message to either side.
-  action attackerForges = all {
-    ticketLeaked,
-    any {
-      nondet k = ATTACKER_KEYS.oneOf()
-      unchangedExcept(sponsor, joiner, toSponsor.union(Set(Hello(k))), toJoiner, approved),
-      nondet n = NONCES.oneOf()
-      unchangedExcept(sponsor, joiner, toSponsor, toJoiner.union(Set(Challenge(n))), approved),
-      nondet k = ATTACKER_KEYS.oneOf()
-      unchangedExcept(sponsor, joiner, toSponsor, toJoiner.union(Set(Welcome(k))), approved),
-      unchangedExcept(sponsor, joiner, toSponsor.union(Set(Ack)), toJoiner, approved),
+  action userRejectsSponsor = all {
+    match sponsor { | SAwaitingApproval(_) => true | _ => false },
+    joinerScreen.size() > 0,
+    sponsorScreen != joinerScreen,
+    unchangedAll(
+      SFailed("user-rejected"),
+      joiner,
+      toSponsor,
+      toJoiner.union(Set({ payload: Reject({ from: "sponsor", reason: "user-rejected" }), from: "sponsor", seq: 1, authValid: true })),
+      Set(),
+      joinerScreen,
+      approvedBySponsor,
+      joinerApproved,
+      true,
+      joinerRejected
+    ),
+  }
+
+  action userRejectsJoiner = all {
+    match joiner { | JAwaitingApproval(_) => true | _ => false },
+    sponsorScreen.size() > 0,
+    sponsorScreen != joinerScreen,
+    unchangedAll(
+      sponsor,
+      JFailed("user-rejected"),
+      toSponsor.union(Set({ payload: Reject({ from: "joiner", reason: "user-rejected" }), from: "joiner", seq: 1, authValid: true })),
+      toJoiner,
+      sponsorScreen,
+      Set(),
+      approvedBySponsor,
+      joinerApproved,
+      sponsorRejected,
+      true
+    ),
+  }
+
+  // Attacker with leaked ticket forges valid AEAD messages (including wrong DID
+  // in Welcome or authenticated Reject). Without ticket, attacker can only send
+  // unauthenticated Rejects (`authValid = false`), which AEAD rejects.
+  action attackerSends = any {
+    all {
+      ticketLeaked,
+      any {
+        nondet k = ATTACKER_KEYS.oneOf()
+        unchangedAll(sponsor, joiner, toSponsor.union(Set({ payload: Hello(k), from: "joiner", seq: 0, authValid: true })), toJoiner, sponsorScreen, joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected),
+        nondet n = NONCES.oneOf()
+        unchangedAll(sponsor, joiner, toSponsor, toJoiner.union(Set({ payload: Challenge({ nonce: n, helloKey: JOINER_KEY }), from: "sponsor", seq: 0, authValid: true })), sponsorScreen, joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected),
+        nondet k = ATTACKER_KEYS.union(Set(JOINER_KEY)).oneOf()
+        nondet d = DIDS.oneOf()
+        nondet n = NONCES.oneOf()
+        unchangedAll(sponsor, joiner, toSponsor, toJoiner.union(Set({
+          payload: Welcome({
+            did: d,
+            root: ROOT_KEY,
+            cert: { dev: k, issuer: ROOT_KEY, kind: Full },
+            chain: List(),
+            challengeNonce: n,
+            carriesAccountSecret: false,
+          }),
+          from: "sponsor",
+          seq: 1,
+          authValid: true,
+        })), sponsorScreen, joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected),
+        unchangedAll(sponsor, joiner, toSponsor.union(Set({ payload: Reject({ from: "joiner", reason: "forged-reject" }), from: "joiner", seq: 1, authValid: true })), toJoiner, sponsorScreen, joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected),
+        unchangedAll(sponsor, joiner, toSponsor, toJoiner.union(Set({ payload: Reject({ from: "sponsor", reason: "forged-reject" }), from: "sponsor", seq: 1, authValid: true })), sponsorScreen, joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected),
+      },
+    },
+    all {
+      not(ticketLeaked),
+      any {
+        unchangedAll(sponsor, joiner, toSponsor.union(Set({ payload: Reject({ from: "joiner", reason: "spoofed-reject" }), from: "joiner", seq: 1, authValid: false })), toJoiner, sponsorScreen, joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected),
+        unchangedAll(sponsor, joiner, toSponsor, toJoiner.union(Set({ payload: Reject({ from: "sponsor", reason: "spoofed-reject" }), from: "sponsor", seq: 1, authValid: false })), sponsorScreen, joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected),
+      },
     },
   }
 
-  // Without it, the attacker can only drop messages.
   action attackerDrops = any {
-    nondet m = toSponsor.oneOf()
-    unchangedExcept(sponsor, joiner, toSponsor.exclude(Set(m)), toJoiner, approved),
-    nondet m = toJoiner.oneOf()
-    unchangedExcept(sponsor, joiner, toSponsor, toJoiner.exclude(Set(m)), approved),
+    nondet w = toSponsor.oneOf()
+    unchangedAll(sponsor, joiner, toSponsor.exclude(Set(w)), toJoiner, sponsorScreen, joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected),
+    nondet w = toJoiner.oneOf()
+    unchangedAll(sponsor, joiner, toSponsor, toJoiner.exclude(Set(w)), sponsorScreen, joinerScreen, approvedBySponsor, joinerApproved, sponsorRejected, joinerRejected),
   }
 
   action step = any {
     joinerBegin,
-    nondet m = toJoiner.oneOf()
-    joinerReceive(m),
-    nondet m = toSponsor.oneOf()
-    sponsorReceive(m),
-    userApproves,
-    userRejects,
-    attackerForges,
+    nondet w = toJoiner.oneOf()
+    joinerReceive(w),
+    nondet w = toSponsor.oneOf()
+    sponsorReceive(w),
+    userApprovesSponsor,
+    userApprovesJoiner,
+    userRejectsSponsor,
+    userRejectsJoiner,
+    attackerSends,
     attackerDrops,
   }
 
-  // Only keys the user approved are ever certified.
+  // ── Safety Properties ──────────────────────────────────────────────────
+
+  // Sponsor only certifies keys the user approved.
   val certifiedWereApproved = match sponsor {
-    | SAwaitingAck(k) => approved.contains(k)
-    | SDone(k) => approved.contains(k)
+    | SAwaitingAck(a) => approvedBySponsor.contains(a.dev)
+    | SDone(k) => approvedBySponsor.contains(k)
     | _ => true
   }
 
-  // The user only ever approves the joiner's own keys, even with a leaked
-  // ticket: an attacker's hello yields a different code.
-  val onlyJoinerApproved = approved.forall(k => k == JOINER_KEY)
+  // Sponsor's user only ever approves the joiner's own keys.
+  val onlyJoinerApproved = approvedBySponsor.forall(k => k == JOINER_KEY)
 
-  // An enrolled joiner holds a certificate for its own keys.
-  val enrolledIsOwnKeys = match joiner {
-    | JEnrolled(k) => k == JOINER_KEY
+  // Joiner enrolls only after explicit Joiner-side SAS approval, only for
+  // `expected_did`, and only for its own keys.
+  val enrolledIsOwnKeysAndDid = match joiner {
+    | JEnrolled(e) => joinerApproved and e.did == EXPECTED_DID and e.dev == JOINER_KEY
     | _ => true
   }
 
-  // Account keys never cross the wire.
-  val noAccountKeysOnWire = not(accountKeysOnWire)
+  // No message ever placed on the wire carries secret account keys.
+  val noAccountKeysOnWire =
+    toSponsor.union(toJoiner).forall(w => not(carriesSecret(w)))
+
+  // Without the pairing secret, an attacker cannot inject an unauthenticated Reject.
+  val unauthenticatedRejectIgnored =
+    (not(ticketLeaked) and not(sponsorRejected) and not(joinerRejected)) implies
+      (match sponsor { | SFailed(_) => false | _ => true }
+       and match joiner { | JFailed(_) => false | _ => true })
 
   val safety = and {
     certifiedWereApproved,
     onlyJoinerApproved,
-    enrolledIsOwnKeys,
+    enrolledIsOwnKeysAndDid,
     noAccountKeysOnWire,
+    unauthenticatedRejectIgnored,
   }
 }
 
 // Dern as built.
 module pairing {
-  import pairingSpec(CHALLENGE = true).*
+  import pairingSpec(CHALLENGE = true, LEAK_ACCOUNT_KEYS = false).*
 }
 
-// Without the challenge, codes depend only on the keys. Injective codes
-// still stop a lone forged hello, so the model shows the property holds;
-// the challenge matters for the real 8-digit code, where an attacker with
-// the ticket could otherwise grind keys offline until the codes collide.
+// Without challenge nonce, codes depend only on keys.
 module pairingWithoutChallenge {
-  import pairingSpec(CHALLENGE = false).*
+  import pairingSpec(CHALLENGE = false, LEAK_ACCOUNT_KEYS = false).*
 }
 
-// A sanity check that the model is not vacuous: pairing can complete.
+// Sanity check (expected to FAIL): pairing completes (both Root and Device chain).
 module pairingCompletes {
-  import pairingSpec(CHALLENGE = true).*
+  import pairingSpec(CHALLENGE = true, LEAK_ACCOUNT_KEYS = false).*
   val notEnrolled = match joiner { | JEnrolled(_) => false | _ => true }
+  val notEnrolledViaDeviceChain = match joiner {
+    | JEnrolled(e) => not(e.viaDeviceChain)
+    | _ => true
+  }
+}
+
+// Sanity check (expected to FAIL): verifies `noAccountKeysOnWire` is non-vacuous.
+module pairingLeakyWire {
+  import pairingSpec(CHALLENGE = true, LEAK_ACCOUNT_KEYS = true).*
 }

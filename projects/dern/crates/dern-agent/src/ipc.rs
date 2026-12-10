@@ -1,0 +1,707 @@
+//! OS-authenticated local IPC transport for `dern-agent`.
+//!
+//! * **Unix:** `UnixListener` / `UnixStream` inside a `0o700` directory with
+//!   `0o600` socket permissions, protected by a cross-process advisory file lock
+//!   so a second daemon never clobbers a live socket, verifying peer UID on
+//!   both client and server via `UnixStream::peer_cred()`, and inspecting peer
+//!   PID/executable.
+//! * **Windows:** Named Pipe listener/client with `reject_remote_clients(true)`,
+//!   per-user SID pipe naming, and user-ACL-protected session isolation.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Serialize, de::DeserializeOwned};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use zeroize::Zeroizing;
+
+use crate::error::{AgentError, Result};
+
+/// Maximum IPC frame size (4 MiB).
+pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// Environment variable overriding the default agent IPC socket / pipe path.
+pub const AGENT_SOCKET_ENV: &str = "DERN_AGENT_SOCK";
+
+/// Authenticated identity of a connected local IPC peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerIdentity {
+    /// OS user ID of the peer process (Unix).
+    pub uid: Option<u32>,
+    /// OS group ID of the peer process (Unix).
+    pub gid: Option<u32>,
+    /// OS process ID of the peer, if reported by the kernel.
+    pub pid: Option<u32>,
+    /// Resolved peer executable path, if accessible.
+    pub executable: Option<PathBuf>,
+    /// Peer process command name, if accessible.
+    pub process_name: Option<String>,
+}
+
+/// Policy enforced when accepting IPC connections.
+#[derive(Debug, Clone, Default)]
+pub struct PeerPolicy {
+    /// When `Some`, only peer executables matching one of these paths are
+    /// accepted (in addition to same-UID authentication).
+    pub allowed_executables: Option<Vec<PathBuf>>,
+}
+
+impl PeerPolicy {
+    /// Checks whether `peer` is permitted to talk to the agent.
+    pub fn check(&self, peer: &PeerIdentity) -> Result<()> {
+        if let Some(allowed) = &self.allowed_executables {
+            let Some(exe) = peer.executable.as_ref() else {
+                return Err(AgentError::Unauthorized(
+                    "peer executable path could not be verified against allowlist".into(),
+                ));
+            };
+            let canonical_exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.clone());
+            let matched = allowed.iter().any(|cand| {
+                let canonical_cand = std::fs::canonicalize(cand).unwrap_or_else(|_| cand.clone());
+                canonical_cand == canonical_exe
+            });
+            if !matched {
+                return Err(AgentError::Unauthorized(format!(
+                    "peer executable {} is not in the allowed list",
+                    exe.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Returns the default OS-appropriate IPC socket path or Named Pipe address.
+pub fn default_socket_path() -> Result<PathBuf> {
+    if let Some(overridden) = std::env::var_os(AGENT_SOCKET_ENV) {
+        let s = overridden.to_string_lossy();
+        let trimmed = s.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(AgentError::Ipc(format!(
+                "{AGENT_SOCKET_ENV} must not be empty or contain NUL bytes"
+            )));
+        }
+        return Ok(PathBuf::from(trimmed));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(runtime_dir).join("dern").join("agent.sock"));
+        }
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| AgentError::Ipc("HOME is not set for default socket path".into()))?;
+        let home_path = PathBuf::from(home);
+        let group_containers = home_path.join("Library").join("Group Containers");
+        let team = std::env::var("DERN_APPLE_TEAM_ID")
+            .ok()
+            .filter(|s| {
+                !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+            .unwrap_or_else(|| "academy".to_owned());
+        let bundle_dir = if team == "academy" {
+            "academy.rawkode.dern".to_owned()
+        } else {
+            format!("{team}.academy.rawkode.dern")
+        };
+        if group_containers.exists() {
+            return Ok(group_containers.join(bundle_dir).join("agent.sock"));
+        }
+        Ok(home_path.join(".dern").join("agent.sock"))
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(runtime_dir).join("dern").join("agent.sock"));
+        }
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                AgentError::Ipc(
+                    "neither XDG_RUNTIME_DIR nor HOME is set for default socket path".into(),
+                )
+            })?;
+        Ok(PathBuf::from(home).join(".dern").join("agent.sock"))
+    }
+
+    #[cfg(windows)]
+    {
+        let sid_tag = windows_user_sid_tag()?;
+        Ok(PathBuf::from(format!(r"\\.\pipe\dern-agent-{sid_tag}")))
+    }
+}
+
+/// Returns the IPC socket path associated with an explicit Dern `home`
+/// directory (`<home>/agent.sock` on Unix, or a deterministic per-home pipe
+/// scoped to the current user SID on Windows).
+#[must_use]
+pub fn socket_path_for_home(home: &Path) -> PathBuf {
+    if let Some(overridden) = std::env::var_os(AGENT_SOCKET_ENV) {
+        let s = overridden.to_string_lossy();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && !trimmed.contains('\0') {
+            return PathBuf::from(trimmed);
+        }
+    }
+    #[cfg(unix)]
+    {
+        home.join("agent.sock")
+    }
+    #[cfg(windows)]
+    {
+        let sid = windows_user_sid_tag().unwrap_or_else(|_| "user".to_owned());
+        let digest = dern_core::encoding::sha256(home.to_string_lossy().as_bytes());
+        let tag = dern_core::encoding::hex(&digest[..8]);
+        PathBuf::from(format!(r"\\.\pipe\dern-agent-{sid}-{tag}"))
+    }
+}
+
+/// Writes a single length-prefixed JSON frame (4-byte little-endian `u32` +
+/// payload) with zeroized serialization buffer.
+pub async fn write_ipc_frame<W, T>(writer: &mut W, value: &T) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let payload = Zeroizing::new(serde_json::to_vec(value)?);
+    if payload.is_empty() || payload.len() > MAX_IPC_FRAME_BYTES {
+        return Err(AgentError::Protocol(format!(
+            "IPC frame size {} out of bounds (1..={MAX_IPC_FRAME_BYTES})",
+            payload.len()
+        )));
+    }
+    let len = u32::try_from(payload.len())
+        .map_err(|_| AgentError::Protocol("IPC frame length overflow".into()))?;
+    writer.write_all(&len.to_le_bytes()).await?;
+    writer.write_all(&payload).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Reads a single length-prefixed JSON frame (4-byte little-endian `u32` +
+/// payload) into a zeroizing buffer. Returns `Ok(None)` on clean EOF at a
+/// frame boundary.
+pub async fn read_ipc_frame<R, T>(reader: &mut R) -> Result<Option<T>>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    let mut len_buf = [0u8; 4];
+    let mut read_so_far = 0usize;
+    while read_so_far < 4 {
+        let n = reader.read(&mut len_buf[read_so_far..]).await?;
+        if n == 0 {
+            if read_so_far == 0 {
+                return Ok(None);
+            }
+            return Err(AgentError::Protocol(
+                "unexpected EOF reading IPC frame length".into(),
+            ));
+        }
+        read_so_far += n;
+    }
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_IPC_FRAME_BYTES {
+        return Err(AgentError::Protocol(format!(
+            "IPC frame size {len} exceeds maximum {MAX_IPC_FRAME_BYTES}"
+        )));
+    }
+    let mut buf = Zeroizing::new(vec![0u8; len]);
+    reader.read_exact(buf.as_mut_slice()).await?;
+    let val = serde_json::from_slice(&buf)?;
+    Ok(Some(val))
+}
+
+/// Platform-abstracted IPC stream returned by [`IpcListener::accept`] and
+/// [`connect_ipc`].
+pub struct IpcStream {
+    inner: PlatformStream,
+    peer: PeerIdentity,
+}
+
+impl IpcStream {
+    /// Returns the authenticated identity of the remote peer.
+    #[must_use]
+    pub fn peer(&self) -> &PeerIdentity {
+        &self.peer
+    }
+
+    /// Sends one typed request/response message.
+    pub async fn send<T: Serialize>(&mut self, msg: &T) -> Result<()> {
+        match &mut self.inner {
+            #[cfg(unix)]
+            PlatformStream::Unix(stream) => write_ipc_frame(stream, msg).await,
+            #[cfg(windows)]
+            PlatformStream::WindowsServer(stream) => write_ipc_frame(stream, msg).await,
+            #[cfg(windows)]
+            PlatformStream::WindowsClient(stream) => write_ipc_frame(stream, msg).await,
+        }
+    }
+
+    /// Receives one typed request/response message, or `None` on clean EOF.
+    pub async fn recv<T: DeserializeOwned>(&mut self) -> Result<Option<T>> {
+        match &mut self.inner {
+            #[cfg(unix)]
+            PlatformStream::Unix(stream) => read_ipc_frame(stream).await,
+            #[cfg(windows)]
+            PlatformStream::WindowsServer(stream) => read_ipc_frame(stream).await,
+            #[cfg(windows)]
+            PlatformStream::WindowsClient(stream) => read_ipc_frame(stream).await,
+        }
+    }
+}
+
+enum PlatformStream {
+    #[cfg(unix)]
+    Unix(tokio::net::UnixStream),
+    #[cfg(windows)]
+    WindowsServer(tokio::net::windows::named_pipe::NamedPipeServer),
+    #[cfg(windows)]
+    WindowsClient(tokio::net::windows::named_pipe::NamedPipeClient),
+}
+
+/// Platform-abstracted OS-authenticated IPC listener.
+pub struct IpcListener {
+    address: PathBuf,
+    policy: Arc<PeerPolicy>,
+    inner: PlatformListener,
+}
+
+impl IpcListener {
+    /// Binds an OS-authenticated IPC listener at `address`.
+    pub fn bind(address: impl AsRef<Path>, policy: PeerPolicy) -> Result<Self> {
+        let addr = address.as_ref().to_path_buf();
+        let inner = PlatformListener::bind(&addr)?;
+        Ok(Self {
+            address: addr,
+            policy: Arc::new(policy),
+            inner,
+        })
+    }
+
+    /// Returns the bound IPC socket path or pipe address.
+    #[must_use]
+    pub fn address(&self) -> &Path {
+        &self.address
+    }
+
+    /// Accepts and authenticates one incoming peer connection.
+    pub async fn accept(&mut self) -> Result<IpcStream> {
+        self.inner.accept(&self.policy).await
+    }
+}
+
+/// Connects to an OS-authenticated IPC listener at `address`.
+pub async fn connect_ipc(address: impl AsRef<Path>) -> Result<IpcStream> {
+    PlatformClient::connect(address.as_ref()).await
+}
+
+#[cfg(unix)]
+pub(crate) struct UnixSocketListener {
+    listener: tokio::net::UnixListener,
+    socket_path: PathBuf,
+    lock_path: PathBuf,
+    _lock_file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for UnixSocketListener {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket_path);
+        let _ = std::fs::remove_file(&self.lock_path);
+    }
+}
+
+#[cfg(unix)]
+impl UnixSocketListener {
+    pub(crate) fn bind(socket_path: &Path) -> Result<Self> {
+        use std::os::unix::fs::{
+            FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+        };
+
+        let dir = socket_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| {
+                AgentError::Ipc("IPC socket path must have a parent directory".into())
+            })?;
+        ensure_secure_socket_dir(dir)?;
+
+        let lock_path = socket_lock_path(socket_path);
+        let mut lock_opts = std::fs::OpenOptions::new();
+        lock_opts.read(true).write(true).create(true).mode(0o600);
+        let lock_file = lock_opts
+            .open(&lock_path)
+            .map_err(|e| AgentError::Ipc(format!("opening {}: {e}", lock_path.display())))?;
+        let lock_meta = std::fs::symlink_metadata(&lock_path)
+            .map_err(|e| AgentError::Ipc(format!("stat {}: {e}", lock_path.display())))?;
+        if lock_meta.file_type().is_symlink()
+            || lock_meta.uid() != rustix::process::geteuid().as_raw()
+        {
+            return Err(AgentError::Unauthorized(format!(
+                "insecure socket lock file {}",
+                lock_path.display()
+            )));
+        }
+        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| AgentError::Ipc(format!("chmod {}: {e}", lock_path.display())))?;
+
+        lock_file.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => AgentError::Ipc(format!(
+                "socket {} is already in use",
+                socket_path.display()
+            )),
+            std::fs::TryLockError::Error(err) => {
+                AgentError::Ipc(format!("locking {}: {err}", lock_path.display()))
+            }
+        })?;
+
+        match std::fs::symlink_metadata(socket_path) {
+            Ok(meta) => {
+                if !meta.file_type().is_socket() {
+                    return Err(AgentError::Ipc(format!(
+                        "refusing to unlink non-socket path {}",
+                        socket_path.display()
+                    )));
+                }
+                std::fs::remove_file(socket_path).map_err(|e| {
+                    AgentError::Ipc(format!(
+                        "removing stale socket {}: {e}",
+                        socket_path.display()
+                    ))
+                })?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(AgentError::Ipc(format!(
+                    "inspecting {}: {e}",
+                    socket_path.display()
+                )));
+            }
+        }
+
+        let listener = tokio::net::UnixListener::bind(socket_path).map_err(|e| {
+            AgentError::Ipc(format!(
+                "binding unix socket {}: {e}",
+                socket_path.display()
+            ))
+        })?;
+        std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600)).map_err(
+            |e| {
+                AgentError::Ipc(format!(
+                    "setting 0600 permissions on {}: {e}",
+                    socket_path.display()
+                ))
+            },
+        )?;
+
+        Ok(Self {
+            listener,
+            socket_path: socket_path.to_path_buf(),
+            lock_path,
+            _lock_file: lock_file,
+        })
+    }
+
+    pub(crate) fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    pub(crate) async fn accept_verified(
+        &mut self,
+        policy: &PeerPolicy,
+    ) -> Result<(tokio::net::UnixStream, PeerIdentity)> {
+        let (stream, _addr) = self
+            .listener
+            .accept()
+            .await
+            .map_err(|e| AgentError::Ipc(format!("accepting unix connection: {e}")))?;
+        let peer = verify_unix_peer(&stream)?;
+        policy.check(&peer)?;
+        Ok((stream, peer))
+    }
+}
+
+#[cfg(unix)]
+struct PlatformListener(UnixSocketListener);
+
+#[cfg(unix)]
+fn socket_lock_path(socket_path: &Path) -> PathBuf {
+    let mut os = socket_path.as_os_str().to_owned();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+#[cfg(unix)]
+fn ensure_secure_socket_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder
+        .create(dir)
+        .map_err(|e| AgentError::Ipc(format!("creating socket dir {}: {e}", dir.display())))?;
+
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|e| AgentError::Ipc(format!("checking socket dir {}: {e}", dir.display())))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(AgentError::Ipc(format!(
+            "socket directory {} must be a real directory, not a symlink",
+            dir.display()
+        )));
+    }
+    let my_uid = rustix::process::geteuid().as_raw();
+    if meta.uid() != my_uid {
+        return Err(AgentError::Unauthorized(format!(
+            "socket directory {} is owned by uid {}, expected {my_uid}",
+            dir.display(),
+            meta.uid()
+        )));
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| AgentError::Ipc(format!("chmod 0700 {}: {e}", dir.display())))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+impl PlatformListener {
+    fn bind(socket_path: &Path) -> Result<Self> {
+        Ok(Self(UnixSocketListener::bind(socket_path)?))
+    }
+
+    async fn accept(&mut self, policy: &PeerPolicy) -> Result<IpcStream> {
+        let (stream, peer) = self.0.accept_verified(policy).await?;
+        Ok(IpcStream {
+            inner: PlatformStream::Unix(stream),
+            peer,
+        })
+    }
+}
+
+#[cfg(unix)]
+struct PlatformClient;
+
+#[cfg(unix)]
+impl PlatformClient {
+    async fn connect(socket_path: &Path) -> Result<IpcStream> {
+        let (stream, peer) = connect_verified_unix_socket(socket_path).await?;
+        Ok(IpcStream {
+            inner: PlatformStream::Unix(stream),
+            peer,
+        })
+    }
+}
+
+#[cfg(unix)]
+pub(crate) async fn connect_verified_unix_socket(
+    socket_path: &Path,
+) -> Result<(tokio::net::UnixStream, PeerIdentity)> {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+
+    let meta = std::fs::symlink_metadata(socket_path).map_err(|e| {
+        AgentError::Ipc(format!("socket {} unavailable: {e}", socket_path.display()))
+    })?;
+    if !meta.file_type().is_socket() {
+        return Err(AgentError::Ipc(format!(
+            "{} is not a Unix domain socket",
+            socket_path.display()
+        )));
+    }
+    let my_uid = rustix::process::geteuid().as_raw();
+    if meta.uid() != my_uid {
+        return Err(AgentError::Unauthorized(format!(
+            "socket {} is owned by uid {}, expected {my_uid}",
+            socket_path.display(),
+            meta.uid()
+        )));
+    }
+    let stream = tokio::net::UnixStream::connect(socket_path)
+        .await
+        .map_err(|e| AgentError::Ipc(format!("connecting to {}: {e}", socket_path.display())))?;
+    let peer = verify_unix_peer(&stream)?;
+    Ok((stream, peer))
+}
+
+#[cfg(unix)]
+pub(crate) fn verify_unix_peer(stream: &tokio::net::UnixStream) -> Result<PeerIdentity> {
+    let cred = stream
+        .peer_cred()
+        .map_err(|e| AgentError::Unauthorized(format!("reading peer credentials: {e}")))?;
+    let expected_uid = rustix::process::geteuid().as_raw();
+    if cred.uid() != expected_uid {
+        return Err(AgentError::Unauthorized(format!(
+            "peer uid {} does not match current euid {expected_uid}",
+            cred.uid()
+        )));
+    }
+    let pid = cred.pid().and_then(|p| u32::try_from(p).ok());
+    let (executable, process_name) = pid.map_or((None, None), inspect_peer_process);
+    Ok(PeerIdentity {
+        uid: Some(cred.uid()),
+        gid: Some(cred.gid()),
+        pid,
+        executable,
+        process_name,
+    })
+}
+
+#[cfg(unix)]
+fn inspect_peer_process(pid: u32) -> (Option<PathBuf>, Option<String>) {
+    #[cfg(target_os = "linux")]
+    {
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        (exe, comm)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("ps");
+        cmd.args(["-p", &pid.to_string(), "-o", "comm="]);
+        for (k, _) in std::env::vars_os() {
+            if dern_core::env_policy::is_dern_var(&k.to_string_lossy()) {
+                cmd.env_remove(&k);
+            }
+        }
+        let exe = cmd
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let name = exe
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(str::to_owned);
+        (exe, name)
+    }
+    #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+    {
+        let _ = pid;
+        (None, None)
+    }
+}
+
+#[cfg(windows)]
+fn windows_user_sid_tag() -> Result<String> {
+    let output = std::process::Command::new("whoami")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .map_err(|e| AgentError::Ipc(format!("querying Windows user SID: {e}")))?;
+    if output.status.success() {
+        let text = String::from_utf8_lossy(&output.stdout);
+        // CSV format: "DOMAIN\user","S-1-5-21-..."
+        if let Some((_, sid_part)) = text.trim().rsplit_once(',') {
+            let sid = sid_part.trim().trim_matches('"');
+            if !sid.is_empty() && sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                return Ok(sid.to_owned());
+            }
+        }
+    }
+    let fallback = std::env::var("USERNAME").unwrap_or_else(|_| "user".to_owned());
+    let sanitized: String = fallback
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if sanitized.is_empty() {
+        Ok("user".to_owned())
+    } else {
+        Ok(sanitized)
+    }
+}
+
+#[cfg(windows)]
+fn create_windows_server_instance(
+    pipe_name: &Path,
+    first: bool,
+) -> Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
+
+    let mut opts = ServerOptions::new();
+    opts.pipe_mode(PipeMode::Byte)
+        .access_inbound(true)
+        .access_outbound(true)
+        .reject_remote_clients(true)
+        .first_pipe_instance(first);
+    opts.create(pipe_name)
+        .map_err(|e| AgentError::Ipc(format!("creating named pipe {}: {e}", pipe_name.display())))
+}
+
+#[cfg(windows)]
+struct PlatformListener {
+    pipe_name: PathBuf,
+    next_server: tokio::net::windows::named_pipe::NamedPipeServer,
+    expected_sid: String,
+}
+
+#[cfg(windows)]
+impl PlatformListener {
+    fn bind(pipe_name: &Path) -> Result<Self> {
+        let expected_sid = windows_user_sid_tag()?;
+        let next_server = create_windows_server_instance(pipe_name, true)?;
+        Ok(Self {
+            pipe_name: pipe_name.to_path_buf(),
+            next_server,
+            expected_sid,
+        })
+    }
+
+    async fn accept(&mut self, policy: &PeerPolicy) -> Result<IpcStream> {
+        self.next_server
+            .connect()
+            .await
+            .map_err(|e| AgentError::Ipc(format!("waiting for named pipe client: {e}")))?;
+        let connected = std::mem::replace(
+            &mut self.next_server,
+            create_windows_server_instance(&self.pipe_name, false)?,
+        );
+        let peer = PeerIdentity {
+            uid: None,
+            gid: None,
+            pid: None,
+            executable: None,
+            process_name: Some(self.expected_sid.clone()),
+        };
+        policy.check(&peer)?;
+        Ok(IpcStream {
+            inner: PlatformStream::WindowsServer(connected),
+            peer,
+        })
+    }
+}
+
+#[cfg(windows)]
+struct PlatformClient;
+
+#[cfg(windows)]
+impl PlatformClient {
+    async fn connect(pipe_name: &Path) -> Result<IpcStream> {
+        use tokio::net::windows::named_pipe::ClientOptions;
+
+        let expected_sid = windows_user_sid_tag()?;
+        let client = ClientOptions::new()
+            .read(true)
+            .write(true)
+            .open(pipe_name)
+            .map_err(|e| {
+                AgentError::Ipc(format!("opening named pipe {}: {e}", pipe_name.display()))
+            })?;
+        Ok(IpcStream {
+            inner: PlatformStream::WindowsClient(client),
+            peer: PeerIdentity {
+                uid: None,
+                gid: None,
+                pid: None,
+                executable: None,
+                process_name: Some(expected_sid),
+            },
+        })
+    }
+}

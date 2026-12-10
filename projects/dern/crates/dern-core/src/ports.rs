@@ -4,18 +4,29 @@
 //! In-memory implementations for tests live in [`memory`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::Result;
+use crate::audit_log::AuditEntry;
 use crate::cert::AccountRecords;
 use crate::crypto::VerifyingKey;
+use crate::generate::GeneratedKind;
+use crate::item::{ItemPlaintext, ItemType};
 use crate::keys::DeviceId;
 use crate::membership::Role;
+use crate::nsid;
 use crate::pairing::PairingPost;
-use crate::records::{DeviceRecord, RawRecord, RevocationRecord, RootRecord};
+use crate::records::{
+    DeviceRecord, RawRecord, RevocationRecord, RootRecord, RootRotationRecord, to_value,
+};
+use crate::rotation::Rotation;
+use crate::shamir::RecoveryShareRecord;
+use crate::travel::TravelModeState;
 use crate::vault::VaultRef;
+use crate::{Error, Result};
 
 pub mod memory;
 
@@ -53,6 +64,8 @@ pub trait Publisher: Send + Sync {
     fn did(&self) -> &str;
     /// Publishes the root record.
     async fn publish_root(&self, record: &RootRecord) -> Result<()>;
+    /// Publishes a signed root and account key rotation record.
+    async fn publish_root_rotation(&self, record: &RootRotationRecord) -> Result<()>;
     /// Publishes a device certificate.
     async fn publish_device(&self, record: &DeviceRecord) -> Result<()>;
     /// Publishes a revocation.
@@ -91,6 +104,78 @@ pub struct VaultSnapshot {
     pub repos: Vec<RepoSnapshot>,
 }
 
+/// Reference to an encrypted blob uploaded to a PDS or test network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadedBlob {
+    /// Content identifier (`$link` CID on `ATProto`, or deterministic hash ID in memory).
+    pub cid: String,
+    /// Raw `ATProto` blob reference object, if returned by the PDS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_ref: Option<serde_json::Value>,
+    /// Ciphertext size in bytes.
+    pub size_bytes: u64,
+    /// SHA-256 of the uploaded ciphertext bytes.
+    pub sha256: [u8; 32],
+}
+
+/// Optimistic concurrency precondition for [`VaultTransport::put_record_if_match`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordPrecondition<'a> {
+    /// Record must not exist yet (`swapRecord: null`).
+    MustNotExist,
+    /// Existing record must match this CID / digest (`swapRecord: "<cid>"`).
+    Cid(&'a str),
+}
+
+/// Per-repo delta sync cursor persisted in [`TrustStore`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncCursor {
+    /// Target vault.
+    pub vault: VaultRef,
+    /// Repo owner DID.
+    pub repo_did: String,
+    /// Last accepted host revision (`repoRev`), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+    /// Highest seen record keys or pagination cursors per collection.
+    #[serde(default)]
+    pub last_rkeys: BTreeMap<String, String>,
+    /// Unix seconds when this cursor was saved.
+    pub updated_at: u64,
+}
+
+/// Result of an incremental delta sync for one writer repo in a vault.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum RepoDelta {
+    /// Repo revision matched the cursor; nothing changed.
+    Unchanged {
+        /// Repo revision.
+        rev: Option<String>,
+    },
+    /// Only records added, updated, or deleted since `cursor`.
+    Incremental {
+        /// New or updated records.
+        upserted: Vec<RawRecord>,
+        /// Deleted `(collection, rkey)` pairs.
+        deleted: Vec<(String, String)>,
+        /// New repo revision.
+        rev: Option<String>,
+        /// Updated cursor for the next sync.
+        cursor: SyncCursor,
+    },
+    /// Full listing of the repo (initial sync, or cursor invalid/reset).
+    Full {
+        /// All records currently in the repo.
+        records: Vec<RawRecord>,
+        /// New repo revision.
+        rev: Option<String>,
+        /// Updated cursor for the next sync.
+        cursor: SyncCursor,
+    },
+}
+
 /// Moves vault records between this device and the network.
 #[async_trait]
 pub trait VaultTransport: Send + Sync {
@@ -98,12 +183,47 @@ pub trait VaultTransport: Send + Sync {
     async fn create_vault(&self, skey: Option<&str>, policy: SpacePolicy) -> Result<VaultRef>;
     /// Lists Dern vaults the account is authority of or has written to.
     async fn list_vaults(&self) -> Result<Vec<VaultRef>>;
+    /// Discovers spaces this account has access to (including shared vaults not
+    /// yet opened or written to, where supported by the transport).
+    async fn discover_spaces(&self) -> Result<Vec<VaultRef>> {
+        self.list_vaults().await
+    }
     /// Grants space access matching members' roles. Authority only.
     async fn put_members(&self, vault: &VaultRef, members: &BTreeMap<String, Role>) -> Result<()>;
     /// Revokes space access. Authority only.
     async fn remove_members(&self, vault: &VaultRef, dids: &[String]) -> Result<()>;
     /// Writes a record into the signed-in account's repo in the vault.
     async fn put_record(&self, vault: &VaultRef, record: &RawRecord) -> Result<()>;
+    /// Writes a record with an optimistic concurrency precondition (`swapRecord`),
+    /// returning the new CID if reported by the host.
+    async fn put_record_if_match(
+        &self,
+        vault: &VaultRef,
+        record: &RawRecord,
+        precondition: RecordPrecondition<'_>,
+    ) -> Result<Option<String>>;
+    /// Deletes a record from the signed-in account's repo in `vault`.
+    async fn delete_record(&self, vault: &VaultRef, collection: &str, rkey: &str) -> Result<()>;
+    /// Uploads encrypted blob ciphertext for `vault`, returning its CID and SHA-256.
+    async fn upload_blob(&self, vault: &VaultRef, data: &[u8]) -> Result<UploadedBlob>;
+    /// Downloads encrypted blob ciphertext for `cid` from `repo_did`, enforcing
+    /// size caps and optionally verifying `expected_sha256`.
+    async fn get_blob(
+        &self,
+        vault: &VaultRef,
+        repo_did: &str,
+        cid: &str,
+        expected_sha256: Option<[u8; 32]>,
+    ) -> Result<Vec<u8>>;
+    /// Lists the active writer DIDs of `vault` and each repo's current host revision.
+    async fn space_writers(&self, vault: &VaultRef) -> Result<BTreeMap<String, Option<String>>>;
+    /// Fetches records changed in `repo_did` since `cursor`.
+    async fn list_space_records_since(
+        &self,
+        vault: &VaultRef,
+        repo_did: &str,
+        cursor: Option<&SyncCursor>,
+    ) -> Result<RepoDelta>;
     /// Fetches every writer's records. A repo whose host reports the same
     /// revision as in `previous` may be served from `previous` instead of
     /// being listed again. That trusts the host no further than a full
@@ -114,6 +234,75 @@ pub trait VaultTransport: Send + Sync {
         vault: &VaultRef,
         previous: Option<&VaultSnapshot>,
     ) -> Result<VaultSnapshot>;
+    /// Appends a signed audit log entry (`academy.rawkode.dern.audit`) to `vault`
+    /// using an optimistic non-existence precondition (`swapRecord: null`).
+    async fn put_audit_entry(&self, vault: &VaultRef, entry: &AuditEntry) -> Result<()> {
+        let raw = RawRecord {
+            collection: nsid::AUDIT_LOG.into(),
+            rkey: AuditEntry::rkey_for(entry.seq),
+            value: to_value(entry),
+        };
+        self.put_record_if_match(vault, &raw, RecordPrecondition::MustNotExist)
+            .await?;
+        Ok(())
+    }
+    /// Lists parsed `(repo_did, AuditEntry)` pairs from `vault`. Returned entries
+    /// are untrusted until verified by [`crate::audit_log::AuditChain::verify`].
+    async fn list_audit_entries(&self, vault: &VaultRef) -> Result<Vec<(String, AuditEntry)>> {
+        let snap = self.snapshot(vault, None).await?;
+        let mut out = Vec::new();
+        for repo in snap.repos {
+            for raw in repo.records {
+                if raw.collection == nsid::AUDIT_LOG {
+                    let entry: AuditEntry = raw.parse()?;
+                    if raw.rkey != AuditEntry::rkey_for(entry.seq) {
+                        return Err(Error::Protocol(format!(
+                            "audit entry rkey {} does not match seq {}",
+                            raw.rkey, entry.seq
+                        )));
+                    }
+                    out.push((repo.did.clone(), entry));
+                }
+            }
+        }
+        Ok(out)
+    }
+    /// Publishes a sealed Shamir recovery share record (`academy.rawkode.dern.recoveryShare`)
+    /// into `vault`.
+    async fn put_recovery_share(
+        &self,
+        vault: &VaultRef,
+        record: &RecoveryShareRecord,
+    ) -> Result<()> {
+        let raw = RawRecord {
+            collection: nsid::RECOVERY_SHARE.into(),
+            rkey: RecoveryShareRecord::rkey_for(
+                &record.recipient_did,
+                record.generation,
+                record.share_index,
+            ),
+            value: to_value(record),
+        };
+        self.put_record(vault, &raw).await
+    }
+    /// Lists parsed `(repo_did, RecoveryShareRecord)` pairs from `vault`.
+    /// Returned records are untrusted until verified by [`crate::shamir::open_recovery_share`].
+    async fn list_recovery_shares(
+        &self,
+        vault: &VaultRef,
+    ) -> Result<Vec<(String, RecoveryShareRecord)>> {
+        let snap = self.snapshot(vault, None).await?;
+        let mut out = Vec::new();
+        for repo in snap.repos {
+            for raw in repo.records {
+                if raw.collection == nsid::RECOVERY_SHARE {
+                    let rec: RecoveryShareRecord = raw.parse()?;
+                    out.push((repo.did.clone(), rec));
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// A private mailbox on the signed-in account's PDS through which two of its
@@ -147,13 +336,260 @@ pub struct ItemMark {
     pub digest: [u8; 32],
 }
 
-/// Local, encrypted-at-rest state that protects against a lying network.
+/// Normalized, non-secret search/autofill metadata for one indexed item, stored
+/// column-AEAD-encrypted in [`TrustStore`].
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexedItemMeta {
+    /// Vault holding this item.
+    pub vault: VaultRef,
+    /// Stable item identifier.
+    pub item_id: String,
+    /// Display name.
+    pub name: String,
+    /// Item type (such as `#Login`).
+    pub kind: ItemType,
+    /// User tags.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Associated URLs / `androidapp://` identifiers.
+    #[serde(default)]
+    pub urls: Vec<String>,
+    /// Pinned as a favourite.
+    #[serde(default)]
+    pub favorite: bool,
+    /// Archived (hidden from default active views).
+    #[serde(default)]
+    pub archived: bool,
+    /// Soft-deleted into Trash.
+    #[serde(default)]
+    pub trashed: bool,
+    /// Whether the item carries a TOTP seed or field.
+    #[serde(default)]
+    pub has_totp: bool,
+    /// Last modification timestamp in Unix seconds.
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+impl Zeroize for IndexedItemMeta {
+    fn zeroize(&mut self) {
+        self.item_id.zeroize();
+        self.name.zeroize();
+        self.kind.zeroize();
+        for t in &mut self.tags {
+            t.zeroize();
+        }
+        self.tags.clear();
+        for u in &mut self.urls {
+            u.zeroize();
+        }
+        self.urls.clear();
+        self.favorite.zeroize();
+        self.archived.zeroize();
+        self.trashed.zeroize();
+        self.has_totp.zeroize();
+        self.updated_at.zeroize();
+    }
+}
+
+impl Drop for IndexedItemMeta {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for IndexedItemMeta {}
+
+/// Filter criteria for [`VaultCacheStore::query_item_index`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ItemIndexFilter {
+    /// Restrict to one vault when `Some`.
+    pub vault: Option<VaultRef>,
+    /// Restrict to one `ItemType` string (e.g. `#Login`).
+    pub kind: Option<String>,
+    /// Restrict to items containing this tag.
+    pub tag: Option<String>,
+    /// Restrict to items whose indexed URLs match this host/origin fragment.
+    pub url_host: Option<String>,
+    /// Restrict by favourite status when `Some`.
+    pub favorite: Option<bool>,
+    /// Include archived items.
+    pub include_archived: bool,
+    /// Include trashed items.
+    pub include_trashed: bool,
+    /// Restrict by presence of TOTP when `Some`.
+    pub has_totp: Option<bool>,
+}
+
+/// Operation queued in the encrypted offline outbox.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OfflineWriteOp {
+    /// Create or update an item with `ItemPlaintext`.
+    Upsert(ItemPlaintext),
+    /// Move item to Trash (`deleted = true`, `deleted_at = Some(...)`).
+    Trash,
+    /// Restore item from Trash (`deleted = false`, `deleted_at = None`).
+    Restore,
+    /// Legacy tombstone deletion.
+    Delete,
+    /// Permanently purge a trashed item.
+    Purge,
+}
+
+impl Zeroize for OfflineWriteOp {
+    fn zeroize(&mut self) {
+        if let Self::Upsert(pt) = self {
+            pt.zeroize();
+        }
+    }
+}
+
+/// One queued offline item mutation stored encrypted in [`TrustStore`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingWrite {
+    /// Unique write identifier.
+    pub id: String,
+    /// Target vault.
+    pub vault: VaultRef,
+    /// Target item identifier.
+    pub item_id: String,
+    /// Queued mutation.
+    pub op: OfflineWriteOp,
+    /// Item version observed locally when queued (`None` for a brand-new item).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_version: Option<u64>,
+    /// Record digest observed locally when queued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_digest: Option<[u8; 32]>,
+    /// Creation timestamp in Unix seconds.
+    pub created_at: u64,
+    /// Whether this entry has been synced to the PDS.
+    #[serde(default)]
+    pub synced: bool,
+    /// Optimistic concurrency conflict description if flush hit a conflict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<String>,
+}
+
+impl Zeroize for PendingWrite {
+    fn zeroize(&mut self) {
+        self.id.zeroize();
+        self.item_id.zeroize();
+        self.op.zeroize();
+        self.base_version.zeroize();
+        self.base_digest.zeroize();
+        self.created_at.zeroize();
+        self.synced.zeroize();
+        self.conflict.zeroize();
+    }
+}
+
+impl Drop for PendingWrite {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for PendingWrite {}
+
+/// Retention window for locally stored generator history (30 days in Unix seconds).
+pub const GENERATOR_HISTORY_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// One generated secret recorded locally in the encrypted [`TrustStore`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeneratorHistoryEntry {
+    /// Unique history entry identifier.
+    pub id: String,
+    /// Kind of generated secret.
+    pub kind: GeneratedKind,
+    /// Generated secret value, zeroized on drop and redacted in `Debug`.
+    pub value: String,
+    /// Optional target domain or label associated with the secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    /// Creation timestamp in Unix seconds.
+    pub created_at: u64,
+}
+
+impl GeneratorHistoryEntry {
+    /// Creates a history entry by moving `value` out of a [`Zeroizing`] buffer.
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        kind: GeneratedKind,
+        mut value: Zeroizing<String>,
+        domain: Option<String>,
+        created_at: u64,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            kind,
+            value: std::mem::take(&mut *value),
+            domain,
+            created_at,
+        }
+    }
+}
+
+impl fmt::Debug for GeneratorHistoryEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeneratorHistoryEntry")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("value", &"<redacted>")
+            .field("domain", &self.domain)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
+impl Zeroize for GeneratorHistoryEntry {
+    fn zeroize(&mut self) {
+        self.id.zeroize();
+        self.kind.zeroize();
+        self.value.zeroize();
+        self.domain.zeroize();
+        self.created_at.zeroize();
+    }
+}
+
+impl Drop for GeneratorHistoryEntry {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for GeneratorHistoryEntry {}
+
+/// Trust-anchor root key pinning for accounts.
 #[async_trait]
-pub trait TrustStore: Send + Sync {
+pub trait PinStore: Send + Sync {
     /// The root key pinned for an account, if any.
     async fn pinned_root(&self, did: &str) -> Result<Option<VerifyingKey>>;
     /// Pins an account's root key on first use.
     async fn pin_root(&self, did: &str, key: &VerifyingKey) -> Result<()>;
+    /// Atomically updates an already-pinned account root key once a verified
+    /// [`crate::records::RootRotationRecord`] chain from `expected_old` to
+    /// `new_key` checks out. Succeeds idempotently if `new_key` is already
+    /// pinned; fails with [`crate::Error::RootKeyChanged`] if the currently
+    /// pinned key is neither.
+    async fn set_pinned_root(
+        &self,
+        did: &str,
+        expected_old: &VerifyingKey,
+        new_key: &VerifyingKey,
+    ) -> Result<()>;
+}
+
+/// Anti-rollback high-water marks and remembered device revocations.
+#[async_trait]
+pub trait RollbackStore: Send + Sync {
     /// Newest accepted version of each item of a vault.
     async fn item_high_water(&self, vault: &VaultRef) -> Result<BTreeMap<String, ItemMark>>;
     /// Records the newest accepted versions of a vault's items.
@@ -171,6 +607,12 @@ pub trait TrustStore: Send + Sync {
     async fn revocations(&self, did: &str) -> Result<BTreeSet<DeviceId>>;
     /// Remembers device revocations for an account.
     async fn remember_revocations(&self, did: &str, devices: &BTreeSet<DeviceId>) -> Result<()>;
+}
+
+/// Cached snapshots, account records, known vaults, delta sync cursors, and
+/// the encrypted local search/autofill item index.
+#[async_trait]
+pub trait VaultCacheStore: Send + Sync {
     /// Stores a vault snapshot for offline use.
     async fn cache_snapshot(&self, snapshot: &VaultSnapshot) -> Result<()>;
     /// Loads the cached snapshot of a vault.
@@ -186,6 +628,113 @@ pub trait TrustStore: Send + Sync {
     async fn remember_vault(&self, vault: &VaultRef) -> Result<()>;
     /// Vaults this device has opened.
     async fn known_vaults(&self) -> Result<Vec<VaultRef>>;
+    /// Reconciles the normalized search/autofill index for `vault`: upserts
+    /// `items` and removes entries for `vault` that are no longer in `items`.
+    async fn upsert_item_index(&self, vault: &VaultRef, items: &[IndexedItemMeta]) -> Result<()>;
+    /// Removes a single item from `vault`'s normalized index.
+    async fn remove_item_index(&self, vault: &VaultRef, item_id: &str) -> Result<()>;
+    /// Queries indexed items matching structured `filter` criteria.
+    async fn query_item_index(&self, filter: &ItemIndexFilter) -> Result<Vec<IndexedItemMeta>>;
+    /// Performs a fast case-insensitive search across indexed items.
+    async fn search_item_index(
+        &self,
+        vault: Option<&VaultRef>,
+        query: &str,
+        include_archived: bool,
+        include_trashed: bool,
+    ) -> Result<Vec<IndexedItemMeta>>;
+    /// Saves the incremental delta sync cursor for `(cursor.vault, cursor.repo_did)`.
+    async fn save_sync_cursor(&self, cursor: &SyncCursor) -> Result<()>;
+    /// Loads the saved incremental delta sync cursor for `(vault, repo_did)`.
+    async fn sync_cursor(&self, vault: &VaultRef, repo_did: &str) -> Result<Option<SyncCursor>>;
+}
+
+/// Encrypted offline item mutation outbox.
+#[async_trait]
+pub trait OutboxStore: Send + Sync {
+    /// Enqueues (or updates by `entry.id`) an offline item write in the outbox.
+    async fn enqueue_write(&self, entry: &PendingWrite) -> Result<()>;
+    /// Lists unsynced pending writes in FIFO order, optionally filtered by `vault`.
+    async fn pending_writes(&self, vault: Option<&VaultRef>) -> Result<Vec<PendingWrite>>;
+    /// Marks a queued offline write as synced so [`Self::pending_writes`] omits it.
+    async fn mark_write_synced(&self, id: &str) -> Result<()>;
+    /// Permanently removes a queued write from the outbox.
+    async fn drop_pending_write(&self, id: &str) -> Result<()>;
+}
+
+/// Persisted crash-safe key rotation state per vault.
+#[async_trait]
+pub trait RotationStore: Send + Sync {
+    /// Persists the current state of an in-progress key rotation for `vault`.
+    async fn save_rotation(&self, vault: &VaultRef, rotation: &Rotation) -> Result<()>;
+    /// Loads an interrupted key rotation for `vault`, if any.
+    async fn pending_rotation(&self, vault: &VaultRef) -> Result<Option<Rotation>>;
+    /// Clears any persisted rotation state for `vault` once complete.
+    async fn clear_rotation(&self, vault: &VaultRef) -> Result<()>;
+}
+
+/// Local encrypted secret-generator history with TTL pruning.
+#[async_trait]
+pub trait GeneratorHistoryStore: Send + Sync {
+    /// Records a generated secret in encrypted local history, auto-pruning
+    /// entries older than [`GENERATOR_HISTORY_TTL_SECS`] relative to `entry.created_at`.
+    async fn record_generated(&self, entry: &GeneratorHistoryEntry) -> Result<()>;
+    /// Lists encrypted generator history entries (newest first), auto-pruning
+    /// entries older than [`GENERATOR_HISTORY_TTL_SECS`] relative to `now` when `now > 0`.
+    async fn generated_history(
+        &self,
+        now: u64,
+        limit: Option<usize>,
+    ) -> Result<Vec<GeneratorHistoryEntry>>;
+    /// Deletes generator history entries strictly older than `cutoff_unix_secs`,
+    /// returning the count of removed entries.
+    async fn prune_generated_history(&self, cutoff_unix_secs: u64) -> Result<usize>;
+    /// Permanently clears all generator history entries.
+    async fn clear_generated_history(&self) -> Result<()>;
+}
+
+/// Per-device Travel Mode state and atomic excluded-vault cache purging.
+#[async_trait]
+pub trait TravelStore: Send + Sync {
+    /// Loads the per-device Travel Mode state persisted in this store.
+    async fn travel_state(&self) -> Result<TravelModeState>;
+    /// Persists the per-device Travel Mode state encrypted at rest.
+    async fn save_travel_state(&self, state: &TravelModeState) -> Result<()>;
+    /// Purges all cached keys, snapshots, index rows, outbox writes, sync
+    /// cursors, and pending rotation plans for `vault` while keeping anti-rollback
+    /// high-water marks and trust pins intact.
+    async fn purge_vault_data(&self, vault: &VaultRef) -> Result<()>;
+    /// Atomically persists `state` (`enabled = true`) and purges cached
+    /// snapshots, item index rows, outbox writes, sync cursors, and pending
+    /// rotation plans for every vault not marked safe in `state.policy`.
+    /// Returns the list of purged vault references.
+    async fn enable_travel_mode_and_purge(&self, state: &TravelModeState) -> Result<Vec<VaultRef>>;
+}
+
+/// Local, encrypted-at-rest state that protects against a lying network,
+/// composed from all seven narrow trust-store capabilities.
+pub trait TrustStore:
+    PinStore
+    + RollbackStore
+    + VaultCacheStore
+    + OutboxStore
+    + RotationStore
+    + GeneratorHistoryStore
+    + TravelStore
+{
+}
+
+impl<T> TrustStore for T where
+    T: PinStore
+        + RollbackStore
+        + VaultCacheStore
+        + OutboxStore
+        + RotationStore
+        + GeneratorHistoryStore
+        + TravelStore
+        + Send
+        + Sync
+{
 }
 
 /// Everything the engine needs from the network, as one bound.

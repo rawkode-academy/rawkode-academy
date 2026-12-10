@@ -28,12 +28,16 @@ data-encoding.workspace = true
 dern-atproto.workspace = true
 dern-core.workspace = true
 dern-cue.workspace = true
+dern-import.workspace = true
 dern-pairing.workspace = true
 dern-store.workspace = true
+dern-watchtower.workspace = true
 hmac.workspace = true
+psl.workspace = true
 rand.workspace = true
 # Android has no root store that rustls-native-certs can read, so the app
 # also trusts the Mozilla roots that webpki-roots carries.
+serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
 sha2.workspace = true
@@ -42,6 +46,7 @@ thiserror.workspace = true
 url.workspace = true
 tokio.workspace = true
 uniffi = { workspace = true, features = ["tokio"] }
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

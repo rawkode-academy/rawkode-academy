@@ -1,0 +1,50 @@
+{
+  "lexicon": 1,
+  "id": "academy.rawkode.dern.rootRotation",
+  "description": "Dern. Byte fields are unpadded base64url strings; signatures cover a length-prefixed transcript, never the JSON.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "description": "Signed transition from an account's previous root and account keys to new keys. Public. Record key is r<seq>.",
+      "key": "any",
+      "record": {
+        "type": "object",
+        "required": [
+          "seq",
+          "oldRootKey",
+          "newRootKey",
+          "newAccountKey",
+          "rotatedAt",
+          "sig"
+        ],
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "oldRootKey": {
+            "type": "string",
+            "description": "Previous ML-DSA-65 root public key signing this transition. Unpadded base64url."
+          },
+          "newRootKey": {
+            "type": "string",
+            "description": "New ML-DSA-65 root public key. Unpadded base64url."
+          },
+          "newAccountKey": {
+            "type": "string",
+            "description": "New X-Wing account public key. Unpadded base64url."
+          },
+          "rotatedAt": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Unix seconds."
+          },
+          "sig": {
+            "type": "string",
+            "description": "ML-DSA-65 signature by oldRootKey over the root rotation transcript. Unpadded base64url."
+          }
+        }
+      }
+    }
+  }
+}

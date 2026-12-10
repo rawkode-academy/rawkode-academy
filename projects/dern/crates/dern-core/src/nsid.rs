@@ -8,10 +8,14 @@
 pub const VAULT_SPACE: &str = "academy.rawkode.dern.vault";
 /// Public record holding an account's root and account keys (`rkey = self`).
 pub const ROOT: &str = "academy.rawkode.dern.root";
+/// Public record certifying a root key and account key rotation (`rkey = r<seq>`).
+pub const ROOT_ROTATION: &str = "academy.rawkode.dern.rootRotation";
 /// Public record certifying one device's keys.
 pub const DEVICE: &str = "academy.rawkode.dern.device";
 /// Public record revoking a device.
 pub const REVOCATION: &str = "academy.rawkode.dern.revocation";
+/// 2SKD recovery record storing Argon2id parameters and sealed account keys (`rkey = self`).
+pub const RECOVERY: &str = "academy.rawkode.dern.recovery";
 /// Space record: a vault key wrapped to one recipient.
 pub const ENVELOPE: &str = "academy.rawkode.dern.envelope";
 /// Space record: a vault's membership for one epoch.
@@ -25,3 +29,15 @@ pub const PAIRING_SPACE: &str = "academy.rawkode.dern.pairing";
 pub const PAIRING_MESSAGE: &str = "academy.rawkode.dern.pairingMessage";
 /// Bundle format identifier for machine deliveries.
 pub const BUNDLE: &str = "academy.rawkode.dern.bundle";
+/// Signed revocation list snapshot for offline machine bundle verification.
+pub const CRL: &str = "academy.rawkode.dern.crl";
+/// Space record: encrypted chunked file attachment metadata & `ATProto` blob reference.
+pub const BLOB: &str = "academy.rawkode.dern.blob";
+/// Encrypted personal account index record stored in the Personal vault.
+pub const INDEX: &str = "academy.rawkode.dern.index";
+/// Space record: encrypted vault invitation for in-app discovery.
+pub const INVITE: &str = "academy.rawkode.dern.invite";
+/// Space record: hash-chained, ML-DSA-65 signed append-only team audit log entry.
+pub const AUDIT_LOG: &str = "academy.rawkode.dern.audit";
+/// Space record: X-Wing + XChaCha20-Poly1305 wrapped Shamir recovery share.
+pub const RECOVERY_SHARE: &str = "academy.rawkode.dern.recoveryShare";

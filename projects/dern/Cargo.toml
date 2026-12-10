@@ -15,15 +15,27 @@ dern-atproto = { path = "crates/dern-atproto" }
 dern-store = { path = "crates/dern-store" }
 dern-pairing = { path = "crates/dern-pairing" }
 dern-cue = { path = "crates/dern-cue" }
+dern-cue-bridge = { path = "crates/dern-cue-bridge" }
 dern-mobile = { path = "crates/dern-mobile" }
+dern-agent = { path = "crates/dern-agent" }
+dern-watchtower = { path = "crates/dern-watchtower" }
+dern-import = { path = "crates/dern-import" }
 
+aes = "0.8"
 anyhow = "1"
 argon2 = "0.5"
 async-trait = "0.1"
 base64 = "0.22"
 bs58 = "0.5"
+cbc = { version = "0.1", features = ["zeroize"] }
+chacha20 = { version = "0.9", features = ["zeroize"] }
 chacha20poly1305 = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
+csv = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+quick-xml = "0.42"
+salsa20 = { version = "0.10", features = ["zeroize"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2", "zeroize"] }
 # Pre-1.0 post-quantum crates are pinned exactly: account keys are derived
 # deterministically through them, so any change to seed expansion would stop
 # existing envelopes and recovery kits opening. Bump only with an explicit
@@ -37,24 +49,44 @@ x-wing = { version = "=0.1.1", features = ["getrandom", "zeroize"] }
 # Transitive through x-wing; listed so dern-core can pin it exactly.
 ml-kem = { version = "=0.3.4", default-features = false }
 p256 = { version = "0.14", features = ["ecdsa", "getrandom"] }
+ring = "0.17"
+fd-lock = "4"
+psl = "2"
 qrcode = { version = "0.15", default-features = false }
 proptest = "1"
 rand = "0.8"
 rpassword = "7"
+rustix = { version = "1", features = ["process"] }
 url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
-cuengine = "0.40.6"
 thiserror = "2"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 # Binds dern-mobile for the Android app.
 uniffi = "0.33"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "fs", "io-util", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "fs", "io-util", "time", "net", "sync"] }
 turso = { version = "=0.9.0-pre.8", default-features = false, features = ["pure-rust-crypto"] }
+webpki-roots = "1.0"
 zeroize = { version = "1", features = ["derive"] }
+ssh-key = { version = "0.7", default-features = false, features = ["std", "ed25519", "p256", "mldsa44-ed25519", "rand_core", "sha2"] }
+passkey-authenticator = "0.6"
+passkey-crypto = "0.1"
+passkey-types = "0.6"
+coset = "0.4"
+ciborium = "0.2"
+pkcs8 = { version = "0.11", features = ["alloc", "std"] }
+der = "0.8"
+spki = "0.8"
+sec1 = "0.8"
+vsss-rs = { version = "6", default-features = false, features = ["std", "zeroize"] }
+keepass = { version = "0.18", default-features = false }
+totp-rs = { version = "6", default-features = false, features = ["otpauth", "zeroize"] }
 
 [workspace.lints.rust]
 missing_docs = "warn"

@@ -1,0 +1,72 @@
+# Isolated workspace so `projects/dern/Cargo.toml`, `nix build .#dern`, and
+# `cargo test --workspace` remain completely unaffected.
+[workspace]
+
+[package]
+name = "dern-desktop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "AGPL-3.0-or-later"
+description = "Tauri v2 desktop application and authorization host for Dern."
+
+[lib]
+name = "dern_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "dern-desktop"
+path = "src/main.rs"
+
+[features]
+default = []
+# Enable on hosts with WebKitGTK / WKWebView / WebView2 headers to compile the
+# native Tauri v2 desktop shell alongside the pure-Rust backend.
+tauri-desktop = ["dep:tauri", "dep:tauri-build"]
+
+[dependencies]
+dern-core = { path = "../../../crates/dern-core" }
+dern-store = { path = "../../../crates/dern-store" }
+dern-cue = { path = "../../../crates/dern-cue" }
+dern-atproto = { path = "../../../crates/dern-atproto" }
+dern-pairing = { path = "../../../crates/dern-pairing" }
+dern-agent = { path = "../../../crates/dern-agent" }
+dern-watchtower = { path = "../../../crates/dern-watchtower" }
+dern-import = { path = "../../../crates/dern-import" }
+
+async-trait = "0.1"
+base64 = "0.22"
+data-encoding = "2"
+hmac = "0.12"
+# Keep pre-1.0 post-quantum crates pinned identically to the root Dern workspace.
+ml-dsa = { version = "=0.1.2", features = ["zeroize"] }
+ml-kem = { version = "=0.3.4", default-features = false }
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "io-util", "time", "sync"] }
+url = "2"
+x-wing = { version = "=0.1.1", features = ["getrandom", "zeroize"] }
+zeroize = { version = "1", features = ["derive"] }
+
+tauri = { version = "2", optional = true }
+
+[build-dependencies]
+tauri-build = { version = "2", optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"

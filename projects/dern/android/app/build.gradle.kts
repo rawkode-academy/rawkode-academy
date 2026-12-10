@@ -8,19 +8,49 @@ android {
     namespace = "academy.rawkode.dern"
     compileSdk = 35
 
+    val abiFiltersProp = (findProperty("abiFilters") as String?)
+        ?.split(',')
+        ?.map { it.trim() }
+        ?.filter { it.isNotEmpty() }
+        ?: System.getenv("DERN_ANDROID_ABIS")
+            ?.split(',', ' ')
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+        ?: listOf("arm64-v8a")
+
+    val releaseStorePath = System.getenv("DERN_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+
     defaultConfig {
         applicationId = "academy.rawkode.dern"
         minSdk = 28
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
-        // Only arm64 is built for now: every recent phone runs it.
-        ndk { abiFilters += listOf("arm64-v8a") }
+        ndk { abiFilters += abiFiltersProp }
+    }
+
+    signingConfigs {
+        create("release") {
+            if (releaseStorePath != null) {
+                storeFile = file(releaseStorePath)
+                storePassword = System.getenv("DERN_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("DERN_KEY_ALIAS")
+                keyPassword = System.getenv("DERN_KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            if (releaseStorePath != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
         }
     }
 
@@ -39,6 +69,9 @@ android {
 
     packaging {
         jniLibs { useLegacyPackaging = false }
+    }
+    testOptions {
+        unitTests.isReturnDefaultValues = true
     }
 }
 
@@ -63,9 +96,14 @@ dependencies {
     implementation(libs.androidx.fragment)
     // Suggestions shown in the keyboard (Android 11 and later).
     implementation(libs.androidx.autofill)
-    // Pairing QR codes: drawing them, and scanning with the camera.
+    // Android 14+ Credential Manager passkeys & passwords provider.
+    implementation(libs.androidx.credentials)
+    // Pairing & TOTP QR codes: drawing them, and scanning with the camera.
     implementation(libs.zxing.core)
     implementation(libs.zxing.embedded)
     // UniFFI's bindings call the Rust library through JNA.
     implementation("net.java.dev.jna:jna:${libs.versions.jna.get()}@aar")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

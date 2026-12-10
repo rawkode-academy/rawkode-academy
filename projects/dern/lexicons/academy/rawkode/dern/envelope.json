@@ -24,7 +24,8 @@
             "format": "at-uri"
           },
           "epoch": {
-            "type": "integer"
+            "type": "integer",
+            "minimum": 1
           },
           "recipientDid": {
             "type": "string",

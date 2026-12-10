@@ -6,7 +6,7 @@
     "main": {
       "type": "space",
       "title": "Dern pairing",
-      "description": "A short-lived personal space where two of an account's devices exchange pairing messages. The space key is derived from the pairing secret; the messages are MACed with it and carry only public keys. Deleted when pairing ends.",
+      "description": "A short-lived personal space where two of an account's devices exchange pairing messages. The space key is derived from the pairing secret; messages are AEAD-encrypted and authenticated with a key derived from it. Deleted when pairing ends.",
       "key": "any",
       "collections": [
         "academy.rawkode.dern.pairingMessage"

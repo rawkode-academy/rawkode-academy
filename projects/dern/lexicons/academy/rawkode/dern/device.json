@@ -42,7 +42,8 @@
             "description": "X-Wing public key. Unpadded base64url."
           },
           "createdAt": {
-            "type": "integer"
+            "type": "integer",
+            "minimum": 0
           },
           "issuer": {
             "type": "string",

@@ -1,6 +1,7 @@
 //! Vaults, their per-epoch keys and the envelopes that distribute them.
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::crypto::{KemPublicKey, Opener, Sealed, Signer, SymmetricKey, VerifyingKey};
 use crate::encoding::Bytes;
@@ -15,6 +16,63 @@ use crate::{Error, Result};
 #[serde(transparent)]
 pub struct VaultRef(String);
 
+fn is_valid_did(did: &str) -> bool {
+    if let Some(plc) = did.strip_prefix("did:plc:") {
+        return !plc.is_empty()
+            && plc.len() <= 64
+            && plc
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    }
+    if let Some(web) = did.strip_prefix("did:web:") {
+        if web.is_empty()
+            || web.len() > 259
+            || web.contains("..")
+            || web.chars().any(|c| {
+                c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '\\' | '/' | '@')
+            })
+        {
+            return false;
+        }
+        let host = if let Some((h, port)) = web.split_once("%3A").or_else(|| web.split_once("%3a"))
+        {
+            if port.is_empty()
+                || port.len() > 5
+                || !port.bytes().all(|b| b.is_ascii_digit())
+                || matches!(port.parse::<u16>(), Ok(0) | Err(_))
+            {
+                return false;
+            }
+            h
+        } else {
+            web
+        };
+        if host.is_empty() || host.len() > 253 || host.contains('%') || host.contains(':') {
+            return false;
+        }
+        return host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    }
+    false
+}
+
+fn is_valid_skey(skey: &str) -> bool {
+    !skey.is_empty()
+        && skey.len() <= 256
+        && skey != "."
+        && !skey.contains("..")
+        && !skey
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '\\' | '/'))
+}
+
 impl VaultRef {
     /// Parses and validates a space reference of Dern's space type.
     pub fn parse(s: &str) -> Result<Self> {
@@ -24,13 +82,13 @@ impl VaultRef {
         let parts: Vec<&str> = rest.split('/').collect();
         match parts.as_slice() {
             [did, ty, skey]
-                if did.starts_with("did:") && *ty == nsid::VAULT_SPACE && !skey.is_empty() =>
+                if is_valid_did(did) && *ty == nsid::VAULT_SPACE && is_valid_skey(skey) =>
             {
                 Ok(Self(s.to_owned()))
             }
             _ => Err(Error::malformed(
                 "vault ref",
-                format!("not a {} space: {s}", nsid::VAULT_SPACE),
+                format!("not a valid {} space: {s}", nsid::VAULT_SPACE),
             )),
         }
     }
@@ -134,8 +192,12 @@ pub fn open_envelope(rec: &EnvelopeRecord, opener: &dyn Opener) -> Result<VaultK
             ct: rec.ct.clone(),
         },
     )?;
-    let raw: [u8; 32] = pt.try_into().map_err(|_| Error::Decrypt("envelope"))?;
-    Ok(VaultKey(SymmetricKey::from_bytes(raw)))
+    if pt.len() != 32 {
+        return Err(Error::Decrypt("envelope"));
+    }
+    let mut raw = Zeroizing::new([0u8; 32]);
+    raw.copy_from_slice(&pt);
+    Ok(VaultKey(SymmetricKey::from_bytes(*raw)))
 }
 
 #[cfg(test)]
@@ -152,7 +214,34 @@ mod tests {
         let v = vault();
         assert_eq!(v.authority(), "did:plc:a");
         assert_eq!(v.skey(), "3abc");
-        assert!(VaultRef::parse("at:space/did:plc:a/app.bsky.group/x").is_err());
+        assert!(
+            VaultRef::parse("at:space/did:web:example.com/academy.rawkode.dern.vault/v1").is_ok()
+        );
+        assert!(
+            VaultRef::parse("at:space/did:web:example.com%3A8443/academy.rawkode.dern.vault/v1")
+                .is_ok()
+        );
+        for bad in [
+            "at:space/did:plc:a/app.bsky.group/x",
+            "at:space/did:other:a/academy.rawkode.dern.vault/x",
+            "at:space/did:plc:/academy.rawkode.dern.vault/x",
+            "at:space/did:plc:A/academy.rawkode.dern.vault/x",
+            "at:space/did:plc:a_b/academy.rawkode.dern.vault/x",
+            "at:space/did:web:user@evil.com/academy.rawkode.dern.vault/x",
+            "at:space/did:web:evil.com?x=1/academy.rawkode.dern.vault/x",
+            "at:space/did:web:evil.com#frag/academy.rawkode.dern.vault/x",
+            "at:space/did:web:../academy.rawkode.dern.vault/x",
+            "at:space/did:plc:a/academy.rawkode.dern.vault/",
+            "at:space/did:plc:a/academy.rawkode.dern.vault/..",
+            "at:space/did:plc:a/academy.rawkode.dern.vault/a..b",
+            "at:space/did:plc:a/academy.rawkode.dern.vault/a?b",
+            "at:space/did:plc:a/academy.rawkode.dern.vault/a#b",
+            "at:space/did:plc:a/academy.rawkode.dern.vault/a\\b",
+            "at:space/did:plc:a/academy.rawkode.dern.vault/a b",
+            "at:space/did:plc:a/academy.rawkode.dern.vault/a\0b",
+        ] {
+            assert!(VaultRef::parse(bad).is_err(), "{bad:?} was accepted");
+        }
     }
 
     #[test]
@@ -161,7 +250,7 @@ mod tests {
         let bob = DeviceKeys::generate();
         let key = VaultKey::generate();
         let author_ref = AuthorRef {
-            did: "did:a".into(),
+            did: "did:plc:a".into(),
             device: author.id(),
         };
         let bob_id = bob.id();
@@ -171,7 +260,7 @@ mod tests {
             3,
             &key,
             &Recipient {
-                did: "did:b",
+                did: "did:plc:b",
                 device: Some(&bob_id),
                 kem: &bob_kem,
             },

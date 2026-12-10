@@ -1,0 +1,511 @@
+//! Domain types for parsed import batches, attachments, passkeys, and warnings.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use dern_core::blob::MAX_BLOB_PLAINTEXT_BYTES;
+use dern_core::engine::RichItemInput;
+use dern_core::item::{ItemPlaintext, PASSKEY_ITEM_TYPE};
+use dern_core::passkey::{PasskeyCredential, attach_passkey};
+use dern_core::schema::ConfigModule;
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::error::{ImportError, Result};
+use crate::normalize::{guess_mime_type, sanitize_attachment_filename};
+
+/// Origin format of an [`ImportBatch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ImportSource {
+    /// 1Password `.1pux` ZIP export.
+    OnePassword1Pux,
+    /// 1Password CSV export.
+    OnePasswordCsv,
+    /// Bitwarden or Vaultwarden JSON export.
+    BitwardenJson,
+    /// Bitwarden or Vaultwarden CSV export.
+    BitwardenCsv,
+    /// `KeePassXC` / `KeePass2` encrypted `.kdbx` v3 or v4 database.
+    KeePassKdbx,
+    /// Apple Passwords CSV export.
+    ApplePasswordsCsv,
+    /// Google Chrome CSV password export.
+    ChromeCsv,
+    /// Microsoft Edge CSV password export.
+    EdgeCsv,
+    /// Mozilla Firefox CSV password export.
+    FirefoxCsv,
+    /// Developer `.env` file.
+    DotEnv,
+    /// Developer JSON secret map.
+    JsonSecrets,
+    /// FIDO Alliance Credential Exchange Format (`CXF`) passkey batch.
+    FidoCxf,
+    /// Dern encrypted `.dern-backup` archive.
+    DernBackup,
+}
+
+impl ImportSource {
+    /// Returns `true` when the source file on disk is unencrypted plaintext.
+    #[must_use]
+    pub const fn is_plaintext_file(self) -> bool {
+        !matches!(self, Self::KeePassKdbx | Self::DernBackup)
+    }
+
+    /// Human-readable label for previews and warnings.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OnePassword1Pux => "1Password (.1pux)",
+            Self::OnePasswordCsv => "1Password (CSV)",
+            Self::BitwardenJson => "Bitwarden / Vaultwarden (JSON)",
+            Self::BitwardenCsv => "Bitwarden / Vaultwarden (CSV)",
+            Self::KeePassKdbx => "KeePass (.kdbx)",
+            Self::ApplePasswordsCsv => "Apple Passwords (CSV)",
+            Self::ChromeCsv => "Chrome (CSV)",
+            Self::EdgeCsv => "Edge (CSV)",
+            Self::FirefoxCsv => "Firefox (CSV)",
+            Self::DotEnv => ".env",
+            Self::JsonSecrets => "JSON secrets",
+            Self::FidoCxf => "FIDO CXF passkeys",
+            Self::DernBackup => "Dern Backup (.dern-backup)",
+        }
+    }
+}
+
+impl fmt::Display for ImportSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Security bounds enforced while parsing untrusted import archives and KDFs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportLimits {
+    /// Maximum number of entries allowed inside an archive.
+    pub max_archive_entries: usize,
+    /// Maximum size in bytes for structured metadata (`export.data`, XML, JSON, CSV).
+    pub max_metadata_bytes: usize,
+    /// Maximum plaintext bytes allowed for a single attachment.
+    pub max_attachment_bytes: usize,
+    /// Maximum total decompressed bytes across an entire archive.
+    pub max_total_decompressed_bytes: u64,
+    /// Maximum allowed decompressed-to-compressed ratio above `ratio_threshold_bytes`.
+    pub max_compression_ratio: u64,
+    /// Uncompressed entry size above which `max_compression_ratio` is enforced.
+    pub ratio_threshold_bytes: u64,
+    /// Maximum Argon2 memory cost in bytes accepted from an untrusted KDF header.
+    pub max_kdf_memory_bytes: u64,
+    /// Maximum Argon2 iteration count accepted from an untrusted KDF header.
+    pub max_argon2_iterations: u64,
+    /// Maximum AES-KDF transform rounds accepted from an untrusted header.
+    pub max_aes_kdf_rounds: u64,
+}
+
+impl Default for ImportLimits {
+    fn default() -> Self {
+        Self {
+            max_archive_entries: 10_000,
+            max_metadata_bytes: 64 * 1024 * 1024,
+            max_attachment_bytes: MAX_BLOB_PLAINTEXT_BYTES,
+            max_total_decompressed_bytes: 256 * 1024 * 1024,
+            max_compression_ratio: 100,
+            ratio_threshold_bytes: 1024 * 1024,
+            max_kdf_memory_bytes: 1024 * 1024 * 1024,
+            max_argon2_iterations: 1_000,
+            max_aes_kdf_rounds: 10_000_000,
+        }
+    }
+}
+
+/// Classification of a non-fatal warning recorded during import parsing or preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WarningCode {
+    /// A field value did not match expected format and was preserved or normalized.
+    NormalizedField,
+    /// A field or record could not be parsed cleanly and was skipped or preserved as text.
+    MalformedField,
+    /// An external feature (such as regex URL matching) has no direct equivalent.
+    UnsupportedFeature,
+    /// An attachment or item exceeded size limits and was omitted.
+    OversizedEntrySkipped,
+    /// An item category fell back to a generic Dern type such as `#Note` or `#Secret`.
+    FallbackType,
+    /// Duplicate item names or credentials appeared inside the same import source.
+    DuplicateInBatch,
+    /// A login item was missing a password or primary secret.
+    EmptySecret,
+}
+
+/// A non-fatal warning generated while importing or previewing items.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportWarning {
+    /// Vault containing the affected item, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_name: Option<String>,
+    /// Item display name, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_name: Option<String>,
+    /// Machine-readable warning classification.
+    pub code: WarningCode,
+    /// Plain-language warning explanation.
+    pub message: String,
+}
+
+impl ImportWarning {
+    /// Creates a new warning record.
+    #[must_use]
+    pub fn new(
+        vault_name: Option<impl Into<String>>,
+        item_name: Option<impl Into<String>>,
+        code: WarningCode,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            vault_name: vault_name.map(Into::into),
+            item_name: item_name.map(Into::into),
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+/// Decrypted binary attachment bytes ready for [`dern_core::engine::Engine::upload_attachment`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct ImportedAttachment {
+    /// Sanitized attachment filename (no directory separators or control bytes).
+    pub filename: String,
+    /// MIME media type (for example `application/pdf`).
+    pub mime_type: String,
+    /// Plaintext attachment bytes, wiped on drop.
+    pub bytes: Zeroizing<Vec<u8>>,
+}
+
+impl ImportedAttachment {
+    /// Builds a validated attachment, sanitizing `filename` and enforcing Dern's size cap.
+    pub fn new(filename: &str, mime_type: Option<&str>, bytes: Zeroizing<Vec<u8>>) -> Result<Self> {
+        if bytes.len() > MAX_BLOB_PLAINTEXT_BYTES {
+            return Err(ImportError::security(
+                "attachment",
+                format!(
+                    "attachment {:?} ({} bytes) exceeds 32 MiB limit",
+                    filename,
+                    bytes.len()
+                ),
+            ));
+        }
+        let clean_name = sanitize_attachment_filename(filename);
+        let resolved_mime = mime_type
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && m.len() <= 128 && !m.chars().any(char::is_control))
+            .map_or_else(
+                || guess_mime_type(&clean_name).to_owned(),
+                ToOwned::to_owned,
+            );
+        Ok(Self {
+            filename: clean_name,
+            mime_type: resolved_mime,
+            bytes,
+        })
+    }
+
+    /// Plaintext byte length of this attachment.
+    #[must_use]
+    pub fn size_bytes(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+}
+
+impl fmt::Debug for ImportedAttachment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImportedAttachment")
+            .field("filename", &self.filename)
+            .field("mime_type", &self.mime_type)
+            .field("bytes_len", &self.bytes.len())
+            .finish()
+    }
+}
+
+impl Zeroize for ImportedAttachment {
+    fn zeroize(&mut self) {
+        self.filename.zeroize();
+        self.mime_type.zeroize();
+        self.bytes.zeroize();
+    }
+}
+
+impl Drop for ImportedAttachment {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for ImportedAttachment {}
+
+/// One parsed item ready for dry-run preview and import into a Dern vault.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ImportedItem {
+    /// Target vault display name.
+    pub vault_name: String,
+    /// Decrypted Dern item structure (CUE type, fields, URLs, sections, tags, notes).
+    pub plaintext: ItemPlaintext,
+    /// Passkey credentials parsed from this item (for `#Passkey` or `#Login` attachment).
+    pub passkeys: Vec<PasskeyCredential>,
+    /// Unencrypted attachment payloads ready for `Engine::upload_attachment`.
+    pub attachments: Vec<ImportedAttachment>,
+    /// Optional historical versions imported from the source (oldest first).
+    pub history: Vec<ItemPlaintext>,
+}
+
+impl ImportedItem {
+    /// Creates an empty imported item wrapper around `plaintext`.
+    #[must_use]
+    pub fn new(vault_name: impl Into<String>, plaintext: ItemPlaintext) -> Self {
+        Self {
+            vault_name: vault_name.into(),
+            plaintext,
+            passkeys: Vec::new(),
+            attachments: Vec::new(),
+            history: Vec::new(),
+        }
+    }
+
+    /// Converts this item into a [`RichItemInput`] with any non-standalone passkeys attached.
+    pub fn to_rich_item_input(&self) -> Result<RichItemInput> {
+        let mut pt = self.plaintext.clone();
+        if pt.kind.as_str() != PASSKEY_ITEM_TYPE {
+            let existing_ids: Vec<Vec<u8>> = dern_core::passkey::item_passkeys(&pt)
+                .map(|creds| {
+                    creds
+                        .into_iter()
+                        .map(|c| c.credential_id.as_slice().to_vec())
+                        .collect()
+                })
+                .unwrap_or_default();
+            for pk in &self.passkeys {
+                if !existing_ids
+                    .iter()
+                    .any(|id| id.as_slice() == pk.credential_id.as_slice())
+                {
+                    attach_passkey(&mut pt, pk)?;
+                }
+            }
+        }
+        Ok(RichItemInput {
+            name: pt.name.clone(),
+            kind: pt.kind.clone(),
+            fields: pt.fields.clone(),
+            notes: pt.notes.clone(),
+            tags: pt.tags.clone(),
+            favorite: pt.favorite,
+            archived: pt.archived,
+            urls: pt.urls.clone(),
+            sections: pt.sections.clone(),
+            attachments: pt.attachments.clone(),
+        })
+    }
+}
+
+impl fmt::Debug for ImportedItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImportedItem")
+            .field("vault_name", &self.vault_name)
+            .field("name", &self.plaintext.name)
+            .field("kind", &self.plaintext.kind)
+            .field("field_count", &self.plaintext.fields.len())
+            .field("url_count", &self.plaintext.urls.len())
+            .field("section_count", &self.plaintext.sections.len())
+            .field("passkey_count", &self.passkeys.len())
+            .field("attachment_count", &self.attachments.len())
+            .field("history_count", &self.history.len())
+            .finish()
+    }
+}
+
+impl Zeroize for ImportedItem {
+    fn zeroize(&mut self) {
+        self.vault_name.zeroize();
+        self.plaintext.zeroize();
+        while let Some(mut pk) = self.passkeys.pop() {
+            pk.zeroize();
+        }
+        while let Some(mut att) = self.attachments.pop() {
+            att.zeroize();
+        }
+        while let Some(mut hist) = self.history.pop() {
+            hist.zeroize();
+        }
+    }
+}
+
+impl Drop for ImportedItem {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for ImportedItem {}
+
+/// One vault group extracted from an import source or backup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedVault {
+    /// Vault display name.
+    pub name: String,
+    /// Optional vault description.
+    pub description: Option<String>,
+    /// Optional CUE configuration module (preserved in `.dern-backup` archives).
+    pub config: Option<ConfigModule>,
+    /// Items belonging to this vault.
+    pub items: Vec<ImportedItem>,
+}
+
+impl ImportedVault {
+    /// Creates an empty vault entry.
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            description: None,
+            config: None,
+            items: Vec::new(),
+        }
+    }
+}
+
+impl Zeroize for ImportedVault {
+    fn zeroize(&mut self) {
+        self.name.zeroize();
+        self.description.zeroize();
+        if let Some(mut cfg) = self.config.take() {
+            while let Some((mut k, mut v)) = cfg.pop_first() {
+                k.zeroize();
+                v.zeroize();
+            }
+        }
+        while let Some(mut item) = self.items.pop() {
+            item.zeroize();
+        }
+    }
+}
+
+impl Drop for ImportedVault {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for ImportedVault {}
+
+/// Complete parsed import batch produced by any importer or backup reader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportBatch {
+    /// Format that produced this batch.
+    pub source: ImportSource,
+    /// Target vaults and their items.
+    pub vaults: Vec<ImportedVault>,
+    /// Non-fatal warnings encountered while parsing.
+    pub warnings: Vec<ImportWarning>,
+}
+
+impl ImportBatch {
+    /// Creates an empty batch for `source`.
+    #[must_use]
+    pub fn new(source: ImportSource) -> Self {
+        Self {
+            source,
+            vaults: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    /// Total number of items across all vaults.
+    #[must_use]
+    pub fn total_items(&self) -> usize {
+        self.vaults.iter().map(|v| v.items.len()).sum()
+    }
+
+    /// Total number of attachments across all items.
+    #[must_use]
+    pub fn total_attachments(&self) -> usize {
+        self.vaults
+            .iter()
+            .flat_map(|v| v.items.iter())
+            .map(|i| i.attachments.len())
+            .sum()
+    }
+
+    /// Total plaintext attachment byte count across all items.
+    #[must_use]
+    pub fn total_attachment_bytes(&self) -> u64 {
+        self.vaults
+            .iter()
+            .flat_map(|v| v.items.iter())
+            .flat_map(|i| i.attachments.iter())
+            .map(ImportedAttachment::size_bytes)
+            .sum()
+    }
+
+    /// Total number of passkey credentials (standalone `#Passkey` items or attached passkeys).
+    #[must_use]
+    pub fn total_passkeys(&self) -> usize {
+        self.vaults
+            .iter()
+            .flat_map(|v| v.items.iter())
+            .map(|i| {
+                if i.plaintext.kind.as_str() == PASSKEY_ITEM_TYPE && i.passkeys.is_empty() {
+                    1
+                } else {
+                    i.passkeys.len()
+                }
+            })
+            .sum()
+    }
+
+    /// Returns item counts grouped by CUE type (for example `"#Login" -> 4`).
+    #[must_use]
+    pub fn type_counts(&self) -> BTreeMap<String, usize> {
+        let mut counts = BTreeMap::new();
+        for item in self.vaults.iter().flat_map(|v| v.items.iter()) {
+            *counts
+                .entry(item.plaintext.kind.as_str().to_owned())
+                .or_insert(0) += 1;
+        }
+        counts
+    }
+
+    /// Inserts an item into the named vault, creating the vault entry if needed.
+    pub fn push_item(&mut self, item: ImportedItem) {
+        let vault_name = if item.vault_name.trim().is_empty() {
+            "Personal".to_owned()
+        } else {
+            item.vault_name.clone()
+        };
+        if let Some(existing) = self.vaults.iter_mut().find(|v| v.name == vault_name) {
+            existing.items.push(item);
+        } else {
+            let mut v = ImportedVault::new(vault_name);
+            v.items.push(item);
+            self.vaults.push(v);
+        }
+    }
+}
+
+impl Zeroize for ImportBatch {
+    fn zeroize(&mut self) {
+        while let Some(mut vault) = self.vaults.pop() {
+            vault.zeroize();
+        }
+        self.warnings.clear();
+    }
+}
+
+impl Drop for ImportBatch {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for ImportBatch {}

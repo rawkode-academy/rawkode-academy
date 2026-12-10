@@ -5,22 +5,34 @@ use std::path::Path;
 use anyhow::Result;
 use dern_cue::{PullOutcome, PushOutcome, core_types};
 
-use crate::context::Ctx;
+use crate::context::{Ctx, print_json, sanitize_terminal};
 
 /// Prints what a pull did.
 pub fn report_pull(outcomes: &[PullOutcome]) {
     for o in outcomes {
         match o {
-            PullOutcome::Created(d) => println!("  new        {d}/"),
-            PullOutcome::Updated(d) => println!("  updated    {d}/"),
-            PullOutcome::Unchanged(d) => println!("  unchanged  {d}/"),
+            PullOutcome::Created(d) => println!("  new        {}/", sanitize_terminal(d)),
+            PullOutcome::Updated(d) => println!("  updated    {}/", sanitize_terminal(d)),
+            PullOutcome::Unchanged(d) => println!("  unchanged  {}/", sanitize_terminal(d)),
             PullOutcome::KeptLocal(d) => {
-                println!("  local      {d}/  (edited; `dern push` to publish)");
+                println!(
+                    "  local      {}/  (edited; `dern push` to publish)",
+                    sanitize_terminal(d)
+                );
             }
             PullOutcome::Conflict(d) => {
-                println!("  conflict   {d}/  (edited here and remotely; push, or pull --force)");
+                println!(
+                    "  conflict   {}/  (edited here and remotely; push, or pull --force)",
+                    sanitize_terminal(d)
+                );
             }
-            PullOutcome::Failed(v, why) => eprintln!("  failed     {v}: {why}"),
+            PullOutcome::Failed(v, why) => {
+                eprintln!(
+                    "  failed     {}: {}",
+                    sanitize_terminal(v),
+                    sanitize_terminal(why)
+                );
+            }
         }
     }
 }
@@ -44,11 +56,17 @@ pub async fn push(ctx: &Ctx, dir: Option<&Path>) -> Result<i32> {
     let mut failed = false;
     for o in ws.push(&engine).await? {
         match o {
-            PushOutcome::Pushed(d, v) => println!("  pushed     {d}/  (v{v})"),
-            PushOutcome::Unchanged(d) => println!("  unchanged  {d}/"),
+            PushOutcome::Pushed(d, v) => {
+                println!("  pushed     {}/  (v{v})", sanitize_terminal(&d));
+            }
+            PushOutcome::Unchanged(d) => println!("  unchanged  {}/", sanitize_terminal(&d)),
             PushOutcome::Failed(d, why) => {
                 failed = true;
-                eprintln!("  refused    {d}/: {why}");
+                eprintln!(
+                    "  refused    {}/: {}",
+                    sanitize_terminal(&d),
+                    sanitize_terminal(&why)
+                );
             }
         }
     }
@@ -56,10 +74,17 @@ pub async fn push(ctx: &Ctx, dir: Option<&Path>) -> Result<i32> {
 }
 
 /// Lists the core types.
-#[allow(clippy::unnecessary_wraps)] // every command returns a Result
-pub fn types() -> Result<i32> {
-    for name in core_types::names() {
-        println!("#{name}");
+pub fn types(ctx: &Ctx) -> Result<i32> {
+    if ctx.is_json() {
+        let names: Vec<String> = core_types::names()
+            .into_iter()
+            .map(|n| format!("#{n}"))
+            .collect();
+        print_json(&serde_json::json!(names))?;
+    } else {
+        for name in core_types::names() {
+            println!("#{name}");
+        }
     }
     Ok(0)
 }

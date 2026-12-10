@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Dern Password Manager</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div id="app" class="app">
+      <header class="topbar">
+        <div class="brand-wrap">
+          <div class="logo-badge">D</div>
+          <div>
+            <div class="brand-title">Dern</div>
+            <div id="profile-sub" class="brand-sub">Connecting...</div>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <span id="status-pill" class="pill pill-muted">Offline</span>
+          <button id="lock-btn" type="button" class="btn btn-sm hidden">Lock</button>
+          <button id="reconnect-btn" type="button" class="btn btn-sm hidden">Connect</button>
+        </div>
+      </header>
+
+      <div id="error-banner" class="alert alert-error hidden"></div>
+      <div id="idn-banner" class="alert alert-warn hidden"></div>
+
+      <!-- Disconnected view -->
+      <section id="view-disconnected" class="panel hidden">
+        <h2>Native Messaging Disconnected</h2>
+        <p class="muted">
+          Ensure <code>dern-agent</code> is running and the <code>academy.rawkode.dern</code>
+          Native Messaging host (<code>dern-nmh</code>) is registered for this browser.
+        </p>
+        <button id="retry-connect-btn" type="button" class="btn btn-primary btn-full">
+          Reconnect to Dern Agent
+        </button>
+      </section>
+
+      <!-- 6-digit SAS pairing view -->
+      <section id="view-pairing" class="panel hidden">
+        <h2>Verify Browser Pairing</h2>
+        <p class="muted">
+          Confirm this 6-digit Short Authentication String (SAS) inside the Dern Desktop App to
+          authorize end-to-end encrypted Native Messaging:
+        </p>
+        <div id="sas-code-display" class="sas-box">--- ---</div>
+        <div id="sas-meta" class="meta-lines"></div>
+        <button id="check-pairing-btn" type="button" class="btn btn-primary btn-full">
+          Check Pairing Status
+        </button>
+      </section>
+
+      <!-- Locked view -->
+      <section id="view-locked" class="panel hidden">
+        <h2>Vaults Locked</h2>
+        <p id="lock-reason-text" class="muted">
+          Unlock Dern in the Desktop App or authenticate below.
+        </p>
+        <button id="unlock-protector-btn" type="button" class="btn btn-primary btn-full">
+          Unlock with OS / Hardware Protector
+        </button>
+        <form id="unlock-passphrase-form" class="stack-form">
+          <label class="field-label" for="passphrase-input">Master Passphrase</label>
+          <input
+            id="passphrase-input"
+            type="password"
+            class="input"
+            autocomplete="off"
+            placeholder="Enter keyring passphrase..."
+          />
+          <button type="submit" class="btn btn-full">Unlock with Passphrase</button>
+        </form>
+      </section>
+
+      <!-- Unlocked main workspace -->
+      <main id="view-unlocked" class="hidden">
+        <nav class="tabs" role="tablist">
+          <button id="tab-vault" type="button" class="tab active" data-tab="vault">Vault</button>
+          <button id="tab-gen" type="button" class="tab" data-tab="gen">Generator</button>
+          <button id="tab-settings" type="button" class="tab" data-tab="settings">Settings</button>
+        </nav>
+
+        <!-- Vault tab -->
+        <section id="panel-vault" class="tab-panel">
+          <div class="search-row">
+            <input
+              id="search-input"
+              type="search"
+              class="input"
+              placeholder="Search logins, cards, identities, passkeys..."
+            />
+          </div>
+          <div id="watchtower-banner" class="alert alert-watchtower hidden" role="status"></div>
+          <div id="tab-origin-label" class="section-label"></div>
+          <div id="items-list" class="items-list"></div>
+
+          <div id="totp-drawer" class="totp-drawer hidden">
+            <div class="totp-head">
+              <span id="totp-item-name" class="totp-title"></span>
+              <button id="totp-close-btn" type="button" class="btn btn-xs">Close</button>
+            </div>
+            <div class="totp-code-row">
+              <span id="totp-code-val" class="totp-code">000 000</span>
+              <button id="totp-copy-btn" type="button" class="btn btn-sm btn-primary">Copy</button>
+            </div>
+            <div class="totp-bar-track">
+              <div id="totp-bar-fill" class="totp-bar-fill"></div>
+            </div>
+            <div id="totp-remaining" class="muted small"></div>
+          </div>
+        </section>
+
+        <!-- Unified secret generator tab -->
+        <section id="panel-gen" class="tab-panel hidden">
+          <div class="gen-preset-tabs" role="group" aria-label="Secret preset">
+            <button id="gen-preset-password" type="button" class="btn btn-xs btn-primary" data-preset="password">Password</button>
+            <button id="gen-preset-passphrase" type="button" class="btn btn-xs" data-preset="passphrase">Passphrase</button>
+            <button id="gen-preset-pin" type="button" class="btn btn-xs" data-preset="pin">PIN</button>
+            <button id="gen-preset-token" type="button" class="btn btn-xs" data-preset="apiToken">Token</button>
+          </div>
+
+          <div id="gen-output" class="gen-output"></div>
+
+          <div class="gen-strength-row">
+            <span id="gen-entropy" class="pill pill-info"></span>
+            <div class="gen-strength-track">
+              <div id="gen-strength-fill" class="gen-strength-fill"></div>
+            </div>
+          </div>
+
+          <div class="gen-actions">
+            <button id="gen-regen-btn" type="button" class="btn">Regenerate</button>
+            <button id="gen-copy-btn" type="button" class="btn">Copy</button>
+            <button id="gen-fill-btn" type="button" class="btn btn-primary">Fill in Page</button>
+          </div>
+
+          <div id="gen-password-opts" class="gen-opts">
+            <label class="range-row">
+              <span>Length: <strong id="gen-len-val">20</strong></span>
+              <input id="gen-len-range" type="range" min="8" max="128" value="20" />
+            </label>
+            <label class="check-row"><input id="gen-upper" type="checkbox" checked /> Uppercase (A-Z)</label>
+            <label class="check-row"><input id="gen-lower" type="checkbox" checked /> Lowercase (a-z)</label>
+            <label class="check-row"><input id="gen-digits" type="checkbox" checked /> Digits (0-9)</label>
+            <label class="check-row"><input id="gen-symbols" type="checkbox" checked /> Symbols (!#$%)</label>
+            <label class="check-row"><input id="gen-ambiguous" type="checkbox" checked /> Avoid ambiguous (0/O, 1/l/I)</label>
+          </div>
+
+          <div id="gen-passphrase-opts" class="gen-opts hidden">
+            <label class="range-row">
+              <span>Words: <strong id="gen-words-val">6</strong></span>
+              <input id="gen-words-range" type="range" min="3" max="12" value="6" />
+            </label>
+            <div class="gen-split-row">
+              <div>
+                <label class="field-label" for="gen-phrase-sep">Separator</label>
+                <select id="gen-phrase-sep" class="input">
+                  <option value="-">Hyphen (-)</option>
+                  <option value=".">Dot (.)</option>
+                  <option value="_">Underscore (_)</option>
+                  <option value=" ">Space ( )</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="gen-phrase-case">Word Case</label>
+                <select id="gen-phrase-case" class="input">
+                  <option value="lower">lowercase</option>
+                  <option value="title">Title Case</option>
+                  <option value="upper">UPPERCASE</option>
+                  <option value="randomWord">Random Word</option>
+                </select>
+              </div>
+            </div>
+            <label class="check-row"><input id="gen-phrase-number" type="checkbox" /> Include random digit (0-9)</label>
+            <label class="check-row"><input id="gen-phrase-symbol" type="checkbox" /> Include random symbol (!@#$%)</label>
+          </div>
+
+          <div id="gen-pin-opts" class="gen-opts hidden">
+            <label class="range-row">
+              <span>Digits: <strong id="gen-pin-val">6</strong></span>
+              <input id="gen-pin-range" type="range" min="4" max="16" value="6" />
+            </label>
+            <label class="check-row"><input id="gen-pin-trivial" type="checkbox" checked /> Avoid trivial PINs (0000, 1234, 9876)</label>
+          </div>
+
+          <div id="gen-token-opts" class="gen-opts hidden">
+            <label class="field-label" for="gen-token-format">Token Format</label>
+            <select id="gen-token-format" class="input">
+              <option value="base64Url">Base64URL (unpadded)</option>
+              <option value="hex">Hexadecimal</option>
+              <option value="uuidV4">UUID v4</option>
+            </select>
+            <label id="gen-token-bytes-row" class="range-row">
+              <span>Entropy Bytes: <strong id="gen-token-bytes-val">32</strong></span>
+              <input id="gen-token-bytes-range" type="range" min="16" max="64" value="32" />
+            </label>
+            <label class="field-label" for="gen-token-prefix">Optional Prefix</label>
+            <input id="gen-token-prefix" type="text" class="input" maxlength="32" placeholder="e.g. dern_" />
+          </div>
+        </section>
+
+        <!-- Non-secret Settings tab -->
+        <section id="panel-settings" class="tab-panel hidden">
+          <div class="settings-group">
+            <label class="check-row">
+              <input id="pref-autocopy-totp" type="checkbox" checked />
+              Auto-copy TOTP to clipboard after login fill
+            </label>
+            <label class="check-row">
+              <input id="pref-inline-icons" type="checkbox" checked />
+              Show inline Dern icons inside web form fields
+            </label>
+            <label class="field-label" for="pref-default-vault">Default Vault for New Saves</label>
+            <select id="pref-default-vault" class="input"></select>
+            <label class="field-label" for="profile-select">Active Account Profile</label>
+            <select id="profile-select" class="input"></select>
+          </div>
+          <div class="security-note">
+            Zero-Secrets Storage: vault keys, passwords, and TOTP secrets are never written to
+            <code>chrome.storage</code>, <code>localStorage</code>, or IndexedDB.
+          </div>
+          <div id="settings-session-meta" class="meta-lines"></div>
+        </section>
+      </main>
+    </div>
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

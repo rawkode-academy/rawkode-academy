@@ -117,7 +117,7 @@ tasks: {
 		inputs: ["specs/**", "scripts/quint.sh", "env.cue"]
 	}
 
-	// Builds the dern binary as a Nix package, with cuengine's Go bridge built
+	// Builds the dern binary as a Nix package, with dern-cue-bridge's Go bridge built
 	// in the sandbox.
 	build: schema.#Task & {
 		description: "Build the dern package with Nix"

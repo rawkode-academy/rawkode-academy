@@ -1,0 +1,43 @@
+[package]
+name = "dern-agent"
+description = "Local unlock daemon, OS key protectors, concealed clipboard, and E2E-encrypted Native Messaging host for Dern."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "dern-nmh"
+path = "src/bin/dern-nmh.rs"
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+data-encoding.workspace = true
+dern-atproto.workspace = true
+dern-core.workspace = true
+dern-cue.workspace = true
+dern-store.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+p256.workspace = true
+rand.workspace = true
+ring.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+zeroize.workspace = true
+ssh-key.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

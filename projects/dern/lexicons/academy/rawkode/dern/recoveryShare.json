@@ -1,0 +1,90 @@
+{
+  "lexicon": 1,
+  "id": "academy.rawkode.dern.recoveryShare",
+  "description": "Dern. Byte fields are unpadded base64url strings; signatures cover a length-prefixed transcript, never the JSON.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "description": "Shamir secret recovery share wrapped to a trusted contact via X-Wing KEM and XChaCha20-Poly1305 AEAD, signed with ML-DSA-65. Space record.",
+      "key": "any",
+      "record": {
+        "type": "object",
+        "required": [
+          "issuerDid",
+          "recipientDid",
+          "shareIndex",
+          "threshold",
+          "total",
+          "generation",
+          "commitment",
+          "enc",
+          "nonce",
+          "ct",
+          "createdAt",
+          "sig"
+        ],
+        "properties": {
+          "issuerDid": {
+            "type": "string",
+            "format": "did"
+          },
+          "recipientDid": {
+            "type": "string",
+            "format": "did"
+          },
+          "recipientDevice": {
+            "type": "string",
+            "description": "Optional recipient device id; absent when sealed to the recipient account KEM key."
+          },
+          "shareIndex": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16
+          },
+          "threshold": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 16
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 16
+          },
+          "generation": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "commitment": {
+            "type": "string",
+            "description": "SHA-256 salted commitment over the split secret. Unpadded base64url."
+          },
+          "enc": {
+            "type": "string",
+            "description": "X-Wing KEM ciphertext. Unpadded base64url."
+          },
+          "nonce": {
+            "type": "string",
+            "description": "XChaCha20-Poly1305 nonce (24 bytes). Unpadded base64url."
+          },
+          "ct": {
+            "type": "string",
+            "description": "XChaCha20-Poly1305 ciphertext of the Shamir share payload. Unpadded base64url."
+          },
+          "createdAt": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "issuerDevice": {
+            "type": "string",
+            "description": "Issuing full device id; absent when signed directly by the issuer root key."
+          },
+          "sig": {
+            "type": "string",
+            "description": "ML-DSA-65 signature by the issuer root or device key over the share transcript. Unpadded base64url."
+          }
+        }
+      }
+    }
+  }
+}

@@ -11,35 +11,39 @@
 //! other scans or pastes it; either side can show it. The devices then meet
 //! in a private mailbox on their account's PDS, named by a value derived
 //! from the secret ([`PairingSecret::session_id`]). The secret never crosses
-//! the network: it keys an HMAC-SHA256 over every message, so neither the
-//! PDS nor anyone else without the ticket can take part. The PDS only moves
-//! messages, and the account keys never travel.
+//! the network: it derives an XChaCha20-Poly1305 AEAD key that encrypts and
+//! authenticates every pairing message (including `Reject`), binding the
+//! session id, sender role and sequence number in AAD. Neither the PDS nor
+//! anyone without the ticket can read device names or inject or forge
+//! messages.
 //!
 //! The ticket can leak (a photographed QR code, shell history), so the user
-//! also compares an 8-digit code on both screens. The code mixes in a random
-//! challenge the sponsor picks only after the hello is fixed, so someone who
-//! holds the ticket cannot grind key pairs until their code matches.
+//! also compares and explicitly confirms an 8-digit code on **both** devices
+//! before the sponsor certifies or the joiner stores an identity or pins the
+//! root key. The code mixes in a random challenge the sponsor picks only after
+//! the hello is fixed, so someone who holds the ticket cannot grind key pairs
+//! until their code matches.
 //!
 //! ```text
 //! Joiner                                     Sponsor
-//!   │ Hello{device keys, name, kind} ─────────▶ │ verify MAC
-//!   │ ◀──────────────────────── Challenge{nonce} │ show code, ask user
-//!   │ show code                                  │ approve: certify
+//!   │ Hello{device keys, name, kind} ─────────▶ │ decrypt/auth (joiner, 0)
+//!   │ ◀──────────────────────── Challenge{nonce} │ show code, ask approval
+//!   │ show code, ask approval                    │
+//!   │ approve                                    │ approve: certify
 //!   │ ◀───────────── Welcome{cert, chain, root}  │
-//!   │ verify, store identity                     │
+//!   │ check expected_did, chain, store identity  │
 //!   │ Ack ──────────────────────────────────────▶ │ wrap vault keys to device
 //! ```
 //!
 //! No account keys cross the wire: the new device holds only its own keys.
 
 use hkdf::Hkdf;
-use hmac::{Hmac, Mac as _};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use crate::cert::{self, VerifiedDevice};
-use crate::crypto::{KemPublicKey, VerifyingKey};
+use crate::crypto::{KemPublicKey, SymmetricKey, VerifyingKey};
 use crate::encoding::{Bytes, Transcript};
 use crate::fsm::StateMachine;
 use crate::keys::{AccountKeys, DeviceId, DeviceKeys, DeviceKind, DevicePublic, LocalIdentity};
@@ -49,11 +53,21 @@ use crate::{Error, Result};
 /// Digits in the short authentication string.
 pub const SAS_DIGITS: u32 = 8;
 
-/// Messages exchanged during pairing.
+/// An AEAD-encrypted and authenticated pairing message sent over the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingMessage {
+    /// XChaCha20-Poly1305 nonce (24 bytes).
+    pub nonce: Bytes,
+    /// Encrypted and authenticated [`PairingPayload`] ciphertext.
+    pub ct: Bytes,
+}
+
+/// Plaintext pairing protocol message encrypted inside a [`PairingMessage`].
 #[allow(clippy::large_enum_variant)] // moved a handful of times per pairing
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
-pub enum PairingMessage {
+pub enum PairingPayload {
     /// Joiner → sponsor: the new device's public keys.
     #[serde(rename_all = "camelCase")]
     Hello {
@@ -65,17 +79,17 @@ pub enum PairingMessage {
         name: String,
         /// Requested kind.
         kind: DeviceKind,
-        /// HMAC under the pairing secret.
-        mac: Bytes,
     },
     /// Sponsor → joiner: a fresh nonce mixed into the short code.
+    #[serde(rename_all = "camelCase")]
     Challenge {
         /// 32 random bytes.
         nonce: Bytes,
-        /// HMAC under the pairing secret.
-        mac: Bytes,
+        /// Digest of the hello transcript this challenge responds to.
+        hello_digest: [u8; 32],
     },
     /// Sponsor → joiner: the certificate.
+    #[serde(rename_all = "camelCase")]
     Welcome {
         /// Account DID.
         did: String,
@@ -86,13 +100,14 @@ pub enum PairingMessage {
         /// The certificates above it, when a device vouched for it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         chain: Vec<DeviceRecord>,
-        /// HMAC under the pairing secret.
-        mac: Bytes,
+        /// Digest of the challenge transcript this welcome follows.
+        challenge_digest: [u8; 32],
     },
     /// Joiner → sponsor: enrollment complete.
+    #[serde(rename_all = "camelCase")]
     Ack {
-        /// HMAC under the pairing secret.
-        mac: Bytes,
+        /// Digest of the welcome transcript being acknowledged.
+        welcome_digest: [u8; 32],
     },
     /// Either side: pairing refused.
     Reject {
@@ -131,15 +146,14 @@ impl PairingRole {
     }
 }
 
-/// One pairing message as left in the session's mailbox. Everything here
-/// is untrusted: only the message's MAC is.
+/// One pairing message as left in the session's mailbox.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairingPost {
     /// The side that says it sent it.
     pub from: PairingRole,
     /// Position among that side's messages, from 0.
     pub seq: u32,
-    /// The message.
+    /// Encrypted message payload.
     pub message: PairingMessage,
 }
 
@@ -177,27 +191,50 @@ impl PairingSecret {
         crate::encoding::hex(&id)
     }
 
-    fn mac_key(&self) -> Zeroizing<[u8; 32]> {
+    fn aead_key(&self) -> SymmetricKey {
         let hk = Hkdf::<Sha256>::new(None, self.0.as_ref());
         let mut k = Zeroizing::new([0u8; 32]);
-        hk.expand(b"dern/v1/pairing-mac", k.as_mut())
+        hk.expand(b"dern/v1/pairing-aead", k.as_mut())
             .expect("valid length");
-        k
+        SymmetricKey::from_bytes(*k)
     }
 
-    fn mac(&self, t: &Transcript) -> Bytes {
-        let mut m =
-            Hmac::<Sha256>::new_from_slice(self.mac_key().as_ref()).expect("any key length");
-        m.update(t.as_bytes());
-        Bytes(m.finalize().into_bytes().to_vec())
+    fn aad(&self, from: PairingRole, seq: u32) -> Vec<u8> {
+        let mut t = Transcript::new("dern/v1/pairing-aad");
+        t.append_str("session", &self.session_id())
+            .append_str("from", from.as_str())
+            .append_u64("seq", u64::from(seq));
+        t.as_bytes().to_vec()
     }
 
-    fn check(&self, t: &Transcript, mac: &Bytes) -> Result<()> {
-        let mut m =
-            Hmac::<Sha256>::new_from_slice(self.mac_key().as_ref()).expect("any key length");
-        m.update(t.as_bytes());
-        m.verify_slice(mac.as_slice())
-            .map_err(|_| Error::BadSignature("pairing message"))
+    /// Encrypts and authenticates `payload` for `(from, seq)` in this session.
+    #[must_use]
+    pub fn seal_message(
+        &self,
+        from: PairingRole,
+        seq: u32,
+        payload: &PairingPayload,
+    ) -> PairingMessage {
+        let plain =
+            Zeroizing::new(serde_json::to_vec(payload).expect("pairing payload serializes"));
+        let (nonce, ct) = self.aead_key().seal(&self.aad(from, seq), &plain);
+        PairingMessage { nonce, ct }
+    }
+
+    /// Decrypts and authenticates a [`PairingMessage`] expected from `(from, seq)`.
+    pub fn open_message(
+        &self,
+        from: PairingRole,
+        seq: u32,
+        msg: &PairingMessage,
+    ) -> Result<PairingPayload> {
+        let plain = self.aead_key().open(
+            "pairing message",
+            &msg.nonce,
+            &self.aad(from, seq),
+            msg.ct.as_slice(),
+        )?;
+        serde_json::from_slice(&plain).map_err(|e| Error::malformed("pairing message", e))
     }
 
     /// Short authentication string both screens display.
@@ -355,51 +392,56 @@ impl Sponsor {
         Self::AwaitingHello(ctx)
     }
 
-    fn on_hello(ctx: SponsorContext, msg: PairingMessage) -> Result<(Self, Vec<SponsorEffect>)> {
-        let PairingMessage::Hello {
-            sign_key,
-            kem_key,
-            name,
-            kind,
-            mac,
-        } = msg
-        else {
-            return Err(Error::Protocol("expected hello".into()));
-        };
-        let hello = hello_transcript(&sign_key, &kem_key, &name, kind);
-        ctx.secret.check(&hello, &mac)?;
-        let sign = VerifyingKey::from_bytes(&sign_key)?;
-        let kem = KemPublicKey::from_bytes(&kem_key)?;
-        let nonce = Bytes::from(crate::crypto::random::<32>());
-        let challenge = challenge_transcript(&hello, &nonce);
-        let pending = PendingDevice {
-            public: DevicePublic {
-                id: DeviceId::of(&sign, &kem),
-                sign,
-                kem,
-            },
-            name,
-            kind,
-            sas: ctx.secret.sas(&challenge),
-        };
-        let msg = PairingMessage::Challenge {
-            nonce,
-            mac: ctx.secret.mac(&challenge),
-        };
-        Ok((
-            Self::AwaitingApproval(ctx, pending.clone(), challenge),
-            vec![
-                SponsorEffect::Send(msg),
-                SponsorEffect::AskApproval(pending),
-            ],
-        ))
+    fn on_hello(ctx: SponsorContext, msg: &PairingMessage) -> Result<(Self, Vec<SponsorEffect>)> {
+        match ctx.secret.open_message(PairingRole::Joiner, 0, msg)? {
+            PairingPayload::Reject { reason } => Ok((Self::Failed(reason), vec![])),
+            PairingPayload::Hello {
+                sign_key,
+                kem_key,
+                name,
+                kind,
+            } => {
+                cert::validate_device_name(&name)?;
+                let hello = hello_transcript(&sign_key, &kem_key, &name, kind);
+                let sign = VerifyingKey::from_bytes(&sign_key)?;
+                let kem = KemPublicKey::from_bytes(&kem_key)?;
+                let nonce = Bytes::from(crate::crypto::random::<32>());
+                let challenge = challenge_transcript(&hello, &nonce);
+                let pending = PendingDevice {
+                    public: DevicePublic {
+                        id: DeviceId::of(&sign, &kem),
+                        sign,
+                        kem,
+                    },
+                    name,
+                    kind,
+                    sas: ctx.secret.sas(&challenge),
+                };
+                let challenge_msg = ctx.secret.seal_message(
+                    PairingRole::Sponsor,
+                    0,
+                    &PairingPayload::Challenge {
+                        nonce,
+                        hello_digest: hello.digest(),
+                    },
+                );
+                Ok((
+                    Self::AwaitingApproval(ctx, pending.clone(), challenge),
+                    vec![
+                        SponsorEffect::Send(challenge_msg),
+                        SponsorEffect::AskApproval(pending),
+                    ],
+                ))
+            }
+            _ => Err(Error::Protocol("expected hello".into())),
+        }
     }
 
     fn on_approved(
         ctx: SponsorContext,
         pending: PendingDevice,
         challenge: &Transcript,
-    ) -> (Self, Vec<SponsorEffect>) {
+    ) -> Result<(Self, Vec<SponsorEffect>)> {
         let (cert, chain) = match &ctx.certifier {
             Certifier::Root(account) => (
                 cert::certify_device(
@@ -409,7 +451,7 @@ impl Sponsor {
                     &pending.name,
                     pending.kind,
                     ctx.now,
-                ),
+                )?,
                 vec![],
             ),
             Certifier::Device { keys, chain } => (
@@ -420,22 +462,26 @@ impl Sponsor {
                     &pending.name,
                     pending.kind,
                     ctx.now,
-                ),
+                )?,
                 chain.clone(),
             ),
         };
         let welcome = welcome_transcript(challenge, &ctx.did, &ctx.root, &cert, &chain);
-        let msg = PairingMessage::Welcome {
-            did: ctx.did.clone(),
-            root: ctx.root.clone(),
-            cert: cert.clone(),
-            chain,
-            mac: ctx.secret.mac(&welcome),
-        };
-        (
+        let msg = ctx.secret.seal_message(
+            PairingRole::Sponsor,
+            1,
+            &PairingPayload::Welcome {
+                did: ctx.did.clone(),
+                root: ctx.root.clone(),
+                cert: cert.clone(),
+                chain,
+                challenge_digest: challenge.digest(),
+            },
+        );
+        Ok((
             Self::AwaitingAck(ctx, pending, welcome),
             vec![SponsorEffect::PublishDevice(cert), SponsorEffect::Send(msg)],
-        )
+        ))
     }
 }
 
@@ -456,26 +502,44 @@ impl StateMachine for Sponsor {
     fn handle(self, event: SponsorEvent) -> Result<(Self, Vec<SponsorEffect>)> {
         let state = self.state_name();
         match (self, event) {
-            (_, SponsorEvent::Received(PairingMessage::Reject { reason })) => {
-                Ok((Self::Failed(reason), vec![]))
-            }
-            (Self::AwaitingHello(ctx), SponsorEvent::Received(msg)) => Self::on_hello(ctx, msg),
+            (Self::AwaitingHello(ctx), SponsorEvent::Received(msg)) => Self::on_hello(ctx, &msg),
             (Self::AwaitingApproval(ctx, pending, challenge), SponsorEvent::Approved) => {
-                Ok(Self::on_approved(ctx, pending, &challenge))
+                Self::on_approved(ctx, pending, &challenge)
             }
-            (Self::AwaitingApproval(..), SponsorEvent::Rejected) => Ok((
-                Self::Failed("rejected by user".into()),
-                vec![SponsorEffect::Send(PairingMessage::Reject {
-                    reason: "rejected by user".into(),
-                })],
-            )),
-            (
-                Self::AwaitingAck(ctx, pending, welcome),
-                SponsorEvent::Received(PairingMessage::Ack { mac }),
-            ) => {
-                ctx.secret.check(&ack_transcript(&welcome), &mac)?;
-                let effect = SponsorEffect::WrapVaultKeys(pending.public.clone());
-                Ok((Self::Done(pending), vec![effect]))
+            (Self::AwaitingApproval(ctx, ..), SponsorEvent::Rejected) => {
+                let reject = ctx.secret.seal_message(
+                    PairingRole::Sponsor,
+                    1,
+                    &PairingPayload::Reject {
+                        reason: "rejected by user".into(),
+                    },
+                );
+                Ok((
+                    Self::Failed("rejected by user".into()),
+                    vec![SponsorEffect::Send(reject)],
+                ))
+            }
+            (Self::AwaitingApproval(ctx, ..), SponsorEvent::Received(msg)) => {
+                match ctx.secret.open_message(PairingRole::Joiner, 1, &msg)? {
+                    PairingPayload::Reject { reason } => Ok((Self::Failed(reason), vec![])),
+                    _ => Err(Error::InvalidTransition {
+                        state,
+                        event: "Received",
+                    }),
+                }
+            }
+            (Self::AwaitingAck(ctx, pending, welcome), SponsorEvent::Received(msg)) => {
+                match ctx.secret.open_message(PairingRole::Joiner, 1, &msg)? {
+                    PairingPayload::Reject { reason } => Ok((Self::Failed(reason), vec![])),
+                    PairingPayload::Ack { welcome_digest } => {
+                        if welcome_digest != ack_transcript_welcome_digest(&welcome) {
+                            return Err(Error::BadSignature("pairing ack"));
+                        }
+                        let effect = SponsorEffect::WrapVaultKeys(pending.public.clone());
+                        Ok((Self::Done(pending), vec![effect]))
+                    }
+                    _ => Err(Error::Protocol("expected ack".into())),
+                }
             }
             (_, ev) => Err(Error::InvalidTransition {
                 state,
@@ -493,6 +557,10 @@ impl StateMachine for Sponsor {
     }
 }
 
+fn ack_transcript_welcome_digest(welcome: &Transcript) -> [u8; 32] {
+    ack_transcript(welcome).digest()
+}
+
 // ─── Joiner ─────────────────────────────────────────────────────────────────
 
 /// What the joiner brings to pairing.
@@ -500,6 +568,8 @@ impl StateMachine for Sponsor {
 pub struct JoinerContext {
     /// Pairing secret it put in its ticket.
     pub secret: PairingSecret,
+    /// Account DID this device is signed in as, which `Welcome` must match.
+    pub expected_did: String,
     /// Its freshly generated keys.
     pub keys: DeviceKeys,
     /// Requested name.
@@ -516,7 +586,9 @@ pub enum Joiner {
     Start(JoinerContext),
     /// Hello sent; waiting for the sponsor's challenge.
     AwaitingChallenge(JoinerContext, Transcript),
-    /// Code shown; waiting for the welcome.
+    /// Challenge received and code shown; waiting for explicit user approval.
+    AwaitingApproval(JoinerContext, Transcript),
+    /// Code approved by user; waiting for the sponsor's welcome.
     AwaitingWelcome(JoinerContext, Transcript),
     /// Enrolled.
     Enrolled(Box<LocalIdentity>),
@@ -532,14 +604,18 @@ pub enum JoinerEvent {
     Begin,
     /// A message arrived from the sponsor.
     Received(PairingMessage),
+    /// The user confirmed the pairing code matches the sponsor's screen.
+    Approved,
+    /// The user rejected the pairing code.
+    Rejected,
 }
 
 /// Work [`Joiner`] asks its driver to do.
 #[allow(clippy::large_enum_variant)] // moved a handful of times per pairing
 #[derive(Debug, Clone)]
 pub enum JoinerEffect {
-    /// Display the short authentication string.
-    ShowSas(String),
+    /// Display the short authentication string and ask the user to confirm.
+    AskApproval(String),
     /// Send a message to the sponsor.
     Send(PairingMessage),
     /// Persist the new identity, and pin the account's root key.
@@ -556,43 +632,57 @@ impl Joiner {
     fn on_welcome(
         ctx: &JoinerContext,
         challenge: &Transcript,
-        msg: PairingMessage,
+        msg: &PairingMessage,
     ) -> Result<(Self, Vec<JoinerEffect>)> {
-        let PairingMessage::Welcome {
-            did,
-            root,
-            cert,
-            chain,
-            mac,
-        } = msg
-        else {
-            return Err(Error::Protocol("expected welcome".into()));
-        };
-        let welcome = welcome_transcript(challenge, &did, &root, &cert, &chain);
-        ctx.secret.check(&welcome, &mac)?;
+        match ctx.secret.open_message(PairingRole::Sponsor, 1, msg)? {
+            PairingPayload::Reject { reason } => Ok((Self::Failed(reason), vec![])),
+            PairingPayload::Welcome {
+                did,
+                root,
+                cert,
+                chain,
+                challenge_digest,
+            } => {
+                if challenge_digest != challenge.digest() {
+                    return Err(Error::BadSignature("pairing welcome"));
+                }
+                if did != ctx.expected_did {
+                    return Err(Error::NotAuthorized(format!(
+                        "welcome is for {did}, expected {}",
+                        ctx.expected_did
+                    )));
+                }
+                let welcome = welcome_transcript(challenge, &did, &root, &cert, &chain);
 
-        // Checks the root record, then the chain from it down to the cert.
-        let VerifiedDevice { public, .. } = cert::verify_chain(&did, &root, &chain, &cert)?;
-        if public != ctx.keys.public() || cert.kind != ctx.kind || cert.name != ctx.name {
-            return Err(Error::Protocol("certificate is not for this device".into()));
+                // Checks the root record, then the chain from it down to the cert.
+                let VerifiedDevice { public, .. } = cert::verify_chain(&did, &root, &chain, &cert)?;
+                if public != ctx.keys.public() || cert.kind != ctx.kind || cert.name != ctx.name {
+                    return Err(Error::Protocol("certificate is not for this device".into()));
+                }
+                let identity = Box::new(LocalIdentity {
+                    did,
+                    device: ctx.keys.clone(),
+                    kind: ctx.kind,
+                    name: ctx.name.clone(),
+                    account: None,
+                });
+                let ack = ctx.secret.seal_message(
+                    PairingRole::Joiner,
+                    1,
+                    &PairingPayload::Ack {
+                        welcome_digest: ack_transcript_welcome_digest(&welcome),
+                    },
+                );
+                Ok((
+                    Self::Enrolled(identity.clone()),
+                    vec![
+                        JoinerEffect::StoreIdentity(identity, root),
+                        JoinerEffect::Send(ack),
+                    ],
+                ))
+            }
+            _ => Err(Error::Protocol("expected welcome".into())),
         }
-        let identity = Box::new(LocalIdentity {
-            did,
-            device: ctx.keys.clone(),
-            kind: ctx.kind,
-            name: ctx.name.clone(),
-            account: None,
-        });
-        let ack = PairingMessage::Ack {
-            mac: ctx.secret.mac(&ack_transcript(&welcome)),
-        };
-        Ok((
-            Self::Enrolled(identity.clone()),
-            vec![
-                JoinerEffect::StoreIdentity(identity, root),
-                JoinerEffect::Send(ack),
-            ],
-        ))
     }
 }
 
@@ -604,6 +694,7 @@ impl StateMachine for Joiner {
         match self {
             Self::Start(_) => "Start",
             Self::AwaitingChallenge(..) => "AwaitingChallenge",
+            Self::AwaitingApproval(..) => "AwaitingApproval",
             Self::AwaitingWelcome(..) => "AwaitingWelcome",
             Self::Enrolled(_) => "Enrolled",
             Self::Failed(_) => "Failed",
@@ -613,45 +704,81 @@ impl StateMachine for Joiner {
     fn handle(self, event: JoinerEvent) -> Result<(Self, Vec<JoinerEffect>)> {
         let state = self.state_name();
         match (self, event) {
-            (_, JoinerEvent::Received(PairingMessage::Reject { reason })) => {
-                Ok((Self::Failed(reason), vec![]))
-            }
             (Self::Start(ctx), JoinerEvent::Begin) => {
+                cert::validate_device_name(&ctx.name)?;
                 let p = ctx.keys.public();
                 let (sign, kem) = (p.sign.to_bytes(), p.kem.to_bytes());
                 let hello = hello_transcript(&sign, &kem, &ctx.name, ctx.kind);
-                let msg = PairingMessage::Hello {
-                    sign_key: sign,
-                    kem_key: kem,
-                    name: ctx.name.clone(),
-                    kind: ctx.kind,
-                    mac: ctx.secret.mac(&hello),
-                };
+                let msg = ctx.secret.seal_message(
+                    PairingRole::Joiner,
+                    0,
+                    &PairingPayload::Hello {
+                        sign_key: sign,
+                        kem_key: kem,
+                        name: ctx.name.clone(),
+                        kind: ctx.kind,
+                    },
+                );
                 Ok((
                     Self::AwaitingChallenge(ctx, hello),
                     vec![JoinerEffect::Send(msg)],
                 ))
             }
-            (
-                Self::AwaitingChallenge(ctx, hello),
-                JoinerEvent::Received(PairingMessage::Challenge { nonce, mac }),
-            ) => {
-                let challenge = challenge_transcript(&hello, &nonce);
-                ctx.secret.check(&challenge, &mac)?;
-                let sas = ctx.secret.sas(&challenge);
+            (Self::AwaitingChallenge(ctx, hello), JoinerEvent::Received(msg)) => {
+                match ctx.secret.open_message(PairingRole::Sponsor, 0, &msg)? {
+                    PairingPayload::Reject { reason } => Ok((Self::Failed(reason), vec![])),
+                    PairingPayload::Challenge {
+                        nonce,
+                        hello_digest,
+                    } => {
+                        if hello_digest != hello.digest() {
+                            return Err(Error::BadSignature("pairing challenge"));
+                        }
+                        let challenge = challenge_transcript(&hello, &nonce);
+                        let sas = ctx.secret.sas(&challenge);
+                        Ok((
+                            Self::AwaitingApproval(ctx, challenge),
+                            vec![JoinerEffect::AskApproval(sas)],
+                        ))
+                    }
+                    _ => Err(Error::Protocol("expected challenge".into())),
+                }
+            }
+            (Self::AwaitingApproval(ctx, challenge), JoinerEvent::Approved) => {
+                Ok((Self::AwaitingWelcome(ctx, challenge), vec![]))
+            }
+            (Self::AwaitingApproval(ctx, _), JoinerEvent::Rejected) => {
+                let reject = ctx.secret.seal_message(
+                    PairingRole::Joiner,
+                    1,
+                    &PairingPayload::Reject {
+                        reason: "rejected by user".into(),
+                    },
+                );
                 Ok((
-                    Self::AwaitingWelcome(ctx, challenge),
-                    vec![JoinerEffect::ShowSas(sas)],
+                    Self::Failed("rejected by user".into()),
+                    vec![JoinerEffect::Send(reject)],
                 ))
             }
+            (Self::AwaitingApproval(ctx, _), JoinerEvent::Received(msg)) => {
+                match ctx.secret.open_message(PairingRole::Sponsor, 1, &msg)? {
+                    PairingPayload::Reject { reason } => Ok((Self::Failed(reason), vec![])),
+                    _ => Err(Error::InvalidTransition {
+                        state,
+                        event: "Received",
+                    }),
+                }
+            }
             (Self::AwaitingWelcome(ctx, challenge), JoinerEvent::Received(msg)) => {
-                Self::on_welcome(&ctx, &challenge, msg)
+                Self::on_welcome(&ctx, &challenge, &msg)
             }
             (_, ev) => Err(Error::InvalidTransition {
                 state,
                 event: match ev {
                     JoinerEvent::Begin => "Begin",
                     JoinerEvent::Received(_) => "Received",
+                    JoinerEvent::Approved => "Approved",
+                    JoinerEvent::Rejected => "Rejected",
                 },
             }),
         }
@@ -671,7 +798,7 @@ mod tests {
         setup_with(
             kind,
             Certifier::Root(account.clone()),
-            cert::sign_root("did:alice", &account, 1),
+            cert::sign_root("did:plc:alice", &account, 1),
         )
     }
 
@@ -679,13 +806,14 @@ mod tests {
         let secret = PairingSecret::generate();
         let sponsor = Sponsor::new(SponsorContext {
             secret: secret.clone(),
-            did: "did:alice".into(),
+            did: "did:plc:alice".into(),
             certifier,
             root,
             now: 2,
         });
         let joiner = Joiner::new(JoinerContext {
             secret,
+            expected_did: "did:plc:alice".into(),
             keys: DeviceKeys::generate(),
             name: "phone".into(),
             kind,
@@ -722,11 +850,12 @@ mod tests {
             panic!("expected approval prompt")
         };
         let (joiner, jfx) = joiner.handle(JoinerEvent::Received(sent_s(&sfx))).unwrap();
-        let JoinerEffect::ShowSas(code) = &jfx[0] else {
-            panic!("expected code")
+        let JoinerEffect::AskApproval(code) = &jfx[0] else {
+            panic!("expected approval prompt")
         };
         assert_eq!(&pending.sas, code);
         assert_eq!(code.len(), 9);
+        let (joiner, _) = joiner.handle(JoinerEvent::Approved).unwrap();
 
         let (sponsor, sfx) = sponsor.handle(SponsorEvent::Approved).unwrap();
         let (joiner, jfx) = joiner.handle(JoinerEvent::Received(sent_s(&sfx))).unwrap();
@@ -741,11 +870,12 @@ mod tests {
         assert!(matches!(sfx[0], SponsorEffect::WrapVaultKeys(_)));
     }
 
-    /// Runs pairing to the joiner's handling of the welcome.
+    /// Runs pairing through SAS confirmation to the joiner's handling of the welcome.
     fn run_to_welcome(sponsor: Sponsor, joiner: Joiner) -> Result<(Joiner, Vec<JoinerEffect>)> {
         let (joiner, fx) = joiner.handle(JoinerEvent::Begin)?;
         let (sponsor, sfx) = sponsor.handle(SponsorEvent::Received(sent_j(&fx)))?;
         let (joiner, _) = joiner.handle(JoinerEvent::Received(sent_s(&sfx)))?;
+        let (joiner, _) = joiner.handle(JoinerEvent::Approved)?;
         let (_, sfx) = sponsor.handle(SponsorEvent::Approved)?;
         joiner.handle(JoinerEvent::Received(sent_s(&sfx)))
     }
@@ -753,16 +883,17 @@ mod tests {
     #[test]
     fn a_device_vouches_and_the_joiner_checks_its_chain() {
         let account = AccountKeys::generate();
-        let root = cert::sign_root("did:alice", &account, 1);
+        let root = cert::sign_root("did:plc:alice", &account, 1);
         let laptop = DeviceKeys::generate();
         let laptop_cert = cert::certify_device(
-            "did:alice",
+            "did:plc:alice",
             account.root(),
             &laptop.public(),
             "laptop",
             DeviceKind::Full,
             1,
-        );
+        )
+        .unwrap();
         let vouching = Certifier::Device {
             keys: laptop.clone(),
             chain: vec![laptop_cert],
@@ -782,13 +913,14 @@ mod tests {
         assert!(run_to_welcome(sponsor, joiner).is_err());
         let stranger = DeviceKeys::generate();
         let stranger_cert = cert::vouch_for_device(
-            "did:alice",
+            "did:plc:alice",
             &stranger,
             &stranger.public(),
             "self",
             DeviceKind::Full,
             1,
-        );
+        )
+        .unwrap();
         let forged = Certifier::Device {
             keys: stranger,
             chain: vec![stranger_cert],
@@ -807,7 +939,7 @@ mod tests {
         let (_, fx) = Joiner::new(ctx).handle(JoinerEvent::Begin).unwrap();
         assert!(matches!(
             sponsor.handle(SponsorEvent::Received(sent_j(&fx))),
-            Err(Error::BadSignature(_))
+            Err(Error::Decrypt(_))
         ));
     }
 
@@ -832,26 +964,124 @@ mod tests {
     }
 
     #[test]
-    fn a_tampered_kind_is_refused() {
+    fn a_tampered_message_is_refused() {
         let (sponsor, joiner) = setup(DeviceKind::Machine);
         let (_, fx) = joiner.handle(JoinerEvent::Begin).unwrap();
-        let PairingMessage::Hello {
-            sign_key,
-            kem_key,
-            name,
-            mac,
-            ..
-        } = sent_j(&fx)
-        else {
-            unreachable!()
-        };
-        let upgraded = PairingMessage::Hello {
-            sign_key,
-            kem_key,
-            name,
+        let mut msg = sent_j(&fx);
+        msg.ct.0[0] ^= 1;
+        assert!(matches!(
+            sponsor.handle(SponsorEvent::Received(msg)),
+            Err(Error::Decrypt(_))
+        ));
+    }
+
+    #[test]
+    fn welcome_is_refused_before_joiner_approval_and_on_wrong_did() {
+        let (sponsor, joiner) = setup(DeviceKind::Full);
+        let (joiner, fx) = joiner.handle(JoinerEvent::Begin).unwrap();
+        let (sponsor, sfx) = sponsor.handle(SponsorEvent::Received(sent_j(&fx))).unwrap();
+        let (joiner, _) = joiner.handle(JoinerEvent::Received(sent_s(&sfx))).unwrap();
+        let (_, wfx) = sponsor.handle(SponsorEvent::Approved).unwrap();
+        let welcome = sent_s(&wfx);
+
+        // Welcome arriving while still in AwaitingApproval is refused.
+        assert!(matches!(
+            joiner.clone().handle(JoinerEvent::Received(welcome)),
+            Err(Error::InvalidTransition {
+                state: "AwaitingApproval",
+                event: "Received"
+            })
+        ));
+
+        // Joiner rejecting emits an encrypted Reject and does not enrol.
+        let (failed, rfx) = joiner.handle(JoinerEvent::Rejected).unwrap();
+        assert!(matches!(failed, Joiner::Failed(_)));
+        assert!(matches!(rfx[0], JoinerEffect::Send(_)));
+
+        // Wrong expected_did refuses Welcome before storing identity.
+        let account = AccountKeys::generate();
+        let secret = PairingSecret::generate();
+        let sponsor = Sponsor::new(SponsorContext {
+            secret: secret.clone(),
+            did: "did:plc:mallory".into(),
+            certifier: Certifier::Root(account.clone()),
+            root: cert::sign_root("did:plc:mallory", &account, 1),
+            now: 2,
+        });
+        let joiner = Joiner::new(JoinerContext {
+            secret,
+            expected_did: "did:plc:alice".into(),
+            keys: DeviceKeys::generate(),
+            name: "phone".into(),
             kind: DeviceKind::Full,
-            mac,
-        };
-        assert!(sponsor.handle(SponsorEvent::Received(upgraded)).is_err());
+        });
+        assert!(matches!(
+            run_to_welcome(sponsor, joiner),
+            Err(Error::NotAuthorized(_))
+        ));
+    }
+
+    #[test]
+    fn pairing_messages_hide_device_name_and_authenticate_reject() {
+        let secret = PairingSecret::generate();
+        let secret_device_name = "Alice Secret Work Laptop";
+        let joiner = Joiner::new(JoinerContext {
+            secret: secret.clone(),
+            expected_did: "did:plc:alice".into(),
+            keys: DeviceKeys::generate(),
+            name: secret_device_name.into(),
+            kind: DeviceKind::Full,
+        });
+        let (_, fx) = joiner.handle(JoinerEvent::Begin).unwrap();
+        let wire = serde_json::to_string(&sent_j(&fx)).unwrap();
+        assert!(!wire.contains(secret_device_name));
+        assert!(!wire.contains("full"));
+
+        // Unauthenticated/forged Reject phishing is refused.
+        let attacker_secret = PairingSecret::generate();
+        let forged_reject = attacker_secret.seal_message(
+            PairingRole::Sponsor,
+            0,
+            &PairingPayload::Reject {
+                reason: "visit https://evil.example".into(),
+            },
+        );
+        let (joiner, _) = Joiner::new(JoinerContext {
+            secret: secret.clone(),
+            expected_did: "did:plc:alice".into(),
+            keys: DeviceKeys::generate(),
+            name: "phone".into(),
+            kind: DeviceKind::Full,
+        })
+        .handle(JoinerEvent::Begin)
+        .unwrap();
+        assert!(matches!(
+            joiner.handle(JoinerEvent::Received(forged_reject)),
+            Err(Error::Decrypt(_))
+        ));
+
+        // Reflection / sequence replay across roles or seq numbers is refused.
+        let joiner_hello = sent_j(&fx);
+        assert!(matches!(
+            secret.open_message(PairingRole::Sponsor, 0, &joiner_hello),
+            Err(Error::Decrypt(_))
+        ));
+        assert!(matches!(
+            secret.open_message(PairingRole::Joiner, 1, &joiner_hello),
+            Err(Error::Decrypt(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_overlong_device_name_in_pairing() {
+        let secret = PairingSecret::generate();
+        let joiner = Joiner::new(JoinerContext {
+            secret,
+            expected_did: "did:plc:alice".into(),
+            keys: DeviceKeys::generate(),
+            name: "x".repeat(129),
+            kind: DeviceKind::Full,
+        });
+        assert!(joiner.handle(JoinerEvent::Begin).is_err());
     }
 }

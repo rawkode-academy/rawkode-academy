@@ -16,9 +16,9 @@
 //! Both devices are signed in to the same account, so they meet in a
 //! private space on its PDS, named by a value derived from the secret. The
 //! PDS sees that two devices paired and their public keys, which the new
-//! certificate publishes anyway. It cannot forge or alter a message: each
-//! is authenticated with an HMAC keyed by the ticket's secret, and the
-//! account keys never travel.
+//! certificate publishes anyway. It cannot read, forge or alter a message:
+//! every message is AEAD-encrypted and authenticated under a key derived
+//! from the ticket's secret, and the account keys never travel.
 //!
 //! [`PairingMailbox`]: dern_core::ports::PairingMailbox
 

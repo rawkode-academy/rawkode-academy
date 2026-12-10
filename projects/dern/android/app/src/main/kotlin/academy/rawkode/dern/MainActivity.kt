@@ -1,7 +1,8 @@
 package academy.rawkode.dern
 
+import android.os.Build
 import android.os.Bundle
-import android.os.SystemClock
+import android.view.View
 import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -15,13 +16,22 @@ import academy.rawkode.dern.ui.DernApp
  */
 class MainActivity : FragmentActivity() {
     private val viewModel: DernViewModel by viewModels()
-    private var stoppedAt: Long? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Secrets are on screen: keep them out of screenshots, screen
-        // recordings and the recent apps preview.
+        // recordings, recent apps, overlays, and other autofill services.
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            window.setHideOverlayWindows(true)
+        }
+        window.decorView.filterTouchesWhenObscured = true
+        window.decorView.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+
+        val app = application as DernApplication
+        app.checkAutoLockDeadline()
+        viewModel.syncLockState()
+
         viewModel.keys = KeystoreKey(this, keyringDir(this))
         enableEdgeToEdge()
         setContent { DernApp(viewModel) }
@@ -34,19 +44,17 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onStart() {
+        val app = application as DernApplication
+        app.checkAutoLockDeadline()
+        viewModel.syncLockState()
+        ClipboardHelper.clearIfExpired(this)
         super.onStart()
-        val stopped = stoppedAt ?: return
-        stoppedAt = null
-        if (SystemClock.elapsedRealtime() - stopped > AUTO_LOCK_MS) viewModel.lock()
     }
 
-    override fun onStop() {
-        super.onStop()
-        stoppedAt = SystemClock.elapsedRealtime()
-    }
-
-    private companion object {
-        /** Lock after this long in the background. */
-        const val AUTO_LOCK_MS = 5 * 60 * 1000L
+    override fun onResume() {
+        super.onResume()
+        val app = application as DernApplication
+        app.checkAutoLockDeadline()
+        viewModel.syncLockState()
     }
 }

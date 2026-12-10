@@ -1,0 +1,98 @@
+{
+  "lexicon": 1,
+  "id": "academy.rawkode.dern.blob",
+  "description": "Dern. Byte fields are unpadded base64url strings; signatures cover a length-prefixed transcript, never the JSON.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "description": "Encrypted chunked file attachment metadata and pinned ATProto blob reference. Space record; record key is <blobId>.",
+      "key": "any",
+      "record": {
+        "type": "object",
+        "required": [
+          "vault",
+          "itemId",
+          "blobId",
+          "cid",
+          "chunkSize",
+          "chunkCount",
+          "ciphertextSize",
+          "sha256Ciphertext",
+          "createdAt",
+          "author",
+          "sig"
+        ],
+        "properties": {
+          "vault": {
+            "type": "string",
+            "format": "at-uri"
+          },
+          "itemId": {
+            "type": "string"
+          },
+          "blobId": {
+            "type": "string"
+          },
+          "cid": {
+            "type": "string",
+            "description": "Content identifier (CID) of the encrypted blob stream."
+          },
+          "blob": {
+            "type": "blob",
+            "accept": [
+              "application/octet-stream"
+            ],
+            "maxSize": 35000000,
+            "description": "Pinned ATProto blob reference for the encrypted attachment stream."
+          },
+          "chunkSize": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Plaintext payload bytes per 64 KiB padded chunk."
+          },
+          "chunkCount": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "ciphertextSize": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "sha256Ciphertext": {
+            "type": "string",
+            "description": "SHA-256 digest of the encrypted blob stream. Unpadded base64url."
+          },
+          "createdAt": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "author": {
+            "type": "ref",
+            "ref": "#author"
+          },
+          "sig": {
+            "type": "string",
+            "description": "Author device ML-DSA-65 signature over the blob transcript. Unpadded base64url."
+          }
+        }
+      }
+    },
+    "author": {
+      "type": "object",
+      "required": [
+        "did",
+        "device"
+      ],
+      "properties": {
+        "did": {
+          "type": "string",
+          "format": "did"
+        },
+        "device": {
+          "type": "string",
+          "description": "Device id: hex of the first 16 bytes of SHA-256(signKey || kemKey)."
+        }
+      }
+    }
+  }
+}

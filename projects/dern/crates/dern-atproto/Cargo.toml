@@ -16,11 +16,18 @@ dern-core.workspace = true
 p256.workspace = true
 rand.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha1.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
+url.workspace = true
+webpki-roots.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

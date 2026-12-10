@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="autofill_service">Dern</string>
+    <string name="autofill_unlock">Unlock Dern</string>
+    <string name="autofill_unlock_subtitle">To fill your logins</string>
+    <string name="autofill_choose">Choose from Dern…</string>
+    <string name="autofill_fill_from_dern">Fill from Dern…</string>
+    <string name="process_text_replace_with_dern">Replace with Dern</string>
+    <string name="autofill_generate">Strong password</string>
+    <string name="autofill_generate_subtitle">Save &amp; fill with Dern</string>
+    <string name="autofill_generate_tooltip">Creates and saves a strong password in Dern</string>
+    <string name="autofill_otp_subtitle">One-time code</string>
+    <string name="credential_provider_label">Dern Passkeys &amp; Passwords</string>
+    <string name="credential_provider_subtitle">End-to-end encrypted passkeys &amp; logins</string>
+</resources>

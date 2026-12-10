@@ -19,7 +19,8 @@
             "type": "string"
           },
           "revokedAt": {
-            "type": "integer"
+            "type": "integer",
+            "minimum": 0
           },
           "sig": {
             "type": "string",

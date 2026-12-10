@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimal desktop capability for the main Dern WebView window.",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}

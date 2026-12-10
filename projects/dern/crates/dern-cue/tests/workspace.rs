@@ -13,7 +13,7 @@ use dern_cue::{CueEvaluator, PullOutcome, PushOutcome, Workspace, core_types};
 #[tokio::test]
 async fn pull_edit_push_and_detect_conflicts() {
     let net = MemoryNetwork::new();
-    let client = net.client("did:alice", "alice.test");
+    let client = net.client("did:plc:alice", "alice.test");
     let (laptop, _) = Engine::init_account(
         client.clone(),
         MemoryTrust::default(),
@@ -24,7 +24,7 @@ async fn pull_edit_push_and_detect_conflicts() {
     .unwrap();
     let laptop = laptop.with_evaluator(Arc::new(CueEvaluator));
     let vault = VaultRef::parse(&format!(
-        "at:space/did:alice/{}/{PERSONAL_SKEY}",
+        "at:space/did:plc:alice/{}/{PERSONAL_SKEY}",
         nsid::VAULT_SPACE
     ))
     .unwrap();
@@ -93,6 +93,11 @@ async fn pull_edit_push_and_detect_conflicts() {
     );
     assert!(dir.path().join("personal/wifi.cue").exists());
     assert!(dir.path().join("personal/extra.cue").exists());
+
+    // Corrupted non-UTF-8 local file must surface an error on pull rather than
+    // silently falling back to an empty module.
+    std::fs::write(dir.path().join("personal/bad.cue"), [0xff, 0xfe]).unwrap();
+    assert!(ws.pull(&laptop, false).await.is_err());
 }
 
 async fn laptop_pull(

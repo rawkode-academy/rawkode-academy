@@ -1,7 +1,8 @@
 //! A malicious host: a real shared vault's records, dropped, moved between
 //! repos, renumbered, swapped and bit-flipped as the fuzz input says. Building
 //! the view never panics, never shows an item older than one already
-//! accepted, and only shows items written by members who could write.
+//! accepted, enforces grant expiry against `now`, preserves owner precedence on
+//! colliding names, and only shows items written by members who could write.
 #![no_main]
 
 use std::collections::BTreeMap;
@@ -51,9 +52,9 @@ fn fixture() -> &'static Fixture {
                     "d",
                 )
             };
-            let (alice, _) = init("did:alice").await.unwrap();
-            let (bob, _) = init("did:bob").await.unwrap();
-            let (carol, _) = init("did:carol").await.unwrap();
+            let (alice, _) = init("did:plc:alice").await.unwrap();
+            let (bob, _) = init("did:plc:bob").await.unwrap();
+            let (carol, _) = init("did:plc:carol").await.unwrap();
             for other in [&bob, &carol] {
                 alice
                     .confirm_account(&other.trust_anchor().await.unwrap())
@@ -71,23 +72,23 @@ fn fixture() -> &'static Fixture {
                 .unwrap();
             alice.put_item(&team, secret("aws", "1")).await.unwrap();
             alice
-                .share(&team, "did:bob", Role::Writer, None)
+                .share(&team, "did:plc:bob", Role::Writer, None)
                 .await
                 .unwrap();
             alice
-                .share(&team, "did:carol", Role::Reader, None)
+                .share(&team, "did:plc:carol", Role::Reader, None)
                 .await
                 .unwrap();
             bob.put_item(&team, secret("aws", "2")).await.unwrap();
             bob.put_item(&team, secret("gcp", "1")).await.unwrap();
             alice
-                .share(&team, "did:bob", Role::Reader, None)
+                .share(&team, "did:plc:bob", Role::Reader, None)
                 .await
                 .unwrap();
             alice.put_item(&team, secret("aws", "3")).await.unwrap();
             let view = alice.open_vault(&team).await.unwrap();
             let mut accounts = BTreeMap::new();
-            for did in ["did:alice", "did:bob", "did:carol"] {
+            for did in ["did:plc:alice", "did:plc:bob", "did:plc:carol"] {
                 accounts.insert(did.to_owned(), alice.verified_account(did).await.unwrap());
             }
             let head = view.log.head();
@@ -125,6 +126,15 @@ fn mutate_value(v: &mut serde_json::Value, pick: usize, word: u64) {
 
 fuzz_target!(|data: &[u8]| {
     let f = fixture();
+    let Some((&clock_byte, ops)) = data.split_first() else {
+        return;
+    };
+    let now = match clock_byte % 4 {
+        0 => 0,
+        1 => 1_000,
+        2 => u64::MAX / 2,
+        _ => u64::MAX,
+    };
     let mut snap = f.snapshot.clone();
     let mut flat: Vec<(usize, RawRecord)> = snap
         .repos
@@ -132,7 +142,7 @@ fuzz_target!(|data: &[u8]| {
         .enumerate()
         .flat_map(|(i, r)| r.records.iter().cloned().map(move |rec| (i, rec)))
         .collect();
-    for op in data.chunks(4) {
+    for op in ops.chunks(4) {
         if flat.is_empty() {
             break;
         }
@@ -175,6 +185,7 @@ fuzz_target!(|data: &[u8]| {
             accounts: &f.accounts,
             item_high_water: &f.marks,
             meta_high_water: Some(f.head),
+            now,
         },
     ) else {
         return;
@@ -182,6 +193,7 @@ fuzz_target!(|data: &[u8]| {
     for (id, item) in &v.latest {
         if let Some(mark) = f.marks.get(id) {
             assert!(item.record.version >= mark.version, "rolled back {id}");
+            assert!(item.record.epoch >= mark.epoch, "epoch rolled back {id}");
         }
         let role = v
             .log
@@ -195,5 +207,50 @@ fuzz_target!(|data: &[u8]| {
             v.epoch(),
             "accepted an item from an old epoch"
         );
+    }
+
+    // Owner precedence on colliding item names: if any live item with name `nm`
+    // was written by an Owner, `v.items().get(nm)` must be Owner-authored.
+    let resolved = v.items();
+    assert_eq!(resolved.len(), v.active_items().len());
+    for (name, winner) in &resolved {
+        assert!(winner.plaintext.is_active());
+        assert!(!winner.plaintext.kind.is_internal());
+        let has_owner = v.latest.values().any(|i| {
+            i.plaintext.is_active()
+                && !i.plaintext.kind.is_internal()
+                && i.plaintext.name == *name
+                && v.log.role_during(&i.record.author.did, i.record.epoch) == Some(Role::Owner)
+        });
+        if has_owner {
+            assert_eq!(
+                v.log
+                    .role_during(&winner.record.author.did, winner.record.epoch),
+                Some(Role::Owner),
+                "non-owner item shadowed owner item {name:?}"
+            );
+        }
+    }
+
+    // History versions are strictly non-decreasing and conflicts sit at winner's version.
+    for (id, item) in &v.latest {
+        let versions = v.item_versions(id);
+        for pair in versions.windows(2) {
+            let a = (
+                pair[0].record.version,
+                pair[0].record.epoch,
+                pair[0].record.digest(),
+            );
+            let b = (
+                pair[1].record.version,
+                pair[1].record.epoch,
+                pair[1].record.digest(),
+            );
+            assert!(a <= b, "unsorted history for {id}");
+        }
+        for c in v.item_conflicts(id) {
+            assert_eq!(c.record.version, item.record.version);
+            assert_ne!(c.record.digest(), item.record.digest());
+        }
     }
 });

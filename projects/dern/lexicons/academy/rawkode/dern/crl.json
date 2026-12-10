@@ -1,0 +1,136 @@
+{
+  "lexicon": 1,
+  "id": "academy.rawkode.dern.crl",
+  "description": "Dern. Byte fields are unpadded base64url strings; signatures cover a length-prefixed transcript, never the JSON.",
+  "defs": {
+    "main": {
+      "type": "object",
+      "description": "Short-lived signed revocation list snapshot for offline machine bundle verification against a pinned trust anchor.",
+      "required": [
+        "issuerDid",
+        "issuerRoot",
+        "revoked",
+        "issuedAt",
+        "expiresAt",
+        "sig"
+      ],
+      "properties": {
+        "issuerDid": {
+          "type": "string",
+          "format": "did"
+        },
+        "issuerRoot": {
+          "type": "ref",
+          "ref": "#root"
+        },
+        "issuerDevice": {
+          "type": "ref",
+          "ref": "#device",
+          "description": "Issuing full device certificate, or absent when signed directly by the account root key."
+        },
+        "issuerChain": {
+          "type": "array",
+          "description": "Certificates above the issuing device when vouched for by another device.",
+          "items": {
+            "type": "ref",
+            "ref": "#device"
+          }
+        },
+        "revoked": {
+          "type": "array",
+          "description": "Revoked device ids (sorted, unique).",
+          "items": {
+            "type": "string"
+          }
+        },
+        "issuedAt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "expiresAt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sig": {
+          "type": "string",
+          "description": "ML-DSA-65 signature by the root key or issuerDevice over the CRL transcript. Unpadded base64url."
+        }
+      }
+    },
+    "root": {
+      "type": "object",
+      "required": [
+        "rootKey",
+        "accountKey",
+        "createdAt",
+        "sig"
+      ],
+      "properties": {
+        "rootKey": {
+          "type": "string",
+          "description": "ML-DSA-65 public key. Unpadded base64url."
+        },
+        "accountKey": {
+          "type": "string",
+          "description": "X-Wing public key. Unpadded base64url."
+        },
+        "createdAt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sig": {
+          "type": "string",
+          "description": "ML-DSA-65 signature by the root key. Unpadded base64url."
+        }
+      }
+    },
+    "device": {
+      "type": "object",
+      "required": [
+        "deviceId",
+        "name",
+        "kind",
+        "signKey",
+        "kemKey",
+        "createdAt",
+        "sig"
+      ],
+      "properties": {
+        "deviceId": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "kind": {
+          "type": "string",
+          "knownValues": [
+            "full",
+            "machine"
+          ]
+        },
+        "signKey": {
+          "type": "string",
+          "description": "ML-DSA-65 public key. Unpadded base64url."
+        },
+        "kemKey": {
+          "type": "string",
+          "description": "X-Wing public key. Unpadded base64url."
+        },
+        "createdAt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "issuer": {
+          "type": "string",
+          "description": "Device id of the full device that vouched for this one. Absent when the root key signed it."
+        },
+        "sig": {
+          "type": "string",
+          "description": "Signature by the root key or issuing device. Unpadded base64url."
+        }
+      }
+    }
+  }
+}

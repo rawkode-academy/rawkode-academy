@@ -1,0 +1,649 @@
+import DernKit
+import SwiftUI
+
+private let autoLockOptions: [(String, TimeInterval)] = [
+    ("Immediately", 0),
+    ("1 minute", 60),
+    ("5 minutes", 300),
+    ("15 minutes", 900),
+]
+
+struct AccountAndDevicesView: View {
+    @Bindable var model: DernAppModel
+    @State private var showingAddDevice = false
+    @State private var showingSwitchProtection = false
+    @State private var showingEmergencyPdfSheet = false
+    @State private var revokingDevice: DeviceSummary?
+
+    var body: some View {
+        List {
+            Section("Active Account") {
+                if let acct = model.account {
+                    LabeledContent("DID", value: acct.did)
+                    LabeledContent("Device", value: "\(acct.deviceName) (\(acct.deviceId))")
+                }
+                if let anchor = model.trustAnchor {
+                    let fp = anchor.split(separator: "#").last.map(String.init) ?? anchor
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Root Key Fingerprint")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Text(DernBridge.groupFingerprint(fp))
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                        Button {
+                            ClipboardManager.shared.copy(anchor, sensitive: false)
+                            model.noticeMessage = "Copied Trust Anchor"
+                        } label: {
+                            Label("Copy Trust Anchor", systemImage: "doc.on.doc")
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                Button {
+                    model.reauthorizeSession()
+                } label: {
+                    Label("Refresh PDS OAuth Session", systemImage: "arrow.clockwise.circle")
+                }
+                Button {
+                    showingEmergencyPdfSheet = true
+                } label: {
+                    Label("Export Emergency Kit PDF", systemImage: "doc.richtext")
+                }
+            }
+
+            if model.accounts.count > 1 {
+                Section("Switch Account") {
+                    ForEach(model.accounts, id: \.did) { profile in
+                        Button {
+                            if !profile.active {
+                                Task { await model.switchAccount(did: profile.did) }
+                            }
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(profile.label)
+                                        .font(.headline)
+                                    Text(profile.handle ?? profile.did)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if profile.active {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(.tint)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            Section("AutoFill & Passkeys") {
+                HStack {
+                    Label(
+                        model.autoFillEnabled ? "Dern AutoFill Enabled" : "Enable Dern in Settings",
+                        systemImage: model.autoFillEnabled ? "checkmark.shield.fill" : "exclamationmark.shield"
+                    )
+                    .foregroundStyle(model.autoFillEnabled ? .green : .orange)
+                    Spacer()
+                }
+                Text("Settings -> General -> AutoFill & Passwords -> Turn on Dern for system passwords, passkeys, and TOTP codes.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let lastSync = model.sessionPolicy.lastCredentialSyncUnix {
+                    Text("Indexed \(model.sessionPolicy.syncedPasswordCount) logins, \(model.sessionPolicy.syncedPasskeyCount) passkeys, \(model.sessionPolicy.syncedTotpCount) OTPs · \(DernBridge.formatUnixSeconds(UInt64(lastSync)))")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Button {
+                    Task {
+                        await model.refreshAutoFillState()
+                        await model.refreshAutofillAndPasskeyCaches()
+                        model.noticeMessage = "Refreshed AutoFill credential store"
+                    }
+                } label: {
+                    Label("Sync AutoFill Index Now", systemImage: "arrow.triangle.2.circlepath")
+                }
+            }
+
+            Section("Security & Auto-Lock") {
+                LabeledContent(
+                    "Unlock Protection",
+                    value: model.unlockMethod == .deviceKey ? "Secure Enclave" : "Local Passphrase"
+                )
+                Button("Change Unlock Method") {
+                    showingSwitchProtection = true
+                }
+                Picker(
+                    "Auto-Lock Timeout",
+                    selection: Binding(
+                        get: { model.sessionPolicy.autoLockTimeoutSeconds },
+                        set: { model.updateAutoLockPolicy(timeoutSeconds: $0, lockOnBackground: model.sessionPolicy.lockOnBackground) }
+                    )
+                ) {
+                    ForEach(autoLockOptions, id: \.1) { opt in
+                        Text(opt.0).tag(opt.1)
+                    }
+                }
+                Toggle(
+                    "Lock When Backgrounded",
+                    isOn: Binding(
+                        get: { model.sessionPolicy.lockOnBackground },
+                        set: { model.updateAutoLockPolicy(timeoutSeconds: model.sessionPolicy.autoLockTimeoutSeconds, lockOnBackground: $0) }
+                    )
+                )
+                Button("Lock Dern Now", role: .destructive) {
+                    model.lockNow()
+                }
+            }
+
+            Section("Enrolled Devices (\(model.devices.count))") {
+                Button {
+                    showingAddDevice = true
+                } label: {
+                    Label("Add Another Device", systemImage: "laptopcomputer.and.iphone")
+                }
+                ForEach(model.devices, id: \.id) { dev in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(dev.name + (dev.thisDevice ? " (this device)" : ""))
+                                    .font(.headline)
+                                if dev.revoked {
+                                    Text("REVOKED")
+                                        .font(.caption2.bold())
+                                        .foregroundStyle(.red)
+                                }
+                            }
+                            let vouched = dev.issuerName.map { "vouched by \($0)" } ?? "root-signed"
+                            Text("\(dev.kind) · \(vouched)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if !dev.revoked {
+                            Button("Revoke", role: .destructive) {
+                                revokingDevice = dev
+                                Task { await model.previewRevokeDevice(deviceId: dev.id) }
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                }
+            }
+
+            Section("Tools") {
+                NavigationLink {
+                    OutboxAndConflictsView(model: model)
+                } label: {
+                    Label("Offline Outbox (\(model.pendingWrites.count))", systemImage: "icloud.slash")
+                }
+                NavigationLink {
+                    TrashArchiveView(model: model)
+                } label: {
+                    Label("Trash & Archive", systemImage: "trash")
+                }
+            }
+
+            Section("Danger Zone") {
+                Text("Permanently removes Dern public records, owned vaults, and pairing spaces from your PDS, revokes this session, and wipes this iPhone's local keys if no other account remains.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button(role: .destructive) {
+                    Task { await model.previewPurgePds() }
+                } label: {
+                    HStack {
+                        Label(
+                            model.pdsPurgeLoading ? "Inspecting PDS..." : "Delete All Dern Data from PDS",
+                            systemImage: "exclamationmark.triangle.fill"
+                        )
+                        Spacer()
+                        if model.pdsPurgeLoading {
+                            ProgressView()
+                        }
+                    }
+                }
+                .disabled(model.pdsPurgeLoading || model.busy)
+            }
+        }
+        .navigationTitle("Account & Devices")
+        .task {
+            await model.refreshAccountMetadata()
+            await model.refreshAutoFillState()
+        }
+        .sheet(isPresented: $showingAddDevice) {
+            AddDeviceSheet(model: model)
+        }
+        .sheet(isPresented: $showingSwitchProtection) {
+            ChangeProtectionSheet(model: model)
+        }
+        .sheet(isPresented: $showingEmergencyPdfSheet) {
+            EmergencyKitExportSheet(model: model)
+        }
+        .sheet(isPresented: Binding(
+            get: { model.pdsPurgePreview != nil && !model.pdsPurgeFromSignIn },
+            set: { if !$0 { model.clearPdsPurgeState() } }
+        )) {
+            if let preview = model.pdsPurgePreview {
+                PdsPurgeConfirmSheet(
+                    summary: preview,
+                    wipeLocal: true,
+                    busy: model.busy,
+                    onConfirm: { did in
+                        Task { await model.purgePdsAndReset(confirmDid: did) }
+                    },
+                    onDismiss: { model.clearPdsPurgeState() }
+                )
+            }
+        }
+        .sheet(item: Binding(
+            get: { revokingDevice.map { RevokeSheetItem(device: $0) } },
+            set: { if $0 == nil { revokingDevice = nil; model.revokePreview = nil } }
+        )) { item in
+            RevokeDeviceSheet(model: model, device: item.device)
+        }
+    }
+}
+
+private struct RevokeSheetItem: Identifiable {
+    let device: DeviceSummary
+    var id: String { device.id }
+}
+
+private struct AddDeviceSheet: View {
+    @Bindable var model: DernAppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var showingScanner = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 18) {
+                let state = model.addDeviceState
+                if let added = state.addedDevice {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 44))
+                        .foregroundStyle(.green)
+                    Text("Added \(added.name)")
+                        .font(.title3.bold())
+                    Text("This iPhone vouched for it. Revoking this iPhone later also revokes \(added.name).")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    Button("Done") {
+                        model.cancelAddDevice()
+                        dismiss()
+                    }
+                    .buttonStyle(.borderedProminent)
+                } else if let code = state.pairingCode {
+                    Text("\(state.peerName ?? "Device") (\(state.peerKind ?? "device")) wants to join")
+                        .font(.headline)
+                    Text("Pairing Code")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(code)
+                        .font(.system(.largeTitle, design: .monospaced).bold())
+                    Text("Approve only if the new device displays the exact same code.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    HStack(spacing: 12) {
+                        Button("Reject", role: .destructive) {
+                            model.approveAddDevice(false)
+                        }
+                        .buttonStyle(.bordered)
+                        Button("Codes Match, Approve") {
+                            model.approveAddDevice(true)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                } else if state.running {
+                    if let ticket = state.ticket {
+                        QRCodeView(payload: ticket)
+                        Text("Run `dern device join --ticket -` on the new computer or scan on another phone.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        Button {
+                            ClipboardManager.shared.copy(ticket, sensitive: true)
+                            model.noticeMessage = "Copied ticket (clears in 60s)"
+                        } label: {
+                            Label("Copy Ticket", systemImage: "doc.on.doc")
+                        }
+                        .buttonStyle(.bordered)
+                    } else {
+                        ProgressView("Waiting for new device...")
+                    }
+                } else {
+                    Text("This iPhone can vouch for a new computer or phone without needing your Emergency Kit.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    Button {
+                        showingScanner = true
+                    } label: {
+                        Label("Scan New Device's Code", systemImage: "qrcode.viewfinder")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    Button {
+                        model.startAddDevice(ticket: nil)
+                    } label: {
+                        Text("Show a Ticket for It to Scan Instead")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                }
+                Spacer()
+            }
+            .padding(24)
+            .navigationTitle("Add Device")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") {
+                        model.cancelAddDevice()
+                        dismiss()
+                    }
+                }
+            }
+            .sheet(isPresented: $showingScanner) {
+                QRScannerSheet(
+                    title: "Scan Device Ticket",
+                    subtitle: "Scan the QR code from `dern device join` or another Dern app.",
+                    placeholder: "dernpair:..."
+                ) { raw in
+                    raw.hasPrefix("dernpair:") ? .success(raw) : .failure(QRScanValidationError("Expected dernpair: ticket"))
+                } onScanned: { ticket in
+                    model.startAddDevice(ticket: ticket)
+                }
+            }
+        }
+    }
+}
+
+private struct ChangeProtectionSheet: View {
+    @Bindable var model: DernAppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var useEnclave = true
+    @State private var requireCurrentBiometry = false
+    @State private var passphrase = ""
+    @State private var confirm = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if model.deviceAuthAvailable {
+                    Picker("Protection", selection: $useEnclave) {
+                        Text("Secure Enclave").tag(true)
+                        Text("Local Passphrase").tag(false)
+                    }
+                    .pickerStyle(.segmented)
+                }
+                if model.deviceAuthAvailable && useEnclave {
+                    if model.strongBiometryAvailable {
+                        Toggle("Invalidate key if Face ID / Touch ID changes", isOn: $requireCurrentBiometry)
+                    }
+                } else {
+                    SecureField("New Passphrase (min 8 chars)", text: $passphrase)
+                    SecureField("Confirm Passphrase", text: $confirm)
+                }
+            }
+            .navigationTitle("Unlock Method")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Apply") {
+                        Task {
+                            if model.deviceAuthAvailable && useEnclave {
+                                await model.switchToSecureEnclave(requireCurrentBiometry: requireCurrentBiometry)
+                            } else {
+                                await model.switchToPassphrase(passphrase)
+                            }
+                            dismiss()
+                        }
+                    }
+                    .disabled(!(model.deviceAuthAvailable && useEnclave) && (passphrase.count < 8 || passphrase != confirm))
+                }
+            }
+            .onAppear {
+                useEnclave = model.unlockMethod == .deviceKey && model.deviceAuthAvailable
+                requireCurrentBiometry = model.sessionPolicy.requireCurrentBiometry
+            }
+        }
+    }
+}
+
+private struct EmergencyKitExportSheet: View {
+    @Bindable var model: DernAppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var secretKey = ""
+    @State private var pdfData: Data?
+    @State private var showingExporter = false
+    @State private var showingScanner = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Verify Secret Key") {
+                    HStack {
+                        TextField("DERN-A1-...", text: $secretKey)
+                            .font(.system(.body, design: .monospaced))
+                            .textInputAutocapitalization(.characters)
+                            .autocorrectionDisabled()
+                        Button {
+                            showingScanner = true
+                        } label: {
+                            Image(systemName: "qrcode.viewfinder")
+                        }
+                    }
+                    Text("Dern verifies the Bech32m checksum of your Secret Key and renders an offline Emergency Kit PDF without writing your Master Password into the document.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Section {
+                    Button("Generate PDF") {
+                        Task {
+                            if let data = await model.exportEmergencyKitPdf(secretKey: secretKey) {
+                                pdfData = data
+                                showingExporter = true
+                            }
+                        }
+                    }
+                    .disabled(secretKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.busy)
+                }
+            }
+            .navigationTitle("Emergency Kit PDF")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+            }
+            .fileExporter(
+                isPresented: $showingExporter,
+                document: BinaryFileDocument(data: pdfData ?? Data()),
+                contentType: .pdf,
+                defaultFilename: "dern-emergency-kit.pdf"
+            ) { _ in
+                dismiss()
+            }
+            .sheet(isPresented: $showingScanner) {
+                QRScannerSheet(
+                    title: "Scan Secret Key",
+                    subtitle: "Scan your DERN-A1-... QR code.",
+                    placeholder: "DERN-A1-..."
+                ) { raw in
+                    raw.uppercased().hasPrefix("DERN-") ? .success(raw) : .failure(QRScanValidationError("Expected DERN- key"))
+                } onScanned: { scanned in
+                    secretKey = scanned
+                }
+            }
+        }
+    }
+}
+
+private struct RevokeDeviceSheet: View {
+    @Bindable var model: DernAppModel
+    let device: DeviceSummary
+    @Environment(\.dismiss) private var dismiss
+    @State private var use2skd = true
+    @State private var masterPassword = ""
+    @State private var secretKey = ""
+    @State private var legacyKit = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let preview = model.revokePreview {
+                    Section("Cascade Preview") {
+                        if preview.wouldRevokeThisDevice {
+                            Label("Warning: revoking this device also revokes the iPhone you are holding.", systemImage: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.red)
+                        }
+                        Text("\(preview.cascadeRevoked.count) device(s) will be revoked and all owned vault keys rotated.")
+                            .font(.subheadline)
+                        ForEach(preview.cascadeRevoked, id: \.id) { child in
+                            Text("• \(child.name) (\(child.kind))")
+                                .font(.caption)
+                        }
+                    }
+                } else {
+                    Section {
+                        ProgressView("Computing cascade...")
+                    }
+                }
+
+                Section("Root Authorization") {
+                    Picker("Method", selection: $use2skd) {
+                        Text("2SKD").tag(true)
+                        Text("Legacy Kit").tag(false)
+                    }
+                    .pickerStyle(.segmented)
+                    if use2skd {
+                        SecureField("Master Password", text: $masterPassword)
+                        TextField("Secret Key (DERN-A1-...)", text: $secretKey)
+                            .font(.system(.body, design: .monospaced))
+                            .textInputAutocapitalization(.characters)
+                            .autocorrectionDisabled()
+                    } else {
+                        SecureField("Recovery Kit", text: $legacyKit)
+                    }
+                }
+
+                Section {
+                    Button("Revoke Device & Rotate Vault Keys", role: .destructive) {
+                        Task {
+                            if use2skd {
+                                await model.revokeDeviceWith2skd(
+                                    deviceId: device.id,
+                                    masterPassword: masterPassword,
+                                    secretKey: secretKey
+                                )
+                            } else {
+                                await model.revokeDeviceWithKit(deviceId: device.id, recoveryKit: legacyKit)
+                            }
+                            dismiss()
+                        }
+                    }
+                    .disabled(model.busy || (use2skd ? (masterPassword.isEmpty || secretKey.isEmpty) : legacyKit.isEmpty))
+                }
+            }
+            .navigationTitle("Revoke \(device.name)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+struct PdsPurgeConfirmSheet: View {
+    let summary: PdsPurgeSummary
+    let wipeLocal: Bool
+    let busy: Bool
+    let onConfirm: (String) -> Void
+    let onDismiss: () -> Void
+
+    @State private var typedDid = ""
+
+    private var confirmationMatches: Bool {
+        DernBridge.isDidConfirmationMatch(typedDid, expectedDid: summary.did)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Label {
+                        Text(
+                            wipeLocal
+                                ? "This permanently deletes your Dern public records, owned vaults, and pairing spaces from your PDS, revokes this session, and wipes this iPhone's local account keys."
+                                : "This permanently deletes your Dern public records, owned vaults, and pairing spaces from your PDS so you can set up a fresh Dern account."
+                        )
+                        .font(.footnote)
+                    } icon: {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                    }
+                }
+
+                Section("Account DID") {
+                    Text(summary.did)
+                        .font(.system(.footnote, design: .monospaced))
+                        .textSelection(.enabled)
+                }
+
+                Section("PDS Inventory to Delete") {
+                    LabeledContent("Public Dern records", value: "\(summary.publicRecordCount)")
+                    LabeledContent("Owned vault spaces", value: "\(summary.ownedVaultSpaces.count)")
+                    ForEach(summary.ownedVaultSpaces, id: \.self) { space in
+                        Text(space)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    LabeledContent("Pairing spaces", value: "\(summary.pairingSpaces.count)")
+                    LabeledContent("Own space records to delete", value: "\(summary.spaceRecordCount)")
+                    LabeledContent("Shared vault spaces skipped", value: "\(summary.sharedVaultSpaces.count)")
+                    if !summary.sharedVaultSpaces.isEmpty {
+                        Text("Shared vaults owned by others stay intact; only your own records inside them are deleted.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Section("Type Account DID to Confirm") {
+                    TextField(summary.did, text: $typedDid)
+                        .font(.system(.footnote, design: .monospaced))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    if !typedDid.isEmpty && !confirmationMatches {
+                        Text("DID does not match \(summary.did)")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                    Button("Delete All PDS Data", role: .destructive) {
+                        onConfirm(typedDid.trimmingCharacters(in: .whitespacesAndNewlines))
+                    }
+                    .disabled(!confirmationMatches || busy)
+                }
+            }
+            .navigationTitle("Delete PDS Data?")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { onDismiss() }
+                        .disabled(busy)
+                }
+            }
+            .interactiveDismissDisabled(busy)
+        }
+    }
+}

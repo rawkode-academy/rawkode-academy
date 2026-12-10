@@ -1,14 +1,21 @@
-//! Creating, editing and deleting items, and what the editor needs to offer.
+//! Creating, editing and deleting items, history, trash/archive, attachments,
+//! and what the editor needs to offer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use dern_core::engine::ItemInput as CoreItemInput;
-use dern_core::item::ItemType;
+use dern_core::engine::{ItemInput as CoreItemInput, RichItemInput as CoreRichItemInput};
+use dern_core::item::{
+    CustomField, CustomFieldKind, CustomSection, ItemType, UrlBinding, UrlMatchMode,
+};
 use dern_core::vault::VaultRef;
+use dern_core::view::{VaultView, ViewItem};
+use futures_util::future::join_all;
 use rand::Rng as _;
 use rand::rngs::OsRng;
 
-use crate::{DernClient, DernError, ItemDetail, ItemField, Result};
+use crate::{
+    DernClient, DernError, ItemDetail, ItemField, ItemSummary, Result, summary_of_view_item,
+};
 
 /// The shortest and longest passwords [`DernClient::generate_password`]
 /// makes.
@@ -18,6 +25,18 @@ const LOWER: &str = "abcdefghijkmnopqrstuvwxyz";
 const UPPER: &str = "ABCDEFGHJKLMNPQRSTUVWXYZ";
 const DIGITS: &str = "23456789";
 const SYMBOLS: &str = "!#$%&()*+,-./:;<=>?@[]^_{|}~";
+
+/// Display priority tier for a field within an item type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Enum)]
+pub enum FieldTier {
+    /// Shown by default in item detail and editor views.
+    #[default]
+    Primary,
+    /// Collapsed under a secondary expansion group by default.
+    Secondary,
+    /// Collapsed under a tertiary expansion group by default.
+    Tertiary,
+}
 
 /// A field the editor offers for an item type.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -32,6 +51,8 @@ pub struct FieldSpec {
     pub multiline: bool,
     /// What the type expects, when it constrains the value.
     pub hint: Option<String>,
+    /// Display priority tier from the type's CUE schema.
+    pub tier: FieldTier,
 }
 
 /// An item type the user can create in a vault.
@@ -61,6 +82,141 @@ pub struct ItemInput {
     pub notes: Option<String>,
 }
 
+/// A website URL or app URI binding on an item.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct UrlBindingEntry {
+    /// Target URL or `androidapp://` URI.
+    pub url: String,
+    /// Match mode: `domain`, `host`, `exact`, `startsWith`, or `never`.
+    pub mode: String,
+    /// Optional human label (e.g. `"Admin"`).
+    pub label: Option<String>,
+}
+
+/// A custom field inside a [`CustomSectionEntry`].
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CustomFieldEntry {
+    /// Field label shown in the UI.
+    pub label: String,
+    /// Field value.
+    pub value: String,
+    /// Kind: `concealed`, `text`, `url`, `email`, `totp`, `date`,
+    /// `monthYear`, `phone`, `address`, or `reference`.
+    pub kind: String,
+}
+
+/// A titled group of custom fields stored alongside CUE fields.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CustomSectionEntry {
+    /// Section title.
+    pub title: String,
+    /// Fields in display order.
+    pub fields: Vec<CustomFieldEntry>,
+}
+
+/// Non-secret metadata for an encrypted file attachment on an item.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AttachmentSummary {
+    /// Blob record ID.
+    pub blob_id: String,
+    /// Original filename.
+    pub filename: String,
+    /// MIME media type.
+    pub mime_type: String,
+    /// Plaintext size in bytes.
+    pub size_bytes: u64,
+}
+
+/// Full rich item input for creating or updating items with tags,
+/// multi-URL bindings, favourite/archived flags, and custom sections.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct RichItemInput {
+    /// Name, unique within the vault.
+    pub name: String,
+    /// Type, such as `#Login`.
+    pub kind: String,
+    /// CUE-validated fields. Empty values are left out.
+    pub fields: Vec<ItemField>,
+    /// Notes.
+    pub notes: Option<String>,
+    /// User-defined tags.
+    pub tags: Vec<String>,
+    /// Favourite flag.
+    pub favorite: bool,
+    /// Archived flag.
+    pub archived: bool,
+    /// Multi-URL bindings.
+    pub urls: Vec<UrlBindingEntry>,
+    /// Custom sections.
+    pub sections: Vec<CustomSectionEntry>,
+}
+
+/// Item listing entry paired with its vault coordinates (for cross-vault
+/// Trash / Archive / Favorites views).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct VaultItemSummary {
+    /// Vault `at:space/...` reference.
+    pub vault: String,
+    /// Vault display name.
+    pub vault_name: String,
+    /// Summary of the item.
+    pub item: ItemSummary,
+}
+
+/// One historical version of an item.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ItemHistoryVersion {
+    /// Version number.
+    pub version: u64,
+    /// Author account DID.
+    pub author_did: String,
+    /// Author device identifier.
+    pub author_device: String,
+    /// Last modification timestamp in Unix seconds.
+    pub updated_at: u64,
+    /// Item name at this version.
+    pub name: String,
+    /// Item kind at this version.
+    pub kind: String,
+    /// Stored fields at this version.
+    pub fields: Vec<ItemField>,
+    /// Notes at this version.
+    pub notes: Option<String>,
+    /// Tags at this version.
+    pub tags: Vec<String>,
+    /// Favourite flag at this version.
+    pub favorite: bool,
+    /// Archived flag at this version.
+    pub archived: bool,
+    /// Soft-deleted into Trash at this version.
+    pub trashed: bool,
+    /// Tombstone deleted at this version.
+    pub deleted: bool,
+    /// URL bindings at this version.
+    pub urls: Vec<UrlBindingEntry>,
+    /// Custom sections at this version.
+    pub sections: Vec<CustomSectionEntry>,
+    /// Attachments at this version.
+    pub attachments: Vec<AttachmentSummary>,
+}
+
+/// One changed field or property between two historical item versions.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ItemVersionDiffEntry {
+    /// Field or metadata label.
+    pub key: String,
+    /// `added`, `removed`, or `changed`.
+    pub change: String,
+    /// Previous value, if any.
+    pub old_value: Option<String>,
+    /// New value, if any.
+    pub new_value: Option<String>,
+    /// Whether the value should be masked by default in the UI.
+    pub secret: bool,
+}
+
 #[uniffi::export(async_runtime = "tokio")]
 impl DernClient {
     /// The item types the editor offers for `vault`: the types its config
@@ -84,11 +240,275 @@ impl DernClient {
         self.item(vault, name).await
     }
 
-    /// Deletes an item. Deleting a shared item's link deletes only the
-    /// link.
+    /// Creates or updates a full rich item (tags, multi-URLs, favourite,
+    /// archived, custom sections), preserving existing attachments.
+    pub async fn put_rich_item(&self, vault: String, input: RichItemInput) -> Result<ItemDetail> {
+        let engine = self.engine().await?;
+        let vref = VaultRef::parse(&vault)?;
+        let name = input.name.trim().to_owned();
+        let mut core_input = to_core_rich(input)?;
+
+        // Preserve attachments from existing item (following link if needed).
+        let view = engine.open_vault(&vref).await?;
+        if let Some(existing) = view
+            .latest
+            .values()
+            .find(|i| !i.plaintext.deleted && i.plaintext.name == name)
+        {
+            if existing.plaintext.kind.as_str() == ItemType::LINK
+                && let Some(target_ref) = existing
+                    .plaintext
+                    .fields
+                    .get("vault")
+                    .and_then(|s| VaultRef::parse(s).ok())
+                && let Some(target_name) = existing.plaintext.fields.get("item")
+                && let Ok(target_view) = engine.open_vault(&target_ref).await
+                && let Some(target_item) = target_view
+                    .latest
+                    .values()
+                    .find(|i| !i.plaintext.deleted && i.plaintext.name == *target_name)
+            {
+                core_input.attachments = target_item.plaintext.attachments.clone();
+            } else {
+                core_input.attachments = existing.plaintext.attachments.clone();
+            }
+        }
+
+        engine.put_rich_item(&vref, core_input).await?;
+        drop(engine);
+        self.item(vault, name).await
+    }
+
+    /// Deletes an item immediately. Deleting a shared item's link deletes only
+    /// the link.
     pub async fn delete_item(&self, vault: String, name: String) -> Result<()> {
         let engine = self.engine().await?;
         engine.delete_item(&VaultRef::parse(&vault)?, &name).await?;
+        Ok(())
+    }
+
+    /// Soft-deletes an item into Trash, preserving its payload for restore.
+    pub async fn trash_item(&self, vault: String, name_or_id: String) -> Result<()> {
+        let engine = self.engine().await?;
+        engine
+            .trash_item(&VaultRef::parse(&vault)?, &name_or_id)
+            .await?;
+        Ok(())
+    }
+
+    /// Restores a soft-deleted item from Trash back to active/archived state.
+    pub async fn restore_trashed_item(&self, vault: String, name_or_id: String) -> Result<()> {
+        let engine = self.engine().await?;
+        engine
+            .restore_trashed_item(&VaultRef::parse(&vault)?, &name_or_id)
+            .await?;
+        Ok(())
+    }
+
+    /// Permanently purges a trashed item into a tombstone.
+    pub async fn purge_trashed_item(&self, vault: String, name_or_id: String) -> Result<()> {
+        let engine = self.engine().await?;
+        engine
+            .purge_trashed_item(&VaultRef::parse(&vault)?, &name_or_id)
+            .await?;
+        Ok(())
+    }
+
+    /// Sets or clears an item's favourite flag.
+    pub async fn set_item_favorite(
+        &self,
+        vault: String,
+        name_or_id: String,
+        favorite: bool,
+    ) -> Result<()> {
+        let engine = self.engine().await?;
+        engine
+            .set_item_favorite(&VaultRef::parse(&vault)?, &name_or_id, favorite)
+            .await?;
+        Ok(())
+    }
+
+    /// Sets or clears an item's archived flag.
+    pub async fn set_item_archived(
+        &self,
+        vault: String,
+        name_or_id: String,
+        archived: bool,
+    ) -> Result<()> {
+        let engine = self.engine().await?;
+        engine
+            .set_item_archived(&VaultRef::parse(&vault)?, &name_or_id, archived)
+            .await?;
+        Ok(())
+    }
+
+    /// Trashed items in `vault` from the local/cached view.
+    pub async fn trashed_items(&self, vault: String) -> Result<Vec<ItemSummary>> {
+        let engine = self.engine().await?;
+        let view = engine.read_vault(&VaultRef::parse(&vault)?).await?;
+        Ok(view
+            .trashed_items()
+            .into_iter()
+            .map(summary_of_view_item)
+            .collect())
+    }
+
+    /// Archived items in `vault` from the local/cached view.
+    pub async fn archived_items(&self, vault: String) -> Result<Vec<ItemSummary>> {
+        let engine = self.engine().await?;
+        let view = engine.read_vault(&VaultRef::parse(&vault)?).await?;
+        Ok(view
+            .archived_items()
+            .into_iter()
+            .map(summary_of_view_item)
+            .collect())
+    }
+
+    /// All trashed items across known vaults.
+    pub async fn all_trashed_items(&self) -> Result<Vec<VaultItemSummary>> {
+        let engine = self.engine().await?;
+        let vaults = known_or_listed_vaults(&engine).await?;
+        let views = join_all(vaults.iter().map(|v| engine.read_vault(v))).await;
+        let mut out = Vec::new();
+        for (vref, view) in vaults.iter().zip(views) {
+            let Ok(view) = view else { continue };
+            for item in view.trashed_items() {
+                out.push(VaultItemSummary {
+                    vault: vref.to_string(),
+                    vault_name: view.name.clone(),
+                    item: summary_of_view_item(item),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// All archived items across known vaults.
+    pub async fn all_archived_items(&self) -> Result<Vec<VaultItemSummary>> {
+        let engine = self.engine().await?;
+        let vaults = known_or_listed_vaults(&engine).await?;
+        let views = join_all(vaults.iter().map(|v| engine.read_vault(v))).await;
+        let mut out = Vec::new();
+        for (vref, view) in vaults.iter().zip(views) {
+            let Ok(view) = view else { continue };
+            for item in view.archived_items() {
+                out.push(VaultItemSummary {
+                    vault: vref.to_string(),
+                    vault_name: view.name.clone(),
+                    item: summary_of_view_item(item),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns all verified historical versions of an item (newest first).
+    pub async fn item_history(
+        &self,
+        vault: String,
+        name_or_id: String,
+    ) -> Result<Vec<ItemHistoryVersion>> {
+        let engine = self.engine().await?;
+        let mut versions = engine
+            .item_history(&VaultRef::parse(&vault)?, &name_or_id)
+            .await?;
+        versions.reverse();
+        Ok(versions.iter().map(history_entry_of).collect())
+    }
+
+    /// Computes field-by-field diff entries between two historical versions.
+    pub async fn item_version_diff(
+        &self,
+        vault: String,
+        name_or_id: String,
+        from_version: u64,
+        to_version: u64,
+    ) -> Result<Vec<ItemVersionDiffEntry>> {
+        let engine = self.engine().await?;
+        let versions = engine
+            .item_history(&VaultRef::parse(&vault)?, &name_or_id)
+            .await?;
+        let old_v = versions
+            .iter()
+            .find(|v| v.record.version == from_version)
+            .ok_or_else(|| DernError::new(format!("version {from_version} not found")))?;
+        let new_v = versions
+            .iter()
+            .find(|v| v.record.version == to_version)
+            .ok_or_else(|| DernError::new(format!("version {to_version} not found")))?;
+        Ok(diff_view_items(old_v, new_v))
+    }
+
+    /// Restores an item to a verified historical version (appending a new version).
+    pub async fn restore_item_version(
+        &self,
+        vault: String,
+        name_or_id: String,
+        version: u64,
+    ) -> Result<ItemDetail> {
+        let engine = self.engine().await?;
+        let vref = VaultRef::parse(&vault)?;
+        let rec = engine.restore_version(&vref, &name_or_id, version).await?;
+        let view = engine.read_vault(&vref).await?;
+        let resolved_name = view
+            .item_by_id(&rec.item_id)
+            .map_or_else(|_| name_or_id.clone(), |i| i.plaintext.name.clone());
+        drop(engine);
+        self.item(vault, resolved_name).await
+    }
+
+    /// Encrypts and uploads a file attachment onto an item.
+    pub async fn upload_attachment(
+        &self,
+        vault: String,
+        name_or_id: String,
+        filename: String,
+        mime_type: String,
+        data: Vec<u8>,
+    ) -> Result<AttachmentSummary> {
+        let engine = self.engine().await?;
+        let att = engine
+            .upload_attachment(
+                &VaultRef::parse(&vault)?,
+                &name_or_id,
+                &filename,
+                &mime_type,
+                &data,
+            )
+            .await?;
+        Ok(AttachmentSummary {
+            blob_id: att.blob_id.clone(),
+            filename: att.filename.clone(),
+            mime_type: att.mime_type.clone(),
+            size_bytes: att.size_bytes,
+        })
+    }
+
+    /// Downloads, verifies, and decrypts an item's attachment bytes.
+    pub async fn download_attachment(
+        &self,
+        vault: String,
+        name_or_id: String,
+        blob_id: String,
+    ) -> Result<Vec<u8>> {
+        let engine = self.engine().await?;
+        let (_meta, bytes) = engine
+            .download_attachment(&VaultRef::parse(&vault)?, &name_or_id, &blob_id)
+            .await?;
+        Ok(bytes.to_vec())
+    }
+
+    /// Removes an attachment from an item.
+    pub async fn delete_attachment(
+        &self,
+        vault: String,
+        name_or_id: String,
+        blob_id: String,
+    ) -> Result<()> {
+        let engine = self.engine().await?;
+        engine
+            .delete_attachment(&VaultRef::parse(&vault)?, &name_or_id, &blob_id)
+            .await?;
         Ok(())
     }
 
@@ -99,6 +519,391 @@ impl DernClient {
     pub fn generate_password(&self, length: u32, symbols: bool) -> String {
         generate_password(length, symbols)
     }
+}
+
+pub(crate) async fn known_or_listed_vaults(engine: &crate::MobileEngine) -> Result<Vec<VaultRef>> {
+    let known = engine.trust().known_vaults().await?;
+    if known.is_empty() {
+        Ok(engine.list_vaults().await?)
+    } else {
+        Ok(known)
+    }
+}
+
+pub(crate) fn parse_url_mode(mode: &str) -> Result<UrlMatchMode> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "" | "domain" => Ok(UrlMatchMode::Domain),
+        "host" => Ok(UrlMatchMode::Host),
+        "exact" => Ok(UrlMatchMode::Exact),
+        "startswith" | "starts_with" | "starts-with" => Ok(UrlMatchMode::StartsWith),
+        "never" => Ok(UrlMatchMode::Never),
+        other => Err(DernError::new(format!("unknown URL match mode {other:?}"))),
+    }
+}
+
+pub(crate) fn format_url_mode(mode: UrlMatchMode) -> String {
+    match mode {
+        UrlMatchMode::Domain => "domain",
+        UrlMatchMode::Host => "host",
+        UrlMatchMode::Exact => "exact",
+        UrlMatchMode::StartsWith => "startsWith",
+        UrlMatchMode::Never => "never",
+    }
+    .to_owned()
+}
+
+pub(crate) fn parse_custom_field_kind(kind: &str) -> Result<CustomFieldKind> {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "concealed" => Ok(CustomFieldKind::Concealed),
+        "" | "text" => Ok(CustomFieldKind::Text),
+        "url" => Ok(CustomFieldKind::Url),
+        "email" => Ok(CustomFieldKind::Email),
+        "totp" => Ok(CustomFieldKind::Totp),
+        "date" => Ok(CustomFieldKind::Date),
+        "monthyear" | "month_year" | "month-year" => Ok(CustomFieldKind::MonthYear),
+        "phone" => Ok(CustomFieldKind::Phone),
+        "address" => Ok(CustomFieldKind::Address),
+        "reference" => Ok(CustomFieldKind::Reference),
+        other => Err(DernError::new(format!(
+            "unknown custom field kind {other:?}"
+        ))),
+    }
+}
+
+pub(crate) fn format_custom_field_kind(kind: CustomFieldKind) -> String {
+    match kind {
+        CustomFieldKind::Concealed => "concealed",
+        CustomFieldKind::Text => "text",
+        CustomFieldKind::Url => "url",
+        CustomFieldKind::Email => "email",
+        CustomFieldKind::Totp => "totp",
+        CustomFieldKind::Date => "date",
+        CustomFieldKind::MonthYear => "monthYear",
+        CustomFieldKind::Phone => "phone",
+        CustomFieldKind::Address => "address",
+        CustomFieldKind::Reference => "reference",
+    }
+    .to_owned()
+}
+
+pub(crate) fn url_entries_of(urls: &[UrlBinding]) -> Vec<UrlBindingEntry> {
+    urls.iter()
+        .map(|u| UrlBindingEntry {
+            url: u.url.clone(),
+            mode: format_url_mode(u.mode),
+            label: u.label.clone(),
+        })
+        .collect()
+}
+
+pub(crate) fn section_entries_of(sections: &[CustomSection]) -> Vec<CustomSectionEntry> {
+    sections
+        .iter()
+        .map(|s| CustomSectionEntry {
+            title: s.title.clone(),
+            fields: s
+                .fields
+                .iter()
+                .map(|f| CustomFieldEntry {
+                    label: f.label.clone(),
+                    value: f.value.clone(),
+                    kind: format_custom_field_kind(f.kind),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+pub(crate) fn attachment_summaries_of(
+    attachments: &[dern_core::item::AttachmentRef],
+) -> Vec<AttachmentSummary> {
+    attachments
+        .iter()
+        .map(|a| AttachmentSummary {
+            blob_id: a.blob_id.clone(),
+            filename: a.filename.clone(),
+            mime_type: a.mime_type.clone(),
+            size_bytes: a.size_bytes,
+        })
+        .collect()
+}
+
+fn history_entry_of(item: &ViewItem) -> ItemHistoryVersion {
+    let pt = &item.plaintext;
+    ItemHistoryVersion {
+        version: item.record.version,
+        author_did: item.record.author.did.clone(),
+        author_device: item.record.author.device.to_string(),
+        updated_at: pt.updated_at,
+        name: pt.name.clone(),
+        kind: pt.kind.as_str().to_owned(),
+        fields: pt
+            .fields
+            .iter()
+            .map(|(k, v)| ItemField {
+                key: k.clone(),
+                value: v.clone(),
+                derived: false,
+            })
+            .collect(),
+        notes: pt.notes.clone(),
+        tags: pt.tags.clone(),
+        favorite: pt.favorite,
+        archived: pt.archived,
+        trashed: pt.is_trashed(),
+        deleted: pt.deleted,
+        urls: url_entries_of(&pt.urls),
+        sections: section_entries_of(&pt.sections),
+        attachments: attachment_summaries_of(&pt.attachments),
+    }
+}
+
+fn is_secret_field_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    !matches!(
+        lower.as_str(),
+        "username"
+            | "email"
+            | "user"
+            | "url"
+            | "website"
+            | "host"
+            | "hostname"
+            | "port"
+            | "database"
+            | "name"
+            | "tags"
+            | "favorite"
+            | "archived"
+            | "kind"
+            | "holder"
+            | "expiry"
+            | "rpid"
+            | "rpname"
+    )
+}
+
+fn diff_view_items(old_v: &ViewItem, new_v: &ViewItem) -> Vec<ItemVersionDiffEntry> {
+    let a = &old_v.plaintext;
+    let b = &new_v.plaintext;
+    let mut diffs = Vec::new();
+    let mut push_change = |key: String, old: Option<String>, new: Option<String>, secret: bool| {
+        if old == new {
+            return;
+        }
+        let change = match (&old, &new) {
+            (None, Some(_)) => "added",
+            (Some(_), None) => "removed",
+            _ => "changed",
+        }
+        .to_owned();
+        diffs.push(ItemVersionDiffEntry {
+            key,
+            change,
+            old_value: old,
+            new_value: new,
+            secret,
+        });
+    };
+
+    if a.name != b.name {
+        push_change(
+            "Name".into(),
+            Some(a.name.clone()),
+            Some(b.name.clone()),
+            false,
+        );
+    }
+    if a.kind != b.kind {
+        push_change(
+            "Type".into(),
+            Some(a.kind.as_str().to_owned()),
+            Some(b.kind.as_str().to_owned()),
+            false,
+        );
+    }
+    let all_keys: BTreeSet<&String> = a.fields.keys().chain(b.fields.keys()).collect();
+    for k in all_keys {
+        push_change(
+            k.clone(),
+            a.fields.get(k).cloned(),
+            b.fields.get(k).cloned(),
+            is_secret_field_key(k),
+        );
+    }
+    if a.notes != b.notes {
+        push_change("Notes".into(), a.notes.clone(), b.notes.clone(), true);
+    }
+    if a.tags != b.tags {
+        push_change(
+            "Tags".into(),
+            (!a.tags.is_empty()).then(|| a.tags.join(", ")),
+            (!b.tags.is_empty()).then(|| b.tags.join(", ")),
+            false,
+        );
+    }
+    if a.favorite != b.favorite {
+        push_change(
+            "Favorite".into(),
+            Some(a.favorite.to_string()),
+            Some(b.favorite.to_string()),
+            false,
+        );
+    }
+    if a.archived != b.archived {
+        push_change(
+            "Archived".into(),
+            Some(a.archived.to_string()),
+            Some(b.archived.to_string()),
+            false,
+        );
+    }
+    if a.urls != b.urls {
+        let fmt_urls = |urls: &[UrlBinding]| {
+            (!urls.is_empty()).then(|| {
+                urls.iter()
+                    .map(|u| format!("{} ({})", u.url, format_url_mode(u.mode)))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        };
+        push_change("URLs".into(), fmt_urls(&a.urls), fmt_urls(&b.urls), false);
+    }
+    if a.sections != b.sections {
+        diff_sections(&a.sections, &b.sections, &mut diffs);
+    }
+    diffs
+}
+
+fn diff_sections(
+    old_secs: &[CustomSection],
+    new_secs: &[CustomSection],
+    diffs: &mut Vec<ItemVersionDiffEntry>,
+) {
+    let map_secs = |secs: &[CustomSection]| -> BTreeMap<String, (String, bool)> {
+        let mut m = BTreeMap::new();
+        for s in secs {
+            for f in &s.fields {
+                let k = format!("{} · {}", s.title, f.label);
+                let sec = matches!(f.kind, CustomFieldKind::Concealed | CustomFieldKind::Totp);
+                m.insert(k, (f.value.clone(), sec));
+            }
+        }
+        m
+    };
+    let am = map_secs(old_secs);
+    let bm = map_secs(new_secs);
+    let skeys: BTreeSet<&String> = am.keys().chain(bm.keys()).collect();
+    for sk in skeys {
+        let av = am.get(sk);
+        let bv = bm.get(sk);
+        let old = av.map(|x| x.0.clone());
+        let new = bv.map(|x| x.0.clone());
+        if old == new {
+            continue;
+        }
+        let change = match (&old, &new) {
+            (None, Some(_)) => "added",
+            (Some(_), None) => "removed",
+            _ => "changed",
+        }
+        .to_owned();
+        let secret = av.is_some_and(|x| x.1) || bv.is_some_and(|x| x.1);
+        diffs.push(ItemVersionDiffEntry {
+            key: sk.clone(),
+            change,
+            old_value: old,
+            new_value: new,
+            secret,
+        });
+    }
+}
+
+pub(crate) fn find_item_including_archived_trashed<'a>(
+    view: &'a VaultView,
+    name_or_id: &str,
+) -> Option<&'a ViewItem> {
+    view.latest.get(name_or_id).or_else(|| {
+        view.latest
+            .values()
+            .find(|i| !i.plaintext.deleted && i.plaintext.name == name_or_id)
+    })
+}
+
+pub(crate) fn to_core_rich(input: RichItemInput) -> Result<CoreRichItemInput> {
+    let name = input.name.trim();
+    if name.is_empty() {
+        return Err(DernError::new("give the item a name"));
+    }
+    let mut fields = BTreeMap::new();
+    for f in input.fields {
+        let key = f.key.trim();
+        if key.is_empty() || f.value.is_empty() {
+            continue;
+        }
+        if fields.insert(key.to_owned(), f.value).is_some() {
+            return Err(DernError::new(format!("the field {key:?} is given twice")));
+        }
+    }
+    let mut tags = Vec::new();
+    for t in input.tags {
+        let clean = t.trim().to_owned();
+        if !clean.is_empty() && !tags.contains(&clean) {
+            tags.push(clean);
+        }
+    }
+    let mut urls = Vec::new();
+    for u in input.urls {
+        let url_str = u.url.trim().to_owned();
+        if url_str.is_empty() {
+            continue;
+        }
+        urls.push(UrlBinding {
+            url: url_str,
+            mode: parse_url_mode(&u.mode)?,
+            label: u
+                .label
+                .map(|l| l.trim().to_owned())
+                .filter(|l| !l.is_empty()),
+        });
+    }
+    let mut sections = Vec::new();
+    for s in input.sections {
+        let title = s.title.trim().to_owned();
+        if title.is_empty() {
+            continue;
+        }
+        let mut sfields = Vec::new();
+        for cf in s.fields {
+            let label = cf.label.trim().to_owned();
+            if label.is_empty() || cf.value.is_empty() {
+                continue;
+            }
+            sfields.push(CustomField {
+                label,
+                value: cf.value,
+                kind: parse_custom_field_kind(&cf.kind)?,
+            });
+        }
+        if !sfields.is_empty() {
+            sections.push(CustomSection {
+                title,
+                fields: sfields,
+            });
+        }
+    }
+    Ok(CoreRichItemInput {
+        name: name.to_owned(),
+        kind: ItemType::parse(input.kind.trim())?,
+        fields,
+        notes: input.notes.filter(|n| !n.trim().is_empty()),
+        tags,
+        favorite: input.favorite,
+        archived: input.archived,
+        urls,
+        sections,
+        attachments: Vec::new(),
+    })
 }
 
 fn to_core(input: ItemInput) -> Result<CoreItemInput> {
@@ -146,17 +951,26 @@ fn generate_password(length: u32, symbols: bool) -> String {
     }
 }
 
+fn map_cue_tier(tier: dern_cue::FieldTier) -> FieldTier {
+    match tier {
+        dern_cue::FieldTier::Primary => FieldTier::Primary,
+        dern_cue::FieldTier::Secondary => FieldTier::Secondary,
+        dern_cue::FieldTier::Tertiary => FieldTier::Tertiary,
+    }
+}
+
 /// Fields of the core types, from `dern_cue::core_types`, as the editor
 /// offers them. Derived fields, such as `#Database.url`, are left out.
 // A table with one arm per core type: splitting it would not read better.
 #[allow(clippy::too_many_lines)]
 fn core_spec(kind: &str) -> Option<(&'static str, Vec<FieldSpec>, bool)> {
-    let f = |key: &str, required: bool, secret: bool| FieldSpec {
+    let f = |key: &str, required: bool, secret: bool, tier: FieldTier| FieldSpec {
         key: key.to_owned(),
         required,
         secret,
         multiline: false,
         hint: None,
+        tier,
     };
     let hinted = |mut spec: FieldSpec, hint: &str| {
         spec.hint = Some(hint.to_owned());
@@ -169,40 +983,50 @@ fn core_spec(kind: &str) -> Option<(&'static str, Vec<FieldSpec>, bool)> {
     Some(match kind {
         "Secret" => (
             "A single secret value.",
-            vec![f("value", true, true)],
+            vec![f("value", true, true, FieldTier::Primary)],
             false,
         ),
         "Login" => (
             "A website or service login.",
             vec![
-                f("username", false, false),
-                f("password", true, true),
-                hinted(f("url", false, false), "https://…"),
-                hinted(f("totp", false, true), "otpauth:// URI or base32 secret"),
+                f("username", false, false, FieldTier::Primary),
+                f("password", true, true, FieldTier::Primary),
+                hinted(f("url", false, false, FieldTier::Secondary), "https://…"),
+                hinted(
+                    f("totp", false, true, FieldTier::Primary),
+                    "otpauth:// URI or base32 secret",
+                ),
             ],
             false,
         ),
-        "Note" => ("Free text.", vec![multiline(f("text", true, false))], false),
+        "Note" => (
+            "Free text.",
+            vec![multiline(f("text", true, false, FieldTier::Primary))],
+            false,
+        ),
         "Env" => ("Environment variables, one per field.", Vec::new(), true),
         "ApiKey" => (
             "An API key, optionally with its service and secret half.",
             vec![
-                f("key", true, true),
-                f("secret", false, true),
-                f("service", false, false),
+                f("key", true, true, FieldTier::Primary),
+                f("secret", false, true, FieldTier::Primary),
+                f("service", false, false, FieldTier::Secondary),
             ],
             false,
         ),
         "Database" => (
             "Database credentials; the URL is derived.",
             vec![
-                f("user", true, false),
-                f("password", true, true),
-                f("host", true, false),
-                hinted(f("port", false, false), "defaults to 5432"),
-                f("name", true, false),
+                f("user", true, false, FieldTier::Primary),
+                f("password", true, true, FieldTier::Primary),
+                f("host", true, false, FieldTier::Primary),
                 hinted(
-                    f("scheme", false, false),
+                    f("port", false, false, FieldTier::Secondary),
+                    "defaults to 5432",
+                ),
+                f("name", true, false, FieldTier::Primary),
+                hinted(
+                    f("scheme", false, false, FieldTier::Secondary),
                     "postgres (default), mysql or mongodb",
                 ),
             ],
@@ -211,45 +1035,222 @@ fn core_spec(kind: &str) -> Option<(&'static str, Vec<FieldSpec>, bool)> {
         "SshKey" => (
             "An SSH key pair.",
             vec![
-                multiline(f("privateKey", true, true)),
-                hinted(f("publicKey", false, false), "ssh-… or ecdsa-…"),
-                f("passphrase", false, true),
+                multiline(f("privateKey", true, true, FieldTier::Primary)),
+                hinted(
+                    f("publicKey", false, false, FieldTier::Primary),
+                    "ssh-… or ecdsa-…",
+                ),
+                f("passphrase", false, true, FieldTier::Secondary),
             ],
             false,
         ),
         "CreditCard" => (
             "A payment card.",
             vec![
-                f("holder", true, false),
-                f("number", true, true),
-                hinted(f("expiry", true, false), "MM/YY"),
-                hinted(f("cvc", true, true), "3 or 4 digits"),
-                hinted(f("pin", false, true), "4 to 8 digits"),
+                f("holder", true, false, FieldTier::Primary),
+                f("number", true, true, FieldTier::Primary),
+                hinted(f("expiry", true, false, FieldTier::Primary), "MM/YY"),
+                hinted(f("cvc", true, true, FieldTier::Primary), "3 or 4 digits"),
+                hinted(f("pin", false, true, FieldTier::Secondary), "4 to 8 digits"),
             ],
             false,
         ),
         "Passport" => (
             "A passport.",
             vec![
-                f("number", true, true),
-                hinted(f("country", true, false), "ISO 3166-1 alpha-3, such as GBR"),
-                f("surname", true, false),
-                f("givenNames", true, false),
-                hinted(f("dateOfBirth", true, false), "YYYY-MM-DD"),
-                hinted(f("issued", false, false), "YYYY-MM-DD"),
-                hinted(f("expires", true, false), "YYYY-MM-DD"),
+                f("number", true, true, FieldTier::Primary),
+                hinted(
+                    f("country", true, false, FieldTier::Secondary),
+                    "ISO 3166-1 alpha-3, such as GBR",
+                ),
+                f("surname", true, false, FieldTier::Primary),
+                f("givenNames", true, false, FieldTier::Primary),
+                hinted(
+                    f("dateOfBirth", true, false, FieldTier::Secondary),
+                    "YYYY-MM-DD",
+                ),
+                hinted(f("issued", false, false, FieldTier::Tertiary), "YYYY-MM-DD"),
+                hinted(f("expires", true, false, FieldTier::Primary), "YYYY-MM-DD"),
             ],
             false,
         ),
         "DrivingLicence" => (
             "A driving licence.",
             vec![
-                f("number", true, true),
-                hinted(f("country", true, false), "such as GB or GBR"),
-                f("surname", true, false),
-                f("givenNames", true, false),
-                hinted(f("expires", true, false), "YYYY-MM-DD"),
-                f("categories", false, false),
+                f("number", true, true, FieldTier::Primary),
+                hinted(
+                    f("country", true, false, FieldTier::Secondary),
+                    "such as GB or GBR",
+                ),
+                f("surname", true, false, FieldTier::Primary),
+                f("givenNames", true, false, FieldTier::Primary),
+                hinted(f("expires", true, false, FieldTier::Primary), "YYYY-MM-DD"),
+                f("categories", false, false, FieldTier::Tertiary),
+            ],
+            false,
+        ),
+        "Passkey" => (
+            "A WebAuthn / FIDO2 passkey.",
+            vec![
+                f("rpId", true, false, FieldTier::Primary),
+                f("rpName", false, false, FieldTier::Primary),
+                f("userName", true, false, FieldTier::Primary),
+                f("userDisplayName", false, false, FieldTier::Secondary),
+                f("userHandle", false, false, FieldTier::Tertiary),
+                f("credentialId", true, false, FieldTier::Secondary),
+                f("privateKey", true, true, FieldTier::Tertiary),
+                f("publicKey", false, false, FieldTier::Tertiary),
+                f("signCount", false, false, FieldTier::Secondary),
+            ],
+            false,
+        ),
+        "BankAccount" => (
+            "A bank account.",
+            vec![
+                f("bankName", true, false, FieldTier::Primary),
+                f("accountHolder", false, false, FieldTier::Secondary),
+                f("accountType", false, false, FieldTier::Secondary),
+                f("routingNumber", false, false, FieldTier::Primary),
+                f("accountNumber", true, true, FieldTier::Primary),
+                f("iban", false, true, FieldTier::Secondary),
+                f("swiftBic", false, false, FieldTier::Secondary),
+                f("sortCode", false, false, FieldTier::Primary),
+                f("branchPhone", false, false, FieldTier::Tertiary),
+                f("pin", false, true, FieldTier::Tertiary),
+            ],
+            false,
+        ),
+        "CryptoWallet" => (
+            "A cryptocurrency wallet.",
+            vec![
+                f("walletName", true, false, FieldTier::Primary),
+                f("network", false, false, FieldTier::Secondary),
+                f("address", false, false, FieldTier::Primary),
+                multiline(f("seedPhrase", false, true, FieldTier::Primary)),
+                multiline(f("privateKey", false, true, FieldTier::Secondary)),
+                f("derivationPath", false, false, FieldTier::Tertiary),
+                f("pin", false, true, FieldTier::Tertiary),
+            ],
+            false,
+        ),
+        "SoftwareLicense" => (
+            "A software license key.",
+            vec![
+                f("product", true, false, FieldTier::Primary),
+                f("version", false, false, FieldTier::Secondary),
+                f("licenseKey", true, true, FieldTier::Primary),
+                f("registeredTo", false, false, FieldTier::Secondary),
+                f("email", false, false, FieldTier::Secondary),
+                f("company", false, false, FieldTier::Tertiary),
+                hinted(
+                    f("purchaseDate", false, false, FieldTier::Tertiary),
+                    "YYYY-MM-DD",
+                ),
+                hinted(
+                    f("expires", false, false, FieldTier::Secondary),
+                    "YYYY-MM-DD",
+                ),
+                f("publisher", false, false, FieldTier::Tertiary),
+                f("website", false, false, FieldTier::Tertiary),
+            ],
+            false,
+        ),
+        "Identity" => (
+            "A personal identity and address.",
+            vec![
+                f("firstName", true, false, FieldTier::Primary),
+                f("middleName", false, false, FieldTier::Tertiary),
+                f("lastName", true, false, FieldTier::Primary),
+                f("username", false, false, FieldTier::Secondary),
+                f("email", false, false, FieldTier::Primary),
+                f("phone", false, false, FieldTier::Primary),
+                hinted(
+                    f("birthDate", false, false, FieldTier::Tertiary),
+                    "YYYY-MM-DD",
+                ),
+                f("company", false, false, FieldTier::Tertiary),
+                f("jobTitle", false, false, FieldTier::Tertiary),
+                f("street", false, false, FieldTier::Secondary),
+                f("city", false, false, FieldTier::Secondary),
+                f("region", false, false, FieldTier::Secondary),
+                f("postalCode", false, false, FieldTier::Secondary),
+                f("country", false, false, FieldTier::Secondary),
+                f("website", false, false, FieldTier::Tertiary),
+            ],
+            false,
+        ),
+        "Server" => (
+            "A remote server and SSH credentials.",
+            vec![
+                f("host", true, false, FieldTier::Primary),
+                f("port", false, false, FieldTier::Secondary),
+                f("username", true, false, FieldTier::Primary),
+                f("password", false, true, FieldTier::Primary),
+                multiline(f("sshKey", false, true, FieldTier::Primary)),
+                f("adminUrl", false, false, FieldTier::Secondary),
+                f("hostingProvider", false, false, FieldTier::Tertiary),
+            ],
+            false,
+        ),
+        "WirelessRouter" => (
+            "A Wi-Fi network and router admin credentials.",
+            vec![
+                f("ssid", true, false, FieldTier::Primary),
+                f("password", true, true, FieldTier::Primary),
+                f("security", false, false, FieldTier::Secondary),
+                f("adminUrl", false, false, FieldTier::Secondary),
+                f("adminUsername", false, false, FieldTier::Secondary),
+                f("adminPassword", false, true, FieldTier::Secondary),
+                f("macAddress", false, false, FieldTier::Tertiary),
+                f("stationName", false, false, FieldTier::Tertiary),
+            ],
+            false,
+        ),
+        "MedicalRecord" => (
+            "A medical record.",
+            vec![
+                f("patientName", true, false, FieldTier::Primary),
+                hinted(f("date", false, false, FieldTier::Tertiary), "YYYY-MM-DD"),
+                f("provider", false, false, FieldTier::Primary),
+                f("providerPhone", false, false, FieldTier::Secondary),
+                f("reason", false, false, FieldTier::Tertiary),
+                f("medication", false, false, FieldTier::Secondary),
+                f("dosage", false, false, FieldTier::Secondary),
+                f("policyNumber", false, false, FieldTier::Secondary),
+                f("groupNumber", false, false, FieldTier::Secondary),
+                f("bloodType", false, false, FieldTier::Primary),
+                f("allergies", false, false, FieldTier::Primary),
+                multiline(f("notes", false, false, FieldTier::Tertiary)),
+            ],
+            false,
+        ),
+        "Membership" => (
+            "A club or organization membership.",
+            vec![
+                f("organization", true, false, FieldTier::Primary),
+                f("memberName", false, false, FieldTier::Primary),
+                f("memberId", true, false, FieldTier::Primary),
+                f("pin", false, true, FieldTier::Secondary),
+                hinted(f("since", false, false, FieldTier::Tertiary), "YYYY-MM-DD"),
+                hinted(
+                    f("expires", false, false, FieldTier::Secondary),
+                    "YYYY-MM-DD",
+                ),
+                f("telephone", false, false, FieldTier::Tertiary),
+                f("website", false, false, FieldTier::Secondary),
+            ],
+            false,
+        ),
+        "Document" => (
+            "A document reference.",
+            vec![
+                f("title", true, false, FieldTier::Primary),
+                multiline(f("description", false, false, FieldTier::Secondary)),
+                f("category", false, false, FieldTier::Secondary),
+                hinted(f("issued", false, false, FieldTier::Tertiary), "YYYY-MM-DD"),
+                hinted(f("expires", false, false, FieldTier::Primary), "YYYY-MM-DD"),
+                f("issuer", false, false, FieldTier::Secondary),
+                f("reference", false, false, FieldTier::Primary),
             ],
             false,
         ),
@@ -281,22 +1282,71 @@ fn core_types() -> Vec<ItemTypeInfo> {
         .collect()
 }
 
-/// The definitions (`#Name: ...` at the start of a line) in a config's
-/// files, `#Secret` first and the rest by name.
+/// The definitions (`#Name: ...`) in a config's files, `#Secret` first and
+/// the rest by name, enriched with parsed CUE fields and `@dern(...)` tiers.
 fn types_in<'a>(files: impl Iterator<Item = &'a str>) -> Vec<ItemTypeInfo> {
-    let mut names: Vec<&str> = files
-        .flat_map(str::lines)
-        .filter_map(|line| {
-            let rest = line.strip_prefix('#')?;
-            let (name, _) = rest.split_once(':')?;
-            (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-                .then_some(name)
+    let parsed = dern_cue::parse_types(files);
+
+    parsed
+        .into_iter()
+        .map(|meta| {
+            let parsed_fields: Vec<(FieldSpec, bool)> = meta
+                .fields
+                .iter()
+                .filter(|f| !f.derived)
+                .map(|f| {
+                    (
+                        FieldSpec {
+                            key: f.key.clone(),
+                            required: f.required,
+                            secret: f.secret,
+                            multiline: f.multiline,
+                            hint: f.hint.clone(),
+                            tier: map_cue_tier(f.tier),
+                        },
+                        f.explicit_tier,
+                    )
+                })
+                .collect();
+
+            match core_spec(&meta.name) {
+                Some((description, mut fields, open)) => {
+                    for (pf, explicit_tier) in parsed_fields {
+                        if let Some(existing) = fields.iter_mut().find(|f| f.key == pf.key) {
+                            if explicit_tier {
+                                existing.tier = pf.tier;
+                            }
+                            if pf.secret {
+                                existing.secret = true;
+                            }
+                            if pf.multiline {
+                                existing.multiline = true;
+                            }
+                            if pf.hint.is_some() {
+                                existing.hint = pf.hint;
+                            }
+                        } else {
+                            fields.push(pf);
+                        }
+                    }
+                    ItemTypeInfo {
+                        kind: format!("#{}", meta.name),
+                        description: description.to_owned(),
+                        fields,
+                        open: open || meta.open,
+                    }
+                }
+                None => ItemTypeInfo {
+                    kind: format!("#{}", meta.name),
+                    description: meta
+                        .description
+                        .unwrap_or_else(|| "Defined by this vault's config.".to_owned()),
+                    fields: parsed_fields.into_iter().map(|(f, _)| f).collect(),
+                    open: meta.open,
+                },
+            }
         })
-        .collect();
-    names.sort_unstable();
-    names.dedup();
-    names.sort_by_key(|n| *n != "Secret");
-    names.into_iter().map(info).collect()
+        .collect()
 }
 
 #[cfg(test)]
@@ -346,6 +1396,55 @@ mod tests {
         assert_eq!(kinds, ["#Secret", "#Login", "#Wifi"]);
         let wifi = info("Wifi");
         assert!(wifi.open && wifi.fields.is_empty());
+    }
+
+    #[test]
+    fn types_in_extracts_custom_fields_and_respects_vault_tier_overrides() {
+        let files = [r#"package vault
+
+// Office Wi-Fi credentials.
+#Wifi: {
+	ssid: string @dern(primary)
+	passphrase: string @dern(secondary, secret)
+	mac?: string @dern(tertiary, hint="aa:bb:cc:dd:ee:ff")
+}
+
+#Login: {
+	username?: string @dern(secondary)
+	url?: string @dern(primary)
+}
+
+#CustomBadge: {
+	issued?: string @dern(primary)
+}
+
+#Passport: {
+	issued?: string
+}
+"#];
+        let types = types_in(files.into_iter());
+        let wifi = types.iter().find(|t| t.kind == "#Wifi").unwrap();
+        assert_eq!(wifi.description, "Office Wi-Fi credentials.");
+        assert!(!wifi.open);
+        assert_eq!(wifi.fields.len(), 3);
+        assert_eq!(wifi.fields[0].key, "ssid");
+        assert_eq!(wifi.fields[0].tier, FieldTier::Primary);
+        assert_eq!(wifi.fields[1].key, "passphrase");
+        assert_eq!(wifi.fields[1].tier, FieldTier::Secondary);
+        assert!(wifi.fields[1].secret);
+        assert_eq!(wifi.fields[2].key, "mac");
+        assert_eq!(wifi.fields[2].tier, FieldTier::Tertiary);
+        assert_eq!(wifi.fields[2].hint.as_deref(), Some("aa:bb:cc:dd:ee:ff"));
+
+        let login = types.iter().find(|t| t.kind == "#Login").unwrap();
+        let username = login.fields.iter().find(|f| f.key == "username").unwrap();
+        let url = login.fields.iter().find(|f| f.key == "url").unwrap();
+        assert_eq!(username.tier, FieldTier::Secondary);
+        assert_eq!(url.tier, FieldTier::Primary);
+
+        let passport = types.iter().find(|t| t.kind == "#Passport").unwrap();
+        let issued = passport.fields.iter().find(|f| f.key == "issued").unwrap();
+        assert_eq!(issued.tier, FieldTier::Tertiary);
     }
 
     #[test]

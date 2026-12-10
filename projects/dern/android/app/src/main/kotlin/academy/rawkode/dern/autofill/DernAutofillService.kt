@@ -1,6 +1,5 @@
 package academy.rawkode.dern.autofill
 
-import android.content.Intent
 import android.os.Build
 import android.os.CancellationSignal
 import android.service.autofill.AutofillService
@@ -11,6 +10,7 @@ import android.service.autofill.SaveRequest
 import android.view.inputmethod.InlineSuggestionsRequest
 import academy.rawkode.dern.DernApplication
 import academy.rawkode.dern.core.DeviceStatus
+import academy.rawkode.dern.core.TotpEntry
 import academy.rawkode.dern.core.autofillMatches
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -20,29 +20,84 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /**
- * Offers Dern's logins to other apps and web pages, in the keyboard where
- * it can show them, and offers to save new ones. No secret leaves Dern
- * until the user picks a login: each choice opens [AutofillActivity], which
- * unlocks Dern if needed and reads the item then.
+ * Offers Dern's logins, payment cards, identities, and manual field picks to
+ * other apps and web pages, in the keyboard where it can show them, and offers
+ * to save new logins. No secret, card number, or identity detail leaves Dern
+ * until the user explicitly picks an entry in [AutofillActivity], which unlocks
+ * Dern if needed and reads the item then.
  */
 class DernAutofillService : AutofillService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     override fun onFillRequest(request: FillRequest, cancel: CancellationSignal, callback: FillCallback) {
-        val form = parseLoginForm(request.fillContexts.last().structure)
-        if (form.isEmpty || form.packageName == packageName) {
+        val app = application as DernApplication
+        app.checkAutoLockDeadline()
+
+        val manualRequest = (request.flags and FillRequest.FLAG_MANUAL_REQUEST) != 0
+        val form = parseLoginForm(
+            context = this,
+            structure = request.fillContexts.last().structure,
+            allowHidden = false,
+            manualRequest = manualRequest,
+        )
+        if (form.conflictingWebDomain || form.isEmpty || form.packageName == packageName) {
             callback.onSuccess(null)
             return
         }
         val keyboard = keyboardRequest(request)
-        val client = (application as DernApplication).client
+        val certs = TrustedBrowsers.apkCertSha256s(this, form.packageName)
+        val client = app.client
         val job = scope.launch {
             val response = try {
                 val suggestions = Suggestions(this@DernAutofillService, form, keyboard)
                 if (client.status() == DeviceStatus.UNLOCKED) {
-                    val logins = LoginIndex.get(client)
-                    val matches = autofillMatches(logins, form.webDomain, form.packageName)
-                    suggestions.unlocked(matches, { client.generatePassword(GENERATED_LENGTH, true) }, emailsOf(logins))
+                    val isOtpOnly = form.isOtpOnly
+                    val totpMatches: List<TotpEntry>
+                    val matches: List<academy.rawkode.dern.core.LoginEntry>
+                    val totpKeys: Set<Pair<String, String>>
+                    val emails: List<String>
+                    if (isOtpOnly) {
+                        val allTotps = LoginIndex.totps(client)
+                        val byKey = allTotps.associateBy { it.vault to it.name }
+                        totpMatches = autofillMatches(
+                            allTotps.map { it.toLoginEntry() },
+                            form.webDomain,
+                            form.webScheme,
+                            form.packageName,
+                            certs,
+                        ).mapNotNull { byKey[it.vault to it.name] }
+                        matches = emptyList()
+                        totpKeys = emptySet()
+                        emails = emptyList()
+                    } else if (form.hasLogin) {
+                        val logins = LoginIndex.get(client)
+                        matches = autofillMatches(
+                            logins,
+                            form.webDomain,
+                            form.webScheme,
+                            form.packageName,
+                            certs,
+                        )
+                        totpKeys = LoginIndex.totps(client).map { it.vault to it.name }.toSet()
+                        totpMatches = emptyList()
+                        emails = emailsOf(logins)
+                    } else {
+                        matches = emptyList()
+                        totpMatches = emptyList()
+                        totpKeys = emptySet()
+                        emails = emptyList()
+                    }
+                    val cards = if (form.hasCard) LoginIndex.cards(client) else emptyList()
+                    val identities = if (form.hasIdentity) LoginIndex.identities(client) else emptyList()
+                    suggestions.unlocked(
+                        matches = matches,
+                        cards = cards,
+                        identities = identities,
+                        totpMatches = totpMatches,
+                        totpKeys = totpKeys,
+                        canGenerate = true,
+                        emails = emails,
+                    )
                 } else {
                     suggestions.locked()
                 }
@@ -57,18 +112,51 @@ class DernAutofillService : AutofillService() {
     }
 
     override fun onSaveRequest(request: SaveRequest, callback: SaveCallback) {
-        val form = parseLoginForm(request.fillContexts.last().structure)
-        val password = form.password
-        if (password == null || form.packageName == packageName) {
+        val app = application as DernApplication
+        app.checkAutoLockDeadline()
+
+        val latest = parseLoginForm(this, request.fillContexts.last().structure, allowHidden = true)
+        val password = latest.password
+        if (latest.conflictingWebDomain || password.isNullOrEmpty() || latest.packageName == packageName) {
             callback.onSuccess()
             return
         }
-        val intent = Intent(this, AutofillSaveActivity::class.java)
-            .putExtra(AutofillSaveActivity.EXTRA_USERNAME, form.username)
-            .putExtra(AutofillSaveActivity.EXTRA_PASSWORD, password)
-            .putExtra(AutofillSaveActivity.EXTRA_WEB_DOMAIN, form.webDomain)
-            .putExtra(AutofillSaveActivity.EXTRA_PACKAGE, form.packageName)
-        callback.onSuccess(Suggestions.pending(this, intent, Suggestions.SAVE_REQUEST))
+        val previous = if (latest.username.isNullOrBlank() && request.fillContexts.size > 1) {
+            request.fillContexts.dropLast(1).asReversed().map { ctx ->
+                val parsed = parseLoginForm(this, ctx.structure, allowHidden = true)
+                DelayedSaveContext(
+                    packageName = parsed.packageName,
+                    webDomain = parsed.webDomain,
+                    webScheme = parsed.webScheme,
+                    conflictingWebDomain = parsed.conflictingWebDomain,
+                    username = parsed.username,
+                )
+            }
+        } else {
+            emptyList()
+        }
+        val resolvedUsername = resolveDelayedUsername(
+            latest = DelayedSaveContext(
+                packageName = latest.packageName,
+                webDomain = latest.webDomain,
+                webScheme = latest.webScheme,
+                conflictingWebDomain = latest.conflictingWebDomain,
+                username = latest.username,
+            ),
+            previousNewestFirst = previous,
+        )
+        val certSha256 = TrustedBrowsers.apkCertSha256s(this, latest.packageName).firstOrNull()
+        val token = PendingSaveRegistry.put(
+            PendingSave(
+                username = resolvedUsername,
+                password = password.toCharArray(),
+                webDomain = latest.webDomain,
+                webScheme = latest.webScheme,
+                packageName = latest.packageName,
+                certSha256 = certSha256,
+            ),
+        )
+        callback.onSuccess(Suggestions.pending(this, AutofillSaveActivity.intent(this, token), oneShot = true))
     }
 
     override fun onDestroy() {
@@ -78,8 +166,4 @@ class DernAutofillService : AutofillService() {
 
     private fun keyboardRequest(request: FillRequest): InlineSuggestionsRequest? =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) request.inlineSuggestionsRequest else null
-
-    private companion object {
-        val GENERATED_LENGTH = 24u
-    }
 }
