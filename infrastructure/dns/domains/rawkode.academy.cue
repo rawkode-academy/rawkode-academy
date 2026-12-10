@@ -35,6 +35,9 @@ zones: "rawkode.academy": zone.#CloudflareRegistrar & zone.#Gmail & zone.#WwwToA
 		billing: target: "hosted-checkout.stripecdn.com"
 		grafana: target: "rawkodeacademy.grafana.net"
 		rpc: {target: "rawkode-academy-rpc.pages.dev", proxied: true}
+		// Tartan, the forge, on Fly.io (projects/tartan/deploy/fly). Not proxied:
+		// Fly terminates TLS and issues the certificate itself.
+		code: target: "rawkode-academy-tartan.fly.dev"
 	}
 
 	txt: {

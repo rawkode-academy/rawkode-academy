@@ -4,7 +4,10 @@
 # as ghcr.io/rawkode-academy/tartan with the tags latest and the commit SHA. Pull requests build
 # it without publishing. On main, the first-party CUE modules (tartan.rawkode.academy/types,
 # Issues and Kanban, with their WebAssembly components) are published to
-# ghcr.io/rawkode-academy/tartan/modules, each version once.
+# ghcr.io/rawkode-academy/tartan/modules, each version once. Each image published from main is
+# then deployed to Fly.io as code.rawkode.academy (projects/tartan/deploy/fly), with secrets read
+# from Infisical as the github-actions identity, which only a push to main in the production
+# environment can log in as.
 
 name: tartan-container
 on:
@@ -175,3 +178,74 @@ jobs:
             --source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --revision="$GITHUB_REF_NAME@sha1:$GITHUB_SHA"
           flux tag artifact "oci://$IMAGE/gitops:$GITHUB_SHA" --tag latest
+
+  fly:
+    name: deploy to Fly.io
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: publish
+    runs-on: ubuntu-24.04
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: tartan-fly
+      cancel-in-progress: false
+    env:
+      INFISICAL_API: https://app.infisical.com
+      INFISICAL_PROJECT: 6575a392d7a5ef0555ade86b
+      INFISICAL_ENVIRONMENT: production
+      FLY_APP: rawkode-academy-tartan
+      FLY_ORG: personal
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Read secrets from Infisical
+        env:
+          INFISICAL_MACHINE_IDENTITY_ID: ${{ vars.INFISICAL_MACHINE_IDENTITY_ID }}
+        run: |
+          set -euo pipefail
+          jwt="$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -r '.value // empty')"
+          [ -n "$jwt" ] || { echo "::error::GitHub Actions returned no OIDC token" >&2; exit 1; }
+          echo "::add-mask::$jwt"
+          token="$(jq -n --arg id "$INFISICAL_MACHINE_IDENTITY_ID" --arg jwt "$jwt" '{identityId: $id, jwt: $jwt}' \
+            | curl -fsS -X POST -H 'Content-Type: application/json' --data @- "$INFISICAL_API/api/v1/auth/oidc-auth/login" \
+            | jq -r '.accessToken // empty')"
+          [ -n "$token" ] || { echo "::error::Infisical refused the github-actions login" >&2; exit 1; }
+          echo "::add-mask::$token"
+          read_secret() {
+            curl -fsS -G -H "Authorization: Bearer $token" \
+              --data-urlencode "projectId=$INFISICAL_PROJECT" \
+              --data-urlencode "environment=$INFISICAL_ENVIRONMENT" \
+              --data-urlencode "secretPath=$1" \
+              --data-urlencode "expandSecretReferences=false" \
+              "$INFISICAL_API/api/v4/secrets/$2" | jq -r '.secret.secretValue // empty'
+          }
+          put() {
+            local name="$1" value="$2"
+            [ -n "$value" ] || { echo "::error::$name is empty or unreadable in Infisical" >&2; exit 1; }
+            echo "::add-mask::$value"
+            delimiter="ghadelimiter_$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+            printf '%s<<%s\n%s\n%s\n' "$name" "$delimiter" "$value" "$delimiter" >> "$GITHUB_ENV"
+          }
+          put FLY_API_TOKEN "$(read_secret /projects/code-rawkode-academy FLY_API_TOKEN)"
+          put TARTAN_S3_ACCESS_KEY "$(read_secret /projects/tartan TARTAN_S3_ACCESS_KEY)"
+          put TARTAN_S3_SECRET_KEY "$(read_secret /projects/tartan TARTAN_S3_SECRET_KEY)"
+          keys="$(read_secret /projects/tartan TARTAN_OAUTH_KEYS)"
+          [ -n "$keys" ] || { echo "::error::TARTAN_OAUTH_KEYS is empty or unreadable in Infisical" >&2; exit 1; }
+          put TARTAN_OAUTH_KEYS_B64 "$(printf '%s' "$keys" | base64 -w0)"
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Create the app on its first deploy
+        run: flyctl status --app "$FLY_APP" >/dev/null 2>&1 || flyctl apps create "$FLY_APP" --org "$FLY_ORG"
+      - name: Set the secrets
+        run: |
+          printf 'TARTAN_S3_ACCESS_KEY=%s\nTARTAN_S3_SECRET_KEY=%s\nTARTAN_OAUTH_KEYS_B64=%s\n' \
+            "$TARTAN_S3_ACCESS_KEY" "$TARTAN_S3_SECRET_KEY" "$TARTAN_OAUTH_KEYS_B64" \
+            | flyctl secrets import --stage --app "$FLY_APP"
+      - name: Deploy the image this run published
+        working-directory: projects/tartan/deploy/fly
+        run: flyctl deploy --app "$FLY_APP" --build-arg "TARTAN_IMAGE=$IMAGE:$GITHUB_SHA" --ha=false --wait-timeout 10m
+      - name: Certificate for code.rawkode.academy
+        run: flyctl certs show code.rawkode.academy --app "$FLY_APP" >/dev/null 2>&1 || flyctl certs add code.rawkode.academy --app "$FLY_APP"
