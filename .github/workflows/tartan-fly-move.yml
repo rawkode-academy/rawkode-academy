@@ -11,7 +11,7 @@ on:
       action:
         description: "move: fork the volume and clone the machine onto it; status: show machines and their events; cleanup: destroy stopped machines when one is started"
         type: choice
-        options: [status, logs, move, cleanup, destroy]
+        options: [status, logs, start, move, cleanup, destroy]
         default: status
       machine:
         description: "destroy: the id of the stopped machine to destroy (its volume is kept)"
@@ -106,6 +106,14 @@ jobs:
           name: fly-logs
           path: fly-logs
           retention-days: 1
+      - name: Start the stopped machines
+        if: inputs.action == 'start'
+        run: |
+          set -euo pipefail
+          for machine in $(flyctl machines list --app "$FLY_APP" --json | jq -r '.[] | select(.state == "stopped") | .id'); do
+            flyctl machine start "$machine" --app "$FLY_APP"
+          done
+          flyctl machines list --app "$FLY_APP"
       - name: Destroy one stopped machine
         if: inputs.action == 'destroy'
         env:
