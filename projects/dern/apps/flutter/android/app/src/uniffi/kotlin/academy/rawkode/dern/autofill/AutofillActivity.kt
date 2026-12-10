@@ -546,16 +546,15 @@ class AutofillActivity : FragmentActivity() {
             }
             fun renderList() {
                 listContainer.removeAllViews()
-                val q = query.trim().lowercase()
-                val shown = if (q.isEmpty()) {
-                    items
-                } else {
-                    items.filter { entry ->
-                        entry.name.lowercase().contains(q) ||
-                            entry.kind.lowercase().contains(q) ||
-                            entry.vaultName.lowercase().contains(q) ||
-                            entry.tags.any { it.lowercase().contains(q) }
-                    }
+                val shown = items.filter { entry ->
+                    matchesSearchQuery(
+                        query,
+                        entry.name,
+                        entry.kind,
+                        entry.vaultName,
+                        entry.searchHint,
+                        *entry.tags.toTypedArray(),
+                    )
                 }
                 if (shown.isEmpty()) {
                     listContainer.addView(subtitleText(this, colors, "No matching items in cached vaults."))
@@ -566,7 +565,11 @@ class AutofillActivity : FragmentActivity() {
                                 context = this,
                                 colors = colors,
                                 title = entry.name,
-                                subtitle = "${entry.kind.removePrefix("#")} · ${entry.vaultName}",
+                                subtitle = listOfNotNull(
+                                    entry.kind.removePrefix("#"),
+                                    entry.subtitle,
+                                    entry.vaultName,
+                                ).joinToString(" · "),
                                 leading = itemAvatar(this, colors, entry.name),
                             ) {
                                 openManualItem(entry)
@@ -1280,7 +1283,7 @@ class AutofillActivity : FragmentActivity() {
     }
 }
 
-private data class ManualFieldChoice(
+internal data class ManualFieldChoice(
     val label: String,
     val preview: String,
     val value: String,
@@ -1299,7 +1302,7 @@ private fun previewPlainValue(value: String): String {
     return if (firstLine.length > 60) firstLine.take(57) + "…" else firstLine
 }
 
-private fun manualFieldChoices(item: ItemDetail): List<ManualFieldChoice> = buildList {
+internal fun manualFieldChoices(item: ItemDetail): List<ManualFieldChoice> = buildList {
     for (field in item.fields) {
         val raw = field.value
         if (raw.isBlank()) continue
@@ -1310,7 +1313,7 @@ private fun manualFieldChoices(item: ItemDetail): List<ManualFieldChoice> = buil
                     label = "One-time code (TOTP)",
                     preview = code,
                     value = code,
-                    sensitive = false,
+                    sensitive = true,
                 ),
             )
             continue
@@ -1337,7 +1340,7 @@ private fun manualFieldChoices(item: ItemDetail): List<ManualFieldChoice> = buil
                         label = label,
                         preview = code,
                         value = code,
-                        sensitive = false,
+                        sensitive = true,
                     ),
                 )
                 continue
@@ -1352,6 +1355,20 @@ private fun manualFieldChoices(item: ItemDetail): List<ManualFieldChoice> = buil
                 ),
             )
         }
+    }
+    val primaryUrl = item.fields.firstOrNull { it.key == "url" }?.value?.trim()
+    for (u in item.urls) {
+        val rawUrl = u.url.trim()
+        if (rawUrl.isEmpty() || rawUrl == primaryUrl) continue
+        val label = if (!u.label.isNullOrBlank()) "URL · ${u.label}" else "URL"
+        add(
+            ManualFieldChoice(
+                label = label,
+                preview = previewPlainValue(u.url),
+                value = u.url,
+                sensitive = false,
+            ),
+        )
     }
     val notes = item.notes
     if (!notes.isNullOrBlank()) {

@@ -131,3 +131,34 @@ fun mergeAppUrlBinding(
     if (existingPrimaryUrl?.trim() == target) return false
     return existingUrls.none { (url, _) -> url.trim() == target }
 }
+
+private const val MAX_PROCESS_TEXT_QUERY_CHARS = 64
+private val WHITESPACE_RUN = Regex("\\s+")
+
+/**
+ * Normalises text passed via `Intent.EXTRA_PROCESS_TEXT` into a safe
+ * single-line initial search query for the item chooser.
+ */
+fun sanitizeProcessTextQuery(raw: CharSequence?): String {
+    if (raw.isNullOrBlank()) return ""
+    return raw.toString()
+        .trim()
+        .replace(WHITESPACE_RUN, " ")
+        .take(MAX_PROCESS_TEXT_QUERY_CHARS)
+        .trim()
+}
+
+/**
+ * Matches a multi-word [query] against any number of nullable text fields
+ * by requiring every whitespace-separated term to appear case-insensitively
+ * in at least one haystack.
+ */
+fun matchesSearchQuery(query: String, vararg haystacks: String?): Boolean {
+    val normalized = query.trim().lowercase()
+    if (normalized.isEmpty()) return true
+    val terms = normalized.split(WHITESPACE_RUN).filter { it.isNotEmpty() }
+    if (terms.isEmpty()) return true
+    val lowerHaystacks = haystacks.mapNotNull { it?.takeIf(String::isNotBlank)?.lowercase() }
+    if (lowerHaystacks.isEmpty()) return false
+    return terms.all { term -> lowerHaystacks.any { it.contains(term) } }
+}

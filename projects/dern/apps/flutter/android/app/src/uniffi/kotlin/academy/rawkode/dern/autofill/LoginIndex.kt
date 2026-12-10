@@ -20,6 +20,8 @@ data class ManualItemEntry(
     val tags: List<String>,
     val favorite: Boolean,
     val hasTotp: Boolean,
+    val subtitle: String? = null,
+    val searchHint: String? = null,
 )
 
 /** Converts a [TotpEntry] into a [LoginEntry] so existing URL/app matching applies identically. */
@@ -136,11 +138,15 @@ object LoginIndex {
             return cached
         }
         val vaults = client.cachedVaults()
+            .ifEmpty { runCatching { client.vaults() }.getOrDefault(emptyList()) }
+        val loginsByKey = (entries ?: runCatching { client.logins() }.getOrDefault(emptyList()))
+            .associateBy { it.vault to it.name }
         val loaded = vaults.flatMap { vault ->
             runCatching { client.items(vault.reference) }.getOrDefault(emptyList())
                 .asSequence()
                 .filter { !it.archived && !it.trashed }
                 .map { item ->
+                    val login = loginsByKey[vault.reference to item.name]
                     ManualItemEntry(
                         vault = vault.reference,
                         vaultName = vault.name,
@@ -149,6 +155,10 @@ object LoginIndex {
                         tags = item.tags,
                         favorite = item.favorite,
                         hasTotp = item.hasTotp,
+                        subtitle = login?.username,
+                        searchHint = listOfNotNull(login?.username, login?.url)
+                            .joinToString(" ")
+                            .takeIf { it.isNotBlank() },
                     )
                 }
                 .toList()
