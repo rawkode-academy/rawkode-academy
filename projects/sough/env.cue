@@ -103,6 +103,23 @@ let _androidSdkSetupStep = {
 		"""
 }
 
+// cuenv sets a task's env itself, so a GitHub expression there arrives
+// unexpanded. Pass the manual inputs through the job environment instead
+// (push runs have no inputs and get the defaults).
+let _playInputsStep = {
+	name: "Pass Play release inputs"
+	env: {
+		INPUT_TRACK:  "${{ inputs.track || 'internal' }}"
+		INPUT_STATUS: "${{ inputs.status || 'auto' }}"
+	}
+	run: """
+		{
+		  echo "PLAY_TRACK=$INPUT_TRACK"
+		  echo "PLAY_RELEASE_STATUS=$INPUT_STATUS"
+		} >> "$GITHUB_ENV"
+		"""
+}
+
 let _flutterSetupStep = {
 	name: "Setup Flutter"
 	uses: "subosito/flutter-action@v2"
@@ -294,8 +311,6 @@ tasks: {
 		inputs: _playInputs
 		labels: ["infisical"]
 		env: {
-			PLAY_TRACK:                       "${{ inputs.track || 'internal' }}"
-			PLAY_RELEASE_STATUS:              "${{ inputs.status || 'auto' }}"
 			ANDROID_UPLOAD_KEYSTORE_BASE64:   _soughSecret & {secretName: "ANDROID_UPLOAD_KEYSTORE_BASE64"}
 			ANDROID_UPLOAD_KEYSTORE_PASSWORD: _soughSecret & {secretName: "ANDROID_UPLOAD_KEYSTORE_PASSWORD"}
 			ANDROID_UPLOAD_KEY_ALIAS:         _soughSecret & {secretName: "ANDROID_UPLOAD_KEY_ALIAS"}
@@ -316,6 +331,7 @@ tasks: {
 					_javaSetupStep,
 					_androidSdkSetupStep,
 					_flutterSetupStep,
+					_playInputsStep,
 				]
 				after: [{
 					name: "Upload signed Android App Bundle"
