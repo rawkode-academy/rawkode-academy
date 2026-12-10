@@ -1,7 +1,7 @@
-# code.rawkode.academy on Fly.io: the published image, started as root only long enough to hand
-# the Fly volume (mounted root-owned) to the tartan user and write the OAuth key file, then run as
-# tartan exactly as the image does elsewhere. .github/workflows/tartan-container.yml passes the
-# image it just published.
+# code.rawkode.academy on Fly.io, for the forge (fly.toml) and its engine (engine.toml): the
+# published image, started as root only long enough to hand a Fly volume (mounted root-owned) to
+# the tartan user and write the OAuth key file, then run as tartan exactly as the image does
+# elsewhere. .github/workflows/tartan-container.yml passes the image it just published.
 ARG TARTAN_IMAGE=ghcr.io/rawkode-academy/tartan:latest
 FROM ${TARTAN_IMAGE}
 

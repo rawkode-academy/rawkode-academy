@@ -53,7 +53,7 @@ The image sets these, and they rarely need changing:
 | `TARTAN_CONFIG` | `/etc/tartan/forge.cue`; the container refuses to start when it is missing |
 | `TARTAN_STATE_DIR` | `/var/lib/tartan/state`, the disposable Git object cache |
 | `TARTAN_GIT_HOST_URL` | `http://127.0.0.1:9200`, walgit in the same container |
-| `RIVET_ENGINE_BINARY_PATH` | `/usr/local/bin/rivet-engine`, which the forge starts |
+| `RIVET_ENGINE_BINARY_PATH` | `/usr/local/bin/rivet-engine`, which the forge starts unless `RIVET_ENDPOINT` names an engine cluster |
 | `RIVETKIT_STORAGE_PATH` | `/var/lib/tartan`: the engine keeps its data in `/var/lib/tartan/.rivetkit` |
 | `WALGIT_CONFIG` | `/usr/share/tartan/walgit.toml` |
 | `RUST_LOG` | `info` |
@@ -70,6 +70,7 @@ You set these:
 | `TARTAN_TRUSTED_PROXIES` | the CIDRs of your reverse proxy, whose `X-Forwarded-For` gives the client's address |
 | `TARTAN_JETSTREAM_URL` | optional: see [Deploying](/deploying/#identity-and-sign-in) |
 | `TARTAN_GIT_HOST_TOKEN`, `TARTAN_WEBHOOK_SECRET` | optional when walgit runs in the same container: left unset, each is generated at startup, since only the two processes use them |
+| `RIVET_ENDPOINT`, `RIVET_TOKEN` | optional: an engine cluster to use instead of starting an engine ([Running the engine as a cluster](#running-the-engine-as-a-cluster)) |
 
 Any walgit setting can be changed with `WALGIT__SECTION__KEY`, such as `WALGIT__CACHE__MAX_BYTES=20GiB`.
 
@@ -77,7 +78,25 @@ Any walgit setting can be changed with `WALGIT__SECTION__KEY`, such as `WALGIT__
 
 Mount a persistent volume at `/var/lib/tartan`. It holds the Rivet engine's data, which is the forge's database: accounts, the group and repository tree, issues, boards and every other actor's state. Losing it loses all of that, so back it up. Beside it are the Git caches of the forge (`state/`) and walgit (`walgit-cache/`), which can be deleted at any time. Git objects, the CUE registry and extension packages live in the bucket.
 
-The engine is a single node, so run one replica.
+The engine the forge starts is a single node, so run one replica. To keep the forge's data in the bucket instead, and run the forge with no volume, run the engine as a cluster.
+
+## Running the engine as a cluster
+
+`tartan-container engine` runs one instance of a Rivet engine cluster. Run three or more, each on its own machine with its own disk. Every actor's durable copy is kept in the forge's bucket, under `rivet/`. Each instance's disk holds its identity and recent writes, and a write is acknowledged once a majority of instances have it on disk, so losing one instance, or its disk, loses nothing. The instances find each other through the bucket.
+
+Each instance needs `TARTAN_S3_*` and these:
+
+| Variable | Meaning |
+| --- | --- |
+| `RIVET__AUTH__ADMIN_TOKEN` | required: the token the forge connects with, the same on every instance |
+| `RIVET__API_PEER__ADVERTISE_ADDRESS` | required: this instance's private `host:port` for port 6421, which the other instances connect to. On Fly.io it defaults to `[FLY_PRIVATE_IP]:6421` |
+| `RIVET__STORAGE__LOG_DIRECTORY` | the instance's disk, default `/var/lib/tartan/engine/log`. Block storage, never shared, never copied to another instance |
+| `RIVET__STORAGE__ZONE` | the instance's failure domain, default its host name; replicas are spread across zones |
+| `RIVET__OBJECT_STORAGE__PRIMARY__S3__PREFIX` | the prefix in the bucket, default `rivet`. Never point two clusters at one prefix |
+
+Any other engine setting can be set with `RIVET__SECTION__KEY`. Keep port 6421 reachable only between instances: it is plaintext and unauthenticated. The forge connects to any instance on port 6420: run it with `RIVET_ENDPOINT` set to the instances' address (a DNS name that resolves to all of them, or a load balancer) and `RIVET_TOKEN` to the admin token, and it starts no engine of its own. Its volume then holds only caches, so it needs none.
+
+Upgrade the instances one at a time, so a majority always holds every write. A cluster starts empty: the data of an engine the forge ran on its own volume is not moved into it.
 
 ## Operator commands
 

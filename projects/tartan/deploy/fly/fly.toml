@@ -1,10 +1,11 @@
-# code.rawkode.academy on Fly.io: one always-on Machine running walgit and the forge side by side,
-# with the Rivet engine's data (the forge's database) on a Fly volume. Git objects, the CUE
-# registry and extension packages live in the R2 bucket. The engine is a single node, so this app
-# runs exactly one Machine and a deploy replaces it.
+# code.rawkode.academy on Fly.io: one always-on Machine running walgit and the forge side by side.
+# It keeps nothing that matters: actor data lives in the Rivet engine cluster (engine.toml), which
+# keeps it in the R2 bucket, and Git objects, the CUE registry and extension packages are in the
+# same bucket. With no volume, Fly can start the Machine on any host.
 #
-# Deployed by .github/workflows/tartan-container.yml after each image published from main, with
-# secrets from Infisical: TARTAN_S3_ACCESS_KEY, TARTAN_S3_SECRET_KEY and TARTAN_OAUTH_KEYS_B64.
+# Deployed by .github/workflows/tartan-container.yml after the engine and each image published
+# from main, with secrets from Infisical: TARTAN_S3_ACCESS_KEY, TARTAN_S3_SECRET_KEY,
+# TARTAN_OAUTH_KEYS_B64 and RIVET_TOKEN.
 
 app = "rawkode-academy-tartan"
 primary_region = "lhr"
@@ -21,24 +22,20 @@ strategy = "immediate"
 TARTAN_PUBLIC_URL = "https://code.rawkode.academy"
 TARTAN_CONFIG = "/etc/tartan/forge.cue"
 TARTAN_OAUTH_KEYS_FILE = "/var/lib/tartan/oauth-keys.json"
+# The engine cluster, over Fly's private network; any instance serves.
+RIVET_ENDPOINT = "http://rawkode-academy-tartan-engine.internal:6420"
 # Fly's proxy reaches the Machine from its private ranges.
 TARTAN_TRUSTED_PROXIES = "172.16.0.0/12,fdaa::/16"
 TARTAN_S3_ENDPOINT = "https://0aeb879de8e3cdde5fb3d413025222ce.r2.cloudflarestorage.com"
 TARTAN_S3_BUCKET = "rawkode-academy-tartan"
 TARTAN_S3_REGION = "auto"
-# The caches share the volume with the engine's data.
+# The Git caches are on the Machine's own disk and start empty after a deploy.
 WALGIT__CACHE__MAX_BYTES = "2GiB"
 
 # The deployment configuration (package forge), shared with the cluster deployment.
 [[files]]
 guest_path = "/etc/tartan/forge.cue"
 local_path = "../../gitops/forge.cue"
-
-[[mounts]]
-source = "tartan_data"
-destination = "/var/lib/tartan"
-initial_size = "10gb"
-snapshot_retention = 14
 
 [http_service]
 internal_port = 8080

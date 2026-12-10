@@ -1,0 +1,65 @@
+# The Rivet engine behind code.rawkode.academy: three Machines, each a `tartan-container engine`
+# instance on its own host with its own volume. Every actor's data (the forge's database) is kept
+# durably in the R2 bucket under rivet/; each volume holds only that instance's identity and its
+# recent writes. A write is acknowledged once two of the three instances have it on disk, so a
+# lost Machine, volume or host loses nothing, and the forge keeps working while it is replaced.
+#
+# The instances find each other through the bucket and talk on port 6421 at their 6PN address
+# (FLY_PRIVATE_IP). The forge (fly.toml) reaches them at rawkode-academy-tartan-engine.internal on
+# port 6420. Nothing here is public.
+#
+# Deployed by .github/workflows/tartan-container.yml before the forge, with secrets from
+# Infisical: TARTAN_S3_ACCESS_KEY, TARTAN_S3_SECRET_KEY and RIVET__AUTH__ADMIN_TOKEN (the
+# forge's RIVET_TOKEN).
+#
+# Replacing an instance whose host is gone: destroy its Machine and volume, then
+# `flyctl scale count 3 --config engine.toml`. The engine rebuilds the replicas on the others.
+
+app = "rawkode-academy-tartan-engine"
+primary_region = "lhr"
+kill_signal = "SIGTERM"
+kill_timeout = 60
+
+[build]
+dockerfile = "Dockerfile"
+
+[processes]
+engine = "engine"
+
+[deploy]
+# One instance at a time, so two of the three always hold every write.
+strategy = "rolling"
+max_unavailable = 1
+
+[env]
+TARTAN_S3_ENDPOINT = "https://0aeb879de8e3cdde5fb3d413025222ce.r2.cloudflarestorage.com"
+TARTAN_S3_BUCKET = "rawkode-academy-tartan"
+TARTAN_S3_REGION = "auto"
+
+[[mounts]]
+source = "engine_log"
+destination = "/var/lib/tartan"
+# The engine refuses to start with less than 4 GiB free and keeps 10% of the disk free.
+initial_size = "20gb"
+snapshot_retention = 14
+processes = ["engine"]
+
+[[restart]]
+policy = "always"
+processes = ["engine"]
+
+[checks.engine]
+type = "http"
+port = 6420
+# /ready, not /health: it answers 200 only once storage serves, so a rolling deploy waits for
+# each instance to rejoin before replacing the next.
+path = "/ready"
+interval = "15s"
+timeout = "5s"
+grace_period = "60s"
+processes = ["engine"]
+
+[[vm]]
+size = "shared-cpu-1x"
+memory = "1gb"
+processes = ["engine"]

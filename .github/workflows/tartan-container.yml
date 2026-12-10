@@ -5,9 +5,10 @@
 # it without publishing. On main, the first-party CUE modules (tartan.rawkode.academy/types,
 # Issues and Kanban, with their WebAssembly components) are published to
 # ghcr.io/rawkode-academy/tartan/modules, each version once. Each image published from main is
-# then deployed to Fly.io as code.rawkode.academy (projects/tartan/deploy/fly), with secrets read
-# from Infisical as the github-actions identity, which only a push to main in the production
-# environment can log in as.
+# then deployed to Fly.io (projects/tartan/deploy/fly): first the Rivet engine cluster
+# (engine.toml, three instances keeping actor data in R2), then the forge as code.rawkode.academy
+# (fly.toml), with secrets read from Infisical as the github-actions identity, which only a push to
+# main in the production environment can log in as.
 
 name: tartan-container
 on:
@@ -196,6 +197,7 @@ jobs:
       INFISICAL_PROJECT: 6575a392d7a5ef0555ade86b
       INFISICAL_ENVIRONMENT: production
       FLY_APP: rawkode-academy-tartan
+      FLY_ENGINE_APP: rawkode-academy-tartan-engine
       FLY_ORG: personal
     steps:
       - name: Checkout
@@ -236,15 +238,48 @@ jobs:
           keys="$(read_secret /projects/tartan TARTAN_OAUTH_KEYS)"
           [ -n "$keys" ] || { echo "::error::TARTAN_OAUTH_KEYS is empty or unreadable in Infisical" >&2; exit 1; }
           put TARTAN_OAUTH_KEYS_B64 "$(printf '%s' "$keys" | base64 -w0)"
+          put RIVET_TOKEN "$(read_secret /projects/code-rawkode-academy TARTAN_RIVET_TOKEN)"
       - uses: superfly/flyctl-actions/setup-flyctl@master
-      - name: Create the app on its first deploy
-        run: flyctl status --app "$FLY_APP" >/dev/null 2>&1 || flyctl apps create "$FLY_APP" --org "$FLY_ORG"
-      - name: Set the secrets
+      - name: Create the apps on their first deploy
         run: |
-          printf 'TARTAN_S3_ACCESS_KEY=%s\nTARTAN_S3_SECRET_KEY=%s\nTARTAN_OAUTH_KEYS_B64=%s\n' \
-            "$TARTAN_S3_ACCESS_KEY" "$TARTAN_S3_SECRET_KEY" "$TARTAN_OAUTH_KEYS_B64" \
+          for app in "$FLY_ENGINE_APP" "$FLY_APP"; do
+            flyctl status --app "$app" >/dev/null 2>&1 || flyctl apps create "$app" --org "$FLY_ORG"
+          done
+      - name: Set the engine's secrets
+        run: |
+          printf 'TARTAN_S3_ACCESS_KEY=%s\nTARTAN_S3_SECRET_KEY=%s\nRIVET__AUTH__ADMIN_TOKEN=%s\n' \
+            "$TARTAN_S3_ACCESS_KEY" "$TARTAN_S3_SECRET_KEY" "$RIVET_TOKEN" \
+            | flyctl secrets import --stage --app "$FLY_ENGINE_APP"
+      # A rolling deploy, one instance at a time, so two of the three always hold every write.
+      - name: Deploy the engine
+        working-directory: projects/tartan/deploy/fly
+        run: |
+          flyctl deploy --config engine.toml --app "$FLY_ENGINE_APP" \
+            --build-arg "TARTAN_IMAGE=$IMAGE:$GITHUB_SHA" --ha=false --wait-timeout 10m
+      # Three instances, each on its own host with its own volume. A no-op once they exist.
+      - name: Keep three engine instances
+        working-directory: projects/tartan/deploy/fly
+        run: |
+          flyctl scale count engine=3 --config engine.toml --app "$FLY_ENGINE_APP" --region lhr --yes
+          flyctl machines list --app "$FLY_ENGINE_APP"
+      - name: Set the forge's secrets
+        run: |
+          printf 'TARTAN_S3_ACCESS_KEY=%s\nTARTAN_S3_SECRET_KEY=%s\nTARTAN_OAUTH_KEYS_B64=%s\nRIVET_TOKEN=%s\n' \
+            "$TARTAN_S3_ACCESS_KEY" "$TARTAN_S3_SECRET_KEY" "$TARTAN_OAUTH_KEYS_B64" "$RIVET_TOKEN" \
             | flyctl secrets import --stage --app "$FLY_APP"
-      - name: Deploy the image this run published
+      # The forge ran its own engine on a volume until the engine became its own app. A Machine
+      # still attached to a volume cannot drop the mount in place, so it is destroyed and the
+      # deploy below creates one without it. Its volume (the old engine's data) stays, unattached,
+      # as a backup. A no-op once no forge Machine has a volume.
+      - name: Detach the forge from its old volume
+        run: |
+          set -euo pipefail
+          attached="$(flyctl volumes list --app "$FLY_APP" --json | jq -r '.[] | select(.attached_machine_id != null and .attached_machine_id != "") | .attached_machine_id')"
+          for machine in $attached; do
+            echo "destroying $machine, which holds the old engine volume (kept as a backup)"
+            flyctl machine destroy "$machine" --app "$FLY_APP" --force
+          done
+      - name: Deploy the forge
         working-directory: projects/tartan/deploy/fly
         run: flyctl deploy --app "$FLY_APP" --build-arg "TARTAN_IMAGE=$IMAGE:$GITHUB_SHA" --ha=false --wait-timeout 10m
       - name: Certificate for code.rawkode.academy
