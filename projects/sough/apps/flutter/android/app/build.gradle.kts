@@ -42,7 +42,7 @@ android {
     defaultConfig {
         applicationId = "academy.rawkode.sough"
         minSdk = 28
-        targetSdk = 35
+        targetSdk = 36
         versionCode = flutter.versionCode
         versionName = flutter.versionName
 
