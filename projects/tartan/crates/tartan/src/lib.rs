@@ -24,6 +24,7 @@ pub mod auth;
 pub mod cli_auth;
 pub mod client_ip;
 mod code_routes;
+pub mod engine_pool;
 mod extension_routes;
 mod gateway;
 mod git_proxy;
