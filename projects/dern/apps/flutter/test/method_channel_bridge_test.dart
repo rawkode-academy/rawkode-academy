@@ -772,5 +772,79 @@ void main() {
       await bridge.saveContactCardPrefs('{"vault":"v1","itemId":"i1"}');
       expect(await bridge.loadContactCardPrefs(), '{"vault":"v1","itemId":"i1"}');
     });
+
+    test('startAddDevice, pollAddDevice, approveAddDevice, and cancelAddDevice round-trip over MethodChannel', () async {
+      const channel = MethodChannel('academy.rawkode.dern/bridge-add-device-test');
+      var pollCount = 0;
+      var cancelled = false;
+      String? lastTicketArg;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        (call) async {
+          switch (call.method) {
+            case 'startAddDevice':
+              lastTicketArg = (call.arguments as Map<dynamic, dynamic>?)?['ticket'] as String?;
+              return <String, dynamic>{
+                'ticket': lastTicketArg ?? 'dernpair:generated-123',
+                'sasCode': '',
+                'completed': false,
+                'state': 'waitingForPeer',
+              };
+            case 'pollAddDevice':
+              pollCount += 1;
+              if (pollCount == 1) {
+                return <String, dynamic>{
+                  'ticket': lastTicketArg ?? 'dernpair:generated-123',
+                  'sasCode': '1234 5678',
+                  'peerName': 'Desktop Linux',
+                  'peerKind': 'full',
+                  'completed': false,
+                  'state': 'awaitingApproval',
+                };
+              }
+              return null;
+            case 'approveAddDevice':
+              return <String, dynamic>{
+                'id': 'dev_new_99',
+                'name': 'Desktop Linux',
+                'kind': 'full',
+                'thisDevice': false,
+                'issuerId': 'dev_phone_1',
+                'issuerName': 'Pixel Phone',
+                'revoked': false,
+              };
+            case 'cancelAddDevice':
+              cancelled = true;
+              return null;
+            default:
+              return null;
+          }
+        },
+      );
+
+      final bridge = MethodChannelBridge(channel: channel);
+      final started = await bridge.startAddDevice();
+      expect(started.ticket, 'dernpair:generated-123');
+      expect(started.sasCode, isEmpty);
+      expect(started.state, 'waitingForPeer');
+
+      final polled = await bridge.pollAddDevice();
+      expect(polled, isNotNull);
+      expect(polled!.sasCode, '1234 5678');
+      expect(polled.peerName, 'Desktop Linux');
+      expect(polled.state, 'awaitingApproval');
+
+      final added = await bridge.approveAddDevice(polled, true);
+      expect(added.id, 'dev_new_99');
+      expect(added.name, 'Desktop Linux');
+
+      final emptyPoll = await bridge.pollAddDevice();
+      expect(emptyPoll, isNull);
+
+      final withTicket = await bridge.startAddDevice(ticket: 'dernpair:pasted-456');
+      expect(withTicket.ticket, 'dernpair:pasted-456');
+      await bridge.cancelAddDevice();
+      expect(cancelled, isTrue);
+    });
   });
 }

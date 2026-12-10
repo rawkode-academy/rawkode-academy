@@ -30,6 +30,10 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
     private let secureEnclave = SecureEnclaveKeyStore()
     private weak var channel: FlutterMethodChannel?
     private let pickerCoordinator = NativePickerCoordinator()
+    #if canImport(dern_mobileFFI)
+    private let sponsorLock = NSLock()
+    private var activeSponsor: PendingSponsorSession?
+    #endif
 
     #if canImport(dern_mobileFFI)
     private lazy var rustClient: DernClient? = {
@@ -303,6 +307,7 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
                 result(["did": acc.did, "deviceId": acc.deviceId, "deviceName": acc.deviceName])
 
             case "lock":
+                cancelActiveSponsor()
                 pasteboard.clearIfSensitive()
                 await client.lock()
                 result(nil)
@@ -417,6 +422,64 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
                         },
                     ] as [String: Any]
                 })
+
+            case "startAddDevice":
+                let rawTicket = (args["ticket"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let ticketArg = (rawTicket?.isEmpty == false) ? rawTicket : nil
+                cancelActiveSponsor()
+                let session = PendingSponsorSession(initialTicket: ticketArg ?? "")
+                setActiveSponsor(session)
+                let listener = BridgeSponsorListener(session: session)
+                if let t = ticketArg {
+                    session.completeTicket(t)
+                }
+                session.task = Task.detached {
+                    do {
+                        let added = try await client.addDevice(ticket: ticketArg, listener: listener)
+                        session.completeResult(added)
+                    } catch {
+                        session.fail(error)
+                    }
+                }
+                do {
+                    _ = try await session.awaitTicket()
+                    result(session.toMap())
+                } catch {
+                    clearActiveSponsor(ifMatches: session)
+                    throw error
+                }
+
+            case "pollAddDevice":
+                result(getActiveSponsor()?.toMap())
+
+            case "approveAddDevice":
+                guard let session = getActiveSponsor() else {
+                    result(FlutterError(code: "DERN_ERROR", message: "No active device pairing session.", details: nil))
+                    return
+                }
+                let approve = args["approve"] as? Bool ?? false
+                session.resolveApproval(approve)
+                if !approve {
+                    clearActiveSponsor(ifMatches: session)
+                    result(FlutterError(code: "DERN_ERROR", message: "Device pairing rejected.", details: nil))
+                    return
+                }
+                defer { clearActiveSponsor(ifMatches: session) }
+                let added = try await session.awaitResult()
+                var summaryMap: [String: Any] = [
+                    "id": added.id,
+                    "name": added.name,
+                    "kind": added.kind,
+                    "thisDevice": added.thisDevice,
+                    "revoked": added.revoked,
+                ]
+                if let issuerId = added.issuerId { summaryMap["issuerId"] = issuerId }
+                if let issuerName = added.issuerName { summaryMap["issuerName"] = issuerName }
+                result(summaryMap)
+
+            case "cancelAddDevice":
+                cancelActiveSponsor()
+                result(nil)
 
             default:
                 result(FlutterError(code: "UNIMPLEMENTED", message: "Unsupported native method: \(method)", details: nil))
@@ -569,6 +632,187 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
                 current = presented
             }
             return current
+        }
+    }
+
+    private func getActiveSponsor() -> PendingSponsorSession? {
+        sponsorLock.lock()
+        defer { sponsorLock.unlock() }
+        return activeSponsor
+    }
+
+    private func setActiveSponsor(_ session: PendingSponsorSession) {
+        sponsorLock.lock()
+        activeSponsor = session
+        sponsorLock.unlock()
+    }
+
+    private func clearActiveSponsor(ifMatches session: PendingSponsorSession) {
+        sponsorLock.lock()
+        if activeSponsor === session {
+            activeSponsor = nil
+        }
+        sponsorLock.unlock()
+    }
+
+    private func cancelActiveSponsor() {
+        sponsorLock.lock()
+        let prev = activeSponsor
+        activeSponsor = nil
+        sponsorLock.unlock()
+        prev?.cancel()
+    }
+
+    private final class PendingSponsorSession: @unchecked Sendable {
+        private let lock = NSLock()
+        private let approvalSemaphore = DispatchSemaphore(value: 0)
+        private var ticketValue: String
+        private var sasCodeValue = ""
+        private var peerNameValue: String?
+        private var peerKindValue: String?
+        private var stateValue = "waitingForPeer"
+        private var errorValue: String?
+        private var approvedValue = false
+        private var ticketContinuation: CheckedContinuation<String, Error>?
+        private var ticketOutcome: Result<String, Error>?
+        private var resultContinuation: CheckedContinuation<DeviceSummary, Error>?
+        private var resultOutcome: Result<DeviceSummary, Error>?
+        var task: Task<Void, Never>?
+
+        init(initialTicket: String) {
+            self.ticketValue = initialTicket
+        }
+
+        func completeTicket(_ ticket: String) {
+            lock.lock()
+            ticketValue = ticket
+            ticketOutcome = .success(ticket)
+            let cont = ticketContinuation
+            ticketContinuation = nil
+            lock.unlock()
+            cont?.resume(returning: ticket)
+        }
+
+        func awaitTicket() async throws -> String {
+            try await withCheckedThrowingContinuation { cont in
+                lock.lock()
+                if let outcome = ticketOutcome {
+                    lock.unlock()
+                    cont.resume(with: outcome)
+                } else {
+                    ticketContinuation = cont
+                    lock.unlock()
+                }
+            }
+        }
+
+        func setApprovalPrompt(name: String, kind: String, code: String) -> Bool {
+            lock.lock()
+            peerNameValue = name
+            peerKindValue = kind
+            sasCodeValue = code
+            stateValue = "awaitingApproval"
+            lock.unlock()
+            approvalSemaphore.wait()
+            lock.lock()
+            let decision = approvedValue
+            lock.unlock()
+            return decision
+        }
+
+        func resolveApproval(_ approve: Bool) {
+            lock.lock()
+            approvedValue = approve
+            if !approve {
+                stateValue = "rejected"
+            }
+            lock.unlock()
+            approvalSemaphore.signal()
+            if !approve {
+                task?.cancel()
+            }
+        }
+
+        func completeResult(_ device: DeviceSummary) {
+            lock.lock()
+            stateValue = "done"
+            resultOutcome = .success(device)
+            let cont = resultContinuation
+            resultContinuation = nil
+            lock.unlock()
+            cont?.resume(returning: device)
+        }
+
+        func awaitResult() async throws -> DeviceSummary {
+            try await withCheckedThrowingContinuation { cont in
+                lock.lock()
+                if let outcome = resultOutcome {
+                    lock.unlock()
+                    cont.resume(with: outcome)
+                } else {
+                    resultContinuation = cont
+                    lock.unlock()
+                }
+            }
+        }
+
+        func fail(_ error: Error) {
+            lock.lock()
+            stateValue = "failed"
+            errorValue = error.localizedDescription
+            if ticketOutcome == nil {
+                ticketOutcome = .failure(error)
+            }
+            if resultOutcome == nil {
+                resultOutcome = .failure(error)
+            }
+            let tCont = ticketContinuation
+            ticketContinuation = nil
+            let rCont = resultContinuation
+            resultContinuation = nil
+            lock.unlock()
+            tCont?.resume(throwing: error)
+            rCont?.resume(throwing: error)
+        }
+
+        func cancel() {
+            lock.lock()
+            approvedValue = false
+            stateValue = "cancelled"
+            lock.unlock()
+            approvalSemaphore.signal()
+            task?.cancel()
+        }
+
+        func toMap() -> [String: Any] {
+            lock.lock()
+            defer { lock.unlock() }
+            var map: [String: Any] = [
+                "ticket": ticketValue,
+                "sasCode": sasCodeValue,
+                "completed": stateValue == "done",
+                "state": stateValue,
+            ]
+            if let peerNameValue { map["peerName"] = peerNameValue }
+            if let peerKindValue { map["peerKind"] = peerKindValue }
+            if let errorValue { map["error"] = errorValue }
+            return map
+        }
+    }
+
+    private final class BridgeSponsorListener: SponsorListener, @unchecked Sendable {
+        private let session: PendingSponsorSession
+
+        init(session: PendingSponsorSession) {
+            self.session = session
+        }
+
+        func showTicket(ticket: String) {
+            session.completeTicket(ticket)
+        }
+
+        func approve(name: String, kind: String, code: String) -> Bool {
+            session.setApprovalPrompt(name: name, kind: kind, code: code)
         }
     }
     #endif

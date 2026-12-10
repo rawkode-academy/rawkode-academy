@@ -122,6 +122,35 @@ class MethodChannelBridge implements DernBridge {
     return _deepCastMap(raw);
   }
 
+  Future<Map<String, dynamic>?> _invokeNullableMap(
+    String method, [
+    Map<String, dynamic>? args,
+  ]) async {
+    try {
+      final raw = await _channel.invokeMethod<dynamic>(method, args);
+      if (raw is Map<dynamic, dynamic>) {
+        return _deepCastMap(raw);
+      }
+      return null;
+    } on PlatformException catch (e) {
+      final msg = e.message ?? e.code;
+      final lower = msg.toLowerCase();
+      throw DernBridgeException(
+        msg,
+        code: e.code,
+        sessionExpired: e.code == 'SESSION_EXPIRED' || lower.contains('session expired'),
+        isOffline: lower.contains('offline') || lower.contains('network'),
+        isUnsupportedInMode: e.code == 'UNIMPLEMENTED' || e.code == 'UNSUPPORTED',
+      );
+    } on MissingPluginException {
+      throw const DernBridgeException(
+        'Native Dern UniFFI plugin is not registered on this host.',
+        code: 'UNIMPLEMENTED',
+        isUnsupportedInMode: true,
+      );
+    }
+  }
+
   Future<List<Map<String, dynamic>>> _invokeList(String method, [Map<String, dynamic>? args]) async {
     final raw = await _invoke<List<dynamic>>(method, args);
     return raw.map((e) => _deepCastMap(e as Map<dynamic, dynamic>)).toList();
@@ -953,18 +982,28 @@ class MethodChannelBridge implements DernBridge {
     );
   }
 
+  PairingSessionInfo _parsePairingSession(Map<String, dynamic> m) => PairingSessionInfo(
+        ticket: m['ticket'] as String? ?? '',
+        sasCode: m['sasCode'] as String? ?? '',
+        peerName: m['peerName'] as String?,
+        peerKind: m['peerKind'] as String?,
+        completed: m['completed'] as bool? ?? false,
+        state: m['state'] as String? ?? '',
+        error: m['error'] as String?,
+      );
+
   @override
   Future<PairingSessionInfo> startAddDevice({String? ticket}) async {
     final m = await _invokeMap('startAddDevice', <String, dynamic>{
       'ticket': ?ticket,
     });
-    return PairingSessionInfo(
-      ticket: m['ticket'] as String? ?? '',
-      sasCode: m['sasCode'] as String? ?? '',
-      peerName: m['peerName'] as String?,
-      peerKind: m['peerKind'] as String?,
-      completed: m['completed'] as bool? ?? false,
-    );
+    return _parsePairingSession(m);
+  }
+
+  @override
+  Future<PairingSessionInfo?> pollAddDevice() async {
+    final m = await _invokeNullableMap('pollAddDevice');
+    return m == null ? null : _parsePairingSession(m);
   }
 
   @override
@@ -974,6 +1013,11 @@ class MethodChannelBridge implements DernBridge {
       'approve': approve,
     });
     return _parseDeviceSummary(m);
+  }
+
+  @override
+  Future<void> cancelAddDevice() async {
+    await _invoke<void>('cancelAddDevice');
   }
 
   @override

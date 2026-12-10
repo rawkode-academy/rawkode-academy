@@ -50,6 +50,7 @@ import academy.rawkode.dern.core.SearchItemSummary
 import academy.rawkode.dern.core.SetupListener
 import academy.rawkode.dern.core.ShareInvite
 import academy.rawkode.dern.core.SignInListener
+import academy.rawkode.dern.core.SponsorListener
 import academy.rawkode.dern.core.UnlockMethod
 import academy.rawkode.dern.core.UrlBindingEntry
 import academy.rawkode.dern.core.VaultConflictEntry
@@ -62,6 +63,13 @@ import java.io.File
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 internal fun createNativeDispatcher(
     activity: FragmentActivity,
@@ -88,6 +96,8 @@ private class UniffiDernDispatcher(
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val secureRandom = SecureRandom()
+    private val sponsorScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val activeSponsor = AtomicReference<PendingSponsorSession?>(null)
 
     private val app: DernApplication
         get() = activity.application as DernApplication
@@ -306,6 +316,7 @@ private class UniffiDernDispatcher(
                 accountMap(acc)
             }
             "lock" -> {
+                activeSponsor.getAndSet(null)?.cancel()
                 client.lock()
                 app.lockNow()
                 onLock()
@@ -787,6 +798,82 @@ private class UniffiDernDispatcher(
                 count
             }
             "sweepVault" -> client.sweepVault(call.argument<String>("vault") ?: "")
+            "startAddDevice" -> {
+                val rawTicket = call.argument<String>("ticket")?.trim()?.takeIf { it.isNotEmpty() }
+                activeSponsor.getAndSet(null)?.cancel()
+                val session = PendingSponsorSession(initialTicket = rawTicket ?: "")
+                activeSponsor.set(session)
+                val listener = object : SponsorListener {
+                    override fun showTicket(ticket: String) {
+                        session.ticket = ticket
+                        session.ticketDeferred.complete(ticket)
+                    }
+
+                    override fun approve(name: String, kind: String, code: String): Boolean {
+                        session.peerName = name
+                        session.peerKind = kind
+                        session.sasCode = code
+                        session.state = "awaitingApproval"
+                        return try {
+                            session.approvalLatch.await()
+                            session.approved
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            false
+                        }
+                    }
+                }
+                if (rawTicket != null) {
+                    session.ticketDeferred.complete(rawTicket)
+                }
+                session.job = sponsorScope.launch {
+                    try {
+                        val added = client.addDevice(rawTicket, listener)
+                        session.state = "done"
+                        session.resultDeferred.complete(added)
+                    } catch (t: Throwable) {
+                        session.state = "failed"
+                        session.error = t.message ?: "Device pairing failed."
+                        if (!session.ticketDeferred.isCompleted) {
+                            session.ticketDeferred.completeExceptionally(t)
+                        }
+                        if (!session.resultDeferred.isCompleted) {
+                            session.resultDeferred.completeExceptionally(t)
+                        }
+                    }
+                }
+                try {
+                    session.ticketDeferred.await()
+                    session.toMap()
+                } catch (t: Throwable) {
+                    activeSponsor.compareAndSet(session, null)
+                    throw t
+                }
+            }
+            "pollAddDevice" -> activeSponsor.get()?.toMap()
+            "approveAddDevice" -> {
+                val session = activeSponsor.get()
+                    ?: throw IllegalStateException("No active device pairing session.")
+                val approve = call.argument<Boolean>("approve") ?: false
+                session.approved = approve
+                session.approvalLatch.countDown()
+                if (!approve) {
+                    session.state = "rejected"
+                    session.job?.cancel()
+                    activeSponsor.compareAndSet(session, null)
+                    throw IllegalStateException("Device pairing rejected.")
+                }
+                try {
+                    val added = session.resultDeferred.await()
+                    deviceSummaryMap(added)
+                } finally {
+                    activeSponsor.compareAndSet(session, null)
+                }
+            }
+            "cancelAddDevice" -> {
+                activeSponsor.getAndSet(null)?.cancel()
+                null
+            }
 
             // ── Not yet exported by dern-mobile UniFFI ───────────────────────
             "travelModeState",
@@ -795,8 +882,6 @@ private class UniffiDernDispatcher(
             "disableTravelMode",
             "auditLog",
             "appendAuditEvent",
-            "startAddDevice",
-            "approveAddDevice",
             -> throw UnsupportedOperationException("Method not yet available in dern-mobile UniFFI: ${call.method}")
 
             else -> throw UnsupportedOperationException("Unsupported native bridge method: ${call.method}")
@@ -1436,4 +1521,36 @@ private class UniffiDernDispatcher(
         "confirmed" to m.confirmed,
         "me" to m.me,
     )
+
+    private class PendingSponsorSession(initialTicket: String) {
+        val ticketDeferred = CompletableDeferred<String>()
+        val resultDeferred = CompletableDeferred<DeviceSummary>()
+        val approvalLatch = CountDownLatch(1)
+
+        @Volatile var ticket: String = initialTicket
+        @Volatile var sasCode: String = ""
+        @Volatile var peerName: String? = null
+        @Volatile var peerKind: String? = null
+        @Volatile var state: String = "waitingForPeer"
+        @Volatile var error: String? = null
+        @Volatile var approved: Boolean = false
+        var job: Job? = null
+
+        fun cancel() {
+            approved = false
+            state = "cancelled"
+            approvalLatch.countDown()
+            job?.cancel()
+        }
+
+        fun toMap(): Map<String, Any?> = mapOf(
+            "ticket" to ticket,
+            "sasCode" to sasCode,
+            "peerName" to peerName,
+            "peerKind" to peerKind,
+            "completed" to (state == "done"),
+            "state" to state,
+            "error" to error,
+        )
+    }
 }

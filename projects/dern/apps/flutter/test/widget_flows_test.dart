@@ -1,5 +1,8 @@
+import 'package:dern/bridge/dern_bridge.dart';
+import 'package:dern/bridge/models.dart';
 import 'package:dern/bridge/preview_bridge.dart';
 import 'package:dern/main.dart';
+import 'package:dern/screens/devices_screen.dart';
 import 'package:dern/screens/item_detail_screen.dart';
 import 'package:dern/state/dern_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -225,4 +228,92 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('travel_enable_btn')), findsOneWidget);
   });
+
+  testWidgets('DevicesScreen Add device dialog supports QR pairing, pasted tickets, and error surfacing', (tester) async {
+    final ctrl = DernController(bridge: PreviewBridge());
+    await ctrl.enterPreviewSandbox(unlockImmediately: true);
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      ctrl.dispose();
+    });
+
+    final initialCount = ctrl.devices.length;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: DevicesScreen(controller: ctrl),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1) QR code path
+    await tester.ensureVisible(find.widgetWithText(FilledButton, 'Add device'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Add device'));
+    await tester.pumpAndSettle();
+    expect(find.text('Show QR code'), findsOneWidget);
+    await tester.tap(find.text('Show QR code'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('QR Device Pairing · SAS Verification'), findsOneWidget);
+    expect(find.text('Codes match — approve'), findsOneWidget);
+
+    await tester.ensureVisible(find.text('Codes match — approve'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Codes match — approve'));
+    await tester.pumpAndSettle();
+    expect(ctrl.devices.length, initialCount + 1);
+    expect(ctrl.notice, 'Device paired and vault keys wrapped.');
+
+    // 2) Pasted ticket path
+    await tester.ensureVisible(find.widgetWithText(FilledButton, 'Add device'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.widgetWithText(FilledButton, 'Add device'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Add device'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const Key('add_device_ticket_field')),
+      'dernpair:test-ticket-789',
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Pair with ticket'));
+    await tester.pumpAndSettle();
+    expect(find.text('dernpair:test-ticket-789'), findsOneWidget);
+    await tester.ensureVisible(find.text('Codes match — approve'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Codes match — approve'));
+    await tester.pumpAndSettle();
+    expect(ctrl.devices.length, initialCount + 2);
+
+    // 3) Error surfacing when startAddDevice fails
+    final failingCtrl = DernController(bridge: _FailingAddDeviceBridge());
+    await failingCtrl.unlock(const KeyringProtection.passphrase('preview-passphrase'));
+    addTearDown(failingCtrl.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: DevicesScreen(controller: failingCtrl),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.widgetWithText(FilledButton, 'Add device'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Add device'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Show QR code'));
+    await tester.pumpAndSettle();
+    expect(failingCtrl.error, contains('pairing channel unavailable'));
+  });
+}
+
+class _FailingAddDeviceBridge extends PreviewBridge {
+  @override
+  Future<PairingSessionInfo> startAddDevice({String? ticket}) async {
+    throw const DernBridgeException('pairing channel unavailable');
+  }
 }

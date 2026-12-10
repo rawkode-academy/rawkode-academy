@@ -696,6 +696,7 @@ class PreviewBridge implements DernBridge {
 
   @override
   Future<void> lock() async {
+    _activePairing = null;
     if (_status == DeviceStatus.unlocked) {
       _status = DeviceStatus.locked;
     }
@@ -2334,6 +2335,8 @@ class PreviewBridge implements DernBridge {
     );
   }
 
+  PairingSessionInfo? _activePairing;
+
   @override
   Future<PairingSessionInfo> startAddDevice({String? ticket}) async {
     _requireUnlocked();
@@ -2341,18 +2344,28 @@ class PreviewBridge implements DernBridge {
     final generatedTicket = ticket?.trim().isNotEmpty == true
         ? ticket!.trim()
         : 'dern-pair:${Csprng.base64Url(24)}#$_activeDid';
-    return PairingSessionInfo(
+    final session = PairingSessionInfo(
       ticket: generatedTicket,
       sasCode: sas,
       peerName: 'New Browser / Laptop',
       peerKind: 'full',
       completed: false,
+      state: 'awaitingApproval',
     );
+    _activePairing = session;
+    return session;
+  }
+
+  @override
+  Future<PairingSessionInfo?> pollAddDevice() async {
+    _requireUnlocked();
+    return _activePairing;
   }
 
   @override
   Future<DeviceSummary> approveAddDevice(PairingSessionInfo session, bool approve) async {
     _requireUnlocked();
+    _activePairing = null;
     if (!approve) {
       throw const DernBridgeException('Device pairing rejected.');
     }
@@ -2369,6 +2382,11 @@ class PreviewBridge implements DernBridge {
     );
     _devicesByDid.putIfAbsent(_activeDid, () => <DeviceSummary>[]).add(added);
     return added;
+  }
+
+  @override
+  Future<void> cancelAddDevice() async {
+    _activePairing = null;
   }
 
   @override

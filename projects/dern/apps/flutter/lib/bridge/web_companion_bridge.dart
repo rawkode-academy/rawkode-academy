@@ -816,8 +816,15 @@ class WebCompanionBridge implements DernBridge {
       throw _unsupported('Device pairing');
 
   @override
+  Future<PairingSessionInfo?> pollAddDevice() async =>
+      throw _unsupported('Device pairing');
+
+  @override
   Future<DeviceSummary> approveAddDevice(PairingSessionInfo session, bool approve) async =>
       throw _unsupported('Device pairing');
+
+  @override
+  Future<void> cancelAddDevice() async {}
 
   @override
   Future<AccountCheck> checkAccount(String handleOrDid) async =>

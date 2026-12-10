@@ -1658,6 +1658,8 @@ class PairingSessionInfo {
     this.peerName,
     this.peerKind,
     this.completed = false,
+    this.state = '',
+    this.error,
   });
 
   final String ticket;
@@ -1665,6 +1667,8 @@ class PairingSessionInfo {
   final String? peerName;
   final String? peerKind;
   final bool completed;
+  final String state;
+  final String? error;
 }
 
 /// Per-device Travel Mode state.

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../bridge/models.dart';
@@ -18,6 +20,119 @@ class DevicesScreen extends StatefulWidget {
 
 class _DevicesScreenState extends State<DevicesScreen> {
   PairingSessionInfo? _pairingSession;
+  bool _pairingBusy = false;
+  Timer? _pollTimer;
+
+  @override
+  void dispose() {
+    _pollTimer?.cancel();
+    super.dispose();
+  }
+
+  void _stopPolling() {
+    _pollTimer?.cancel();
+    _pollTimer = null;
+  }
+
+  Future<void> _startPairing(DernController ctrl, String? ticket) async {
+    _stopPolling();
+    setState(() => _pairingBusy = true);
+    try {
+      final session = await ctrl.bridge.startAddDevice(ticket: ticket);
+      if (!mounted) return;
+      setState(() => _pairingSession = session);
+      if (session.sasCode.isEmpty && !session.completed) {
+        _pollTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+          unawaited(_pollSession(ctrl));
+        });
+      }
+    } catch (e) {
+      ctrl.setError(e.toString());
+    } finally {
+      if (mounted) setState(() => _pairingBusy = false);
+    }
+  }
+
+  Future<void> _pollSession(DernController ctrl) async {
+    try {
+      final next = await ctrl.bridge.pollAddDevice();
+      if (!mounted) return;
+      if (next == null || next.state == 'cancelled') {
+        _stopPolling();
+        setState(() => _pairingSession = null);
+        return;
+      }
+      if (next.state == 'failed') {
+        _stopPolling();
+        setState(() => _pairingSession = null);
+        ctrl.setError(next.error ?? 'Device pairing failed.');
+        return;
+      }
+      setState(() => _pairingSession = next);
+      if (next.sasCode.isNotEmpty ||
+          next.state == 'awaitingApproval' ||
+          next.completed) {
+        _stopPolling();
+      }
+    } catch (e) {
+      _stopPolling();
+      if (mounted) {
+        setState(() => _pairingSession = null);
+        ctrl.setError(e.toString());
+      }
+    }
+  }
+
+  Future<void> _cancelPairing(DernController ctrl) async {
+    _stopPolling();
+    setState(() => _pairingBusy = true);
+    try {
+      await ctrl.bridge.cancelAddDevice();
+    } catch (_) {
+      // Ignore cancellation errors if the native session already ended.
+    } finally {
+      if (mounted) {
+        setState(() {
+          _pairingSession = null;
+          _pairingBusy = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _approvePairing(DernController ctrl) async {
+    final session = _pairingSession;
+    if (session == null) return;
+    _stopPolling();
+    setState(() => _pairingBusy = true);
+    try {
+      await ctrl.bridge.approveAddDevice(session, true);
+      await ctrl.refreshDevices();
+      if (mounted) {
+        setState(() => _pairingSession = null);
+        ctrl.setNotice('Device paired and vault keys wrapped.');
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _pairingSession = null);
+        ctrl.setError(e.toString());
+      }
+    } finally {
+      if (mounted) setState(() => _pairingBusy = false);
+    }
+  }
+
+  Future<void> _showAddDeviceDialog(
+    BuildContext context,
+    DernController ctrl,
+  ) async {
+    final choice = await showDialog<_AddDeviceDialogResult>(
+      context: context,
+      builder: (_) => const _AddDeviceDialog(),
+    );
+    if (choice == null || !mounted) return;
+    await _startPairing(ctrl, choice.ticket);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -32,10 +147,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
         DernSection(
           title: 'Enrolled devices (${devices.length})',
           trailing: FilledButton.tonalIcon(
-            onPressed: () async {
-              final session = await ctrl.bridge.startAddDevice();
-              if (mounted) setState(() => _pairingSession = session);
-            },
+            onPressed: _pairingBusy ? null : () => _showAddDeviceDialog(context, ctrl),
             icon: const Icon(Icons.qr_code_2, size: 18),
             label: const Text('Add device'),
           ),
@@ -103,58 +215,118 @@ class _DevicesScreenState extends State<DevicesScreen> {
                       ),
                 ),
                 const SizedBox(height: DernSpacing.sm),
-                Center(
-                  child: Container(
-                    padding: const EdgeInsets.all(DernSpacing.xs),
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(DernRadius.md),
-                    ),
-                    child: QrCodeView(data: _pairingSession!.ticket),
-                  ),
-                ),
-                const SizedBox(height: DernSpacing.sm),
-                Text(
-                  'SAS verification code',
-                  style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                        color: scheme.onPrimaryContainer,
+                if (_pairingSession!.ticket.isNotEmpty) ...<Widget>[
+                  Center(
+                    child: Container(
+                      padding: const EdgeInsets.all(DernSpacing.xs),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(DernRadius.md),
                       ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  _pairingSession!.sasCode,
-                  style: DernTypography.monoStyle(
-                    context,
-                    fontSize: 28,
-                    weight: FontWeight.w700,
-                    color: scheme.onPrimaryContainer,
+                      child: QrCodeView(data: _pairingSession!.ticket),
+                    ),
                   ),
-                ),
-                const SizedBox(height: DernSpacing.sm),
-                Wrap(
-                  spacing: DernSpacing.xs,
-                  runSpacing: DernSpacing.xs,
-                  children: <Widget>[
-                    FilledButton(
-                      onPressed: () async {
-                        await ctrl.bridge.approveAddDevice(
-                          _pairingSession!,
-                          true,
+                  const SizedBox(height: DernSpacing.sm),
+                  SelectableText(
+                    _pairingSession!.ticket,
+                    style: DernTypography.monoStyle(
+                      context,
+                      fontSize: 11,
+                      color: scheme.onPrimaryContainer,
+                    ),
+                  ),
+                  const SizedBox(height: DernSpacing.xs),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton.icon(
+                      onPressed: () {
+                        unawaited(
+                          ctrl.security.copyToClipboard(
+                            _pairingSession!.ticket,
+                            sensitive: false,
+                          ),
                         );
-                        await ctrl.refreshDevices();
-                        if (mounted) {
-                          setState(() => _pairingSession = null);
-                          ctrl.setNotice('Device paired and vault keys wrapped.');
-                        }
+                        ctrl.setNotice('Pairing ticket copied to clipboard.');
                       },
-                      child: const Text('Codes match — approve'),
+                      icon: const Icon(Icons.copy_outlined, size: 16),
+                      label: const Text('Copy ticket'),
                     ),
-                    OutlinedButton(
-                      onPressed: () => setState(() => _pairingSession = null),
-                      child: const Text('Reject'),
+                  ),
+                  const SizedBox(height: DernSpacing.sm),
+                ],
+                if (_pairingSession!.sasCode.isEmpty) ...<Widget>[
+                  Row(
+                    children: <Widget>[
+                      SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: scheme.onPrimaryContainer,
+                        ),
+                      ),
+                      const SizedBox(width: DernSpacing.sm),
+                      Expanded(
+                        child: Text(
+                          'Waiting for the new device to connect...',
+                          style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                            color: scheme.onPrimaryContainer,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: DernSpacing.sm),
+                  OutlinedButton(
+                    onPressed: _pairingBusy ? null : () => _cancelPairing(ctrl),
+                    child: const Text('Cancel'),
+                  ),
+                ] else ...<Widget>[
+                  if (_pairingSession!.peerName != null &&
+                      _pairingSession!.peerName!.isNotEmpty) ...<Widget>[
+                    Text(
+                      'Device: ${_pairingSession!.peerName} (${_pairingSession!.peerKind ?? 'full'})',
+                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        color: scheme.onPrimaryContainer,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
+                    const SizedBox(height: DernSpacing.xs),
                   ],
-                ),
+                  Text(
+                    'SAS verification code',
+                    style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                          color: scheme.onPrimaryContainer,
+                        ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    _pairingSession!.sasCode,
+                    style: DernTypography.monoStyle(
+                      context,
+                      fontSize: 28,
+                      weight: FontWeight.w700,
+                      color: scheme.onPrimaryContainer,
+                    ),
+                  ),
+                  const SizedBox(height: DernSpacing.sm),
+                  Wrap(
+                    spacing: DernSpacing.xs,
+                    runSpacing: DernSpacing.xs,
+                    children: <Widget>[
+                      FilledButton(
+                        onPressed:
+                            _pairingBusy ? null : () => _approvePairing(ctrl),
+                        child: const Text('Codes match — approve'),
+                      ),
+                      OutlinedButton(
+                        onPressed:
+                            _pairingBusy ? null : () => _cancelPairing(ctrl),
+                        child: const Text('Reject'),
+                      ),
+                    ],
+                  ),
+                ],
               ],
             ),
           ),
@@ -435,6 +607,83 @@ class _VaultMembersSectionState extends State<_VaultMembersSection> {
                       icon: const Icon(Icons.person_remove_outlined, size: 20),
                     ),
             ),
+      ],
+    );
+  }
+}
+
+class _AddDeviceDialogResult {
+  const _AddDeviceDialogResult(this.ticket);
+  final String? ticket;
+}
+
+class _AddDeviceDialog extends StatefulWidget {
+  const _AddDeviceDialog();
+
+  @override
+  State<_AddDeviceDialog> createState() => _AddDeviceDialogState();
+}
+
+class _AddDeviceDialogState extends State<_AddDeviceDialog> {
+  final TextEditingController _ticketCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _ticketCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final hasTicket = _ticketCtrl.text.trim().isNotEmpty;
+    return AlertDialog(
+      title: const Text('Add device'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            const Text(
+              'Generate a QR code for the new device to scan, or paste a dernpair: ticket shown on the new device.',
+            ),
+            const SizedBox(height: DernSpacing.sm),
+            TextField(
+              key: const Key('add_device_ticket_field'),
+              controller: _ticketCtrl,
+              keyboardType: TextInputType.url,
+              textCapitalization: TextCapitalization.none,
+              autocorrect: false,
+              enableSuggestions: false,
+              smartDashesType: SmartDashesType.disabled,
+              smartQuotesType: SmartQuotesType.disabled,
+              spellCheckConfiguration: const SpellCheckConfiguration.disabled(),
+              onChanged: (_) => setState(() {}),
+              decoration: const InputDecoration(
+                labelText: 'Pairing ticket (optional)',
+                hintText: 'dernpair:...',
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: <Widget>[
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        OutlinedButton(
+          onPressed: () =>
+              Navigator.of(context).pop(const _AddDeviceDialogResult(null)),
+          child: const Text('Show QR code'),
+        ),
+        FilledButton(
+          onPressed: hasTicket
+              ? () => Navigator.of(context).pop(
+                    _AddDeviceDialogResult(_ticketCtrl.text.trim()),
+                  )
+              : null,
+          child: const Text('Pair with ticket'),
+        ),
       ],
     );
   }

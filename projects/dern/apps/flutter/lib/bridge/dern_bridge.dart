@@ -192,7 +192,9 @@ abstract class DernBridge {
     required String recoveryKit,
   });
   Future<PairingSessionInfo> startAddDevice({String? ticket});
+  Future<PairingSessionInfo?> pollAddDevice();
   Future<DeviceSummary> approveAddDevice(PairingSessionInfo session, bool approve);
+  Future<void> cancelAddDevice();
   Future<AccountCheck> checkAccount(String handleOrDid);
   Future<AccountCheck> checkVaultOwner(String reference);
   Future<void> confirmAccount(String did, String fingerprint);
