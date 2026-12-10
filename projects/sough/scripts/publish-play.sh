@@ -33,7 +33,16 @@ trap 'rm -f "$keystore_file"' EXIT
 printf '%s' "$ANDROID_UPLOAD_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d >"$keystore_file"
 chmod 600 "$keystore_file"
 
-build_number="${SOUGH_BUILD_NUMBER:-${GITHUB_RUN_NUMBER:-$(git -C "$repo_root" rev-list --count HEAD)}}"
+# Play rejects a versionCode it has seen before. CI run numbers start at 1, and
+# the first bundles were uploaded by hand with low versionCodes, so CI builds
+# start at 100.
+if [[ -n "${SOUGH_BUILD_NUMBER:-}" ]]; then
+  build_number="$SOUGH_BUILD_NUMBER"
+elif [[ -n "${GITHUB_RUN_NUMBER:-}" ]]; then
+  build_number=$((GITHUB_RUN_NUMBER + 100))
+else
+  build_number="$(git -C "$repo_root" rev-list --count HEAD)"
+fi
 release_name="${SOUGH_RELEASE_NAME:-${GITHUB_SHA:-local}}"
 
 export SOUGH_REQUIRE_RELEASE_SIGNING=true
