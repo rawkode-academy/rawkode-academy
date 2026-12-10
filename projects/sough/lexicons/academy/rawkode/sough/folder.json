@@ -1,0 +1,38 @@
+{
+  "lexicon": 1,
+  "id": "academy.rawkode.sough.folder",
+  "description": "Sough subscription folder stored in a personal atproto space.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "description": "A user-defined folder grouping RSS feeds or podcasts. Record key is the deterministic folder identifier (d_<hex>).",
+      "key": "any",
+      "record": {
+        "type": "object",
+        "required": [
+          "name",
+          "sortOrder",
+          "updatedAt",
+          "deleted"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "sortOrder": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "datetime"
+          },
+          "deleted": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  }
+}

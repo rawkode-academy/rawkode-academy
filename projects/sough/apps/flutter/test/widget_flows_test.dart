@@ -1,0 +1,152 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:sough/bridge/local_sough_bridge.dart';
+import 'package:sough/design_system/design_system.dart';
+import 'package:sough/main.dart';
+
+class _TestThemePort implements ThemePlatformPort {
+  @override
+  Future<Map<String, Map<int, int>>?> getDynamicColorPalette() async => null;
+
+  @override
+  Future<Map<String, String>?> loadAppearancePrefs() async => null;
+
+  @override
+  Future<void> saveAppearancePrefs({
+    required String themePreset,
+    required String darkFlavor,
+    required String themeMode,
+  }) async {}
+}
+
+void main() {
+  testWidgets('boots immediately in local-first mode without login wall and plays sample podcast',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(430, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final bridge = LocalSoughBridge(seedSamples: false);
+    final theme = ThemeController(
+      platformPort: _TestThemePort(),
+      initialPreset: ThemePresetId.sough,
+    );
+    addTearDown(() async {
+      await bridge.pausePlayback();
+      await tester.pumpWidget(const SizedBox.shrink());
+      bridge.dispose();
+      theme.dispose();
+    });
+
+    await tester.pumpWidget(SoughApp(bridge: bridge, themeController: theme));
+    await tester.pumpAndSettle();
+
+    expect(find.text('No podcast episodes yet'), findsOneWidget);
+    expect(find.text('Listen'), findsAtLeastNWidgets(1));
+    expect(find.text('Read'), findsOneWidget);
+    expect(find.text('Library'), findsOneWidget);
+    expect(find.text('Settings'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('load_sample_library_button')));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.text('Designing Offline-First Podcasts for Android Auto & Media3'),
+      findsAtLeastNWidgets(1),
+    );
+
+    await tester.tap(find.byKey(const Key('play_episode_ep_sample_media3_auto')));
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(find.byKey(const Key('mini_player_play_pause')), findsOneWidget);
+
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    expect(find.text('Sample podcasts and feeds loaded.'), findsNothing);
+    await tester.tap(find.byKey(const Key('mini_player_play_pause')));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('mini_player_play_pause')),
+        matching: find.byIcon(Icons.play_arrow),
+      ),
+      findsOneWidget,
+    );
+    expect(find.byTooltip('Pause'), findsNothing);
+  });
+
+  testWidgets('reads RSS article, imports OPML feeds, and configures ATProto/Appearance settings',
+      (WidgetTester tester) async {
+    final bridge = LocalSoughBridge(seedSamples: true);
+    final theme = ThemeController(
+      platformPort: _TestThemePort(),
+      initialPreset: ThemePresetId.sough,
+    );
+    addTearDown(() async {
+      await bridge.pausePlayback();
+      await tester.pumpWidget(const SizedBox.shrink());
+      bridge.dispose();
+      theme.dispose();
+    });
+
+    await tester.pumpWidget(SoughApp(bridge: bridge, themeController: theme));
+    await tester.pumpAndSettle();
+
+    // Switch to Read tab & open article
+    await tester.tap(find.byIcon(Icons.article_outlined));
+    await tester.pumpAndSettle();
+    expect(find.text('Why Personal Spaces Fit Private Feed Libraries'), findsOneWidget);
+    await tester.tap(find.text('Why Personal Spaces Fit Private Feed Libraries'));
+    await tester.pumpAndSettle();
+    expect(find.text('Read original webpage'), findsOneWidget);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+
+    // Open Library -> OPML Import & Export -> Preview + Import OPML
+    await tester.tap(find.byIcon(Icons.library_books_outlined));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('library_opml_button')));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.byKey(const Key('opml_xml_input')),
+      '''<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <body>
+    <outline text="Indie">
+      <outline type="rss" text="Small Web Dispatch" xmlUrl="https://smallweb.example.invalid/feed.xml" />
+    </outline>
+  </body>
+</opml>''',
+    );
+    await tester.ensureVisible(find.byKey(const Key('opml_preview_button')));
+    await tester.tap(find.byKey(const Key('opml_preview_button')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('1 feed(s) found (1 new'), findsOneWidget);
+
+    await tester.ensureVisible(find.byKey(const Key('opml_import_button')));
+    await tester.tap(find.byKey(const Key('opml_import_button')));
+    await tester.pumpAndSettle();
+    expect(find.text('OPML import complete'), findsOneWidget);
+
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Small Web Dispatch'));
+    expect(find.text('Small Web Dispatch'), findsOneWidget);
+
+    // Open Settings -> ATProto & Appearance
+    await tester.tap(find.byIcon(Icons.settings_outlined));
+    await tester.pumpAndSettle();
+    expect(find.text('Local-first active'), findsOneWidget);
+
+    await tester.ensureVisible(find.byKey(const Key('settings_appearance_tile')));
+    await tester.tap(find.byKey(const Key('settings_appearance_tile')));
+    await tester.pumpAndSettle();
+    expect(find.text('Appearance & Material You'), findsOneWidget);
+    await tester.ensureVisible(find.text('Nord'));
+    expect(find.text('Nord'), findsOneWidget);
+  });
+}

@@ -1,0 +1,1087 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:http/http.dart' as http;
+
+import 'models.dart';
+import 'opml_dart.dart';
+import 'sough_bridge.dart';
+import 'web_file_picker.dart';
+
+/// Pure-Dart local-first [SoughBridge] implementation used on Web and in unit/widget tests.
+///
+/// Supports full offline folder/subscription management, OPML 1.0/2.0 import and
+/// export, HTML/plain-text reading, downloadable/queue state, and an internal
+/// podcast playback simulator driving [playbackStream].
+class LocalSoughBridge implements SoughBridge {
+  LocalSoughBridge({bool seedSamples = false}) {
+    if (seedSamples) {
+      _seedSampleData();
+    }
+  }
+
+  final Map<String, SoughFolder> _folders = <String, SoughFolder>{};
+  final Map<String, Subscription> _subscriptions = <String, Subscription>{};
+  final Map<String, FeedItemDetail> _items = <String, FeedItemDetail>{};
+  final List<String> _queueIds = <String>[];
+
+  ListenerPreferences _preferences = const ListenerPreferences();
+  PlaybackState _playback = const PlaybackState();
+  bool _sleepEndOfEpisode = false;
+  DateTime? _sleepDeadline;
+  Timer? _tickTimer;
+  final StreamController<PlaybackState> _playbackController =
+      StreamController<PlaybackState>.broadcast();
+  void Function(String? url)? _pendingSignInListener;
+  int _nowSeq = 1730000000;
+  bool _disposed = false;
+
+  int _nextEpoch() => ++_nowSeq;
+
+  @override
+  SoughBackendMode get mode => SoughBackendMode.localDart;
+
+  @override
+  Stream<PlaybackState> get playbackStream => _playbackController.stream;
+
+  @override
+  void setPendingSignInListener(void Function(String? url)? listener) {
+    _pendingSignInListener = listener;
+  }
+
+  @override
+  Future<AccountStatus> accountStatus() async => const AccountStatus.localOnly();
+
+  @override
+  Future<AccountStatus> signIn(String handle) async {
+    _pendingSignInListener?.call(null);
+    throw const SoughBridgeException(
+      'ATProto OAuth sign-in requires the Android app with the bundled Rust engine.',
+      isUnsupportedInMode: true,
+    );
+  }
+
+  @override
+  Future<void> submitOAuthCallback(String callbackUrl) async {
+    throw const SoughBridgeException(
+      'ATProto OAuth callback is not supported in Web/local-Dart mode.',
+      isUnsupportedInMode: true,
+    );
+  }
+
+  @override
+  Future<void> cancelSignIn() async {
+    _pendingSignInListener?.call(null);
+  }
+
+  @override
+  Future<void> reopenSignInUrl(String url) async {}
+
+  @override
+  Future<void> signOut() async {}
+
+  @override
+  Future<SyncSummary> syncSpace() async {
+    throw const SoughBridgeException(
+      'Sign in with ATProto on Android to sync your personal space.',
+      isUnsupportedInMode: true,
+    );
+  }
+
+  @override
+  Future<List<SoughFolder>> listFolders() async {
+    final list = _folders.values.toList()
+      ..sort((a, b) {
+        final cmp = a.sortOrder.compareTo(b.sortOrder);
+        return cmp != 0 ? cmp : a.name.toLowerCase().compareTo(b.name.toLowerCase());
+      });
+    return list;
+  }
+
+  @override
+  Future<SoughFolder> upsertFolder(String name, {int? sortOrder}) async {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) {
+      throw const SoughBridgeException('Folder name cannot be empty.');
+    }
+    final id = deterministicId('fld_', trimmed.toLowerCase());
+    final existing = _folders[id];
+    final folder = SoughFolder(
+      id: id,
+      name: trimmed,
+      sortOrder: sortOrder ?? existing?.sortOrder ?? _folders.length,
+      updatedAt: _nextEpoch(),
+    );
+    _folders[id] = folder;
+    return folder;
+  }
+
+  @override
+  Future<void> deleteFolder(String folderId) async {
+    _folders.remove(folderId);
+    for (final entry in _subscriptions.entries.toList()) {
+      if (entry.value.folderIds.contains(folderId)) {
+        _subscriptions[entry.key] = entry.value.copyWith(
+          folderIds: entry.value.folderIds.where((f) => f != folderId).toList(),
+          updatedAt: _nextEpoch(),
+        );
+      }
+    }
+  }
+
+  @override
+  Future<List<Subscription>> listSubscriptions() async {
+    final list = _subscriptions.values.toList()
+      ..sort((a, b) => a.displayTitle.toLowerCase().compareTo(b.displayTitle.toLowerCase()));
+    return list;
+  }
+
+  @override
+  Future<Subscription> subscribeFeed(
+    String feedUrl, {
+    List<String> folderIds = const <String>[],
+  }) async {
+    final canonical = canonicalizeFeedUrlDart(feedUrl);
+    if (canonical == null) {
+      throw SoughBridgeException('Invalid HTTP(S) feed URL: $feedUrl');
+    }
+    final id = deterministicId('f_', canonical);
+    final existing = _subscriptions[id];
+    final uri = Uri.parse(canonical);
+    final guessedPodcast = canonical.toLowerCase().contains('podcast') ||
+        canonical.toLowerCase().contains('audio') ||
+        canonical.toLowerCase().contains('episodes');
+    final sub = Subscription(
+      id: id,
+      feedUrl: canonical,
+      kind: existing?.kind ?? (guessedPodcast ? FeedKind.podcast : FeedKind.article),
+      title: existing?.title ?? uri.host,
+      customTitle: existing?.customTitle,
+      siteUrl: existing?.siteUrl ?? '${uri.scheme}://${uri.host}',
+      description: existing?.description,
+      artworkUrl: existing?.artworkUrl,
+      folderIds: folderIds.isNotEmpty ? folderIds : (existing?.folderIds ?? const <String>[]),
+      autoDownload: existing?.autoDownload ?? false,
+      playbackSpeedMillis: existing?.playbackSpeedMillis,
+      lastFetchedAt: existing?.lastFetchedAt,
+      subscribedAt: existing?.subscribedAt ?? _nextEpoch(),
+      updatedAt: _nextEpoch(),
+    );
+    _subscriptions[id] = sub;
+    await refreshFeed(id);
+    return _subscriptions[id]!;
+  }
+
+  @override
+  Future<Subscription> updateSubscription(
+    String feedId, {
+    String? customTitle,
+    List<String>? folderIds,
+    bool? autoDownload,
+    int? playbackSpeedMillis,
+  }) async {
+    final existing = _subscriptions[feedId];
+    if (existing == null) {
+      throw SoughBridgeException('Subscription not found: $feedId');
+    }
+    final clearCustom = customTitle != null && customTitle.trim().isEmpty;
+    final clearSpeed = playbackSpeedMillis != null && playbackSpeedMillis == 0;
+    final updated = existing.copyWith(
+      customTitle: clearCustom ? null : (customTitle?.trim() ?? existing.customTitle),
+      clearCustomTitle: clearCustom,
+      folderIds: folderIds ?? existing.folderIds,
+      autoDownload: autoDownload ?? existing.autoDownload,
+      playbackSpeedMillis:
+          clearSpeed ? null : (playbackSpeedMillis ?? existing.playbackSpeedMillis),
+      clearPlaybackSpeed: clearSpeed,
+      updatedAt: _nextEpoch(),
+    );
+    _subscriptions[feedId] = updated;
+    return updated;
+  }
+
+  @override
+  Future<void> unsubscribeFeed(String feedId) async {
+    _subscriptions.remove(feedId);
+    final removedIds = _items.entries
+        .where((e) => e.value.summary.feedId == feedId)
+        .map((e) => e.key)
+        .toList();
+    for (final id in removedIds) {
+      _items.remove(id);
+      _queueIds.remove(id);
+    }
+    if (_playback.feedId == feedId) {
+      _stopTicker();
+      _playback = PlaybackState(queueIds: List<String>.from(_queueIds));
+      _emitPlayback();
+    }
+  }
+
+  @override
+  Future<OpmlPreview> previewOpml(List<int> xmlBytes) async {
+    final xml = utf8.decode(xmlBytes, allowMalformed: true);
+    try {
+      return previewOpmlDart(xml, _subscriptions.keys.toSet());
+    } on FormatException catch (e) {
+      throw SoughBridgeException(e.message);
+    }
+  }
+
+  @override
+  Future<OpmlImportResult> importOpml(
+    List<int> xmlBytes, {
+    bool refreshAfter = true,
+  }) async {
+    final xml = utf8.decode(xmlBytes, allowMalformed: true);
+    final DartParsedOpml parsed;
+    try {
+      parsed = parseOpmlDart(xml);
+    } on FormatException catch (e) {
+      throw SoughBridgeException(e.message);
+    }
+
+    var createdFolders = 0;
+    final folderIdsByName = <String, String>{};
+    for (final name in parsed.folders) {
+      final id = deterministicId('fld_', name.toLowerCase());
+      folderIdsByName[name.toLowerCase()] = id;
+      if (!_folders.containsKey(id)) {
+        _folders[id] = SoughFolder(
+          id: id,
+          name: name,
+          sortOrder: _folders.length,
+          updatedAt: _nextEpoch(),
+        );
+        createdFolders++;
+      }
+    }
+
+    var addedFeeds = 0;
+    var mergedFeeds = 0;
+    for (final feed in parsed.feeds) {
+      final mappedFolders = feed.folderNames
+          .map((n) => folderIdsByName[n.toLowerCase()] ?? deterministicId('fld_', n.toLowerCase()))
+          .toList();
+      final existing = _subscriptions[feed.feedId];
+      if (existing != null) {
+        final merged = List<String>.from(existing.folderIds);
+        for (final fid in mappedFolders) {
+          if (!merged.contains(fid)) merged.add(fid);
+        }
+        _subscriptions[feed.feedId] = existing.copyWith(
+          folderIds: merged,
+          updatedAt: _nextEpoch(),
+        );
+        mergedFeeds++;
+      } else {
+        _subscriptions[feed.feedId] = Subscription(
+          id: feed.feedId,
+          feedUrl: feed.feedUrl,
+          kind: feed.kind,
+          title: feed.title,
+          siteUrl: feed.siteUrl,
+          folderIds: mappedFolders,
+          subscribedAt: _nextEpoch(),
+          updatedAt: _nextEpoch(),
+        );
+        addedFeeds++;
+      }
+    }
+
+    RefreshSummary? refresh;
+    if (refreshAfter && parsed.feeds.isNotEmpty) {
+      refresh = await refreshAllFeeds();
+    }
+
+    return OpmlImportResult(
+      addedFeeds: addedFeeds,
+      mergedFeeds: mergedFeeds,
+      createdFolders: createdFolders,
+      warnings: parsed.warnings,
+      refresh: refresh,
+    );
+  }
+
+  @override
+  Future<String> exportOpml() async {
+    return exportOpmlDart(
+      'Sough Subscriptions',
+      await listFolders(),
+      await listSubscriptions(),
+    );
+  }
+
+  @override
+  Future<RefreshSummary> refreshFeed(String feedId) async {
+    final sub = _subscriptions[feedId];
+    if (sub == null) {
+      throw SoughBridgeException('Feed not found: $feedId');
+    }
+    if (sub.feedUrl.endsWith('.invalid') || sub.feedUrl.contains('example.')) {
+      return const RefreshSummary(feedsChecked: 1, feedsUpdated: 0, newItems: 0);
+    }
+
+    try {
+      final resp = await http
+          .get(Uri.parse(sub.feedUrl))
+          .timeout(const Duration(seconds: 6));
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        return RefreshSummary(
+          feedsChecked: 1,
+          feedsUpdated: 0,
+          newItems: 0,
+          errors: <String>['${sub.displayTitle}: HTTP ${resp.statusCode}'],
+        );
+      }
+      final parsed = _parseSimpleRssOrAtom(sub, utf8.decode(resp.bodyBytes, allowMalformed: true));
+      if (parsed.isNotEmpty) {
+        for (final detail in parsed) {
+          final existing = _items[detail.summary.id];
+          if (existing == null) {
+            _items[detail.summary.id] = detail;
+          }
+        }
+        _subscriptions[feedId] = sub.copyWith(
+          kind: parsed.any((i) => i.summary.isAudio) ? FeedKind.podcast : sub.kind,
+          lastFetchedAt: _nextEpoch(),
+          updatedAt: _nextEpoch(),
+        );
+      }
+      return RefreshSummary(
+        feedsChecked: 1,
+        feedsUpdated: parsed.isNotEmpty ? 1 : 0,
+        newItems: parsed.length,
+      );
+    } catch (e) {
+      return RefreshSummary(
+        feedsChecked: 1,
+        feedsUpdated: 0,
+        newItems: 0,
+        errors: <String>['${sub.displayTitle}: $e'],
+      );
+    }
+  }
+
+  @override
+  Future<RefreshSummary> refreshAllFeeds() async {
+    var checked = 0;
+    var updated = 0;
+    var inserted = 0;
+    final errors = <String>[];
+    for (final id in _subscriptions.keys.toList()) {
+      final res = await refreshFeed(id);
+      checked += res.feedsChecked;
+      updated += res.feedsUpdated;
+      inserted += res.newItems;
+      errors.addAll(res.errors);
+    }
+    return RefreshSummary(
+      feedsChecked: checked,
+      feedsUpdated: updated,
+      newItems: inserted,
+      errors: errors,
+    );
+  }
+
+  @override
+  Future<List<FeedItem>> listItems({
+    ItemScope scope = ItemScope.all,
+    String? feedId,
+    String? folderId,
+    String? query,
+    int limit = 200,
+    int offset = 0,
+  }) async {
+    final normalizedQuery = query?.trim().toLowerCase();
+    final matched = <FeedItem>[];
+
+    for (final detail in _items.values) {
+      final item = detail.summary;
+      if (feedId != null && item.feedId != feedId) continue;
+      if (folderId != null) {
+        final sub = _subscriptions[item.feedId];
+        if (sub == null || !sub.folderIds.contains(folderId)) continue;
+      }
+      final includeScope = switch (scope) {
+        ItemScope.all => true,
+        ItemScope.unread => item.isAudio ? !item.isPlayed : !item.isRead,
+        ItemScope.podcasts => item.isAudio,
+        ItemScope.articles => !item.isAudio,
+        ItemScope.bookmarks => item.isBookmarked,
+        ItemScope.downloaded => item.isDownloaded,
+      };
+      if (!includeScope) continue;
+      if (normalizedQuery != null && normalizedQuery.isNotEmpty) {
+        final hay =
+            '${item.title} ${item.feedTitle} ${item.author ?? ''} ${item.summary}'.toLowerCase();
+        if (!hay.contains(normalizedQuery)) continue;
+      }
+      matched.add(item);
+    }
+
+    matched.sort((a, b) {
+      final cmp = b.publishedAt.compareTo(a.publishedAt);
+      return cmp != 0 ? cmp : a.title.compareTo(b.title);
+    });
+
+    final start = offset.clamp(0, matched.length);
+    final end = limit <= 0 ? matched.length : (start + limit).clamp(start, matched.length);
+    return matched.sublist(start, end);
+  }
+
+  @override
+  Future<FeedItemDetail> getItemDetail(String itemId) async {
+    final detail = _items[itemId];
+    if (detail == null) {
+      throw SoughBridgeException('Item not found: $itemId');
+    }
+    return detail;
+  }
+
+  @override
+  Future<void> markItemRead(String itemId, bool read) async {
+    final existing = _items[itemId];
+    if (existing == null) return;
+    _items[itemId] = FeedItemDetail(
+      summary: existing.summary.copyWith(isRead: read),
+      contentHtml: existing.contentHtml,
+      contentText: existing.contentText,
+      chapters: existing.chapters,
+    );
+  }
+
+  @override
+  Future<int> markFeedRead(String feedId) async {
+    var count = 0;
+    for (final entry in _items.entries.toList()) {
+      final s = entry.value.summary;
+      if (s.feedId == feedId && !s.isRead) {
+        _items[entry.key] = FeedItemDetail(
+          summary: s.copyWith(isRead: true),
+          contentHtml: entry.value.contentHtml,
+          contentText: entry.value.contentText,
+          chapters: entry.value.chapters,
+        );
+        count++;
+      }
+    }
+    return count;
+  }
+
+  @override
+  Future<void> toggleBookmark(String itemId, bool bookmarked) async {
+    final existing = _items[itemId];
+    if (existing == null) return;
+    _items[itemId] = FeedItemDetail(
+      summary: existing.summary.copyWith(isBookmarked: bookmarked),
+      contentHtml: existing.contentHtml,
+      contentText: existing.contentText,
+      chapters: existing.chapters,
+    );
+  }
+
+  @override
+  Future<void> updatePlaybackProgress(
+    String itemId,
+    int positionMs, {
+    int? durationMs,
+    bool? played,
+  }) async {
+    final existing = _items[itemId];
+    if (existing == null) return;
+    final effectiveDuration = durationMs ?? existing.summary.durationMs;
+    final autoPlayed = effectiveDuration != null &&
+        effectiveDuration > 0 &&
+        positionMs * 10 >= effectiveDuration * 9;
+    final nextPlayed = played ?? (existing.summary.isPlayed || autoPlayed);
+    _items[itemId] = FeedItemDetail(
+      summary: existing.summary.copyWith(
+        positionMs: positionMs,
+        durationMs: effectiveDuration,
+        isPlayed: nextPlayed,
+      ),
+      contentHtml: existing.contentHtml,
+      contentText: existing.contentText,
+      chapters: existing.chapters,
+    );
+  }
+
+  @override
+  Future<List<FeedItem>> listQueue() async {
+    return _queueIds
+        .map((id) => _items[id]?.summary)
+        .whereType<FeedItem>()
+        .toList();
+  }
+
+  @override
+  Future<List<FeedItem>> enqueueItem(String itemId, {bool playNext = false}) async {
+    _queueIds.remove(itemId);
+    if (playNext && _queueIds.isNotEmpty) {
+      _queueIds.insert(1, itemId);
+    } else if (playNext) {
+      _queueIds.insert(0, itemId);
+    } else {
+      _queueIds.add(itemId);
+    }
+    _playback = _playback.copyWith(queueIds: List<String>.from(_queueIds));
+    _emitPlayback();
+    return listQueue();
+  }
+
+  @override
+  Future<List<FeedItem>> removeFromQueue(String itemId) async {
+    _queueIds.remove(itemId);
+    _playback = _playback.copyWith(queueIds: List<String>.from(_queueIds));
+    _emitPlayback();
+    return listQueue();
+  }
+
+  @override
+  Future<List<FeedItem>> reorderQueue(List<String> orderedItemIds) async {
+    final next = orderedItemIds.where((id) => _items.containsKey(id)).toList();
+    _queueIds
+      ..clear()
+      ..addAll(next);
+    _playback = _playback.copyWith(queueIds: List<String>.from(_queueIds));
+    _emitPlayback();
+    return listQueue();
+  }
+
+  @override
+  Future<void> clearQueue() async {
+    _queueIds.clear();
+    _playback = _playback.copyWith(queueIds: const <String>[]);
+    _emitPlayback();
+  }
+
+  @override
+  Future<void> downloadEpisode(String itemId) async {
+    final existing = _items[itemId];
+    if (existing == null || !existing.summary.isAudio) return;
+    _items[itemId] = FeedItemDetail(
+      summary: existing.summary.copyWith(downloadedPath: 'cached://episodes/$itemId.mp3'),
+      contentHtml: existing.contentHtml,
+      contentText: existing.contentText,
+      chapters: existing.chapters,
+    );
+  }
+
+  @override
+  Future<void> deleteDownload(String itemId) async {
+    final existing = _items[itemId];
+    if (existing == null) return;
+    _items[itemId] = FeedItemDetail(
+      summary: existing.summary.copyWith(clearDownloadedPath: true),
+      contentHtml: existing.contentHtml,
+      contentText: existing.contentText,
+      chapters: existing.chapters,
+    );
+  }
+
+  @override
+  Future<ListenerPreferences> getPreferences() async => _preferences;
+
+  @override
+  Future<ListenerPreferences> updatePreferences({
+    required int defaultPlaybackSpeedMillis,
+    required int skipForwardSeconds,
+    required int skipBackSeconds,
+  }) async {
+    _preferences = ListenerPreferences(
+      defaultPlaybackSpeedMillis: defaultPlaybackSpeedMillis.clamp(250, 4000),
+      skipForwardSeconds: skipForwardSeconds.clamp(5, 120),
+      skipBackSeconds: skipBackSeconds.clamp(5, 120),
+      updatedAt: _nextEpoch(),
+    );
+    return _preferences;
+  }
+
+  @override
+  Future<void> playEpisode(FeedItem episode) async {
+    if (!_queueIds.contains(episode.id)) {
+      _queueIds.insert(0, episode.id);
+    }
+    final latest = _items[episode.id]?.summary ?? episode;
+    final sub = _subscriptions[latest.feedId];
+    final initialSpeed =
+        (sub?.playbackSpeedMillis ?? _preferences.defaultPlaybackSpeedMillis) / 1000.0;
+    _playback = PlaybackState(
+      episodeId: latest.id,
+      feedId: latest.feedId,
+      title: latest.title,
+      podcastTitle: latest.feedTitle,
+      artworkUrl: latest.artworkUrl,
+      audioUrl: latest.audioUrl,
+      isPlaying: true,
+      isBuffering: false,
+      positionMs: latest.positionMs,
+      durationMs: latest.durationMs ?? 1800000,
+      speed: initialSpeed,
+      sleepTimerRemainingMs: _remainingSleepMs(),
+      queueIds: List<String>.from(_queueIds),
+    );
+    _startTicker();
+    _emitPlayback();
+  }
+
+  @override
+  Future<void> pausePlayback() async {
+    if (!_playback.hasEpisode) return;
+    _stopTicker();
+    _playback = _playback.copyWith(isPlaying: false);
+    await _checkpointCurrentPosition();
+    _emitPlayback();
+  }
+
+  @override
+  Future<void> resumePlayback() async {
+    if (!_playback.hasEpisode) {
+      final queue = await listQueue();
+      if (queue.isNotEmpty) {
+        await playEpisode(queue.first);
+      }
+      return;
+    }
+    _playback = _playback.copyWith(isPlaying: true);
+    _startTicker();
+    _emitPlayback();
+  }
+
+  @override
+  Future<void> seekTo(int positionMs) async {
+    if (!_playback.hasEpisode) return;
+    final clamped = positionMs.clamp(0, _playback.durationMs > 0 ? _playback.durationMs : positionMs);
+    _playback = _playback.copyWith(positionMs: clamped);
+    await _checkpointCurrentPosition();
+    _emitPlayback();
+  }
+
+  @override
+  Future<void> skipBy(int deltaMs) async {
+    if (!_playback.hasEpisode) return;
+    await seekTo(_playback.positionMs + deltaMs);
+  }
+
+  @override
+  Future<void> setPlaybackSpeed(double speed) async {
+    _playback = _playback.copyWith(speed: speed.clamp(0.5, 3.0));
+    _emitPlayback();
+  }
+
+  @override
+  Future<void> setSleepTimerMinutes(int? minutes, {bool endOfEpisode = false}) async {
+    _sleepEndOfEpisode = endOfEpisode;
+    _sleepDeadline =
+        (!endOfEpisode && minutes != null && minutes > 0)
+            ? DateTime.now().add(Duration(minutes: minutes))
+            : null;
+    _playback = _playback.copyWith(
+      sleepTimerRemainingMs: _remainingSleepMs(),
+      clearSleepTimer: minutes == null && !endOfEpisode,
+    );
+    _emitPlayback();
+  }
+
+  @override
+  Future<void> playNext() async {
+    if (_queueIds.isEmpty) return;
+    final currentIdx = _playback.episodeId != null ? _queueIds.indexOf(_playback.episodeId!) : -1;
+    final nextIdx = currentIdx + 1;
+    if (nextIdx >= 0 && nextIdx < _queueIds.length) {
+      final next = _items[_queueIds[nextIdx]]?.summary;
+      if (next != null) {
+        await playEpisode(next);
+      }
+    }
+  }
+
+  @override
+  Future<void> playPrevious() async {
+    if (_playback.positionMs > 4000) {
+      await seekTo(0);
+      return;
+    }
+    if (_queueIds.isEmpty) return;
+    final currentIdx = _playback.episodeId != null ? _queueIds.indexOf(_playback.episodeId!) : -1;
+    final prevIdx = currentIdx - 1;
+    if (prevIdx >= 0 && prevIdx < _queueIds.length) {
+      final prev = _items[_queueIds[prevIdx]]?.summary;
+      if (prev != null) {
+        await playEpisode(prev);
+      }
+    }
+  }
+
+  @override
+  Future<PickedOpmlFile?> pickOpmlFile() => pickWebOpmlFile();
+
+  @override
+  Future<bool> saveOpmlFile(String filename, String xmlContent) async {
+    downloadWebTextFile(filename, xmlContent);
+    return true;
+  }
+
+  @override
+  Future<void> openExternalUrl(String url) async {}
+
+  @override
+  Future<void> loadSampleLibrary() async {
+    _seedSampleData();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _stopTicker();
+    if (!_playbackController.isClosed) {
+      unawaited(_playbackController.close());
+    }
+  }
+
+  void _startTicker() {
+    _tickTimer?.cancel();
+    _tickTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+      unawaited(_onTick());
+    });
+  }
+
+  void _stopTicker() {
+    _tickTimer?.cancel();
+    _tickTimer = null;
+  }
+
+  Future<void> _onTick() async {
+    if (_disposed || !_playback.isPlaying || !_playback.hasEpisode) return;
+
+    if (_sleepDeadline != null && DateTime.now().isAfter(_sleepDeadline!)) {
+      _sleepDeadline = null;
+      await pausePlayback();
+      return;
+    }
+
+    final step = (500 * _playback.speed).round();
+    final nextPos = _playback.positionMs + step;
+    if (_playback.durationMs > 0 && nextPos >= _playback.durationMs) {
+      final finishedId = _playback.episodeId!;
+      await updatePlaybackProgress(
+        finishedId,
+        _playback.durationMs,
+        durationMs: _playback.durationMs,
+        played: true,
+      );
+      if (_sleepEndOfEpisode) {
+        _sleepEndOfEpisode = false;
+        _stopTicker();
+        _playback = _playback.copyWith(
+          positionMs: _playback.durationMs,
+          isPlaying: false,
+          clearSleepTimer: true,
+        );
+        _emitPlayback();
+        return;
+      }
+      final idx = _queueIds.indexOf(finishedId);
+      if (idx >= 0 && idx + 1 < _queueIds.length) {
+        final next = _items[_queueIds[idx + 1]]?.summary;
+        if (next != null) {
+          await playEpisode(next);
+          return;
+        }
+      }
+      _stopTicker();
+      _playback = _playback.copyWith(positionMs: _playback.durationMs, isPlaying: false);
+      _emitPlayback();
+      return;
+    }
+
+    _playback = _playback.copyWith(
+      positionMs: nextPos,
+      sleepTimerRemainingMs: _remainingSleepMs(),
+    );
+    await _checkpointCurrentPosition();
+    _emitPlayback();
+  }
+
+  int? _remainingSleepMs() {
+    if (_sleepEndOfEpisode) return null;
+    if (_sleepDeadline == null) return null;
+    final rem = _sleepDeadline!.difference(DateTime.now()).inMilliseconds;
+    return rem > 0 ? rem : 0;
+  }
+
+  Future<void> _checkpointCurrentPosition() async {
+    final epId = _playback.episodeId;
+    if (epId == null) return;
+    await updatePlaybackProgress(
+      epId,
+      _playback.positionMs,
+      durationMs: _playback.durationMs > 0 ? _playback.durationMs : null,
+    );
+  }
+
+  void _emitPlayback() {
+    if (!_disposed && !_playbackController.isClosed) {
+      _playbackController.add(_playback);
+    }
+  }
+
+  void _seedSampleData() {
+    const podsFolderId = 'fld_podcasts_sample';
+    const engFolderId = 'fld_engineering_sample';
+    _folders[podsFolderId] = const SoughFolder(
+      id: podsFolderId,
+      name: 'Podcasts',
+      sortOrder: 0,
+      updatedAt: 1730000000,
+    );
+    _folders[engFolderId] = const SoughFolder(
+      id: engFolderId,
+      name: 'Systems & Protocol',
+      sortOrder: 1,
+      updatedAt: 1730000000,
+    );
+
+    const pod1Id = 'f_sample_rawkode_podcast';
+    const pod2Id = 'f_sample_rust_audio';
+    const feed1Id = 'f_sample_atproto_notes';
+    const feed2Id = 'f_sample_distributed_rss';
+
+    _subscriptions[pod1Id] = const Subscription(
+      id: pod1Id,
+      feedUrl: 'https://feeds.example.invalid/cloud-native-audio.xml',
+      kind: FeedKind.podcast,
+      title: 'Cloud Native Radio',
+      siteUrl: 'https://rawkode.academy',
+      description: 'Deep dives on Kubernetes, WebAssembly, and open infrastructure.',
+      folderIds: <String>[podsFolderId],
+      autoDownload: true,
+      subscribedAt: 1730000000,
+      updatedAt: 1730000000,
+    );
+    _subscriptions[pod2Id] = const Subscription(
+      id: pod2Id,
+      feedUrl: 'https://feeds.example.invalid/rust-systems-podcast.xml',
+      kind: FeedKind.podcast,
+      title: 'Systems & Safety Show',
+      siteUrl: 'https://rust-lang.org',
+      description: 'Weekly conversations with Rust systems engineers and runtime builders.',
+      folderIds: <String>[podsFolderId],
+      subscribedAt: 1730000000,
+      updatedAt: 1730000000,
+    );
+    _subscriptions[feed1Id] = const Subscription(
+      id: feed1Id,
+      feedUrl: 'https://notes.example.invalid/atproto-feed.xml',
+      kind: FeedKind.article,
+      title: 'ATProto & Spaces Notes',
+      siteUrl: 'https://atproto.com',
+      description: 'Personal data servers, spaces, and local-first synchronisation.',
+      folderIds: <String>[engFolderId],
+      subscribedAt: 1730000000,
+      updatedAt: 1730000000,
+    );
+    _subscriptions[feed2Id] = const Subscription(
+      id: feed2Id,
+      feedUrl: 'https://notes.example.invalid/distributed-rss.xml',
+      kind: FeedKind.article,
+      title: 'Open Web Reader Dispatch',
+      siteUrl: 'https://www.opml.org',
+      description: 'Essays on RSS, Atom, OPML portability, and distraction-free reading.',
+      folderIds: <String>[engFolderId],
+      subscribedAt: 1730000000,
+      updatedAt: 1730000000,
+    );
+
+    const ep1 = FeedItem(
+      id: 'ep_sample_media3_auto',
+      feedId: pod1Id,
+      feedTitle: 'Cloud Native Radio',
+      guid: 'ep-042',
+      title: 'Designing Offline-First Podcasts for Android Auto & Media3',
+      summary:
+          'How MediaLibraryService browse trees, ExoPlayer audio attributes, and Rust SQLite state keep car listening fast.',
+      author: 'David McKay',
+      publishedAt: 1730000400,
+      audioUrl: 'https://audio.example.invalid/ep-042.mp3',
+      audioMime: 'audio/mpeg',
+      durationMs: 2460000,
+      season: 4,
+      episodeNumber: 12,
+      positionMs: 420000,
+      downloadedPath: 'cached://episodes/ep_sample_media3_auto.mp3',
+    );
+    const ep2 = FeedItem(
+      id: 'ep_sample_opml_spaces',
+      feedId: pod1Id,
+      feedTitle: 'Cloud Native Radio',
+      guid: 'ep-041',
+      title: 'Portable Subscriptions with OPML 2.0 and ATProto Spaces',
+      summary:
+          'Syncing subscriptions and playback timestamps across devices using Last-Write-Wins personal space records.',
+      author: 'David McKay',
+      publishedAt: 1729500400,
+      audioUrl: 'https://audio.example.invalid/ep-041.mp3',
+      audioMime: 'audio/mpeg',
+      durationMs: 1890000,
+      season: 4,
+      episodeNumber: 11,
+    );
+    const ep3 = FeedItem(
+      id: 'ep_sample_rust_ffi',
+      feedId: pod2Id,
+      feedTitle: 'Systems & Safety Show',
+      guid: 'sys-019',
+      title: 'Zero-Copy XML & Safe UniFFI Bridges on Mobile',
+      summary:
+          'Parsing OPML, RSS, and Podcasting 2.0 chapters cleanly in Rust with strict clippy pedantic lints.',
+      author: 'Helena Vance',
+      publishedAt: 1729200400,
+      audioUrl: 'https://audio.example.invalid/sys-019.m4a',
+      audioMime: 'audio/mp4',
+      durationMs: 3120000,
+      episodeNumber: 19,
+      isBookmarked: true,
+    );
+
+    const art1 = FeedItem(
+      id: 'art_sample_personal_spaces',
+      feedId: feed1Id,
+      feedTitle: 'ATProto & Spaces Notes',
+      guid: 'art-spaces-1',
+      title: 'Why Personal Spaces Fit Private Feed Libraries',
+      summary:
+          'A feed reader library rarely belongs in a public microblogging stream — private ATProto spaces keep subscriptions, folders, and playback position yours alone.',
+      link: 'https://atproto.com/specs/repository',
+      author: 'Sough Engineering',
+      publishedAt: 1730000200,
+    );
+    const art2 = FeedItem(
+      id: 'art_sample_material_you',
+      feedId: feed2Id,
+      feedTitle: 'Open Web Reader Dispatch',
+      guid: 'art-reader-2',
+      title: 'Calm Reading Surfaces with Android Dynamic Color',
+      summary:
+          'Mapping system_accent1..3 and system_neutral1..2 tonal palettes gives articles comfortable paper-like contrast.',
+      link: 'https://www.opml.org/spec2.html',
+      author: 'Samira Patel',
+      publishedAt: 1729800200,
+      isBookmarked: true,
+    );
+
+    _items[ep1.id] = const FeedItemDetail(
+      summary: ep1,
+      contentHtml:
+          '<p>Building a podcast app that transitions seamlessly from desk to car dashboard requires clear separation between local SQLite state and Android <code>MediaLibraryService</code>.</p>'
+          '<p>In this episode we walk through ExoPlayer focus handling, chapter navigation, and offline downloads.</p>',
+      contentText:
+          'Building a podcast app that transitions seamlessly from desk to car dashboard requires clear separation between local SQLite state and Android MediaLibraryService.\n\n'
+          'In this episode we walk through ExoPlayer focus handling, chapter navigation, and offline downloads.',
+      chapters: <EpisodeChapter>[
+        EpisodeChapter(startMs: 0, title: 'Introduction & Local-First Goals'),
+        EpisodeChapter(startMs: 360000, title: 'MediaLibraryService Browse Trees'),
+        EpisodeChapter(startMs: 1140000, title: 'Voice Search & Resumption'),
+        EpisodeChapter(startMs: 1860000, title: 'ATProto Personal Space Merge Rules'),
+      ],
+    );
+    _items[ep2.id] = const FeedItemDetail(
+      summary: ep2,
+      contentHtml:
+          '<p>OPML remains the universal interchange format for RSS and podcast subscribers. Combining OPML import with deterministic ATProto space keys avoids duplicates across imports.</p>',
+      contentText:
+          'OPML remains the universal interchange format for RSS and podcast subscribers. Combining OPML import with deterministic ATProto space keys avoids duplicates across imports.',
+    );
+    _items[ep3.id] = const FeedItemDetail(
+      summary: ep3,
+      contentHtml:
+          '<p>quick-xml and UniFFI allow one shared RSS/OPML engine to power Android Kotlin Media3 services and Flutter widgets without duplicating parser logic.</p>',
+      contentText:
+          'quick-xml and UniFFI allow one shared RSS/OPML engine to power Android Kotlin Media3 services and Flutter widgets without duplicating parser logic.',
+    );
+    _items[art1.id] = const FeedItemDetail(
+      summary: art1,
+      contentHtml:
+          '<p>Public firehoses are ideal for social posts, whereas RSS subscriptions and unfinished podcast timestamps are deeply personal metadata.</p>'
+          '<p>Storing your library inside <code>at:space/&lt;did&gt;/academy.rawkode.sough.library/library</code> uses OAuth DPoP against your own PDS while keeping every feed working offline on day one.</p>',
+      contentText:
+          'Public firehoses are ideal for social posts, whereas RSS subscriptions and unfinished podcast timestamps are deeply personal metadata.\n\n'
+          'Storing your library inside at:space/<did>/academy.rawkode.sough.library/library uses OAuth DPoP against your own PDS while keeping every feed working offline on day one.',
+    );
+    _items[art2.id] = const FeedItemDetail(
+      summary: art2,
+      contentHtml:
+          '<p>Long-form syndication thrives when typography, line height, and tonal surfaces step back so the writer’s words carry focus.</p>'
+          '<p>Material You extracts harmonised neutral and accent tones directly from the listener’s Android wallpaper.</p>',
+      contentText:
+          'Long-form syndication thrives when typography, line height, and tonal surfaces step back so the writer’s words carry focus.\n\n'
+          'Material You extracts harmonised neutral and accent tones directly from the listener’s Android wallpaper.',
+    );
+
+    if (!_queueIds.contains(ep1.id)) _queueIds.add(ep1.id);
+    if (!_queueIds.contains(ep2.id)) _queueIds.add(ep2.id);
+  }
+
+  List<FeedItemDetail> _parseSimpleRssOrAtom(Subscription sub, String xml) {
+    final itemRe = RegExp(r'<(item|entry)\b[^>]*>(.*?)</\1>', caseSensitive: false, dotAll: true);
+    final out = <FeedItemDetail>[];
+    for (final m in itemRe.allMatches(xml)) {
+      final block = m.group(2) ?? '';
+      final title = _extractTag(block, 'title') ?? 'Untitled item';
+      final guid = _extractTag(block, 'guid') ?? _extractTag(block, 'id') ?? title;
+      final link = _extractTag(block, 'link') ?? _extractAttr(block, 'link', 'href');
+      final audioUrl = _extractAttr(block, 'enclosure', 'url');
+      final desc = _extractTag(block, 'content:encoded') ??
+          _extractTag(block, 'content') ??
+          _extractTag(block, 'description') ??
+          _extractTag(block, 'summary') ??
+          '';
+      final cleanText = desc.replaceAll(RegExp(r'<[^>]+>'), ' ').replaceAll(RegExp(r'\s+'), ' ').trim();
+      final itemId = deterministicId('it_', '${sub.id}::$guid');
+      final summary = FeedItem(
+        id: itemId,
+        feedId: sub.id,
+        feedTitle: sub.displayTitle,
+        guid: guid,
+        title: title,
+        summary: cleanText.length > 240 ? '${cleanText.substring(0, 240)}…' : cleanText,
+        link: link,
+        publishedAt: _nextEpoch(),
+        audioUrl: audioUrl,
+      );
+      out.add(
+        FeedItemDetail(
+          summary: summary,
+          contentHtml: desc,
+          contentText: cleanText,
+        ),
+      );
+      if (out.length >= 25) break;
+    }
+    return out;
+  }
+
+  String? _extractTag(String block, String tag) {
+    final re = RegExp(
+      '<${RegExp.escape(tag)}[^>]*>(.*?)</${RegExp.escape(tag)}>',
+      caseSensitive: false,
+      dotAll: true,
+    );
+    final match = re.firstMatch(block);
+    if (match == null) return null;
+    var raw = match.group(1)!.trim();
+    if (raw.startsWith('<![CDATA[') && raw.endsWith(']]>')) {
+      raw = raw.substring(9, raw.length - 3).trim();
+    }
+    return raw.isEmpty ? null : raw;
+  }
+
+  String? _extractAttr(String block, String tag, String attr) {
+    final re = RegExp(
+      '<${RegExp.escape(tag)}\\b[^>]*\\b${RegExp.escape(attr)}=["\']([^"\']+)["\']',
+      caseSensitive: false,
+    );
+    return re.firstMatch(block)?.group(1)?.trim();
+  }
+}

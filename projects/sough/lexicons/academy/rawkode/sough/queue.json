@@ -1,0 +1,55 @@
+{
+  "lexicon": 1,
+  "id": "academy.rawkode.sough.queue",
+  "description": "Sough podcast up-next playback queue.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "description": "Ordered list of queued podcast episodes stored at key main in the personal library space.",
+      "key": "literal:main",
+      "record": {
+        "type": "object",
+        "required": [
+          "entries",
+          "updatedAt"
+        ],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "maxLength": 500,
+            "items": {
+              "type": "ref",
+              "ref": "#queueEntry"
+            }
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "datetime"
+          }
+        }
+      }
+    },
+    "queueEntry": {
+      "type": "object",
+      "required": [
+        "feedId",
+        "itemGuid",
+        "addedAt"
+      ],
+      "properties": {
+        "feedId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "itemGuid": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "addedAt": {
+          "type": "string",
+          "format": "datetime"
+        }
+      }
+    }
+  }
+}

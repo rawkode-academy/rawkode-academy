@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Podcast RSS feeds and audio enclosures still occasionally use http://; ATProto PDS endpoints enforce HTTPS in Rust. -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>
