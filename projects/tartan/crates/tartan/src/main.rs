@@ -333,8 +333,13 @@ fn env_or(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_owned())
 }
 
-/// Runs the forge's migration, retrying while the actors are still starting.
+/// How long startup waits for the Rivet engine and the forge's actors. An engine with data
+/// to recover on a small machine (a throttled shared CPU) can take minutes to listen.
+const MIGRATE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Runs the forge's migration, retrying while the engine and the actors are still starting.
 async fn migrate(client: &Client) -> Result<tartan_forge::MigrationReport> {
+    let started = std::time::Instant::now();
     let mut delay = std::time::Duration::from_millis(250);
     loop {
         let attempt = async {
@@ -344,14 +349,15 @@ async fn migrate(client: &Client) -> Result<tartan_forge::MigrationReport> {
         };
         match attempt.await {
             Ok(report) => return Ok(report),
-            Err(error) if delay < std::time::Duration::from_secs(30) => {
+            Err(error) if started.elapsed() + delay < MIGRATE_DEADLINE => {
                 tracing::warn!(
                     error = format!("{error:#}"),
                     ?delay,
+                    waited = ?started.elapsed(),
                     "could not migrate the forge yet; trying again"
                 );
                 tokio::time::sleep(delay).await;
-                delay *= 2;
+                delay = (delay * 2).min(std::time::Duration::from_secs(10));
             }
             Err(error) => return Err(error.context("migrate the forge to groups")),
         }
