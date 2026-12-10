@@ -3,6 +3,7 @@ export 'components/dern_callout.dart';
 export 'components/dern_empty_state.dart';
 export 'components/dern_expandable_group.dart';
 export 'components/dern_field_display.dart';
+export 'components/dern_item_icon.dart';
 export 'components/dern_list_row.dart';
 export 'components/dern_page.dart';
 export 'components/dern_section.dart';

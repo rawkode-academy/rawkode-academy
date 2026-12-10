@@ -130,6 +130,26 @@ class AppearanceScreen extends StatelessWidget {
             ],
             const SizedBox(height: DernInsets.sectionGap),
             DernSection(
+              title: 'Icons & logos',
+              footer:
+                  'Display website favicons or crisp domain monograms on logins and websites.',
+              child: SwitchListTile.adaptive(
+                key: const Key('appearance_website_icons_switch'),
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: DernSpacing.md,
+                  vertical: DernSpacing.xs,
+                ),
+                title: const Text('Website favicon logos'),
+                subtitle: const Text(
+                  'Shows public website favicons on Android and iOS, or brand monograms on web.',
+                ),
+                value: themeController.showWebsiteIcons,
+                onChanged: (enabled) =>
+                    unawaited(themeController.setShowWebsiteIcons(enabled)),
+              ),
+            ),
+            const SizedBox(height: DernInsets.sectionGap),
+            DernSection(
               title: 'Live preview',
               child: Padding(
                 padding: DernInsets.card,
@@ -138,18 +158,13 @@ class AppearanceScreen extends StatelessWidget {
                   children: <Widget>[
                     Row(
                       children: <Widget>[
-                        Container(
-                          width: 38,
-                          height: 38,
-                          decoration: BoxDecoration(
-                            color: scheme.primaryContainer,
-                            borderRadius: BorderRadius.circular(DernRadius.sm + 2),
-                          ),
-                          child: Icon(
-                            Icons.login_rounded,
-                            size: 20,
-                            color: scheme.onPrimaryContainer,
-                          ),
+                        DernItemIcon(
+                          kind: '#Login',
+                          name: 'GitHub Primary',
+                          urls: const <String>['https://github.com'],
+                          showWebsiteIcons: themeController.showWebsiteIcons,
+                          size: 38,
+                          borderRadius: DernRadius.sm + 2,
                         ),
                         const SizedBox(width: DernSpacing.sm),
                         Expanded(

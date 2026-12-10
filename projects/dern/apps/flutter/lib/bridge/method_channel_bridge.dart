@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../security/generator.dart';
@@ -7,6 +8,7 @@ import '../security/shamir.dart';
 import 'dern_bridge.dart';
 import 'item_templates.dart';
 import 'models.dart';
+import 'web_file_picker.dart';
 
 /// Native Android & iOS [MethodChannel] bridge communicating with
 /// `DernBridgePlugin.kt` and `DernBridgePlugin.swift` over
@@ -713,6 +715,26 @@ class MethodChannelBridge implements DernBridge {
     String? domain,
     bool recordInHistory = true,
   }) async {
+    if (kIsWeb || params.kind == GeneratorKind.sshMldsa44Ed25519) {
+      return SecretGenerator.generate(params);
+    }
+    try {
+      final raw = await _invokeMap(
+        'generateSecret',
+        <String, dynamic>{
+          'params': params.toJson(),
+          'domain': ?domain,
+          'recordInHistory': recordInHistory,
+        },
+      );
+      if (raw['value'] != null) {
+        return _parseGeneratedSecret(raw, fallbackKind: params.kind);
+      }
+    } on DernBridgeException catch (e) {
+      if (!e.isUnsupportedInMode) rethrow;
+    } on MissingPluginException {
+      // Fall back to pure-Dart generator in headless unit tests.
+    }
     return SecretGenerator.generate(params);
   }
 
@@ -1188,7 +1210,7 @@ class MethodChannelBridge implements DernBridge {
     }
   }
 
-  /// Loads persisted native appearance preferences (`themePreset`, `darkFlavor`, `themeMode`).
+  /// Loads persisted native appearance preferences (`themePreset`, `darkFlavor`, `themeMode`, `showWebsiteIcons`).
   Future<Map<String, String>?> loadAppearancePrefs() async {
     try {
       final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>('loadAppearancePrefs');
@@ -1198,6 +1220,8 @@ class MethodChannelBridge implements DernBridge {
         final val = entry.value;
         if (val is String && val.isNotEmpty) {
           out[entry.key.toString()] = val;
+        } else if (val is bool) {
+          out[entry.key.toString()] = val ? 'true' : 'false';
         }
       }
       return out.isEmpty ? null : out;
@@ -1213,17 +1237,115 @@ class MethodChannelBridge implements DernBridge {
     required String themePreset,
     required String? darkFlavor,
     required String themeMode,
+    bool? showWebsiteIcons,
   }) async {
     try {
       await _channel.invokeMethod<void>('saveAppearancePrefs', <String, dynamic>{
         'themePreset': themePreset,
         'darkFlavor': ?darkFlavor,
         'themeMode': themeMode,
+        'showWebsiteIcons': ?showWebsiteIcons,
       });
     } on MissingPluginException {
       // Host without native plugin (tests / web).
     } on PlatformException {
       // Best-effort persistence.
+    }
+  }
+
+  /// Loads persisted non-secret default generator configuration JSON.
+  Future<String?> loadGeneratorPrefs() async {
+    try {
+      return await _channel.invokeMethod<String>('loadGeneratorPrefs');
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  /// Persists non-secret default generator configuration JSON.
+  Future<void> saveGeneratorPrefs(String? json) async {
+    try {
+      await _channel.invokeMethod<void>('saveGeneratorPrefs', <String, dynamic>{
+        'json': ?json,
+      });
+    } on MissingPluginException {
+      // Host without native plugin (tests / web).
+    } on PlatformException {
+      // Best-effort persistence.
+    }
+  }
+
+  /// Loads persisted non-secret default contact card link JSON.
+  Future<String?> loadContactCardPrefs() async {
+    try {
+      return await _channel.invokeMethod<String>('loadContactCardPrefs');
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  /// Persists non-secret default contact card link JSON.
+  Future<void> saveContactCardPrefs(String? json) async {
+    try {
+      await _channel.invokeMethod<void>('saveContactCardPrefs', <String, dynamic>{
+        'json': ?json,
+      });
+    } on MissingPluginException {
+      // Host without native plugin (tests / web).
+    } on PlatformException {
+      // Best-effort persistence.
+    }
+  }
+
+  /// Opens the native OS (or browser) file picker to read an import file in memory.
+  Future<PickedImportFile?> pickImportFile({
+    List<String> extensions = const <String>[],
+  }) async {
+    if (kIsWeb) {
+      return pickWebImportFile(extensions: extensions);
+    }
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'pickImportFile',
+        <String, dynamic>{'extensions': extensions},
+      );
+      if (raw == null) return null;
+      final bytes = raw['bytes'];
+      if (bytes is! Uint8List) return null;
+      final filename = (raw['filename'] as String? ?? 'import.bin').trim();
+      return PickedImportFile(
+        filename: filename.isEmpty ? 'import.bin' : filename,
+        bytes: bytes,
+      );
+    } on MissingPluginException {
+      return null;
+    } on PlatformException catch (e) {
+      throw DernBridgeException(
+        e.message ?? 'Failed to open file picker.',
+        code: e.code,
+      );
+    }
+  }
+
+  /// Opens the native OS contact picker to read a user-selected contact card.
+  Future<SystemContactInfo?> pickSystemContact() async {
+    if (kIsWeb) return null;
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>('pickSystemContact');
+      if (raw == null) return null;
+      final map = raw.map<String, dynamic>((k, v) => MapEntry<String, dynamic>(k.toString(), v));
+      return SystemContactInfo.fromJson(map);
+    } on MissingPluginException {
+      return null;
+    } on PlatformException catch (e) {
+      throw DernBridgeException(
+        e.message ?? 'Failed to open contact picker.',
+        code: e.code,
+      );
     }
   }
 
@@ -1279,29 +1401,142 @@ class MethodChannelBridge implements DernBridge {
         reuseGroup: (m['reuseGroup'] as num?)?.toInt(),
       );
 
-  static ImportPreviewInfo _parseImportPreview(Map<String, dynamic> m) => ImportPreviewInfo(
-        source: m['source'] as String? ?? '',
-        sourceLabel: m['sourceLabel'] as String? ?? '',
-        isPlaintextSource: m['isPlaintextSource'] as bool? ?? false,
-        plannedVaults: const <PlannedImportVaultInfo>[],
-        totalItems: (m['totalItems'] as num?)?.toInt() ?? 0,
-        totalAttachments: (m['totalAttachments'] as num?)?.toInt() ?? 0,
-        totalAttachmentBytes: (m['totalAttachmentBytes'] as num?)?.toInt() ?? 0,
-        totalPasskeys: (m['totalPasskeys'] as num?)?.toInt() ?? 0,
-        typeBreakdown: const <ImportTypeCount>[],
-        conflicts: const <ImportConflictInfo>[],
-        warnings: const <ImportWarningInfo>[],
-        securityReminder: m['securityReminder'] as String? ?? '',
-      );
+  static Map<String, dynamic> _coerceMap(Object? raw) {
+    if (raw is Map<String, dynamic>) return raw;
+    if (raw is Map) {
+      return raw.map<String, dynamic>((k, v) => MapEntry<String, dynamic>(k.toString(), v));
+    }
+    return const <String, dynamic>{};
+  }
+
+  static GeneratedSecretInfo _parseGeneratedSecret(
+    Map<String, dynamic> m, {
+    required GeneratorKind fallbackKind,
+  }) {
+    final kindRaw = m['kind'] as String?;
+    final kind = switch (kindRaw) {
+      'password' => GeneratorKind.password,
+      'passphrase' => GeneratorKind.passphrase,
+      'pin' => GeneratorKind.pin,
+      'apiToken' => GeneratorKind.apiToken,
+      'sshKey' || 'sshEd25519' => GeneratorKind.sshEd25519,
+      'sshMldsa44Ed25519' => GeneratorKind.sshMldsa44Ed25519,
+      _ => fallbackKind,
+    };
+    final s = _coerceMap(m['strength']);
+    final levelRaw = s['level'] as String? ?? 'strong';
+    final level = StrengthLevel.values.firstWhere(
+      (l) => l.name == levelRaw,
+      orElse: () => StrengthLevel.strong,
+    );
+    return GeneratedSecretInfo(
+      kind: kind,
+      value: m['value'] as String? ?? '',
+      publicValue: m['publicValue'] as String?,
+      fingerprint: m['fingerprint'] as String?,
+      strength: GeneratorStrengthInfo(
+        theoreticalBits: (s['theoreticalBits'] as num?)?.toDouble() ?? 0,
+        shannonBits: (s['shannonBits'] as num?)?.toDouble() ?? 0,
+        effectiveBits: (s['effectiveBits'] as num?)?.toDouble() ?? 0,
+        level: level,
+        poolSize: (s['poolSize'] as num?)?.toInt() ?? 0,
+      ),
+    );
+  }
+
+  static ImportTypeCount _parseImportTypeCount(Object? raw) {
+    final m = _coerceMap(raw);
+    return ImportTypeCount(
+      kind: m['kind'] as String? ?? '#Login',
+      count: (m['count'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  static ImportWarningInfo _parseImportWarning(Object? raw) {
+    final m = _coerceMap(raw);
+    return ImportWarningInfo(
+      vaultName: m['vaultName'] as String?,
+      itemName: m['itemName'] as String?,
+      code: m['code'] as String? ?? 'warning',
+      message: m['message'] as String? ?? '',
+    );
+  }
+
+  static ImportDuplicatePolicy _parseDuplicatePolicy(String? raw) => switch (raw) {
+        'skip' => ImportDuplicatePolicy.skip,
+        'createConflictCopy' => ImportDuplicatePolicy.createConflictCopy,
+        'overwrite' => ImportDuplicatePolicy.overwrite,
+        _ => ImportDuplicatePolicy.merge,
+      };
+
+  static ImportPreviewInfo _parseImportPreview(Map<String, dynamic> m) {
+    final plannedVaults = (m['plannedVaults'] as List<dynamic>? ?? const <dynamic>[])
+        .map((raw) {
+          final v = _coerceMap(raw);
+          return PlannedImportVaultInfo(
+            name: v['name'] as String? ?? 'Personal',
+            itemCount: (v['itemCount'] as num?)?.toInt() ?? 0,
+            attachmentCount: (v['attachmentCount'] as num?)?.toInt() ?? 0,
+            passkeyCount: (v['passkeyCount'] as num?)?.toInt() ?? 0,
+            typeCounts: (v['typeCounts'] as List<dynamic>? ?? const <dynamic>[])
+                .map(_parseImportTypeCount)
+                .toList(),
+          );
+        })
+        .toList();
+
+    final typeBreakdown = (m['typeBreakdown'] as List<dynamic>? ?? const <dynamic>[])
+        .map(_parseImportTypeCount)
+        .toList();
+
+    final conflicts = (m['conflicts'] as List<dynamic>? ?? const <dynamic>[])
+        .map((raw) {
+          final c = _coerceMap(raw);
+          return ImportConflictInfo(
+            vaultName: c['vaultName'] as String? ?? '',
+            itemIndex: (c['itemIndex'] as num?)?.toInt() ?? 0,
+            importedName: c['importedName'] as String? ?? '',
+            importedKind: c['importedKind'] as String? ?? '#Login',
+            existingItemId: c['existingItemId'] as String? ?? '',
+            existingName: c['existingName'] as String? ?? '',
+            reason: c['reason'] as String? ?? 'sameName',
+            suggestedPolicy: _parseDuplicatePolicy(c['suggestedPolicy'] as String?),
+          );
+        })
+        .toList();
+
+    final warnings = (m['warnings'] as List<dynamic>? ?? const <dynamic>[])
+        .map(_parseImportWarning)
+        .toList();
+
+    return ImportPreviewInfo(
+      source: m['source'] as String? ?? '',
+      sourceLabel: m['sourceLabel'] as String? ?? '',
+      isPlaintextSource: m['isPlaintextSource'] as bool? ?? false,
+      plannedVaults: plannedVaults,
+      totalItems: (m['totalItems'] as num?)?.toInt() ?? 0,
+      totalAttachments: (m['totalAttachments'] as num?)?.toInt() ?? 0,
+      totalAttachmentBytes: (m['totalAttachmentBytes'] as num?)?.toInt() ?? 0,
+      totalPasskeys: (m['totalPasskeys'] as num?)?.toInt() ?? 0,
+      typeBreakdown: typeBreakdown,
+      conflicts: conflicts,
+      warnings: warnings,
+      securityReminder: m['securityReminder'] as String? ?? '',
+    );
+  }
 
   static ImportApplyResult _parseImportApply(Map<String, dynamic> m) => ImportApplyResult(
-        createdVaults: (m['createdVaults'] as List<dynamic>? ?? const <dynamic>[]).cast<String>(),
+        createdVaults: (m['createdVaults'] as List<dynamic>? ?? const <dynamic>[])
+            .map((e) => e.toString())
+            .toList(),
         writtenItems: (m['writtenItems'] as num?)?.toInt() ?? 0,
         skippedItems: (m['skippedItems'] as num?)?.toInt() ?? 0,
         mergedItems: (m['mergedItems'] as num?)?.toInt() ?? 0,
         uploadedAttachments: (m['uploadedAttachments'] as num?)?.toInt() ?? 0,
         importedPasskeys: (m['importedPasskeys'] as num?)?.toInt() ?? 0,
-        warnings: const <ImportWarningInfo>[],
+        warnings: (m['warnings'] as List<dynamic>? ?? const <dynamic>[])
+            .map(_parseImportWarning)
+            .toList(),
       );
 
   static TravelModeState _parseTravelState(Map<String, dynamic> m) => TravelModeState(

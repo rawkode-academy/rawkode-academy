@@ -1339,6 +1339,43 @@ class GeneratorParams {
   final int byteLen;
   final String? prefix;
   final String comment;
+
+  Map<String, dynamic> toJson() => switch (kind) {
+        GeneratorKind.password => <String, dynamic>{
+            'kind': kind.wireName,
+            'length': length,
+            'uppercase': uppercase,
+            'lowercase': lowercase,
+            'digits': digits,
+            'symbols': symbols,
+            'excludeAmbiguous': excludeAmbiguous,
+            'customCharset': ?customCharset,
+          },
+        GeneratorKind.passphrase => <String, dynamic>{
+            'kind': kind.wireName,
+            'words': words,
+            'separator': separator,
+            'caseStyle': caseStyle.wireName,
+            'includeNumber': includeNumber,
+            'includeSymbol': includeSymbol,
+          },
+        GeneratorKind.pin => <String, dynamic>{
+            'kind': kind.wireName,
+            'length': length,
+            'avoidTrivial': avoidTrivial,
+          },
+        GeneratorKind.apiToken => <String, dynamic>{
+            'kind': kind.wireName,
+            'tokenFormat': tokenFormat.wireName,
+            'format': tokenFormat.wireName,
+            'byteLen': byteLen,
+            'prefix': ?prefix,
+          },
+        GeneratorKind.sshEd25519 || GeneratorKind.sshMldsa44Ed25519 => <String, dynamic>{
+            'kind': kind.wireName,
+            'comment': comment,
+          },
+      };
 }
 
 /// Live entropy and strength metrics.
@@ -1777,4 +1814,183 @@ class CompanionHealth {
   final String protocol;
   final String state; // locked, unlocked, unavailable
   final String baseUrl;
+}
+
+/// File bytes and filename selected by the user for import.
+class PickedImportFile {
+  const PickedImportFile({
+    required this.filename,
+    required this.bytes,
+  });
+
+  final String filename;
+  final Uint8List bytes;
+}
+
+/// Structured contact snapshot returned by the native OS contact picker.
+class SystemContactInfo {
+  const SystemContactInfo({
+    this.contactUri,
+    this.lookupKey,
+    required this.displayName,
+    this.givenName,
+    this.familyName,
+    this.emails = const <String>[],
+    this.phones = const <String>[],
+    this.company,
+    this.jobTitle,
+    this.street,
+    this.city,
+    this.state,
+    this.postalCode,
+    this.country,
+    this.website,
+    this.note,
+  });
+
+  final String? contactUri;
+  final String? lookupKey;
+  final String displayName;
+  final String? givenName;
+  final String? familyName;
+  final List<String> emails;
+  final List<String> phones;
+  final String? company;
+  final String? jobTitle;
+  final String? street;
+  final String? city;
+  final String? state;
+  final String? postalCode;
+  final String? country;
+  final String? website;
+  final String? note;
+
+  factory SystemContactInfo.fromJson(Map<String, dynamic> json) {
+    List<String> strList(Object? raw) {
+      if (raw is! List) return const <String>[];
+      return raw
+          .map((e) => e?.toString().trim() ?? '')
+          .where((s) => s.isNotEmpty)
+          .toList();
+    }
+
+    String? optStr(String key) {
+      final v = json[key]?.toString().trim();
+      return (v == null || v.isEmpty) ? null : v;
+    }
+
+    final emails = strList(json['emails']);
+    final phones = strList(json['phones']);
+    final display = optStr('displayName') ??
+        (emails.isNotEmpty ? emails.first : null) ??
+        (phones.isNotEmpty ? phones.first : null) ??
+        'My Contact Card';
+
+    return SystemContactInfo(
+      contactUri: optStr('contactUri'),
+      lookupKey: optStr('lookupKey'),
+      displayName: display,
+      givenName: optStr('givenName'),
+      familyName: optStr('familyName'),
+      emails: emails,
+      phones: phones,
+      company: optStr('company'),
+      jobTitle: optStr('jobTitle'),
+      street: optStr('street'),
+      city: optStr('city'),
+      state: optStr('state'),
+      postalCode: optStr('postalCode'),
+      country: optStr('country'),
+      website: optStr('website'),
+      note: optStr('note'),
+    );
+  }
+
+  /// Maps this system contact into CUE `#Identity` item fields.
+  List<ItemField> toIdentityFields() {
+    var first = givenName?.trim() ?? '';
+    var last = familyName?.trim() ?? '';
+    if (first.isEmpty && last.isEmpty) {
+      final parts = displayName
+          .trim()
+          .split(RegExp(r'\s+'))
+          .where((s) => s.isNotEmpty)
+          .toList();
+      if (parts.isNotEmpty) {
+        first = parts.first;
+        if (parts.length > 1) {
+          last = parts.sublist(1).join(' ');
+        }
+      }
+    }
+    if (first.isEmpty) first = displayName;
+    if (last.isEmpty) last = first;
+
+    final out = <ItemField>[
+      ItemField(key: 'firstName', value: first),
+      ItemField(key: 'lastName', value: last),
+      if (emails.isNotEmpty) ItemField(key: 'email', value: emails.first),
+      if (phones.isNotEmpty) ItemField(key: 'phone', value: phones.first),
+      if (company != null && company!.isNotEmpty)
+        ItemField(key: 'company', value: company!),
+      if (jobTitle != null && jobTitle!.isNotEmpty)
+        ItemField(key: 'jobTitle', value: jobTitle!),
+      if (street != null && street!.isNotEmpty)
+        ItemField(key: 'street', value: street!),
+      if (city != null && city!.isNotEmpty)
+        ItemField(key: 'city', value: city!),
+      if (state != null && state!.isNotEmpty)
+        ItemField(key: 'region', value: state!),
+      if (postalCode != null && postalCode!.isNotEmpty)
+        ItemField(key: 'postalCode', value: postalCode!),
+      if (country != null && country!.isNotEmpty)
+        ItemField(key: 'country', value: country!),
+      if (website != null && website!.isNotEmpty)
+        ItemField(key: 'website', value: website!),
+    ];
+    return out;
+  }
+}
+
+/// Non-secret pointer linking the device's system contact to a Dern `#Identity` card.
+class ContactCardLink {
+  const ContactCardLink({
+    required this.vault,
+    required this.itemId,
+    this.systemContactUri,
+    this.systemLookupKey,
+    this.systemDisplayName,
+    this.lastSyncedAt,
+  });
+
+  final String vault;
+  final String itemId;
+  final String? systemContactUri;
+  final String? systemLookupKey;
+  final String? systemDisplayName;
+  final int? lastSyncedAt;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'vault': vault,
+        'itemId': itemId,
+        'systemContactUri': ?systemContactUri,
+        'systemLookupKey': ?systemLookupKey,
+        'systemDisplayName': ?systemDisplayName,
+        'lastSyncedAt': ?lastSyncedAt,
+      };
+
+  static ContactCardLink? fromJson(Map<String, dynamic>? json) {
+    if (json == null) return null;
+    final vault = (json['vault'] as String? ?? '').trim();
+    final itemId = (json['itemId'] as String? ?? '').trim();
+    if (vault.isEmpty || itemId.isEmpty) return null;
+    return ContactCardLink(
+      vault: vault,
+      itemId: itemId,
+      systemContactUri: json['systemContactUri'] as String?,
+      systemLookupKey: json['systemLookupKey'] as String?,
+      systemDisplayName: json['systemDisplayName'] as String?,
+      lastSyncedAt: (json['lastSyncedAt'] as num?)?.toInt(),
+    );
+  }
 }

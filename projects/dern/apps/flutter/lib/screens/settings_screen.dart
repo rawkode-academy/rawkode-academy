@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../design_system/design_system.dart';
 import '../state/dern_controller.dart';
+import '../state/generator_settings.dart';
 import 'account_security_screen.dart';
 import 'appearance_screen.dart';
 import 'devices_screen.dart';
@@ -29,10 +30,12 @@ class SettingsScreen extends StatefulWidget {
     super.key,
     required this.controller,
     required this.themeController,
+    this.generatorSettingsController,
   });
 
   final DernController controller;
   final ThemeController themeController;
+  final GeneratorSettingsController? generatorSettingsController;
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();

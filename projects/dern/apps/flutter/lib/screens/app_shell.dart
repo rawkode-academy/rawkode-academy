@@ -7,9 +7,11 @@ import 'package:material_ui/material_ui.dart';
 import '../bridge/models.dart';
 import '../design_system/design_system.dart';
 import '../state/dern_controller.dart';
+import '../state/generator_settings.dart';
 import '../widgets/oauth_pending_card.dart';
 import '../widgets/privacy_shield_overlay.dart';
 import 'generator_screen.dart';
+import 'import_export_screen.dart';
 import 'lock_screen.dart';
 import 'settings_screen.dart';
 import 'vaults_screen.dart';
@@ -24,10 +26,12 @@ class AppShell extends StatefulWidget {
     super.key,
     required this.controller,
     this.themeController,
+    this.generatorSettingsController,
   });
 
   final DernController controller;
   final ThemeController? themeController;
+  final GeneratorSettingsController? generatorSettingsController;
 
   @override
   State<AppShell> createState() => _AppShellState();
@@ -39,6 +43,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   String? _lastShownNotice;
   Timer? _bannerTick;
   ThemeController? _fallbackThemeCtrl;
+  GeneratorSettingsController? _fallbackGenSettingsCtrl;
 
   static const List<_NavDest> _destinations = <_NavDest>[
     _NavDest(
@@ -74,6 +79,10 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   ThemeController get _themeController =>
       widget.themeController ?? (_fallbackThemeCtrl ??= ThemeController());
 
+  GeneratorSettingsController get _generatorSettingsController =>
+      widget.generatorSettingsController ??
+      (_fallbackGenSettingsCtrl ??= GeneratorSettingsController());
+
   @override
   void initState() {
     super.initState();
@@ -92,6 +101,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     widget.controller.removeListener(_onControllerChanged);
     WidgetsBinding.instance.removeObserver(this);
     _fallbackThemeCtrl?.dispose();
+    _fallbackGenSettingsCtrl?.dispose();
     super.dispose();
   }
 
@@ -135,16 +145,46 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _openImportScreen(DernController ctrl) async {
+    await Navigator.of(context).push(
+      dernPageRoute<void>(
+        context,
+        title: 'Import & Backup',
+        (_) => Scaffold(
+          appBar: AppBar(title: const Text('Import & Backup')),
+          body: AnimatedBuilder(
+            animation: ctrl,
+            builder: (context, _) => ImportExportScreen(controller: ctrl),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildActiveDestination(DernController ctrl) {
     return switch (_selectedIndex) {
-      0 => VaultsScreen(controller: ctrl),
+      0 => VaultsScreen(
+          controller: ctrl,
+          themeController: _themeController,
+          generatorSettingsController: _generatorSettingsController,
+          onOpenImport: () => unawaited(_openImportScreen(ctrl)),
+        ),
       1 => WatchtowerScreen(controller: ctrl),
-      2 => GeneratorScreen(controller: ctrl),
+      2 => GeneratorScreen(
+          controller: ctrl,
+          settingsController: _generatorSettingsController,
+        ),
       3 => SettingsScreen(
           controller: ctrl,
           themeController: _themeController,
+          generatorSettingsController: _generatorSettingsController,
         ),
-      _ => VaultsScreen(controller: ctrl),
+      _ => VaultsScreen(
+          controller: ctrl,
+          themeController: _themeController,
+          generatorSettingsController: _generatorSettingsController,
+          onOpenImport: () => unawaited(_openImportScreen(ctrl)),
+        ),
     };
   }
 

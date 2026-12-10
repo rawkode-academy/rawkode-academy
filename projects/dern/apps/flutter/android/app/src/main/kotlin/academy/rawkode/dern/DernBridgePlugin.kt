@@ -20,6 +20,12 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.io.File
+import android.app.Activity
+import android.provider.ContactsContract
+import android.provider.OpenableColumns
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal interface DernNativeDispatcher {
@@ -59,6 +65,57 @@ class DernBridgePlugin(
     private val dataDir = keyringDir(activity)
     private val keystore = AndroidKeystoreWrapper(activity, dataDir)
     private var channel: MethodChannel? = null
+    private val pickerLock = Any()
+    private var pendingFileResult: MethodChannel.Result? = null
+    private var pendingContactResult: MethodChannel.Result? = null
+    private val filePickerLauncher: ActivityResultLauncher<Intent> =
+        activity.activityResultRegistry.register(
+            "dern_import_file_picker",
+            ActivityResultContracts.StartActivityForResult(),
+        ) { res ->
+            val pending = synchronized(pickerLock) {
+                pendingFileResult.also { pendingFileResult = null }
+            } ?: return@register
+            val uri = res.data?.data
+            if (res.resultCode != Activity.RESULT_OK || uri == null) {
+                pending.success(null)
+                return@register
+            }
+            scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                try {
+                    val payload = readPickedImportFile(uri)
+                    handler.post { pending.success(payload) }
+                } catch (e: Throwable) {
+                    handler.post {
+                        pending.error("DERN_FILE_PICK_ERROR", e.message ?: "Failed to read picked file.", null)
+                    }
+                }
+            }
+        }
+    private val contactPickerLauncher: ActivityResultLauncher<Intent> =
+        activity.activityResultRegistry.register(
+            "dern_contact_picker",
+            ActivityResultContracts.StartActivityForResult(),
+        ) { res ->
+            val pending = synchronized(pickerLock) {
+                pendingContactResult.also { pendingContactResult = null }
+            } ?: return@register
+            val uri = res.data?.data
+            if (res.resultCode != Activity.RESULT_OK || uri == null) {
+                pending.success(null)
+                return@register
+            }
+            scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                try {
+                    val payload = readPickedContact(uri)
+                    handler.post { pending.success(payload) }
+                } catch (e: Throwable) {
+                    handler.post {
+                        pending.error("DERN_CONTACT_PICK_ERROR", e.message ?: "Failed to read selected contact.", null)
+                    }
+                }
+            }
+        }
     private val dispatcher: DernNativeDispatcher by lazy {
         createNativeDispatcher(
             activity = activity,
@@ -135,8 +192,29 @@ class DernBridgePlugin(
                     themePreset = call.argument<String>("themePreset"),
                     darkFlavor = call.argument<String>("darkFlavor"),
                     themeMode = call.argument<String>("themeMode"),
+                    showWebsiteIcons = call.argument<Boolean>("showWebsiteIcons"),
                 )
                 replySuccess(null)
+            }
+            "loadGeneratorPrefs" -> {
+                replySuccess(loadGeneratorPrefs())
+            }
+            "saveGeneratorPrefs" -> {
+                saveGeneratorPrefs(call.argument<String>("json"))
+                replySuccess(null)
+            }
+            "loadContactCardPrefs" -> {
+                replySuccess(loadContactCardPrefs())
+            }
+            "saveContactCardPrefs" -> {
+                saveContactCardPrefs(call.argument<String>("json"))
+                replySuccess(null)
+            }
+            "pickImportFile" -> {
+                launchImportFilePicker(result)
+            }
+            "pickSystemContact" -> {
+                launchContactPicker(result)
             }
             "openSignInUrl" -> {
                 val url = (call.argument<String>("url") ?: "").trim()
@@ -285,10 +363,13 @@ class DernBridgePlugin(
 
     private fun loadAppearancePrefs(): Map<String, String>? {
         val prefs = activity.getSharedPreferences(APPEARANCE_PREFS_NAME, Context.MODE_PRIVATE)
-        val out = LinkedHashMap<String, String>(3)
+        val out = LinkedHashMap<String, String>(4)
         prefs.getString("themePreset", null)?.let { out["themePreset"] = it }
         prefs.getString("darkFlavor", null)?.let { out["darkFlavor"] = it }
         prefs.getString("themeMode", null)?.let { out["themeMode"] = it }
+        if (prefs.contains("showWebsiteIcons")) {
+            out["showWebsiteIcons"] = prefs.getBoolean("showWebsiteIcons", true).toString()
+        }
         return if (out.isEmpty()) null else out
     }
 
@@ -296,11 +377,37 @@ class DernBridgePlugin(
         themePreset: String?,
         darkFlavor: String?,
         themeMode: String?,
+        showWebsiteIcons: Boolean?,
     ) {
         val editor = activity.getSharedPreferences(APPEARANCE_PREFS_NAME, Context.MODE_PRIVATE).edit()
         if (themePreset != null) editor.putString("themePreset", themePreset) else editor.remove("themePreset")
         if (darkFlavor != null) editor.putString("darkFlavor", darkFlavor) else editor.remove("darkFlavor")
         if (themeMode != null) editor.putString("themeMode", themeMode) else editor.remove("themeMode")
+        if (showWebsiteIcons != null) {
+            editor.putBoolean("showWebsiteIcons", showWebsiteIcons)
+        }
+        editor.apply()
+    }
+
+    private fun loadGeneratorPrefs(): String? {
+        val prefs = activity.getSharedPreferences(APPEARANCE_PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getString("generatorPrefsJson", null)
+    }
+
+    private fun saveGeneratorPrefs(json: String?) {
+        val editor = activity.getSharedPreferences(APPEARANCE_PREFS_NAME, Context.MODE_PRIVATE).edit()
+        if (json.isNullOrBlank()) editor.remove("generatorPrefsJson") else editor.putString("generatorPrefsJson", json)
+        editor.apply()
+    }
+
+    private fun loadContactCardPrefs(): String? {
+        val prefs = activity.getSharedPreferences(APPEARANCE_PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getString("contactCardPrefsJson", null)
+    }
+
+    private fun saveContactCardPrefs(json: String?) {
+        val editor = activity.getSharedPreferences(APPEARANCE_PREFS_NAME, Context.MODE_PRIVATE).edit()
+        if (json.isNullOrBlank()) editor.remove("contactCardPrefsJson") else editor.putString("contactCardPrefsJson", json)
         editor.apply()
     }
 
@@ -377,6 +484,225 @@ class DernBridgePlugin(
         DernClipboard.clearIfSensitive(activity)
     }
 
+    private fun launchImportFilePicker(result: MethodChannel.Result) {
+        if (activity.isFinishing || activity.isDestroyed) {
+            result.success(null)
+            return
+        }
+        synchronized(pickerLock) {
+            if (pendingFileResult != null) {
+                result.error("DERN_PICKER_BUSY", "A file picker dialog is already open.", null)
+                return
+            }
+            pendingFileResult = result
+        }
+        handler.post {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            }
+            runCatching {
+                filePickerLauncher.launch(intent)
+            }.onFailure { err ->
+                val pending = synchronized(pickerLock) {
+                    pendingFileResult.also { pendingFileResult = null }
+                }
+                pending?.error("DERN_FILE_PICK_ERROR", err.message ?: "Unable to open file picker.", null)
+            }
+        }
+    }
+
+    private fun launchContactPicker(result: MethodChannel.Result) {
+        if (activity.isFinishing || activity.isDestroyed) {
+            result.success(null)
+            return
+        }
+        synchronized(pickerLock) {
+            if (pendingContactResult != null) {
+                result.error("DERN_PICKER_BUSY", "A contact picker dialog is already open.", null)
+                return
+            }
+            pendingContactResult = result
+        }
+        handler.post {
+            val intent = Intent(Intent.ACTION_PICK, ContactsContract.Contacts.CONTENT_URI)
+            runCatching {
+                contactPickerLauncher.launch(intent)
+            }.onFailure { err ->
+                val pending = synchronized(pickerLock) {
+                    pendingContactResult.also { pendingContactResult = null }
+                }
+                pending?.error("DERN_CONTACT_PICK_ERROR", err.message ?: "Unable to open contact picker.", null)
+            }
+        }
+    }
+
+    private fun readPickedImportFile(uri: Uri): Map<String, Any> {
+        var filename = uri.lastPathSegment ?: "import.bin"
+        activity.contentResolver.query(
+            uri,
+            arrayOf(OpenableColumns.DISPLAY_NAME),
+            null,
+            null,
+            null,
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) {
+                    val resolved = cursor.getString(idx)
+                    if (!resolved.isNullOrBlank()) {
+                        filename = resolved
+                    }
+                }
+            }
+        }
+        val maxBytes = 50 * 1024 * 1024
+        val out = ByteArrayOutputStream()
+        activity.contentResolver.openInputStream(uri)?.use { stream ->
+            val buf = ByteArray(16 * 1024)
+            while (true) {
+                val n = stream.read(buf)
+                if (n < 0) break
+                if (out.size() + n > maxBytes) {
+                    throw IllegalStateException("Import file exceeds 50 MB limit.")
+                }
+                out.write(buf, 0, n)
+            }
+        } ?: throw IllegalStateException("Unable to open selected file.")
+
+        return mapOf(
+            "filename" to filename,
+            "bytes" to out.toByteArray(),
+        )
+    }
+
+    private fun readPickedContact(uri: Uri): Map<String, Any?> {
+        var displayName: String? = null
+        var lookupKey: String? = null
+        var givenName: String? = null
+        var familyName: String? = null
+        var company: String? = null
+        var jobTitle: String? = null
+        var street: String? = null
+        var city: String? = null
+        var state: String? = null
+        var postalCode: String? = null
+        var country: String? = null
+        var website: String? = null
+        var note: String? = null
+        val emails = mutableListOf<String>()
+        val phones = mutableListOf<String>()
+
+        activity.contentResolver.query(
+            uri,
+            arrayOf(
+                ContactsContract.Contacts.DISPLAY_NAME_PRIMARY,
+                ContactsContract.Contacts.LOOKUP_KEY,
+            ),
+            null,
+            null,
+            null,
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val nameIdx = cursor.getColumnIndex(ContactsContract.Contacts.DISPLAY_NAME_PRIMARY)
+                if (nameIdx >= 0) {
+                    displayName = cursor.getString(nameIdx)?.trim()?.takeIf { it.isNotEmpty() }
+                }
+                val keyIdx = cursor.getColumnIndex(ContactsContract.Contacts.LOOKUP_KEY)
+                if (keyIdx >= 0) {
+                    lookupKey = cursor.getString(keyIdx)?.trim()?.takeIf { it.isNotEmpty() }
+                }
+            }
+        }
+
+        runCatching {
+            val entityUri = Uri.withAppendedPath(uri, ContactsContract.Contacts.Entity.CONTENT_DIRECTORY)
+            val cols = arrayOf(
+                ContactsContract.Contacts.Entity.MIMETYPE,
+                ContactsContract.Contacts.Entity.DATA1,
+                ContactsContract.Contacts.Entity.DATA2,
+                ContactsContract.Contacts.Entity.DATA3,
+                ContactsContract.Contacts.Entity.DATA4,
+                ContactsContract.Contacts.Entity.DATA7,
+                ContactsContract.Contacts.Entity.DATA8,
+                ContactsContract.Contacts.Entity.DATA9,
+                ContactsContract.Contacts.Entity.DATA10,
+            )
+            activity.contentResolver.query(entityUri, cols, null, null, null)?.use { c ->
+                val mimeIdx = c.getColumnIndex(ContactsContract.Contacts.Entity.MIMETYPE)
+                val d1Idx = c.getColumnIndex(ContactsContract.Contacts.Entity.DATA1)
+                val d2Idx = c.getColumnIndex(ContactsContract.Contacts.Entity.DATA2)
+                val d3Idx = c.getColumnIndex(ContactsContract.Contacts.Entity.DATA3)
+                val d4Idx = c.getColumnIndex(ContactsContract.Contacts.Entity.DATA4)
+                val d7Idx = c.getColumnIndex(ContactsContract.Contacts.Entity.DATA7)
+                val d8Idx = c.getColumnIndex(ContactsContract.Contacts.Entity.DATA8)
+                val d9Idx = c.getColumnIndex(ContactsContract.Contacts.Entity.DATA9)
+                val d10Idx = c.getColumnIndex(ContactsContract.Contacts.Entity.DATA10)
+                while (c.moveToNext()) {
+                    val mime = if (mimeIdx >= 0) c.getString(mimeIdx) else null
+                    val d1 = if (d1Idx >= 0) c.getString(d1Idx)?.trim()?.takeIf { it.isNotEmpty() } else null
+                    when (mime) {
+                        ContactsContract.CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE -> {
+                            val d2 = if (d2Idx >= 0) c.getString(d2Idx)?.trim()?.takeIf { it.isNotEmpty() } else null
+                            val d3 = if (d3Idx >= 0) c.getString(d3Idx)?.trim()?.takeIf { it.isNotEmpty() } else null
+                            if (givenName == null) givenName = d2
+                            if (familyName == null) familyName = d3
+                            if (displayName == null) displayName = d1
+                        }
+                        ContactsContract.CommonDataKinds.Email.CONTENT_ITEM_TYPE -> {
+                            if (d1 != null && !emails.contains(d1)) emails.add(d1)
+                        }
+                        ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE -> {
+                            if (d1 != null && !phones.contains(d1)) phones.add(d1)
+                        }
+                        ContactsContract.CommonDataKinds.Organization.CONTENT_ITEM_TYPE -> {
+                            val d4 = if (d4Idx >= 0) c.getString(d4Idx)?.trim()?.takeIf { it.isNotEmpty() } else null
+                            if (company == null) company = d1
+                            if (jobTitle == null) jobTitle = d4
+                        }
+                        ContactsContract.CommonDataKinds.StructuredPostal.CONTENT_ITEM_TYPE -> {
+                            val d4 = if (d4Idx >= 0) c.getString(d4Idx)?.trim()?.takeIf { it.isNotEmpty() } else null
+                            val d7 = if (d7Idx >= 0) c.getString(d7Idx)?.trim()?.takeIf { it.isNotEmpty() } else null
+                            val d8 = if (d8Idx >= 0) c.getString(d8Idx)?.trim()?.takeIf { it.isNotEmpty() } else null
+                            val d9 = if (d9Idx >= 0) c.getString(d9Idx)?.trim()?.takeIf { it.isNotEmpty() } else null
+                            val d10 = if (d10Idx >= 0) c.getString(d10Idx)?.trim()?.takeIf { it.isNotEmpty() } else null
+                            if (street == null) street = d4 ?: d1
+                            if (city == null) city = d7
+                            if (state == null) state = d8
+                            if (postalCode == null) postalCode = d9
+                            if (country == null) country = d10
+                        }
+                        ContactsContract.CommonDataKinds.Website.CONTENT_ITEM_TYPE -> {
+                            if (website == null) website = d1
+                        }
+                        ContactsContract.CommonDataKinds.Note.CONTENT_ITEM_TYPE -> {
+                            if (note == null) note = d1
+                        }
+                    }
+                }
+            }
+        }
+
+        return mapOf(
+            "contactUri" to uri.toString(),
+            "lookupKey" to lookupKey,
+            "displayName" to (displayName ?: emails.firstOrNull() ?: phones.firstOrNull() ?: "My Contact Card"),
+            "givenName" to givenName,
+            "familyName" to familyName,
+            "emails" to emails,
+            "phones" to phones,
+            "company" to company,
+            "jobTitle" to jobTitle,
+            "street" to street,
+            "city" to city,
+            "state" to state,
+            "postalCode" to postalCode,
+            "country" to country,
+            "website" to website,
+            "note" to note,
+        )
+    }
+
     fun onResume() {
         DernClipboard.clearIfExpired(activity)
     }
@@ -386,6 +712,14 @@ class DernBridgePlugin(
     }
 
     fun dispose() {
+        runCatching { filePickerLauncher.unregister() }
+        runCatching { contactPickerLauncher.unregister() }
+        synchronized(pickerLock) {
+            pendingFileResult?.success(null)
+            pendingFileResult = null
+            pendingContactResult?.success(null)
+            pendingContactResult = null
+        }
         OAuthKeepAliveService.forceStop(activity.applicationContext)
         channel = null
         scope.cancel()

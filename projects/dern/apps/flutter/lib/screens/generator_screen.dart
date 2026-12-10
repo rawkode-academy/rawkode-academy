@@ -1,22 +1,35 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../bridge/models.dart';
 import '../design_system/design_system.dart';
 import '../state/dern_controller.dart';
+import '../state/generator_settings.dart';
 
 /// Unified CSPRNG generator (`Random.secure()`) supporting Password, EFF
 /// Diceware Passphrase, PIN, API Token, SSH Ed25519, and PQC SSH
 /// ML-DSA-44 + Ed25519, plus live strength scoring and 30-day history.
 class GeneratorScreen extends StatefulWidget {
-  const GeneratorScreen({super.key, required this.controller});
+  const GeneratorScreen({
+    super.key,
+    required this.controller,
+    this.settingsController,
+  });
 
   final DernController controller;
+  final GeneratorSettingsController? settingsController;
 
   @override
   State<GeneratorScreen> createState() => _GeneratorScreenState();
 }
 
 class _GeneratorScreenState extends State<GeneratorScreen> {
+  GeneratorSettingsController? _ownedSettingsCtrl;
+  GeneratorSettingsController get _settingsCtrl =>
+      widget.settingsController ??
+      (_ownedSettingsCtrl ??= GeneratorSettingsController());
+
   GeneratorKind _kind = GeneratorKind.password;
   int _pwLen = 20;
   bool _pwUpper = true;
@@ -43,15 +56,104 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
 
   GeneratedSecretInfo? _latest;
   GeneratorStrengthInfo? _probeStrength;
+  bool _userEdited = false;
 
   @override
   void initState() {
     super.initState();
+    _applySettings(_settingsCtrl.settings);
+    _settingsCtrl.addListener(_onSettingsChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) => _regenerate());
   }
 
   @override
+  void didUpdateWidget(covariant GeneratorScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.settingsController != widget.settingsController) {
+      (oldWidget.settingsController ?? _ownedSettingsCtrl)
+          ?.removeListener(_onSettingsChanged);
+      _settingsCtrl.addListener(_onSettingsChanged);
+      if (!_userEdited) {
+        _applySettings(_settingsCtrl.settings);
+      }
+    }
+  }
+
+  void _onSettingsChanged() {
+    if (!_userEdited && mounted) {
+      setState(() => _applySettings(_settingsCtrl.settings));
+      unawaited(_regenerate());
+    }
+  }
+
+  void _applySettings(GeneratorSettings s) {
+    _kind = s.defaultKind;
+    _pwLen = s.passwordLength;
+    _pwUpper = s.uppercase;
+    _pwLower = s.lowercase;
+    _pwDigits = s.digits;
+    _pwSymbols = s.symbols;
+    _pwExcludeAmbiguous = s.excludeAmbiguous;
+    _words = s.passphraseWords;
+    _separator = s.passphraseSeparator;
+    _wordCase = s.passphraseCase;
+    _phraseNumber = s.passphraseNumber;
+    _phraseSymbol = s.passphraseSymbol;
+    _pinLen = s.pinLength;
+    _avoidTrivial = s.pinAvoidTrivial;
+    _tokenFmt = s.tokenFormat;
+    _tokenBytes = s.tokenByteLen;
+    _prefixCtrl.text = s.tokenPrefix;
+    if (s.sshComment.isNotEmpty) {
+      _sshCommentCtrl.text = s.sshComment;
+    }
+  }
+
+  GeneratorSettings _snapshotSettings() => _settingsCtrl.settings.copyWith(
+        defaultKind: _kind,
+        passwordLength: _pwLen,
+        uppercase: _pwUpper,
+        lowercase: _pwLower,
+        digits: _pwDigits,
+        symbols: _pwSymbols,
+        excludeAmbiguous: _pwExcludeAmbiguous,
+        passphraseWords: _words,
+        passphraseSeparator: _separator,
+        passphraseCase: _wordCase,
+        passphraseNumber: _phraseNumber,
+        passphraseSymbol: _phraseSymbol,
+        pinLength: _pinLen,
+        pinAvoidTrivial: _avoidTrivial,
+        tokenFormat: _tokenFmt,
+        tokenByteLen: _tokenBytes,
+        tokenPrefix: _prefixCtrl.text.trim(),
+        sshAlgorithm: (_kind == GeneratorKind.sshEd25519 ||
+                _kind == GeneratorKind.sshMldsa44Ed25519)
+            ? _kind
+            : _settingsCtrl.settings.sshAlgorithm,
+        sshComment: _sshCommentCtrl.text.trim(),
+      );
+
+  Future<void> _saveAsDefault() async {
+    await _settingsCtrl.saveDefaults(_snapshotSettings());
+    widget.controller.setNotice('Saved default generator settings.');
+  }
+
+  Future<void> _resetDefaults() async {
+    _userEdited = false;
+    await _settingsCtrl.resetDefaults();
+    if (mounted) {
+      setState(() => _applySettings(_settingsCtrl.settings));
+    }
+    await _regenerate();
+    widget.controller.setNotice('Reset generator settings to factory defaults.');
+  }
+
+  @override
   void dispose() {
+    (widget.settingsController ?? _ownedSettingsCtrl)
+        ?.removeListener(_onSettingsChanged);
+    _ownedSettingsCtrl?.dispose();
     _prefixCtrl.dispose();
     _sshCommentCtrl.dispose();
     _strengthProbeCtrl.dispose();
@@ -118,7 +220,10 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
                   key: Key('gen_kind_${GeneratorKind.values[i].wireName}'),
                   selected: _kind == GeneratorKind.values[i],
                   onSelected: (_) {
-                    setState(() => _kind = GeneratorKind.values[i]);
+                    setState(() {
+                      _userEdited = true;
+                      _kind = GeneratorKind.values[i];
+                    });
                     _regenerate();
                   },
                   label: Text(GeneratorKind.values[i].label),
@@ -192,6 +297,18 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
                       ),
                       icon: const Icon(Icons.copy_outlined),
                       label: const Text('Copy (clears in 60s)'),
+                    ),
+                    OutlinedButton.icon(
+                      key: const Key('generator_save_defaults_btn'),
+                      onPressed: _saveAsDefault,
+                      icon: const Icon(Icons.bookmark_add_outlined, size: 18),
+                      label: const Text('Save as default'),
+                    ),
+                    TextButton.icon(
+                      key: const Key('generator_reset_defaults_btn'),
+                      onPressed: _resetDefaults,
+                      icon: const Icon(Icons.restart_alt, size: 18),
+                      label: const Text('Reset defaults'),
                     ),
                   ],
                 ),
@@ -286,14 +403,20 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
             max: 64,
             divisions: 56,
             onChanged: (v) {
-              setState(() => _pwLen = v.round());
+              setState(() {
+                _userEdited = true;
+                _pwLen = v.round();
+              });
               _regenerate();
             },
           ),
           SwitchListTile.adaptive(
             value: _pwUpper,
             onChanged: (v) {
-              setState(() => _pwUpper = v);
+              setState(() {
+                _userEdited = true;
+                _pwUpper = v;
+              });
               _regenerate();
             },
             title: const Text('Uppercase (A–Z)'),
@@ -301,7 +424,10 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
           SwitchListTile.adaptive(
             value: _pwLower,
             onChanged: (v) {
-              setState(() => _pwLower = v);
+              setState(() {
+                _userEdited = true;
+                _pwLower = v;
+              });
               _regenerate();
             },
             title: const Text('Lowercase (a–z)'),
@@ -309,7 +435,10 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
           SwitchListTile.adaptive(
             value: _pwDigits,
             onChanged: (v) {
-              setState(() => _pwDigits = v);
+              setState(() {
+                _userEdited = true;
+                _pwDigits = v;
+              });
               _regenerate();
             },
             title: const Text('Digits (0–9)'),
@@ -317,7 +446,10 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
           SwitchListTile.adaptive(
             value: _pwSymbols,
             onChanged: (v) {
-              setState(() => _pwSymbols = v);
+              setState(() {
+                _userEdited = true;
+                _pwSymbols = v;
+              });
               _regenerate();
             },
             title: const Text('Symbols'),
@@ -325,7 +457,10 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
           SwitchListTile.adaptive(
             value: _pwExcludeAmbiguous,
             onChanged: (v) {
-              setState(() => _pwExcludeAmbiguous = v);
+              setState(() {
+                _userEdited = true;
+                _pwExcludeAmbiguous = v;
+              });
               _regenerate();
             },
             title: const Text('Exclude ambiguous (0, O, 1, l, I)'),
@@ -340,7 +475,10 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
             max: 12,
             divisions: 9,
             onChanged: (v) {
-              setState(() => _words = v.round());
+              setState(() {
+                _userEdited = true;
+                _words = v.round();
+              });
               _regenerate();
             },
           ),
@@ -365,7 +503,10 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
                       )
                       .toList(),
                   onChanged: (v) {
-                    setState(() => _wordCase = v ?? PassphraseWordCase.lower);
+                    setState(() {
+                      _userEdited = true;
+                      _wordCase = v ?? PassphraseWordCase.lower;
+                    });
                     _regenerate();
                   },
                 ),
@@ -387,7 +528,10 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
                       )
                       .toList(),
                   onChanged: (v) {
-                    setState(() => _separator = v ?? '-');
+                    setState(() {
+                      _userEdited = true;
+                      _separator = v ?? '-';
+                    });
                     _regenerate();
                   },
                 ),
@@ -397,7 +541,10 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
           SwitchListTile.adaptive(
             value: _phraseNumber,
             onChanged: (v) {
-              setState(() => _phraseNumber = v);
+              setState(() {
+                _userEdited = true;
+                _phraseNumber = v;
+              });
               _regenerate();
             },
             title: const Text('Include a random digit'),
@@ -405,7 +552,10 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
           SwitchListTile.adaptive(
             value: _phraseSymbol,
             onChanged: (v) {
-              setState(() => _phraseSymbol = v);
+              setState(() {
+                _userEdited = true;
+                _phraseSymbol = v;
+              });
               _regenerate();
             },
             title: const Text('Include a random symbol'),
@@ -420,14 +570,20 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
             max: 16,
             divisions: 12,
             onChanged: (v) {
-              setState(() => _pinLen = v.round());
+              setState(() {
+                _userEdited = true;
+                _pinLen = v.round();
+              });
               _regenerate();
             },
           ),
           SwitchListTile.adaptive(
             value: _avoidTrivial,
             onChanged: (v) {
-              setState(() => _avoidTrivial = v);
+              setState(() {
+                _userEdited = true;
+                _avoidTrivial = v;
+              });
               _regenerate();
             },
             title: const Text('Avoid repeated or sequential PINs'),
@@ -456,7 +612,10 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
                       )
                       .toList(),
                   onChanged: (v) {
-                    setState(() => _tokenFmt = v ?? ApiTokenFormat.base64Url);
+                    setState(() {
+                      _userEdited = true;
+                      _tokenFmt = v ?? ApiTokenFormat.base64Url;
+                    });
                     _regenerate();
                   },
                 ),
@@ -466,7 +625,10 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
                   decoration: const InputDecoration(
                     labelText: 'Optional prefix (e.g. dern_)',
                   ),
-                  onChanged: (_) => _regenerate(),
+                  onChanged: (_) {
+                    _userEdited = true;
+                    _regenerate();
+                  },
                 ),
               ],
             ),
@@ -480,7 +642,10 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
               max: 64,
               divisions: 48,
               onChanged: (v) {
-                setState(() => _tokenBytes = v.round());
+                setState(() {
+                  _userEdited = true;
+                  _tokenBytes = v.round();
+                });
                 _regenerate();
               },
             ),
@@ -491,7 +656,10 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
             child: TextField(
               controller: _sshCommentCtrl,
               decoration: const InputDecoration(labelText: 'SSH key comment'),
-              onChanged: (_) => _regenerate(),
+              onChanged: (_) {
+                _userEdited = true;
+                _regenerate();
+              },
             ),
           ),
         ],

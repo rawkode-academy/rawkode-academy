@@ -9,6 +9,7 @@ import '../bridge/models.dart';
 import '../design_system/design_system.dart';
 import '../security/totp.dart';
 import '../state/dern_controller.dart';
+import '../state/generator_settings.dart';
 import 'item_editor_screen.dart';
 
 /// Shared icon mapping for CUE item kinds across vaults, detail, and editor views.
@@ -39,9 +40,16 @@ enum _ItemMoreAction { history, toggleArchive, attach, trash }
 /// 60s clipboard copy, live RFC 6238 TOTP countdown, CUE tiered progressive
 /// disclosure, URL bindings, custom sections, attachments, and version history.
 class ItemDetailScreen extends StatelessWidget {
-  const ItemDetailScreen({super.key, required this.controller});
+  const ItemDetailScreen({
+    super.key,
+    required this.controller,
+    this.themeController,
+    this.generatorSettingsController,
+  });
 
   final DernController controller;
+  final ThemeController? themeController;
+  final GeneratorSettingsController? generatorSettingsController;
 
   @override
   Widget build(BuildContext context) {
@@ -76,7 +84,12 @@ class ItemDetailScreen extends StatelessWidget {
               ),
               IconButton(
                 tooltip: 'Edit item',
-                onPressed: () => _openEditor(context, controller, item),
+                onPressed: () => _openEditor(
+                  context,
+                  controller,
+                  item,
+                  generatorSettingsController: generatorSettingsController,
+                ),
                 icon: Icon(apple ? CupertinoIcons.pencil : Icons.edit_outlined),
               ),
               IconButton(
@@ -100,6 +113,8 @@ class ItemDetailScreen extends StatelessWidget {
           body: ItemDetailContent(
             controller: controller,
             item: item,
+            themeController: themeController,
+            generatorSettingsController: generatorSettingsController,
             embedded: false,
             onDeleted: () {
               if (context.mounted) {
@@ -120,12 +135,16 @@ class ItemDetailContent extends StatefulWidget {
     super.key,
     required this.controller,
     required this.item,
+    this.themeController,
+    this.generatorSettingsController,
     this.embedded = false,
     this.onDeleted,
   });
 
   final DernController controller;
   final ItemDetail item;
+  final ThemeController? themeController;
+  final GeneratorSettingsController? generatorSettingsController;
   final bool embedded;
   final VoidCallback? onDeleted;
 
@@ -223,6 +242,10 @@ class _ItemDetailContentState extends State<ItemDetailContent> {
               sensitive: true,
             ),
           ),
+        ],
+        if (item.kind == '#Identity') ...<Widget>[
+          const SizedBox(height: DernInsets.groupGap),
+          _buildIdentityContactSection(context, ctrl, item),
         ],
         if (primaryFields.isNotEmpty) ...<Widget>[
           const SizedBox(height: DernInsets.sectionGap),
@@ -380,6 +403,69 @@ class _ItemDetailContentState extends State<ItemDetailContent> {
     );
   }
 
+  Widget _buildIdentityContactSection(
+    BuildContext context,
+    DernController ctrl,
+    ItemDetail item,
+  ) {
+    final link = ctrl.contactCardLink;
+    final isDefault = ctrl.defaultContactCard?.itemId == item.itemId ||
+        link?.itemId == item.itemId ||
+        item.tags.contains('contact-card');
+    final linkedSystemName = link?.itemId == item.itemId
+        ? link?.systemDisplayName
+        : null;
+
+    return DernSection(
+      key: const Key('item_detail_contact_card_section'),
+      title: 'System contact card',
+      footer: isDefault
+          ? (linkedSystemName != null && linkedSystemName.isNotEmpty
+              ? 'Linked to system contact: $linkedSystemName'
+              : 'Pinned as your default contact card on Home.')
+          : 'Pin this identity as your default contact card or sync fields from a system contact.',
+      groupPadding: DernInsets.card,
+      child: Wrap(
+        spacing: DernSpacing.xs,
+        runSpacing: DernSpacing.xs,
+        children: <Widget>[
+          FilledButton.tonalIcon(
+            key: const Key('item_detail_set_contact_card_btn'),
+            onPressed: isDefault ? null : () => unawaited(ctrl.setDefaultContactCard(item)),
+            icon: Icon(
+              isDefault ? Icons.check_circle_outline : Icons.contact_page_outlined,
+              size: 18,
+            ),
+            label: Text(
+              isDefault ? 'Default contact card' : 'Set as default contact card',
+            ),
+          ),
+          OutlinedButton.icon(
+            key: const Key('item_detail_sync_contact_btn'),
+            onPressed: () async {
+              final contact = await ctrl.pickSystemContact();
+              if (contact == null) {
+                ctrl.setNotice(
+                  'No contact selected (or system contact picker unavailable on this platform).',
+                );
+                return;
+              }
+              final updated = await ctrl.createOrSyncContactCardFromSystem(
+                contact,
+                targetVault: item.vault,
+              );
+              if (updated != null && context.mounted) {
+                await ctrl.openItem(updated.vault, updated.itemId);
+              }
+            },
+            icon: const Icon(Icons.sync_outlined, size: 18),
+            label: const Text('Sync from system contact'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildHeader(
     BuildContext context,
     DernController ctrl,
@@ -387,24 +473,31 @@ class _ItemDetailContentState extends State<ItemDetailContent> {
     ColorScheme scheme,
     bool apple,
   ) {
+    final iconUrls = <String>[
+      for (final u in item.urls)
+        if (u.url.trim().isNotEmpty) u.url.trim(),
+      for (final f in item.fields)
+        if ((f.key == 'url' ||
+                f.key == 'website' ||
+                f.key == 'host' ||
+                f.key == 'adminUrl') &&
+            f.value.trim().isNotEmpty)
+          f.value.trim(),
+    ];
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
         Row(
           crossAxisAlignment: CrossAxisAlignment.center,
           children: <Widget>[
-            Container(
-              width: 44,
-              height: 44,
-              decoration: BoxDecoration(
-                color: scheme.primaryContainer,
-                borderRadius: BorderRadius.circular(DernRadius.md),
-              ),
-              child: Icon(
-                iconForItemKind(item.kind),
-                size: 22,
-                color: scheme.onPrimaryContainer,
-              ),
+            DernItemIcon(
+              kind: item.kind,
+              name: item.name,
+              urls: iconUrls,
+              showWebsiteIcons: widget.themeController?.showWebsiteIcons ?? true,
+              size: 44,
+              borderRadius: DernRadius.md,
             ),
             const SizedBox(width: DernSpacing.sm),
             Expanded(
@@ -439,7 +532,12 @@ class _ItemDetailContentState extends State<ItemDetailContent> {
               ),
               IconButton(
                 tooltip: 'Edit item',
-                onPressed: () => _openEditor(context, ctrl, item),
+                onPressed: () => _openEditor(
+                  context,
+                  ctrl,
+                  item,
+                  generatorSettingsController: widget.generatorSettingsController,
+                ),
                 icon: Icon(apple ? CupertinoIcons.pencil : Icons.edit_outlined),
               ),
               IconButton(
@@ -509,8 +607,9 @@ class _ItemDetailContentState extends State<ItemDetailContent> {
 Future<void> _openEditor(
   BuildContext context,
   DernController ctrl,
-  ItemDetail item,
-) async {
+  ItemDetail item, {
+  GeneratorSettingsController? generatorSettingsController,
+}) async {
   final vault = ctrl.vaults.firstWhere(
     (v) => v.reference == item.vault,
     orElse: () => VaultSummary(
@@ -529,6 +628,7 @@ Future<void> _openEditor(
         controller: ctrl,
         vault: vault,
         existing: item,
+        generatorSettingsController: generatorSettingsController,
       ),
     ),
   );

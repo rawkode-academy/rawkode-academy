@@ -17,10 +17,12 @@ class ThemeController extends ChangeNotifier {
     ThemePresetId? initialPreset,
     ThemeMode? initialThemeMode,
     MaterialYouPalette? initialDynamicPalette,
+    bool initialShowWebsiteIcons = true,
   })  : _nativeBridge = nativeBridge ?? (kIsWeb ? null : MethodChannelBridge()),
         _preset = initialPreset ?? defaultPresetForPlatform(),
         _themeMode = initialThemeMode ?? ThemeMode.system,
-        _dynamicPalette = initialDynamicPalette;
+        _dynamicPalette = initialDynamicPalette,
+        _showWebsiteIcons = initialShowWebsiteIcons;
 
   final MethodChannelBridge? _nativeBridge;
 
@@ -28,6 +30,7 @@ class ThemeController extends ChangeNotifier {
   ThemeMode _themeMode;
   MaterialYouPalette? _dynamicPalette;
   final Map<ThemePresetId, String> _darkFlavors = <ThemePresetId, String>{};
+  bool _showWebsiteIcons;
   bool _initialised = false;
 
   static ThemePresetId defaultPresetForPlatform() {
@@ -41,6 +44,7 @@ class ThemeController extends ChangeNotifier {
   ThemeMode get themeMode => _themeMode;
   MaterialYouPalette? get dynamicPalette => _dynamicPalette;
   bool get hasDynamicPalette => _dynamicPalette != null;
+  bool get showWebsiteIcons => _showWebsiteIcons;
   bool get initialised => _initialised;
 
   ThemePresetDefinition get activePresetDefinition => DernThemePresets.byId(_preset);
@@ -128,6 +132,10 @@ class ThemeController extends ChangeNotifier {
           _darkFlavors[_preset] = loadedFlavor;
         }
       }
+      final iconsRaw = prefs['showWebsiteIcons'];
+      if (iconsRaw != null) {
+        _showWebsiteIcons = iconsRaw != 'false';
+      }
     }
 
     await refreshDynamicColors(notify: false);
@@ -168,6 +176,13 @@ class ThemeController extends ChangeNotifier {
     await _persist();
   }
 
+  Future<void> setShowWebsiteIcons(bool enabled) async {
+    if (_showWebsiteIcons == enabled) return;
+    _showWebsiteIcons = enabled;
+    notifyListeners();
+    await _persist();
+  }
+
   Future<void> setDarkFlavor(ThemePresetId presetId, String flavorId) async {
     final def = DernThemePresets.byId(presetId);
     if (!def.darkFlavors.any((f) => f.id == flavorId)) return;
@@ -187,6 +202,7 @@ class ThemeController extends ChangeNotifier {
         themePreset: _preset.wireName,
         darkFlavor: flavor,
         themeMode: modeWire,
+        showWebsiteIcons: _showWebsiteIcons,
       );
       return;
     }
@@ -194,6 +210,7 @@ class ThemeController extends ChangeNotifier {
       themePreset: _preset.wireName,
       darkFlavor: flavor,
       themeMode: modeWire,
+      showWebsiteIcons: _showWebsiteIcons,
     );
   }
 

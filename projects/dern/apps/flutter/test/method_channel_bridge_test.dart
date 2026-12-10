@@ -440,6 +440,7 @@ void main() {
         themePreset: 'catppuccin',
         darkFlavor: 'macchiato',
         themeMode: 'dark',
+        showWebsiteIcons: false,
       );
       final loaded = await bridge.loadAppearancePrefs();
       expect(loaded, <String, String>{
@@ -457,7 +458,170 @@ void main() {
         themePreset: 'dern',
         darkFlavor: 'default',
         themeMode: 'system',
+        showWebsiteIcons: true,
       );
+    });
+
+    test('generateSecret routes native kinds over MethodChannel and runs PQC SSH in Dart',
+        () async {
+      final calls = <MethodCall>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        if (call.method == 'generateSecret') {
+          return <String, dynamic>{
+            'kind': 'sshKey',
+            'value': '-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----',
+            'publicValue': 'ssh-ed25519 AAAA... alice@phone',
+            'fingerprint': 'SHA256:nativefp',
+            'strength': <String, dynamic>{
+              'theoreticalBits': 256.0,
+              'shannonBits': 128.0,
+              'effectiveBits': 256.0,
+              'level': 'strong',
+              'poolSize': 64,
+            },
+          };
+        }
+        return null;
+      });
+
+      final bridge = MethodChannelBridge(channel: channel);
+      final nativeSsh = await bridge.generateSecret(
+        const GeneratorParams.sshEd25519(comment: 'alice@phone'),
+      );
+      expect(nativeSsh.kind, GeneratorKind.sshEd25519);
+      expect(nativeSsh.publicValue, 'ssh-ed25519 AAAA... alice@phone');
+      expect(nativeSsh.fingerprint, 'SHA256:nativefp');
+      expect(calls.single.method, 'generateSecret');
+
+      // ML-DSA-44 + Ed25519 hybrid stays pure-Dart without breaking native channel.
+      final pqcSsh = await bridge.generateSecret(
+        const GeneratorParams.sshMldsa44Ed25519(comment: 'pq@phone'),
+      );
+      expect(pqcSsh.kind, GeneratorKind.sshMldsa44Ed25519);
+      expect(pqcSsh.value, contains('BEGIN OPENSSH PRIVATE KEY'));
+      expect(pqcSsh.publicValue, startsWith('ssh-mldsa44-ed25519'));
+      expect(calls, hasLength(1));
+    });
+
+    test('previewImport, applyImport, pickImportFile, pickSystemContact, and prefs round-trip cleanly',
+        () async {
+      String? genPrefs;
+      String? contactPrefs;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        return switch (call.method) {
+          'previewImport' => <String, dynamic>{
+              'source': 'onePassword1Pux',
+              'sourceLabel': '1Password (.1pux)',
+              'isPlaintextSource': false,
+              'plannedVaults': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'name': 'Engineering',
+                  'itemCount': 2,
+                  'attachmentCount': 1,
+                  'passkeyCount': 1,
+                  'typeCounts': <Map<String, dynamic>>[
+                    <String, dynamic>{'kind': '#Login', 'count': 2},
+                  ],
+                },
+              ],
+              'totalItems': 2,
+              'totalAttachments': 1,
+              'totalAttachmentBytes': 128,
+              'totalPasskeys': 1,
+              'typeBreakdown': <Map<String, dynamic>>[
+                <String, dynamic>{'kind': '#Login', 'count': 2},
+              ],
+              'conflicts': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'vaultName': 'Engineering',
+                  'itemIndex': 0,
+                  'importedName': 'GitHub',
+                  'importedKind': '#Login',
+                  'existingItemId': 'item_1',
+                  'existingName': 'GitHub',
+                  'reason': 'sameName',
+                  'suggestedPolicy': 'merge',
+                },
+              ],
+              'warnings': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'vaultName': 'Engineering',
+                  'itemName': 'GitHub',
+                  'code': 'legacyNote',
+                  'message': 'Converted extra section.',
+                },
+              ],
+              'securityReminder': 'Archive contains plaintext items.',
+            },
+          'applyImport' => <String, dynamic>{
+              'createdVaults': <String>['Engineering'],
+              'writtenItems': 1,
+              'skippedItems': 0,
+              'mergedItems': 1,
+              'uploadedAttachments': 1,
+              'importedPasskeys': 1,
+              'warnings': <Map<String, dynamic>>[],
+            },
+          'pickImportFile' => <String, dynamic>{
+              'filename': 'export.1pux',
+              'bytes': Uint8List.fromList(<int>[0x50, 0x4B, 0x03, 0x04]),
+            },
+          'pickSystemContact' => <String, dynamic>{
+              'contactUri': 'content://contacts/lookup/1',
+              'displayName': 'Alice Mercer',
+              'givenName': 'Alice',
+              'familyName': 'Mercer',
+              'emails': <String>['alice@example.com'],
+              'phones': <String>['+447700900111'],
+              'company': 'Dern Labs',
+            },
+          'saveGeneratorPrefs' => () {
+              genPrefs = (call.arguments as Map<dynamic, dynamic>)['json'] as String?;
+              return null;
+            }(),
+          'loadGeneratorPrefs' => genPrefs,
+          'saveContactCardPrefs' => () {
+              contactPrefs = (call.arguments as Map<dynamic, dynamic>)['json'] as String?;
+              return null;
+            }(),
+          'loadContactCardPrefs' => contactPrefs,
+          _ => null,
+        };
+      });
+
+      final bridge = MethodChannelBridge(channel: channel);
+      final preview = await bridge.previewImport(
+        data: Uint8List.fromList(<int>[1, 2, 3]),
+        source: ImportSourceFormat.onePassword1Pux,
+      );
+      expect(preview.plannedVaults.single.name, 'Engineering');
+      expect(preview.typeBreakdown.single.count, 2);
+      expect(preview.conflicts.single.suggestedPolicy, ImportDuplicatePolicy.merge);
+      expect(preview.warnings.single.code, 'legacyNote');
+
+      final applied = await bridge.applyImport(
+        data: Uint8List.fromList(<int>[1, 2, 3]),
+        source: ImportSourceFormat.onePassword1Pux,
+      );
+      expect(applied.createdVaults, <String>['Engineering']);
+      expect(applied.mergedItems, 1);
+
+      final pickedFile = await bridge.pickImportFile(extensions: <String>['1pux']);
+      expect(pickedFile?.filename, 'export.1pux');
+      expect(pickedFile?.bytes, <int>[0x50, 0x4B, 0x03, 0x04]);
+
+      final pickedContact = await bridge.pickSystemContact();
+      expect(pickedContact?.displayName, 'Alice Mercer');
+      expect(pickedContact?.emails, <String>['alice@example.com']);
+
+      await bridge.saveGeneratorPrefs('{"passwordLength":24}');
+      expect(await bridge.loadGeneratorPrefs(), '{"passwordLength":24}');
+
+      await bridge.saveContactCardPrefs('{"vault":"v1","itemId":"i1"}');
+      expect(await bridge.loadContactCardPrefs(), '{"vault":"v1","itemId":"i1"}');
     });
   });
 }

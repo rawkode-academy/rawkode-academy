@@ -18,11 +18,17 @@ import academy.rawkode.dern.core.DernClient
 import academy.rawkode.dern.core.DernException
 import academy.rawkode.dern.core.DeviceStatus
 import academy.rawkode.dern.core.DeviceSummary
+import academy.rawkode.dern.core.GeneratedSecretInfo
 import academy.rawkode.dern.core.GeneratorHistoryInfo
+import academy.rawkode.dern.core.GeneratorParams
 import academy.rawkode.dern.core.ImportApplyResult
+import academy.rawkode.dern.core.ImportConflictInfo
 import academy.rawkode.dern.core.ImportDuplicatePolicy
 import academy.rawkode.dern.core.ImportPreviewInfo
 import academy.rawkode.dern.core.ImportSourceFormat
+import academy.rawkode.dern.core.ImportTypeCount
+import academy.rawkode.dern.core.ImportWarningInfo
+import academy.rawkode.dern.core.PlannedImportVaultInfo
 import academy.rawkode.dern.core.ItemDetail
 import academy.rawkode.dern.core.ItemField
 import academy.rawkode.dern.core.ItemHistoryVersion
@@ -651,6 +657,7 @@ private class UniffiDernDispatcher(
                 )
                 null
             }
+            "generateSecret" -> generateSecretMap(call)
             "generatorHistory" -> {
                 val limit = call.argument<Number>("limit")?.toInt()?.takeIf { it >= 0 }?.toUInt()
                 client.generatorHistory(limit).map(::generatorHistoryMap)
@@ -1252,14 +1259,113 @@ private class UniffiDernDispatcher(
         "createdAt" to g.createdAt.toLong(),
     )
 
+    private suspend fun generateSecretMap(call: MethodCall): Map<String, Any?> {
+        @Suppress("UNCHECKED_CAST")
+        val p = call.argument<Map<String, Any?>>("params") ?: emptyMap()
+        val domain = call.argument<String>("domain")
+        val recordInHistory = call.argument<Boolean>("recordInHistory") ?: true
+        val kind = (p["kind"] as? String ?: "password").trim()
+        val params = when (kind) {
+            "password" -> GeneratorParams.Password(
+                length = ((p["length"] as? Number)?.toInt() ?: 20).coerceIn(8, 128).toUInt(),
+                uppercase = p["uppercase"] as? Boolean ?: true,
+                lowercase = p["lowercase"] as? Boolean ?: true,
+                digits = p["digits"] as? Boolean ?: true,
+                symbols = p["symbols"] as? Boolean ?: true,
+                excludeAmbiguous = p["excludeAmbiguous"] as? Boolean ?: true,
+                customCharset = p["customCharset"] as? String,
+            )
+            "passphrase" -> GeneratorParams.Passphrase(
+                words = ((p["words"] as? Number)?.toInt() ?: 6).coerceIn(3, 12).toUInt(),
+                separator = p["separator"] as? String ?: "-",
+                caseStyle = p["caseStyle"] as? String ?: "lower",
+                includeNumber = p["includeNumber"] as? Boolean ?: false,
+                includeSymbol = p["includeSymbol"] as? Boolean ?: false,
+            )
+            "pin" -> GeneratorParams.Pin(
+                length = ((p["length"] as? Number)?.toInt() ?: 6).coerceIn(4, 16).toUInt(),
+                avoidTrivial = p["avoidTrivial"] as? Boolean ?: true,
+            )
+            "apiToken" -> GeneratorParams.ApiToken(
+                format = p["tokenFormat"] as? String ?: p["format"] as? String ?: "base64Url",
+                byteLen = ((p["byteLen"] as? Number)?.toInt() ?: 32).coerceIn(16, 64).toUInt(),
+                prefix = p["prefix"] as? String,
+            )
+            "sshKey", "sshEd25519" -> GeneratorParams.SshKey(
+                comment = p["comment"] as? String ?: "",
+            )
+            else -> throw IllegalArgumentException("Unsupported native generator kind: $kind")
+        }
+        val secret: GeneratedSecretInfo = client.generateSecret(
+            params = params,
+            domain = domain,
+            recordInHistory = recordInHistory,
+        )
+        return mapOf(
+            "kind" to secret.kind,
+            "value" to secret.value,
+            "publicValue" to secret.publicValue,
+            "fingerprint" to secret.fingerprint,
+            "strength" to mapOf(
+                "theoreticalBits" to secret.strength.theoreticalBits,
+                "shannonBits" to secret.strength.shannonBits,
+                "effectiveBits" to secret.strength.effectiveBits,
+                "level" to secret.strength.level,
+                "poolSize" to secret.strength.poolSize.toInt(),
+            ),
+        )
+    }
+
+    private fun duplicatePolicyWire(policy: ImportDuplicatePolicy): String = when (policy) {
+        ImportDuplicatePolicy.SKIP -> "skip"
+        ImportDuplicatePolicy.CREATE_CONFLICT_COPY -> "createConflictCopy"
+        ImportDuplicatePolicy.OVERWRITE -> "overwrite"
+        ImportDuplicatePolicy.MERGE -> "merge"
+    }
+
+    private fun importTypeCountMap(tc: ImportTypeCount): Map<String, Any?> = mapOf(
+        "kind" to tc.kind,
+        "count" to tc.count.toInt(),
+    )
+
+    private fun plannedImportVaultMap(v: PlannedImportVaultInfo): Map<String, Any?> = mapOf(
+        "name" to v.name,
+        "itemCount" to v.itemCount.toInt(),
+        "attachmentCount" to v.attachmentCount.toInt(),
+        "passkeyCount" to v.passkeyCount.toInt(),
+        "typeCounts" to v.typeCounts.map(::importTypeCountMap),
+    )
+
+    private fun importConflictMap(c: ImportConflictInfo): Map<String, Any?> = mapOf(
+        "vaultName" to c.vaultName,
+        "itemIndex" to c.itemIndex.toInt(),
+        "importedName" to c.importedName,
+        "importedKind" to c.importedKind,
+        "existingItemId" to c.existingItemId,
+        "existingName" to c.existingName,
+        "reason" to c.reason,
+        "suggestedPolicy" to duplicatePolicyWire(c.suggestedPolicy),
+    )
+
+    private fun importWarningMap(w: ImportWarningInfo): Map<String, Any?> = mapOf(
+        "vaultName" to w.vaultName,
+        "itemName" to w.itemName,
+        "code" to w.code,
+        "message" to w.message,
+    )
+
     private fun importPreviewMap(p: ImportPreviewInfo): Map<String, Any?> = mapOf(
         "source" to p.source,
         "sourceLabel" to p.sourceLabel,
         "isPlaintextSource" to p.isPlaintextSource,
+        "plannedVaults" to p.plannedVaults.map(::plannedImportVaultMap),
         "totalItems" to p.totalItems.toInt(),
         "totalAttachments" to p.totalAttachments.toInt(),
         "totalAttachmentBytes" to p.totalAttachmentBytes.toLong(),
         "totalPasskeys" to p.totalPasskeys.toInt(),
+        "typeBreakdown" to p.typeBreakdown.map(::importTypeCountMap),
+        "conflicts" to p.conflicts.map(::importConflictMap),
+        "warnings" to p.warnings.map(::importWarningMap),
         "securityReminder" to p.securityReminder,
     )
 
@@ -1270,6 +1376,7 @@ private class UniffiDernDispatcher(
         "mergedItems" to r.mergedItems.toInt(),
         "uploadedAttachments" to r.uploadedAttachments.toInt(),
         "importedPasskeys" to r.importedPasskeys.toInt(),
+        "warnings" to r.warnings.map(::importWarningMap),
     )
 
     private fun backupHeaderMap(h: DernBackupHeaderInfo): Map<String, Any?> = mapOf(

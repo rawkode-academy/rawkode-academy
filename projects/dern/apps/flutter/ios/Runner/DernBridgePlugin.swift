@@ -1,3 +1,5 @@
+import Contacts
+import ContactsUI
 import CryptoKit
 import Flutter
 import Foundation
@@ -20,10 +22,14 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
     private static let appearancePresetKey = "dern.appearance.themePreset"
     private static let appearanceFlavorKey = "dern.appearance.darkFlavor"
     private static let appearanceModeKey = "dern.appearance.themeMode"
+    private static let appearanceShowWebsiteIconsKey = "dern.appearance.showWebsiteIcons"
+    private static let generatorPrefsKey = "dern.generator.defaultPrefsJson"
+    private static let contactCardPrefsKey = "dern.contactCard.linkJson"
 
     private let pasteboard = SensitivePasteboard()
     private let secureEnclave = SecureEnclaveKeyStore()
     private weak var channel: FlutterMethodChannel?
+    private let pickerCoordinator = NativePickerCoordinator()
 
     #if canImport(dern_mobileFFI)
     private lazy var rustClient: DernClient? = {
@@ -71,13 +77,15 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
             let preset = defaults.string(forKey: Self.appearancePresetKey)
             let flavor = defaults.string(forKey: Self.appearanceFlavorKey)
             let mode = defaults.string(forKey: Self.appearanceModeKey)
-            if preset == nil && flavor == nil && mode == nil {
+            let showIcons = defaults.object(forKey: Self.appearanceShowWebsiteIconsKey) as? Bool
+            if preset == nil && flavor == nil && mode == nil && showIcons == nil {
                 result(nil)
             } else {
                 var payload: [String: Any] = [:]
                 if let preset { payload["themePreset"] = preset }
                 if let flavor { payload["darkFlavor"] = flavor }
                 if let mode { payload["themeMode"] = mode }
+                if let showIcons { payload["showWebsiteIcons"] = showIcons ? "true" : "false" }
                 result(payload)
             }
 
@@ -98,7 +106,38 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
             } else {
                 defaults.removeObject(forKey: Self.appearanceModeKey)
             }
+            if let showIcons = args["showWebsiteIcons"] as? Bool {
+                defaults.set(showIcons, forKey: Self.appearanceShowWebsiteIconsKey)
+            }
             result(nil)
+
+        case "loadGeneratorPrefs":
+            result(UserDefaults.standard.string(forKey: Self.generatorPrefsKey))
+
+        case "saveGeneratorPrefs":
+            if let json = args["json"] as? String, !json.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                UserDefaults.standard.set(json, forKey: Self.generatorPrefsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.generatorPrefsKey)
+            }
+            result(nil)
+
+        case "loadContactCardPrefs":
+            result(UserDefaults.standard.string(forKey: Self.contactCardPrefsKey))
+
+        case "saveContactCardPrefs":
+            if let json = args["json"] as? String, !json.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                UserDefaults.standard.set(json, forKey: Self.contactCardPrefsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.contactCardPrefsKey)
+            }
+            result(nil)
+
+        case "pickImportFile":
+            pickerCoordinator.pickImportFile(result: result)
+
+        case "pickSystemContact":
+            pickerCoordinator.pickSystemContact(result: result)
 
         case "openSignInUrl":
             let url = (args["url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -737,5 +776,171 @@ private final class SecureEnclaveKeyStore {
                 }
             }
         }
+    }
+}
+
+private final class NativePickerCoordinator: NSObject, UIDocumentPickerDelegate, CNContactPickerDelegate {
+    private var pendingFileResult: FlutterResult?
+    private var pendingContactResult: FlutterResult?
+
+    func pickImportFile(result: @escaping FlutterResult) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else {
+                result(nil)
+                return
+            }
+            guard self.pendingFileResult == nil else {
+                result(FlutterError(code: "DERN_PICKER_BUSY", message: "A file picker dialog is already open.", details: nil))
+                return
+            }
+            guard let presenter = Self.topViewController() else {
+                result(nil)
+                return
+            }
+            self.pendingFileResult = result
+            let types = [
+                UTType(filenameExtension: "1pux"),
+                UTType("com.agilebits.1pux"),
+                UTType.commaSeparatedText,
+                UTType.json,
+                UTType.data,
+                UTType.item,
+            ].compactMap { $0 }
+            let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+            picker.delegate = self
+            picker.allowsMultipleSelection = false
+            presenter.present(picker, animated: true)
+        }
+    }
+
+    func pickSystemContact(result: @escaping FlutterResult) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else {
+                result(nil)
+                return
+            }
+            guard self.pendingContactResult == nil else {
+                result(FlutterError(code: "DERN_PICKER_BUSY", message: "A contact picker dialog is already open.", details: nil))
+                return
+            }
+            guard let presenter = Self.topViewController() else {
+                result(nil)
+                return
+            }
+            self.pendingContactResult = result
+            let picker = CNContactPickerViewController()
+            picker.delegate = self
+            presenter.present(picker, animated: true)
+        }
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard let finish = pendingFileResult else { return }
+        pendingFileResult = nil
+        guard let url = urls.first else {
+            finish(nil)
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer {
+                if scoped { url.stopAccessingSecurityScopedResource() }
+            }
+            do {
+                let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+                if let size = attrs[.size] as? NSNumber, size.int64Value > 50 * 1024 * 1024 {
+                    DispatchQueue.main.async {
+                        finish(FlutterError(code: "DERN_FILE_PICK_ERROR", message: "Import file exceeds 50 MB limit.", details: nil))
+                    }
+                    return
+                }
+                let data = try Data(contentsOf: url)
+                let filename = url.lastPathComponent.isEmpty ? "import.bin" : url.lastPathComponent
+                DispatchQueue.main.async {
+                    finish([
+                        "filename": filename,
+                        "bytes": FlutterStandardTypedData(bytes: data),
+                    ])
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    finish(FlutterError(code: "DERN_FILE_PICK_ERROR", message: error.localizedDescription, details: nil))
+                }
+            }
+        }
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        guard let finish = pendingFileResult else { return }
+        pendingFileResult = nil
+        finish(nil)
+    }
+
+    func contactPicker(_ picker: CNContactPickerViewController, didSelect contact: CNContact) {
+        guard let finish = pendingContactResult else { return }
+        pendingContactResult = nil
+        let emails = contact.emailAddresses
+            .map { ($0.value as String).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let phones = contact.phoneNumbers
+            .map { $0.value.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let address = contact.postalAddresses.first?.value
+        let fullName = CNContactFormatter.string(from: contact, style: .fullName)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let given = contact.givenName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let family = contact.familyName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let display = (fullName?.isEmpty == false ? fullName : nil)
+            ?? emails.first
+            ?? phones.first
+            ?? "My Contact Card"
+        let company = contact.organizationName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let jobTitle = contact.jobTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let website = (contact.urlAddresses.first?.value as String?)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let payload: [String: Any?] = [
+            "contactUri": "ios://contact/\(contact.identifier)",
+            "lookupKey": contact.identifier,
+            "displayName": display,
+            "givenName": given.isEmpty ? nil : given,
+            "familyName": family.isEmpty ? nil : family,
+            "emails": emails,
+            "phones": phones,
+            "company": company.isEmpty ? nil : company,
+            "jobTitle": jobTitle.isEmpty ? nil : jobTitle,
+            "street": address?.street.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            "city": address?.city.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            "state": address?.state.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            "postalCode": address?.postalCode.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            "country": address?.country.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            "website": (website?.isEmpty == false ? website : nil),
+            "note": nil,
+        ]
+        // Filter NSNull-compatible dictionary values cleanly for FlutterMethodChannel.
+        let clean = payload.mapValues { $0 ?? NSNull() }
+        finish(clean)
+    }
+
+    func contactPickerDidCancel(_ picker: CNContactPickerViewController) {
+        guard let finish = pendingContactResult else { return }
+        pendingContactResult = nil
+        finish(nil)
+    }
+
+    private static func topViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let root = scenes.flatMap(\.windows).first(where: \.isKeyWindow)?.rootViewController
+        var current = root
+        while let presented = current?.presentedViewController {
+            current = presented
+        }
+        return current
+    }
+}
+
+private extension String {
+    var nilIfEmpty: String? {
+        isEmpty ? nil : self
     }
 }

@@ -1015,6 +1015,17 @@ class PreviewBridge implements DernBridge {
             item.tags.any((t) => t.toLowerCase().contains(q)) ||
             item.urls.any((u) => u.url.toLowerCase().contains(q));
         if (match) {
+          final collectedUrls = <String>[
+            for (final u in item.urls)
+              if (u.url.trim().isNotEmpty) u.url.trim(),
+            for (final f in item.fields)
+              if ((f.key == 'url' ||
+                      f.key == 'website' ||
+                      f.key == 'host' ||
+                      f.key == 'adminUrl') &&
+                  f.value.trim().isNotEmpty)
+                f.value.trim(),
+          ];
           hits.add(
             SearchItemSummary(
               vault: v.reference,
@@ -1023,7 +1034,7 @@ class PreviewBridge implements DernBridge {
               name: item.name,
               kind: item.kind,
               tags: item.tags,
-              urls: item.urls.map((u) => u.url).toList(),
+              urls: collectedUrls,
               favorite: item.favorite,
               archived: item.archived,
               trashed: item.trashed,
@@ -1903,11 +1914,14 @@ class PreviewBridge implements DernBridge {
     String? defaultVaultName,
   }) async {
     _requireUnlocked();
+    final fallbackVault = (defaultVaultName?.trim().isNotEmpty ?? false)
+        ? defaultVaultName!.trim()
+        : 'Personal';
     final parsed = _parseImportItems(
       data: data,
       source: source,
       password: password,
-      defaultVaultName: defaultVaultName ?? 'Personal',
+      defaultVaultName: fallbackVault,
     );
     final existingNames = <String, _PreviewItem>{};
     for (final v in _activeProfileVaults) {
@@ -1917,14 +1931,17 @@ class PreviewBridge implements DernBridge {
     }
     final conflicts = <ImportConflictInfo>[];
     final typeCounts = <String, int>{};
-    for (var i = 0; i < parsed.items.length; i++) {
-      final item = parsed.items[i];
+    final vaultBuckets = <String, List<RichItemInput>>{};
+    for (var i = 0; i < parsed.entries.length; i++) {
+      final entry = parsed.entries[i];
+      final item = entry.item;
+      vaultBuckets.putIfAbsent(entry.vaultName, () => <RichItemInput>[]).add(item);
       typeCounts[item.kind] = (typeCounts[item.kind] ?? 0) + 1;
       final hit = existingNames[item.name.toLowerCase()];
       if (hit != null) {
         conflicts.add(
           ImportConflictInfo(
-            vaultName: defaultVaultName ?? 'Personal',
+            vaultName: entry.vaultName,
             itemIndex: i,
             importedName: item.name,
             importedKind: item.kind,
@@ -1939,23 +1956,43 @@ class PreviewBridge implements DernBridge {
     final countsList = typeCounts.entries
         .map((e) => ImportTypeCount(kind: e.key, count: e.value))
         .toList();
+    final plannedVaults = <PlannedImportVaultInfo>[
+      if (vaultBuckets.isEmpty)
+        PlannedImportVaultInfo(
+          name: fallbackVault,
+          itemCount: 0,
+          attachmentCount: 0,
+          passkeyCount: 0,
+          typeCounts: const <ImportTypeCount>[],
+        )
+      else
+        for (final bucket in vaultBuckets.entries)
+          PlannedImportVaultInfo(
+            name: bucket.key,
+            itemCount: bucket.value.length,
+            attachmentCount: 0,
+            passkeyCount: bucket.value.where((i) => i.kind == '#Passkey').length,
+            typeCounts: (() {
+              final map = <String, int>{};
+              for (final item in bucket.value) {
+                map[item.kind] = (map[item.kind] ?? 0) + 1;
+              }
+              return map.entries
+                  .map((e) => ImportTypeCount(kind: e.key, count: e.value))
+                  .toList();
+            })(),
+          ),
+    ];
     return ImportPreviewInfo(
       source: source.name,
       sourceLabel: source.label,
       isPlaintextSource: source.isPlaintext,
-      plannedVaults: <PlannedImportVaultInfo>[
-        PlannedImportVaultInfo(
-          name: defaultVaultName ?? 'Personal',
-          itemCount: parsed.items.length,
-          attachmentCount: 0,
-          passkeyCount: parsed.items.where((i) => i.kind == '#Passkey').length,
-          typeCounts: countsList,
-        ),
-      ],
-      totalItems: parsed.items.length,
+      plannedVaults: plannedVaults,
+      totalItems: parsed.entries.length,
       totalAttachments: 0,
       totalAttachmentBytes: 0,
-      totalPasskeys: parsed.items.where((i) => i.kind == '#Passkey').length,
+      totalPasskeys:
+          parsed.entries.where((e) => e.item.kind == '#Passkey').length,
       typeBreakdown: countsList,
       conflicts: conflicts,
       warnings: parsed.warnings,
@@ -1981,14 +2018,18 @@ class PreviewBridge implements DernBridge {
         ? defaultVaultName!.trim()
         : 'Personal';
     final createdVaults = <String>[];
-    var targetVault = _activeProfileVaults.cast<_PreviewVault?>().firstWhere(
-          (v) => v!.name.toLowerCase() == targetName.toLowerCase(),
-          orElse: () => null,
-        );
-    if (targetVault == null) {
-      final created = await createVault(name: targetName, personal: !sharedNewVaults);
-      targetVault = _vaults[created.reference]!;
-      createdVaults.add(targetName);
+
+    Future<_PreviewVault> ensureVault(String name) async {
+      final cleanName = name.trim().isNotEmpty ? name.trim() : targetName;
+      final existing = _activeProfileVaults.cast<_PreviewVault?>().firstWhere(
+            (v) => v!.name.toLowerCase() == cleanName.toLowerCase(),
+            orElse: () => null,
+          );
+      if (existing != null) return existing;
+      final created =
+          await createVault(name: cleanName, personal: !sharedNewVaults);
+      createdVaults.add(cleanName);
+      return _vaults[created.reference]!;
     }
 
     final parsed = _parseImportItems(
@@ -2003,7 +2044,9 @@ class PreviewBridge implements DernBridge {
     var merged = 0;
     var passkeys = 0;
 
-    for (final candidate in parsed.items) {
+    for (final entry in parsed.entries) {
+      final targetVault = await ensureVault(entry.vaultName);
+      final candidate = entry.item;
       final existing = _findItemOrNull(targetVault.reference, candidate.name);
       if (existing != null) {
         switch (duplicatePolicy) {
@@ -2689,14 +2732,15 @@ class PreviewBridge implements DernBridge {
     return out;
   }
 
-  ({List<RichItemInput> items, List<ImportWarningInfo> warnings}) _parseImportItems({
+  ({List<({String vaultName, RichItemInput item})> entries, List<ImportWarningInfo> warnings})
+      _parseImportItems({
     required Uint8List data,
     required ImportSourceFormat source,
     String? password,
     required String defaultVaultName,
   }) {
     final warnings = <ImportWarningInfo>[];
-    final items = <RichItemInput>[];
+    final entries = <({String vaultName, RichItemInput item})>[];
     final text = utf8.decode(data, allowMalformed: true).trim();
 
     if (source == ImportSourceFormat.dernBackup) {
@@ -2720,10 +2764,15 @@ class PreviewBridge implements DernBridge {
       final vaults = body['vaults'] as List<dynamic>? ?? const <dynamic>[];
       for (final v in vaults) {
         final vMap = v as Map<String, dynamic>;
+        final rawVName = (vMap['name'] as String?)?.trim();
+        final vName = (rawVName != null && rawVName.isNotEmpty)
+            ? rawVName
+            : defaultVaultName;
         for (final rawItem in (vMap['items'] as List<dynamic>? ?? const <dynamic>[])) {
           final m = rawItem as Map<String, dynamic>;
-          items.add(
-            RichItemInput(
+          entries.add((
+            vaultName: vName,
+            item: RichItemInput(
               name: m['name'] as String? ?? 'Restored Item',
               kind: m['kind'] as String? ?? '#Secret',
               fields: (m['fields'] as List<dynamic>? ?? const <dynamic>[])
@@ -2732,10 +2781,10 @@ class PreviewBridge implements DernBridge {
               notes: m['notes'] as String?,
               tags: (m['tags'] as List<dynamic>? ?? const <dynamic>[]).cast<String>(),
             ),
-          );
+          ));
         }
       }
-      return (items: items, warnings: warnings);
+      return (entries: entries, warnings: warnings);
     }
 
     if (source == ImportSourceFormat.dotEnv) {
@@ -2755,14 +2804,15 @@ class PreviewBridge implements DernBridge {
           fields.add(ItemField(key: k, value: val));
         }
       }
-      items.add(
-        RichItemInput(
+      entries.add((
+        vaultName: defaultVaultName,
+        item: RichItemInput(
           name: '$defaultVaultName Environment',
           kind: '#Env',
           fields: fields,
         ),
-      );
-      return (items: items, warnings: warnings);
+      ));
+      return (entries: entries, warnings: warnings);
     }
 
     if (source == ImportSourceFormat.jsonSecrets ||
@@ -2774,8 +2824,9 @@ class PreviewBridge implements DernBridge {
           for (final raw in (decoded['items'] as List<dynamic>)) {
             final m = raw as Map<String, dynamic>;
             final login = m['login'] as Map<String, dynamic>?;
-            items.add(
-              RichItemInput(
+            entries.add((
+              vaultName: defaultVaultName,
+              item: RichItemInput(
                 name: m['name'] as String? ?? 'Bitwarden Item',
                 kind: '#Login',
                 fields: <ItemField>[
@@ -2786,34 +2837,39 @@ class PreviewBridge implements DernBridge {
                 ],
                 notes: m['notes'] as String?,
               ),
-            );
+            ));
           }
         } else {
           final fields = <ItemField>[
             for (final e in decoded.entries)
               ItemField(key: e.key, value: '${e.value}'),
           ];
-          items.add(
-            RichItemInput(
+          entries.add((
+            vaultName: defaultVaultName,
+            item: RichItemInput(
               name: '$defaultVaultName Secrets',
               kind: '#Env',
               fields: fields,
             ),
-          );
+          ));
         }
       }
-      return (items: items, warnings: warnings);
+      return (entries: entries, warnings: warnings);
     }
 
     // CSV formats (Apple Passwords, Chrome, Edge, Firefox, 1Password, Bitwarden).
     final lines = text.split(RegExp(r'\r?\n')).where((l) => l.trim().isNotEmpty).toList();
     if (lines.length >= 2) {
-      final header = _splitCsvRow(lines.first).map((h) => h.toLowerCase()).toList();
+      final header = _splitCsvRow(lines.first).map((h) => h.trim().toLowerCase()).toList();
       final nameIdx = header.indexWhere((h) => h == 'name' || h == 'title');
       final urlIdx = header.indexWhere((h) => h == 'url' || h == 'login_uri' || h == 'website');
       final userIdx = header.indexWhere((h) => h == 'username' || h == 'login_username');
       final passIdx = header.indexWhere((h) => h == 'password' || h == 'login_password');
       final totpIdx = header.indexWhere((h) => h.contains('totp') || h.contains('otp'));
+      final notesIdx = header.indexWhere((h) => h == 'notes' || h == 'extra');
+      final vaultIdx = header.indexWhere(
+        (h) => h == 'vault' || h == 'folder' || h == 'grouping',
+      );
       for (final rowLine in lines.skip(1)) {
         final cols = _splitCsvRow(rowLine);
         String colAt(int idx) => idx >= 0 && idx < cols.length ? cols[idx].trim() : '';
@@ -2821,20 +2877,28 @@ class PreviewBridge implements DernBridge {
         final title = colAt(nameIdx).isNotEmpty
             ? colAt(nameIdx)
             : (url.isNotEmpty ? url : 'Imported Login');
+        final rowVault = colAt(vaultIdx);
+        final targetVaultName =
+            rowVault.isNotEmpty ? rowVault : defaultVaultName;
+        final notesVal = colAt(notesIdx);
         final fields = <ItemField>[
           if (colAt(userIdx).isNotEmpty) ItemField(key: 'username', value: colAt(userIdx)),
           if (colAt(passIdx).isNotEmpty) ItemField(key: 'password', value: colAt(passIdx)),
           if (url.isNotEmpty) ItemField(key: 'url', value: url),
           if (colAt(totpIdx).isNotEmpty) ItemField(key: 'totp', value: colAt(totpIdx)),
         ];
-        items.add(
-          RichItemInput(
+        entries.add((
+          vaultName: targetVaultName,
+          item: RichItemInput(
             name: title,
             kind: '#Login',
             fields: fields,
-            urls: url.isNotEmpty ? <UrlBindingEntry>[UrlBindingEntry(url: url)] : const <UrlBindingEntry>[],
+            notes: notesVal.isNotEmpty ? notesVal : null,
+            urls: url.isNotEmpty
+                ? <UrlBindingEntry>[UrlBindingEntry(url: url)]
+                : const <UrlBindingEntry>[],
           ),
-        );
+        ));
       }
     } else {
       warnings.add(
@@ -2844,7 +2908,7 @@ class PreviewBridge implements DernBridge {
         ),
       );
     }
-    return (items: items, warnings: warnings);
+    return (entries: entries, warnings: warnings);
   }
 
   List<String> _splitCsvRow(String row) {

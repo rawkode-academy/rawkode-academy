@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
 
 import '../bridge/dern_bridge.dart';
@@ -5,6 +8,8 @@ import '../bridge/method_channel_bridge.dart';
 import '../bridge/models.dart';
 import '../bridge/preview_bridge.dart';
 import '../bridge/web_companion_bridge.dart';
+import '../bridge/web_file_picker.dart';
+import '../design_system/theme/theme_storage.dart';
 import '../security/security_controller.dart';
 
 /// Primary application state coordinator wrapping the active [DernBridge]
@@ -14,6 +19,10 @@ class DernController extends ChangeNotifier {
   DernController({
     DernBridge? bridge,
     SecurityController? security,
+    this.importFilePicker,
+    this.systemContactPicker,
+    this.loadContactCardPrefOverride,
+    this.saveContactCardPrefOverride,
   })  : _bridge = bridge ?? _defaultBridge(),
         security = security ?? SecurityController() {
     _bridge.setPendingSignInListener(_onPendingSignInChanged);
@@ -34,8 +43,19 @@ class DernController extends ChangeNotifier {
     return MethodChannelBridge();
   }
 
+  static const String _contactCardPrefKey = 'dern.contactCard.linkJson';
+
   DernBridge _bridge;
   final SecurityController security;
+  final Future<PickedImportFile?> Function({List<String> extensions})? importFilePicker;
+  final Future<SystemContactInfo?> Function()? systemContactPicker;
+  final Future<String?> Function()? loadContactCardPrefOverride;
+  final Future<void> Function(String?)? saveContactCardPrefOverride;
+
+  MethodChannelBridge get _nativeChannel => switch (_bridge) {
+        final MethodChannelBridge m => m,
+        _ => MethodChannelBridge(),
+      };
 
   DernBridge get bridge => _bridge;
   BackendMode get backendMode => _bridge.mode;
@@ -66,6 +86,7 @@ class DernController extends ChangeNotifier {
   List<SearchItemSummary> _allSearchableItems = <SearchItemSummary>[];
   List<SearchItemSummary> _searchHits = <SearchItemSummary>[];
   String _searchQuery = '';
+  ContactCardLink? _contactCardLink;
 
   List<PasskeySummary> _passkeys = <PasskeySummary>[];
   WatchtowerReportInfo? _watchtowerReport;
@@ -103,8 +124,51 @@ class DernController extends ChangeNotifier {
   ItemListFilter get itemFilter => _itemFilter;
   ItemDetail? get selectedItem => _selectedItem;
   List<ItemTypeInfo> get itemTypes => _itemTypes;
+  List<SearchItemSummary> get allActiveItems => _allSearchableItems
+      .where((i) => !i.archived && !i.trashed)
+      .toList();
+  List<SearchItemSummary> get favouriteItems => _allSearchableItems
+      .where((i) => i.favorite && !i.archived && !i.trashed)
+      .toList();
   List<SearchItemSummary> get searchHits => _searchHits;
   String get searchQuery => _searchQuery;
+  ContactCardLink? get contactCardLink => _contactCardLink;
+
+  SearchItemSummary? get defaultContactCard {
+    final active = allActiveItems;
+    final linked = _contactCardLink;
+    if (linked != null) {
+      for (final item in active) {
+        if (item.itemId == linked.itemId && item.vault == linked.vault) {
+          return item;
+        }
+      }
+      for (final item in active) {
+        if (item.itemId == linked.itemId && item.kind == '#Identity') {
+          return item;
+        }
+      }
+    }
+    for (final item in active) {
+      if (item.kind == '#Identity' && item.tags.contains('contact-card')) {
+        return item;
+      }
+    }
+    for (final item in active) {
+      if (item.kind == '#Identity' &&
+          item.name.trim().toLowerCase() == 'my contact card') {
+        return item;
+      }
+    }
+    return null;
+  }
+
+  List<String> urlsForItem(String itemId) {
+    for (final s in _allSearchableItems) {
+      if (s.itemId == itemId) return s.urls;
+    }
+    return const <String>[];
+  }
   List<PasskeySummary> get passkeys => _passkeys;
   WatchtowerReportInfo? get watchtowerReport => _watchtowerReport;
   List<GeneratorHistoryInfo> get generatorHistory => _generatorHistory;
@@ -526,6 +590,8 @@ class DernController extends ChangeNotifier {
       await _bridge.setItemFavorite(detail.vault, detail.itemId, !detail.favorite);
       _selectedItem = await _bridge.item(detail.vault, detail.itemId);
       await _loadVaultItems(detail.vault);
+      _allSearchableItems = await _bridge.searchItems('');
+      _applyLocalSearchFilter();
     });
   }
 
@@ -534,6 +600,8 @@ class DernController extends ChangeNotifier {
       await _bridge.setItemArchived(detail.vault, detail.itemId, !detail.archived);
       _selectedItem = await _bridge.item(detail.vault, detail.itemId);
       await _loadVaultItems(detail.vault);
+      _allSearchableItems = await _bridge.searchItems('');
+      _applyLocalSearchFilter();
       _notice = !detail.archived ? 'Moved to Archive.' : 'Restored from Archive.';
     });
   }
@@ -554,6 +622,7 @@ class DernController extends ChangeNotifier {
       await _bridge.restoreTrashedItem(vaultRef, itemId);
       await _loadVaultItems(vaultRef);
       _allSearchableItems = await _bridge.searchItems('');
+      _applyLocalSearchFilter();
       _notice = 'Restored from Trash.';
     });
   }
@@ -563,6 +632,7 @@ class DernController extends ChangeNotifier {
       await _bridge.purgeTrashedItem(vaultRef, itemId);
       await _loadVaultItems(vaultRef);
       _allSearchableItems = await _bridge.searchItems('');
+      _applyLocalSearchFilter();
       _notice = 'Permanently purged.';
     });
   }
@@ -571,7 +641,210 @@ class DernController extends ChangeNotifier {
     await _runGuarded(() async {
       _selectedItem = await _bridge.restoreItemVersion(vaultRef, nameOrId, version);
       await _loadVaultItems(vaultRef);
+      _allSearchableItems = await _bridge.searchItems('');
+      _applyLocalSearchFilter();
       _notice = 'Restored version v$version.';
+    });
+  }
+
+  // ── Contact Card & Native File / Contact Pickers ──────────────────────────
+
+  Future<PickedImportFile?> pickImportFile({
+    List<String> extensions = const <String>[],
+  }) async {
+    final override = importFilePicker;
+    if (override != null) {
+      return override(extensions: extensions);
+    }
+    if (kIsWeb) {
+      return pickWebImportFile(extensions: extensions);
+    }
+    return _nativeChannel.pickImportFile(extensions: extensions);
+  }
+
+  Future<SystemContactInfo?> pickSystemContact() async {
+    final override = systemContactPicker;
+    if (override != null) {
+      return override();
+    }
+    if (kIsWeb) return null;
+    return _nativeChannel.pickSystemContact();
+  }
+
+  Future<void> loadContactCardLink({bool notify = true}) async {
+    String? raw;
+    try {
+      if (loadContactCardPrefOverride != null) {
+        raw = await loadContactCardPrefOverride!();
+      } else if (kIsWeb) {
+        raw = loadWebUiPref(_contactCardPrefKey);
+      } else if (_bridge case final MethodChannelBridge native) {
+        raw = await native.loadContactCardPrefs();
+      }
+    } catch (_) {
+      raw = null;
+    }
+    if (raw != null && raw.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          _contactCardLink = ContactCardLink.fromJson(
+            Map<String, dynamic>.from(decoded),
+          );
+        }
+      } catch (_) {
+        _contactCardLink = null;
+      }
+    } else {
+      _contactCardLink = null;
+    }
+    if (notify) notifyListeners();
+  }
+
+  Future<void> _persistContactCardLink(ContactCardLink? link) async {
+    _contactCardLink = link;
+    final encoded = link == null ? null : jsonEncode(link.toJson());
+    try {
+      if (saveContactCardPrefOverride != null) {
+        await saveContactCardPrefOverride!(encoded);
+      } else if (kIsWeb) {
+        saveWebUiPref(_contactCardPrefKey, encoded);
+      } else if (_bridge case final MethodChannelBridge native) {
+        await native.saveContactCardPrefs(encoded);
+      }
+    } catch (_) {
+      // Best-effort non-secret preference persistence.
+    }
+  }
+
+  /// Creates (or updates & syncs) the default `#Identity` contact card from
+  /// a system contact picked by the user and persists the non-secret link.
+  Future<ItemDetail?> createOrSyncContactCardFromSystem(
+    SystemContactInfo contact, {
+    String? targetVault,
+  }) async {
+    ItemDetail? saved;
+    await _runGuarded(() async {
+      final existingCard = defaultContactCard;
+      final fallbackVault = targetVault ??
+          _selectedVault?.reference ??
+          (_vaults.isNotEmpty ? _vaults.first.reference : null);
+      if (existingCard == null && fallbackVault == null) {
+        throw const DernBridgeException('Create or unlock a vault before saving a contact card.');
+      }
+
+      final contactFields = contact.toIdentityFields();
+      final vaultRef = existingCard?.vault ?? fallbackVault!;
+      var tags = <String>['contact-card'];
+      var urls = <UrlBindingEntry>[
+        if (contact.website != null && contact.website!.trim().isNotEmpty)
+          UrlBindingEntry(url: contact.website!.trim()),
+      ];
+      var mergedFields = List<ItemField>.from(contactFields);
+      String? notes = contact.note;
+      var favorite = true;
+
+      if (existingCard != null) {
+        final current = await _bridge.item(existingCard.vault, existingCard.itemId);
+        tags = <String>{...current.tags, 'contact-card'}.toList();
+        favorite = current.favorite || true;
+        if (current.notes != null && current.notes!.trim().isNotEmpty) {
+          notes = current.notes;
+        }
+        final urlMap = <String, UrlBindingEntry>{
+          for (final u in current.urls) u.url.toLowerCase(): u,
+        };
+        if (contact.website != null && contact.website!.trim().isNotEmpty) {
+          final w = contact.website!.trim();
+          urlMap.putIfAbsent(w.toLowerCase(), () => UrlBindingEntry(url: w));
+        }
+        urls = urlMap.values.toList();
+
+        final fieldByKey = <String, ItemField>{
+          for (final f in current.fields) f.key: f,
+        };
+        for (final f in contactFields) {
+          fieldByKey[f.key] = f;
+        }
+        mergedFields = fieldByKey.values.toList();
+      }
+
+      saved = await _bridge.putRichItem(
+        vaultRef,
+        RichItemInput(
+          name: contact.displayName,
+          kind: '#Identity',
+          fields: mergedFields,
+          notes: notes,
+          tags: tags,
+          favorite: favorite,
+          urls: urls,
+        ),
+      );
+      _selectedItem = saved;
+      await _loadVaultItems(vaultRef);
+      _allSearchableItems = await _bridge.searchItems('');
+      _applyLocalSearchFilter();
+      _vaults = await _bridge.vaults();
+
+      await _persistContactCardLink(
+        ContactCardLink(
+          vault: vaultRef,
+          itemId: saved!.itemId,
+          systemContactUri: contact.contactUri,
+          systemLookupKey: contact.lookupKey,
+          systemDisplayName: contact.displayName,
+          lastSyncedAt: DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000,
+        ),
+      );
+      _notice = 'Synced contact card "${saved!.name}".';
+    });
+    return saved;
+  }
+
+  /// Pins an existing `#Identity` item as the default Contact Card.
+  Future<void> setDefaultContactCard(ItemDetail detail) async {
+    await _runGuarded(() async {
+      var updated = detail;
+      if (!detail.tags.contains('contact-card') || !detail.favorite) {
+        final nextTags = <String>{...detail.tags, 'contact-card'}.toList();
+        updated = await _bridge.putRichItem(
+          detail.vault,
+          RichItemInput(
+            name: detail.name,
+            kind: detail.kind,
+            fields: detail.fields,
+            notes: detail.notes,
+            tags: nextTags,
+            favorite: true,
+            archived: detail.archived,
+            urls: detail.urls,
+            sections: detail.sections,
+          ),
+        );
+        _selectedItem = updated;
+        await _loadVaultItems(detail.vault);
+        _allSearchableItems = await _bridge.searchItems('');
+        _applyLocalSearchFilter();
+      }
+      await _persistContactCardLink(
+        ContactCardLink(
+          vault: updated.vault,
+          itemId: updated.itemId,
+          systemContactUri: _contactCardLink?.systemContactUri,
+          systemLookupKey: _contactCardLink?.systemLookupKey,
+          systemDisplayName: _contactCardLink?.systemDisplayName ?? updated.name,
+          lastSyncedAt: _contactCardLink?.lastSyncedAt,
+        ),
+      );
+      _notice = 'Set "${updated.name}" as your default contact card.';
+    });
+  }
+
+  Future<void> unlinkContactCard() async {
+    await _runGuarded(() async {
+      await _persistContactCardLink(null);
+      _notice = 'Unlinked default system contact card.';
     });
   }
 
@@ -786,6 +1059,7 @@ class DernController extends ChangeNotifier {
         if (!e.isUnsupportedInMode) rethrow;
       }
     }
+    await loadContactCardLink(notify: false);
   }
 
   Future<void> _loadVaultItems(String vaultRef) async {
@@ -840,6 +1114,7 @@ class DernController extends ChangeNotifier {
     _conflicts = <VaultConflictEntry>[];
     _auditChain = null;
     _pdsPurgePlan = null;
+    _contactCardLink = null;
     if (!keepPurgeSummary) {
       _lastPdsPurge = null;
     }

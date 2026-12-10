@@ -1,10 +1,12 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../bridge/item_templates.dart';
 import '../bridge/models.dart';
 import '../design_system/design_system.dart';
-import '../security/generator.dart';
 import '../state/dern_controller.dart';
+import '../state/generator_settings.dart';
 import 'item_detail_screen.dart';
 
 /// Rich item creator and editor supporting vault CUE schemas (including all
@@ -16,11 +18,23 @@ class ItemEditorScreen extends StatefulWidget {
     required this.controller,
     required this.vault,
     this.existing,
+    this.generatorSettingsController,
+    this.initialKind,
+    this.initialName,
+    this.initialFields,
+    this.initialTags,
+    this.initialFavorite,
   });
 
   final DernController controller;
   final VaultSummary vault;
   final ItemDetail? existing;
+  final GeneratorSettingsController? generatorSettingsController;
+  final String? initialKind;
+  final String? initialName;
+  final Map<String, String>? initialFields;
+  final List<String>? initialTags;
+  final bool? initialFavorite;
 
   @override
   State<ItemEditorScreen> createState() => _ItemEditorScreenState();
@@ -30,9 +44,12 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
   late final TextEditingController _nameCtrl;
   late final TextEditingController _notesCtrl;
   late final TextEditingController _tagsCtrl;
+  late final TextEditingController _sshCommentCtrl;
   late String _kind;
   late bool _favorite;
   late bool _archived;
+  late GeneratorKind _sshAlgo;
+  String? _sshFingerprint;
 
   bool _secondaryExpanded = false;
   bool _tertiaryExpanded = false;
@@ -44,16 +61,25 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
   final List<MapEntry<TextEditingController, TextEditingController>> _openFields =
       <MapEntry<TextEditingController, TextEditingController>>[];
 
+  GeneratorSettings get _genSettings =>
+      widget.generatorSettingsController?.settings ?? const GeneratorSettings();
+
   @override
   void initState() {
     super.initState();
     final ex = widget.existing;
-    _nameCtrl = TextEditingController(text: ex?.name ?? '');
+    _nameCtrl = TextEditingController(text: ex?.name ?? widget.initialName ?? '');
     _notesCtrl = TextEditingController(text: ex?.notes ?? '');
-    _tagsCtrl = TextEditingController(text: ex?.tags.join(', ') ?? '');
-    _kind = ex?.kind ?? '#Login';
-    _favorite = ex?.favorite ?? false;
+    _tagsCtrl = TextEditingController(
+      text: ex?.tags.join(', ') ?? (widget.initialTags?.join(', ') ?? ''),
+    );
+    _kind = ex?.kind ?? widget.initialKind ?? '#Login';
+    _favorite = ex?.favorite ?? widget.initialFavorite ?? false;
     _archived = ex?.archived ?? false;
+    _sshAlgo = _genSettings.sshAlgorithm;
+    _sshCommentCtrl = TextEditingController(
+      text: _genSettings.sshComment.isNotEmpty ? _genSettings.sshComment : 'user@dern',
+    );
     if (ex != null) {
       _urls.addAll(ex.urls);
       for (final s in ex.sections) {
@@ -81,10 +107,15 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
 
   void _syncTemplateControllers() {
     final tpl = _resolvedType;
-    final existingMap = <String, String>{
-      for (final f in widget.existing?.fields ?? const <ItemField>[])
-        if (!f.derived) f.key: f.value,
-    };
+    final ex = widget.existing;
+    final existingMap = ex != null
+        ? <String, String>{
+            for (final f in ex.fields)
+              if (!f.derived) f.key: f.value,
+          }
+        : (_kind == (widget.initialKind ?? '#Login') && widget.initialFields != null
+            ? widget.initialFields!
+            : const <String, String>{});
 
     if (tpl != null && !tpl.open) {
       for (final spec in tpl.fields) {
@@ -119,6 +150,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     _nameCtrl.dispose();
     _notesCtrl.dispose();
     _tagsCtrl.dispose();
+    _sshCommentCtrl.dispose();
     for (final c in _fieldCtrls.values) {
       c.dispose();
     }
@@ -234,6 +266,63 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
             ),
           ),
           const SizedBox(height: DernInsets.sectionGap),
+          if (_kind == '#SshKey') ...<Widget>[
+            DernSection(
+              key: const Key('item_editor_ssh_generator_card'),
+              title: 'SSH keypair generator',
+              footer:
+                  'Generate a matching OpenSSH private key and public key in one step.',
+              groupPadding: DernInsets.card,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  DernSegmentedControl<GeneratorKind>(
+                    selected: _sshAlgo,
+                    onChanged: (val) => setState(() => _sshAlgo = val),
+                    segments: const <DernSegment<GeneratorKind>>[
+                      DernSegment<GeneratorKind>(
+                        value: GeneratorKind.sshEd25519,
+                        label: 'Ed25519',
+                      ),
+                      DernSegment<GeneratorKind>(
+                        value: GeneratorKind.sshMldsa44Ed25519,
+                        label: 'ML-DSA-44 + Ed25519',
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: DernInsets.fieldGap),
+                  TextField(
+                    controller: _sshCommentCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Key comment (optional)',
+                      hintText: 'alice@workstation',
+                    ),
+                  ),
+                  const SizedBox(height: DernSpacing.sm),
+                  Wrap(
+                    spacing: DernSpacing.xs,
+                    runSpacing: DernSpacing.xs,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: <Widget>[
+                      FilledButton.tonalIcon(
+                        key: const Key('item_editor_generate_ssh_btn'),
+                        onPressed: _generateSshKeypair,
+                        icon: const Icon(Icons.vpn_key_outlined, size: 18),
+                        label: const Text('Generate SSH keypair'),
+                      ),
+                      if (_sshFingerprint != null)
+                        DernBadge(
+                          label: _sshFingerprint!,
+                          tone: DernBadgeTone.success,
+                          icon: Icons.verified_outlined,
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: DernInsets.sectionGap),
+          ],
           if (currentTpl.open)
             DernSection(
               title: 'Environment variables',
@@ -511,6 +600,168 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     );
   }
 
+  static const Set<String> _nonGeneratableKeys = <String>{
+    'number',
+    'cvc',
+    'totp',
+    'accountNumber',
+    'iban',
+    'seedPhrase',
+  };
+
+  static const Set<String> _explicitGeneratableKeys = <String>{
+    'password',
+    'adminPassword',
+    'passphrase',
+    'value',
+    'key',
+    'secret',
+    'pin',
+    'privateKey',
+    'sshKey',
+    'licenseKey',
+  };
+
+  bool _isGeneratableField(FieldSpec spec) {
+    if (_nonGeneratableKeys.contains(spec.key)) return false;
+    return spec.secret || _explicitGeneratableKeys.contains(spec.key);
+  }
+
+  GeneratorParams _defaultParamsForField(String key) {
+    final s = _genSettings;
+    return switch (key) {
+      'pin' => s.paramsFor(GeneratorKind.pin),
+      'key' || 'secret' when _kind == '#ApiKey' =>
+        s.paramsFor(GeneratorKind.apiToken),
+      'sshKey' => s.paramsFor(s.sshAlgorithm),
+      'privateKey' when _kind == '#SshKey' => s.paramsFor(s.sshAlgorithm),
+      'privateKey' => s.paramsFor(GeneratorKind.apiToken),
+      'value' when _kind == '#Secret' =>
+        (s.defaultKind == GeneratorKind.sshEd25519 ||
+                s.defaultKind == GeneratorKind.sshMldsa44Ed25519)
+            ? s.paramsFor(GeneratorKind.password)
+            : s.defaultParams,
+      _ => s.defaultPasswordOrPassphraseParams,
+    };
+  }
+
+  Future<void> _generateSshKeypair() async {
+    final comment = _sshCommentCtrl.text.trim();
+    final params = _sshAlgo == GeneratorKind.sshMldsa44Ed25519
+        ? GeneratorParams.sshMldsa44Ed25519(comment: comment)
+        : GeneratorParams.sshEd25519(comment: comment);
+    final gen = await widget.controller.generateSecret(params);
+    if (gen == null || !mounted) return;
+    final privCtrl = _fieldCtrls.putIfAbsent(
+      'privateKey',
+      () => TextEditingController(),
+    );
+    final pubCtrl = _fieldCtrls.putIfAbsent(
+      'publicKey',
+      () => TextEditingController(),
+    );
+    setState(() {
+      privCtrl.text = gen.value;
+      if (gen.publicValue != null && gen.publicValue!.isNotEmpty) {
+        pubCtrl.text = gen.publicValue!;
+      }
+      _sshFingerprint = gen.fingerprint;
+      _revealedKeys.add('privateKey');
+    });
+  }
+
+  Future<void> _generateIntoField(
+    TextEditingController ctrl,
+    String key, {
+    GeneratorKind? kindOverride,
+  }) async {
+    final params = kindOverride != null
+        ? _genSettings.paramsFor(kindOverride)
+        : _defaultParamsForField(key);
+    final gen = await widget.controller.generateSecret(
+      params,
+      domain: _urls.isNotEmpty ? _urls.first.url : null,
+    );
+    if (gen == null || !mounted) return;
+    setState(() {
+      ctrl.text = gen.value;
+      _revealedKeys.add(key);
+      if (key == 'privateKey' && _kind == '#SshKey') {
+        final pubCtrl = _fieldCtrls.putIfAbsent(
+          'publicKey',
+          () => TextEditingController(),
+        );
+        if (gen.publicValue != null && gen.publicValue!.isNotEmpty) {
+          pubCtrl.text = gen.publicValue!;
+        }
+        _sshFingerprint = gen.fingerprint;
+      }
+    });
+  }
+
+  Future<void> _showFieldGeneratorSheet(
+    TextEditingController ctrl,
+    String fieldKey,
+  ) async {
+    final chosen = await showModalBottomSheet<GeneratorKind>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(
+                DernSpacing.lg,
+                DernSpacing.md,
+                DernSpacing.lg,
+                DernSpacing.xs,
+              ),
+              child: Text(
+                'Generate ${formatFieldLabel(fieldKey)}',
+                style: Theme.of(ctx).textTheme.titleMedium,
+              ),
+            ),
+            for (final kind in GeneratorKind.values)
+              ListTile(
+                key: Key('item_gen_sheet_${fieldKey}_${kind.wireName}'),
+                leading: Icon(
+                  switch (kind) {
+                    GeneratorKind.password => Icons.password,
+                    GeneratorKind.passphrase => Icons.short_text,
+                    GeneratorKind.pin => Icons.pin_outlined,
+                    GeneratorKind.apiToken => Icons.key_outlined,
+                    GeneratorKind.sshEd25519 ||
+                    GeneratorKind.sshMldsa44Ed25519 =>
+                      Icons.terminal,
+                  },
+                ),
+                title: Text(kind.label),
+                subtitle: Text(_describeSavedKind(kind)),
+                onTap: () => Navigator.of(ctx).pop(kind),
+              ),
+            const SizedBox(height: DernSpacing.sm),
+          ],
+        ),
+      ),
+    );
+    if (chosen != null && mounted) {
+      await _generateIntoField(ctrl, fieldKey, kindOverride: chosen);
+    }
+  }
+
+  String _describeSavedKind(GeneratorKind kind) => switch (kind) {
+        GeneratorKind.password =>
+          '${_genSettings.passwordLength} chars · saved default',
+        GeneratorKind.passphrase =>
+          '${_genSettings.passphraseWords} Diceware words (${_genSettings.passphraseSeparator})',
+        GeneratorKind.pin => '${_genSettings.pinLength} digits',
+        GeneratorKind.apiToken =>
+          '${_genSettings.tokenFormat.label} (${_genSettings.tokenByteLen} bytes)',
+        GeneratorKind.sshEd25519 => 'OpenSSH Ed25519 keypair',
+        GeneratorKind.sshMldsa44Ed25519 => 'Post-quantum ML-DSA-44 + Ed25519 keypair',
+      };
+
   Widget _buildOpenFields() {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -532,6 +783,15 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
                     controller: _openFields[i].value,
                     decoration: const InputDecoration(labelText: 'Secret value'),
                   ),
+                ),
+                const SizedBox(width: DernSpacing.xxs),
+                IconButton.filledTonal(
+                  key: Key('item_env_generate_$i'),
+                  tooltip: 'Generate secret value',
+                  onPressed: () => unawaited(
+                    _generateIntoField(_openFields[i].value, 'env_$i'),
+                  ),
+                  icon: const Icon(Icons.casino_outlined, size: 19),
                 ),
                 if (_openFields.length > 1)
                   IconButton(
@@ -569,6 +829,7 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     final label = formatFieldLabel(spec.key);
     final isRevealed = _revealedKeys.contains(spec.key);
     final obscure = spec.secret && !spec.multiline && !isRevealed;
+    final canGenerate = _isGeneratableField(spec);
 
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -604,20 +865,28 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
             },
           ),
         ),
-        if (spec.key == 'password')
+        if (canGenerate) ...<Widget>[
           Padding(
             padding: const EdgeInsets.only(left: DernSpacing.xs, top: 6),
             child: IconButton.filledTonal(
-              tooltip: 'Generate strong password',
-              onPressed: () {
-                final gen = SecretGenerator.generate(
-                  const GeneratorParams.password(length: 20),
-                );
-                setState(() => ctrl.text = gen.value);
-              },
-              icon: const Icon(Icons.casino_outlined),
+              key: Key('item_field_generate_${spec.key}'),
+              tooltip: 'Generate ${label.toLowerCase()}',
+              constraints: const BoxConstraints(minWidth: 38, minHeight: 38),
+              onPressed: () => unawaited(_generateIntoField(ctrl, spec.key)),
+              icon: const Icon(Icons.casino_outlined, size: 19),
             ),
           ),
+          Padding(
+            padding: const EdgeInsets.only(left: 2, top: 6),
+            child: IconButton(
+              key: Key('item_field_gen_options_${spec.key}'),
+              tooltip: 'Generator type options',
+              constraints: const BoxConstraints(minWidth: 34, minHeight: 38),
+              onPressed: () => unawaited(_showFieldGeneratorSheet(ctrl, spec.key)),
+              icon: const Icon(Icons.tune, size: 18),
+            ),
+          ),
+        ],
       ],
     );
   }
