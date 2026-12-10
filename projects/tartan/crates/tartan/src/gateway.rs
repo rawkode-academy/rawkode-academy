@@ -37,6 +37,8 @@ pub struct GatewayState {
     pub tree: Arc<crate::tree::Tree>,
     /// The built web interface to serve (`TARTAN_WEB_DIR`), if this gateway serves it.
     pub web_dir: Option<Arc<std::path::Path>>,
+    /// Imports from other forges, as they run.
+    pub imports: Arc<crate::import::Imports>,
 }
 
 /// The gateway's routes.
@@ -51,6 +53,7 @@ pub fn router(state: GatewayState) -> Router {
         .merge(crate::people_routes::routes())
         .merge(crate::notification_routes::routes())
         .merge(crate::tree_routes::routes())
+        .merge(crate::import::routes())
         .route_layer(middleware::from_fn_with_state(state.clone(), authenticate))
         .layer(middleware::from_fn(security_headers));
     let registry = crate::registry::routes().layer(middleware::from_fn(security_headers));

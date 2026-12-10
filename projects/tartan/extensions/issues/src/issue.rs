@@ -805,6 +805,9 @@ fn person_node(id: &str) -> ui::Node {
 /// The author: the person, or an agent as the person it acts for, marked
 /// `(agent)`.
 fn author_node(a: &Author) -> ui::Node {
+	if let Some(name) = crate::import::imported_name(a) {
+		return ui::text(name);
+	}
 	match (a.kind.as_str(), &a.on_behalf_of) {
 		("agent", Some(user)) => ui::row(vec![person_node(user), ui::text("(agent)")]),
 		(_, Some(user)) => ui::row(vec![ui::mono(&a.id), ui::text("for"), person_node(user)]),
@@ -1098,6 +1101,9 @@ pub fn new_doc(defs: &[PropertyDef], access: Access, in_dialog: bool) -> Value {
 /// it acts for), and words to add after the verb, such as `(agent)`. An author stored before
 /// authors were people has no person; their id is named in the words instead.
 fn timeline_actor(a: &Author) -> (Option<String>, String) {
+	if let Some(name) = crate::import::imported_name(a) {
+		return (None, format!(" by {name}"));
+	}
 	match (a.kind.as_str(), &a.on_behalf_of) {
 		("agent", Some(user)) if is_person(user) => (Some(user.clone()), " (agent)".to_string()),
 		(_, Some(user)) if is_person(user) => (Some(user.clone()), format!(" via {}", a.id)),

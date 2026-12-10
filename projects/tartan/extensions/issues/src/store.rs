@@ -309,3 +309,73 @@ pub fn comments(number: u32, limit: u32) -> Result<Vec<Comment>, Error> {
 	)?;
 	Ok(rows.iter().filter_map(comment_row).collect())
 }
+
+/// Imports `issue` with its own number, times, state and author, then its comments, and emits
+/// the issue's snapshot and each comment as the tools do. Returns false, writing nothing, when
+/// the number is already taken.
+pub fn import(issue: &crate::import::ImportedIssue) -> Result<bool, Error> {
+	if get(issue.number)?.is_some() {
+		return Ok(false);
+	}
+	let properties = serde_json::to_string(&issue.properties).map_err(|e| Error::internal(e.to_string()))?;
+	sql::execute(
+		"INSERT INTO issues (number, title, body, project, state, author_kind, author_id, on_behalf_of, created_at, updated_at, closed_at, properties, version) VALUES (?, ?, ?, NULL, ?, ?, ?, NULL, ?, ?, ?, ?, 1)",
+		&params![
+			issue.number,
+			issue.title.as_str(),
+			issue.body.as_str(),
+			issue.state.as_str(),
+			issue.author.kind.as_str(),
+			issue.author.id.as_str(),
+			issue.created_at,
+			issue.updated_at,
+			issue.closed_at,
+			properties.as_str()
+		],
+	)?;
+	let stored = Issue {
+		number: issue.number,
+		title: issue.title.clone(),
+		body: issue.body.clone(),
+		project: None,
+		state: issue.state,
+		author: issue.author.clone(),
+		created_at: issue.created_at,
+		updated_at: issue.updated_at,
+		closed_at: issue.closed_at,
+		properties: issue.properties.clone(),
+		version: 1,
+	};
+	emit_snapshot("issue.created", &stored)?;
+	for comment in &issue.comments {
+		sql::execute(
+			"INSERT INTO comments (number, body, author_kind, author_id, on_behalf_of, created_at) VALUES (?, ?, ?, ?, NULL, ?)",
+			&params![
+				issue.number,
+				comment.body.as_str(),
+				comment.author.kind.as_str(),
+				comment.author.id.as_str(),
+				comment.created_at
+			],
+		)?;
+	}
+	if !issue.comments.is_empty() {
+		let rows = sql::query(
+			"SELECT id, created_at, author_kind, author_id FROM comments WHERE number = ? ORDER BY id",
+			&params![issue.number],
+		)?;
+		for row in &rows {
+			effects::emit(
+				"comment.created",
+				None,
+				&serde_json::json!({
+					"id": row.int("id"),
+					"number": issue.number,
+					"author": { "kind": row.text("author_kind"), "id": row.text("author_id") },
+					"created_at": row.int("created_at"),
+				}),
+			)?;
+		}
+	}
+	Ok(true)
+}

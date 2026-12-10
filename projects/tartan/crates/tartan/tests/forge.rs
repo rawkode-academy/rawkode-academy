@@ -258,6 +258,7 @@ async fn forge_end_to_end() {
         registry: RegistryStore::new(store),
         tree: Arc::default(),
         web_dir: None,
+        imports: Default::default(),
     };
     common::serve(listener, router(state));
     let minted = common::admin_token(actors.client(), &identity.owner, common::all_scopes()).await;

@@ -3,8 +3,8 @@
  * tree (`/acme/platform/api`), and a repository's pages follow `/-/` (`/acme/platform/api/-/tree`).
  * Whatever serves the web answers every app route with `index.html` (see `lib/app-routes.ts`),
  * and links from the hash router's days (`/#/acme/api`) are rewritten before the first route.
- * Slugs never start with `-`, so the forge's own pages (`/-/settings`, `/-/inbox`, `/-/sign-in`,
- * `/-/cli-login`) cannot collide with a node, and `/-/` always ends a node's path.
+ * Slugs never start with `-`, so the forge's own pages (`/-/settings`, `/-/inbox`, `/-/import`,
+ * `/-/sign-in`, `/-/cli-login`) cannot collide with a node, and `/-/` always ends a node's path.
  *
  * Every page but sign-in needs to know who the caller is: the guard reads `GET /-/api/me`
  * once and sends an anonymous visitor to sign in, with `return_to` naming the page they asked
@@ -36,6 +36,7 @@ export const routes: RouteRecordRaw[] = [
 	{ path: "/", name: "orgs", component: () => import("./views/OrgsView.vue") },
 	{ path: "/-/settings", name: "settings", component: () => import("./views/SettingsView.vue") },
 	{ path: "/-/inbox", name: "inbox", component: () => import("./views/InboxView.vue") },
+	{ path: "/-/import", name: "import", component: () => import("./views/ImportView.vue") },
 	{
 		path: "/-/sign-in",
 		name: "sign-in",

@@ -192,6 +192,7 @@ async fn main() -> Result<()> {
         registry: registry.clone(),
         tree: Arc::default(),
         web_dir: settings.web_dir.as_deref().map(Arc::from),
+        imports: Arc::default(),
     };
     // Jetstream turns identity, account and signature-record events into re-checks (design
     // D10); an empty TARTAN_JETSTREAM_URL disables it, leaving the 6-hourly sweep.

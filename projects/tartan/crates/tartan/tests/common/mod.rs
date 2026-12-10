@@ -1197,6 +1197,7 @@ impl Forge {
             registry: registry.clone(),
             tree: Arc::default(),
             web_dir: None,
+            imports: Default::default(),
         };
         serve(listener, router(state));
         let token = admin_token(&client, &identity.owner, all_scopes()).await;
@@ -1275,6 +1276,7 @@ impl Forge {
             registry: self.registry.clone(),
             tree: Arc::default(),
             web_dir: None,
+            imports: Default::default(),
         };
         serve(listener, router(state));
         base

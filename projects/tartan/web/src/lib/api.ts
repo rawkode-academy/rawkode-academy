@@ -25,6 +25,8 @@ import type {
 	CallKind,
 	CommitSignature,
 	ConfigStatus,
+	ImportJob,
+	ImportRequest,
 	Installation,
 	Me,
 	NewToken,
@@ -392,6 +394,14 @@ export const createClient = (options: ClientOptions) => {
 		/** Creates a group or repository in the group at `parent` (empty: the top level). */
 		createChild: (parent: string, kind: "group" | "repo", slug: string) =>
 			request<TreeNode>("POST", treePath(parent), { kind, slug }, undefined, "admin"),
+		/** Starts importing a repository from GitHub: code, issues or both (owners only). */
+		startImport: (body: ImportRequest) => request<ImportJob>("POST", "/-/api/imports", body, undefined, "admin"),
+		/** One of the caller's imports, as it runs. */
+		getImport: (id: string, signal?: AbortSignal) =>
+			request<ImportJob>("GET", `/-/api/imports/${segment(id)}`, undefined, signal),
+		/** The caller's imports since the gateway started, newest first. */
+		listImports: async (signal?: AbortSignal) =>
+			(await request<{ imports?: ImportJob[] }>("GET", "/-/api/imports", undefined, signal)).imports ?? [],
 		/** The top-level groups. */
 		listOrgs: async (signal?: AbortSignal): Promise<OrgSummary[]> =>
 			((await request<{ children?: TreeChild[] }>("GET", "/-/api/tree", undefined, signal)).children ?? [])
