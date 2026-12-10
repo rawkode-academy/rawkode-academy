@@ -4,6 +4,7 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.READ_USER_DICTIONARY" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
 
     <application
@@ -84,6 +85,21 @@
             android:taskAffinity=""
             android:theme="@style/Theme.Dern.Autofill"
             android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".autofill.ProcessTextActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="@string/process_text_replace_with_dern"
+            android:taskAffinity=""
+            android:theme="@style/Theme.Dern.Autofill"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter android:label="@string/process_text_replace_with_dern">
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
 
         <activity
             android:name=".credential.CredentialCreateActivity"

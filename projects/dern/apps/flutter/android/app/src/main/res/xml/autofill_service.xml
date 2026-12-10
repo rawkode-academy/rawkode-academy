@@ -10,10 +10,10 @@
 <autofill-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:settingsActivity="academy.rawkode.dern.MainActivity"
     android:supportsInlineSuggestions="true">
-    <compatibility-package android:name="com.android.chrome" android:maxLongVersionCode="10000000000" />
-    <compatibility-package android:name="com.chrome.beta" android:maxLongVersionCode="10000000000" />
-    <compatibility-package android:name="com.chrome.dev" android:maxLongVersionCode="10000000000" />
-    <compatibility-package android:name="com.chrome.canary" android:maxLongVersionCode="10000000000" />
+    <compatibility-package android:name="com.android.chrome" android:maxLongVersionCode="711900039" />
+    <compatibility-package android:name="com.chrome.beta" android:maxLongVersionCode="711900039" />
+    <compatibility-package android:name="com.chrome.dev" android:maxLongVersionCode="711900039" />
+    <compatibility-package android:name="com.chrome.canary" android:maxLongVersionCode="711900039" />
     <compatibility-package android:name="org.chromium.chrome" android:maxLongVersionCode="10000000000" />
     <compatibility-package android:name="com.brave.browser" android:maxLongVersionCode="10000000000" />
     <compatibility-package android:name="com.brave.browser_beta" android:maxLongVersionCode="10000000000" />

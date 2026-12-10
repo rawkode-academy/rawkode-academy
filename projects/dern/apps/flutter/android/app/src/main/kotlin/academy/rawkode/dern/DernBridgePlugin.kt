@@ -181,6 +181,24 @@ class DernBridgePlugin(
             "requestOpenCredentialProviderSettings" -> {
                 replySuccess(requestOpenCredentialProviderSettings())
             }
+            "chromeAutofillStatus" -> {
+                val channels = academy.rawkode.dern.autofill.ChromeAutofillHelper.inspectInstalledChrome(activity).map { ch ->
+                    mapOf(
+                        "packageName" to ch.packageName,
+                        "displayName" to ch.displayName,
+                        "mode" to ch.mode.name.lowercase(),
+                    )
+                }
+                replySuccess(channels)
+            }
+            "openChromeAutofillSettings" -> {
+                val pkg = call.argument<String>("packageName")?.trim()
+                val opened = !pkg.isNullOrBlank() &&
+                    !activity.isFinishing &&
+                    !activity.isDestroyed &&
+                    academy.rawkode.dern.autofill.ChromeAutofillHelper.openChromeAutofillSettings(activity, pkg)
+                replySuccess(opened)
+            }
             "getDynamicColorPalette" -> {
                 replySuccess(readDynamicColorPalette())
             }

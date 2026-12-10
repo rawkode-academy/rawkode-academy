@@ -10,6 +10,40 @@ import 'item_templates.dart';
 import 'models.dart';
 import 'web_file_picker.dart';
 
+/// Status of an installed verified Chrome channel for third-party Android Autofill.
+class ChromeAutofillChannel {
+  const ChromeAutofillChannel({
+    required this.packageName,
+    required this.displayName,
+    required this.mode,
+  });
+
+  factory ChromeAutofillChannel.fromMap(Map<dynamic, dynamic> map) =>
+      ChromeAutofillChannel(
+        packageName: map['packageName'] as String? ?? '',
+        displayName: map['displayName'] as String? ?? 'Chrome',
+        mode: map['mode'] as String? ?? 'unknown',
+      );
+
+  final String packageName;
+  final String displayName;
+  final String mode;
+
+  bool get isEnabled => mode == 'enabled';
+  bool get isDisabled => mode == 'disabled';
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ChromeAutofillChannel &&
+          packageName == other.packageName &&
+          displayName == other.displayName &&
+          mode == other.mode;
+
+  @override
+  int get hashCode => Object.hash(packageName, displayName, mode);
+}
+
 /// Native Android & iOS [MethodChannel] bridge communicating with
 /// `DernBridgePlugin.kt` and `DernBridgePlugin.swift` over
 /// `academy.rawkode.dern/bridge`.
@@ -1169,6 +1203,40 @@ class MethodChannelBridge implements DernBridge {
     try {
       final launched =
           await _channel.invokeMethod<bool>('requestOpenCredentialProviderSettings');
+      return launched ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Queries installed verified Chrome channels for Chrome 135+ third-party
+  /// autofill mode status (`enabled`, `disabled`, or `unknown`).
+  Future<List<ChromeAutofillChannel>> chromeAutofillStatus() async {
+    try {
+      final raw = await _channel.invokeMethod<List<dynamic>>('chromeAutofillStatus');
+      if (raw == null) return const <ChromeAutofillChannel>[];
+      return raw
+          .whereType<Map<dynamic, dynamic>>()
+          .map(ChromeAutofillChannel.fromMap)
+          .where((ch) => ch.packageName.isNotEmpty)
+          .toList();
+    } on MissingPluginException {
+      return const <ChromeAutofillChannel>[];
+    } on PlatformException {
+      return const <ChromeAutofillChannel>[];
+    }
+  }
+
+  /// Deep-links directly to Chrome's Autofill Services settings screen for a
+  /// verified installed Chrome channel [packageName].
+  Future<bool> openChromeAutofillSettings(String packageName) async {
+    try {
+      final launched = await _channel.invokeMethod<bool>(
+        'openChromeAutofillSettings',
+        <String, dynamic>{'packageName': packageName},
+      );
       return launched ?? false;
     } on MissingPluginException {
       return false;

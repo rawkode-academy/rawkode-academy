@@ -87,6 +87,8 @@ import academy.rawkode.dern.ClipboardHelper
 import academy.rawkode.dern.DernViewModel
 import academy.rawkode.dern.OAuthKeepAliveService
 import academy.rawkode.dern.Screen
+import academy.rawkode.dern.autofill.ChromeAutofillHelper
+import academy.rawkode.dern.autofill.ChromeThirdPartyMode
 import academy.rawkode.dern.core.DeviceSummary
 import academy.rawkode.dern.core.UnlockMethod
 import academy.rawkode.dern.core.VaultSummary
@@ -608,10 +610,12 @@ private fun SettingUp(vm: DernViewModel) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Account(vm: DernViewModel) {
     val context = LocalContext.current
     var autofillOn by remember { mutableStateOf(isAutofillService(context)) }
+    var chromeChannels by remember { mutableStateOf(ChromeAutofillHelper.inspectInstalledChrome(context)) }
     val tamperReport = remember { IntegrityGuard.inspect(context) }
     var revokingDevice by remember { mutableStateOf<DeviceSummary?>(null) }
     var exportingKit by remember { mutableStateOf(false) }
@@ -619,9 +623,15 @@ private fun Account(vm: DernViewModel) {
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(lifecycle) {
         lifecycle.currentStateFlow.collect {
-            if (it == androidx.lifecycle.Lifecycle.State.RESUMED) autofillOn = isAutofillService(context)
+            if (it == androidx.lifecycle.Lifecycle.State.RESUMED) {
+                autofillOn = isAutofillService(context)
+                chromeChannels = ChromeAutofillHelper.inspectInstalledChrome(context)
+            }
         }
     }
+
+    val chromeNeedsSetup = chromeChannels.filter { it.mode != ChromeThirdPartyMode.ENABLED }
+    val chromeEnabled = chromeChannels.isNotEmpty() && chromeNeedsSetup.isEmpty()
 
     Form {
         SectionHeader("Autofill & Passkeys")
@@ -637,16 +647,52 @@ private fun Account(vm: DernViewModel) {
                 )
                 Text(
                     if (autofillOn) {
-                        "Logins, payment cards, and identities appear in your keyboard or dropdown. In Chrome, " +
-                            "also choose Settings › Autofill services › Autofill using another service."
+                        "Logins, payment cards, and identities appear in your keyboard or dropdown."
                     } else {
                         "Dern suggests logins, cards, and identities without revealing secrets until you tap."
                     },
                     style = MaterialTheme.typography.bodyMedium,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                when {
+                    chromeEnabled -> Text(
+                        "Chrome third-party autofill is enabled.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    chromeNeedsSetup.any { it.mode == ChromeThirdPartyMode.DISABLED } -> Text(
+                        "Chrome is still using its built-in autofill. Turn on \"Autofill using another service\" so Dern appears in Gboard for websites.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    chromeNeedsSetup.isNotEmpty() -> Text(
+                        "In Chrome, turn on Settings › Autofill services › Autofill using another service so websites reach Dern.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    autofillOn -> Text(
+                        "In Chrome, also choose Settings › Autofill services › Autofill using another service.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (autofillOn) {
+                    Text(
+                        "Not seeing suggestions above Gboard? Check Gboard › Text correction › Show suggestion strip.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     if (!autofillOn) {
                         Button(onClick = { chooseAutofillService(context) }) { Text("Turn on autofill") }
+                    }
+                    chromeNeedsSetup.forEach { ch ->
+                        OutlinedButton(onClick = { ChromeAutofillHelper.openChromeAutofillSettings(context, ch.packageName) }) {
+                            Text("Enable in ${ch.displayName}")
+                        }
                     }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                         OutlinedButton(onClick = { openCredentialProviderSettings(context) }) {
