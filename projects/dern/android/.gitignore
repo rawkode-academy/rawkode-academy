@@ -1,6 +1,0 @@
-.gradle/
-.kotlin/
-build/
-local.properties
-# Built by scripts/android.sh from crates/dern-mobile.
-app/src/main/jniLibs/

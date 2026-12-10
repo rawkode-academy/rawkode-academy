@@ -72,6 +72,8 @@ _projectSecretPaths: {
 	codeRawkodeAcademy: "/projects/code-rawkode-academy"
 	// Sough's Android upload keystore and Play publisher service account (set by hand).
 	sough: "/projects/sough"
+	// Dern's Android upload keystore and Play publisher service account (set by hand).
+	dern: "/projects/dern"
 }
 // Every folder the collector's infrastructure writes BASIN_SQL_TOKEN into
 // (youtube-control's verify tasks query Basin too).
@@ -546,6 +548,14 @@ infrastructure: {
 				environment_slug: _infisical.environment
 				folder_path:      "/projects"
 				name:             "tartan"
+			}
+		}
+		dern_folder: infisical_secret_folder.#Resource & {
+			configuration: {
+				project_id:       _infisical.projectId
+				environment_slug: _infisical.environment
+				folder_path:      "/projects"
+				name:             "dern"
 			}
 		}
 		sough_folder: infisical_secret_folder.#Resource & {

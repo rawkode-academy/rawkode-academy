@@ -1,7 +1,7 @@
 //! Build script for compiling the in-repo Go CUE bridge.
 //!
 //! Preserves the `CUE_BRIDGE_PATH` contract used by Nix sandboxed builds and
-//! Android builds (`scripts/android.sh` + `crates/dern-mobile/build.rs`).
+//! Android builds (`scripts/flutter.sh` + `crates/dern-mobile/build.rs`).
 
 #![allow(clippy::panic, clippy::expect_used, clippy::too_many_lines)]
 

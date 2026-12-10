@@ -1,6 +1,6 @@
 //! Links `dern-cue-bridge`'s Go bridge on Android.
 //!
-//! Go cannot build a static archive for Android, so `scripts/android.sh`
+//! Go cannot build a static archive for Android, so `scripts/flutter.sh`
 //! builds the bridge as a shared library, `libcue_bridge_android.so`, gives
 //! `dern-cue-bridge` an empty archive in its place (through `CUE_BRIDGE_PATH`)
 //! and points `DERN_CUE_BRIDGE_ANDROID` at the directory holding both. The app
@@ -20,7 +20,7 @@ fn main() {
         return;
     }
     let Ok(dir) = env::var("DERN_CUE_BRIDGE_ANDROID") else {
-        panic!("DERN_CUE_BRIDGE_ANDROID is not set: build for Android with scripts/android.sh");
+        panic!("DERN_CUE_BRIDGE_ANDROID is not set: build for Android with scripts/flutter.sh");
     };
     println!("cargo:rustc-link-search=native={dir}");
     println!("cargo:rustc-link-lib=dylib=cue_bridge_android");
