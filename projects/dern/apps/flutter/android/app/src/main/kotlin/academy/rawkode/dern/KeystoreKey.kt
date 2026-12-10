@@ -6,20 +6,27 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
+import android.security.keystore.UserNotAuthenticatedException
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
 import androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.security.InvalidKeyException
 import java.security.KeyStore
 import java.security.ProviderException
 import java.security.SecureRandom
 import java.util.UUID
+import javax.crypto.BadPaddingException
 import javax.crypto.Cipher
+import javax.crypto.IllegalBlockSizeException
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
@@ -71,21 +78,28 @@ internal class AndroidKeystoreWrapper(
         get() = file.exists()
 
     suspend fun create(biometricOnly: Boolean): StagedKey {
+        if (!available) {
+            throw IllegalStateException(
+                "No screen lock or biometric credential is enrolled on this device. Set up a PIN, pattern, password, or biometric in Android Settings, or choose Local passphrase instead.",
+            )
+        }
         val effectiveBiometricOnly = biometricOnly && strongBiometricAvailable
         val key = ByteArray(32).also { SecureRandom().nextBytes(it) }
         val alias = "$ALIAS_PREFIX-${UUID.randomUUID()}"
         val tmp = File(file.path + ".tmp")
         try {
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, generateKey(alias, effectiveBiometricOnly))
-            val authed = authenticate(
-                cipher = cipher,
-                title = "Protect Dern",
-                subtitle = "Confirm your identity to seal keys",
+            val sealed = sealNewDeviceKey(
+                alias = alias,
                 biometricOnly = effectiveBiometricOnly,
+                key = key,
             )
-            val sealed = authed.doFinal(key)
-            val env = encodeEnvelope(alias, effectiveBiometricOnly, authed.iv, sealed)
+            val env = encodeEnvelope(
+                alias = alias,
+                biometricOnly = effectiveBiometricOnly,
+                timeBoundAuth = sealed.timeBoundAuth,
+                iv = sealed.iv,
+                sealed = sealed.sealed,
+            )
             file.parentFile?.mkdirs()
             tmp.writeBytes(env)
             return StagedKey(
@@ -123,18 +137,11 @@ internal class AndroidKeystoreWrapper(
         val envelope = parseEnvelope(raw)
         val secretKey = keyStore().getKey(envelope.alias, null) as? SecretKey
             ?: throw IllegalStateException("Keystore key missing.")
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        try {
-            cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(128, envelope.iv))
-        } catch (e: KeyPermanentlyInvalidatedException) {
-            throw IllegalStateException("Biometrics changed and invalidated this device key.", e)
+        return if (envelope.timeBoundAuth) {
+            unwrapTimeBound(secretKey, envelope)
+        } else {
+            unwrapAuthPerOp(secretKey, envelope)
         }
-        return authenticate(
-            cipher = cipher,
-            title = "Unlock Dern",
-            subtitle = null,
-            biometricOnly = envelope.biometricOnly,
-        ).doFinal(envelope.sealed)
     }
 
     /**
@@ -145,17 +152,44 @@ internal class AndroidKeystoreWrapper(
      */
     suspend fun verifyUserWithCrypto(title: String, subtitle: String?): Boolean {
         if (!available) return false
-        val cipher = prepareUvCipher()
-        val authed = authenticate(
-            cipher = cipher,
-            title = title,
-            subtitle = subtitle,
-            biometricOnly = false,
-        )
-        val nonce = ByteArray(16).also { SecureRandom().nextBytes(it) }
-        val sealed = authed.doFinal(nonce)
-        nonce.fill(0)
-        return sealed.isNotEmpty()
+        val preferTimeBound =
+            !strongBiometricAvailable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+        if (!preferTimeBound) {
+            val cipher = try {
+                prepareUvCipher()
+            } catch (t: Throwable) {
+                if (isKeystoreAuthFailure(t)) {
+                    runCatching { keyStore().deleteEntry(UV_ALIAS) }
+                    null
+                } else {
+                    throw t
+                }
+            }
+            if (cipher != null) {
+                val nonce = ByteArray(16).also { SecureRandom().nextBytes(it) }
+                try {
+                    val authed = authenticate(
+                        cipher = cipher,
+                        title = title,
+                        subtitle = subtitle,
+                        biometricOnly = false,
+                    )
+                    val sealed = authed.doFinal(nonce)
+                    return sealed.isNotEmpty()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: BiometricPromptException) {
+                    throw e
+                } catch (t: Throwable) {
+                    if (!isKeystoreAuthFailure(t)) throw t
+                    runCatching { keyStore().deleteEntry(UV_ALIAS) }
+                    return verifyUserTimeBound(title, subtitle, alreadyAuthenticated = true)
+                } finally {
+                    nonce.fill(0)
+                }
+            }
+        }
+        return verifyUserTimeBound(title, subtitle, alreadyAuthenticated = false)
     }
 
     fun deleteStoredKey() {
@@ -171,6 +205,7 @@ internal class AndroidKeystoreWrapper(
             }
             runCatching { ks.deleteEntry(LEGACY_ALIAS) }
             runCatching { ks.deleteEntry(UV_ALIAS) }
+            runCatching { ks.deleteEntry(UV_TIME_BOUND_ALIAS) }
             val aliases = ks.aliases()
             while (aliases.hasMoreElements()) {
                 val alias = aliases.nextElement()
@@ -178,6 +213,229 @@ internal class AndroidKeystoreWrapper(
                     runCatching { ks.deleteEntry(alias) }
                 }
             }
+        }
+    }
+
+    private suspend fun sealNewDeviceKey(
+        alias: String,
+        biometricOnly: Boolean,
+        key: ByteArray,
+    ): SealedKeyResult {
+        val preferTimeBound =
+            !biometricOnly && !strongBiometricAvailable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+        if (!preferTimeBound) {
+            val initCipher = try {
+                prepareAuthPerOpEncryptCipher(alias, biometricOnly)
+            } catch (t: Throwable) {
+                if (isKeystoreAuthFailure(t)) {
+                    runCatching { keyStore().deleteEntry(alias) }
+                    null
+                } else {
+                    throw t
+                }
+            }
+            if (initCipher != null) {
+                try {
+                    val authed = authenticate(
+                        cipher = initCipher,
+                        title = "Protect Dern",
+                        subtitle = "Confirm your identity to seal keys",
+                        biometricOnly = biometricOnly,
+                    )
+                    val sealed = authed.doFinal(key)
+                    return SealedKeyResult(
+                        iv = authed.iv,
+                        sealed = sealed,
+                        timeBoundAuth = false,
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: BiometricPromptException) {
+                    throw e
+                } catch (t: Throwable) {
+                    if (!isKeystoreAuthFailure(t)) throw t
+                    runCatching { keyStore().deleteEntry(alias) }
+                    return sealWithTimeBoundKey(
+                        alias = alias,
+                        biometricOnly = biometricOnly,
+                        key = key,
+                        title = "Protect Dern",
+                        subtitle = "Confirm your identity to seal keys",
+                        alreadyAuthenticated = true,
+                    )
+                }
+            }
+        }
+        return sealWithTimeBoundKey(
+            alias = alias,
+            biometricOnly = biometricOnly,
+            key = key,
+            title = "Protect Dern",
+            subtitle = "Confirm your identity to seal keys",
+            alreadyAuthenticated = false,
+        )
+    }
+
+    private suspend fun sealWithTimeBoundKey(
+        alias: String,
+        biometricOnly: Boolean,
+        key: ByteArray,
+        title: String,
+        subtitle: String?,
+        alreadyAuthenticated: Boolean,
+    ): SealedKeyResult {
+        runCatching { keyStore().deleteEntry(alias) }
+        val secretKey = buildKey(
+            alias = alias,
+            strongBox = false,
+            biometricOnly = biometricOnly,
+            authValiditySeconds = TIME_BOUND_AUTH_SECONDS,
+        )
+        if (alreadyAuthenticated) {
+            try {
+                val cipher = Cipher.getInstance(TRANSFORMATION).apply {
+                    init(Cipher.ENCRYPT_MODE, secretKey)
+                }
+                val sealed = cipher.doFinal(key)
+                return SealedKeyResult(iv = cipher.iv, sealed = sealed, timeBoundAuth = true)
+            } catch (t: Throwable) {
+                if (!isKeystoreAuthFailure(t)) throw t
+            }
+        }
+        authenticateWithoutCrypto(
+            title = title,
+            subtitle = subtitle,
+            biometricOnly = biometricOnly,
+        )
+        try {
+            val cipher = Cipher.getInstance(TRANSFORMATION).apply {
+                init(Cipher.ENCRYPT_MODE, secretKey)
+            }
+            val sealed = cipher.doFinal(key)
+            return SealedKeyResult(iv = cipher.iv, sealed = sealed, timeBoundAuth = true)
+        } catch (t: Throwable) {
+            if (isKeystoreAuthFailure(t)) {
+                throw IllegalStateException(
+                    "Android Keystore rejected the authentication token. Retry with your screen lock PIN/pattern/password, check Android lock-screen settings, or choose Local passphrase.",
+                    t,
+                )
+            }
+            throw t
+        }
+    }
+
+    private suspend fun unwrapTimeBound(
+        secretKey: SecretKey,
+        envelope: WrappedEnvelope,
+    ): ByteArray {
+        authenticateWithoutCrypto(
+            title = "Unlock Dern",
+            subtitle = null,
+            biometricOnly = envelope.biometricOnly,
+        )
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        try {
+            cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(128, envelope.iv))
+            return cipher.doFinal(envelope.sealed)
+        } catch (e: KeyPermanentlyInvalidatedException) {
+            throw IllegalStateException("Biometrics changed and invalidated this device key.", e)
+        } catch (t: Throwable) {
+            if (isKeystoreAuthFailure(t)) {
+                throw IllegalStateException(
+                    "Android Keystore rejected the authentication token. Retry with your screen lock PIN/pattern/password or recover this account if biometrics changed.",
+                    t,
+                )
+            }
+            throw t
+        }
+    }
+
+    private suspend fun unwrapAuthPerOp(
+        secretKey: SecretKey,
+        envelope: WrappedEnvelope,
+    ): ByteArray {
+        repeat(2) { attempt ->
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            try {
+                cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(128, envelope.iv))
+            } catch (e: KeyPermanentlyInvalidatedException) {
+                throw IllegalStateException("Biometrics changed and invalidated this device key.", e)
+            } catch (_: UserNotAuthenticatedException) {
+                return unwrapTimeBound(secretKey, envelope)
+            }
+            try {
+                return authenticate(
+                    cipher = cipher,
+                    title = "Unlock Dern",
+                    subtitle = null,
+                    biometricOnly = envelope.biometricOnly,
+                ).doFinal(envelope.sealed)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: BiometricPromptException) {
+                throw e
+            } catch (t: Throwable) {
+                if (attempt == 0 && isPrunedOperationError(t)) {
+                    return@repeat
+                }
+                throw t
+            }
+        }
+        throw IllegalStateException("Failed to unlock Keystore key.")
+    }
+
+    private suspend fun verifyUserTimeBound(
+        title: String,
+        subtitle: String?,
+        alreadyAuthenticated: Boolean,
+    ): Boolean {
+        val ks = keyStore()
+        var existing = runCatching { ks.getKey(UV_TIME_BOUND_ALIAS, null) as? SecretKey }.getOrNull()
+        if (existing == null) {
+            existing = buildKey(
+                alias = UV_TIME_BOUND_ALIAS,
+                strongBox = false,
+                biometricOnly = false,
+                authValiditySeconds = TIME_BOUND_AUTH_SECONDS,
+            )
+        }
+        val nonce = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        try {
+            if (alreadyAuthenticated) {
+                val ok = runCatching {
+                    val cipher = Cipher.getInstance(TRANSFORMATION).apply {
+                        init(Cipher.ENCRYPT_MODE, existing)
+                    }
+                    cipher.doFinal(nonce).isNotEmpty()
+                }.getOrNull()
+                if (ok == true) return true
+            }
+            authenticateWithoutCrypto(
+                title = title,
+                subtitle = subtitle,
+                biometricOnly = false,
+            )
+            var secretKey = existing
+            return try {
+                val cipher = Cipher.getInstance(TRANSFORMATION).apply {
+                    init(Cipher.ENCRYPT_MODE, secretKey)
+                }
+                cipher.doFinal(nonce).isNotEmpty()
+            } catch (_: KeyPermanentlyInvalidatedException) {
+                runCatching { ks.deleteEntry(UV_TIME_BOUND_ALIAS) }
+                secretKey = buildKey(
+                    alias = UV_TIME_BOUND_ALIAS,
+                    strongBox = false,
+                    biometricOnly = false,
+                    authValiditySeconds = TIME_BOUND_AUTH_SECONDS,
+                )
+                val cipher = Cipher.getInstance(TRANSFORMATION).apply {
+                    init(Cipher.ENCRYPT_MODE, secretKey)
+                }
+                cipher.doFinal(nonce).isNotEmpty()
+            }
+        } finally {
+            nonce.fill(0)
         }
     }
 
@@ -195,28 +453,49 @@ internal class AndroidKeystoreWrapper(
                 runCatching { ks.deleteEntry(UV_ALIAS) }
             }
         }
-        val fresh = generateKey(UV_ALIAS, biometricOnly = false)
+        return prepareAuthPerOpEncryptCipher(UV_ALIAS, biometricOnly = false)
+    }
+
+    private fun prepareAuthPerOpEncryptCipher(alias: String, biometricOnly: Boolean): Cipher {
+        runCatching { keyStore().deleteEntry(alias) }
+        val wantStrongBox = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+        if (wantStrongBox) {
+            try {
+                val sbKey = buildKey(
+                    alias = alias,
+                    strongBox = true,
+                    biometricOnly = biometricOnly,
+                    authValiditySeconds = 0,
+                )
+                return Cipher.getInstance(TRANSFORMATION).apply {
+                    init(Cipher.ENCRYPT_MODE, sbKey)
+                }
+            } catch (t: Throwable) {
+                if (t !is StrongBoxUnavailableException && !isKeystoreAuthFailure(t)) {
+                    throw t
+                }
+                runCatching { keyStore().deleteEntry(alias) }
+            }
+        }
+        val teeKey = buildKey(
+            alias = alias,
+            strongBox = false,
+            biometricOnly = biometricOnly,
+            authValiditySeconds = 0,
+        )
         return Cipher.getInstance(TRANSFORMATION).apply {
-            init(Cipher.ENCRYPT_MODE, fresh)
+            init(Cipher.ENCRYPT_MODE, teeKey)
         }
     }
 
     private fun keyStore(): KeyStore = KeyStore.getInstance(KEYSTORE).apply { load(null) }
 
-    private fun generateKey(alias: String, biometricOnly: Boolean): SecretKey {
-        runCatching { keyStore().deleteEntry(alias) }
-        val wantStrongBox = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
-        if (!wantStrongBox) return buildKey(alias, strongBox = false, biometricOnly = biometricOnly)
-        return try {
-            buildKey(alias, strongBox = true, biometricOnly = biometricOnly)
-        } catch (_: StrongBoxUnavailableException) {
-            buildKey(alias, strongBox = false, biometricOnly = biometricOnly)
-        } catch (_: ProviderException) {
-            buildKey(alias, strongBox = false, biometricOnly = biometricOnly)
-        }
-    }
-
-    private fun buildKey(alias: String, strongBox: Boolean, biometricOnly: Boolean): SecretKey {
+    private fun buildKey(
+        alias: String,
+        strongBox: Boolean,
+        biometricOnly: Boolean,
+        authValiditySeconds: Int,
+    ): SecretKey {
         val builder = KeyGenParameterSpec.Builder(
             alias,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
@@ -226,22 +505,44 @@ internal class AndroidKeystoreWrapper(
             .setKeySize(256)
             .setUserAuthenticationRequired(true)
             .setInvalidatedByBiometricEnrollment(biometricOnly)
-            .setUnlockedDeviceRequired(true)
-            .setIsStrongBoxBacked(strongBox)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            builder.setIsStrongBoxBacked(strongBox)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val authTypes = if (biometricOnly) {
                 KeyProperties.AUTH_BIOMETRIC_STRONG
             } else {
                 KeyProperties.AUTH_BIOMETRIC_STRONG or KeyProperties.AUTH_DEVICE_CREDENTIAL
             }
-            builder.setUserAuthenticationParameters(0, authTypes)
+            builder.setUserAuthenticationParameters(authValiditySeconds, authTypes)
         } else {
             @Suppress("DEPRECATION")
-            builder.setUserAuthenticationValidityDurationSeconds(-1)
+            builder.setUserAuthenticationValidityDurationSeconds(
+                if (authValiditySeconds > 0) authValiditySeconds else -1,
+            )
         }
         return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE)
             .apply { init(builder.build()) }
             .generateKey()
+    }
+
+    private fun buildPromptInfo(
+        title: String,
+        subtitle: String?,
+        biometricOnly: Boolean,
+    ): BiometricPrompt.PromptInfo {
+        val allowed = if (biometricOnly) BIOMETRIC_STRONG else authenticators()
+        return BiometricPrompt.PromptInfo.Builder()
+            .setTitle(title)
+            .apply { subtitle?.let { setSubtitle(it) } }
+            .setConfirmationRequired(true)
+            .setAllowedAuthenticators(allowed)
+            .apply {
+                if ((allowed and DEVICE_CREDENTIAL) == 0) {
+                    setNegativeButtonText("Cancel")
+                }
+            }
+            .build()
     }
 
     private suspend fun authenticate(
@@ -249,55 +550,165 @@ internal class AndroidKeystoreWrapper(
         title: String,
         subtitle: String?,
         biometricOnly: Boolean,
-    ): Cipher = suspendCancellableCoroutine { cont ->
-        val prompt = BiometricPrompt(
-            activity,
-            ContextCompat.getMainExecutor(activity),
-            object : BiometricPrompt.AuthenticationCallback() {
-                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    val c = result.cryptoObject?.cipher
-                    if (c != null) cont.resume(c)
-                    else cont.resumeWithException(IllegalStateException("Missing cipher"))
-                }
+    ): Cipher = withContext(Dispatchers.Main.immediate) {
+        suspendCancellableCoroutine { cont ->
+            val prompt = BiometricPrompt(
+                activity,
+                ContextCompat.getMainExecutor(activity),
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                        if (!cont.isActive) return
+                        val c = result.cryptoObject?.cipher
+                        if (c != null) {
+                            cont.resume(c)
+                        } else {
+                            cont.resumeWithException(
+                                IllegalStateException(
+                                    "Biometric authentication succeeded without unlocking the cipher.",
+                                ),
+                            )
+                        }
+                    }
 
-                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    cont.resumeWithException(IllegalStateException(errString.toString()))
-                }
-            },
-        )
-        val allowed = if (biometricOnly) BIOMETRIC_STRONG else authenticators()
-        val info = BiometricPrompt.PromptInfo.Builder()
-            .setTitle(title)
-            .apply { subtitle?.let { setSubtitle(it) } }
-            .setConfirmationRequired(true)
-            .setAllowedAuthenticators(allowed)
-            .apply {
-                if (biometricOnly || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-                    setNegativeButtonText("Cancel")
-                }
-            }
-            .build()
-        prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
-        cont.invokeOnCancellation { prompt.cancelAuthentication() }
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                        if (!cont.isActive) return
+                        cont.resumeWithException(
+                            BiometricPromptException(errorCode, errString.toString()),
+                        )
+                    }
+                },
+            )
+            val info = buildPromptInfo(title, subtitle, biometricOnly)
+            prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
+            cont.invokeOnCancellation { prompt.cancelAuthentication() }
+        }
     }
+
+    private suspend fun authenticateWithoutCrypto(
+        title: String,
+        subtitle: String?,
+        biometricOnly: Boolean,
+    ) = withContext(Dispatchers.Main.immediate) {
+        suspendCancellableCoroutine<Unit> { cont ->
+            val prompt = BiometricPrompt(
+                activity,
+                ContextCompat.getMainExecutor(activity),
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                        if (!cont.isActive) return
+                        cont.resume(Unit)
+                    }
+
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                        if (!cont.isActive) return
+                        cont.resumeWithException(
+                            BiometricPromptException(errorCode, errString.toString()),
+                        )
+                    }
+                },
+            )
+            val info = buildPromptInfo(title, subtitle, biometricOnly)
+            prompt.authenticate(info)
+            cont.invokeOnCancellation { prompt.cancelAuthentication() }
+        }
+    }
+
+    private fun isKeystoreAuthFailure(t: Throwable): Boolean {
+        if (
+            t is CancellationException ||
+            t is BiometricPromptException ||
+            t is KeyPermanentlyInvalidatedException
+        ) {
+            return false
+        }
+        var cur: Throwable? = t
+        var depth = 0
+        while (cur != null && depth < 8) {
+            if (cur is BiometricPromptException || cur is KeyPermanentlyInvalidatedException) {
+                return false
+            }
+            if (
+                cur is UserNotAuthenticatedException ||
+                cur is IllegalBlockSizeException ||
+                cur is BadPaddingException ||
+                cur is ProviderException ||
+                cur is InvalidKeyException ||
+                cur.javaClass.name == "android.security.KeyStoreException"
+            ) {
+                return true
+            }
+            val msg = cur.message.orEmpty()
+            if (
+                msg.contains("not authenticated", ignoreCase = true) ||
+                msg.contains("KEY_USER_NOT_AUTHENTICATED", ignoreCase = true) ||
+                msg.contains("INVALID_OPERATION_HANDLE", ignoreCase = true) ||
+                msg.contains("Pruned", ignoreCase = true) ||
+                msg.contains("Missing cipher", ignoreCase = true) ||
+                msg.contains("without unlocking the cipher", ignoreCase = true)
+            ) {
+                return true
+            }
+            cur = cur.cause
+            depth += 1
+        }
+        return false
+    }
+
+    private fun isPrunedOperationError(t: Throwable): Boolean {
+        var cur: Throwable? = t
+        var depth = 0
+        while (cur != null && depth < 8) {
+            val msg = cur.message.orEmpty()
+            if (
+                msg.contains("INVALID_OPERATION_HANDLE", ignoreCase = true) ||
+                msg.contains("Pruned", ignoreCase = true)
+            ) {
+                return true
+            }
+            cur = cur.cause
+            depth += 1
+        }
+        return false
+    }
+
+    private class BiometricPromptException(
+        val errorCode: Int,
+        message: String,
+    ) : IllegalStateException(message)
+
+    private class SealedKeyResult(
+        val iv: ByteArray,
+        val sealed: ByteArray,
+        val timeBoundAuth: Boolean,
+    )
 
     private data class WrappedEnvelope(
         val alias: String,
         val biometricOnly: Boolean,
+        val timeBoundAuth: Boolean,
         val iv: ByteArray,
         val sealed: ByteArray,
     )
 
-    private fun encodeEnvelope(alias: String, biometricOnly: Boolean, iv: ByteArray, sealed: ByteArray): ByteArray {
+    private fun encodeEnvelope(
+        alias: String,
+        biometricOnly: Boolean,
+        timeBoundAuth: Boolean,
+        iv: ByteArray,
+        sealed: ByteArray,
+    ): ByteArray {
         val aliasBytes = alias.toByteArray(Charsets.UTF_8)
         require(aliasBytes.size in 1..256) { "Invalid Keystore alias length" }
         require(iv.size in MIN_IV_LEN..MAX_IV_LEN) { "Invalid GCM IV length" }
+        val flags =
+            (if (biometricOnly) FLAG_BIOMETRIC_ONLY else 0) or
+                (if (timeBoundAuth) FLAG_TIME_BOUND_AUTH else 0)
         val out = ByteArrayOutputStream(8 + aliasBytes.size + iv.size + sealed.size)
         out.write(MAGIC_V2)
         out.write((aliasBytes.size ushr 8) and 0xff)
         out.write(aliasBytes.size and 0xff)
         out.write(aliasBytes)
-        out.write(if (biometricOnly) 1 else 0)
+        out.write(flags)
         out.write(iv.size)
         out.write(iv)
         out.write(sealed)
@@ -317,7 +728,9 @@ internal class AndroidKeystoreWrapper(
             }
             val alias = raw.copyOfRange(off, off + aliasLen).toString(Charsets.UTF_8)
             off += aliasLen
-            val biometricOnly = (raw[off].toUByte().toInt() and 1) != 0
+            val flags = raw[off].toUByte().toInt()
+            val biometricOnly = (flags and FLAG_BIOMETRIC_ONLY) != 0
+            val timeBoundAuth = (flags and FLAG_TIME_BOUND_AUTH) != 0
             off += 1
             val ivLen = raw[off].toUByte().toInt()
             off += 1
@@ -326,7 +739,7 @@ internal class AndroidKeystoreWrapper(
             }
             val iv = raw.copyOfRange(off, off + ivLen)
             val sealed = raw.copyOfRange(off + ivLen, raw.size)
-            return WrappedEnvelope(alias, biometricOnly, iv, sealed)
+            return WrappedEnvelope(alias, biometricOnly, timeBoundAuth, iv, sealed)
         }
         if (raw.isEmpty()) {
             throw IllegalStateException("Corrupted wrapped key file.")
@@ -337,7 +750,13 @@ internal class AndroidKeystoreWrapper(
         }
         val iv = raw.copyOfRange(1, 1 + ivLength)
         val sealed = raw.copyOfRange(1 + ivLength, raw.size)
-        return WrappedEnvelope(LEGACY_ALIAS, biometricOnly = false, iv = iv, sealed = sealed)
+        return WrappedEnvelope(
+            alias = LEGACY_ALIAS,
+            biometricOnly = false,
+            timeBoundAuth = false,
+            iv = iv,
+            sealed = sealed,
+        )
     }
 
     companion object {
@@ -345,8 +764,12 @@ internal class AndroidKeystoreWrapper(
         private const val LEGACY_ALIAS = "dern-keyring"
         private const val ALIAS_PREFIX = "dern-keyring-v2"
         private const val UV_ALIAS = "dern-uv-v1"
+        private const val UV_TIME_BOUND_ALIAS = "dern-uv-tb-v1"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private val MAGIC_V2 = byteArrayOf('D'.code.toByte(), 'K'.code.toByte(), 'W'.code.toByte(), '2'.code.toByte())
+        private const val FLAG_BIOMETRIC_ONLY = 1
+        private const val FLAG_TIME_BOUND_AUTH = 2
+        private const val TIME_BOUND_AUTH_SECONDS = 15
         private const val MIN_IV_LEN = 12
         private const val MAX_IV_LEN = 16
         private const val MIN_GCM_TAG_BYTES = 16
