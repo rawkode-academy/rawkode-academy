@@ -7,6 +7,12 @@ name: tartan-fly-move
 
 on:
   workflow_dispatch:
+    inputs:
+      action:
+        description: "move: fork the volume and clone the machine onto it; status: show machines and their events; cleanup: destroy stopped machines when one is started"
+        type: choice
+        options: [status, move, cleanup]
+        default: status
 
 permissions:
   contents: read
@@ -53,7 +59,29 @@ jobs:
           delimiter="ghadelimiter_$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
           printf 'FLY_API_TOKEN<<%s\n%s\n%s\n' "$delimiter" "$fly" "$delimiter" >> "$GITHUB_ENV"
       - uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Show the machines, their events and volumes
+        if: inputs.action == 'status'
+        run: |
+          set -uo pipefail
+          flyctl status --app "$FLY_APP"
+          flyctl volumes list --app "$FLY_APP"
+          for machine in $(flyctl machines list --app "$FLY_APP" --json | jq -r '.[].id'); do
+            # Events and checks only: the app's own logs stay out of this public run.
+            flyctl machine status "$machine" --app "$FLY_APP"
+          done
+      - name: Destroy stopped machines once one is started
+        if: inputs.action == 'cleanup'
+        run: |
+          set -euo pipefail
+          machines="$(flyctl machines list --app "$FLY_APP" --json)"
+          [ "$(jq '[.[] | select(.state == "started")] | length' <<<"$machines")" -ge 1 ] \
+            || { echo "::error::no started machine; nothing destroyed" >&2; exit 1; }
+          for machine in $(jq -r '.[] | select(.state == "stopped") | .id' <<<"$machines"); do
+            flyctl machine destroy "$machine" --app "$FLY_APP" --force
+          done
+          flyctl machines list --app "$FLY_APP"
       - name: Fork the volume and move the machine onto it
+        if: inputs.action == 'move'
         run: |
           set -euo pipefail
           flyctl machines list --app "$FLY_APP"
