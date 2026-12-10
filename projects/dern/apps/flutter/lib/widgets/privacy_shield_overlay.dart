@@ -3,6 +3,7 @@ import 'dart:ui';
 import 'package:material_ui/material_ui.dart';
 
 import '../bridge/models.dart';
+import '../design_system/design_system.dart';
 import '../state/dern_controller.dart';
 
 /// Blurs and conceals the entire viewport whenever the app leaves the
@@ -19,6 +20,7 @@ class PrivacyShieldOverlay extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
     return Stack(
       children: <Widget>[
         child,
@@ -28,26 +30,37 @@ class PrivacyShieldOverlay extends StatelessWidget {
               child: BackdropFilter(
                 filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
                 child: Container(
-                  color: Theme.of(context).colorScheme.surface.withValues(alpha: 0.88),
+                  color: scheme.surface.withValues(alpha: 0.90),
                   alignment: Alignment.center,
+                  padding: const EdgeInsets.all(DernSpacing.lg),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: <Widget>[
-                      Icon(
-                        Icons.verified_user_rounded,
-                        size: 56,
-                        color: Theme.of(context).colorScheme.primary,
+                      Container(
+                        width: 68,
+                        height: 68,
+                        decoration: BoxDecoration(
+                          color: scheme.primaryContainer,
+                          shape: BoxShape.circle,
+                        ),
+                        child: Icon(
+                          Icons.lock_outline_rounded,
+                          size: 32,
+                          color: scheme.onPrimaryContainer,
+                        ),
                       ),
-                      const SizedBox(height: 12),
+                      const SizedBox(height: DernSpacing.md),
                       Text(
                         'Dern Protected',
-                        style: Theme.of(context).textTheme.headlineSmall,
+                        style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                              fontWeight: FontWeight.w600,
+                            ),
                       ),
-                      const SizedBox(height: 6),
+                      const SizedBox(height: DernSpacing.xs),
                       Text(
                         'Contents hidden while inactive.',
                         style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                              color: Theme.of(context).colorScheme.onSurfaceVariant,
+                              color: scheme.onSurfaceVariant,
                             ),
                       ),
                     ],
@@ -61,9 +74,8 @@ class PrivacyShieldOverlay extends StatelessWidget {
   }
 }
 
-/// Top status ribbon surfacing explicit backend mode (`PREVIEW SANDBOX` or
-/// `COMPANION BRIDGE`), Travel Mode lock-down status, and 60s clipboard clear
-/// countdown.
+/// Calm top status ribbon surfaced only when running in Preview Sandbox,
+/// Web Companion, Travel Mode, or during an active sensitive clipboard timer.
 class ModeStatusBanner extends StatelessWidget {
   const ModeStatusBanner({
     super.key,
@@ -74,90 +86,65 @@ class ModeStatusBanner extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
     final hasClip = controller.security.hasPendingClipboardSecret;
     final clipRemaining = controller.security.clipboardRemainingSeconds;
+    final showMode = controller.backendMode != BackendMode.nativeMethodChannel;
+    final showTravel = controller.travelMode.enabled;
+
+    if (!showMode && !showTravel && !hasClip) {
+      return const SizedBox.shrink();
+    }
+
+    final scheme = Theme.of(context).colorScheme;
+    final colors = context.dernColors;
 
     return Material(
-      color: scheme.surfaceContainerHigh,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      color: scheme.surfaceContainerLow,
+      child: Container(
+        width: double.infinity,
+        decoration: BoxDecoration(
+          border: Border(bottom: BorderSide(color: colors.divider)),
+        ),
+        padding: const EdgeInsets.symmetric(
+          horizontal: DernSpacing.md,
+          vertical: DernSpacing.xs,
+        ),
         child: Wrap(
-          spacing: 8,
-          runSpacing: 6,
+          spacing: DernSpacing.xs,
+          runSpacing: DernSpacing.xs,
           crossAxisAlignment: WrapCrossAlignment.center,
           children: <Widget>[
-            _ModeChip(mode: controller.backendMode),
-            if (controller.travelMode.enabled)
-              Chip(
-                avatar: const Icon(Icons.flight_takeoff, size: 16),
-                label: const Text('Travel Mode Active'),
-                backgroundColor: scheme.tertiaryContainer,
-                visualDensity: VisualDensity.compact,
+            if (controller.backendMode == BackendMode.previewSandbox)
+              const DernBadge(
+                label: 'PREVIEW SANDBOX',
+                tone: DernBadgeTone.info,
+                icon: Icons.science_outlined,
+              )
+            else if (controller.backendMode == BackendMode.webCompanion)
+              const DernBadge(
+                label: 'COMPANION 127.0.0.1',
+                tone: DernBadgeTone.primary,
+                icon: Icons.lan_outlined,
+              ),
+            if (showTravel)
+              const DernBadge(
+                label: 'Travel Mode Active',
+                tone: DernBadgeTone.warning,
+                icon: Icons.flight_takeoff,
               ),
             if (hasClip)
-              ActionChip(
-                avatar: const Icon(Icons.content_paste_off, size: 16),
-                label: Text('Clipboard clears in ${clipRemaining}s · Wipe now'),
-                onPressed: controller.security.clearClipboardIfSensitive,
-                visualDensity: VisualDensity.compact,
-              ),
-            if (controller.account != null)
-              Text(
-                controller.account!.handle ?? controller.account!.did,
-                style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                      color: scheme.onSurfaceVariant,
-                    ),
-                overflow: TextOverflow.ellipsis,
+              InkWell(
+                borderRadius: BorderRadius.circular(DernRadius.sm),
+                onTap: controller.security.clearClipboardIfSensitive,
+                child: DernBadge(
+                  label: 'Clipboard clears in ${clipRemaining}s · Wipe now',
+                  tone: DernBadgeTone.neutral,
+                  icon: Icons.content_paste_off,
+                ),
               ),
           ],
         ),
       ),
     );
-  }
-}
-
-class _ModeChip extends StatelessWidget {
-  const _ModeChip({required this.mode});
-  final BackendMode mode;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return switch (mode) {
-      BackendMode.previewSandbox => Chip(
-          avatar: Icon(Icons.science_outlined, size: 16, color: scheme.onTertiaryContainer),
-          label: const Text('PREVIEW SANDBOX'),
-          backgroundColor: scheme.tertiaryContainer,
-          labelStyle: TextStyle(
-            color: scheme.onTertiaryContainer,
-            fontWeight: FontWeight.w700,
-            fontSize: 11,
-          ),
-          visualDensity: VisualDensity.compact,
-        ),
-      BackendMode.webCompanion => Chip(
-          avatar: Icon(Icons.lan_outlined, size: 16, color: scheme.onPrimaryContainer),
-          label: const Text('COMPANION 127.0.0.1'),
-          backgroundColor: scheme.primaryContainer,
-          labelStyle: TextStyle(
-            color: scheme.onPrimaryContainer,
-            fontWeight: FontWeight.w700,
-            fontSize: 11,
-          ),
-          visualDensity: VisualDensity.compact,
-        ),
-      BackendMode.nativeMethodChannel => Chip(
-          avatar: Icon(Icons.security, size: 16, color: scheme.onSecondaryContainer),
-          label: const Text('NATIVE HARDWARE'),
-          backgroundColor: scheme.secondaryContainer,
-          labelStyle: TextStyle(
-            color: scheme.onSecondaryContainer,
-            fontWeight: FontWeight.w700,
-            fontSize: 11,
-          ),
-          visualDensity: VisualDensity.compact,
-        ),
-    };
   }
 }

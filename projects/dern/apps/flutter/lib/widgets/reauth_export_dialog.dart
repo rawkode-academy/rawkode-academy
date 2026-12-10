@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../bridge/models.dart';
+import '../design_system/design_system.dart';
 
 /// Prompts the user for explicit risk acknowledgement and fresh local
 /// re-authentication before issuing an [ExportAuthorization] token.
@@ -38,6 +39,7 @@ class ReauthExportDialog extends StatefulWidget {
 
 class _ReauthExportDialogState extends State<ReauthExportDialog> {
   bool _acknowledged = false;
+  bool _obscure = true;
   final TextEditingController _reauthCtrl = TextEditingController();
 
   @override
@@ -58,29 +60,24 @@ class _ReauthExportDialogState extends State<ReauthExportDialog> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: scheme.errorContainer,
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: Text(
-                widget.description,
-                style: TextStyle(color: scheme.onErrorContainer, fontSize: 13),
-              ),
-            ),
-            const SizedBox(height: 12),
+            DernCallout.danger(message: widget.description),
+            const SizedBox(height: DernSpacing.sm),
             TextField(
               key: const Key('reauth_export_confirm_field'),
               controller: _reauthCtrl,
-              obscureText: true,
-              decoration: const InputDecoration(
+              obscureText: _obscure,
+              decoration: InputDecoration(
                 labelText: 'Re-authenticate locally (passphrase or confirmation)',
                 hintText: 'Enter passphrase to authorise export',
+                suffixIcon: IconButton(
+                  tooltip: _obscure ? 'Show passphrase' : 'Hide passphrase',
+                  onPressed: () => setState(() => _obscure = !_obscure),
+                  icon: Icon(_obscure ? Icons.visibility_outlined : Icons.visibility_off_outlined),
+                ),
               ),
               onChanged: (_) => setState(() {}),
             ),
-            const SizedBox(height: 10),
+            const SizedBox(height: DernSpacing.sm),
             CheckboxListTile(
               key: const Key('reauth_export_ack_checkbox'),
               contentPadding: EdgeInsets.zero,

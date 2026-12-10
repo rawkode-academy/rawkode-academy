@@ -1,11 +1,13 @@
 import 'package:dern/bridge/preview_bridge.dart';
 import 'package:dern/main.dart';
+import 'package:dern/screens/item_detail_screen.dart';
 import 'package:dern/state/dern_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 void main() {
-  testWidgets('Adaptive navigation renders NavigationRail on wide screens and NavigationBar on narrow phones',
+  testWidgets(
+      'Adaptive navigation renders NavigationRail on wide screens and NavigationBar on narrow phones',
       (tester) async {
     final ctrl = DernController(bridge: PreviewBridge());
     await ctrl.enterPreviewSandbox(unlockImmediately: true);
@@ -26,6 +28,11 @@ void main() {
     expect(find.byType(NavigationRail), findsOneWidget);
     expect(find.byType(NavigationBar), findsNothing);
     expect(find.text('PREVIEW SANDBOX'), findsOneWidget);
+    final rail = find.byType(NavigationRail);
+    expect(find.descendant(of: rail, matching: find.text('Vaults')), findsOneWidget);
+    expect(find.descendant(of: rail, matching: find.text('Watchtower')), findsOneWidget);
+    expect(find.descendant(of: rail, matching: find.text('Generator')), findsOneWidget);
+    expect(find.descendant(of: rail, matching: find.text('Settings')), findsOneWidget);
 
     // Narrow viewport (< 760px) uses NavigationBar.
     tester.view.physicalSize = const Size(390, 844);
@@ -34,7 +41,8 @@ void main() {
     expect(find.byType(NavigationRail), findsNothing);
   });
 
-  testWidgets('Preview Sandbox flows: Quick Search, Watchtower, Travel Mode, Shamir, Export re-auth, and PDS Purge DID check',
+  testWidgets(
+      'Preview Sandbox wide flows: Quick Search, inline Master-Detail, Watchtower, Settings split (Travel, Shamir, Export re-auth, PDS Purge)',
       (tester) async {
     final ctrl = DernController(bridge: PreviewBridge());
     await ctrl.enterPreviewSandbox(unlockImmediately: true);
@@ -51,19 +59,20 @@ void main() {
     await tester.pumpWidget(DernFlutterApp(controller: ctrl));
     await tester.pumpAndSettle();
 
-    // 1. Quick Search across vaults.
-    await tester.enterText(find.byKey(const Key('vaults_quick_search_bar')), 'GitHub');
+    // 1. Quick Search across vaults & inline master-detail item view with TOTP.
+    await tester.enterText(
+      find.byKey(const Key('vaults_quick_search_bar')),
+      'GitHub',
+    );
     await tester.pumpAndSettle();
     expect(find.text('GitHub Primary'), findsOneWidget);
 
-    // Clear search and verify Item Detail with live RFC 6238 TOTP.
     await tester.enterText(find.byKey(const Key('vaults_quick_search_bar')), '');
     await tester.pumpAndSettle();
     await tester.tap(find.text('GitHub Primary'));
     await tester.pumpAndSettle();
     expect(find.text('One-Time Code (TOTP)'), findsOneWidget);
-    await tester.pageBack();
-    await tester.pumpAndSettle();
+    expect(find.byType(ItemDetailScreen), findsNothing);
 
     // 2. Watchtower audit.
     await tester.tap(find.text('Watchtower'));
@@ -72,8 +81,12 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('Security Score:'), findsOneWidget);
 
-    // 3. Enterprise: Travel Mode & Shamir split/combine.
-    await tester.tap(find.text('Enterprise'));
+    // 3. Settings split view: Appearance -> Travel Mode & Shamir split.
+    await tester.tap(find.text('Settings'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('settings_appearance_tile')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('settings_travel_recovery_tile')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('travel_enable_btn')));
     await tester.pumpAndSettle();
@@ -89,13 +102,16 @@ void main() {
     );
     await tester.ensureVisible(find.byKey(const Key('shamir_split_btn')));
     await tester.pumpAndSettle();
-    await tester.enterText(find.byKey(const Key('shamir_secret_field')), 'DERN-A1-TEST-SECRET');
+    await tester.enterText(
+      find.byKey(const Key('shamir_secret_field')),
+      'DERN-A1-TEST-SECRET',
+    );
     await tester.tap(find.byKey(const Key('shamir_split_btn')));
     await tester.pumpAndSettle();
     expect(find.textContaining('Commitment:'), findsOneWidget);
 
     // 4. Import / Backup & re-auth-gated Plaintext Export.
-    await tester.tap(find.text('Import / Backup'));
+    await tester.tap(find.byKey(const Key('settings_import_export_tile')));
     await tester.pumpAndSettle();
     await tester.scrollUntilVisible(
       find.byKey(const Key('export_plaintext_csv_btn')),
@@ -107,15 +123,26 @@ void main() {
     await tester.tap(find.byKey(const Key('export_plaintext_csv_btn')));
     await tester.pumpAndSettle();
     expect(find.text('Authorise unencrypted CSV export'), findsOneWidget);
-    await tester.enterText(find.byKey(const Key('reauth_export_confirm_field')), 'preview-passphrase');
+    await tester.enterText(
+      find.byKey(const Key('reauth_export_confirm_field')),
+      'preview-passphrase',
+    );
     await tester.tap(find.byKey(const Key('reauth_export_ack_checkbox')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('reauth_export_confirm_button')));
     await tester.pumpAndSettle();
-    expect(find.textContaining('WARNING: This export contains unencrypted plaintext secrets'), findsOneWidget);
+    expect(
+      find.textContaining(
+        'WARNING: This export contains unencrypted plaintext secrets',
+      ),
+      findsOneWidget,
+    );
 
-    // 5. Security screen -> PDS Purge Danger Zone requires exact typed DID.
-    await tester.tap(find.text('Security'));
+    // 5. Security pane -> PDS Purge Danger Zone requires exact typed DID.
+    await tester.tap(find.byKey(const Key('settings_security_tile')));
+    await tester.pumpAndSettle();
+    ScaffoldMessenger.of(tester.element(find.byType(Scaffold).first))
+        .clearSnackBars();
     await tester.pumpAndSettle();
     await tester.scrollUntilVisible(
       find.byKey(const Key('account_pds_purge_btn')),
@@ -131,11 +158,17 @@ void main() {
     final purgeBtn = find.byKey(const Key('pds_purge_execute_button'));
     expect(tester.widget<FilledButton>(purgeBtn).onPressed, isNull);
 
-    await tester.enterText(find.byKey(const Key('pds_purge_confirm_did_field')), 'wrong-did');
+    await tester.enterText(
+      find.byKey(const Key('pds_purge_confirm_did_field')),
+      'wrong-did',
+    );
     await tester.pumpAndSettle();
     expect(tester.widget<FilledButton>(purgeBtn).onPressed, isNull);
 
-    await tester.enterText(find.byKey(const Key('pds_purge_confirm_did_field')), did);
+    await tester.enterText(
+      find.byKey(const Key('pds_purge_confirm_did_field')),
+      did,
+    );
     await tester.pumpAndSettle();
     expect(tester.widget<FilledButton>(purgeBtn).onPressed, isNotNull);
 
@@ -146,5 +179,50 @@ void main() {
     expect(ctrl.lastPdsPurge!.deletedPublicRecords, greaterThan(0));
     expect(ctrl.profiles.length, 1);
     expect(ctrl.account!.did, 'did:plc:aliceworkpreviewaaaaaaaa');
+  });
+
+  testWidgets(
+      'Compact phone flows: ItemDetailScreen push/pop and reactive Settings sub-screens',
+      (tester) async {
+    final ctrl = DernController(bridge: PreviewBridge());
+    await ctrl.enterPreviewSandbox(unlockImmediately: true);
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      ctrl.dispose();
+    });
+
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(DernFlutterApp(controller: ctrl));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('GitHub Primary'));
+    await tester.pumpAndSettle();
+    expect(find.byType(ItemDetailScreen), findsOneWidget);
+    expect(find.text('One-Time Code (TOTP)'), findsOneWidget);
+
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.byType(ItemDetailScreen), findsNothing);
+
+    await tester.tap(find.text('Settings'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(
+      find.byKey(const Key('settings_travel_recovery_tile')),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings_travel_recovery_tile')));
+    await tester.pumpAndSettle();
+
+    // Toggling Travel Mode on the pushed route rebuilds reactively.
+    await tester.tap(find.byKey(const Key('travel_enable_btn')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('travel_disable_btn')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('travel_disable_btn')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('travel_enable_btn')), findsOneWidget);
   });
 }

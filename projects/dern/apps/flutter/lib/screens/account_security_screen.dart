@@ -4,12 +4,12 @@ import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../bridge/method_channel_bridge.dart';
+import '../design_system/design_system.dart';
 import '../state/dern_controller.dart';
-import '../theme/dern_theme.dart';
 import '../widgets/pds_purge_sheet.dart';
 
-/// Account profiles, Android Autofill & Passkeys provider card, idle auto-lock
-/// & clipboard timers, trust anchor, and PDS purge Danger Zone.
+/// Account profiles, Android Autofill & Passkeys provider configuration, idle
+/// auto-lock & clipboard protection, trust anchor, and PDS purge Danger Zone.
 class AccountSecurityScreen extends StatefulWidget {
   const AccountSecurityScreen({super.key, required this.controller});
 
@@ -86,7 +86,9 @@ class _AccountSecurityScreenState extends State<AccountSecurityScreen>
     }
   }
 
-  Future<void> _openCredentialProviderSettings(MethodChannelBridge bridge) async {
+  Future<void> _openCredentialProviderSettings(
+    MethodChannelBridge bridge,
+  ) async {
     final launched = await bridge.requestOpenCredentialProviderSettings();
     if (!launched && mounted) {
       widget.controller.setError(
@@ -107,190 +109,191 @@ class _AccountSecurityScreenState extends State<AccountSecurityScreen>
     final anchor = controller.trustAnchor;
     final androidBridge = _androidBridge;
 
-    return ListView(
-      padding: const EdgeInsets.all(20),
+    return DernPage(
+      maxWidth: 720,
       children: <Widget>[
-        if (acc != null)
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  Text('Active identity', style: Theme.of(context).textTheme.titleMedium),
-                  const SizedBox(height: 8),
-                  Text('Handle: ${acc.handle ?? '—'}'),
-                  SelectableText('DID: ${acc.did}', style: monoTextStyle(context, fontSize: 12)),
-                  Text('Device: ${acc.deviceName} (${acc.deviceId})'),
-                ],
+        if (acc != null) ...<Widget>[
+          DernSection(
+            title: 'Active identity',
+            children: <Widget>[
+              DernListRow(
+                showChevron: false,
+                icon: Icons.alternate_email,
+                title: const Text('Handle'),
+                subtitle: Text(acc.handle ?? '—'),
               ),
-            ),
+              DernListRow(
+                showChevron: false,
+                icon: Icons.badge_outlined,
+                title: const Text('DID'),
+                subtitle: SelectableText(
+                  acc.did,
+                  style: DernTypography.monoStyle(
+                    context,
+                    fontSize: 12,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+              DernListRow(
+                showChevron: false,
+                icon: Icons.devices_outlined,
+                title: const Text('Device'),
+                subtitle: Text('${acc.deviceName} (${acc.deviceId})'),
+              ),
+            ],
           ),
+          const SizedBox(height: DernInsets.sectionGap),
+        ],
         if (profiles.length > 1) ...<Widget>[
-          const SizedBox(height: 12),
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  Text('Accounts on this device', style: Theme.of(context).textTheme.titleMedium),
-                  const SizedBox(height: 6),
-                  for (final p in profiles)
-                    ListTile(
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      leading: Icon(p.active ? Icons.check_circle : Icons.account_circle_outlined),
-                      title: Text('${p.label}${p.active ? ' (active)' : ''}'),
-                      subtitle: Text(p.handle ?? p.did),
-                      onTap: p.active ? null : () => controller.switchAccount(p.did),
-                    ),
-                ],
-              ),
-            ),
+          DernSection(
+            title: 'Accounts on this device',
+            children: <Widget>[
+              for (final p in profiles)
+                DernListRow(
+                  icon: p.active
+                      ? Icons.check_circle_outline
+                      : Icons.account_circle_outlined,
+                  selected: p.active,
+                  showChevron: !p.active,
+                  title: Text(p.label),
+                  subtitle: Text(p.handle ?? p.did),
+                  trailing: p.active
+                      ? const DernBadge(
+                          label: 'Active',
+                          tone: DernBadgeTone.primary,
+                        )
+                      : null,
+                  onTap: p.active ? null : () => controller.switchAccount(p.did),
+                ),
+            ],
           ),
+          const SizedBox(height: DernInsets.sectionGap),
         ],
         if (androidBridge != null) ...<Widget>[
-          const SizedBox(height: 12),
-          _buildAndroidAutofillCard(context, scheme, androidBridge),
+          _buildAndroidAutofillSection(context, scheme, androidBridge),
+          const SizedBox(height: DernInsets.sectionGap),
         ],
-        const SizedBox(height: 12),
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Text('Auto-lock & clipboard protection', style: Theme.of(context).textTheme.titleMedium),
-                const SizedBox(height: 10),
-                DropdownButtonFormField<int>(
-                  initialValue: controller.security.idleTtlSeconds,
-                  decoration: const InputDecoration(labelText: 'Idle auto-lock timeout'),
-                  items: const <int>[60, 300, 900, 1800]
-                      .map(
-                        (s) => DropdownMenuItem<int>(
-                          value: s,
-                          child: Text('${s ~/ 60} minute${s == 60 ? '' : 's'}'),
+        DernSection(
+          title: 'Auto-lock & clipboard protection',
+          children: <Widget>[
+            Padding(
+              padding: DernInsets.card,
+              child: DropdownButtonFormField<int>(
+                initialValue: controller.security.idleTtlSeconds,
+                isExpanded: true,
+                decoration: const InputDecoration(
+                  labelText: 'Idle auto-lock timeout',
+                ),
+                items: const <int>[60, 300, 900, 1800]
+                    .map(
+                      (s) => DropdownMenuItem<int>(
+                        value: s,
+                        child: Text(
+                          '${s ~/ 60} minute${s == 60 ? '' : 's'}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                         ),
-                      )
-                      .toList(),
-                  onChanged: (v) {
-                    if (v != null) controller.security.setIdleTtlSeconds(v);
-                  },
-                ),
-                const SizedBox(height: 10),
-                ListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(
-                    'Sensitive clipboard clears automatically after ${controller.security.clipboardClearSeconds}s',
-                  ),
-                  trailing: TextButton(
-                    onPressed: controller.security.clearClipboardIfSensitive,
-                    child: const Text('Clear now'),
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: <Widget>[
-                    FilledButton.tonalIcon(
-                      onPressed: controller.lock,
-                      icon: const Icon(Icons.lock_outline),
-                      label: const Text('Lock Dern now'),
-                    ),
-                    if (controller.isWebCompanion)
-                      OutlinedButton.icon(
-                        onPressed: controller.disconnectWebCompanion,
-                        icon: const Icon(Icons.link_off),
-                        label: const Text('Disconnect Web Companion'),
                       ),
-                    if (!controller.isPreviewSandbox)
-                      OutlinedButton.icon(
-                        onPressed: () => controller.enterPreviewSandbox(unlockImmediately: true),
-                        icon: const Icon(Icons.science_outlined),
-                        label: const Text('Switch to Preview Sandbox'),
-                      ),
-                  ],
-                ),
-              ],
+                    )
+                    .toList(),
+                onChanged: (v) {
+                  if (v != null) controller.security.setIdleTtlSeconds(v);
+                },
+              ),
             ),
-          ),
-        ),
-        if (anchor != null && anchor.isNotEmpty) ...<Widget>[
-          const SizedBox(height: 12),
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+            DernListRow(
+              showChevron: false,
+              icon: Icons.content_paste_off_outlined,
+              title: const Text('Sensitive clipboard expiry'),
+              subtitle: Text(
+                'Clears automatically after ${controller.security.clipboardClearSeconds}s',
+              ),
+              trailing: TextButton(
+                onPressed: controller.security.clearClipboardIfSensitive,
+                child: const Text('Clear now'),
+              ),
+            ),
+            Padding(
+              padding: DernInsets.card,
+              child: Wrap(
+                spacing: DernSpacing.xs,
+                runSpacing: DernSpacing.xs,
                 children: <Widget>[
-                  Text('Root Trust Anchor', style: Theme.of(context).textTheme.titleMedium),
-                  const SizedBox(height: 6),
-                  SelectableText(anchor, style: monoTextStyle(context, fontSize: 12)),
-                  const SizedBox(height: 8),
-                  OutlinedButton.icon(
-                    onPressed: () => controller.security.copyToClipboard(anchor, sensitive: false),
-                    icon: const Icon(Icons.copy, size: 16),
-                    label: const Text('Copy trust anchor'),
+                  FilledButton.tonalIcon(
+                    onPressed: controller.lock,
+                    icon: const Icon(Icons.lock_outline),
+                    label: const Text('Lock Dern now'),
                   ),
+                  if (controller.isWebCompanion)
+                    OutlinedButton.icon(
+                      onPressed: controller.disconnectWebCompanion,
+                      icon: const Icon(Icons.link_off),
+                      label: const Text('Disconnect Web Companion'),
+                    ),
+                  if (!controller.isPreviewSandbox)
+                    OutlinedButton.icon(
+                      onPressed: () =>
+                          controller.enterPreviewSandbox(unlockImmediately: true),
+                      icon: const Icon(Icons.science_outlined),
+                      label: const Text('Switch to Preview Sandbox'),
+                    ),
                 ],
               ),
             ),
-          ),
-        ],
-        const SizedBox(height: 16),
-        Card(
-          color: scheme.errorContainer,
-          child: Padding(
-            padding: const EdgeInsets.all(16),
+          ],
+        ),
+        if (anchor != null && anchor.isNotEmpty) ...<Widget>[
+          const SizedBox(height: DernInsets.sectionGap),
+          DernSection(
+            title: 'Root Trust Anchor',
+            groupPadding: DernInsets.card,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                Row(
-                  children: <Widget>[
-                    Icon(Icons.warning_amber_rounded, color: scheme.onErrorContainer),
-                    const SizedBox(width: 8),
-                    Text(
-                      'Danger Zone',
-                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                            color: scheme.onErrorContainer,
-                            fontWeight: FontWeight.w700,
-                          ),
-                    ),
-                  ],
+                SelectableText(
+                  anchor,
+                  style: DernTypography.monoStyle(context, fontSize: 12),
                 ),
-                const SizedBox(height: 6),
-                Text(
-                  'Permanently delete all Dern records, owned vault spaces, and pairing '
-                  'mailboxes from your ATProto PDS and reset this device.',
-                  style: TextStyle(color: scheme.onErrorContainer, fontSize: 13),
-                ),
-                const SizedBox(height: 12),
-                FilledButton.icon(
-                  key: const Key('account_pds_purge_btn'),
-                  style: FilledButton.styleFrom(
-                    backgroundColor: scheme.error,
-                    foregroundColor: scheme.onError,
+                const SizedBox(height: DernSpacing.sm),
+                OutlinedButton.icon(
+                  onPressed: () => controller.security.copyToClipboard(
+                    anchor,
+                    sensitive: false,
                   ),
-                  onPressed: () => PdsPurgeSheet.show(
-                    context,
-                    controller: controller,
-                    withSignIn: false,
-                  ),
-                  icon: const Icon(Icons.delete_forever),
-                  label: const Text('Delete all Dern data from PDS'),
+                  icon: const Icon(Icons.copy_outlined, size: 17),
+                  label: const Text('Copy trust anchor'),
                 ),
               ],
             ),
+          ),
+        ],
+        const SizedBox(height: DernInsets.sectionGap),
+        DernCallout.danger(
+          title: 'Danger Zone',
+          message:
+              'Permanently delete all Dern records, owned vault spaces, and pairing '
+              'mailboxes from your ATProto PDS and reset this device.',
+          action: FilledButton.icon(
+            key: const Key('account_pds_purge_btn'),
+            style: FilledButton.styleFrom(
+              backgroundColor: scheme.error,
+              foregroundColor: scheme.onError,
+            ),
+            onPressed: () => PdsPurgeSheet.show(
+              context,
+              controller: controller,
+              withSignIn: false,
+            ),
+            icon: const Icon(Icons.delete_forever),
+            label: const Text('Delete all Dern data from PDS'),
           ),
         ),
       ],
     );
   }
 
-  Widget _buildAndroidAutofillCard(
+  Widget _buildAndroidAutofillSection(
     BuildContext context,
     ColorScheme scheme,
     MethodChannelBridge androidBridge,
@@ -305,81 +308,95 @@ class _AccountSecurityScreenState extends State<AccountSecurityScreen>
                 ? 'Enabled'
                 : 'Not enabled';
 
-    return Card(
+    return DernSurfaceGroup(
       key: const Key('android_autofill_card'),
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Text(
-              'System Autofill & Passkeys',
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            const SizedBox(height: 6),
-            Text(
-              'Autofill logins, payment cards, identities, and Android 14+ passkeys across apps and browsers.',
-              style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 13),
-            ),
-            const SizedBox(height: 10),
-            Row(
-              children: <Widget>[
-                Icon(
-                  enabled ? Icons.check_circle : Icons.info_outline,
-                  size: 18,
-                  color: enabled ? scheme.primary : scheme.onSurfaceVariant,
+      padding: DernInsets.card,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  'System Autofill & Passkeys',
+                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
                 ),
-                const SizedBox(width: 8),
-                Text(
-                  statusLabel,
-                  key: const Key('android_autofill_status_text'),
-                  style: TextStyle(
-                    fontWeight: FontWeight.w600,
-                    color: enabled ? scheme.primary : scheme.onSurface,
-                  ),
+              ),
+              IconButton(
+                tooltip: 'Refresh autofill status',
+                onPressed: _loadingAutofill ? null : _refreshAutofillStatus,
+                icon: const Icon(Icons.refresh, size: 19),
+              ),
+            ],
+          ),
+          const SizedBox(height: DernSpacing.xxs),
+          Text(
+            'Autofill logins, payment cards, identities, and Android 14+ passkeys across apps and browsers.',
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
                 ),
-                const Spacer(),
-                IconButton(
-                  tooltip: 'Refresh autofill status',
-                  onPressed: _loadingAutofill ? null : _refreshAutofillStatus,
-                  icon: const Icon(Icons.refresh, size: 18),
+          ),
+          const SizedBox(height: DernSpacing.sm),
+          Row(
+            children: <Widget>[
+              Icon(
+                enabled ? Icons.check_circle : Icons.info_outline,
+                size: 18,
+                color: enabled ? scheme.primary : scheme.onSurfaceVariant,
+              ),
+              const SizedBox(width: DernSpacing.xs),
+              Text(
+                statusLabel,
+                key: const Key('android_autofill_status_text'),
+                style: TextStyle(
+                  fontWeight: FontWeight.w600,
+                  color: enabled ? scheme.primary : scheme.onSurface,
                 ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: <Widget>[
-                if (enabled)
-                  FilledButton.tonalIcon(
-                    key: const Key('account_set_autofill_provider_btn'),
-                    onPressed: supported ? () => _requestAutofillProvider(androidBridge) : null,
-                    icon: const Icon(Icons.password),
-                    label: const Text('Set as Android Autofill Provider'),
-                  )
-                else
-                  FilledButton.icon(
-                    key: const Key('account_set_autofill_provider_btn'),
-                    onPressed: supported ? () => _requestAutofillProvider(androidBridge) : null,
-                    icon: const Icon(Icons.password),
-                    label: const Text('Set as Android Autofill Provider'),
-                  ),
-                OutlinedButton.icon(
-                  key: const Key('account_open_credential_provider_settings_btn'),
-                  onPressed: () => _openCredentialProviderSettings(androidBridge),
-                  icon: const Icon(Icons.key_outlined),
-                  label: const Text('Passwords & Passkeys Settings'),
+              ),
+            ],
+          ),
+          const SizedBox(height: DernSpacing.sm),
+          Wrap(
+            spacing: DernSpacing.xs,
+            runSpacing: DernSpacing.xs,
+            children: <Widget>[
+              if (enabled)
+                FilledButton.tonalIcon(
+                  key: const Key('account_set_autofill_provider_btn'),
+                  onPressed: supported
+                      ? () => _requestAutofillProvider(androidBridge)
+                      : null,
+                  icon: const Icon(Icons.password),
+                  label: const Text('Set as Android Autofill Provider'),
+                )
+              else
+                FilledButton.icon(
+                  key: const Key('account_set_autofill_provider_btn'),
+                  onPressed: supported
+                      ? () => _requestAutofillProvider(androidBridge)
+                      : null,
+                  icon: const Icon(Icons.password),
+                  label: const Text('Set as Android Autofill Provider'),
                 ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            Text(
-              'Using Chrome? Enable Chrome → Settings → Autofill services → Autofill using another service so passkeys route to Dern.',
-              style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 12),
-            ),
-          ],
-        ),
+              OutlinedButton.icon(
+                key: const Key('account_open_credential_provider_settings_btn'),
+                onPressed: () =>
+                    _openCredentialProviderSettings(androidBridge),
+                icon: const Icon(Icons.key_outlined),
+                label: const Text('Passwords & Passkeys Settings'),
+              ),
+            ],
+          ),
+          const SizedBox(height: DernSpacing.sm),
+          Text(
+            'Using Chrome? Enable Chrome → Settings → Autofill services → Autofill using another service so passkeys route to Dern.',
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                ),
+          ),
+        ],
       ),
     );
   }

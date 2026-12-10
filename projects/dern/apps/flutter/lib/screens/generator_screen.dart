@@ -1,8 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../bridge/models.dart';
+import '../design_system/design_system.dart';
 import '../state/dern_controller.dart';
-import '../theme/dern_theme.dart';
 
 /// Unified CSPRNG generator (`Random.secure()`) supporting Password, EFF
 /// Diceware Passphrase, PIN, API Token, SSH Ed25519, and PQC SSH
@@ -37,7 +37,8 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
   ApiTokenFormat _tokenFmt = ApiTokenFormat.base64Url;
   int _tokenBytes = 32;
   final TextEditingController _prefixCtrl = TextEditingController();
-  final TextEditingController _sshCommentCtrl = TextEditingController(text: 'alice@dern');
+  final TextEditingController _sshCommentCtrl =
+      TextEditingController(text: 'alice@dern');
   final TextEditingController _strengthProbeCtrl = TextEditingController();
 
   GeneratedSecretInfo? _latest;
@@ -81,7 +82,8 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
       GeneratorKind.apiToken => GeneratorParams.apiToken(
           tokenFormat: _tokenFmt,
           byteLen: _tokenBytes,
-          prefix: _prefixCtrl.text.trim().isEmpty ? null : _prefixCtrl.text.trim(),
+          prefix:
+              _prefixCtrl.text.trim().isEmpty ? null : _prefixCtrl.text.trim(),
         ),
       GeneratorKind.sshEd25519 =>
         GeneratorParams.sshEd25519(comment: _sshCommentCtrl.text.trim()),
@@ -104,340 +106,453 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
     final scheme = Theme.of(context).colorScheme;
     final latest = _latest;
 
-    return ListView(
-      padding: const EdgeInsets.all(20),
+    return DernPage(
+      maxWidth: 720,
       children: <Widget>[
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: GeneratorKind.values
-              .map(
-                (k) => ChoiceChip(
-                  key: Key('gen_kind_${k.wireName}'),
-                  selected: _kind == k,
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: <Widget>[
+              for (var i = 0; i < GeneratorKind.values.length; i++) ...<Widget>[
+                ChoiceChip(
+                  key: Key('gen_kind_${GeneratorKind.values[i].wireName}'),
+                  selected: _kind == GeneratorKind.values[i],
                   onSelected: (_) {
-                    setState(() => _kind = k);
+                    setState(() => _kind = GeneratorKind.values[i]);
                     _regenerate();
                   },
-                  label: Text(k.label),
+                  label: Text(GeneratorKind.values[i].label),
                 ),
-              )
-              .toList(),
+                if (i < GeneratorKind.values.length - 1)
+                  const SizedBox(width: DernSpacing.xs),
+              ],
+            ],
+          ),
         ),
-        const SizedBox(height: 14),
+        const SizedBox(height: DernInsets.groupGap),
         if (latest != null)
-          Card(
-            color: scheme.surfaceContainerHigh,
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
+          DernSurfaceGroup(
+            backgroundColor: scheme.surfaceContainerHigh,
+            padding: DernInsets.card,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                SelectableText(
+                  latest.value,
+                  key: const Key('generator_output_value'),
+                  maxLines: latest.kind == GeneratorKind.sshEd25519 ||
+                          latest.kind == GeneratorKind.sshMldsa44Ed25519
+                      ? 8
+                      : 3,
+                  style: DernTypography.monoStyle(
+                    context,
+                    fontSize: 16,
+                    weight: FontWeight.w600,
+                  ),
+                ),
+                if (latest.publicValue != null) ...<Widget>[
+                  const Divider(height: DernSpacing.lg),
+                  Text(
+                    'Public key',
+                    style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                        ),
+                  ),
+                  const SizedBox(height: DernSpacing.xxs),
                   SelectableText(
-                    latest.value,
-                    key: const Key('generator_output_value'),
-                    maxLines: latest.kind == GeneratorKind.sshEd25519 ||
-                            latest.kind == GeneratorKind.sshMldsa44Ed25519
-                        ? 8
-                        : 3,
-                    style: monoTextStyle(context, fontSize: 15, weight: FontWeight.w600),
+                    latest.publicValue!,
+                    style: DernTypography.monoStyle(context, fontSize: 12),
                   ),
-                  if (latest.publicValue != null) ...<Widget>[
-                    const Divider(height: 20),
-                    Text('Public key', style: Theme.of(context).textTheme.labelMedium),
-                    SelectableText(latest.publicValue!, style: monoTextStyle(context, fontSize: 12)),
-                    const SizedBox(height: 4),
-                    Text('Fingerprint: ${latest.fingerprint ?? ''}'),
-                  ],
-                  const SizedBox(height: 12),
-                  _StrengthMeter(strength: latest.strength),
-                  const SizedBox(height: 12),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: <Widget>[
-                      FilledButton.icon(
-                        key: const Key('generator_regenerate_btn'),
-                        onPressed: () => _regenerate(record: true),
-                        icon: const Icon(Icons.casino_outlined),
-                        label: const Text('Regenerate & record'),
-                      ),
-                      FilledButton.tonalIcon(
-                        key: const Key('generator_copy_btn'),
-                        onPressed: () => ctrl.security.copyToClipboard(latest.value, sensitive: true),
-                        icon: const Icon(Icons.copy),
-                        label: const Text('Copy (clears in 60s)'),
-                      ),
-                    ],
+                  const SizedBox(height: DernSpacing.xxs),
+                  Text(
+                    'Fingerprint: ${latest.fingerprint ?? ''}',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                        ),
                   ),
                 ],
-              ),
-            ),
-          ),
-        const SizedBox(height: 14),
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: _buildOptions(context),
-          ),
-        ),
-        const SizedBox(height: 14),
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Text('Entropy & strength checker', style: Theme.of(context).textTheme.titleMedium),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: _strengthProbeCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'Test any password or passphrase',
-                  ),
-                  onChanged: (val) async {
-                    final s = await ctrl.bridge.measureSecretStrength(val);
-                    if (mounted) setState(() => _probeStrength = s);
-                  },
-                ),
-                if (_probeStrength != null && _strengthProbeCtrl.text.isNotEmpty) ...<Widget>[
-                  const SizedBox(height: 10),
-                  _StrengthMeter(strength: _probeStrength!),
-                ],
-              ],
-            ),
-          ),
-        ),
-        const SizedBox(height: 14),
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Row(
+                const SizedBox(height: DernSpacing.md),
+                _StrengthMeter(strength: latest.strength),
+                const SizedBox(height: DernSpacing.md),
+                Wrap(
+                  spacing: DernSpacing.xs,
+                  runSpacing: DernSpacing.xs,
                   children: <Widget>[
-                    Expanded(
-                      child: Text(
-                        'Generator history (30-day retention, ${ctrl.generatorHistory.length})',
-                        style: Theme.of(context).textTheme.titleMedium,
-                      ),
+                    FilledButton.icon(
+                      key: const Key('generator_regenerate_btn'),
+                      onPressed: () => _regenerate(record: true),
+                      icon: const Icon(Icons.casino_outlined),
+                      label: const Text('Regenerate & record'),
                     ),
-                    if (ctrl.generatorHistory.isNotEmpty)
-                      TextButton(
-                        onPressed: ctrl.clearGeneratorHistory,
-                        child: const Text('Clear all'),
+                    FilledButton.tonalIcon(
+                      key: const Key('generator_copy_btn'),
+                      onPressed: () => ctrl.security.copyToClipboard(
+                        latest.value,
+                        sensitive: true,
                       ),
+                      icon: const Icon(Icons.copy_outlined),
+                      label: const Text('Copy (clears in 60s)'),
+                    ),
                   ],
                 ),
-                if (ctrl.generatorHistory.isEmpty)
-                  const Text('Generated secrets recorded in this session appear here.')
-                else
-                  for (final entry in ctrl.generatorHistory.take(10))
-                    ListTile(
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      title: Text(entry.kind.label),
-                      subtitle: Text('•••••••• (${entry.value.length} chars)'),
-                      trailing: IconButton(
-                        onPressed: () => ctrl.security.copyToClipboard(entry.value, sensitive: true),
-                        icon: const Icon(Icons.copy, size: 18),
-                      ),
-                    ),
               ],
             ),
           ),
+        const SizedBox(height: DernInsets.sectionGap),
+        DernSection(
+          title: 'Options',
+          children: _buildOptionsChildren(context),
+        ),
+        const SizedBox(height: DernInsets.groupGap),
+        DernExpandableGroup(
+          title: 'Entropy & strength checker',
+          contentPadding: DernInsets.card,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              TextField(
+                controller: _strengthProbeCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Test any password or passphrase',
+                ),
+                onChanged: (val) async {
+                  final s = await ctrl.bridge.measureSecretStrength(val);
+                  if (mounted) setState(() => _probeStrength = s);
+                },
+              ),
+              if (_probeStrength != null &&
+                  _strengthProbeCtrl.text.isNotEmpty) ...<Widget>[
+                const SizedBox(height: DernSpacing.sm),
+                _StrengthMeter(strength: _probeStrength!),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: DernInsets.groupGap),
+        DernExpandableGroup(
+          title: 'Recent history',
+          subtitle: '30-day local retention',
+          count: ctrl.generatorHistory.length,
+          children: <Widget>[
+            if (ctrl.generatorHistory.isEmpty)
+              const DernListRow(
+                showChevron: false,
+                title: Text('No recorded secrets yet'),
+                subtitle: Text('Use "Regenerate & record" to store recent entries.'),
+              )
+            else ...<Widget>[
+              for (final entry in ctrl.generatorHistory.take(10))
+                DernListRow(
+                  showChevron: false,
+                  title: Text(entry.kind.label),
+                  subtitle: Text('•••••••• (${entry.value.length} chars)'),
+                  trailing: IconButton(
+                    tooltip: 'Copy',
+                    onPressed: () => ctrl.security.copyToClipboard(
+                      entry.value,
+                      sensitive: true,
+                    ),
+                    icon: const Icon(Icons.copy_outlined, size: 19),
+                  ),
+                ),
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: DernSpacing.md,
+                  vertical: DernSpacing.xs,
+                ),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton(
+                    onPressed: ctrl.clearGeneratorHistory,
+                    child: const Text('Clear all history'),
+                  ),
+                ),
+              ),
+            ],
+          ],
         ),
       ],
     );
   }
 
-  Widget _buildOptions(BuildContext context) {
+  List<Widget> _buildOptionsChildren(BuildContext context) {
     return switch (_kind) {
-      GeneratorKind.password => Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Text('Length: $_pwLen characters'),
-            Slider(
-              min: 8,
+      GeneratorKind.password => <Widget>[
+          _SliderOptionRow(
+            label: 'Length',
+            valueLabel: '$_pwLen chars',
+            value: _pwLen.toDouble(),
+            min: 8,
+            max: 64,
+            divisions: 56,
+            onChanged: (v) {
+              setState(() => _pwLen = v.round());
+              _regenerate();
+            },
+          ),
+          SwitchListTile.adaptive(
+            value: _pwUpper,
+            onChanged: (v) {
+              setState(() => _pwUpper = v);
+              _regenerate();
+            },
+            title: const Text('Uppercase (A–Z)'),
+          ),
+          SwitchListTile.adaptive(
+            value: _pwLower,
+            onChanged: (v) {
+              setState(() => _pwLower = v);
+              _regenerate();
+            },
+            title: const Text('Lowercase (a–z)'),
+          ),
+          SwitchListTile.adaptive(
+            value: _pwDigits,
+            onChanged: (v) {
+              setState(() => _pwDigits = v);
+              _regenerate();
+            },
+            title: const Text('Digits (0–9)'),
+          ),
+          SwitchListTile.adaptive(
+            value: _pwSymbols,
+            onChanged: (v) {
+              setState(() => _pwSymbols = v);
+              _regenerate();
+            },
+            title: const Text('Symbols'),
+          ),
+          SwitchListTile.adaptive(
+            value: _pwExcludeAmbiguous,
+            onChanged: (v) {
+              setState(() => _pwExcludeAmbiguous = v);
+              _regenerate();
+            },
+            title: const Text('Exclude ambiguous (0, O, 1, l, I)'),
+          ),
+        ],
+      GeneratorKind.passphrase => <Widget>[
+          _SliderOptionRow(
+            label: 'Words (EFF 4,096 Diceware)',
+            valueLabel: '$_words words',
+            value: _words.toDouble(),
+            min: 3,
+            max: 12,
+            divisions: 9,
+            onChanged: (v) {
+              setState(() => _words = v.round());
+              _regenerate();
+            },
+          ),
+          Padding(
+            padding: DernInsets.card,
+            child: Column(
+              children: <Widget>[
+                DropdownButtonFormField<PassphraseWordCase>(
+                  initialValue: _wordCase,
+                  isExpanded: true,
+                  decoration: const InputDecoration(labelText: 'Word casing'),
+                  items: PassphraseWordCase.values
+                      .map(
+                        (c) => DropdownMenuItem<PassphraseWordCase>(
+                          value: c,
+                          child: Text(
+                            c.label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (v) {
+                    setState(() => _wordCase = v ?? PassphraseWordCase.lower);
+                    _regenerate();
+                  },
+                ),
+                const SizedBox(height: DernInsets.fieldGap),
+                DropdownButtonFormField<String>(
+                  initialValue: _separator,
+                  isExpanded: true,
+                  decoration: const InputDecoration(labelText: 'Separator'),
+                  items: const <String>['-', '.', '_', ' ']
+                      .map(
+                        (s) => DropdownMenuItem<String>(
+                          value: s,
+                          child: Text(
+                            s == ' ' ? 'Space' : s,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (v) {
+                    setState(() => _separator = v ?? '-');
+                    _regenerate();
+                  },
+                ),
+              ],
+            ),
+          ),
+          SwitchListTile.adaptive(
+            value: _phraseNumber,
+            onChanged: (v) {
+              setState(() => _phraseNumber = v);
+              _regenerate();
+            },
+            title: const Text('Include a random digit'),
+          ),
+          SwitchListTile.adaptive(
+            value: _phraseSymbol,
+            onChanged: (v) {
+              setState(() => _phraseSymbol = v);
+              _regenerate();
+            },
+            title: const Text('Include a random symbol'),
+          ),
+        ],
+      GeneratorKind.pin => <Widget>[
+          _SliderOptionRow(
+            label: 'PIN length',
+            valueLabel: '$_pinLen digits',
+            value: _pinLen.toDouble(),
+            min: 4,
+            max: 16,
+            divisions: 12,
+            onChanged: (v) {
+              setState(() => _pinLen = v.round());
+              _regenerate();
+            },
+          ),
+          SwitchListTile.adaptive(
+            value: _avoidTrivial,
+            onChanged: (v) {
+              setState(() => _avoidTrivial = v);
+              _regenerate();
+            },
+            title: const Text('Avoid repeated or sequential PINs'),
+            subtitle: const Text('Prevents patterns such as 0000 or 1234.'),
+          ),
+        ],
+      GeneratorKind.apiToken => <Widget>[
+          Padding(
+            padding: DernInsets.card,
+            child: Column(
+              children: <Widget>[
+                DropdownButtonFormField<ApiTokenFormat>(
+                  initialValue: _tokenFmt,
+                  isExpanded: true,
+                  decoration: const InputDecoration(labelText: 'Token format'),
+                  items: ApiTokenFormat.values
+                      .map(
+                        (f) => DropdownMenuItem<ApiTokenFormat>(
+                          value: f,
+                          child: Text(
+                            f.label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (v) {
+                    setState(() => _tokenFmt = v ?? ApiTokenFormat.base64Url);
+                    _regenerate();
+                  },
+                ),
+                const SizedBox(height: DernInsets.fieldGap),
+                TextField(
+                  controller: _prefixCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Optional prefix (e.g. dern_)',
+                  ),
+                  onChanged: (_) => _regenerate(),
+                ),
+              ],
+            ),
+          ),
+          if (_tokenFmt != ApiTokenFormat.uuidV4)
+            _SliderOptionRow(
+              label: 'Random bytes',
+              valueLabel: '$_tokenBytes bytes',
+              value: _tokenBytes.toDouble(),
+              min: 16,
               max: 64,
-              divisions: 56,
-              value: _pwLen.toDouble(),
+              divisions: 48,
               onChanged: (v) {
-                setState(() => _pwLen = v.round());
+                setState(() => _tokenBytes = v.round());
                 _regenerate();
               },
             ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              value: _pwUpper,
-              onChanged: (v) {
-                setState(() => _pwUpper = v);
-                _regenerate();
-              },
-              title: const Text('Uppercase (A-Z)'),
-            ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              value: _pwLower,
-              onChanged: (v) {
-                setState(() => _pwLower = v);
-                _regenerate();
-              },
-              title: const Text('Lowercase (a-z)'),
-            ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              value: _pwDigits,
-              onChanged: (v) {
-                setState(() => _pwDigits = v);
-                _regenerate();
-              },
-              title: const Text('Digits (0-9)'),
-            ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              value: _pwSymbols,
-              onChanged: (v) {
-                setState(() => _pwSymbols = v);
-                _regenerate();
-              },
-              title: const Text('Symbols'),
-            ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              value: _pwExcludeAmbiguous,
-              onChanged: (v) {
-                setState(() => _pwExcludeAmbiguous = v);
-                _regenerate();
-              },
-              title: const Text('Exclude ambiguous (0, O, 1, l, I)'),
-            ),
-          ],
-        ),
-      GeneratorKind.passphrase => Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Text('Words (EFF 4,096 Diceware): $_words'),
-            Slider(
-              min: 3,
-              max: 12,
-              divisions: 9,
-              value: _words.toDouble(),
-              onChanged: (v) {
-                setState(() => _words = v.round());
-                _regenerate();
-              },
-            ),
-            DropdownButtonFormField<PassphraseWordCase>(
-              initialValue: _wordCase,
-              decoration: const InputDecoration(labelText: 'Word casing'),
-              items: PassphraseWordCase.values
-                  .map((c) => DropdownMenuItem<PassphraseWordCase>(value: c, child: Text(c.label)))
-                  .toList(),
-              onChanged: (v) {
-                setState(() => _wordCase = v ?? PassphraseWordCase.lower);
-                _regenerate();
-              },
-            ),
-            const SizedBox(height: 10),
-            DropdownButtonFormField<String>(
-              initialValue: _separator,
-              decoration: const InputDecoration(labelText: 'Separator'),
-              items: const <String>['-', '.', '_', ' ']
-                  .map((s) => DropdownMenuItem<String>(value: s, child: Text(s == ' ' ? 'Space' : s)))
-                  .toList(),
-              onChanged: (v) {
-                setState(() => _separator = v ?? '-');
-                _regenerate();
-              },
-            ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              value: _phraseNumber,
-              onChanged: (v) {
-                setState(() => _phraseNumber = v);
-                _regenerate();
-              },
-              title: const Text('Include a random digit'),
-            ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              value: _phraseSymbol,
-              onChanged: (v) {
-                setState(() => _phraseSymbol = v);
-                _regenerate();
-              },
-              title: const Text('Include a random symbol'),
-            ),
-          ],
-        ),
-      GeneratorKind.pin => Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Text('PIN length: $_pinLen digits'),
-            Slider(
-              min: 4,
-              max: 16,
-              divisions: 12,
-              value: _pinLen.toDouble(),
-              onChanged: (v) {
-                setState(() => _pinLen = v.round());
-                _regenerate();
-              },
-            ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              value: _avoidTrivial,
-              onChanged: (v) {
-                setState(() => _avoidTrivial = v);
-                _regenerate();
-              },
-              title: const Text('Avoid repeated or sequential PINs (e.g. 0000, 1234)'),
-            ),
-          ],
-        ),
-      GeneratorKind.apiToken => Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            DropdownButtonFormField<ApiTokenFormat>(
-              initialValue: _tokenFmt,
-              decoration: const InputDecoration(labelText: 'Token format'),
-              items: ApiTokenFormat.values
-                  .map((f) => DropdownMenuItem<ApiTokenFormat>(value: f, child: Text(f.label)))
-                  .toList(),
-              onChanged: (v) {
-                setState(() => _tokenFmt = v ?? ApiTokenFormat.base64Url);
-                _regenerate();
-              },
-            ),
-            if (_tokenFmt != ApiTokenFormat.uuidV4) ...<Widget>[
-              const SizedBox(height: 10),
-              Text('Random bytes: $_tokenBytes'),
-              Slider(
-                min: 16,
-                max: 64,
-                divisions: 48,
-                value: _tokenBytes.toDouble(),
-                onChanged: (v) {
-                  setState(() => _tokenBytes = v.round());
-                  _regenerate();
-                },
-              ),
-            ],
-            TextField(
-              controller: _prefixCtrl,
-              decoration: const InputDecoration(labelText: 'Optional prefix (e.g. dern_)'),
+        ],
+      GeneratorKind.sshEd25519 || GeneratorKind.sshMldsa44Ed25519 => <Widget>[
+          Padding(
+            padding: DernInsets.card,
+            child: TextField(
+              controller: _sshCommentCtrl,
+              decoration: const InputDecoration(labelText: 'SSH key comment'),
               onChanged: (_) => _regenerate(),
             ),
-          ],
-        ),
-      GeneratorKind.sshEd25519 || GeneratorKind.sshMldsa44Ed25519 => TextField(
-          controller: _sshCommentCtrl,
-          decoration: const InputDecoration(labelText: 'SSH key comment'),
-          onChanged: (_) => _regenerate(),
-        ),
+          ),
+        ],
     };
+  }
+}
+
+class _SliderOptionRow extends StatelessWidget {
+  const _SliderOptionRow({
+    required this.label,
+    required this.valueLabel,
+    required this.value,
+    required this.min,
+    required this.max,
+    required this.divisions,
+    required this.onChanged,
+  });
+
+  final String label;
+  final String valueLabel;
+  final double value;
+  final double min;
+  final double max;
+  final int divisions;
+  final ValueChanged<double> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+        DernSpacing.md,
+        DernSpacing.sm,
+        DernSpacing.md,
+        DernSpacing.xs,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  label,
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        fontWeight: FontWeight.w500,
+                      ),
+                ),
+              ),
+              DernBadge(label: valueLabel, tone: DernBadgeTone.primary),
+            ],
+          ),
+          Slider.adaptive(
+            min: min,
+            max: max,
+            divisions: divisions,
+            value: value,
+            onChanged: onChanged,
+          ),
+        ],
+      ),
+    );
   }
 }
 
@@ -447,29 +562,39 @@ class _StrengthMeter extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final colors = context.dernColors;
     final ratio = (strength.effectiveBits / 128.0).clamp(0.05, 1.0);
-    final color = switch (strength.level) {
-      StrengthLevel.weak => scheme.error,
-      StrengthLevel.fair => DernTheme.warningAmber,
-      StrengthLevel.good => scheme.tertiary,
-      StrengthLevel.strong => scheme.primary,
+    final (Color barColor, DernBadgeTone tone) = switch (strength.level) {
+      StrengthLevel.weak => (colors.danger, DernBadgeTone.danger),
+      StrengthLevel.fair => (colors.warning, DernBadgeTone.warning),
+      StrengthLevel.good => (colors.info, DernBadgeTone.info),
+      StrengthLevel.strong => (colors.success, DernBadgeTone.success),
     };
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
         LinearProgressIndicator(
           value: ratio,
-          color: color,
+          color: barColor,
           minHeight: 6,
-          borderRadius: BorderRadius.circular(4),
+          borderRadius: BorderRadius.circular(DernRadius.xs),
         ),
-        const SizedBox(height: 6),
-        Text(
-          'Strength: ${strength.level.label} · '
-          '${strength.effectiveBits.toStringAsFixed(0)} effective bits '
-          '(Shannon ${strength.shannonBits.toStringAsFixed(0)}b, pool ${strength.poolSize})',
-          style: Theme.of(context).textTheme.bodySmall,
+        const SizedBox(height: DernSpacing.xs),
+        Row(
+          children: <Widget>[
+            DernBadge(label: strength.level.label, tone: tone),
+            const SizedBox(width: DernSpacing.xs),
+            Expanded(
+              child: Text(
+                '${strength.effectiveBits.toStringAsFixed(0)} effective bits '
+                '(Shannon ${strength.shannonBits.toStringAsFixed(0)}b, pool ${strength.poolSize})',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+              ),
+            ),
+          ],
         ),
       ],
     );

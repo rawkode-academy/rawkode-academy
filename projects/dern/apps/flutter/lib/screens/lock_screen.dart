@@ -1,10 +1,11 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../bridge/models.dart';
+import '../design_system/design_system.dart';
 import '../state/dern_controller.dart';
 
 /// Lock screen supporting passphrase unlock, hardware biometric/DeviceKey unlock,
-/// Web Companion disconnect, and Preview Sandbox exploration.
+/// and Web Companion disconnect.
 class LockScreen extends StatefulWidget {
   const LockScreen({super.key, required this.controller});
 
@@ -16,6 +17,7 @@ class LockScreen extends StatefulWidget {
 
 class _LockScreenState extends State<LockScreen> {
   final TextEditingController _passCtrl = TextEditingController();
+  bool _obscure = true;
 
   @override
   void dispose() {
@@ -30,24 +32,40 @@ class _LockScreenState extends State<LockScreen> {
     final usesDeviceKey = ctrl.unlockMethod == UnlockMethod.deviceKey;
 
     return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 440),
-        child: Card(
-          margin: const EdgeInsets.all(24),
-          child: Padding(
-            padding: const EdgeInsets.all(24),
+      child: SingleChildScrollView(
+        padding: DernInsets.pageCompact,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 420),
+          child: DernSurfaceGroup(
+            padding: const EdgeInsets.all(DernSpacing.lg),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
-                Icon(Icons.lock_outline, size: 42, color: scheme.primary),
-                const SizedBox(height: 12),
+                Center(
+                  child: Container(
+                    width: 56,
+                    height: 56,
+                    decoration: BoxDecoration(
+                      color: scheme.primaryContainer,
+                      shape: BoxShape.circle,
+                    ),
+                    child: Icon(
+                      Icons.lock_outline_rounded,
+                      size: 28,
+                      color: scheme.onPrimaryContainer,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: DernSpacing.md),
                 Text(
                   'Unlock Dern',
                   textAlign: TextAlign.center,
-                  style: Theme.of(context).textTheme.headlineSmall,
+                  style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
                 ),
-                const SizedBox(height: 6),
+                const SizedBox(height: DernSpacing.xs),
                 Text(
                   ctrl.isPreviewSandbox
                       ? 'Preview Sandbox passphrase: preview-passphrase'
@@ -57,7 +75,7 @@ class _LockScreenState extends State<LockScreen> {
                         color: scheme.onSurfaceVariant,
                       ),
                 ),
-                const SizedBox(height: 18),
+                const SizedBox(height: DernSpacing.lg),
                 if (usesDeviceKey)
                   FilledButton.icon(
                     onPressed: ctrl.busy
@@ -70,11 +88,20 @@ class _LockScreenState extends State<LockScreen> {
                   TextField(
                     key: const Key('lock_passphrase_field'),
                     controller: _passCtrl,
-                    obscureText: true,
-                    decoration: const InputDecoration(labelText: 'Keyring passphrase'),
+                    obscureText: _obscure,
+                    decoration: InputDecoration(
+                      labelText: 'Keyring passphrase',
+                      suffixIcon: IconButton(
+                        tooltip: _obscure ? 'Show passphrase' : 'Hide passphrase',
+                        onPressed: () => setState(() => _obscure = !_obscure),
+                        icon: Icon(
+                          _obscure ? Icons.visibility_outlined : Icons.visibility_off_outlined,
+                        ),
+                      ),
+                    ),
                     onSubmitted: (val) => ctrl.unlock(KeyringProtection.passphrase(val)),
                   ),
-                  const SizedBox(height: 14),
+                  const SizedBox(height: DernSpacing.md),
                   FilledButton(
                     key: const Key('lock_unlock_btn'),
                     onPressed: ctrl.busy
@@ -84,15 +111,11 @@ class _LockScreenState extends State<LockScreen> {
                   ),
                 ],
                 if (ctrl.error != null) ...<Widget>[
-                  const SizedBox(height: 12),
-                  Text(
-                    ctrl.error!,
-                    style: TextStyle(color: scheme.error, fontSize: 13),
-                    textAlign: TextAlign.center,
-                  ),
+                  const SizedBox(height: DernSpacing.sm),
+                  DernCallout.danger(message: ctrl.error!),
                 ],
                 if (ctrl.isWebCompanion) ...<Widget>[
-                  const SizedBox(height: 12),
+                  const SizedBox(height: DernSpacing.sm),
                   TextButton(
                     onPressed: ctrl.disconnectWebCompanion,
                     child: const Text('Disconnect Web Companion'),

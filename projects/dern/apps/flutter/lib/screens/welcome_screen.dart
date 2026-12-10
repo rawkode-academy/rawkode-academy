@@ -1,6 +1,8 @@
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../bridge/models.dart';
+import '../design_system/design_system.dart';
 import '../state/dern_controller.dart';
 import '../widgets/oauth_pending_card.dart';
 import '../widgets/pds_purge_sheet.dart';
@@ -21,6 +23,7 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
   final TextEditingController _companionUrlCtrl =
       TextEditingController(text: 'http://127.0.0.1:4100');
   final TextEditingController _companionTokenCtrl = TextEditingController();
+  bool _obscureCompanionToken = true;
 
   @override
   void dispose() {
@@ -34,193 +37,188 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
     final scheme = Theme.of(context).colorScheme;
     final ctrl = widget.controller;
 
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 680),
-        child: ListView(
-          padding: const EdgeInsets.all(24),
-          children: <Widget>[
-            Card(
+    final companionForm = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Text(
+          'Run `dern-agent start --web-bridge` locally and paste its loopback URL and '
+          'ephemeral bearer token. Tokens stay strictly in memory.',
+          style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: scheme.onSurfaceVariant,
+              ),
+        ),
+        const SizedBox(height: DernSpacing.sm),
+        TextField(
+          key: const Key('companion_url_field'),
+          controller: _companionUrlCtrl,
+          decoration: const InputDecoration(
+            labelText: 'Loopback Bridge URL',
+            hintText: 'http://127.0.0.1:4100',
+          ),
+        ),
+        const SizedBox(height: DernSpacing.sm),
+        TextField(
+          key: const Key('companion_token_field'),
+          controller: _companionTokenCtrl,
+          obscureText: _obscureCompanionToken,
+          decoration: InputDecoration(
+            labelText: 'Ephemeral Bearer Token',
+            suffixIcon: IconButton(
+              tooltip: _obscureCompanionToken ? 'Show token' : 'Hide token',
+              onPressed: () =>
+                  setState(() => _obscureCompanionToken = !_obscureCompanionToken),
+              icon: Icon(
+                _obscureCompanionToken
+                    ? Icons.visibility_outlined
+                    : Icons.visibility_off_outlined,
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: DernSpacing.sm),
+        FilledButton.tonalIcon(
+          key: const Key('companion_connect_btn'),
+          onPressed: ctrl.busy
+              ? null
+              : () => ctrl.connectWebCompanion(
+                    baseUrl: _companionUrlCtrl.text,
+                    bearerToken: _companionTokenCtrl.text,
+                  ),
+          icon: const Icon(Icons.link),
+          label: const Text('Connect to local companion'),
+        ),
+      ],
+    );
+
+    return DernPage(
+      maxWidth: DernBreakpoints.narrowForm,
+      children: <Widget>[
+        const SizedBox(height: DernSpacing.sm),
+        Center(
+          child: Container(
+            width: 64,
+            height: 64,
+            decoration: BoxDecoration(
               color: scheme.primaryContainer,
-              child: Padding(
-                padding: const EdgeInsets.all(20),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Row(
-                      children: <Widget>[
-                        Icon(Icons.shield_outlined, size: 32, color: scheme.onPrimaryContainer),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Text(
-                            'Dern',
-                            style: Theme.of(context).textTheme.headlineMedium?.copyWith(
-                                  color: scheme.onPrimaryContainer,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    Text(
-                      'Post-quantum end-to-end encrypted secrets manager backed by ATProto spaces. '
-                      'Your Master Password, Secret Key, and device keys never leave your hardware.',
-                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                            color: scheme.onPrimaryContainer,
-                          ),
-                    ),
-                  ],
-                ),
+              borderRadius: BorderRadius.circular(DernRadius.lg),
+            ),
+            child: Icon(
+              Icons.shield_outlined,
+              size: 32,
+              color: scheme.onPrimaryContainer,
+            ),
+          ),
+        ),
+        const SizedBox(height: DernSpacing.md),
+        Text(
+          'Dern',
+          textAlign: TextAlign.center,
+          style: Theme.of(context).textTheme.headlineMedium?.copyWith(
+                fontWeight: FontWeight.w700,
               ),
-            ),
-            const SizedBox(height: 16),
-            FilledButton.icon(
-              key: const Key('welcome_create_account_btn'),
-              onPressed: ctrl.busy
-                  ? null
-                  : () => Navigator.of(context).push(
-                        MaterialPageRoute<void>(
-                          builder: (_) => CreateAccountScreen(controller: ctrl),
-                        ),
-                      ),
-              icon: const Icon(Icons.person_add_alt_1),
-              label: const Text('Create new 2SKD account'),
-            ),
-            const SizedBox(height: 10),
-            Row(
-              children: <Widget>[
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: ctrl.busy ? null : () => _showPairOrRecoverDialog(context, recover: false),
-                    icon: const Icon(Icons.qr_code_2),
-                    label: const Text('Pair device'),
+        ),
+        const SizedBox(height: DernSpacing.xs),
+        Text(
+          'Post-quantum encrypted passwords and secrets backed by ATProto spaces.',
+          textAlign: TextAlign.center,
+          style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                color: scheme.onSurfaceVariant,
+              ),
+        ),
+        const SizedBox(height: DernSpacing.lg),
+        FilledButton.icon(
+          key: const Key('welcome_create_account_btn'),
+          onPressed: ctrl.busy
+              ? null
+              : () => Navigator.of(context).push(
+                    dernPageRoute<void>(
+                      context,
+                      title: 'Create account',
+                      (_) => CreateAccountScreen(controller: ctrl),
+                    ),
                   ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: ctrl.busy ? null : () => _showPairOrRecoverDialog(context, recover: true),
-                    icon: const Icon(Icons.key),
-                    label: const Text('Recover account'),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 20),
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Row(
-                      children: <Widget>[
-                        Icon(Icons.lan_outlined, color: scheme.primary),
-                        const SizedBox(width: 8),
-                        Text(
-                          'Connect Web Companion (127.0.0.1)',
-                          style: Theme.of(context).textTheme.titleMedium,
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      'Run `dern-agent start --web-bridge` locally and paste its loopback URL and '
-                      'ephemeral bearer token. Tokens stay strictly in memory and are never written to browser storage.',
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                            color: scheme.onSurfaceVariant,
-                          ),
-                    ),
-                    const SizedBox(height: 12),
-                    TextField(
-                      key: const Key('companion_url_field'),
-                      controller: _companionUrlCtrl,
-                      decoration: const InputDecoration(
-                        labelText: 'Loopback Bridge URL',
-                        hintText: 'http://127.0.0.1:4100',
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      key: const Key('companion_token_field'),
-                      controller: _companionTokenCtrl,
-                      obscureText: true,
-                      decoration: const InputDecoration(
-                        labelText: 'Ephemeral Bearer Token',
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    FilledButton.tonalIcon(
-                      key: const Key('companion_connect_btn'),
-                      onPressed: ctrl.busy
-                          ? null
-                          : () => ctrl.connectWebCompanion(
-                                baseUrl: _companionUrlCtrl.text,
-                                bearerToken: _companionTokenCtrl.text,
-                              ),
-                      icon: const Icon(Icons.link),
-                      label: const Text('Connect to local companion'),
-                    ),
-                  ],
-                ),
+          icon: const Icon(Icons.person_add_alt_1_outlined),
+          label: const Text('Create new 2SKD account'),
+        ),
+        const SizedBox(height: DernSpacing.sm),
+        Row(
+          children: <Widget>[
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: ctrl.busy
+                    ? null
+                    : () => _showPairOrRecoverDialog(context, recover: false),
+                icon: const Icon(Icons.qr_code_2),
+                label: const Text('Pair device'),
               ),
             ),
-            const SizedBox(height: 12),
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Row(
-                      children: <Widget>[
-                        Icon(Icons.science_outlined, color: scheme.tertiary),
-                        const SizedBox(width: 8),
-                        Text(
-                          'Interactive Preview Sandbox',
-                          style: Theme.of(context).textTheme.titleMedium,
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      'Explore Vaults, RFC 6238 TOTP, PQC passkeys, Watchtower, CSPRNG Generator, '
-                      'Travel Mode, Audit Log, Shamir Shares, and PDS purge locally in memory.',
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                            color: scheme.onSurfaceVariant,
-                          ),
-                    ),
-                    const SizedBox(height: 12),
-                    FilledButton.tonalIcon(
-                      key: const Key('preview_sandbox_btn'),
-                      onPressed: ctrl.busy
-                          ? null
-                          : () => ctrl.enterPreviewSandbox(unlockImmediately: true),
-                      icon: const Icon(Icons.play_arrow_rounded),
-                      label: const Text('Open Preview Sandbox'),
-                    ),
-                  ],
-                ),
+            const SizedBox(width: DernSpacing.sm),
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: ctrl.busy
+                    ? null
+                    : () => _showPairOrRecoverDialog(context, recover: true),
+                icon: const Icon(Icons.key_outlined),
+                label: const Text('Recover'),
               ),
-            ),
-            const SizedBox(height: 12),
-            TextButton.icon(
-              key: const Key('welcome_pds_reset_btn'),
-              style: TextButton.styleFrom(foregroundColor: scheme.error),
-              onPressed: ctrl.busy
-                  ? null
-                  : () => PdsPurgeSheet.show(
-                        context,
-                        controller: ctrl,
-                        withSignIn: true,
-                      ),
-              icon: const Icon(Icons.delete_forever_outlined),
-              label: const Text('Reset existing Dern data on PDS'),
             ),
           ],
         ),
-      ),
+        const SizedBox(height: DernInsets.sectionGap),
+        DernSection(
+          title: 'Explore offline',
+          children: <Widget>[
+            DernListRow(
+              icon: Icons.science_outlined,
+              iconColor: scheme.tertiary,
+              title: const Text('Preview Sandbox'),
+              subtitle: const Text(
+                'Try vaults, TOTP, passkeys, Watchtower, and Travel Mode in memory.',
+              ),
+              trailing: FilledButton.tonal(
+                key: const Key('preview_sandbox_btn'),
+                onPressed: ctrl.busy
+                    ? null
+                    : () => ctrl.enterPreviewSandbox(unlockImmediately: true),
+                child: const Text('Open'),
+              ),
+              showChevron: false,
+            ),
+          ],
+        ),
+        const SizedBox(height: DernSpacing.md),
+        if (kIsWeb)
+          DernSection(
+            title: 'Web Companion (127.0.0.1)',
+            child: Padding(
+              padding: DernInsets.card,
+              child: companionForm,
+            ),
+          )
+        else
+          DernExpandableGroup(
+            title: 'Connect local companion',
+            subtitle: 'Optional loopback bridge over 127.0.0.1',
+            contentPadding: DernInsets.card,
+            child: companionForm,
+          ),
+        const SizedBox(height: DernSpacing.lg),
+        Center(
+          child: TextButton.icon(
+            key: const Key('welcome_pds_reset_btn'),
+            style: TextButton.styleFrom(foregroundColor: scheme.error),
+            onPressed: ctrl.busy
+                ? null
+                : () => PdsPurgeSheet.show(
+                      context,
+                      controller: ctrl,
+                      withSignIn: true,
+                    ),
+            icon: const Icon(Icons.delete_forever_outlined, size: 18),
+            label: const Text('Reset existing Dern data on PDS'),
+          ),
+        ),
+      ],
     );
   }
 
@@ -232,6 +230,8 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
     final secretKeyCtrl = TextEditingController();
     final ticketCtrl = TextEditingController();
     var use2skd = true;
+    var obscurePass = true;
+    var obscureMaster = true;
 
     await showDialog<void>(
       context: context,
@@ -243,6 +243,7 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
             builder: (ctx, _) => SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: <Widget>[
                   TextField(
                     controller: handleCtrl,
@@ -251,29 +252,40 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
                       hintText: 'you.bsky.social',
                     ),
                   ),
-                  const SizedBox(height: 10),
+                  const SizedBox(height: DernSpacing.sm),
                   TextField(
                     controller: deviceCtrl,
                     decoration: const InputDecoration(labelText: 'Device name'),
                   ),
-                  const SizedBox(height: 10),
+                  const SizedBox(height: DernSpacing.sm),
                   if (recover) ...<Widget>[
-                    SegmentedButton<bool>(
-                      segments: const <ButtonSegment<bool>>[
-                        ButtonSegment<bool>(value: true, label: Text('2SKD')),
-                        ButtonSegment<bool>(value: false, label: Text('Legacy Kit')),
+                    DernSegmentedControl<bool>(
+                      selected: use2skd,
+                      onChanged: (v) => setDialogState(() => use2skd = v),
+                      segments: const <DernSegment<bool>>[
+                        DernSegment<bool>(value: true, label: '2SKD'),
+                        DernSegment<bool>(value: false, label: 'Legacy Kit'),
                       ],
-                      selected: <bool>{use2skd},
-                      onSelectionChanged: (s) => setDialogState(() => use2skd = s.first),
                     ),
-                    const SizedBox(height: 10),
+                    const SizedBox(height: DernSpacing.sm),
                     if (use2skd) ...<Widget>[
                       TextField(
                         controller: masterCtrl,
-                        obscureText: true,
-                        decoration: const InputDecoration(labelText: 'Master Password'),
+                        obscureText: obscureMaster,
+                        decoration: InputDecoration(
+                          labelText: 'Master Password',
+                          suffixIcon: IconButton(
+                            onPressed: () =>
+                                setDialogState(() => obscureMaster = !obscureMaster),
+                            icon: Icon(
+                              obscureMaster
+                                  ? Icons.visibility_outlined
+                                  : Icons.visibility_off_outlined,
+                            ),
+                          ),
+                        ),
                       ),
-                      const SizedBox(height: 10),
+                      const SizedBox(height: DernSpacing.sm),
                       TextField(
                         controller: secretKeyCtrl,
                         decoration: const InputDecoration(labelText: 'Secret Key (DERN-A1-...)'),
@@ -291,16 +303,24 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
                         hintText: 'dern-pair:...',
                       ),
                     ),
-                  const SizedBox(height: 10),
+                  const SizedBox(height: DernSpacing.sm),
                   TextField(
                     controller: passCtrl,
-                    obscureText: true,
-                    decoration: const InputDecoration(
+                    obscureText: obscurePass,
+                    decoration: InputDecoration(
                       labelText: 'Local device passphrase (min 8 chars)',
+                      suffixIcon: IconButton(
+                        onPressed: () => setDialogState(() => obscurePass = !obscurePass),
+                        icon: Icon(
+                          obscurePass
+                              ? Icons.visibility_outlined
+                              : Icons.visibility_off_outlined,
+                        ),
+                      ),
                     ),
                   ),
                   if (widget.controller.pendingSignInUrl != null) ...<Widget>[
-                    const SizedBox(height: 12),
+                    const SizedBox(height: DernSpacing.sm),
                     OAuthPendingCard(controller: widget.controller),
                   ],
                 ],

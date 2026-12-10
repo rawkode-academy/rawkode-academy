@@ -1,8 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../bridge/models.dart';
+import '../design_system/design_system.dart';
 import '../state/dern_controller.dart';
-import '../theme/dern_theme.dart';
 import '../widgets/reauth_export_dialog.dart';
 
 /// WebAuthn Level 3 & PQC (ML-DSA-44 / ML-DSA-65 / ML-DSA-87) passkey vault
@@ -14,44 +14,22 @@ class PasskeysScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final colors = context.dernColors;
     final passkeys = controller.passkeys;
 
-    return ListView(
-      padding: const EdgeInsets.all(20),
+    return DernPage(
+      maxWidth: 740,
       children: <Widget>[
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Row(
-              children: <Widget>[
-                Icon(Icons.fingerprint, size: 32, color: scheme.primary),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      Text(
-                        'Passkeys & PQC ML-DSA Credentials',
-                        style: Theme.of(context).textTheme.titleMedium,
-                      ),
-                      Text(
-                        'Supports FIPS 204 post-quantum ML-DSA-44/65/87, ES256, and EdDSA passkeys synced across devices.',
-                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                              color: scheme.onSurfaceVariant,
-                            ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
+        const DernCallout.info(
+          icon: Icons.fingerprint,
+          title: 'Passkeys & PQC ML-DSA Credentials',
+          message:
+              'Supports FIPS 204 post-quantum ML-DSA-44/65/87, ES256, and EdDSA passkeys synced across devices.',
         ),
-        const SizedBox(height: 12),
+        const SizedBox(height: DernInsets.groupGap),
         Wrap(
-          spacing: 8,
-          runSpacing: 8,
+          spacing: DernSpacing.xs,
+          runSpacing: DernSpacing.xs,
           children: <Widget>[
             FilledButton.icon(
               onPressed: controller.vaults.isEmpty
@@ -74,114 +52,197 @@ class PasskeysScreen extends StatelessWidget {
             ),
           ],
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: DernInsets.sectionGap),
         if (passkeys.isEmpty)
-          const Center(
-            child: Padding(
-              padding: EdgeInsets.all(24),
-              child: Text('No passkeys stored in accessible vaults yet.'),
-            ),
+          const DernEmptyState(
+            icon: Icons.key_off_outlined,
+            title: 'No passkeys stored yet',
+            message: 'Create a hardware or post-quantum ML-DSA passkey, or import via FIDO CXF.',
           )
         else
-          for (final pk in passkeys)
-            Card(
-              margin: const EdgeInsets.only(bottom: 10),
-              child: ListTile(
-                leading: CircleAvatar(
-                  backgroundColor:
-                      pk.isPostQuantum ? scheme.primaryContainer : scheme.surfaceContainerHighest,
-                  child: Icon(
-                    pk.isPostQuantum ? Icons.shield_outlined : Icons.key,
-                    color: pk.isPostQuantum ? scheme.onPrimaryContainer : scheme.onSurfaceVariant,
+          DernSection(
+            title: 'Stored passkeys (${passkeys.length})',
+            children: <Widget>[
+              for (final pk in passkeys)
+                DernListRow(
+                  icon: pk.isPostQuantum ? Icons.shield_outlined : Icons.key,
+                  title: Text(
+                    pk.rpName?.isNotEmpty == true
+                        ? '${pk.rpName} (${pk.rpId})'
+                        : pk.rpId,
+                  ),
+                  subtitle: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        '${pk.userName} · ${pk.vaultName} · signs: ${pk.signCount}',
+                      ),
+                      const SizedBox(height: DernSpacing.xxs),
+                      DernBadge(
+                        label: pk.algorithmLabel,
+                        tone: pk.isPostQuantum
+                            ? DernBadgeTone.primary
+                            : DernBadgeTone.neutral,
+                      ),
+                    ],
+                  ),
+                  showChevron: false,
+                  trailing: IconButton(
+                    tooltip: 'Delete passkey',
+                    onPressed: () async {
+                      final confirmed = await showDernConfirmDialog(
+                        context,
+                        title: 'Delete passkey?',
+                        message:
+                            'Remove ${pk.algorithmLabel} passkey for ${pk.rpId} (${pk.userName})?',
+                        confirmLabel: 'Delete passkey',
+                        destructive: true,
+                      );
+                      if (confirmed) {
+                        await controller.bridge.deletePasskey(
+                          pk.vault,
+                          pk.itemId,
+                        );
+                        await controller.refreshPasskeys();
+                      }
+                    },
+                    icon: Icon(
+                      Icons.delete_outline,
+                      size: 20,
+                      color: colors.danger,
+                    ),
                   ),
                 ),
-                title: Text(pk.rpName?.isNotEmpty == true ? '${pk.rpName} (${pk.rpId})' : pk.rpId),
-                subtitle: Text('${pk.userName} · ${pk.vaultName} · signs: ${pk.signCount}'),
-                trailing: Wrap(
-                  spacing: 6,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: <Widget>[
-                    Chip(
-                      label: Text(pk.algorithmLabel),
-                      backgroundColor: pk.isPostQuantum ? scheme.primaryContainer : null,
-                    ),
-                    IconButton(
-                      tooltip: 'Delete passkey',
-                      onPressed: () async {
-                        await controller.bridge.deletePasskey(pk.vault, pk.itemId);
-                        await controller.refreshPasskeys();
-                      },
-                      icon: const Icon(Icons.delete_outline),
-                    ),
-                  ],
-                ),
-              ),
-            ),
+            ],
+          ),
       ],
     );
   }
 
-  Future<void> _showCreatePasskeyDialog(BuildContext context, DernController ctrl) async {
+  Future<void> _showCreatePasskeyDialog(
+    BuildContext context,
+    DernController ctrl,
+  ) async {
     final rpCtrl = TextEditingController(text: 'example.com');
     final userCtrl = TextEditingController(text: 'alice@example.com');
     var vaultRef = ctrl.vaults.first.reference;
     var alg = -49; // ML-DSA-65 PQC default
 
-    await showDialog<void>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialog) => AlertDialog(
-          title: const Text('Create WebAuthn passkey'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              DropdownButtonFormField<String>(
-                initialValue: vaultRef,
-                decoration: const InputDecoration(labelText: 'Vault'),
-                items: ctrl.vaults
-                    .map((v) => DropdownMenuItem<String>(value: v.reference, child: Text(v.name)))
-                    .toList(),
-                onChanged: (v) => setDialog(() => vaultRef = v ?? vaultRef),
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialog) => AlertDialog(
+            title: const Text('Create WebAuthn passkey'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                DropdownButtonFormField<String>(
+                  initialValue: vaultRef,
+                  isExpanded: true,
+                  decoration: const InputDecoration(labelText: 'Vault'),
+                  items: ctrl.vaults
+                      .map(
+                        (v) => DropdownMenuItem<String>(
+                          value: v.reference,
+                          child: Text(
+                            v.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (v) => setDialog(() => vaultRef = v ?? vaultRef),
+                ),
+                const SizedBox(height: DernInsets.fieldGap),
+                TextField(
+                  controller: rpCtrl,
+                  decoration: const InputDecoration(labelText: 'Relying Party ID'),
+                ),
+                const SizedBox(height: DernInsets.fieldGap),
+                TextField(
+                  controller: userCtrl,
+                  decoration: const InputDecoration(labelText: 'Username'),
+                ),
+                const SizedBox(height: DernInsets.fieldGap),
+                DropdownButtonFormField<int>(
+                  initialValue: alg,
+                  isExpanded: true,
+                  decoration: const InputDecoration(labelText: 'Signature algorithm'),
+                  items: const <DropdownMenuItem<int>>[
+                    DropdownMenuItem<int>(
+                      value: -49,
+                      child: Text(
+                        'ML-DSA-65 (FIPS 204 PQC)',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    DropdownMenuItem<int>(
+                      value: -48,
+                      child: Text(
+                        'ML-DSA-44 (FIPS 204 PQC)',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    DropdownMenuItem<int>(
+                      value: -50,
+                      child: Text(
+                        'ML-DSA-87 (FIPS 204 PQC)',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    DropdownMenuItem<int>(
+                      value: -7,
+                      child: Text(
+                        'ES256 (ECDSA P-256)',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    DropdownMenuItem<int>(
+                      value: -8,
+                      child: Text(
+                        'EdDSA (Ed25519)',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ],
+                  onChanged: (v) => setDialog(() => alg = v ?? -49),
+                ),
+              ],
+            ),
+            actions: <Widget>[
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: const Text('Cancel'),
               ),
-              const SizedBox(height: 10),
-              TextField(controller: rpCtrl, decoration: const InputDecoration(labelText: 'Relying Party ID')),
-              const SizedBox(height: 10),
-              TextField(controller: userCtrl, decoration: const InputDecoration(labelText: 'Username')),
-              const SizedBox(height: 10),
-              DropdownButtonFormField<int>(
-                initialValue: alg,
-                decoration: const InputDecoration(labelText: 'Signature algorithm'),
-                items: const <DropdownMenuItem<int>>[
-                  DropdownMenuItem<int>(value: -49, child: Text('ML-DSA-65 (FIPS 204 PQC)')),
-                  DropdownMenuItem<int>(value: -48, child: Text('ML-DSA-44 (FIPS 204 PQC)')),
-                  DropdownMenuItem<int>(value: -50, child: Text('ML-DSA-87 (FIPS 204 PQC)')),
-                  DropdownMenuItem<int>(value: -7, child: Text('ES256 (ECDSA P-256)')),
-                  DropdownMenuItem<int>(value: -8, child: Text('EdDSA (Ed25519)')),
-                ],
-                onChanged: (v) => setDialog(() => alg = v ?? -49),
+              FilledButton(
+                onPressed: () async {
+                  Navigator.of(ctx).pop();
+                  await ctrl.createPasskey(
+                    PasskeyCreateParams(
+                      vault: vaultRef,
+                      rpId: rpCtrl.text.trim(),
+                      userName: userCtrl.text.trim(),
+                      algorithm: alg,
+                    ),
+                  );
+                },
+                child: const Text('Create'),
               ),
             ],
           ),
-          actions: <Widget>[
-            TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('Cancel')),
-            FilledButton(
-              onPressed: () async {
-                Navigator.of(ctx).pop();
-                await ctrl.createPasskey(
-                  PasskeyCreateParams(
-                    vault: vaultRef,
-                    rpId: rpCtrl.text.trim(),
-                    userName: userCtrl.text.trim(),
-                    algorithm: alg,
-                  ),
-                );
-              },
-              child: const Text('Create'),
-            ),
-          ],
         ),
-      ),
-    );
+      );
+    } finally {
+      rpCtrl.dispose();
+      userCtrl.dispose();
+    }
   }
 
   Future<void> _exportCxf(BuildContext context, DernController ctrl) async {
@@ -201,14 +262,23 @@ class PasskeysScreen extends StatelessWidget {
       builder: (ctx) => AlertDialog(
         title: const Text('FIDO CXF export'),
         content: SingleChildScrollView(
-          child: SelectableText(jsonOut, style: monoTextStyle(ctx, fontSize: 12)),
+          child: SelectableText(
+            jsonOut,
+            style: DernTypography.monoStyle(ctx, fontSize: 12),
+          ),
         ),
         actions: <Widget>[
           TextButton(
-            onPressed: () => ctrl.security.copyToClipboard(jsonOut, sensitive: true),
+            onPressed: () => ctrl.security.copyToClipboard(
+              jsonOut,
+              sensitive: true,
+            ),
             child: const Text('Copy (60s auto-clear)'),
           ),
-          FilledButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('Close')),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Close'),
+          ),
         ],
       ),
     );
@@ -217,27 +287,37 @@ class PasskeysScreen extends StatelessWidget {
   Future<void> _importCxf(BuildContext context, DernController ctrl) async {
     final jsonCtrl = TextEditingController();
     final vaultRef = ctrl.vaults.first.reference;
-    await showDialog<void>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Import FIDO CXF passkeys'),
-        content: TextField(
-          controller: jsonCtrl,
-          maxLines: 6,
-          decoration: const InputDecoration(labelText: 'Paste CXF JSON'),
-        ),
-        actions: <Widget>[
-          TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('Cancel')),
-          FilledButton(
-            onPressed: () async {
-              Navigator.of(ctx).pop();
-              await ctrl.bridge.importPasskeysCxf(vaultRef, jsonCtrl.text.trim());
-              await ctrl.refreshPasskeys();
-            },
-            child: const Text('Import'),
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Import FIDO CXF passkeys'),
+          content: TextField(
+            controller: jsonCtrl,
+            maxLines: 6,
+            decoration: const InputDecoration(labelText: 'Paste CXF JSON'),
           ),
-        ],
-      ),
-    );
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                Navigator.of(ctx).pop();
+                await ctrl.bridge.importPasskeysCxf(
+                  vaultRef,
+                  jsonCtrl.text.trim(),
+                );
+                await ctrl.refreshPasskeys();
+              },
+              child: const Text('Import'),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      jsonCtrl.dispose();
+    }
   }
 }

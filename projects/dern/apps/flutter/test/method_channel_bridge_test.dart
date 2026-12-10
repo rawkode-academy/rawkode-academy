@@ -342,4 +342,122 @@ void main() {
       expect(calls[2].arguments, isNull);
     });
   });
+
+  group('MethodChannelBridge CUE field tiers and Material You / appearance persistence',
+      () {
+    test('itemTypes parses primary, secondary, and tertiary tiers and defaults unknown to primary',
+        () async {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'itemTypes') {
+          return <Map<String, dynamic>>[
+            <String, dynamic>{
+              'kind': '#EmployeeBadge',
+              'description': 'Custom badge schema',
+              'open': false,
+              'fields': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'key': 'badgeNumber',
+                  'required': true,
+                  'secret': false,
+                  'multiline': false,
+                  'tier': 'primary',
+                },
+                <String, dynamic>{
+                  'key': 'building',
+                  'required': false,
+                  'secret': false,
+                  'multiline': false,
+                  'tier': 'secondary',
+                },
+                <String, dynamic>{
+                  'key': 'deskCode',
+                  'required': false,
+                  'secret': false,
+                  'multiline': false,
+                  'tier': 'tertiary',
+                },
+                <String, dynamic>{
+                  'key': 'legacyNote',
+                  'required': false,
+                  'secret': false,
+                  'multiline': true,
+                  'tier': 'unrecognised',
+                },
+              ],
+            },
+          ];
+        }
+        return null;
+      });
+
+      final bridge = MethodChannelBridge(channel: channel);
+      final types = await bridge.itemTypes('at:space/did:plc:alice/v/1');
+      expect(types, hasLength(1));
+      expect(types.single.kind, '#EmployeeBadge');
+      expect(types.single.fields[0].tier, FieldTier.primary);
+      expect(types.single.fields[1].tier, FieldTier.secondary);
+      expect(types.single.fields[2].tier, FieldTier.tertiary);
+      expect(types.single.fields[3].tier, FieldTier.primary);
+    });
+
+    test('getDynamicColorPalette, loadAppearancePrefs, and saveAppearancePrefs round-trip and tolerate missing plugin',
+        () async {
+      final calls = <MethodCall>[];
+      var saved = <String, String>{};
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        return switch (call.method) {
+          'getDynamicColorPalette' => <String, dynamic>{
+              'accent1': <String, int>{'100': 0xFFA0F2D6, '600': 0xFF006B56},
+              'accent2': <String, int>{'100': 0xFFCDE8DD, '600': 0xFF4B635B},
+              'accent3': <String, int>{'100': 0xFFC5E7FF, '600': 0xFF416277},
+              'neutral1': <String, int>{'10': 0xFFFCFCFC, '900': 0xFF191C1B},
+              'neutral2': <String, int>{'200': 0xFFBFC9C4, '700': 0xFF404945},
+            },
+          'saveAppearancePrefs' => () {
+              final args = (call.arguments as Map<dynamic, dynamic>);
+              saved = <String, String>{
+                'themePreset': args['themePreset'] as String,
+                if (args['darkFlavor'] is String)
+                  'darkFlavor': args['darkFlavor'] as String,
+                'themeMode': args['themeMode'] as String,
+              };
+              return null;
+            }(),
+          'loadAppearancePrefs' => saved,
+          _ => null,
+        };
+      });
+
+      final bridge = MethodChannelBridge(channel: channel);
+      final palette = await bridge.getDynamicColorPalette();
+      expect(palette, isNotNull);
+      expect(palette!['accent1']![600], 0xFF006B56);
+
+      await bridge.saveAppearancePrefs(
+        themePreset: 'catppuccin',
+        darkFlavor: 'macchiato',
+        themeMode: 'dark',
+      );
+      final loaded = await bridge.loadAppearancePrefs();
+      expect(loaded, <String, String>{
+        'themePreset': 'catppuccin',
+        'darkFlavor': 'macchiato',
+        'themeMode': 'dark',
+      });
+
+      // Missing plugin returns null cleanly without throwing.
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+      expect(await bridge.getDynamicColorPalette(), isNull);
+      expect(await bridge.loadAppearancePrefs(), isNull);
+      await bridge.saveAppearancePrefs(
+        themePreset: 'dern',
+        darkFlavor: 'default',
+        themeMode: 'system',
+      );
+    });
+  });
 }

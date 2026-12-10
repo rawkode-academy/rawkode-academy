@@ -464,7 +464,7 @@ class QrCodeView extends StatelessWidget {
     return Container(
       width: size,
       height: size,
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(14),
@@ -472,7 +472,7 @@ class QrCodeView extends StatelessWidget {
       ),
       child: CustomPaint(
         painter: _QrPainter(matrix),
-        size: Size.square(size - 24),
+        size: Size.square(size - 32),
       ),
     );
   }
