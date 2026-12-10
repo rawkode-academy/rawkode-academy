@@ -831,6 +831,38 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
     final obscure = spec.secret && !spec.multiline && !isRevealed;
     final canGenerate = _isGeneratableField(spec);
 
+    const urlFieldKeys = <String>{
+      'url',
+      'website',
+      'adminUrl',
+      'host',
+      'rpId',
+      'userHandle',
+      'totp',
+      'did',
+    };
+    const technicalFieldKeys = <String>{
+      'username',
+      'user',
+      'userName',
+      'publicKey',
+      'address',
+      'derivationPath',
+      'macAddress',
+      'credentialId',
+    };
+    final isUrlField = urlFieldKeys.contains(spec.key);
+    final isEmailField = spec.key == 'email';
+    final disableTextAssist = spec.secret ||
+        isUrlField ||
+        isEmailField ||
+        technicalFieldKeys.contains(spec.key);
+    final keyboardType = spec.multiline
+        ? TextInputType.multiline
+        : (isUrlField
+            ? TextInputType.url
+            : (isEmailField ? TextInputType.emailAddress : null));
+
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
@@ -840,6 +872,17 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
             controller: ctrl,
             obscureText: obscure,
             maxLines: spec.multiline ? 4 : 1,
+            keyboardType: keyboardType,
+            textCapitalization: TextCapitalization.none,
+            autocorrect: !disableTextAssist,
+            enableSuggestions: !disableTextAssist,
+            smartDashesType:
+                disableTextAssist ? SmartDashesType.disabled : null,
+            smartQuotesType:
+                disableTextAssist ? SmartQuotesType.disabled : null,
+            spellCheckConfiguration: disableTextAssist
+                ? const SpellCheckConfiguration.disabled()
+                : null,
             decoration: InputDecoration(
               labelText: spec.required ? '$label *' : label,
               hintText: spec.hint,
@@ -929,7 +972,16 @@ class _ItemEditorScreenState extends State<ItemEditorScreen> {
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
                 TextField(
+                  key: const Key('item_editor_add_url_field'),
                   controller: urlCtrl,
+                  keyboardType: TextInputType.url,
+                  textCapitalization: TextCapitalization.none,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  smartDashesType: SmartDashesType.disabled,
+                  smartQuotesType: SmartQuotesType.disabled,
+                  spellCheckConfiguration:
+                      const SpellCheckConfiguration.disabled(),
                   decoration: const InputDecoration(
                     labelText: 'URL or androidapp:// URI',
                   ),

@@ -158,11 +158,26 @@ class PasskeysScreen extends StatelessWidget {
                 const SizedBox(height: DernInsets.fieldGap),
                 TextField(
                   controller: rpCtrl,
+                  keyboardType: TextInputType.url,
+                  textCapitalization: TextCapitalization.none,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  smartDashesType: SmartDashesType.disabled,
+                  smartQuotesType: SmartQuotesType.disabled,
+                  spellCheckConfiguration:
+                      const SpellCheckConfiguration.disabled(),
                   decoration: const InputDecoration(labelText: 'Relying Party ID'),
                 ),
                 const SizedBox(height: DernInsets.fieldGap),
                 TextField(
                   controller: userCtrl,
+                  textCapitalization: TextCapitalization.none,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  smartDashesType: SmartDashesType.disabled,
+                  smartQuotesType: SmartQuotesType.disabled,
+                  spellCheckConfiguration:
+                      const SpellCheckConfiguration.disabled(),
                   decoration: const InputDecoration(labelText: 'Username'),
                 ),
                 const SizedBox(height: DernInsets.fieldGap),

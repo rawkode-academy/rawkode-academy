@@ -121,7 +121,12 @@ class _OAuthPendingCardState extends State<OAuthPendingCard> {
             controller: _urlCtrl,
             enabled: !_submitting,
             keyboardType: TextInputType.url,
+            textCapitalization: TextCapitalization.none,
             autocorrect: false,
+            enableSuggestions: false,
+            smartDashesType: SmartDashesType.disabled,
+            smartQuotesType: SmartQuotesType.disabled,
+            spellCheckConfiguration: const SpellCheckConfiguration.disabled(),
             style: DernTypography.monoStyle(context, fontSize: 13),
             decoration: const InputDecoration(
               labelText: 'Callback URL',

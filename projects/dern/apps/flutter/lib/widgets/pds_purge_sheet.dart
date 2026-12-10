@@ -126,7 +126,16 @@ class _PdsPurgeSheetState extends State<PdsPurgeSheet> {
                   const SizedBox(height: DernSpacing.md),
                   if (widget.withSignIn && plan == null && summary == null) ...<Widget>[
                     TextField(
+                      key: const Key('pds_purge_handle_field'),
                       controller: _handleCtrl,
+                      keyboardType: TextInputType.url,
+                      textCapitalization: TextCapitalization.none,
+                      autocorrect: false,
+                      enableSuggestions: false,
+                      smartDashesType: SmartDashesType.disabled,
+                      smartQuotesType: SmartQuotesType.disabled,
+                      spellCheckConfiguration:
+                          const SpellCheckConfiguration.disabled(),
                       decoration: const InputDecoration(
                         labelText: 'Handle or DID',
                         hintText: 'you.bsky.social',
@@ -196,6 +205,14 @@ class _PdsPurgeSheetState extends State<PdsPurgeSheet> {
                     TextField(
                       key: const Key('pds_purge_confirm_did_field'),
                       controller: _confirmDidCtrl,
+                      keyboardType: TextInputType.url,
+                      textCapitalization: TextCapitalization.none,
+                      autocorrect: false,
+                      enableSuggestions: false,
+                      smartDashesType: SmartDashesType.disabled,
+                      smartQuotesType: SmartQuotesType.disabled,
+                      spellCheckConfiguration:
+                          const SpellCheckConfiguration.disabled(),
                       decoration: InputDecoration(
                         labelText: 'Confirm DID',
                         hintText: plan.did,

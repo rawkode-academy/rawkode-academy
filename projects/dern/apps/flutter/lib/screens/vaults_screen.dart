@@ -1153,14 +1153,32 @@ class _VaultsScreenState extends State<VaultsScreen> {
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
               TextField(
+                key: const Key('join_vault_ref_field'),
                 controller: refCtrl,
+                keyboardType: TextInputType.url,
+                textCapitalization: TextCapitalization.none,
+                autocorrect: false,
+                enableSuggestions: false,
+                smartDashesType: SmartDashesType.disabled,
+                smartQuotesType: SmartQuotesType.disabled,
+                spellCheckConfiguration:
+                    const SpellCheckConfiguration.disabled(),
                 decoration: const InputDecoration(
                   labelText: 'Vault reference (at:space/...)',
                 ),
               ),
               const SizedBox(height: DernInsets.fieldGap),
               TextField(
+                key: const Key('join_vault_fp_field'),
                 controller: fpCtrl,
+                keyboardType: TextInputType.url,
+                textCapitalization: TextCapitalization.none,
+                autocorrect: false,
+                enableSuggestions: false,
+                smartDashesType: SmartDashesType.disabled,
+                smartQuotesType: SmartQuotesType.disabled,
+                spellCheckConfiguration:
+                    const SpellCheckConfiguration.disabled(),
                 decoration: const InputDecoration(
                   labelText: 'Owner root fingerprint (optional if pinned)',
                 ),

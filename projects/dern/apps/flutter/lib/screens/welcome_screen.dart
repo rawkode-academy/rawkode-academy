@@ -51,6 +51,13 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
         TextField(
           key: const Key('companion_url_field'),
           controller: _companionUrlCtrl,
+          keyboardType: TextInputType.url,
+          textCapitalization: TextCapitalization.none,
+          autocorrect: false,
+          enableSuggestions: false,
+          smartDashesType: SmartDashesType.disabled,
+          smartQuotesType: SmartQuotesType.disabled,
+          spellCheckConfiguration: const SpellCheckConfiguration.disabled(),
           decoration: const InputDecoration(
             labelText: 'Loopback Bridge URL',
             hintText: 'http://127.0.0.1:4100',
@@ -246,7 +253,16 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: <Widget>[
                   TextField(
+                    key: const Key('welcome_handle_did_field'),
                     controller: handleCtrl,
+                    keyboardType: TextInputType.url,
+                    textCapitalization: TextCapitalization.none,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    smartDashesType: SmartDashesType.disabled,
+                    smartQuotesType: SmartQuotesType.disabled,
+                    spellCheckConfiguration:
+                        const SpellCheckConfiguration.disabled(),
                     decoration: const InputDecoration(
                       labelText: 'Handle or DID',
                       hintText: 'you.bsky.social',
@@ -288,16 +304,38 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
                       const SizedBox(height: DernSpacing.sm),
                       TextField(
                         controller: secretKeyCtrl,
+                        textCapitalization: TextCapitalization.none,
+                        autocorrect: false,
+                        enableSuggestions: false,
+                        smartDashesType: SmartDashesType.disabled,
+                        smartQuotesType: SmartQuotesType.disabled,
+                        spellCheckConfiguration:
+                            const SpellCheckConfiguration.disabled(),
                         decoration: const InputDecoration(labelText: 'Secret Key (DERN-A1-...)'),
                       ),
                     ] else
                       TextField(
                         controller: secretKeyCtrl,
+                        textCapitalization: TextCapitalization.none,
+                        autocorrect: false,
+                        enableSuggestions: false,
+                        smartDashesType: SmartDashesType.disabled,
+                        smartQuotesType: SmartQuotesType.disabled,
+                        spellCheckConfiguration:
+                            const SpellCheckConfiguration.disabled(),
                         decoration: const InputDecoration(labelText: 'Recovery Kit (DERN-...)'),
                       ),
                   ] else
                     TextField(
                       controller: ticketCtrl,
+                      keyboardType: TextInputType.url,
+                      textCapitalization: TextCapitalization.none,
+                      autocorrect: false,
+                      enableSuggestions: false,
+                      smartDashesType: SmartDashesType.disabled,
+                      smartQuotesType: SmartQuotesType.disabled,
+                      spellCheckConfiguration:
+                          const SpellCheckConfiguration.disabled(),
                       decoration: const InputDecoration(
                         labelText: 'Pairing ticket (optional)',
                         hintText: 'dern-pair:...',

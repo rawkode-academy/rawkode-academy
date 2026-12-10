@@ -107,6 +107,14 @@ class _CreateAccountScreenState extends State<CreateAccountScreen> {
                         TextField(
                           key: const Key('create_handle_field'),
                           controller: _handleCtrl,
+                          keyboardType: TextInputType.url,
+                          textCapitalization: TextCapitalization.none,
+                          autocorrect: false,
+                          enableSuggestions: false,
+                          smartDashesType: SmartDashesType.disabled,
+                          smartQuotesType: SmartQuotesType.disabled,
+                          spellCheckConfiguration:
+                              const SpellCheckConfiguration.disabled(),
                           decoration: const InputDecoration(
                             labelText: 'ATProto Handle or DID',
                             hintText: 'alice.bsky.social',
