@@ -10,8 +10,15 @@ schema.#Project
 
 name: "dern"
 
-// Tools (Rust, Go, Node 24, jq, cargo-deny and cargo-fuzz) come from
-// flake.nix, locally and in CI. Nothing here reads a secret.
+// Tools (Rust, Go, Node 24, jq, cargo-deny, cargo-fuzz, Flutter and the
+// Android SDK) come from flake.nix, locally and in CI.
+
+// playRelease reads the Android upload key and the Play publisher service
+// account from Infisical via GitHub OIDC (`labels: ["infisical"]`). No other
+// task is labelled "infisical", so no other job requests an Infisical token.
+_ciInfisicalOidc: true
+
+_dernSecret: _infisicalSecret & {secretPath: "/projects/dern"}
 
 let _t = tasks
 
@@ -24,6 +31,96 @@ let _rust = [
 	"flake.lock",
 	"env.cue",
 ]
+
+// The Play release builds the Android App Bundle from the Flutter app with
+// dern-mobile and the Go bridge bundled.
+let _playInputs = list.Concat([
+	_rust,
+	[
+		"apps/flutter/pubspec.yaml",
+		"apps/flutter/pubspec.lock",
+		"apps/flutter/lib/**",
+		"apps/flutter/android/**",
+		"scripts/flutter.sh",
+		"scripts/publish-play.mjs",
+		"scripts/publish-play.test.mjs",
+		"scripts/publish-play.sh",
+	],
+])
+
+let _androidSdkSetupStep = {
+	name: "Install Android SDK 36 & NDK 28"
+	run: """
+		set -euo pipefail
+		sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+		sdkmanager_bin="$(ls -1 "$sdk_root"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
+		if [ -z "$sdkmanager_bin" ]; then
+		  echo "::error::sdkmanager not found under $sdk_root/cmdline-tools" >&2
+		  exit 1
+		fi
+		{ yes || true; } | "$sdkmanager_bin" --sdk_root="$sdk_root" --licenses >/dev/null || true
+		"$sdkmanager_bin" --sdk_root="$sdk_root" "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+		{
+		  echo "ANDROID_HOME=$sdk_root"
+		  echo "ANDROID_SDK_ROOT=$sdk_root"
+		  echo "ANDROID_NDK_HOME=$sdk_root/ndk/28.2.13676358"
+		} >> "$GITHUB_ENV"
+		{
+		  echo "$(dirname "$sdkmanager_bin")"
+		  echo "$sdk_root/platform-tools"
+		} >> "$GITHUB_PATH"
+		"""
+	}
+
+// cuenv sets a task's env itself, so a GitHub expression there arrives
+// unexpanded. Pass the manual inputs through the job environment instead
+// (push runs have no inputs and get the defaults).
+let _playInputsStep = {
+	name: "Pass Play release inputs"
+	env: {
+		INPUT_TRACK:  "${{ inputs.track || 'internal' }}"
+		INPUT_STATUS: "${{ inputs.status || 'auto' }}"
+	}
+	run: """
+		{
+		  echo "PLAY_TRACK=$INPUT_TRACK"
+		  echo "PLAY_RELEASE_STATUS=$INPUT_STATUS"
+		} >> "$GITHUB_ENV"
+		"""
+	}
+
+let _flutterSetupStep = {
+	name: "Setup Flutter"
+	uses: "subosito/flutter-action@v2"
+	with: {
+		"flutter-version": "3.50.0"
+		channel:           "stable"
+		cache:             true
+	}
+	}
+
+let _javaSetupStep = {
+	name: "Setup Java 17"
+	uses: "actions/setup-java@v5"
+	with: {
+		distribution:   "temurin"
+		"java-version": "17"
+	}
+	}
+
+let _rustCacheStep = {
+	name: "Cache Rust Android targets"
+	uses: "Swatinem/rust-cache@v2"
+	with: {
+		workspaces: "projects/dern"
+		key:        "flutter-android"
+	}
+	}
+
+let _cargoNdkStep = {
+	name: "Install cargo-ndk"
+	run:  "PATH=\"${CARGO_HOME:-$HOME/.cargo}/bin:$PATH\" cargo install cargo-ndk --locked --version 4.1.2"
+	}
 
 // Pull request jobs run code anyone with write access can change, so they get
 // the same read-only token as the repository's pullRequest pipelines.
@@ -67,6 +164,36 @@ ci: pipelines: {
 	}
 	fuzz: _readOnly & _onPullRequestAndMain & {
 		tasks: [_t.fuzz]
+	}
+
+	// Publishes to Google Play: the internal track on every change to main, any
+	// track by hand.
+	playRelease: {
+		mode:        "expanded"
+		environment: "production"
+		concurrency: {
+			group:            "dern-play-release"
+			cancelInProgress: false
+	}
+	when: {
+		branch: ["main"]
+		defaultBranch: true
+			manual: {
+				track: {
+					description: "Google Play track"
+					default:     "internal"
+					type:        "choice"
+					options:     ["internal", "alpha", "beta", "production"]
+	}
+				status: {
+					description: "Release status (auto falls back to draft on draft Play apps)"
+					default:     "auto"
+					type:        "choice"
+					options:     ["auto", "completed", "draft"]
+	}
+	}
+	}
+		tasks: [_t.playRelease]
 	}
 
 	// A new RustSec advisory against Cargo.lock fails without a code change.
@@ -138,5 +265,48 @@ tasks: {
 		command:     "bash"
 		args: ["scripts/fuzz.sh", "120"]
 		inputs: list.Concat([_rust, ["fuzz/**", "scripts/fuzz.sh"]])
+	}
+
+	playRelease: schema.#Task & {
+		description: "Build a Play-signed AAB from the Flutter app and publish it to Google Play"
+		command:     "bash"
+		args:        ["-euo", "pipefail", "-c", "node --test scripts/publish-play.test.mjs && bash scripts/publish-play.sh"]
+		inputs:      _playInputs
+		labels:      ["infisical"]
+		env: {
+			ANDROID_UPLOAD_KEYSTORE_BASE64:   _dernSecret & {secretName: "ANDROID_UPLOAD_KEYSTORE_BASE64"}
+			ANDROID_UPLOAD_KEYSTORE_PASSWORD: _dernSecret & {secretName: "ANDROID_UPLOAD_KEYSTORE_PASSWORD"}
+			ANDROID_UPLOAD_KEY_ALIAS:         _dernSecret & {secretName: "ANDROID_UPLOAD_KEY_ALIAS"}
+			ANDROID_UPLOAD_KEY_PASSWORD:      _dernSecret & {secretName: "ANDROID_UPLOAD_KEY_PASSWORD"}
+			GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: _dernSecret & {secretName: "GOOGLE_PLAY_SERVICE_ACCOUNT_JSON"}
+	}
+		ci: github: {
+			environment: "production"
+			steps: {
+				before: [
+					{
+						name: "Setup Rust Android targets"
+						uses: "dtolnay/rust-toolchain@stable"
+						with: targets: "aarch64-linux-android,armv7-linux-androideabi"
+					},
+					_rustCacheStep,
+					_cargoNdkStep,
+					_javaSetupStep,
+					_androidSdkSetupStep,
+					_flutterSetupStep,
+					_playInputsStep,
+]
+				after: [{
+					name: "Upload signed Android App Bundle"
+					if:   "always()"
+					uses: "actions/upload-artifact@v4"
+					with: {
+						name:                "dern-play-release-aab"
+						path:                "projects/dern/apps/flutter/build/app/outputs/bundle/release/app-release.aab"
+						"if-no-files-found": "warn"
+	}
+				}]
+	}
+	}
 	}
 }
