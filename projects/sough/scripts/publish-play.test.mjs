@@ -79,7 +79,7 @@ test('uploadBundleToPlay runs edit -> upload -> track -> commit in order', async
       assert.equal(payload.releases[0].name, 'abc123');
       return new Response(JSON.stringify({ track: 'internal' }), { status: 200 });
     }
-    if (url.endsWith('/edits/edit-123/commit')) {
+    if (url.endsWith('/edits/edit-123:commit')) {
       return new Response(JSON.stringify({ id: 'edit-123' }), { status: 200 });
     }
     return new Response('unexpected', { status: 500 });
@@ -135,7 +135,7 @@ test('uploadBundleToPlay falls back to draft when status=auto hits Play draft-ap
       }
       return new Response(JSON.stringify({ track: 'internal' }), { status: 200 });
     }
-    if (url.endsWith('/edits/edit-999/commit')) {
+    if (url.endsWith('/edits/edit-999:commit')) {
       return new Response(JSON.stringify({ id: 'edit-999' }), { status: 200 });
     }
     return new Response('unexpected', { status: 500 });
@@ -154,4 +154,48 @@ test('uploadBundleToPlay falls back to draft when status=auto hits Play draft-ap
   assert.deepEqual(trackStatuses, ['completed', 'draft']);
   assert.equal(result.status, 'draft');
   assert.equal(logs.length, 1);
+});
+
+test('uploadBundleToPlay falls back to draft when status=auto hits the draft-app error at commit', async () => {
+  const trackStatuses = [];
+  let commits = 0;
+  const fetchImpl = async (url, init = {}) => {
+    if (url.endsWith('/edits')) {
+      return new Response(JSON.stringify({ id: 'edit-555' }), { status: 200 });
+    }
+    if (url.includes('/bundles?uploadType=media')) {
+      return new Response(JSON.stringify({ versionCode: 9 }), { status: 200 });
+    }
+    if (url.endsWith('/tracks/internal')) {
+      trackStatuses.push(JSON.parse(init.body).releases[0].status);
+      return new Response(JSON.stringify({ track: 'internal' }), { status: 200 });
+    }
+    if (url.endsWith('/edits/edit-555:commit')) {
+      commits += 1;
+      if (trackStatuses.at(-1) === 'completed') {
+        return new Response(
+          JSON.stringify({
+            error: { code: 400, message: 'Only releases with status draft may be created on draft app.' },
+          }),
+          { status: 400 },
+        );
+      }
+      return new Response(JSON.stringify({ id: 'edit-555' }), { status: 200 });
+    }
+    return new Response('unexpected', { status: 500 });
+  };
+
+  const result = await uploadBundleToPlay({
+    packageName: 'academy.rawkode.sough',
+    aabBytes: Buffer.from('fake-aab'),
+    track: 'internal',
+    status: 'auto',
+    accessToken: 'tok-xyz',
+    fetchImpl,
+    logger: { log: () => {} },
+  });
+
+  assert.deepEqual(trackStatuses, ['completed', 'draft']);
+  assert.equal(commits, 2);
+  assert.equal(result.status, 'draft');
 });

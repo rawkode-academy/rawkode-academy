@@ -237,15 +237,40 @@ export async function uploadBundleToPlay({
     );
   }
 
-  // 4. Commit edit
-  const commitRes = await fetchImpl(
-    `${apiBase}/edits/${encodeURIComponent(editId)}/commit`,
-    {
+  // 4. Commit edit (a custom method: `:commit`, not `/commit`)
+  const commitEdit = () =>
+    fetchImpl(`${apiBase}/edits/${encodeURIComponent(editId)}:commit`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${accessToken}` },
-    },
-  );
-  const commitData = await readJsonOrText(commitRes);
+    });
+
+  let commitRes = await commitEdit();
+  let commitData = await readJsonOrText(commitRes);
+
+  // Play can refuse a completed release on a draft app at commit rather than
+  // at the track update.
+  if (
+    !commitRes.ok &&
+    status === 'auto' &&
+    effectiveStatus !== 'draft' &&
+    commitRes.status === 400 &&
+    /draft/i.test(commitData.text)
+  ) {
+    logger.log(
+      'Play Console rejected committing a completed release on a draft app; retrying with status="draft".',
+    );
+    effectiveStatus = 'draft';
+    trackRes = await putTrack('draft');
+    trackData = await readJsonOrText(trackRes);
+    if (!trackRes.ok) {
+      throw new Error(
+        `Failed to update Play track "${track}" with status "draft" (${trackRes.status}): ${trackData.text}`,
+      );
+    }
+    commitRes = await commitEdit();
+    commitData = await readJsonOrText(commitRes);
+  }
+
   if (!commitRes.ok) {
     throw new Error(`Failed to commit Play edit ${editId} (${commitRes.status}): ${commitData.text}`);
   }
