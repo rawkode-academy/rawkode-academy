@@ -81,6 +81,30 @@ describe("pages", () => {
 		expect(state.orgs.get("acme")!.groups.get("platform")!.groups.has("tools")).toBe(true);
 	});
 
+	test("an owner creates a top-level repository from the home page and lands on it", async () => {
+		const { state } = as(sampleOwner());
+		const { wrapper, router } = await mountAt("/");
+		await settleUntil(() => wrapper.text().includes("New repository"));
+		await wrapper.findAll("button").find((b) => b.text().includes("New repository"))!.trigger("click");
+		await wrapper.find("form input").setValue("handbook");
+		await wrapper.find("form").trigger("submit");
+		await settleUntil(() => router.currentRoute.value.fullPath === "/handbook");
+		expect(router.currentRoute.value.fullPath).toBe("/handbook");
+		expect(state.repos.has("handbook")).toBe(true);
+	});
+
+	test.each([
+		["reader", sampleReader],
+		["participant", sampleParticipant],
+	])("a %s sees no create controls on the home page", async (_who, me) => {
+		as(me());
+		const { wrapper } = await mountAt("/");
+		await settleUntil(() => wrapper.text().includes("acme"));
+		const labels = wrapper.findAll("button").map((b) => b.text().trim());
+		expect(labels).not.toContain("New group");
+		expect(labels).not.toContain("New repository");
+	});
+
 	test("a nested repository's path opens its overview, with its groups as breadcrumbs", async () => {
 		as(sampleOwner());
 		const { wrapper } = await mountAt("/acme/platform/web", App);
