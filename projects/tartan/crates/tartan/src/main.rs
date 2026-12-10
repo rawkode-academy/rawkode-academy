@@ -156,6 +156,16 @@ async fn main() -> Result<()> {
     })?;
 
     let serve_config = ServeConfig::from_env()?;
+    // A remote engine has no pool for this process until it is created (rivetkit only does
+    // that for an engine on this machine).
+    tartan::engine_pool::ensure(
+        &serve_config.endpoint,
+        serve_config.token.as_deref(),
+        &serve_config.namespace,
+        &serve_config.pool_name,
+        MIGRATE_DEADLINE,
+    )
+    .await?;
     let client = Client::new(
         ClientConfig::new(&serve_config.endpoint)
             .token_opt(serve_config.token.clone())
