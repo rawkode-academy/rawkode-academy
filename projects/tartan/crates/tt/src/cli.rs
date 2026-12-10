@@ -394,7 +394,7 @@ mod tests {
         assert_eq!(
             names,
             [
-                "login", "logout", "status", "token", "identity", "sign", "admin"
+                "login", "logout", "status", "token", "repo", "identity", "sign", "admin"
             ]
         );
     }
