@@ -330,3 +330,42 @@ export interface ConfigStatus {
 	applied: { commit: string } | null;
 	pending: { commit: string; waiting_on: "signature_check" | "signing_violation" | "evaluation" } | null;
 }
+
+/** One step of an import, in order: `repository`, `code`, `configuration`, `issues`. */
+export interface ImportStep {
+	id: "repository" | "code" | "configuration" | "issues";
+	title: string;
+	state: "pending" | "running" | "done" | "skipped" | "failed";
+	detail?: string;
+}
+
+/** `GET /-/api/imports/<id>`: an import from GitHub, as it runs. */
+export interface ImportJob {
+	id: string;
+	source: "github";
+	/** `owner/name` on GitHub. */
+	repository: string;
+	/** The repository's path in the tree. */
+	path: string;
+	code: boolean;
+	issues: boolean;
+	state: "running" | "done" | "failed";
+	steps: ImportStep[];
+	error?: string;
+	started_at: number;
+	finished_at?: number;
+}
+
+/** `POST /-/api/imports`. */
+export interface ImportRequest {
+	/** `owner/name`, or the repository's GitHub URL. */
+	repository: string;
+	/** The group to import into; empty for the top level. */
+	into: string;
+	/** The new repository's name; the GitHub name, lowercased, when left out. */
+	slug?: string;
+	code: boolean;
+	issues: boolean;
+	/** A GitHub token, for a private repository or GitHub's higher rate limit. Used once, never stored. */
+	token?: string;
+}

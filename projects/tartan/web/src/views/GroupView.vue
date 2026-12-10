@@ -5,6 +5,7 @@ import { RouterLink, useRouter } from "vue-router";
 import { css } from "styled-system/css";
 import { Avatar, Badge, Button } from "../components/ds";
 import CreateSlugForm from "../components/CreateSlugForm.vue";
+import DeleteNodeDialog from "../components/DeleteNodeDialog.vue";
 import CopyButton from "../components/ui/CopyButton.vue";
 import EmptyState from "../components/ui/EmptyState.vue";
 import Icon from "../components/ui/Icon.vue";
@@ -22,6 +23,7 @@ const router = useRouter();
 
 const children = computed(() => props.node.children ?? []);
 const creating = ref<"group" | "repo" | null>(null);
+const deleting = ref(false);
 const toggle = (kind: "group" | "repo") => (creating.value = creating.value === kind ? null : kind);
 
 const create = async (slug: string) => {
@@ -135,7 +137,13 @@ const styles = {
 		</template>
 		<template v-if="hasRight('admin')" #actions>
 			<Button icon="org" :aria-expanded="creating === 'group'" @click="toggle('group')">New group</Button>
+			<Button icon="download" :to="{ name: 'import', query: { into: props.path } }">Import from GitHub</Button>
 			<Button variant="solid" icon="plus" :aria-expanded="creating === 'repo'" @click="toggle('repo')">New repository</Button>
+			<DeleteNodeDialog v-if="children.length === 0" v-model:open="deleting" :path="props.path" kind="group">
+				<template #trigger>
+					<Button variant="danger" icon="trash" data-testid="delete-group">Delete group</Button>
+				</template>
+			</DeleteNodeDialog>
 		</template>
 	</PageHeader>
 

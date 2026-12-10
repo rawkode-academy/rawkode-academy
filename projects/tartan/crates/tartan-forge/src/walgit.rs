@@ -86,6 +86,29 @@ impl GitHost for WalgitClient {
         Ok(())
     }
 
+    async fn delete_repo(&self, owner: &str, name: &str) -> Result<()> {
+        // walgit's `DELETE /{owner}/{repo}/api` drops the manifest and every object under the
+        // repository's prefix; it needs an admin token.
+        let url = format!("{}/{owner}/{name}/api", self.base_url);
+        let mut request = self.http.delete(&url);
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        let response = request
+            .send()
+            .await
+            .with_context(|| format!("DELETE {url}"))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND || status.is_success() {
+            return Ok(());
+        }
+        let body = response.text().await.unwrap_or_default();
+        bail!(
+            "DELETE {url}: {status}: {}",
+            body.chars().take(300).collect::<String>()
+        );
+    }
+
     fn clone_url(&self, owner: &str, name: &str) -> String {
         format!("{}/{owner}/{name}.git", self.base_url)
     }

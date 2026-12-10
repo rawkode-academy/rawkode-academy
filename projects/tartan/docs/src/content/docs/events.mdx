@@ -65,6 +65,8 @@ An extension installation receives the events matching its manifest's `subscribe
 | `group.created` | group | a child group is created (the root group's log holds the top-level ones), with its `path` and `parent_id` |
 | `group.ready` | group | the group actor is set up |
 | `repo.created` | group | a repository is created in the group, with its `path`, `parent_id` and `clone_url` |
+| `group.deleted` | group | an empty child group is deleted, with its `group_id`, `path` and `parent_id` |
+| `repo.deleted` | group | a repository in the group is deleted with its Git history and installations, with its `repo_id`, `path` and `parent_id` |
 | `forge.migrated` | forge | an org-based forge finished migrating to groups |
 | `repo.ready` | repo | the repository exists on the Git host |
 | `push.accepted` | repo | walgit committed a push |

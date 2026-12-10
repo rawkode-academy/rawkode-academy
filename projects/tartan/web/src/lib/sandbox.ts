@@ -427,6 +427,7 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 			if (method === "GET") {
 				return json(200, { children: await childrenOf(root, []), open_issues: await groupOpen(root, []) });
 			}
+			if (method === "DELETE") throw new Refusal(400, "the top level cannot be deleted");
 			return create(root, []);
 		}
 		const subgroup = group.groups.get(last);
@@ -446,11 +447,22 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 					children: await childrenOf(subgroup, base),
 				});
 			}
+			if (method === "DELETE") {
+				if (subgroup.groups.size > 0 || subgroup.repos.size > 0) {
+					throw new Refusal(409, `${pathOf(last)} still holds groups or repositories; delete them first`);
+				}
+				group.groups.delete(last);
+				return json(204, undefined);
+			}
 			return create(subgroup, base);
 		}
 		const repoEntry = group.repos.get(last);
 		if (!repoEntry) throw new Refusal(404, `${pathOf(last)} not found`);
 		if (method === "POST" && separator < 0) throw new Refusal(400, `${pathOf(last)} is a repository`);
+		if (method === "DELETE" && separator < 0) {
+			group.repos.delete(last);
+			return json(204, undefined);
+		}
 		const org = walked.join("/");
 		const repo = last;
 		const orgEntry = group;

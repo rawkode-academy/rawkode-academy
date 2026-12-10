@@ -327,6 +327,7 @@ async fn sign_in_sign_push_and_protect_main() {
         registry,
         tree: Arc::default(),
         web_dir: None,
+        imports: Default::default(),
     };
     common::serve(listener, router(state));
 

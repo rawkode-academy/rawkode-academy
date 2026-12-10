@@ -1,6 +1,7 @@
 //! Resolving paths in the forge's tree (design D2): a path is walked from the root group one
-//! segment at a time. Paths are permanent and nodes are never deleted, so every node found is
-//! cached for the life of the process, as is the root group's id.
+//! segment at a time. Nodes never move, so every node found is cached for the life of the
+//! process, as is the root group's id, until this gateway deletes it ([`Tree::forget`]). The
+//! cache assumes one gateway: another gateway's deletion is not seen here.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -46,6 +47,15 @@ impl Tree {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(node.path.clone(), node.clone());
+    }
+
+    /// Drops `path` and every path below it, once the node there is deleted.
+    pub(crate) fn forget(&self, path: &NodePath) {
+        let prefix = path.segments();
+        self.nodes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|cached, _| !cached.segments().starts_with(prefix));
     }
 
     /// The node at `path`, or `None` when there is none: a segment is unknown, or the path

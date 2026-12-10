@@ -95,6 +95,7 @@ const styles = {
 		<template #actions>
 			<template v-if="hasRight('admin')">
 				<Button icon="org" :aria-expanded="creating === 'group'" @click="toggle('group')">New group</Button>
+				<Button icon="download" :to="{ name: 'import' }">Import from GitHub</Button>
 				<Button variant="solid" icon="plus" :aria-expanded="creating === 'repo'" @click="toggle('repo')">
 					New repository
 				</Button>

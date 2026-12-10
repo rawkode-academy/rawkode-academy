@@ -28,6 +28,7 @@ pub mod engine_pool;
 mod extension_routes;
 mod gateway;
 mod git_proxy;
+pub mod import;
 pub mod jetstream;
 mod notification_routes;
 pub mod oidc;

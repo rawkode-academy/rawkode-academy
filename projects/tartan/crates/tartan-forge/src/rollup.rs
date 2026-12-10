@@ -33,6 +33,10 @@ pub(crate) const ROLLUP_SCHEMA: &str = "
     );
 ";
 
+/// The version of a deleted child's last row: no report from it is newer, so it never counts
+/// again.
+pub(crate) const FINAL_VERSION: u64 = i64::MAX as u64;
+
 /// How long a node waits before reporting its total again after a failure.
 const RETRY_AFTER: Duration = Duration::from_secs(5);
 

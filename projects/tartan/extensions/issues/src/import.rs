@@ -1,0 +1,341 @@
+//! The `import` tool: issues and their comments from another forge, such as GitHub, kept with
+//! their own numbers, states, times and authors. Parsing is here and pure; `store::import`
+//! writes.
+//!
+//! An imported author is not a person of this forge: it is stored as the kind `imported` and the
+//! id `<source>:<login>` (`github:octocat`), and shown as `@octocat (GitHub)`. An issue whose
+//! number is already taken is skipped, so running the same import again adds only what is new.
+
+use serde_json::{Map, Value};
+use tartan_ext::serde_json;
+use tartan_ext::Error;
+
+use crate::issue::{
+	checked_properties, Author, PropertyDef, State, BODY_MAX_CHARS, COMMENT_MAX_CHARS, NUMBER_MAX,
+	TITLE_MAX_CHARS,
+};
+
+/// The author kind of imported issues and comments.
+pub const IMPORTED_KIND: &str = "imported";
+/// The most issues one call imports.
+pub const IMPORT_BATCH_MAX: usize = 50;
+/// The most comments one imported issue keeps.
+pub const IMPORT_COMMENTS_MAX: usize = 500;
+/// The longest source name, such as `github`.
+const SOURCE_MAX: usize = 40;
+/// The longest login.
+const LOGIN_MAX: usize = 100;
+
+/// One comment to import.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportedComment {
+	pub author: Author,
+	pub body: String,
+	pub created_at: u64,
+}
+
+/// One issue to import.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportedIssue {
+	pub number: u32,
+	pub title: String,
+	pub body: String,
+	pub state: State,
+	pub author: Author,
+	pub created_at: u64,
+	pub updated_at: u64,
+	pub closed_at: Option<u64>,
+	pub properties: Map<String, Value>,
+	pub comments: Vec<ImportedComment>,
+}
+
+/// Cuts `text` to `max` characters, saying so at the end when it had to.
+fn clip(text: &str, max: usize) -> String {
+	if text.chars().count() <= max {
+		return text.to_string();
+	}
+	const NOTE: &str = "\n\n_(cut short on import)_";
+	let keep = max - NOTE.chars().count();
+	let mut clipped: String = text.chars().take(keep).collect();
+	clipped.push_str(NOTE);
+	clipped
+}
+
+/// A title as `create` takes one: one line, trimmed, at most [`TITLE_MAX_CHARS`], never empty.
+fn title(value: &Value) -> String {
+	let line = value
+		.as_str()
+		.unwrap_or_default()
+		.split(['\n', '\r'])
+		.map(str::trim)
+		.filter(|part| !part.is_empty())
+		.collect::<Vec<_>>()
+		.join(" ");
+	if line.is_empty() {
+		return "(untitled)".to_string();
+	}
+	if line.chars().count() > TITLE_MAX_CHARS {
+		let mut cut: String = line.chars().take(TITLE_MAX_CHARS - 1).collect();
+		cut.push('…');
+		return cut;
+	}
+	line
+}
+
+fn source(args: &Value) -> Result<String, Error> {
+	let source = args["source"].as_str().unwrap_or_default();
+	let valid = !source.is_empty()
+		&& source.len() <= SOURCE_MAX
+		&& source
+			.bytes()
+			.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+	if !valid {
+		return Err(Error::invalid("source is a lowercase name, such as github"));
+	}
+	Ok(source.to_string())
+}
+
+fn author(source: &str, value: &Value) -> Result<Author, Error> {
+	let login = value.as_str().unwrap_or_default().trim();
+	let valid = !login.is_empty()
+		&& login.chars().count() <= LOGIN_MAX
+		&& !login.chars().any(|c| c.is_whitespace() || c.is_control());
+	if !valid {
+		return Err(Error::invalid("author is the login it had at the source"));
+	}
+	Ok(Author {
+		kind: IMPORTED_KIND.to_string(),
+		id: format!("{source}:{login}"),
+		on_behalf_of: None,
+	})
+}
+
+fn time(value: &Value, name: &str) -> Result<u64, Error> {
+	value
+		.as_u64()
+		.ok_or_else(|| Error::invalid(format!("{name} is a Unix time in milliseconds")))
+}
+
+/// The values among `given` that fit the repository's properties. A value that does not fit,
+/// or names a property the repository does not have, is left out rather than failing the issue.
+fn fitting_properties(given: &Value, defs: &[PropertyDef]) -> Map<String, Value> {
+	let mut kept = Map::new();
+	if let Some(given) = given.as_object() {
+		for (name, value) in given {
+			let one = Value::Object(Map::from_iter([(name.clone(), value.clone())]));
+			if let Ok(checked) = checked_properties(&one, defs) {
+				kept.extend(checked.into_iter().filter(|(_, v)| !v.is_null()));
+			}
+		}
+	}
+	kept
+}
+
+fn comment(source: &str, value: &Value) -> Result<Option<ImportedComment>, Error> {
+	let body = value["body"].as_str().unwrap_or_default().trim_end();
+	if body.trim().is_empty() {
+		return Ok(None);
+	}
+	Ok(Some(ImportedComment {
+		author: author(source, &value["author"])?,
+		body: clip(body, COMMENT_MAX_CHARS),
+		created_at: time(&value["createdAt"], "a comment's createdAt")?,
+	}))
+}
+
+fn issue(source: &str, value: &Value, defs: &[PropertyDef]) -> Result<ImportedIssue, Error> {
+	let number = value["number"]
+		.as_u64()
+		.and_then(|n| u32::try_from(n).ok())
+		.filter(|n| (1..=NUMBER_MAX).contains(n))
+		.ok_or_else(|| Error::invalid("number is a positive integer"))?;
+	let state = match &value["state"] {
+		Value::Null => State::Open,
+		Value::String(s) => State::parse(s).ok_or_else(|| Error::invalid("state is open or closed"))?,
+		_ => return Err(Error::invalid("state is open or closed")),
+	};
+	let created_at = time(&value["createdAt"], "createdAt")?;
+	let updated_at = match &value["updatedAt"] {
+		Value::Null => created_at,
+		v => time(v, "updatedAt")?.max(created_at),
+	};
+	let closed_at = match (state, &value["closedAt"]) {
+		(State::Open, _) => None,
+		(State::Closed, Value::Null) => Some(updated_at),
+		(State::Closed, v) => Some(time(v, "closedAt")?),
+	};
+	let comments = match &value["comments"] {
+		Value::Null => Vec::new(),
+		Value::Array(items) => items
+			.iter()
+			.take(IMPORT_COMMENTS_MAX)
+			.map(|c| comment(source, c))
+			.filter_map(Result::transpose)
+			.collect::<Result<_, _>>()?,
+		_ => return Err(Error::invalid("comments is a list")),
+	};
+	Ok(ImportedIssue {
+		number,
+		title: title(&value["title"]),
+		body: clip(
+			value["body"].as_str().unwrap_or_default().trim_end(),
+			BODY_MAX_CHARS,
+		),
+		state,
+		author: author(source, &value["author"])?,
+		created_at,
+		updated_at,
+		closed_at,
+		properties: fitting_properties(&value["properties"], defs),
+		comments,
+	})
+}
+
+/// The `import` tool's arguments: `source` and at most [`IMPORT_BATCH_MAX`] `issues`.
+pub fn import_args(args: &Value, defs: &[PropertyDef]) -> Result<Vec<ImportedIssue>, Error> {
+	let source = source(args)?;
+	let issues = args["issues"]
+		.as_array()
+		.ok_or_else(|| Error::invalid("issues is a list"))?;
+	if issues.len() > IMPORT_BATCH_MAX {
+		return Err(Error::invalid(format!(
+			"at most {IMPORT_BATCH_MAX} issues are imported at once"
+		)));
+	}
+	issues
+		.iter()
+		.enumerate()
+		.map(|(at, value)| issue(&source, value, defs).map_err(|e| prefixed(at, e)))
+		.collect()
+}
+
+fn prefixed(at: usize, error: Error) -> Error {
+	match error {
+		Error::Invalid(message) => Error::invalid(format!("issues[{at}]: {message}")),
+		other => other,
+	}
+}
+
+/// How an imported author is shown: `@octocat (GitHub)`; `None` for any other author.
+pub fn imported_name(author: &Author) -> Option<String> {
+	if author.kind != IMPORTED_KIND {
+		return None;
+	}
+	let (source, login) = author.id.split_once(':')?;
+	let source = match source {
+		"github" => "GitHub".to_string(),
+		"gitlab" => "GitLab".to_string(),
+		other => other.to_string(),
+	};
+	Some(format!("@{login} ({source})"))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use serde_json::json;
+
+	fn defs() -> Vec<PropertyDef> {
+		crate::issue::property_defs(&json!({
+			"properties": {
+				"labels": {"name": "labels", "kind": "multiselect", "options": ["bug", "docs"]},
+			}
+		}))
+	}
+
+	#[test]
+	fn an_issue_keeps_its_number_state_times_and_author() {
+		let args = json!({
+			"source": "github",
+			"issues": [{
+				"number": 42,
+				"title": "  Crash on start\nwith details ",
+				"body": "It crashes.",
+				"state": "closed",
+				"author": "octocat",
+				"createdAt": 1000,
+				"updatedAt": 3000,
+				"closedAt": 2000,
+				"properties": {"labels": ["bug", "unknown"], "missing": "x"},
+				"comments": [
+					{"author": "hubot", "body": "Same here", "createdAt": 1500},
+					{"author": "hubot", "body": "   ", "createdAt": 1600},
+				],
+			}],
+		});
+		let issues = import_args(&args, &defs()).unwrap();
+		let issue = &issues[0];
+		assert_eq!(issue.number, 42);
+		assert_eq!(issue.title, "Crash on start with details");
+		assert_eq!(issue.state, State::Closed);
+		assert_eq!(issue.closed_at, Some(2000));
+		assert_eq!(issue.author.kind, "imported");
+		assert_eq!(issue.author.id, "github:octocat");
+		assert!(
+			issue.properties.is_empty(),
+			"an option the repository lacks is dropped with its list"
+		);
+		assert_eq!(issue.comments.len(), 1, "an empty comment is skipped");
+		assert_eq!(issue.comments[0].author.id, "github:hubot");
+	}
+
+	#[test]
+	fn fitting_values_are_kept() {
+		let args = json!({"source": "github", "issues": [{
+			"number": 1, "title": "t", "author": "a", "createdAt": 1, "properties": {"labels": ["bug"]},
+		}]});
+		let issue = &import_args(&args, &defs()).unwrap()[0];
+		assert_eq!(issue.properties["labels"], json!(["bug"]));
+		assert_eq!(issue.state, State::Open);
+		assert_eq!(issue.closed_at, None);
+	}
+
+	#[test]
+	fn long_text_is_cut_and_said_so() {
+		let long = "x".repeat(BODY_MAX_CHARS + 10);
+		let args = json!({"source": "github", "issues": [{
+			"number": 1, "title": "y".repeat(300), "body": long, "author": "a", "createdAt": 1,
+		}]});
+		let issue = &import_args(&args, &defs()).unwrap()[0];
+		assert_eq!(issue.title.chars().count(), TITLE_MAX_CHARS);
+		assert_eq!(issue.body.chars().count(), BODY_MAX_CHARS);
+		assert!(issue.body.ends_with("_(cut short on import)_"));
+	}
+
+	#[test]
+	fn bad_input_is_refused() {
+		let one = |issue: Value| json!({"source": "github", "issues": [issue]});
+		assert!(import_args(&json!({"source": "GitHub", "issues": []}), &[]).is_err());
+		assert!(import_args(
+			&one(json!({"number": 0, "title": "t", "author": "a", "createdAt": 1})),
+			&[]
+		)
+		.is_err());
+		assert!(import_args(
+			&one(json!({"number": 1, "title": "t", "author": "", "createdAt": 1})),
+			&[]
+		)
+		.is_err());
+		assert!(import_args(&one(json!({"number": 1, "title": "t", "author": "a"})), &[]).is_err());
+		let many: Vec<Value> = (1..=51)
+			.map(|n| json!({"number": n, "title": "t", "author": "a", "createdAt": 1}))
+			.collect();
+		assert!(import_args(&json!({"source": "github", "issues": many}), &[]).is_err());
+	}
+
+	#[test]
+	fn imported_authors_are_named_with_their_source() {
+		let author = Author {
+			kind: IMPORTED_KIND.into(),
+			id: "github:octocat".into(),
+			on_behalf_of: None,
+		};
+		assert_eq!(imported_name(&author).as_deref(), Some("@octocat (GitHub)"));
+		let person = Author {
+			kind: "user".into(),
+			id: "acct_x".into(),
+			on_behalf_of: None,
+		};
+		assert_eq!(imported_name(&person), None);
+	}
+}

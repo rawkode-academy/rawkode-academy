@@ -20,7 +20,7 @@ use tartan_extensions::{
 use tokio::sync::Mutex;
 
 use crate::Envelope;
-use crate::actors::{apply_schema, key_id};
+use crate::actors::{Destroy, apply_schema, key_id};
 use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, append, read};
 use crate::extensions::Loaded;
 use crate::outbox::{Flush, Outbox, SubscriberSource};
@@ -348,6 +348,7 @@ impl Actor for Extension {
         ReadEvents,
         Flush,
         PushOpenIssues,
+        Destroy,
     );
     type Events = ();
     type ConnParams = ();
@@ -662,6 +663,14 @@ impl Handler<Disable> for Extension {
             push_open_issues_later(&ctx, &self.id);
         }
         Ok(())
+    }
+}
+
+impl Handler<Destroy> for Extension {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Destroy) -> Result<()> {
+        // Waits for a call in progress, so none is cut short.
+        let _call = self.calls.lock().await;
+        ctx.destroy()
     }
 }
 

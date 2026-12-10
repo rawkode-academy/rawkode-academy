@@ -30,6 +30,7 @@ mod sql;
 mod ui_check;
 mod walgit;
 
+pub use crate::actors::Destroy;
 pub use crate::actors::extension::{
     Act, Badges, CallReply, CallTool, Caller, CallerKind, DeliverEvents, Disable, Extension,
     InstallationSpec, Render, ViewContext, ViewEntity,
@@ -41,15 +42,16 @@ pub use crate::actors::forge::{
     SubscriberSpec, valid_placement_target,
 };
 pub use crate::actors::group::{
-    CreateChild, CreateChildReply, GitLocation, Group, GroupStatus, GroupStatusQuery, ListChildren,
-    NodeInfo, NodeKind, ResolveChild, ResolveLocation,
+    CloseGroup, CreateChild, CreateChildReply, DeleteChild, DeleteChildReply, ForgetLocation,
+    GitLocation, Group, GroupStatus, GroupStatusQuery, ListChildren, NodeInfo, NodeKind,
+    ResolveChild, ResolveLocation,
 };
 pub use crate::actors::identity::Identity;
 pub use crate::actors::inbox::{Inbox, ListNotifications, MarkRead, Notification, UnreadCount};
 pub use crate::actors::installations::{InstallationInfo, InstallationQuery, ListInstallations};
 #[cfg(feature = "legacy-org-seed")]
 pub use crate::actors::legacy::LegacySeed;
-pub use crate::actors::repo::{RecordRefEvents, Repo, RepoStatus, RepoStatusQuery};
+pub use crate::actors::repo::{DeleteRepo, RecordRefEvents, Repo, RepoStatus, RepoStatusQuery};
 pub use crate::actors::revisions::{ChangeRevisions, Revision, is_change_id};
 pub use crate::actors::signing::{
     BranchSignatures, ConfigStatus, ConfigStatusQuery, ProofReferenced, RecheckOutcome,

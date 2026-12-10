@@ -748,6 +748,7 @@ impl object_store::ObjectStore for ProofStore {
 #[derive(Default)]
 pub struct FakeGitHost {
     pub created: Mutex<Vec<String>>,
+    pub deleted: Mutex<Vec<String>>,
     /// Git host location (`tartan/<id>`) to the repository's forge path.
     aliases: Mutex<HashMap<String, String>>,
     /// `(owner/name, sha)` to the commit's files, by path.
@@ -807,6 +808,14 @@ impl FakeGitHost {
 impl GitHost for FakeGitHost {
     async fn create_repo(&self, owner: &str, name: &str) -> Result<()> {
         self.created
+            .lock()
+            .expect("never poisoned")
+            .push(format!("{owner}/{name}"));
+        Ok(())
+    }
+
+    async fn delete_repo(&self, owner: &str, name: &str) -> Result<()> {
+        self.deleted
             .lock()
             .expect("never poisoned")
             .push(format!("{owner}/{name}"));
@@ -1197,6 +1206,7 @@ impl Forge {
             registry: registry.clone(),
             tree: Arc::default(),
             web_dir: None,
+            imports: Default::default(),
         };
         serve(listener, router(state));
         let token = admin_token(&client, &identity.owner, all_scopes()).await;
@@ -1275,6 +1285,7 @@ impl Forge {
             registry: self.registry.clone(),
             tree: Arc::default(),
             web_dir: None,
+            imports: Default::default(),
         };
         serve(listener, router(state));
         base

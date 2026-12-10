@@ -14,8 +14,8 @@ use rivetkit::{Handler, TypedClientExt, action};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::actors::repo::{Adopt as AdoptRepo, Init as InitRepo};
-use crate::actors::{apply_schema, key_id, table_exists};
+use crate::actors::repo::{Adopt as AdoptRepo, DeleteRepo, Init as InitRepo};
+use crate::actors::{Destroy, apply_schema, destroy_quietly, key_id, table_exists};
 use crate::event_log::{EVENT_LOG_SCHEMA, ReadEvents, append, read};
 use crate::outbox::{Flush, Outbox, SubscriberSource};
 use crate::rollup::{self, ChildCount, PushOpenIssues, ROLLUP_SCHEMA, ReportOpenIssues};
@@ -35,6 +35,7 @@ pub struct Group {
 // `grp` records the group itself: the root has no parent and an empty path. `children` holds
 // groups and repositories together, so a slug names at most one of them. `git_locations` is
 // filled only in the root group: it maps a Git host `owner/name` to the repository stored there.
+// `closed` has a row once the group is being deleted: it accepts no new children.
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS grp (
         id TEXT PRIMARY KEY,
@@ -53,6 +54,9 @@ const SCHEMA: &str = "
         location TEXT PRIMARY KEY,
         repo_id TEXT NOT NULL,
         pool TEXT
+    );
+    CREATE TABLE IF NOT EXISTS closed (
+        id INTEGER PRIMARY KEY CHECK (id = 1)
     );
 ";
 
@@ -173,6 +177,8 @@ pub enum CreateChildReply {
     Taken(NodeKind),
     /// The child's path would be longer than 1024 bytes; nothing was created.
     PathTooLong,
+    /// The group is being deleted; nothing was created.
+    Closed,
 }
 
 impl Action for CreateChild {
@@ -212,6 +218,57 @@ impl Action for GroupStatusQuery {
     type Output = GroupStatus;
 
     const NAME: &'static str = "status";
+}
+
+/// Deletes a child of the group (spec forge-tree, *Deleting*): an empty group, or a repository
+/// with its installations and its Git host storage. The slug is free afterwards, and a node
+/// created there later is a new one. Repeating it after a failure resumes it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeleteChild {
+    /// The child's slug.
+    pub slug: Slug,
+}
+
+/// What a [`DeleteChild`] came to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeleteChildReply {
+    /// The child, now deleted.
+    Deleted(NodeInfo),
+    /// The group has no child with that slug.
+    NotFound,
+    /// The child is a group that still has children; nothing was deleted.
+    NotEmpty,
+}
+
+impl Action for DeleteChild {
+    type Output = DeleteChildReply;
+
+    const NAME: &'static str = "deleteChild";
+}
+
+/// Closes a group for deletion if it has no children, after which it accepts none. Answers
+/// whether it is closed. Sent by its parent.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CloseGroup {}
+
+impl Action for CloseGroup {
+    type Output = bool;
+
+    const NAME: &'static str = "closeGroup";
+}
+
+/// Drops a deleted repository's Git host location from the index. Answered by the root group.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ForgetLocation {
+    /// The Git host's `owner/name`.
+    pub location: String,
+}
+
+impl Action for ForgetLocation {
+    type Output = ();
+
+    const NAME: &'static str = "forgetLocation";
 }
 
 /// A repository at a Git host location.
@@ -311,6 +368,10 @@ crate::actors::action_set!(
         Flush,
         ReportOpenIssues,
         PushOpenIssues,
+        DeleteChild,
+        CloseGroup,
+        ForgetLocation,
+        Destroy,
     ]
 );
 
@@ -659,11 +720,12 @@ impl Handler<CreateChild> for Group {
                 NodeKind::Repo => Some(format!("tartan/{id}")),
                 NodeKind::Group => None,
             };
-            // A concurrent create of the same slug keeps the first row.
+            // A concurrent create of the same slug keeps the first row, and a group closed for
+            // deletion takes none.
             ctx.sql()
                 .execute(
                     "INSERT OR IGNORE INTO children (slug, kind, id, pool, git_location)
-                     VALUES (?, ?, ?, ?, ?)",
+                     SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM closed)",
                     Some(vec![
                         param_text(action.slug.as_str()),
                         param_text(action.kind.as_str()),
@@ -675,6 +737,9 @@ impl Handler<CreateChild> for Group {
                 .await?;
         }
         let Some(row) = self.child(&ctx, &own, &action.slug).await? else {
+            if closed(&ctx).await? {
+                return Ok(CreateChildReply::Closed);
+            }
             bail!("{path} vanished while being created");
         };
         if row.info.kind != action.kind {
@@ -925,6 +990,170 @@ impl Handler<AdoptChild> for Group {
             .await?;
         self.outbox.flush_later(&ctx, SubscriberSource::Forge);
         Ok(())
+    }
+}
+
+/// Whether the group is closed for deletion.
+async fn closed(ctx: &Ctx<Group>) -> Result<bool> {
+    let result = ctx.sql().query("SELECT 1 FROM closed", None).await?;
+    Ok(!result.rows.is_empty())
+}
+
+async fn forget_location<A: Actor>(ctx: &Ctx<A>, location: &str) -> Result<()> {
+    ctx.sql()
+        .execute(
+            "DELETE FROM git_locations WHERE location = ?",
+            Some(vec![param_text(location)]),
+        )
+        .await?;
+    Ok(())
+}
+
+/// The event a parent records when a child is deleted: `group.deleted` or `repo.deleted`.
+fn deleted_event(info: &NodeInfo) -> (&'static str, serde_json::Value) {
+    match info.kind {
+        NodeKind::Group => (
+            "group.deleted",
+            json!({
+                "group_id": info.id,
+                "parent_id": info.parent_id,
+                "path": info.path,
+                "slug": info.slug(),
+            }),
+        ),
+        NodeKind::Repo => (
+            "repo.deleted",
+            json!({
+                "repo_id": info.id,
+                "parent_id": info.parent_id,
+                "path": info.path,
+                "slug": info.slug(),
+            }),
+        ),
+    }
+}
+
+impl Handler<DeleteChild> for Group {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        action: DeleteChild,
+    ) -> Result<DeleteChildReply> {
+        let (parent, own) = self.identity(&ctx).await?;
+        let Some(row) = self.child(&ctx, &own, &action.slug).await? else {
+            return Ok(DeleteChildReply::NotFound);
+        };
+        let (info, ready) = (row.info, row.ready);
+        let client = ctx.client()?;
+        // What the child holds goes first, so a failure leaves it listed and a retry resumes.
+        match info.kind {
+            NodeKind::Group => {
+                let closed = group_handle(&client, &info.id, info.pool.clone())?
+                    .send(CloseGroup {})
+                    .await?;
+                if !closed {
+                    return Ok(DeleteChildReply::NotEmpty);
+                }
+            }
+            NodeKind::Repo => {
+                repo_handle(&client, &info.id, info.pool.clone())?
+                    .send(DeleteRepo {
+                        git_location: info.git_location.clone(),
+                    })
+                    .await?;
+                if let Some(location) = &info.git_location {
+                    let root_id = self.root_id(&ctx, parent.as_ref()).await?;
+                    if root_id == self.id {
+                        forget_location(&ctx, location).await?;
+                    } else {
+                        group_handle(&client, &root_id, None)?
+                            .send(ForgetLocation {
+                                location: location.clone(),
+                            })
+                            .await?;
+                    }
+                }
+            }
+        }
+
+        let source = self.source();
+        let event = info.clone();
+        let changed = ctx
+            .sql()
+            .transaction(
+                move |tx| async move {
+                    let removed = tx
+                        .execute(
+                            "DELETE FROM children WHERE slug = ? AND id = ?",
+                            Some(vec![
+                                param_text(event.slug().as_str()),
+                                param_text(event.id.as_str()),
+                            ]),
+                        )
+                        .await?;
+                    if removed.changes == 1 && ready {
+                        let (kind, data) = deleted_event(&event);
+                        append(&tx, &source, kind, data).await?;
+                    }
+                    // The child no longer counts, and a late report from it cannot count again.
+                    rollup::record_in(
+                        &tx,
+                        &[ChildCount {
+                            child: event.id.clone(),
+                            count: 0,
+                            version: rollup::FINAL_VERSION,
+                        }],
+                    )
+                    .await
+                },
+                SqliteTransactionOptions {
+                    name: Some("delete_child"),
+                    timeout: None,
+                },
+            )
+            .await?;
+        self.outbox.flush_later(&ctx, SubscriberSource::Forge);
+        if changed {
+            self.push_open_issues_later(&ctx);
+        }
+        let options = rivetkit::client::GetOptions::default();
+        let id = [info.id.as_str()];
+        match info.kind {
+            NodeKind::Group => {
+                let handle = client.get_typed::<Group>(crate::actors::GROUP, id, options);
+                destroy_quietly(handle, "group", &info.id).await;
+            }
+            NodeKind::Repo => {
+                let handle = client.get_typed::<crate::Repo>(crate::actors::REPO, id, options);
+                destroy_quietly(handle, "repository", &info.id).await;
+            }
+        }
+        Ok(DeleteChildReply::Deleted(info))
+    }
+}
+
+impl Handler<CloseGroup> for Group {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: CloseGroup) -> Result<bool> {
+        ctx.sql()
+            .execute(
+                "INSERT OR IGNORE INTO closed (id)
+                 SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM children)",
+                None,
+            )
+            .await?;
+        closed(&ctx).await
+    }
+}
+
+impl Handler<ForgetLocation> for Group {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, action: ForgetLocation) -> Result<()> {
+        forget_location(&ctx, &action.location).await
+    }
+}
+
+impl Handler<Destroy> for Group {
+    async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: Destroy) -> Result<()> {
+        ctx.destroy()
     }
 }
 

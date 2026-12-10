@@ -5,10 +5,13 @@ package forge
 // the public PKCE client `tartan`, so it needs no client secret.
 
 sources: "tartan.rawkode.academy": "ghcr.io/rawkode-academy/tartan/modules"
+// Older versions stay listed while repositories still pin them in cue.mod/module.cue.
 modules: [
 	"tartan.rawkode.academy/types@v0.2.0",
 	"tartan.rawkode.academy/issues@v0.9.0",
+	"tartan.rawkode.academy/issues@v0.10.0",
 	"tartan.rawkode.academy/kanban@v0.4.0",
+	"tartan.rawkode.academy/kanban@v0.4.1",
 ]
 
 auth: oidc: "rawkode-academy": {

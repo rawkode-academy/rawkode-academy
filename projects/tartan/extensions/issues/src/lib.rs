@@ -5,7 +5,8 @@
 //! name to that path and refuses a project with the extension switched off.
 //!
 //! - tools (`issues_<name>` over MCP): `list`, `get`, `properties`, `create`,
-//!   `update`, `close`, `reopen`, `comment`, also exported to other extensions as
+//!   `update`, `close`, `reopen`, `comment` and `import` (issues from another forge, with
+//!   their own numbers and authors), also exported to other extensions as
 //!   `issues.tartan.rawkode.academy/issues@1`;
 //! - typed properties from the repository's configuration
 //!   (`settings.properties`, typed with `tartan.rawkode.academy/types` through Issues' CUE
@@ -29,6 +30,7 @@
 //! per repository (`storage.scope: "repo"`), and the author of an issue is
 //! the actor the host gives the call.
 
+pub mod import;
 pub mod issue;
 pub mod store;
 
@@ -118,6 +120,18 @@ pub fn tool(name: &str, args: &Value, actor: Option<&Actor>, access: Access) -> 
 			let found = scoped(args)?;
 			let comment = store::comment(found.number, &body, &issue::author_of(actor)?)?;
 			Ok(json!({ "comment": issue::comment_json(&comment) }))
+		}
+		"import" => {
+			let mut imported = Vec::new();
+			let mut skipped = Vec::new();
+			for issue in import::import_args(args, &defs)? {
+				if store::import(&issue)? {
+					imported.push(issue.number);
+				} else {
+					skipped.push(issue.number);
+				}
+			}
+			Ok(json!({ "imported": imported, "skipped": skipped }))
 		}
 		_ => Err(Error::not_found(format!("tool {name}"))),
 	}

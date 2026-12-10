@@ -3,7 +3,7 @@
 	"id": "issues.tartan.rawkode.academy",
 	"name": "Issues",
 	"description": "Per-repository issues and comments with typed properties (tartan.rawkode.academy/types), optionally filed against a project; every write emits the issue as x.issues.tartan.rawkode.academy.issue.created or .updated, so other extensions can build on them",
-	"version": "0.9.0",
+	"version": "0.10.0",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"storage": {
@@ -1266,6 +1266,140 @@
 									}
 								}
 							}
+						}
+					}
+				}
+			},
+			{
+				"name": "import",
+				"description": "Import issues and their comments from another forge, such as GitHub, keeping each one's number, state, times and author (shown as @login (GitHub)). An issue whose number is taken is skipped, so importing again adds only what is new. Property values that do not fit the repository's properties are left out.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": [
+						"source",
+						"issues"
+					],
+					"properties": {
+						"source": {
+							"type": "string",
+							"pattern": "^[a-z0-9-]{1,40}$",
+							"description": "Where the issues come from: github"
+						},
+						"issues": {
+							"type": "array",
+							"maxItems": 50,
+							"items": {
+								"type": "object",
+								"additionalProperties": false,
+								"required": [
+									"number",
+									"title",
+									"author",
+									"createdAt"
+								],
+								"properties": {
+									"number": {
+										"type": "integer",
+										"minimum": 1,
+										"maximum": 2147483647
+									},
+									"title": {
+										"type": "string",
+										"description": "Made one line and cut to 200 characters"
+									},
+									"body": {
+										"type": "string",
+										"description": "Markdown, cut to 20000 characters"
+									},
+									"state": {
+										"enum": [
+											"open",
+											"closed"
+										]
+									},
+									"author": {
+										"type": "string",
+										"minLength": 1,
+										"maxLength": 100,
+										"description": "The author's login at the source (octocat)"
+									},
+									"createdAt": {
+										"type": "integer",
+										"minimum": 0,
+										"description": "Unix time in milliseconds"
+									},
+									"updatedAt": {
+										"type": "integer",
+										"minimum": 0,
+										"description": "Unix time in milliseconds"
+									},
+									"closedAt": {
+										"type": "integer",
+										"minimum": 0,
+										"description": "Unix time in milliseconds"
+									},
+									"properties": {
+										"type": "object",
+										"description": "Values by property name"
+									},
+									"comments": {
+										"type": "array",
+										"maxItems": 500,
+										"items": {
+											"type": "object",
+											"additionalProperties": false,
+											"required": [
+												"author",
+												"body",
+												"createdAt"
+											],
+											"properties": {
+												"author": {
+													"type": "string",
+													"minLength": 1,
+													"maxLength": 100,
+													"description": "The author's login at the source (octocat)"
+												},
+												"body": {
+													"type": "string",
+													"description": "Markdown"
+												},
+												"createdAt": {
+													"type": "integer",
+													"minimum": 0,
+													"description": "Unix time in milliseconds"
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				},
+				"access": "write",
+				"output": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": [
+						"imported",
+						"skipped"
+					],
+					"properties": {
+						"imported": {
+							"type": "array",
+							"items": {
+								"type": "integer"
+							},
+							"description": "The numbers imported"
+						},
+						"skipped": {
+							"type": "array",
+							"items": {
+								"type": "integer"
+							},
+							"description": "The numbers already taken, left as they were"
 						}
 					}
 				}
