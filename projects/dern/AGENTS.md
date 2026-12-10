@@ -27,7 +27,6 @@ is sans-IO and the other crates are adapters for its ports.
 | `crates/dern-cue-bridge` | Minimal audited C-ABI boundary (`unsafe_code = "deny"`) over Go's `cue/load` `Config.Overlay` evaluator. Evaluates modules purely in memory without touching disk. |
 | `crates/dern-cue` | CUE `Evaluator` (`unsafe_code = "forbid"`), core types, the pull/push working copy. |
 | `crates/dern-mobile` | The client behind the Android app, bound with UniFFI (`DernClient`). Evaluates items with `dern-cue-bridge`, whose Go bridge it links as a shared library on Android (`build.rs`). Allowed generated unsafe code only in UniFFI's scaffolding (`unsafe_code = "deny"`). |
-| `android/` | Kotlin and Compose app over `dern-mobile`. `scripts/android.sh` builds the APK; the hand-written `.github/workflows/dern-android.yml` runs it on GitHub's Ubuntu runners, which carry the SDK and NDK. |
 | `crates/dern-cli` | The `dern` binary (package name `dern`); one module per command group in `src/commands/`. |
 | `lexicons/` | atproto lexicons for `academy.rawkode.dern.*` records and the vault space type. Keep in sync with `dern-core` record types; republish with `scripts/publish-lexicons.sh` when they change. |
 | `specs/` | Quint models of membership, pairing and rollback, each with an attacker. |

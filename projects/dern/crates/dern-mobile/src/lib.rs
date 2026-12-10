@@ -9,7 +9,7 @@
 //! Items are validated against their vault's CUE config with `dern-cue`,
 //! as in the CLI. On Android its Go bridge is a shared library of its own,
 //! `libcue_bridge_android.so`, because Go cannot build a static archive for
-//! Android; `build.rs` links it and `scripts/android.sh` builds it.
+//! Android; `build.rs` links it and `scripts/flutter.sh` builds it.
 
 use std::path::PathBuf;
 use std::sync::Arc;
