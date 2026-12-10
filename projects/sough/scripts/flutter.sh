@@ -57,7 +57,7 @@ run_web() {
 bundle_rust_android() {
   local cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
   if [[ -d "$cargo_bin" ]]; then
-    export PATH="$cargo_bin:$PATH"
+    export PATH="$PATH:$cargo_bin"
   fi
 
   local jni_root="$flutter_dir/android/app/src/main/jniLibs"
