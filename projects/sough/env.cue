@@ -83,9 +83,23 @@ let _androidSdkSetupStep = {
 	name: "Install Android SDK 36 & NDK 28"
 	run:  """
 		set -euo pipefail
-		yes | sdkmanager --licenses >/dev/null || true
-		sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
-		echo "ANDROID_NDK_HOME=${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/28.2.13676358" >> "$GITHUB_ENV"
+		sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+		sdkmanager_bin="$(ls -1 "$sdk_root"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
+		if [ -z "$sdkmanager_bin" ]; then
+		  echo "::error::sdkmanager not found under $sdk_root/cmdline-tools" >&2
+		  exit 1
+		fi
+		{ yes || true; } | "$sdkmanager_bin" --sdk_root="$sdk_root" --licenses >/dev/null || true
+		"$sdkmanager_bin" --sdk_root="$sdk_root" "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+		{
+		  echo "ANDROID_HOME=$sdk_root"
+		  echo "ANDROID_SDK_ROOT=$sdk_root"
+		  echo "ANDROID_NDK_HOME=$sdk_root/ndk/28.2.13676358"
+		} >> "$GITHUB_ENV"
+		{
+		  echo "$(dirname "$sdkmanager_bin")"
+		  echo "$sdk_root/platform-tools"
+		} >> "$GITHUB_PATH"
 		"""
 }
 
@@ -101,16 +115,11 @@ let _flutterSetupStep = {
 
 let _javaSetupStep = {
 	name: "Setup Java 17"
-	uses: "actions/setup-java@v4"
+	uses: "actions/setup-java@v5"
 	with: {
 		distribution:   "temurin"
 		"java-version": "17"
 	}
-}
-
-let _androidToolSetup = {
-	name: "Setup Android SDK"
-	uses: "android-actions/setup-android@v3"
 }
 
 let _rustCacheStep = {
@@ -263,7 +272,6 @@ tasks: {
 				_rustCacheStep,
 				_cargoNdkStep,
 				_javaSetupStep,
-				_androidToolSetup,
 				_androidSdkSetupStep,
 				_flutterSetupStep,
 			]
@@ -306,7 +314,6 @@ tasks: {
 					_rustCacheStep,
 					_cargoNdkStep,
 					_javaSetupStep,
-					_androidToolSetup,
 					_androidSdkSetupStep,
 					_flutterSetupStep,
 				]
