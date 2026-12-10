@@ -70,14 +70,22 @@ data class LoginForm(
     val password: String?,
     val cards: CardFields = CardFields(),
     val identity: IdentityFields = IdentityFields(),
+    /** Focused visible text target for explicit `FillRequest.FLAG_MANUAL_REQUEST` when no structured form is present. */
+    val manualIds: List<AutofillId> = emptyList(),
 ) {
     val hasLogin get() = passwordIds.isNotEmpty() || usernameIds.isNotEmpty() || otpIds.isNotEmpty()
     val hasCard get() = !cards.isEmpty
     val hasIdentity get() = !identity.isEmpty
-    val isEmpty get() = !hasLogin && !hasCard && !hasIdentity
+    val hasManual get() = manualIds.isNotEmpty()
+    val isOtpOnly get() = otpIds.isNotEmpty() && passwordIds.isEmpty() && usernameIds.isEmpty()
+    val isEmpty get() = !hasLogin && !hasCard && !hasIdentity && !hasManual
     val loginIds get() = usernameIds + passwordIds + otpIds
-    val allIds get() = (loginIds + cards.allIds + identity.allIds).distinct()
+    val allIds get() = (loginIds + cards.allIds + identity.allIds + manualIds).distinct()
 }
+
+private val NON_TEXT_HTML_INPUT_TYPES = setOf(
+    "hidden", "submit", "button", "reset", "checkbox", "radio", "file", "image", "range", "color",
+)
 
 private val USERNAME_WORDS = Regex("(?i)user|e-?mail|login|account|identifier")
 private val OTP_WORDS = Regex("(?i)one.?time|otp|totp|2fa|mfa|two.?factor|verification.?code|auth.?code")
@@ -127,6 +135,7 @@ fun parseLoginForm(
     context: Context,
     structure: AssistStructure,
     allowHidden: Boolean = false,
+    manualRequest: Boolean = false,
 ): LoginForm {
     val packageName = structure.activityComponent?.packageName
     val trustedBrowser = TrustedBrowsers.isTrustedBrowser(context, packageName)
@@ -134,6 +143,8 @@ fun parseLoginForm(
     val ordered = mutableListOf<Pair<AssistStructure.ViewNode, Kind>>()
     val seenDomains = LinkedHashSet<String>()
     val seenSchemes = LinkedHashSet<String>()
+    var focusedManualId: AutofillId? = null
+    var firstManualId: AutofillId? = null
 
     fun isHtmlHidden(node: AssistStructure.ViewNode): Boolean {
         val html = node.htmlInfo ?: return false
@@ -178,6 +189,17 @@ fun parseLoginForm(
                 val kind = kindOf(node)
                 if (kind != Kind.NONE) {
                     ordered += node to kind
+                }
+                if (isManualTextTarget(node, kind)) {
+                    val id = node.autofillId
+                    if (id != null) {
+                        if (node.isFocused && focusedManualId == null) {
+                            focusedManualId = id
+                        }
+                        if (firstManualId == null) {
+                            firstManualId = id
+                        }
+                    }
                 }
             }
         }
@@ -253,10 +275,23 @@ fun parseLoginForm(
         ordered.filter { it.second == Kind.USERNAME }.mapNotNull { it.first.autofillId }
     }
 
+    val passwordIds = passwords.mapNotNull { it.autofillId }
+    val otpIds = otps.mapNotNull { it.autofillId }
+    val hasStructured = effectiveUsernameIds.isNotEmpty() ||
+        passwordIds.isNotEmpty() ||
+        otpIds.isNotEmpty() ||
+        !cardFields.isEmpty ||
+        !identityFields.isEmpty
+    val manualIds = if (manualRequest && !hasStructured) {
+        listOfNotNull(focusedManualId ?: firstManualId)
+    } else {
+        emptyList()
+    }
+
     return LoginForm(
         usernameIds = effectiveUsernameIds,
-        passwordIds = passwords.mapNotNull { it.autofillId },
-        otpIds = otps.mapNotNull { it.autofillId },
+        passwordIds = passwordIds,
+        otpIds = otpIds,
         newPassword = newPassword,
         webDomain = webDomain,
         webScheme = webScheme,
@@ -267,7 +302,24 @@ fun parseLoginForm(
         password = passwords.firstNotNullOfOrNull { it.textValue() },
         cards = cardFields,
         identity = identityFields,
+        manualIds = manualIds,
     )
+}
+
+private fun isManualTextTarget(node: AssistStructure.ViewNode, kind: Kind): Boolean {
+    val html = node.htmlInfo
+    if (html != null) {
+        val tag = html.tag?.lowercase() ?: return false
+        if (tag == "textarea") return true
+        if (tag != "input") return false
+        val type = html.attributes
+            ?.firstOrNull { it.first.equals("type", ignoreCase = true) }
+            ?.second
+            ?.lowercase()
+            ?: "text"
+        return type !in NON_TEXT_HTML_INPUT_TYPES
+    }
+    return kind != Kind.NONE || node.isFocused
 }
 
 private fun isEmailNode(node: AssistStructure.ViewNode): Boolean {

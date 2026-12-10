@@ -10,6 +10,8 @@
     <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
     <!-- Keep Dern's 127.0.0.1 OAuth loopback listener unfrozen while the browser is foregrounded. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- Required to query Chrome 135+'s third-party autofill mode ContentProvider. -->
+    <uses-permission android:name="android.permission.READ_USER_DICTIONARY" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
 
     <queries>

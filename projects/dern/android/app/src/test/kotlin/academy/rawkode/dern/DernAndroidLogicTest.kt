@@ -2,9 +2,16 @@ package academy.rawkode.dern
 
 import android.view.autofill.AutofillId
 import academy.rawkode.dern.autofill.CardFields
+import academy.rawkode.dern.autofill.ChromeAutofillHelper
+import academy.rawkode.dern.autofill.ChromeThirdPartyMode
+import academy.rawkode.dern.autofill.DelayedSaveContext
 import academy.rawkode.dern.autofill.IdentityFields
 import academy.rawkode.dern.autofill.LoginForm
 import academy.rawkode.dern.autofill.TrustedBrowsers
+import academy.rawkode.dern.autofill.isSecretFieldKey
+import academy.rawkode.dern.autofill.mergeAppUrlBinding
+import academy.rawkode.dern.autofill.prefixFilterPattern
+import academy.rawkode.dern.autofill.resolveDelayedUsername
 import academy.rawkode.dern.core.PasskeyAssertionResult
 import academy.rawkode.dern.core.PasskeyCreatedResult
 import academy.rawkode.dern.core.PdsPurgeSummary
@@ -298,5 +305,173 @@ class DernAndroidLogicTest {
             ),
         )
         assertEquals("e30", regWithEmptyClientData.getJSONObject("response").getString("clientDataJSON"))
+    }
+
+    @Test
+    fun `prefixFilterPattern matches case-insensitive prefixes and escapes regex metacharacters`() {
+        val pattern = requireNotNull(prefixFilterPattern("alice@example.com", "Example Bank"))
+        assertTrue(pattern.matcher("").matches())
+        assertTrue(pattern.matcher("a").matches())
+        assertTrue(pattern.matcher("ALICE@").matches())
+        assertTrue(pattern.matcher("alice@example.com").matches())
+        assertTrue(pattern.matcher("ex").matches())
+        assertTrue(pattern.matcher("example bank").matches())
+        assertFalse(pattern.matcher("bob").matches())
+        assertFalse(pattern.matcher("alice@example.org").matches())
+        assertFalse(pattern.matcher("Example Bank!").matches())
+
+        val special = requireNotNull(prefixFilterPattern("a+b(c)[d].e", "^$\\"))
+        assertTrue(special.matcher("").matches())
+        assertTrue(special.matcher("a+").matches())
+        assertTrue(special.matcher("a+b(c)").matches())
+        assertTrue(special.matcher("^$").matches())
+        assertFalse(special.matcher("ac").matches())
+
+        assertEquals(null, prefixFilterPattern(null, "   ", ""))
+    }
+
+    @Test
+    fun `resolveDelayedUsername carries origin-matched screen1 username and blocks cross-origin leakage`() {
+        val screen2Login = DelayedSaveContext(
+            packageName = "com.android.chrome",
+            webDomain = "auth.example.com",
+            webScheme = "https",
+            conflictingWebDomain = false,
+            username = null,
+        )
+        val screen1Matching = DelayedSaveContext(
+            packageName = "com.android.chrome",
+            webDomain = "auth.example.com",
+            webScheme = "https",
+            conflictingWebDomain = false,
+            username = "alice@example.com",
+        )
+        val screen1OtherDomain = DelayedSaveContext(
+            packageName = "com.android.chrome",
+            webDomain = "evil.example.net",
+            webScheme = "https",
+            conflictingWebDomain = false,
+            username = "mallory@evil.net",
+        )
+        val screen1HttpScheme = DelayedSaveContext(
+            packageName = "com.android.chrome",
+            webDomain = "auth.example.com",
+            webScheme = "http",
+            conflictingWebDomain = false,
+            username = "http-user",
+        )
+        val screen1OtherApp = DelayedSaveContext(
+            packageName = "com.other.app",
+            webDomain = "auth.example.com",
+            webScheme = "https",
+            conflictingWebDomain = false,
+            username = "other-app-user",
+        )
+
+        assertEquals(
+            "alice@example.com",
+            resolveDelayedUsername(
+                screen2Login,
+                listOf(screen1OtherDomain, screen1HttpScheme, screen1OtherApp, screen1Matching),
+            ),
+        )
+
+        // Never falls back across origins/schemes/packages when no matching context exists.
+        assertEquals(
+            null,
+            resolveDelayedUsername(
+                screen2Login,
+                listOf(screen1OtherDomain, screen1HttpScheme, screen1OtherApp),
+            ),
+        )
+
+        // Never resolves when latest context has conflicting webDomains.
+        assertEquals(
+            null,
+            resolveDelayedUsername(
+                screen2Login.copy(conflictingWebDomain = true, username = "direct"),
+                listOf(screen1Matching),
+            ),
+        )
+
+        // Uses direct username immediately when present on latest screen without conflicts.
+        assertEquals(
+            "direct@example.com",
+            resolveDelayedUsername(
+                screen2Login.copy(username = "direct@example.com"),
+                listOf(screen1Matching),
+            ),
+        )
+    }
+
+    @Test
+    fun `ChromeAutofillHelper parseThirdPartyState maps ContentProvider integers`() {
+        assertEquals(ChromeThirdPartyMode.ENABLED, ChromeAutofillHelper.parseThirdPartyState(1))
+        assertEquals(ChromeThirdPartyMode.DISABLED, ChromeAutofillHelper.parseThirdPartyState(0))
+        assertEquals(ChromeThirdPartyMode.UNKNOWN, ChromeAutofillHelper.parseThirdPartyState(null))
+        assertEquals(ChromeThirdPartyMode.UNKNOWN, ChromeAutofillHelper.parseThirdPartyState(2))
+    }
+
+    @Test
+    fun `mergeAppUrlBinding deduplicates androidapp URLs against primary and secondary bindings`() {
+        val appUrl = "androidapp://com.example.bank"
+        assertTrue(
+            mergeAppUrlBinding(
+                existingPrimaryUrl = "https://bank.example.com",
+                existingUrls = listOf("https://m.bank.example.com" to "exact"),
+                appUrl = appUrl,
+            ),
+        )
+        assertFalse(
+            mergeAppUrlBinding(
+                existingPrimaryUrl = "  androidapp://com.example.bank  ",
+                existingUrls = emptyList(),
+                appUrl = appUrl,
+            ),
+        )
+        assertFalse(
+            mergeAppUrlBinding(
+                existingPrimaryUrl = "https://bank.example.com",
+                existingUrls = listOf(appUrl to "exact"),
+                appUrl = appUrl,
+            ),
+        )
+        assertFalse(
+            mergeAppUrlBinding(
+                existingPrimaryUrl = null,
+                existingUrls = emptyList(),
+                appUrl = "   ",
+            ),
+        )
+    }
+
+    @Test
+    fun `isSecretFieldKey masks secrets and exposes safe non-secret field keys`() {
+        for (secretKey in listOf("password", "Secret", " API_KEY ", "cvv", "totp", "private_key")) {
+            assertTrue("expected secret key: $secretKey", isSecretFieldKey(secretKey))
+        }
+        for (plainKey in listOf("username", "email", "host", "database", "url")) {
+            assertFalse("expected non-secret key: $plainKey", isSecretFieldKey(plainKey))
+        }
+    }
+
+    @Test
+    fun `empty LoginForm disables manual and otpOnly flags by default`() {
+        val empty = LoginForm(
+            usernameIds = emptyList(),
+            passwordIds = emptyList(),
+            otpIds = emptyList(),
+            newPassword = false,
+            webDomain = null,
+            webScheme = null,
+            packageName = null,
+            trustedBrowser = false,
+            conflictingWebDomain = false,
+            username = null,
+            password = null,
+        )
+        assertFalse(empty.hasManual)
+        assertFalse(empty.isOtpOnly)
+        assertTrue(empty.isEmpty)
     }
 }

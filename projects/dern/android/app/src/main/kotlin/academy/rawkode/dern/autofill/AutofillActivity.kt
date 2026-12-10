@@ -85,7 +85,10 @@ import academy.rawkode.dern.core.ItemField
 import academy.rawkode.dern.core.ItemInput
 import academy.rawkode.dern.core.LoginEntry
 import academy.rawkode.dern.core.Protection
+import academy.rawkode.dern.core.RichItemInput
+import academy.rawkode.dern.core.TotpEntry
 import academy.rawkode.dern.core.UnlockMethod
+import academy.rawkode.dern.core.UrlBindingEntry
 import academy.rawkode.dern.core.VaultSummary
 import academy.rawkode.dern.core.autofillMatches
 import academy.rawkode.dern.core.autofillSaveTarget
@@ -171,6 +174,7 @@ class AutofillActivity : FragmentActivity() {
             password = null,
             cards = cards,
             identity = identity,
+            manualIds = ids(EXTRA_MANUAL_IDS),
         )
         keyboard = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) parcel<InlineSuggestionsRequest>(EXTRA_KEYBOARD) else null
         wholeResponse = intent.getBooleanExtra(EXTRA_WHOLE_RESPONSE, false)
@@ -197,6 +201,7 @@ class AutofillActivity : FragmentActivity() {
                     onDeliverLogin = ::deliverLogin,
                     onDeliverCard = ::deliverCard,
                     onDeliverIdentity = ::deliverIdentity,
+                    onDeliverManual = ::deliverManualField,
                     onFillGenerated = ::deliverGenerated,
                 )
             }
@@ -233,14 +238,35 @@ class AutofillActivity : FragmentActivity() {
         matches: List<LoginEntry>,
         cards: List<CardEntry>,
         identities: List<IdentityEntry>,
+        totpMatches: List<TotpEntry>,
+        totpKeys: Set<Pair<String, String>>,
     ): Boolean {
         if (!wholeResponse) return false
+        if (form.hasManual && !form.hasLogin && !form.hasCard && !form.hasIdentity) return false
+        if (form.isOtpOnly) {
+            if (totpMatches.isEmpty() && (!form.hasCard || cards.isEmpty()) && (!form.hasIdentity || identities.isEmpty())) {
+                return false
+            }
+            val response = Suggestions(this, form, keyboard).unlocked(
+                matches = emptyList(),
+                cards = cards,
+                identities = identities,
+                totpMatches = totpMatches,
+                totpKeys = emptySet(),
+                canGenerate = false,
+            )
+            setResult(Activity.RESULT_OK, Intent().putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, response))
+            finish()
+            return true
+        }
         if (form.hasCard && !form.hasLogin) return false
         if (matches.isEmpty() && (!form.hasIdentity || identities.isEmpty())) return false
         val response = Suggestions(this, form, keyboard).unlocked(
             matches = matches,
             cards = cards,
             identities = identities,
+            totpMatches = emptyList(),
+            totpKeys = totpKeys,
             canGenerate = true,
         )
         setResult(Activity.RESULT_OK, Intent().putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, response))
@@ -262,7 +288,7 @@ class AutofillActivity : FragmentActivity() {
         val fields = item.fields.associate { it.key to it.value }
         val username = listOf("username", "email", "user").firstNotNullOfOrNull { fields[it] }
         val password = fields["password"]
-        val code = fields["totp"]?.let { secret -> runCatching { totpNow(secret).code }.getOrNull() }
+        val code = extractTotpSecret(item)?.let { secret -> runCatching { totpNow(secret).code }.getOrNull() }
 
         if (includeTotp == null &&
             form.passwordIds.isNotEmpty() &&
@@ -292,6 +318,16 @@ class AutofillActivity : FragmentActivity() {
             return DeliverOutcome.Error(msg)
         }
         val dataset = Suggestions(this, form, keyboard).filled(item.name, username, values)
+        finishWithDataset(dataset)
+        return DeliverOutcome.Delivered
+    }
+
+    private fun deliverManualField(itemName: String, field: ManualFieldChoice): DeliverOutcome {
+        if (form.manualIds.isEmpty()) {
+            return DeliverOutcome.Error("No target text field found.")
+        }
+        val values = form.manualIds.associateWith { field.value }
+        val dataset = Suggestions(this, form, keyboard).filled(itemName, field.label, values)
         finishWithDataset(dataset)
         return DeliverOutcome.Delivered
     }
@@ -402,6 +438,7 @@ class AutofillActivity : FragmentActivity() {
         private const val EXTRA_USERNAME_IDS = "usernameIds"
         private const val EXTRA_PASSWORD_IDS = "passwordIds"
         private const val EXTRA_OTP_IDS = "otpIds"
+        private const val EXTRA_MANUAL_IDS = "manualIds"
         private const val EXTRA_CC_HOLDER_IDS = "ccHolderIds"
         private const val EXTRA_CC_NUMBER_IDS = "ccNumberIds"
         private const val EXTRA_CC_EXPIRY_IDS = "ccExpiryIds"
@@ -439,6 +476,7 @@ class AutofillActivity : FragmentActivity() {
                 .putParcelableArrayListExtra(EXTRA_USERNAME_IDS, ArrayList(form.usernameIds))
                 .putParcelableArrayListExtra(EXTRA_PASSWORD_IDS, ArrayList(form.passwordIds))
                 .putParcelableArrayListExtra(EXTRA_OTP_IDS, ArrayList(form.otpIds))
+                .putParcelableArrayListExtra(EXTRA_MANUAL_IDS, ArrayList(form.manualIds))
                 .putParcelableArrayListExtra(EXTRA_CC_HOLDER_IDS, ArrayList(form.cards.holderIds))
                 .putParcelableArrayListExtra(EXTRA_CC_NUMBER_IDS, ArrayList(form.cards.numberIds))
                 .putParcelableArrayListExtra(EXTRA_CC_EXPIRY_IDS, ArrayList(form.cards.expiryIds))
@@ -500,6 +538,92 @@ class AutofillActivity : FragmentActivity() {
 
 private data class PickedTarget(val vault: String, val name: String, val kind: String)
 
+internal data class ManualFieldChoice(
+    val label: String,
+    val preview: String,
+    val value: String,
+    val sensitive: Boolean,
+)
+
+private fun extractTotpSecret(item: ItemDetail): String? =
+    item.fields.firstOrNull { it.key == "totp" && it.value.isNotBlank() }?.value
+        ?: item.sections.asSequence()
+            .flatMap { it.fields.asSequence() }
+            .firstOrNull { it.kind == "totp" && it.value.isNotBlank() }
+            ?.value
+
+private fun previewPlainValue(value: String): String {
+    val firstLine = value.lineSequence().firstOrNull()?.trim().orEmpty()
+    return if (firstLine.length > 60) firstLine.take(57) + "…" else firstLine
+}
+
+private fun manualFieldChoices(item: ItemDetail): List<ManualFieldChoice> = buildList {
+    for (field in item.fields) {
+        val raw = field.value
+        if (raw.isBlank()) continue
+        if (field.key == "totp") {
+            val code = runCatching { totpNow(raw).code }.getOrNull() ?: continue
+            add(
+                ManualFieldChoice(
+                    label = "One-time code (TOTP)",
+                    preview = code,
+                    value = code,
+                    sensitive = false,
+                ),
+            )
+            continue
+        }
+        val secret = isSecretFieldKey(field.key)
+        add(
+            ManualFieldChoice(
+                label = field.key,
+                preview = if (secret) "••••••••" else previewPlainValue(raw),
+                value = raw,
+                sensitive = secret,
+            ),
+        )
+    }
+    for (section in item.sections) {
+        for (cf in section.fields) {
+            val raw = cf.value
+            if (raw.isBlank()) continue
+            val label = "${section.title} · ${cf.label}"
+            if (cf.kind == "totp") {
+                val code = runCatching { totpNow(raw).code }.getOrNull() ?: continue
+                add(
+                    ManualFieldChoice(
+                        label = label,
+                        preview = code,
+                        value = code,
+                        sensitive = false,
+                    ),
+                )
+                continue
+            }
+            val secret = cf.kind == "concealed" || isSecretFieldKey(cf.label)
+            add(
+                ManualFieldChoice(
+                    label = label,
+                    preview = if (secret) "••••••••" else previewPlainValue(raw),
+                    value = raw,
+                    sensitive = secret,
+                ),
+            )
+        }
+    }
+    val notes = item.notes
+    if (!notes.isNullOrBlank()) {
+        add(
+            ManualFieldChoice(
+                label = "Notes",
+                preview = previewPlainValue(notes),
+                value = notes,
+                sensitive = false,
+            ),
+        )
+    }
+}
+
 private sealed interface DeliverOutcome {
     data object Delivered : DeliverOutcome
     data class ConfirmTotp(val item: ItemDetail) : DeliverOutcome
@@ -532,21 +656,26 @@ private fun AutofillFlow(
     generateMode: Boolean,
     targetDisplay: String,
     matchesOf: (List<LoginEntry>) -> List<LoginEntry>,
-    onUnlocked: (List<LoginEntry>, List<CardEntry>, List<IdentityEntry>) -> Boolean,
+    onUnlocked: (List<LoginEntry>, List<CardEntry>, List<IdentityEntry>, List<TotpEntry>, Set<Pair<String, String>>) -> Boolean,
     onCancel: () -> Unit,
     onDeliverLogin: (ItemDetail, Boolean?) -> DeliverOutcome,
     onDeliverCard: (ItemDetail, Boolean) -> DeliverOutcome,
     onDeliverIdentity: (ItemDetail) -> DeliverOutcome,
+    onDeliverManual: (itemName: String, field: ManualFieldChoice) -> DeliverOutcome,
     onFillGenerated: (name: String, username: String?, password: String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val lockEpoch by app.lockEpoch.collectAsState()
     val seenEpoch = remember { mutableStateOf(lockEpoch) }
+    val manualOnly = form.hasManual && !form.hasLogin && !form.hasCard && !form.hasIdentity
     var unlocked by remember { mutableStateOf<Boolean?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var logins by remember { mutableStateOf<List<LoginEntry>?>(null) }
     var cards by remember { mutableStateOf<List<CardEntry>>(emptyList()) }
     var identities by remember { mutableStateOf<List<IdentityEntry>>(emptyList()) }
+    var manualItems by remember { mutableStateOf<List<ManualItemEntry>?>(null) }
+    var pickedManualItem by remember { mutableStateOf<ItemDetail?>(null) }
+    var rememberBusy by remember { mutableStateOf(false) }
     var justUnlocked by remember { mutableStateOf(false) }
     var confirmTotpItem by remember { mutableStateOf<ItemDetail?>(null) }
     var confirmHttpCardItem by remember { mutableStateOf<ItemDetail?>(null) }
@@ -558,6 +687,9 @@ private fun AutofillFlow(
             logins = null
             cards = emptyList()
             identities = emptyList()
+            manualItems = null
+            pickedManualItem = null
+            rememberBusy = false
             confirmTotpItem = null
             confirmHttpCardItem = null
         }
@@ -584,6 +716,69 @@ private fun AutofillFlow(
         }
     }
 
+    fun openManualItem(entry: ManualItemEntry) = scope.launch {
+        try {
+            error = null
+            pickedManualItem = client.item(entry.vault, entry.name)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = messageOf(e)
+        }
+    }
+
+    fun rememberAndPickLogin(entry: LoginEntry, clearMismatch: () -> Unit) {
+        if (rememberBusy) return
+        rememberBusy = true
+        error = null
+        scope.launch {
+            try {
+                val detail = client.item(entry.vault, entry.name)
+                val pkg = form.packageName
+                if (!form.trustedBrowser && !pkg.isNullOrBlank()) {
+                    val saveTarget = autofillSaveTarget(null, null, pkg, certSha256)
+                    val primaryUrl = detail.fields.firstOrNull { it.key == "url" }?.value
+                    val existingUrls = detail.urls.map { it.url to it.mode }
+                    if (mergeAppUrlBinding(primaryUrl, existingUrls, saveTarget.url)) {
+                        val updatedUrls = detail.urls + UrlBindingEntry(
+                            url = saveTarget.url,
+                            mode = "exact",
+                            label = pkg,
+                        )
+                        client.putRichItem(
+                            detail.vault,
+                            RichItemInput(
+                                name = detail.name,
+                                kind = detail.kind,
+                                fields = detail.fields.filterNot { it.derived },
+                                notes = detail.notes,
+                                tags = detail.tags,
+                                favorite = detail.favorite,
+                                archived = detail.archived,
+                                urls = updatedUrls,
+                                sections = detail.sections,
+                            ),
+                        )
+                        LoginIndex.clear()
+                    }
+                }
+                clearMismatch()
+                when (val outcome = onDeliverLogin(detail, null)) {
+                    DeliverOutcome.Delivered -> {}
+                    is DeliverOutcome.ConfirmTotp -> confirmTotpItem = outcome.item
+                    is DeliverOutcome.ConfirmHttpCard -> confirmHttpCardItem = outcome.item
+                    is DeliverOutcome.Error -> error = outcome.message
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = "Could not save app link: ${messageOf(e)}. Tap 'Fill anyway' to fill without saving."
+            } finally {
+                rememberBusy = false
+            }
+        }
+    }
+
     LaunchedEffect(Unit) { unlocked = client.status() == DeviceStatus.UNLOCKED }
     LaunchedEffect(unlocked) {
         if (unlocked != true) return@LaunchedEffect
@@ -593,10 +788,32 @@ private fun AutofillFlow(
             return@LaunchedEffect
         }
         try {
+            if (manualOnly) {
+                manualItems = LoginIndex.allItems(client)
+                return@LaunchedEffect
+            }
+            if (form.isOtpOnly) {
+                val allTotps = LoginIndex.totps(client)
+                val asLogins = allTotps.map { it.toLoginEntry() }
+                val byKey = allTotps.associateBy { it.vault to it.name }
+                val rankedTotps = matchesOf(asLogins).mapNotNull { byKey[it.vault to it.name] }
+                val allCards = if (form.hasCard) LoginIndex.cards(client) else emptyList()
+                val allIdentities = if (form.hasIdentity) LoginIndex.identities(client) else emptyList()
+                if (justUnlocked && onUnlocked(emptyList(), allCards, allIdentities, rankedTotps, emptySet())) {
+                    return@LaunchedEffect
+                }
+                logins = asLogins
+                cards = allCards
+                identities = allIdentities
+                return@LaunchedEffect
+            }
             val allLogins = if (form.hasLogin) LoginIndex.get(client) else emptyList()
             val allCards = if (form.hasCard) LoginIndex.cards(client) else emptyList()
             val allIdentities = if (form.hasIdentity) LoginIndex.identities(client) else emptyList()
-            if (justUnlocked && onUnlocked(matchesOf(allLogins), allCards, allIdentities)) return@LaunchedEffect
+            val totpKeys = if (form.hasLogin) LoginIndex.totps(client).map { it.vault to it.name }.toSet() else emptySet()
+            if (justUnlocked && onUnlocked(matchesOf(allLogins), allCards, allIdentities, emptyList(), totpKeys)) {
+                return@LaunchedEffect
+            }
             logins = allLogins
             cards = allCards
             identities = allIdentities
@@ -607,13 +824,15 @@ private fun AutofillFlow(
         }
     }
 
+    val dataLoaded = if (manualOnly) manualItems != null else logins != null
     val quiet = unlocked == null || (
         unlocked == true &&
             error == null &&
             confirmTotpItem == null &&
             confirmHttpCardItem == null &&
+            pickedManualItem == null &&
             !generateMode &&
-            (picked != null || logins == null)
+            (picked != null || !dataLoaded)
         )
     if (quiet && error == null) return
 
@@ -621,6 +840,7 @@ private fun AutofillFlow(
         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         val totpItem = confirmTotpItem
         val httpCardItem = confirmHttpCardItem
+        val manualDetail = pickedManualItem
         when {
             unlocked == false -> Unlock(
                 app = app,
@@ -664,6 +884,21 @@ private fun AutofillFlow(
                 onError = { error = it },
                 onSavedAndFill = onFillGenerated,
             )
+            unlocked == true && manualDetail != null -> ManualFieldPicker(
+                item = manualDetail,
+                onPickField = { choice ->
+                    when (val res = onDeliverManual(manualDetail.name, choice)) {
+                        is DeliverOutcome.Error -> error = res.message
+                        else -> {}
+                    }
+                },
+                onBack = { pickedManualItem = null },
+            )
+            unlocked == true && manualOnly && manualItems != null -> ManualItemChooser(
+                items = manualItems.orEmpty(),
+                form = form,
+                onPickItem = ::openManualItem,
+            )
             unlocked == true && logins != null -> Chooser(
                 all = logins.orEmpty(),
                 matches = matchesOf(logins.orEmpty()),
@@ -671,7 +906,9 @@ private fun AutofillFlow(
                 identities = identities,
                 form = form,
                 targetDisplay = targetDisplay,
+                rememberBusy = rememberBusy,
                 onPickLogin = { openPicked(PickedTarget(it.vault, it.name, AutofillActivity.KIND_LOGIN)) },
+                onRememberAndPickLogin = ::rememberAndPickLogin,
                 onPickCard = { openPicked(PickedTarget(it.vault, it.name, AutofillActivity.KIND_CARD)) },
                 onPickIdentity = { openPicked(PickedTarget(it.vault, it.name, AutofillActivity.KIND_IDENTITY)) },
             )
@@ -943,98 +1180,9 @@ internal fun ColumnScope.Unlock(
 
 private enum class ChooserTab { LOGINS, CARDS, IDENTITIES }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ColumnScope.Chooser(
-    all: List<LoginEntry>,
-    matches: List<LoginEntry>,
-    cards: List<CardEntry>,
-    identities: List<IdentityEntry>,
-    form: LoginForm,
-    targetDisplay: String,
-    onPickLogin: (LoginEntry) -> Unit,
-    onPickCard: (CardEntry) -> Unit,
-    onPickIdentity: (IdentityEntry) -> Unit,
-) {
-    val defaultTab = when {
-        form.hasCard && !form.hasLogin -> ChooserTab.CARDS
-        form.hasIdentity && !form.hasLogin && !form.hasCard -> ChooserTab.IDENTITIES
-        else -> ChooserTab.LOGINS
-    }
-    var tab by remember { mutableStateOf(defaultTab) }
-    var query by remember { mutableStateOf("") }
-    var confirmMismatch by remember { mutableStateOf<LoginEntry?>(null) }
-
-    val mismatchEntry = confirmMismatch
-    if (mismatchEntry != null) {
-        Text("Fill mismatched login?", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.error)
-        Surface(
-            shape = MaterialTheme.shapes.medium,
-            color = MaterialTheme.colorScheme.errorContainer,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    "\"${mismatchEntry.name}\" is saved for ${mismatchEntry.url ?: "no site or app"}.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onErrorContainer,
-                )
-                Text(
-                    "The screen asking for credentials is ${targetDisplay.ifEmpty { form.packageName ?: "unknown" }}. " +
-                        "Filling a credential on the wrong site or app can expose your password.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onErrorContainer,
-                )
-            }
-        }
-        Button(
-            onClick = {
-                confirmMismatch = null
-                onPickLogin(mismatchEntry)
-            },
-            modifier = Modifier.fillMaxWidth(),
-        ) { Text("Fill anyway") }
-        OutlinedButton(onClick = { confirmMismatch = null }, modifier = Modifier.fillMaxWidth()) {
-            Text("Back to list")
-        }
-        return
-    }
-
-    Text(
-        when (tab) {
-            ChooserTab.LOGINS -> "Choose a login"
-            ChooserTab.CARDS -> "Choose a payment card"
-            ChooserTab.IDENTITIES -> "Choose an identity"
-        },
-        style = MaterialTheme.typography.titleLarge,
-    )
-    val tabsCount = listOf(form.hasLogin, form.hasCard, form.hasIdentity).count { it }
-    if (tabsCount > 1) {
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (form.hasLogin) {
-                FilterChip(
-                    selected = tab == ChooserTab.LOGINS,
-                    onClick = { tab = ChooserTab.LOGINS },
-                    label = { Text("Logins") },
-                )
-            }
-            if (form.hasCard) {
-                FilterChip(
-                    selected = tab == ChooserTab.CARDS,
-                    onClick = { tab = ChooserTab.CARDS },
-                    label = { Text("Cards") },
-                )
-            }
-            if (form.hasIdentity) {
-                FilterChip(
-                    selected = tab == ChooserTab.IDENTITIES,
-                    onClick = { tab = ChooserTab.IDENTITIES },
-                    label = { Text("Identities") },
-                )
-            }
-        }
-    }
-
+private fun AutofillTargetBanner(form: LoginForm) {
+    if (form.webDomain.isNullOrBlank() && form.packageName == null) return
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
         modifier = Modifier.fillMaxWidth(),
@@ -1060,6 +1208,203 @@ private fun ColumnScope.Chooser(
             }
         }
     }
+}
+
+@Composable
+private fun ColumnScope.ManualItemChooser(
+    items: List<ManualItemEntry>,
+    form: LoginForm,
+    onPickItem: (ManualItemEntry) -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    Text("Fill from Dern", style = MaterialTheme.typography.titleLarge)
+    AutofillTargetBanner(form)
+    OutlinedTextField(
+        value = query,
+        onValueChange = { query = it },
+        placeholder = { Text("Search items") },
+        leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+        singleLine = true,
+        shape = MaterialTheme.shapes.extraLarge,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    val q = query.trim().lowercase()
+    val shown = if (q.isEmpty()) {
+        items
+    } else {
+        items.filter { entry ->
+            entry.name.lowercase().contains(q) ||
+                entry.kind.lowercase().contains(q) ||
+                entry.vaultName.lowercase().contains(q) ||
+                entry.tags.any { it.lowercase().contains(q) }
+        }
+    }
+    if (shown.isEmpty()) {
+        Text("No matching items in cached vaults.", modifier = Modifier.padding(vertical = 16.dp))
+        return
+    }
+    LazyColumn(Modifier.heightIn(max = 420.dp).weight(1f, fill = false)) {
+        items(shown, key = { it.vault + "\n" + it.name }) { entry ->
+            ListRow(
+                title = entry.name,
+                subtitle = "${entry.kind.removePrefix("#")} · ${entry.vaultName}",
+                leading = { ItemAvatar(entry.name) },
+                onClick = { onPickItem(entry) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun ColumnScope.ManualFieldPicker(
+    item: ItemDetail,
+    onPickField: (ManualFieldChoice) -> Unit,
+    onBack: () -> Unit,
+) {
+    val choices = remember(item) { manualFieldChoices(item) }
+    Text(item.name, style = MaterialTheme.typography.titleLarge)
+    Text(
+        "Choose a field to fill (${item.kind.removePrefix("#")})",
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    if (choices.isEmpty()) {
+        Text("This item has no text fields to fill.", modifier = Modifier.padding(vertical = 16.dp))
+    } else {
+        LazyColumn(Modifier.heightIn(max = 420.dp).weight(1f, fill = false)) {
+            items(choices.indices.toList()) { idx ->
+                val choice = choices[idx]
+                ListRow(
+                    title = choice.label,
+                    subtitle = choice.preview,
+                    onClick = { onPickField(choice) },
+                )
+            }
+        }
+    }
+    OutlinedButton(onClick = onBack, modifier = Modifier.fillMaxWidth()) {
+        Text("Back to items")
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ColumnScope.Chooser(
+    all: List<LoginEntry>,
+    matches: List<LoginEntry>,
+    cards: List<CardEntry>,
+    identities: List<IdentityEntry>,
+    form: LoginForm,
+    targetDisplay: String,
+    rememberBusy: Boolean,
+    onPickLogin: (LoginEntry) -> Unit,
+    onRememberAndPickLogin: (LoginEntry, () -> Unit) -> Unit,
+    onPickCard: (CardEntry) -> Unit,
+    onPickIdentity: (IdentityEntry) -> Unit,
+) {
+    val defaultTab = when {
+        form.hasCard && !form.hasLogin -> ChooserTab.CARDS
+        form.hasIdentity && !form.hasLogin && !form.hasCard -> ChooserTab.IDENTITIES
+        else -> ChooserTab.LOGINS
+    }
+    var tab by remember { mutableStateOf(defaultTab) }
+    var query by remember { mutableStateOf("") }
+    var confirmMismatch by remember { mutableStateOf<LoginEntry?>(null) }
+
+    val mismatchEntry = confirmMismatch
+    if (mismatchEntry != null) {
+        val canRememberApp = !form.trustedBrowser && form.webDomain == null && !form.packageName.isNullOrBlank()
+        Text("Fill mismatched login?", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.error)
+        Surface(
+            shape = MaterialTheme.shapes.medium,
+            color = MaterialTheme.colorScheme.errorContainer,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    "\"${mismatchEntry.name}\" is saved for ${mismatchEntry.url ?: "no site or app"}.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+                Text(
+                    "The screen asking for credentials is ${targetDisplay.ifEmpty { form.packageName ?: "unknown" }}. " +
+                        "Filling a credential on the wrong site or app can expose your password.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+            }
+        }
+        if (canRememberApp) {
+            Button(
+                enabled = !rememberBusy,
+                onClick = { onRememberAndPickLogin(mismatchEntry) { confirmMismatch = null } },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text(if (rememberBusy) "Saving…" else "Fill & remember for this app") }
+            OutlinedButton(
+                enabled = !rememberBusy,
+                onClick = {
+                    confirmMismatch = null
+                    onPickLogin(mismatchEntry)
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Fill anyway") }
+        } else {
+            Button(
+                enabled = !rememberBusy,
+                onClick = {
+                    confirmMismatch = null
+                    onPickLogin(mismatchEntry)
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Fill anyway") }
+        }
+        OutlinedButton(
+            enabled = !rememberBusy,
+            onClick = { confirmMismatch = null },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Back to list")
+        }
+        return
+    }
+
+    Text(
+        when {
+            tab == ChooserTab.CARDS -> "Choose a payment card"
+            tab == ChooserTab.IDENTITIES -> "Choose an identity"
+            form.isOtpOnly -> "Choose a one-time code"
+            else -> "Choose a login"
+        },
+        style = MaterialTheme.typography.titleLarge,
+    )
+    val tabsCount = listOf(form.hasLogin, form.hasCard, form.hasIdentity).count { it }
+    if (tabsCount > 1) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (form.hasLogin) {
+                FilterChip(
+                    selected = tab == ChooserTab.LOGINS,
+                    onClick = { tab = ChooserTab.LOGINS },
+                    label = { Text(if (form.isOtpOnly) "Codes" else "Logins") },
+                )
+            }
+            if (form.hasCard) {
+                FilterChip(
+                    selected = tab == ChooserTab.CARDS,
+                    onClick = { tab = ChooserTab.CARDS },
+                    label = { Text("Cards") },
+                )
+            }
+            if (form.hasIdentity) {
+                FilterChip(
+                    selected = tab == ChooserTab.IDENTITIES,
+                    onClick = { tab = ChooserTab.IDENTITIES },
+                    label = { Text("Identities") },
+                )
+            }
+        }
+    }
+
+    AutofillTargetBanner(form)
 
     OutlinedTextField(
         value = query,
@@ -1083,7 +1428,10 @@ private fun ColumnScope.Chooser(
                 }
             }
             if (shown.isEmpty()) {
-                Text("No logins match.", modifier = Modifier.padding(vertical = 16.dp))
+                Text(
+                    if (form.isOtpOnly) "No one-time codes saved." else "No logins match.",
+                    modifier = Modifier.padding(vertical = 16.dp),
+                )
                 return
             }
             LazyColumn(Modifier.heightIn(max = 420.dp).weight(1f, fill = false)) {
