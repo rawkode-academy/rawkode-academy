@@ -2,32 +2,79 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+import 'design_system/design_system.dart';
 import 'screens/app_shell.dart';
 import 'state/dern_controller.dart';
-import 'theme/dern_theme.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   final controller = DernController();
+  final themeController = ThemeController();
   unawaited(controller.initialise());
-  runApp(DernFlutterApp(controller: controller));
+  unawaited(themeController.initialise());
+  runApp(
+    DernFlutterApp(
+      controller: controller,
+      themeController: themeController,
+    ),
+  );
 }
 
-/// Root Material 3 application widget for Dern across Web, Android, and iOS.
-class DernFlutterApp extends StatelessWidget {
-  const DernFlutterApp({super.key, required this.controller});
+/// Root adaptive Material 3 + Cupertino application widget for Dern across
+/// Web, Android, and iOS.
+class DernFlutterApp extends StatefulWidget {
+  const DernFlutterApp({
+    super.key,
+    required this.controller,
+    this.themeController,
+  });
 
   final DernController controller;
+  final ThemeController? themeController;
+
+  @override
+  State<DernFlutterApp> createState() => _DernFlutterAppState();
+}
+
+class _DernFlutterAppState extends State<DernFlutterApp> {
+  late final ThemeController _themeController;
+  late final bool _ownsThemeController;
+
+  @override
+  void initState() {
+    super.initState();
+    _ownsThemeController = widget.themeController == null;
+    _themeController = widget.themeController ?? ThemeController();
+    if (!_themeController.initialised) {
+      unawaited(_themeController.initialise());
+    }
+  }
+
+  @override
+  void dispose() {
+    if (_ownsThemeController) {
+      _themeController.dispose();
+    }
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Dern',
-      debugShowCheckedModeBanner: false,
-      theme: DernTheme.light(),
-      darkTheme: DernTheme.dark(),
-      themeMode: ThemeMode.system,
-      home: AppShell(controller: controller),
+    return AnimatedBuilder(
+      animation: _themeController,
+      builder: (context, _) {
+        return MaterialApp(
+          title: 'Dern',
+          debugShowCheckedModeBanner: false,
+          theme: _themeController.lightTheme(),
+          darkTheme: _themeController.darkTheme(),
+          themeMode: _themeController.themeMode,
+          home: AppShell(
+            controller: widget.controller,
+            themeController: _themeController,
+          ),
+        );
+      },
     );
   }
 }

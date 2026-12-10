@@ -518,6 +518,24 @@ class ItemField {
       );
 }
 
+/// Display priority tier for a field within a CUE `#Type` schema.
+enum FieldTier {
+  primary('primary', 'Primary'),
+  secondary('secondary', 'Secondary'),
+  tertiary('tertiary', 'Tertiary');
+
+  const FieldTier(this.wireName, this.label);
+  final String wireName;
+  final String label;
+
+  /// Parses a wire tier string (`primary`, `secondary`, `tertiary`), defaulting to [primary].
+  static FieldTier fromWire(String? raw) => switch (raw?.trim().toLowerCase()) {
+        'secondary' => FieldTier.secondary,
+        'tertiary' => FieldTier.tertiary,
+        _ => FieldTier.primary,
+      };
+}
+
 /// Field specification offered by a CUE item template.
 class FieldSpec {
   const FieldSpec({
@@ -526,6 +544,7 @@ class FieldSpec {
     this.secret = false,
     this.multiline = false,
     this.hint,
+    this.tier = FieldTier.primary,
   });
 
   final String key;
@@ -533,6 +552,7 @@ class FieldSpec {
   final bool secret;
   final bool multiline;
   final String? hint;
+  final FieldTier tier;
 }
 
 /// Schema definition of one CUE item template.

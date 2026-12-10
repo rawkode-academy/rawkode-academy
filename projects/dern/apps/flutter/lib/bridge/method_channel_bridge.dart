@@ -355,6 +355,7 @@ class MethodChannelBridge implements DernBridge {
                     secret: f['secret'] as bool? ?? false,
                     multiline: f['multiline'] as bool? ?? false,
                     hint: f['hint'] as String?,
+                    tier: FieldTier.fromWire(f['tier'] as String?),
                   ),
                 )
                 .toList(),
@@ -1151,6 +1152,78 @@ class MethodChannelBridge implements DernBridge {
       return false;
     } on PlatformException {
       return false;
+    }
+  }
+
+  // ── Material You dynamic palette & appearance persistence ─────────────────
+
+  /// Queries Android 12+ system tonal color groups (`accent1..3`, `neutral1..2`).
+  /// Returns `null` on unsupported platforms or when no host plugin is bound.
+  Future<Map<String, Map<int, int>>?> getDynamicColorPalette() async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>('getDynamicColorPalette');
+      if (raw == null || raw.isEmpty) return null;
+      final out = <String, Map<int, int>>{};
+      for (final entry in raw.entries) {
+        final groupName = entry.key.toString();
+        final tonesRaw = entry.value;
+        if (tonesRaw is! Map) continue;
+        final tones = <int, int>{};
+        for (final toneEntry in tonesRaw.entries) {
+          final toneKey = int.tryParse(toneEntry.key.toString());
+          final colorVal = toneEntry.value;
+          if (toneKey != null && colorVal is int) {
+            tones[toneKey] = colorVal;
+          }
+        }
+        if (tones.isNotEmpty) {
+          out[groupName] = tones;
+        }
+      }
+      return out.isEmpty ? null : out;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  /// Loads persisted native appearance preferences (`themePreset`, `darkFlavor`, `themeMode`).
+  Future<Map<String, String>?> loadAppearancePrefs() async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>('loadAppearancePrefs');
+      if (raw == null || raw.isEmpty) return null;
+      final out = <String, String>{};
+      for (final entry in raw.entries) {
+        final val = entry.value;
+        if (val is String && val.isNotEmpty) {
+          out[entry.key.toString()] = val;
+        }
+      }
+      return out.isEmpty ? null : out;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  /// Persists non-secret appearance preferences to native platform storage.
+  Future<void> saveAppearancePrefs({
+    required String themePreset,
+    required String? darkFlavor,
+    required String themeMode,
+  }) async {
+    try {
+      await _channel.invokeMethod<void>('saveAppearancePrefs', <String, dynamic>{
+        'themePreset': themePreset,
+        'darkFlavor': ?darkFlavor,
+        'themeMode': themeMode,
+      });
+    } on MissingPluginException {
+      // Host without native plugin (tests / web).
+    } on PlatformException {
+      // Best-effort persistence.
     }
   }
 
