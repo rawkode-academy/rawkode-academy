@@ -666,3 +666,52 @@ export interface BackupExportSummary {
   dataB64: string;
 }
 
+export interface SignInSession {
+  sessionId: string;
+  handle: string;
+  did: string | null;
+  pds: string | null;
+  authUrl: string | null;
+  state: 'awaitingCallback' | 'authenticated' | 'failed' | 'cancelled' | string;
+  accountExists: boolean | null;
+  rootFingerprint: string | null;
+  activeDeviceCount: number | null;
+  error: string | null;
+}
+
+export interface OnboardingInitInput {
+  signInSessionId: string;
+  deviceName: string;
+  masterPassword: string;
+  keyringPassphrase?: string;
+  emergencyKitPath?: string;
+}
+
+export interface OnboardingInitResult {
+  status: DesktopStatus;
+  emergencyKit: EmergencyKitSummary;
+  trustAnchor: string;
+}
+
+export interface OnboardingRecoverInput {
+  signInSessionId: string;
+  mode: 'twoSecret' | 'recoveryKit';
+  deviceName: string;
+  masterPassword?: string;
+  secretKey?: string;
+  recoveryKit?: string;
+  keyringPassphrase?: string;
+}
+
+export interface OnboardingRecoverResult {
+  status: DesktopStatus;
+  failedVaults: string[];
+}
+
+export interface OnboardingPairInput {
+  signInSessionId: string;
+  deviceName: string;
+  keyringPassphrase: string;
+  ticket?: string;
+}
+

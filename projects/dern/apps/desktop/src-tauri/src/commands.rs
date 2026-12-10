@@ -7,15 +7,17 @@ use std::sync::Arc;
 
 use dern_core::schema::ConfigModule;
 
-use crate::backend::{DesktopBackend, RootAuthInput, SampleCueItemInput};
+use crate::backend::{DesktopBackend, RootAuthInput, SampleCueItemInput, open_browser_url};
 use crate::state::{
     AccountCheckDto, ApprovalRequestDto, AttachmentMetaDto, BackupExportSummaryDto,
     BackupHeaderDto, ClipboardStatusDto, CueEvalPreviewDto, DesktopStatusDto, DeviceTreeDto,
     EmergencyKitSummaryDto, GeneratedSecretDto, GeneratorHistorySummaryDto, GeneratorInput,
     GeneratorStrengthDto, ImportApplyReportDto, ImportConflictPolicyDto, ImportOverrideInput,
     ImportPreviewDto, ImportPreviewInput, ItemConflictDto, ItemDetailDto, ItemSummaryDto,
-    ItemTypeSpecDto, ItemVersionDto, LockReasonDto, MemberDto, PairingSessionDto, PutItemInput,
-    RevealedFieldDto, RevealedGeneratorEntryDto, TotpDto, UnlockInput, VaultConfigDto,
+    ItemTypeSpecDto, ItemVersionDto, LockReasonDto, MemberDto, OnboardingInitInput,
+    OnboardingInitResultDto, OnboardingPairInput, OnboardingRecoverInput,
+    OnboardingRecoverResultDto, PairingSessionDto, PutItemInput, RevealedFieldDto,
+    RevealedGeneratorEntryDto, SignInSessionDto, TotpDto, UnlockInput, VaultConfigDto,
     VaultSummaryDto, WatchtowerReportDto,
 };
 
@@ -750,6 +752,77 @@ pub async fn dispatch_restore_dern_backup(
     )
 }
 
+/// Starts an interactive `ATProto` OAuth loopback sign-in session.
+pub async fn dispatch_start_oauth_sign_in(
+    backend: &DesktopBackend,
+    handle: String,
+    plc_url: Option<String>,
+    pds_url: Option<String>,
+) -> std::result::Result<SignInSessionDto, String> {
+    map_err(backend.start_oauth_sign_in(handle, plc_url, pds_url).await)
+}
+
+/// Queries the current state of an OAuth loopback sign-in session.
+pub async fn dispatch_sign_in_status(
+    backend: &DesktopBackend,
+    session_id: String,
+) -> std::result::Result<SignInSessionDto, String> {
+    map_err(backend.sign_in_status(&session_id).await)
+}
+
+/// Submits a manually pasted OAuth callback redirect URL.
+pub async fn dispatch_submit_oauth_callback(
+    backend: &DesktopBackend,
+    session_id: String,
+    callback_url: String,
+) -> std::result::Result<SignInSessionDto, String> {
+    map_err(
+        backend
+            .submit_oauth_callback(&session_id, callback_url)
+            .await,
+    )
+}
+
+/// Cancels an in-flight OAuth loopback sign-in session.
+pub async fn dispatch_cancel_oauth_sign_in(
+    backend: &DesktopBackend,
+    session_id: String,
+) -> std::result::Result<SignInSessionDto, String> {
+    map_err(backend.cancel_oauth_sign_in(&session_id).await)
+}
+
+/// Validates and opens an external `https://` or loopback `http://` URL in the
+/// system browser, scrubbing `DERN_*` variables from the child process.
+pub fn dispatch_open_external_url(url: &str) -> std::result::Result<(), String> {
+    map_err(open_browser_url(url))
+}
+
+/// Creates a brand-new 2SKD account after OAuth sign-in, saves the `0600`
+/// Emergency Kit PDF, and unlocks the desktop.
+pub async fn dispatch_onboarding_init_2skd(
+    backend: &DesktopBackend,
+    input: OnboardingInitInput,
+) -> std::result::Result<OnboardingInitResultDto, String> {
+    map_err(backend.onboarding_init_2skd(input).await)
+}
+
+/// Recovers an existing Dern account onto this desktop using 2SKD or a
+/// legacy Recovery Kit, and unlocks the desktop.
+pub async fn dispatch_onboarding_recover(
+    backend: &DesktopBackend,
+    input: OnboardingRecoverInput,
+) -> std::result::Result<OnboardingRecoverResultDto, String> {
+    map_err(backend.onboarding_recover(input).await)
+}
+
+/// Starts Joiner-side device pairing for an authenticated onboarding session.
+pub async fn dispatch_onboarding_start_pairing(
+    backend: &DesktopBackend,
+    input: OnboardingPairInput,
+) -> std::result::Result<PairingSessionDto, String> {
+    map_err(backend.onboarding_start_pairing(input).await)
+}
+
 #[cfg(feature = "tauri-desktop")]
 pub mod tauri_commands {
     //! Native Tauri v2 `#[tauri::command]` bindings delegating directly to
@@ -1383,5 +1456,77 @@ pub mod tauri_commands {
             new_vault_personal,
         )
         .await
+    }
+
+    /// Starts an interactive `ATProto` OAuth loopback sign-in session.
+    #[tauri::command]
+    pub async fn start_oauth_sign_in(
+        state: State<'_, AppState>,
+        handle: String,
+        plc_url: Option<String>,
+        pds_url: Option<String>,
+    ) -> std::result::Result<SignInSessionDto, String> {
+        dispatch_start_oauth_sign_in(&state.backend, handle, plc_url, pds_url).await
+    }
+
+    /// Queries the current state of an OAuth loopback sign-in session.
+    #[tauri::command]
+    pub async fn sign_in_status(
+        state: State<'_, AppState>,
+        session_id: String,
+    ) -> std::result::Result<SignInSessionDto, String> {
+        dispatch_sign_in_status(&state.backend, session_id).await
+    }
+
+    /// Submits a manually pasted OAuth callback redirect URL.
+    #[tauri::command]
+    pub async fn submit_oauth_callback(
+        state: State<'_, AppState>,
+        session_id: String,
+        callback_url: String,
+    ) -> std::result::Result<SignInSessionDto, String> {
+        dispatch_submit_oauth_callback(&state.backend, session_id, callback_url).await
+    }
+
+    /// Cancels an in-flight OAuth loopback sign-in session.
+    #[tauri::command]
+    pub async fn cancel_oauth_sign_in(
+        state: State<'_, AppState>,
+        session_id: String,
+    ) -> std::result::Result<SignInSessionDto, String> {
+        dispatch_cancel_oauth_sign_in(&state.backend, session_id).await
+    }
+
+    /// Validates and opens a safe external URL in the system browser.
+    #[tauri::command]
+    pub fn open_external_url(url: String) -> std::result::Result<(), String> {
+        dispatch_open_external_url(&url)
+    }
+
+    /// Creates a brand-new 2SKD account after OAuth sign-in and unlocks the desktop.
+    #[tauri::command]
+    pub async fn onboarding_init_2skd(
+        state: State<'_, AppState>,
+        input: OnboardingInitInput,
+    ) -> std::result::Result<OnboardingInitResultDto, String> {
+        dispatch_onboarding_init_2skd(&state.backend, input).await
+    }
+
+    /// Recovers an existing Dern account onto this desktop and unlocks it.
+    #[tauri::command]
+    pub async fn onboarding_recover(
+        state: State<'_, AppState>,
+        input: OnboardingRecoverInput,
+    ) -> std::result::Result<OnboardingRecoverResultDto, String> {
+        dispatch_onboarding_recover(&state.backend, input).await
+    }
+
+    /// Starts Joiner-side device pairing for an authenticated onboarding session.
+    #[tauri::command]
+    pub async fn onboarding_start_pairing(
+        state: State<'_, AppState>,
+        input: OnboardingPairInput,
+    ) -> std::result::Result<PairingSessionDto, String> {
+        dispatch_onboarding_start_pairing(&state.backend, input).await
     }
 }

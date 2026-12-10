@@ -25,12 +25,18 @@ import type {
   ItemVersion,
   LockReason,
   MemberInfo,
+  OnboardingInitInput,
+  OnboardingInitResult,
+  OnboardingPairInput,
+  OnboardingRecoverInput,
+  OnboardingRecoverResult,
   PairingSession,
   PutItemInput,
   RevealedField,
   RevealedGeneratorEntry,
   RootAuthInput,
   SampleCueItemInput,
+  SignInSession,
   TotpResult,
   UnlockInput,
   VaultConfig,
@@ -160,6 +166,15 @@ export interface DesktopApi {
     dataB64?: string,
     filePath?: string,
   ): Promise<ImportApplyReport>;
+
+  startOauthSignIn(handle: string, plcUrl?: string, pdsUrl?: string): Promise<SignInSession>;
+  signInStatus(sessionId: string): Promise<SignInSession>;
+  submitOauthCallback(sessionId: string, callbackUrl: string): Promise<SignInSession>;
+  cancelOauthSignIn(sessionId: string): Promise<SignInSession>;
+  openExternalUrl(url: string): Promise<void>;
+  onboardingInit2skd(input: OnboardingInitInput): Promise<OnboardingInitResult>;
+  onboardingRecover(input: OnboardingRecoverInput): Promise<OnboardingRecoverResult>;
+  onboardingStartPairing(input: OnboardingPairInput): Promise<PairingSession>;
 }
 
 interface TauriInternals {
@@ -320,6 +335,17 @@ export function createTauriApi(): DesktopApi {
         defaultPolicy,
         newVaultPersonal,
       }),
+
+    startOauthSignIn: (handle, plcUrl, pdsUrl) =>
+      tauriInvoke('start_oauth_sign_in', { handle, plcUrl, pdsUrl }),
+    signInStatus: (sessionId) => tauriInvoke('sign_in_status', { sessionId }),
+    submitOauthCallback: (sessionId, callbackUrl) =>
+      tauriInvoke('submit_oauth_callback', { sessionId, callbackUrl }),
+    cancelOauthSignIn: (sessionId) => tauriInvoke('cancel_oauth_sign_in', { sessionId }),
+    openExternalUrl: (url) => tauriInvoke('open_external_url', { url }),
+    onboardingInit2skd: (input) => tauriInvoke('onboarding_init_2skd', { input }),
+    onboardingRecover: (input) => tauriInvoke('onboarding_recover', { input }),
+    onboardingStartPairing: (input) => tauriInvoke('onboarding_start_pairing', { input }),
   };
 }
 

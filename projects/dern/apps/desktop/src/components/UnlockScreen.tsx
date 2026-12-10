@@ -6,9 +6,10 @@ import { formatLockReason, formatProtectorLabel } from '../utils/format';
 interface UnlockScreenProps {
   status: DesktopStatus;
   onUnlock: (input: UnlockInput, profileDid?: string) => Promise<void>;
+  onOpenSignIn?: () => void;
 }
 
-export const UnlockScreen: React.FC<UnlockScreenProps> = ({ status, onUnlock }) => {
+export const UnlockScreen: React.FC<UnlockScreenProps> = ({ status, onUnlock, onOpenSignIn }) => {
   const [passphrase, setPassphrase] = useState('');
   const [selectedProtector, setSelectedProtector] = useState<ProtectorKind>('passphrase');
   const [busy, setBusy] = useState(false);
@@ -152,6 +153,20 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({ status, onUnlock }) 
         <div style={{ marginTop: 14, fontSize: 11, color: 'var(--text-muted)' }}>
           Zero raw vault keys, device private keys, or 2SKD secrets ever leave Rust memory.
         </div>
+
+        {onOpenSignIn && (
+          <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              style={{ width: '100%' }}
+              disabled={busy}
+              onClick={onOpenSignIn}
+            >
+              Sign in or add another account
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

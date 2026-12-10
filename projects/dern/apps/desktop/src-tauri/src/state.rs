@@ -1780,3 +1780,211 @@ pub struct BackupExportSummaryDto {
     /// Base64-encoded encrypted `.dern-backup` archive (ciphertext only).
     pub data_b64: String,
 }
+
+/// Interactive `ATProto` OAuth loopback sign-in session state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignInSessionDto {
+    /// Unique sign-in session ID.
+    pub session_id: String,
+    /// Handle or DID entered by the user.
+    pub handle: String,
+    /// Resolved account DID (`did:plc:...` or `did:web:...`).
+    pub did: Option<String>,
+    /// Resolved PDS endpoint URL.
+    pub pds: Option<String>,
+    /// OAuth authorization URL for browser approval (cleared once authenticated).
+    pub auth_url: Option<String>,
+    /// Session state (`awaitingCallback`, `authenticated`, `failed`, `cancelled`).
+    pub state: String,
+    /// Whether Dern records already exist for this DID on the PDS.
+    pub account_exists: Option<bool>,
+    /// Verified root key fingerprint if an existing Dern account was found.
+    pub root_fingerprint: Option<String>,
+    /// Number of active devices found on an existing Dern account.
+    pub active_device_count: Option<usize>,
+    /// Error message if sign-in failed.
+    pub error: Option<String>,
+}
+
+/// Input payload for creating a brand-new 2SKD Dern account after OAuth sign-in.
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnboardingInitInput {
+    /// Completed `SignInSessionDto` session ID.
+    pub sign_in_session_id: String,
+    /// Human-readable device label (`Dern Desktop`, `Work Laptop`, ...).
+    pub device_name: String,
+    /// 2SKD Master Password (wiped on drop).
+    pub master_password: String,
+    /// Optional local keyring passphrase (defaults to `master_password` if omitted).
+    pub keyring_passphrase: Option<String>,
+    /// Optional Emergency Kit PDF output path (`0600`).
+    pub emergency_kit_path: Option<String>,
+}
+
+impl Zeroize for OnboardingInitInput {
+    fn zeroize(&mut self) {
+        self.sign_in_session_id.zeroize();
+        self.device_name.zeroize();
+        self.master_password.zeroize();
+        self.keyring_passphrase.zeroize();
+        self.emergency_kit_path.zeroize();
+    }
+}
+
+impl Drop for OnboardingInitInput {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for OnboardingInitInput {}
+
+impl std::fmt::Debug for OnboardingInitInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OnboardingInitInput")
+            .field("sign_in_session_id", &self.sign_in_session_id)
+            .field("device_name", &self.device_name)
+            .field("master_password", &"[REDACTED]")
+            .field(
+                "keyring_passphrase",
+                &self.keyring_passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("emergency_kit_path", &self.emergency_kit_path)
+            .finish()
+    }
+}
+
+/// Safe metadata returned after creating a new 2SKD Dern account.
+///
+/// The `DERN-A1-...` Secret Key never crosses IPC; it stays inside Rust memory
+/// and is written directly to the `0600` Emergency Kit PDF.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnboardingInitResultDto {
+    /// Updated unlocked desktop status.
+    pub status: DesktopStatusDto,
+    /// Metadata for the `0600` Emergency Kit PDF written by Rust.
+    pub emergency_kit: EmergencyKitSummaryDto,
+    /// Public trust anchor (`did#fingerprint`) for out-of-band verification.
+    pub trust_anchor: String,
+}
+
+/// Input payload for recovering an existing Dern account onto this desktop.
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnboardingRecoverInput {
+    /// Completed `SignInSessionDto` session ID.
+    pub sign_in_session_id: String,
+    /// Recovery mode: `"twoSecret"` or `"recoveryKit"`.
+    pub mode: String,
+    /// Human-readable device label.
+    pub device_name: String,
+    /// 2SKD Master Password when `mode == "twoSecret"`.
+    pub master_password: Option<String>,
+    /// 2SKD `DERN-A1-...` Secret Key when `mode == "twoSecret"`.
+    pub secret_key: Option<String>,
+    /// Legacy `DERN-...` Recovery Kit when `mode == "recoveryKit"`.
+    pub recovery_kit: Option<String>,
+    /// Local keyring passphrase (required for `recoveryKit`, defaults to `master_password` for `twoSecret`).
+    pub keyring_passphrase: Option<String>,
+}
+
+impl Zeroize for OnboardingRecoverInput {
+    fn zeroize(&mut self) {
+        self.sign_in_session_id.zeroize();
+        self.mode.zeroize();
+        self.device_name.zeroize();
+        self.master_password.zeroize();
+        self.secret_key.zeroize();
+        self.recovery_kit.zeroize();
+        self.keyring_passphrase.zeroize();
+    }
+}
+
+impl Drop for OnboardingRecoverInput {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for OnboardingRecoverInput {}
+
+impl std::fmt::Debug for OnboardingRecoverInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OnboardingRecoverInput")
+            .field("sign_in_session_id", &self.sign_in_session_id)
+            .field("mode", &self.mode)
+            .field("device_name", &self.device_name)
+            .field(
+                "master_password",
+                &self.master_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "secret_key",
+                &self.secret_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "recovery_kit",
+                &self.recovery_kit.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "keyring_passphrase",
+                &self.keyring_passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+/// Result returned after recovering an existing Dern account onto this desktop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnboardingRecoverResultDto {
+    /// Updated unlocked desktop status.
+    pub status: DesktopStatusDto,
+    /// Non-fatal errors for any vaults that could not be opened during recovery.
+    pub failed_vaults: Vec<String>,
+}
+
+/// Input payload for enrolling this desktop via QR device pairing after OAuth sign-in.
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnboardingPairInput {
+    /// Completed `SignInSessionDto` session ID.
+    pub sign_in_session_id: String,
+    /// Human-readable device label.
+    pub device_name: String,
+    /// Local keyring passphrase protecting this device's keyring.
+    pub keyring_passphrase: String,
+    /// Optional `dernpair:` ticket scanned/pasted from an enrolled device.
+    pub ticket: Option<String>,
+}
+
+impl Zeroize for OnboardingPairInput {
+    fn zeroize(&mut self) {
+        self.sign_in_session_id.zeroize();
+        self.device_name.zeroize();
+        self.keyring_passphrase.zeroize();
+        self.ticket.zeroize();
+    }
+}
+
+impl Drop for OnboardingPairInput {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for OnboardingPairInput {}
+
+impl std::fmt::Debug for OnboardingPairInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OnboardingPairInput")
+            .field("sign_in_session_id", &self.sign_in_session_id)
+            .field("device_name", &self.device_name)
+            .field("keyring_passphrase", &"[REDACTED]")
+            .field("ticket", &self.ticket.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}

@@ -29,12 +29,18 @@ import type {
   ItemVersion,
   LockReason,
   MemberInfo,
+  OnboardingInitInput,
+  OnboardingInitResult,
+  OnboardingPairInput,
+  OnboardingRecoverInput,
+  OnboardingRecoverResult,
   PairingSession,
   ProfileSummary,
   PutItemInput,
   RevealedField,
   RevealedGeneratorEntry,
   SampleCueItemInput,
+  SignInSession,
   TotpResult,
   UnlockInput,
   VaultConfig,
@@ -323,13 +329,22 @@ const CORE_TYPES: ItemTypeSpec[] = [
 
 const SAMPLE_QR_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180" width="180" height="180"><rect width="180" height="180" fill="#ffffff"/><rect x="16" y="16" width="42" height="42" fill="#0f172a"/><rect x="22" y="22" width="30" height="30" fill="#ffffff"/><rect x="28" y="28" width="18" height="18" fill="#0f172a"/><rect x="122" y="16" width="42" height="42" fill="#0f172a"/><rect x="128" y="22" width="30" height="30" fill="#ffffff"/><rect x="134" y="28" width="18" height="18" fill="#0f172a"/><rect x="16" y="122" width="42" height="42" fill="#0f172a"/><rect x="22" y="128" width="30" height="30" fill="#ffffff"/><rect x="28" y="128" width="18" height="18" fill="#0f172a"/><rect x="72" y="20" width="12" height="12" fill="#0f172a"/><rect x="92" y="20" width="16" height="12" fill="#0f172a"/><rect x="72" y="44" width="24" height="12" fill="#0f172a"/><rect x="24" y="74" width="24" height="12" fill="#0f172a"/><rect x="64" y="74" width="36" height="16" fill="#0f172a"/><rect x="114" y="74" width="44" height="14" fill="#0f172a"/><rect x="74" y="102" width="18" height="22" fill="#0f172a"/><rect x="108" y="106" width="28" height="16" fill="#0f172a"/><rect x="74" y="138" width="44" height="22" fill="#0f172a"/><rect x="132" y="134" width="28" height="28" fill="#0f172a"/></svg>`;
 
-export function createPreviewHost(): DesktopApi {
+export interface PreviewHostOptions {
+  keyringExists?: boolean;
+  existingAccount?: boolean;
+}
+
+export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi {
   const now = Math.floor(Date.now() / 1000);
+  let keyringExists = options.keyringExists ?? true;
+  const existingAccount = options.existingAccount ?? false;
   let unlocked = false;
   let lastLockReason: LockReason | null = null;
   let activeDid = 'did:plc:personal001';
   let clipGeneration = 0;
   let clipActive = false;
+  const signInSessions = new Map<string, SignInSession>();
+  const onboardingPairingIds = new Set<string>();
 
   const watchtowerDismissals = new Set<string>();
   interface PreviewGeneratorEntry {
@@ -1169,8 +1184,8 @@ export function createPreviewHost(): DesktopApi {
       clipboardClearSecs: 30,
       pendingAuthCount: approvals.filter((a) => a.status === 'pending').length,
       socketPath: '/tmp/dern-desktop-preview.sock',
-      keyringExists: true,
-      sealedScheme: 'argon2id-xchacha20poly1305',
+      keyringExists,
+      sealedScheme: keyringExists ? 'argon2id-xchacha20poly1305' : null,
     };
   }
 
@@ -1811,6 +1826,12 @@ export function createPreviewHost(): DesktopApi {
             wouldRevokeSelf: false,
           });
         }
+      }
+      if (approved && onboardingPairingIds.has(sessionId)) {
+        onboardingPairingIds.delete(sessionId);
+        keyringExists = true;
+        unlocked = true;
+        lastLockReason = null;
       }
       return { ...s };
     },
@@ -2778,6 +2799,165 @@ export function createPreviewHost(): DesktopApi {
         password: backupPassword,
       });
       return this.commitImport(preview.previewId, defaultPolicy, [], newVaultPersonal, false);
+    },
+
+    async startOauthSignIn(handle: string): Promise<SignInSession> {
+      const clean = handle.trim().replace(/^@/, '');
+      if (!clean) {
+        throw new Error('enter an ATProto handle or DID');
+      }
+      const sessionId = randomPreviewId('signin');
+      const did = clean.startsWith('did:') ? clean : 'did:plc:personal001';
+      const session: SignInSession = {
+        sessionId,
+        handle: clean,
+        did,
+        pds: 'https://bsky.social',
+        authUrl: `https://bsky.social/oauth/authorize?client_id=http://localhost&state=${sessionId}`,
+        state: 'awaitingCallback',
+        accountExists: null,
+        rootFingerprint: null,
+        activeDeviceCount: null,
+        error: null,
+      };
+      signInSessions.set(sessionId, session);
+      return { ...session };
+    },
+
+    async signInStatus(sessionId: string): Promise<SignInSession> {
+      const s = signInSessions.get(sessionId);
+      if (!s) throw new Error(`not found: sign-in session ${sessionId}`);
+      if (s.state === 'awaitingCallback') {
+        s.state = 'authenticated';
+        s.authUrl = null;
+        s.accountExists = existingAccount;
+        s.rootFingerprint = existingAccount
+          ? '8f3c91a4d2b077e12a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f'
+          : null;
+        s.activeDeviceCount = existingAccount ? 2 : null;
+      }
+      return { ...s };
+    },
+
+    async submitOauthCallback(sessionId: string, callbackUrl: string): Promise<SignInSession> {
+      const s = signInSessions.get(sessionId);
+      if (!s) throw new Error(`not found: sign-in session ${sessionId}`);
+      if (!callbackUrl.includes('code=')) {
+        throw new Error('redirect URL must contain code and state query parameters');
+      }
+      s.state = 'authenticated';
+      s.authUrl = null;
+      s.accountExists = existingAccount;
+      s.rootFingerprint = existingAccount
+        ? '8f3c91a4d2b077e12a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f'
+        : null;
+      s.activeDeviceCount = existingAccount ? 2 : null;
+      return { ...s };
+    },
+
+    async cancelOauthSignIn(sessionId: string): Promise<SignInSession> {
+      const s = signInSessions.get(sessionId);
+      if (!s) throw new Error(`not found: sign-in session ${sessionId}`);
+      s.state = 'cancelled';
+      s.authUrl = null;
+      return { ...s };
+    },
+
+    async openExternalUrl(url: string): Promise<void> {
+      if (!url.startsWith('https://') && !url.startsWith('http://127.0.0.1') && !url.startsWith('http://localhost')) {
+        throw new Error('refusing unsafe URL scheme');
+      }
+    },
+
+    async onboardingInit2skd(input: OnboardingInitInput): Promise<OnboardingInitResult> {
+      const s = signInSessions.get(input.signInSessionId);
+      if (!s || s.state !== 'authenticated') {
+        throw new Error('ATProto OAuth sign-in has not completed yet');
+      }
+      if (input.masterPassword.length < 8) {
+        throw new Error('Master Password must be at least 8 characters');
+      }
+      const did = s.did ?? 'did:plc:personal001';
+      if (!profiles.some((p) => p.did === did)) {
+        profiles.push({
+          did,
+          label: s.handle,
+          handle: s.handle,
+          state: 'active',
+          deviceId: 'dev-desktop-new',
+          active: true,
+          hasSession: true,
+        });
+      }
+      if (!vaultsByDid[did]) {
+        vaultsByDid[did] = vaultsByDid['did:plc:personal001'] ?? [];
+      }
+      activeDid = did;
+      keyringExists = true;
+      unlocked = true;
+      lastLockReason = null;
+      signInSessions.delete(input.signInSessionId);
+      const fp = '8f3c91a4d2b077e12a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f';
+      return {
+        status: currentStatus(),
+        emergencyKit: {
+          did,
+          handle: s.handle,
+          rootFingerprint: fp,
+          savedPath: input.emergencyKitPath || `/home/user/.dern/dern-emergency-kit-${now}.pdf`,
+          sizeBytes: 4280,
+        },
+        trustAnchor: `${did}#${fp}`,
+      };
+    },
+
+    async onboardingRecover(input: OnboardingRecoverInput): Promise<OnboardingRecoverResult> {
+      const s = signInSessions.get(input.signInSessionId);
+      if (!s || s.state !== 'authenticated') {
+        throw new Error('ATProto OAuth sign-in has not completed yet');
+      }
+      if (input.mode === 'twoSecret' && (!input.masterPassword || !input.secretKey)) {
+        throw new Error('enter your Master Password and DERN-A1 Secret Key');
+      }
+      if (input.mode === 'recoveryKit' && (!input.recoveryKit || !input.keyringPassphrase)) {
+        throw new Error('enter your Recovery Kit and local keyring passphrase');
+      }
+      const did = s.did ?? 'did:plc:personal001';
+      activeDid = did;
+      keyringExists = true;
+      unlocked = true;
+      lastLockReason = null;
+      signInSessions.delete(input.signInSessionId);
+      return {
+        status: currentStatus(),
+        failedVaults: [],
+      };
+    },
+
+    async onboardingStartPairing(input: OnboardingPairInput): Promise<PairingSession> {
+      const s = signInSessions.get(input.signInSessionId);
+      if (!s || s.state !== 'authenticated') {
+        throw new Error('ATProto OAuth sign-in has not completed yet');
+      }
+      if (input.keyringPassphrase.length < 8) {
+        throw new Error('keyring passphrase must be at least 8 characters');
+      }
+      const sessionId = randomPreviewId('pair-jn');
+      onboardingPairingIds.add(sessionId);
+      const pairing: PairingSession = {
+        sessionId,
+        mode: 'joiner',
+        state: 'AwaitingApproval',
+        ticket: input.ticket ? null : `dernpair:joiner-${sessionId}`,
+        qrSvg: input.ticket ? null : SAMPLE_QR_SVG,
+        sasCode: '4829 1037',
+        peerDeviceName: input.deviceName,
+        peerDeviceKind: 'full',
+        peerDeviceId: null,
+        error: null,
+      };
+      pairingSessions[sessionId] = pairing;
+      return pairing;
     },
   };
 }

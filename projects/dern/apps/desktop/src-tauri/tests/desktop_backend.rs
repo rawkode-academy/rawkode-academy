@@ -31,13 +31,17 @@ use dern_core::recovery::{self, RecoveryKit, SecretKey};
 use dern_cue::CueEvaluator;
 use dern_cue::core_types;
 use dern_desktop_lib::backend::{
-    DesktopBackend, EnginePort, InMemoryDesktopFactory, RootAuthInput, SampleCueItemInput,
+    AuthenticatedSignIn, DesktopBackend, DesktopFactory, EnginePort, InMemoryDesktopFactory,
+    PendingSignInHandle, RootAuthInput, SampleCueItemInput, UnlockedSession, open_browser_url,
 };
+use dern_desktop_lib::commands::validate_launch_url;
 use dern_desktop_lib::state::{
-    ApprovalKindDto, DesktopError, GeneratorInput, ImportConflictPolicyDto, ImportFormatDto,
-    ImportPreviewInput, LockReasonDto, PutItemInput, UnlockInput,
+    ApprovalKindDto, DesktopError, EmergencyKitSummaryDto, GeneratorInput, ImportConflictPolicyDto,
+    ImportFormatDto, ImportPreviewInput, LockReasonDto, OnboardingInitInput, OnboardingPairInput,
+    OnboardingRecoverInput, ProtectorKind, PutItemInput, SignInSessionDto, UnlockInput,
 };
-use dern_store::{AccountProfile, KeyringContents};
+use dern_pairing::{MailboxChannel, PairingTicket, SponsorHooks, drive_sponsor};
+use dern_store::{AccountProfile, KeyringContents, SessionConfig};
 use dern_watchtower::hibp::{BreachChecker, BreachStatus};
 use zeroize::Zeroizing;
 
@@ -1703,4 +1707,601 @@ async fn importer_dry_run_preview_conflict_policies_and_encrypted_dern_backup() 
         .await
         .expect("restore backup");
     assert_eq!(restored.skipped_items, exported.item_count);
+}
+
+struct MockOnboardingFactory {
+    net: MemoryNetwork,
+    existing_account: bool,
+    did: String,
+    handle: String,
+    keyring_exists: Arc<std::sync::atomic::AtomicBool>,
+    engine: Arc<Mutex<Option<Arc<dyn EnginePort>>>>,
+}
+
+impl MockOnboardingFactory {
+    fn new(net: MemoryNetwork, did: &str, handle: &str, existing_account: bool) -> Self {
+        Self {
+            net,
+            existing_account,
+            did: did.to_owned(),
+            handle: handle.to_owned(),
+            keyring_exists: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            engine: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl DesktopFactory for MockOnboardingFactory {
+    fn keyring_info(&self) -> dern_desktop_lib::state::Result<(bool, Option<String>)> {
+        let exists = self
+            .keyring_exists
+            .load(std::sync::atomic::Ordering::Acquire);
+        Ok((
+            exists,
+            exists.then(|| "argon2id-xchacha20poly1305".to_owned()),
+        ))
+    }
+
+    fn available_protectors(&self) -> Vec<ProtectorKind> {
+        vec![ProtectorKind::Passphrase]
+    }
+
+    async fn unlock(
+        &self,
+        _input: &UnlockInput,
+        _profile_did: Option<&str>,
+    ) -> dern_desktop_lib::state::Result<UnlockedSession> {
+        Err(DesktopError::NotFound("no keyring".into()))
+    }
+
+    async fn start_oauth_sign_in(
+        &self,
+        handle: &str,
+        _plc_url: Option<&str>,
+        _pds_url: Option<&str>,
+    ) -> dern_desktop_lib::state::Result<PendingSignInHandle> {
+        let clean = handle.trim().trim_start_matches('@').to_owned();
+        if clean.is_empty() {
+            return Err(DesktopError::InvalidInput("empty handle".into()));
+        }
+        let dto = SignInSessionDto {
+            session_id: format!("signin-mock-{}", self.did),
+            handle: clean.clone(),
+            did: Some(self.did.clone()),
+            pds: Some("https://pds.test".to_owned()),
+            auth_url: Some("https://pds.test/oauth/authorize?state=mock-state".to_owned()),
+            state: "awaitingCallback".to_owned(),
+            account_exists: None,
+            root_fingerprint: None,
+            active_device_count: None,
+            error: None,
+        };
+        let state = Arc::new(Mutex::new(dto));
+        let authenticated = Arc::new(tokio::sync::Mutex::new(None));
+        let (manual_tx, manual_rx) = tokio::sync::oneshot::channel::<String>();
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let st_clone = Arc::clone(&state);
+        let auth_clone = Arc::clone(&authenticated);
+        let did = self.did.clone();
+        let exists = self.existing_account;
+        tokio::spawn(async move {
+            tokio::select! {
+                res = manual_rx => {
+                    if let Ok(query) = res {
+                        if !query.contains("code=") {
+                            let mut st = st_clone.lock().expect("lock");
+                            "failed".clone_into(&mut st.state);
+                            st.error = Some("missing code".into());
+                            return;
+                        }
+                        let fp = exists.then(|| "abcd1234".to_owned());
+                        let auth_ctx = AuthenticatedSignIn {
+                            handle: clean.clone(),
+                            did: did.clone(),
+                            plc: "https://plc.test".to_owned(),
+                            pds: "https://pds.test".to_owned(),
+                            account_exists: exists,
+                            root_fingerprint: fp.clone(),
+                            active_device_count: exists.then_some(1),
+                            session_config: SessionConfig {
+                                pds: "https://pds.test".to_owned(),
+                                identifier: clean,
+                                password: String::new(),
+                                plc: "https://plc.test".to_owned(),
+                                oauth: None,
+                            },
+                            network: None,
+                        };
+                        *auth_clone.lock().await = Some(auth_ctx);
+                        let mut st = st_clone.lock().expect("lock");
+                        if st.state != "cancelled" {
+                            "authenticated".clone_into(&mut st.state);
+                            st.auth_url = None;
+                            st.account_exists = Some(exists);
+                            st.root_fingerprint = fp;
+                            st.active_device_count = exists.then_some(1);
+                        }
+                    }
+                }
+                _ = cancel_rx => {
+                    let mut st = st_clone.lock().expect("lock");
+                    "cancelled".clone_into(&mut st.state);
+                    st.auth_url = None;
+                }
+            }
+        });
+
+        Ok(PendingSignInHandle {
+            state,
+            authenticated,
+            manual_tx: Arc::new(Mutex::new(Some(manual_tx))),
+            cancel_tx: Arc::new(Mutex::new(Some(cancel_tx))),
+            loopback_port: Some(43123),
+            expected_oauth_state: Some(Zeroizing::new("mock-state".to_owned())),
+        })
+    }
+
+    async fn complete_onboarding_init(
+        &self,
+        auth: &AuthenticatedSignIn,
+        input: &OnboardingInitInput,
+    ) -> dern_desktop_lib::state::Result<(UnlockedSession, EmergencyKitSummaryDto, String)> {
+        let client = self.net.client(&auth.did, &auth.handle);
+        let trust = MemoryTrust::default();
+        let (engine, sk) = Engine::init_account_2skd(
+            client,
+            trust,
+            SystemClock,
+            &input.master_password,
+            &input.device_name,
+        )
+        .await?;
+        let engine = engine.with_evaluator(Arc::new(CueEvaluator));
+        let anchor = engine.trust_anchor().await?;
+        let me = engine.identity().clone();
+        let engine_arc: Arc<dyn EnginePort> = Arc::new(engine);
+        *self.engine.lock().expect("lock") = Some(Arc::clone(&engine_arc));
+
+        let mut contents = KeyringContents::fresh();
+        let next_state = DeviceState::Fresh
+            .handle(DeviceEvent::InitAccount {
+                did: me.did.clone(),
+                device: me.device.id(),
+            })?
+            .0;
+        contents.add_profile(AccountProfile::new(
+            auth.handle.clone(),
+            me.did.clone(),
+            Some(me),
+            next_state,
+            Some(auth.session_config.clone()),
+        ))?;
+        contents.switch_profile(&auth.did)?;
+        self.keyring_exists
+            .store(true, std::sync::atomic::Ordering::Release);
+
+        let engines = BTreeMap::from([(auth.did.clone(), engine_arc)]);
+        let secret_keys = BTreeMap::from([(auth.did.clone(), sk)]);
+        let session =
+            UnlockedSession::new_in_memory(contents, engines, secret_keys, BTreeMap::new());
+        let kit = EmergencyKitSummaryDto {
+            did: auth.did.clone(),
+            handle: auth.handle.clone(),
+            root_fingerprint: anchor.fingerprint.clone(),
+            saved_path: Some("/tmp/mock-emergency-kit.pdf".to_owned()),
+            size_bytes: 2048,
+        };
+        Ok((session, kit, anchor.to_string()))
+    }
+
+    async fn complete_onboarding_recover(
+        &self,
+        auth: &AuthenticatedSignIn,
+        input: &OnboardingRecoverInput,
+    ) -> dern_desktop_lib::state::Result<(UnlockedSession, Vec<String>)> {
+        let client = self.net.client(&auth.did, &auth.handle);
+        let trust = MemoryTrust::default();
+        let (engine, failed) = match input.mode.as_str() {
+            "twoSecret" => {
+                let mp = input.master_password.as_deref().unwrap_or("");
+                let sk = SecretKey::parse(input.secret_key.as_deref().unwrap_or(""))?;
+                Engine::recover_2skd(client, trust, SystemClock, mp, &sk, &input.device_name)
+                    .await?
+            }
+            "recoveryKit" => {
+                let rk = RecoveryKit::parse(input.recovery_kit.as_deref().unwrap_or(""))?;
+                Engine::recover(client, trust, SystemClock, &rk, &input.device_name).await?
+            }
+            other => return Err(DesktopError::InvalidInput(format!("bad mode {other}"))),
+        };
+        let engine = engine.with_evaluator(Arc::new(CueEvaluator));
+        let me = engine.identity().clone();
+        let engine_arc: Arc<dyn EnginePort> = Arc::new(engine);
+        let mut contents = KeyringContents::fresh();
+        let next_state = DeviceState::Fresh
+            .handle(DeviceEvent::InitAccount {
+                did: me.did.clone(),
+                device: me.device.id(),
+            })?
+            .0;
+        contents.add_profile(AccountProfile::new(
+            auth.handle.clone(),
+            me.did.clone(),
+            Some(me),
+            next_state,
+            Some(auth.session_config.clone()),
+        ))?;
+        contents.switch_profile(&auth.did)?;
+        self.keyring_exists
+            .store(true, std::sync::atomic::Ordering::Release);
+        let engines = BTreeMap::from([(auth.did.clone(), engine_arc)]);
+        let failed_msgs = failed
+            .into_iter()
+            .map(|(v, err)| format!("{}: {err}", v.skey()))
+            .collect();
+        Ok((
+            UnlockedSession::new_in_memory(contents, engines, BTreeMap::new(), BTreeMap::new()),
+            failed_msgs,
+        ))
+    }
+
+    async fn open_onboarding_pairing_channel(
+        &self,
+        auth: &AuthenticatedSignIn,
+        secret: &dern_core::pairing::PairingSecret,
+    ) -> dern_desktop_lib::state::Result<MailboxChannel<'static>> {
+        let client = Arc::new(self.net.client(&auth.did, &self.handle));
+        Ok(
+            MailboxChannel::open_shared(client, secret, dern_core::pairing::PairingRole::Joiner)
+                .await?,
+        )
+    }
+
+    async fn finish_onboarding_pairing(
+        &self,
+        auth: &AuthenticatedSignIn,
+        _keyring_passphrase: Zeroizing<String>,
+        identity: LocalIdentity,
+        root: dern_core::records::RootRecord,
+    ) -> dern_desktop_lib::state::Result<UnlockedSession> {
+        let client = self.net.client(&auth.did, &self.handle);
+        let trust = MemoryTrust::default();
+        trust
+            .pin_root(
+                &identity.did,
+                &dern_core::crypto::VerifyingKey::from_bytes(&root.root_key)?,
+            )
+            .await?;
+        let engine = Engine::new(client, trust, SystemClock, identity.clone())
+            .with_evaluator(Arc::new(CueEvaluator));
+        let engine_arc: Arc<dyn EnginePort> = Arc::new(engine);
+        let mut contents = KeyringContents::fresh();
+        let next_state = DeviceState::Fresh
+            .handle(DeviceEvent::BeginPairing)?
+            .0
+            .handle(DeviceEvent::Paired {
+                did: identity.did.clone(),
+                device: identity.device.id(),
+            })?
+            .0;
+        contents.add_profile(AccountProfile::new(
+            auth.handle.clone(),
+            identity.did.clone(),
+            Some(identity),
+            next_state,
+            Some(auth.session_config.clone()),
+        ))?;
+        contents.switch_profile(&auth.did)?;
+        self.keyring_exists
+            .store(true, std::sync::atomic::Ordering::Release);
+        let engines = BTreeMap::from([(auth.did.clone(), engine_arc)]);
+        Ok(UnlockedSession::new_in_memory(
+            contents,
+            engines,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        ))
+    }
+}
+
+struct AutoApproveSponsorHooks {
+    client: MemoryClient,
+}
+
+#[async_trait::async_trait]
+impl SponsorHooks for AutoApproveSponsorHooks {
+    async fn approve(&self, _device: &dern_core::pairing::PendingDevice) -> bool {
+        true
+    }
+
+    async fn publish_device(
+        &self,
+        cert: &dern_core::records::DeviceRecord,
+    ) -> dern_core::Result<()> {
+        self.client.publish_device(cert).await
+    }
+
+    async fn wrap_vault_keys(
+        &self,
+        _device: &dern_core::keys::DevicePublic,
+    ) -> dern_core::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn onboarding_oauth_2skd_init_recovery_and_pairing_flows() {
+    // 0) Safe URL validation rejects unsafe schemes and non-loopback HTTP
+    assert!(validate_launch_url("javascript:alert(1)").is_err());
+    assert!(validate_launch_url("file:///etc/passwd").is_err());
+    assert!(validate_launch_url("http://example.com/oauth").is_err());
+    assert!(validate_launch_url("https://bsky.social/oauth").is_ok());
+    assert!(validate_launch_url("http://127.0.0.1:43123/callback").is_ok());
+    assert!(open_browser_url("javascript:alert(1)").is_err());
+
+    // 1) Fresh device: OAuth sign-in cancel, manual callback validation, then 2SKD init
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let net = MemoryNetwork::new();
+    let did = "did:plc:onboard001";
+    let handle = "onboard.test";
+    let factory = Arc::new(MockOnboardingFactory::new(net.clone(), did, handle, false));
+    let backend = DesktopBackend::with_components(
+        tmp.path(),
+        factory,
+        Arc::new(ManualClock::new()),
+        Arc::new(ConcealedClipboard::new(
+            Arc::new(MockClipboard::default()),
+            Duration::from_secs(30),
+        )),
+        Arc::new(dern_desktop_lib::state::ApprovalCoordinator::new()),
+        Duration::from_mins(15),
+        Duration::from_secs(30),
+    );
+
+    let initial_status = backend.status().await.expect("status");
+    assert!(!initial_status.keyring_exists);
+    assert!(!initial_status.unlocked);
+
+    // Start & cancel sign-in
+    let s1 = backend
+        .start_oauth_sign_in(handle.into(), None, None)
+        .await
+        .expect("start oauth");
+    assert_eq!(s1.state, "awaitingCallback");
+    let cancelled = backend
+        .cancel_oauth_sign_in(&s1.session_id)
+        .await
+        .expect("cancel");
+    assert_eq!(cancelled.state, "cancelled");
+
+    // Start sign-in, reject mismatched callback URL while keeping listener alive, then complete
+    let s2 = backend
+        .start_oauth_sign_in(handle.into(), None, None)
+        .await
+        .expect("start oauth 2");
+    assert!(
+        backend
+            .submit_oauth_callback(&s2.session_id, "https://evil.example/cb?code=x".into())
+            .await
+            .is_err()
+    );
+    let _ = backend
+        .submit_oauth_callback(
+            &s2.session_id,
+            "http://127.0.0.1:43123/callback?code=ok&state=mock-state".into(),
+        )
+        .await
+        .expect("valid callback");
+
+    let mut polled = backend.sign_in_status(&s2.session_id).await.expect("poll");
+    for _ in 0..20 {
+        if polled.state == "authenticated" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        polled = backend.sign_in_status(&s2.session_id).await.expect("poll");
+    }
+    assert_eq!(polled.state, "authenticated");
+    assert_eq!(polled.account_exists, Some(false));
+
+    // Complete 2SKD init and verify zero raw DERN-A1 secret key crosses IPC
+    let init_res = backend
+        .onboarding_init_2skd(OnboardingInitInput {
+            sign_in_session_id: s2.session_id.clone(),
+            device_name: "Linux Desktop".into(),
+            master_password: "correct-horse-2skd-password".into(),
+            keyring_passphrase: None,
+            emergency_kit_path: None,
+        })
+        .await
+        .expect("onboarding init 2skd");
+    assert!(init_res.status.unlocked);
+    assert!(init_res.status.keyring_exists);
+    assert_eq!(init_res.status.active_did.as_deref(), Some(did));
+    let serialized = serde_json::to_string(&init_res).expect("serialize");
+    assert!(!serialized.contains("DERN-A1-"));
+
+    // 2) Existing account recovery (RecoveryKit) onto a second fresh desktop backend
+    let tmp_rec = tempfile::tempdir().expect("tempdir rec");
+    let net_rec = MemoryNetwork::new();
+    let rec_did = "did:plc:recover002";
+    let (kit, _acct, _sk, dev_a, _eng, _vault) =
+        setup_account(&net_rec, rec_did, "recover.test", "Seed Laptop").await;
+    let rec_factory = Arc::new(MockOnboardingFactory::new(
+        net_rec.clone(),
+        rec_did,
+        "recover.test",
+        true,
+    ));
+    let rec_backend = DesktopBackend::with_components(
+        tmp_rec.path(),
+        rec_factory,
+        Arc::new(ManualClock::new()),
+        Arc::new(ConcealedClipboard::new(
+            Arc::new(MockClipboard::default()),
+            Duration::from_secs(30),
+        )),
+        Arc::new(dern_desktop_lib::state::ApprovalCoordinator::new()),
+        Duration::from_mins(15),
+        Duration::from_secs(30),
+    );
+    let sr = rec_backend
+        .start_oauth_sign_in("recover.test".into(), None, None)
+        .await
+        .expect("start oauth recover");
+    let _ = rec_backend
+        .submit_oauth_callback(
+            &sr.session_id,
+            "http://127.0.0.1:43123/callback?code=ok&state=mock-state".into(),
+        )
+        .await
+        .expect("cb");
+    for _ in 0..20 {
+        if rec_backend
+            .sign_in_status(&sr.session_id)
+            .await
+            .expect("poll")
+            .state
+            == "authenticated"
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let rec_res = rec_backend
+        .onboarding_recover(OnboardingRecoverInput {
+            sign_in_session_id: sr.session_id,
+            mode: "recoveryKit".into(),
+            device_name: "Recovered Desktop".into(),
+            master_password: None,
+            secret_key: None,
+            recovery_kit: Some((*kit.display()).clone()),
+            keyring_passphrase: Some("local-passphrase-99".into()),
+        })
+        .await
+        .expect("recover");
+    assert!(rec_res.status.unlocked);
+    assert_eq!(rec_res.failed_vaults, Vec::<String>::new());
+
+    // 3) Existing account QR device pairing onto a third fresh desktop backend
+    let tmp_pair = tempfile::tempdir().expect("tempdir pair");
+    let pair_factory = Arc::new(MockOnboardingFactory::new(
+        net_rec.clone(),
+        rec_did,
+        "recover.test",
+        true,
+    ));
+    let pair_backend = DesktopBackend::with_components(
+        tmp_pair.path(),
+        pair_factory,
+        Arc::new(ManualClock::new()),
+        Arc::new(ConcealedClipboard::new(
+            Arc::new(MockClipboard::default()),
+            Duration::from_secs(30),
+        )),
+        Arc::new(dern_desktop_lib::state::ApprovalCoordinator::new()),
+        Duration::from_mins(15),
+        Duration::from_secs(30),
+    );
+    let sp = pair_backend
+        .start_oauth_sign_in("recover.test".into(), None, None)
+        .await
+        .expect("start oauth pair");
+    let _ = pair_backend
+        .submit_oauth_callback(
+            &sp.session_id,
+            "http://127.0.0.1:43123/callback?code=ok&state=mock-state".into(),
+        )
+        .await
+        .expect("cb");
+    for _ in 0..20 {
+        if pair_backend
+            .sign_in_status(&sp.session_id)
+            .await
+            .expect("poll")
+            .state
+            == "authenticated"
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let join_session = pair_backend
+        .onboarding_start_pairing(OnboardingPairInput {
+            sign_in_session_id: sp.session_id,
+            device_name: "Paired Desktop".into(),
+            keyring_passphrase: "pair-passphrase-123".into(),
+            ticket: None,
+        })
+        .await
+        .expect("start onboarding pairing");
+    let ticket_str = join_session.ticket.clone().expect("generated ticket");
+    let decoded_ticket = PairingTicket::decode(&ticket_str).expect("decode ticket");
+
+    let sponsor_client = net_rec.client(rec_did, "recover.test");
+    let sponsor_records = sponsor_client.account_records(rec_did).await.expect("recs");
+    let root_rec = sponsor_records.root.clone().expect("root");
+    let cert_a = sponsor_records.devices.first().cloned().expect("cert_a");
+    let sponsor_machine = dern_core::pairing::Sponsor::new(dern_core::pairing::SponsorContext {
+        secret: decoded_ticket.secret.clone(),
+        did: rec_did.to_owned(),
+        root: root_rec,
+        certifier: dern_core::pairing::Certifier::Device {
+            keys: dev_a,
+            chain: vec![cert_a],
+        },
+        now: 500,
+    });
+    let mut sponsor_channel = MailboxChannel::open_shared(
+        Arc::new(sponsor_client.clone()),
+        &decoded_ticket.secret,
+        dern_core::pairing::PairingRole::Sponsor,
+    )
+    .await
+    .expect("sponsor channel");
+    let sponsor_task = tokio::spawn(async move {
+        drive_sponsor(
+            sponsor_machine,
+            &mut sponsor_channel,
+            &AutoApproveSponsorHooks {
+                client: sponsor_client,
+            },
+        )
+        .await
+    });
+
+    for _ in 0..50 {
+        let st = pair_backend
+            .pairing_status(&join_session.session_id)
+            .await
+            .expect("pair status");
+        if st.state == "AwaitingApproval" {
+            let _ = pair_backend
+                .respond_pairing(&join_session.session_id, true)
+                .await
+                .expect("approve joiner");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    for _ in 0..50 {
+        let st = pair_backend
+            .pairing_status(&join_session.session_id)
+            .await
+            .expect("pair status");
+        if st.state == "Done" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    sponsor_task.await.expect("join").expect("sponsor ok");
+
+    let final_pair_status = pair_backend.status().await.expect("final status");
+    assert!(final_pair_status.unlocked);
+    assert!(final_pair_status.keyring_exists);
+    assert_eq!(final_pair_status.active_did.as_deref(), Some(rec_did));
 }

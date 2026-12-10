@@ -24,15 +24,20 @@ use dern_agent::{
     DEFAULT_CLIPBOARD_TTL, DEFAULT_IDLE_TTL, LockReason, LockTrigger, SystemClipboardBackend,
     SystemClockSource, socket_path_for_home,
 };
-use dern_atproto::oauth::{GrantSink, OAuthGrant};
-use dern_atproto::{AtprotoNetwork, PlcResolver, Session, Xrpc, is_loopback_http};
+use dern_atproto::oauth::{
+    self, GrantSink, Loopback, ManualCallback, OAuthGrant, validate_manual_callback_url,
+};
+use dern_atproto::{
+    AtprotoNetwork, DidResolver as _, PlcResolver, Session, Xrpc, is_loopback_http,
+    resolve_identity,
+};
 use dern_core::bundle::TrustAnchor;
 use dern_core::cert::{self, VerifiedAccount};
-use dern_core::crypto::random;
+use dern_core::crypto::{VerifyingKey, random};
 use dern_core::device::{DeviceEvent, DeviceState};
 use dern_core::encoding::hex;
 use dern_core::engine::{
-    AccountIndex, Engine, ItemConflict, ResolvedItem, RichItemInput, VaultConfig,
+    AccountIndex, Engine, ItemConflict, PERSONAL_SKEY, ResolvedItem, RichItemInput, VaultConfig,
 };
 use dern_core::env_policy::validate_env;
 use dern_core::fsm::StateMachine as _;
@@ -45,13 +50,14 @@ use dern_core::item::{
 };
 use dern_core::keys::{AccountKeys, DeviceId, DeviceKeys, DeviceKind, DevicePublic, LocalIdentity};
 use dern_core::membership::Role;
+use dern_core::nsid;
 use dern_core::pairing::{
     Certifier, Joiner, JoinerContext, PairingRole, PendingDevice, Sponsor, SponsorContext,
 };
 use dern_core::passkey;
 use dern_core::ports::{
-    Clock, GeneratorHistoryEntry, IndexedItemMeta, Network, PairingMailbox, SpacePolicy,
-    SystemClock, TrustStore,
+    Clock, Directory as _, GeneratorHistoryEntry, IndexedItemMeta, Network, PairingMailbox,
+    SpacePolicy, SystemClock, TrustStore,
 };
 use dern_core::records::{Argon2Params, DeviceRecord, ItemRecord, RootRecord};
 use dern_core::recovery::{self, RecoveryKit, SecretKey};
@@ -100,12 +106,16 @@ use crate::state::{
     ImportFormatDto, ImportItemPreviewDto, ImportOverrideInput, ImportPlannedVaultDto,
     ImportPreviewDto, ImportPreviewInput, ImportWarningDto, ItemConflictDto, ItemDetailDto,
     ItemFieldDto, ItemSummaryDto, ItemTypeSpecDto, ItemVersionDto, LockReasonDto, MemberDto,
-    PairingSessionDto, PasskeySummaryDto, ProfileSummaryDto, ProtectorKind, PutItemInput, Result,
-    RevealedFieldDto, RevealedGeneratorEntryDto, TotpDto, UnlockInput, VaultConfigDto,
-    VaultSummaryDto, WatchtowerFindingDto, WatchtowerRelatedItemDto, WatchtowerReportDto,
-    WatchtowerSummaryDto, is_secret_field_key, is_unrevealable_field, mask_secret_preview,
-    redact_evaluated_value,
+    OnboardingInitInput, OnboardingInitResultDto, OnboardingPairInput, OnboardingRecoverInput,
+    OnboardingRecoverResultDto, PairingSessionDto, PasskeySummaryDto, ProfileSummaryDto,
+    ProtectorKind, PutItemInput, Result, RevealedFieldDto, RevealedGeneratorEntryDto,
+    SignInSessionDto, TotpDto, UnlockInput, VaultConfigDto, VaultSummaryDto, WatchtowerFindingDto,
+    WatchtowerRelatedItemDto, WatchtowerReportDto, WatchtowerSummaryDto, is_secret_field_key,
+    is_unrevealable_field, mask_secret_preview, redact_evaluated_value,
 };
+
+const DEFAULT_PLC: &str = "https://plc.directory";
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(600);
 
 const LOWER: &str = "abcdefghijkmnopqrstuvwxyz";
 const UPPER: &str = "ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -733,6 +743,35 @@ impl Drop for ZeroizingKeyringWrapper {
 }
 
 impl UnlockedSession {
+    /// Creates an in-memory [`UnlockedSession`] from pre-built engines and keys
+    /// (for tests and mock onboarding factories).
+    #[must_use]
+    pub fn new_in_memory(
+        contents: KeyringContents,
+        engines: BTreeMap<String, Arc<dyn EnginePort>>,
+        secret_keys: BTreeMap<String, SecretKey>,
+        account_keys: BTreeMap<String, AccountKeys>,
+    ) -> Self {
+        let now_mono = Duration::ZERO;
+        let now_wall = SystemTime::now();
+        Self {
+            contents: ZeroizingKeyringWrapper(contents),
+            engines,
+            protector: None,
+            keyring_store: None,
+            secret_keys,
+            account_keys,
+            staged_imports: BTreeMap::new(),
+            cached_dismissals: BTreeSet::new(),
+            live_db_path: None,
+            idle_ttl: DEFAULT_IDLE_TTL,
+            last_activity_mono: now_mono,
+            last_activity_wall: now_wall,
+            last_tick_mono: now_mono,
+            last_tick_wall: now_wall,
+        }
+    }
+
     fn active_engine(&self) -> Result<Arc<dyn EnginePort>> {
         let did = self
             .contents
@@ -767,6 +806,75 @@ impl Drop for UnlockedSession {
     }
 }
 
+/// Authenticated `ATProto` sign-in context kept strictly inside Rust memory.
+#[derive(Clone)]
+pub struct AuthenticatedSignIn {
+    /// Handle or DID entered by the user.
+    pub handle: String,
+    /// Verified account DID.
+    pub did: String,
+    /// PLC directory base URL.
+    pub plc: String,
+    /// Resolved PDS base URL.
+    pub pds: String,
+    /// Whether Dern records already exist on the PDS for this DID.
+    pub account_exists: bool,
+    /// Verified root key fingerprint if an existing Dern account was found.
+    pub root_fingerprint: Option<String>,
+    /// Number of active devices found on an existing Dern account.
+    pub active_device_count: Option<usize>,
+    /// Persistable PDS session configuration (contains OAuth grant).
+    pub session_config: SessionConfig,
+    /// Live `ATProto` network adapter for immediate onboarding writes.
+    pub network: Option<AtprotoNetwork>,
+}
+
+/// Active OAuth loopback sign-in handle held in [`DesktopBackend`].
+pub struct PendingSignInHandle {
+    /// Non-secret sign-in state polled by the UI.
+    pub state: Arc<std::sync::Mutex<SignInSessionDto>>,
+    /// Completed sign-in session held solely inside Rust.
+    pub authenticated: Arc<Mutex<Option<AuthenticatedSignIn>>>,
+    /// Channel for delivering a manually pasted callback query string.
+    pub manual_tx: Arc<std::sync::Mutex<Option<oneshot::Sender<String>>>>,
+    /// Channel for cancelling the in-flight loopback listener.
+    pub cancel_tx: Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>,
+    /// Bound loopback port for validating manual callback URLs.
+    pub loopback_port: Option<u16>,
+    /// Expected CSRF `state` token for validating manual callback URLs.
+    pub expected_oauth_state: Option<Zeroizing<String>>,
+}
+
+/// Opens `url` in the system browser after validating it and scrubbing `DERN_*`
+/// environment variables from the child process.
+pub fn open_browser_url(url: &str) -> Result<()> {
+    let validated =
+        crate::commands::validate_launch_url(url).map_err(DesktopError::InvalidInput)?;
+    if std::env::var_os("DERN_NO_BROWSER").is_some_and(|v| !v.is_empty()) {
+        return Ok(());
+    }
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    let mut cmd = std::process::Command::new(opener);
+    cmd.arg(&validated)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    for (k, _) in std::env::vars_os() {
+        let upper = k.to_string_lossy().to_ascii_uppercase();
+        if upper.starts_with("DERN_") {
+            cmd.env_remove(&k);
+        }
+    }
+    cmd.spawn()
+        .map_err(|e| DesktopError::Internal(format!("launching browser with {opener}: {e}")))?;
+    Ok(())
+}
+
 /// Factory unlocking an [`UnlockedSession`] from [`UnlockInput`].
 #[async_trait]
 pub trait DesktopFactory: Send + Sync {
@@ -789,6 +897,68 @@ pub trait DesktopFactory: Send + Sync {
     ) -> Result<()> {
         Err(DesktopError::Unsupported(
             "joiner enrollment requires an unlocked or initialized keyring".into(),
+        ))
+    }
+    /// Starts an interactive `ATProto` OAuth loopback sign-in session.
+    async fn start_oauth_sign_in(
+        &self,
+        _handle: &str,
+        _plc_url: Option<&str>,
+        _pds_url: Option<&str>,
+    ) -> Result<PendingSignInHandle> {
+        Err(DesktopError::Unsupported(
+            "OAuth sign-in is not supported by this backend factory".into(),
+        ))
+    }
+    /// Creates a brand-new 2SKD account after OAuth sign-in.
+    async fn complete_onboarding_init(
+        &self,
+        _auth: &AuthenticatedSignIn,
+        _input: &OnboardingInitInput,
+    ) -> Result<(UnlockedSession, EmergencyKitSummaryDto, String)> {
+        Err(DesktopError::Unsupported(
+            "2SKD account initialization is not supported by this backend factory".into(),
+        ))
+    }
+    /// Recovers an existing Dern account onto this device after OAuth sign-in.
+    async fn complete_onboarding_recover(
+        &self,
+        _auth: &AuthenticatedSignIn,
+        _input: &OnboardingRecoverInput,
+    ) -> Result<(UnlockedSession, Vec<String>)> {
+        Err(DesktopError::Unsupported(
+            "account recovery is not supported by this backend factory".into(),
+        ))
+    }
+    /// Validates a keyring passphrase before starting onboarding pairing.
+    fn verify_onboarding_passphrase(&self, keyring_passphrase: &str) -> Result<()> {
+        if keyring_passphrase.chars().count() < 8 {
+            return Err(DesktopError::InvalidInput(
+                "keyring passphrase must be at least 8 characters".into(),
+            ));
+        }
+        Ok(())
+    }
+    /// Opens a pairing mailbox channel for an onboarding OAuth session.
+    async fn open_onboarding_pairing_channel(
+        &self,
+        _auth: &AuthenticatedSignIn,
+        _secret: &dern_core::pairing::PairingSecret,
+    ) -> Result<MailboxChannel<'static>> {
+        Err(DesktopError::Unsupported(
+            "onboarding pairing is not supported by this backend factory".into(),
+        ))
+    }
+    /// Persists a newly paired device identity and returns an unlocked session.
+    async fn finish_onboarding_pairing(
+        &self,
+        _auth: &AuthenticatedSignIn,
+        _keyring_passphrase: Zeroizing<String>,
+        _identity: LocalIdentity,
+        _root: RootRecord,
+    ) -> Result<UnlockedSession> {
+        Err(DesktopError::Unsupported(
+            "onboarding pairing persistence is not supported by this backend factory".into(),
         ))
     }
 }
@@ -1004,6 +1174,125 @@ pub fn host_available_protectors() -> Vec<ProtectorKind> {
     }
 }
 
+fn default_profile_label(session: Option<&SessionConfig>, is_first: bool) -> String {
+    session
+        .map(|s| s.identifier.as_str())
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || {
+                if is_first {
+                    "Personal".to_owned()
+                } else {
+                    "Account".to_owned()
+                }
+            },
+            str::to_owned,
+        )
+}
+
+impl LiveDesktopFactory {
+    async fn load_or_init_keyring(
+        &self,
+        protector: Arc<AnyAgentProtector>,
+    ) -> Result<(AgentKeyringStore, KeyringContents, bool)> {
+        let store = AgentKeyringStore::new(self.keyring_path());
+        let db_path = self.db_path();
+        let (contents, is_first) =
+            tokio::task::spawn_blocking(move || -> Result<(KeyringContents, bool)> {
+                let mut contents = if store.sealed_scheme()?.is_some() {
+                    let mut loaded = store.load(protector.as_ref())?;
+                    loaded.sync_active_profile();
+                    loaded
+                } else {
+                    KeyringContents::fresh()
+                };
+                let is_first = contents.profiles().is_empty() && contents.identity.is_none();
+                if is_first {
+                    if contents.state == DeviceState::Pairing {
+                        contents.state = contents.state.handle(DeviceEvent::PairingFailed)?.0;
+                    }
+                    TursoTrustStore::discard(&db_path)?;
+                }
+                Ok((contents, is_first))
+            })
+            .await
+            .map_err(|e| DesktopError::Internal(format!("keyring load task failed: {e}")))??;
+        Ok((
+            AgentKeyringStore::new(self.keyring_path()),
+            contents,
+            is_first,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn persist_and_build_session(
+        &self,
+        store: AgentKeyringStore,
+        protector: Arc<AnyAgentProtector>,
+        mut contents: KeyringContents,
+        is_first: bool,
+        identity: LocalIdentity,
+        device_state: DeviceState,
+        session_cfg: SessionConfig,
+        secret_key: Option<SecretKey>,
+    ) -> Result<UnlockedSession> {
+        let did = identity.did.clone();
+        let label = default_profile_label(Some(&session_cfg), is_first);
+        contents.add_profile(AccountProfile::new(
+            label,
+            did.clone(),
+            Some(identity.clone()),
+            device_state,
+            Some(session_cfg.clone()),
+        ))?;
+        contents.switch_profile(&did)?;
+        contents.sync_active_profile();
+
+        let store_save = store.clone();
+        let prot_save = Arc::clone(&protector);
+        let contents_save = contents.clone();
+        tokio::task::spawn_blocking(move || store_save.save(prot_save.as_ref(), &contents_save))
+            .await
+            .map_err(|e| DesktopError::Internal(format!("keyring save task failed: {e}")))??;
+
+        let db_path = self.db_path();
+        let engine = build_live_engine(
+            identity,
+            &session_cfg,
+            &contents.db_key,
+            &db_path,
+            store.clone(),
+            Arc::clone(&protector),
+        )
+        .await?;
+        let mut engines = BTreeMap::new();
+        engines.insert(did.clone(), engine);
+        let mut secret_keys = BTreeMap::new();
+        if let Some(sk) = secret_key {
+            secret_keys.insert(did, sk);
+        }
+
+        let now_mono = Duration::ZERO;
+        let now_wall = SystemTime::now();
+        Ok(UnlockedSession {
+            contents: ZeroizingKeyringWrapper(contents),
+            engines,
+            protector: Some(protector),
+            keyring_store: Some(store),
+            secret_keys,
+            account_keys: BTreeMap::new(),
+            staged_imports: BTreeMap::new(),
+            cached_dismissals: BTreeSet::new(),
+            live_db_path: Some(db_path),
+            idle_ttl: DEFAULT_IDLE_TTL,
+            last_activity_mono: now_mono,
+            last_activity_wall: now_wall,
+            last_tick_mono: now_mono,
+            last_tick_wall: now_wall,
+        })
+    }
+}
+
 #[async_trait]
 impl DesktopFactory for LiveDesktopFactory {
     fn keyring_info(&self) -> Result<(bool, Option<String>)> {
@@ -1085,6 +1374,338 @@ impl DesktopFactory for LiveDesktopFactory {
             last_tick_mono: now_mono,
             last_tick_wall: now_wall,
         })
+    }
+
+    async fn start_oauth_sign_in(
+        &self,
+        handle: &str,
+        plc_url: Option<&str>,
+        pds_url: Option<&str>,
+    ) -> Result<PendingSignInHandle> {
+        let trimmed = handle.trim().trim_start_matches('@').to_owned();
+        if trimmed.is_empty() {
+            return Err(DesktopError::InvalidInput(
+                "enter an ATProto handle or DID".into(),
+            ));
+        }
+        let plc = plc_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_PLC)
+            .to_owned();
+        let pds_override = pds_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let insecure_local = allow_insecure_local(pds_override.as_deref(), &plc);
+        let xrpc = Xrpc::new().with_insecure_local(insecure_local);
+        let resolver = Arc::new(PlcResolver::new(&plc).with_insecure_local(insecure_local));
+        let did = resolve_identity(&xrpc, resolver.as_ref(), pds_override.as_deref(), &trimmed)
+            .await
+            .map_err(|e| DesktopError::InvalidInput(format!("resolving {trimmed}: {e}")))?;
+        let resolved_pds = match &pds_override {
+            Some(p) => p.clone(),
+            None => resolver
+                .pds_endpoint(&did)
+                .await
+                .map_err(|e| DesktopError::Internal(format!("resolving PDS for {did}: {e}")))?,
+        };
+        let loopback = Loopback::bind()
+            .map_err(|e| DesktopError::Internal(format!("binding OAuth loopback listener: {e}")))?;
+        let hint = (!trimmed.starts_with("did:")).then_some(trimmed.as_str());
+        let auth = oauth::authorize(
+            &xrpc,
+            resolver.as_ref(),
+            &did,
+            hint,
+            loopback.redirect_uri(),
+        )
+        .await
+        .map_err(|e| DesktopError::Internal(format!("starting OAuth sign-in: {e}")))?;
+
+        let auth_url = auth.url().to_owned();
+        let expected_state = Zeroizing::new(auth.state().to_owned());
+        let loopback_port = loopback.port();
+        let dto = SignInSessionDto {
+            session_id: format!("signin-{}", hex(&random::<8>())),
+            handle: trimmed.clone(),
+            did: Some(did.clone()),
+            pds: Some(resolved_pds),
+            auth_url: Some(auth_url.clone()),
+            state: "awaitingCallback".to_owned(),
+            account_exists: None,
+            root_fingerprint: None,
+            active_device_count: None,
+            error: None,
+        };
+        let state = Arc::new(std::sync::Mutex::new(dto));
+        let authenticated = Arc::new(Mutex::new(None));
+        let (manual_tx, manual_rx) = oneshot::channel::<String>();
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let cb_rx = bridge_manual_callback(manual_rx, cancel_rx);
+
+        let _ = open_browser_url(&auth_url);
+        spawn_oauth_completion_task(
+            xrpc,
+            resolver,
+            auth,
+            loopback,
+            (*expected_state).clone(),
+            cb_rx,
+            trimmed,
+            did,
+            plc,
+            Arc::clone(&state),
+            Arc::clone(&authenticated),
+        );
+
+        Ok(PendingSignInHandle {
+            state,
+            authenticated,
+            manual_tx: Arc::new(std::sync::Mutex::new(Some(manual_tx))),
+            cancel_tx: Arc::new(std::sync::Mutex::new(Some(cancel_tx))),
+            loopback_port: Some(loopback_port),
+            expected_oauth_state: Some(expected_state),
+        })
+    }
+
+    async fn complete_onboarding_init(
+        &self,
+        auth: &AuthenticatedSignIn,
+        input: &OnboardingInitInput,
+    ) -> Result<(UnlockedSession, EmergencyKitSummaryDto, String)> {
+        if input.master_password.chars().count() < 8 {
+            return Err(DesktopError::InvalidInput(
+                "Master Password must be at least 8 characters".into(),
+            ));
+        }
+        cert::validate_device_name(&input.device_name)?;
+        let keyring_pass = resolve_init_keyring_passphrase(input)?;
+        let protector: Arc<AnyAgentProtector> = Arc::new(AnyAgentProtector::Passphrase(
+            PassphraseProtector::new((*keyring_pass).clone())?,
+        ));
+        let (store, contents, is_first) = self.load_or_init_keyring(Arc::clone(&protector)).await?;
+        if contents
+            .profile(&auth.did)
+            .is_some_and(|p| p.identity.is_some())
+        {
+            return Err(DesktopError::InvalidInput(
+                "this account is already set up on this device".into(),
+            ));
+        }
+        let net = auth
+            .network
+            .as_ref()
+            .ok_or_else(|| DesktopError::InvalidInput("sign-in session has no network".into()))?
+            .clone();
+        let net_handle = net.clone();
+        let trust = TursoTrustStore::open(&self.db_path(), &contents.db_key).await?;
+        let (engine, secret_key) = Engine::init_account_2skd(
+            net,
+            trust,
+            SystemClock,
+            &input.master_password,
+            &input.device_name,
+        )
+        .await?;
+        let engine = engine.with_evaluator(Arc::new(CueEvaluator));
+        install_personal_core_types(&engine, &auth.did).await?;
+        let (kit_summary, anchor) = export_init_emergency_kit(
+            &engine,
+            auth,
+            &secret_key,
+            &self.home,
+            input.emergency_kit_path.as_deref(),
+        )
+        .await?;
+
+        let me = engine.identity().clone();
+        let next_state = DeviceState::Fresh
+            .handle(DeviceEvent::InitAccount {
+                did: me.did.clone(),
+                device: me.device.id(),
+            })?
+            .0;
+        let mut latest_session = auth.session_config.clone();
+        if let Some(g) = net_handle.session().oauth_grant().await {
+            latest_session.oauth = Some(from_oauth_grant(&g));
+        }
+        drop(engine);
+
+        let session = self
+            .persist_and_build_session(
+                store,
+                protector,
+                contents,
+                is_first,
+                me,
+                next_state,
+                latest_session,
+                Some(secret_key),
+            )
+            .await?;
+        Ok((session, kit_summary, anchor))
+    }
+
+    async fn complete_onboarding_recover(
+        &self,
+        auth: &AuthenticatedSignIn,
+        input: &OnboardingRecoverInput,
+    ) -> Result<(UnlockedSession, Vec<String>)> {
+        cert::validate_device_name(&input.device_name)?;
+        let creds = parse_recover_credentials(input)?;
+        let protector: Arc<AnyAgentProtector> = Arc::new(AnyAgentProtector::Passphrase(
+            PassphraseProtector::new((*creds.keyring_pass).clone())?,
+        ));
+        let (store, contents, is_first) = self.load_or_init_keyring(Arc::clone(&protector)).await?;
+        if contents
+            .profile(&auth.did)
+            .is_some_and(|p| p.identity.is_some())
+        {
+            return Err(DesktopError::InvalidInput(
+                "this account is already set up on this device".into(),
+            ));
+        }
+
+        let net = auth
+            .network
+            .as_ref()
+            .ok_or_else(|| DesktopError::InvalidInput("sign-in session has no network".into()))?
+            .clone();
+        let net_handle = net.clone();
+        let trust = TursoTrustStore::open(&self.db_path(), &contents.db_key).await?;
+        let (engine, failed) = match (
+            &creds.master_password,
+            &creds.secret_key,
+            &creds.recovery_kit,
+        ) {
+            (Some(mp), Some(sk), None) => {
+                Engine::recover_2skd(net, trust, SystemClock, mp, sk, &input.device_name).await?
+            }
+            (None, None, Some(rk)) => {
+                Engine::recover(net, trust, SystemClock, rk, &input.device_name).await?
+            }
+            _ => unreachable!("validated by parse_recover_credentials"),
+        };
+
+        let me = engine.identity().clone();
+        let next_state = DeviceState::Fresh
+            .handle(DeviceEvent::InitAccount {
+                did: me.did.clone(),
+                device: me.device.id(),
+            })?
+            .0;
+        let mut latest_session = auth.session_config.clone();
+        if let Some(g) = net_handle.session().oauth_grant().await {
+            latest_session.oauth = Some(from_oauth_grant(&g));
+        }
+        drop(engine);
+
+        let failed_msgs = failed
+            .into_iter()
+            .map(|(v, err)| format!("{}: {err}", v.skey()))
+            .collect();
+        let session = self
+            .persist_and_build_session(
+                store,
+                protector,
+                contents,
+                is_first,
+                me,
+                next_state,
+                latest_session,
+                creds.secret_key,
+            )
+            .await?;
+        Ok((session, failed_msgs))
+    }
+
+    fn verify_onboarding_passphrase(&self, keyring_passphrase: &str) -> Result<()> {
+        if keyring_passphrase.chars().count() < 8 {
+            return Err(DesktopError::InvalidInput(
+                "keyring passphrase must be at least 8 characters".into(),
+            ));
+        }
+        let store = AgentKeyringStore::new(self.keyring_path());
+        if store.sealed_scheme()?.is_some() {
+            let protector = PassphraseProtector::new(keyring_passphrase.to_owned())?;
+            let _ = store.load(&protector)?;
+        }
+        Ok(())
+    }
+
+    async fn open_onboarding_pairing_channel(
+        &self,
+        auth: &AuthenticatedSignIn,
+        secret: &dern_core::pairing::PairingSecret,
+    ) -> Result<MailboxChannel<'static>> {
+        let net = auth
+            .network
+            .as_ref()
+            .ok_or_else(|| DesktopError::InvalidInput("sign-in session has no network".into()))?
+            .clone();
+        let mailbox: Arc<dyn PairingMailbox> = Arc::new(net);
+        Ok(MailboxChannel::open_shared(mailbox, secret, PairingRole::Joiner).await?)
+    }
+
+    async fn finish_onboarding_pairing(
+        &self,
+        auth: &AuthenticatedSignIn,
+        keyring_passphrase: Zeroizing<String>,
+        identity: LocalIdentity,
+        root: RootRecord,
+    ) -> Result<UnlockedSession> {
+        if identity.did != auth.did {
+            return Err(DesktopError::Unauthorized(format!(
+                "pairing sponsor is {} but signed in as {}",
+                identity.did, auth.did
+            )));
+        }
+        let protector: Arc<AnyAgentProtector> = Arc::new(AnyAgentProtector::Passphrase(
+            PassphraseProtector::new((*keyring_passphrase).clone())?,
+        ));
+        let (store, contents, is_first) = self.load_or_init_keyring(Arc::clone(&protector)).await?;
+        if contents
+            .profile(&auth.did)
+            .is_some_and(|p| p.identity.is_some())
+        {
+            return Err(DesktopError::InvalidInput(
+                "this account is already set up on this device".into(),
+            ));
+        }
+
+        let trust = TursoTrustStore::open(&self.db_path(), &contents.db_key).await?;
+        trust
+            .pin_root(&identity.did, &VerifyingKey::from_bytes(&root.root_key)?)
+            .await?;
+        drop(trust);
+
+        let next_state = DeviceState::Fresh
+            .handle(DeviceEvent::BeginPairing)?
+            .0
+            .handle(DeviceEvent::Paired {
+                did: identity.did.clone(),
+                device: identity.device.id(),
+            })?
+            .0;
+        let mut latest_session = auth.session_config.clone();
+        if let Some(net) = &auth.network
+            && let Some(g) = net.session().oauth_grant().await
+        {
+            latest_session.oauth = Some(from_oauth_grant(&g));
+        }
+
+        self.persist_and_build_session(
+            store,
+            protector,
+            contents,
+            is_first,
+            identity,
+            next_state,
+            latest_session,
+            None,
+        )
+        .await
     }
 }
 
@@ -1170,13 +1791,14 @@ pub struct DesktopBackend {
     clock: Arc<dyn ClockSource>,
     clipboard: Arc<ConcealedClipboard>,
     approvals: Arc<ApprovalCoordinator>,
-    session: Mutex<Option<UnlockedSession>>,
-    last_lock_reason: Mutex<Option<LockReasonDto>>,
+    session: Arc<Mutex<Option<UnlockedSession>>>,
+    last_lock_reason: Arc<Mutex<Option<LockReasonDto>>>,
     lock_trigger: LockTrigger,
     last_trigger_seq: Mutex<u64>,
     evaluator: Arc<CueEvaluator>,
     pulled_configs: Mutex<BTreeMap<String, (u64, ConfigModule)>>,
     pairing_sessions: Mutex<BTreeMap<String, ActivePairingHandle>>,
+    sign_in_sessions: Arc<Mutex<BTreeMap<String, PendingSignInHandle>>>,
     nmh_pairings: Mutex<BTreeMap<String, bool>>,
     breach_checker: Option<Arc<dyn BreachChecker>>,
     clipboard_ttl: Duration,
@@ -1220,13 +1842,14 @@ impl DesktopBackend {
             clock,
             clipboard,
             approvals,
-            session: Mutex::new(None),
-            last_lock_reason: Mutex::new(None),
+            session: Arc::new(Mutex::new(None)),
+            last_lock_reason: Arc::new(Mutex::new(None)),
             lock_trigger: LockTrigger::new(),
             last_trigger_seq: Mutex::new(0),
             evaluator: Arc::new(CueEvaluator),
             pulled_configs: Mutex::new(BTreeMap::new()),
             pairing_sessions: Mutex::new(BTreeMap::new()),
+            sign_in_sessions: Arc::new(Mutex::new(BTreeMap::new())),
             nmh_pairings: Mutex::new(BTreeMap::new()),
             breach_checker: None,
             clipboard_ttl,
@@ -1393,6 +2016,23 @@ impl DesktopBackend {
         })
     }
 
+    async fn activate_session(
+        &self,
+        session: UnlockedSession,
+        idle_ttl_secs: Option<u64>,
+    ) -> Result<DesktopStatusDto> {
+        activate_unlocked_session(
+            &self.session,
+            &self.last_lock_reason,
+            &self.clock,
+            self.idle_ttl,
+            session,
+            idle_ttl_secs,
+        )
+        .await;
+        self.status().await
+    }
+
     /// Unlocks the desktop session using passphrase or OS/hardware `KeyProtector`.
     pub async fn unlock(
         &self,
@@ -1400,27 +2040,218 @@ impl DesktopBackend {
         profile_did: Option<String>,
         idle_ttl_secs: Option<u64>,
     ) -> Result<DesktopStatusDto> {
-        let mut session = self.factory.unlock(&input, profile_did.as_deref()).await?;
-        let ttl = idle_ttl_secs
-            .filter(|&s| s > 0)
-            .map_or(self.idle_ttl, Duration::from_secs);
-        let now_mono = self.clock.now_mono();
-        let now_wall = self.clock.now_wall();
-        session.idle_ttl = ttl;
-        session.last_activity_mono = now_mono;
-        session.last_activity_wall = now_wall;
-        session.last_tick_mono = now_mono;
-        session.last_tick_wall = now_wall;
+        let session = self.factory.unlock(&input, profile_did.as_deref()).await?;
+        self.activate_session(session, idle_ttl_secs).await
+    }
 
-        {
-            let mut guard = self.session.lock().await;
-            if let Some(mut old) = guard.take() {
-                old.zeroize_all();
+    /// Starts an interactive `ATProto` OAuth loopback sign-in flow.
+    pub async fn start_oauth_sign_in(
+        &self,
+        handle: String,
+        plc_url: Option<String>,
+        pds_url: Option<String>,
+    ) -> Result<SignInSessionDto> {
+        let pending = self
+            .factory
+            .start_oauth_sign_in(&handle, plc_url.as_deref(), pds_url.as_deref())
+            .await?;
+        let dto = pending.state.lock().expect("lock").clone();
+        self.sign_in_sessions
+            .lock()
+            .await
+            .insert(dto.session_id.clone(), pending);
+        Ok(dto)
+    }
+
+    /// Queries the current state of an OAuth loopback sign-in session.
+    pub async fn sign_in_status(&self, session_id: &str) -> Result<SignInSessionDto> {
+        let guard = self.sign_in_sessions.lock().await;
+        let handle = guard
+            .get(session_id)
+            .ok_or_else(|| DesktopError::NotFound(format!("sign-in session {session_id}")))?;
+        Ok(handle.state.lock().expect("lock").clone())
+    }
+
+    /// Submits a manually pasted OAuth callback redirect URL for `session_id`.
+    pub async fn submit_oauth_callback(
+        &self,
+        session_id: &str,
+        callback_url: String,
+    ) -> Result<SignInSessionDto> {
+        let guard = self.sign_in_sessions.lock().await;
+        let handle = guard
+            .get(session_id)
+            .ok_or_else(|| DesktopError::NotFound(format!("sign-in session {session_id}")))?;
+        let query = match (handle.loopback_port, &handle.expected_oauth_state) {
+            (Some(port), Some(expected_state)) => {
+                validate_manual_callback_url(&callback_url, port, expected_state.as_str())
+                    .map_err(|e| DesktopError::InvalidInput(e.to_string()))?
             }
-            *guard = Some(session);
+            _ => callback_url.trim().trim_start_matches('?').to_owned(),
+        };
+        if query.is_empty() {
+            return Err(DesktopError::InvalidInput(
+                "callback URL or query must not be empty".into(),
+            ));
         }
-        *self.last_lock_reason.lock().await = None;
-        self.status().await
+        let tx = handle
+            .manual_tx
+            .lock()
+            .expect("lock")
+            .take()
+            .ok_or_else(|| {
+                DesktopError::InvalidInput("sign-in session is no longer awaiting callback".into())
+            })?;
+        let _ = tx.send(query);
+        Ok(handle.state.lock().expect("lock").clone())
+    }
+
+    /// Cancels an in-flight OAuth loopback sign-in session.
+    pub async fn cancel_oauth_sign_in(&self, session_id: &str) -> Result<SignInSessionDto> {
+        let guard = self.sign_in_sessions.lock().await;
+        let handle = guard
+            .get(session_id)
+            .ok_or_else(|| DesktopError::NotFound(format!("sign-in session {session_id}")))?;
+        {
+            let mut st = handle.state.lock().expect("lock");
+            if st.state == "awaitingCallback" {
+                "cancelled".clone_into(&mut st.state);
+                st.auth_url = None;
+            }
+        }
+        if let Some(tx) = handle.cancel_tx.lock().expect("lock").take() {
+            let _ = tx.send(());
+        }
+        Ok(handle.state.lock().expect("lock").clone())
+    }
+
+    async fn authenticated_sign_in(&self, session_id: &str) -> Result<AuthenticatedSignIn> {
+        let auth_slot = {
+            let guard = self.sign_in_sessions.lock().await;
+            let handle = guard
+                .get(session_id)
+                .ok_or_else(|| DesktopError::NotFound(format!("sign-in session {session_id}")))?;
+            Arc::clone(&handle.authenticated)
+        };
+        let auth = auth_slot.lock().await.clone().ok_or_else(|| {
+            DesktopError::InvalidInput("ATProto OAuth sign-in has not completed yet".into())
+        })?;
+        Ok(auth)
+    }
+
+    /// Initializes a brand-new 2SKD account for a completed OAuth sign-in,
+    /// saves the `0600` Emergency Kit PDF inside Rust, and unlocks the desktop.
+    pub async fn onboarding_init_2skd(
+        &self,
+        input: OnboardingInitInput,
+    ) -> Result<OnboardingInitResultDto> {
+        let auth = self
+            .authenticated_sign_in(&input.sign_in_session_id)
+            .await?;
+        let (session, emergency_kit, trust_anchor) =
+            self.factory.complete_onboarding_init(&auth, &input).await?;
+        let status = self.activate_session(session, None).await?;
+        self.sign_in_sessions
+            .lock()
+            .await
+            .remove(&input.sign_in_session_id);
+        Ok(OnboardingInitResultDto {
+            status,
+            emergency_kit,
+            trust_anchor,
+        })
+    }
+
+    /// Recovers an existing Dern account onto this desktop using 2SKD or a
+    /// legacy Recovery Kit, and unlocks the desktop.
+    pub async fn onboarding_recover(
+        &self,
+        input: OnboardingRecoverInput,
+    ) -> Result<OnboardingRecoverResultDto> {
+        let auth = self
+            .authenticated_sign_in(&input.sign_in_session_id)
+            .await?;
+        let (session, failed_vaults) = self
+            .factory
+            .complete_onboarding_recover(&auth, &input)
+            .await?;
+        let status = self.activate_session(session, None).await?;
+        self.sign_in_sessions
+            .lock()
+            .await
+            .remove(&input.sign_in_session_id);
+        Ok(OnboardingRecoverResultDto {
+            status,
+            failed_vaults,
+        })
+    }
+
+    /// Starts Joiner-side device pairing for an authenticated onboarding session.
+    pub async fn onboarding_start_pairing(
+        &self,
+        input: OnboardingPairInput,
+    ) -> Result<PairingSessionDto> {
+        cert::validate_device_name(&input.device_name)?;
+        self.factory
+            .verify_onboarding_passphrase(&input.keyring_passphrase)?;
+        let auth = self
+            .authenticated_sign_in(&input.sign_in_session_id)
+            .await?;
+        let (ticket, generated_text, qr_svg) =
+            decode_or_generate_joiner_ticket(input.ticket.as_deref(), &auth.did)?;
+
+        let session_id = format!("joiner:{}", ticket.secret.session_id());
+        let dto = PairingSessionDto {
+            session_id: session_id.clone(),
+            mode: "joiner".to_owned(),
+            state: "AwaitingChallenge".to_owned(),
+            ticket: generated_text,
+            qr_svg,
+            sas_code: None,
+            peer_device_name: Some(input.device_name.clone()),
+            peer_device_kind: Some("full".to_owned()),
+            peer_device_id: None,
+            error: None,
+        };
+        let state = Arc::new(std::sync::Mutex::new(dto.clone()));
+        let approval_tx = Arc::new(std::sync::Mutex::new(None));
+        self.pairing_sessions.lock().await.insert(
+            session_id,
+            ActivePairingHandle {
+                state: Arc::clone(&state),
+                approval_tx: Arc::clone(&approval_tx),
+            },
+        );
+
+        let machine = Joiner::new(JoinerContext {
+            secret: ticket.secret.clone(),
+            expected_did: auth.did.clone(),
+            keys: DeviceKeys::generate(),
+            name: input.device_name.clone(),
+            kind: DeviceKind::Full,
+        });
+        let channel = self
+            .factory
+            .open_onboarding_pairing_channel(&auth, &ticket.secret)
+            .await?;
+
+        spawn_onboarding_joiner_task(OnboardingJoinerTaskParams {
+            auth,
+            machine,
+            channel,
+            state,
+            approval_tx,
+            factory: Arc::clone(&self.factory),
+            session_arc: Arc::clone(&self.session),
+            last_lock_arc: Arc::clone(&self.last_lock_reason),
+            clock_arc: Arc::clone(&self.clock),
+            idle_ttl: self.idle_ttl,
+            sign_in_sessions_arc: Arc::clone(&self.sign_in_sessions),
+            sign_in_id: input.sign_in_session_id.clone(),
+            passphrase: Zeroizing::new(input.keyring_passphrase.clone()),
+        });
+
+        Ok(dto)
     }
 
     /// Immediately locks the desktop session, zeroizing all memory and wiping
@@ -3724,24 +4555,12 @@ impl DesktopFactory for InMemoryDesktopFactory {
             contents.switch_profile(did)?;
         }
         contents.sync_active_profile();
-        let now_mono = Duration::ZERO;
-        let now_wall = SystemTime::now();
-        Ok(UnlockedSession {
-            contents: ZeroizingKeyringWrapper(contents),
-            engines: self.engines.clone(),
-            protector: None,
-            keyring_store: None,
-            secret_keys: self.secret_keys.clone(),
-            account_keys: self.account_keys.clone(),
-            staged_imports: BTreeMap::new(),
-            cached_dismissals: BTreeSet::new(),
-            live_db_path: None,
-            idle_ttl: DEFAULT_IDLE_TTL,
-            last_activity_mono: now_mono,
-            last_activity_wall: now_wall,
-            last_tick_mono: now_mono,
-            last_tick_wall: now_wall,
-        })
+        Ok(UnlockedSession::new_in_memory(
+            contents,
+            self.engines.clone(),
+            self.secret_keys.clone(),
+            self.account_keys.clone(),
+        ))
     }
 
     async fn join_enroll(
@@ -4264,6 +5083,435 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     file.flush()
         .map_err(|e| DesktopError::Internal(format!("flushing {}: {e}", path.display())))?;
     Ok(())
+}
+
+async fn activate_unlocked_session(
+    session_arc: &Mutex<Option<UnlockedSession>>,
+    last_lock_reason: &Mutex<Option<LockReasonDto>>,
+    clock: &Arc<dyn ClockSource>,
+    default_idle_ttl: Duration,
+    mut session: UnlockedSession,
+    idle_ttl_secs: Option<u64>,
+) {
+    let ttl = idle_ttl_secs
+        .filter(|&s| s > 0)
+        .map_or(default_idle_ttl, Duration::from_secs);
+    let now_mono = clock.now_mono();
+    let now_wall = clock.now_wall();
+    session.idle_ttl = ttl;
+    session.last_activity_mono = now_mono;
+    session.last_activity_wall = now_wall;
+    session.last_tick_mono = now_mono;
+    session.last_tick_wall = now_wall;
+
+    {
+        let mut guard = session_arc.lock().await;
+        if let Some(mut old) = guard.take() {
+            old.zeroize_all();
+        }
+        *guard = Some(session);
+    }
+    *last_lock_reason.lock().await = None;
+}
+
+fn bridge_manual_callback(
+    manual_rx: oneshot::Receiver<String>,
+    cancel_rx: oneshot::Receiver<()>,
+) -> oneshot::Receiver<ManualCallback> {
+    let (cb_tx, cb_rx) = oneshot::channel::<ManualCallback>();
+    tokio::spawn(async move {
+        let mut manual_rx = Some(manual_rx);
+        let mut cancel_rx = Some(cancel_rx);
+        loop {
+            tokio::select! {
+                res = async { manual_rx.as_mut().expect("guarded").await }, if manual_rx.is_some() => {
+                    match res {
+                        Ok(query) => {
+                            let _ = cb_tx.send(ManualCallback::CallbackQuery(query));
+                            break;
+                        }
+                        Err(_) => manual_rx = None,
+                    }
+                }
+                res = async { cancel_rx.as_mut().expect("guarded").await }, if cancel_rx.is_some() => {
+                    match res {
+                        Ok(()) => {
+                            let _ = cb_tx.send(ManualCallback::Cancelled);
+                            break;
+                        }
+                        Err(_) => cancel_rx = None,
+                    }
+                }
+                else => break,
+            }
+        }
+    });
+    cb_rx
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_oauth_completion_task(
+    xrpc: Xrpc,
+    resolver: Arc<PlcResolver>,
+    auth: oauth::Authorization,
+    loopback: Loopback,
+    expected_state: String,
+    cb_rx: oneshot::Receiver<ManualCallback>,
+    handle: String,
+    did: String,
+    plc: String,
+    state: Arc<std::sync::Mutex<SignInSessionDto>>,
+    authenticated: Arc<Mutex<Option<AuthenticatedSignIn>>>,
+) {
+    tokio::spawn(async move {
+        let outcome = complete_oauth_exchange(
+            xrpc,
+            resolver,
+            auth,
+            loopback,
+            expected_state,
+            cb_rx,
+            handle,
+            did,
+            plc,
+        )
+        .await;
+        match outcome {
+            Ok(auth_ctx) => {
+                let exists = auth_ctx.account_exists;
+                let fp = auth_ctx.root_fingerprint.clone();
+                let dev_count = auth_ctx.active_device_count;
+                *authenticated.lock().await = Some(auth_ctx);
+                let mut st = state.lock().expect("lock");
+                if st.state != "cancelled" {
+                    "authenticated".clone_into(&mut st.state);
+                    st.auth_url = None;
+                    st.account_exists = Some(exists);
+                    st.root_fingerprint = fp;
+                    st.active_device_count = dev_count;
+                    st.error = None;
+                }
+            }
+            Err(e) => {
+                let mut st = state.lock().expect("lock");
+                if st.state != "cancelled" {
+                    "failed".clone_into(&mut st.state);
+                    st.auth_url = None;
+                    st.error = Some(e.to_string());
+                }
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn complete_oauth_exchange(
+    xrpc: Xrpc,
+    resolver: Arc<PlcResolver>,
+    auth: oauth::Authorization,
+    loopback: Loopback,
+    expected_state: String,
+    cb_rx: oneshot::Receiver<ManualCallback>,
+    handle: String,
+    did: String,
+    plc: String,
+) -> Result<AuthenticatedSignIn> {
+    let query = Zeroizing::new(
+        loopback
+            .wait_with_manual(&expected_state, SIGN_IN_TIMEOUT, Some(cb_rx))
+            .await
+            .map_err(|e| DesktopError::Unauthorized(e.to_string()))?,
+    );
+    let grant = auth
+        .complete(&xrpc, &query)
+        .await
+        .map_err(|e| DesktopError::Unauthorized(e.to_string()))?;
+    let session =
+        Session::oauth(xrpc, grant, None).map_err(|e| DesktopError::Unauthorized(e.to_string()))?;
+    if session.did() != did {
+        return Err(DesktopError::Unauthorized(format!(
+            "signed in as {}, expected {did}",
+            session.did()
+        )));
+    }
+    let pds_used = session.pds().to_owned();
+    let oauth_session = session.oauth_grant().await.as_ref().map(from_oauth_grant);
+    let net = AtprotoNetwork::new(session, resolver);
+    let records = net.account_records(&did).await?;
+    let account_exists = records.root.is_some()
+        || !records.devices.is_empty()
+        || !records.revocations.is_empty()
+        || !records.root_rotations.is_empty();
+    let (root_fingerprint, active_device_count) = if records.root.is_some() {
+        match VerifiedAccount::verify(&did, &records, None, &BTreeSet::new()) {
+            Ok(verified) => {
+                let fp = records
+                    .root
+                    .as_ref()
+                    .map(|r| TrustAnchor::for_root(&did, r.root_key.as_slice()).fingerprint);
+                (fp, Some(verified.devices.len()))
+            }
+            Err(_) => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+    let session_config = SessionConfig {
+        pds: pds_used.clone(),
+        identifier: handle.clone(),
+        password: String::new(),
+        plc: plc.clone(),
+        oauth: oauth_session,
+    };
+    Ok(AuthenticatedSignIn {
+        handle,
+        did,
+        plc,
+        pds: pds_used,
+        account_exists,
+        root_fingerprint,
+        active_device_count,
+        session_config,
+        network: Some(net),
+    })
+}
+
+fn resolve_init_keyring_passphrase(input: &OnboardingInitInput) -> Result<Zeroizing<String>> {
+    let keyring_pass = input
+        .keyring_passphrase
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || Zeroizing::new(input.master_password.clone()),
+            |s| Zeroizing::new(s.to_owned()),
+        );
+    if keyring_pass.chars().count() < 8 {
+        return Err(DesktopError::InvalidInput(
+            "keyring passphrase must be at least 8 characters".into(),
+        ));
+    }
+    Ok(keyring_pass)
+}
+
+async fn install_personal_core_types(
+    engine: &Engine<AtprotoNetwork, TursoTrustStore, SystemClock>,
+    did: &str,
+) -> Result<()> {
+    let personal = VaultRef::parse(&format!(
+        "at:space/{did}/{}/{PERSONAL_SKEY}",
+        nsid::VAULT_SPACE
+    ))?;
+    let module = core_types::module_with(&core_types::names()).map_err(|unknown| {
+        DesktopError::InvalidInput(format!("unknown core types: {}", unknown.join(", ")))
+    })?;
+    engine.put_config(&personal, module, None).await?;
+    Ok(())
+}
+
+async fn export_init_emergency_kit(
+    engine: &Engine<AtprotoNetwork, TursoTrustStore, SystemClock>,
+    auth: &AuthenticatedSignIn,
+    secret_key: &SecretKey,
+    home: &Path,
+    explicit_path: Option<&str>,
+) -> Result<(EmergencyKitSummaryDto, String)> {
+    let resolved_handle = if auth.session_config.identifier.trim().is_empty() {
+        auth.did.clone()
+    } else {
+        auth.session_config.identifier.clone()
+    };
+    let pdf = engine
+        .export_emergency_kit_pdf(&resolved_handle, secret_key)
+        .await?;
+    let now_secs = SystemClock.now();
+    let target = explicit_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || home.join(format!("dern-emergency-kit-{now_secs}.pdf")),
+            PathBuf::from,
+        );
+    write_private_file(&target, &pdf)?;
+    let anchor = engine.trust_anchor().await?;
+    let summary = EmergencyKitSummaryDto {
+        did: auth.did.clone(),
+        handle: resolved_handle,
+        root_fingerprint: anchor.fingerprint.clone(),
+        saved_path: Some(target.display().to_string()),
+        size_bytes: pdf.len(),
+    };
+    Ok((summary, anchor.to_string()))
+}
+
+struct ParsedRecoverCredentials {
+    master_password: Option<Zeroizing<String>>,
+    secret_key: Option<SecretKey>,
+    recovery_kit: Option<RecoveryKit>,
+    keyring_pass: Zeroizing<String>,
+}
+
+fn parse_recover_credentials(input: &OnboardingRecoverInput) -> Result<ParsedRecoverCredentials> {
+    let creds = match input.mode.trim() {
+        "twoSecret" => {
+            let mp = input
+                .master_password
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    DesktopError::InvalidInput("enter your 2SKD Master Password".into())
+                })?;
+            let sk_raw = input
+                .secret_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    DesktopError::InvalidInput("enter your DERN-A1 Secret Key".into())
+                })?;
+            let sk = SecretKey::parse(sk_raw)?;
+            let kp = input
+                .keyring_passphrase
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map_or_else(
+                    || Zeroizing::new(mp.to_owned()),
+                    |s| Zeroizing::new(s.to_owned()),
+                );
+            ParsedRecoverCredentials {
+                master_password: Some(Zeroizing::new(mp.to_owned())),
+                secret_key: Some(sk),
+                recovery_kit: None,
+                keyring_pass: kp,
+            }
+        }
+        "recoveryKit" => {
+            let rk_raw = input
+                .recovery_kit
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| DesktopError::InvalidInput("enter your Recovery Kit".into()))?;
+            let rk = RecoveryKit::parse(rk_raw)?;
+            let kp = input
+                .keyring_passphrase
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    DesktopError::InvalidInput(
+                        "enter a local keyring passphrase (at least 8 characters)".into(),
+                    )
+                })?;
+            ParsedRecoverCredentials {
+                master_password: None,
+                secret_key: None,
+                recovery_kit: Some(rk),
+                keyring_pass: Zeroizing::new(kp.to_owned()),
+            }
+        }
+        other => {
+            return Err(DesktopError::InvalidInput(format!(
+                "unsupported recovery mode {other:?}"
+            )));
+        }
+    };
+    if creds.keyring_pass.chars().count() < 8 {
+        return Err(DesktopError::InvalidInput(
+            "keyring passphrase must be at least 8 characters".into(),
+        ));
+    }
+    Ok(creds)
+}
+
+fn decode_or_generate_joiner_ticket(
+    raw_ticket: Option<&str>,
+    did: &str,
+) -> Result<(PairingTicket, Option<String>, Option<String>)> {
+    if let Some(raw) = raw_ticket.map(str::trim).filter(|s| !s.is_empty()) {
+        let decoded = PairingTicket::decode(raw)?;
+        if let Some(hint) = &decoded.did_hint
+            && hint != did
+        {
+            return Err(DesktopError::Unauthorized(format!(
+                "pairing ticket is for {hint}, not {did}"
+            )));
+        }
+        Ok((decoded, None, None))
+    } else {
+        let t = PairingTicket::generate().with_did_hint(did);
+        let encoded = t.encode();
+        let svg_str = render_qr_svg(encoded.as_str())?;
+        Ok((t, Some(encoded.as_str().to_owned()), Some(svg_str)))
+    }
+}
+
+struct OnboardingJoinerTaskParams {
+    auth: AuthenticatedSignIn,
+    machine: Joiner,
+    channel: MailboxChannel<'static>,
+    state: Arc<std::sync::Mutex<PairingSessionDto>>,
+    approval_tx: Arc<std::sync::Mutex<Option<oneshot::Sender<bool>>>>,
+    factory: Arc<dyn DesktopFactory>,
+    session_arc: Arc<Mutex<Option<UnlockedSession>>>,
+    last_lock_arc: Arc<Mutex<Option<LockReasonDto>>>,
+    clock_arc: Arc<dyn ClockSource>,
+    idle_ttl: Duration,
+    sign_in_sessions_arc: Arc<Mutex<BTreeMap<String, PendingSignInHandle>>>,
+    sign_in_id: String,
+    passphrase: Zeroizing<String>,
+}
+
+fn spawn_onboarding_joiner_task(mut p: OnboardingJoinerTaskParams) {
+    tokio::spawn(async move {
+        let enrolled_out = Arc::new(std::sync::Mutex::new(None));
+        let hooks = DesktopJoinerHooks {
+            state: Arc::clone(&p.state),
+            approval_tx: p.approval_tx,
+            enrolled_out: Arc::clone(&enrolled_out),
+        };
+        let res = drive_joiner(p.machine, &mut p.channel, &hooks).await;
+        let enrolled = enrolled_out.lock().expect("lock").take();
+        match res {
+            Ok(id) => {
+                let Some((local_id, root)) = enrolled else {
+                    let mut st = p.state.lock().expect("lock");
+                    "Failed".clone_into(&mut st.state);
+                    st.error = Some("pairing completed without enrolled identity".into());
+                    return;
+                };
+                match p
+                    .factory
+                    .finish_onboarding_pairing(&p.auth, p.passphrase, local_id, root)
+                    .await
+                {
+                    Ok(unlocked) => {
+                        activate_unlocked_session(
+                            &p.session_arc,
+                            &p.last_lock_arc,
+                            &p.clock_arc,
+                            p.idle_ttl,
+                            unlocked,
+                            None,
+                        )
+                        .await;
+                        p.sign_in_sessions_arc.lock().await.remove(&p.sign_in_id);
+                        let mut st = p.state.lock().expect("lock");
+                        "Done".clone_into(&mut st.state);
+                        st.peer_device_id = Some(id.device.id().0);
+                    }
+                    Err(e) => {
+                        let mut st = p.state.lock().expect("lock");
+                        "Failed".clone_into(&mut st.state);
+                        st.error = Some(e.to_string());
+                    }
+                }
+            }
+            Err(e) => {
+                let mut st = p.state.lock().expect("lock");
+                "Failed".clone_into(&mut st.state);
+                st.error = Some(e.to_string());
+            }
+        }
+    });
 }
 
 fn specs_for_kind(kind: &ItemType, cfg: Option<&VaultConfig>) -> Vec<FieldSpecDto> {

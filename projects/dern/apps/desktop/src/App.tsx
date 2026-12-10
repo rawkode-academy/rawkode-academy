@@ -28,6 +28,7 @@ import { GeneratorModal } from './components/GeneratorModal';
 import { ImportBackupView } from './components/ImportBackupView';
 import { ItemEditorModal } from './components/ItemEditorModal';
 import { ItemWorkspace } from './components/ItemWorkspace';
+import { SignInScreen } from './components/SignInScreen';
 import { SpotlightModal } from './components/SpotlightModal';
 import { UnlockScreen } from './components/UnlockScreen';
 import { WatchtowerView } from './components/WatchtowerView';
@@ -91,6 +92,7 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
     generation: 0,
   });
   const [idleRemaining, setIdleRemaining] = useState<number | null>(null);
+  const [showSignIn, setShowSignIn] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -338,7 +340,26 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
   }
 
   if (!status.unlocked) {
-    return <UnlockScreen status={status} onUnlock={handleUnlock} />;
+    if (!status.keyringExists || showSignIn) {
+      return (
+        <SignInScreen
+          api={api}
+          status={status}
+          onComplete={async () => {
+            setShowSignIn(false);
+            await refreshStatus();
+          }}
+          onBackToUnlock={status.keyringExists ? () => setShowSignIn(false) : undefined}
+        />
+      );
+    }
+    return (
+      <UnlockScreen
+        status={status}
+        onUnlock={handleUnlock}
+        onOpenSignIn={() => setShowSignIn(true)}
+      />
+    );
   }
 
   const pendingAuthCount = approvals.filter((a) => a.status === 'pending').length;

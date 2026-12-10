@@ -313,4 +313,87 @@ describe('Dern Desktop UI', () => {
     fireEvent.click(screen.getByRole('button', { name: /Decrypt & Restore Backup/i }));
     expect(await screen.findByText(/merged, \d+ skipped\)/i)).toBeInTheDocument();
   });
+
+  it('shows SignInScreen on fresh device and completes ATProto OAuth + 2SKD account creation', async () => {
+    const api = createPreviewHost({ keyringExists: false, existingAccount: false });
+    render(<App api={api} />);
+
+    // Fresh device lands directly on SignInScreen, not UnlockScreen
+    const handleInput = await screen.findByLabelText(/ATProto Handle or DID/i);
+    expect(screen.queryByLabelText('Master Passphrase')).not.toBeInTheDocument();
+
+    fireEvent.change(handleInput, { target: { value: 'alice.bsky.social' } });
+    fireEvent.click(screen.getByRole('button', { name: /Sign in with ATProto/i }));
+
+    // Waiting for browser approval, then previewHost advances to authenticated
+    await screen.findByText(/Waiting for browser approval/i);
+    expect(await screen.findByText(/New Dern account — ready to initialize/i)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/Master Password \(min 8 chars\)/i), {
+      target: { value: 'correct-horse-2skd-pass' },
+    });
+    fireEvent.change(screen.getByLabelText(/Confirm Master Password/i), {
+      target: { value: 'correct-horse-2skd-pass' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Create 2SKD Account/i }));
+
+    expect(await screen.findByText(/Account Created — Emergency Kit Saved/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Continue to Vaults/i }));
+
+    expect(await screen.findByText('GitHub')).toBeInTheDocument();
+  });
+
+  it('supports existing account QR device pairing and recovery on SignInScreen, and toggles from UnlockScreen', async () => {
+    // 1) Existing account -> Pair Device flow (QR + 8-digit SAS)
+    const pairApi = createPreviewHost({ keyringExists: false, existingAccount: true });
+    const firstRender = render(<App api={pairApi} />);
+
+    fireEvent.change(await screen.findByLabelText(/ATProto Handle or DID/i), {
+      target: { value: 'alice.bsky.social' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Sign in with ATProto/i }));
+
+    expect(await screen.findByText(/Existing Dern account found/i)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/Local Keyring Passphrase/i), {
+      target: { value: 'desktop-keyring-pass' },
+    });
+    fireEvent.change(screen.getByLabelText(/Confirm Keyring Passphrase/i), {
+      target: { value: 'desktop-keyring-pass' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Start Device Pairing/i }));
+
+    expect(await screen.findByLabelText('Onboarding Pairing QR Code')).toBeInTheDocument();
+    expect(screen.getByText('4829 1037')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Approve & Enrol/i }));
+    expect(await screen.findByText('GitHub')).toBeInTheDocument();
+    firstRender.unmount();
+
+    // 2) Existing account -> Recover flow (2SKD)
+    const recoverApi = createPreviewHost({ keyringExists: false, existingAccount: true });
+    const secondRender = render(<App api={recoverApi} />);
+    fireEvent.change(await screen.findByLabelText(/ATProto Handle or DID/i), {
+      target: { value: 'alice.bsky.social' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Sign in with ATProto/i }));
+    await screen.findByText(/Existing Dern account found/i);
+
+    fireEvent.click(screen.getByRole('tab', { name: /^Recover$/i }));
+    fireEvent.change(screen.getByLabelText(/2SKD Master Password/i), {
+      target: { value: 'correct-horse-2skd' },
+    });
+    fireEvent.change(screen.getByLabelText(/DERN-A1 Secret Key/i), {
+      target: { value: 'DERN-A1-PREVIEW-KEY' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Recover & Unlock/i }));
+    expect(await screen.findByText('GitHub')).toBeInTheDocument();
+    secondRender.unmount();
+
+    // 3) Returning device toggles from UnlockScreen to SignInScreen and back
+    const returningApi = createPreviewHost({ keyringExists: true });
+    render(<App api={returningApi} />);
+    fireEvent.click(await screen.findByRole('button', { name: /Sign in or add another account/i }));
+    expect(await screen.findByLabelText(/ATProto Handle or DID/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Back to Unlock/i }));
+    expect(await screen.findByLabelText('Master Passphrase')).toBeInTheDocument();
+  });
 });
