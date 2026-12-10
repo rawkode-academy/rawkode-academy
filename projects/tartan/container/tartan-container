@@ -4,6 +4,8 @@
 #   tartan-container all       walgit and the forge side by side (the default)
 #   tartan-container gateway   only the forge (gateway, actors and Rivet engine); walgit runs
 #                              elsewhere, at TARTAN_GIT_HOST_URL
+#   tartan-container engine    only a Rivet engine instance, one of a cluster that keeps actor
+#                              data in the bucket; the forge reaches it at RIVET_ENDPOINT
 #   tartan-container walgit    only walgit, which posts ref events to WALGIT__EVENTS__WEBHOOK_URL
 #   tartan-container <cmd>     anything else runs as is, such as `tt admin oauth keygen`
 #
@@ -34,6 +36,38 @@ forge_env() {
 	mkdir -p "${TARTAN_STATE_DIR:-/var/lib/tartan/state}"
 }
 
+# A Rivet engine instance in a cluster of three or more. Each instance keeps recent writes on its
+# own disk (RIVET__STORAGE__LOG_DIRECTORY, never shared) and every actor's durable copy in the
+# bucket, under the prefix rivet/. A write is acknowledged once a majority of instances hold it,
+# so losing one instance loses nothing. Instances find each other through the bucket and talk on
+# port 6421 at their advertised address; the forge connects to any of them on port 6420.
+engine_env() {
+	export RIVET__OBJECT_STORAGE__PRIMARY__S3__BUCKET="${RIVET__OBJECT_STORAGE__PRIMARY__S3__BUCKET:-${TARTAN_S3_BUCKET:-}}"
+	export RIVET__OBJECT_STORAGE__PRIMARY__S3__ENDPOINT="${RIVET__OBJECT_STORAGE__PRIMARY__S3__ENDPOINT:-${TARTAN_S3_ENDPOINT:-}}"
+	export RIVET__OBJECT_STORAGE__PRIMARY__S3__REGION="${RIVET__OBJECT_STORAGE__PRIMARY__S3__REGION:-${TARTAN_S3_REGION:-us-east-1}}"
+	export RIVET__OBJECT_STORAGE__PRIMARY__S3__ACCESS_KEY_ID="${RIVET__OBJECT_STORAGE__PRIMARY__S3__ACCESS_KEY_ID:-${TARTAN_S3_ACCESS_KEY:-}}"
+	export RIVET__OBJECT_STORAGE__PRIMARY__S3__SECRET_ACCESS_KEY="${RIVET__OBJECT_STORAGE__PRIMARY__S3__SECRET_ACCESS_KEY:-${TARTAN_S3_SECRET_KEY:-}}"
+	export RIVET__OBJECT_STORAGE__PRIMARY__S3__PREFIX="${RIVET__OBJECT_STORAGE__PRIMARY__S3__PREFIX:-rivet}"
+	export RIVET__STORAGE__LOG_DIRECTORY="${RIVET__STORAGE__LOG_DIRECTORY:-/var/lib/tartan/engine/log}"
+	# Replicas are spread across zones; each instance is its own failure domain by default.
+	export RIVET__STORAGE__ZONE="${RIVET__STORAGE__ZONE:-$(hostname)}"
+	# Listen on every address, IPv6 included (Fly's private network is IPv6 only).
+	export RIVET__GUARD__HOST="${RIVET__GUARD__HOST:-::}"
+	export RIVET__API_PEER__HOST="${RIVET__API_PEER__HOST:-::}"
+	export RIVET__METRICS__HOST="${RIVET__METRICS__HOST:-::}"
+	if [[ -z "${RIVET__API_PEER__ADVERTISE_ADDRESS:-}" && -n "${FLY_PRIVATE_IP:-}" ]]; then
+		export RIVET__API_PEER__ADVERTISE_ADDRESS="[$FLY_PRIVATE_IP]:6421"
+	fi
+	for name in RIVET__OBJECT_STORAGE__PRIMARY__S3__BUCKET RIVET__OBJECT_STORAGE__PRIMARY__S3__ENDPOINT \
+		RIVET__OBJECT_STORAGE__PRIMARY__S3__ACCESS_KEY_ID RIVET__OBJECT_STORAGE__PRIMARY__S3__SECRET_ACCESS_KEY \
+		RIVET__API_PEER__ADVERTISE_ADDRESS RIVET__AUTH__ADMIN_TOKEN; do
+		[[ -n "${!name:-}" ]] || fail "$name is not set"
+	done
+	mkdir -p "$RIVET__STORAGE__LOG_DIRECTORY"
+	# Every client connection is a file; the default soft limit of 1024 stops the engine.
+	ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
+}
+
 fail() {
 	echo "tartan-container: $*" >&2
 	exit 64
@@ -49,6 +83,10 @@ walgit)
 gateway)
 	forge_env
 	exec tartan
+	;;
+engine)
+	engine_env
+	exec rivet-engine
 	;;
 all)
 	if [[ -z "${TARTAN_GIT_HOST_TOKEN:-}" ]]; then

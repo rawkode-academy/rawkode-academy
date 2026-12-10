@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs as root on the Fly Machine, then hands over to the image's own entrypoint as tartan.
 #
-# - Fly mounts the volume at /var/lib/tartan owned by root; the forge and walgit run as tartan.
+# - Fly mounts a volume (the engine's, engine.toml) at /var/lib/tartan owned by root; the forge,
+#   walgit and the engine run as tartan. Without a volume the directory is already tartan's.
 # - TARTAN_OAUTH_KEYS_B64 (a Fly secret) is the forge's private JWKS, base64-encoded. The forge
 #   refuses a key file anyone but its owner can read, so it is written 0600 and owned by tartan.
 set -euo pipefail
