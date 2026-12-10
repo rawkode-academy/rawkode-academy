@@ -56,9 +56,21 @@ When the project graph changes, the forge SHALL record `projects.changed` with t
 - **WHEN** a reader lists the projects of rawkode-academy
 - **THEN** each project has its name, root path and installations
 
-### Requirement: The web shows projects
-A repository with projects SHALL show a Projects tab listing them. `/<repo path>/-/p/<name>` SHALL show the project's overview: its README at its root path, its code tree rooted there, and a tab for each page its installations contribute. A project's extension pages SHALL be at `/<repo path>/-/p/<name>/x/<extension>/…`. The repository header SHALL offer a project switcher. An unknown project name SHALL show the not-found page.
+### Requirement: The web is project focused when a repository has several projects
+A repository with two or more projects SHALL be shown project first. Its landing page SHALL list its projects (name, root path, open issue count, installed extensions) instead of the repository overview. Each project SHALL have its own overview at `/<repo path>/-/p/<name>`, with its README at its root path, its code tree rooted there, and a tab for each page its installations contribute. A project's extension pages SHALL be at `/<repo path>/-/p/<name>/x/<extension>/…`. The header SHALL show the current project with a switcher, and a repository's own installations (such as the issues an import brought in) SHALL appear as a "Repository" entry in that switcher. A repository with one project or none SHALL be shown as it is today, with the single project's installations as tabs of the repository. An unknown project name SHALL show the not-found page.
+
+#### Scenario: Monorepo landing
+- **WHEN** a reader opens `/rawkode-academy/rawkode-academy`, which has 76 projects
+- **THEN** they see the list of projects, not the repository overview
 
 #### Scenario: Project issues
 - **WHEN** a reader opens `/rawkode-academy/rawkode-academy/-/p/rawkode-chat/x/issues`
 - **THEN** they see only the issues of rawkode-chat's own Issues installation
+
+#### Scenario: One project
+- **WHEN** a repository's only project is its root directory
+- **THEN** the repository looks as it does today, and its tabs are that project's installations
+
+#### Scenario: Repository-level issues
+- **WHEN** a reader picks "Repository" in the switcher of rawkode-academy
+- **THEN** they see the issues the import brought in, which belong to no project

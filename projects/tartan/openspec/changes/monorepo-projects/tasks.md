@@ -24,7 +24,8 @@
 ## 4. API and web
 
 - [ ] 4.1 Add `GET …/repos/<repo>/projects`, `GET …/projects/<name>` and the `…/projects/<name>/extensions/…` tool, render and action routes with the same statuses as repository routes; gateway tests
-- [ ] 4.2 Add the web Projects tab, project switcher, `/-/p/:project` overview (README, code tree at the root path) and `/-/p/:project/x/:ext/…` pages; vitest for routing and a Playwright screenshot of rawkode-academy-like fixture data
+- [ ] 4.2 Add the project switcher (with a "Repository" entry), `/-/p/:project` overview (README, code tree at the root path) and `/-/p/:project/x/:ext/…` pages; vitest for routing
+- [ ] 4.4 Make a repository with two or more projects project focused (project index as landing page, tabs from the current project); one project or none stays as today; vitest plus Playwright screenshots of a fixture with 0, 1 and 3 projects
 - [ ] 4.3 Make Issues use `ctx.project` when no `project` argument is given; extension unit tests
 
 ## 5. Moving issues
@@ -33,14 +34,14 @@
 - [ ] 5.2 Add the gateway move (export → import → comment + close, idempotent through a `movedFrom` marker) and `issue.moved`; e2e covers success and a target without Issues
 - [ ] 5.3 Add a Move action to the issue page for writers; vitest
 
-## 6. Import into projects
+## 6. Import
 
-- [ ] 6.1 Implement the title-scope matcher (Conventional Commits scope, else a space-free prefix before `: `; name, root path or root suffix; longest root wins); unit tests from rawkode-academy's real titles
-- [ ] 6.2 Have the import job wait for project discovery and configuration before issues, route each issue to its project's Issues or the repository's, and report counts and unmatched numbers; e2e against the fake GitHub
+- [x] 6.1 Import a repository that is already a CUE module: commit a `tartan.cue` that imports nothing and leave `cue.mod/` unchanged, so the import doesn't fail (unit test evaluates the generated file in a v0.18 module beside a `package cuenv`)
+- [ ] 6.2 Keep imported issues project-less once projects exist; e2e imports into a fixture with projects and checks every issue is in the repository's Issues
 
 ## 7. Docs and verification
 
-- [ ] 7.1 Update the Nimbus docs in docs/: configuration (CUE v0.18, `projects` defaults, per-project `package tartan`), a new Projects page, Issues (moving), import (project routing), and deployment (listing `github.com/cuenv/cuenv` in `modules`)
+- [ ] 7.1 Update the Nimbus docs in docs/: configuration (CUE v0.18, `projects` defaults, per-project `package tartan`), a new Projects page, Issues (moving), import (CUE modules, issues without a project), and deployment (listing `github.com/cuenv/cuenv` in `modules`)
 - [ ] 7.2 Run scripts/e2e.sh and confirm it passes
 
 ## Workflow follow-up

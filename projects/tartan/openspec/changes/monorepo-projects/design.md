@@ -55,11 +55,13 @@ Event subscriptions match on extension id today. Project installations subscribe
 ### Moves are kernel-mediated export and import
 Issues gains an `export` tool, which returns an issue with its comments in the import shape. The existing `import` tool learns to assign the next number when `number` is absent. The gateway runs export → import(target) → comment + close(source). If the import fails, the source is left untouched. If close fails after a successful import, the move is retried; the target is found again by a `movedFrom` marker, so the retry doesn't duplicate the issue.
 
-### Import routes issues by title scope
-The scope matcher runs in the gateway's import job against the project graph at the imported commit. That means the code and configuration must land first, and projects must be discovered, before issues are imported. The job waits for `projects.changed` / `config.applied` before importing issues. The job's report gains a per-destination count and the list of unmatched issues.
+### Import leaves issues project-less and never needs the module changed
+Imported issues go to the repository's own Issues installation, with no project. Inferring a project from title scopes was considered and rejected: people file the issues themselves with the move action. When the source is already a CUE module, the import commits a `tartan.cue` holding the exported values of `issues.#Extension` and `types.#MultiSelect` (`id`, `version`, `settings`). It imports nothing, so `cue.mod/module.cue` keeps its dependencies and the cuenv tooling that reads it is unaffected. People can switch to importing the modules later to get CUE's checks.
 
-### Web routes
-`/-/p/:project/` nests under the repository's `/-` routes, reusing `CodeView` (rooted at the project path), `ExtensionPage` and the tab slots. The switcher reads `GET …/projects`. A Projects tab lists them with their installation badges.
+### Web: project focused from two projects up
+`/-/p/:project/` nests under the repository's `/-` routes, reusing `CodeView` (rooted at the project path), `ExtensionPage` and the tab slots. The switcher reads `GET …/projects`. With two or more projects, `RepoLayout` swaps the repository overview for a project index, and tabs come from the current project's installations. "Repository" is the switcher entry for the repository's own installations. With one project or none, the layout is unchanged.
+
+*Alternative:* always show projects as a tab. That keeps a repository-centred view, which hides a monorepo's real units of work.
 
 ## Risks / Trade-offs
 
@@ -72,9 +74,9 @@ The scope matcher runs in the gateway's import job against the project graph at 
 
 ## Migration Plan
 
-1. Bump the toolchain to 1.100 and cuengine to 0.88.1. Ship this alone. Existing repositories (language ≤ v0.16) keep evaluating.
+1. Bump the toolchain to 1.100 and cuengine to 0.88.1, and let the import configure repositories that are already CUE modules. Ship this alone; existing repositories (language ≤ v0.16) keep evaluating. rawkode-academy can then be deleted and imported again, with its issues in the repository's Issues.
 2. Add the installations `project` column migration (default `''`) and the `projects` table. Nothing changes for repositories without cuenv.
 3. Add discovery, project configuration, routes and web. Deploy, then add `github.com/cuenv/cuenv` to the deployment's modules.
-4. In rawkode-academy, add the module deps and a root `tartan.cue` with `projects` defaults that install Issues. Delete the earlier import and import again.
+4. In rawkode-academy, add `projects` defaults that install Issues to `tartan.cue`. People then move issues into projects.
 
 Rollback: steps 2–3 are additive. Turning discovery off leaves project installations disabled with their data kept.

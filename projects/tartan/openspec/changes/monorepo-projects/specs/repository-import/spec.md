@@ -1,28 +1,20 @@
 # Spec Delta
 
 ## Purpose
-Importing a GitHub repository into the forge: its code, its configuration and its issues, filed into the repository's projects when it has them.
+Importing a GitHub repository into the forge: its code, the configuration that installs Issues, and its issues.
 
 ## ADDED Requirements
 
-### Requirement: Issues are filed into projects by their title's scope
-When an import brings issues into a repository that has projects, each issue SHALL go to the project its title names, if that project has Issues installed. The scope SHALL be the text in parentheses of a Conventional Commits prefix (`feat(rawkode.academy/website): …`), or else the text before a leading `: ` with no spaces in it (`rawkode.chat: …`). The scope SHALL match a project when it equals the project's name or its root path, or when the root path ends with `/<scope>`. When several projects match, the longest root path SHALL win. Issues with no scope, or whose scope matches no project with Issues installed, SHALL go to the repository's own Issues installation.
+### Requirement: A CUE module is configured without touching cue.mod
+When issues are imported and the source has no `tartan.cue`, the import SHALL commit a `tartan.cue` on `main` that installs Issues, even if the source is already a CUE module. For a source that is already a CUE module, the import SHALL leave `cue.mod/` as it is, and its `tartan.cue` SHALL import no module: it SHALL spell out the values Issues' module would give (`id`, `version` and `settings`). The import SHALL NOT fail because the source is a CUE module, or because it holds other packages such as cuenv's `env.cue`.
 
-#### Scenario: Scoped title
-- **WHEN** GitHub issue 1635 is titled `feat(rawkode.academy/website): capture in Basin …` and project `rawkode-academy-website` is rooted at `projects/rawkode.academy/website` with Issues installed
-- **THEN** issue 1635 is imported into that project's Issues
+#### Scenario: cuenv monorepo
+- **WHEN** a repository whose root holds `cue.mod/module.cue` (language v0.18.0) and `env.cue` declaring `package cuenv` is imported with its issues
+- **THEN** one commit adds `tartan.cue` installing Issues, `cue.mod/module.cue` is unchanged, and the issues are imported
 
-#### Scenario: Plain prefix
-- **WHEN** an issue is titled `rawkode.chat: set GIPHY_API_KEY …`
-- **THEN** it goes to the project rooted at `projects/rawkode.chat`
+### Requirement: Imported issues belong to no project
+An import SHALL put every issue in the repository's own Issues installation, with no project, whatever projects the repository has. People SHALL file issues into projects afterwards by moving them (see `issues-extension`).
 
-#### Scenario: No scope
-- **WHEN** an issue is titled `Growth plan: scale Rawkode Academy from 200 to 2,000 users`
-- **THEN** it goes to the repository's Issues, because `Growth plan` holds a space
-
-### Requirement: The import reports where issues went
-The import job SHALL report, for each destination (each project, and the repository), how many issues went there, and SHALL list the numbers of issues that went to the repository because nothing matched.
-
-#### Scenario: Report
-- **WHEN** an import files 20 issues into projects and 6 into the repository
-- **THEN** its report shows the count for each project and the 6 unmatched numbers
+#### Scenario: Monorepo import
+- **WHEN** a repository with 76 projects is imported with its issues
+- **THEN** all its issues are in the repository's Issues, none in a project's
