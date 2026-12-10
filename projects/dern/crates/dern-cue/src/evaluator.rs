@@ -1089,4 +1089,49 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn dern_attributes_evaluate_cleanly_without_json_leakage() {
+        let mut module = core_types::module_with(&core_types::names()).unwrap();
+        module.insert(
+            "custom.cue".into(),
+            r#"package vault
+
+#CustomService: {
+	host:     string & !="" @dern(primary)
+	port?:    string @dern(secondary, hint="8443")
+	apiToken: string & !="" @dern(tier=tertiary, secret)
+}
+"#
+            .into(),
+        );
+
+        let items = BTreeMap::from([
+            (
+                "login".to_owned(),
+                item(
+                    "#Login",
+                    &[
+                        ("username", "alice"),
+                        ("password", "correct-horse-battery"),
+                        ("url", "https://example.com"),
+                    ],
+                ),
+            ),
+            (
+                "svc".to_owned(),
+                item(
+                    "#CustomService",
+                    &[("host", "api.example.com"), ("apiToken", "tok_live_123")],
+                ),
+            ),
+        ]);
+        let evaluated = CueEvaluator.evaluate(&module, &items).unwrap();
+        assert_eq!(evaluated.items["login"]["username"], "alice");
+        assert_eq!(evaluated.items["login"]["url"], "https://example.com");
+        assert_eq!(evaluated.items["svc"]["host"], "api.example.com");
+        assert_eq!(evaluated.items["svc"]["apiToken"], "tok_live_123");
+        let serialized = serde_json::to_string(&evaluated.items).unwrap();
+        assert!(!serialized.contains("@dern"));
+    }
 }

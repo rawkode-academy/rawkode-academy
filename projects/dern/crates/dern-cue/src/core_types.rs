@@ -13,7 +13,7 @@ pub const CORE_TYPES: &[(&str, &str)] = &[
         "Secret",
         r#"// A single secret value.
 #Secret: {
-	value: string & !=""
+	value: string & !="" @dern(primary)
 }
 "#,
     ),
@@ -21,10 +21,10 @@ pub const CORE_TYPES: &[(&str, &str)] = &[
         "Login",
         r#"// A website or service login.
 #Login: {
-	username?: string
-	password:  string & !=""
-	url?:      =~"^(https?://[^\\s\\p{Z}\\p{C}]+|androidapp://[A-Za-z0-9_]+(\\.[A-Za-z0-9_-]+)*([?#][^\\s\\p{Z}\\p{C}]+)?)$"
-	totp?:     string
+	username?: string @dern(primary)
+	password:  string & !="" @dern(primary)
+	url?:      =~"^(https?://[^\\s\\p{Z}\\p{C}]+|androidapp://[A-Za-z0-9_]+(\\.[A-Za-z0-9_-]+)*([?#][^\\s\\p{Z}\\p{C}]+)?)$" @dern(secondary)
+	totp?:     string @dern(primary)
 }
 "#,
     ),
@@ -32,7 +32,7 @@ pub const CORE_TYPES: &[(&str, &str)] = &[
         "Note",
         r"// Free text.
 #Note: {
-	text: string
+	text: string @dern(primary)
 }
 ",
     ),
@@ -47,9 +47,9 @@ pub const CORE_TYPES: &[(&str, &str)] = &[
         "ApiKey",
         r#"// An API key, optionally with its service and secret half.
 #ApiKey: {
-	key:      string & !=""
-	secret?:  string
-	service?: string
+	key:      string & !="" @dern(primary)
+	secret?:  string @dern(primary)
+	service?: string @dern(secondary)
 }
 "#,
     ),
@@ -57,17 +57,17 @@ pub const CORE_TYPES: &[(&str, &str)] = &[
         "Database",
         r#"// Database credentials. `url` is derived by interpolation.
 #Database: {
-	user:     string & !=""
-	password: string & !=""
-	host:     string & !=""
-	port:     *"5432" | =~"^[0-9]{1,5}$"
-	name:     string & !=""
-	scheme:   *"postgres" | "mysql" | "mongodb"
+	user:     string & !="" @dern(primary)
+	password: string & !="" @dern(primary)
+	host:     string & !="" @dern(primary)
+	port:     *"5432" | =~"^[0-9]{1,5}$" @dern(secondary)
+	name:     string & !="" @dern(primary)
+	scheme:   *"postgres" | "mysql" | "mongodb" @dern(secondary)
 	let _u = strings.Replace(net.QueryEscape(user), "+", "%20", -1)
 	let _p = strings.Replace(net.QueryEscape(password), "+", "%20", -1)
 	let _h = strings.Replace(net.QueryEscape(host), "+", "%20", -1)
 	let _n = strings.Replace(net.QueryEscape(name), "+", "%20", -1)
-	url:      "\(scheme)://\(_u):\(_p)@\(_h):\(port)/\(_n)"
+	url:      "\(scheme)://\(_u):\(_p)@\(_h):\(port)/\(_n)" @dern(primary)
 }
 "#,
     ),
@@ -75,9 +75,9 @@ pub const CORE_TYPES: &[(&str, &str)] = &[
         "SshKey",
         r#"// An SSH key pair.
 #SshKey: {
-	privateKey:  string & =~"BEGIN"
-	publicKey?:  =~"^(ssh-|ecdsa-)"
-	passphrase?: string
+	privateKey:  string & =~"BEGIN" @dern(primary)
+	publicKey?:  =~"^(ssh-|ecdsa-)" @dern(primary)
+	passphrase?: string @dern(secondary)
 }
 "#,
     ),
@@ -85,15 +85,15 @@ pub const CORE_TYPES: &[(&str, &str)] = &[
         "CreditCard",
         r#"// A payment card.
 #CreditCard: {
-	holder: string & !="" & =~"\\S"
-	number: string & =~"^[0-9]( ?[0-9]){11,18}$" & =~"[1-9]"
+	holder: string & !="" & =~"\\S" @dern(primary)
+	number: string & =~"^[0-9]( ?[0-9]){11,18}$" & =~"[1-9]" @dern(primary)
 	let _digits = [for c in strings.Split(strings.Replace(number, " ", "", -1), "") { strconv.Atoi(c) }]
 	let _dbl = [0, 2, 4, 6, 8, 1, 3, 5, 7, 9]
 	let _sum = list.Sum([for i, d in _digits { [d, _dbl[d]][mod(len(_digits)-1-i, 2)] }])
 	_luhn:  0 & mod(_sum, 10)
-	expiry: =~"^(0[1-9]|1[0-2])/[0-9]{2}$"
-	cvc:    =~"^[0-9]{3,4}$"
-	pin?:   =~"^[0-9]{4,8}$"
+	expiry: =~"^(0[1-9]|1[0-2])/[0-9]{2}$" @dern(primary)
+	cvc:    =~"^[0-9]{3,4}$" @dern(primary)
+	pin?:   =~"^[0-9]{4,8}$" @dern(secondary)
 }
 "#,
     ),
@@ -101,13 +101,13 @@ pub const CORE_TYPES: &[(&str, &str)] = &[
         "Passport",
         r#"// A passport. Dates are YYYY-MM-DD; country is ISO 3166-1 alpha-3.
 #Passport: {
-	number:      string & !=""
-	country:     =~"^[A-Z]{3}$"
-	surname:     string & !=""
-	givenNames:  string & !=""
-	dateOfBirth: =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
-	issued?:     =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
-	expires:     =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+	number:      string & !="" @dern(primary)
+	country:     =~"^[A-Z]{3}$" @dern(secondary)
+	surname:     string & !="" @dern(primary)
+	givenNames:  string & !="" @dern(primary)
+	dateOfBirth: =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$" @dern(secondary)
+	issued?:     =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$" @dern(tertiary)
+	expires:     =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$" @dern(primary)
 }
 "#,
     ),
@@ -115,12 +115,12 @@ pub const CORE_TYPES: &[(&str, &str)] = &[
         "DrivingLicence",
         r#"// A driving licence. Dates are YYYY-MM-DD.
 #DrivingLicence: {
-	number:      string & !=""
-	country:     =~"^[A-Z]{2,3}$"
-	surname:     string & !=""
-	givenNames:  string & !=""
-	expires:     =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
-	categories?: string
+	number:      string & !="" @dern(primary)
+	country:     =~"^[A-Z]{2,3}$" @dern(secondary)
+	surname:     string & !="" @dern(primary)
+	givenNames:  string & !="" @dern(primary)
+	expires:     =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$" @dern(primary)
+	categories?: string @dern(tertiary)
 }
 "#,
     ),
@@ -128,15 +128,15 @@ pub const CORE_TYPES: &[(&str, &str)] = &[
         "Passkey",
         r#"// A WebAuthn / FIDO2 passkey credential.
 #Passkey: {
-	rpId:             string & =~"^[A-Za-z0-9.-]+$" & =~"[A-Za-z0-9]"
-	rpName?:          string
-	userName:         string & !=""
-	userDisplayName?: string
-	userHandle?:      string
-	credentialId:     string & !=""
-	privateKey:       string & !=""
-	publicKey?:       string
-	signCount?:       =~"^[0-9]+$"
+	rpId:             string & =~"^[A-Za-z0-9.-]+$" & =~"[A-Za-z0-9]" @dern(primary)
+	rpName?:          string @dern(primary)
+	userName:         string & !="" @dern(primary)
+	userDisplayName?: string @dern(secondary)
+	userHandle?:      string @dern(tertiary)
+	credentialId:     string & !="" @dern(secondary)
+	privateKey:       string & !="" @dern(tertiary)
+	publicKey?:       string @dern(tertiary)
+	signCount?:       =~"^[0-9]+$" @dern(secondary)
 }
 "#,
     ),
@@ -144,16 +144,16 @@ pub const CORE_TYPES: &[(&str, &str)] = &[
         "BankAccount",
         r#"// A bank account.
 #BankAccount: {
-	bankName:       string & !=""
-	accountHolder?: string
-	accountType?:   "checking" | "savings" | "business" | "other"
-	routingNumber?: =~"^[A-Za-z0-9 -]{4,34}$" & =~"[A-Za-z0-9]"
-	accountNumber:  string & =~"^[A-Za-z0-9 -]{4,34}$" & =~"[A-Za-z0-9]"
-	iban?:          =~"^[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}$"
-	swiftBic?:      =~"^[A-Z]{6}[A-Z0-9]{2}([A-Z0-9]{3})?$"
-	sortCode?:      =~"^[0-9]{2}-?[0-9]{2}-?[0-9]{2}$"
-	branchPhone?:   string
-	pin?:           =~"^[0-9]{4,12}$"
+	bankName:       string & !="" @dern(primary)
+	accountHolder?: string @dern(secondary)
+	accountType?:   "checking" | "savings" | "business" | "other" @dern(secondary)
+	routingNumber?: =~"^[A-Za-z0-9 -]{4,34}$" & =~"[A-Za-z0-9]" @dern(primary)
+	accountNumber:  string & =~"^[A-Za-z0-9 -]{4,34}$" & =~"[A-Za-z0-9]" @dern(primary)
+	iban?:          =~"^[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}$" @dern(secondary)
+	swiftBic?:      =~"^[A-Z]{6}[A-Z0-9]{2}([A-Z0-9]{3})?$" @dern(secondary)
+	sortCode?:      =~"^[0-9]{2}-?[0-9]{2}-?[0-9]{2}$" @dern(primary)
+	branchPhone?:   string @dern(tertiary)
+	pin?:           =~"^[0-9]{4,12}$" @dern(tertiary)
 }
 "#,
     ),
@@ -161,13 +161,13 @@ pub const CORE_TYPES: &[(&str, &str)] = &[
         "CryptoWallet",
         r#"// A cryptocurrency wallet or recovery seed.
 #CryptoWallet: {
-	walletName:      string & !=""
-	network?:        string
-	address?:        =~"^\\S+$"
-	seedPhrase?:     string & !=""
-	privateKey?:     string & !=""
-	derivationPath?: =~"^m(/[0-9]+'?)*$"
-	pin?:            =~"^[0-9]{4,16}$"
+	walletName:      string & !="" @dern(primary)
+	network?:        string @dern(secondary)
+	address?:        =~"^\\S+$" @dern(primary)
+	seedPhrase?:     string & !="" @dern(primary)
+	privateKey?:     string & !="" @dern(secondary)
+	derivationPath?: =~"^m(/[0-9]+'?)*$" @dern(tertiary)
+	pin?:            =~"^[0-9]{4,16}$" @dern(tertiary)
 }
 "#,
     ),
@@ -175,16 +175,16 @@ pub const CORE_TYPES: &[(&str, &str)] = &[
         "SoftwareLicense",
         r#"// A software license key and registration details.
 #SoftwareLicense: {
-	product:       string & !=""
-	version?:      string
-	licenseKey:    string & !=""
-	registeredTo?: string
-	email?:        =~"^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$"
-	company?:      string
-	purchaseDate?: =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
-	expires?:      =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
-	publisher?:    string
-	website?:      =~"^https?://[^\\s\\p{Z}\\p{C}]+$"
+	product:       string & !="" @dern(primary)
+	version?:      string @dern(secondary)
+	licenseKey:    string & !="" @dern(primary)
+	registeredTo?: string @dern(secondary)
+	email?:        =~"^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$" @dern(secondary)
+	company?:      string @dern(tertiary)
+	purchaseDate?: =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$" @dern(tertiary)
+	expires?:      =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$" @dern(secondary)
+	publisher?:    string @dern(tertiary)
+	website?:      =~"^https?://[^\\s\\p{Z}\\p{C}]+$" @dern(tertiary)
 }
 "#,
     ),
@@ -192,21 +192,21 @@ pub const CORE_TYPES: &[(&str, &str)] = &[
         "Identity",
         r#"// Personal identity and contact details for autofill.
 #Identity: {
-	firstName:   string & !=""
-	middleName?: string
-	lastName:    string & !=""
-	username?:   string
-	email?:      =~"^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$"
-	phone?:      =~"^[+0-9() .-]{5,30}$" & =~"[0-9]"
-	birthDate?:  =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
-	company?:    string
-	jobTitle?:   string
-	street?:     string
-	city?:       string
-	region?:     string
-	postalCode?: string
-	country?:    string
-	website?:    =~"^https?://[^\\s\\p{Z}\\p{C}]+$"
+	firstName:   string & !="" @dern(primary)
+	middleName?: string @dern(tertiary)
+	lastName:    string & !="" @dern(primary)
+	username?:   string @dern(secondary)
+	email?:      =~"^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$" @dern(primary)
+	phone?:      =~"^[+0-9() .-]{5,30}$" & =~"[0-9]" @dern(primary)
+	birthDate?:  =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$" @dern(tertiary)
+	company?:    string @dern(tertiary)
+	jobTitle?:   string @dern(tertiary)
+	street?:     string @dern(secondary)
+	city?:       string @dern(secondary)
+	region?:     string @dern(secondary)
+	postalCode?: string @dern(secondary)
+	country?:    string @dern(secondary)
+	website?:    =~"^https?://[^\\s\\p{Z}\\p{C}]+$" @dern(tertiary)
 }
 "#,
     ),
@@ -214,13 +214,13 @@ pub const CORE_TYPES: &[(&str, &str)] = &[
         "Server",
         r#"// A server or host with SSH/admin credentials.
 #Server: {
-	host:             string & =~"^[^\\s\\p{Z}\\p{C}]+$"
-	port?:            =~"^[0-9]{1,5}$"
-	username:         string & !=""
-	password?:        string
-	sshKey?:          string
-	adminUrl?:        =~"^https?://[^\\s\\p{Z}\\p{C}]+$"
-	hostingProvider?: string
+	host:             string & =~"^[^\\s\\p{Z}\\p{C}]+$" @dern(primary)
+	port?:            =~"^[0-9]{1,5}$" @dern(secondary)
+	username:         string & !="" @dern(primary)
+	password?:        string @dern(primary)
+	sshKey?:          string @dern(primary)
+	adminUrl?:        =~"^https?://[^\\s\\p{Z}\\p{C}]+$" @dern(secondary)
+	hostingProvider?: string @dern(tertiary)
 }
 "#,
     ),
@@ -228,14 +228,14 @@ pub const CORE_TYPES: &[(&str, &str)] = &[
         "WirelessRouter",
         r#"// A wireless router or Wi-Fi network.
 #WirelessRouter: {
-	ssid:           string & !=""
-	password:       string & !=""
-	security?:      "wpa3" | "wpa2" | "wpa" | "wep" | "open"
-	adminUrl?:      =~"^https?://[^\\s\\p{Z}\\p{C}]+$"
-	adminUsername?: string
-	adminPassword?: string
-	macAddress?:    =~"^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$"
-	stationName?:   string
+	ssid:           string & !="" @dern(primary)
+	password:       string & !="" @dern(primary)
+	security?:      "wpa3" | "wpa2" | "wpa" | "wep" | "open" @dern(secondary)
+	adminUrl?:      =~"^https?://[^\\s\\p{Z}\\p{C}]+$" @dern(secondary)
+	adminUsername?: string @dern(secondary)
+	adminPassword?: string @dern(secondary)
+	macAddress?:    =~"^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$" @dern(tertiary)
+	stationName?:   string @dern(tertiary)
 }
 "#,
     ),
@@ -243,18 +243,18 @@ pub const CORE_TYPES: &[(&str, &str)] = &[
         "MedicalRecord",
         r#"// A medical record, insurance policy or healthcare entry.
 #MedicalRecord: {
-	patientName:    string & !=""
-	date?:          =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
-	provider?:      string
-	providerPhone?: =~"^[+0-9() .-]{5,30}$" & =~"[0-9]"
-	reason?:        string
-	medication?:    string
-	dosage?:        string
-	policyNumber?:  string
-	groupNumber?:   string
-	bloodType?:     "A+" | "A-" | "B+" | "B-" | "AB+" | "AB-" | "O+" | "O-"
-	allergies?:     string
-	notes?:         string
+	patientName:    string & !="" @dern(primary)
+	date?:          =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$" @dern(tertiary)
+	provider?:      string @dern(primary)
+	providerPhone?: =~"^[+0-9() .-]{5,30}$" & =~"[0-9]" @dern(secondary)
+	reason?:        string @dern(tertiary)
+	medication?:    string @dern(secondary)
+	dosage?:        string @dern(secondary)
+	policyNumber?:  string @dern(secondary)
+	groupNumber?:   string @dern(secondary)
+	bloodType?:     "A+" | "A-" | "B+" | "B-" | "AB+" | "AB-" | "O+" | "O-" @dern(primary)
+	allergies?:     string @dern(primary)
+	notes?:         string @dern(tertiary)
 }
 "#,
     ),
@@ -262,14 +262,14 @@ pub const CORE_TYPES: &[(&str, &str)] = &[
         "Membership",
         r#"// A club, loyalty or organization membership.
 #Membership: {
-	organization: string & !=""
-	memberName?:  string
-	memberId:     string & !=""
-	pin?:         =~"^[0-9]{4,12}$"
-	since?:       =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
-	expires?:     =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
-	telephone?:   =~"^[+0-9() .-]{5,30}$" & =~"[0-9]"
-	website?:     =~"^https?://[^\\s\\p{Z}\\p{C}]+$"
+	organization: string & !="" @dern(primary)
+	memberName?:  string @dern(primary)
+	memberId:     string & !="" @dern(primary)
+	pin?:         =~"^[0-9]{4,12}$" @dern(secondary)
+	since?:       =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$" @dern(tertiary)
+	expires?:     =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$" @dern(secondary)
+	telephone?:   =~"^[+0-9() .-]{5,30}$" & =~"[0-9]" @dern(tertiary)
+	website?:     =~"^https?://[^\\s\\p{Z}\\p{C}]+$" @dern(secondary)
 }
 "#,
     ),
@@ -277,13 +277,13 @@ pub const CORE_TYPES: &[(&str, &str)] = &[
         "Document",
         r#"// A document entry, typically paired with encrypted attachments.
 #Document: {
-	title:        string & !=""
-	description?: string
-	category?:    string
-	issued?:      =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
-	expires?:     =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
-	issuer?:      string
-	reference?:   string
+	title:        string & !="" @dern(primary)
+	description?: string @dern(secondary)
+	category?:    string @dern(secondary)
+	issued?:      =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$" @dern(tertiary)
+	expires?:     =~"^[0-9]{4}-[0-9]{2}-[0-9]{2}$" @dern(primary)
+	issuer?:      string @dern(secondary)
+	reference?:   string @dern(primary)
 }
 "#,
     ),

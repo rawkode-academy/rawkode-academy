@@ -11,9 +11,11 @@
 
 pub mod core_types;
 mod evaluator;
+pub mod type_meta;
 mod workspace;
 
 pub use evaluator::{CueEvaluator, EvaluateOptions};
+pub use type_meta::{CueFieldMeta, CueTypeMeta, FieldTier, parse_types};
 pub use workspace::{PullOutcome, PushOutcome, Workspace};
 
 /// CUE package every vault's config module uses.
