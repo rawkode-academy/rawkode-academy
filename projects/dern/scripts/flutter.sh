@@ -10,8 +10,15 @@
 #   web                     Build production Web bundle (`--no-web-resources-cdn --csp`)
 #   apk [--with-rust-android]
 #                           Build Android APK (optionally bundling dern-mobile UniFFI)
+#   aab [--with-rust-android]
+#                           Build release Android App Bundle (.aab) for Google Play
 #   ios [--with-rust-ios]   Build iOS Runner app (macOS; optionally bundling DernMobileFFI)
 #   all                     Run analyze, test, and web (default)
+#
+# Android release signing reads DERN_KEYSTORE_PATH, DERN_KEYSTORE_PASSWORD,
+# DERN_KEY_ALIAS and DERN_KEY_PASSWORD; DERN_REQUIRE_RELEASE_SIGNING=true fails
+# the build without them. DERN_BUILD_NUMBER and DERN_BUILD_NAME set the
+# versionCode and versionName.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -35,7 +42,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,16p' "$0"
+      sed -n '2,23p' "$0"
       exit 0
       ;;
     *)
@@ -183,6 +190,46 @@ run_apk() {
   ls -lh "$apk_path"
 }
 
+# Adds --target-platform for the bundled ABIs and the build number and name.
+append_flutter_android_args() {
+  if [[ "$with_rust_android" == "true" ]]; then
+    local platforms=()
+    IFS=',' read -r -a abi_list <<<"${DERN_ANDROID_ABIS:-arm64-v8a}"
+    for abi in "${abi_list[@]}"; do
+      case "${abi// /}" in
+        arm64-v8a) platforms+=("android-arm64") ;;
+        armeabi-v7a) platforms+=("android-arm") ;;
+        x86_64) platforms+=("android-x64") ;;
+      esac
+    done
+    if [[ ${#platforms[@]} -gt 0 ]]; then
+      flutter_args+=("--target-platform=$(IFS=','; echo "${platforms[*]}")")
+    fi
+  fi
+  if [[ -n "${DERN_BUILD_NUMBER:-}" ]]; then
+    flutter_args+=("--build-number=$DERN_BUILD_NUMBER")
+  fi
+  if [[ -n "${DERN_BUILD_NAME:-}" ]]; then
+    flutter_args+=("--build-name=$DERN_BUILD_NAME")
+  fi
+}
+
+run_aab() {
+  if [[ "$with_rust_android" == "true" ]]; then
+    export DERN_ANDROID_ABIS="${DERN_ANDROID_ABIS:-arm64-v8a,armeabi-v7a}"
+    bundle_rust_android
+  fi
+  flutter_args=("--release")
+  append_flutter_android_args
+  (cd "$flutter_dir" && flutter pub get && flutter build appbundle "${flutter_args[@]}")
+  local aab_path="$flutter_dir/build/app/outputs/bundle/release/app-release.aab"
+  if [[ ! -f "$aab_path" ]]; then
+    echo "Expected AAB not found at $aab_path" >&2
+    exit 1
+  fi
+  ls -lh "$aab_path"
+}
+
 run_ios() {
   if [[ "$(uname -s)" != "Darwin" ]]; then
     echo "iOS builds require macOS with Xcode." >&2
@@ -209,6 +256,9 @@ case "$cmd" in
     ;;
   apk)
     run_apk
+    ;;
+  aab)
+    run_aab
     ;;
   ios)
     run_ios

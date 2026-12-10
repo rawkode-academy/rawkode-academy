@@ -6,7 +6,32 @@ plugins {
 
 android {
     namespace = "academy.rawkode.dern"
-    compileSdk = 35
+    compileSdk = 36
+
+    val selectedAbis: Set<String> = run {
+        val explicit = providers.gradleProperty("dern.abis").orNull
+            ?: System.getenv("DERN_ANDROID_ABIS")
+        if (!explicit.isNullOrBlank()) {
+            explicit.split(',', ' ').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        } else {
+            val targetPlatforms = providers.gradleProperty("target-platform").orNull.orEmpty()
+            targetPlatforms.split(',').mapNotNull {
+                when (it.trim()) {
+                    "android-arm64" -> "arm64-v8a"
+                    "android-arm" -> "armeabi-v7a"
+                    "android-x64" -> "x86_64"
+                    else -> null
+                }
+            }.toSet()
+        }
+    }
+
+    val releaseStorePath = System.getenv("DERN_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+    val requireReleaseSigning = System.getenv("DERN_REQUIRE_RELEASE_SIGNING")
+        ?.equals("true", ignoreCase = true) == true
+    if (requireReleaseSigning && releaseStorePath == null) {
+        throw org.gradle.api.GradleException("DERN_REQUIRE_RELEASE_SIGNING=true but DERN_KEYSTORE_PATH is not set.")
+    }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -16,17 +41,16 @@ android {
     defaultConfig {
         applicationId = "academy.rawkode.dern"
         minSdk = 28
-        targetSdk = 35
+        targetSdk = 36
         versionCode = flutter.versionCode
         versionName = flutter.versionName
 
-        val abiProp = providers.gradleProperty("dern.abis").orNull
-            ?: System.getenv("DERN_ANDROID_ABIS")
-        if (!abiProp.isNullOrBlank()) {
+        // Only the ABIs the Rust and Go libraries were built for, so a
+        // dependency's native library (JNA's) cannot add an ABI that has no
+        // libflutter.
+        if (selectedAbis.isNotEmpty()) {
             ndk {
-                abiFilters.addAll(
-                    abiProp.split(',', ' ').map { it.trim() }.filter { it.isNotEmpty() },
-                )
+                abiFilters.addAll(selectedAbis)
             }
         }
     }
@@ -46,12 +70,36 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = false
+            if (selectedAbis.isNotEmpty()) {
+                val allAbis = setOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
+                excludes += (allAbis - selectedAbis).map { "lib/$it/**" }
+            }
+        }
+    }
+
+    signingConfigs {
+        if (releaseStorePath != null) {
+            create("release") {
+                storeFile = file(releaseStorePath)
+                storePassword = System.getenv("DERN_KEYSTORE_PASSWORD")
+                    ?: throw org.gradle.api.GradleException("DERN_KEYSTORE_PASSWORD is required when DERN_KEYSTORE_PATH is set.")
+                keyAlias = System.getenv("DERN_KEY_ALIAS")
+                    ?: throw org.gradle.api.GradleException("DERN_KEY_ALIAS is required when DERN_KEYSTORE_PATH is set.")
+                keyPassword = System.getenv("DERN_KEY_PASSWORD")
+                    ?: throw org.gradle.api.GradleException("DERN_KEY_PASSWORD is required when DERN_KEYSTORE_PATH is set.")
+            }
         }
     }
 
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("debug")
+            // Debug-signed unless a release keystore is given, so local release
+            // builds work without one; Play uploads set DERN_REQUIRE_RELEASE_SIGNING.
+            signingConfig = if (releaseStorePath != null) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 }

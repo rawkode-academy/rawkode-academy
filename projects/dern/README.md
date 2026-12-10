@@ -58,11 +58,11 @@ reaching a PDS is sealed or signed with the keys above.
 The design is hexagonal. `dern-core` is sans-IO (pure domain logic, state
 machines and narrow `TrustStore` sub-trait ports); the remaining 10 workspace
 crates are adapters, bridges, engines and clients, alongside five platform
-apps (`apps/desktop`, `apps/extension`, `apps/flutter`, `android/`, `ios/`).
+apps (`apps/desktop`, `apps/extension`, `apps/flutter`, `ios/`).
 
 ```text
-          ┌──────────── dern (CLI) / desktop / extension / flutter / android / ios ─────────────┐
-          │  clap CLI · Tauri v2 · MV3 + dern-nmh · Flutter · Kotlin Compose · SwiftUI/DernKit  │
+          ┌───────────────── dern (CLI) / desktop / extension / flutter / ios ──────────────────┐
+          │          clap CLI · Tauri v2 · MV3 + dern-nmh · Flutter · SwiftUI/DernKit           │
           └──────┬──────────────────────┬───────────────────────┬───────────────────────┬───────┘
                  │                      │                       │                       │
      ┌───────────▼──────────┐ ┌─────────▼──────────┐ ┌──────────▼─────────┐ ┌───────────▼──────────┐
@@ -110,7 +110,6 @@ apps (`apps/desktop`, `apps/extension`, `apps/flutter`, `android/`, `ios/`).
 | Desktop | `apps/desktop` | Tauri v2 (`src-tauri` + React/TypeScript) with strict `connect-src 'none'` WebView CSP, zero raw secrets crossing WebView IPC, masked inspector fields, `ConcealedClipboard`, SSH algorithm policy feedback, and CUE Studio |
 | Browser Extension | `apps/extension` | Manifest V3 (Chromium + Firefox `dern@rawkode.academy`), communicating via `dern-nmh` over ephemeral X-Wing + XChaCha20-Poly1305 + 6-digit SAS, zero secrets in `chrome.storage`, closed Shadow DOM autofill, and `MAIN`-world WebAuthn L3 passkey interception |
 | Flutter | `apps/flutter` | Multi-platform Flutter (Web via `WebCompanionBridge` loopback HTTP + strict loopback CSP + zero external CDNs; Android/iOS via `MethodChannelBridge` to hardware-wrapped keys & `DernClient` UniFFI), `Random.secure()`, pure-Dart RFC 6238 TOTP, GF(256) Shamir, EFF Diceware, QR matrix encoder, and PDS purge |
-| Android | `android/` | Kotlin + Compose over `dern-mobile` (`UniFFI`), StrongBox/Keystore AES-256-GCM wrapping, `FLAG_SECURE`, overlay protection, 5-minute/screen-off lock, `EXTRA_IS_SENSITIVE` clipboard, `AutofillService` + inline suggestions (including sign-up password generation and saved email addresses), Android 14+ `CredentialProviderService` (DAL + `BiometricPrompt` `UV=1`), `IntegrityGuard`, and Danger Zone / fresh-device PDS purge |
 | iOS | `ios/` | Native SwiftUI (`DernApp`), `DernKit` framework, and `ASCredentialProviderViewController` (`DernCredentialProvider`) over `DernMobileFFI.xcframework`, Apple Secure Enclave P-256 ECIES (`.biometryCurrentSet`), App Group `NSFileProtectionCompleteUnlessOpen` storage, `Protection`-verified CXF/plaintext export auth, and Danger Zone / fresh-device PDS purge (see [ios/README.md](ios/README.md)) |
 
 ### State Machines & Trust Rules
@@ -404,7 +403,6 @@ dern workload secret-provider --policy policy.json --jwks jwks.json --vault Prod
 - `apps/extension` — Manifest V3 Chromium/Firefox browser extension.
 - `apps/flutter` — Multi-platform Flutter app (Web via `CompanionBridgeServer`,
   Android & iOS via `MethodChannelBridge` + `dern-mobile`).
-- `android/` — Android Kotlin/Compose client & Credential Manager provider.
 - `ios/` — iOS SwiftUI app, `DernKit`, and `DernCredentialProvider`.
 - `lexicons/`, `specs/`, `fuzz/`, `devnet/`, `scripts/`, `flake.nix`,
   `env.cue`, `deny.toml`.
@@ -444,17 +442,8 @@ cargo deny check advisories sources licenses    # or: cuenv task deny
 ```sh
 scripts/flutter.sh all                          # flutter analyze --fatal-infos, flutter test, release Web CSP build
 scripts/flutter.sh apk [--with-rust-android]    # Android APK (optionally bundles dern-mobile UniFFI)
+scripts/flutter.sh aab --with-rust-android      # Android release App Bundle for Google Play (arm64-v8a, armeabi-v7a)
 scripts/flutter.sh ios [--with-rust-ios]        # macOS: iOS Runner build (optionally bundles DernMobileFFI)
-```
-
-### Android (`android/`)
-
-Requires Android SDK, NDK, Go 1.25+, `jq`, `cargo-ndk`, JDK 17 and Gradle:
-
-```sh
-scripts/android.sh                              # debug arm64-v8a APK (CI invariant)
-scripts/android.sh --multi-abi                  # arm64-v8a, armeabi-v7a, x86_64
-scripts/android.sh --release-aab                # release AAB across all 3 ABIs
 ```
 
 ### iOS (`ios/`)

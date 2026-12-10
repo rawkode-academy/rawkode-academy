@@ -1,7 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <color name="dern_background">#FF101418</color>
-    <color name="dern_accent">#FF5FB49C</color>
-    <!-- Behind Compose before its first frame: matches the theme's surface. -->
-    <color name="dern_window">#FFF6FAF8</color>
-</resources>
