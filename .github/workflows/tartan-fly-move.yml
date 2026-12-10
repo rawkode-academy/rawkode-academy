@@ -89,6 +89,12 @@ jobs:
           openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/recipient.pem" -pkeyopt rsa_padding_mode:oaep \
             -in "$RUNNER_TEMP/key.bin" -out fly-logs/key.enc
           rm -f "$RUNNER_TEMP/logs.txt" "$RUNNER_TEMP/key.bin"
+          # Also in the run's log, for readers who cannot fetch artifacts: ciphertext only.
+          for part in key.enc logs.enc; do
+            echo "-----BEGIN $part-----"
+            base64 -w 120 "fly-logs/$part"
+            echo "-----END $part-----"
+          done
       - name: Upload the encrypted logs
         if: inputs.action == 'logs'
         uses: actions/upload-artifact@v4
