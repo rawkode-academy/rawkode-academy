@@ -22,6 +22,7 @@ class AccountSecurityScreen extends StatefulWidget {
 class _AccountSecurityScreenState extends State<AccountSecurityScreen>
     with WidgetsBindingObserver {
   Map<String, bool>? _autofillStatus;
+  List<ChromeAutofillChannel> _chromeChannels = const <ChromeAutofillChannel>[];
   bool _loadingAutofill = false;
 
   MethodChannelBridge? get _androidBridge {
@@ -67,9 +68,11 @@ class _AccountSecurityScreenState extends State<AccountSecurityScreen>
       setState(() => _loadingAutofill = true);
     }
     final status = await bridge.autofillStatus();
+    final chromeChannels = await bridge.chromeAutofillStatus();
     if (!mounted) return;
     setState(() {
       _autofillStatus = status;
+      _chromeChannels = chromeChannels;
       _loadingAutofill = false;
     });
   }
@@ -93,6 +96,21 @@ class _AccountSecurityScreenState extends State<AccountSecurityScreen>
     if (!launched && mounted) {
       widget.controller.setError(
         'Could not open Android Passwords & Passkeys settings on this device.',
+      );
+    }
+    if (mounted) {
+      await _refreshAutofillStatus();
+    }
+  }
+
+  Future<void> _openChromeAutofillSettings(
+    MethodChannelBridge bridge,
+    ChromeAutofillChannel channel,
+  ) async {
+    final launched = await bridge.openChromeAutofillSettings(channel.packageName);
+    if (!launched && mounted) {
+      widget.controller.setError(
+        'Could not open ${channel.displayName} Autofill settings on this device.',
       );
     }
     if (mounted) {
@@ -307,6 +325,8 @@ class _AccountSecurityScreenState extends State<AccountSecurityScreen>
             : enabled
                 ? 'Enabled'
                 : 'Not enabled';
+    final chromeNeedsSetup = _chromeChannels.where((c) => !c.isEnabled).toList();
+    final chromeEnabled = _chromeChannels.isNotEmpty && chromeNeedsSetup.isEmpty;
 
     return DernSurfaceGroup(
       key: const Key('android_autofill_card'),
@@ -380,6 +400,14 @@ class _AccountSecurityScreenState extends State<AccountSecurityScreen>
                   icon: const Icon(Icons.password),
                   label: const Text('Set as Android Autofill Provider'),
                 ),
+              for (final ch in chromeNeedsSetup)
+                OutlinedButton.icon(
+                  key: Key('account_enable_chrome_autofill_btn_${ch.packageName}'),
+                  onPressed: () =>
+                      _openChromeAutofillSettings(androidBridge, ch),
+                  icon: const Icon(Icons.open_in_new),
+                  label: Text('Enable in ${ch.displayName}'),
+                ),
               OutlinedButton.icon(
                 key: const Key('account_open_credential_provider_settings_btn'),
                 onPressed: () =>
@@ -390,8 +418,42 @@ class _AccountSecurityScreenState extends State<AccountSecurityScreen>
             ],
           ),
           const SizedBox(height: DernSpacing.sm),
+          if (chromeEnabled)
+            Text(
+              'Chrome third-party autofill is enabled.',
+              key: const Key('chrome_autofill_status_text'),
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: scheme.primary,
+                    fontWeight: FontWeight.w600,
+                  ),
+            )
+          else if (chromeNeedsSetup.any((c) => c.isDisabled))
+            Text(
+              'Chrome is still using its built-in autofill. Turn on "Autofill using another service" so Dern appears in Gboard for websites.',
+              key: const Key('chrome_autofill_status_text'),
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: scheme.error,
+                  ),
+            )
+          else if (chromeNeedsSetup.isNotEmpty)
+            Text(
+              'In Chrome, turn on Settings → Autofill services → Autofill using another service so websites reach Dern.',
+              key: const Key('chrome_autofill_status_text'),
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+            )
+          else
+            Text(
+              'Using Chrome? Enable Chrome → Settings → Autofill services → Autofill using another service so passkeys route to Dern.',
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+            ),
+          const SizedBox(height: DernSpacing.xxs),
           Text(
-            'Using Chrome? Enable Chrome → Settings → Autofill services → Autofill using another service so passkeys route to Dern.',
+            'Not seeing keyboard chips in Gboard? Check Gboard → Text correction → Show suggestion strip.',
+            key: const Key('gboard_strip_hint_text'),
             style: Theme.of(context).textTheme.bodySmall?.copyWith(
                   color: scheme.onSurfaceVariant,
                 ),

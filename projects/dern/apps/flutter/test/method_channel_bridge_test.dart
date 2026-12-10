@@ -234,6 +234,67 @@ void main() {
       expect(await bridge.requestOpenCredentialProviderSettings(), isFalse);
     });
 
+    test('chromeAutofillStatus and openChromeAutofillSettings handle typed payloads and missing plugin', () async {
+      const channel = MethodChannel(MethodChannelBridge.channelName);
+      final calls = <MethodCall>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        if (call.method == 'chromeAutofillStatus') {
+          return <Map<String, dynamic>>[
+            <String, dynamic>{
+              'packageName': 'com.android.chrome',
+              'displayName': 'Chrome',
+              'mode': 'disabled',
+            },
+            <String, dynamic>{
+              'packageName': 'com.chrome.beta',
+              'displayName': 'Chrome Beta',
+              'mode': 'enabled',
+            },
+          ];
+        }
+        if (call.method == 'openChromeAutofillSettings') {
+          final args = call.arguments as Map<dynamic, dynamic>?;
+          return args?['packageName'] == 'com.android.chrome';
+        }
+        return null;
+      });
+      addTearDown(
+        () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, null),
+      );
+
+      final bridge = MethodChannelBridge(channel: channel);
+      final channels = await bridge.chromeAutofillStatus();
+      expect(channels, const <ChromeAutofillChannel>[
+        ChromeAutofillChannel(
+          packageName: 'com.android.chrome',
+          displayName: 'Chrome',
+          mode: 'disabled',
+        ),
+        ChromeAutofillChannel(
+          packageName: 'com.chrome.beta',
+          displayName: 'Chrome Beta',
+          mode: 'enabled',
+        ),
+      ]);
+      expect(channels.first.isDisabled, isTrue);
+      expect(channels.last.isEnabled, isTrue);
+      expect(await bridge.openChromeAutofillSettings('com.android.chrome'), isTrue);
+      expect(await bridge.openChromeAutofillSettings('com.evil.browser'), isFalse);
+      expect(calls.map((c) => c.method).toList(), <String>[
+        'chromeAutofillStatus',
+        'openChromeAutofillSettings',
+        'openChromeAutofillSettings',
+      ]);
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+      expect(await bridge.chromeAutofillStatus(), isEmpty);
+      expect(await bridge.openChromeAutofillSettings('com.android.chrome'), isFalse);
+    });
+
     testWidgets(
         'AccountSecurityScreen renders Android Autofill card and refreshes status on resume',
         (tester) async {
@@ -295,6 +356,94 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pumpAndSettle();
       expect(find.text('Enabled'), findsOneWidget);
+    });
+
+    testWidgets(
+        'AccountSecurityScreen shows Enable in Chrome button, updates on resume, and displays Gboard strip hint',
+        (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+
+      const channel = MethodChannel(MethodChannelBridge.channelName);
+      var chromeMode = 'disabled';
+      final openedPackages = <String>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        switch (call.method) {
+          case 'autofillStatus':
+            return <String, bool>{'supported': true, 'enabled': true};
+          case 'chromeAutofillStatus':
+            return <Map<String, String>>[
+              <String, String>{
+                'packageName': 'com.android.chrome',
+                'displayName': 'Chrome',
+                'mode': chromeMode,
+              },
+            ];
+          case 'openChromeAutofillSettings':
+            final args = call.arguments as Map<dynamic, dynamic>?;
+            final pkg = args?['packageName'] as String?;
+            if (pkg != null) {
+              openedPackages.add(pkg);
+            }
+            return true;
+          default:
+            return null;
+        }
+      });
+      addTearDown(
+        () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, null),
+      );
+
+      final controller = DernController(
+        bridge: MethodChannelBridge(channel: channel),
+      );
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AccountSecurityScreen(controller: controller),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const Key('gboard_strip_hint_text')),
+        findsOneWidget,
+      );
+      expect(
+        find.text(
+          'Not seeing keyboard chips in Gboard? Check Gboard → Text correction → Show suggestion strip.',
+        ),
+        findsOneWidget,
+      );
+
+      final enableChromeBtn = find.byKey(
+        const Key('account_enable_chrome_autofill_btn_com.android.chrome'),
+      );
+      expect(enableChromeBtn, findsOneWidget);
+      expect(find.text('Enable in Chrome'), findsOneWidget);
+
+      await tester.ensureVisible(enableChromeBtn);
+      await tester.tap(enableChromeBtn);
+      await tester.pumpAndSettle();
+      expect(openedPackages, <String>['com.android.chrome']);
+
+      chromeMode = 'enabled';
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const Key('account_enable_chrome_autofill_btn_com.android.chrome')),
+        findsNothing,
+      );
+      expect(
+        find.text('Chrome third-party autofill is enabled.'),
+        findsOneWidget,
+      );
     });
   });
 
