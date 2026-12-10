@@ -91,7 +91,7 @@ class AutofillActivity : FragmentActivity() {
             usernameIds = ids(EXTRA_USERNAME_IDS),
             passwordIds = ids(EXTRA_PASSWORD_IDS),
             otpIds = ids(EXTRA_OTP_IDS),
-            newPassword = false,
+            newPassword = intent.getBooleanExtra(EXTRA_NEW_PASSWORD, false),
             webDomain = intent.getStringExtra(EXTRA_WEB_DOMAIN),
             packageName = intent.getStringExtra(EXTRA_PACKAGE),
             username = null,
@@ -139,8 +139,12 @@ class AutofillActivity : FragmentActivity() {
      * Returns false when none fit, and the user chooses in the sheet.
      */
     private fun afterUnlock(matches: List<LoginEntry>): Boolean {
-        if (!wholeResponse || matches.isEmpty()) return false
-        val response = Suggestions(this, form, keyboard).unlocked(matches, generate = null)
+        if (!wholeResponse) return false
+        val emails = emailsOf(LoginIndex.cached())
+        val offersMore = form.newPassword || (emails.isNotEmpty() && form.usernameIds.isNotEmpty())
+        if (matches.isEmpty() && !offersMore) return false
+        val response = Suggestions(this, form, keyboard)
+            .unlocked(matches, { client.generatePassword(GENERATED_LENGTH, true) }, emails)
         setResult(Activity.RESULT_OK, Intent().putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, response))
         finish()
         return true
@@ -182,6 +186,8 @@ class AutofillActivity : FragmentActivity() {
         private const val EXTRA_USERNAME_IDS = "usernameIds"
         private const val EXTRA_PASSWORD_IDS = "passwordIds"
         private const val EXTRA_OTP_IDS = "otpIds"
+        private const val EXTRA_NEW_PASSWORD = "newPassword"
+        private val GENERATED_LENGTH = 24u
         private const val EXTRA_WEB_DOMAIN = "webDomain"
         private const val EXTRA_PACKAGE = "package"
         private const val EXTRA_VAULT = "vault"
@@ -194,6 +200,7 @@ class AutofillActivity : FragmentActivity() {
                 .putParcelableArrayListExtra(EXTRA_USERNAME_IDS, ArrayList(form.usernameIds))
                 .putParcelableArrayListExtra(EXTRA_PASSWORD_IDS, ArrayList(form.passwordIds))
                 .putParcelableArrayListExtra(EXTRA_OTP_IDS, ArrayList(form.otpIds))
+                .putExtra(EXTRA_NEW_PASSWORD, form.newPassword)
                 .putExtra(EXTRA_WEB_DOMAIN, form.webDomain)
                 .putExtra(EXTRA_PACKAGE, form.packageName)
 

@@ -424,8 +424,8 @@ already set up with the CLI. It is a Kotlin and Compose UI over
   service, and offers to save new ones. On Android 11 and later the
   logins show as suggestions in the keyboard (inline suggestions), with a
   dropdown under the field where the keyboard has none. It also fills
-  one-time code fields from a login's TOTP secret and offers a generated
-  password on sign-up forms. A web page is offered logins whose
+  one-time code fields from a login's TOTP secret, and on sign-up forms
+  offers a generated password and the email addresses it already holds. A web page is offered logins whose
   `url` has its host or a parent of it (ignoring `www.`); an app only those
   whose `url` is `androidapp://<package>`, since any app can claim any
   package name. No secret leaves Dern until the user picks a login, and a

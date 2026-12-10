@@ -4,6 +4,7 @@
     <string name="autofill_unlock">Unlock Dern</string>
     <string name="autofill_unlock_subtitle">To fill your logins</string>
     <string name="autofill_choose">Choose from Dern…</string>
+    <string name="autofill_email_subtitle">Saved in Dern</string>
     <string name="autofill_generate">Strong password</string>
     <string name="autofill_generate_subtitle">Made by Dern</string>
 </resources>
