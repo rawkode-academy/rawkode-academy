@@ -18,8 +18,7 @@ auth: oidc: "rawkode-academy": {
 	public:    true
 }
 
-// Swap this for `rawkode-academy:sub:<id>` once signed in: GET /-/api/me shows
-// the subject under `identities`.
-owners: ["rawkode-academy:email:david@rawkode.academy"]
+// David's Rawkode Academy subject, from GET /-/api/me under `identities`.
+owners: ["rawkode-academy:sub:HmYDQjc3JVFo7visJIL5FneGFzNAJjDT"]
 readers:      "signed_in"
 participants: "signed_in"
