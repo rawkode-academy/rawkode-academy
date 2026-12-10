@@ -1,0 +1,20 @@
+{
+  "lexicon": 1,
+  "id": "academy.rawkode.sough.library",
+  "description": "Sough. Space type for a user's personal RSS and podcast library.",
+  "defs": {
+    "main": {
+      "type": "space",
+      "title": "Sough library",
+      "description": "A personal atproto space storing RSS and podcast subscriptions, folders, read/played progress, playback queue and listener preferences.",
+      "key": "any",
+      "collections": [
+        "academy.rawkode.sough.subscription",
+        "academy.rawkode.sough.folder",
+        "academy.rawkode.sough.itemState",
+        "academy.rawkode.sough.queue",
+        "academy.rawkode.sough.preferences"
+      ]
+    }
+  }
+}

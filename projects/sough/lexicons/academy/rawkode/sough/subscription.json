@@ -1,0 +1,86 @@
+{
+  "lexicon": 1,
+  "id": "academy.rawkode.sough.subscription",
+  "description": "Sough feed or podcast subscription stored in a personal atproto space.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "description": "A subscribed RSS, Atom, or podcast feed. Record key is the deterministic feed identifier (f_<hex>).",
+      "key": "any",
+      "record": {
+        "type": "object",
+        "required": [
+          "feedUrl",
+          "kind",
+          "title",
+          "folderIds",
+          "autoDownload",
+          "subscribedAt",
+          "updatedAt",
+          "deleted"
+        ],
+        "properties": {
+          "feedUrl": {
+            "type": "string",
+            "format": "uri",
+            "maxLength": 2048
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "rss",
+              "podcast",
+              "auto"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "customTitle": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "siteUrl": {
+            "type": "string",
+            "format": "uri",
+            "maxLength": 2048
+          },
+          "artworkUrl": {
+            "type": "string",
+            "format": "uri",
+            "maxLength": 2048
+          },
+          "folderIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 64
+            },
+            "maxLength": 32
+          },
+          "autoDownload": {
+            "type": "boolean"
+          },
+          "playbackSpeedMillis": {
+            "type": "integer",
+            "minimum": 250,
+            "maximum": 4000,
+            "description": "Per-podcast playback speed multiplier in thousandths (e.g. 1000 = 1.0x, 1500 = 1.5x)."
+          },
+          "subscribedAt": {
+            "type": "string",
+            "format": "datetime"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "datetime"
+          },
+          "deleted": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  }
+}

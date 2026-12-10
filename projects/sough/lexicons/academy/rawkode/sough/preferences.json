@@ -1,0 +1,42 @@
+{
+  "lexicon": 1,
+  "id": "academy.rawkode.sough.preferences",
+  "description": "Sough listener and reader preferences.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "description": "Global playback speed and skip interval preferences stored at key main in the personal library space.",
+      "key": "literal:main",
+      "record": {
+        "type": "object",
+        "required": [
+          "defaultPlaybackSpeedMillis",
+          "skipForwardSeconds",
+          "skipBackSeconds",
+          "updatedAt"
+        ],
+        "properties": {
+          "defaultPlaybackSpeedMillis": {
+            "type": "integer",
+            "minimum": 250,
+            "maximum": 4000
+          },
+          "skipForwardSeconds": {
+            "type": "integer",
+            "minimum": 5,
+            "maximum": 120
+          },
+          "skipBackSeconds": {
+            "type": "integer",
+            "minimum": 5,
+            "maximum": 120
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "datetime"
+          }
+        }
+      }
+    }
+  }
+}

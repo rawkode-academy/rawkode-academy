@@ -1,0 +1,55 @@
+{
+  "lexicon": 1,
+  "id": "academy.rawkode.sough.itemState",
+  "description": "Sough per-item read, played, bookmark and playback position state.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "description": "Synchronised read, played, bookmark and playback resume position for an item or episode. Record key is the deterministic item identifier (i_<hex>).",
+      "key": "any",
+      "record": {
+        "type": "object",
+        "required": [
+          "feedId",
+          "itemGuid",
+          "isRead",
+          "isPlayed",
+          "isBookmarked",
+          "positionMs",
+          "updatedAt"
+        ],
+        "properties": {
+          "feedId": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "itemGuid": {
+            "type": "string",
+            "maxLength": 1024
+          },
+          "isRead": {
+            "type": "boolean"
+          },
+          "isPlayed": {
+            "type": "boolean"
+          },
+          "isBookmarked": {
+            "type": "boolean"
+          },
+          "positionMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "durationMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "datetime"
+          }
+        }
+      }
+    }
+  }
+}

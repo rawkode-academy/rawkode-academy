@@ -1,0 +1,12 @@
+/target
+/devnet/node_modules
+/devnet/devnet.json
+/devnet/package-lock.json
+/devnet/devnet.log
+/result
+/result-*
+apps/flutter/.dart_tool
+apps/flutter/build
+apps/flutter/android/local.properties
+apps/flutter/android/app/src/main/jniLibs
+apps/flutter/android/app/build/generated/uniffi

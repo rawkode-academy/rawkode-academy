@@ -14,7 +14,8 @@
     "!projects/rawkode.chat",
     "!projects/collab.rawkode.academy",
     "!projects/tartan/**",
-    "!projects/dern/**"
+    "!projects/dern/**",
+    "!projects/sough/**"
   ],
   "devDependencies": {
     "@types/node": "^24.10.1",

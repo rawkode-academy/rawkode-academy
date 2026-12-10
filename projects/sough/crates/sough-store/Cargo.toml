@@ -1,0 +1,25 @@
+[package]
+name = "sough-store"
+description = "Local Turso SQLite persistence and OAuth session storage for Sough."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sough-atproto.workspace = true
+sough-core.workspace = true
+tempfile.workspace = true
+turso.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true
