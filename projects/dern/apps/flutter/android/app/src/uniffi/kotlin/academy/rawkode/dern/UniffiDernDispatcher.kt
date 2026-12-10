@@ -1100,6 +1100,7 @@ private class UniffiDernDispatcher(
                 "secret" to f.secret,
                 "multiline" to f.multiline,
                 "hint" to f.hint,
+                "tier" to f.tier.name.lowercase(),
             )
         },
     )

@@ -75,9 +75,9 @@ pub use import_export::{
     PlaintextExportResult, PlannedImportVaultInfo, inspect_dern_backup,
 };
 pub use items::{
-    AttachmentSummary, CustomFieldEntry, CustomSectionEntry, FieldSpec, ItemHistoryVersion,
-    ItemInput, ItemTypeInfo, ItemVersionDiffEntry, RichItemInput, UrlBindingEntry,
-    VaultItemSummary,
+    AttachmentSummary, CustomFieldEntry, CustomSectionEntry, FieldSpec, FieldTier,
+    ItemHistoryVersion, ItemInput, ItemTypeInfo, ItemVersionDiffEntry, RichItemInput,
+    UrlBindingEntry, VaultItemSummary,
 };
 pub use outbox::{
     ConflictBranch, OutboxConflictEntry, OutboxFlushSummary, PendingWriteSummary,

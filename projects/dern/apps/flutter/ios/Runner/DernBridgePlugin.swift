@@ -17,6 +17,9 @@ import UniformTypeIdentifiers
 ///   Swift bindings are built via `scripts/flutter.sh --with-rust-ios`.
 public final class DernBridgePlugin: NSObject, FlutterPlugin {
     public static let channelName = "academy.rawkode.dern/bridge"
+    private static let appearancePresetKey = "dern.appearance.themePreset"
+    private static let appearanceFlavorKey = "dern.appearance.darkFlavor"
+    private static let appearanceModeKey = "dern.appearance.themeMode"
 
     private let pasteboard = SensitivePasteboard()
     private let secureEnclave = SecureEnclaveKeyStore()
@@ -58,6 +61,43 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
 
         case "clearClipboard":
             pasteboard.clearIfSensitive()
+            result(nil)
+
+        case "getDynamicColorPalette":
+            result(nil)
+
+        case "loadAppearancePrefs":
+            let defaults = UserDefaults.standard
+            let preset = defaults.string(forKey: Self.appearancePresetKey)
+            let flavor = defaults.string(forKey: Self.appearanceFlavorKey)
+            let mode = defaults.string(forKey: Self.appearanceModeKey)
+            if preset == nil && flavor == nil && mode == nil {
+                result(nil)
+            } else {
+                var payload: [String: Any] = [:]
+                if let preset { payload["themePreset"] = preset }
+                if let flavor { payload["darkFlavor"] = flavor }
+                if let mode { payload["themeMode"] = mode }
+                result(payload)
+            }
+
+        case "saveAppearancePrefs":
+            let defaults = UserDefaults.standard
+            if let preset = args["themePreset"] as? String {
+                defaults.set(preset, forKey: Self.appearancePresetKey)
+            } else {
+                defaults.removeObject(forKey: Self.appearancePresetKey)
+            }
+            if let flavor = args["darkFlavor"] as? String {
+                defaults.set(flavor, forKey: Self.appearanceFlavorKey)
+            } else {
+                defaults.removeObject(forKey: Self.appearanceFlavorKey)
+            }
+            if let mode = args["themeMode"] as? String {
+                defaults.set(mode, forKey: Self.appearanceModeKey)
+            } else {
+                defaults.removeObject(forKey: Self.appearanceModeKey)
+            }
             result(nil)
 
         case "openSignInUrl":
@@ -308,6 +348,36 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
                     "contents": res.contents,
                     "securityWarning": res.securityWarning,
                 ])
+
+            case "itemTypes":
+                let vault = args["vault"] as? String ?? ""
+                let types = try await client.itemTypes(vault: vault)
+                result(types.map { info in
+                    [
+                        "kind": info.kind,
+                        "description": info.description,
+                        "open": info.`open`,
+                        "fields": info.fields.map { f in
+                            let tierStr: String
+                            switch f.tier {
+                            case .primary: tierStr = "primary"
+                            case .secondary: tierStr = "secondary"
+                            case .tertiary: tierStr = "tertiary"
+                            }
+                            var fieldMap: [String: Any] = [
+                                "key": f.key,
+                                "required": f.required,
+                                "secret": f.secret,
+                                "multiline": f.multiline,
+                                "tier": tierStr,
+                            ]
+                            if let hint = f.hint {
+                                fieldMap["hint"] = hint
+                            }
+                            return fieldMap
+                        },
+                    ] as [String: Any]
+                })
 
             default:
                 result(FlutterError(code: "UNIMPLEMENTED", message: "Unsupported native method: \(method)", details: nil))

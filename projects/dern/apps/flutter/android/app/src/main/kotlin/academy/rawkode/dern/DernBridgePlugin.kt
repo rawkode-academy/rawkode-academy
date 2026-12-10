@@ -1,5 +1,6 @@
 package academy.rawkode.dern
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -7,6 +8,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.view.autofill.AutofillManager
+import androidx.annotation.RequiresApi
 import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.fragment.app.FragmentActivity
@@ -122,6 +124,20 @@ class DernBridgePlugin(
             "requestOpenCredentialProviderSettings" -> {
                 replySuccess(requestOpenCredentialProviderSettings())
             }
+            "getDynamicColorPalette" -> {
+                replySuccess(readDynamicColorPalette())
+            }
+            "loadAppearancePrefs" -> {
+                replySuccess(loadAppearancePrefs())
+            }
+            "saveAppearancePrefs" -> {
+                saveAppearancePrefs(
+                    themePreset = call.argument<String>("themePreset"),
+                    darkFlavor = call.argument<String>("darkFlavor"),
+                    themeMode = call.argument<String>("themeMode"),
+                )
+                replySuccess(null)
+            }
             "openSignInUrl" -> {
                 val url = (call.argument<String>("url") ?: "").trim()
                 val parsed = runCatching { Uri.parse(url) }.getOrNull()
@@ -164,6 +180,128 @@ class DernBridgePlugin(
                 }
             }
         }
+    }
+
+    private fun readDynamicColorPalette(): Map<String, Any>? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
+        return runCatching { readDynamicColorPaletteApi31() }.getOrNull()
+    }
+
+    @RequiresApi(Build.VERSION_CODES.S)
+    private fun readDynamicColorPaletteApi31(): Map<String, Any> {
+        fun resolveGroup(ids: List<Pair<String, Int>>): Map<String, Int> =
+            ids.associate { (tone, resId) ->
+                tone to activity.resources.getColor(resId, activity.theme)
+            }
+
+        return mapOf(
+            "accent1" to resolveGroup(
+                listOf(
+                    "0" to android.R.color.system_accent1_0,
+                    "10" to android.R.color.system_accent1_10,
+                    "50" to android.R.color.system_accent1_50,
+                    "100" to android.R.color.system_accent1_100,
+                    "200" to android.R.color.system_accent1_200,
+                    "300" to android.R.color.system_accent1_300,
+                    "400" to android.R.color.system_accent1_400,
+                    "500" to android.R.color.system_accent1_500,
+                    "600" to android.R.color.system_accent1_600,
+                    "700" to android.R.color.system_accent1_700,
+                    "800" to android.R.color.system_accent1_800,
+                    "900" to android.R.color.system_accent1_900,
+                    "1000" to android.R.color.system_accent1_1000,
+                ),
+            ),
+            "accent2" to resolveGroup(
+                listOf(
+                    "0" to android.R.color.system_accent2_0,
+                    "10" to android.R.color.system_accent2_10,
+                    "50" to android.R.color.system_accent2_50,
+                    "100" to android.R.color.system_accent2_100,
+                    "200" to android.R.color.system_accent2_200,
+                    "300" to android.R.color.system_accent2_300,
+                    "400" to android.R.color.system_accent2_400,
+                    "500" to android.R.color.system_accent2_500,
+                    "600" to android.R.color.system_accent2_600,
+                    "700" to android.R.color.system_accent2_700,
+                    "800" to android.R.color.system_accent2_800,
+                    "900" to android.R.color.system_accent2_900,
+                    "1000" to android.R.color.system_accent2_1000,
+                ),
+            ),
+            "accent3" to resolveGroup(
+                listOf(
+                    "0" to android.R.color.system_accent3_0,
+                    "10" to android.R.color.system_accent3_10,
+                    "50" to android.R.color.system_accent3_50,
+                    "100" to android.R.color.system_accent3_100,
+                    "200" to android.R.color.system_accent3_200,
+                    "300" to android.R.color.system_accent3_300,
+                    "400" to android.R.color.system_accent3_400,
+                    "500" to android.R.color.system_accent3_500,
+                    "600" to android.R.color.system_accent3_600,
+                    "700" to android.R.color.system_accent3_700,
+                    "800" to android.R.color.system_accent3_800,
+                    "900" to android.R.color.system_accent3_900,
+                    "1000" to android.R.color.system_accent3_1000,
+                ),
+            ),
+            "neutral1" to resolveGroup(
+                listOf(
+                    "0" to android.R.color.system_neutral1_0,
+                    "10" to android.R.color.system_neutral1_10,
+                    "50" to android.R.color.system_neutral1_50,
+                    "100" to android.R.color.system_neutral1_100,
+                    "200" to android.R.color.system_neutral1_200,
+                    "300" to android.R.color.system_neutral1_300,
+                    "400" to android.R.color.system_neutral1_400,
+                    "500" to android.R.color.system_neutral1_500,
+                    "600" to android.R.color.system_neutral1_600,
+                    "700" to android.R.color.system_neutral1_700,
+                    "800" to android.R.color.system_neutral1_800,
+                    "900" to android.R.color.system_neutral1_900,
+                    "1000" to android.R.color.system_neutral1_1000,
+                ),
+            ),
+            "neutral2" to resolveGroup(
+                listOf(
+                    "0" to android.R.color.system_neutral2_0,
+                    "10" to android.R.color.system_neutral2_10,
+                    "50" to android.R.color.system_neutral2_50,
+                    "100" to android.R.color.system_neutral2_100,
+                    "200" to android.R.color.system_neutral2_200,
+                    "300" to android.R.color.system_neutral2_300,
+                    "400" to android.R.color.system_neutral2_400,
+                    "500" to android.R.color.system_neutral2_500,
+                    "600" to android.R.color.system_neutral2_600,
+                    "700" to android.R.color.system_neutral2_700,
+                    "800" to android.R.color.system_neutral2_800,
+                    "900" to android.R.color.system_neutral2_900,
+                    "1000" to android.R.color.system_neutral2_1000,
+                ),
+            ),
+        )
+    }
+
+    private fun loadAppearancePrefs(): Map<String, String>? {
+        val prefs = activity.getSharedPreferences(APPEARANCE_PREFS_NAME, Context.MODE_PRIVATE)
+        val out = LinkedHashMap<String, String>(3)
+        prefs.getString("themePreset", null)?.let { out["themePreset"] = it }
+        prefs.getString("darkFlavor", null)?.let { out["darkFlavor"] = it }
+        prefs.getString("themeMode", null)?.let { out["themeMode"] = it }
+        return if (out.isEmpty()) null else out
+    }
+
+    private fun saveAppearancePrefs(
+        themePreset: String?,
+        darkFlavor: String?,
+        themeMode: String?,
+    ) {
+        val editor = activity.getSharedPreferences(APPEARANCE_PREFS_NAME, Context.MODE_PRIVATE).edit()
+        if (themePreset != null) editor.putString("themePreset", themePreset) else editor.remove("themePreset")
+        if (darkFlavor != null) editor.putString("darkFlavor", darkFlavor) else editor.remove("darkFlavor")
+        if (themeMode != null) editor.putString("themeMode", themeMode) else editor.remove("themeMode")
+        editor.apply()
     }
 
     private fun requestSetAutofillService(): Boolean {
@@ -255,5 +393,6 @@ class DernBridgePlugin(
 
     companion object {
         const val CHANNEL_NAME = "academy.rawkode.dern/bridge"
+        private const val APPEARANCE_PREFS_NAME = "dern_appearance_prefs"
     }
 }

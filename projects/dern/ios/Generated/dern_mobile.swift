@@ -696,6 +696,12 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func cachedVaults() async throws  -> [VaultSummary]
     
     /**
+     * Cancels any in-flight OAuth browser sign-in wait so the waiting setup,
+     * re-authorization, or PDS reset flow returns promptly.
+     */
+    func cancelPendingOauth() 
+    
+    /**
      * Seals the keyring with `protection` from now on, for example to move
      * from a passphrase to a Keystore-held key. Needs the app unlocked.
      */
@@ -760,8 +766,9 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     
     /**
      * Runs OAuth sign-in for `handle` without requiring a local keyring,
-     * inventories all Dern PDS records and spaces, revokes the temporary
-     * OAuth grant, and returns the preview summary.
+     * inventories all Dern PDS records and spaces, caches the temporary OAuth
+     * session for confirmation reuse (bounded by [`PENDING_PURGE_TTL`]), and
+     * returns the preview summary.
      */
     func previewPurgePdsWithSignIn(handle: String, listener: SignInListener) async throws  -> PdsPurgeSummary
     
@@ -781,10 +788,11 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func purgePdsAndReset(confirmDid: String, wipeLocal: Bool) async throws  -> PdsPurgeSummary
     
     /**
-     * Runs OAuth sign-in for `handle` without requiring a local keyring,
-     * verifies `confirm_did` matches the signed-in DID, permanently deletes
-     * all Dern PDS records and owned spaces, revokes the temporary OAuth
-     * grant, and leaves any uninitialized local store clean.
+     * Reuses a valid pending preview OAuth session for `confirm_did` (or runs
+     * OAuth sign-in for `handle` without requiring a local keyring), verifies
+     * `confirm_did` matches the signed-in DID, permanently deletes all Dern PDS
+     * records and owned spaces, revokes the temporary OAuth grant, and leaves
+     * any uninitialized local store clean.
      */
     func purgePdsWithSignIn(handle: String, confirmDid: String, listener: SignInListener) async throws  -> PdsPurgeSummary
     
@@ -832,6 +840,16 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * Whether the device is set up, and if so whether it is unlocked.
      */
     func status() async  -> DeviceStatus
+    
+    /**
+     * Validates a manually pasted OAuth redirect URL and delivers it to the
+     * currently waiting loopback sign-in listener.
+     *
+     * Invalid URLs, mismatched ports, or mismatched CSRF `state` parameters
+     * return an error while leaving the live loopback listener active so the
+     * user can retry or let the browser finish.
+     */
+    func submitOauthCallback(callbackUrl: String) throws 
     
     /**
      * Switches the active account profile to `did`, persisting the change in
@@ -1337,6 +1355,18 @@ open func cachedVaults()async throws  -> [VaultSummary]  {
 }
     
     /**
+     * Cancels any in-flight OAuth browser sign-in wait so the waiting setup,
+     * re-authorization, or PDS reset flow returns promptly.
+     */
+open func cancelPendingOauth()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_method_dernclient_cancel_pending_oauth(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+    /**
      * Seals the keyring with `protection` from now on, for example to move
      * from a passphrase to a Keystore-held key. Needs the app unlocked.
      */
@@ -1542,8 +1572,9 @@ open func previewPurgePds()async throws  -> PdsPurgeSummary  {
     
     /**
      * Runs OAuth sign-in for `handle` without requiring a local keyring,
-     * inventories all Dern PDS records and spaces, revokes the temporary
-     * OAuth grant, and returns the preview summary.
+     * inventories all Dern PDS records and spaces, caches the temporary OAuth
+     * session for confirmation reuse (bounded by [`PENDING_PURGE_TTL`]), and
+     * returns the preview summary.
      */
 open func previewPurgePdsWithSignIn(handle: String, listener: SignInListener)async throws  -> PdsPurgeSummary  {
     return
@@ -1605,10 +1636,11 @@ open func purgePdsAndReset(confirmDid: String, wipeLocal: Bool)async throws  -> 
 }
     
     /**
-     * Runs OAuth sign-in for `handle` without requiring a local keyring,
-     * verifies `confirm_did` matches the signed-in DID, permanently deletes
-     * all Dern PDS records and owned spaces, revokes the temporary OAuth
-     * grant, and leaves any uninitialized local store clean.
+     * Reuses a valid pending preview OAuth session for `confirm_did` (or runs
+     * OAuth sign-in for `handle` without requiring a local keyring), verifies
+     * `confirm_did` matches the signed-in DID, permanently deletes all Dern PDS
+     * records and owned spaces, revokes the temporary OAuth grant, and leaves
+     * any uninitialized local store clean.
      */
 open func purgePdsWithSignIn(handle: String, confirmDid: String, listener: SignInListener)async throws  -> PdsPurgeSummary  {
     return
@@ -1768,6 +1800,23 @@ open func status()async  -> DeviceStatus  {
             errorHandler: nil
             
         )
+}
+    
+    /**
+     * Validates a manually pasted OAuth redirect URL and delivers it to the
+     * currently waiting loopback sign-in listener.
+     *
+     * Invalid URLs, mismatched ports, or mismatched CSRF `state` parameters
+     * return an error while leaving the live loopback listener active so the
+     * user can retry or let the browser finish.
+     */
+open func submitOauthCallback(callbackUrl: String)throws   {try rustCallWithError(FfiConverterTypeDernError_lift) {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_method_dernclient_submit_oauth_callback(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(callbackUrl),uniffiCallStatus
+    )
+}
 }
     
     /**
@@ -5023,6 +5072,10 @@ public struct FieldSpec: Equatable, Hashable {
      * What the type expects, when it constrains the value.
      */
     public var hint: String?
+    /**
+     * Display priority tier from the type's CUE schema.
+     */
+    public var tier: FieldTier
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -5041,12 +5094,16 @@ public struct FieldSpec: Equatable, Hashable {
          */multiline: Bool, 
         /**
          * What the type expects, when it constrains the value.
-         */hint: String?) {
+         */hint: String?, 
+        /**
+         * Display priority tier from the type's CUE schema.
+         */tier: FieldTier) {
         self.key = key
         self.required = required
         self.secret = secret
         self.multiline = multiline
         self.hint = hint
+        self.tier = tier
     }
 
     
@@ -5069,7 +5126,8 @@ public struct FfiConverterTypeFieldSpec: FfiConverterRustBuffer {
                 required: FfiConverterBool.read(from: &buf), 
                 secret: FfiConverterBool.read(from: &buf), 
                 multiline: FfiConverterBool.read(from: &buf), 
-                hint: FfiConverterOptionString.read(from: &buf)
+                hint: FfiConverterOptionString.read(from: &buf), 
+                tier: FfiConverterTypeFieldTier.read(from: &buf)
         )
     }
 
@@ -5079,6 +5137,7 @@ public struct FfiConverterTypeFieldSpec: FfiConverterRustBuffer {
         FfiConverterBool.write(value.secret, into: &buf)
         FfiConverterBool.write(value.multiline, into: &buf)
         FfiConverterOptionString.write(value.hint, into: &buf)
+        FfiConverterTypeFieldTier.write(value.tier, into: &buf)
     }
 }
 
@@ -10844,6 +10903,91 @@ public func FfiConverterTypeDeviceStatus_lift(_ buf: RustBuffer) throws -> Devic
 
 
 /**
+ * Display priority tier for a field within an item type.
+ */
+
+public enum FieldTier: Equatable, Hashable {
+    
+    /**
+     * Shown by default in item detail and editor views.
+     */
+    case primary
+    /**
+     * Collapsed under a secondary expansion group by default.
+     */
+    case secondary
+    /**
+     * Collapsed under a tertiary expansion group by default.
+     */
+    case tertiary
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FieldTier: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFieldTier: FfiConverterRustBuffer {
+    typealias SwiftType = FieldTier
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FieldTier {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .primary
+        
+        case 2: return .secondary
+        
+        case 3: return .tertiary
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FieldTier, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .primary:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .secondary:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .tertiary:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFieldTier_lift(_ buf: RustBuffer) throws -> FieldTier {
+    return try FfiConverterTypeFieldTier.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeFieldTier_lower(_ value: FieldTier) -> RustBuffer {
+    return FfiConverterTypeFieldTier.lower(value)
+}
+
+
+
+/**
  * Unified secret generator input options.
  */
 
@@ -12667,6 +12811,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_cached_vaults() != 62666) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_cancel_pending_oauth() != 11937) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_change_protection() != 59606) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -12697,7 +12844,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_preview_purge_pds() != 47545) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_preview_purge_pds_with_sign_in() != 5866) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_preview_purge_pds_with_sign_in() != 61154) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_preview_revoke_device() != 37282) {
@@ -12706,7 +12853,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_purge_pds_and_reset() != 49687) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_purge_pds_with_sign_in() != 35131) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_purge_pds_with_sign_in() != 15676) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_reauthorize() != 58424) {
@@ -12728,6 +12875,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_status() != 46188) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_submit_oauth_callback() != 40180) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_switch_account() != 15286) {

@@ -26,6 +26,18 @@ const UPPER: &str = "ABCDEFGHJKLMNPQRSTUVWXYZ";
 const DIGITS: &str = "23456789";
 const SYMBOLS: &str = "!#$%&()*+,-./:;<=>?@[]^_{|}~";
 
+/// Display priority tier for a field within an item type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Enum)]
+pub enum FieldTier {
+    /// Shown by default in item detail and editor views.
+    #[default]
+    Primary,
+    /// Collapsed under a secondary expansion group by default.
+    Secondary,
+    /// Collapsed under a tertiary expansion group by default.
+    Tertiary,
+}
+
 /// A field the editor offers for an item type.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FieldSpec {
@@ -39,6 +51,8 @@ pub struct FieldSpec {
     pub multiline: bool,
     /// What the type expects, when it constrains the value.
     pub hint: Option<String>,
+    /// Display priority tier from the type's CUE schema.
+    pub tier: FieldTier,
 }
 
 /// An item type the user can create in a vault.
@@ -937,17 +951,26 @@ fn generate_password(length: u32, symbols: bool) -> String {
     }
 }
 
+fn map_cue_tier(tier: dern_cue::FieldTier) -> FieldTier {
+    match tier {
+        dern_cue::FieldTier::Primary => FieldTier::Primary,
+        dern_cue::FieldTier::Secondary => FieldTier::Secondary,
+        dern_cue::FieldTier::Tertiary => FieldTier::Tertiary,
+    }
+}
+
 /// Fields of the core types, from `dern_cue::core_types`, as the editor
 /// offers them. Derived fields, such as `#Database.url`, are left out.
 // A table with one arm per core type: splitting it would not read better.
 #[allow(clippy::too_many_lines)]
 fn core_spec(kind: &str) -> Option<(&'static str, Vec<FieldSpec>, bool)> {
-    let f = |key: &str, required: bool, secret: bool| FieldSpec {
+    let f = |key: &str, required: bool, secret: bool, tier: FieldTier| FieldSpec {
         key: key.to_owned(),
         required,
         secret,
         multiline: false,
         hint: None,
+        tier,
     };
     let hinted = |mut spec: FieldSpec, hint: &str| {
         spec.hint = Some(hint.to_owned());
@@ -960,40 +983,50 @@ fn core_spec(kind: &str) -> Option<(&'static str, Vec<FieldSpec>, bool)> {
     Some(match kind {
         "Secret" => (
             "A single secret value.",
-            vec![f("value", true, true)],
+            vec![f("value", true, true, FieldTier::Primary)],
             false,
         ),
         "Login" => (
             "A website or service login.",
             vec![
-                f("username", false, false),
-                f("password", true, true),
-                hinted(f("url", false, false), "https://…"),
-                hinted(f("totp", false, true), "otpauth:// URI or base32 secret"),
+                f("username", false, false, FieldTier::Primary),
+                f("password", true, true, FieldTier::Primary),
+                hinted(f("url", false, false, FieldTier::Secondary), "https://…"),
+                hinted(
+                    f("totp", false, true, FieldTier::Primary),
+                    "otpauth:// URI or base32 secret",
+                ),
             ],
             false,
         ),
-        "Note" => ("Free text.", vec![multiline(f("text", true, false))], false),
+        "Note" => (
+            "Free text.",
+            vec![multiline(f("text", true, false, FieldTier::Primary))],
+            false,
+        ),
         "Env" => ("Environment variables, one per field.", Vec::new(), true),
         "ApiKey" => (
             "An API key, optionally with its service and secret half.",
             vec![
-                f("key", true, true),
-                f("secret", false, true),
-                f("service", false, false),
+                f("key", true, true, FieldTier::Primary),
+                f("secret", false, true, FieldTier::Primary),
+                f("service", false, false, FieldTier::Secondary),
             ],
             false,
         ),
         "Database" => (
             "Database credentials; the URL is derived.",
             vec![
-                f("user", true, false),
-                f("password", true, true),
-                f("host", true, false),
-                hinted(f("port", false, false), "defaults to 5432"),
-                f("name", true, false),
+                f("user", true, false, FieldTier::Primary),
+                f("password", true, true, FieldTier::Primary),
+                f("host", true, false, FieldTier::Primary),
                 hinted(
-                    f("scheme", false, false),
+                    f("port", false, false, FieldTier::Secondary),
+                    "defaults to 5432",
+                ),
+                f("name", true, false, FieldTier::Primary),
+                hinted(
+                    f("scheme", false, false, FieldTier::Secondary),
                     "postgres (default), mysql or mongodb",
                 ),
             ],
@@ -1002,198 +1035,222 @@ fn core_spec(kind: &str) -> Option<(&'static str, Vec<FieldSpec>, bool)> {
         "SshKey" => (
             "An SSH key pair.",
             vec![
-                multiline(f("privateKey", true, true)),
-                hinted(f("publicKey", false, false), "ssh-… or ecdsa-…"),
-                f("passphrase", false, true),
+                multiline(f("privateKey", true, true, FieldTier::Primary)),
+                hinted(
+                    f("publicKey", false, false, FieldTier::Primary),
+                    "ssh-… or ecdsa-…",
+                ),
+                f("passphrase", false, true, FieldTier::Secondary),
             ],
             false,
         ),
         "CreditCard" => (
             "A payment card.",
             vec![
-                f("holder", true, false),
-                f("number", true, true),
-                hinted(f("expiry", true, false), "MM/YY"),
-                hinted(f("cvc", true, true), "3 or 4 digits"),
-                hinted(f("pin", false, true), "4 to 8 digits"),
+                f("holder", true, false, FieldTier::Primary),
+                f("number", true, true, FieldTier::Primary),
+                hinted(f("expiry", true, false, FieldTier::Primary), "MM/YY"),
+                hinted(f("cvc", true, true, FieldTier::Primary), "3 or 4 digits"),
+                hinted(f("pin", false, true, FieldTier::Secondary), "4 to 8 digits"),
             ],
             false,
         ),
         "Passport" => (
             "A passport.",
             vec![
-                f("number", true, true),
-                hinted(f("country", true, false), "ISO 3166-1 alpha-3, such as GBR"),
-                f("surname", true, false),
-                f("givenNames", true, false),
-                hinted(f("dateOfBirth", true, false), "YYYY-MM-DD"),
-                hinted(f("issued", false, false), "YYYY-MM-DD"),
-                hinted(f("expires", true, false), "YYYY-MM-DD"),
+                f("number", true, true, FieldTier::Primary),
+                hinted(
+                    f("country", true, false, FieldTier::Secondary),
+                    "ISO 3166-1 alpha-3, such as GBR",
+                ),
+                f("surname", true, false, FieldTier::Primary),
+                f("givenNames", true, false, FieldTier::Primary),
+                hinted(
+                    f("dateOfBirth", true, false, FieldTier::Secondary),
+                    "YYYY-MM-DD",
+                ),
+                hinted(f("issued", false, false, FieldTier::Tertiary), "YYYY-MM-DD"),
+                hinted(f("expires", true, false, FieldTier::Primary), "YYYY-MM-DD"),
             ],
             false,
         ),
         "DrivingLicence" => (
             "A driving licence.",
             vec![
-                f("number", true, true),
-                hinted(f("country", true, false), "such as GB or GBR"),
-                f("surname", true, false),
-                f("givenNames", true, false),
-                hinted(f("expires", true, false), "YYYY-MM-DD"),
-                f("categories", false, false),
+                f("number", true, true, FieldTier::Primary),
+                hinted(
+                    f("country", true, false, FieldTier::Secondary),
+                    "such as GB or GBR",
+                ),
+                f("surname", true, false, FieldTier::Primary),
+                f("givenNames", true, false, FieldTier::Primary),
+                hinted(f("expires", true, false, FieldTier::Primary), "YYYY-MM-DD"),
+                f("categories", false, false, FieldTier::Tertiary),
             ],
             false,
         ),
         "Passkey" => (
             "A WebAuthn / FIDO2 passkey.",
             vec![
-                f("rpId", true, false),
-                f("rpName", false, false),
-                f("userName", true, false),
-                f("userDisplayName", false, false),
-                f("userHandle", false, false),
-                f("credentialId", true, false),
-                f("privateKey", true, true),
-                f("publicKey", false, false),
-                f("signCount", false, false),
+                f("rpId", true, false, FieldTier::Primary),
+                f("rpName", false, false, FieldTier::Primary),
+                f("userName", true, false, FieldTier::Primary),
+                f("userDisplayName", false, false, FieldTier::Secondary),
+                f("userHandle", false, false, FieldTier::Tertiary),
+                f("credentialId", true, false, FieldTier::Secondary),
+                f("privateKey", true, true, FieldTier::Tertiary),
+                f("publicKey", false, false, FieldTier::Tertiary),
+                f("signCount", false, false, FieldTier::Secondary),
             ],
             false,
         ),
         "BankAccount" => (
             "A bank account.",
             vec![
-                f("bankName", true, false),
-                f("accountHolder", false, false),
-                f("accountType", false, false),
-                f("routingNumber", false, false),
-                f("accountNumber", true, true),
-                f("iban", false, true),
-                f("swiftBic", false, false),
-                f("sortCode", false, false),
-                f("branchPhone", false, false),
-                f("pin", false, true),
+                f("bankName", true, false, FieldTier::Primary),
+                f("accountHolder", false, false, FieldTier::Secondary),
+                f("accountType", false, false, FieldTier::Secondary),
+                f("routingNumber", false, false, FieldTier::Primary),
+                f("accountNumber", true, true, FieldTier::Primary),
+                f("iban", false, true, FieldTier::Secondary),
+                f("swiftBic", false, false, FieldTier::Secondary),
+                f("sortCode", false, false, FieldTier::Primary),
+                f("branchPhone", false, false, FieldTier::Tertiary),
+                f("pin", false, true, FieldTier::Tertiary),
             ],
             false,
         ),
         "CryptoWallet" => (
             "A cryptocurrency wallet.",
             vec![
-                f("walletName", true, false),
-                f("network", false, false),
-                f("address", false, false),
-                multiline(f("seedPhrase", false, true)),
-                multiline(f("privateKey", false, true)),
-                f("derivationPath", false, false),
-                f("pin", false, true),
+                f("walletName", true, false, FieldTier::Primary),
+                f("network", false, false, FieldTier::Secondary),
+                f("address", false, false, FieldTier::Primary),
+                multiline(f("seedPhrase", false, true, FieldTier::Primary)),
+                multiline(f("privateKey", false, true, FieldTier::Secondary)),
+                f("derivationPath", false, false, FieldTier::Tertiary),
+                f("pin", false, true, FieldTier::Tertiary),
             ],
             false,
         ),
         "SoftwareLicense" => (
             "A software license key.",
             vec![
-                f("product", true, false),
-                f("version", false, false),
-                f("licenseKey", true, true),
-                f("registeredTo", false, false),
-                f("email", false, false),
-                f("company", false, false),
-                hinted(f("purchaseDate", false, false), "YYYY-MM-DD"),
-                hinted(f("expires", false, false), "YYYY-MM-DD"),
-                f("publisher", false, false),
-                f("website", false, false),
+                f("product", true, false, FieldTier::Primary),
+                f("version", false, false, FieldTier::Secondary),
+                f("licenseKey", true, true, FieldTier::Primary),
+                f("registeredTo", false, false, FieldTier::Secondary),
+                f("email", false, false, FieldTier::Secondary),
+                f("company", false, false, FieldTier::Tertiary),
+                hinted(
+                    f("purchaseDate", false, false, FieldTier::Tertiary),
+                    "YYYY-MM-DD",
+                ),
+                hinted(
+                    f("expires", false, false, FieldTier::Secondary),
+                    "YYYY-MM-DD",
+                ),
+                f("publisher", false, false, FieldTier::Tertiary),
+                f("website", false, false, FieldTier::Tertiary),
             ],
             false,
         ),
         "Identity" => (
             "A personal identity and address.",
             vec![
-                f("firstName", true, false),
-                f("middleName", false, false),
-                f("lastName", true, false),
-                f("username", false, false),
-                f("email", false, false),
-                f("phone", false, false),
-                hinted(f("birthDate", false, false), "YYYY-MM-DD"),
-                f("company", false, false),
-                f("jobTitle", false, false),
-                f("street", false, false),
-                f("city", false, false),
-                f("region", false, false),
-                f("postalCode", false, false),
-                f("country", false, false),
-                f("website", false, false),
+                f("firstName", true, false, FieldTier::Primary),
+                f("middleName", false, false, FieldTier::Tertiary),
+                f("lastName", true, false, FieldTier::Primary),
+                f("username", false, false, FieldTier::Secondary),
+                f("email", false, false, FieldTier::Primary),
+                f("phone", false, false, FieldTier::Primary),
+                hinted(
+                    f("birthDate", false, false, FieldTier::Tertiary),
+                    "YYYY-MM-DD",
+                ),
+                f("company", false, false, FieldTier::Tertiary),
+                f("jobTitle", false, false, FieldTier::Tertiary),
+                f("street", false, false, FieldTier::Secondary),
+                f("city", false, false, FieldTier::Secondary),
+                f("region", false, false, FieldTier::Secondary),
+                f("postalCode", false, false, FieldTier::Secondary),
+                f("country", false, false, FieldTier::Secondary),
+                f("website", false, false, FieldTier::Tertiary),
             ],
             false,
         ),
         "Server" => (
             "A remote server and SSH credentials.",
             vec![
-                f("host", true, false),
-                f("port", false, false),
-                f("username", true, false),
-                f("password", false, true),
-                multiline(f("sshKey", false, true)),
-                f("adminUrl", false, false),
-                f("hostingProvider", false, false),
+                f("host", true, false, FieldTier::Primary),
+                f("port", false, false, FieldTier::Secondary),
+                f("username", true, false, FieldTier::Primary),
+                f("password", false, true, FieldTier::Primary),
+                multiline(f("sshKey", false, true, FieldTier::Primary)),
+                f("adminUrl", false, false, FieldTier::Secondary),
+                f("hostingProvider", false, false, FieldTier::Tertiary),
             ],
             false,
         ),
         "WirelessRouter" => (
             "A Wi-Fi network and router admin credentials.",
             vec![
-                f("ssid", true, false),
-                f("password", true, true),
-                f("security", false, false),
-                f("adminUrl", false, false),
-                f("adminUsername", false, false),
-                f("adminPassword", false, true),
-                f("macAddress", false, false),
-                f("stationName", false, false),
+                f("ssid", true, false, FieldTier::Primary),
+                f("password", true, true, FieldTier::Primary),
+                f("security", false, false, FieldTier::Secondary),
+                f("adminUrl", false, false, FieldTier::Secondary),
+                f("adminUsername", false, false, FieldTier::Secondary),
+                f("adminPassword", false, true, FieldTier::Secondary),
+                f("macAddress", false, false, FieldTier::Tertiary),
+                f("stationName", false, false, FieldTier::Tertiary),
             ],
             false,
         ),
         "MedicalRecord" => (
             "A medical record.",
             vec![
-                f("patientName", true, false),
-                hinted(f("date", false, false), "YYYY-MM-DD"),
-                f("provider", false, false),
-                f("providerPhone", false, false),
-                f("reason", false, false),
-                f("medication", false, false),
-                f("dosage", false, false),
-                f("policyNumber", false, false),
-                f("groupNumber", false, false),
-                f("bloodType", false, false),
-                f("allergies", false, false),
-                multiline(f("notes", false, false)),
+                f("patientName", true, false, FieldTier::Primary),
+                hinted(f("date", false, false, FieldTier::Tertiary), "YYYY-MM-DD"),
+                f("provider", false, false, FieldTier::Primary),
+                f("providerPhone", false, false, FieldTier::Secondary),
+                f("reason", false, false, FieldTier::Tertiary),
+                f("medication", false, false, FieldTier::Secondary),
+                f("dosage", false, false, FieldTier::Secondary),
+                f("policyNumber", false, false, FieldTier::Secondary),
+                f("groupNumber", false, false, FieldTier::Secondary),
+                f("bloodType", false, false, FieldTier::Primary),
+                f("allergies", false, false, FieldTier::Primary),
+                multiline(f("notes", false, false, FieldTier::Tertiary)),
             ],
             false,
         ),
         "Membership" => (
             "A club or organization membership.",
             vec![
-                f("organization", true, false),
-                f("memberName", false, false),
-                f("memberId", true, false),
-                f("pin", false, true),
-                hinted(f("since", false, false), "YYYY-MM-DD"),
-                hinted(f("expires", false, false), "YYYY-MM-DD"),
-                f("telephone", false, false),
-                f("website", false, false),
+                f("organization", true, false, FieldTier::Primary),
+                f("memberName", false, false, FieldTier::Primary),
+                f("memberId", true, false, FieldTier::Primary),
+                f("pin", false, true, FieldTier::Secondary),
+                hinted(f("since", false, false, FieldTier::Tertiary), "YYYY-MM-DD"),
+                hinted(
+                    f("expires", false, false, FieldTier::Secondary),
+                    "YYYY-MM-DD",
+                ),
+                f("telephone", false, false, FieldTier::Tertiary),
+                f("website", false, false, FieldTier::Secondary),
             ],
             false,
         ),
         "Document" => (
             "A document reference.",
             vec![
-                f("title", true, false),
-                multiline(f("description", false, false)),
-                f("category", false, false),
-                hinted(f("issued", false, false), "YYYY-MM-DD"),
-                hinted(f("expires", false, false), "YYYY-MM-DD"),
-                f("issuer", false, false),
-                f("reference", false, false),
+                f("title", true, false, FieldTier::Primary),
+                multiline(f("description", false, false, FieldTier::Secondary)),
+                f("category", false, false, FieldTier::Secondary),
+                hinted(f("issued", false, false, FieldTier::Tertiary), "YYYY-MM-DD"),
+                hinted(f("expires", false, false, FieldTier::Primary), "YYYY-MM-DD"),
+                f("issuer", false, false, FieldTier::Secondary),
+                f("reference", false, false, FieldTier::Primary),
             ],
             false,
         ),
@@ -1225,22 +1282,71 @@ fn core_types() -> Vec<ItemTypeInfo> {
         .collect()
 }
 
-/// The definitions (`#Name: ...` at the start of a line) in a config's
-/// files, `#Secret` first and the rest by name.
+/// The definitions (`#Name: ...`) in a config's files, `#Secret` first and
+/// the rest by name, enriched with parsed CUE fields and `@dern(...)` tiers.
 fn types_in<'a>(files: impl Iterator<Item = &'a str>) -> Vec<ItemTypeInfo> {
-    let mut names: Vec<&str> = files
-        .flat_map(str::lines)
-        .filter_map(|line| {
-            let rest = line.strip_prefix('#')?;
-            let (name, _) = rest.split_once(':')?;
-            (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-                .then_some(name)
+    let parsed = dern_cue::parse_types(files);
+
+    parsed
+        .into_iter()
+        .map(|meta| {
+            let parsed_fields: Vec<(FieldSpec, bool)> = meta
+                .fields
+                .iter()
+                .filter(|f| !f.derived)
+                .map(|f| {
+                    (
+                        FieldSpec {
+                            key: f.key.clone(),
+                            required: f.required,
+                            secret: f.secret,
+                            multiline: f.multiline,
+                            hint: f.hint.clone(),
+                            tier: map_cue_tier(f.tier),
+                        },
+                        f.explicit_tier,
+                    )
+                })
+                .collect();
+
+            match core_spec(&meta.name) {
+                Some((description, mut fields, open)) => {
+                    for (pf, explicit_tier) in parsed_fields {
+                        if let Some(existing) = fields.iter_mut().find(|f| f.key == pf.key) {
+                            if explicit_tier {
+                                existing.tier = pf.tier;
+                            }
+                            if pf.secret {
+                                existing.secret = true;
+                            }
+                            if pf.multiline {
+                                existing.multiline = true;
+                            }
+                            if pf.hint.is_some() {
+                                existing.hint = pf.hint;
+                            }
+                        } else {
+                            fields.push(pf);
+                        }
+                    }
+                    ItemTypeInfo {
+                        kind: format!("#{}", meta.name),
+                        description: description.to_owned(),
+                        fields,
+                        open: open || meta.open,
+                    }
+                }
+                None => ItemTypeInfo {
+                    kind: format!("#{}", meta.name),
+                    description: meta
+                        .description
+                        .unwrap_or_else(|| "Defined by this vault's config.".to_owned()),
+                    fields: parsed_fields.into_iter().map(|(f, _)| f).collect(),
+                    open: meta.open,
+                },
+            }
         })
-        .collect();
-    names.sort_unstable();
-    names.dedup();
-    names.sort_by_key(|n| *n != "Secret");
-    names.into_iter().map(info).collect()
+        .collect()
 }
 
 #[cfg(test)]
@@ -1290,6 +1396,55 @@ mod tests {
         assert_eq!(kinds, ["#Secret", "#Login", "#Wifi"]);
         let wifi = info("Wifi");
         assert!(wifi.open && wifi.fields.is_empty());
+    }
+
+    #[test]
+    fn types_in_extracts_custom_fields_and_respects_vault_tier_overrides() {
+        let files = [r#"package vault
+
+// Office Wi-Fi credentials.
+#Wifi: {
+	ssid: string @dern(primary)
+	passphrase: string @dern(secondary, secret)
+	mac?: string @dern(tertiary, hint="aa:bb:cc:dd:ee:ff")
+}
+
+#Login: {
+	username?: string @dern(secondary)
+	url?: string @dern(primary)
+}
+
+#CustomBadge: {
+	issued?: string @dern(primary)
+}
+
+#Passport: {
+	issued?: string
+}
+"#];
+        let types = types_in(files.into_iter());
+        let wifi = types.iter().find(|t| t.kind == "#Wifi").unwrap();
+        assert_eq!(wifi.description, "Office Wi-Fi credentials.");
+        assert!(!wifi.open);
+        assert_eq!(wifi.fields.len(), 3);
+        assert_eq!(wifi.fields[0].key, "ssid");
+        assert_eq!(wifi.fields[0].tier, FieldTier::Primary);
+        assert_eq!(wifi.fields[1].key, "passphrase");
+        assert_eq!(wifi.fields[1].tier, FieldTier::Secondary);
+        assert!(wifi.fields[1].secret);
+        assert_eq!(wifi.fields[2].key, "mac");
+        assert_eq!(wifi.fields[2].tier, FieldTier::Tertiary);
+        assert_eq!(wifi.fields[2].hint.as_deref(), Some("aa:bb:cc:dd:ee:ff"));
+
+        let login = types.iter().find(|t| t.kind == "#Login").unwrap();
+        let username = login.fields.iter().find(|f| f.key == "username").unwrap();
+        let url = login.fields.iter().find(|f| f.key == "url").unwrap();
+        assert_eq!(username.tier, FieldTier::Secondary);
+        assert_eq!(url.tier, FieldTier::Primary);
+
+        let passport = types.iter().find(|t| t.kind == "#Passport").unwrap();
+        let issued = passport.fields.iter().find(|f| f.key == "issued").unwrap();
+        assert_eq!(issued.tier, FieldTier::Tertiary);
     }
 
     #[test]
