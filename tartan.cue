@@ -1,0 +1,50 @@
+package tartan
+
+// Tartan's configuration for this repository: the Issues extension, with the repository's
+// GitHub labels as a `labels` property so imported issues keep them. The repository is already
+// a CUE module (cuenv), so this spells the installation out rather than importing
+// tartan.rawkode.academy/issues.
+extensions: "issues.tartan.rawkode.academy": {
+	id:      "issues.tartan.rawkode.academy"
+	version: "0.10.0"
+	settings: properties: {
+		labels: {
+			name:  "labels"
+			kind:  "multiselect"
+			label: "Labels"
+			options: [
+				"automated",
+				"Backend",
+				"cncf-sync",
+				"codex",
+				"codex-automation",
+				"content",
+				"dependencies",
+				"DevEx",
+				"Documentation",
+				"Enhancement",
+				"Failed compliance check",
+				"Friction",
+				"Frontend",
+				"go",
+				"Good First Issue",
+				"javascript",
+				"Mobile",
+				"needs-review",
+				"news",
+				"Plane",
+				"Podcast: Chevron7",
+				"Possible security concern",
+				"python",
+				"python:uv",
+				"Review effort 1/5",
+				"Review effort 2/5",
+				"Review effort 3/5",
+				"Review effort 4/5",
+				"Review effort 5/5",
+				"rust",
+				"SEO",
+			]
+		}
+	}
+}
