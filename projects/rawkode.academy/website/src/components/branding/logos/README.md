@@ -11,4 +11,4 @@ Files:
 - `wordmark.svg` — wordmark.
 - `logo.svg` — logo / icon.
 
-Show logos are the exception: they are full colour and live in `public/brand/shows/<show-id>.{svg,png,webp}`, served as-is. The `shows` row points at them via `logo_url`.
+Show logos are the exception: they are full colour and live in `public/brand/shows/<show-id>.{svg,png,webp}` (or `public/brand/shows/<show-id>-wordmark-{ink,white}.{svg,png,webp}` for themed transparent lockups), served as-is. The `shows` row points at them via `logo_url`.

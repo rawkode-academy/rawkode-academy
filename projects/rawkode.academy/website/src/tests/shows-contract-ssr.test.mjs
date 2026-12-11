@@ -511,6 +511,71 @@ test("future-only detail has an honest empty state/archive link; hidden detail r
 	assert.equal(h.cacheCalls.length, 1);
 });
 
+test("detail renders themed wordmark inside h1 for Klustered without duplicating square badge, and keeps text h1 for other shows", async () => {
+	const klustered = {
+		...show("klustered"),
+		data: {
+			...show("klustered").data,
+			name: "Klustered",
+			logo: {
+				image: {
+					src: "https://rawkode.academy/brand/shows/klustered.svg",
+					width: 512,
+					height: 512,
+					format: "svg",
+				},
+				alt: "Klustered logo",
+			},
+		},
+	};
+	const other = {
+		...show("other"),
+		data: {
+			...show("other").data,
+			name: "Other Show",
+			logo: {
+				image: {
+					src: "https://rawkode.academy/brand/shows/other.svg",
+					width: 512,
+					height: 512,
+					format: "svg",
+				},
+				alt: "Other Show logo",
+			},
+		},
+	};
+	const h = harness({ collections: { shows: [klustered, other], videos: [] } });
+
+	const { dom: klusteredDom } = await h.render(
+		"pages/shows/[showId].astro",
+		{},
+		{ params: { showId: "klustered" } },
+	);
+	const klusteredH1 = klusteredDom.querySelector("h1");
+	assert.equal(klusteredH1.text.trim(), "Klustered");
+	assert.deepEqual(
+		klusteredH1.querySelectorAll("img").map((img) => img.getAttribute("src")),
+		[
+			"/brand/shows/klustered-wordmark-ink.svg",
+			"/brand/shows/klustered-wordmark-white.svg",
+		],
+	);
+	assert.equal(
+		klusteredDom.querySelector('img[src="https://rawkode.academy/brand/shows/klustered.svg"]'),
+		null,
+	);
+
+	const { dom: otherDom } = await h.render(
+		"pages/shows/[showId].astro",
+		{},
+		{ params: { showId: "other" } },
+	);
+	const otherH1 = otherDom.querySelector("h1");
+	assert.equal(otherH1.text.trim(), "Other Show");
+	assert.equal(otherH1.querySelectorAll("img").length, 0);
+	assert(otherDom.querySelector('img[src="https://rawkode.academy/brand/shows/other.svg"]'));
+});
+
 test("forged success GET cannot claim saved/entered or call registration", async () => {
 	for (const locals of [{}, { user: { id: "user" } }]) {
 		const h = harness();

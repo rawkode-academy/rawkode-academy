@@ -37,6 +37,7 @@ import { currentSeason } from "@/lib/show-seasons";
 import { getShowSubpages } from "@/lib/shows/subpages";
 import ShowNav from "@/components/show/ShowNav.astro";
 import { getShowNav, hasExtension } from "@/lib/shows/registry";
+import { getShowWordmark } from "@/lib/branding";
 
 const logger = createLogger("shows");
 const { showId } = Astro.params;
@@ -145,6 +146,7 @@ const totalDurationSeconds = hasEpisodeFeed ? feedVideos.reduce((sum, v) => sum 
 const totalHours = Math.floor(totalDurationSeconds / 3600);
 
 const cover = showEntry.data.cover;
+const showWordmark = getShowWordmark(showEntry.data.id);
 let podcastImageUrl: string | undefined;
 if (hasEpisodeFeed && showEntry.data.podcast?.artworkUrl) {
 	podcastImageUrl = showEntry.data.podcast.artworkUrl;
@@ -190,7 +192,7 @@ if (hasEpisodeFeed && showEntry.data.podcast?.artworkUrl) {
  <div class={doc.showHero}>
  <!-- Show info -->
  <div class={[doc.spacer, doc.stack].join(" ")}>
- {showEntry.data.logo && (
+ {!showWordmark && showEntry.data.logo && (
  <img
  src={showEntry.data.logo.image.src}
  width={showEntry.data.logo.image.width}
@@ -203,7 +205,33 @@ if (hasEpisodeFeed && showEntry.data.podcast?.artworkUrl) {
  <p class={doc.kicker}>{statusLabel}</p>
 
  <h1 class={doc.title}>
- {showEntry.data.name}
+ {showWordmark ? (
+ <>
+ <span class={doc.visuallyHidden}>{showEntry.data.name}</span>
+ <img
+ src={showWordmark.light}
+ width={showWordmark.width}
+ height={showWordmark.height}
+ alt=""
+ aria-hidden="true"
+ class={doc.showWordmarkLight}
+ loading="eager"
+ fetchpriority="high"
+ />
+ <img
+ src={showWordmark.dark}
+ width={showWordmark.width}
+ height={showWordmark.height}
+ alt=""
+ aria-hidden="true"
+ class={doc.showWordmarkDark}
+ loading="eager"
+ fetchpriority="high"
+ />
+ </>
+ ) : (
+ showEntry.data.name
+ )}
  </h1>
 
  {showEntry.data.tagline && (

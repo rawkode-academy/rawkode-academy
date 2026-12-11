@@ -87,6 +87,9 @@ export const academyDocument = sva({
 		"portraitInitials",
 		"socialLink",
 		"showHero",
+		"showWordmarkLight",
+		"showWordmarkDark",
+		"visuallyHidden",
 		"adrProse",
 		"pathProse",
 		"pathColumn",
@@ -758,6 +761,19 @@ export const academyDocument = sva({
 				gap: "12",
 			},
 		},
+		showWordmarkLight: {
+			display: { base: "block", _dark: "none" },
+			width: "full",
+			maxWidth: "md",
+			height: "auto",
+		},
+		showWordmarkDark: {
+			display: { base: "none", _dark: "block" },
+			width: "full",
+			maxWidth: "md",
+			height: "auto",
+		},
+		visuallyHidden: { srOnly: true },
 		pathProse: {
 			"& :is(h2, h3)": { scrollMarginTop: "8" },
 			"& h3": {

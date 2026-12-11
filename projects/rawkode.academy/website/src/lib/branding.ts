@@ -21,3 +21,23 @@ export function academyLogoDownload(svg: string, color: "#0c1626" | "#ffffff") {
 export function brandAssetFile(name: string, color: string, format: string) {
 	return `rawkode-academy-${name}-${color}.${format}`;
 }
+
+export interface ShowWordmark {
+	light: string;
+	dark: string;
+	width: number;
+	height: number;
+}
+
+export const showWordmarks: Record<string, ShowWordmark> = {
+	klustered: {
+		light: "/brand/shows/klustered-wordmark-ink.svg",
+		dark: "/brand/shows/klustered-wordmark-white.svg",
+		width: 1280,
+		height: 320,
+	},
+};
+
+export function getShowWordmark(showId: string): ShowWordmark | undefined {
+	return showWordmarks[showId];
+}

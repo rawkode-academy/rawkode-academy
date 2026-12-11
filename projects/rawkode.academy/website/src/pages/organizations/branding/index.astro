@@ -60,9 +60,20 @@ const showLogos = [
 	{
 		slug: "klustered",
 		name: "Klustered",
+		format: "square" as const,
+		themed: false,
 		description:
 			"The Klustered badge: a shattered Kubernetes wheel on night blue. Full colour with its own background, so use it as supplied; do not tint or recolour it.",
 		alt: "Klustered logo: a cracked, shattering Kubernetes wheel in pink and white on a dark blue square",
+	},
+	{
+		slug: "klustered-wordmark",
+		name: "Klustered wordmark",
+		format: "wide" as const,
+		themed: true,
+		description:
+			"The horizontal Klustered lockup on a transparent background. Use the ink version on light surfaces and the white version on dark surfaces.",
+		alt: "Klustered wordmark: the shattered Kubernetes wheel beside the word KLUSTERED in bold slab-serif lettering",
 	},
 ];
 
@@ -123,23 +134,57 @@ const showLogos = [
 				<p class="editorial-kicker">Show logos</p>
 				<h2 class="editorial-section__title">Marks for our shows</h2>
 				<p class="editorial-section__lede">
-					Each show has its own badge. Unlike the Academy marks these are full colour and
-					ship with their background, so use them as supplied and keep clearspace around the square.
+					Each show has its own full-colour marks. Use the square badges as supplied with their
+					backgrounds, and pick the ink or white wordmark to match your surface.
 				</p>
 			</div>
 			<div class="branding-logo-grid">
 				{showLogos.map((logo) => (
-					<article class="editorial-card brand-asset brand-asset--square">
+					<article class={`editorial-card brand-asset brand-asset--${logo.format}`}>
 						<button type="button" class="brand-asset__preview brand-asset__open" data-lightbox-open data-lightbox-label={`${logo.name} logo`} aria-label={`View ${logo.name} logo larger`}>
-							<img src={`/brand/shows/${logo.slug}.svg`} alt={logo.alt} width="512" height="512" loading="lazy" style="height:100%;width:auto;border-radius:0.5rem" />
+							{logo.themed ? (
+								<>
+									<img
+										class="brand-show-wordmark brand-show-wordmark--light"
+										src={`/brand/shows/${logo.slug}-ink.svg`}
+										alt={logo.alt}
+										width="1280"
+										height="320"
+										loading="lazy"
+									/>
+									<img
+										class="brand-show-wordmark brand-show-wordmark--dark"
+										src={`/brand/shows/${logo.slug}-white.svg`}
+										alt={logo.alt}
+										width="1280"
+										height="320"
+										loading="lazy"
+									/>
+								</>
+							) : (
+								<img src={`/brand/shows/${logo.slug}.svg`} alt={logo.alt} width="512" height="512" loading="lazy" style="height:100%;width:auto;border-radius:0.5rem" />
+							)}
 						</button>
 						<div class="brand-asset__copy">
 							<h3 class="editorial-card__title">{logo.name}</h3>
 							<p class="editorial-card__body">{logo.description}</p>
 							<div class="brand-downloads">
-								{["svg", "png", "webp"].map((format) => (
-									<a class="logo-download-link" href={`/brand/shows/${logo.slug}.${format}`} download={`${logo.name}-Logo.${format}`} aria-label={`Download ${logo.name} logo (${format.toUpperCase()})`}>{format.toUpperCase()}</a>
-								))}
+								{logo.themed ? (
+									<>
+										<a class="logo-download-link" href={`/brand/shows/${logo.slug}-ink.svg`} download="Klustered-Wordmark-ink.svg" aria-label={`Download ${logo.name} in ink (SVG)`}>Ink SVG</a>
+										<a class="logo-download-link" href={`/brand/shows/${logo.slug}-white.svg`} download="Klustered-Wordmark-white.svg" aria-label={`Download ${logo.name} in white (SVG)`}>White SVG</a>
+										{["png", "webp"].flatMap((format) => [
+											{ color: "ink", label: "Ink" },
+											{ color: "white", label: "White" },
+										].map(({ color, label }) => (
+											<a class="logo-download-link" href={`/brand/shows/${logo.slug}-${color}.${format}`} download={`${logo.slug}-${color}.${format}`} aria-label={`Download ${logo.name} in ${color} (${format.toUpperCase()})`}>{label} {format.toUpperCase()}</a>
+										)))}
+									</>
+								) : (
+									["svg", "png", "webp"].map((format) => (
+										<a class="logo-download-link" href={`/brand/shows/${logo.slug}.${format}`} download={`${logo.name}-Logo.${format}`} aria-label={`Download ${logo.name} logo (${format.toUpperCase()})`}>{format.toUpperCase()}</a>
+									))
+								)}
 							</div>
 						</div>
 					</article>
@@ -381,6 +426,26 @@ const showLogos = [
 		height: auto;
 	}
 
+	.brand-show-wordmark {
+		display: block;
+		width: 100%;
+		height: auto;
+		max-height: 100%;
+		object-fit: contain;
+	}
+
+	.brand-show-wordmark--dark {
+		display: none;
+	}
+
+	html.dark .brand-show-wordmark--light {
+		display: none;
+	}
+
+	html.dark .brand-show-wordmark--dark {
+		display: block;
+	}
+
 	.brand-color-grid {
 		display: grid;
 		grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -466,7 +531,7 @@ const showLogos = [
 		color: var(--colors-academy-text);
 	}
 	.brand-lightbox::backdrop {
-		background: rgb(0 0 0 / 0.75);
+		background: var(--colors-academy-scrim);
 	}
 	.brand-lightbox__bar {
 		display: flex;
