@@ -69,13 +69,43 @@ test("the overview leads with recent changes and the README, and folds the setup
 	gateway();
 	setAccount(sampleOwner());
 	const { wrapper } = await mountAt("/acme/api");
-	await settleUntil(() => wrapper.findAll("[data-testid=recent-change]").length === 3);
+	await settleUntil(() =>
+		wrapper.findAll("[data-testid=recent-change]").length === 3 &&
+		wrapper.find("[aria-label=README]").text().includes("The sample service")
+	);
 	expect(wrapper.findAll("[data-testid=recent-change]")[0]!.text()).toContain("Document the layout");
 	expect(wrapper.find("[aria-label=README]").text()).toContain("The sample service");
 	await settleUntil(() => wrapper.find("[aria-controls=setup-steps]").exists());
 	expect(wrapper.find("#setup-steps").isVisible()).toBe(false);
 	await wrapper.find("[aria-controls=setup-steps]").trigger("click");
 	expect(wrapper.find("#setup-steps").isVisible()).toBe(true);
+});
+
+test.each([
+	["commits", "The sample service", "Document the layout"],
+	["tree", "Document the layout", "The sample service"],
+])("the overview shows available content before %s finishes loading", async (slow, first, second) => {
+	const { calls, fetch } = gateway();
+	const answer = fetch.getMockImplementation()!;
+	let release = () => {};
+	const pending = new Promise<void>((resolve) => { release = resolve; });
+	fetch.mockImplementation(async (input, init) => {
+		const path = new URL(String(input), "http://forge.invalid").pathname;
+		if (path.includes(`/code/${slow}`)) await pending;
+		return answer(input, init);
+	});
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt("/acme/api");
+	try {
+		await settleUntil(() => wrapper.text().includes(first));
+		expect(wrapper.text()).toContain(first);
+		expect(wrapper.text()).not.toContain(second);
+		expect(calls.filter((call) => call.endsWith("/-/code/refs"))).toHaveLength(1);
+	} finally {
+		release();
+	}
+	await settleUntil(() => wrapper.text().includes(second));
+	expect(wrapper.text()).toContain(second);
 });
 
 test("a change lists its revisions, and compares with an earlier one", async () => {

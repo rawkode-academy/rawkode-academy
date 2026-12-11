@@ -58,6 +58,8 @@ pub struct AccessConfig {
     pub clock: Arc<dyn Clock>,
 }
 
+pub(crate) type ManifestKey = (String, String, String);
+
 /// The gateway's sign-in and access state.
 pub struct Access {
     pub(crate) config: AccessConfig,
@@ -79,9 +81,9 @@ pub struct Access {
     /// Every participant's `participate` calls together, forge-wide: 3,600 an hour, bursts of
     /// 200, so many accounts cannot flood the forge either.
     pub(crate) participation_total: RateLimiter,
-    /// Registered manifests by `id@version`, which never change, for a tool's or action's
-    /// declared access.
-    pub(crate) manifests: Mutex<HashMap<String, Arc<serde_json::Value>>>,
+    /// Registered manifests by (id, version, digest). Installations and caller rights are
+    /// still looked up per request.
+    pub(crate) manifests: Mutex<HashMap<ManifestKey, Arc<serde_json::Value>>>,
     /// DIDs whose background lookup is running, so each has at most one in flight.
     pub(crate) lookups: Mutex<std::collections::HashSet<String>>,
 }

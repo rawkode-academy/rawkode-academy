@@ -165,6 +165,7 @@ async fn modules_are_synced_and_their_packages_registered(
     // A second version of the module is a second version of the package.
     let mut second = fixture.manifest.raw.clone();
     second["version"] = json!("0.2.0");
+    second["name"] = json!("Fixture v2");
     let report = forge.publish(fixture, &second).await;
     assert!(
         report
@@ -563,6 +564,10 @@ async fn configuration_installs_and_configures(forge: &Forge) {
         .await;
     assert_eq!(status, 404);
     contributions_need_no_web_change(forge).await;
+    let contributions = "/-/api/tree/acme/api/-/contributions";
+    let (status, unrelated) = forge.get("/-/api/tree/acme/other/-/contributions").await;
+    assert_eq!(status, 200, "{unrelated}");
+    assert_eq!(unrelated["contributions"], json!([]));
     let (status, _) = forge
         .post(
             &format!("/-/api/tree/acme/other/-/extensions/{FIXTURE}/tools/seen"),
@@ -643,6 +648,9 @@ async fn configuration_installs_and_configures(forge: &Forge) {
         .until_installed("acme/api", &["tartan.fixture@0.2.0"])
         .await;
     wait_for_count(forge, "extension.upgraded", 1).await;
+    let (status, upgraded) = forge.get(contributions).await;
+    assert_eq!(status, 200, "{upgraded}");
+    assert_eq!(upgraded["contributions"][0]["extensionName"], "Fixture v2");
 
     // Removing it uninstalls it; adding it back restores it with its data.
     let before = forge.ok(&format!("{tools}/seen"), json!({})).await;
@@ -650,6 +658,9 @@ async fn configuration_installs_and_configures(forge: &Forge) {
         .push_config("acme/api", Some("package tartan\n"))
         .await;
     forge.until_installed("acme/api", &[]).await;
+    let (status, removed) = forge.get(contributions).await;
+    assert_eq!(status, 200, "{removed}");
+    assert_eq!(removed["contributions"], json!([]));
     let (status, _) = forge.post(&format!("{tools}/seen"), json!({})).await;
     assert_eq!(status, 404);
     forge
@@ -658,6 +669,9 @@ async fn configuration_installs_and_configures(forge: &Forge) {
     forge
         .until_installed("acme/api", &["tartan.fixture@0.2.0"])
         .await;
+    let (status, reinstalled) = forge.get(contributions).await;
+    assert_eq!(status, 200, "{reinstalled}");
+    assert_eq!(reinstalled["contributions"][0]["extensionName"], "Fixture v2");
     let after = forge.ok(&format!("{tools}/seen"), json!({})).await;
     let rows = |value: &Value| value["seen"].as_array().map_or(0, Vec::len);
     assert!(rows(&after) >= rows(&before), "{before} then {after}");
