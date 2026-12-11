@@ -89,6 +89,16 @@ export interface Installation {
 	digest: string;
 }
 
+/** What moving an issue did: where it was, and where it is now. */
+export interface IssueMove {
+	from: { project: string; number: number };
+	to: { project: string; number: number; path: string };
+	/** Properties the target does not define, left behind. */
+	dropped: string[];
+	/** False when it had been moved before (a retry). */
+	changed: boolean;
+}
+
 /** A cuenv project of a repository (spec monorepo-projects). */
 export interface ProjectInfo {
 	/** Its cuenv name, which addresses it. */

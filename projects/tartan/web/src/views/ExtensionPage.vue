@@ -11,6 +11,7 @@ import { useRoute } from "vue-router";
 import { css } from "styled-system/css";
 import ExtSlot from "../components/ext/ExtSlot.vue";
 import ExtView from "../components/ext/ExtView.vue";
+import MoveIssueButton from "../components/issues/MoveIssueButton.vue";
 import MissingNotice from "../components/ui/MissingNotice.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import Skeleton from "../components/ui/Skeleton.vue";
@@ -36,6 +37,12 @@ const rest = computed(() => {
 const match = computed(() => (extension.value ? matchPage(all.value, extension.value, rest.value) : null));
 const entity = computed(() => (match.value ? pageEntity(all.value, match.value.contribution, match.value.params) : null));
 const view = computed(() => ({ route: rest.value }));
+/** Issues' issue page offers to move the issue to another installation (the forge's move, not Issues'). */
+const movable = computed(() => {
+	if (extension.value !== "issues.tartan.rawkode.academy" || match.value?.contribution.page?.id !== "issue") return null;
+	const number = Number(match.value.params.number);
+	return Number.isInteger(number) && number > 0 ? number : null;
+});
 const panelView = computed(() => (entity.value ? { entity: entity.value } : undefined));
 const hasPanels = computed(() => !!entity.value && entityPanels(all.value, entity.value.kind).length > 0);
 
@@ -66,6 +73,7 @@ const styles = {
 		alignItems: "start",
 	}),
 	aside: css({ display: "grid", gap: "4", position: { lg: "sticky" }, top: { lg: "20" } }),
+	tools: css({ display: "flex", justifyContent: "flex-end", mb: "3", _empty: { display: "none" } }),
 };
 </script>
 
@@ -82,11 +90,14 @@ const styles = {
 		:back="repoLocation(org, repo)"
 		:back-label="`Back to ${repo}`"
 	/>
-	<div v-else-if="hasPanels && !split" :class="styles.grid">
-		<ExtView :org="org" :repo="repo" :contribution="match.contribution" :view="view" page @doc="onDoc" />
-		<aside :class="styles.aside" aria-label="Panels">
-			<ExtSlot :org="org" :repo="repo" :slot="`entity.panel:${entity!.kind}`" :view="panelView" />
-		</aside>
-	</div>
-	<ExtView v-else :org="org" :repo="repo" :contribution="match.contribution" :view="view" page @doc="onDoc" />
+	<template v-else>
+		<div v-if="movable" :class="styles.tools"><MoveIssueButton :number="movable" /></div>
+		<div v-if="hasPanels && !split" :class="styles.grid">
+			<ExtView :org="org" :repo="repo" :contribution="match.contribution" :view="view" page @doc="onDoc" />
+			<aside :class="styles.aside" aria-label="Panels">
+				<ExtSlot :org="org" :repo="repo" :slot="`entity.panel:${entity!.kind}`" :view="panelView" />
+			</aside>
+		</div>
+		<ExtView v-else :org="org" :repo="repo" :contribution="match.contribution" :view="view" page @doc="onDoc" />
+	</template>
 </template>

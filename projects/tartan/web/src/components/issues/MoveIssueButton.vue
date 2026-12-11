@@ -1,0 +1,67 @@
+<script setup lang="ts">
+/**
+ * Moves the issue on the page to another Issues installation of the repository: its own, or
+ * one of its projects' (spec issues-extension, *Moving an issue to another installation*).
+ * Shown to writers when there is somewhere else running Issues; the forge closes this issue
+ * with a link to the new one, and the page follows it there.
+ */
+import { computed, ref } from "vue";
+import { useRouter } from "vue-router";
+import { notify, Picker } from "../ds/index.ts";
+import type { Option } from "../ds/types.ts";
+import { hasRight } from "../../lib/account.ts";
+import { client } from "../../lib/client.ts";
+import { scopeOf } from "../../lib/paths.ts";
+import { useRepo } from "../../lib/repo-context.ts";
+import { useResource } from "../../lib/resource.ts";
+import { settings } from "../../lib/settings.ts";
+
+const ISSUES = "issues.tartan.rawkode.academy";
+
+const props = defineProps<{ number: number }>();
+const { org, repo, project, projects } = useRepo();
+const router = useRouter();
+
+/** Whether the repository itself runs Issues, as a move to it needs. */
+const repositoryIssues = useResource(
+	async (signal) => (await client.listExtensions(org.value, repo.value, signal)).some((i) => i.extension_id === ISSUES),
+	[org, repo, () => settings.sandbox],
+);
+const REPOSITORY = "\u0000repository";
+const options = computed<Option[]>(() => [
+	...(repositoryIssues.data.value && project.value !== null
+		? [{ value: REPOSITORY, label: "Repository", icon: "repo" as const, description: "Its own Issues" }]
+		: []),
+	...(projects.data.value ?? [])
+		.filter((p) => p.name !== project.value && p.installations.some((i) => i.extension_id === ISSUES))
+		.map((p) => ({ value: p.name, label: p.name, description: p.root || "/", icon: "folder" as const })),
+]);
+
+const moving = ref(false);
+const chosen = computed({
+	get: () => undefined as string | undefined,
+	set: (value: string | string[] | undefined) => {
+		if (typeof value === "string") void move(value === REPOSITORY ? "" : value);
+	},
+});
+
+const move = async (to: string) => {
+	moving.value = true;
+	try {
+		const moved = await client.moveIssue(org.value, scopeOf(repo.value, project.value), props.number, to);
+		const where = to ? `project ${to}` : "the repository";
+		notify(`Moved to ${where} as #${moved.to.number}`, "success");
+		await router.push(moved.to.path);
+	} catch (error) {
+		notify(error instanceof Error ? error.message : String(error), "danger");
+	} finally {
+		moving.value = false;
+	}
+};
+</script>
+
+<template>
+	<span v-if="hasRight('write') && options.length > 0" data-testid="move-issue">
+		<Picker v-model="chosen" :options="options" label="Move to" placeholder="Move to…" width="20rem" :disabled="moving" />
+	</span>
+</template>

@@ -29,6 +29,7 @@ import type {
 	ImportJob,
 	ImportRequest,
 	Installation,
+	IssueMove,
 	ProjectInfo,
 	Me,
 	NewToken,
@@ -435,6 +436,12 @@ export const createClient = (options: ClientOptions) => {
 			),
 		getRepo: async (org: string, repo: string, signal?: AbortSignal) =>
 			asRepo<RepoView>(await request<TreeRepo>("GET", nodePath(org, repo), undefined, signal), org),
+		/**
+		 * Moves issue `number` from `scope` (a repository, or a project's scope) to the
+		 * repository's own Issues (`to` empty) or project `to`'s.
+		 */
+		moveIssue: (org: string, scope: string, number: number, to: string) =>
+			request<IssueMove>("POST", `${repoPath(org, scope)}/issues/${number}/move`, { to }, undefined, "write"),
 		/** The repository's cuenv projects, with their installations. */
 		listProjects: (org: string, repo: string, signal?: AbortSignal) =>
 			request<ProjectInfo[]>("GET", `${repoPath(org, repo)}/projects`, undefined, signal),

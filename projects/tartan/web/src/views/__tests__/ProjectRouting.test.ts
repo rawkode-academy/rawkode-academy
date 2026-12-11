@@ -7,7 +7,7 @@
 import { beforeEach, describe, expect, test } from "vitest";
 import { basePath } from "../../lib/contributions.ts";
 import { projectLocation, repoLocation, scopeOf, unscope } from "../../lib/paths.ts";
-import { sampleOwner, sampleState } from "../../lib/sandbox.ts";
+import { sampleOwner, sampleReader, sampleState } from "../../lib/sandbox.ts";
 import type { ProjectInfo } from "../../lib/types.ts";
 import { treeNav } from "../../lib/tree-nav.ts";
 import { appRouter, as, mountAt, settleUntil } from "../../test-utils.ts";
@@ -99,6 +99,23 @@ describe("pages", () => {
 		await settleUntil(() => wrapper.text().includes("Overview"));
 		expect(wrapper.find("[data-testid=project-index]").exists()).toBe(false);
 		expect(wrapper.find("[data-testid=project-switcher]").exists()).toBe(false);
+		wrapper.unmount();
+	});
+
+	test.each([
+		["an owner, with somewhere to move it", "owner", true, true],
+		["a reader", "reader", true, false],
+		["an owner, with nowhere to move it", "owner", false, false],
+	] as const)("the issue page offers a move to %s", async (_, who, withProjects, offered) => {
+		const state = sampleState();
+		if (withProjects) {
+			state.orgs.get("acme")!.repos.get("api")!.projects = [project("server", "server"), project("site", "site")];
+		}
+		as(who === "owner" ? sampleOwner() : sampleReader(), state);
+		const { wrapper } = await mountAt("/acme/api/-/issues/1");
+		await settleUntil(() => wrapper.text().includes("Accept pushes over HTTP/2"));
+		await settleUntil(() => wrapper.find("[data-testid=move-issue]").exists(), offered ? 5000 : 300);
+		expect(wrapper.find("[data-testid=move-issue]").exists()).toBe(offered);
 		wrapper.unmount();
 	});
 });
