@@ -53,4 +53,6 @@ grace_period = "120s"
 
 [[vm]]
 size = "shared-cpu-1x"
-memory = "1gb"
+# walgit, the forge and an import's git push share the Machine: a 150 MB repository took more
+# than 1 GB between them.
+memory = "2gb"
