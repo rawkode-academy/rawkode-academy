@@ -1,0 +1,402 @@
+//! A repository's projects: the directories of its CUE module whose cuenv package names a
+//! project (cuenv's `#Project` requires `name`), and each project's configuration.
+//!
+//! Discovery evaluates `package cuenv` in every directory of the module as cuenv does, and
+//! exports only `name`. A project's configuration is its directory's `package tartan`, unified
+//! with the root package's `projects` field; without a package of its own, the project is
+//! configured with `projects` alone.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{
+    Config, ConfigError, ConfigFiles, LANGUAGE_VERSION, MODULE_FILE, PACKAGE, check, classify,
+    evaluate_module_package, language_version, newer, write,
+};
+
+/// The cuenv package projects are declared in.
+const CUENV_PACKAGE: &str = "cuenv";
+
+/// The file the forge adds to a project's directory when the root sets `projects`, so the
+/// project's own package is unified with them as CUE unifies.
+const DEFAULTS_FILE: &str = "zz_tartan_project_defaults.cue";
+
+/// What the root's `package tartan` is renamed to while a project is evaluated. CUE unifies a
+/// package with the same package in its ancestor directories, which would make the
+/// repository's own configuration part of every project's; renamed, the root is imported for
+/// its `projects` field alone.
+const ROOT_PACKAGE: &str = "tartan_repository";
+
+/// What another ancestor's `package tartan` (a project above this one) is renamed to, so it
+/// is not part of this project's configuration.
+const OTHER_PACKAGE: &str = "tartan_other_project";
+
+static PROJECT_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]{0,99}$").expect("valid regex"));
+
+/// Whether `name` can name a project: it is used in URLs and event data as it is.
+pub fn valid_project_name(name: &str) -> bool {
+    PROJECT_NAME.is_match(name)
+}
+
+/// One project of a repository.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Project {
+    /// Its cuenv `name`, unique in the repository.
+    pub name: String,
+    /// Its directory, relative to the repository root, `""` for the root itself.
+    pub root: String,
+}
+
+/// What discovery found: the projects, by name, and what kept other directories from being
+/// projects.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Discovered {
+    /// The projects, sorted by name.
+    pub projects: Vec<Project>,
+    /// A problem for each directory left out: one that did not evaluate, a name that is not
+    /// valid, or a name two directories declare.
+    pub problems: Vec<String>,
+}
+
+/// Finds the projects of `files`, every CUE file of a module (see [`crate::load_tree`]). A
+/// module with no `package cuenv` has none. Fails only when nothing could be evaluated; a
+/// directory that fails on its own is a problem, and the others are still found.
+pub async fn discover(files: ConfigFiles) -> Result<Discovered, ConfigError> {
+    let dirs: BTreeSet<String> = files
+        .package_dirs(CUENV_PACKAGE)
+        .into_iter()
+        .filter(|dir| crate::tree_wants(&format!("{dir}/env.cue")) || dir.is_empty())
+        .collect();
+    if dirs.is_empty() || !files.contains(MODULE_FILE) {
+        return Ok(Discovered::default());
+    }
+    if let Some(declared) = files.get(MODULE_FILE).and_then(language_version)
+        && newer(&declared, LANGUAGE_VERSION)
+    {
+        return Err(ConfigError::Invalid(format!(
+            "{MODULE_FILE} declares CUE language version {declared}, newer than this forge \
+             evaluates ({LANGUAGE_VERSION})"
+        )));
+    }
+    tokio::task::spawn_blocking(move || discover_blocking(&files, &dirs))
+        .await
+        .map_err(|error| ConfigError::Evaluator(error.to_string()))?
+}
+
+fn discover_blocking(
+    files: &ConfigFiles,
+    dirs: &BTreeSet<String>,
+) -> Result<Discovered, ConfigError> {
+    let temp = tempfile::tempdir().map_err(|error| ConfigError::Evaluator(error.to_string()))?;
+    for (path, contents) in files.iter() {
+        write(temp.path(), path, contents)?;
+    }
+    let options = cuengine::ModuleEvalOptions {
+        recursive: true,
+        package_name: Some(CUENV_PACKAGE.to_owned()),
+        export_paths: vec!["name".to_owned()],
+        instance_failures: cuengine::InstanceFailures::Skip,
+        ..cuengine::ModuleEvalOptions::default()
+    };
+    let result = cuengine::evaluate_module(temp.path(), CUENV_PACKAGE, Some(&options))
+        .map_err(|error| classify(error.to_string()))?;
+    let mut named: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut problems = Vec::new();
+    for dir in dirs {
+        let key = if dir.is_empty() { "." } else { dir.as_str() };
+        let shown = if dir.is_empty() { "the root" } else { dir.as_str() };
+        match result.instances.get(key) {
+            None => problems.push(format!("{shown}: the package cuenv did not evaluate")),
+            Some(value) => match &value["name"] {
+                Value::String(name) if valid_project_name(name) => {
+                    named.entry(name.clone()).or_default().push(dir.clone());
+                }
+                Value::String(name) => problems.push(format!(
+                    "{shown}: {name:?} is not a project name (lower-case letters, digits, \
+                     '.', '_' and '-', starting with a letter or digit, at most 100)"
+                )),
+                // A `#Base`, or a package that is not a project.
+                _ => {}
+            },
+        }
+    }
+    let mut projects = Vec::new();
+    for (name, roots) in named {
+        if let [root] = roots.as_slice() {
+            projects.push(Project {
+                name,
+                root: root.clone(),
+            });
+        } else {
+            let listed = roots
+                .iter()
+                .map(|r| if r.is_empty() { "the root" } else { r.as_str() })
+                .collect::<Vec<_>>()
+                .join(", ");
+            problems.push(format!(
+                "{name:?} is the name of several directories ({listed}): none is a project"
+            ));
+        }
+    }
+    Ok(Discovered { projects, problems })
+}
+
+/// The configuration of the project rooted at `root`: the `package tartan` in that directory,
+/// unified with `defaults`, the repository's `projects` field. Without a package of its own,
+/// the project's configuration is `defaults`, or nothing. A project's configuration sets no
+/// signing rule.
+pub async fn evaluate_project(
+    files: ConfigFiles,
+    root: &str,
+    defaults: Option<Value>,
+) -> Result<Config, ConfigError> {
+    let own = !root.is_empty() && files.package_dirs(PACKAGE).contains(root);
+    let config = if own {
+        let Some(module) = files.module_path() else {
+            return Err(ConfigError::Invalid(format!(
+                "the package {PACKAGE} in {root} is not in a CUE module: commit {MODULE_FILE}"
+            )));
+        };
+        let root = root.to_owned();
+        tokio::task::spawn_blocking(move || {
+            evaluate_project_blocking(&files, &root, &module, defaults.is_some())
+        })
+        .await
+        .map_err(|error| ConfigError::Evaluator(error.to_string()))??
+    } else {
+        match defaults {
+            Some(defaults) => check(defaults)?,
+            None => Config::default(),
+        }
+    };
+    if config.signing.is_some() {
+        return Err(ConfigError::Invalid(
+            "signing: the signing rule is the repository's, not a project's".into(),
+        ));
+    }
+    if config.projects.is_some() {
+        return Err(ConfigError::Invalid(
+            "projects: only the repository's root package configures projects".into(),
+        ));
+    }
+    Ok(config)
+}
+
+fn evaluate_project_blocking(
+    files: &ConfigFiles,
+    root: &str,
+    module: &str,
+    defaults: bool,
+) -> Result<Config, ConfigError> {
+    let temp = tempfile::tempdir().map_err(|error| ConfigError::Evaluator(error.to_string()))?;
+    let ancestors: BTreeSet<String> = {
+        let mut dirs = BTreeSet::from([String::new()]);
+        let mut dir = root;
+        while let Some((parent, _)) = dir.rsplit_once('/') {
+            dirs.insert(parent.to_owned());
+            dir = parent;
+        }
+        dirs
+    };
+    for (path, contents) in files.iter() {
+        let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let renamed = (path.ends_with(".cue")
+            && ancestors.contains(dir)
+            && crate::files::package_of(contents).as_deref() == Some(PACKAGE))
+        .then(|| {
+            let to = if dir.is_empty() { ROOT_PACKAGE } else { OTHER_PACKAGE };
+            crate::files::rename_package(contents, to)
+        });
+        write(temp.path(), path, renamed.as_deref().unwrap_or(contents))?;
+    }
+    if defaults {
+        write(
+            temp.path(),
+            &format!("{root}/{DEFAULTS_FILE}"),
+            &format!(
+                "package {PACKAGE}\n\nimport tartan_repository \"{module}:{ROOT_PACKAGE}\"\n\n\
+                 tartan_repository.projects\n"
+            ),
+        )?;
+    }
+    let target = temp.path().join(root);
+    let value = evaluate_module_package(temp.path(), Some(Path::new(&target)), PACKAGE, root)
+        .map_err(classify)?;
+    check(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const MODULE: &str = "module: \"example.com/mono\"\nlanguage: version: \"v0.18.0\"\n";
+
+    fn files(list: &[(&str, &str)]) -> ConfigFiles {
+        ConfigFiles::from_iter(
+            std::iter::once(&("cue.mod/module.cue", MODULE))
+                .chain(list)
+                .map(|(p, c)| ((*p).to_owned(), (*c).to_owned())),
+        )
+    }
+
+    #[tokio::test]
+    async fn finds_the_named_cuenv_packages() {
+        let found = discover(files(&[
+            // A `#Base` root: no name.
+            ("env.cue", "package cuenv\nenv: FOO: \"bar\"\n"),
+            ("apps/chat/env.cue", "package cuenv\nname: \"chat\"\n"),
+            (
+                "apps/web/env.cue",
+                "package cuenv\n_suffix: \"site\"\nname: \"web-\\(_suffix)\"\n",
+            ),
+            ("apps/broken/env.cue", "package cuenv\nname: 1 & 2\n"),
+            ("apps/BAD/env.cue", "package cuenv\nname: \"Not Valid\"\n"),
+            ("a/env.cue", "package cuenv\nname: \"twice\"\n"),
+            ("b/env.cue", "package cuenv\nname: \"twice\"\n"),
+            ("apps/web/tartan.cue", "package tartan\n"),
+            ("_hidden/env.cue", "package cuenv\nname: \"hidden\"\n"),
+        ]))
+        .await
+        .expect("discovers");
+        assert_eq!(
+            found.projects,
+            vec![
+                Project {
+                    name: "chat".into(),
+                    root: "apps/chat".into()
+                },
+                Project {
+                    name: "web-site".into(),
+                    root: "apps/web".into()
+                },
+            ]
+        );
+        let problems = found.problems.join("\n");
+        assert!(problems.contains("apps/broken"), "{problems}");
+        assert!(problems.contains("\"Not Valid\""), "{problems}");
+        assert!(problems.contains("a, b"), "{problems}");
+        assert_eq!(found.problems.len(), 3, "{problems}");
+    }
+
+    #[tokio::test]
+    async fn a_module_without_cuenv_has_no_projects() {
+        let found = discover(files(&[("tartan.cue", "package tartan\n")]))
+            .await
+            .expect("discovers");
+        assert_eq!(found, Discovered::default());
+    }
+
+    const ROOT: &str = r#"package tartan
+
+extensions: "issues.tartan.rawkode.academy": version: "0.10.0"
+
+projects: extensions: "issues.tartan.rawkode.academy": {
+	version: *"0.10.0" | string
+	settings: properties: {}
+}
+"#;
+
+    #[tokio::test]
+    async fn projects_take_the_defaults_and_add_their_own() {
+        let repo = files(&[
+            ("tartan.cue", ROOT),
+            ("apps/chat/env.cue", "package cuenv\nname: \"chat\"\n"),
+            (
+                "apps/web/tartan.cue",
+                "package tartan\nextensions: \"kanban.tartan.rawkode.academy\": version: \"0.4.1\"\n",
+            ),
+            (
+                "apps/old/tartan.cue",
+                "package tartan\nextensions: \"issues.tartan.rawkode.academy\": version: \"0.9.0\"\n",
+            ),
+        ]);
+        let root = crate::evaluate(repo.clone()).await.expect("root evaluates");
+        assert_eq!(root.extensions.len(), 1);
+        let defaults = root.projects.clone();
+        assert!(defaults.is_some());
+
+        let chat = evaluate_project(repo.clone(), "apps/chat", defaults.clone())
+            .await
+            .expect("chat");
+        assert_eq!(
+            chat.extensions["issues.tartan.rawkode.academy"].version,
+            "0.10.0"
+        );
+
+        let web = evaluate_project(repo.clone(), "apps/web", defaults.clone())
+            .await
+            .expect("web");
+        assert_eq!(
+            web.extensions.keys().collect::<Vec<_>>(),
+            vec!["issues.tartan.rawkode.academy", "kanban.tartan.rawkode.academy"]
+        );
+        assert_eq!(
+            web.extensions["issues.tartan.rawkode.academy"].settings,
+            json!({"properties": {}})
+        );
+
+        // A default yields to the project's own concrete value.
+        let old = evaluate_project(repo.clone(), "apps/old", defaults.clone())
+            .await
+            .expect("old");
+        assert_eq!(
+            old.extensions["issues.tartan.rawkode.academy"].version,
+            "0.9.0"
+        );
+
+        let bare = evaluate_project(repo, "apps/chat", None)
+            .await
+            .expect("no defaults");
+        assert!(bare.extensions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_project_cannot_contradict_a_concrete_default() {
+        let repo = files(&[
+            (
+                "tartan.cue",
+                "package tartan\nprojects: extensions: \"issues.tartan.rawkode.academy\": version: \"0.10.0\"\n",
+            ),
+            (
+                "apps/web/tartan.cue",
+                "package tartan\nextensions: \"issues.tartan.rawkode.academy\": version: \"0.9.0\"\n",
+            ),
+        ]);
+        let defaults = crate::evaluate(repo.clone()).await.expect("root").projects;
+        let error = evaluate_project(repo, "apps/web", defaults)
+            .await
+            .expect_err("conflict")
+            .to_string();
+        assert!(error.contains("conflicting values"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn signing_and_nested_projects_belong_to_the_repository() {
+        let repo = files(&[(
+            "apps/web/tartan.cue",
+            "package tartan\nsigning: require: [{refs: [\"refs/heads/main\"]}]\n",
+        )]);
+        let error = evaluate_project(repo, "apps/web", None)
+            .await
+            .expect_err("signing")
+            .to_string();
+        assert!(error.contains("signing"), "{error}");
+
+        let error = crate::evaluate(files(&[(
+            "tartan.cue",
+            "package tartan\nprojects: projects: {}\n",
+        )]))
+        .await
+        .expect_err("nested")
+        .to_string();
+        assert!(error.contains("projects.projects"), "{error}");
+    }
+}
