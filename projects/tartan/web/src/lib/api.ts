@@ -35,7 +35,6 @@ import type {
 	PersonInfo,
 	ProblemBody,
 	RefSignature,
-	RepoInfo,
 	RepoSummary,
 	TreeChild,
 	TreeNode,
@@ -123,6 +122,10 @@ export const isUnreachable = (error: unknown): boolean =>
 /** Whether a failure is the gateway saying there is no such thing (or none the caller may see). */
 export const isNotFound = (error: unknown): boolean => error instanceof ApiError && error.status === 404;
 
+/** Adapts an already resolved tree node to the shared repository view. */
+export const repoFromNode = (node: TreeRepo, org: string): RepoView =>
+	({ ...node, org_id: node.parent_id, org_slug: org, hosted_in: node.hosted_in ?? null });
+
 /** Creates a client for one gateway. */
 export const createClient = (options: ClientOptions) => {
 	const baseUrl = (options.baseUrl ?? "").replace(/\/+$/, "");
@@ -189,10 +192,6 @@ export const createClient = (options: ClientOptions) => {
 	/** A group's children (the top level's with an empty path), from the tree API. */
 	const children = async (org: string, signal?: AbortSignal) =>
 		(await request<{ children?: TreeChild[] }>("GET", treePath(org), undefined, signal)).children ?? [];
-
-	/** A repository node as the views read it: its top-level group is its org. */
-	const asRepo = <T extends RepoInfo>(node: TreeRepo, org: string): T =>
-		({ ...node, org_id: node.parent_id, org_slug: org }) as unknown as T;
 
 	/** Calls an extension installed on a repository: tools and actions need `write`. */
 	const call = <T>(
@@ -384,7 +383,18 @@ export const createClient = (options: ClientOptions) => {
 		configStatus: (org: string, repo: string, signal?: AbortSignal) =>
 			request<ConfigStatus>("GET", `${repoPath(org, repo)}/config/status`, undefined, signal),
 		/** A node by its path: a group with its children, or a repository. */
-		node: (path: string, signal?: AbortSignal) => request<TreeNode>("GET", treePath(path), undefined, signal),
+		node: async (path: string, signal?: AbortSignal) => {
+			// A stuck node lookup otherwise leaves the whole page loading until a reload.
+			const deadline = AbortSignal.timeout(15_000);
+			try {
+				return await request<TreeNode>(
+					"GET", treePath(path), undefined, signal ? AbortSignal.any([signal, deadline]) : deadline,
+				);
+			} catch (error) {
+				if (deadline.aborted && !signal?.aborted) throw new Error("The repository or group took too long to load.");
+				throw error;
+			}
+		},
 		/** A group's children; the empty path lists the top level. */
 		children,
 		/** Every group and repository's path and kind (`GET /-/api/tree?flat=1`). */
@@ -422,12 +432,12 @@ export const createClient = (options: ClientOptions) => {
 				.filter((child) => child.kind === "repo")
 				.map(({ slug, path, clone_url }) => ({ slug, path, clone_url: clone_url ?? "" })),
 		createRepo: async (org: string, slug: string) =>
-			asRepo<RepoInfo>(
+			repoFromNode(
 				await request<TreeRepo>("POST", treePath(org), { kind: "repo", slug }, undefined, "admin"),
 				org,
 			),
 		getRepo: async (org: string, repo: string, signal?: AbortSignal) =>
-			asRepo<RepoView>(await request<TreeRepo>("GET", nodePath(org, repo), undefined, signal), org),
+			repoFromNode(await request<TreeRepo>("GET", nodePath(org, repo), undefined, signal), org),
 		listExtensions: (org: string, repo: string, signal?: AbortSignal) =>
 			request<Installation[]>("GET", `${repoPath(org, repo)}/extensions`, undefined, signal),
 		/** The UI the repository's enabled installations contribute, for this caller. */

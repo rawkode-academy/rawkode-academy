@@ -105,8 +105,8 @@ describe("pages", () => {
 		expect(labels).not.toContain("New repository");
 	});
 
-	test("a nested repository's path opens its overview, with its groups as breadcrumbs", async () => {
-		as(sampleOwner());
+	test("a nested repository opens its overview with breadcrumbs and a single node lookup", async () => {
+		const { calls } = as(sampleOwner());
 		const { wrapper } = await mountAt("/acme/platform/web", App);
 		await settleUntil(() => wrapper.text().includes("Overview"));
 		const crumbs = wrapper.findAll("[data-testid=breadcrumbs] a").map((a) => [a.text(), a.attributes("href")]);
@@ -118,6 +118,7 @@ describe("pages", () => {
 		const tabs = wrapper.findAll("nav[aria-label=Repository] a").map((a) => a.attributes("href"));
 		expect(tabs).toContain("/acme/platform/web/-/tree");
 		expect(tabs).toContain("/acme/platform/web/-/changes");
+		expect(calls.filter((call) => call === "GET /-/api/tree/acme/platform/web")).toHaveLength(1);
 	});
 
 	test("a path that names nothing says so, with a way back to its parent", async () => {
