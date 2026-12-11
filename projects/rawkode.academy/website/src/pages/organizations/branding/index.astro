@@ -495,7 +495,15 @@ const showLogos = [
 		max-height: calc(92vh - 4.5rem);
 		overflow: auto;
 	}
-	.brand-lightbox__stage .brand-logo { min-height: 20rem; }
+	.brand-lightbox__stage .brand-logo {
+		min-height: 0;
+		width: min(100%, 28rem);
+		height: min(28rem, calc(92vh - 9rem));
+	}
+	.brand-lightbox__stage .brand-logo--wide {
+		width: 100%;
+		height: auto;
+	}
 	.brand-lightbox__stage img {
 		max-width: 100%;
 		max-height: calc(92vh - 8rem);
