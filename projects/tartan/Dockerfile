@@ -12,7 +12,7 @@
 
 ARG DEBIAN_RELEASE=trixie
 # Matches rust-toolchain.toml.
-ARG RUST_VERSION=1.98.1
+ARG RUST_VERSION=1.100.1
 ARG NODE_VERSION=22
 # The CUE evaluator (the cuengine crate) builds a Go bridge, which needs Go 1.25 or newer.
 ARG GO_VERSION=1.26

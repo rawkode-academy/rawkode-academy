@@ -58,6 +58,11 @@ impl ConfigFiles {
         self.files.iter()
     }
 
+    /// The contents of the file at `path`.
+    pub fn get(&self, path: &str) -> Option<&str> {
+        self.files.get(path).map(String::as_str)
+    }
+
     /// Whether there is a file at `path`.
     pub fn contains(&self, path: &str) -> bool {
         self.files.contains_key(path)

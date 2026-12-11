@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.100"
 license = "AGPL-3.0-or-later"
 
 [workspace.dependencies]
@@ -13,7 +13,9 @@ anyhow = "1"
 async-trait = "0.1"
 axum = "0.8.9"
 base64 = "0.22"
-cuengine = "0.40.6"
+# The evaluator must take the CUE language version repositories declare (v0.18.0 in the
+# rawkode-academy monorepo); crates.io stops at 0.40.6 (CUE v0.16), so this follows cuenv's tag.
+cuengine = { git = "https://github.com/cuenv/cuenv", tag = "0.88.1" }
 glob = "0.3.3"
 hex = "0.4"
 hmac = "0.12"

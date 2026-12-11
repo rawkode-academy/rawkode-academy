@@ -10,8 +10,9 @@
 //! 3. when issues are imported and the source has no Tartan configuration, commits one on
 //!    `main`: a CUE module and a `tartan.cue` installing Issues, with the source's labels as a
 //!    `labels` property. Installations come only from configuration, so this keeps the
-//!    repository configured as code. A source that already has `tartan.cue` keeps it, and must
-//!    install Issues itself;
+//!    repository configured as code. A source that is already a CUE module (such as a cuenv
+//!    monorepo) keeps its `cue.mod/` and gets only a `tartan.cue` that imports nothing. A source
+//!    that already has `tartan.cue` keeps it, and must install Issues itself;
 //! 4. waits for the forge to apply the configuration, then imports the issues (pull requests
 //!    are left out) with their comments, numbers, states, times and authors through Issues'
 //!    `import` tool, as the owner. Numbers already taken are skipped, so importing issues again
@@ -539,27 +540,32 @@ impl Run {
                     StepState::Done,
                     Some("Kept the repository's own tartan.cue: it must install Issues".to_owned()),
                 );
-            } else if has_file("cue.mod/module.cue")
-                .await
-                .map_err(|e| fail("configuration", e))?
-            {
-                let message = "The repository is already a CUE module, so its configuration was left alone: add a tartan.cue installing Issues, push it to main, then import the issues again".to_owned();
-                self.update("configuration", StepState::Failed, Some(message.clone()));
-                self.push(&clone, &refs, renamed).await?;
-                return Err(message);
             } else {
                 let versions = self.module_versions().inspect_err(|message| {
                     self.update("configuration", StepState::Failed, Some(message.clone()));
                 })?;
                 let options = config::label_options(labels);
                 let source = format!("github.com/{}", self.meta.full_name);
-                let files = [
-                    (
-                        "cue.mod/module.cue",
-                        config::module_cue(&self.repo.path.to_string(), &versions),
-                    ),
-                    ("tartan.cue", config::tartan_cue(&source, &options)),
-                ];
+                // A repository that is already a CUE module (a cuenv monorepo, say) keeps its
+                // `cue.mod/` as it is: its `tartan.cue` spells the installation out, importing
+                // nothing, so the module needs no new dependencies.
+                let module = has_file("cue.mod/module.cue")
+                    .await
+                    .map_err(|e| fail("configuration", e))?;
+                let files: Vec<(&str, String)> = if module {
+                    vec![(
+                        "tartan.cue",
+                        config::standalone_tartan_cue(&source, &versions.issues, &options),
+                    )]
+                } else {
+                    vec![
+                        (
+                            "cue.mod/module.cue",
+                            config::module_cue(&self.repo.path.to_string(), &versions),
+                        ),
+                        ("tartan.cue", config::tartan_cue(&source, &options)),
+                    ]
+                };
                 let signature = self.signature();
                 let message = format!(
                     "Configure Tartan: install Issues for the issues imported from {}",
