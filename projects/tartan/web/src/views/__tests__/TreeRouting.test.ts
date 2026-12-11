@@ -118,6 +118,12 @@ describe("pages", () => {
 		const tabs = wrapper.findAll("nav[aria-label=Repository] a").map((a) => a.attributes("href"));
 		expect(tabs).toContain("/acme/platform/web/-/tree");
 		expect(tabs).toContain("/acme/platform/web/-/changes");
+		const identity = wrapper.get("[data-testid=repo-identity]");
+		const actions = wrapper.get("[data-testid=repo-actions]");
+		expect(identity.get("h1").text()).toContain("web");
+		expect(identity.find("button").exists()).toBe(false);
+		expect(actions.text()).toContain("Clone");
+		expect(actions.get("[data-testid=delete-repo]").text()).toBe("Delete");
 		expect(calls.filter((call) => call === "GET /-/api/tree/acme/platform/web")).toHaveLength(1);
 	});
 
