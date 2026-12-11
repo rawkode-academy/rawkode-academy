@@ -1,12 +1,15 @@
 package tartan
 
 // Tartan's configuration for this repository: the Issues extension, with the repository's
-// GitHub labels as a `labels` property so imported issues keep them. The repository is already
-// a CUE module (cuenv), so this spells the installation out rather than importing
-// tartan.rawkode.academy/issues.
+// GitHub labels as a `labels` property so imported issues keep them. Every cuenv project gets
+// the same Issues as its own (`projects`), so issues can be moved to the project they belong
+// to. The repository is already a CUE module (cuenv), so this spells the installation out
+// rather than importing tartan.rawkode.academy/issues.
+let issues = extensions."issues.tartan.rawkode.academy"
+
 extensions: "issues.tartan.rawkode.academy": {
 	id:      "issues.tartan.rawkode.academy"
-	version: "0.10.0"
+	version: "0.11.0"
 	settings: properties: {
 		labels: {
 			name:  "labels"
@@ -48,3 +51,5 @@ extensions: "issues.tartan.rawkode.academy": {
 		}
 	}
 }
+
+projects: extensions: "issues.tartan.rawkode.academy": issues

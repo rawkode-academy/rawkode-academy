@@ -4,7 +4,12 @@ package forge
 // Rawkode Academy account (id.rawkode.academy), which registers the forge as
 // the public PKCE client `tartan`, so it needs no client secret.
 
-sources: "tartan.rawkode.academy": "ghcr.io/rawkode-academy/tartan/modules"
+sources: {
+	"tartan.rawkode.academy": "ghcr.io/rawkode-academy/tartan/modules"
+	// cuenv's schema, which monorepos' env.cue files import; the forge needs it to find their
+	// projects. cuenv publishes to the Central Registry.
+	"github.com/cuenv": "registry.cue.works"
+}
 // Older versions stay listed while repositories still pin them in cue.mod/module.cue.
 modules: [
 	"tartan.rawkode.academy/types@v0.2.0",
@@ -14,6 +19,7 @@ modules: [
 	"tartan.rawkode.academy/kanban@v0.4.0",
 	"tartan.rawkode.academy/kanban@v0.4.1",
 	"tartan.rawkode.academy/kanban@v0.4.2",
+	"github.com/cuenv/cuenv@v0.86.0",
 ]
 
 auth: oidc: "rawkode-academy": {
