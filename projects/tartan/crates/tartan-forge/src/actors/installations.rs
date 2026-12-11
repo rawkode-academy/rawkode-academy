@@ -50,23 +50,35 @@ pub(crate) async fn migrate(db: &rivetkit::SqliteDb) -> Result<()> {
     if has_project {
         return Ok(());
     }
-    db.exec(
-        "ALTER TABLE installations RENAME TO installations_before_projects;
-         CREATE TABLE installations (
-             project TEXT NOT NULL DEFAULT '',
-             extension_id TEXT NOT NULL,
-             installation_id TEXT NOT NULL UNIQUE,
-             version TEXT NOT NULL,
-             digest TEXT NOT NULL,
-             config TEXT NOT NULL,
-             enabled INTEGER NOT NULL DEFAULT 0,
-             PRIMARY KEY (project, extension_id)
-         );
-         INSERT INTO installations
-           (project, extension_id, installation_id, version, digest, config, enabled)
-           SELECT '', extension_id, installation_id, version, digest, config, enabled
-           FROM installations_before_projects;
-         DROP TABLE installations_before_projects;",
+    // One transaction: a migration stopped part way leaves the old table as it was.
+    db.transaction(
+        |tx| async move {
+            for statement in [
+                "ALTER TABLE installations RENAME TO installations_before_projects",
+                "CREATE TABLE installations (
+                     project TEXT NOT NULL DEFAULT '',
+                     extension_id TEXT NOT NULL,
+                     installation_id TEXT NOT NULL UNIQUE,
+                     version TEXT NOT NULL,
+                     digest TEXT NOT NULL,
+                     config TEXT NOT NULL,
+                     enabled INTEGER NOT NULL DEFAULT 0,
+                     PRIMARY KEY (project, extension_id)
+                 )",
+                "INSERT INTO installations
+                   (project, extension_id, installation_id, version, digest, config, enabled)
+                   SELECT '', extension_id, installation_id, version, digest, config, enabled
+                   FROM installations_before_projects",
+                "DROP TABLE installations_before_projects",
+            ] {
+                tx.execute(statement, None).await?;
+            }
+            Ok(())
+        },
+        rivetkit::SqliteTransactionOptions {
+            name: Some("installations_projects"),
+            timeout: None,
+        },
     )
     .await?;
     Ok(())

@@ -164,6 +164,21 @@ Repositories apply configurations pushed while the sync runs once it has finishe
 
 Removing a module from `modules` makes it unavailable at the next start: the registry stops serving it, and a configuration naming its package, by importing the module or by writing its version in a plain entry, is refused. What the store holds stays, and an installation of the package keeps running until its repository's configuration changes.
 
+### cuenv
+
+A monorepo whose cuenv projects import cuenv's schema (`github.com/cuenv/cuenv/schema`) depends on cuenv's CUE module, so the forge can find its [projects](/projects/) only when `modules` lists that module too, from a source that serves it:
+
+```cue
+// cuenv publishes its module to the Central Registry, where `cue` finds it by default.
+sources: "github.com/cuenv": "registry.cue.works"
+modules: [
+	// …
+	"github.com/cuenv/cuenv@v0.86.0",
+]
+```
+
+List the version the repositories' `cue.mod/module.cue` depends on.
+
 ## Upgrading an extension
 
-Publish the new version of its module to a source, add it to `modules`, and restart the forge. Repositories move to it by changing the version their `cue.mod/module.cue` depends on (`cue mod get tartan.rawkode.academy/issues@v0.10.0`) and pushing to `main`.
+Publish the new version of its module to a source, add it to `modules`, and restart the forge. Repositories move to it by changing the version their `cue.mod/module.cue` depends on (`cue mod get tartan.rawkode.academy/issues@v0.11.0`) and pushing to `main`.

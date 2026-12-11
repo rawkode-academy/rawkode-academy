@@ -1,0 +1,125 @@
+---
+title: Projects
+description: Monorepos with cuenv projects — each project found on push, with its own installations, issues and pages, configured from the root's defaults and its own package tartan.
+sidebar:
+  order: 6.2
+---
+
+A repository can hold many projects. When its CUE module has [cuenv](https://github.com/cuenv/cuenv) projects, each one becomes a place of its own in the forge: its own installations, so its own issues and boards, its own pages in the web, and its own events.
+
+## What a project is
+
+A project is a directory of the module whose `package cuenv` has a `name`, as a cuenv `#Project` does:
+
+```cue
+// services/api/env.cue
+package cuenv
+
+import "github.com/cuenv/cuenv/schema"
+
+schema.#Project & {
+	name: "api"
+}
+```
+
+The project's name is its identity: it addresses the project in URLs and the API, and it stays the same when the directory moves. Its directory is its root. A `package cuenv` without a `name`, such as a root `#Base`, is not a project.
+
+Names are lowercase letters, digits, `.`, `_` and `-`, starting with a letter or digit, at most 100 characters. A directory whose `package cuenv` does not evaluate, or whose name is invalid or already taken by another directory, is left out and reported in `projects.changed` (see [Events](#events)); the other projects still apply.
+
+## When projects are found
+
+The forge looks for projects each time it applies the repository's [configuration](/configuration/#when-it-applies), so on a push to `main`, and only when a `.cue` file or `cue.mod/` changed since the last time it looked. It reads every `.cue` file of the module, skipping directories that start with `.` or `_`, `testdata`, `node_modules` and nested modules, within 4,000 files, 2,000 directories and 32 MiB.
+
+The module is evaluated as `cue` evaluates it, so it must declare a language version the forge's evaluator knows: up to `v0.18.0`. A module that imports cuenv's schema depends on `github.com/cuenv/cuenv`, which the deployment must then list in `modules` (see [Deploying](/deploying/#cuenv)).
+
+A project removed from the module is gone: its installations are disabled, as a removed entry's are, and its pages answer 404. Its data is kept, and the project comes back with it when the same name does.
+
+## Configuring a project
+
+Every project takes the root configuration's `projects` field as its defaults, and adds its own `package tartan` in its directory, if it has one. The two are unified as CUE, so a project can add extensions and fill in a default, but not contradict a concrete value:
+
+```cue
+// tartan.cue, at the root
+package tartan
+
+import (
+	"tartan.rawkode.academy/types"
+	"tartan.rawkode.academy/issues"
+)
+
+// The repository's own Issues.
+extensions: "issues.tartan.rawkode.academy": issues.#Extension
+
+// Every project's defaults: Issues, with a status.
+projects: extensions: "issues.tartan.rawkode.academy": issues.#Extension & {settings: properties: {
+	status: types.#Select & {options: ["todo", "done"], default: "todo"}
+}}
+```
+
+```cue
+// services/api/tartan.cue
+package tartan
+
+import "tartan.rawkode.academy/kanban"
+
+// api has a board too, over its own Issues.
+extensions: "kanban.tartan.rawkode.academy": kanban.#Extension & {
+	#issues: extensions."issues.tartan.rawkode.academy"
+	settings: boards: open: columns: "state"
+}
+```
+
+A project's package is evaluated on its own: the root's `package tartan` and other projects' packages are not part of it, only the root's `projects`. The forge checks it as it checks the root's (see [Configuration](/configuration/#exactly-what-cue-evaluates)), except that `signing` and `projects` belong to the repository and are refused in a project. `projects` is likewise not part of the repository's own configuration.
+
+The repository's configuration applies first, then each project's, in name order. A project whose configuration is refused records `config.refused` with its name and leaves the others alone.
+
+## Installations
+
+A project's installations are separate from the repository's and from other projects': their own actors and databases. A project's Issues numbers its issues from 1, and a project's Kanban hears only its own project's Issues. Every installation, the repository's and the projects', hears the repository's Git events.
+
+A call carries its place in its context: an installation on a project gets `project: {name, root}` in the context's `extra`, and one on the repository gets none.
+
+The API reaches a project below the repository's `/-/` with the same routes and statuses as the repository's own installations:
+
+| Route | Does |
+| --- | --- |
+| `GET /-/api/tree/<repo>/-/projects` | the projects: `name`, `root`, the commit `sha` they were found at, and their `installations` |
+| `GET …/-/projects/<name>` | one project, or 404 |
+| `GET …/-/projects/<name>/extensions` | its installations |
+| `GET …/-/projects/<name>/contributions` | the UI they contribute |
+| `POST …/-/projects/<name>/extensions/<id>/tools/<tool>` | a tool call; `render/<slot>` and `actions/<action>` as for a repository |
+
+An unknown project, or an extension the project does not install, answers 404.
+
+## In the web
+
+A repository with two or more projects is shown project first. Its landing page lists its projects, with their directories and installed extensions, and a filter. The header has a project switcher, whose first entry, **Repository**, is the repository's own installations (such as the issues an [import](#importing-issues) brought in).
+
+Each project has an overview at `/<repo>/-/p/<name>`, with the README and recent changes of its directory, and its tabs are its own installations' pages, at `/<repo>/-/p/<name>/x/<extension>/…` (or the tab's short name, `/<repo>/-/p/<name>/issues`).
+
+A repository with one project or none looks as it always has. With one project, that project's tabs join the repository's.
+
+## Moving issues
+
+An issue filed in the wrong place moves to another Issues installation of the same repository: the repository's or a project's. Writers find **Move to…** on the issue page, or call:
+
+```sh
+curl -X POST https://forge.example.com/-/api/tree/acme/mono/-/issues/1544/move \
+  -H 'content-type: application/json' -d '{"to": "site"}'
+```
+
+`to` is the project's name, or `""` for the repository. From a project, the route is `…/-/projects/<name>/issues/<number>/move`.
+
+The forge moves it with Issues' own tools, as the caller: it exports the issue, imports it into the target as the target's next number with its title, body, state, author and comments, then closes the original with a comment linking to the new issue, and Issues records `issue.moved`. A property the target does not define is left behind, and the comment names it. If the import fails, the original is unchanged; moving it again after a later failure finds the issue imported before. The target must install Issues, or the move answers 404.
+
+## Importing issues
+
+Import from GitHub (`/-/import` in the web) brings a repository's issues into the repository's own Issues, never into a project's: people move them to their projects afterwards. A source that is already a CUE module, with its own `cue.mod/`, is imported with a `tartan.cue` that imports nothing, and its module is left unchanged.
+
+## Events
+
+| Event | Source | When |
+| --- | --- | --- |
+| `projects.changed` | repo | the projects found changed: `data.added`, `data.removed`, `data.moved` (name, from, to) and `data.problems` |
+| `projects.refused` | repo | the module's projects could not be read: `data.problems` says why |
+| `config.applied`, `config.refused`, `extension.*` | repo | as for the repository, with `data.project` naming the project (`{name, root}`, or the name on a refusal) |
