@@ -238,16 +238,16 @@ export default defineConfig({
 		// by the document head; code and metadata load mono on demand.
 		{
 			provider: fontProviders.google(),
-			name: "Red Hat Display",
-			cssVariable: "--font-red-hat-display",
+			name: "Besley",
+			cssVariable: "--font-besley",
 			weights: ["500", "600", "700", "800", "900"],
 			styles: ["normal"],
 			display: "swap",
 		},
 		{
 			provider: fontProviders.google(),
-			name: "Red Hat Text",
-			cssVariable: "--font-red-hat-text",
+			name: "Figtree",
+			cssVariable: "--font-figtree",
 			weights: ["400", "500", "600", "700"],
 			// Prose emphasis needs a true italic; the display and mono faces
 			// never render italic, so they stay upright-only.
@@ -255,9 +255,9 @@ export default defineConfig({
 			display: "swap",
 		},
 		{
-			provider: fontProviders.google(),
-			name: "Red Hat Mono",
-			cssVariable: "--font-red-hat-mono",
+			provider: fontProviders.fontsource(),
+			name: "Monaspace Neon",
+			cssVariable: "--font-monaspace-neon",
 			weights: ["400", "500", "600", "700"],
 			styles: ["normal"],
 			display: "swap",
