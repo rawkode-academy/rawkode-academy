@@ -51,9 +51,9 @@ pub use crate::actors::inbox::{Inbox, ListNotifications, MarkRead, Notification,
 pub use crate::actors::installations::{
     InstallationInfo, InstallationQuery, ListInstallations, ProjectRef,
 };
-pub use crate::actors::projects::{ListProjects, ProjectInfo, ProjectQuery};
 #[cfg(feature = "legacy-org-seed")]
 pub use crate::actors::legacy::LegacySeed;
+pub use crate::actors::projects::{ListProjects, ProjectInfo, ProjectQuery};
 pub use crate::actors::repo::{DeleteRepo, RecordRefEvents, Repo, RepoStatus, RepoStatusQuery};
 pub use crate::actors::revisions::{ChangeRevisions, Revision, is_change_id};
 pub use crate::actors::signing::{

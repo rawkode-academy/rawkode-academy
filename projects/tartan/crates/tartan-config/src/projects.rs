@@ -110,7 +110,11 @@ fn discover_blocking(
     let mut problems = Vec::new();
     for dir in dirs {
         let key = if dir.is_empty() { "." } else { dir.as_str() };
-        let shown = if dir.is_empty() { "the root" } else { dir.as_str() };
+        let shown = if dir.is_empty() {
+            "the root"
+        } else {
+            dir.as_str()
+        };
         match result.instances.get(key) {
             None => problems.push(format!("{shown}: the package cuenv did not evaluate")),
             Some(value) => match &value["name"] {
@@ -210,7 +214,11 @@ fn evaluate_project_blocking(
             && ancestors.contains(dir)
             && crate::files::package_of(contents).as_deref() == Some(PACKAGE))
         .then(|| {
-            let to = if dir.is_empty() { ROOT_PACKAGE } else { OTHER_PACKAGE };
+            let to = if dir.is_empty() {
+                ROOT_PACKAGE
+            } else {
+                OTHER_PACKAGE
+            };
             crate::files::rename_package(contents, to)
         });
         write(temp.path(), path, renamed.as_deref().unwrap_or(contents))?;
@@ -336,7 +344,10 @@ projects: extensions: "issues.tartan.rawkode.academy": {
             .expect("web");
         assert_eq!(
             web.extensions.keys().collect::<Vec<_>>(),
-            vec!["issues.tartan.rawkode.academy", "kanban.tartan.rawkode.academy"]
+            vec![
+                "issues.tartan.rawkode.academy",
+                "kanban.tartan.rawkode.academy"
+            ]
         );
         assert_eq!(
             web.extensions["issues.tartan.rawkode.academy"].settings,

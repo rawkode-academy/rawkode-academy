@@ -372,10 +372,10 @@ impl Actor for Extension {
             .await?;
         if let Some(row) = repo.rows.first() {
             outbox.set_repo(text(row, 0)?);
-            outbox.set_project(project_of(crate::sql::optional_text(row, 1)?)?.map_or_else(
-                String::new,
-                |project| project.name,
-            ));
+            outbox.set_project(
+                project_of(crate::sql::optional_text(row, 1)?)?
+                    .map_or_else(String::new, |project| project.name),
+            );
         }
         Ok(Self {
             outbox,
@@ -477,7 +477,10 @@ impl Extension {
             Arc::new(InstallationCaller {
                 client,
                 repo_id: spec.repo_id.clone(),
-                project: spec.project.as_ref().map_or_else(String::new, |p| p.name.clone()),
+                project: spec
+                    .project
+                    .as_ref()
+                    .map_or_else(String::new, |p| p.name.clone()),
                 allowed: loaded.package.manifest.raw["permissions"]["calls"].clone(),
                 viewer: viewer.clone(),
                 rights,
@@ -656,7 +659,10 @@ impl Handler<Init> for Extension {
                     param_text(spec.repo_id.as_str()),
                     param_text(spec.path.as_str()),
                     crate::sql::param_optional_text(
-                        spec.project.as_ref().map(serde_json::to_string).transpose()?,
+                        spec.project
+                            .as_ref()
+                            .map(serde_json::to_string)
+                            .transpose()?,
                     ),
                 ]),
             )

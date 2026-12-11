@@ -69,6 +69,8 @@ pub enum Resource {
     Projects,
     /// `-/projects/<name>`: one project.
     Project(String),
+    /// `-/issues/<number>/move`: moves an issue to another Issues installation.
+    MoveIssue(u32),
 }
 
 impl Resource {
@@ -140,7 +142,8 @@ fn parse_scoped(raw: &[&str]) -> Option<(Option<String>, Resource)> {
             match parse_resource(rest)? {
                 resource @ (Resource::Extensions
                 | Resource::Contributions
-                | Resource::ExtensionCall { .. }) => Some((Some(name), resource)),
+                | Resource::ExtensionCall { .. }
+                | Resource::MoveIssue(_)) => Some((Some(name), resource)),
                 _ => None,
             }
         }
@@ -190,6 +193,7 @@ fn parse_resource(raw: &[&str]) -> Option<Resource> {
         ["signatures"] => Resource::Signatures,
         ["config", "status"] => Resource::ConfigStatus,
         ["activity"] => Resource::Activity,
+        ["issues", number, "move"] => Resource::MoveIssue(number.parse().ok().filter(|n| *n > 0)?),
         // Code browsing keeps its own path (refs and file paths have their own grammar).
         ["code", rest @ ..] => Resource::Code(rest.join("/")),
         _ => return None,
@@ -372,7 +376,20 @@ async fn handle(
                 .await
                 .map(IntoResponse::into_response)
         }
-        (Resource::ExtensionCall { .. }, true) => Err(method_not_allowed()),
+        (Resource::ExtensionCall { .. } | Resource::MoveIssue(_), true) => {
+            Err(method_not_allowed())
+        }
+        (Resource::MoveIssue(number), false) => {
+            if *method != Method::POST {
+                return Err(method_not_allowed());
+            }
+            let principal = caller.0.as_ref().ok_or(ApiError::Unauthorized)?;
+            let input: Value = serde_json::from_slice(&body)
+                .map_err(|error| ApiError::BadRequest(format!("body: {error}")))?;
+            crate::move_routes::move_issue(state, principal, &repo, &scope, *number, input)
+                .await
+                .map(IntoResponse::into_response)
+        }
         (
             Resource::ExtensionCall {
                 extension,
@@ -730,9 +747,26 @@ mod tests {
             None,
             "only installation resources have a project scope"
         );
-        assert_eq!(at("/-/api/tree/a/-/projects/Web"), None, "not a project name");
+        assert_eq!(
+            at("/-/api/tree/a/-/projects/Web"),
+            None,
+            "not a project name"
+        );
         assert_eq!(at("/-/api/tree/a/-/projects/web/projects/x"), None);
-        assert_eq!(at("/-/api/tree/a/-/extensions").expect("parses").project, None);
+        assert_eq!(
+            at("/-/api/tree/a/-/extensions").expect("parses").project,
+            None
+        );
+        assert_eq!(
+            scoped("/-/api/tree/a/-/projects/web/issues/12/move"),
+            Some((Some("web".to_owned()), Resource::MoveIssue(12)))
+        );
+        assert_eq!(
+            scoped("/-/api/tree/a/-/issues/12/move"),
+            Some((None, Resource::MoveIssue(12)))
+        );
+        assert_eq!(at("/-/api/tree/a/-/issues/0/move"), None);
+        assert_eq!(at("/-/api/tree/a/-/issues/x/move"), None);
     }
 
     #[test]

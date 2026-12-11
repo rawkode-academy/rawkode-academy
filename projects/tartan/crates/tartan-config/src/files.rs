@@ -81,7 +81,9 @@ impl ConfigFiles {
 
     /// The module path `cue.mod/module.cue` declares, without a major version suffix.
     pub fn module_path(&self) -> Option<String> {
-        self.files.get("cue.mod/module.cue").and_then(|text| module_of(text))
+        self.files
+            .get("cue.mod/module.cue")
+            .and_then(|text| module_of(text))
     }
 
     /// The total size of the files, in bytes, and a digest of their paths and contents: two

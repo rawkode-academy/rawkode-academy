@@ -81,7 +81,9 @@ pub(crate) async fn add_column(
     column: &str,
     declaration: &str,
 ) -> Result<()> {
-    let columns = db.query(format!("PRAGMA table_info({table})"), None).await?;
+    let columns = db
+        .query(format!("PRAGMA table_info({table})"), None)
+        .await?;
     if columns.rows.is_empty() {
         return Ok(());
     }
@@ -90,8 +92,10 @@ pub(crate) async fn add_column(
         .iter()
         .any(|row| crate::sql::text(row, 1).is_ok_and(|name| name == column));
     if !present {
-        db.exec(&format!("ALTER TABLE {table} ADD COLUMN {column} {declaration}"))
-            .await?;
+        db.exec(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {declaration}"
+        ))
+        .await?;
     }
     Ok(())
 }

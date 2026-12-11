@@ -39,8 +39,8 @@
 pub mod deployment;
 pub mod did;
 mod files;
-mod projects;
 pub mod identity_ref;
+mod projects;
 pub mod signing;
 
 use std::collections::BTreeMap;
@@ -54,9 +54,7 @@ use serde_json::Value;
 pub use crate::files::{
     ConfigFiles, ConfigSource, DirEntry, LIMITS, Limits, TREE_LIMITS, load, load_tree, tree_wants,
 };
-pub use crate::projects::{
-    Discovered, Project, discover, evaluate_project, valid_project_name,
-};
+pub use crate::projects::{Discovered, Project, discover, evaluate_project, valid_project_name};
 
 /// The CUE package a repository's configuration is.
 pub const PACKAGE: &str = "tartan";

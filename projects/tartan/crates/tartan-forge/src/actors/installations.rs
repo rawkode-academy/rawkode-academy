@@ -332,9 +332,9 @@ where
         .transaction(
             move |tx| async move {
                 if repository {
-                match &rule {
-                    Some(rule) => {
-                        tx.execute(
+                    match &rule {
+                        Some(rule) => {
+                            tx.execute(
                             "INSERT INTO signing_rule (id, rule, config_commit) VALUES (1, ?, ?)
                              ON CONFLICT (id) DO UPDATE SET
                                config_commit = CASE WHEN signing_rule.rule = excluded.rule
@@ -343,18 +343,18 @@ where
                             Some(vec![param_text(rule.as_str()), param_text(sha.as_str())]),
                         )
                         .await?;
+                        }
+                        None => {
+                            tx.execute("DELETE FROM signing_rule WHERE id = 1", None)
+                                .await?;
+                        }
                     }
-                    None => {
-                        tx.execute("DELETE FROM signing_rule WHERE id = 1", None)
-                            .await?;
-                    }
-                }
-                tx.execute(
-                    "INSERT INTO config_applied (id, sha) VALUES (1, ?)
+                    tx.execute(
+                        "INSERT INTO config_applied (id, sha) VALUES (1, ?)
                      ON CONFLICT (id) DO UPDATE SET sha = excluded.sha",
-                    Some(vec![param_text(sha.as_str())]),
-                )
-                .await?;
+                        Some(vec![param_text(sha.as_str())]),
+                    )
+                    .await?;
                 }
                 let mut summary = Vec::new();
                 for (change, extension_id, installation_id, version) in changes {

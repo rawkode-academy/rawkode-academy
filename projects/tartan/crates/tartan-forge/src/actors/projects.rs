@@ -2,11 +2,11 @@
 //! the applied `main`, kept by the repository actor, and the configuration of each, applied to
 //! the project's own installations.
 
-use std::collections::{BTreeMap, BTreeSet};
 use anyhow::Result;
 use rivetkit::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::actors::installations::{self, InstallTarget, InstallationInfo, ProjectRef, Wanted};
 use crate::actors::repo::{Reconciled, Repo, RepoNode};

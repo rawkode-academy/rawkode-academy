@@ -8,7 +8,7 @@
 # <registry> is a registry address in CUE_REGISTRY syntax without `+insecure`,
 # such as localhost:5000; it is used over plain HTTP. With --publish the script
 # first publishes the three modules from this repository's CUE sources
-# (tartan.rawkode.academy/types v0.2.0, Issues v0.10.0, Kanban v0.4.1) with `cue mod
+# (tartan.rawkode.academy/types v0.2.0, Issues v0.11.0, Kanban v0.4.2) with `cue mod
 # publish`: use it only with a throwaway registry, since a published version
 # never changes and these modules hold no component. Without it the modules
 # must already be in the registry, as scripts/build-extension.sh publishes them.
@@ -47,8 +47,8 @@ publish_module() {
 
 if [ "$publish" = "--publish" ]; then
 	publish_module "$repo/cue/types" v0.2.0
-	publish_module "$repo/extensions/issues/cue" v0.10.0 "${ISSUES_PACKAGE:-}"
-	publish_module "$repo/extensions/kanban/cue" v0.4.1 "${KANBAN_PACKAGE:-}"
+	publish_module "$repo/extensions/issues/cue" v0.11.0 "${ISSUES_PACKAGE:-}"
+	publish_module "$repo/extensions/kanban/cue" v0.4.2 "${KANBAN_PACKAGE:-}"
 fi
 
 consumer="$work/repo"
@@ -58,8 +58,8 @@ module: "example.com/acme-api"
 language: version: "v0.14.1"
 deps: {
 	"tartan.rawkode.academy/types@v0": v: "v0.2.0"
-	"tartan.rawkode.academy/issues@v0": v: "v0.10.0"
-	"tartan.rawkode.academy/kanban@v0": v: "v0.4.1"
+	"tartan.rawkode.academy/issues@v0": v: "v0.11.0"
+	"tartan.rawkode.academy/kanban@v0": v: "v0.4.2"
 }
 EOF
 
@@ -129,11 +129,11 @@ if ! exported="$(export_config 2>&1)"; then
 	exit 1
 fi
 q() { jq -c "$1" <<<"$exported"; }
-expect "issues version" "$(q '.extensions."issues.tartan.rawkode.academy".version')" '"0.10.0"'
+expect "issues version" "$(q '.extensions."issues.tartan.rawkode.academy".version')" '"0.11.0"'
 expect "issues id" "$(q '.extensions."issues.tartan.rawkode.academy".id')" '"issues.tartan.rawkode.academy"'
 expect "property name" "$(q '.extensions."issues.tartan.rawkode.academy".settings.properties.status.name')" '"status"'
 expect "kanban keys" "$(q '.extensions."kanban.tartan.rawkode.academy" | keys')" '["id","settings","version"]'
-expect "kanban version" "$(q '.extensions."kanban.tartan.rawkode.academy".version')" '"0.4.1"'
+expect "kanban version" "$(q '.extensions."kanban.tartan.rawkode.academy".version')" '"0.4.2"'
 expect "triage columns" "$(q '.extensions."kanban.tartan.rawkode.academy".settings.boards.triage.columns | [.name, .kind, .options, .labels]')" '["status","select",["todo","doing","done"],{"todo":"To do"}]'
 expect "triage lanes" "$(q '.extensions."kanban.tartan.rawkode.academy".settings.boards.triage.lanes.name')" '"priority"'
 expect "triage group" "$(q '.extensions."kanban.tartan.rawkode.academy".settings.boards.triage.group')" '"project"'

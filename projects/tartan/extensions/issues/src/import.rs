@@ -5,6 +5,11 @@
 //! An imported author is not a person of this forge: it is stored as the kind `imported` and the
 //! id `<source>:<login>` (`github:octocat`), and shown as `@octocat (GitHub)`. An issue whose
 //! number is already taken is skipped, so running the same import again adds only what is new.
+//!
+//! The source `tartan` is another Issues installation of the same forge, as the kernel moves an
+//! issue between a repository and its projects: authors are the forge's own (`{kind, id}`), an
+//! issue without a number takes the next free one, and `movedFrom` names where it came from, so
+//! moving the same issue again finds the one moved before instead of adding another.
 
 use serde_json::{Map, Value};
 use tartan_ext::serde_json;
@@ -25,6 +30,10 @@ pub const IMPORT_COMMENTS_MAX: usize = 500;
 const SOURCE_MAX: usize = 40;
 /// The longest login.
 const LOGIN_MAX: usize = 100;
+/// The source of issues moved from another Issues installation of this forge.
+pub const TARTAN_SOURCE: &str = "tartan";
+/// The longest author kind or id of the forge, and `movedFrom`.
+const ID_MAX: usize = 300;
 
 /// One comment to import.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,7 +46,12 @@ pub struct ImportedComment {
 /// One issue to import.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportedIssue {
-	pub number: u32,
+	/// Its number, or `None` for the next free one (source `tartan` only).
+	pub number: Option<u32>,
+	/// Where a moved issue came from (source `tartan` only).
+	pub moved_from: Option<String>,
+	/// The properties given that the repository does not have, or whose values do not fit.
+	pub dropped: Vec<String>,
 	pub title: String,
 	pub body: String,
 	pub state: State,
@@ -96,6 +110,9 @@ fn source(args: &Value) -> Result<String, Error> {
 }
 
 fn author(source: &str, value: &Value) -> Result<Author, Error> {
+	if source == TARTAN_SOURCE {
+		return forge_author(value);
+	}
 	let login = value.as_str().unwrap_or_default().trim();
 	let valid = !login.is_empty()
 		&& login.chars().count() <= LOGIN_MAX
@@ -110,25 +127,51 @@ fn author(source: &str, value: &Value) -> Result<Author, Error> {
 	})
 }
 
+/// An author of this forge, as a tool returns one: `{kind, id, onBehalfOf?}`.
+fn forge_author(value: &Value) -> Result<Author, Error> {
+	let part = |name: &str| {
+		value[name]
+			.as_str()
+			.filter(|text| {
+				!text.is_empty() && text.chars().count() <= ID_MAX && !text.chars().any(char::is_control)
+			})
+			.map(str::to_string)
+	};
+	let (Some(kind), Some(id)) = (part("kind"), part("id")) else {
+		return Err(Error::invalid("author is the forge's {kind, id}"));
+	};
+	Ok(Author {
+		kind,
+		id,
+		on_behalf_of: part("onBehalfOf"),
+	})
+}
+
 fn time(value: &Value, name: &str) -> Result<u64, Error> {
 	value
 		.as_u64()
 		.ok_or_else(|| Error::invalid(format!("{name} is a Unix time in milliseconds")))
 }
 
-/// The values among `given` that fit the repository's properties. A value that does not fit,
-/// or names a property the repository does not have, is left out rather than failing the issue.
-fn fitting_properties(given: &Value, defs: &[PropertyDef]) -> Map<String, Value> {
+/// The values among `given` that fit the repository's properties, and the names of those left
+/// out. A value that does not fit, or names a property the repository does not have, is left
+/// out rather than failing the issue.
+fn fitting_properties(given: &Value, defs: &[PropertyDef]) -> (Map<String, Value>, Vec<String>) {
 	let mut kept = Map::new();
+	let mut dropped = Vec::new();
 	if let Some(given) = given.as_object() {
 		for (name, value) in given {
+			if value.is_null() {
+				continue;
+			}
 			let one = Value::Object(Map::from_iter([(name.clone(), value.clone())]));
-			if let Ok(checked) = checked_properties(&one, defs) {
-				kept.extend(checked.into_iter().filter(|(_, v)| !v.is_null()));
+			match checked_properties(&one, defs) {
+				Ok(checked) => kept.extend(checked.into_iter().filter(|(_, v)| !v.is_null())),
+				Err(_) => dropped.push(name.clone()),
 			}
 		}
 	}
-	kept
+	(kept, dropped)
 }
 
 fn comment(source: &str, value: &Value) -> Result<Option<ImportedComment>, Error> {
@@ -144,11 +187,28 @@ fn comment(source: &str, value: &Value) -> Result<Option<ImportedComment>, Error
 }
 
 fn issue(source: &str, value: &Value, defs: &[PropertyDef]) -> Result<ImportedIssue, Error> {
-	let number = value["number"]
-		.as_u64()
-		.and_then(|n| u32::try_from(n).ok())
-		.filter(|n| (1..=NUMBER_MAX).contains(n))
-		.ok_or_else(|| Error::invalid("number is a positive integer"))?;
+	let tartan = source == TARTAN_SOURCE;
+	let number = match &value["number"] {
+		Value::Null if tartan => None,
+		given => Some(
+			given
+				.as_u64()
+				.and_then(|n| u32::try_from(n).ok())
+				.filter(|n| (1..=NUMBER_MAX).contains(n))
+				.ok_or_else(|| Error::invalid("number is a positive integer"))?,
+		),
+	};
+	let moved_from = match &value["movedFrom"] {
+		Value::Null => None,
+		Value::String(text) if tartan && !text.is_empty() && text.chars().count() <= ID_MAX => {
+			Some(text.clone())
+		}
+		_ => {
+			return Err(Error::invalid(
+				"movedFrom names the issue's place in this forge, for the source tartan",
+			))
+		}
+	};
 	let state = match &value["state"] {
 		Value::Null => State::Open,
 		Value::String(s) => State::parse(s).ok_or_else(|| Error::invalid("state is open or closed"))?,
@@ -174,8 +234,11 @@ fn issue(source: &str, value: &Value, defs: &[PropertyDef]) -> Result<ImportedIs
 			.collect::<Result<_, _>>()?,
 		_ => return Err(Error::invalid("comments is a list")),
 	};
+	let (properties, dropped) = fitting_properties(&value["properties"], defs);
 	Ok(ImportedIssue {
 		number,
+		moved_from,
+		dropped,
 		title: title(&value["title"]),
 		body: clip(
 			value["body"].as_str().unwrap_or_default().trim_end(),
@@ -186,7 +249,7 @@ fn issue(source: &str, value: &Value, defs: &[PropertyDef]) -> Result<ImportedIs
 		created_at,
 		updated_at,
 		closed_at,
-		properties: fitting_properties(&value["properties"], defs),
+		properties,
 		comments,
 	})
 }
@@ -244,6 +307,46 @@ mod tests {
 	}
 
 	#[test]
+	fn a_moved_issue_keeps_its_forge_authors_and_takes_the_next_number() {
+		let args = json!({
+			"source": "tartan",
+			"issues": [{
+				"title": "Wrongly filed",
+				"author": {"kind": "user", "id": "acct_1"},
+				"createdAt": 1000,
+				"movedFrom": "#1544",
+				"properties": {"labels": ["bug"], "priority": "high"},
+				"comments": [{"author": {"kind": "agent", "id": "bot", "onBehalfOf": "acct_1"}, "body": "seen", "createdAt": 2000}],
+			}]
+		});
+		let issue = &import_args(&args, &defs()).unwrap()[0];
+		assert_eq!(issue.number, None);
+		assert_eq!(issue.moved_from.as_deref(), Some("#1544"));
+		assert_eq!(issue.author.kind, "user");
+		assert_eq!(issue.author.id, "acct_1");
+		assert_eq!(issue.comments[0].author.on_behalf_of.as_deref(), Some("acct_1"));
+		assert_eq!(issue.properties["labels"], json!(["bug"]));
+		assert_eq!(issue.dropped, vec!["priority".to_string()]);
+	}
+
+	#[test]
+	fn only_a_move_may_leave_out_the_number_or_say_where_it_came_from() {
+		let base = json!({"title": "t", "author": "octocat", "createdAt": 1});
+		let mut without_number = base.clone();
+		without_number["number"] = Value::Null;
+		assert!(import_args(&json!({"source": "github", "issues": [without_number]}), &defs()).is_err());
+		let mut moved = base.clone();
+		moved["number"] = json!(3);
+		moved["movedFrom"] = json!("#1");
+		assert!(import_args(&json!({"source": "github", "issues": [moved]}), &defs()).is_err());
+		let login_author = json!({"title": "t", "author": "octocat", "createdAt": 1});
+		assert!(
+			import_args(&json!({"source": "tartan", "issues": [login_author]}), &defs()).is_err(),
+			"a move's authors are the forge's"
+		);
+	}
+
+	#[test]
 	fn an_issue_keeps_its_number_state_times_and_author() {
 		let args = json!({
 			"source": "github",
@@ -265,7 +368,7 @@ mod tests {
 		});
 		let issues = import_args(&args, &defs()).unwrap();
 		let issue = &issues[0];
-		assert_eq!(issue.number, 42);
+		assert_eq!(issue.number, Some(42));
 		assert_eq!(issue.title, "Crash on start with details");
 		assert_eq!(issue.state, State::Closed);
 		assert_eq!(issue.closed_at, Some(2000));

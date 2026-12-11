@@ -327,7 +327,15 @@ impl GitHost for WalgitClient {
         let (key, url) = (format!("{owner}/{name}"), self.clone_url(owner, name));
         let (token, rev) = (self.token.clone(), rev.to_owned());
         tokio::task::spawn_blocking(move || {
-            cache.files(&key, &url, token.as_deref(), &rev, wanted, max_files, max_bytes)
+            cache.files(
+                &key,
+                &url,
+                token.as_deref(),
+                &rev,
+                wanted,
+                max_files,
+                max_bytes,
+            )
         })
         .await?
     }

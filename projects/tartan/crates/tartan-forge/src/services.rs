@@ -167,8 +167,8 @@ pub trait GitHost: Send + Sync {
                     if found.len() >= max_files || bytes > max_bytes {
                         anyhow::bail!("more than {max_files} files or {max_bytes} bytes");
                     }
-                    let text = String::from_utf8(contents)
-                        .map_err(|_| anyhow!("{path} is not UTF-8"))?;
+                    let text =
+                        String::from_utf8(contents).map_err(|_| anyhow!("{path} is not UTF-8"))?;
                     found.insert(path, text);
                 }
             }
