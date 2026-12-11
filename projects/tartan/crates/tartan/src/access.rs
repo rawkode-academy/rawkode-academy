@@ -537,6 +537,7 @@ pub async fn authenticate(
     mut request: Request,
     next: Next,
 ) -> Response {
+    let auth_started = std::time::Instant::now();
     let params = params.ok();
     let access = state.access.clone();
     let headers = request.headers().clone();
@@ -669,7 +670,12 @@ pub async fn authenticate(
     request
         .extensions_mut()
         .insert(RequestPrincipal(Some(principal)));
-    next.run(request).await
+    let auth_elapsed = auth_started.elapsed();
+    let mut response = next.run(request).await;
+    if tree && response.headers().contains_key("server-timing") {
+        tree_routes::append_server_timing(&mut response, [("auth", auth_elapsed)]);
+    }
+    response
 }
 
 /// Adds `X-Content-Type-Options: nosniff` and a sandboxing `Content-Security-Policy` to a

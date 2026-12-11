@@ -6,9 +6,12 @@
 //! request and [`parse`] splits it. The same parse runs in `authenticate`, which derives the
 //! access class from the method and the parsed resource, never from a route template.
 
+use std::future::Future;
+use std::time::{Duration, Instant};
+
 use axum::body::Bytes;
 use axum::extract::{OriginalUri, Query, Request, State};
-use axum::http::{Method, StatusCode};
+use axum::http::{HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::{Extension, Json, Router};
@@ -273,6 +276,46 @@ struct TreeQuery {
     n: Option<u32>,
 }
 
+/// Browser-readable server durations for the operations on the overview and Issues critical
+/// paths. Only fixed stage names and elapsed time are recorded, never paths or callers.
+struct TreeTiming {
+    enabled: bool,
+    entries: Vec<(&'static str, Duration)>,
+}
+
+impl TreeTiming {
+    async fn stage<T>(&mut self, name: &'static str, operation: impl Future<Output = T>) -> T {
+        if !self.enabled {
+            return operation.await;
+        }
+        let start = Instant::now();
+        let result = operation.await;
+        self.entries.push((name, start.elapsed()));
+        result
+    }
+
+    fn finish(mut self, response: &mut Response, start: Instant) {
+        if self.enabled {
+            self.entries.push(("tree", start.elapsed()));
+            append_server_timing(response, self.entries);
+        }
+    }
+}
+
+pub(crate) fn append_server_timing(
+    response: &mut Response,
+    entries: impl IntoIterator<Item = (&'static str, Duration)>,
+) {
+    let fields = entries
+        .into_iter()
+        .map(|(stage, elapsed)| format!("{stage};dur={:.2}", elapsed.as_secs_f64() * 1000.0))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if let Ok(value) = HeaderValue::from_str(&fields) {
+        response.headers_mut().append("server-timing", value);
+    }
+}
+
 /// Every tree request.
 async fn dispatch(
     State(state): State<GatewayState>,
@@ -290,6 +333,17 @@ async fn dispatch(
     let Some(target) = parse(uri.path(), uri.query()) else {
         return ApiError::NotFound(uri.path().to_owned()).into_response();
     };
+    let reading = method == Method::GET || method == Method::HEAD;
+    let measured = match &target.resource {
+        Resource::Node | Resource::Contributions => reading,
+        Resource::ExtensionCall { call, .. } => method == Method::POST && call == "render",
+        _ => false,
+    };
+    let mut timing = TreeTiming {
+        enabled: measured,
+        entries: Vec::new(),
+    };
+    let started = Instant::now();
     let result = handle(
         &state,
         &caller,
@@ -299,12 +353,12 @@ async fn dispatch(
         target,
         query,
         body,
+        &mut timing,
     )
     .await;
-    match result {
-        Ok(response) => response,
-        Err(error) => error.into_response(),
-    }
+    let mut response = result.unwrap_or_else(|error| error.into_response());
+    timing.finish(&mut response, started);
+    response
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -317,6 +371,7 @@ async fn handle(
     target: TreeTarget,
     query: TreeQuery,
     body: Bytes,
+    timing: &mut TreeTiming,
 ) -> Result<Response, ApiError> {
     let reading = method == Method::GET || method == Method::HEAD;
     let not_found = || ApiError::NotFound("no such group or repository".to_owned());
@@ -341,21 +396,30 @@ async fn handle(
     if target.resource == Resource::Node {
         return match *method {
             Method::GET | Method::HEAD if path.segments().is_empty() => {
-                list_top_level(state, target.flat).await
+                timing
+                    .stage("top_level", list_top_level(state, target.flat))
+                    .await
             }
-            Method::GET | Method::HEAD => read_node(state, &path).await,
+            Method::GET | Method::HEAD => read_node(state, &path, timing).await,
             Method::POST => create(state, &path, &body).await,
             Method::DELETE => delete(state, &path).await,
             _ => Err(method_not_allowed()),
         };
     }
 
-    let repo = state.tree.repo(&state.client, &path).await?;
+    let repo = timing
+        .stage("path", state.tree.repo(&state.client, &path))
+        .await?;
     // A project's installation resources answer 404 when the repository has no such project,
     // as a repository's do when it does not exist.
     let scope = match &target.project {
         Some(name) => {
-            crate::project_routes::project(state, &repo, name).await?;
+            timing
+                .stage(
+                    "project",
+                    crate::project_routes::project(state, &repo, name),
+                )
+                .await?;
             name.clone()
         }
         None => String::new(),
@@ -372,7 +436,11 @@ async fn handle(
             .map(IntoResponse::into_response),
         (Resource::Contributions, true) => {
             let principal = caller.0.as_ref().ok_or(ApiError::Unauthorized)?;
-            crate::extension_routes::contributions_on_repo(state, principal, &repo, &scope)
+            timing
+                .stage(
+                    "contributions",
+                    crate::extension_routes::contributions_on_repo(state, principal, &repo, &scope),
+                )
                 .await
                 .map(IntoResponse::into_response)
         }
@@ -408,18 +476,22 @@ async fn handle(
                 serde_json::from_slice(&body)
                     .map_err(|error| ApiError::BadRequest(format!("body: {error}")))?
             };
-            crate::extension_routes::call_extension(
-                state,
-                &repo,
-                &scope,
-                extension,
-                call,
-                name.clone(),
-                input,
-                principal,
-            )
-            .await
-            .map(IntoResponse::into_response)
+            timing
+                .stage(
+                    "extension_render",
+                    crate::extension_routes::call_extension(
+                        state,
+                        &repo,
+                        &scope,
+                        extension,
+                        call,
+                        name.clone(),
+                        input,
+                        principal,
+                    ),
+                )
+                .await
+                .map(IntoResponse::into_response)
         }
         (Resource::Signature(sha), true) => crate::signature_routes::signature(state, &repo, sha)
             .await
@@ -527,21 +599,26 @@ async fn list_top_level(state: &GatewayState, flat: bool) -> Result<Response, Ap
 }
 
 /// `GET /-/api/tree/<path>`: a group with its children, or a repository.
-async fn read_node(state: &GatewayState, path: &NodePath) -> Result<Response, ApiError> {
-    let node = state
-        .tree
-        .resolve(&state.client, path)
+async fn read_node(
+    state: &GatewayState,
+    path: &NodePath,
+    timing: &mut TreeTiming,
+) -> Result<Response, ApiError> {
+    let node = timing
+        .stage("path", state.tree.resolve(&state.client, path))
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("{path}")))?;
     let mut view = node_view(&node);
     match node.kind {
         NodeKind::Group => {
-            let status = group_handle(&state.client, &node.id, node.pool.clone())?
-                .send(GroupStatusQuery {})
+            let group = group_handle(&state.client, &node.id, node.pool.clone())?;
+            let status = timing
+                .stage("group_status", group.send(GroupStatusQuery {}))
                 .await?;
             view["hosted_in"] = json!(status.pool);
             view["open_issues"] = json!(status.open_issues);
-            let listed: Vec<Value> = children(state, &node.id, node.pool.clone())
+            let listed: Vec<Value> = timing
+                .stage("children", children(state, &node.id, node.pool.clone()))
                 .await?
                 .iter()
                 .map(child_view)
@@ -549,8 +626,9 @@ async fn read_node(state: &GatewayState, path: &NodePath) -> Result<Response, Ap
             view["children"] = Value::Array(listed);
         }
         NodeKind::Repo => {
-            let status = repo_handle(&state.client, &node.id, node.pool.clone())?
-                .send(RepoStatusQuery {})
+            let repository = repo_handle(&state.client, &node.id, node.pool.clone())?;
+            let status = timing
+                .stage("repo_status", repository.send(RepoStatusQuery {}))
                 .await?;
             view["hosted_in"] = json!(status.pool);
             view["open_issues"] = json!(status.open_issues);
@@ -625,6 +703,24 @@ async fn delete(state: &GatewayState, path: &NodePath) -> Result<Response, ApiEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timing_headers_format_milliseconds_and_preserve_previous_stages() {
+        let mut response = ().into_response();
+        append_server_timing(
+            &mut response,
+            [
+                ("path", Duration::from_micros(1_250)),
+                ("repo_status", Duration::from_millis(12)),
+            ],
+        );
+        append_server_timing(&mut response, [("auth", Duration::from_micros(20))]);
+        let fields: Vec<_> = response.headers().get_all("server-timing").iter().collect();
+        assert_eq!(
+            fields,
+            ["path;dur=1.25, repo_status;dur=12.00", "auth;dur=0.02"]
+        );
+    }
 
     fn path(text: &str) -> Option<NodePath> {
         Some(text.parse().expect("parses"))

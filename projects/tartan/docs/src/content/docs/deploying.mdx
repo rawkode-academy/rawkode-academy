@@ -182,3 +182,16 @@ List the version the repositories' `cue.mod/module.cue` depends on.
 ## Upgrading an extension
 
 Publish the new version of its module to a source, add it to `modules`, and restart the forge. Repositories move to it by changing the version their `cue.mod/module.cue` depends on (`cue mod get tartan.rawkode.academy/issues@v0.11.0`) and pushing to `main`.
+
+
+## Diagnosing a slow repository or Issues page
+
+In a signed-in browser, open Network devtools and compare the repository's tree-node request,
+its `-/contributions` request and the Issues extension's `/render/` request. The
+`Server-Timing` response fields distinguish authentication (`auth`), tree path resolution
+(`path`), the live repository status query (`repo_status`), optional project lookup
+(`project`), contribution discovery including badges (`contributions`) and the extension
+request including its installation lookup (`extension_render`). Durations are milliseconds.
+`tree` is the whole tree handler and includes its individual stages; do not add them to it.
+Compare server and browser time to first byte, and compare a warm revisit with a cold load.
+If the browser cancels before a response, no timing header is available for that request.
