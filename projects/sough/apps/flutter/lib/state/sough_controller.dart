@@ -1,23 +1,40 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
 
 import '../bridge/models.dart';
 import '../bridge/sough_bridge.dart';
+import 'item_pager.dart';
 
-/// Filter mode for podcast episodes on the Listen tab.
-enum ListenFilter { all, unplayed, downloaded, queue, bookmarked }
+/// Filter mode for podcast episodes on the Podcasts tab.
+enum ListenFilter { all, unplayed }
 
-/// Filter mode for articles on the Read tab.
+/// Filter mode for articles on the Articles tab.
 enum ReadFilter { unread, all, bookmarked }
 
 /// Reactive state container coordinating Sough library, OPML, ATProto space sync,
 /// and podcast playback.
+///
+/// Item lists are not held here: each tab owns a lazily loaded [ItemPager] so a
+/// library with tens of thousands of items never has to be loaded or rebuilt
+/// wholesale. Playback position ticks flow through [playbackNotifier] so they only
+/// rebuild the widgets that display progress.
 class SoughController extends ChangeNotifier {
-  SoughController({required this.bridge}) {
+  SoughController({required this.bridge})
+      : articles = ItemPager(bridge: bridge, scope: ItemScope.articles, unreadOnly: true),
+        episodes = ItemPager(bridge: bridge, scope: ItemScope.podcasts),
+        downloads = ItemPager(bridge: bridge, scope: ItemScope.downloaded),
+        videos = ItemPager(bridge: bridge, scope: ItemScope.videos, unreadOnly: true) {
     _playbackSub = bridge.playbackStream.listen((next) {
+      final prev = _playback;
       _playback = next;
-      notifyListeners();
+      playbackNotifier.value = next;
+      if (prev.episodeId != next.episodeId ||
+          prev.isPlaying != next.isPlaying ||
+          prev.hasEpisode != next.hasEpisode) {
+        notifyListeners();
+      }
     });
     bridge.setPendingSignInListener((url) {
       _pendingSignInUrl = url;
@@ -27,14 +44,34 @@ class SoughController extends ChangeNotifier {
 
   final SoughBridge bridge;
   StreamSubscription<PlaybackState>? _playbackSub;
+  Timer? _searchDebounce;
+
+  /// Paged article list (Articles tab).
+  final ItemPager articles;
+
+  /// Paged podcast episode list (Podcasts tab).
+  final ItemPager episodes;
+
+  /// Paged downloaded episodes.
+  final ItemPager downloads;
+
+  /// Paged video list (YouTube and other video feeds).
+  final ItemPager videos;
+
+  /// Fine-grained playback updates (position ticks) that should not rebuild lists.
+  final ValueNotifier<PlaybackState> playbackNotifier =
+      ValueNotifier<PlaybackState>(const PlaybackState());
 
   AccountStatus _accountStatus = const AccountStatus.localOnly();
   String? _pendingSignInUrl;
   List<SoughFolder> _folders = const <SoughFolder>[];
   List<Subscription> _subscriptions = const <Subscription>[];
-  List<FeedItem> _episodes = const <FeedItem>[];
-  List<FeedItem> _articles = const <FeedItem>[];
+  Map<String, Subscription> _subscriptionById = const <String, Subscription>{};
   List<FeedItem> _queue = const <FeedItem>[];
+  List<FeedItem> _todayEpisodes = const <FeedItem>[];
+  List<FeedItem> _todayArticles = const <FeedItem>[];
+  ItemCounts _counts = const ItemCounts();
+  Map<String, int> _feedCounts = const <String, int>{};
   ListenerPreferences _preferences = const ListenerPreferences();
   PlaybackState _playback = const PlaybackState();
 
@@ -46,6 +83,7 @@ class SoughController extends ChangeNotifier {
   bool _loading = false;
   bool _refreshing = false;
   bool _syncing = false;
+  bool _hasLoadedOnce = false;
   String? _errorMessage;
   String? _statusMessage;
 
@@ -53,9 +91,10 @@ class SoughController extends ChangeNotifier {
   String? get pendingSignInUrl => _pendingSignInUrl;
   List<SoughFolder> get folders => _folders;
   List<Subscription> get subscriptions => _subscriptions;
-  List<FeedItem> get episodes => _episodes;
-  List<FeedItem> get articles => _articles;
   List<FeedItem> get queue => _queue;
+  List<FeedItem> get todayEpisodes => _todayEpisodes;
+  List<FeedItem> get todayArticles => _todayArticles;
+  ItemCounts get counts => _counts;
   ListenerPreferences get preferences => _preferences;
   PlaybackState get playback => _playback;
 
@@ -67,79 +106,62 @@ class SoughController extends ChangeNotifier {
   bool get loading => _loading;
   bool get refreshing => _refreshing;
   bool get syncing => _syncing;
+  bool get hasLoadedOnce => _hasLoadedOnce;
   String? get errorMessage => _errorMessage;
   String? get statusMessage => _statusMessage;
 
-  List<FeedItem> get filteredEpisodes {
-    final q = _searchQuery.trim().toLowerCase();
-    final queueSet = _queue.map((e) => e.id).toSet();
-    final subMap = <String, Subscription>{for (final s in _subscriptions) s.id: s};
-    return _episodes.where((item) {
-      if (_selectedFolderId != null) {
-        final sub = subMap[item.feedId];
-        if (sub == null || !sub.folderIds.contains(_selectedFolderId)) return false;
-      }
-      final scopeMatch = switch (_listenFilter) {
-        ListenFilter.all => true,
-        ListenFilter.unplayed => !item.isPlayed,
-        ListenFilter.downloaded => item.isDownloaded,
-        ListenFilter.queue => queueSet.contains(item.id),
-        ListenFilter.bookmarked => item.isBookmarked,
-      };
-      if (!scopeMatch) return false;
-      if (q.isNotEmpty) {
-        final hay = '${item.title} ${item.feedTitle} ${item.summary}'.toLowerCase();
-        if (!hay.contains(q)) return false;
-      }
-      return true;
-    }).toList();
-  }
+  Subscription? subscriptionFor(String feedId) => _subscriptionById[feedId];
 
-  List<FeedItem> get filteredArticles {
-    final q = _searchQuery.trim().toLowerCase();
-    final subMap = <String, Subscription>{for (final s in _subscriptions) s.id: s};
-    return _articles.where((item) {
-      if (_selectedFolderId != null) {
-        final sub = subMap[item.feedId];
-        if (sub == null || !sub.folderIds.contains(_selectedFolderId)) return false;
-      }
-      final scopeMatch = switch (_readFilter) {
-        ReadFilter.unread => !item.isRead,
-        ReadFilter.all => true,
-        ReadFilter.bookmarked => item.isBookmarked,
-      };
-      if (!scopeMatch) return false;
-      if (q.isNotEmpty) {
-        final hay =
-            '${item.title} ${item.feedTitle} ${item.author ?? ''} ${item.summary}'.toLowerCase();
-        if (!hay.contains(q)) return false;
-      }
-      return true;
-    }).toList();
-  }
+  /// Unread articles / unplayed episodes for one feed.
+  int newCountFor(String feedId) => _feedCounts[feedId] ?? 0;
 
-  void setListenFilter(ListenFilter next) {
+  /// Subscriptions that surface as podcasts.
+  List<Subscription> get podcastSubscriptions => _subscriptions
+      .where((s) => s.kind == FeedKind.podcast || s.kind == FeedKind.mixed)
+      .toList(growable: false);
+
+  bool get hasVideoFeeds => _subscriptions.any((s) => s.kind == FeedKind.video);
+
+  Future<void> setListenFilter(ListenFilter next) async {
     if (_listenFilter == next) return;
     _listenFilter = next;
     notifyListeners();
+    await episodes.configure(unreadOnly: next == ListenFilter.unplayed);
   }
 
-  void setReadFilter(ReadFilter next) {
+  Future<void> setReadFilter(ReadFilter next) async {
     if (_readFilter == next) return;
     _readFilter = next;
     notifyListeners();
+    await articles.configure(
+      scope: next == ReadFilter.bookmarked ? ItemScope.bookmarks : ItemScope.articles,
+      unreadOnly: next == ReadFilter.unread,
+    );
   }
 
-  void setSelectedFolderId(String? folderId) {
+  Future<void> setSelectedFolderId(String? folderId) async {
     if (_selectedFolderId == folderId) return;
     _selectedFolderId = folderId;
     notifyListeners();
+    await Future.wait<void>(<Future<void>>[
+      articles.configure(folderId: folderId, clearFolder: folderId == null),
+      episodes.configure(folderId: folderId, clearFolder: folderId == null),
+    ]);
   }
 
   void setSearchQuery(String query) {
     if (_searchQuery == query) return;
     _searchQuery = query;
     notifyListeners();
+    _searchDebounce?.cancel();
+    _searchDebounce = Timer(const Duration(milliseconds: 250), () {
+      unawaited(Future.wait<void>(<Future<void>>[
+        articles.configure(query: query),
+        episodes.configure(query: query),
+        videos.configure(query: query),
+        downloads.configure(query: query),
+      ]));
+    });
   }
 
   void clearMessages() {
@@ -158,27 +180,59 @@ class SoughController extends ChangeNotifier {
       _errorMessage = e.toString();
     } finally {
       _loading = false;
+      _hasLoadedOnce = true;
       notifyListeners();
     }
   }
 
-  Future<void> _reloadState() async {
+  /// Reloads small shared state (folders, feeds, queue, counts, Today rows) and
+  /// re-queries any list that has already been opened. Item pages are never
+  /// loaded here unless their tab was visited.
+  Future<void> _reloadState({bool reloadPagers = true}) async {
     final results = await Future.wait<dynamic>(<Future<dynamic>>[
       bridge.accountStatus(),
       bridge.listFolders(),
       bridge.listSubscriptions(),
-      bridge.listItems(scope: ItemScope.podcasts, limit: 300),
-      bridge.listItems(scope: ItemScope.articles, limit: 300),
       bridge.listQueue(),
       bridge.getPreferences(),
+      bridge.countNewItems(),
+      bridge.countNewByFeed(),
+      bridge.listItems(scope: ItemScope.podcasts, unreadOnly: true, limit: 6),
+      bridge.listItems(scope: ItemScope.articles, unreadOnly: true, limit: 6),
     ]);
     _accountStatus = results[0] as AccountStatus;
     _folders = results[1] as List<SoughFolder>;
     _subscriptions = results[2] as List<Subscription>;
-    _episodes = results[3] as List<FeedItem>;
-    _articles = results[4] as List<FeedItem>;
-    _queue = results[5] as List<FeedItem>;
-    _preferences = results[6] as ListenerPreferences;
+    _subscriptionById = <String, Subscription>{for (final s in _subscriptions) s.id: s};
+    _queue = results[3] as List<FeedItem>;
+    _preferences = results[4] as ListenerPreferences;
+    _counts = results[5] as ItemCounts;
+    _feedCounts = results[6] as Map<String, int>;
+    _todayEpisodes = results[7] as List<FeedItem>;
+    _todayArticles = results[8] as List<FeedItem>;
+    if (reloadPagers) {
+      await Future.wait<void>(<Future<void>>[
+        for (final pager in <ItemPager>[articles, episodes, downloads, videos])
+          if (pager.initialised) pager.reload(),
+      ]);
+    }
+  }
+
+  /// Refreshes counts and Today rows after a local state change without touching
+  /// the already loaded list pages.
+  Future<void> _refreshSummaries() async {
+    final results = await Future.wait<dynamic>(<Future<dynamic>>[
+      bridge.countNewItems(),
+      bridge.countNewByFeed(),
+      bridge.listItems(scope: ItemScope.podcasts, unreadOnly: true, limit: 6),
+      bridge.listItems(scope: ItemScope.articles, unreadOnly: true, limit: 6),
+      bridge.listQueue(),
+    ]);
+    _counts = results[0] as ItemCounts;
+    _feedCounts = results[1] as Map<String, int>;
+    _todayEpisodes = results[2] as List<FeedItem>;
+    _todayArticles = results[3] as List<FeedItem>;
+    _queue = results[4] as List<FeedItem>;
   }
 
   Future<void> refreshAll() async {
@@ -298,12 +352,19 @@ class SoughController extends ChangeNotifier {
   Future<Subscription?> subscribeFeed(
     String feedUrl, {
     List<String> folderIds = const <String>[],
+    FeedKind? kind,
   }) async {
     _loading = true;
     _errorMessage = null;
     notifyListeners();
     try {
-      final sub = await bridge.subscribeFeed(feedUrl, folderIds: folderIds);
+      final resolved = await resolveFeedUrl(feedUrl);
+      final isYoutube = resolved.contains('youtube.com/feeds/videos.xml');
+      if (isYoutube && (kind == null || kind == FeedKind.mixed)) kind = FeedKind.video;
+      var sub = await bridge.subscribeFeed(resolved, folderIds: folderIds);
+      if (kind != null && kind != FeedKind.mixed && kind != sub.kind) {
+        sub = await bridge.updateSubscription(sub.id, kind: kind);
+      }
       await _reloadState();
       _statusMessage = 'Subscribed to ${sub.displayTitle}.';
       return sub;
@@ -316,12 +377,38 @@ class SoughController extends ChangeNotifier {
     }
   }
 
+  /// Turns YouTube channel, handle and playlist URLs into their Atom feed URL;
+  /// every other URL is returned unchanged.
+  @visibleForTesting
+  Future<String> resolveFeedUrl(String input) async {
+    final trimmed = input.trim();
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || !(uri.host == 'youtube.com' || uri.host.endsWith('.youtube.com'))) {
+      return trimmed;
+    }
+    if (uri.path.contains('/feeds/videos.xml')) return trimmed;
+    const base = 'https://www.youtube.com/feeds/videos.xml';
+    final channel = RegExp(r'^/channel/(UC[\w-]{20,})').firstMatch(uri.path);
+    if (channel != null) return '$base?channel_id=${channel.group(1)}';
+    final list = uri.queryParameters['list'];
+    if (list != null && list.isNotEmpty) return '$base?playlist_id=$list';
+    try {
+      final resp = await http.get(uri).timeout(const Duration(seconds: 10));
+      final id = RegExp(r'"(?:externalId|channelId)":"(UC[\w-]{20,})"').firstMatch(resp.body);
+      if (id != null) return '$base?channel_id=${id.group(1)}';
+    } catch (_) {
+      // Fall through; the bridge reports an unusable feed URL.
+    }
+    return trimmed;
+  }
+
   Future<Subscription?> updateSubscription(
     String feedId, {
     String? customTitle,
     List<String>? folderIds,
     bool? autoDownload,
     int? playbackSpeedMillis,
+    FeedKind? kind,
   }) async {
     try {
       final updated = await bridge.updateSubscription(
@@ -330,6 +417,7 @@ class SoughController extends ChangeNotifier {
         folderIds: folderIds,
         autoDownload: autoDownload,
         playbackSpeedMillis: playbackSpeedMillis,
+        kind: kind,
       );
       await _reloadState();
       notifyListeners();
@@ -409,7 +497,19 @@ class SoughController extends ChangeNotifier {
 
   Future<void> markItemRead(String itemId, bool read) async {
     await bridge.markItemRead(itemId, read);
-    await _reloadState();
+    _patchEverywhere(itemId, (i) => i.copyWith(isRead: read));
+    await _refreshSummaries();
+    notifyListeners();
+  }
+
+  Future<void> markEpisodePlayed(FeedItem episode, bool played) async {
+    await bridge.updatePlaybackProgress(
+      episode.id,
+      played ? 0 : episode.positionMs,
+      played: played,
+    );
+    _patchEverywhere(episode.id, (i) => i.copyWith(isPlayed: played));
+    await _refreshSummaries();
     notifyListeners();
   }
 
@@ -420,16 +520,34 @@ class SoughController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Marks every article and video feed as read.
+  Future<void> markAllArticlesRead() async {
+    var total = 0;
+    for (final sub in _subscriptions) {
+      if (sub.kind == FeedKind.podcast || newCountFor(sub.id) == 0) continue;
+      total += await bridge.markFeedRead(sub.id);
+    }
+    await _reloadState();
+    _statusMessage = 'Marked $total item${total == 1 ? '' : 's'} as read.';
+    notifyListeners();
+  }
+
   Future<void> toggleBookmark(String itemId, bool bookmarked) async {
     await bridge.toggleBookmark(itemId, bookmarked);
-    await _reloadState();
+    _patchEverywhere(itemId, (i) => i.copyWith(isBookmarked: bookmarked));
+    if (!bookmarked && _readFilter == ReadFilter.bookmarked) {
+      articles.remove(itemId);
+    }
     notifyListeners();
   }
 
   Future<void> downloadEpisode(String itemId) async {
     try {
       await bridge.downloadEpisode(itemId);
-      await _reloadState();
+      final detail = await bridge.getItemDetail(itemId);
+      final path = detail.summary.downloadedPath;
+      _patchEverywhere(itemId, (i) => i.copyWith(downloadedPath: path));
+      if (downloads.initialised) unawaited(downloads.reload());
       _statusMessage = 'Episode downloaded for offline playback.';
       notifyListeners();
     } catch (e) {
@@ -440,8 +558,25 @@ class SoughController extends ChangeNotifier {
 
   Future<void> deleteDownload(String itemId) async {
     await bridge.deleteDownload(itemId);
-    await _reloadState();
+    _patchEverywhere(itemId, (i) => i.copyWith(clearDownloadedPath: true));
+    downloads.remove(itemId);
     notifyListeners();
+  }
+
+  final List<ItemPager> _extraPagers = <ItemPager>[];
+
+  /// Registers a screen-owned pager so in-place item patches reach it too.
+  void registerPager(ItemPager pager) => _extraPagers.add(pager);
+
+  void unregisterPager(ItemPager pager) => _extraPagers.remove(pager);
+
+  void _patchEverywhere(String itemId, FeedItem Function(FeedItem) update) {
+    for (final pager in <ItemPager>[articles, episodes, downloads, videos, ..._extraPagers]) {
+      pager.patch(itemId, update);
+    }
+    _todayEpisodes = _todayEpisodes.map((i) => i.id == itemId ? update(i) : i).toList();
+    _todayArticles = _todayArticles.map((i) => i.id == itemId ? update(i) : i).toList();
+    _queue = _queue.map((i) => i.id == itemId ? update(i) : i).toList();
   }
 
   Future<void> playEpisode(FeedItem episode) async {
@@ -518,7 +653,13 @@ class SoughController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _searchDebounce?.cancel();
     unawaited(_playbackSub?.cancel());
+    articles.dispose();
+    episodes.dispose();
+    downloads.dispose();
+    videos.dispose();
+    playbackNotifier.dispose();
     bridge.setPendingSignInListener(null);
     super.dispose();
   }

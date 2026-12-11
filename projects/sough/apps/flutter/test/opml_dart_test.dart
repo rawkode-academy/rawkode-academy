@@ -31,7 +31,7 @@ void main() {
     expect(tech.folderNames, <String>['Podcasts', 'Engineering']);
 
     final notes = parsed.feeds.firstWhere((f) => f.title == 'Kernel Notes');
-    expect(notes.kind, FeedKind.article);
+    expect(notes.kind, FeedKind.mixed);
     expect(notes.folderNames, <String>['Engineering']);
   });
 

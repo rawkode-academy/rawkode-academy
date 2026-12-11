@@ -52,6 +52,7 @@ abstract class SoughBridge {
     List<String>? folderIds,
     bool? autoDownload,
     int? playbackSpeedMillis,
+    FeedKind? kind,
   });
   Future<void> unsubscribeFeed(String feedId);
 
@@ -67,9 +68,12 @@ abstract class SoughBridge {
     String? feedId,
     String? folderId,
     String? query,
+    bool unreadOnly = false,
     int limit = 200,
     int offset = 0,
   });
+  Future<ItemCounts> countNewItems();
+  Future<Map<String, int>> countNewByFeed();
   Future<FeedItemDetail> getItemDetail(String itemId);
   Future<void> markItemRead(String itemId, bool read);
   Future<int> markFeedRead(String feedId);

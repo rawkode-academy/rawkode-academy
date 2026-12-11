@@ -273,11 +273,35 @@ pub enum FeedKind {
     Article,
     /// Podcast feed with audio enclosures.
     Podcast,
-    /// Feed containing both articles and podcast episodes.
+    /// Feed containing both articles and podcast episodes; each item is
+    /// classified by whether it carries audio ("auto").
     Mixed,
+    /// Video feed such as a `YouTube` channel.
+    Video,
+}
+
+/// How an item is presented once its feed kind override is applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemClass {
+    /// Playable podcast episode.
+    Podcast,
+    /// Text article.
+    Article,
+    /// Video entry.
+    Video,
 }
 
 impl FeedKind {
+    /// Classifies an item of a feed of this kind, honouring the user's override.
+    #[must_use]
+    pub fn classify(self, is_audio: bool) -> ItemClass {
+        match self {
+            Self::Video => ItemClass::Video,
+            Self::Podcast | Self::Mixed if is_audio => ItemClass::Podcast,
+            Self::Article | Self::Podcast | Self::Mixed => ItemClass::Article,
+        }
+    }
+
     /// Encodes as lexicon wire value (`rss`, `podcast`, `auto`).
     #[must_use]
     pub fn to_lexicon(self) -> &'static str {
@@ -285,6 +309,7 @@ impl FeedKind {
             Self::Article => "rss",
             Self::Podcast => "podcast",
             Self::Mixed => "auto",
+            Self::Video => "video",
         }
     }
 
@@ -294,6 +319,7 @@ impl FeedKind {
         match raw {
             "podcast" => Self::Podcast,
             "auto" | "mixed" => Self::Mixed,
+            "video" | "youtube" => Self::Video,
             _ => Self::Article,
         }
     }
@@ -560,6 +586,21 @@ pub enum ItemScope {
     Bookmarks,
     /// Episodes downloaded locally for offline listening.
     Downloaded,
+    /// Items from feeds classified as video (for example `YouTube` channels).
+    Videos,
+}
+
+/// Aggregate counts of new (unread/unplayed) items for the Today view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ItemCounts {
+    /// Unplayed podcast episodes.
+    pub episodes: u32,
+    /// Unread articles.
+    pub articles: u32,
+    /// Unwatched videos.
+    pub videos: u32,
+    /// Distinct feeds contributing at least one new item.
+    pub feeds_with_new: u32,
 }
 
 /// Filter parameters for item queries.
@@ -573,6 +614,8 @@ pub struct ItemFilter {
     pub folder_id: Option<String>,
     /// Case-insensitive substring search on title, author and summary.
     pub query: Option<String>,
+    /// Only include unread articles or unplayed episodes (combines with `scope`).
+    pub unread_only: bool,
     /// Maximum number of rows to return.
     pub limit: u32,
     /// Pagination offset.
@@ -644,6 +687,8 @@ pub struct SubscriptionPatch {
     pub auto_download: Option<bool>,
     /// Optional per-podcast speed override in thousandths (`Some(0)` clears override).
     pub playback_speed_millis: Option<u32>,
+    /// Optional feed kind override chosen by the user.
+    pub kind: Option<FeedKind>,
 }
 
 /// Podcast summary shaped for Android Auto browse trees.

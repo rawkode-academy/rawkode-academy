@@ -154,7 +154,10 @@ class LocalSoughBridge implements SoughBridge {
     final sub = Subscription(
       id: id,
       feedUrl: canonical,
-      kind: existing?.kind ?? (guessedPodcast ? FeedKind.podcast : FeedKind.article),
+      kind: existing?.kind ??
+          (canonical.contains('youtube.com/feeds/videos.xml')
+              ? FeedKind.video
+              : (guessedPodcast ? FeedKind.podcast : FeedKind.mixed)),
       title: existing?.title ?? uri.host,
       customTitle: existing?.customTitle,
       siteUrl: existing?.siteUrl ?? '${uri.scheme}://${uri.host}',
@@ -179,6 +182,7 @@ class LocalSoughBridge implements SoughBridge {
     List<String>? folderIds,
     bool? autoDownload,
     int? playbackSpeedMillis,
+    FeedKind? kind,
   }) async {
     final existing = _subscriptions[feedId];
     if (existing == null) {
@@ -194,6 +198,7 @@ class LocalSoughBridge implements SoughBridge {
       playbackSpeedMillis:
           clearSpeed ? null : (playbackSpeedMillis ?? existing.playbackSpeedMillis),
       clearPlaybackSpeed: clearSpeed,
+      kind: kind,
       updatedAt: _nextEpoch(),
     );
     _subscriptions[feedId] = updated;
@@ -343,7 +348,7 @@ class LocalSoughBridge implements SoughBridge {
           }
         }
         _subscriptions[feedId] = sub.copyWith(
-          kind: parsed.any((i) => i.summary.isAudio) ? FeedKind.podcast : sub.kind,
+          kind: sub.kind,
           lastFetchedAt: _nextEpoch(),
           updatedAt: _nextEpoch(),
         );
@@ -390,6 +395,7 @@ class LocalSoughBridge implements SoughBridge {
     String? feedId,
     String? folderId,
     String? query,
+    bool unreadOnly = false,
     int limit = 200,
     int offset = 0,
   }) async {
@@ -403,15 +409,23 @@ class LocalSoughBridge implements SoughBridge {
         final sub = _subscriptions[item.feedId];
         if (sub == null || !sub.folderIds.contains(folderId)) continue;
       }
+      final cls = (_subscriptions[item.feedId]?.kind ?? FeedKind.mixed)
+          .classify(isAudio: item.isAudio);
       final includeScope = switch (scope) {
         ItemScope.all => true,
-        ItemScope.unread => item.isAudio ? !item.isPlayed : !item.isRead,
-        ItemScope.podcasts => item.isAudio,
-        ItemScope.articles => !item.isAudio,
+        ItemScope.unread =>
+          cls == ItemClass.podcast ? !item.isPlayed : !item.isRead,
+        ItemScope.podcasts => cls == ItemClass.podcast,
+        ItemScope.articles => cls == ItemClass.article,
+        ItemScope.videos => cls == ItemClass.video,
         ItemScope.bookmarks => item.isBookmarked,
         ItemScope.downloaded => item.isDownloaded,
       };
       if (!includeScope) continue;
+      if (unreadOnly &&
+          !(cls == ItemClass.podcast ? !item.isPlayed : !item.isRead)) {
+        continue;
+      }
       if (normalizedQuery != null && normalizedQuery.isNotEmpty) {
         final hay =
             '${item.title} ${item.feedTitle} ${item.author ?? ''} ${item.summary}'.toLowerCase();
@@ -428,6 +442,51 @@ class LocalSoughBridge implements SoughBridge {
     final start = offset.clamp(0, matched.length);
     final end = limit <= 0 ? matched.length : (start + limit).clamp(start, matched.length);
     return matched.sublist(start, end);
+  }
+
+  @override
+  Future<Map<String, int>> countNewByFeed() async {
+    final out = <String, int>{};
+    for (final detail in _items.values) {
+      final item = detail.summary;
+      final sub = _subscriptions[item.feedId];
+      if (sub == null) continue;
+      final cls = sub.kind.classify(isAudio: item.isAudio);
+      final isNew = cls == ItemClass.podcast ? !item.isPlayed : !item.isRead;
+      if (isNew) out[item.feedId] = (out[item.feedId] ?? 0) + 1;
+    }
+    return out;
+  }
+
+  @override
+  Future<ItemCounts> countNewItems() async {
+    var episodes = 0;
+    var articles = 0;
+    var videos = 0;
+    final feeds = <String>{};
+    for (final detail in _items.values) {
+      final item = detail.summary;
+      final sub = _subscriptions[item.feedId];
+      if (sub == null) continue;
+      final cls = sub.kind.classify(isAudio: item.isAudio);
+      final isNew = cls == ItemClass.podcast ? !item.isPlayed : !item.isRead;
+      if (!isNew) continue;
+      switch (cls) {
+        case ItemClass.podcast:
+          episodes++;
+        case ItemClass.article:
+          articles++;
+        case ItemClass.video:
+          videos++;
+      }
+      feeds.add(item.feedId);
+    }
+    return ItemCounts(
+      episodes: episodes,
+      articles: articles,
+      videos: videos,
+      feedsWithNew: feeds.length,
+    );
   }
 
   @override

@@ -70,6 +70,11 @@ class SoughArtwork extends StatelessWidget {
         url,
         width: size,
         height: size,
+        // Decode at display size; full-resolution podcast art (3000px) is the
+        // biggest cost when scrolling long lists.
+        cacheWidth: (size * MediaQuery.devicePixelRatioOf(context)).round(),
+        gaplessPlayback: true,
+        filterQuality: FilterQuality.medium,
         fit: BoxFit.cover,
         errorBuilder: (_, _, _) => fallback(),
       ),

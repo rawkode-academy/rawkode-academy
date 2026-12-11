@@ -31,7 +31,8 @@ impl OpmlKindHint {
     #[must_use]
     pub fn to_feed_kind(self) -> FeedKind {
         match self {
-            Self::Article | Self::Auto => FeedKind::Article,
+            Self::Article => FeedKind::Article,
+            Self::Auto => FeedKind::Mixed,
             Self::Podcast => FeedKind::Podcast,
         }
     }
@@ -414,7 +415,7 @@ fn write_feed_outline(out: &mut String, sub: &Subscription, indent: &str) {
     let label = escape_xml(sub.display_title());
     let opml_type = match sub.kind {
         FeedKind::Podcast => "podcast",
-        FeedKind::Article | FeedKind::Mixed => "rss",
+        FeedKind::Article | FeedKind::Mixed | FeedKind::Video => "rss",
     };
     out.push_str(indent);
     out.push_str("<outline type=\"");

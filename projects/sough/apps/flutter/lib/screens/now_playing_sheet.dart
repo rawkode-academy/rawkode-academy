@@ -76,9 +76,12 @@ class _NowPlayingSheetBodyState extends State<_NowPlayingSheetBody> {
       maxChildSize: 0.98,
       builder: (context, scrollController) {
         return ListenableBuilder(
-          listenable: widget.controller,
+          listenable: Listenable.merge(<Listenable>[
+            widget.controller,
+            widget.controller.playbackNotifier,
+          ]),
           builder: (context, _) {
-            final pb = widget.controller.playback;
+            final pb = widget.controller.playbackNotifier.value;
             final prefs = widget.controller.preferences;
             final queue = widget.controller.queue;
             final detail = _detail;

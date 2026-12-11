@@ -48,6 +48,7 @@ private class UniffiSoughNativeRuntime(
                 feedId = null,
                 folderId = null,
                 query = null,
+                unreadOnly = false,
                 limit = 200u,
                 offset = 0u,
             ),

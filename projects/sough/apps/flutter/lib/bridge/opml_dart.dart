@@ -169,7 +169,7 @@ DartParsedOpml parseOpmlDart(String xml) {
             feedId: feedId,
             feedUrl: canonical,
             title: label.isEmpty ? canonical : label,
-            kind: isPodcast ? FeedKind.podcast : FeedKind.article,
+            kind: isPodcast ? FeedKind.podcast : FeedKind.mixed,
             siteUrl: rawHtmlUrl != null ? canonicalizeFeedUrlDart(rawHtmlUrl) : null,
             folderNames: feedFolders,
           ),
