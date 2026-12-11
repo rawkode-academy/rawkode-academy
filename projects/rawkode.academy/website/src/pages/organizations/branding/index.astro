@@ -93,12 +93,12 @@ const showLogos = [
 			<div class="branding-logo-grid" data-logo-preview>
 				{logoAssets.map((logo) => (
 					<article class={`editorial-card brand-asset brand-asset--${logo.format}`}>
-						<div class="brand-asset__preview">
+						<button type="button" class="brand-asset__preview brand-asset__open" data-lightbox-open data-lightbox-label={`${logo.name} logo`} aria-label={`View ${logo.name} logo larger`}>
 							<div
 								class={`brand-logo ${logo.format === "square" ? "brand-logo--padded" : "brand-logo--wide"}`}
 								set:html={logo.asset}
 							/>
-						</div>
+						</button>
 						<div class="brand-asset__copy">
 							<h3 class="editorial-card__title">{logo.name}</h3>
 							<p class="editorial-card__body">{logo.description}</p>
@@ -130,9 +130,9 @@ const showLogos = [
 			<div class="branding-logo-grid">
 				{showLogos.map((logo) => (
 					<article class="editorial-card brand-asset brand-asset--square">
-						<div class="brand-asset__preview">
+						<button type="button" class="brand-asset__preview brand-asset__open" data-lightbox-open data-lightbox-label={`${logo.name} logo`} aria-label={`View ${logo.name} logo larger`}>
 							<img src={`/brand/shows/${logo.slug}.svg`} alt={logo.alt} width="512" height="512" loading="lazy" style="height:100%;width:auto;border-radius:0.5rem" />
-						</div>
+						</button>
 						<div class="brand-asset__copy">
 							<h3 class="editorial-card__title">{logo.name}</h3>
 							<p class="editorial-card__body">{logo.description}</p>
@@ -233,7 +233,41 @@ const showLogos = [
 			</div>
 		</section>
 	</EditorialShell>
+
+	<dialog id="brand-lightbox" class="brand-lightbox" aria-label="Logo preview">
+		<form method="dialog" class="brand-lightbox__bar">
+			<p class="brand-lightbox__title" data-lightbox-title></p>
+			<button class="brand-lightbox__close" aria-label="Close preview">Close</button>
+		</form>
+		<div class="brand-lightbox__stage" data-lightbox-stage></div>
+	</dialog>
 </Page>
+
+<script>
+	const dialog = document.getElementById("brand-lightbox") as HTMLDialogElement | null;
+	const stage = dialog?.querySelector<HTMLElement>("[data-lightbox-stage]");
+	const title = dialog?.querySelector<HTMLElement>("[data-lightbox-title]");
+	let opener: HTMLElement | null = null;
+
+	document.querySelectorAll<HTMLElement>("[data-lightbox-open]").forEach((trigger) => {
+		trigger.addEventListener("click", () => {
+			if (!dialog || !stage || !title) return;
+			opener = trigger;
+			stage.replaceChildren(...Array.from(trigger.children).map((node) => node.cloneNode(true)));
+			title.textContent = trigger.dataset.lightboxLabel ?? "";
+			dialog.showModal();
+		});
+	});
+
+	// Click on the backdrop (the dialog element itself) closes it.
+	dialog?.addEventListener("click", (event) => {
+		if (event.target === dialog) dialog.close();
+	});
+	dialog?.addEventListener("close", () => {
+		stage?.replaceChildren();
+		opener?.focus();
+	});
+</script>
 
 <style is:global>
 	.branding-code pre {
@@ -408,5 +442,64 @@ const showLogos = [
 		.brand-asset--wide {
 			grid-column: auto;
 		}
+	}
+
+	.brand-asset__open {
+		appearance: none;
+		font: inherit;
+		color: inherit;
+		width: 100%;
+		cursor: zoom-in;
+	}
+	.brand-asset__open:focus-visible {
+		outline: 2px solid var(--colors-academy-accent);
+		outline-offset: 4px;
+	}
+	.brand-lightbox {
+		--logo-surface: var(--colors-academy-text);
+		width: min(92vw, 56rem);
+		max-height: 92vh;
+		padding: 0;
+		border: 1px solid var(--colors-academy-border);
+		border-radius: 4px;
+		background: var(--colors-academy-canvas);
+		color: var(--colors-academy-text);
+	}
+	.brand-lightbox::backdrop {
+		background: rgb(0 0 0 / 0.75);
+	}
+	.brand-lightbox__bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 1rem;
+		padding: 0.75rem 1rem;
+		border-bottom: 1px solid var(--colors-academy-border);
+	}
+	.brand-lightbox__title { margin: 0; font-weight: 700; }
+	.brand-lightbox__close {
+		min-height: 44px;
+		padding: 0.5rem 1rem;
+		border: 1px solid var(--colors-academy-border);
+		border-radius: 4px;
+		background: transparent;
+		color: inherit;
+		font: inherit;
+		cursor: pointer;
+	}
+	.brand-lightbox__stage {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		padding: 1.5rem;
+		max-height: calc(92vh - 4.5rem);
+		overflow: auto;
+	}
+	.brand-lightbox__stage .brand-logo { min-height: 20rem; }
+	.brand-lightbox__stage img {
+		max-width: 100%;
+		max-height: calc(92vh - 8rem);
+		width: auto !important;
+		height: auto !important;
 	}
 </style>
