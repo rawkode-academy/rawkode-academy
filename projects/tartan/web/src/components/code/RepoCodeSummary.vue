@@ -20,7 +20,9 @@ import { useResource } from "../../lib/resource.ts";
 import { absoluteTime, relativeTime } from "../../lib/time.ts";
 import { repoParams } from "../../lib/paths.ts";
 
-const props = defineProps<{ org: string; repo: string }>();
+/** `root`: a project's directory, whose README, files and changes are shown instead. */
+const props = defineProps<{ org: string; repo: string; root?: string }>();
+const rootParts = computed(() => (props.root ?? "").split("/").filter(Boolean));
 const emit = defineEmits<{ code: [hasCode: boolean] }>();
 
 /** How many changes the overview lists before pointing at the full history. */
@@ -32,25 +34,29 @@ const head = computed(() => refs.data.value?.head);
 watch(head, (value) => emit("code", !!value));
 
 // History also waits on server-side Jujutsu enrichment; a slow or failed history call should
-// not hide a README that has already arrived (and vice versa).
+// not hide a README that has already arrived (and vice versa). Watch the project root separately
+// so switching paths cancels the old reads without refetching the repository's default branch.
+const root = () => props.root ?? "";
 const listing = useResource(async (signal) => {
 	const branch = head.value;
-	if (branch) return client.code.tree(props.org, props.repo, branch.sha, "", signal);
-}, [head]);
+	if (branch) return client.code.tree(props.org, props.repo, branch.sha, root(), signal);
+}, [head, root]);
 const recent = useResource(async (signal) => {
 	const branch = head.value;
-	if (branch) return client.code.commits(props.org, props.repo, { ref: branch.name, n: RECENT }, signal);
-}, [head]);
+	if (branch) return client.code.commits(props.org, props.repo, { ref: branch.name, path: root() || undefined, n: RECENT }, signal);
+}, [head, root]);
 
 const route = (name: string, extra: Record<string, unknown> = {}) => ({
 	name,
 	params: { ...repoParams(props.org, props.repo), ...extra },
 });
 const changeLink = (sha: string) => route("change", { sha });
-const codeLink = computed(() => route("code-tree", { rest: head.value ? [head.value.name] : [] }));
+const codeLink = computed(() =>
+	route("code-tree", { rest: head.value ? [head.value.name, ...rootParts.value] : [] })
+);
 const readmeLink = computed(() => {
 	const readme = listing.data.value?.readme;
-	return head.value && readme ? route("code-blob", { rest: [head.value.name, readme.name] }) : null;
+	return head.value && readme ? route("code-blob", { rest: [head.value.name, ...rootParts.value, readme.name] }) : null;
 });
 
 const cardStyles = card();
@@ -136,7 +142,7 @@ const styles = {
 				<MarkdownView :source="listing.data.value.readme.contents" />
 			</div>
 			<p v-else-if="listing.data.value" :class="styles.empty">
-				No README at the root of {{ head.name }}.
+				No README in {{ props.root ? `${props.root} on ` : "the root of " }}{{ head.name }}.
 				{{ listing.data.value.entries.length }} entries.
 			</p>
 		</section>

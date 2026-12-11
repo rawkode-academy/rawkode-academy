@@ -61,7 +61,7 @@ describe("person RSS request-time contracts", () => {
 		collections.videos = [entry("talk")];
 		const response = await GET(context("person"));
 		const xml = await response.text();
-		expect(prerender).toBe(false);
+		expect(prerender).toBe(true);
 		expect(response.status).toBe(200);
 		expect(response.headers.get("Content-Type")).toBe(
 			"application/rss+xml; charset=utf-8",

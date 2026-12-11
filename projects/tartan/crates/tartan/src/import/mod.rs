@@ -300,6 +300,7 @@ async fn start(
         let repo = state.tree.repo(&state.client, &path).await?;
         let installed = repo_handle(&state.client, &repo.id, repo.pool.clone())?
             .send(InstallationQuery {
+                project: String::new(),
                 extension_id: ISSUES.to_owned(),
             })
             .await?;
@@ -312,28 +313,29 @@ async fn start(
     };
 
     let issues = body.issues;
-    let mut steps = Vec::new();
-    let step = |id, title, wanted: bool| Step {
+    // Only the steps this import takes: a code import never shows Issues, nor an issues import
+    // the branches and tags.
+    let step = |id, title| Step {
         id,
         title,
-        state: if wanted {
-            StepState::Pending
-        } else {
-            StepState::Skipped
-        },
+        state: StepState::Pending,
         detail: None,
     };
-    steps.push(Step {
+    let mut steps = vec![Step {
+        state: StepState::Done,
         detail: Some(if body.code {
             format!("Created {path}")
         } else {
             format!("Importing into {path}")
         }),
-        ..step("repository", "Repository", true)
-    });
-    steps.push(step("code", "Branches and tags", body.code));
-    steps.push(step("issues", "Issues", issues));
-    steps[0].state = StepState::Done;
+        ..step("repository", "Repository")
+    }];
+    if body.code {
+        steps.push(step("code", "Branches and tags"));
+    }
+    if issues {
+        steps.push(step("issues", "Issues"));
+    }
     let job = Job {
         id: format!("imp_{}", random_id()),
         account: principal.account.clone(),
@@ -597,6 +599,7 @@ impl Run {
             let reply = crate::extension_routes::call_extension(
                 &self.state,
                 &self.repo,
+                "",
                 ISSUES,
                 "tools",
                 "import".to_owned(),

@@ -201,7 +201,7 @@ const subtitle = article.data.openGraph?.subtitle || article.data.subtitle;
 				limit={RELATED_ARTICLE_LIMIT}
 			/>
 			<RelatedVideos currentArticle={article} limit={3} />
-			<NewsletterCTA />
+			<NewsletterCTA server:defer />
 		</div>
 	</div>
 </Page>

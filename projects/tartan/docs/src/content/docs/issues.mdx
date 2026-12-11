@@ -77,6 +77,10 @@ Every issue's `author` is whoever called `create`: a signed-in person is `{"kind
 | `create` | a new issue (`title`, `body`, `project`, `properties`) |
 | `update` | title, body, `properties` or state in one write (`expectedVersion` guards against concurrent edits) |
 | `close`, `reopen` | change the state |
+| `comment` | add a comment |
+| `import` | issues from another forge (`source: "github"`), keeping their numbers and authors; or, with `source: "tartan"`, an issue moved from another Issues installation, which takes the next free number |
+| `export` | one issue with every comment, in the form `import` takes with `source: "tartan"` |
+| `moved` | comment, close and record `issue.moved` for an issue the forge moved elsewhere |
 
 An issue is `{number, title, project, state, author, createdAt, updatedAt, closedAt, properties, version}`, with `body` from `get`, `create` and the issue view. `properties` holds the stored values with the configured defaults filled in.
 
@@ -86,6 +90,10 @@ Issues contributes the page `issues`, opened by a `repo.tab` with the open count
 
 The forge's participants (`participants` in [the deployment configuration](/deploying/#owners-readers-and-participants)) may open issues and comment: `create` and `comment`, as tools and as actions, are declared `participate`. A participant's new issue has a title and a body only, since `create` refuses their property values with `denied`, and the composer they see has no property pickers. Editing, closing and reopening stay `write`. See [UI contributions](/extensions/#ui-contributions).
 
+## Moving issues
+
+The forge moves an issue between the repository's Issues and its projects' with `export`, `import` and `moved`: **Move to…** on the issue page, or `POST …/-/issues/<number>/move`. See [Projects](/projects/#moving-issues).
+
 ## Events
 
-Every write emits `x.issues.tartan.rawkode.academy.issue.created` or `.updated` with the issue's number, title, project, state, stored `properties`, version and update time, but not its body. Other extensions keep a copy by keeping the highest version.
+Every write emits `x.issues.tartan.rawkode.academy.issue.created` or `.updated` with the issue's number, title, project, state, stored `properties`, version and update time, but not its body. Other extensions keep a copy by keeping the highest version. A moved issue also emits `x.issues.tartan.rawkode.academy.issue.moved` with its number, title and where it went (`to`).

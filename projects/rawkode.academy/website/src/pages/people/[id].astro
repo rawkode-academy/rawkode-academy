@@ -1,8 +1,15 @@
 ---
+import { getCollection as __getCollection } from "@/lib/live-content";
 import { academyDocument, academyLayout } from "@rawkodeacademy/design-system";
 const doc = academyDocument();
 const styles = academyLayout({ width: "reading" });
-export const prerender = false;
+export const prerender = true;
+
+export async function getStaticPaths() {
+	const entries = await __getCollection("people");
+	return entries.map((entry) => ({ params: { id: entry.id } }));
+}
+
 
 import Page from "@/wrappers/page.astro";
 import {

@@ -1,9 +1,16 @@
+import { getCollection as __getCollection } from "@/lib/live-content";
 import type { APIContext } from "astro";
 import { getPublishedVideos } from "@/lib/content";
 import { setContentCache } from "@/lib/live-content";
 import { buildWatchVideoSeoText } from "@/utils/watch-video-seo";
 
-export const prerender = false;
+export const prerender = true;
+
+export async function getStaticPaths() {
+	const entries = await __getCollection("videos", ({ data }) => data.publishedAt <= new Date());
+	return entries.map((entry) => ({ params: { slug: entry.data.slug } }));
+}
+
 
 const DEFAULT_SITE_URL = "https://rawkode.academy";
 

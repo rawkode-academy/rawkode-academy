@@ -40,6 +40,7 @@ pub mod deployment;
 pub mod did;
 mod files;
 pub mod identity_ref;
+mod projects;
 pub mod signing;
 
 use std::collections::BTreeMap;
@@ -50,13 +51,16 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use crate::files::{ConfigFiles, ConfigSource, DirEntry, LIMITS, Limits, load};
+pub use crate::files::{
+    ConfigFiles, ConfigSource, DirEntry, LIMITS, Limits, TREE_LIMITS, load, load_tree, tree_wants,
+};
+pub use crate::projects::{Discovered, Project, discover, evaluate_project, valid_project_name};
 
 /// The CUE package a repository's configuration is.
 pub const PACKAGE: &str = "tartan";
 
 /// The file that makes a directory a CUE module.
-const MODULE_FILE: &str = "cue.mod/module.cue";
+pub(crate) const MODULE_FILE: &str = "cue.mod/module.cue";
 
 /// The newest CUE language version the evaluator (cuengine, CUE v0.18) takes. The evaluator
 /// leaves out a package whose module declares a newer one without saying why, so the forge
@@ -69,7 +73,7 @@ static LANGUAGE_FIELD: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// The language version `cue.mod/module.cue` declares.
-fn language_version(module: &str) -> Option<String> {
+pub(crate) fn language_version(module: &str) -> Option<String> {
     LANGUAGE_FIELD
         .captures(module)
         .and_then(|c| c.get(1))
@@ -77,7 +81,7 @@ fn language_version(module: &str) -> Option<String> {
 }
 
 /// Whether semantic version `a` is newer than `b`, by major, minor and patch.
-fn newer(a: &str, b: &str) -> bool {
+pub(crate) fn newer(a: &str, b: &str) -> bool {
     let parse = |v: &str| -> Option<(u64, u64, u64)> {
         let core = v.strip_prefix('v')?.split(['-', '+']).next()?;
         let mut parts = core.split('.').map(str::parse::<u64>);
@@ -99,6 +103,11 @@ pub struct Config {
     /// The signing rule, when the configuration sets `signing`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing: Option<signing::SigningRule>,
+    /// The `projects` field: what every project of the repository is configured with before
+    /// its own package (see [`evaluate_project`]). It is not part of the repository's own
+    /// configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<Value>,
 }
 
 /// One extension's entry.
@@ -181,7 +190,7 @@ const TRANSIENT_REGISTRY_FAILURES: &[&str] = &[
 
 /// Sorts an evaluation failure: one the registry caused by failing may not recur, any other
 /// will.
-fn classify(message: String) -> ConfigError {
+pub(crate) fn classify(message: String) -> ConfigError {
     if TRANSIENT_REGISTRY_FAILURES
         .iter()
         .any(|fragment| message.contains(fragment))
@@ -292,6 +301,20 @@ pub fn check(value: Value) -> Result<Config, ConfigError> {
         return invalid("the package tartan is not a struct".into());
     };
     let mut config = Config::default();
+    if let Some(projects) = root.remove("projects") {
+        if !projects.is_object() {
+            return invalid("projects is not a struct".into());
+        }
+        // Checked as a project's configuration would be, so a mistake shows on the commit.
+        let defaults = check(projects.clone())?;
+        if defaults.signing.is_some() {
+            return invalid("projects.signing: the signing rule is the repository's".into());
+        }
+        if defaults.projects.is_some() {
+            return invalid("projects.projects: projects do not nest".into());
+        }
+        config.projects = Some(projects);
+    }
     if let Some(signing) = root.remove("signing") {
         config.signing = Some(signing::check(signing)?);
     }
@@ -346,7 +369,7 @@ pub fn check(value: Value) -> Result<Config, ConfigError> {
     Ok(config)
 }
 
-fn write(dir: &Path, name: &str, contents: &str) -> Result<(), ConfigError> {
+pub(crate) fn write(dir: &Path, name: &str, contents: &str) -> Result<(), ConfigError> {
     let path = dir.join(name);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| ConfigError::Evaluator(e.to_string()))?;

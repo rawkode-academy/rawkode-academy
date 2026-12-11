@@ -1,4 +1,5 @@
 ---
+import { getCollection as __getCollection } from "@/lib/live-content";
 import { academyDocument, academyLayout, button } from "@rawkodeacademy/design-system";
 const doc = academyDocument();
 const styles = academyLayout({ width: "reading" });
@@ -19,7 +20,13 @@ import Breadcrumb from "@/components/breadcrumb/Breadcrumb.astro";
 import { localDate } from "@/lib/local-time";
 import { buildTechnologyTags } from "@/lib/technology-tags";
 
-export const prerender = false;
+export const prerender = true;
+
+export async function getStaticPaths() {
+	const entries = await __getCollection("learningPaths");
+	return entries.map((entry) => ({ params: { slug: entry.id } }));
+}
+
 
 const learningPath = await getEntry("learningPaths", Astro.params.slug);
 if (!learningPath) {
@@ -184,7 +191,7 @@ const pageDescription = learningPath.data.description;
 			<ArticleTOC headings={headings} maxDepth={3} />
 		</div>
 
-		<NewsletterCTA
+		<NewsletterCTA server:defer
 			class={doc.section ?? ""}
 			audience="learning-paths"
 			badge="Learning path updates"

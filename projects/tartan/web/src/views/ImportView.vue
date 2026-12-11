@@ -16,6 +16,7 @@ import Icon from "../components/ui/Icon.vue";
 import PageHeader from "../components/ui/PageHeader.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import { hasRight } from "../lib/account.ts";
+import { isNotFound } from "../lib/api.ts";
 import { client } from "../lib/client.ts";
 import { githubRepository, slugFromName } from "../lib/import.ts";
 import { nodeLocation } from "../lib/paths.ts";
@@ -61,13 +62,23 @@ const stop = () => {
 };
 onBeforeUnmount(stop);
 
+/** Why following stopped: the forge no longer knows the job. */
+const LOST =
+	"The forge restarted during the import, so it no longer knows this job. Open the repository to see which branches arrived; if some are missing, delete it and import again.";
+
+/** Consecutive failed polls; the page keeps trying, more slowly, and says so after a few. */
+const misses = ref(0);
+const MISSES_SHOWN = 3;
+
 /** Follows `id` until it finishes. */
 const follow = (id: string) => {
 	stop();
+	misses.value = 0;
 	const poll = async () => {
 		polling = new AbortController();
 		try {
 			const next = await client.getImport(id, polling.signal);
+			misses.value = 0;
 			const was = job.value?.state;
 			job.value = next;
 			if (next.state === "running") {
@@ -78,7 +89,25 @@ const follow = (id: string) => {
 			}
 		} catch (cause) {
 			if (cause instanceof DOMException && cause.name === "AbortError") return;
-			error.value = cause;
+			if (isNotFound(cause) && job.value?.id === id) {
+				// Jobs live in the gateway's memory: after a restart the job is gone, and what was
+				// imported so far stays.
+				const lost = job.value;
+				job.value = {
+					...lost,
+					state: "failed",
+					error: LOST,
+					steps: lost.steps.map((step) => (step.state === "running" || step.state === "pending" ? { ...step, state: "skipped" } : step)),
+				};
+				return;
+			}
+			if (job.value?.id !== id) {
+				error.value = cause;
+				return;
+			}
+			// A dropped connection (a phone waking, a deploy) is not the end of the import.
+			misses.value += 1;
+			timer = setTimeout(poll, Math.min(1500 * 2 ** misses.value, 15_000));
 		}
 	};
 	void poll();
@@ -218,6 +247,9 @@ const styles = {
 					</li>
 				</ol>
 				<Alert v-if="job.state === 'failed'" tone="danger" title="The import stopped">{{ job.error }}</Alert>
+				<Alert v-else-if="misses >= MISSES_SHOWN" tone="warning" title="Can’t reach the forge">
+					Still trying: the import goes on without this page.
+				</Alert>
 				<div :class="styles.actions">
 					<Button variant="ghost" @click="again">Import another</Button>
 					<Button v-if="job.state !== 'running' || job.code" variant="solid" icon="repo" :to="nodeLocation(job.path)">

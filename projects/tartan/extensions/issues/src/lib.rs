@@ -5,8 +5,10 @@
 //! name to that path and refuses a project with the extension switched off.
 //!
 //! - tools (`issues_<name>` over MCP): `list`, `get`, `properties`, `create`,
-//!   `update`, `close`, `reopen`, `comment` and `import` (issues from another forge, with
-//!   their own numbers and authors), also exported to other extensions as
+//!   `update`, `close`, `reopen`, `comment`, `import` (issues from another forge, with
+//!   their own numbers and authors, or moved from another Issues installation), `export` and
+//!   `moved` (the two ends of the kernel's move between a repository and its projects), also
+//!   exported to other extensions as
 //!   `issues.tartan.rawkode.academy/issues@1`;
 //! - typed properties from the repository's configuration
 //!   (`settings.properties`, typed with `tartan.rawkode.academy/types` through Issues' CUE
@@ -124,14 +126,32 @@ pub fn tool(name: &str, args: &Value, actor: Option<&Actor>, access: Access) -> 
 		"import" => {
 			let mut imported = Vec::new();
 			let mut skipped = Vec::new();
+			let mut dropped = serde_json::Map::new();
 			for issue in import::import_args(args, &defs)? {
-				if store::import(&issue)? {
-					imported.push(issue.number);
-				} else {
-					skipped.push(issue.number);
+				match store::import(&issue)? {
+					store::Imported::Added(number) => {
+						imported.push(number);
+						if !issue.dropped.is_empty() {
+							dropped.insert(number.to_string(), json!(issue.dropped));
+						}
+					}
+					store::Imported::Skipped(number) => skipped.push(number),
 				}
 			}
-			Ok(json!({ "imported": imported, "skipped": skipped }))
+			Ok(json!({ "imported": imported, "skipped": skipped, "dropped": dropped }))
+		}
+		"export" => {
+			let found = scoped(args)?;
+			let comments = store::all_comments(found.number)?;
+			Ok(json!({ "issue": issue::export_json(&found, &comments) }))
+		}
+		"moved" => {
+			let number = issue::number_arg(args)?;
+			let to = issue::text_arg(args, "to", 300)?;
+			let note = issue::comment_body(&json!({ "body": args["note"] }))?;
+			let (moved, changed) = store::mark_moved(number, &to, &note, &issue::author_of(actor)?)?
+				.ok_or_else(|| not_found(number))?;
+			Ok(json!({ "issue": issue::issue_json(&moved, false, &defs), "changed": changed }))
 		}
 		_ => Err(Error::not_found(format!("tool {name}"))),
 	}

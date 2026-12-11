@@ -509,6 +509,8 @@ pub fn tree_class(method: &Method, target: Option<&TreeTarget>, rights: Rights) 
     let limited = rights.read && !rights.write;
     match target.map(|target| &target.resource) {
         Some(Resource::Recheck(_)) => RouteClass::Recheck,
+        // Moving an issue closes it and opens another: a write, as Issues' own tools check.
+        Some(Resource::MoveIssue(_)) if !is_get => RouteClass::Write,
         Some(Resource::ExtensionCall { call, .. }) if !is_get => {
             let admitted = call == "render"
                 || (call == "tools" && limited)

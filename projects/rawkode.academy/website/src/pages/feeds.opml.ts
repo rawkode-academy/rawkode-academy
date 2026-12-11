@@ -60,6 +60,8 @@ const itemReferencesTechnology = (
 		sameId(typeof value === "string" ? value : value?.id, technologyId),
 	);
 
+export const prerender = true;
+
 export const GET: APIRoute = async (context) => {
 	const { site } = context;
 	const now = new Date();

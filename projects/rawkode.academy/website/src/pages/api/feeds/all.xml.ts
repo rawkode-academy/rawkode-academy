@@ -25,6 +25,8 @@ import type { RSSFeedItem } from "@astrojs/rss";
 
 const logger = createLogger("feeds");
 
+export const prerender = true;
+
 export async function GET(context: APIContext) {
 	const now = new Date();
 	const site = normalizeSiteUrl(context.site);

@@ -75,8 +75,8 @@ onUnmounted(() => {
 		v-else-if="fallbackVideoId"
 		:video="fallbackVideoId"
 		:thumbnail-url="thumbnailUrl"
-		:initial-position="fallbackInitialPosition ?? 0"
-		:is-authenticated="fallbackIsAuthenticated ?? false"
+		:initial-position="fallbackInitialPosition"
+		:is-authenticated="fallbackIsAuthenticated"
 	/>
 	<img
 		v-else

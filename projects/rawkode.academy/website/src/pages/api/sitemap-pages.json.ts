@@ -269,6 +269,8 @@ async function generateNavigationItems(
 	return { items: navigationItems, complete: true };
 }
 
+export const prerender = true;
+
 export const GET: APIRoute = async (context) => {
 	const { url } = context;
 	try {

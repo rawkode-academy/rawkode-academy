@@ -14,7 +14,7 @@ import {
 	renderAndSanitizeArticles,
 } from "../../../lib/feed-utils";
 
-export const prerender = false;
+export const prerender = true;
 
 export async function GET(context: APIContext) {
 	const articles = await getCollection("articles");

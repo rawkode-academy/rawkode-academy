@@ -1,3 +1,4 @@
+import { getCollection as __getCollection } from "@/lib/live-content";
 import type { APIContext } from "astro";
 import { generateRssFeed } from "feedsmith";
 import { getVideoThumbnailUrl } from "@/lib/video-thumbnail";
@@ -10,7 +11,13 @@ import {
 	setContentCache,
 } from "@/lib/live-content";
 
-export const prerender = false;
+export const prerender = true;
+
+export async function getStaticPaths() {
+	const entries = await __getCollection("shows", ({ data }) => data.publish && data.status !== "coming-soon");
+	return entries.map((entry) => ({ params: { showId: entry.id } }));
+}
+
 
 /**
  * Generate a squared podcast artwork URL using Cloudflare Image Resizing.

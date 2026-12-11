@@ -122,7 +122,7 @@ describe("News publication eligibility", () => {
 				.map((entry) => entry.id),
 		).toEqual(["published", "boundary"]);
 	});
-	it("serves only published stories from the actual server-rendered detail route", async () => {
+	it("serves only published stories from the actual prerendered detail route", async () => {
 		const served: string[] = [];
 		for (const entry of [...fixtures, story("unknown", now)]) {
 			const slug = entry.id;
@@ -134,8 +134,8 @@ describe("News publication eligibility", () => {
 		}
 		expect(served).toEqual(["published", "boundary"]);
 		const source = frontmatter("[...slug].astro");
-		expect(source).toContain("export const prerender = false;");
-		expect(source).not.toContain("getStaticPaths");
+		expect(source).toContain("export const prerender = true;");
+		expect(source).toContain("getStaticPaths");
 		expect(source).toContain(
 			"if (!article) return new Response(null, { status: 404 });",
 		);
@@ -143,7 +143,7 @@ describe("News publication eligibility", () => {
 	it("caches both routes on the news collection so scheduled stories appear on time", () => {
 		for (const file of ["index.astro", "[...slug].astro"]) {
 			const source = frontmatter(file);
-			expect(source).toContain("export const prerender = false;");
+			expect(source).toContain("export const prerender = true;");
 			expect(source).toMatch(
 				/await setContentCache\(Astro, \{[\s\S]*?collections: \[[^\]]*"news"/,
 			);

@@ -3,14 +3,24 @@
 import { inject, type InjectionKey, type ComputedRef } from "vue";
 import type { Contributions } from "./contributions.ts";
 import type { Resource } from "./resource.ts";
-import type { Installation, RepoView } from "./types.ts";
+import type { Installation, ProjectInfo, RepoView } from "./types.ts";
 
 export interface RepoContext {
 	org: ComputedRef<string>;
 	repo: ComputedRef<string>;
 	info: Resource<RepoView>;
+	/** Its cuenv projects (none for a repository that is not a monorepo). */
+	projects: Resource<ProjectInfo[]>;
+	/** The project the page is in (`/-/p/<name>`), or null for the repository's own pages. */
+	project: ComputedRef<string | null>;
+	/**
+	 * Where the page's installations are: the repository's slug, or its project's scope (see
+	 * `scopeOf`). Pass it instead of `repo` to reach extensions.
+	 */
+	scope: ComputedRef<string>;
+	/** The installations of `scope`. */
 	extensions: Resource<Installation[]>;
-	/** The UI its extensions contribute, once listed. */
+	/** The UI the installations of `scope` contribute, once listed. */
 	contributions: ComputedRef<Contributions | undefined>;
 	/** Lists the installations and contributions again, as after a push. */
 	refreshExtensions: () => void;

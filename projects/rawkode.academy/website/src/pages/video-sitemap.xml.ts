@@ -6,7 +6,7 @@ import { toAbsoluteUrl } from "@/lib/sitemaps";
 import { getVideoThumbnailUrl } from "@/lib/video-thumbnail";
 import { normalizeTechnologyReferences } from "@/utils/normalize-technology-refs";
 
-export const prerender = false;
+export const prerender = true;
 
 const DEFAULT_SITE_URL = "https://rawkode.academy";
 const MAX_VIDEO_DURATION_SECONDS = 28_800;

@@ -607,10 +607,10 @@ describe("authored course contracts", () => {
 		"src/pages/courses/[course]/[slug].astro",
 		"src/pages/learning-paths/index.astro",
 		"src/pages/learning-paths/[slug].astro",
-	])("server-renders %s from the live content layer with cache tags", (path) => {
+	])("prerenders %s from the live content layer with cache tags", (path) => {
 		const source = read(path);
-		expect(source).toContain("export const prerender = false;");
-		expect(source).not.toMatch(/getStaticPaths|astro:content|astro:assets/);
+		expect(source).toContain("export const prerender = true;");
+		expect(source).not.toMatch(/astro:content|astro:assets/);
 		expect(source).toContain('from "@/lib/live-content"');
 		expect(source.match(/await setContentCache\(Astro, \{/g)).toHaveLength(1);
 	});

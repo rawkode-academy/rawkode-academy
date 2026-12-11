@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import { setAccount } from "../../lib/account.ts";
-import { sampleOwner } from "../../lib/sandbox.ts";
+import { sampleOwner, sampleState } from "../../lib/sandbox.ts";
 import { SAMPLE_COMMITS, SAMPLE_CONFLICTED, SAMPLE_EARLIER_REVISION } from "../../lib/sandbox/code.ts";
 import { gateway, mountAt, settleUntil } from "../../test-utils.ts";
 
@@ -106,6 +106,29 @@ test.each([
 	}
 	await settleUntil(() => wrapper.text().includes(second));
 	expect(wrapper.text()).toContain(second);
+});
+
+test("a project overview scopes the files and history to its current directory", async () => {
+	const state = sampleState();
+	state.orgs.get("acme")!.repos.get("api")!.projects = ["docs", "src"].map((root) => ({
+		name: root, root, sha: tip!.sha, installations: [],
+	}));
+	const { calls, fetch } = gateway(state);
+	setAccount(sampleOwner());
+	const { wrapper, router } = await mountAt("/acme/api/-/p/docs");
+	for (const root of ["docs", "src"]) {
+		if (root !== "docs") await router.push(`/acme/api/-/p/${root}`);
+		const text = `No README in ${root} on main`;
+		await settleUntil(() => wrapper.text().includes(text));
+		expect(wrapper.text()).toContain(text);
+		expect(wrapper.find("a[href='/acme/api/-/tree/main/" + root + "']").text()).toContain("Browse code");
+		expect(calls).toContain(`GET /-/api/tree/acme/api/-/code/tree/${tip!.sha}/${root}`);
+		expect(fetch.mock.calls.some(([input]) => {
+			const url = new URL(String(input), "http://forge.invalid");
+			return url.pathname.endsWith("/code/commits") && url.searchParams.get("path") === root;
+		})).toBe(true);
+	}
+	wrapper.unmount();
 });
 
 test("a change lists its revisions, and compares with an earlier one", async () => {
