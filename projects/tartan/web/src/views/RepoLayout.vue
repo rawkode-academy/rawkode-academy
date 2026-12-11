@@ -132,20 +132,16 @@ const deleting = ref(false);
 const runsIssues = computed(() => (extensions.data.value ?? []).some((i) => i.extension_id === "issues.tartan.rawkode.academy"));
 const styles = {
 	head: css({ mb: { base: "5", md: "6" }, display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: { base: "3", md: "4" } }),
-	titleRow: css({ display: "flex", alignItems: "center", gap: "3", minW: 0 }),
-	mark: css({
+	titleRow: css({
 		display: "grid",
-		placeItems: "center",
-		flexShrink: 0,
-		w: "9",
-		h: "9",
-		borderRadius: "lg",
-		bg: "bg.surface",
-		borderWidth: "1px",
-		borderColor: "border.default",
-		color: "fg.muted",
-		boxShadow: "xs",
+		gridTemplateColumns: { base: "minmax(0, 1fr)", lg: "minmax(0, 1fr) fit-content(60%)" },
+		alignItems: "center",
+		gap: "3",
+		minW: 0,
 	}),
+	identity: css({ display: "flex", alignItems: "center", gap: "3", minW: 0 }),
+	avatar: css({ flexShrink: 0 }),
+	switcher: css({ minW: "0", maxW: "full" }),
 	title: css({
 		display: "flex",
 		alignItems: "baseline",
@@ -160,7 +156,15 @@ const styles = {
 	orgPart: css({ color: "fg.muted", fontWeight: "normal", _hover: { color: "accent.fg" } }),
 	slash: css({ color: "fg.subtle", fontWeight: "normal" }),
 	pool: css({ flexShrink: 0, display: { base: "none", sm: "inline-flex" } }),
-	actions: css({ ml: "auto", display: "flex", alignItems: "center", gap: "2", flexShrink: 0 }),
+	actions: css({
+		display: "flex",
+		flexWrap: "wrap",
+		alignItems: "center",
+		justifyContent: { base: "flex-start", lg: "flex-end" },
+		gap: "2",
+		minW: 0,
+		_empty: { display: "none" },
+	}),
 	cloneBody: css({ display: "grid", gap: "2" }),
 	cloneLabel: css({ fontSize: "sm", color: "fg.muted" }),
 	cloneField: css({
@@ -231,20 +235,22 @@ const styles = {
 	<template v-else>
 		<header :class="styles.head">
 			<div :class="styles.titleRow">
-				<Avatar :name="joinPath(props.org, props.repo)" shape="square" size="lg" />
-				<h1 :class="styles.title">
-					<template v-for="group in ancestry(props.org)" :key="group.path">
-						<RouterLink :to="nodeLocation(group.path)" :class="styles.orgPart">{{ group.slug }}</RouterLink>
-						<span :class="styles.slash" aria-hidden="true">/</span>
-					</template>
-					<RouterLink v-if="focused && project" :to="repoLocation(props.org, props.repo)" :class="styles.orgPart">{{ props.repo }}</RouterLink>
-					<span v-else>{{ props.repo }}</span>
-				</h1>
-				<span v-if="focused" data-testid="project-switcher">
-					<Picker v-model="switched" :options="switcherOptions" label="Project" width="22rem" />
-				</span>
-				<Badge v-if="info.data.value?.hosted_in" :class="styles.pool" tone="neutral">pool {{ info.data.value.hosted_in }}</Badge>
-				<div :class="styles.actions">
+				<div :class="styles.identity" data-testid="repo-identity">
+					<Avatar :class="styles.avatar" :name="joinPath(props.org, props.repo)" shape="square" size="lg" />
+					<h1 :class="styles.title">
+						<template v-for="group in ancestry(props.org)" :key="group.path">
+							<RouterLink :to="nodeLocation(group.path)" :class="styles.orgPart">{{ group.slug }}</RouterLink>
+							<span :class="styles.slash" aria-hidden="true">/</span>
+						</template>
+						<RouterLink v-if="focused && project" :to="repoLocation(props.org, props.repo)" :class="styles.orgPart">{{ props.repo }}</RouterLink>
+						<span v-else>{{ props.repo }}</span>
+					</h1>
+					<Badge v-if="info.data.value?.hosted_in" :class="styles.pool" tone="neutral">pool {{ info.data.value.hosted_in }}</Badge>
+				</div>
+				<div :class="styles.actions" data-testid="repo-actions">
+					<span v-if="focused" :class="styles.switcher" data-testid="project-switcher">
+						<Picker v-model="switched" :options="switcherOptions" label="Project" width="22rem" />
+					</span>
 					<Popover v-if="info.data.value" v-model:open="cloneOpen" title="Clone" align="end" width="26rem">
 						<template #trigger>
 							<Button size="sm" variant="outline" icon="download" icon-end="chevron-down">Clone</Button>
