@@ -29,6 +29,30 @@ describe("requests", () => {
 		expect(JSON.parse(String(calls[0]!.init.body))).toEqual({ kind: "group", slug: "acme" });
 	});
 
+	test("a stalled node lookup fails explicitly, and can be retried", async () => {
+		const deadline = new AbortController();
+		const nextDeadline = new AbortController();
+		const timeout = vi.spyOn(AbortSignal, "timeout")
+			.mockReturnValueOnce(deadline.signal)
+			.mockReturnValueOnce(nextDeadline.signal);
+		const fetch = vi.fn<typeof globalThis.fetch>()
+			.mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
+				const signal = init?.signal;
+				signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+			}))
+			.mockResolvedValueOnce(Response.json({ kind: "repo", path: "acme/api" }));
+		try {
+			const client = createClient({ fetch });
+			const failed = expect(client.node("acme/api", new AbortController().signal))
+				.rejects.toThrow("The repository or group took too long to load.");
+			deadline.abort(new DOMException("Timed out", "TimeoutError"));
+			await failed;
+			await expect(client.node("acme/api")).resolves.toMatchObject({ kind: "repo", path: "acme/api" });
+		} finally {
+			timeout.mockRestore();
+		}
+	});
+
 	test("asks for many people in one request", async () => {
 		const { calls, fetch } = stub(200, {});
 		await createClient({ fetch }).people(["did:plc:a7lic3a7lic3a7lic3a7lic3", "did:web:rawkode.dev"]);

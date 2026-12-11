@@ -23,18 +23,21 @@ import { basePath, type Contribution, pagePath, resolveAlias, tabs as tabsOf } f
 import { iconFor } from "../lib/icons.ts";
 import { repoContextKey } from "../lib/repo-context.ts";
 import { useResource } from "../lib/resource.ts";
+import type { RepoView } from "../lib/types.ts";
 import { settings } from "../lib/settings.ts";
 import { ancestry, joinPath, nodeLocation, projectLocation, repoLocation, repoParams, scopeOf, unscope } from "../lib/paths.ts";
 
 /** `overview`: show the repository's overview (its path's own page) instead of a routed page. */
-const props = defineProps<{ org: string; repo: string; overview?: boolean }>();
+const props = defineProps<{ org: string; repo: string; overview?: boolean; resolved?: RepoView }>();
 const route = useRoute();
 const router = useRouter();
 
 const org = computed(() => props.org);
 const repo = computed(() => props.repo);
 const sources = [() => props.org, () => props.repo, () => settings.sandbox];
-const info = useResource((signal) => client.getRepo(props.org, props.repo, signal), sources);
+// The canonical overview has already fetched this exact tree endpoint and checked access.
+const info = useResource(async (signal) => props.resolved ?? client.getRepo(props.org, props.repo, signal),
+	[...sources, () => props.resolved]);
 
 // A monorepo's cuenv projects (spec monorepo-projects). A gateway that cannot list them leaves
 // the repository as it was: no projects.
