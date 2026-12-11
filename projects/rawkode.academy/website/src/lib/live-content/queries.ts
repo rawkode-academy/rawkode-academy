@@ -100,6 +100,10 @@ export const SHOW_FIELDS = /* GraphQL */ `
 		coverAlt
 		coverWidth
 		coverHeight
+		logoUrl
+		logoAlt
+		logoWidth
+		logoHeight
 		podcast {
 			guid
 			email
