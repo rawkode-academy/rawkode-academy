@@ -165,8 +165,8 @@ const summarise = (state: JobState): JobSummary => ({
 	...(state.error ? { error: state.error } : {}),
 });
 
-/** The service other Workers bind to (`start`, `status`) and the consumer of the processing queue. */
-export default class VideoProcessing extends WorkerEntrypoint<Env> {
+/** The service other Workers bind to (`start`, `status`; a named export, which a service binding's `entrypoint` needs) and the consumer of the processing queue (the default export). */
+export class VideoProcessing extends WorkerEntrypoint<Env> {
 	/**
 	 * Starts a job. A request whose jobId has already been started returns that job, so a caller may send it again after a timeout.
 	 * Throws if the request is invalid or its source is missing.
@@ -204,3 +204,5 @@ export default class VideoProcessing extends WorkerEntrypoint<Env> {
 		}
 	}
 }
+
+export default VideoProcessing;
