@@ -5,7 +5,7 @@
  */
 import { beforeEach, describe, expect, test } from "vitest";
 import { nodeLocation, repoParams } from "../../lib/paths.ts";
-import { sampleOwner, sampleParticipant, sampleReader, sampleState } from "../../lib/sandbox.ts";
+import { sampleOwner, sampleParticipant, sampleReader, sampleState, type SandboxRepo } from "../../lib/sandbox.ts";
 import { treeNav } from "../../lib/tree-nav.ts";
 import { appRouter, as, mountAt, settleUntil } from "../../test-utils.ts";
 import App from "../../components/App.vue";
@@ -129,6 +129,16 @@ describe("pages", () => {
 	});
 });
 
+const bareRepo = (slug: string): SandboxRepo => ({
+	slug,
+	installs: [],
+	seed: [],
+	events: [],
+	branches: [],
+	commits: new Map(),
+	config: { applied: null, pending: null },
+});
+
 describe("the sidebar tree", () => {
 	test("expands the groups above the page, highlights it, and keeps expansion per browser", async () => {
 		as(sampleOwner());
@@ -178,21 +188,56 @@ describe("the sidebar tree", () => {
 		expect(router.currentRoute.value.fullPath).toBe("/acme/platform/web");
 	});
 
-	test("rows show open issues rolled up, and the heading the total", async () => {
+	test("sidebar tree hides open-issue counts while GroupView keeps them", async () => {
 		as(sampleOwner());
 		const { wrapper } = await mountAt("/acme", App);
 		await settleUntil(() => wrapper.find("[data-testid='tree-toggle-acme']").exists(), 20_000);
 		await wrapper.find("[data-testid='tree-toggle-acme']").trigger("click");
-		await settleUntil(() => wrapper.find("[data-testid='tree-count-acme/api']").exists(), 20_000);
-		const count = (path: string) => Number(wrapper.find(`[data-testid='tree-count-${path}']`).text());
-		const api = count("acme/api");
-		expect(api).toBeGreaterThan(0);
-		expect(count("acme/platform")).toBe(0);
-		expect(count("acme")).toBe(api);
-		expect(wrapper.find("[data-testid=tree-total]").text()).toBe(`${api} open`);
-		await settleUntil(() => wrapper.find("[data-testid='open-issues-acme/api']").exists());
-		expect(wrapper.find("[data-testid='open-issues-acme/api']").text()).toBe(`${api} open issues`);
+		await settleUntil(() => wrapper.find("[data-testid='tree-link-acme/api']").exists(), 20_000);
+		expect(wrapper.find("[data-testid=tree-total]").exists()).toBe(false);
+		expect(wrapper.findAll("[data-testid^='tree-count-']")).toHaveLength(0);
+		await settleUntil(() => wrapper.find("[data-testid='open-issues-acme/api']").exists(), 20_000);
+		expect(wrapper.find("[data-testid='open-issues-acme/api']").text()).toMatch(/^[1-9]\d* open issues?$/);
 	}, 30_000);
+
+	test("lists top-level repositories above groups with a divider", async () => {
+		const state = sampleState();
+		state.repos.set("zebra", bareRepo("zebra"));
+		state.repos.set("alpha", bareRepo("alpha"));
+		as(sampleOwner(), state);
+		const { wrapper } = await mountAt("/", App);
+		await settleUntil(() => wrapper.find("[data-testid='tree-link-zebra']").exists());
+		const topRows = wrapper.findAll("[role=tree] > li");
+		expect(topRows).toHaveLength(4);
+		expect(topRows[0]!.find("[data-testid='tree-link-alpha']").exists()).toBe(true);
+		expect(topRows[1]!.find("[data-testid='tree-link-zebra']").exists()).toBe(true);
+		expect(topRows[2]!.attributes("data-testid")).toBe("tree-divider");
+		expect(topRows[2]!.attributes("role")).toBe("separator");
+		expect(topRows[3]!.find("[data-testid='tree-link-acme']").exists()).toBe(true);
+
+		// Expanding a group adds no divider inside it.
+		await wrapper.find("[data-testid='tree-toggle-acme']").trigger("click");
+		await settleUntil(() => wrapper.find("[data-testid='tree-link-acme/api']").exists());
+		expect(wrapper.findAll("[data-testid=tree-divider]")).toHaveLength(1);
+	});
+
+	test("shows no divider when only groups or only repos exist at the top level", async () => {
+		as(sampleOwner());
+		const groupsOnly = await mountAt("/", App);
+		await settleUntil(() => groupsOnly.wrapper.find("[data-testid='tree-link-acme']").exists());
+		expect(groupsOnly.wrapper.find("[data-testid=tree-divider]").exists()).toBe(false);
+
+		groupsOnly.wrapper.unmount();
+		treeNav.reset();
+
+		const reposState = sampleState();
+		reposState.orgs.clear();
+		reposState.repos.set("handbook", bareRepo("handbook"));
+		as(sampleOwner(), reposState);
+		const reposOnly = await mountAt("/", App);
+		await settleUntil(() => reposOnly.wrapper.find("[data-testid='tree-link-handbook']").exists());
+		expect(reposOnly.wrapper.find("[data-testid=tree-divider]").exists()).toBe(false);
+	});
 });
 
 test("a participant sees what they may do instead of the read-only notice", async () => {
