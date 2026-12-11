@@ -1,7 +1,14 @@
 ---
+import { getCollection as __getCollection } from "@/lib/live-content";
 import { academyDocument, button } from "@rawkodeacademy/design-system";
 const doc = academyDocument();
-export const prerender = false;
+export const prerender = true;
+
+export async function getStaticPaths() {
+	const entries = await __getCollection("shows", ({ data }) => data.publish);
+	return entries.map((entry) => ({ params: { showId: entry.id } }));
+}
+
 
 import {
 	getCollection,
@@ -324,7 +331,7 @@ if (hasEpisodeFeed && showEntry.data.podcast?.artworkUrl) {
  </div>
  </section>
  <section class={doc.section} id="episode-updates">
- <NewsletterCTA
+ <NewsletterCTA server:defer
  audience={`show:${showEntry.data.id}`}
  badge={isComingSoon ? "Coming soon" : isArchived ? "Show updates" : "New episodes by email"}
  headline={`Follow ${showEntry.data.name}`}

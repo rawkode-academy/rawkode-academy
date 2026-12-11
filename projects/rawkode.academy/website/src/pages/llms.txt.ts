@@ -19,6 +19,8 @@ export function summarize(text: string): string {
 	return `${truncated.slice(0, lastSpace > 80 ? lastSpace : SUMMARY_MAX_LENGTH)}…`;
 }
 
+export const prerender = true;
+
 export async function GET(context: APIContext) {
 	const { site } = context;
 	const base = site ?? new URL(DEFAULT_SITE_URL);

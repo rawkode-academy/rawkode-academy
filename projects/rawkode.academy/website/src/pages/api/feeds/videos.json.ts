@@ -7,7 +7,7 @@ import { normalizeTechnologyReferences } from "@/utils/normalize-technology-refs
 
 import { normalizeSiteUrl } from "../../../lib/feed-utils";
 
-export const prerender = false;
+export const prerender = true;
 
 export const GET: APIRoute = async (context) => {
 	const baseUrl = normalizeSiteUrl(context.site);

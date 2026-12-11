@@ -194,7 +194,18 @@ function harness({
 		},
 	};
 	const mocks = {
-		"astro/runtime/server/index.js": { ...runtime, createMetadata: () => ({}) },
+		"astro/runtime/server/index.js": {
+			...runtime,
+			createMetadata: () => ({}),
+			// Server islands need the deployed server manifest; render the stubbed
+			// component inline instead.
+			renderComponent: (result, name, Component, props, slots) => {
+				const rest = Object.fromEntries(
+					Object.entries(props ?? {}).filter(([key]) => !key.startsWith("server:")),
+				);
+				return runtime.renderComponent(result, name, Component, rest, slots);
+			},
+		},
 		"@/lib/live-content": liveContent,
 		"cloudflare:workers": { env },
 		// Feedsmith checks object.constructor === Object; bridge VM realms while
@@ -778,11 +789,11 @@ test("real RSS and chapter handlers share publication cutoff/membership and pres
 	});
 	const rss = await h.module(feed),
 		chapter = await h.module(chapters);
-	// Server-rendered on request: no build-time path list any more.
-	assert.equal(rss.getStaticPaths, undefined);
-	assert.equal(chapter.getStaticPaths, undefined);
-	assert.equal(rss.prerender, false);
-	assert.equal(chapter.prerender, false);
+	// Prerendered at build time from the content layer.
+	assert.equal(typeof rss.getStaticPaths, "function");
+	assert.equal(typeof chapter.getStaticPaths, "function");
+	assert.equal(rss.prerender, true);
+	assert.equal(chapter.prerender, true);
 	const response = await rss.GET({
 		params: { showId: "klustered" },
 		site: new URL("https://academy.test"),

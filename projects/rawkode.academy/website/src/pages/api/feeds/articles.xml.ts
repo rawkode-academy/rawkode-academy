@@ -15,7 +15,7 @@ import {
 	withRssMimeType,
 } from "../../../lib/feed-utils";
 
-export const prerender = false;
+export const prerender = true;
 
 export async function GET(context: APIContext) {
 	const site = normalizeSiteUrl(context.site);

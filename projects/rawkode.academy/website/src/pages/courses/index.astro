@@ -14,7 +14,7 @@ import Page from "@/wrappers/page.astro";
 import { resizeRemoteImageUrl } from "@/lib/video-thumbnail";
 import { localDate, type LocalTimeValue } from "@/lib/local-time";
 
-export const prerender = false;
+export const prerender = true;
 
 // Get all published courses and sort by published date (scheduled courses
 // stay hidden until their publishedAt; setContentCache caps the page's maxAge
