@@ -13,7 +13,7 @@ pub(crate) const DEFAULT_API: &str = "https://api.github.com";
 /// The page size asked for; GitHub's largest.
 const PER_PAGE: usize = 100;
 /// The most pages read of one listing, so a runaway listing ends.
-const MAX_PAGES: usize = 500;
+const MAX_PAGES: usize = 2000;
 
 /// A GitHub repository, as the import needs it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,10 +84,14 @@ impl GitHub {
     }
 
     async fn get(&self, path: &str, what: &str) -> Result<Value, GitHubError> {
-        let url = format!("{}{path}", self.api);
+        Ok(self.fetch(&format!("{}{path}", self.api), what).await?.0)
+    }
+
+    /// The JSON at `url`, with the `next` page its `Link` header names.
+    async fn fetch(&self, url: &str, what: &str) -> Result<(Value, Option<String>), GitHubError> {
         let mut request = self
             .http
-            .get(&url)
+            .get(url)
             .header("accept", "application/vnd.github+json")
             .header("x-github-api-version", "2022-11-28");
         if let Some(token) = &self.token {
@@ -106,10 +110,12 @@ impl GitHub {
                 .map(str::to_owned)
         };
         let (remaining, reset) = (header("x-ratelimit-remaining"), header("x-ratelimit-reset"));
+        let next = header("link").and_then(|link| next_link(&link));
         match status.as_u16() {
             200..=299 => response
                 .json()
                 .await
+                .map(|value| (value, next))
                 .map_err(|error| GitHubError::Other(error.without_url().to_string())),
             401 => Err(GitHubError::BadToken),
             404 => Err(GitHubError::NotFound(what.to_owned())),
@@ -131,25 +137,22 @@ impl GitHub {
         }
     }
 
-    /// Every item of a listing, page by page.
+    /// Every item of a listing, following the `next` links GitHub sends: past a point GitHub
+    /// refuses `page=` numbers and pages only by cursor, which those links carry.
     async fn all(&self, path: &str, what: &str) -> Result<Vec<Value>, GitHubError> {
         let separator = if path.contains('?') { '&' } else { '?' };
+        let mut url = format!("{}{path}{separator}per_page={PER_PAGE}", self.api);
         let mut items = Vec::new();
-        for page in 1..=MAX_PAGES {
-            let listed = self
-                .get(
-                    &format!("{path}{separator}per_page={PER_PAGE}&page={page}"),
-                    what,
-                )
-                .await?;
-            let listed = match listed {
-                Value::Array(listed) => listed,
-                _ => return Err(GitHubError::Other(format!("{what}: not a list"))),
+        for _ in 0..MAX_PAGES {
+            let (listed, next) = self.fetch(&url, what).await?;
+            let Value::Array(listed) = listed else {
+                return Err(GitHubError::Other(format!("{what}: not a list")));
             };
-            let last = listed.len() < PER_PAGE;
             items.extend(listed);
-            if last {
-                break;
+            // The token goes only to the API it was given for.
+            match next {
+                Some(next) if next.starts_with(&format!("{}/", self.api)) => url = next,
+                _ => break,
             }
         }
         Ok(items)
@@ -204,6 +207,19 @@ impl GitHub {
         )
         .await
     }
+}
+
+/// The `rel="next"` URL of a `Link` header, such as
+/// `<https://api.github.com/…&after=Y3Vyc29y>; rel="next", <…>; rel="last"`.
+fn next_link(link: &str) -> Option<String> {
+    link.split(',').find_map(|part| {
+        let (target, params) = part.split_once(';')?;
+        let is_next = params
+            .split(';')
+            .any(|param| param.trim().replace(' ', "") == "rel=\"next\"");
+        let target = target.trim().strip_prefix('<')?.strip_suffix('>')?;
+        is_next.then(|| target.to_owned())
+    })
 }
 
 /// Whether `repository` is `owner/name` as GitHub allows them.
@@ -272,6 +288,70 @@ pub(crate) fn timestamp_ms(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_next_link_is_found() {
+        let link = "<https://api.github.com/repositories/1/issues?per_page=100&after=Y3Vy>; \
+                    rel=\"next\", <https://api.github.com/repositories/1/issues?page=1>; rel=\"first\"";
+        assert_eq!(
+            next_link(link).as_deref(),
+            Some("https://api.github.com/repositories/1/issues?per_page=100&after=Y3Vy")
+        );
+        assert_eq!(next_link("<https://x/a>; rel=\"prev\""), None);
+        assert_eq!(next_link(""), None);
+    }
+
+    /// A listing too large for page numbers: the fake refuses `page=` as GitHub does and pages
+    /// by an `after` cursor in its `Link` header.
+    #[tokio::test]
+    async fn listings_follow_cursor_links() {
+        use axum::extract::{Query, State};
+        use axum::response::IntoResponse;
+        use std::collections::HashMap;
+
+        async fn issues(
+            State(base): State<String>,
+            Query(query): Query<HashMap<String, String>>,
+        ) -> axum::response::Response {
+            if query.contains_key("page") {
+                return (
+                    axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                    axum::Json(serde_json::json!({"message": "use cursor based pagination"})),
+                )
+                    .into_response();
+            }
+            let start: u64 = query.get("after").and_then(|a| a.parse().ok()).unwrap_or(0);
+            let end = (start + 100).min(250);
+            let page: Vec<Value> = (start..end)
+                .map(|n| serde_json::json!({"number": n + 1}))
+                .collect();
+            let mut response = axum::Json(page).into_response();
+            if end < 250 {
+                let next = format!(
+                    "<{base}/repos/a/b/issues?state=all&per_page=100&after={end}>; rel=\"next\""
+                );
+                response
+                    .headers_mut()
+                    .insert("link", next.parse().expect("a header value"));
+            }
+            response
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        let app = axum::Router::new()
+            .route("/repos/a/b/issues", axum::routing::get(issues))
+            .with_state(base.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let listed = GitHub::new(&base, None)
+            .issues("a/b")
+            .await
+            .expect("every page is read");
+        assert_eq!(listed.len(), 250);
+        assert_eq!(listed[249]["number"], 250);
+    }
 
     #[test]
     fn repositories_are_read_from_what_people_paste() {

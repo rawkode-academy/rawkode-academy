@@ -66,6 +66,8 @@ watch(
 const tabStyles = tabsRecipe();
 const cloneOpen = ref(false);
 const deleting = ref(false);
+/** Issues can be imported only into a repository that runs Issues. */
+const runsIssues = computed(() => (extensions.data.value ?? []).some((i) => i.extension_id === "issues.tartan.rawkode.academy"));
 const styles = {
 	head: css({ mb: { base: "5", md: "6" }, display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: { base: "3", md: "4" } }),
 	titleRow: css({ display: "flex", alignItems: "center", gap: "3", minW: 0 }),
@@ -184,6 +186,14 @@ const styles = {
 							<p :class="styles.cloneHint">Clone with <code>jj git clone</code> or <code>git clone</code>.</p>
 						</div>
 					</Popover>
+					<Button
+						v-if="runsIssues && hasRight('admin')"
+						size="sm"
+						variant="outline"
+						icon="download"
+						:to="{ name: 'import', query: { issues: joinPath(props.org, props.repo) } }"
+						data-testid="import-issues"
+					>Import issues</Button>
 					<DeleteNodeDialog v-if="info.data.value && hasRight('admin')" v-model:open="deleting" :path="joinPath(props.org, props.repo)" kind="repo">
 						<template #trigger>
 							<Button size="sm" variant="danger" icon="trash" data-testid="delete-repo">Delete</Button>
