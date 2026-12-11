@@ -32,3 +32,9 @@ Consequences of "as of the last build":
   `/search`, `/watch` and `/read` listings (query-string filters and pages),
   `/home`, `/settings`, `/analytics`, `/internal`, `/games/*`, partnership forms,
   the Klustered show extension pages (`/shows/<id>/<page>`), and the cron triggers.
+
+## Previews
+
+Static files skip the Worker, so `scripts/wrangler-deploy.ts` appends
+`X-Robots-Tag: noindex, nofollow` to the preview's `_headers` (only for
+`versions upload`, never for production deploys).

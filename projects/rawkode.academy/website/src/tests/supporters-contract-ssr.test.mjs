@@ -286,7 +286,7 @@ test("wall is cached under the supporters tag", () => {
 	const cache = contentCacheCall(wallPage);
 	assert.deepEqual([...cache.collections], ["supporters", "technologies"]);
 	assert.match(cache.entries, /\.\.\.supporters/);
-	assert.match(wallPage, /^export const prerender = false;$/m);
+	assert.match(wallPage, /^export const prerender = true;$/m);
 	assert.match(wallPage, /getCollection\("supporters"\)/);
 	assert.doesNotMatch(
 		wallPage,

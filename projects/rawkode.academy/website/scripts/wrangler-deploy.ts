@@ -6,7 +6,7 @@
 //   bun scripts/wrangler-deploy.ts deploy --config ./dist/server/wrangler.json --purge
 //   bun scripts/wrangler-deploy.ts versions upload
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -18,6 +18,16 @@ const PURGE_RETRY_MS = 10_000;
 const args = process.argv.slice(2);
 const purge = args.includes("--purge");
 const wranglerArgs = args.filter((arg) => arg !== "--purge");
+
+// Static assets are served without the Worker, so the noindex header that the
+// robots middleware adds on non-production hosts never reaches prerendered
+// pages. A preview is its own set of assets: mark every file in it noindex.
+if (wranglerArgs[0] === "versions") {
+	appendFileSync(
+		"./dist/client/_headers",
+		"\n/*\n  X-Robots-Tag: noindex, nofollow\n",
+	);
+}
 
 const token = process.env.CACHE_INVALIDATION_TOKEN;
 if (!token) throw new Error("CACHE_INVALIDATION_TOKEN is not set");
