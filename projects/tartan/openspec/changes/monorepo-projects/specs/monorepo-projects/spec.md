@@ -50,7 +50,7 @@ When the project graph changes, the forge SHALL record `projects.changed` with t
 - **THEN** while it is gone its installations answer 404, and once it is back its earlier issues are there
 
 ### Requirement: Projects are listed through the API
-`GET /-/api/orgs/<org>/repos/<repo>/projects` SHALL list the repository's projects with `name`, `root`, the commit they were found at, and the enabled installations of each. `GET …/projects/<name>` SHALL answer one project, or 404. Both SHALL need read access to the repository.
+`GET /-/api/tree/<repo path>/-/projects` SHALL list the repository's projects with `name`, `root`, the commit they were found at, and the enabled installations of each. `GET …/projects/<name>` SHALL answer one project, or 404. Both SHALL need read access to the repository.
 
 #### Scenario: Listing
 - **WHEN** a reader lists the projects of rawkode-academy

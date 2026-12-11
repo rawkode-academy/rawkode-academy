@@ -1,0 +1,104 @@
+/**
+ * Monorepo projects in the web (spec monorepo-projects): a repository with two or more cuenv
+ * projects lands on its project index and gains a project switcher, each project has its own
+ * overview and extension pages below `/-/p/<name>`, and a repository with one project or none
+ * looks as it always has.
+ */
+import { beforeEach, describe, expect, test } from "vitest";
+import { basePath } from "../../lib/contributions.ts";
+import { projectLocation, repoLocation, scopeOf, unscope } from "../../lib/paths.ts";
+import { sampleOwner, sampleState } from "../../lib/sandbox.ts";
+import type { ProjectInfo } from "../../lib/types.ts";
+import { treeNav } from "../../lib/tree-nav.ts";
+import { appRouter, as, mountAt, settleUntil } from "../../test-utils.ts";
+import App from "../../components/App.vue";
+
+beforeEach(() => {
+	globalThis.localStorage?.clear();
+	treeNav.state.expanded.clear();
+	treeNav.reset();
+});
+
+const project = (name: string, root: string): ProjectInfo => ({
+	name,
+	root,
+	sha: "a".repeat(40),
+	installations: [{ project: name, installation_id: `inst-${name}`, extension_id: "issues.tartan.rawkode.academy", version: "0.10.0", digest: "d" }],
+});
+
+/** The sample state, with acme/platform/web holding `projects`. */
+const withProjects = (projects: ProjectInfo[]) => {
+	const state = sampleState();
+	const web = state.orgs.get("acme")!.groups.get("platform")!.repos.get("web")!;
+	web.projects = projects;
+	return state;
+};
+
+describe("routes", () => {
+	const router = appRouter();
+	test.each([
+		["/acme/mono/-/p/web", "project", { org: ["acme"], repo: "mono", project: "web" }],
+		["/acme/mono/-/p/web/x/issues.tartan.rawkode.academy/7", "project-extension", { repo: "mono", project: "web", ext: "issues.tartan.rawkode.academy", rest: ["7"] }],
+		["/acme/mono/-/p/rawkode-chat/issues/7", "project-extension-alias", { project: "rawkode-chat", alias: "issues", rest: ["7"] }],
+		["/acme/mono/-/issues/7", "extension-alias", { alias: "issues" }],
+	])("%s is %s", (path, name, params) => {
+		const resolved = router.resolve(path);
+		expect(resolved.name).toBe(name);
+		expect(resolved.params).toMatchObject(params);
+	});
+
+	test("a project's scope reads back and links to its pages", () => {
+		expect(scopeOf("mono", null)).toBe("mono");
+		expect(unscope(scopeOf("mono", "web"))).toEqual({ repo: "mono", project: "web" });
+		expect(unscope("mono")).toEqual({ repo: "mono", project: null });
+		expect(router.resolve(projectLocation("acme", "mono", "web")).fullPath).toBe("/acme/mono/-/p/web");
+		expect(router.resolve(repoLocation("acme", scopeOf("mono", "web"))).fullPath).toBe("/acme/mono/-/p/web");
+		expect(router.resolve(repoLocation("acme", "mono")).fullPath).toBe("/acme/mono");
+		expect(basePath(undefined, "acme", scopeOf("mono", "web"), "issues.x")).toBe("/acme/mono/-/p/web/x/issues.x");
+		expect(basePath(undefined, "acme", "mono", "issues.x")).toBe("/acme/mono/-/x/issues.x");
+	});
+});
+
+describe("pages", () => {
+	test("a repository with several projects lands on their index, with a switcher", async () => {
+		const { calls } = as(sampleOwner(), withProjects([project("api", "services/api"), project("site", "site"), project("tools", "")]));
+		const { wrapper } = await mountAt("/acme/platform/web", App);
+		await settleUntil(() => wrapper.find("[data-testid=project-index]").exists());
+		const links = wrapper.findAll("[data-testid=project-index] a").map((a) => [a.text().trim(), a.attributes("href")]);
+		expect(links).toEqual([
+			["api", "/acme/platform/web/-/p/api"],
+			["site", "/acme/platform/web/-/p/site"],
+			["tools", "/acme/platform/web/-/p/tools"],
+		]);
+		expect(wrapper.find("[data-testid=project-switcher]").exists()).toBe(true);
+		expect(calls).toContain("GET /-/api/tree/acme/platform/web/-/projects");
+		wrapper.unmount();
+	});
+
+	test("a project's page reaches the project's installations", async () => {
+		const { calls } = as(sampleOwner(), withProjects([project("api", "services/api"), project("site", "site")]));
+		const { wrapper } = await mountAt("/acme/platform/web/-/p/api", App);
+		await settleUntil(() => wrapper.find("[data-testid=project-overview]").exists());
+		expect(wrapper.find("[data-testid=project-overview]").text()).toContain("services/api");
+		expect(calls).toContain("GET /-/api/tree/acme/platform/web/-/projects/api/contributions");
+		expect(calls).toContain("GET /-/api/tree/acme/platform/web/-/projects/api/extensions");
+		wrapper.unmount();
+	});
+
+	test("an unknown project is not found", async () => {
+		as(sampleOwner(), withProjects([project("api", "services/api"), project("site", "site")]));
+		const { wrapper } = await mountAt("/acme/platform/web/-/p/nope", App);
+		await settleUntil(() => wrapper.text().includes("project nope"));
+		expect(wrapper.find("[data-testid=project-overview]").exists()).toBe(false);
+		wrapper.unmount();
+	});
+
+	test.each([[[]], [[project("only", "")]]])("a repository with %# projects looks as before", async (projects) => {
+		as(sampleOwner(), withProjects(projects));
+		const { wrapper } = await mountAt("/acme/platform/web", App);
+		await settleUntil(() => wrapper.text().includes("Overview"));
+		expect(wrapper.find("[data-testid=project-index]").exists()).toBe(false);
+		expect(wrapper.find("[data-testid=project-switcher]").exists()).toBe(false);
+		wrapper.unmount();
+	});
+});

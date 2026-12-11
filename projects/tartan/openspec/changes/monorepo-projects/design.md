@@ -47,7 +47,7 @@ For each project root that holds a `package tartan` file, evaluate that director
 `installations(project TEXT NOT NULL DEFAULT '', extension_id, …)` with primary key `(project, extension_id)`. The empty string means the repository. A migration adds the column to existing rows. Reconciliation runs once per scope: the repository first, then the projects in name order. A failure in one project doesn't stop the others. The project graph is stored in a `projects(name PRIMARY KEY, root, commit)` table on the repository actor.
 
 ### Calls carry the project in their context
-The kernel adds `project: {name, root}` to the call context it already passes (`ctx`). Issues uses `ctx.project` when its `project` argument is absent, so existing tools keep working in both scopes. The legacy `project` argument stays for repository installations.
+The kernel adds `project: {name, root}` to the call context it already passes (`ctx.extra`). Each project installation has its own database, so a project's Issues holds only that project's issues and needs no `project` argument; tools keep working unchanged in both scopes. The legacy `project` argument (a root path) stays for repository installations.
 
 ### Subscriptions are scoped by source
 Event subscriptions match on extension id today. Project installations subscribe with their project as an extra source filter, so Kanban in rawkode-chat hears only rawkode-chat's Issues. Repository Git events (`push`, `ref.updated`) reach every scope.

@@ -30,7 +30,8 @@ const SLUG = "[^/-][^/]*";
  * `repo` the slug. Extensions add the rest: one generic mount takes every page an extension
  * contributes (`/-/x/<extension>/<route>`), and each tab is also reachable under an alias from
  * its title (`/-/issues/7`), resolved from the repository's contributions rather than from any
- * extension the web knows.
+ * extension the web knows. A monorepo's cuenv projects have the same pages below
+ * `/-/p/<project>/`, reaching the project's own installations.
  */
 export const routes: RouteRecordRaw[] = [
 	{ path: "/", name: "orgs", component: () => import("./views/OrgsView.vue") },
@@ -72,6 +73,11 @@ export const routes: RouteRecordRaw[] = [
 				component: () => import("./views/ChangeView.vue"),
 				props: true,
 			},
+			// A cuenv project of a monorepo: its overview, and its installations' pages as a
+			// repository's are (spec monorepo-projects).
+			{ path: "p/:project", name: "project", component: () => import("./views/ProjectOverview.vue") },
+			{ path: "p/:project/x/:ext/:rest(.*)*", name: "project-extension", component: ExtensionPage },
+			{ path: "p/:project/:alias/:rest(.*)*", name: "project-extension-alias", component: ExtensionPage },
 			// Every extension page, generically: the extension's id, then its page's route.
 			{ path: "x/:ext/:rest(.*)*", name: "extension", component: ExtensionPage },
 			// A tab's alias (`issues`, `boards`): the extension whose tab has that title.

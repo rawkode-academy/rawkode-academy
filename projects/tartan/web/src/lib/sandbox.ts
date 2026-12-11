@@ -22,6 +22,7 @@ import type {
 	CommitSignature,
 	ConfigStatus,
 	Installation,
+	ProjectInfo,
 	Me,
 	PersonInfo,
 	PropertyDef,
@@ -106,6 +107,8 @@ export interface SandboxRepo {
 	/** Commit signature results, by commit id. */
 	commits: Map<string, CommitSignature>;
 	config: ConfigStatus;
+	/** Its cuenv projects, for a monorepo; their installations run nothing in the sandbox. */
+	projects?: ProjectInfo[];
 }
 
 /** A group of the sandbox's tree: its subgroups and repositories, by slug. */
@@ -503,6 +506,19 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 			return json(200, { ...repoNode(orgEntry, repo), hosted_in: null, open_issues: await repoOpen(orgEntry, walked, repo) });
 		}
 		const caller = { account: me.account, rights: me.rights };
+		if (extSeg === "projects" && method === "GET") {
+			const projects = repoEntry.projects ?? [];
+			if (resource.length === 1) return json(200, projects);
+			const found = projects.find((p) => p.name === resource[1]);
+			if (!found) return problem(404, `project ${resource[1]} not found`);
+			if (resource.length === 2) return json(200, found);
+			// A project's installations run nothing in the sandbox: it lists and contributes none.
+			if (resource.length === 3 && resource[2] === "extensions") return json(200, []);
+			if (resource.length === 3 && resource[2] === "contributions") {
+				return json(200, { catalogue: "tartan-slots@1", rights: me.rights, contributions: [], actions: [], commands: [] });
+			}
+			return problem(404, `${path} not found`);
+		}
 		if (extSeg === "contributions" && method === "GET") {
 			return json(200, (await hostOf(repoEntry, org, `${orgEntry.id}/${repo}`)).contributions(caller));
 		}

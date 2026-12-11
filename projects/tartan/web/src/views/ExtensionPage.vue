@@ -21,7 +21,7 @@ import { useRepo } from "../lib/repo-context.ts";
 import type { UiDocument } from "../lib/tartan-ui.ts";
 import { joinPath, repoLocation } from "../lib/paths.ts";
 
-const { org, repo } = useRepo();
+const { org, scope: repo } = useRepo();
 const route = useRoute();
 
 const all = computed(() => registry.get(org.value, repo.value));

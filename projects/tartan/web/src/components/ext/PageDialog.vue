@@ -11,7 +11,7 @@ import { css } from "styled-system/css";
 import { registry } from "../../lib/client.ts";
 import { matchPage, resolveAlias } from "../../lib/contributions.ts";
 import { closePageDialog, pageDialog } from "../../lib/page-dialog.ts";
-import { orgParam } from "../../lib/paths.ts";
+import { orgParam, scopeOf } from "../../lib/paths.ts";
 import { Dialog } from "../ds";
 import ExtView from "./ExtView.vue";
 
@@ -25,7 +25,8 @@ const target = computed(() => {
 	const params = resolved.params;
 	if (typeof params.repo !== "string") return null;
 	const org = orgParam(params);
-	const repo = params.repo;
+	// A project's page reaches the project's installations.
+	const repo = scopeOf(params.repo, typeof params.project === "string" ? params.project : null);
 	const all = registry.get(org, repo);
 	const extension = typeof params.ext === "string"
 		? params.ext
