@@ -671,7 +671,10 @@ async fn configuration_installs_and_configures(forge: &Forge) {
         .await;
     let (status, reinstalled) = forge.get(contributions).await;
     assert_eq!(status, 200, "{reinstalled}");
-    assert_eq!(reinstalled["contributions"][0]["extensionName"], "Fixture v2");
+    assert_eq!(
+        reinstalled["contributions"][0]["extensionName"],
+        "Fixture v2"
+    );
     let after = forge.ok(&format!("{tools}/seen"), json!({})).await;
     let rows = |value: &Value| value["seen"].as_array().map_or(0, Vec::len);
     assert!(rows(&after) >= rows(&before), "{before} then {after}");
