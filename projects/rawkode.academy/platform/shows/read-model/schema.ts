@@ -96,6 +96,10 @@ export const getSchema = (env: { DB: D1Database }): GraphQLSchema => {
 			coverAlt: t.string({ nullable: true, resolve: (r) => r.coverAlt }),
 			coverWidth: t.int({ nullable: true, resolve: (r) => r.coverWidth }),
 			coverHeight: t.int({ nullable: true, resolve: (r) => r.coverHeight }),
+			logoUrl: t.string({ nullable: true, resolve: (r) => r.logoUrl }),
+			logoAlt: t.string({ nullable: true, resolve: (r) => r.logoAlt }),
+			logoWidth: t.int({ nullable: true, resolve: (r) => r.logoWidth }),
+			logoHeight: t.int({ nullable: true, resolve: (r) => r.logoHeight }),
 			podcast: t.field({
 				type: PodcastRef,
 				nullable: true,

@@ -108,6 +108,21 @@ describe("gateway → entry data", () => {
 		expect(mapShow({ id: "x" }).status).toBe("active");
 	});
 
+	it("maps the show logo, undefined when unset", () => {
+		const data = mapShow({
+			id: "klustered",
+			logoUrl: "https://rawkode.academy/brand/shows/klustered.svg",
+			logoAlt: "Klustered logo",
+			logoWidth: 512,
+			logoHeight: 512,
+		});
+		expect(data.logo).toEqual({
+			image: { src: "https://rawkode.academy/brand/shows/klustered.svg", width: 512, height: 512, format: "svg" },
+			alt: "Klustered logo",
+		});
+		expect(mapShow({ id: "x" }).logo).toBeUndefined();
+	});
+
 	it("maps people to the old transformed shape (URLs plus handles)", () => {
 		const data = mapPerson({
 			id: "rawkode",

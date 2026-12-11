@@ -190,6 +190,16 @@ if (hasEpisodeFeed && showEntry.data.podcast?.artworkUrl) {
  <div class={doc.showHero}>
  <!-- Show info -->
  <div class={[doc.spacer, doc.stack].join(" ")}>
+ {showEntry.data.logo && (
+ <img
+ src={showEntry.data.logo.image.src}
+ width={showEntry.data.logo.image.width}
+ height={showEntry.data.logo.image.height}
+ alt={showEntry.data.logo.alt}
+ style="width:6rem;height:auto;border-radius:1rem"
+ loading="eager"
+ />
+ )}
  <p class={doc.kicker}>{statusLabel}</p>
 
  <h1 class={doc.title}>
