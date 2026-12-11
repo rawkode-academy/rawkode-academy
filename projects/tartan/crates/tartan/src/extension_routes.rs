@@ -34,14 +34,18 @@ async fn list_packages(
     ))
 }
 
-/// `GET …/-/extensions`: the repository's installations.
+/// `GET …/-/extensions`: the repository's installations, or with `project` a project's
+/// (`""` is the repository).
 pub(crate) async fn list_on_repo(
     state: &GatewayState,
     repo: &NodeInfo,
+    project: &str,
 ) -> Result<Json<Vec<InstallationInfo>>, ApiError> {
     Ok(Json(
         repo_handle(&state.client, &repo.id, repo.pool.clone())?
-            .send(ListInstallations {})
+            .send(ListInstallations {
+                project: project.to_owned(),
+            })
             .await?,
     ))
 }
@@ -155,11 +159,14 @@ fn body<T: for<'de> Deserialize<'de>>(input: Value, call: &str) -> Result<T, Api
         .map_err(|error| ApiError::BadRequest(format!("the {call} body: {error}")))
 }
 
-/// Calls an installation: `call` is `tools`, `render` or `actions`, and `name` the tool, the
-/// contribution (page or slot contribution) or the action.
+/// Calls an installation of the repository (`project` `""`) or of one of its projects: `call`
+/// is `tools`, `render` or `actions`, and `name` the tool, the contribution (page or slot
+/// contribution) or the action.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn call_extension(
     state: &GatewayState,
     repo: &NodeInfo,
+    project: &str,
     extension: &str,
     call: &str,
     name: String,
@@ -178,10 +185,17 @@ pub(crate) async fn call_extension(
         .collect();
     let installation = repo_handle(&state.client, &repo.id, repo.pool.clone())?
         .send(InstallationQuery {
+            project: project.to_owned(),
             extension_id: extension.to_owned(),
         })
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("extension {extension} on {}", repo.path)))?;
+        .ok_or_else(|| match project {
+            "" => ApiError::NotFound(format!("extension {extension} on {}", repo.path)),
+            project => ApiError::NotFound(format!(
+                "extension {extension} on project {project} of {}",
+                repo.path
+            )),
+        })?;
     let participant = principal.rights.participate && !principal.rights.write;
     if participant && matches!(call, "tools" | "actions") {
         let declared = declared_access(state, &installation, call, &name).await?;
@@ -335,14 +349,18 @@ pub(crate) struct CommandView {
     right: Right,
 }
 
-/// `GET …/-/contributions`: the UI the repository's installations contribute.
+/// `GET …/-/contributions`: the UI the repository's installations contribute, or with
+/// `project` a project's.
 pub(crate) async fn contributions_on_repo(
     state: &GatewayState,
     principal: &Principal,
     repo: &NodeInfo,
+    project: &str,
 ) -> Result<Json<ContributionsView>, ApiError> {
     let installations = repo_handle(&state.client, &repo.id, repo.pool.clone())?
-        .send(ListInstallations {})
+        .send(ListInstallations {
+            project: project.to_owned(),
+        })
         .await?;
     let forge = forge_handle(&state.client)?;
     let rights: Vec<String> = principal
@@ -506,6 +524,7 @@ mod tests {
                 extension_id: id.to_owned(),
                 version: "1.0.0".to_owned(),
                 digest: "d".to_owned(),
+                project: String::new(),
             },
             id.to_uppercase(),
             Contributes::parse(Some(&contributes)).expect("valid"),

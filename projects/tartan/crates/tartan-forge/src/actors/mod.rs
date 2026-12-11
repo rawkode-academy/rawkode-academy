@@ -8,6 +8,7 @@ pub(crate) mod inbox;
 pub(crate) mod installations;
 #[cfg(feature = "legacy-org-seed")]
 pub(crate) mod legacy;
+pub(crate) mod projects;
 pub(crate) mod repo;
 pub(crate) mod revisions;
 pub(crate) mod signing;
@@ -68,6 +69,29 @@ pub(crate) async fn apply_schema(db: &SqliteDb, schema: &str) -> Result<()> {
         if !statement.trim().is_empty() {
             db.exec(statement).await?;
         }
+    }
+    Ok(())
+}
+
+/// Adds column `column` (`declaration` as `ALTER TABLE … ADD COLUMN` takes it) to `table` when
+/// the table exists without it: a column added to a table after actors made it.
+pub(crate) async fn add_column(
+    db: &SqliteDb,
+    table: &str,
+    column: &str,
+    declaration: &str,
+) -> Result<()> {
+    let columns = db.query(format!("PRAGMA table_info({table})"), None).await?;
+    if columns.rows.is_empty() {
+        return Ok(());
+    }
+    let present = columns
+        .rows
+        .iter()
+        .any(|row| crate::sql::text(row, 1).is_ok_and(|name| name == column));
+    if !present {
+        db.exec(&format!("ALTER TABLE {table} ADD COLUMN {column} {declaration}"))
+            .await?;
     }
     Ok(())
 }

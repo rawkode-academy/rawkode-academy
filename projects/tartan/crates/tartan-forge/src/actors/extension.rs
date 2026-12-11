@@ -49,7 +49,8 @@ const SCHEMA: &str = "
         org_id TEXT NOT NULL,
         repo_id TEXT NOT NULL,
         path TEXT NOT NULL,
-        disabled INTEGER NOT NULL DEFAULT 0
+        disabled INTEGER NOT NULL DEFAULT 0,
+        project TEXT
     );
     CREATE TABLE IF NOT EXISTS _tartan_cursors (
         source TEXT PRIMARY KEY,
@@ -84,6 +85,10 @@ pub struct InstallationSpec {
     pub repo_id: String,
     /// The repository's path.
     pub path: String,
+    /// The project of the repository the installation is on, or `None` for the repository's
+    /// own installations.
+    #[serde(default)]
+    pub project: Option<crate::actors::installations::ProjectRef>,
 }
 
 /// The reply of an extension call: its JSON result, or the error it returned.
@@ -356,16 +361,21 @@ impl Actor for Extension {
 
     async fn create(ctx: &Ctx<Self>) -> Result<Self> {
         apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
+        crate::actors::add_column(ctx.sql(), "_tartan_installation", "project", "TEXT").await?;
         apply_schema(ctx.sql(), SCHEMA).await?;
         apply_schema(ctx.sql(), ROLLUP_SCHEMA).await?;
         let id = key_id(ctx.key())?;
         let outbox = Outbox::new(format!("extension:{id}"));
         let repo = ctx
             .sql()
-            .query("SELECT repo_id FROM _tartan_installation", None)
+            .query("SELECT repo_id, project FROM _tartan_installation", None)
             .await?;
         if let Some(row) = repo.rows.first() {
             outbox.set_repo(text(row, 0)?);
+            outbox.set_project(project_of(crate::sql::optional_text(row, 1)?)?.map_or_else(
+                String::new,
+                |project| project.name,
+            ));
         }
         Ok(Self {
             outbox,
@@ -386,7 +396,7 @@ impl Extension {
         let result = ctx
             .sql()
             .query(
-                "SELECT extension_id, version, digest, config, org_id, repo_id, path
+                "SELECT extension_id, version, digest, config, org_id, repo_id, path, project
                  FROM _tartan_installation",
                 None,
             )
@@ -403,6 +413,7 @@ impl Extension {
             parent_id: text(row, 4)?,
             repo_id: text(row, 5)?,
             path: text(row, 6)?,
+            project: project_of(crate::sql::optional_text(row, 7)?)?,
         }))
     }
 
@@ -466,6 +477,7 @@ impl Extension {
             Arc::new(InstallationCaller {
                 client,
                 repo_id: spec.repo_id.clone(),
+                project: spec.project.as_ref().map_or_else(String::new, |p| p.name.clone()),
                 allowed: loaded.package.manifest.raw["permissions"]["calls"].clone(),
                 viewer: viewer.clone(),
                 rights,
@@ -605,6 +617,11 @@ impl Handler<Init> for Extension {
             .load(&spec.extension_id, &spec.version, &spec.digest)
             .await?;
         self.outbox.set_repo(spec.repo_id.clone());
+        self.outbox.set_project(
+            spec.project
+                .as_ref()
+                .map_or_else(String::new, |project| project.name.clone()),
+        );
         // A new package (or none yet) runs its migrations and `init`; a configuration change
         // alone does not.
         if current.as_ref().map(|c| c.digest.as_str()) != Some(spec.digest.as_str()) {
@@ -626,8 +643,9 @@ impl Handler<Init> for Extension {
         ctx.sql()
             .execute(
                 "INSERT OR REPLACE INTO _tartan_installation
-                 (id, extension_id, version, digest, config, org_id, repo_id, path, disabled)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                 (id, extension_id, version, digest, config, org_id, repo_id, path, disabled,
+                  project)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
                 Some(vec![
                     param_text(spec.installation_id.as_str()),
                     param_text(spec.extension_id.as_str()),
@@ -637,6 +655,9 @@ impl Handler<Init> for Extension {
                     param_text(spec.parent_id.as_str()),
                     param_text(spec.repo_id.as_str()),
                     param_text(spec.path.as_str()),
+                    crate::sql::param_optional_text(
+                        spec.project.as_ref().map(serde_json::to_string).transpose()?,
+                    ),
                 ]),
             )
             .await?;
@@ -1136,6 +1157,14 @@ async fn event_cursor(ctx: &Ctx<Extension>, source: &str) -> Result<u64> {
     }
 }
 
+/// The project an installation's row records, as JSON.
+fn project_of(stored: Option<String>) -> Result<Option<crate::actors::installations::ProjectRef>> {
+    stored
+        .map(|json| serde_json::from_str(&json))
+        .transpose()
+        .map_err(Into::into)
+}
+
 /// A forge event as the extension world describes it.
 fn to_extension_event(envelope: &Envelope, spec: &InstallationSpec) -> tartan_extensions::Event {
     tartan_extensions::Event {
@@ -1174,7 +1203,11 @@ fn slot_context(spec: &InstallationSpec, viewer: &Caller) -> SlotContext {
         rights: Vec::new(),
         route: Vec::new(),
         mode: InstallMode::Enforce,
-        extra: None,
+        // The project the installation is on, for an installation on one.
+        extra: spec
+            .project
+            .as_ref()
+            .map(|project| serde_json::json!({ "project": project }).to_string()),
     }
 }
 
@@ -1190,7 +1223,14 @@ fn grant(context: &mut SlotContext, rights: &[String]) {
         Right::Participate => "participant",
         Right::Read => "reader",
     };
-    context.extra = Some(serde_json::json!({ "role": role }).to_string());
+    let mut extra = context
+        .extra
+        .as_deref()
+        .and_then(|extra| serde_json::from_str::<Value>(extra).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    extra["role"] = serde_json::json!(role);
+    context.extra = Some(extra.to_string());
 }
 
 /// The context of a `render`, `on-action` or `badges` call for `target` (none: no view), from
@@ -1337,6 +1377,9 @@ struct InstallationCaller {
     client: rivetkit::client::Client,
     /// The caller's repository, the only one it may call into.
     repo_id: String,
+    /// The caller's project (`""`: the repository's own installations), whose installations
+    /// its calls reach.
+    project: String,
     /// `permissions.calls`: extension id to the tools it may call.
     allowed: Value,
     viewer: Caller,
@@ -1385,6 +1428,7 @@ impl ToolCaller for InstallationCaller {
         let installation = target
             .send(crate::InstallationQuery {
                 extension_id: extension.to_owned(),
+                project: self.project.clone(),
             })
             .await?;
         let Some(installation) = installation else {
@@ -1520,6 +1564,7 @@ mod tests {
             parent_id: "org".into(),
             repo_id: "repo".into(),
             path: "acme/web".into(),
+            project: None,
         }
     }
 

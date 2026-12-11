@@ -121,6 +121,60 @@ pub trait GitHost: Send + Sync {
         let _ = (owner, name, commit, query);
         anyhow::bail!("this Git host cannot be searched")
     }
+
+    /// The files of commit `rev` of `owner/name` that `wanted` picks by path, with their
+    /// contents, failing once there are more than `max_files` or `max_bytes`. Without a faster
+    /// way, it walks the tree with [`Self::list_dir`] (at most `max_dirs` directories) and
+    /// reads with [`Self::read_file`].
+    #[allow(clippy::too_many_arguments)]
+    async fn files(
+        &self,
+        owner: &str,
+        name: &str,
+        rev: &str,
+        wanted: for<'p> fn(&'p str) -> bool,
+        max_files: usize,
+        max_dirs: usize,
+        max_bytes: usize,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        let mut found = std::collections::BTreeMap::new();
+        let (mut dirs, mut bytes) = (0_usize, 0_usize);
+        let mut pending = std::collections::VecDeque::from([String::new()]);
+        while let Some(dir) = pending.pop_front() {
+            dirs += 1;
+            if dirs > max_dirs {
+                anyhow::bail!("more than {max_dirs} directories");
+            }
+            let Some(entries) = self.list_dir(owner, name, rev, &dir).await? else {
+                continue;
+            };
+            for entry in entries {
+                let path = if dir.is_empty() {
+                    entry.name.clone()
+                } else {
+                    format!("{dir}/{}", entry.name)
+                };
+                if entry.is_dir {
+                    // A directory is walked when a file in it could be wanted.
+                    if wanted(&format!("{path}/x.cue")) {
+                        pending.push_back(path);
+                    }
+                } else if wanted(&path) {
+                    let Some(contents) = self.read_file(owner, name, rev, &path).await? else {
+                        continue;
+                    };
+                    bytes += contents.len();
+                    if found.len() >= max_files || bytes > max_bytes {
+                        anyhow::bail!("more than {max_files} files or {max_bytes} bytes");
+                    }
+                    let text = String::from_utf8(contents)
+                        .map_err(|_| anyhow!("{path} is not UTF-8"))?;
+                    found.insert(path, text);
+                }
+            }
+        }
+        Ok(found)
+    }
 }
 
 /// Searches `commit` of `owner/name` (see [`crate::git_objects::GitCache::search`]).

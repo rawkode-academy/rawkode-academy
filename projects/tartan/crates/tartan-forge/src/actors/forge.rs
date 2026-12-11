@@ -47,6 +47,7 @@ const SCHEMA: &str = "
         pattern TEXT NOT NULL,
         repo_id TEXT NOT NULL,
         pool TEXT,
+        project TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (installation_id, pattern)
     );
     CREATE TABLE IF NOT EXISTS packages (
@@ -94,6 +95,10 @@ pub enum Recipient {
         repo_id: String,
         /// The pool its actor was created in.
         pool: Option<String>,
+        /// The project it is installed on, `""` for the repository: it receives the events of
+        /// its repository and of the installations on the same project.
+        #[serde(default)]
+        project: String,
     },
     /// The forge's inbox, which receives every event and files notifications from them.
     Inbox,
@@ -136,6 +141,9 @@ pub struct SubscribeInstallation {
     pub repo_id: String,
     /// The pool its actor was created in.
     pub pool: Option<String>,
+    /// The project it is installed on, `""` for the repository.
+    #[serde(default)]
+    pub project: String,
 }
 
 impl Action for SubscribeInstallation {
@@ -308,6 +316,13 @@ impl Actor for Forge {
 
     async fn create(ctx: &Ctx<Self>) -> Result<Self> {
         apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
+        crate::actors::add_column(
+            ctx.sql(),
+            "installation_subscriptions",
+            "project",
+            "TEXT NOT NULL DEFAULT ''",
+        )
+        .await?;
         apply_schema(ctx.sql(), SCHEMA).await?;
         Ok(Self {
             outbox: Outbox::new(SOURCE.to_owned()),
@@ -780,12 +795,14 @@ impl Handler<SubscribeInstallation> for Forge {
                     for pattern in &action.patterns {
                         tx.execute(
                             "INSERT OR IGNORE INTO installation_subscriptions
-                             (installation_id, pattern, repo_id, pool) VALUES (?, ?, ?, ?)",
+                             (installation_id, pattern, repo_id, pool, project)
+                             VALUES (?, ?, ?, ?, ?)",
                             Some(vec![
                                 param_text(action.installation_id.as_str()),
                                 param_text(pattern.as_str()),
                                 param_text(action.repo_id.as_str()),
                                 param_optional_text(action.pool.clone()),
+                                param_text(action.project.as_str()),
                             ]),
                         )
                         .await?;
@@ -839,8 +856,8 @@ async fn recipients(ctx: &Ctx<Forge>) -> Result<Vec<Recipient>> {
     let result = ctx
         .sql()
         .query(
-            "SELECT installation_id, pattern, repo_id, pool FROM installation_subscriptions
-             ORDER BY installation_id, pattern",
+            "SELECT installation_id, pattern, repo_id, pool, project
+             FROM installation_subscriptions ORDER BY installation_id, pattern",
             None,
         )
         .await?;
@@ -850,6 +867,7 @@ async fn recipients(ctx: &Ctx<Forge>) -> Result<Vec<Recipient>> {
             pattern: text(row, 1)?.parse()?,
             repo_id: text(row, 2)?,
             pool: optional_text(row, 3)?,
+            project: text(row, 4)?,
         });
     }
     Ok(list)
