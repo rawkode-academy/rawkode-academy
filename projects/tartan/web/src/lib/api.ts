@@ -18,6 +18,7 @@ import type { ActivityPage } from "./activity.ts";
 import type { MarkReadResult, NotificationPage } from "./notifications.ts";
 import type { Blob, CommitDetail, Conflicts, CommitPage, RefPage, Refs, Resolved, Revisions, SearchResult, TreeListing } from "./code.ts";
 import { encodePath } from "./code.ts";
+import { unscope } from "./paths.ts";
 import type { ActionBody, Contributions, RenderBody } from "./contributions.ts";
 import type { ActionResult, UiDocument } from "./tartan-ui.ts";
 import type {
@@ -28,6 +29,8 @@ import type {
 	ImportJob,
 	ImportRequest,
 	Installation,
+	IssueMove,
+	ProjectInfo,
 	Me,
 	NewToken,
 	OrgStatus,
@@ -184,7 +187,12 @@ export const createClient = (options: ClientOptions) => {
 		["/-/api/tree", ...path.split("/").filter(Boolean).map(segment)].join("/");
 	/** A repository's node in the tree API; its resources follow `/-/` (see [`repoPath`]). */
 	const nodePath = (org: string, repo: string) => `${treePath(org)}/${segment(repo)}`;
-	const repoPath = (org: string, repo: string) => `${nodePath(org, repo)}/-`;
+	/** A repository's resources, or for a project's scope (see `scopeOf`) the project's. */
+	const repoPath = (org: string, repo: string) => {
+		const scoped = unscope(repo);
+		const base = `${nodePath(org, scoped.repo)}/-`;
+		return scoped.project ? `${base}/projects/${segment(scoped.project)}` : base;
+	};
 
 	/** A group's children (the top level's with an empty path), from the tree API. */
 	const children = async (org: string, signal?: AbortSignal) =>
@@ -428,6 +436,15 @@ export const createClient = (options: ClientOptions) => {
 			),
 		getRepo: async (org: string, repo: string, signal?: AbortSignal) =>
 			asRepo<RepoView>(await request<TreeRepo>("GET", nodePath(org, repo), undefined, signal), org),
+		/**
+		 * Moves issue `number` from `scope` (a repository, or a project's scope) to the
+		 * repository's own Issues (`to` empty) or project `to`'s.
+		 */
+		moveIssue: (org: string, scope: string, number: number, to: string) =>
+			request<IssueMove>("POST", `${repoPath(org, scope)}/issues/${number}/move`, { to }, undefined, "write"),
+		/** The repository's cuenv projects, with their installations. */
+		listProjects: (org: string, repo: string, signal?: AbortSignal) =>
+			request<ProjectInfo[]>("GET", `${repoPath(org, repo)}/projects`, undefined, signal),
 		listExtensions: (org: string, repo: string, signal?: AbortSignal) =>
 			request<Installation[]>("GET", `${repoPath(org, repo)}/extensions`, undefined, signal),
 		/** The UI the repository's enabled installations contribute, for this caller. */

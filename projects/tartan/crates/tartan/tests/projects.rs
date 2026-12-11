@@ -1,0 +1,313 @@
+//! Monorepo projects (spec monorepo-projects): a repository whose module holds cuenv projects
+//! (`package cuenv` with a `name`) gets each one as a first-class place with its own
+//! installations, configured by the root's `projects` defaults unified with the project's own
+//! `package tartan`. A project's Kanban hears only its own project's Issues, issues move between
+//! the repository's and its projects' Issues, and a project removed from the module loses its
+//! installations.
+//!
+//! Needs `RIVET_ENGINE_BINARY_PATH`, `TARTAN_EXTENSION_MODULES`, `TARTAN_MODULE_SOURCE`,
+//! `CUE_REGISTRY` and `CUE_BIN` (see `scripts/e2e.sh`).
+
+mod common;
+
+use common::{Forge, repository_module};
+use serde_json::{Value, json};
+
+const ISSUES_ID: &str = "issues.tartan.rawkode.academy";
+const KANBAN_ID: &str = "kanban.tartan.rawkode.academy";
+
+/// The root configuration: Issues for the repository itself, and Issues by default for every
+/// project.
+const ROOT: &str = r#"package tartan
+
+import (
+	"tartan.rawkode.academy/types"
+	"tartan.rawkode.academy/issues"
+)
+
+extensions: "issues.tartan.rawkode.academy": issues.#Extension
+
+projects: extensions: "issues.tartan.rawkode.academy": issues.#Extension & {settings: properties: {
+	status: types.#Select & {options: ["todo", "done"], default: "todo"}
+}}
+"#;
+
+/// The `api` project's own configuration: Kanban too, over its own Issues.
+const API: &str = r#"package tartan
+
+import "tartan.rawkode.academy/kanban"
+
+extensions: "kanban.tartan.rawkode.academy": kanban.#Extension & {
+	#issues: extensions."issues.tartan.rawkode.academy"
+	settings: boards: open: columns: "state"
+}
+"#;
+
+fn files(with_site: bool) -> Vec<(&'static str, String)> {
+    let mut files = vec![
+        ("cue.mod/module.cue", repository_module()),
+        ("tartan.cue", ROOT.to_owned()),
+        // The root's cuenv package is a base, not a project: it has no name.
+        ("env.cue", "package cuenv\n\nenv: CI: \"true\"\n".to_owned()),
+        (
+            "services/api/env.cue",
+            "package cuenv\n\nname: \"api\"\n".to_owned(),
+        ),
+        ("services/api/tartan.cue", API.to_owned()),
+    ];
+    if with_site {
+        files.push((
+            "site/env.cue",
+            "package cuenv\n\nname: \"site\"\n".to_owned(),
+        ));
+    }
+    files
+}
+
+async fn push(forge: &Forge, with_site: bool) {
+    let files = files(with_site);
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, c)| (*p, c.as_str())).collect();
+    forge.push_files("acme/mono", &files).await;
+}
+
+const REPO: &str = "/-/api/tree/acme/mono/-";
+
+/// A scope's resource: the repository's (`""`) or a project's.
+fn scoped(project: &str, rest: &str) -> String {
+    match project {
+        "" => format!("{REPO}/{rest}"),
+        name => format!("{REPO}/projects/{name}/{rest}"),
+    }
+}
+
+fn tool(project: &str, extension: &str, tool: &str) -> String {
+    scoped(project, &format!("extensions/{extension}/tools/{tool}"))
+}
+
+fn names(list: &Value, key: &str) -> Vec<String> {
+    let mut names: Vec<String> = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item[key].as_str().map(str::to_owned))
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the first-party modules, the module registries and a Rivet engine; run scripts/e2e.sh"]
+async fn projects_get_their_own_installations_and_issues_move_between_them() {
+    let forge = Forge::start("projects-test").await;
+    forge
+        .ok("/-/api/tree", json!({"kind": "group", "slug": "acme"}))
+        .await;
+    forge
+        .ok("/-/api/tree/acme", json!({"kind": "repo", "slug": "mono"}))
+        .await;
+    let report = forge.sync_extension_modules().await;
+    assert_eq!(report.registered.len(), 2, "{report:?}");
+
+    push(&forge, true).await;
+
+    // Both named cuenv packages are projects; the unnamed root is not.
+    let projects = forge
+        .until(
+            "two projects",
+            async || forge.get(&format!("{REPO}/projects")).await.1,
+            |list| names(list, "name") == ["api", "site"],
+        )
+        .await;
+    let roots: Vec<(&str, &str)> = projects
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|p| {
+            (
+                p["name"].as_str().unwrap_or_default(),
+                p["root"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(roots, vec![("api", "services/api"), ("site", "site")]);
+
+    // The repository has Issues; every project takes Issues from the defaults, and api adds
+    // Kanban in its own package.
+    let installed = async |project: &str| {
+        forge
+            .until(
+                &format!("the installations of {project:?}"),
+                async || forge.get(&scoped(project, "extensions")).await.1,
+                |list| !names(list, "extension_id").is_empty(),
+            )
+            .await
+    };
+    assert_eq!(names(&installed("").await, "extension_id"), vec![ISSUES_ID]);
+    forge
+        .until(
+            "api's Kanban",
+            async || forge.get(&scoped("api", "extensions")).await.1,
+            |list| names(list, "extension_id") == [ISSUES_ID, KANBAN_ID],
+        )
+        .await;
+    assert_eq!(
+        names(&installed("site").await, "extension_id"),
+        vec![ISSUES_ID]
+    );
+    let (status, _) = forge.get(&format!("{REPO}/projects/nope")).await;
+    assert_eq!(status, 404);
+    let (status, _) = forge
+        .get(&scoped(
+            "site",
+            &format!("extensions/{KANBAN_ID}/tools/board"),
+        ))
+        .await;
+    assert_eq!(status, 405, "a call is a POST");
+    let (status, _) = forge
+        .post(&tool("site", KANBAN_ID, "board"), json!({"board": "open"}))
+        .await;
+    assert_eq!(status, 404, "site has no Kanban");
+
+    // Each project's Issues is its own: numbers start again, and the defaults' property applies.
+    let api_issue = forge
+        .ok(
+            &tool("api", ISSUES_ID, "create"),
+            json!({"title": "API crash"}),
+        )
+        .await;
+    assert_eq!(api_issue["issue"]["number"], 1, "{api_issue}");
+    assert_eq!(
+        api_issue["issue"]["properties"]["status"], "todo",
+        "{api_issue}"
+    );
+    let site_issue = forge
+        .ok(
+            &tool("site", ISSUES_ID, "create"),
+            json!({"title": "Site typo"}),
+        )
+        .await;
+    assert_eq!(site_issue["issue"]["number"], 1, "{site_issue}");
+
+    // api's Kanban hears api's Issues only.
+    let board = forge
+        .until(
+            "api's board",
+            async || {
+                forge
+                    .ok(&tool("api", KANBAN_ID, "board"), json!({"board": "open"}))
+                    .await
+            },
+            |view| view.to_string().contains("API crash"),
+        )
+        .await;
+    assert!(!board.to_string().contains("Site typo"), "{board}");
+
+    // An issue filed against the repository moves to site: site gets it as its next number,
+    // and the original is closed with a link.
+    let filed = forge
+        .ok(
+            &tool("", ISSUES_ID, "create"),
+            json!({"title": "Wrongly filed", "body": "Belongs to the site."}),
+        )
+        .await;
+    let number = filed["issue"]["number"].as_u64().expect("a number");
+    forge
+        .ok(
+            &tool("", ISSUES_ID, "comment"),
+            json!({"number": number, "body": "Still happening."}),
+        )
+        .await;
+    let moved = forge
+        .ok(
+            &format!("{REPO}/issues/{number}/move"),
+            json!({"to": "site"}),
+        )
+        .await;
+    assert_eq!(moved["to"]["project"], "site", "{moved}");
+    assert_eq!(moved["to"]["number"], 2, "{moved}");
+    assert_eq!(moved["changed"], true, "{moved}");
+    let there = forge
+        .ok(&tool("site", ISSUES_ID, "get"), json!({"number": 2}))
+        .await;
+    assert_eq!(there["issue"]["title"], "Wrongly filed", "{there}");
+    assert_eq!(there["issue"]["body"], "Belongs to the site.", "{there}");
+    assert_eq!(
+        there["issue"]["author"], filed["issue"]["author"],
+        "{there}"
+    );
+    assert_eq!(there["comments"][0]["body"], "Still happening.", "{there}");
+    let original = forge
+        .ok(&tool("", ISSUES_ID, "get"), json!({"number": number}))
+        .await;
+    assert_eq!(original["issue"]["state"], "closed", "{original}");
+    let note = original["comments"]
+        .as_array()
+        .and_then(|c| c.last())
+        .and_then(|c| c["body"].as_str())
+        .unwrap_or_default();
+    assert!(note.contains("project site #2"), "{original}");
+    assert!(
+        note.contains("/acme/mono/-/p/site/x/issues.tartan.rawkode.academy/2"),
+        "{note}"
+    );
+
+    // Moving it again finds the issue moved before.
+    let again = forge
+        .ok(
+            &format!("{REPO}/issues/{number}/move"),
+            json!({"to": "site"}),
+        )
+        .await;
+    assert_eq!(again["to"]["number"], 2, "{again}");
+    assert_eq!(again["changed"], false, "{again}");
+    // Nowhere to move to, or no such issue, answers 404 and changes nothing.
+    let (status, _) = forge
+        .post(
+            &format!("{REPO}/issues/{number}/move"),
+            json!({"to": "nope"}),
+        )
+        .await;
+    assert_eq!(status, 404);
+    let (status, _) = forge
+        .post(
+            &format!("{REPO}/projects/site/issues/99/move"),
+            json!({"to": "api"}),
+        )
+        .await;
+    assert_eq!(status, 404);
+
+    // A project removed from the module goes, with its installations.
+    push(&forge, false).await;
+    forge
+        .until(
+            "site removed",
+            async || forge.get(&format!("{REPO}/projects")).await.1,
+            |list| names(list, "name") == ["api"],
+        )
+        .await;
+    let (status, _) = forge.get(&scoped("site", "extensions")).await;
+    assert_eq!(status, 404);
+    let (status, _) = forge
+        .post(&tool("site", ISSUES_ID, "list"), json!({}))
+        .await;
+    assert_eq!(status, 404);
+    assert_eq!(
+        names(&installed("api").await, "extension_id"),
+        vec![ISSUES_ID, KANBAN_ID]
+    );
+
+    // It comes back, with its issues, when its name does.
+    push(&forge, true).await;
+    forge
+        .until(
+            "site's Issues again",
+            async || {
+                forge
+                    .post(&tool("site", ISSUES_ID, "list"), json!({"state": "all"}))
+                    .await
+                    .1
+            },
+            |list| list["issues"].as_array().is_some_and(|i| i.len() == 2),
+        )
+        .await;
+}

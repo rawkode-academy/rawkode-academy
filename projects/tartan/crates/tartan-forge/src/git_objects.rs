@@ -351,6 +351,52 @@ impl GitCache {
         Ok(result)
     }
 
+    /// The files of `commit` in the repository at `url` whose paths `wanted` picks, with their
+    /// contents as text, failing past `max_files` files or `max_bytes` bytes, or on a picked
+    /// file that is not UTF-8. Blocking: call it from a blocking task.
+    #[allow(clippy::too_many_arguments)]
+    pub fn files(
+        &self,
+        key: &str,
+        url: &str,
+        token: Option<&str>,
+        commit: &str,
+        wanted: for<'p> fn(&'p str) -> bool,
+        max_files: usize,
+        max_bytes: usize,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        let path = self.path(key)?;
+        let lock = repository_lock(&path);
+        let result = {
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut repo = self.open(&path)?;
+            let id = parse_oid(commit)?;
+            self.ensure(&mut repo, url, token, &[id])?;
+            let tree = repo.find_commit(id).map_err(chain)?.tree().map_err(chain)?;
+            let entries = tree.traverse().breadthfirst.files().map_err(chain)?;
+            let mut found = std::collections::BTreeMap::new();
+            let mut bytes = 0_u64;
+            for entry in entries {
+                let file = entry.filepath.to_string();
+                if !entry.mode.is_blob() || !wanted(&file) {
+                    continue;
+                }
+                let header = repo.find_header(entry.oid).map_err(chain)?;
+                bytes += header.size();
+                if found.len() >= max_files || bytes > max_bytes as u64 {
+                    bail!("more than {max_files} files or {max_bytes} bytes");
+                }
+                let blob = repo.find_object(entry.oid).map_err(chain)?;
+                let text = String::from_utf8(blob.data.clone())
+                    .map_err(|_| anyhow!("{file} is not UTF-8"))?;
+                found.insert(file, text);
+            }
+            found
+        };
+        self.prune(&path);
+        Ok(result)
+    }
+
     /// What Jujutsu recorded in each of `commits` in the repository at `url` (its change id,
     /// and whether it holds a conflict), keyed by commit id. Commits Jujutsu did not write are
     /// left out. Blocking: call it from a blocking task.

@@ -300,6 +300,7 @@ async fn start(
         let repo = state.tree.repo(&state.client, &path).await?;
         let installed = repo_handle(&state.client, &repo.id, repo.pool.clone())?
             .send(InstallationQuery {
+                project: String::new(),
                 extension_id: ISSUES.to_owned(),
             })
             .await?;
@@ -598,6 +599,7 @@ impl Run {
             let reply = crate::extension_routes::call_extension(
                 &self.state,
                 &self.repo,
+                "",
                 ISSUES,
                 "tools",
                 "import".to_owned(),

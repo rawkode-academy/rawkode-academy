@@ -50,14 +50,14 @@ When the project graph changes, the forge SHALL record `projects.changed` with t
 - **THEN** while it is gone its installations answer 404, and once it is back its earlier issues are there
 
 ### Requirement: Projects are listed through the API
-`GET /-/api/orgs/<org>/repos/<repo>/projects` SHALL list the repository's projects with `name`, `root`, the commit they were found at, and the enabled installations of each. `GET …/projects/<name>` SHALL answer one project, or 404. Both SHALL need read access to the repository.
+`GET /-/api/tree/<repo path>/-/projects` SHALL list the repository's projects with `name`, `root`, the commit they were found at, and the enabled installations of each. `GET …/projects/<name>` SHALL answer one project, or 404. Both SHALL need read access to the repository.
 
 #### Scenario: Listing
 - **WHEN** a reader lists the projects of rawkode-academy
 - **THEN** each project has its name, root path and installations
 
 ### Requirement: The web is project focused when a repository has several projects
-A repository with two or more projects SHALL be shown project first. Its landing page SHALL list its projects (name, root path, open issue count, installed extensions) instead of the repository overview. Each project SHALL have its own overview at `/<repo path>/-/p/<name>`, with its README at its root path, its code tree rooted there, and a tab for each page its installations contribute. A project's extension pages SHALL be at `/<repo path>/-/p/<name>/x/<extension>/…`. The header SHALL show the current project with a switcher, and a repository's own installations (such as the issues an import brought in) SHALL appear as a "Repository" entry in that switcher. A repository with one project or none SHALL be shown as it is today, with the single project's installations as tabs of the repository. An unknown project name SHALL show the not-found page.
+A repository with two or more projects SHALL be shown project first. Its landing page SHALL list its projects (name, root path, installed extensions) instead of the repository overview. Each project SHALL have its own overview at `/<repo path>/-/p/<name>`, with its README at its root path, its code tree rooted there, and a tab for each page its installations contribute. A project's extension pages SHALL be at `/<repo path>/-/p/<name>/x/<extension>/…`. The header SHALL show the current project with a switcher, and a repository's own installations (such as the issues an import brought in) SHALL appear as a "Repository" entry in that switcher. A repository with one project or none SHALL be shown as it is today, with the single project's installations as tabs of the repository. An unknown project name SHALL show the not-found page.
 
 #### Scenario: Monorepo landing
 - **WHEN** a reader opens `/rawkode-academy/rawkode-academy`, which has 76 projects

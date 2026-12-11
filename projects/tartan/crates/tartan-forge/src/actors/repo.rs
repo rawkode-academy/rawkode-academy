@@ -16,6 +16,7 @@ use crate::actors::installations::{
     self, INSTALLATIONS_SCHEMA, InstallTarget, InstallationInfo, InstallationQuery,
     ListInstallations, Wanted,
 };
+use crate::actors::projects::{self, ListProjects, PROJECTS_SCHEMA, ProjectInfo, ProjectQuery};
 use crate::actors::revisions::{ChangeRevisions, REVISIONS_SCHEMA};
 use crate::actors::signing::{
     self, BranchSignatures, CONFIG_BRANCH, ConfigStatusQuery, Gate, ProofReferenced,
@@ -199,6 +200,8 @@ crate::actors::action_set!(
         RepoStatusQuery,
         InstallationQuery,
         ListInstallations,
+        ListProjects,
+        ProjectQuery,
         ReadEvents,
         ReadRecentEvents,
         Flush,
@@ -230,7 +233,9 @@ impl Actor for Repo {
     async fn create(ctx: &Ctx<Self>) -> Result<Self> {
         apply_schema(ctx.sql(), EVENT_LOG_SCHEMA).await?;
         apply_schema(ctx.sql(), SCHEMA).await?;
+        installations::migrate(ctx.sql()).await?;
         apply_schema(ctx.sql(), INSTALLATIONS_SCHEMA).await?;
+        apply_schema(ctx.sql(), PROJECTS_SCHEMA).await?;
         apply_schema(ctx.sql(), SIGNING_SCHEMA).await?;
         apply_schema(ctx.sql(), REVISIONS_SCHEMA).await?;
         apply_schema(ctx.sql(), ROLLUP_SCHEMA).await?;
@@ -287,7 +292,7 @@ impl Repo {
     async fn push_open_issues(&self, ctx: &Ctx<Self>) -> Result<()> {
         let client = ctx.client()?;
         if !rollup::counted(ctx.sql()).await? {
-            for installation in installations::list(ctx).await? {
+            for installation in installations::list_all(ctx).await? {
                 client
                     .get_typed::<crate::Extension>(
                         crate::actors::EXTENSION,
@@ -582,10 +587,10 @@ impl Handler<RecordRefEvents> for Repo {
 }
 
 /// The repository at one commit, read through the Git host.
-struct HostSource {
-    owner: String,
-    name: String,
-    rev: String,
+pub(crate) struct HostSource {
+    pub(crate) owner: String,
+    pub(crate) name: String,
+    pub(crate) rev: String,
 }
 
 #[async_trait]
@@ -619,6 +624,7 @@ impl Handler<DeleteRepo> for Repo {
                     patterns: Vec::new(),
                     repo_id: self.id.clone(),
                     pool: pool.clone(),
+                    project: installation.project.clone(),
                 })
                 .await?;
             destroy_quietly(
@@ -737,7 +743,7 @@ impl Repo {
             // The scheduled `verify` action reconciles once the check resolves.
             Gate::Waiting => return Ok(Reconciled::Done),
             Gate::Refused(problem) => {
-                installations::refuse(ctx, &self.outbox, &self.source(), &sha, vec![problem])
+                installations::refuse(ctx, &self.outbox, &self.source(), &sha, "", vec![problem])
                     .await?;
                 self.mark_applied(ctx, &sha).await?;
                 return Ok(Reconciled::Done);
@@ -760,7 +766,8 @@ impl Repo {
             Err(error) if error.is_transient() => return Ok(Reconciled::Later(error.to_string())),
             Err(error) => {
                 let problems = vec![error.to_string()];
-                installations::refuse(ctx, &self.outbox, &self.source(), &sha, problems).await?;
+                installations::refuse(ctx, &self.outbox, &self.source(), &sha, "", problems)
+                    .await?;
                 None
             }
         };
@@ -801,6 +808,7 @@ impl Repo {
                             &self.outbox,
                             &self.source(),
                             &sha,
+                            "",
                             vec![problem],
                         )
                         .await?;
@@ -829,7 +837,9 @@ impl Repo {
                 parent_id: node.parent_id.clone(),
                 repo_id: self.id.clone(),
                 path: node.path.to_string(),
+                project: None,
             };
+            let defaults = config.projects.clone();
             let applied = installations::reconcile(
                 ctx,
                 &self.outbox,
@@ -843,6 +853,12 @@ impl Repo {
             .await?;
             if applied && !signers.is_empty() {
                 self.know_rule_signers(ctx, signers);
+            }
+            if let Reconciled::Later(reason) = self
+                .apply_projects(ctx, &node, &sha, defaults, &available)
+                .await?
+            {
+                return Ok(Reconciled::Later(reason));
             }
         }
         self.mark_applied(ctx, &sha).await?;
@@ -892,7 +908,7 @@ impl Handler<InstallationQuery> for Repo {
         ctx: Ctx<Self>,
         action: InstallationQuery,
     ) -> Result<Option<InstallationInfo>> {
-        installations::ready(&ctx, &action.extension_id).await
+        installations::ready(&ctx, &action.project, &action.extension_id).await
     }
 }
 
@@ -900,9 +916,9 @@ impl Handler<ListInstallations> for Repo {
     async fn handle(
         self: Arc<Self>,
         ctx: Ctx<Self>,
-        _action: ListInstallations,
+        action: ListInstallations,
     ) -> Result<Vec<InstallationInfo>> {
-        installations::list(&ctx).await
+        installations::list(&ctx, &action.project).await
     }
 }
 
@@ -910,7 +926,7 @@ impl Handler<FlushTree> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: FlushTree) -> Result<()> {
         self.outbox.flush_later(&ctx, SubscriberSource::Forge);
         let client = ctx.client()?;
-        for installation in installations::list(&ctx).await? {
+        for installation in installations::list_all(&ctx).await? {
             let flushed = client
                 .get_typed::<crate::Extension>(
                     crate::actors::EXTENSION,
@@ -972,5 +988,25 @@ impl Handler<PushOpenIssues> for Repo {
     async fn handle(self: Arc<Self>, ctx: Ctx<Self>, _action: PushOpenIssues) -> Result<()> {
         self.push_open_issues_later(&ctx);
         Ok(())
+    }
+}
+
+impl Handler<ListProjects> for Repo {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        _action: ListProjects,
+    ) -> Result<Vec<ProjectInfo>> {
+        projects::list(&ctx).await
+    }
+}
+
+impl Handler<ProjectQuery> for Repo {
+    async fn handle(
+        self: Arc<Self>,
+        ctx: Ctx<Self>,
+        action: ProjectQuery,
+    ) -> Result<Option<ProjectInfo>> {
+        projects::get(&ctx, &action.name).await
     }
 }

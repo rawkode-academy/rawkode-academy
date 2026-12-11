@@ -57,6 +57,9 @@ pub(crate) struct Outbox {
     // The repository the source belongs to, once known: the repository itself, or an extension
     // installed on it. Installations on that repository receive its events.
     repo: std::sync::Mutex<Option<String>>,
+    // The project of the installation the source is, `""` for the repository's own
+    // installations; the repository itself has none, and reaches every project.
+    project: std::sync::Mutex<String>,
     // One flush at a time per source, so a subscriber sees each source's events in order.
     flushing: Mutex<()>,
 }
@@ -67,6 +70,7 @@ impl Outbox {
         Arc::new(Self {
             source,
             repo: std::sync::Mutex::new(None),
+            project: std::sync::Mutex::new(String::new()),
             flushing: Mutex::new(()),
         })
     }
@@ -79,6 +83,21 @@ impl Outbox {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(repo_id);
     }
 
+    /// Records the project of the installation the source is.
+    pub(crate) fn set_project(&self, project: String) {
+        *self
+            .project
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = project;
+    }
+
+    fn project(&self) -> String {
+        self.project
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     fn repo(&self) -> Option<String> {
         self.repo
             .lock()
@@ -86,15 +105,19 @@ impl Outbox {
             .clone()
     }
 
-    /// Whether events of this source go to `installation_id`, an installation on repository
-    /// `repo_id`: the source belongs to that repository and is not the installation itself, so
-    /// an extension that emits what it subscribes to cannot feed itself.
-    fn reaches(&self, installation_id: &str, repo_id: &str) -> bool {
-        self.repo().as_deref() == Some(repo_id)
-            && self
-                .source
-                .strip_prefix("extension:")
-                .is_none_or(|own| own != installation_id)
+    /// Whether events of this source go to `installation_id`, an installation on project
+    /// `project` (`""`: the repository's own) of repository `repo_id`: the source belongs to
+    /// that repository and is not the installation itself, so an extension that emits what it
+    /// subscribes to cannot feed itself. The repository's own events reach every project; an
+    /// installation's reach only the installations of its project.
+    fn reaches(&self, installation_id: &str, repo_id: &str, project: &str) -> bool {
+        if self.repo().as_deref() != Some(repo_id) {
+            return false;
+        }
+        match self.source.strip_prefix("extension:") {
+            None => true,
+            Some(own) => own != installation_id && self.project() == project,
+        }
     }
 
     /// Flushes in the background, and schedules a retry if delivery fails.
@@ -148,9 +171,10 @@ impl Outbox {
                 installation_id,
                 pattern,
                 repo_id,
+                project,
                 ..
             } => {
-                if !self.reaches(installation_id, repo_id) {
+                if !self.reaches(installation_id, repo_id, project) {
                     return Ok(());
                 }
                 pattern
@@ -265,14 +289,31 @@ mod tests {
         // The identity actor never belongs to a repository, so no installation on any
         // repository receives its events.
         let identity = Outbox::new("identity".to_owned());
-        assert!(!identity.reaches("installation-1", "repo-1"));
+        assert!(!identity.reaches("installation-1", "repo-1", ""));
     }
 
     #[test]
     fn a_repository_reaches_its_own_installations_only() {
         let repo = Outbox::new("repo:repo-1".to_owned());
         repo.set_repo("repo-1".to_owned());
-        assert!(repo.reaches("installation-1", "repo-1"));
-        assert!(!repo.reaches("installation-2", "repo-2"));
+        assert!(repo.reaches("installation-1", "repo-1", ""));
+        assert!(repo.reaches("installation-1", "repo-1", "chat"));
+        assert!(!repo.reaches("installation-2", "repo-2", ""));
+    }
+
+    #[test]
+    fn an_installation_reaches_its_own_project_only() {
+        let issues = Outbox::new("extension:issues-chat".to_owned());
+        issues.set_repo("repo-1".to_owned());
+        issues.set_project("chat".to_owned());
+        assert!(issues.reaches("kanban-chat", "repo-1", "chat"));
+        assert!(!issues.reaches("kanban-web", "repo-1", "web"));
+        assert!(!issues.reaches("kanban-repo", "repo-1", ""));
+        assert!(!issues.reaches("issues-chat", "repo-1", "chat"));
+
+        let repository = Outbox::new("extension:issues-repo".to_owned());
+        repository.set_repo("repo-1".to_owned());
+        assert!(repository.reaches("kanban-repo", "repo-1", ""));
+        assert!(!repository.reaches("kanban-chat", "repo-1", "chat"));
     }
 }

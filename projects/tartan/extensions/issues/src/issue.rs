@@ -766,6 +766,35 @@ pub fn issue_json(i: &Issue, with_body: bool, defs: &[PropertyDef]) -> Value {
 }
 
 /// A comment as a tool returns it.
+/// An issue in the form `import` takes with the source `tartan`, with every comment given.
+pub fn export_json(i: &Issue, comments: &[Comment]) -> Value {
+	json!({
+		"number": i.number,
+		"title": i.title,
+		"body": i.body,
+		"state": i.state.as_str(),
+		"author": author_json(&i.author),
+		"createdAt": i.created_at,
+		"updatedAt": i.updated_at,
+		"closedAt": i.closed_at,
+		"properties": i.properties,
+		"comments": comments
+			.iter()
+			.map(|c| json!({ "author": author_json(&c.author), "body": c.body, "createdAt": c.created_at }))
+			.collect::<Vec<_>>(),
+	})
+}
+
+/// A required one-line text argument `name` of at most `max` characters.
+pub fn text_arg(args: &Value, name: &str, max: usize) -> Result<String, Error> {
+	args[name]
+		.as_str()
+		.map(str::trim)
+		.filter(|text| !text.is_empty() && text.chars().count() <= max && !text.chars().any(char::is_control))
+		.map(str::to_string)
+		.ok_or_else(|| Error::invalid(format!("{name} is one line of at most {max} characters")))
+}
+
 pub fn comment_json(c: &Comment) -> Value {
 	json!({
 		"id": c.id,

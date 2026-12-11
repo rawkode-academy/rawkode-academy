@@ -45,8 +45,38 @@ export const nodeLocation = (path: string): RouteLocationRaw => {
 	return parts.length === 0 ? { name: "orgs" } : { name: "node", params: { path: parts } };
 };
 
-/** A repository's overview. */
-export const repoLocation = (org: string, repo: string): RouteLocationRaw => nodeLocation(joinPath(org, repo));
+/**
+ * Where a project's pages are, after a repository's `/-/` (`/acme/mono/-/p/web`). An extension
+ * scope is a repository's slug alone (its own installations) or, for a project's, the slug and
+ * the project joined by this mark (`mono/-/p/web`): slugs hold no `/`, so it reads back
+ * unambiguously, and the views pass a scope wherever they would pass a slug to reach
+ * installations.
+ */
+export const PROJECT_MARK = "/-/p/";
+
+/** The extension scope of `repo`'s project `project`, or of the repository itself. */
+export const scopeOf = (repo: string, project?: string | null): string =>
+	project ? `${repo}${PROJECT_MARK}${project}` : repo;
+
+/** A scope's repository slug and project (null for the repository's own installations). */
+export const unscope = (scope: string): { repo: string; project: string | null } => {
+	const at = scope.indexOf(PROJECT_MARK);
+	return at < 0 ? { repo: scope, project: null } : { repo: scope.slice(0, at), project: scope.slice(at + PROJECT_MARK.length) };
+};
+
+/** A project's overview. */
+export const projectLocation = (org: string, repo: string, project: string): RouteLocationRaw => ({
+	name: "project",
+	params: { ...repoParams(org, repo), project },
+});
+
+/** A repository's overview or, for a project's scope, the project's. */
+export const repoLocation = (org: string, repo: string): RouteLocationRaw => {
+	const scoped = unscope(repo);
+	return scoped.project
+		? projectLocation(org, scoped.repo, scoped.project)
+		: nodeLocation(joinPath(org, repo));
+};
 
 /** The ancestors of a path, outermost first, each with its slug and path. */
 export const ancestry = (path: string): { slug: string; path: string }[] => {

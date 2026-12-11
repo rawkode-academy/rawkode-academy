@@ -10,8 +10,10 @@ modules: [
 	"tartan.rawkode.academy/types@v0.2.0",
 	"tartan.rawkode.academy/issues@v0.9.0",
 	"tartan.rawkode.academy/issues@v0.10.0",
+	"tartan.rawkode.academy/issues@v0.11.0",
 	"tartan.rawkode.academy/kanban@v0.4.0",
 	"tartan.rawkode.academy/kanban@v0.4.1",
+	"tartan.rawkode.academy/kanban@v0.4.2",
 ]
 
 auth: oidc: "rawkode-academy": {

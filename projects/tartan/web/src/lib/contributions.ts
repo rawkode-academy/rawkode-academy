@@ -11,6 +11,7 @@
 
 import { reactive } from "vue";
 import type { Right } from "./types.ts";
+import { unscope } from "./paths.ts";
 
 /** The slot catalogue the web understands. */
 export const CATALOGUE = "tartan-slots@1";
@@ -213,7 +214,7 @@ export const entityPath = (
 };
 
 /** Names the web's own repository routes use, which an alias may not take. */
-export const RESERVED_ALIASES = new Set(["-", "commit", "commits", "tree", "blob", "settings"]);
+export const RESERVED_ALIASES = new Set(["-", "commit", "commits", "tree", "blob", "settings", "p"]);
 
 const slugOf = (text: string): string =>
 	text.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
@@ -245,7 +246,9 @@ export const basePath = (
 	repo: string,
 	extension: string,
 ): string => {
-	const root = `/${[...org.split("/").filter(Boolean), repo].map(encodeURIComponent).join("/")}/-`;
+	const { repo: slug, project } = unscope(repo);
+	const node = `/${[...org.split("/").filter(Boolean), slug].map(encodeURIComponent).join("/")}/-`;
+	const root = project ? `${node}/p/${encodeURIComponent(project)}` : node;
 	const alias = aliases(all).get(extension);
 	return alias ? `${root}/${alias}` : `${root}/x/${encodeURIComponent(extension)}`;
 };
