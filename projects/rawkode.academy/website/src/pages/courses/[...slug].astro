@@ -1,4 +1,5 @@
 ---
+import { getCollection as __getCollection } from "@/lib/live-content";
 import { academyCourse, academyLayout } from "@rawkodeacademy/design-system";
 const s = academyCourse();
 const styles = academyLayout({ width: "reading" });
@@ -18,7 +19,13 @@ import BreadcrumbJsonLd from "@/components/breadcrumb/BreadcrumbJsonLd.astro";
 import CourseJsonLd from "@/components/html/course-jsonld.astro";
 import Page from "@/wrappers/page.astro";
 
-export const prerender = false;
+export const prerender = true;
+
+export async function getStaticPaths() {
+	const entries = await __getCollection("courses");
+	return entries.map((entry) => ({ params: { slug: entry.id } }));
+}
+
 
 const course = await getEntry("courses", Astro.params.slug);
 if (!course) {

@@ -56,6 +56,16 @@ const logoAssets = [
 	},
 ];
 
+const showLogos = [
+	{
+		slug: "klustered",
+		name: "Klustered",
+		description:
+			"The Klustered badge: a shattered Kubernetes wheel on night blue. Full colour with its own background, so use it as supplied; do not tint or recolour it.",
+		alt: "Klustered logo: a cracked, shattering Kubernetes wheel in pink and white on a dark blue square",
+	},
+];
+
 ---
 
 <Page
@@ -101,6 +111,35 @@ const logoAssets = [
 								].map(({ color, label }) => (
 									<a class="logo-download-link" href={`/brand/${brandAssetFile(logo.slug, color, format)}`} download={brandAssetFile(logo.slug, color, format)} aria-label={`Download ${logo.name} in ${color} (${format.toUpperCase()})`}>{label} {format.toUpperCase()}</a>
 								)))}
+							</div>
+						</div>
+					</article>
+				))}
+			</div>
+		</section>
+
+		<section id="shows" class="editorial-section editorial-section--split">
+			<div class="editorial-section__header">
+				<p class="editorial-kicker">Show logos</p>
+				<h2 class="editorial-section__title">Marks for our shows</h2>
+				<p class="editorial-section__lede">
+					Each show has its own badge. Unlike the Academy marks these are full colour and
+					ship with their background, so use them as supplied and keep clearspace around the square.
+				</p>
+			</div>
+			<div class="branding-logo-grid">
+				{showLogos.map((logo) => (
+					<article class="editorial-card brand-asset brand-asset--square">
+						<div class="brand-asset__preview">
+							<img src={`/brand/shows/${logo.slug}.svg`} alt={logo.alt} width="512" height="512" loading="lazy" style="height:100%;width:auto;border-radius:0.5rem" />
+						</div>
+						<div class="brand-asset__copy">
+							<h3 class="editorial-card__title">{logo.name}</h3>
+							<p class="editorial-card__body">{logo.description}</p>
+							<div class="brand-downloads">
+								{["svg", "png", "webp"].map((format) => (
+									<a class="logo-download-link" href={`/brand/shows/${logo.slug}.${format}`} download={`${logo.name}-Logo.${format}`} aria-label={`Download ${logo.name} logo (${format.toUpperCase()})`}>{format.toUpperCase()}</a>
+								))}
 							</div>
 						</div>
 					</article>

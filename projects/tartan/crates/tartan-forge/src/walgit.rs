@@ -313,6 +313,33 @@ impl GitHost for WalgitClient {
             .await?
     }
 
+    async fn files(
+        &self,
+        owner: &str,
+        name: &str,
+        rev: &str,
+        wanted: for<'p> fn(&'p str) -> bool,
+        max_files: usize,
+        _max_dirs: usize,
+        max_bytes: usize,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        let cache = self.cache()?;
+        let (key, url) = (format!("{owner}/{name}"), self.clone_url(owner, name));
+        let (token, rev) = (self.token.clone(), rev.to_owned());
+        tokio::task::spawn_blocking(move || {
+            cache.files(
+                &key,
+                &url,
+                token.as_deref(),
+                &rev,
+                wanted,
+                max_files,
+                max_bytes,
+            )
+        })
+        .await?
+    }
+
     async fn search(
         &self,
         owner: &str,

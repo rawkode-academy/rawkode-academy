@@ -65,6 +65,12 @@ pub enum Resource {
     Activity,
     /// `-/code/<rest>`: Git browsing, read only.
     Code(String),
+    /// `-/projects`: the repository's cuenv projects.
+    Projects,
+    /// `-/projects/<name>`: one project.
+    Project(String),
+    /// `-/issues/<number>/move`: moves an issue to another Issues installation.
+    MoveIssue(u32),
 }
 
 impl Resource {
@@ -81,6 +87,9 @@ pub struct TreeTarget {
     pub path: Option<NodePath>,
     /// What the request addresses.
     pub resource: Resource,
+    /// The project an installation resource is scoped to (`-/projects/<name>/extensions/…`);
+    /// `None` for the repository's own installations.
+    pub project: Option<String>,
     /// `?flat=1` on the top level.
     pub flat: bool,
 }
@@ -103,9 +112,12 @@ pub fn parse(uri_path: &str, query: Option<&str>) -> Option<TreeTarget> {
     } else {
         rest.split('/').collect()
     };
-    let (node, resource) = match raw.iter().position(|segment| *segment == "-") {
-        Some(at) => (&raw[..at], parse_resource(&raw[at + 1..])?),
-        None => (&raw[..], Resource::Node),
+    let (node, project, resource) = match raw.iter().position(|segment| *segment == "-") {
+        Some(at) => {
+            let (project, resource) = parse_scoped(&raw[at + 1..])?;
+            (&raw[..at], project, resource)
+        }
+        None => (&raw[..], None, Resource::Node),
     };
     if resource.of_repository() && node.is_empty() {
         return None;
@@ -114,8 +126,33 @@ pub fn parse(uri_path: &str, query: Option<&str>) -> Option<TreeTarget> {
     Some(TreeTarget {
         path,
         resource,
+        project,
         flat,
     })
+}
+
+/// A repository resource, perhaps below `projects/<name>/`: a project scopes the installation
+/// resources (installations, contributions and calls) and nothing else.
+fn parse_scoped(raw: &[&str]) -> Option<(Option<String>, Resource)> {
+    match raw {
+        ["projects"] => Some((None, Resource::Projects)),
+        ["projects", name] => Some((None, Resource::Project(project_name(name)?))),
+        ["projects", name, rest @ ..] => {
+            let name = project_name(name)?;
+            match parse_resource(rest)? {
+                resource @ (Resource::Extensions
+                | Resource::Contributions
+                | Resource::ExtensionCall { .. }
+                | Resource::MoveIssue(_)) => Some((Some(name), resource)),
+                _ => None,
+            }
+        }
+        _ => Some((None, parse_resource(raw)?)),
+    }
+}
+
+fn project_name(raw: &str) -> Option<String> {
+    decode(raw).filter(|name| tartan_config::valid_project_name(name))
 }
 
 fn node_path(raw: &[&str]) -> Option<NodePath> {
@@ -156,6 +193,7 @@ fn parse_resource(raw: &[&str]) -> Option<Resource> {
         ["signatures"] => Resource::Signatures,
         ["config", "status"] => Resource::ConfigStatus,
         ["activity"] => Resource::Activity,
+        ["issues", number, "move"] => Resource::MoveIssue(number.parse().ok().filter(|n| *n > 0)?),
         // Code browsing keeps its own path (refs and file paths have their own grammar).
         ["code", rest @ ..] => Resource::Code(rest.join("/")),
         _ => return None,
@@ -313,17 +351,45 @@ async fn handle(
     }
 
     let repo = state.tree.repo(&state.client, &path).await?;
+    // A project's installation resources answer 404 when the repository has no such project,
+    // as a repository's do when it does not exist.
+    let scope = match &target.project {
+        Some(name) => {
+            crate::project_routes::project(state, &repo, name).await?;
+            name.clone()
+        }
+        None => String::new(),
+    };
     match (&target.resource, reading) {
-        (Resource::Extensions, true) => crate::extension_routes::list_on_repo(state, &repo)
+        (Resource::Projects, true) => crate::project_routes::list(state, &repo)
+            .await
+            .map(IntoResponse::into_response),
+        (Resource::Project(name), true) => crate::project_routes::get(state, &repo, name)
+            .await
+            .map(IntoResponse::into_response),
+        (Resource::Extensions, true) => crate::extension_routes::list_on_repo(state, &repo, &scope)
             .await
             .map(IntoResponse::into_response),
         (Resource::Contributions, true) => {
             let principal = caller.0.as_ref().ok_or(ApiError::Unauthorized)?;
-            crate::extension_routes::contributions_on_repo(state, principal, &repo)
+            crate::extension_routes::contributions_on_repo(state, principal, &repo, &scope)
                 .await
                 .map(IntoResponse::into_response)
         }
-        (Resource::ExtensionCall { .. }, true) => Err(method_not_allowed()),
+        (Resource::ExtensionCall { .. } | Resource::MoveIssue(_), true) => {
+            Err(method_not_allowed())
+        }
+        (Resource::MoveIssue(number), false) => {
+            if *method != Method::POST {
+                return Err(method_not_allowed());
+            }
+            let principal = caller.0.as_ref().ok_or(ApiError::Unauthorized)?;
+            let input: Value = serde_json::from_slice(&body)
+                .map_err(|error| ApiError::BadRequest(format!("body: {error}")))?;
+            crate::move_routes::move_issue(state, principal, &repo, &scope, *number, input)
+                .await
+                .map(IntoResponse::into_response)
+        }
         (
             Resource::ExtensionCall {
                 extension,
@@ -345,6 +411,7 @@ async fn handle(
             crate::extension_routes::call_extension(
                 state,
                 &repo,
+                &scope,
                 extension,
                 call,
                 name.clone(),
@@ -643,6 +710,63 @@ mod tests {
         assert_eq!(parse("/-/api/tree/a/-/extensions/x/delete/y", None), None);
         assert_eq!(parse("/-/api/tree/a/-/signatures/more", None), None);
         assert_eq!(parse("/-/api/tree/-/signatures", None), None, "no node");
+    }
+
+    #[test]
+    fn projects() {
+        let at = |text: &str| parse(text, None);
+        let list = at("/-/api/tree/acme/mono/-/projects").expect("parses");
+        assert_eq!(list.resource, Resource::Projects);
+        assert_eq!(list.project, None);
+        let one = at("/-/api/tree/acme/mono/-/projects/rawkode-chat").expect("parses");
+        assert_eq!(one.resource, Resource::Project("rawkode-chat".to_owned()));
+        assert_eq!(one.project, None);
+        let call = at("/-/api/tree/acme/mono/-/projects/web/extensions/issues/tools/list")
+            .expect("parses");
+        assert_eq!(call.path, path("acme/mono"));
+        assert_eq!(call.project.as_deref(), Some("web"));
+        assert_eq!(
+            call.resource,
+            Resource::ExtensionCall {
+                extension: "issues".to_owned(),
+                call: "tools".to_owned(),
+                name: "list".to_owned(),
+            }
+        );
+        let scoped = |text: &str| at(text).map(|t| (t.project, t.resource));
+        assert_eq!(
+            scoped("/-/api/tree/a/-/projects/web/extensions"),
+            Some((Some("web".to_owned()), Resource::Extensions))
+        );
+        assert_eq!(
+            scoped("/-/api/tree/a/-/projects/web/contributions"),
+            Some((Some("web".to_owned()), Resource::Contributions))
+        );
+        assert_eq!(
+            at("/-/api/tree/a/-/projects/web/activity"),
+            None,
+            "only installation resources have a project scope"
+        );
+        assert_eq!(
+            at("/-/api/tree/a/-/projects/Web"),
+            None,
+            "not a project name"
+        );
+        assert_eq!(at("/-/api/tree/a/-/projects/web/projects/x"), None);
+        assert_eq!(
+            at("/-/api/tree/a/-/extensions").expect("parses").project,
+            None
+        );
+        assert_eq!(
+            scoped("/-/api/tree/a/-/projects/web/issues/12/move"),
+            Some((Some("web".to_owned()), Resource::MoveIssue(12)))
+        );
+        assert_eq!(
+            scoped("/-/api/tree/a/-/issues/12/move"),
+            Some((None, Resource::MoveIssue(12)))
+        );
+        assert_eq!(at("/-/api/tree/a/-/issues/0/move"), None);
+        assert_eq!(at("/-/api/tree/a/-/issues/x/move"), None);
     }
 
     #[test]

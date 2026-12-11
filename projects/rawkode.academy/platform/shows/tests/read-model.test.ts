@@ -80,6 +80,13 @@ describe("shows read model", () => {
 		expect(showById).toEqual({ coverWidth: 1280, coverHeight: 720 });
 	});
 
+	it("serves the logo, null until it is set", async () => {
+		expect((await query(`{ showById(id: "klustered") { logoUrl logoAlt logoWidth logoHeight } }`)).showById).toEqual({ logoUrl: null, logoAlt: null, logoWidth: null, logoHeight: null });
+		await db.DB.prepare("UPDATE shows SET logo_url = 'https://rawkode.academy/brand/shows/klustered.svg', logo_alt = 'Klustered logo', logo_width = 512, logo_height = 512 WHERE id = 'klustered'").run();
+		const { showById } = await query(`{ showById(id: "klustered") { logoUrl logoAlt logoWidth logoHeight } }`);
+		expect(showById).toEqual({ logoUrl: "https://rawkode.academy/brand/shows/klustered.svg", logoAlt: "Klustered logo", logoWidth: 512, logoHeight: 512 });
+	});
+
 	it("serves updatedAt as an ISO DateTime, null until the row changes", async () => {
 		expect((await query(`{ showById(id: "alphabits") { updatedAt } }`)).showById.updatedAt).toBeNull();
 		await db.DB.prepare("UPDATE shows SET updated_at = 1792777295000 WHERE id = 'alphabits'").run();

@@ -12,6 +12,8 @@ import { isNewsPublished } from "@/lib/news-publication";
 
 import { normalizeSiteUrl } from "../../../lib/feed-utils";
 
+export const prerender = true;
+
 export const GET: APIRoute = async (context) => {
 	const { site } = context;
 	const now = new Date();

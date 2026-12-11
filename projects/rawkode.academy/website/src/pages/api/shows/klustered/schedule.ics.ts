@@ -2,7 +2,7 @@ import type { APIRoute } from "astro";
 import { getCollection } from "@/lib/live-content";
 import { buildSeasonsIcs } from "@/lib/show-seasons";
 
-export const prerender = false;
+export const prerender = true;
 
 export const GET: APIRoute = async () => {
 	const seasons = (await getCollection("showSeasons")).filter(

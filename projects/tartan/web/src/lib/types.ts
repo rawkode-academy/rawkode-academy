@@ -81,10 +81,34 @@ export interface RepoView extends RepoInfo {
 
 /** An extension installed on a repository by its committed CUE configuration. */
 export interface Installation {
+	/** The project it is installed on; empty (or absent) for the repository itself. */
+	project?: string;
 	installation_id: string;
 	extension_id: string;
 	version: string;
 	digest: string;
+}
+
+/** What moving an issue did: where it was, and where it is now. */
+export interface IssueMove {
+	from: { project: string; number: number };
+	to: { project: string; number: number; path: string };
+	/** Properties the target does not define, left behind. */
+	dropped: string[];
+	/** False when it had been moved before (a retry). */
+	changed: boolean;
+}
+
+/** A cuenv project of a repository (spec monorepo-projects). */
+export interface ProjectInfo {
+	/** Its cuenv name, which addresses it. */
+	name: string;
+	/** Its directory, relative to the repository root; empty for the root. */
+	root: string;
+	/** The commit it was found at. */
+	sha: string;
+	/** Its enabled installations. */
+	installations: Installation[];
 }
 
 /** What the gateway answers when a request fails. */

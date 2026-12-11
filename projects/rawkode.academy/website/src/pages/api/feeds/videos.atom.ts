@@ -12,7 +12,7 @@ import {
 	normalizeSiteUrl,
 } from "../../../lib/feed-utils";
 
-export const prerender = false;
+export const prerender = true;
 
 export async function GET(context: APIContext) {
 	// Get published videos only (filters out future-dated for scheduled publishing)

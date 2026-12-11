@@ -19,7 +19,9 @@ import { useResource } from "../../lib/resource.ts";
 import { absoluteTime, relativeTime } from "../../lib/time.ts";
 import { repoParams } from "../../lib/paths.ts";
 
-const props = defineProps<{ org: string; repo: string }>();
+/** `root`: a project's directory, whose README, files and changes are shown instead. */
+const props = defineProps<{ org: string; repo: string; root?: string }>();
+const rootParts = computed(() => (props.root ?? "").split("/").filter(Boolean));
 const emit = defineEmits<{ code: [hasCode: boolean] }>();
 
 /** How many changes the overview lists before pointing at the full history. */
@@ -40,8 +42,8 @@ const summary = useResource<Summary | null>(
 				return null;
 			}
 			const [listing, recent] = await Promise.all([
-				client.code.tree(props.org, props.repo, head.sha, "", signal),
-				client.code.commits(props.org, props.repo, { ref: head.name, n: RECENT }, signal),
+				client.code.tree(props.org, props.repo, head.sha, props.root ?? "", signal),
+				client.code.commits(props.org, props.repo, { ref: head.name, path: props.root || undefined, n: RECENT }, signal),
 			]);
 			emit("code", true);
 			return { head, listing, recent };
@@ -51,7 +53,7 @@ const summary = useResource<Summary | null>(
 			return null;
 		}
 	},
-	[() => props.org, () => props.repo],
+	[() => props.org, () => props.repo, () => props.root],
 );
 
 const route = (name: string, extra: Record<string, unknown> = {}) => ({
@@ -59,10 +61,12 @@ const route = (name: string, extra: Record<string, unknown> = {}) => ({
 	params: { ...repoParams(props.org, props.repo), ...extra },
 });
 const changeLink = (sha: string) => route("change", { sha });
-const codeLink = computed(() => route("code-tree", { rest: summary.data.value ? [summary.data.value.head.name] : [] }));
+const codeLink = computed(() =>
+	route("code-tree", { rest: summary.data.value ? [summary.data.value.head.name, ...rootParts.value] : [] })
+);
 const readmeLink = computed(() => {
 	const s = summary.data.value;
-	return s?.listing.readme ? route("code-blob", { rest: [s.head.name, s.listing.readme.name] }) : null;
+	return s?.listing.readme ? route("code-blob", { rest: [s.head.name, ...rootParts.value, s.listing.readme.name] }) : null;
 });
 
 const cardStyles = card();
@@ -144,7 +148,7 @@ const styles = {
 				<MarkdownView :source="summary.data.value.listing.readme.contents" />
 			</div>
 			<p v-else :class="styles.empty">
-				No README at the root of {{ summary.data.value.head.name }}.
+				No README in {{ props.root ? `${props.root} on ` : "the root of " }}{{ summary.data.value.head.name }}.
 				{{ summary.data.value.listing.entries.length }} entries.
 			</p>
 		</section>

@@ -1,10 +1,12 @@
 <script setup lang="ts">
 /** A repository: its header and tabs, and the identity and extensions its pages share. */
 import { computed, nextTick, provide, ref, watch } from "vue";
-import { RouterLink, RouterView, useRoute } from "vue-router";
+import { RouterLink, RouterView, useRoute, useRouter } from "vue-router";
 import { css } from "styled-system/css";
 import { tabs as tabsRecipe } from "styled-system/recipes";
-import { Badge, Button, Popover } from "../components/ds/index.ts";
+import { Badge, Button, Picker, Popover } from "../components/ds/index.ts";
+import type { Option } from "../components/ds/types.ts";
+import ProjectIndex from "../components/projects/ProjectIndex.vue";
 import CopyButton from "../components/ui/CopyButton.vue";
 import Avatar from "../components/ds/Avatar.vue";
 import Icon from "../components/ui/Icon.vue";
@@ -23,11 +25,12 @@ import { repoContextKey } from "../lib/repo-context.ts";
 import { useResource } from "../lib/resource.ts";
 import type { RepoView } from "../lib/types.ts";
 import { settings } from "../lib/settings.ts";
-import { ancestry, joinPath, nodeLocation, repoLocation, repoParams } from "../lib/paths.ts";
+import { ancestry, joinPath, nodeLocation, projectLocation, repoLocation, repoParams, scopeOf, unscope } from "../lib/paths.ts";
 
 /** `overview`: show the repository's overview (its path's own page) instead of a routed page. */
 const props = defineProps<{ org: string; repo: string; overview?: boolean; resolved?: RepoView }>();
 const route = useRoute();
+const router = useRouter();
 
 const org = computed(() => props.org);
 const repo = computed(() => props.repo);
@@ -35,28 +38,84 @@ const sources = [() => props.org, () => props.repo, () => settings.sandbox];
 // The canonical overview has already fetched this exact tree endpoint and checked access.
 const info = useResource(async (signal) => props.resolved ?? client.getRepo(props.org, props.repo, signal),
 	[...sources, () => props.resolved]);
-const extensions = useResource(
-	(signal) => client.listExtensions(props.org, props.repo, signal),
-	sources,
-);
-// The contributions: listed once per repository, and again when stale.
-watch(sources, () => void registry.ensure(props.org, props.repo), { immediate: true });
-const contributions = computed(() => registry.get(props.org, props.repo));
+
+// A monorepo's cuenv projects (spec monorepo-projects). A gateway that cannot list them leaves
+// the repository as it was: no projects.
+const projects = useResource(async (signal) => {
+	try {
+		return await client.listProjects(props.org, props.repo, signal);
+	} catch (error) {
+		if (signal.aborted) throw error;
+		return [];
+	}
+}, sources);
+const projectList = computed(() => projects.data.value ?? []);
+/** With two or more projects the repository is shown project first. */
+const focused = computed(() => projectList.value.length >= 2);
+/** With one project, its tabs join the repository's. */
+const single = computed(() => (projectList.value.length === 1 ? projectList.value[0]! : null));
+const project = computed(() => (typeof route.params.project === "string" ? route.params.project : null));
+const currentProject = computed(() => projectList.value.find((p) => p.name === project.value) ?? null);
+const unknownProject = computed(() => project.value !== null && projects.data.value !== undefined && !currentProject.value);
+
+/** Where this page's installations are: the repository's own, or its project's. */
+const scope = computed(() => scopeOf(props.repo, project.value));
+const scopeSources = [...sources, () => project.value];
+const extensions = useResource((signal) => client.listExtensions(props.org, scope.value, signal), scopeSources);
+// The contributions: listed once per scope, and again when stale.
+watch(scopeSources, () => void registry.ensure(props.org, scope.value), { immediate: true });
+const contributions = computed(() => registry.get(props.org, scope.value));
+/** The scopes whose tabs the header shows: the current project's, or the repository's and its single project's. */
+const tabScopes = computed(() => {
+	if (focused.value && project.value) return [scope.value];
+	return single.value ? [props.repo, scopeOf(props.repo, single.value.name)] : [props.repo];
+});
+watch([tabScopes, () => settings.sandbox], () => {
+	for (const s of tabScopes.value) void registry.ensure(props.org, s);
+}, { immediate: true });
 const refreshExtensions = () => {
 	void extensions.reload();
-	void registry.refresh(props.org, props.repo);
+	void projects.reload();
+	for (const s of new Set([scope.value, ...tabScopes.value])) void registry.refresh(props.org, s);
 };
 
-provide(repoContextKey, { org, repo, info, extensions, contributions, refreshExtensions });
+provide(repoContextKey, { org, repo, info, projects, project, scope, extensions, contributions, refreshExtensions });
+
+/** The project switcher's choices: the repository's own installations, then each project. */
+const REPOSITORY = "";
+const switcherOptions = computed<Option[]>(() => [
+	{ value: REPOSITORY, label: "Repository", icon: "repo", description: "Its own installations" },
+	...projectList.value.map((p) => ({ value: p.name, label: p.name, description: p.root || "/", icon: "folder" as const })),
+]);
+const switched = computed({
+	get: () => project.value ?? REPOSITORY,
+	set: (name: string | string[] | undefined) => {
+		const next = typeof name === "string" ? name : REPOSITORY;
+		if (next === (project.value ?? REPOSITORY)) return;
+		void router.push(next ? projectLocation(props.org, props.repo, next) : repoLocation(props.org, props.repo));
+	},
+});
+/** The code tab: the project's directory on `main` (where projects are found), or the repository's. */
+const codeLocation = computed(() => ({
+	name: "code-tree",
+	params: {
+		...repoParams(props.org, props.repo),
+		rest: focused.value && currentProject.value?.root ? ["main", ...currentProject.value.root.split("/")] : [],
+	},
+}));
 
 /** The extension the current page belongs to, if any. */
 const currentExtension = computed(() => {
 	if (typeof route.params.ext === "string") return route.params.ext;
 	return typeof route.params.alias === "string" ? resolveAlias(contributions.value, route.params.alias) : null;
 });
-const tabs = computed(() => tabsOf(contributions.value));
-const tabPath = (tab: Contribution) => pagePath(basePath(contributions.value, props.org, props.repo, tab.extension), tab);
-const active = (tab: Contribution) => currentExtension.value === tab.extension;
+type Tab = Contribution & { scope: string };
+const tabs = computed<Tab[]>(() =>
+	tabScopes.value.flatMap((s) => tabsOf(registry.get(props.org, s)).map((tab) => ({ ...tab, scope: s })))
+);
+const tabPath = (tab: Tab) => pagePath(basePath(registry.get(props.org, tab.scope), props.org, tab.scope, tab.extension), tab);
+const active = (tab: Tab) => unscope(tab.scope).project === project.value && currentExtension.value === tab.extension;
+const onOverview = computed(() => (focused.value && project.value ? route.name === "project" : props.overview));
 
 /** On a narrow screen the tabs scroll: keep the current one in view. */
 const tabNav = ref<HTMLElement>();
@@ -163,6 +222,12 @@ const styles = {
 		:back-label="props.org ? `Back to ${props.org}` : 'All groups'"
 	/>
 	<ProblemAlert v-else-if="info.error.value" :error="info.error.value" @retry="info.reload()" />
+	<MissingNotice
+		v-else-if="unknownProject"
+		:what="`project ${project} in ${joinPath(props.org, props.repo)}`"
+		:back="repoLocation(props.org, props.repo)"
+		:back-label="`Back to ${props.repo}`"
+	/>
 	<template v-else>
 		<header :class="styles.head">
 			<div :class="styles.titleRow">
@@ -172,8 +237,12 @@ const styles = {
 						<RouterLink :to="nodeLocation(group.path)" :class="styles.orgPart">{{ group.slug }}</RouterLink>
 						<span :class="styles.slash" aria-hidden="true">/</span>
 					</template>
-					<span>{{ props.repo }}</span>
+					<RouterLink v-if="focused && project" :to="repoLocation(props.org, props.repo)" :class="styles.orgPart">{{ props.repo }}</RouterLink>
+					<span v-else>{{ props.repo }}</span>
 				</h1>
+				<span v-if="focused" data-testid="project-switcher">
+					<Picker v-model="switched" :options="switcherOptions" label="Project" width="22rem" />
+				</span>
 				<Badge v-if="info.data.value?.hosted_in" :class="styles.pool" tone="neutral">pool {{ info.data.value.hosted_in }}</Badge>
 				<div :class="styles.actions">
 					<Popover v-if="info.data.value" v-model:open="cloneOpen" title="Clone" align="end" width="26rem">
@@ -207,19 +276,20 @@ const styles = {
 			<div :class="styles.tabRow">
 				<nav ref="tabNav" :class="[tabStyles.list, styles.tabs]" aria-label="Repository">
 					<RouterLink
-						:to="repoLocation(props.org, props.repo)"
+						:to="focused && project ? projectLocation(props.org, props.repo, project) : repoLocation(props.org, props.repo)"
 						:class="tabStyles.tab"
-						:aria-current="props.overview ? 'page' : undefined"
+						:aria-current="onOverview ? 'page' : undefined"
 					>
-						<Icon name="repo" :size="15" :class="styles.tabIcon" /> Overview
+						<Icon :name="focused && !project ? 'folder' : 'repo'" :size="15" :class="styles.tabIcon" /> {{ focused && !project ? "Projects" : "Overview" }}
 					</RouterLink>
 					<RouterLink
-						:to="{ name: 'code-tree', params: { ...repoParams(props.org, props.repo), rest: [] } }"
+						:to="codeLocation"
 						:class="tabStyles.tab"
 						:aria-current="route.name === 'code-tree' || route.name === 'code-blob' || route.name === 'code-search' ? 'page' : undefined"
 					>
 						<Icon name="code" :size="15" :class="styles.tabIcon" /> Code
 					</RouterLink>
+					<template v-if="!(focused && project)">
 					<RouterLink
 						:to="{ name: 'changes', params: { ...repoParams(props.org, props.repo) } }"
 						:class="tabStyles.tab"
@@ -234,9 +304,10 @@ const styles = {
 					>
 						<Icon name="inbox" :size="15" :class="styles.tabIcon" /> Activity
 					</RouterLink>
+					</template>
 					<RouterLink
 						v-for="tab in tabs"
-						:key="`${tab.extension}/${tab.id}`"
+						:key="`${tab.scope}/${tab.extension}/${tab.id}`"
 						:to="tabPath(tab)"
 						:class="tabStyles.tab"
 						:aria-current="active(tab) ? 'page' : undefined"
@@ -245,10 +316,11 @@ const styles = {
 						<span v-if="tab.badge !== undefined && tab.badge !== null" :class="styles.count" data-numeric>{{ tab.badge }}</span>
 					</RouterLink>
 				</nav>
-				<div :class="styles.commands"><CommandMenu :org="props.org" :repo="props.repo" /></div>
+				<div :class="styles.commands"><CommandMenu :org="props.org" :repo="scope" /></div>
 			</div>
 		</header>
-		<RepoOverview v-if="props.overview" />
+		<ProjectIndex v-if="props.overview && focused" :org="props.org" :repo="props.repo" :projects="projectList" />
+		<RepoOverview v-else-if="props.overview" />
 		<RouterView v-else />
 		<PageDialog />
 	</template>

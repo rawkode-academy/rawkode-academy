@@ -21,21 +21,84 @@ use crate::{
 };
 
 /// The installations table. A removed installation keeps its row (disabled), so configuring it
-/// again finds its id and its data.
+/// again finds its id and its data. `project` is the name of the project the installation is
+/// on, `''` for the repository's own.
 pub(crate) const INSTALLATIONS_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS installations (
-        extension_id TEXT PRIMARY KEY,
+        project TEXT NOT NULL DEFAULT '',
+        extension_id TEXT NOT NULL,
         installation_id TEXT NOT NULL UNIQUE,
         version TEXT NOT NULL,
         digest TEXT NOT NULL,
         config TEXT NOT NULL,
-        enabled INTEGER NOT NULL DEFAULT 0
+        enabled INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (project, extension_id)
     );
 ";
 
-/// An extension installed on a repository.
+/// Moves an installations table made before projects (keyed by `extension_id` alone) to
+/// [`INSTALLATIONS_SCHEMA`]; its installations are the repository's own. Run before the schema.
+pub(crate) async fn migrate(db: &rivetkit::SqliteDb) -> Result<()> {
+    if !crate::actors::table_exists(db, "installations").await? {
+        return Ok(());
+    }
+    let columns = db.query("PRAGMA table_info(installations)", None).await?;
+    let has_project = columns
+        .rows
+        .iter()
+        .any(|row| text(row, 1).is_ok_and(|name| name == "project"));
+    if has_project {
+        return Ok(());
+    }
+    // One transaction: a migration stopped part way leaves the old table as it was.
+    db.transaction(
+        |tx| async move {
+            for statement in [
+                "ALTER TABLE installations RENAME TO installations_before_projects",
+                "CREATE TABLE installations (
+                     project TEXT NOT NULL DEFAULT '',
+                     extension_id TEXT NOT NULL,
+                     installation_id TEXT NOT NULL UNIQUE,
+                     version TEXT NOT NULL,
+                     digest TEXT NOT NULL,
+                     config TEXT NOT NULL,
+                     enabled INTEGER NOT NULL DEFAULT 0,
+                     PRIMARY KEY (project, extension_id)
+                 )",
+                "INSERT INTO installations
+                   (project, extension_id, installation_id, version, digest, config, enabled)
+                   SELECT '', extension_id, installation_id, version, digest, config, enabled
+                   FROM installations_before_projects",
+                "DROP TABLE installations_before_projects",
+            ] {
+                tx.execute(statement, None).await?;
+            }
+            Ok(())
+        },
+        rivetkit::SqliteTransactionOptions {
+            name: Some("installations_projects"),
+            timeout: None,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// A project as installations on it know it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ProjectRef {
+    /// Its name.
+    pub name: String,
+    /// Its directory, relative to the repository root.
+    pub root: String,
+}
+
+/// An extension installed on a repository or one of its projects.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallationInfo {
+    /// The project it is installed on, `""` for the repository itself.
+    #[serde(default)]
+    pub project: String,
     /// The installation's id: its extension actor's key.
     pub installation_id: String,
     /// The extension's id.
@@ -46,11 +109,14 @@ pub struct InstallationInfo {
     pub digest: String,
 }
 
-/// Finds the installation of an extension.
+/// Finds the enabled installation of an extension on the repository or one of its projects.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InstallationQuery {
     /// The extension's id.
     pub extension_id: String,
+    /// The project, `""` for the repository's own installation.
+    #[serde(default)]
+    pub project: String,
 }
 
 impl Action for InstallationQuery {
@@ -59,9 +125,13 @@ impl Action for InstallationQuery {
     const NAME: &'static str = "installation";
 }
 
-/// Every installation.
+/// The enabled installations of the repository (`project` empty) or of one project.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ListInstallations {}
+pub struct ListInstallations {
+    /// The project, `""` for the repository's own installations.
+    #[serde(default)]
+    pub project: String,
+}
 
 impl Action for ListInstallations {
     type Output = Vec<InstallationInfo>;
@@ -78,7 +148,7 @@ pub(crate) struct Wanted {
     pub(crate) config: Value,
 }
 
-/// The repository installations are made on.
+/// The repository, or the project of it, installations are made on.
 pub(crate) struct InstallTarget {
     /// The group the repository belongs to.
     pub(crate) parent_id: String,
@@ -86,6 +156,14 @@ pub(crate) struct InstallTarget {
     pub(crate) repo_id: String,
     /// The repository's path.
     pub(crate) path: String,
+    /// The project, or `None` for the repository's own installations.
+    pub(crate) project: Option<ProjectRef>,
+}
+
+impl InstallTarget {
+    fn scope(&self) -> &str {
+        self.project.as_ref().map_or("", |p| p.name.as_str())
+    }
 }
 
 /// Makes the installations match `wanted`, the configuration at commit `sha`.
@@ -143,9 +221,10 @@ where
         }
     }
     if !problems.is_empty() {
-        refuse(ctx, outbox, source, sha, problems).await?;
+        refuse(ctx, outbox, source, sha, target.scope(), problems).await?;
         return Ok(false);
     }
+    let scope = target.scope().to_owned();
 
     let pool = ctx.inner().client_pool_name().map(str::to_owned);
     let mut changes = Vec::new();
@@ -155,7 +234,7 @@ where
             continue;
         };
         let package = &packages[&extension_id];
-        let current = row(ctx, &extension_id).await?;
+        let current = row(ctx, &scope, &extension_id).await?;
         let config = want.config.to_string();
         let installation_id = current
             .as_ref()
@@ -179,6 +258,7 @@ where
                     parent_id: target.parent_id.clone(),
                     repo_id: target.repo_id.clone(),
                     path: target.path.clone(),
+                    project: target.project.clone(),
                 },
             })
             .await?;
@@ -188,16 +268,18 @@ where
                 patterns: subscriptions(&package.manifest)?,
                 repo_id: target.repo_id.clone(),
                 pool: pool.clone(),
+                project: scope.clone(),
             })
             .await?;
         ctx.sql()
             .execute(
                 "INSERT INTO installations
-                 (extension_id, installation_id, version, digest, config, enabled)
-                 VALUES (?, ?, ?, ?, ?, 1)
-                 ON CONFLICT (extension_id) DO UPDATE SET version = excluded.version,
+                 (project, extension_id, installation_id, version, digest, config, enabled)
+                 VALUES (?, ?, ?, ?, ?, ?, 1)
+                 ON CONFLICT (project, extension_id) DO UPDATE SET version = excluded.version,
                    digest = excluded.digest, config = excluded.config, enabled = 1",
                 Some(vec![
+                    param_text(scope.as_str()),
                     param_text(extension_id.as_str()),
                     param_text(installation_id.as_str()),
                     param_text(package.version.as_str()),
@@ -214,7 +296,7 @@ where
         ));
     }
 
-    for row in enabled_rows(ctx).await? {
+    for row in enabled_rows(ctx, Some(&scope)).await? {
         if packages.contains_key(&row.info.extension_id) {
             continue;
         }
@@ -232,12 +314,16 @@ where
                 patterns: Vec::new(),
                 repo_id: target.repo_id.clone(),
                 pool: pool.clone(),
+                project: scope.clone(),
             })
             .await?;
         ctx.sql()
             .execute(
-                "UPDATE installations SET enabled = 0 WHERE extension_id = ?",
-                Some(vec![param_text(row.info.extension_id.as_str())]),
+                "UPDATE installations SET enabled = 0 WHERE project = ? AND extension_id = ?",
+                Some(vec![
+                    param_text(scope.as_str()),
+                    param_text(row.info.extension_id.as_str()),
+                ]),
             )
             .await?;
         changes.push((
@@ -251,12 +337,16 @@ where
     let source = source.to_owned();
     let sha = sha.to_owned();
     let rule = signing.map(|rule| rule.to_json());
+    // A project's configuration has no signing rule and is not the repository's applied one.
+    let repository = target.project.is_none();
+    let project = target.project.as_ref().map(|p| p.name.clone());
     ctx.sql()
         .transaction(
             move |tx| async move {
-                match &rule {
-                    Some(rule) => {
-                        tx.execute(
+                if repository {
+                    match &rule {
+                        Some(rule) => {
+                            tx.execute(
                             "INSERT INTO signing_rule (id, rule, config_commit) VALUES (1, ?, ?)
                              ON CONFLICT (id) DO UPDATE SET
                                config_commit = CASE WHEN signing_rule.rule = excluded.rule
@@ -265,30 +355,37 @@ where
                             Some(vec![param_text(rule.as_str()), param_text(sha.as_str())]),
                         )
                         .await?;
+                        }
+                        None => {
+                            tx.execute("DELETE FROM signing_rule WHERE id = 1", None)
+                                .await?;
+                        }
                     }
-                    None => {
-                        tx.execute("DELETE FROM signing_rule WHERE id = 1", None)
-                            .await?;
-                    }
-                }
-                tx.execute(
-                    "INSERT INTO config_applied (id, sha) VALUES (1, ?)
+                    tx.execute(
+                        "INSERT INTO config_applied (id, sha) VALUES (1, ?)
                      ON CONFLICT (id) DO UPDATE SET sha = excluded.sha",
-                    Some(vec![param_text(sha.as_str())]),
-                )
-                .await?;
+                        Some(vec![param_text(sha.as_str())]),
+                    )
+                    .await?;
+                }
                 let mut summary = Vec::new();
                 for (change, extension_id, installation_id, version) in changes {
-                    let data = json!({
+                    let mut data = json!({
                         "extension_id": extension_id,
                         "installation_id": installation_id,
                         "version": version,
                         "sha": sha,
                     });
+                    if let Some(project) = &project {
+                        data["project"] = json!(project);
+                    }
                     append(&tx, &source, &format!("extension.{change}"), data).await?;
                     summary.push(json!({ "extension_id": extension_id, "change": change }));
                 }
-                let data = json!({ "sha": sha, "changes": summary });
+                let mut data = json!({ "sha": sha, "changes": summary });
+                if let Some(project) = &project {
+                    data["project"] = json!(project);
+                }
                 append(&tx, &source, "config.applied", data).await?;
                 Ok(())
             },
@@ -302,21 +399,24 @@ where
     Ok(true)
 }
 
-/// Records that the configuration at `sha` was refused, and why; nothing else changes.
+/// Records that the configuration at `sha` of the repository (`project` empty) or of a project
+/// was refused, and why; nothing else changes.
 pub(crate) async fn refuse<A>(
     ctx: &Ctx<A>,
     outbox: &Arc<Outbox>,
     source: &str,
     sha: &str,
+    project: &str,
     problems: Vec<String>,
 ) -> Result<()>
 where
     A: Actor + Handler<Flush>,
 {
-    let (source, data) = (
-        source.to_owned(),
-        json!({ "sha": sha, "problems": problems }),
-    );
+    let mut data = json!({ "sha": sha, "problems": problems });
+    if !project.is_empty() {
+        data["project"] = json!(project);
+    }
+    let source = source.to_owned();
     ctx.sql()
         .transaction(
             move |tx| async move {
@@ -410,55 +510,76 @@ fn row_from(row: &[rivetkit::ColumnValue]) -> Result<Row> {
             installation_id: text(row, 1)?,
             version: text(row, 2)?,
             digest: text(row, 3)?,
+            project: text(row, 6)?,
         },
         config: text(row, 4)?,
         enabled: integer(row, 5)? != 0,
     })
 }
 
-const ROW_COLUMNS: &str = "extension_id, installation_id, version, digest, config, enabled";
+const ROW_COLUMNS: &str =
+    "extension_id, installation_id, version, digest, config, enabled, project";
 
-async fn row<A: Actor>(ctx: &Ctx<A>, extension_id: &str) -> Result<Option<Row>> {
+async fn row<A: Actor>(ctx: &Ctx<A>, project: &str, extension_id: &str) -> Result<Option<Row>> {
     let result = ctx
         .sql()
         .query(
-            format!("SELECT {ROW_COLUMNS} FROM installations WHERE extension_id = ?"),
-            Some(vec![param_text(extension_id)]),
+            format!(
+                "SELECT {ROW_COLUMNS} FROM installations WHERE project = ? AND extension_id = ?"
+            ),
+            Some(vec![param_text(project), param_text(extension_id)]),
         )
         .await?;
     result.rows.first().map(|r| row_from(r)).transpose()
 }
 
-async fn enabled_rows<A: Actor>(ctx: &Ctx<A>) -> Result<Vec<Row>> {
-    let result = ctx
-        .sql()
-        .query(
-            format!(
-                "SELECT {ROW_COLUMNS} FROM installations WHERE enabled = 1 ORDER BY extension_id"
-            ),
-            None,
-        )
-        .await?;
+/// The enabled installations of `project` (`""`: the repository's own), or of every scope.
+async fn enabled_rows<A: Actor>(ctx: &Ctx<A>, project: Option<&str>) -> Result<Vec<Row>> {
+    let result = match project {
+        Some(project) => {
+            ctx.sql()
+                .query(
+                    format!(
+                        "SELECT {ROW_COLUMNS} FROM installations WHERE enabled = 1 AND project = ?
+                         ORDER BY extension_id"
+                    ),
+                    Some(vec![param_text(project)]),
+                )
+                .await?
+        }
+        None => {
+            ctx.sql()
+                .query(
+                    format!(
+                        "SELECT {ROW_COLUMNS} FROM installations WHERE enabled = 1
+                         ORDER BY project, extension_id"
+                    ),
+                    None,
+                )
+                .await?
+        }
+    };
     result.rows.iter().map(|r| row_from(r)).collect()
 }
 
-/// The enabled installation of `extension_id`.
+/// The enabled installation of `extension_id` on `project` (`""`: the repository).
 pub(crate) async fn ready<A: Actor>(
     ctx: &Ctx<A>,
+    project: &str,
     extension_id: &str,
 ) -> Result<Option<InstallationInfo>> {
-    Ok(row(ctx, extension_id)
+    Ok(row(ctx, project, extension_id)
         .await?
         .filter(|row| row.enabled)
         .map(|row| row.info))
 }
 
-/// Every installation, disabled ones included.
+/// Every installation of every scope, disabled ones included.
 pub(crate) async fn all<A: Actor>(ctx: &Ctx<A>) -> Result<Vec<InstallationInfo>> {
     let result = ctx
         .sql()
         .query(
-            format!("SELECT {ROW_COLUMNS} FROM installations ORDER BY extension_id"),
+            format!("SELECT {ROW_COLUMNS} FROM installations ORDER BY project, extension_id"),
             None,
         )
         .await?;
@@ -469,13 +590,34 @@ pub(crate) async fn all<A: Actor>(ctx: &Ctx<A>) -> Result<Vec<InstallationInfo>>
         .collect()
 }
 
-/// Every enabled installation.
-pub(crate) async fn list<A: Actor>(ctx: &Ctx<A>) -> Result<Vec<InstallationInfo>> {
-    Ok(enabled_rows(ctx)
+/// The enabled installations of `project` (`""`: the repository's own).
+pub(crate) async fn list<A: Actor>(ctx: &Ctx<A>, project: &str) -> Result<Vec<InstallationInfo>> {
+    Ok(enabled_rows(ctx, Some(project))
         .await?
         .into_iter()
         .map(|row| row.info)
         .collect())
+}
+
+/// Every enabled installation, of the repository and of every project.
+pub(crate) async fn list_all<A: Actor>(ctx: &Ctx<A>) -> Result<Vec<InstallationInfo>> {
+    Ok(enabled_rows(ctx, None)
+        .await?
+        .into_iter()
+        .map(|row| row.info)
+        .collect())
+}
+
+/// The projects that have installations, enabled or not.
+pub(crate) async fn scopes<A: Actor>(ctx: &Ctx<A>) -> Result<BTreeSet<String>> {
+    let result = ctx
+        .sql()
+        .query(
+            "SELECT DISTINCT project FROM installations WHERE project != ''",
+            None,
+        )
+        .await?;
+    result.rows.iter().map(|r| text(r, 0)).collect()
 }
 
 #[cfg(test)]

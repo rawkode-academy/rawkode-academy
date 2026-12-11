@@ -41,6 +41,12 @@ export const showsTable = sqliteTable("shows", {
 	// Intrinsic pixel size of the cover, so clients can size remote images.
 	coverWidth: integer("cover_width"),
 	coverHeight: integer("cover_height"),
+	// The show's logo mark (a transparent-friendly SVG/PNG), distinct from the
+	// 16:9 cover. Null until one is set.
+	logoUrl: text("logo_url"),
+	logoAlt: text("logo_alt"),
+	logoWidth: integer("logo_width"),
+	logoHeight: integer("logo_height"),
 	podcast: json<Podcast>("podcast"),
 	subscribeLinks: json<SubscribeLink[]>("subscribe_links"),
 	updatedAt: integer("updated_at", { mode: "timestamp_ms" }),

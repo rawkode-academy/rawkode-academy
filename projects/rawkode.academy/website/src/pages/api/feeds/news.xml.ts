@@ -15,6 +15,8 @@ import {
 } from "@/lib/live-content";
 import { isNewsPublished } from "@/lib/news-publication";
 
+export const prerender = true;
+
 export async function GET(context: APIContext) {
 	const now = new Date();
 	const site = normalizeSiteUrl(context.site);

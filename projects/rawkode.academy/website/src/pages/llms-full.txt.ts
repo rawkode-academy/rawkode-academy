@@ -10,6 +10,8 @@ import { SITE_DESCRIPTION } from "@/lib/site";
 
 const DEFAULT_SITE_URL = "https://rawkode.academy";
 
+export const prerender = true;
+
 export async function GET(context: APIContext) {
 	const { site } = context;
 	const articles = (await getCollection("articles")).sort(

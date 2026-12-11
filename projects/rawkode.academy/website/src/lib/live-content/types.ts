@@ -140,6 +140,8 @@ export interface ShowData {
 	hosts: Reference<"people">[];
 	publish: boolean;
 	cover?: Cover | undefined;
+	/** The show's logo mark, shown on the show page and the branding page. */
+	logo?: Cover | undefined;
 	podcast?:
 		| {
 				guid?: string | undefined;

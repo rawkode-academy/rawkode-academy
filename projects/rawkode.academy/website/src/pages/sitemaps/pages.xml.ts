@@ -7,7 +7,7 @@ import {
 	xmlResponse,
 } from "@/lib/sitemaps";
 
-export const prerender = false;
+export const prerender = true;
 
 export const GET: APIRoute = async (context) => {
 	const entries = await getPagesSitemapEntries();

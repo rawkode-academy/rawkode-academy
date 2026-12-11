@@ -68,6 +68,37 @@ impl ConfigFiles {
         self.files.contains_key(path)
     }
 
+    /// The directories (`""` for the root) holding a `*.cue` file that declares
+    /// `package <name>`, outside `cue.mod/`.
+    pub fn package_dirs(&self, name: &str) -> BTreeSet<String> {
+        self.files
+            .iter()
+            .filter(|(path, _)| path.ends_with(".cue") && !path.starts_with("cue.mod/"))
+            .filter(|(_, contents)| package_of(contents).as_deref() == Some(name))
+            .map(|(path, _)| path.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned())
+            .collect()
+    }
+
+    /// The module path `cue.mod/module.cue` declares, without a major version suffix.
+    pub fn module_path(&self) -> Option<String> {
+        self.files
+            .get("cue.mod/module.cue")
+            .and_then(|text| module_of(text))
+    }
+
+    /// The total size of the files, in bytes, and a digest of their paths and contents: two
+    /// sets of files with the same digest evaluate the same.
+    pub fn digest(&self) -> String {
+        use std::hash::{Hash, Hasher};
+        // Not cryptographic: it only decides whether to evaluate again.
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for (path, contents) in &self.files {
+            path.hash(&mut hasher);
+            contents.hash(&mut hasher);
+        }
+        format!("{:016x}-{}", hasher.finish(), self.files.len())
+    }
+
     /// Whether a root file declares `package <name>`.
     pub fn has_root_package(&self, name: &str) -> bool {
         self.files
@@ -125,6 +156,61 @@ pub async fn load(source: &dyn ConfigSource, limits: Limits) -> Result<ConfigFil
             pending.extend(loader.imported_dirs(&module, &visited));
         }
     }
+    loader.read_embedded().await?;
+    Ok(ConfigFiles {
+        files: loader.files,
+    })
+}
+
+/// The limits [`load_tree`] applies: a whole module's CUE, as project discovery reads it.
+pub const TREE_LIMITS: Limits = Limits {
+    files: 4000,
+    dirs: 2000,
+    bytes: 32 << 20,
+};
+
+/// Whether discovery reads the file at `path`: a `*.cue` file outside directories CUE's `./...`
+/// skips (names starting with `.` or `_`, `testdata`) and `node_modules`, or anything under the
+/// root's `cue.mod/` that is CUE.
+pub fn tree_wants(path: &str) -> bool {
+    if !path.ends_with(".cue") {
+        return false;
+    }
+    if path.starts_with("cue.mod/") {
+        return true;
+    }
+    let mut dirs: Vec<&str> = path.split('/').collect();
+    dirs.pop();
+    !dirs.iter().any(|dir| {
+        dir.starts_with('.')
+            || dir.starts_with('_')
+            || *dir == "testdata"
+            || *dir == "node_modules"
+            || *dir == "cue.mod"
+    })
+}
+
+/// Every CUE file of a module at one commit, `cue` (path to contents, as [`tree_wants`] picks
+/// them), and the files they embed, read from `source`, within `limits`.
+pub async fn load_tree(
+    source: &dyn ConfigSource,
+    cue: BTreeMap<String, String>,
+    limits: Limits,
+) -> Result<ConfigFiles, ConfigError> {
+    if cue.len() > limits.files {
+        return Err(too_large(format!("{} files", limits.files)));
+    }
+    let bytes: usize = cue.values().map(String::len).sum();
+    if bytes > limits.bytes {
+        return Err(too_large(format!("{} bytes of CUE", limits.bytes)));
+    }
+    let mut loader = Loader {
+        source,
+        limits,
+        files: cue,
+        dirs: 0,
+        bytes,
+    };
     loader.read_embedded().await?;
     Ok(ConfigFiles {
         files: loader.files,
@@ -323,7 +409,31 @@ static IMPORT_BLOCK: LazyLock<Regex> =
 static QUOTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""([^"]+)""#).expect("valid regex"));
 
 /// The package a CUE file declares: the first clause that is not a comment or an attribute.
-fn package_of(text: &str) -> Option<String> {
+/// `text` with its package clause naming `name` instead.
+pub(crate) fn rename_package(text: &str, name: &str) -> String {
+    let mut done = false;
+    text.lines()
+        .map(|line| {
+            let trimmed = line.trim();
+            if done
+                || trimmed.is_empty()
+                || trimmed.starts_with("//")
+                || trimmed.starts_with('@')
+                || !PACKAGE_CLAUSE.is_match(trimmed)
+            {
+                return line.to_owned();
+            }
+            done = true;
+            PACKAGE_CLAUSE
+                .replace(trimmed, format!("package {name}"))
+                .into_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
+pub(crate) fn package_of(text: &str) -> Option<String> {
     for line in text.lines().map(str::trim) {
         if line.is_empty() || line.starts_with("//") || line.starts_with('@') {
             continue;

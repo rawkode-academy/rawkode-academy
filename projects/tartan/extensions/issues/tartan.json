@@ -3,7 +3,7 @@
 	"id": "issues.tartan.rawkode.academy",
 	"name": "Issues",
 	"description": "Per-repository issues and comments with typed properties (tartan.rawkode.academy/types), optionally filed against a project; every write emits the issue as x.issues.tartan.rawkode.academy.issue.created or .updated, so other extensions can build on them",
-	"version": "0.10.0",
+	"version": "0.11.0",
 	"api": "tartan:ext@0.2.0",
 	"runtime": "wasm",
 	"storage": {
@@ -13,7 +13,8 @@
 			"migrations/0002_project.sql",
 			"migrations/0003_fields.sql",
 			"migrations/0004_properties.sql",
-			"migrations/0005_comments.sql"
+			"migrations/0005_comments.sql",
+			"migrations/0006_moves.sql"
 		]
 	},
 	"permissions": {},
@@ -1272,7 +1273,7 @@
 			},
 			{
 				"name": "import",
-				"description": "Import issues and their comments from another forge, such as GitHub, keeping each one's number, state, times and author (shown as @login (GitHub)). An issue whose number is taken is skipped, so importing again adds only what is new. Property values that do not fit the repository's properties are left out.",
+				"description": "Import issues and their comments from another forge, such as GitHub, keeping each one's number, state, times and author (shown as @login (GitHub)). An issue whose number is taken is skipped, so importing again adds only what is new. Property values that do not fit the repository's properties are left out and named in dropped. The source tartan is another Issues installation of this forge (the kernel moving an issue between a repository and its projects): authors are the forge's {kind, id}, an issue without a number takes the next free one, and one whose movedFrom was imported before is skipped as that issue.",
 				"input": {
 					"type": "object",
 					"additionalProperties": false,
@@ -1293,7 +1294,6 @@
 								"type": "object",
 								"additionalProperties": false,
 								"required": [
-									"number",
 									"title",
 									"author",
 									"createdAt"
@@ -1302,7 +1302,8 @@
 									"number": {
 										"type": "integer",
 										"minimum": 1,
-										"maximum": 2147483647
+										"maximum": 2147483647,
+										"description": "Its number; the next free one when left out (source tartan only)"
 									},
 									"title": {
 										"type": "string",
@@ -1319,10 +1320,40 @@
 										]
 									},
 									"author": {
-										"type": "string",
-										"minLength": 1,
-										"maxLength": 100,
-										"description": "The author's login at the source (octocat)"
+										"oneOf": [
+											{
+												"type": "string",
+												"minLength": 1,
+												"maxLength": 100,
+												"description": "The author's login at the source (octocat)"
+											},
+											{
+												"type": "object",
+												"additionalProperties": false,
+												"required": [
+													"kind",
+													"id"
+												],
+												"properties": {
+													"kind": {
+														"type": "string",
+														"minLength": 1,
+														"maxLength": 300
+													},
+													"id": {
+														"type": "string",
+														"minLength": 1,
+														"maxLength": 300
+													},
+													"onBehalfOf": {
+														"type": "string",
+														"minLength": 1,
+														"maxLength": 300
+													}
+												},
+												"description": "For the source tartan: the forge's author"
+											}
+										]
 									},
 									"createdAt": {
 										"type": "integer",
@@ -1356,10 +1387,40 @@
 											],
 											"properties": {
 												"author": {
-													"type": "string",
-													"minLength": 1,
-													"maxLength": 100,
-													"description": "The author's login at the source (octocat)"
+													"oneOf": [
+														{
+															"type": "string",
+															"minLength": 1,
+															"maxLength": 100,
+															"description": "The author's login at the source (octocat)"
+														},
+														{
+															"type": "object",
+															"additionalProperties": false,
+															"required": [
+																"kind",
+																"id"
+															],
+															"properties": {
+																"kind": {
+																	"type": "string",
+																	"minLength": 1,
+																	"maxLength": 300
+																},
+																"id": {
+																	"type": "string",
+																	"minLength": 1,
+																	"maxLength": 300
+																},
+																"onBehalfOf": {
+																	"type": "string",
+																	"minLength": 1,
+																	"maxLength": 300
+																}
+															},
+															"description": "For the source tartan: the forge's author"
+														}
+													]
 												},
 												"body": {
 													"type": "string",
@@ -1372,6 +1433,12 @@
 												}
 											}
 										}
+									},
+									"movedFrom": {
+										"type": "string",
+										"minLength": 1,
+										"maxLength": 300,
+										"description": "For the source tartan: the place the issue is moved from (<scope>#<number>)"
 									}
 								}
 							}
@@ -1400,6 +1467,293 @@
 								"type": "integer"
 							},
 							"description": "The numbers already taken, left as they were"
+						},
+						"dropped": {
+							"type": "object",
+							"additionalProperties": {
+								"type": "array",
+								"items": {
+									"type": "string"
+								}
+							},
+							"description": "By number, the properties left out because the repository does not have them or their values do not fit"
+						}
+					}
+				}
+			},
+			{
+				"name": "export",
+				"description": "One issue by its number in the form import takes with the source tartan: title, body, state, author, times, properties and every comment (up to 500), for moving it to another Issues installation.",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": [
+						"number"
+					],
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1,
+							"maximum": 2147483647
+						}
+					}
+				},
+				"access": "read",
+				"output": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": [
+						"issue"
+					],
+					"properties": {
+						"issue": {
+							"type": "object",
+							"additionalProperties": false,
+							"required": [
+								"number",
+								"title",
+								"body",
+								"state",
+								"author",
+								"createdAt",
+								"updatedAt",
+								"closedAt",
+								"properties",
+								"comments"
+							],
+							"properties": {
+								"number": {
+									"type": "integer"
+								},
+								"title": {
+									"type": "string"
+								},
+								"body": {
+									"type": "string"
+								},
+								"state": {
+									"enum": [
+										"open",
+										"closed"
+									]
+								},
+								"author": {
+									"type": "object",
+									"additionalProperties": false,
+									"required": [
+										"kind",
+										"id"
+									],
+									"properties": {
+										"kind": {
+											"type": "string"
+										},
+										"id": {
+											"type": "string"
+										},
+										"onBehalfOf": {
+											"type": "string"
+										}
+									}
+								},
+								"createdAt": {
+									"type": "integer"
+								},
+								"updatedAt": {
+									"type": "integer"
+								},
+								"closedAt": {
+									"type": [
+										"integer",
+										"null"
+									]
+								},
+								"properties": {
+									"type": "object",
+									"additionalProperties": {
+										"type": [
+											"string",
+											"number",
+											"boolean",
+											"array",
+											"null"
+										],
+										"items": {
+											"type": "string"
+										}
+									}
+								},
+								"comments": {
+									"type": "array",
+									"items": {
+										"type": "object",
+										"additionalProperties": false,
+										"required": [
+											"author",
+											"body",
+											"createdAt"
+										],
+										"properties": {
+											"author": {
+												"type": "object",
+												"additionalProperties": false,
+												"required": [
+													"kind",
+													"id"
+												],
+												"properties": {
+													"kind": {
+														"type": "string"
+													},
+													"id": {
+														"type": "string"
+													},
+													"onBehalfOf": {
+														"type": "string"
+													}
+												}
+											},
+											"body": {
+												"type": "string"
+											},
+											"createdAt": {
+												"type": "integer"
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			},
+			{
+				"name": "moved",
+				"description": "Mark an issue moved to another Issues installation of the repository: comment note as the caller, close it and emit issue.moved. An issue already marked moved is left as it is (changed false).",
+				"input": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": [
+						"number",
+						"to",
+						"note"
+					],
+					"properties": {
+						"number": {
+							"type": "integer",
+							"minimum": 1,
+							"maximum": 2147483647
+						},
+						"to": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 300,
+							"description": "Where it went, such as project web #12"
+						},
+						"note": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 20000,
+							"description": "The comment left on it, in Markdown"
+						}
+					}
+				},
+				"access": "write",
+				"output": {
+					"type": "object",
+					"additionalProperties": false,
+					"required": [
+						"issue",
+						"changed"
+					],
+					"properties": {
+						"issue": {
+							"type": "object",
+							"additionalProperties": false,
+							"required": [
+								"number",
+								"title",
+								"project",
+								"state",
+								"author",
+								"createdAt",
+								"updatedAt",
+								"closedAt",
+								"properties",
+								"version"
+							],
+							"properties": {
+								"number": {
+									"type": "integer"
+								},
+								"title": {
+									"type": "string"
+								},
+								"project": {
+									"type": [
+										"string",
+										"null"
+									]
+								},
+								"state": {
+									"enum": [
+										"open",
+										"closed"
+									]
+								},
+								"author": {
+									"type": "object",
+									"additionalProperties": false,
+									"required": [
+										"kind",
+										"id"
+									],
+									"properties": {
+										"kind": {
+											"type": "string"
+										},
+										"id": {
+											"type": "string"
+										},
+										"onBehalfOf": {
+											"type": "string"
+										}
+									}
+								},
+								"createdAt": {
+									"type": "integer"
+								},
+								"updatedAt": {
+									"type": "integer"
+								},
+								"closedAt": {
+									"type": [
+										"integer",
+										"null"
+									]
+								},
+								"version": {
+									"type": "integer"
+								},
+								"properties": {
+									"type": "object",
+									"additionalProperties": {
+										"type": [
+											"string",
+											"number",
+											"boolean",
+											"array",
+											"null"
+										],
+										"items": {
+											"type": "string"
+										}
+									}
+								}
+							}
+						},
+						"changed": {
+							"type": "boolean"
 						}
 					}
 				}

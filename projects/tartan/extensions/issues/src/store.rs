@@ -46,10 +46,7 @@ fn issue(row: &Row) -> Option<Issue> {
 pub fn create(new: &NewIssue, project: Option<&str>, author: &Author) -> Result<Issue, Error> {
 	let properties = serde_json::to_string(&new.properties).map_err(|e| Error::internal(e.to_string()))?;
 	let at = host::now_ms();
-	let next = sql::first("SELECT COALESCE(MAX(number), 0) + 1 AS n FROM issues", &[])?
-		.and_then(|r| r.int("n"))
-		.and_then(|n| u32::try_from(n).ok())
-		.ok_or_else(|| Error::internal("no next issue number"))?;
+	let next = next_number()?;
 	sql::execute(
 		"INSERT INTO issues (number, title, body, project, state, author_kind, author_id, on_behalf_of, created_at, updated_at, properties, version) VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, 1)",
 		&params![
@@ -310,31 +307,62 @@ pub fn comments(number: u32, limit: u32) -> Result<Vec<Comment>, Error> {
 	Ok(rows.iter().filter_map(comment_row).collect())
 }
 
-/// Imports `issue` with its own number, times, state and author, then its comments, and emits
-/// the issue's snapshot and each comment as the tools do. Returns false, writing nothing, when
-/// the number is already taken.
-pub fn import(issue: &crate::import::ImportedIssue) -> Result<bool, Error> {
-	if get(issue.number)?.is_some() {
-		return Ok(false);
+/// What importing one issue did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Imported {
+	/// Written with this number.
+	Added(u32),
+	/// Left alone: the number is taken, or the issue it was moved from is already here as this one.
+	Skipped(u32),
+}
+
+fn next_number() -> Result<u32, Error> {
+	sql::first("SELECT COALESCE(MAX(number), 0) + 1 AS n FROM issues", &[])?
+		.and_then(|r| r.int("n"))
+		.and_then(|n| u32::try_from(n).ok())
+		.ok_or_else(|| Error::internal("no next issue number"))
+}
+
+/// Imports `issue` with its own number (or the next free one), times, state and author, then its
+/// comments, and emits the issue's snapshot and each comment as the tools do. Writes nothing
+/// when the number is taken or the issue it was moved from is already here.
+pub fn import(issue: &crate::import::ImportedIssue) -> Result<Imported, Error> {
+	if let Some(from) = &issue.moved_from {
+		let here = sql::first(
+			"SELECT number FROM issues WHERE moved_from = ?",
+			&params![from.as_str()],
+		)?
+		.and_then(|r| r.int("number"))
+		.and_then(|n| u32::try_from(n).ok());
+		if let Some(number) = here {
+			return Ok(Imported::Skipped(number));
+		}
 	}
+	let number = match issue.number {
+		Some(number) if get(number)?.is_some() => return Ok(Imported::Skipped(number)),
+		Some(number) => number,
+		None => next_number()?,
+	};
 	let properties = serde_json::to_string(&issue.properties).map_err(|e| Error::internal(e.to_string()))?;
 	sql::execute(
-		"INSERT INTO issues (number, title, body, project, state, author_kind, author_id, on_behalf_of, created_at, updated_at, closed_at, properties, version) VALUES (?, ?, ?, NULL, ?, ?, ?, NULL, ?, ?, ?, ?, 1)",
+		"INSERT INTO issues (number, title, body, project, state, author_kind, author_id, on_behalf_of, created_at, updated_at, closed_at, properties, version, moved_from) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
 		&params![
-			issue.number,
+			number,
 			issue.title.as_str(),
 			issue.body.as_str(),
 			issue.state.as_str(),
 			issue.author.kind.as_str(),
 			issue.author.id.as_str(),
+			issue.author.on_behalf_of.as_deref(),
 			issue.created_at,
 			issue.updated_at,
 			issue.closed_at,
-			properties.as_str()
+			properties.as_str(),
+			issue.moved_from.as_deref()
 		],
 	)?;
 	let stored = Issue {
-		number: issue.number,
+		number,
 		title: issue.title.clone(),
 		body: issue.body.clone(),
 		project: None,
@@ -349,12 +377,13 @@ pub fn import(issue: &crate::import::ImportedIssue) -> Result<bool, Error> {
 	emit_snapshot("issue.created", &stored)?;
 	for comment in &issue.comments {
 		sql::execute(
-			"INSERT INTO comments (number, body, author_kind, author_id, on_behalf_of, created_at) VALUES (?, ?, ?, ?, NULL, ?)",
+			"INSERT INTO comments (number, body, author_kind, author_id, on_behalf_of, created_at) VALUES (?, ?, ?, ?, ?, ?)",
 			&params![
-				issue.number,
+				number,
 				comment.body.as_str(),
 				comment.author.kind.as_str(),
 				comment.author.id.as_str(),
+				comment.author.on_behalf_of.as_deref(),
 				comment.created_at
 			],
 		)?;
@@ -362,7 +391,7 @@ pub fn import(issue: &crate::import::ImportedIssue) -> Result<bool, Error> {
 	if !issue.comments.is_empty() {
 		let rows = sql::query(
 			"SELECT id, created_at, author_kind, author_id FROM comments WHERE number = ? ORDER BY id",
-			&params![issue.number],
+			&params![number],
 		)?;
 		for row in &rows {
 			effects::emit(
@@ -370,12 +399,57 @@ pub fn import(issue: &crate::import::ImportedIssue) -> Result<bool, Error> {
 				None,
 				&serde_json::json!({
 					"id": row.int("id"),
-					"number": issue.number,
+					"number": number,
 					"author": { "kind": row.text("author_kind"), "id": row.text("author_id") },
 					"created_at": row.int("created_at"),
 				}),
 			)?;
 		}
 	}
-	Ok(true)
+	Ok(Imported::Added(number))
+}
+
+/// Marks issue `number` moved to `to` (a place such as `project web #12`): comments `note` as
+/// `author`, closes it and emits `issue.moved`. An issue already marked moved is left as it is.
+/// Returns the issue as it ends up and whether this call changed it; `None` when there is no
+/// such issue.
+pub fn mark_moved(
+	number: u32,
+	to: &str,
+	note: &str,
+	author: &Author,
+) -> Result<Option<(Issue, bool)>, Error> {
+	let Some(current) = get(number)? else {
+		return Ok(None);
+	};
+	let already = sql::first("SELECT moved_to FROM issues WHERE number = ?", &params![number])?
+		.is_some_and(|r| r.text("moved_to").is_some());
+	if already {
+		return Ok(Some((current, false)));
+	}
+	comment(number, note, author)?;
+	sql::execute(
+		"UPDATE issues SET moved_to = ? WHERE number = ?",
+		&params![to, number],
+	)?;
+	let closed = apply(
+		number,
+		&Change {
+			state: Some(State::Closed),
+			..Change::default()
+		},
+	)?
+	.map(|(issue, _)| issue)
+	.unwrap_or(current);
+	effects::emit(
+		"issue.moved",
+		None,
+		&serde_json::json!({ "number": number, "to": to, "title": closed.title }),
+	)?;
+	Ok(Some((closed, true)))
+}
+
+/// Every comment of issue `number`, oldest first, up to the most an import keeps.
+pub fn all_comments(number: u32) -> Result<Vec<Comment>, Error> {
+	comments(number, crate::import::IMPORT_COMMENTS_MAX as u32)
 }
