@@ -1,17 +1,20 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../bridge/models.dart';
 import '../design_system/design_system.dart';
 import '../state/sough_controller.dart';
+import '../widgets/feed_kind.dart';
 import '../widgets/mini_player.dart';
+import 'articles_screen.dart';
 import 'library_screen.dart';
-import 'listen_screen.dart';
 import 'now_playing_sheet.dart';
-import 'opml_screen.dart';
-import 'read_screen.dart';
+import 'podcasts_screen.dart';
 import 'settings_screen.dart';
+import 'today_screen.dart';
 
-/// Top-level adaptive Material You shell with 4 tabs (Listen, Read, Library, Settings),
-/// responsive NavigationBar/NavigationRail, search bar, and persistent MiniPlayer.
+/// Top-level adaptive Material You shell with 5 tabs (Today, Articles, Podcasts, Feeds, Settings),
+/// responsive NavigationBar/NavigationRail and a persistent MiniPlayer. Each tab
+/// owns its large app bar and is built lazily.
 class AppShell extends StatefulWidget {
   const AppShell({
     super.key,
@@ -28,8 +31,7 @@ class AppShell extends StatefulWidget {
 
 class _AppShellState extends State<AppShell> {
   int _tabIndex = 0;
-  bool _searching = false;
-  final TextEditingController _searchCtrl = TextEditingController();
+  int _podcastsInitialTab = 0;
   String? _lastDisplayedError;
   String? _lastDisplayedStatus;
 
@@ -42,7 +44,6 @@ class _AppShellState extends State<AppShell> {
   @override
   void dispose() {
     widget.controller.removeListener(_handleControllerMessages);
-    _searchCtrl.dispose();
     super.dispose();
   }
 
@@ -57,9 +58,8 @@ class _AppShellState extends State<AppShell> {
         if (!mounted) return;
         final text = err ?? status;
         if (text == null) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(text)),
-        );
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(text)));
         widget.controller.clearMessages();
         _lastDisplayedError = null;
         _lastDisplayedStatus = null;
@@ -68,15 +68,41 @@ class _AppShellState extends State<AppShell> {
   }
 
   Future<void> _promptAddFeed() async {
-    final url = await showSoughPromptDialog(
-      context,
-      title: 'Subscribe to RSS or Podcast feed',
-      label: 'Feed XML URL',
-      hint: 'https://example.com/feed.xml',
-      confirmLabel: 'Subscribe',
-    );
-    if (!mounted || url == null || url.isEmpty) return;
-    await widget.controller.subscribeFeed(url);
+    final request = await showAddFeedDialog(context);
+    if (!mounted || request == null || request.url.isEmpty) return;
+    await widget.controller.subscribeFeed(request.url, kind: request.kind);
+  }
+
+  Widget _tab(int index) {
+    return switch (index) {
+      0 => TodayScreen(
+        controller: widget.controller,
+        onAddFeed: _promptAddFeed,
+        onOpenArticles: () => setState(() => _tabIndex = 1),
+        onOpenPodcasts: () => setState(() {
+          _podcastsInitialTab = 1;
+          _tabIndex = 2;
+        }),
+      ),
+      1 => ArticlesScreen(
+        controller: widget.controller,
+        onAddFeed: _promptAddFeed,
+      ),
+      2 => PodcastsScreen(
+        key: ValueKey<int>(_podcastsInitialTab),
+        controller: widget.controller,
+        onAddFeed: _promptAddFeed,
+        initialTab: _podcastsInitialTab,
+      ),
+      3 => LibraryScreen(
+        controller: widget.controller,
+        onAddFeed: _promptAddFeed,
+      ),
+      _ => SettingsScreen(
+        controller: widget.controller,
+        themeController: widget.themeController,
+      ),
+    };
   }
 
   @override
@@ -85,187 +111,117 @@ class _AppShellState extends State<AppShell> {
     final wide = width >= SoughBreakpoints.compact;
     final extendedRail = width >= SoughBreakpoints.railExtended;
 
-    const titles = <String>['Listen', 'Read', 'Library', 'Settings'];
-
-    return ListenableBuilder(
-      listenable: widget.controller,
-      builder: (context, _) {
-        final playback = widget.controller.playback;
-        final signedIn = widget.controller.accountStatus.signedIn;
-
-        final body = switch (_tabIndex) {
-          0 => ListenScreen(controller: widget.controller, onAddFeed: _promptAddFeed),
-          1 => ReadScreen(controller: widget.controller, onAddFeed: _promptAddFeed),
-          2 => LibraryScreen(controller: widget.controller, onAddFeed: _promptAddFeed),
-          _ => SettingsScreen(
-              controller: widget.controller,
-              themeController: widget.themeController,
-            ),
-        };
-
-        final miniPlayer = playback.hasEpisode
-            ? MiniPlayerBar(
-                playback: playback,
-                skipBackSeconds: widget.controller.preferences.skipBackSeconds,
-                onTapOpen: () => showNowPlayingSheet(context, widget.controller),
-                onTogglePlayPause: widget.controller.togglePlayPause,
-                onSkipBack: widget.controller.skipBack,
-              )
-            : const SizedBox.shrink();
-
-        return Scaffold(
-          appBar: AppBar(
-            title: _searching && (_tabIndex == 0 || _tabIndex == 1)
-                ? TextField(
-                    controller: _searchCtrl,
-                    autofocus: true,
-                    decoration: const InputDecoration(
-                      hintText: 'Search episodes, articles, feeds…',
-                      border: InputBorder.none,
-                    ),
-                    onChanged: widget.controller.setSearchQuery,
-                  )
-                : Row(
-                    children: <Widget>[
-                      const Text('Sough'),
-                      const SizedBox(width: SoughSpacing.xs),
-                      SoughBadge(
-                        label: titles[_tabIndex],
-                        tone: SoughBadgeTone.neutral,
-                      ),
-                    ],
-                  ),
-            actions: <Widget>[
-              if (_tabIndex == 0 || _tabIndex == 1)
-                IconButton(
-                  tooltip: _searching ? 'Close search' : 'Search',
-                  icon: Icon(_searching ? Icons.close : Icons.search),
-                  onPressed: () {
-                    setState(() {
-                      _searching = !_searching;
-                      if (!_searching) {
-                        _searchCtrl.clear();
-                        widget.controller.setSearchQuery('');
-                      }
-                    });
-                  },
-                ),
-              if (signedIn)
-                IconButton(
-                  tooltip: 'Sync ATProto personal space',
-                  onPressed: widget.controller.syncing ? null : widget.controller.syncNow,
-                  icon: widget.controller.syncing
-                      ? const SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.cloud_sync_outlined),
-                ),
-              IconButton(
-                tooltip: 'Refresh all feeds',
-                onPressed: widget.controller.refreshing ? null : widget.controller.refreshAll,
-                icon: widget.controller.refreshing
-                    ? const SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.refresh),
-              ),
-              IconButton(
-                tooltip: 'OPML Import / Export',
-                onPressed: () => Navigator.of(context).push(
-                  soughPageRoute<void>(
-                    context,
-                    (_) => OpmlScreen(controller: widget.controller),
-                    title: 'OPML Import & Export',
-                  ),
-                ),
-                icon: const Icon(Icons.import_export),
-              ),
-            ],
-          ),
-          body: wide
-              ? Row(
-                  children: <Widget>[
-                    NavigationRail(
-                      extended: extendedRail,
-                      labelType: extendedRail
-                          ? NavigationRailLabelType.none
-                          : NavigationRailLabelType.all,
-                      selectedIndex: _tabIndex,
-                      onDestinationSelected: (i) => setState(() => _tabIndex = i),
-                      destinations: const <NavigationRailDestination>[
-                        NavigationRailDestination(
-                          icon: Icon(Icons.podcasts_outlined),
-                          selectedIcon: Icon(Icons.podcasts),
-                          label: Text('Listen'),
-                        ),
-                        NavigationRailDestination(
-                          icon: Icon(Icons.article_outlined),
-                          selectedIcon: Icon(Icons.article),
-                          label: Text('Read'),
-                        ),
-                        NavigationRailDestination(
-                          icon: Icon(Icons.library_books_outlined),
-                          selectedIcon: Icon(Icons.library_books),
-                          label: Text('Library'),
-                        ),
-                        NavigationRailDestination(
-                          icon: Icon(Icons.settings_outlined),
-                          selectedIcon: Icon(Icons.settings),
-                          label: Text('Settings'),
-                        ),
-                      ],
-                    ),
-                    const VerticalDivider(width: 1, thickness: 1),
-                    Expanded(
-                      child: Column(
-                        children: <Widget>[
-                          Expanded(child: body),
-                          miniPlayer,
-                        ],
-                      ),
-                    ),
-                  ],
-                )
-              : Column(
-                  children: <Widget>[
-                    Expanded(child: body),
-                    miniPlayer,
-                  ],
-                ),
-          bottomNavigationBar: wide
-              ? null
-              : NavigationBar(
-                  selectedIndex: _tabIndex,
-                  onDestinationSelected: (i) => setState(() => _tabIndex = i),
-                  destinations: const <NavigationDestination>[
-                    NavigationDestination(
-                      icon: Icon(Icons.podcasts_outlined),
-                      selectedIcon: Icon(Icons.podcasts),
-                      label: 'Listen',
-                    ),
-                    NavigationDestination(
-                      icon: Icon(Icons.article_outlined),
-                      selectedIcon: Icon(Icons.article),
-                      label: 'Read',
-                    ),
-                    NavigationDestination(
-                      icon: Icon(Icons.library_books_outlined),
-                      selectedIcon: Icon(Icons.library_books),
-                      label: 'Library',
-                    ),
-                    NavigationDestination(
-                      icon: Icon(Icons.settings_outlined),
-                      selectedIcon: Icon(Icons.settings),
-                      label: 'Settings',
-                    ),
-                  ],
-                ),
+    final miniPlayer = ValueListenableBuilder<PlaybackState>(
+      valueListenable: widget.controller.playbackNotifier,
+      builder: (context, playback, _) {
+        if (!playback.hasEpisode) return const SizedBox.shrink();
+        return MiniPlayerBar(
+          playback: playback,
+          skipBackSeconds: widget.controller.preferences.skipBackSeconds,
+          onTapOpen: () => showNowPlayingSheet(context, widget.controller),
+          onTogglePlayPause: widget.controller.togglePlayPause,
+          onSkipBack: widget.controller.skipBack,
         );
       },
+    );
+
+    final body = _tab(_tabIndex);
+
+    return Scaffold(
+      body: wide
+          ? Row(
+              children: <Widget>[
+                NavigationRail(
+                  extended: extendedRail,
+                  labelType: extendedRail
+                      ? NavigationRailLabelType.none
+                      : NavigationRailLabelType.all,
+                  selectedIndex: _tabIndex,
+                  onDestinationSelected: (i) => setState(() {
+                    if (i == 2 && _tabIndex != 2) _podcastsInitialTab = 0;
+                    _tabIndex = i;
+                  }),
+                  destinations: const <NavigationRailDestination>[
+                    NavigationRailDestination(
+                      icon: Icon(Icons.today_outlined),
+                      selectedIcon: Icon(Icons.today),
+                      label: Text('Today'),
+                    ),
+                    NavigationRailDestination(
+                      icon: Icon(Icons.article_outlined),
+                      selectedIcon: Icon(Icons.article),
+                      label: Text('Articles'),
+                    ),
+                    NavigationRailDestination(
+                      icon: Icon(Icons.podcasts_outlined),
+                      selectedIcon: Icon(Icons.podcasts),
+                      label: Text('Podcasts'),
+                    ),
+                    NavigationRailDestination(
+                      icon: Icon(Icons.library_books_outlined),
+                      selectedIcon: Icon(Icons.library_books),
+                      label: Text('Feeds'),
+                    ),
+                    NavigationRailDestination(
+                      icon: Icon(Icons.settings_outlined),
+                      selectedIcon: Icon(Icons.settings),
+                      label: Text('Settings'),
+                    ),
+                  ],
+                ),
+                const VerticalDivider(width: 1, thickness: 1),
+                Expanded(
+                  child: Column(
+                    children: <Widget>[
+                      Expanded(child: body),
+                      miniPlayer,
+                    ],
+                  ),
+                ),
+              ],
+            )
+          : Column(
+              children: <Widget>[
+                Expanded(child: body),
+                miniPlayer,
+              ],
+            ),
+      bottomNavigationBar: wide
+          ? null
+          : NavigationBar(
+              selectedIndex: _tabIndex,
+              onDestinationSelected: (i) => setState(() {
+                if (i == 2 && _tabIndex != 2) _podcastsInitialTab = 0;
+                _tabIndex = i;
+              }),
+              destinations: const <NavigationDestination>[
+                NavigationDestination(
+                  icon: Icon(Icons.today_outlined),
+                  selectedIcon: Icon(Icons.today),
+                  label: 'Today',
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.article_outlined),
+                  selectedIcon: Icon(Icons.article),
+                  label: 'Articles',
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.podcasts_outlined),
+                  selectedIcon: Icon(Icons.podcasts),
+                  label: 'Podcasts',
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.library_books_outlined),
+                  selectedIcon: Icon(Icons.library_books),
+                  label: 'Feeds',
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.settings_outlined),
+                  selectedIcon: Icon(Icons.settings),
+                  label: 'Settings',
+                ),
+              ],
+            ),
     );
   }
 }

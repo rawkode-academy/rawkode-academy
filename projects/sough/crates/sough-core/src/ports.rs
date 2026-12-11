@@ -7,8 +7,9 @@ use async_trait::async_trait;
 
 use crate::Result;
 use crate::model::{
-    AutoPodcast, DownloadedEpisode, FeedItem, Folder, ItemFilter, ItemState, ItemWithState,
-    PendingMutation, PlaybackQueue, SpaceRecord, SpaceRef, Subscription, UserPreferences,
+    AutoPodcast, DownloadedEpisode, FeedItem, Folder, ItemCounts, ItemFilter, ItemState,
+    ItemWithState, PendingMutation, PlaybackQueue, SpaceRecord, SpaceRef, Subscription,
+    UserPreferences,
 };
 
 pub mod memory;
@@ -71,6 +72,12 @@ pub trait LocalStore: Send + Sync {
 
     /// Queries items joined with subscription metadata, state and download info.
     async fn list_items(&self, filter: &ItemFilter) -> Result<Vec<ItemWithState>>;
+
+    /// Counts new (unread/unplayed) items per feed kind without loading rows.
+    async fn count_new_items(&self) -> Result<ItemCounts>;
+
+    /// Counts new items grouped by feed ID (`feed_id`, count), omitting feeds with none.
+    async fn count_new_by_feed(&self) -> Result<Vec<(String, u32)>>;
 
     /// Fetches a single joined item view by ID.
     async fn get_item(&self, item_id: &str) -> Result<Option<ItemWithState>>;

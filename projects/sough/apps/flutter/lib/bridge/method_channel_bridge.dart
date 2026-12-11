@@ -162,6 +162,7 @@ class MethodChannelSoughBridge implements SoughBridge {
     List<String>? folderIds,
     bool? autoDownload,
     int? playbackSpeedMillis,
+    FeedKind? kind,
   }) async {
     final map = await _invoke<Map<dynamic, dynamic>>(
       'updateSubscription',
@@ -171,6 +172,7 @@ class MethodChannelSoughBridge implements SoughBridge {
         'folderIds': folderIds,
         'autoDownload': autoDownload,
         'playbackSpeedMillis': playbackSpeedMillis,
+        'kind': kind?.wireName,
       },
     );
     return Subscription.fromMap(_asStringKeyMap(map));
@@ -230,6 +232,7 @@ class MethodChannelSoughBridge implements SoughBridge {
     String? feedId,
     String? folderId,
     String? query,
+    bool unreadOnly = false,
     int limit = 200,
     int offset = 0,
   }) async {
@@ -240,6 +243,7 @@ class MethodChannelSoughBridge implements SoughBridge {
         'feedId': feedId,
         'folderId': folderId,
         'query': query,
+        'unreadOnly': unreadOnly,
         'limit': limit,
         'offset': offset,
       },
@@ -248,6 +252,26 @@ class MethodChannelSoughBridge implements SoughBridge {
         .whereType<Map<dynamic, dynamic>>()
         .map((m) => FeedItem.fromMap(_asStringKeyMap(m)))
         .toList();
+  }
+
+  @override
+  Future<Map<String, int>> countNewByFeed() async {
+    final map = await _invoke<Map<dynamic, dynamic>>(
+      'countNewByFeed',
+      const <String, dynamic>{},
+    );
+    return <String, int>{
+      for (final e in map.entries) e.key.toString(): (e.value as num).toInt(),
+    };
+  }
+
+  @override
+  Future<ItemCounts> countNewItems() async {
+    final map = await _invoke<Map<dynamic, dynamic>>(
+      'countNewItems',
+      const <String, dynamic>{},
+    );
+    return ItemCounts.fromMap(_asStringKeyMap(map));
   }
 
   @override

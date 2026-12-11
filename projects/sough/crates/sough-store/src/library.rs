@@ -6,8 +6,8 @@ use std::path::Path;
 use async_trait::async_trait;
 use futures_util::lock::Mutex as AsyncMutex;
 use sough_core::model::{
-    AutoPodcast, Chapter, DownloadedEpisode, FeedItem, FeedKind, Folder, ItemFilter, ItemScope,
-    ItemState, ItemWithState, PendingMutation, PlaybackQueue, QueueEntry, Subscription,
+    AutoPodcast, Chapter, DownloadedEpisode, FeedItem, FeedKind, Folder, ItemCounts, ItemFilter,
+    ItemScope, ItemState, ItemWithState, PendingMutation, PlaybackQueue, QueueEntry, Subscription,
     UserPreferences,
 };
 use sough_core::ports::LocalStore;
@@ -374,6 +374,7 @@ fn row_to_subscription(r: &[Value]) -> Result<Subscription> {
         kind: match as_text(&r[2])?.as_str() {
             "podcast" => FeedKind::Podcast,
             "mixed" => FeedKind::Mixed,
+            "video" => FeedKind::Video,
             _ => FeedKind::Article,
         },
         title: as_text(&r[3])?,
@@ -398,6 +399,7 @@ fn kind_wire(kind: FeedKind) -> &'static str {
         FeedKind::Article => "article",
         FeedKind::Podcast => "podcast",
         FeedKind::Mixed => "mixed",
+        FeedKind::Video => "video",
     }
 }
 
@@ -473,6 +475,10 @@ fn row_to_joined_item(r: &[Value]) -> Result<ItemWithState> {
         downloaded_path,
     })
 }
+
+/// SQL predicate: item belongs to a feed treated as podcast and carries audio.
+const PODCAST_SQL: &str =
+    "(s.kind IN ('podcast', 'mixed') AND i.audio_url IS NOT NULL AND i.audio_url != '')";
 
 const JOINED_ITEM_SELECT: &str = "
 SELECT i.id, i.feed_id, i.guid, i.title, i.summary, i.content_html, i.content_text,
@@ -704,7 +710,12 @@ impl LocalStore for TursoLibraryStore {
         use std::fmt::Write as _;
 
         let _busy = self.busy.lock().await;
-        let mut sql = String::from(JOINED_ITEM_SELECT);
+        // List rows never need article bodies, so skip reading them and clip summaries.
+        let mut sql = JOINED_ITEM_SELECT.replacen(
+            "i.summary, i.content_html, i.content_text,",
+            "SUBSTR(i.summary, 1, 400), '', '',",
+            1,
+        );
         let mut params: Vec<Value> = Vec::new();
         let mut next_param = 1usize;
 
@@ -722,16 +733,20 @@ impl LocalStore for TursoLibraryStore {
         match filter.scope {
             ItemScope::All => {}
             ItemScope::Unread => {
-                sql.push_str(
-                    " AND ((i.audio_url IS NOT NULL AND i.audio_url != '' AND COALESCE(st.is_played, 0) = 0)
-                           OR ((i.audio_url IS NULL OR i.audio_url = '') AND COALESCE(st.is_read, 0) = 0))",
+                let _ = write!(
+                    sql,
+                    " AND (({PODCAST_SQL} AND COALESCE(st.is_played, 0) = 0)
+                           OR (NOT {PODCAST_SQL} AND COALESCE(st.is_read, 0) = 0))"
                 );
             }
             ItemScope::Podcasts => {
-                sql.push_str(" AND i.audio_url IS NOT NULL AND i.audio_url != ''");
+                let _ = write!(sql, " AND {PODCAST_SQL}");
             }
             ItemScope::Articles => {
-                sql.push_str(" AND (i.audio_url IS NULL OR i.audio_url = '')");
+                let _ = write!(sql, " AND NOT {PODCAST_SQL} AND s.kind != 'video'");
+            }
+            ItemScope::Videos => {
+                sql.push_str(" AND s.kind = 'video'");
             }
             ItemScope::Bookmarks => {
                 sql.push_str(" AND COALESCE(st.is_bookmarked, 0) = 1");
@@ -739,6 +754,13 @@ impl LocalStore for TursoLibraryStore {
             ItemScope::Downloaded => {
                 sql.push_str(" AND d.item_id IS NOT NULL");
             }
+        }
+        if filter.unread_only {
+            let _ = write!(
+                sql,
+                " AND (({PODCAST_SQL} AND COALESCE(st.is_played, 0) = 0)
+                       OR (NOT {PODCAST_SQL} AND COALESCE(st.is_read, 0) = 0))"
+            );
         }
         if let Some(q) = filter
             .query
@@ -773,6 +795,73 @@ impl LocalStore for TursoLibraryStore {
 
         let rows = rows_with(&self.conn, &sql, params).await?;
         rows.iter().map(|r| row_to_joined_item(r)).collect()
+    }
+
+    async fn count_new_items(&self) -> Result<ItemCounts> {
+        let _busy = self.busy.lock().await;
+        let new_clause = format!(
+            "FROM items i
+             JOIN subscriptions s ON s.id = i.feed_id
+             LEFT JOIN item_states st ON st.item_id = i.id
+             WHERE s.deleted = 0
+               AND (({PODCAST_SQL} AND COALESCE(st.is_played, 0) = 0)
+                    OR (NOT {PODCAST_SQL} AND COALESCE(st.is_read, 0) = 0))"
+        );
+        let by_class = rows_with(
+            &self.conn,
+            &format!(
+                "SELECT CASE WHEN {PODCAST_SQL} THEN 'p' WHEN s.kind = 'video' THEN 'v' ELSE 'a' END,
+                        COUNT(*) {new_clause} GROUP BY 1"
+            ),
+            vec![],
+        )
+        .await?;
+        let mut counts = ItemCounts::default();
+        for r in &by_class {
+            let n = u32::try_from(as_i64(&r[1])?).unwrap_or(u32::MAX);
+            match as_text(&r[0])?.as_str() {
+                "p" => counts.episodes = n,
+                "v" => counts.videos = n,
+                _ => counts.articles = n,
+            }
+        }
+        let feeds = rows_with(
+            &self.conn,
+            &format!("SELECT COUNT(DISTINCT i.feed_id) {new_clause}"),
+            vec![],
+        )
+        .await?;
+        if let Some(r) = feeds.first() {
+            counts.feeds_with_new = u32::try_from(as_i64(&r[0])?).unwrap_or(u32::MAX);
+        }
+        Ok(counts)
+    }
+
+    async fn count_new_by_feed(&self) -> Result<Vec<(String, u32)>> {
+        let _busy = self.busy.lock().await;
+        let rows = rows_with(
+            &self.conn,
+            &format!(
+                "SELECT i.feed_id, COUNT(*)
+                 FROM items i
+                 JOIN subscriptions s ON s.id = i.feed_id
+                 LEFT JOIN item_states st ON st.item_id = i.id
+                 WHERE s.deleted = 0
+                   AND (({PODCAST_SQL} AND COALESCE(st.is_played, 0) = 0)
+                        OR (NOT {PODCAST_SQL} AND COALESCE(st.is_read, 0) = 0))
+                 GROUP BY i.feed_id"
+            ),
+            vec![],
+        )
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok((
+                    as_text(&r[0])?,
+                    u32::try_from(as_i64(&r[1])?).unwrap_or(u32::MAX),
+                ))
+            })
+            .collect()
     }
 
     async fn get_item(&self, item_id: &str) -> Result<Option<ItemWithState>> {
@@ -820,7 +909,7 @@ impl LocalStore for TursoLibraryStore {
             let artwork_url = as_opt_text(&r[3])?;
             let kind = as_text(&r[4])?;
             let (unplayed, audio_total) = counts.get(&id).copied().unwrap_or((0, 0));
-            if kind == "podcast" || kind == "mixed" || audio_total > 0 {
+            if kind == "podcast" || (kind == "mixed" && audio_total > 0) {
                 out.push(AutoPodcast {
                     feed_id: id,
                     title,
@@ -848,6 +937,7 @@ impl LocalStore for TursoLibraryStore {
             feed_id: feed_id.map(str::to_owned),
             folder_id: None,
             query: None,
+            unread_only: false,
             limit,
             offset: 0,
         })
@@ -860,6 +950,7 @@ impl LocalStore for TursoLibraryStore {
             feed_id: None,
             folder_id: None,
             query: Some(query.to_owned()),
+            unread_only: false,
             limit,
             offset: 0,
         })
@@ -1349,5 +1440,162 @@ mod tests {
         let detail = reopened.get_item("i_01").await.unwrap().unwrap();
         assert_eq!(detail.state.position_ms, 22_000);
         assert!(detail.state.is_bookmarked);
+    }
+    fn sub(id: &str, kind: FeedKind) -> Subscription {
+        Subscription {
+            id: id.into(),
+            feed_url: format!("https://{id}.example/feed.xml"),
+            kind,
+            title: id.into(),
+            custom_title: None,
+            site_url: None,
+            description: None,
+            artwork_url: None,
+            folder_ids: vec![],
+            auto_download: false,
+            playback_speed_millis: None,
+            etag: None,
+            last_modified: None,
+            last_fetched_at: None,
+            subscribed_at: 1,
+            updated_at: 1,
+            deleted: false,
+        }
+    }
+
+    fn item(id: &str, feed: &str, audio: bool) -> FeedItem {
+        FeedItem {
+            id: id.into(),
+            feed_id: feed.into(),
+            guid: id.into(),
+            title: id.into(),
+            summary: "s".into(),
+            content_html: "<p>body</p>".into(),
+            content_text: "body".into(),
+            link: None,
+            author: None,
+            published_at: 10,
+            artwork_url: None,
+            audio_url: audio.then(|| format!("https://{id}.example/a.mp3")),
+            audio_mime: None,
+            audio_bytes: None,
+            duration_ms: None,
+            season: None,
+            episode_number: None,
+            chapters: vec![],
+        }
+    }
+
+    fn filter(scope: ItemScope) -> ItemFilter {
+        ItemFilter {
+            scope,
+            feed_id: None,
+            folder_id: None,
+            query: None,
+            unread_only: false,
+            limit: 50,
+            offset: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn feed_kind_decides_scope_and_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TursoLibraryStore::open(&dir.path().join("sough.db"))
+            .await
+            .unwrap();
+        for (id, kind) in [
+            ("f_pod", FeedKind::Podcast),
+            ("f_art", FeedKind::Article),
+            ("f_vid", FeedKind::Video),
+            ("f_mix", FeedKind::Mixed),
+        ] {
+            store.upsert_subscription(&sub(id, kind)).await.unwrap();
+        }
+        store
+            .upsert_items("f_pod", &[item("i_pod", "f_pod", true)])
+            .await
+            .unwrap();
+        // Audio inside an article-typed feed stays an article.
+        store
+            .upsert_items("f_art", &[item("i_art", "f_art", true)])
+            .await
+            .unwrap();
+        store
+            .upsert_items("f_vid", &[item("i_vid", "f_vid", false)])
+            .await
+            .unwrap();
+        store
+            .upsert_items(
+                "f_mix",
+                &[
+                    item("i_mix_a", "f_mix", true),
+                    item("i_mix_t", "f_mix", false),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let ids = |rows: Vec<ItemWithState>| {
+            let mut v: Vec<String> = rows.into_iter().map(|r| r.item.id).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            ids(store
+                .list_items(&filter(ItemScope::Podcasts))
+                .await
+                .unwrap()),
+            ["i_mix_a", "i_pod"]
+        );
+        assert_eq!(
+            ids(store
+                .list_items(&filter(ItemScope::Articles))
+                .await
+                .unwrap()),
+            ["i_art", "i_mix_t"]
+        );
+        assert_eq!(
+            ids(store.list_items(&filter(ItemScope::Videos)).await.unwrap()),
+            ["i_vid"]
+        );
+
+        let counts = store.count_new_items().await.unwrap();
+        assert_eq!((counts.episodes, counts.articles, counts.videos), (2, 2, 1));
+        assert_eq!(counts.feeds_with_new, 4);
+
+        // List queries skip heavy bodies.
+        let rows = store.list_items(&filter(ItemScope::All)).await.unwrap();
+        assert!(rows.iter().all(|r| r.item.content_html.is_empty()));
+
+        // Reading and playing remove items from the counts.
+        for (iid, fid) in [("i_art", "f_art"), ("i_pod", "f_pod")] {
+            store
+                .upsert_item_state(&ItemState {
+                    item_id: iid.into(),
+                    feed_id: fid.into(),
+                    item_guid: iid.into(),
+                    is_read: true,
+                    is_played: true,
+                    is_bookmarked: false,
+                    position_ms: 0,
+                    duration_ms: None,
+                    updated_at: 20,
+                })
+                .await
+                .unwrap();
+        }
+        let counts = store.count_new_items().await.unwrap();
+        assert_eq!((counts.episodes, counts.articles, counts.videos), (1, 1, 1));
+        let mut per_feed = store.count_new_by_feed().await.unwrap();
+        per_feed.sort();
+        assert_eq!(
+            per_feed,
+            vec![("f_mix".to_string(), 2), ("f_vid".to_string(), 1)]
+        );
+
+        let mut unread = filter(ItemScope::Articles);
+        unread.unread_only = true;
+        assert_eq!(ids(store.list_items(&unread).await.unwrap()), ["i_mix_t"]);
     }
 }

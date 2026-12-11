@@ -44,15 +44,25 @@ void main() {
     await tester.pumpWidget(SoughApp(bridge: bridge, themeController: theme));
     await tester.pumpAndSettle();
 
-    expect(find.text('No podcast episodes yet'), findsOneWidget);
-    expect(find.text('Listen'), findsAtLeastNWidgets(1));
-    expect(find.text('Read'), findsOneWidget);
-    expect(find.text('Library'), findsOneWidget);
+    expect(find.text('Welcome to Sough'), findsOneWidget);
+    expect(find.text('Today'), findsAtLeastNWidgets(1));
+    expect(find.text('Articles'), findsOneWidget);
+    expect(find.text('Podcasts'), findsOneWidget);
+    expect(find.text('Feeds'), findsOneWidget);
     expect(find.text('Settings'), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('load_sample_library_button')));
     await tester.pumpAndSettle();
 
+    // Today summarises what is new across feeds and links to both tabs.
+    expect(find.byKey(const Key('today_summary')), findsOneWidget);
+    expect(find.textContaining('new episode'), findsAtLeastNWidgets(1));
+    expect(find.textContaining('new article'), findsAtLeastNWidgets(1));
+    expect(find.byKey(const Key('today_podcasts_tile')), findsOneWidget);
+    expect(find.byKey(const Key('today_articles_tile')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('today_podcasts_tile')));
+    await tester.pumpAndSettle();
     expect(
       find.text('Designing Offline-First Podcasts for Android Auto & Media3'),
       findsAtLeastNWidgets(1),
@@ -95,8 +105,8 @@ void main() {
     await tester.pumpWidget(SoughApp(bridge: bridge, themeController: theme));
     await tester.pumpAndSettle();
 
-    // Switch to Read tab & open article
-    await tester.tap(find.byIcon(Icons.article_outlined));
+    // Today -> Articles tile -> open article
+    await tester.tap(find.byKey(const Key('today_articles_tile')));
     await tester.pumpAndSettle();
     expect(find.text('Why Personal Spaces Fit Private Feed Libraries'), findsOneWidget);
     await tester.tap(find.text('Why Personal Spaces Fit Private Feed Libraries'));
@@ -105,7 +115,7 @@ void main() {
     await tester.pageBack();
     await tester.pumpAndSettle();
 
-    // Open Library -> OPML Import & Export -> Preview + Import OPML
+    // Open Feeds -> OPML Import & Export -> Preview + Import OPML
     await tester.tap(find.byIcon(Icons.library_books_outlined));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('library_opml_button')));

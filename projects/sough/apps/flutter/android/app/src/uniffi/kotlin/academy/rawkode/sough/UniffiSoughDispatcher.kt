@@ -109,6 +109,7 @@ private class UniffiSoughDispatcher(
                 val autoDownload = call.argument<Boolean>("autoDownload")
                 val speedMillis =
                     call.argument<Number>("playbackSpeedMillis")?.toInt()?.coerceAtLeast(0)?.toUInt()
+                val kind = parseKind(call.argument<String>("kind"))
                 subscriptionMap(
                     client.updateSubscription(
                         feedId,
@@ -117,6 +118,7 @@ private class UniffiSoughDispatcher(
                             folderIds = folderIds,
                             autoDownload = autoDownload,
                             playbackSpeedMillis = speedMillis,
+                            kind = kind,
                         ),
                     ),
                 )
@@ -146,6 +148,7 @@ private class UniffiSoughDispatcher(
                 val feedId = call.argument<String>("feedId")
                 val folderId = call.argument<String>("folderId")
                 val query = call.argument<String>("query")
+                val unreadOnly = call.argument<Boolean>("unreadOnly") ?: false
                 val limit = (call.argument<Number>("limit")?.toInt() ?: 200).coerceAtLeast(0).toUInt()
                 val offset = (call.argument<Number>("offset")?.toInt() ?: 0).coerceAtLeast(0).toUInt()
                 client.listItems(
@@ -154,11 +157,22 @@ private class UniffiSoughDispatcher(
                         feedId = feedId,
                         folderId = folderId,
                         query = query,
+                        unreadOnly = unreadOnly,
                         limit = limit,
                         offset = offset,
                     ),
                 ).map(::itemSummaryMap)
             }
+            "countNewItems" -> {
+                val c = client.countNewItems()
+                mapOf(
+                    "episodes" to c.episodes.toInt(),
+                    "articles" to c.articles.toInt(),
+                    "videos" to c.videos.toInt(),
+                    "feedsWithNew" to c.feedsWithNew.toInt(),
+                )
+            }
+            "countNewByFeed" -> client.countNewByFeed().associate { it.feedId to it.count.toInt() }
             "getItemDetail" -> {
                 val itemId = call.argument<String>("itemId") ?: ""
                 itemDetailMap(client.getItemDetail(itemId))
@@ -229,12 +243,21 @@ private class UniffiSoughDispatcher(
         }
     }
 
+    private fun parseKind(raw: String?): FeedKindDto? = when (raw?.lowercase()) {
+        "article" -> FeedKindDto.ARTICLE
+        "podcast" -> FeedKindDto.PODCAST
+        "mixed", "auto" -> FeedKindDto.MIXED
+        "video" -> FeedKindDto.VIDEO
+        else -> null
+    }
+
     private fun parseScope(raw: String?): ItemScopeDto = when (raw?.lowercase()) {
         "unread" -> ItemScopeDto.UNREAD
         "podcasts" -> ItemScopeDto.PODCASTS
         "articles" -> ItemScopeDto.ARTICLES
         "bookmarks" -> ItemScopeDto.BOOKMARKS
         "downloaded" -> ItemScopeDto.DOWNLOADED
+        "videos" -> ItemScopeDto.VIDEOS
         else -> ItemScopeDto.ALL
     }
 
@@ -262,6 +285,7 @@ private class UniffiSoughDispatcher(
             FeedKindDto.ARTICLE -> "article"
             FeedKindDto.PODCAST -> "podcast"
             FeedKindDto.MIXED -> "mixed"
+            FeedKindDto.VIDEO -> "video"
         },
         "title" to s.title,
         "customTitle" to s.customTitle,

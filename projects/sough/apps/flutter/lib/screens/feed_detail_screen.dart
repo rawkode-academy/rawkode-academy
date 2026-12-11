@@ -2,10 +2,13 @@ import 'package:material_ui/material_ui.dart';
 
 import '../bridge/models.dart';
 import '../design_system/design_system.dart';
+import '../state/item_pager.dart';
 import '../state/sough_controller.dart';
+import '../widgets/feed_kind.dart';
 import '../widgets/formatters.dart';
+import '../widgets/item_rows.dart';
 import 'article_reader_screen.dart';
-import 'now_playing_sheet.dart';
+import 'episode_actions.dart';
 
 /// Feed & podcast detail screen for episodes/articles, folders, download/speed settings, and unsubscribe.
 class FeedDetailScreen extends StatefulWidget {
@@ -23,31 +26,21 @@ class FeedDetailScreen extends StatefulWidget {
 }
 
 class _FeedDetailScreenState extends State<FeedDetailScreen> {
-  List<FeedItem> _items = const <FeedItem>[];
-  bool _loadingItems = true;
+  late final ItemPager _pager;
 
   @override
   void initState() {
     super.initState();
-    _loadItems();
+    _pager = ItemPager(bridge: widget.controller.bridge, scope: ItemScope.all)
+      ..configure(feedId: widget.feedId);
+    widget.controller.registerPager(_pager);
   }
 
-  Future<void> _loadItems() async {
-    setState(() => _loadingItems = true);
-    try {
-      final list = await widget.controller.bridge.listItems(
-        feedId: widget.feedId,
-        limit: 200,
-      );
-      if (!mounted) return;
-      setState(() {
-        _items = list;
-        _loadingItems = false;
-      });
-    } catch (_) {
-      if (!mounted) return;
-      setState(() => _loadingItems = false);
-    }
+  @override
+  void dispose() {
+    widget.controller.unregisterPager(_pager);
+    _pager.dispose();
+    super.dispose();
   }
 
   Subscription? _findSubscription() {
@@ -93,6 +86,38 @@ class _FeedDetailScreenState extends State<FeedDetailScreen> {
     }
   }
 
+  Widget _itemRow(BuildContext context, Subscription sub, FeedItem item) {
+    final controller = widget.controller;
+    switch (sub.kind.classify(isAudio: item.isAudio)) {
+      case ItemClass.podcast:
+        return buildEpisodeRow(context, controller, item);
+      case ItemClass.video:
+        return VideoCard(
+          video: item,
+          feedArtworkUrl: sub.artworkUrl,
+          onOpen: () async {
+            final link = item.link;
+            if (link != null) await controller.bridge.openExternalUrl(link);
+            await controller.markItemRead(item.id, true);
+          },
+        );
+      case ItemClass.article:
+        return ArticleRow(
+          article: item,
+          feedArtworkUrl: sub.artworkUrl,
+          onOpen: () => Navigator.of(context).push(
+            soughPageRoute<void>(
+              context,
+              (_) => ArticleReaderScreen(controller: controller, initialItem: item),
+              title: item.feedTitle,
+            ),
+          ),
+          onToggleRead: () => controller.markItemRead(item.id, !item.isRead),
+          onToggleBookmark: () => controller.toggleBookmark(item.id, !item.isBookmarked),
+        );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -109,227 +134,164 @@ class _FeedDetailScreenState extends State<FeedDetailScreen> {
           );
         }
 
-        final scheme = Theme.of(context).colorScheme;
+        final theme = Theme.of(context);
+        final scheme = theme.colorScheme;
         final folders = widget.controller.folders;
-        final isPodcast = sub.kind != FeedKind.article;
+        final isPodcast = sub.kind == FeedKind.podcast || sub.kind == FeedKind.mixed;
 
         return Scaffold(
-          appBar: AppBar(
-            title: Text(sub.displayTitle, maxLines: 1, overflow: TextOverflow.ellipsis),
-            actions: <Widget>[
-              IconButton(
-                tooltip: 'Refresh feed',
-                onPressed: widget.controller.refreshing
-                    ? null
-                    : () async {
-                        await widget.controller.refreshFeed(sub.id);
-                        await _loadItems();
-                      },
-                icon: const Icon(Icons.refresh),
-              ),
-              IconButton(
-                tooltip: 'Mark all read',
-                onPressed: () async {
-                  await widget.controller.markFeedRead(sub.id);
-                  await _loadItems();
-                },
-                icon: const Icon(Icons.done_all),
-              ),
-              PopupMenuButton<String>(
-                onSelected: (action) {
-                  if (action == 'rename') _rename(sub);
-                  if (action == 'unsubscribe') _unsubscribe(sub);
-                },
-                itemBuilder: (ctx) => const <PopupMenuEntry<String>>[
-                  PopupMenuItem<String>(value: 'rename', child: Text('Rename')),
-                  PopupMenuItem<String>(value: 'unsubscribe', child: Text('Unsubscribe')),
-                ],
-              ),
-            ],
-          ),
-          body: SoughPage(
-            maxWidth: SoughBreakpoints.detail,
-            children: <Widget>[
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  SoughArtwork(
-                    title: sub.displayTitle,
-                    imageUrl: sub.artworkUrl,
-                    size: 72,
-                    isPodcast: isPodcast,
-                  ),
-                  const SizedBox(width: SoughSpacing.md),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: <Widget>[
-                        Text(
-                          sub.displayTitle,
-                          style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                                fontWeight: FontWeight.w700,
-                              ),
-                        ),
-                        const SizedBox(height: 4),
-                        SoughBadge(
-                          label: sub.kind.name.toUpperCase(),
-                          tone: isPodcast ? SoughBadgeTone.primary : SoughBadgeTone.info,
-                        ),
-                        const SizedBox(height: 6),
-                        Text(
-                          sub.feedUrl,
-                          style: SoughTypography.monoStyle(
-                            context,
-                            fontSize: 12,
-                            color: scheme.onSurfaceVariant,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-              if (sub.description != null && sub.description!.isNotEmpty) ...<Widget>[
-                const SizedBox(height: SoughSpacing.sm),
-                Text(
-                  sub.description!,
-                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                        color: scheme.onSurfaceVariant,
+          body: Align(
+            alignment: Alignment.topCenter,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: SoughBreakpoints.detail),
+              child: CustomScrollView(
+                slivers: <Widget>[
+                  SliverAppBar(
+                    pinned: true,
+                    title: Text(sub.displayTitle, maxLines: 1, overflow: TextOverflow.ellipsis),
+                    actions: <Widget>[
+                      IconButton(
+                        tooltip: 'Refresh feed',
+                        onPressed: widget.controller.refreshing
+                            ? null
+                            : () async {
+                                await widget.controller.refreshFeed(sub.id);
+                                await _pager.reload();
+                              },
+                        icon: const Icon(Icons.refresh),
                       ),
-                ),
-              ],
-              const SizedBox(height: SoughInsets.sectionGap),
-              SoughSection(
-                title: 'Folders & preferences',
-                children: <Widget>[
-                  if (folders.isNotEmpty)
-                    Padding(
-                      padding: SoughInsets.row,
-                      child: Wrap(
-                        spacing: SoughSpacing.xs,
-                        runSpacing: SoughSpacing.xs,
-                        children: <Widget>[
-                          for (final f in folders)
-                            FilterChip(
-                              label: Text(f.name),
-                              selected: sub.folderIds.contains(f.id),
-                              onSelected: (_) => _toggleFolder(sub, f.id),
-                            ),
+                      IconButton(
+                        tooltip: 'Mark all read',
+                        onPressed: () async {
+                          await widget.controller.markFeedRead(sub.id);
+                          await _pager.reload();
+                        },
+                        icon: const Icon(Icons.done_all),
+                      ),
+                      PopupMenuButton<String>(
+                        onSelected: (action) {
+                          if (action == 'kind') showFeedKindSheet(context, widget.controller, sub);
+                          if (action == 'rename') _rename(sub);
+                          if (action == 'unsubscribe') _unsubscribe(sub);
+                        },
+                        itemBuilder: (ctx) => const <PopupMenuEntry<String>>[
+                          PopupMenuItem<String>(value: 'kind', child: Text('Change feed type')),
+                          PopupMenuItem<String>(value: 'rename', child: Text('Rename')),
+                          PopupMenuItem<String>(value: 'unsubscribe', child: Text('Unsubscribe')),
                         ],
                       ),
-                    ),
-                  if (isPodcast) ...<Widget>[
-                    SwitchListTile(
-                      title: const Text('Auto-download new episodes'),
-                      subtitle: const Text('Keep recent audio cached for Android Auto offline playback'),
-                      value: sub.autoDownload,
-                      onChanged: (v) =>
-                          widget.controller.updateSubscription(sub.id, autoDownload: v),
-                    ),
-                    Padding(
-                      padding: SoughInsets.row,
+                    ],
+                  ),
+                  SliverToBoxAdapter(
+                    child: Padding(
+                      padding: const EdgeInsets.all(SoughSpacing.md),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: <Widget>[
-                          Text(
-                            'Per-podcast speed',
-                            style: Theme.of(context).textTheme.bodyMedium,
-                          ),
-                          const SizedBox(height: SoughSpacing.xs),
-                          Wrap(
-                            spacing: SoughSpacing.xs,
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
                             children: <Widget>[
-                              ChoiceChip(
-                                label: const Text('Default'),
-                                selected: sub.playbackSpeedMillis == null,
-                                onSelected: (_) => widget.controller
-                                    .updateSubscription(sub.id, playbackSpeedMillis: 0),
+                              SoughArtwork(
+                                title: sub.displayTitle,
+                                imageUrl: sub.artworkUrl,
+                                size: 88,
+                                isPodcast: isPodcast,
                               ),
-                              for (final millis in const <int>[1000, 1200, 1500, 1800, 2000])
-                                ChoiceChip(
-                                  label: Text(formatSpeedLabel(millis / 1000.0)),
-                                  selected: sub.playbackSpeedMillis == millis,
-                                  onSelected: (_) => widget.controller
-                                      .updateSubscription(sub.id, playbackSpeedMillis: millis),
+                              const SizedBox(width: SoughSpacing.md),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: <Widget>[
+                                    Text(
+                                      sub.displayTitle,
+                                      style: theme.textTheme.titleLarge
+                                          ?.copyWith(fontWeight: FontWeight.w700),
+                                    ),
+                                    const SizedBox(height: SoughSpacing.xs),
+                                    ActionChip(
+                                      key: const Key('feed_kind_chip'),
+                                      avatar: Icon(feedKindIcon(sub.kind), size: 18),
+                                      label: Text(sub.kind.label),
+                                      onPressed: () =>
+                                          showFeedKindSheet(context, widget.controller, sub),
+                                    ),
+                                  ],
                                 ),
+                              ),
                             ],
                           ),
+                          if (sub.description != null && sub.description!.isNotEmpty) ...<Widget>[
+                            const SizedBox(height: SoughSpacing.sm),
+                            Text(
+                              sub.description!,
+                              maxLines: 4,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.bodyMedium
+                                  ?.copyWith(color: scheme.onSurfaceVariant),
+                            ),
+                          ],
+                          if (folders.isNotEmpty) ...<Widget>[
+                            const SizedBox(height: SoughSpacing.sm),
+                            Wrap(
+                              spacing: SoughSpacing.xs,
+                              runSpacing: SoughSpacing.xs,
+                              children: <Widget>[
+                                for (final f in folders)
+                                  FilterChip(
+                                    label: Text(f.name),
+                                    selected: sub.folderIds.contains(f.id),
+                                    onSelected: (_) => _toggleFolder(sub, f.id),
+                                  ),
+                              ],
+                            ),
+                          ],
+                          if (sub.kind == FeedKind.podcast) ...<Widget>[
+                            SwitchListTile(
+                              contentPadding: EdgeInsets.zero,
+                              title: const Text('Auto-download new episodes'),
+                              subtitle: const Text('Keep recent audio for offline and Android Auto'),
+                              value: sub.autoDownload,
+                              onChanged: (v) =>
+                                  widget.controller.updateSubscription(sub.id, autoDownload: v),
+                            ),
+                            Wrap(
+                              spacing: SoughSpacing.xs,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: <Widget>[
+                                const Text('Speed'),
+                                ChoiceChip(
+                                  label: const Text('Default'),
+                                  selected: sub.playbackSpeedMillis == null,
+                                  onSelected: (_) => widget.controller
+                                      .updateSubscription(sub.id, playbackSpeedMillis: 0),
+                                ),
+                                for (final millis in const <int>[1000, 1200, 1500, 1800, 2000])
+                                  ChoiceChip(
+                                    label: Text(formatSpeedLabel(millis / 1000.0)),
+                                    selected: sub.playbackSpeedMillis == millis,
+                                    onSelected: (_) => widget.controller
+                                        .updateSubscription(sub.id, playbackSpeedMillis: millis),
+                                  ),
+                              ],
+                            ),
+                          ],
                         ],
                       ),
                     ),
-                  ],
+                  ),
+                  PagedItemSliver(
+                    pager: _pager,
+                    itemBuilder: (context, item) => _itemRow(context, sub, item),
+                    emptyBuilder: (_) => const SoughEmptyState(
+                      icon: Icons.inbox_outlined,
+                      title: 'No items yet',
+                      message: 'Tap Refresh above to fetch items from this feed.',
+                    ),
+                  ),
+                  const SliverToBoxAdapter(child: SizedBox(height: SoughSpacing.xxl)),
                 ],
               ),
-              const SizedBox(height: SoughInsets.sectionGap),
-              if (_loadingItems)
-                const Padding(
-                  padding: EdgeInsets.all(SoughSpacing.lg),
-                  child: Center(child: CircularProgressIndicator()),
-                )
-              else if (_items.isEmpty)
-                const SoughEmptyState(
-                  icon: Icons.inbox_outlined,
-                  title: 'No items yet',
-                  message: 'Tap Refresh above to fetch episodes or articles from this feed.',
-                )
-              else
-                SoughSection(
-                  title: 'Items (${_items.length})',
-                  children: <Widget>[
-                    for (final item in _items)
-                      ListTile(
-                        title: Text(
-                          item.title,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontWeight: (item.isAudio ? item.isPlayed : item.isRead)
-                                ? FontWeight.w400
-                                : FontWeight.w600,
-                          ),
-                        ),
-                        subtitle: Text(
-                          item.isAudio
-                              ? '${formatDurationSummary(item.durationMs, positionMs: item.positionMs)} · ${formatRelativeUnixSeconds(item.publishedAt)}'
-                              : formatRelativeUnixSeconds(item.publishedAt),
-                        ),
-                        trailing: item.isAudio
-                            ? IconButton(
-                                tooltip: 'Play episode',
-                                icon: const Icon(Icons.play_arrow),
-                                onPressed: () async {
-                                  await widget.controller.playEpisode(item);
-                                  if (!context.mounted) return;
-                                  await showNowPlayingSheet(context, widget.controller);
-                                },
-                              )
-                            : Icon(
-                                item.isBookmarked ? Icons.bookmark : Icons.chevron_right,
-                              ),
-                        onTap: () async {
-                          if (item.isAudio) {
-                            await widget.controller.playEpisode(item);
-                            if (!context.mounted) return;
-                            await showNowPlayingSheet(context, widget.controller);
-                          } else {
-                            await Navigator.of(context).push(
-                              soughPageRoute<void>(
-                                context,
-                                (_) => ArticleReaderScreen(
-                                  controller: widget.controller,
-                                  initialItem: item,
-                                ),
-                                title: item.feedTitle,
-                              ),
-                            );
-                            await _loadItems();
-                          }
-                        },
-                      ),
-                  ],
-                ),
-              const SizedBox(height: SoughSpacing.xxl),
-            ],
+            ),
           ),
         );
       },

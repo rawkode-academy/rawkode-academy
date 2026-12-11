@@ -2,13 +2,58 @@
 enum FeedKind {
   article,
   podcast,
-  mixed;
+  mixed,
+  video;
 
   static FeedKind fromWire(String? raw) => switch (raw?.toLowerCase()) {
         'podcast' => FeedKind.podcast,
         'mixed' || 'auto' => FeedKind.mixed,
+        'video' || 'youtube' => FeedKind.video,
         _ => FeedKind.article,
       };
+
+  /// Value sent over the bridge.
+  String get wireName => name;
+
+  /// Human label shown in pickers.
+  String get label => switch (this) {
+        FeedKind.article => 'Articles',
+        FeedKind.podcast => 'Podcast',
+        FeedKind.mixed => 'Auto-detect',
+        FeedKind.video => 'YouTube / video',
+      };
+
+  /// Classifies an item of a feed of this kind, honouring the user's override.
+  ItemClass classify({required bool isAudio}) => switch (this) {
+        FeedKind.video => ItemClass.video,
+        FeedKind.podcast || FeedKind.mixed when isAudio => ItemClass.podcast,
+        _ => ItemClass.article,
+      };
+}
+
+/// How an item is presented once its feed kind is applied.
+enum ItemClass { podcast, article, video }
+
+/// New item counts for the Today screen.
+class ItemCounts {
+  const ItemCounts({
+    this.episodes = 0,
+    this.articles = 0,
+    this.videos = 0,
+    this.feedsWithNew = 0,
+  });
+
+  factory ItemCounts.fromMap(Map<String, dynamic> map) => ItemCounts(
+        episodes: (map['episodes'] as num?)?.toInt() ?? 0,
+        articles: (map['articles'] as num?)?.toInt() ?? 0,
+        videos: (map['videos'] as num?)?.toInt() ?? 0,
+        feedsWithNew: (map['feedsWithNew'] as num?)?.toInt() ?? 0,
+      );
+
+  final int episodes;
+  final int articles;
+  final int videos;
+  final int feedsWithNew;
 }
 
 /// Filter scope for item lists.
@@ -17,6 +62,7 @@ enum ItemScope {
   unread,
   podcasts,
   articles,
+  videos,
   bookmarks,
   downloaded;
 

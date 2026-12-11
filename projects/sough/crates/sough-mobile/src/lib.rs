@@ -84,8 +84,21 @@ pub enum FeedKindDto {
     Article,
     /// Podcast audio feed.
     Podcast,
-    /// Mixed feed containing articles and episodes.
+    /// Mixed feed containing articles and episodes (auto-detect per item).
     Mixed,
+    /// Video feed such as a `YouTube` channel.
+    Video,
+}
+
+impl From<FeedKindDto> for FeedKind {
+    fn from(k: FeedKindDto) -> Self {
+        match k {
+            FeedKindDto::Article => Self::Article,
+            FeedKindDto::Podcast => Self::Podcast,
+            FeedKindDto::Mixed => Self::Mixed,
+            FeedKindDto::Video => Self::Video,
+        }
+    }
 }
 
 impl From<FeedKind> for FeedKindDto {
@@ -94,6 +107,7 @@ impl From<FeedKind> for FeedKindDto {
             FeedKind::Article => Self::Article,
             FeedKind::Podcast => Self::Podcast,
             FeedKind::Mixed => Self::Mixed,
+            FeedKind::Video => Self::Video,
         }
     }
 }
@@ -113,6 +127,8 @@ pub enum ItemScopeDto {
     Bookmarks,
     /// Locally downloaded episodes only.
     Downloaded,
+    /// Items from video feeds.
+    Videos,
 }
 
 impl From<ItemScopeDto> for ItemScope {
@@ -124,6 +140,7 @@ impl From<ItemScopeDto> for ItemScope {
             ItemScopeDto::Articles => Self::Articles,
             ItemScopeDto::Bookmarks => Self::Bookmarks,
             ItemScopeDto::Downloaded => Self::Downloaded,
+            ItemScopeDto::Videos => Self::Videos,
         }
     }
 }
@@ -240,6 +257,30 @@ pub struct SubscriptionUpdate {
     pub auto_download: Option<bool>,
     /// Per-podcast speed override in thousandths (`Some(0)` clears override).
     pub playback_speed_millis: Option<u32>,
+    /// Feed kind override.
+    pub kind: Option<FeedKindDto>,
+}
+
+/// New-item counts for the Today view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct ItemCountsInfo {
+    /// Unplayed podcast episodes.
+    pub episodes: u32,
+    /// Unread articles.
+    pub articles: u32,
+    /// Unwatched videos.
+    pub videos: u32,
+    /// Feeds with at least one new item.
+    pub feeds_with_new: u32,
+}
+
+/// New-item count for a single feed.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FeedNewCount {
+    /// Subscription ID.
+    pub feed_id: String,
+    /// Unread articles or unplayed episodes.
+    pub count: u32,
 }
 
 /// Podcast episode chapter DTO.
@@ -376,6 +417,8 @@ pub struct ItemQueryFilter {
     pub folder_id: Option<String>,
     /// Search query string.
     pub query: Option<String>,
+    /// Only unread articles / unplayed episodes.
+    pub unread_only: bool,
     /// Max results (`0` for default).
     pub limit: u32,
     /// Pagination offset.
@@ -819,6 +862,7 @@ impl SoughClient {
             folder_ids: update.folder_ids,
             auto_download: update.auto_download,
             playback_speed_millis: update.playback_speed_millis,
+            kind: update.kind.map(Into::into),
         };
         Ok(engine.update_subscription(&feed_id, patch).await?.into())
     }
@@ -893,11 +937,35 @@ impl SoughClient {
                 feed_id: filter.feed_id,
                 folder_id: filter.folder_id,
                 query: filter.query,
+                unread_only: filter.unread_only,
                 limit: filter.limit,
                 offset: filter.offset,
             })
             .await?;
         Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    /// Counts new (unread/unplayed) items by kind without loading rows.
+    pub async fn count_new_items(&self) -> Result<ItemCountsInfo> {
+        let engine = self.engine().await?;
+        let c = engine.count_new_items().await?;
+        Ok(ItemCountsInfo {
+            episodes: c.episodes,
+            articles: c.articles,
+            videos: c.videos,
+            feeds_with_new: c.feeds_with_new,
+        })
+    }
+
+    /// Counts new items per feed.
+    pub async fn count_new_by_feed(&self) -> Result<Vec<FeedNewCount>> {
+        let engine = self.engine().await?;
+        Ok(engine
+            .count_new_by_feed()
+            .await?
+            .into_iter()
+            .map(|(feed_id, count)| FeedNewCount { feed_id, count })
+            .collect())
     }
 
     /// Fetches full item detail including sanitised HTML body and chapters.

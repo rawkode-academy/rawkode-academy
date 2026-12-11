@@ -8,9 +8,10 @@ use tokio::sync::RwLock;
 
 use crate::feed_parser::parse_feed;
 use crate::model::{
-    AutoPodcast, DownloadedEpisode, FeedItem, Folder, ItemFilter, ItemState, ItemWithState,
-    PendingMutation, PlaybackQueue, QueueEntry, RefreshSummary, Subscription, SubscriptionPatch,
-    SyncSummary, UserPreferences, canonicalize_feed_url, feed_id_for_url, folder_id_for_name,
+    AutoPodcast, DownloadedEpisode, FeedItem, FeedKind, Folder, ItemCounts, ItemFilter, ItemState,
+    ItemWithState, PendingMutation, PlaybackQueue, QueueEntry, RefreshSummary, Subscription,
+    SubscriptionPatch, SyncSummary, UserPreferences, canonicalize_feed_url, feed_id_for_url,
+    folder_id_for_name,
 };
 use crate::opml::{OpmlPreview, export_opml, parse_opml, preview_opml};
 use crate::ports::{Clock, FeedFetchResult, FeedFetcher, LocalStore, SpaceTransport};
@@ -185,7 +186,7 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
         let sub = Subscription {
             id: feed_id.clone(),
             feed_url: feed_url.clone(),
-            kind: parsed.kind,
+            kind: detect_kind(&feed_url, parsed.kind),
             title: parsed.title.clone(),
             custom_title: existing.as_ref().and_then(|s| s.custom_title.clone()),
             site_url: parsed.site_url.clone(),
@@ -239,6 +240,9 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
         }
         if let Some(folder_ids) = patch.folder_ids {
             sub.folder_ids = dedup_strings(folder_ids);
+        }
+        if let Some(kind) = patch.kind {
+            sub.kind = kind;
         }
         if let Some(auto_dl) = patch.auto_download {
             sub.auto_download = auto_dl;
@@ -493,10 +497,6 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
             } => {
                 let parsed = parse_feed(&bytes, &sub.feed_url)?;
                 let mut metadata_changed = false;
-                if sub.kind != parsed.kind {
-                    sub.kind = parsed.kind;
-                    metadata_changed = true;
-                }
                 if !parsed.title.is_empty() && sub.title != parsed.title {
                     sub.title = parsed.title;
                     metadata_changed = true;
@@ -540,6 +540,16 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
     /// Queries items matching `filter`.
     pub async fn list_items(&self, filter: &ItemFilter) -> Result<Vec<ItemWithState>> {
         self.store.list_items(filter).await
+    }
+
+    /// Counts new (unread/unplayed) items per kind for the Today view.
+    pub async fn count_new_items(&self) -> Result<ItemCounts> {
+        self.store.count_new_items().await
+    }
+
+    /// Counts new items grouped by feed ID.
+    pub async fn count_new_by_feed(&self) -> Result<Vec<(String, u32)>> {
+        self.store.count_new_by_feed().await
     }
 
     /// Fetches a single item with state and download info.
@@ -907,6 +917,16 @@ fn audio_extension(url: &str, mime: Option<&str>) -> &'static str {
         "opus"
     } else {
         "mp3"
+    }
+}
+
+/// Picks the initial feed kind: `YouTube` channel feeds are videos, everything else
+/// keeps the kind detected from the feed contents.
+fn detect_kind(feed_url: &str, parsed: FeedKind) -> FeedKind {
+    if feed_url.contains("youtube.com/feeds/videos.xml") {
+        FeedKind::Video
+    } else {
+        parsed
     }
 }
 

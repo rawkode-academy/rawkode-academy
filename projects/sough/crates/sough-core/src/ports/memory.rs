@@ -8,9 +8,9 @@ use async_trait::async_trait;
 use tokio::sync::Mutex;
 
 use crate::model::{
-    AutoPodcast, DownloadedEpisode, FeedItem, FeedKind, Folder, ItemFilter, ItemScope, ItemState,
-    ItemWithState, PendingMutation, PlaybackQueue, SpaceRecord, SpaceRef, Subscription,
-    UserPreferences,
+    AutoPodcast, DownloadedEpisode, FeedItem, FeedKind, Folder, ItemClass, ItemCounts, ItemFilter,
+    ItemScope, ItemState, ItemWithState, PendingMutation, PlaybackQueue, SpaceRecord, SpaceRef,
+    Subscription, UserPreferences,
 };
 use crate::ports::{Clock, FeedFetchResult, FeedFetcher, LocalStore, SpaceTransport};
 use crate::{Error, Result};
@@ -176,19 +176,30 @@ impl LocalStore for MemoryStore {
             let matches_scope = match filter.scope {
                 ItemScope::All => true,
                 ItemScope::Unread => {
-                    if item.is_audio() {
+                    if sub.kind.classify(item.is_audio()) == ItemClass::Podcast {
                         !st.is_played
                     } else {
                         !st.is_read
                     }
                 }
-                ItemScope::Podcasts => item.is_audio(),
-                ItemScope::Articles => !item.is_audio(),
+                ItemScope::Podcasts => sub.kind.classify(item.is_audio()) == ItemClass::Podcast,
+                ItemScope::Articles => sub.kind.classify(item.is_audio()) == ItemClass::Article,
+                ItemScope::Videos => sub.kind.classify(item.is_audio()) == ItemClass::Video,
                 ItemScope::Bookmarks => st.is_bookmarked,
                 ItemScope::Downloaded => dl.is_some(),
             };
             if !matches_scope {
                 continue;
+            }
+            if filter.unread_only {
+                let is_new = if sub.kind.classify(item.is_audio()) == ItemClass::Podcast {
+                    !st.is_played
+                } else {
+                    !st.is_read
+                };
+                if !is_new {
+                    continue;
+                }
             }
             if let Some(q) = &query_lower {
                 let in_title = item.title.to_lowercase().contains(q);
@@ -224,6 +235,61 @@ impl LocalStore for MemoryStore {
             usize::try_from(filter.limit).unwrap_or(rows.len())
         };
         Ok(rows.into_iter().skip(offset).take(limit).collect())
+    }
+
+    async fn count_new_items(&self) -> Result<ItemCounts> {
+        let g = self.inner.lock().await;
+        let mut counts = ItemCounts::default();
+        let mut feeds = std::collections::HashSet::new();
+        for item in g.items.values() {
+            let Some(sub) = g.subscriptions.get(&item.feed_id) else {
+                continue;
+            };
+            if sub.deleted {
+                continue;
+            }
+            let st = state_for(&g.item_states, item);
+            let class = sub.kind.classify(item.is_audio());
+            let is_new = if class == ItemClass::Podcast {
+                !st.is_played
+            } else {
+                !st.is_read
+            };
+            if !is_new {
+                continue;
+            }
+            match class {
+                ItemClass::Podcast => counts.episodes += 1,
+                ItemClass::Article => counts.articles += 1,
+                ItemClass::Video => counts.videos += 1,
+            }
+            feeds.insert(item.feed_id.clone());
+        }
+        counts.feeds_with_new = u32::try_from(feeds.len()).unwrap_or(u32::MAX);
+        Ok(counts)
+    }
+
+    async fn count_new_by_feed(&self) -> Result<Vec<(String, u32)>> {
+        let g = self.inner.lock().await;
+        let mut map: HashMap<String, u32> = HashMap::new();
+        for item in g.items.values() {
+            let Some(sub) = g.subscriptions.get(&item.feed_id) else {
+                continue;
+            };
+            if sub.deleted {
+                continue;
+            }
+            let st = state_for(&g.item_states, item);
+            let is_new = if sub.kind.classify(item.is_audio()) == ItemClass::Podcast {
+                !st.is_played
+            } else {
+                !st.is_read
+            };
+            if is_new {
+                *map.entry(item.feed_id.clone()).or_default() += 1;
+            }
+        }
+        Ok(map.into_iter().collect())
     }
 
     async fn get_item(&self, item_id: &str) -> Result<Option<ItemWithState>> {
@@ -264,8 +330,8 @@ impl LocalStore for MemoryStore {
             .values()
             .filter(|s| {
                 !s.deleted
-                    && (matches!(s.kind, FeedKind::Podcast | FeedKind::Mixed)
-                        || has_audio.contains_key(s.id.as_str()))
+                    && (s.kind == FeedKind::Podcast
+                        || (s.kind == FeedKind::Mixed && has_audio.contains_key(s.id.as_str())))
             })
             .map(|s| AutoPodcast {
                 feed_id: s.id.clone(),
@@ -293,6 +359,7 @@ impl LocalStore for MemoryStore {
             feed_id: feed_id.map(str::to_owned),
             folder_id: None,
             query: None,
+            unread_only: false,
             limit,
             offset: 0,
         })
@@ -306,6 +373,7 @@ impl LocalStore for MemoryStore {
                 feed_id: None,
                 folder_id: None,
                 query: Some(query.to_owned()),
+                unread_only: false,
                 limit,
                 offset: 0,
             })
