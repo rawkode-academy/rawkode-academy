@@ -591,6 +591,13 @@ extensions: "kanban.tartan.rawkode.academy": kanban.#Extension & {
     assert_eq!(status, 400, "the payload misses column: {refused}");
     // Moving issue 1 to the closed column closed it, and the counts follow.
     open_issue_counts(&forge, &issues_tool).await;
+    let (status, updated) = forge.get(contributions).await;
+    assert_eq!(status, 200, "{updated}");
+    assert_eq!(
+        updated["contributions"][0]["badge"].as_u64(),
+        tab["badge"].as_u64().and_then(|count| count.checked_sub(1)),
+        "a warm manifest cache still reads the live badge: {updated}"
+    );
     let issue_page = forge
         .ok(
             &render("issues.tartan.rawkode.academy", "issue"),
@@ -785,6 +792,13 @@ async fn participants(forge: &Forge, issues_tool: &dyn Fn(&str) -> String) {
         .collect();
     assert_eq!(actions, vec!["create", "comment"], "{offered}");
     assert!(offered.to_string().contains("new-issue-page"), "{offered}");
+    let (status, refused_contributions) = as_who(
+        &bob,
+        "/-/api/tree/acme/api/-/contributions".to_owned(),
+        None,
+    )
+    .await;
+    assert_eq!(status, 403, "{refused_contributions}");
     let (status, refusal) = as_who(
         &bob,
         issues_tool("comment"),

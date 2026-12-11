@@ -50,45 +50,62 @@ pub(crate) async fn list_on_repo(
     ))
 }
 
+/// Read an installed package's immutable manifest, shared by contribution discovery and
+/// participation checks. The caller must still resolve the current installation first.
+async fn installed_manifest(
+    state: &GatewayState,
+    installation: &InstallationInfo,
+) -> Result<Option<std::sync::Arc<Value>>, ApiError> {
+    let key = (
+        installation.extension_id.clone(),
+        installation.version.clone(),
+        installation.digest.clone(),
+    );
+    if let Some(manifest) = state
+        .access
+        .manifests
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .cloned()
+    {
+        return Ok(Some(manifest));
+    }
+
+    let Some(package) = forge_handle(&state.client)?
+        .send(PackageQuery {
+            id: installation.extension_id.clone(),
+            version: installation.version.clone(),
+        })
+        .await?
+    else {
+        // Do not cache missing versions.
+        return Ok(None);
+    };
+    let manifest = std::sync::Arc::new(package.manifest);
+    // Only reuse a manifest proven to match this installation's package.
+    if package.digest == installation.digest {
+        state
+            .access
+            .manifests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, manifest.clone());
+    }
+    Ok(Some(manifest))
+}
+
 /// The access an installation's manifest declares for the tool or action `name`: a tool's
 /// `access`, an action's `right`; `None` when the manifest declares no such tool or action (the
-/// extension actor then refuses the call). Manifests are read once per `id@version`, which
-/// never changes.
+/// extension actor then refuses the call).
 async fn declared_access(
     state: &GatewayState,
     installation: &InstallationInfo,
     call: &str,
     name: &str,
 ) -> Result<Option<Right>, ApiError> {
-    let key = format!("{}@{}", installation.extension_id, installation.version);
-    let cached = state
-        .access
-        .manifests
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&key)
-        .cloned();
-    let manifest = match cached {
-        Some(manifest) => manifest,
-        None => {
-            let Some(package) = forge_handle(&state.client)?
-                .send(PackageQuery {
-                    id: installation.extension_id.clone(),
-                    version: installation.version.clone(),
-                })
-                .await?
-            else {
-                return Ok(None);
-            };
-            let manifest = std::sync::Arc::new(package.manifest);
-            state
-                .access
-                .manifests
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(key, manifest.clone());
-            manifest
-        }
+    let Some(manifest) = installed_manifest(state, installation).await? else {
+        return Ok(None);
     };
     Ok(match call {
         "tools" => manifest["contributes"]["tools"]
@@ -362,7 +379,6 @@ pub(crate) async fn contributions_on_repo(
             project: project.to_owned(),
         })
         .await?;
-    let forge = forge_handle(&state.client)?;
     let rights: Vec<String> = principal
         .rights
         .names()
@@ -371,17 +387,11 @@ pub(crate) async fn contributions_on_repo(
         .collect();
     let mut installed = Vec::new();
     for installation in installations {
-        let package = forge
-            .send(PackageQuery {
-                id: installation.extension_id.clone(),
-                version: installation.version.clone(),
-            })
-            .await?;
-        let Some(package) = package else {
+        let Some(manifest) = installed_manifest(state, &installation).await? else {
             continue;
         };
         // Registered manifests were checked; one that no longer parses contributes nothing.
-        let contributes = match Contributes::parse(package.manifest.get("contributes")) {
+        let contributes = match Contributes::parse(manifest.get("contributes")) {
             Ok(contributes) => contributes,
             Err(error) => {
                 tracing::warn!(extension = %installation.extension_id, %error,
@@ -416,7 +426,7 @@ pub(crate) async fn contributions_on_repo(
         } else {
             Value::Null
         };
-        let name = package.manifest["name"]
+        let name = manifest["name"]
             .as_str()
             .unwrap_or(&installation.extension_id)
             .to_owned();

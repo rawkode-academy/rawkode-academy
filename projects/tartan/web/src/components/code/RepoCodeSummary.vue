@@ -1,10 +1,10 @@
 <script setup lang="ts">
 /**
  * The code half of a repository's overview: its latest changes on the default branch and its
- * README. Renders nothing while the repository is empty or its Git host cannot be read, so
- * the overview falls back to the setup steps alone.
+ * README. The two panels load independently once the branch is known. Empty repositories
+ * still show just the setup steps.
  */
-import { computed } from "vue";
+import { computed, watch } from "vue";
 import { RouterLink } from "vue-router";
 import { css } from "styled-system/css";
 import { card } from "styled-system/recipes";
@@ -14,7 +14,8 @@ import Icon from "../ui/Icon.vue";
 import Id from "../ui/Id.vue";
 import Skeleton from "../ui/Skeleton.vue";
 import { client } from "../../lib/client.ts";
-import { shortChange, type CommitPage, type RefHead, type TreeListing } from "../../lib/code.ts";
+import { shortChange } from "../../lib/code.ts";
+import { settings } from "../../lib/settings.ts";
 import { useResource } from "../../lib/resource.ts";
 import { absoluteTime, relativeTime } from "../../lib/time.ts";
 import { repoParams } from "../../lib/paths.ts";
@@ -27,34 +28,23 @@ const emit = defineEmits<{ code: [hasCode: boolean] }>();
 /** How many changes the overview lists before pointing at the full history. */
 const RECENT = 5;
 
-interface Summary {
-	head: RefHead;
-	listing: TreeListing;
-	recent: CommitPage;
-}
+const repoSources = [() => props.org, () => props.repo, () => settings.sandbox];
+const refs = useResource((signal) => client.code.refs(props.org, props.repo, signal), repoSources);
+const head = computed(() => refs.data.value?.head);
+watch(head, (value) => emit("code", !!value));
 
-const summary = useResource<Summary | null>(
-	async (signal) => {
-		try {
-			const { head } = await client.code.refs(props.org, props.repo, signal);
-			if (!head) {
-				emit("code", false);
-				return null;
-			}
-			const [listing, recent] = await Promise.all([
-				client.code.tree(props.org, props.repo, head.sha, props.root ?? "", signal),
-				client.code.commits(props.org, props.repo, { ref: head.name, path: props.root || undefined, n: RECENT }, signal),
-			]);
-			emit("code", true);
-			return { head, listing, recent };
-		} catch (error) {
-			if (signal.aborted) throw error;
-			emit("code", false);
-			return null;
-		}
-	},
-	[() => props.org, () => props.repo, () => props.root],
-);
+// History also waits on server-side Jujutsu enrichment; a slow or failed history call should
+// not hide a README that has already arrived (and vice versa). Watch the project root separately
+// so switching paths cancels the old reads without refetching the repository's default branch.
+const root = () => props.root ?? "";
+const listing = useResource(async (signal) => {
+	const branch = head.value;
+	if (branch) return client.code.tree(props.org, props.repo, branch.sha, root(), signal);
+}, [head, root]);
+const recent = useResource(async (signal) => {
+	const branch = head.value;
+	if (branch) return client.code.commits(props.org, props.repo, { ref: branch.name, path: root() || undefined, n: RECENT }, signal);
+}, [head, root]);
 
 const route = (name: string, extra: Record<string, unknown> = {}) => ({
 	name,
@@ -62,11 +52,11 @@ const route = (name: string, extra: Record<string, unknown> = {}) => ({
 });
 const changeLink = (sha: string) => route("change", { sha });
 const codeLink = computed(() =>
-	route("code-tree", { rest: summary.data.value ? [summary.data.value.head.name, ...rootParts.value] : [] })
+	route("code-tree", { rest: head.value ? [head.value.name, ...rootParts.value] : [] })
 );
 const readmeLink = computed(() => {
-	const s = summary.data.value;
-	return s?.listing.readme ? route("code-blob", { rest: [s.head.name, ...rootParts.value, s.listing.readme.name] }) : null;
+	const readme = listing.data.value?.readme;
+	return head.value && readme ? route("code-blob", { rest: [head.value.name, ...rootParts.value, readme.name] }) : null;
 });
 
 const cardStyles = card();
@@ -108,18 +98,20 @@ const styles = {
 </script>
 
 <template>
-	<Skeleton v-if="summary.loading.value && !summary.data.value" :rows="3" />
-	<template v-else-if="summary.data.value">
+	<Skeleton v-if="refs.loading.value" :rows="3" />
+	<template v-else-if="head">
 		<section :class="cardStyles.root" aria-labelledby="recent-title">
 			<div :class="cardStyles.header">
 				<h2 id="recent-title" :class="[cardStyles.title, styles.head]">
 					<Icon name="history" :size="15" /> Recent changes
-					<span :class="styles.branch"><Icon name="branch" :size="12" />{{ summary.data.value.head.name }}</span>
+					<span :class="styles.branch"><Icon name="branch" :size="12" />{{ head.name }}</span>
 				</h2>
 				<Button :to="route('changes')" size="xs" variant="ghost" icon-end="chevron-right">All changes</Button>
 			</div>
-			<div :class="styles.list">
-				<article v-for="commit in summary.data.value.recent.commits" :key="commit.sha" :class="styles.row" data-testid="recent-change">
+			<Skeleton v-if="recent.loading.value" :rows="3" />
+			<p v-else-if="recent.error.value" :class="styles.empty">Recent changes could not be loaded.</p>
+			<div v-else :class="styles.list">
+				<article v-for="commit in recent.data.value?.commits" :key="commit.sha" :class="styles.row" data-testid="recent-change">
 					<span v-if="commit.change_id" :class="styles.change" :title="`Change ${commit.change_id}`">{{ shortChange(commit.change_id) }}</span>
 					<span v-else :class="styles.noChange" title="A Git commit with no change id">–</span>
 					<div :class="styles.text">
@@ -137,19 +129,21 @@ const styles = {
 		<section :class="cardStyles.root" aria-label="README">
 			<div :class="cardStyles.header">
 				<h2 :class="[cardStyles.title, styles.head]">
-					<Icon name="file" :size="15" /> {{ summary.data.value.listing.readme?.name ?? "Files" }}
+					<Icon name="file" :size="15" /> {{ listing.data.value?.readme?.name ?? "Files" }}
 				</h2>
 				<span :class="styles.links">
 					<Button v-if="readmeLink" :to="readmeLink" size="xs" variant="ghost">View file</Button>
 					<Button :to="codeLink" size="xs" variant="ghost" icon="code">Browse code</Button>
 				</span>
 			</div>
-			<div v-if="summary.data.value.listing.readme" :class="styles.readme">
-				<MarkdownView :source="summary.data.value.listing.readme.contents" />
+			<Skeleton v-if="listing.loading.value" :rows="3" />
+			<p v-else-if="listing.error.value" :class="styles.empty">The files could not be loaded.</p>
+			<div v-else-if="listing.data.value?.readme" :class="styles.readme">
+				<MarkdownView :source="listing.data.value.readme.contents" />
 			</div>
-			<p v-else :class="styles.empty">
-				No README in {{ props.root ? `${props.root} on ` : "the root of " }}{{ summary.data.value.head.name }}.
-				{{ summary.data.value.listing.entries.length }} entries.
+			<p v-else-if="listing.data.value" :class="styles.empty">
+				No README in {{ props.root ? `${props.root} on ` : "the root of " }}{{ head.name }}.
+				{{ listing.data.value.entries.length }} entries.
 			</p>
 		</section>
 	</template>
