@@ -1,15 +1,17 @@
 <script setup lang="ts">
 /**
- * Importing a repository from GitHub: its branches and tags, and its issues with their comments
- * and labels. The forge runs the import as a job; this page starts it and follows it, and
- * `?job=<id>` brings a running import back after a reload. `?into=<group>` is where the new
- * repository goes (the top level when empty).
+ * Importing from GitHub, one of two ways. By default a repository's branches and tags go into a
+ * new repository; `?into=<group>` is where it goes (the top level when empty). With
+ * `?issues=<repository path>`, a GitHub repository's issues, with their comments and labels, go
+ * into that repository, which the repository page offers only once it runs Issues. The forge
+ * runs the import as a job; this page starts it and follows it, and `?job=<id>` brings a
+ * running import back after a reload.
  */
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { css } from "styled-system/css";
 import { card } from "styled-system/recipes";
-import { Alert, Button, Checkbox, Field, Input, Spinner } from "../components/ds";
+import { Alert, Button, Field, Input, Spinner } from "../components/ds";
 import Icon from "../components/ui/Icon.vue";
 import PageHeader from "../components/ui/PageHeader.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
@@ -26,11 +28,13 @@ const route = useRoute();
 const router = useRouter();
 
 const queryText = (value: unknown) => (typeof value === "string" ? value : "");
-const into = ref(queryText(route.query.into).replace(/^\/+|\/+$/g, ""));
+const trimmed = (value: unknown) => queryText(value).replace(/^\/+|\/+$/g, "");
+/** The repository issues are imported into; empty when importing code. */
+const target = computed(() => trimmed(route.query.issues));
+const issuesMode = computed(() => target.value !== "");
+const into = ref(trimmed(route.query.into));
 const source = ref("");
 const name = ref("");
-const code = ref(true);
-const issues = ref(true);
 const token = ref("");
 const touched = ref(false);
 const busy = ref(false);
@@ -38,12 +42,11 @@ const error = ref<unknown>();
 
 const repository = computed(() => githubRepository(source.value));
 const suggested = computed(() => (repository.value ? slugFromName(repository.value.split("/")[1] ?? "") : ""));
-const slug = computed(() => name.value.trim() || suggested.value);
+const slug = computed(() => (issuesMode.value ? target.value.split("/").at(-1) ?? "" : name.value.trim() || suggested.value));
 const prefix = computed(() => (into.value ? `${into.value}/` : ""));
 const problems = computed(() => ({
 	source: repository.value ? null : source.value.trim() ? "Give owner/name or the repository's GitHub URL." : "Enter a GitHub repository.",
-	name: slug.value ? slugProblem(slug.value) : "Enter a name.",
-	what: code.value || issues.value ? null : "Choose code, issues or both.",
+	name: issuesMode.value ? null : slug.value ? slugProblem(slug.value) : "Enter a name.",
 }));
 const invalid = computed(() => Object.values(problems.value).some(Boolean));
 
@@ -101,15 +104,15 @@ const onSubmit = async () => {
 	try {
 		const started = await client.startImport({
 			repository: repository.value,
-			into: into.value,
+			into: issuesMode.value ? target.value.split("/").slice(0, -1).join("/") : into.value,
 			slug: slug.value,
-			code: code.value,
-			issues: issues.value,
+			code: !issuesMode.value,
+			issues: issuesMode.value,
 			token: token.value.trim() || undefined,
 		});
 		token.value = "";
 		job.value = started;
-		if (code.value) treeNav.invalidate(into.value);
+		if (!issuesMode.value) treeNav.invalidate(into.value);
 		follow(started.id);
 		await router.replace({ query: { ...route.query, job: started.id } });
 	} catch (cause) {
@@ -159,9 +162,6 @@ const styles = {
 		overflow: "hidden",
 		textOverflow: "ellipsis",
 	}),
-	choices: css({ display: "grid", gap: "3" }),
-	legend: css({ fontWeight: "medium", fontSize: "md", color: "fg.default", mb: "2" }),
-	err: css({ fontSize: "sm", color: "danger.fg" }),
 	footer: css({ display: "flex", justifyContent: "flex-end", gap: "2" }),
 	steps: css({ display: "grid", gap: "3" }),
 	step: css({ display: "flex", gap: "3", alignItems: "flex-start" }),
@@ -182,14 +182,17 @@ const styles = {
 	stepText: css({ display: "grid", gap: "0.5", minW: 0 }),
 	stepTitle: css({ fontWeight: "medium", color: "fg.default" }),
 	stepDetail: css({ fontSize: "sm", color: "fg.muted", overflowWrap: "anywhere" }),
+	into: css({ fontSize: "sm", color: "fg.muted", "& code": { fontFamily: "mono", color: "fg.default" } }),
 	actions: css({ display: "flex", flexWrap: "wrap", gap: "2", justifyContent: "flex-end" }),
 };
 </script>
 
 <template>
 	<PageHeader
-		title="Import from GitHub"
-		description="Bring a repository's branches and tags, and its issues with their comments and labels, into Tartan."
+		:title="issuesMode ? 'Import issues from GitHub' : 'Import from GitHub'"
+		:description="issuesMode
+			? `Bring a GitHub repository's issues, with their comments and labels, into ${target}.`
+			: 'Bring a repository’s branches and tags into a new Tartan repository. Once it installs Issues, import its issues from the repository’s page.'"
 	/>
 
 	<div :class="styles.layout">
@@ -236,36 +239,27 @@ const styles = {
 					<Input v-model="source" v-bind="field" placeholder="rawkode/tartan" mono autocomplete="off" icon="repo" autofocus />
 				</Field>
 
-				<Field v-slot="field" label="Group" help="Where the repository goes; empty for the top level." optional>
-					<Input v-model="into" v-bind="field" placeholder="acme" mono autocomplete="off" icon="org" />
-				</Field>
+				<template v-if="!issuesMode">
+					<Field v-slot="field" label="Group" help="Where the repository goes; empty for the top level." optional>
+						<Input v-model="into" v-bind="field" placeholder="acme" mono autocomplete="off" icon="org" />
+					</Field>
 
-				<Field
-					v-slot="field"
-					:label="code ? 'Name in Tartan' : 'Existing repository'"
-					:help="code ? 'The new repository’s name; the GitHub name when left empty.' : 'Issues go into this repository, which must install Issues.'"
-					:error="touched ? problems.name : null"
-				>
-					<div :class="styles.control">
-						<span v-if="prefix" :class="styles.prefix" data-prefix aria-hidden="true">{{ prefix }}</span>
-						<Input v-model="name" v-bind="field" :placeholder="suggested || 'api'" mono autocomplete="off" />
-					</div>
-				</Field>
-
-				<fieldset :class="styles.choices">
-					<legend :class="styles.legend">What to import</legend>
-					<Checkbox
-						v-model="code"
-						label="Code"
-						description="Every branch and tag into a new repository. A default branch with another name becomes main, which Tartan reads its configuration from."
-					/>
-					<Checkbox
-						v-model="issues"
-						label="Issues"
-						description="Open and closed issues with their numbers, comments and labels; pull requests stay on GitHub. Without a tartan.cue, one installing Issues is committed for you."
-					/>
-					<p v-if="touched && problems.what" :class="styles.err" role="alert">{{ problems.what }}</p>
-				</fieldset>
+					<Field
+						v-slot="field"
+						label="Name in Tartan"
+						help="The new repository’s name; the GitHub name when left empty. A default branch with another name becomes main, which Tartan reads its configuration from."
+						:error="touched ? problems.name : null"
+					>
+						<div :class="styles.control">
+							<span v-if="prefix" :class="styles.prefix" data-prefix aria-hidden="true">{{ prefix }}</span>
+							<Input v-model="name" v-bind="field" :placeholder="suggested || 'api'" mono autocomplete="off" />
+						</div>
+					</Field>
+				</template>
+				<p v-else :class="styles.into">
+					Open and closed issues keep their numbers, comments and labels; pull requests stay on GitHub. Numbers already taken in
+					<code>{{ target }}</code> are skipped, so importing again adds only new issues.
+				</p>
 
 				<Field
 					v-slot="field"
@@ -279,7 +273,7 @@ const styles = {
 				<ProblemAlert v-if="error" :error="error" compact no-retry />
 
 				<div :class="styles.footer">
-					<Button variant="ghost" :to="nodeLocation(into)">Cancel</Button>
+					<Button variant="ghost" :to="nodeLocation(issuesMode ? target : into)">Cancel</Button>
 					<Button type="submit" variant="solid" icon="download" :loading="busy" :disabled="!hasRight('admin')">Import</Button>
 				</div>
 			</div>

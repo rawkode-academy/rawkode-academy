@@ -9,19 +9,12 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
-use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 /// A bare clone in a directory of its own, removed when dropped.
 pub(crate) struct Clone {
     bin: String,
     dir: PathBuf,
-}
-
-/// The author and committer of the configuration commit.
-pub(crate) struct Signature {
-    pub name: String,
-    pub email: String,
 }
 
 impl Drop for Clone {
@@ -109,91 +102,6 @@ impl Clone {
             .collect())
     }
 
-    /// Whether `path` exists at `rev`.
-    pub(crate) async fn has_file(&self, rev: &str, path: &str) -> Result<bool> {
-        let mut check = self.git(&[]);
-        check.args(["cat-file", "-e", &format!("{rev}:{path}")]);
-        Ok(check
-            .status()
-            .await
-            .context("run git to look for a file")?
-            .success())
-    }
-
-    async fn hash_object(&self, bytes: &[u8]) -> Result<String> {
-        let mut hash = self.git(&[]);
-        hash.args(["hash-object", "-w", "--stdin"])
-            .stdin(Stdio::piped());
-        let mut child = hash.spawn().context("run git hash-object")?;
-        let mut stdin = child.stdin.take().context("git hash-object's input")?;
-        stdin.write_all(bytes).await?;
-        drop(stdin);
-        let output = child.wait_with_output().await?;
-        if !output.status.success() {
-            bail!(
-                "git could not store a file: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-    }
-
-    /// Commits `files` (path and contents) on top of `branch`, or as its first commit when it
-    /// does not exist, and moves the branch to the commit. Returns the commit's id.
-    pub(crate) async fn commit_files(
-        &self,
-        branch: &str,
-        parent: Option<&str>,
-        files: &[(&str, String)],
-        message: &str,
-        signature: &Signature,
-    ) -> Result<String> {
-        let index = self.dir.join("tartan-import-index");
-        let indexed = |mut command: Command| {
-            command.env("GIT_INDEX_FILE", &index);
-            command
-        };
-        let mut read = indexed(self.git(&[]));
-        match parent {
-            Some(parent) => read.args(["read-tree", parent]),
-            None => read.args(["read-tree", "--empty"]),
-        };
-        run(read, "read the branch's files").await?;
-        for (path, contents) in files {
-            let blob = self.hash_object(contents.as_bytes()).await?;
-            let mut add = indexed(self.git(&[]));
-            add.args([
-                "update-index",
-                "--add",
-                "--cacheinfo",
-                &format!("100644,{blob},{path}"),
-            ]);
-            run(add, "add the configuration").await?;
-        }
-        let mut write = indexed(self.git(&[]));
-        write.arg("write-tree");
-        let tree = run(write, "write the tree").await?.trim().to_owned();
-        let mut commit = self.git(&[]);
-        commit.arg("commit-tree").arg(&tree).arg("-m").arg(message);
-        if let Some(parent) = parent {
-            commit.arg("-p").arg(parent);
-        }
-        for role in ["AUTHOR", "COMMITTER"] {
-            commit
-                .env(format!("GIT_{role}_NAME"), &signature.name)
-                .env(format!("GIT_{role}_EMAIL"), &signature.email);
-        }
-        let sha = run(commit, "commit the configuration")
-            .await?
-            .trim()
-            .to_owned();
-        let mut update = self.git(&[]);
-        update.args(["update-ref", &format!("refs/heads/{branch}"), &sha]);
-        run(update, "move the branch").await?;
-        let _ = std::fs::remove_file(&index);
-        Ok(sha)
-    }
-
     /// Pushes `refspecs` to `url`, sending `headers`.
     pub(crate) async fn push(
         &self,
@@ -276,7 +184,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clones_commits_and_pushes() {
+    async fn clones_and_pushes() {
         let dir = tempfile::tempdir().expect("succeeds");
         let source = dir.path().join("source");
         let sh = |args: &[&str], cwd: &Path| {
@@ -304,46 +212,6 @@ mod tests {
             .expect("succeeds");
         let refs = clone.refs().await.expect("succeeds");
         assert_eq!(refs, vec!["refs/heads/master", "refs/tags/v1"]);
-        assert!(
-            clone
-                .has_file("master", "README.md")
-                .await
-                .expect("succeeds")
-        );
-        assert!(
-            !clone
-                .has_file("master", "tartan.cue")
-                .await
-                .expect("succeeds")
-        );
-
-        let signature = Signature {
-            name: "Importer".into(),
-            email: "importer@example.com".into(),
-        };
-        clone
-            .commit_files(
-                "master",
-                Some("refs/heads/master"),
-                &[("tartan.cue", "package tartan\n".into())],
-                "Configure Tartan",
-                &signature,
-            )
-            .await
-            .expect("succeeds");
-        assert!(
-            clone
-                .has_file("master", "tartan.cue")
-                .await
-                .expect("succeeds")
-        );
-        assert!(
-            clone
-                .has_file("master", "README.md")
-                .await
-                .expect("succeeds")
-        );
-
         let target = dir.path().join("target.git");
         sh(
             &["init", "-q", "--bare", target.to_str().expect("succeeds")],

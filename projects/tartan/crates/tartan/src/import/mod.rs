@@ -1,22 +1,19 @@
-//! Importing a repository from GitHub (`/-/api/imports`): its code and its issues.
+//! Importing from GitHub (`/-/api/imports`): a repository's code, or its issues.
 //!
-//! An owner names a GitHub repository and where it goes in the tree. The forge then, as a job
-//! the web follows:
+//! An owner names a GitHub repository. The forge then, as a job the web follows, does one of:
 //!
-//! 1. creates the repository (unless only issues are imported into one that exists);
-//! 2. clones the source bare and pushes every branch and tag to the Git host, naming the owner
-//!    as the pusher. Tartan applies configuration from `main`, so a default branch with another
-//!    name is pushed as `main` when the source has no `main`;
-//! 3. when issues are imported and the source has no Tartan configuration, commits one on
-//!    `main`: a CUE module and a `tartan.cue` installing Issues, with the source's labels as a
-//!    `labels` property. Installations come only from configuration, so this keeps the
-//!    repository configured as code. A source that is already a CUE module (such as a cuenv
-//!    monorepo) keeps its `cue.mod/` and gets only a `tartan.cue` that imports nothing. A source
-//!    that already has `tartan.cue` keeps it, and must install Issues itself;
-//! 4. waits for the forge to apply the configuration, then imports the issues (pull requests
-//!    are left out) with their comments, numbers, states, times and authors through Issues'
-//!    `import` tool, as the owner. Numbers already taken are skipped, so importing issues again
-//!    (`code: false`) adds only those that are new.
+//! - **Code** (`code: true`): creates a repository where the owner says, clones the source bare
+//!   and pushes every branch and tag to the Git host, naming the owner as the pusher. Tartan
+//!   applies configuration from `main`, so a default branch with another name is pushed as
+//!   `main` when the source has no `main`. Nothing is added: the repository installs
+//!   extensions from its own `tartan.cue`, as any other does.
+//! - **Issues** (`issues: true`): into an existing repository that has Issues installed, imports
+//!   the issues (pull requests are left out) with their comments, numbers, states, times and
+//!   authors through Issues' `import` tool, as the owner. Labels become the `labels` property
+//!   where the repository's Issues configuration offers them. Numbers already taken are
+//!   skipped, so importing again adds only the issues that are new.
+//!
+//! The two are separate on purpose: issues are offered only once a repository runs Issues.
 //!
 //! Jobs live in the gateway's memory: they are lost on restart, and the repository and what was
 //! imported so far stay. A GitHub token, when given, is used for this import only and never
@@ -28,7 +25,7 @@ mod github;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -45,18 +42,12 @@ use crate::access::{Principal, RequestPrincipal};
 use crate::gateway::GatewayState;
 use crate::{ApiError, gateway::create_child};
 
-use config::ModuleVersions;
 use github::{GitHub, GitHubError, RepoMeta};
 
 /// The Issues extension.
 const ISSUES: &str = "issues.tartan.rawkode.academy";
-/// The modules the generated configuration depends on.
-const ISSUES_MODULE: &str = "tartan.rawkode.academy/issues";
-const TYPES_MODULE: &str = "tartan.rawkode.academy/types";
 /// The branch Tartan applies configuration from.
 const CONFIG_BRANCH: &str = "main";
-/// How long an import waits for the forge to install Issues after the push.
-const INSTALL_WAIT: Duration = Duration::from_secs(180);
 /// Issues sent to Issues' `import` tool at once (its limit is 50).
 const BATCH: usize = 25;
 /// Jobs kept in memory; the oldest finished ones go first.
@@ -236,9 +227,9 @@ async fn start(
             "only GitHub (source github) can be imported from".to_owned(),
         ));
     }
-    if !body.code && !body.issues {
+    if body.code == body.issues {
         return Err(ApiError::BadRequest(
-            "choose code, issues or both to import".to_owned(),
+            "import either the code, into a new repository, or the issues, into a repository that has Issues installed".to_owned(),
         ));
     }
     let repository = github::repository_of(&body.repository).ok_or_else(|| {
@@ -274,7 +265,7 @@ async fn start(
         std::env::var("TARTAN_GITHUB_API_URL").unwrap_or_else(|_| github::DEFAULT_API.to_owned());
     let github = GitHub::new(&api, body.token.clone());
     let meta = github.repo(&repository).await.map_err(upstream)?;
-    if body.issues && !body.code && !meta.has_issues {
+    if body.issues && !meta.has_issues {
         return Err(ApiError::BadRequest(format!(
             "{} has issues switched off on GitHub",
             meta.full_name
@@ -306,11 +297,21 @@ async fn start(
         state.tree.remember(&node);
         node
     } else {
-        state.tree.repo(&state.client, &path).await?
+        let repo = state.tree.repo(&state.client, &path).await?;
+        let installed = repo_handle(&state.client, &repo.id, repo.pool.clone())?
+            .send(InstallationQuery {
+                extension_id: ISSUES.to_owned(),
+            })
+            .await?;
+        if installed.is_none() {
+            return Err(ApiError::BadRequest(format!(
+                "{path} does not have Issues installed: install it in the repository's tartan.cue, then import the issues"
+            )));
+        }
+        repo
     };
 
-    // A source with issues switched off has none to import.
-    let issues = body.issues && meta.has_issues;
+    let issues = body.issues;
     let mut steps = Vec::new();
     let step = |id, title, wanted: bool| Step {
         id,
@@ -331,13 +332,8 @@ async fn start(
         ..step("repository", "Repository", true)
     });
     steps.push(step("code", "Branches and tags", body.code));
-    // Only a new repository gets configuration; an existing one keeps its own.
-    steps.push(step("configuration", "Configuration", issues && body.code));
     steps.push(step("issues", "Issues", issues));
     steps[0].state = StepState::Done;
-    if body.issues && !issues {
-        steps[3].detail = Some("Issues are switched off on GitHub".to_owned());
-    }
     let job = Job {
         id: format!("imp_{}", random_id()),
         account: principal.account.clone(),
@@ -471,17 +467,16 @@ impl Run {
             Vec::new()
         };
         if self.code {
-            self.code_and_configuration(&labels).await?;
+            self.code().await?;
         }
         if self.issues {
-            self.wait_for_issues().await?;
             self.import_issues(&labels).await?;
         }
         Ok(())
     }
 
-    /// Clones the source, adds the configuration when it is needed, and pushes.
-    async fn code_and_configuration(&self, labels: &[String]) -> StepResult<()> {
+    /// Clones the source and pushes it.
+    async fn code(&self) -> StepResult<()> {
         self.update(
             "code",
             StepState::Running,
@@ -509,95 +504,7 @@ impl Run {
             && has(default)
             && !has(CONFIG_BRANCH))
         .then_some((default, CONFIG_BRANCH));
-        // The local branch that will be pushed as `main`.
-        let main_source = match renamed {
-            Some((from, _)) => from,
-            None => CONFIG_BRANCH,
-        };
-        let mut pushed: Vec<String> = refs.clone();
-
-        if self.issues {
-            self.update("configuration", StepState::Running, None);
-            let main_exists = has(main_source);
-            let rev = format!("refs/heads/{main_source}");
-            let has_file = |file: &'static str| {
-                let rev = rev.clone();
-                let clone = &clone;
-                async move {
-                    if main_exists {
-                        clone.has_file(&rev, file).await
-                    } else {
-                        Ok(false)
-                    }
-                }
-            };
-            if has_file("tartan.cue")
-                .await
-                .map_err(|e| fail("configuration", e))?
-            {
-                self.update(
-                    "configuration",
-                    StepState::Done,
-                    Some("Kept the repository's own tartan.cue: it must install Issues".to_owned()),
-                );
-            } else {
-                let versions = self.module_versions().inspect_err(|message| {
-                    self.update("configuration", StepState::Failed, Some(message.clone()));
-                })?;
-                let options = config::label_options(labels);
-                let source = format!("github.com/{}", self.meta.full_name);
-                // A repository that is already a CUE module (a cuenv monorepo, say) keeps its
-                // `cue.mod/` as it is: its `tartan.cue` spells the installation out, importing
-                // nothing, so the module needs no new dependencies.
-                let module = has_file("cue.mod/module.cue")
-                    .await
-                    .map_err(|e| fail("configuration", e))?;
-                let files: Vec<(&str, String)> = if module {
-                    vec![(
-                        "tartan.cue",
-                        config::standalone_tartan_cue(&source, &versions.issues, &options),
-                    )]
-                } else {
-                    vec![
-                        (
-                            "cue.mod/module.cue",
-                            config::module_cue(&self.repo.path.to_string(), &versions),
-                        ),
-                        ("tartan.cue", config::tartan_cue(&source, &options)),
-                    ]
-                };
-                let signature = self.signature();
-                let message = format!(
-                    "Configure Tartan: install Issues for the issues imported from {}",
-                    self.meta.html_url
-                );
-                clone
-                    .commit_files(
-                        main_source,
-                        main_exists.then_some(rev.as_str()),
-                        &files,
-                        &message,
-                        &signature,
-                    )
-                    .await
-                    .map_err(|e| fail("configuration", e))?;
-                if !main_exists {
-                    pushed.push(rev.clone());
-                }
-                let labelled = if options.is_empty() {
-                    String::new()
-                } else {
-                    format!(", with {} labels", options.len())
-                };
-                self.update(
-                    "configuration",
-                    StepState::Done,
-                    Some(format!("Committed tartan.cue installing Issues{labelled}")),
-                );
-            }
-        }
-
-        self.push(&clone, &pushed, renamed).await
+        self.push(&clone, &refs, renamed).await
     }
 
     async fn push(
@@ -651,84 +558,6 @@ impl Run {
         }
         self.update("code", StepState::Done, Some(detail));
         Ok(())
-    }
-
-    fn signature(&self) -> git::Signature {
-        let host = self
-            .state
-            .access
-            .config
-            .public_url
-            .origin()
-            .split("://")
-            .nth(1)
-            .unwrap_or("tartan.invalid")
-            .split(':')
-            .next()
-            .unwrap_or("tartan.invalid")
-            .to_owned();
-        git::Signature {
-            name: self
-                .principal
-                .name
-                .clone()
-                .unwrap_or_else(|| self.principal.account.clone()),
-            email: format!("{}@users.noreply.{host}", self.principal.account),
-        }
-    }
-
-    fn module_versions(&self) -> StepResult<ModuleVersions> {
-        let version = |module: &str| {
-            config::highest(&self.state.registry.listed_versions(module)).ok_or_else(|| {
-                format!("this forge does not serve {module}, so Issues cannot be installed")
-            })
-        };
-        Ok(ModuleVersions {
-            types: version(TYPES_MODULE)?,
-            issues: version(ISSUES_MODULE)?,
-        })
-    }
-
-    /// Waits until the repository has Issues installed.
-    async fn wait_for_issues(&self) -> StepResult<()> {
-        self.update(
-            "issues",
-            StepState::Running,
-            Some("Waiting for Tartan to install Issues".to_owned()),
-        );
-        // A repository that existed before the import has its configuration already applied.
-        let wait = if self.code {
-            INSTALL_WAIT
-        } else {
-            Duration::ZERO
-        };
-        let deadline = tokio::time::Instant::now() + wait;
-        loop {
-            let installed =
-                match repo_handle(&self.state.client, &self.repo.id, self.repo.pool.clone()) {
-                    Ok(handle) => handle
-                        .send(InstallationQuery {
-                            extension_id: ISSUES.to_owned(),
-                        })
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_some(),
-                    Err(_) => false,
-                };
-            if installed {
-                return Ok(());
-            }
-            if tokio::time::Instant::now() >= deadline {
-                let message = format!(
-                    "Issues is not installed on {}: check its configuration status, install Issues in tartan.cue on main, then import the issues again",
-                    self.repo.path
-                );
-                self.update("issues", StepState::Failed, Some(message.clone()));
-                return Err(message);
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
     }
 
     /// Reads the issues and their comments from GitHub and imports them in batches.

@@ -122,11 +122,6 @@ impl RegistryStore {
         *self.listed.write().unwrap_or_else(|e| e.into_inner()) = listed;
     }
 
-    /// The versions of module `path` the deployment lists (`v0.10.0`), in order.
-    pub fn listed_versions(&self, path: &str) -> Vec<String> {
-        self.listed_tags(path).into_iter().collect()
-    }
-
     /// The listed tags of repository `name`.
     fn listed_tags(&self, name: &str) -> BTreeSet<String> {
         self.listed
