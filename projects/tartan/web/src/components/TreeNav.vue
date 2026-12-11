@@ -1,9 +1,9 @@
 <script setup lang="ts">
 /**
  * The sidebar: the forge's tree of groups and repositories, expanded lazily, with the page's
- * node highlighted and its ancestors open, each row with its open issues and the heading with
- * the total, and a jump field that goes to any path, listing the paths and abbreviations
- * (`a/p` for `acme/platform`) that match as it is typed.
+ * node highlighted and its ancestors open, top-level repositories above groups, and a jump field
+ * that goes to any path, listing the paths and abbreviations (`a/p` for `acme/platform`) that
+ * match as it is typed.
  */
 import { computed, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
@@ -34,8 +34,8 @@ watch(
 );
 
 const top = computed(() => treeNav.listing(""));
-/** Every open issue in the forge: the top-level rows' counts summed. */
-const total = computed(() => (top.value.children ?? []).reduce((sum, child) => sum + (child.open_issues ?? 0), 0));
+const topRepos = computed(() => (top.value.children ?? []).filter((child) => child.kind === "repo"));
+const topGroups = computed(() => (top.value.children ?? []).filter((child) => child.kind === "group"));
 
 // The jump field: every node's path, listed once it is first focused.
 const jump = ref("");
@@ -77,7 +77,12 @@ const styles = {
 		px: "2",
 		pt: "1",
 	}),
-	count: css({ fontVariantNumeric: "tabular-nums", textTransform: "none", letterSpacing: "normal", fontWeight: "normal" }),
+	divider: css({
+		my: "2",
+		mx: "2",
+		borderTopWidth: "1px",
+		borderColor: "border.default",
+	}),
 	matches: css({
 		display: "grid",
 		gap: "0.5",
@@ -130,20 +135,19 @@ const styles = {
 				</li>
 			</ul>
 		</form>
-		<h2 :class="styles.heading">
-			Tree
-			<span
-				v-if="top.children"
-				:class="styles.count"
-				:title="`${total} open issues in all`"
-				data-testid="tree-total"
-			>{{ total }} open</span>
-		</h2>
+		<h2 :class="styles.heading">Tree</h2>
 		<p v-if="top.loading && !top.children" :class="styles.muted">Loading…</p>
 		<p v-else-if="top.error" :class="styles.muted">The tree could not be listed.</p>
 		<p v-else-if="top.children?.length === 0" :class="styles.muted">Nothing yet.</p>
 		<ul v-else :class="styles.tree" role="tree">
-			<TreeNavItem v-for="child in top.children" :key="child.path" :node="child" :active="active" :depth="0" />
+			<TreeNavItem v-for="child in topRepos" :key="child.path" :node="child" :active="active" :depth="0" />
+			<li
+				v-if="topRepos.length > 0 && topGroups.length > 0"
+				role="separator"
+				:class="styles.divider"
+				data-testid="tree-divider"
+			/>
+			<TreeNavItem v-for="child in topGroups" :key="child.path" :node="child" :active="active" :depth="0" />
 		</ul>
 	</nav>
 </template>
