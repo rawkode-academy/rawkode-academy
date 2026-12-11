@@ -1,6 +1,6 @@
 # CLAUDE.md - Infrastructure
 
-This directory contains infrastructure-as-code configurations for DNS, GitHub organization, and Google Cloud resources.
+This directory contains infrastructure-as-code configurations for DNS, GitHub organization and Cloudflare resources.
 
 ## Directory Structure
 
@@ -10,7 +10,6 @@ This directory contains infrastructure-as-code configurations for DNS, GitHub or
 | `dns/` | cuenv infrastructure | DNS records for all domains |
 | `review-drafts/` | cuenv infrastructure | The partner portal's private R2 drafts bucket (lifecycle, CORS, no public URL) and its read and write tokens, written to Infisical |
 | `github/` | Terraform | GitHub organization and repository settings |
-| `google-cloud/` | Scripts | Workload Identity and secret access |
 
 ## dns/
 
@@ -68,12 +67,6 @@ terraform init
 terraform plan
 terraform apply
 ```
-
-## google-cloud/
-
-Scripts for Google Cloud Workload Identity configuration.
-
-**Granting secret access:** See `README.md` for the gcloud command to grant repository access to secrets.
 
 ## Environment Variables
 
