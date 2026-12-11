@@ -1,4 +1,5 @@
 ---
+import { getCollection as __getCollection } from "@/lib/live-content";
 import {
 	disableContentCache,
 	getCollection,
@@ -56,7 +57,13 @@ import { env } from "cloudflare:workers";
 import { localDate, localDateTime } from "@/lib/local-time";
 import { episodePageTitle } from "@/lib/episode-title";
 
-export const prerender = false;
+export const prerender = true;
+
+export async function getStaticPaths() {
+	const videos = await __getCollection("videos");
+	return videos.map((entry) => ({ params: { slug: entry.data.slug } }));
+}
+
 const layout = academyLayout({ width: "wide" });
 const media = academyMedia();
 const watch = academyWatch();
@@ -319,7 +326,9 @@ const relatedReading: RelatedReadingItem[] =
 				)
 				.slice(0, 6);
 
-const studioLiveState = isLive
+// Prerendered: the page is a file, so the live gate starts from "not live" and
+// polls /api/studio/live-state in the browser.
+const studioLiveState = isLive && !Astro.isPrerendered
 	? await getStudioLiveState(env as StudioBindingEnv, video.data.slug)
 	: {
 			live: false,
@@ -401,38 +410,9 @@ const captionUrl =
 	watchVideoSeoText.textSource === "transcript" ? rawCaptionUrl : undefined;
 const transcriptCues = watchVideoSeoText.transcriptParagraphs ?? [];
 
-const user = Astro.locals.user;
-const isAuthenticated = !!user;
-
-let initialPosition = 0;
-if (
-	(!shouldMountLiveGate || shouldRenderVodFallback) &&
-	isAuthenticated &&
-	user?.id
-) {
-	try {
-		const response = await fetch("https://api.rawkode.academy/", {
-			method: "POST",
-			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({
-				query: `
-					query GetWatchPosition($userId: String!, $videoId: String!) {
-						getWatchPosition(userId: $userId, videoId: $videoId) {
-							positionSeconds
-						}
-					}
-				`,
-				variables: { userId: user.id, videoId: video.data.id },
-			}),
-		});
-		const result = (await response.json()) as {
-			data?: { getWatchPosition?: { positionSeconds?: number } };
-		};
-		initialPosition = result?.data?.getWatchPosition?.positionSeconds ?? 0;
-	} catch {
-		// Silently fail - not critical
-	}
-}
+// Signed-in state and the saved position are per visitor, so the page is the
+// same file for everyone and the player resolves them in the browser
+// (GET /api/watch-position).
 
 // Editorial header bits
 const categoryLabel =
@@ -559,8 +539,6 @@ const watchStatusLabel = isLiveNow
 											thumbnailUrl={posterUrl}
 											title={video.data.title}
 											fallbackVideoId={shouldRenderVodFallback ? video.data.id : undefined}
-											fallbackInitialPosition={initialPosition}
-											fallbackIsAuthenticated={isAuthenticated}
 											youtubeId={isUpcomingLive ? undefined : video.data.youtubeId}
 										/>
 									) : (
@@ -568,8 +546,6 @@ const watchStatusLabel = isLiveNow
 											client:only="vue"
 											video={video.data.id}
 											thumbnailUrl={posterUrl}
-											initialPosition={initialPosition}
-											isAuthenticated={isAuthenticated}
 										/>
 									)}
 									<noscript>

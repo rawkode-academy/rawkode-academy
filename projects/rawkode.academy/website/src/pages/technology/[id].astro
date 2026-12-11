@@ -1,6 +1,13 @@
 ---
+import { getCollection as __getCollection } from "@/lib/live-content";
 import { partnerLink } from "@/utils/partner-link";
-export const prerender = false;
+export const prerender = true;
+
+export async function getStaticPaths() {
+	const entries = await __getCollection("technologies");
+	return entries.map((entry) => ({ params: { id: entry.id } }));
+}
+
 
 import TopicHub from "@/components/technology/TopicHub.astro";
 import NewsletterCTA from "@/components/newsletter/NewsletterCTA.astro";

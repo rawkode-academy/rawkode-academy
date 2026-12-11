@@ -1,3 +1,4 @@
+import { getCollection as __getCollection } from "@/lib/live-content";
 import rss from "@astrojs/rss";
 import type { APIContext } from "astro";
 import {
@@ -17,7 +18,13 @@ import { isNewsPublished } from "@/lib/news-publication";
 
 import type { RSSFeedItem } from "@astrojs/rss";
 
-export const prerender = false;
+export const prerender = true;
+
+export async function getStaticPaths() {
+	const entries = await __getCollection("people");
+	return entries.map((entry) => ({ params: { id: entry.id } }));
+}
+
 
 export async function GET(context: APIContext) {
 	const person = await getEntry("people", context.params.id);

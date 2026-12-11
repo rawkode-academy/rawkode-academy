@@ -18,6 +18,28 @@ const props = defineProps<{
 }>();
 const watch = academyWatch();
 
+// Pages are prerendered and identical for everyone, so unless a caller passes
+// them in, whether the visitor is signed in and where they left off is
+// resolved in the browser.
+const signedIn = ref(props.isAuthenticated ?? false);
+const savedPosition = ref(props.initialPosition ?? 0);
+
+async function resolveViewer(): Promise<void> {
+	if (props.isAuthenticated !== undefined) return;
+	try {
+		const response = await fetch(
+			`/api/watch-position?videoId=${encodeURIComponent(props.video)}`,
+			{ credentials: "same-origin", cache: "no-store" },
+		);
+		if (!response.ok) return;
+		const body = (await response.json()) as { positionSeconds?: number };
+		signedIn.value = true;
+		savedPosition.value = body.positionSeconds ?? 0;
+	} catch {
+		// Resume is a nicety; the video plays from the start without it.
+	}
+}
+
 const progressMilestones = ref<Set<number>>(new Set());
 let savePositionTimeout: ReturnType<typeof setTimeout> | null = null;
 let lastSavedPosition = 0;
@@ -45,7 +67,7 @@ async function trackVideoEvent(event: VideoAnalyticsEvent) {
 
 async function saveWatchPosition(positionSeconds: number) {
 	// Only save if authenticated and position changed significantly
-	if (!props.isAuthenticated) return;
+	if (!signedIn.value) return;
 	if (Math.abs(positionSeconds - lastSavedPosition) < MIN_POSITION_CHANGE)
 		return;
 
@@ -76,23 +98,32 @@ onMounted(() => {
 	if (!playerEl) return;
 
 	// Handle media events
-	// Deep-link start time from #t=SECONDS or ?t=SECONDS, else the saved position
-	const startAt =
-		startTimeFromUrl(new URL(window.location.href)) ??
-		props.initialPosition ??
-		0;
-	if (!Number.isNaN(startAt) && startAt > 0) {
+	// Deep-link start time from #t=SECONDS or ?t=SECONDS wins over the saved position.
+	const deepLink = startTimeFromUrl(new URL(window.location.href));
+	const startAt = (seconds: number) => {
+		if (Number.isNaN(seconds) || seconds <= 0) return;
 		const mediaEl = playerEl.querySelector("video");
-		if (mediaEl) {
-			const setStart = () => {
-				try {
-					mediaEl.currentTime = startAt;
-					lastSavedPosition = startAt;
-				} catch {}
-			};
-			if (mediaEl.readyState >= 1) setStart();
-			else mediaEl.addEventListener("loadedmetadata", setStart, { once: true });
-		}
+		if (!mediaEl) return;
+		const setStart = () => {
+			try {
+				mediaEl.currentTime = seconds;
+				lastSavedPosition = seconds;
+			} catch {}
+		};
+		if (mediaEl.readyState >= 1) setStart();
+		else mediaEl.addEventListener("loadedmetadata", setStart, { once: true });
+	};
+	if (deepLink != null) {
+		startAt(deepLink);
+		void resolveViewer();
+	} else if (props.isAuthenticated !== undefined) {
+		startAt(savedPosition.value);
+	} else {
+		void resolveViewer().then(() => {
+			const mediaEl = playerEl.querySelector("video");
+			// Do not yank the playhead if the visitor already started watching.
+			if (!mediaEl || mediaEl.currentTime < 1) startAt(savedPosition.value);
+		});
 	}
 
 	playerEl.addEventListener("play", () => {
@@ -190,7 +221,7 @@ onUnmounted(() => {
 	// Try to save final position on unmount
 	const playerEl = document.querySelector("media-player");
 	const mediaEl = playerEl?.querySelector("video");
-	if (mediaEl && props.isAuthenticated) {
+	if (mediaEl && signedIn.value) {
 		const currentTime = mediaEl.currentTime || 0;
 		if (currentTime > 0) {
 			// Use sendBeacon for reliable save on page unload

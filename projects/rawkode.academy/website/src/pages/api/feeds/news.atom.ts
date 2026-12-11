@@ -15,6 +15,8 @@ import {
 	normalizeSiteUrl,
 } from "../../../lib/feed-utils";
 
+export const prerender = true;
+
 export async function GET(context: APIContext) {
 	const now = new Date();
 	const news = await getCollection("news", ({ data }) =>

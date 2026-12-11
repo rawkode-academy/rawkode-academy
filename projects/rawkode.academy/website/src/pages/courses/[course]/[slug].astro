@@ -1,4 +1,5 @@
 ---
+import { getCollection as __getCollection } from "@/lib/live-content";
 import { academyDocument, academyLayout, academyWatch } from "@rawkodeacademy/design-system";
 const doc = academyDocument();
 const watch = academyWatch();
@@ -26,7 +27,16 @@ import { getCourseModuleSlug } from "@/utils/course-path";
 import { getVideoThumbnailUrl } from "@/lib/video-thumbnail";
 import { buildWatchVideoSeoText } from "@/utils/watch-video-seo";
 
-export const prerender = false;
+export const prerender = true;
+
+export async function getStaticPaths() {
+	const modules = await __getCollection("courseModules", ({ data }) => !data.draft);
+	return modules.map((entry) => {
+		const [course, ...rest] = entry.id.split("/");
+		return { params: { course, slug: rest.join("/") } };
+	});
+}
+
 
 // A single [slug] segment (not [...slug]): on demand, a rest param would also
 // match /courses/<course> and shadow the course page (courses/[...slug].astro).

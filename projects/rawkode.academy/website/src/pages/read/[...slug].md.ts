@@ -1,3 +1,4 @@
+import { getCollection as __getCollection } from "@/lib/live-content";
 import type { APIContext } from "astro";
 import {
 	articleCanonicalUrl,
@@ -5,7 +6,13 @@ import {
 } from "@/lib/article-markdown";
 import { getEntries, getEntry, setContentCache } from "@/lib/live-content";
 
-export const prerender = false;
+export const prerender = true;
+
+export async function getStaticPaths() {
+	const articles = await __getCollection("articles");
+	return articles.map((entry) => ({ params: { slug: entry.id } }));
+}
+
 
 export async function GET(context: APIContext) {
 	const slug = context.params.slug?.replace(/^\/+|\/+$/g, "");

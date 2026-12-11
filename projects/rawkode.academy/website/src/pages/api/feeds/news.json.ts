@@ -69,4 +69,4 @@ export const GET: APIRoute = async (context) => {
 	});
 };
 
-export const prerender = false;
+export const prerender = true;

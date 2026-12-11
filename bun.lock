@@ -105,6 +105,7 @@
     },
     "projects/rawkode.academy/content": {
       "name": "content",
+      "version": "0.0.0",
       "devDependencies": {
         "@biomejs/biome": "^1.9.4",
         "@cloudflare/workers-types": "^4.20250426.0",
@@ -116,6 +117,7 @@
     },
     "projects/rawkode.academy/games/secrets-of-kubernetes/achievements": {
       "name": "ski-achievements",
+      "version": "0.0.0",
       "dependencies": {
         "@paralleldrive/cuid2": "^2.2.2",
         "@sindresorhus/slugify": "^2.2.1",
@@ -135,6 +137,7 @@
     },
     "projects/rawkode.academy/games/secrets-of-kubernetes/leaderboard": {
       "name": "ski-leaderboard",
+      "version": "0.0.0",
       "dependencies": {
         "@paralleldrive/cuid2": "^2.2.2",
         "@sindresorhus/slugify": "^2.2.1",
@@ -154,6 +157,7 @@
     },
     "projects/rawkode.academy/games/secrets-of-kubernetes/player-learned-phrases": {
       "name": "ski-player-learned-phrases",
+      "version": "0.0.0",
       "dependencies": {
         "@paralleldrive/cuid2": "^2.2.2",
         "@sindresorhus/slugify": "^2.2.1",
@@ -173,6 +177,7 @@
     },
     "projects/rawkode.academy/games/secrets-of-kubernetes/player-stats": {
       "name": "ski-player-stats",
+      "version": "0.0.0",
       "dependencies": {
         "@paralleldrive/cuid2": "^2.2.2",
         "@sindresorhus/slugify": "^2.2.1",
@@ -192,6 +197,7 @@
     },
     "projects/rawkode.academy/games/secrets-of-kubernetes/share-cards": {
       "name": "ski-share-cards",
+      "version": "0.0.0",
       "devDependencies": {
         "@biomejs/biome": "^1.9.4",
         "@cloudflare/workers-types": "^4.20250426.0",
@@ -231,6 +237,7 @@
     },
     "projects/rawkode.academy/platform/achievements": {
       "name": "achievements",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -260,6 +267,7 @@
     },
     "projects/rawkode.academy/platform/adrs": {
       "name": "adrs",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -290,6 +298,7 @@
     },
     "projects/rawkode.academy/platform/brackets": {
       "name": "brackets",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -319,6 +328,7 @@
     },
     "projects/rawkode.academy/platform/casting-credits": {
       "name": "casting-credits",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -348,6 +358,7 @@
     },
     "projects/rawkode.academy/platform/changelog": {
       "name": "changelog",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -378,6 +389,7 @@
     },
     "projects/rawkode.academy/platform/chapters": {
       "name": "chapters",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -417,6 +429,7 @@
     },
     "projects/rawkode.academy/platform/collaboration-reviews": {
       "name": "collaboration-reviews",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -446,6 +459,7 @@
     },
     "projects/rawkode.academy/platform/courses": {
       "name": "courses",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -476,6 +490,7 @@
     },
     "projects/rawkode.academy/platform/email-preferences": {
       "name": "email-preferences",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -516,6 +531,7 @@
     },
     "projects/rawkode.academy/platform/emoji-reactions": {
       "name": "emoji-reactions",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -548,6 +564,7 @@
     },
     "projects/rawkode.academy/platform/episodes": {
       "name": "episodes",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -595,6 +612,7 @@
     },
     "projects/rawkode.academy/platform/leaderboard": {
       "name": "leaderboard",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -624,6 +642,7 @@
     },
     "projects/rawkode.academy/platform/news": {
       "name": "news",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -665,6 +684,7 @@
     },
     "projects/rawkode.academy/platform/people": {
       "name": "people",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -694,6 +714,7 @@
     },
     "projects/rawkode.academy/platform/people-biographies": {
       "name": "people-biographies",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -723,6 +744,7 @@
     },
     "projects/rawkode.academy/platform/people-links": {
       "name": "people-links",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -752,6 +774,7 @@
     },
     "projects/rawkode.academy/platform/show-hosts": {
       "name": "show-hosts",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -781,6 +804,7 @@
     },
     "projects/rawkode.academy/platform/show-seasons": {
       "name": "show-seasons",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -809,6 +833,7 @@
     },
     "projects/rawkode.academy/platform/shows": {
       "name": "shows",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -849,6 +874,7 @@
     },
     "projects/rawkode.academy/platform/supporters": {
       "name": "supporters",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -877,6 +903,7 @@
     },
     "projects/rawkode.academy/platform/technologies": {
       "name": "technologies",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -906,6 +933,7 @@
     },
     "projects/rawkode.academy/platform/testimonials": {
       "name": "testimonials",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -935,6 +963,7 @@
     },
     "projects/rawkode.academy/platform/transcription-terms": {
       "name": "transcription-terms",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -978,6 +1007,7 @@
     },
     "projects/rawkode.academy/platform/video-channels": {
       "name": "video-channels",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -1007,6 +1037,7 @@
     },
     "projects/rawkode.academy/platform/video-collaborations": {
       "name": "video-collaborations",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -1036,6 +1067,7 @@
     },
     "projects/rawkode.academy/platform/video-guests": {
       "name": "video-guests",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -1065,6 +1097,7 @@
     },
     "projects/rawkode.academy/platform/video-technologies": {
       "name": "video-technologies",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -1119,6 +1152,7 @@
     },
     "projects/rawkode.academy/platform/videos": {
       "name": "videos",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",
@@ -1148,6 +1182,7 @@
     },
     "projects/rawkode.academy/platform/watch-history": {
       "name": "watch-history",
+      "version": "0.0.0",
       "dependencies": {
         "@apollo/subgraph": "^2.10.2",
         "@graphql-tools/utils": "^10.8.6",

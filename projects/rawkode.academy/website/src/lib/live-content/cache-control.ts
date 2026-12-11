@@ -205,6 +205,8 @@ interface CacheTarget {
 	};
 	locals?: object;
 	request?: Request;
+	/** True while building a prerendered route: there is no CDN cache to tag. */
+	isPrerendered?: boolean;
 }
 
 const ACCUMULATOR = Symbol.for("rawkode.contentCache");
@@ -250,6 +252,11 @@ export async function setContentCache(
 	astro: CacheTarget,
 	input: ContentCacheInput = {},
 ): Promise<ComputedCache> {
+	// Prerendered routes are files in the deployment, rebuilt by hand when the
+	// content changes: there is nothing to tag, purge or expire.
+	if (astro.isPrerendered) {
+		return { maxAge: 0, swr: 0, tags: [], skipped: "personalised" };
+	}
 	const env = await getContentEnv();
 	const t = now();
 	const listed = input.collections ?? [];
@@ -341,6 +348,7 @@ export async function setContentCache(
  * setContentCache, it only takes effect from the page frontmatter.
  */
 export function disableContentCache(astro: CacheTarget): void {
+	if (astro.isPrerendered) return;
 	if (astro.locals) {
 		(astro.locals as Record<symbol, unknown>)[PERSONALISED] = true;
 	}

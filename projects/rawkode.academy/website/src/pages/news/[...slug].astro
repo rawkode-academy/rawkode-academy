@@ -1,4 +1,5 @@
 ---
+import { getCollection as __getCollection } from "@/lib/live-content";
 import { academyDocument, academyLayout } from "@rawkodeacademy/design-system";
 const doc = academyDocument();
 const styles = academyLayout({ width: "reading" });
@@ -22,7 +23,13 @@ import { isNewsPublished } from "@/lib/news-publication";
 import { localDate } from "@/lib/local-time";
 import { buildTechnologyTags } from "@/lib/technology-tags";
 
-export const prerender = false;
+export const prerender = true;
+
+export async function getStaticPaths() {
+	const entries = await __getCollection("news");
+	return entries.map((entry) => ({ params: { slug: entry.id } }));
+}
+
 
 const now = new Date();
 const entry = await getEntry("news", Astro.params.slug ?? "");
@@ -140,7 +147,7 @@ const breadcrumbItems = [
 
 		<div class={doc.section}>
 			<RelatedNews currentStory={article} stories={publishedNews} limit={3} />
-			<NewsletterCTA audience="news" badge="Cloud native news" headline="Stay on top of cloud-native releases" subtitle="Kubernetes, AI infrastructure, and CNCF news by email." />
+			<NewsletterCTA server:defer audience="news" badge="Cloud native news" headline="Stay on top of cloud-native releases" subtitle="Kubernetes, AI infrastructure, and CNCF news by email." />
 		</div>
 	</div>
 </Page>

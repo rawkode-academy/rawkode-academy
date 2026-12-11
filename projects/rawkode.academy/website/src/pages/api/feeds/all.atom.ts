@@ -32,6 +32,8 @@ interface AtomEntry {
 	content?: string;
 }
 
+export const prerender = true;
+
 export async function GET(context: APIContext) {
 	const now = new Date();
 	const [articles, videos, technologies, news] = await Promise.all([

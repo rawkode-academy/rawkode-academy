@@ -1,8 +1,22 @@
+import { getCollection as __getCollection } from "@/lib/live-content";
 import type { APIContext } from "astro";
 import { getPublishedVideos } from "@/lib/content";
 import { getEntry, sameId, setContentCache } from "@/lib/live-content";
 
-export const prerender = false;
+export const prerender = true;
+
+export async function getStaticPaths() {
+	const [shows, videos] = await Promise.all([
+		__getCollection("shows", ({ data }) => data.publish && data.status !== "coming-soon"),
+		__getCollection("videos", ({ data }) => (data.chapters?.length ?? 0) > 0),
+	]);
+	return shows.flatMap((show) =>
+		videos
+			.filter((video) => String(typeof video.data.show === "string" ? video.data.show : video.data.show?.id) === show.id)
+			.map((video) => ({ params: { showId: show.id, episodeId: video.data.slug } })),
+	);
+}
+
 
 export async function GET(context: APIContext) {
 	const { showId, episodeId } = context.params;

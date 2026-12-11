@@ -1,4 +1,12 @@
 ---
+import { getCollection as __getCollection } from "@/lib/live-content";
+export const prerender = true;
+
+export async function getStaticPaths() {
+	const entries = await __getCollection("adrs");
+	return entries.map((entry) => ({ params: { slug: entry.id } }));
+}
+
 import { academyDocument, academyLayout } from "@rawkodeacademy/design-system";
 const doc = academyDocument();
 const styles = academyLayout({ width: "reading" });
