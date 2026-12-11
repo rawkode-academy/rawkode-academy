@@ -284,12 +284,67 @@ async fn forge_end_to_end() {
     the_api_requires_a_credential(&forge).await;
     let location = orgs_and_repositories_emit_events(&forge, &git_host).await;
     the_tree_nests(&forge, &git_host).await;
+    tree_durations_only_describe_authorized_requests(&forge).await;
     deleting_frees_the_path(&forge, &git_host).await;
     ref_events_are_recorded_once_and_filtered_by_pattern(&forge, &location).await;
     placement_puts_actors_in_their_pool(&forge, &dedicated_pool).await;
 
     shutdown.cancel();
     actors.shutdown().await;
+}
+
+/// Overview and Issues use different actors. Their browser timings distinguish those reads
+/// without disclosing a repository or a caller to someone refused by authentication.
+async fn tree_durations_only_describe_authorized_requests(forge: &Forge) {
+    let node = format!("{}/-/api/tree/notes", forge.base);
+    let anonymous = forge
+        .http
+        .get(&node)
+        .send()
+        .await
+        .expect("the gateway answers");
+    assert_eq!(anonymous.status(), 401);
+    assert!(!anonymous.headers().contains_key("server-timing"));
+
+    for (request, code, stages) in [
+        (
+            forge.http.get(&node),
+            200,
+            &["auth", "path", "repo_status", "tree"][..],
+        ),
+        (
+            forge.http.get(format!("{node}/-/contributions")),
+            200,
+            &["auth", "path", "contributions", "tree"][..],
+        ),
+        (
+            forge
+                .http
+                .post(format!("{node}/-/extensions/tartan.fixture/render/page")),
+            404,
+            &["auth", "path", "extension_render", "tree"][..],
+        ),
+    ] {
+        let response = request
+            .bearer_auth(TOKEN.get().expect("the owner token was minted"))
+            .send()
+            .await
+            .expect("the gateway answers");
+        assert_eq!(response.status().as_u16(), code);
+        let fields: Vec<_> = response
+            .headers()
+            .get_all("server-timing")
+            .iter()
+            .flat_map(|value| value.to_str().expect("timing header").split(", "))
+            .map(|entry| entry.split_once(";dur=").expect("name and duration"))
+            .collect();
+        assert_eq!(fields.len(), stages.len(), "{fields:?}");
+        for stage in stages {
+            let (_, value) = fields.iter().find(|(name, _)| name == stage).expect(stage);
+            let elapsed: f64 = value.parse().expect("milliseconds");
+            assert!(elapsed.is_finite() && elapsed >= 0.0, "{stage}: {elapsed}");
+        }
+    }
 }
 
 /// Spec forge-tree, *Deleting*: a repository goes with its Git host storage, a group only once
