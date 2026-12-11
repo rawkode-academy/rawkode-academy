@@ -70,9 +70,12 @@ describe("each node type renders", () => {
 	test.each(NODE_TYPES)("%s", async (t) => {
 		const [node, shows] = samples[t];
 		const w = renderDoc(node, fakeContext({ tool: (async () => ({ issues: [{ title: "Row" }] })) as never }));
-		await flushPromises();
-		expect(w.html().length).toBeGreaterThan(0);
-		if (shows) expect(w.text()).toContain(shows);
+		// Some node types (diff) load their component on first use.
+		await vi.waitFor(async () => {
+			await flushPromises();
+			expect(w.html().length).toBeGreaterThan(0);
+			if (shows) expect(w.text()).toContain(shows);
+		});
 	});
 });
 

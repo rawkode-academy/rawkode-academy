@@ -27,9 +27,23 @@ export const onUnauthorized = (handler: () => void): void => {
 	unauthorized = handler;
 };
 
+/**
+ * The `GET /-/api/me` that `index.html` starts before the app's modules have loaded, taken once:
+ * the first read of `/-/api/me` answers from it instead of asking again.
+ */
+const takeEarlyMe = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> | undefined => {
+	const holder = globalThis as { __tartanMe?: Promise<Response> };
+	const early = holder.__tartanMe;
+	if (!early || input !== "/-/api/me" || (init?.method ?? "GET") !== "GET" || init?.signal) return undefined;
+	holder.__tartanMe = undefined;
+	return early.catch(() => fetch(input, init));
+};
+
 export const client = createClient({
 	fetch: async (input, init) =>
-		settings.sandbox ? (await sandbox())(input, init) : fetch(input, init),
+		settings.sandbox
+			? (await sandbox())(input, init)
+			: takeEarlyMe(input, init) ?? fetch(input, init),
 	rights: () => (account.status === "ready" ? rights.value : null),
 	onUnauthorized: () => {
 		setAccount({ anonymous: true, dev_identity: account.me?.dev_identity ?? false });

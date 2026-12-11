@@ -505,22 +505,36 @@ async fn children(
 /// `GET /-/api/tree`: the top level; with `?flat=1`, every node's path and kind.
 async fn list_top_level(state: &GatewayState, flat: bool) -> Result<Response, ApiError> {
     let root = state.tree.root_id(&state.client).await?;
-    let top = children(state, &root, None).await?;
     if !flat {
+        // The listing and the total are separate actor calls that do not depend on each other.
+        let total = async {
+            Ok::<_, ApiError>(
+                group_handle(&state.client, &root, None)?
+                    .send(GroupStatusQuery {})
+                    .await?
+                    .open_issues,
+            )
+        };
+        let (top, total) = tokio::try_join!(children(state, &root, None), total)?;
         let listed: Vec<Value> = top.iter().map(child_view).collect();
-        let total = group_handle(&state.client, &root, None)?
-            .send(GroupStatusQuery {})
-            .await?
-            .open_issues;
         return Ok(Json(json!({ "children": listed, "open_issues": total })).into_response());
     }
+    // One level at a time, every group of a level at once: as many round trips as the tree is
+    // deep rather than one per group.
     let mut all = Vec::new();
-    let mut pending = top;
-    while let Some(node) = pending.pop() {
-        if node.kind == NodeKind::Group {
-            pending.extend(children(state, &node.id, node.pool.clone()).await?);
-        }
-        all.push(json!({ "kind": node.kind, "path": node.path }));
+    let mut level = children(state, &root, None).await?;
+    while !level.is_empty() {
+        let groups = level
+            .iter()
+            .filter(|node| node.kind == NodeKind::Group)
+            .map(|node| children(state, &node.id, node.pool.clone()));
+        let next = futures_util::future::try_join_all(groups).await?;
+        all.extend(
+            level
+                .iter()
+                .map(|node| json!({ "kind": node.kind, "path": node.path })),
+        );
+        level = next.into_iter().flatten().collect();
     }
     all.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
     Ok(Json(json!({ "nodes": all })).into_response())
@@ -536,16 +550,18 @@ async fn read_node(state: &GatewayState, path: &NodePath) -> Result<Response, Ap
     let mut view = node_view(&node);
     match node.kind {
         NodeKind::Group => {
-            let status = group_handle(&state.client, &node.id, node.pool.clone())?
-                .send(GroupStatusQuery {})
-                .await?;
+            let status = async {
+                Ok::<_, ApiError>(
+                    group_handle(&state.client, &node.id, node.pool.clone())?
+                        .send(GroupStatusQuery {})
+                        .await?,
+                )
+            };
+            let (status, children) =
+                tokio::try_join!(status, children(state, &node.id, node.pool.clone()))?;
             view["hosted_in"] = json!(status.pool);
             view["open_issues"] = json!(status.open_issues);
-            let listed: Vec<Value> = children(state, &node.id, node.pool.clone())
-                .await?
-                .iter()
-                .map(child_view)
-                .collect();
+            let listed: Vec<Value> = children.iter().map(child_view).collect();
             view["children"] = Value::Array(listed);
         }
         NodeKind::Repo => {

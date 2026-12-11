@@ -16,13 +16,23 @@ import App from "../components/App.vue";
 		<title>Tartan</title>
 		<script is:inline>
 			// Sets the theme before first paint so a dark preference never flashes light.
+			// It also asks who the caller is while the app's modules download, rather than after they
+			// have all run: every page waits on that answer (see `takeEarlyMe` in lib/client.ts).
 			(() => {
-				let theme = "system";
+				let stored = {};
 				try {
-					theme = JSON.parse(localStorage.getItem("tartan.settings.v1") || "{}").theme || "system";
+					stored = JSON.parse(localStorage.getItem("tartan.settings.v1") || "{}") || {};
 				} catch {}
+				const theme = stored.theme || "system";
 				const dark = theme === "dark" || (theme === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
 				document.documentElement.dataset.theme = dark ? "dark" : "light";
+				if (stored.sandbox !== true && location.pathname !== "/-/sign-in") {
+					window.__tartanMe = fetch("/-/api/me", {
+						headers: { accept: "application/json" },
+						credentials: "same-origin",
+					});
+					window.__tartanMe.catch(() => {});
+				}
 			})();
 		</script>
 	</head>

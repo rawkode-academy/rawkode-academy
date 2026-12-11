@@ -2,6 +2,7 @@ import vue from "@astrojs/vue";
 import pandacss from "@pandacss/vite";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "astro/config";
+import { preloadHints } from "./scripts/preload-hints.ts";
 import { GATEWAY_PATHS, servedUrl } from "./src/lib/app-routes.ts";
 
 /**
@@ -32,7 +33,7 @@ const proxy = {
 export default defineConfig({
 	output: "static",
 	server: { port: 4321, host: "127.0.0.1" },
-	integrations: [vue({ appEntrypoint: "/src/app-setup.ts" })],
+	integrations: [vue({ appEntrypoint: "/src/app-setup.ts" }), preloadHints()],
 	vite: {
 		plugins: [pandacss()],
 		resolve: {

@@ -5,7 +5,7 @@
  * recipes: an extension cannot style the page, and its documents carry no HTML.
  */
 
-import { type Component, type PropType, defineComponent, h, type VNode } from "vue";
+import { type Component, type PropType, defineAsyncComponent, defineComponent, h, type VNode } from "vue";
 import { RouterLink, useRouter } from "vue-router";
 import { css, cx } from "styled-system/css";
 import { badge, button, card } from "styled-system/recipes";
@@ -28,7 +28,6 @@ import {
 } from "../../lib/tartan-ui.ts";
 import UiBoard from "./UiBoard.vue";
 import UiButton from "./UiButton.vue";
-import UiDiff from "./UiDiff.vue";
 import UiField from "./UiField.vue";
 import UiFilterBar from "./UiFilterBar.vue";
 import UiCompose from "./UiCompose.vue";
@@ -39,6 +38,10 @@ import UiPropertyEditor from "./UiPropertyEditor.vue";
 import UiQuery from "./UiQuery.vue";
 import UiSplit from "./UiSplit.vue";
 import UiTimeline from "./UiTimeline.vue";
+
+/** Diffs bring the diff renderer and its highlighter (most of a megabyte), so they load when a
+ * view first shows one rather than with every extension view. */
+const UiDiff = defineAsyncComponent(() => import("./UiDiff.vue"));
 
 /** A node's text colour by tone. */
 export const toneText: Record<Tone, string> = {

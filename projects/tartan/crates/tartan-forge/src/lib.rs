@@ -86,15 +86,39 @@ pub use crate::slug::{NodePath, NodePathError, PATH_MAX, Slug, SlugError};
 pub use crate::ui_check::{check_action_result, check_document, check_person_nodes, safe_link};
 pub use crate::walgit::{RefEvent, WalgitClient, verify_signature};
 
-use rivetkit::Registry;
+use std::time::Duration;
+
+use rivetkit::{ActorConfig, Registry};
+
+/// How long an actor stays awake after its last call when `TARTAN_ACTOR_SLEEP_SECS` is unset.
+///
+/// rivetkit's own default is 30 s. Each wake runs an actor's `create` again (its schema, then
+/// `on_start`'s outbox and reconcile work) and starts with an empty page cache, so every read
+/// fetches pages from the engine again. With 30 s, nearly every page view after a pause woke
+/// each actor it touched; a forge's actors are few, so keeping them for a quarter of an hour
+/// costs little memory.
+pub const DEFAULT_ACTOR_SLEEP: Duration = Duration::from_secs(15 * 60);
+
+/// The idle time before an actor sleeps: `TARTAN_ACTOR_SLEEP_SECS` if it is a whole number of
+/// seconds, else [`DEFAULT_ACTOR_SLEEP`].
+pub fn actor_sleep_timeout() -> Duration {
+    std::env::var("TARTAN_ACTOR_SLEEP_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_ACTOR_SLEEP, Duration::from_secs)
+}
 
 /// Registers every Tartan actor type with `registry`.
 pub fn register_actors(registry: &mut Registry) {
-    registry.register_actor::<Forge>(actors::FORGE);
-    registry.register_actor::<Identity>(actors::IDENTITY);
-    registry.register_actor::<Group>(actors::GROUP);
-    registry.register_actor::<Repo>(actors::REPO);
-    registry.register_actor::<Subscriber>(actors::SUBSCRIBER);
-    registry.register_actor::<Inbox>(actors::INBOX);
-    registry.register_actor::<Extension>(actors::EXTENSION);
+    let config = ActorConfig {
+        sleep_timeout: actor_sleep_timeout(),
+        ..ActorConfig::default()
+    };
+    registry.register_actor_with::<Forge>(actors::FORGE, config.clone());
+    registry.register_actor_with::<Identity>(actors::IDENTITY, config.clone());
+    registry.register_actor_with::<Group>(actors::GROUP, config.clone());
+    registry.register_actor_with::<Repo>(actors::REPO, config.clone());
+    registry.register_actor_with::<Subscriber>(actors::SUBSCRIBER, config.clone());
+    registry.register_actor_with::<Inbox>(actors::INBOX, config.clone());
+    registry.register_actor_with::<Extension>(actors::EXTENSION, config);
 }

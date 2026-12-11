@@ -385,53 +385,63 @@ pub(crate) async fn contributions_on_repo(
         .into_iter()
         .map(str::to_owned)
         .collect();
-    let mut installed = Vec::new();
-    for installation in installations {
-        let Some(manifest) = installed_manifest(state, &installation).await? else {
-            continue;
-        };
-        // Registered manifests were checked; one that no longer parses contributes nothing.
-        let contributes = match Contributes::parse(manifest.get("contributes")) {
-            Ok(contributes) => contributes,
-            Err(error) => {
-                tracing::warn!(extension = %installation.extension_id, %error,
-                    "a registered manifest's contributions do not parse");
-                continue;
-            }
-        };
-        let badges = if contributes.has_badges() && Right::set(&rights).contains(&Right::Read) {
-            let reply = extension_handle(
-                &state.client,
-                &installation.installation_id,
-                repo.pool.clone(),
-            )?
-            .send(Badges {
-                viewer: principal.caller(),
-                rights: rights.clone(),
-            })
-            .await;
-            match reply {
-                Ok(CallReply::Ok(values)) => values,
-                Ok(CallReply::Failed { kind, message }) => {
-                    tracing::warn!(extension = %installation.extension_id, %kind, %message,
-                        "badges failed");
-                    Value::Null
-                }
+    // Each installation's manifest and badges are independent actor calls: ask them all at
+    // once, so the listing takes as long as the slowest rather than the sum.
+    let can_read = Right::set(&rights).contains(&Right::Read);
+    let lookups = installations.into_iter().map(|installation| {
+        let rights = rights.clone();
+        async move {
+            let Some(manifest) = installed_manifest(state, &installation).await? else {
+                return Ok::<_, ApiError>(None);
+            };
+            // Registered manifests were checked; one that no longer parses contributes nothing.
+            let contributes = match Contributes::parse(manifest.get("contributes")) {
+                Ok(contributes) => contributes,
                 Err(error) => {
-                    tracing::warn!(extension = %installation.extension_id, error = %format!("{error:#}"),
-                        "badges failed");
-                    Value::Null
+                    tracing::warn!(extension = %installation.extension_id, %error,
+                        "a registered manifest's contributions do not parse");
+                    return Ok(None);
                 }
-            }
-        } else {
-            Value::Null
-        };
-        let name = manifest["name"]
-            .as_str()
-            .unwrap_or(&installation.extension_id)
-            .to_owned();
-        installed.push((installation, name, contributes, badges));
-    }
+            };
+            let badges = if contributes.has_badges() && can_read {
+                let reply = extension_handle(
+                    &state.client,
+                    &installation.installation_id,
+                    repo.pool.clone(),
+                )?
+                .send(Badges {
+                    viewer: principal.caller(),
+                    rights,
+                })
+                .await;
+                match reply {
+                    Ok(CallReply::Ok(values)) => values,
+                    Ok(CallReply::Failed { kind, message }) => {
+                        tracing::warn!(extension = %installation.extension_id, %kind, %message,
+                            "badges failed");
+                        Value::Null
+                    }
+                    Err(error) => {
+                        tracing::warn!(extension = %installation.extension_id, error = %format!("{error:#}"),
+                            "badges failed");
+                        Value::Null
+                    }
+                }
+            } else {
+                Value::Null
+            };
+            let name = manifest["name"]
+                .as_str()
+                .unwrap_or(&installation.extension_id)
+                .to_owned();
+            Ok(Some((installation, name, contributes, badges)))
+        }
+    });
+    let installed: Vec<_> = futures_util::future::try_join_all(lookups)
+        .await?
+        .into_iter()
+        .flatten()
+        .collect();
     Ok(Json(merge_contributions(
         principal.rights.names(),
         &installed,
