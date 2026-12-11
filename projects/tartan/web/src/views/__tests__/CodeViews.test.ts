@@ -121,7 +121,8 @@ test("a project overview scopes the files and history to its current directory",
 		const text = `No README in ${root} on main`;
 		await settleUntil(() => wrapper.text().includes(text));
 		expect(wrapper.text()).toContain(text);
-		expect(wrapper.find("a[href='/acme/api/-/tree/main/" + root + "']").text()).toContain("Browse code");
+		const browse = wrapper.find("[aria-label=README]").find(`a[href="/acme/api/-/tree/main/${root}"]`);
+		expect(browse.text()).toContain("Browse code");
 		expect(calls).toContain(`GET /-/api/tree/acme/api/-/code/tree/${tip!.sha}/${root}`);
 		expect(fetch.mock.calls.some(([input]) => {
 			const url = new URL(String(input), "http://forge.invalid");
