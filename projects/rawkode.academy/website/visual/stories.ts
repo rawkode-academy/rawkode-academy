@@ -90,11 +90,13 @@ export async function openStory(page: Page, id: string, theme: Theme) {
 		await document.fonts.ready;
 	});
 	// A story that falls back to a system font would give a baseline that
-	// differs per machine, so the vendored Red Hat files must be loadable.
+	// differs per machine, so the vendored Besley, Figtree and Monaspace Neon files must be loadable.
 	const loaded = await page.evaluate(async () => {
-		const families = ["Display", "Text", "Mono"].map(
-			(role) => `16px "Red Hat ${role} Variable"`,
-		);
+		const families = [
+			'16px "Besley Variable"',
+			'16px "Figtree Variable"',
+			'16px "Monaspace Neon"',
+		];
 		await Promise.all(families.map((font) => document.fonts.load(font)));
 		// fonts.check() is true for an unknown family, so read the faces.
 		const ready = new Set(
@@ -104,7 +106,7 @@ export async function openStory(page: Page, id: string, theme: Theme) {
 		);
 		return families.filter((font) => !ready.has(font.slice(6, -1)));
 	});
-	expect(loaded, "vendored Red Hat fonts that failed to load").toEqual([]);
+	expect(loaded, "vendored fonts that failed to load").toEqual([]);
 
 	return { externalRequests, pageErrors };
 }

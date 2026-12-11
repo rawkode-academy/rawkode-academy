@@ -54,9 +54,9 @@ const CUSTOM_PROPERTY_DEFINITION =
  * entry per name, with who sets it.
  */
 const PROVIDED_CUSTOM_PROPERTIES: Record<string, string> = {
-	"--font-red-hat-display": "Astro's font integration (astro.config.mts)",
-	"--font-red-hat-text": "Astro's font integration (astro.config.mts)",
-	"--font-red-hat-mono": "Astro's font integration (astro.config.mts)",
+	"--font-besley": "Astro's font integration (astro.config.mts)",
+	"--font-figtree": "Astro's font integration (astro.config.mts)",
+	"--font-monaspace-neon": "Astro's font integration (astro.config.mts)",
 	"--reference-width": "Ark UI positioner",
 	"--available-height": "Ark UI positioner",
 	"--height": "Ark UI collapsible content",
@@ -244,7 +244,7 @@ describe("design tokens", () => {
 		);
 	});
 
-	it("connects the Red Hat font providers, document loading, and recipe tokens", () => {
+	it("connects the font providers, document loading, and recipe tokens", () => {
 		const head = readSource("src/components/html/head.astro");
 		const astroConfig = readSource("astro.config.mts");
 		const pandaConfig = readSource(
@@ -252,15 +252,14 @@ describe("design tokens", () => {
 		);
 		const fontTags = head.match(/<Font\b[^>]*\/>/g) ?? [];
 		expect(fontTags).toHaveLength(3);
-		for (const [role, family] of [
-			["display", "Display"],
-			["text", "Text"],
-			["mono", "Mono"],
+		for (const [role, family, variable] of [
+			["display", "Besley", "--font-besley"],
+			["text", "Figtree", "--font-figtree"],
+			["mono", "Monaspace Neon", "--font-monaspace-neon"],
 		]) {
-			const variable = `--font-red-hat-${role}`;
 			expect(astroConfig).toMatch(
 				new RegExp(
-					`name:\\s*"Red Hat ${family}",\\s*cssVariable:\\s*"${variable}"`,
+					`name:\\s*"${family}",\\s*cssVariable:\\s*"${variable}"`,
 				),
 			);
 			const tags = fontTags.filter((tag) =>
@@ -270,13 +269,13 @@ describe("design tokens", () => {
 			expect(/\bpreload\b/.test(tags[0] ?? "")).toBe(role !== "mono");
 			expect(pandaConfig).toMatch(
 				new RegExp(
-					`"academy-${role}":\\s*\\{\\s*value:\\s*'var\\(${variable}, "Red Hat ${family}"\\)`,
+					`"academy-${role}":\\s*\\{\\s*value:\\s*'var\\(${variable}, "${family}"\\)`,
 				),
 			);
 		}
 		expect(shellRecipe()).toContain('fontFamily: "academy-text"');
 		expect(readSource("src/styles/global.css")).toMatch(
-			/body\s*\{[^}]*font-family:\s*var\(--(?:font-red-hat-text|fonts-academy-text)\)/,
+			/body\s*\{[^}]*font-family:\s*var\(--(?:font-figtree|fonts-academy-text)\)/,
 		);
 	});
 

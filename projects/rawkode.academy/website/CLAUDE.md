@@ -21,10 +21,10 @@ behaviour, Vue components).
 
 ### Foundations
 
-- **Type:** Red Hat Display (titles), Red Hat Text (reading, navigation,
-  forms), Red Hat Mono (identifiers and metadata). Loaded through Astro's font
-  integration as `--font-red-hat-display`, `--font-red-hat-text`,
-  `--font-red-hat-mono`; recipes use the `academy-display`, `academy-text` and
+- **Type:** Besley (titles), Figtree (reading, navigation,
+  forms), Monaspace Neon (identifiers and metadata). Loaded through Astro's font
+  integration as `--font-besley`, `--font-figtree`,
+  `--font-monaspace-neon`; recipes use the `academy-display`, `academy-text` and
   `academy-mono` font tokens.
 - **Colour:** semantic `academy.*` tokens only (`academy.canvas`,
   `academy.text`, `academy.accent`, `academy.ink*`, `academy.status*`). They

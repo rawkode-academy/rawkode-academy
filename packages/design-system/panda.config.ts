@@ -52,15 +52,15 @@ export default defineConfig({
 				fonts: {
 					"academy-display": {
 						value:
-							'var(--font-red-hat-display, "Red Hat Display"), "Helvetica Neue", Arial, sans-serif',
+							'var(--font-besley, "Besley"), "Helvetica Neue", Arial, sans-serif',
 					},
 					"academy-text": {
 						value:
-							'var(--font-red-hat-text, "Red Hat Text"), "Helvetica Neue", Arial, sans-serif',
+							'var(--font-figtree, "Figtree"), "Helvetica Neue", Arial, sans-serif',
 					},
 					"academy-mono": {
 						value:
-							'var(--font-red-hat-mono, "Red Hat Mono"), ui-monospace, "SFMono-Regular", Menlo, monospace',
+							'var(--font-monaspace-neon, "Monaspace Neon"), ui-monospace, "SFMono-Regular", Menlo, monospace',
 					},
 				},
 				radii: {

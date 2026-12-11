@@ -14,8 +14,8 @@ export default defineConfig({
 	// lifecycle hooks never run and islands stay in their server markup.
 	vite: { resolve: { dedupe: ["vue", "@ark-ui/vue"] } },
 	fonts: [
-		{ provider: fontProviders.google(), name: "Red Hat Display", cssVariable: "--font-red-hat-display", weights: ["500", "600", "700", "800", "900"], styles: ["normal"], display: "swap" },
-		{ provider: fontProviders.google(), name: "Red Hat Text", cssVariable: "--font-red-hat-text", weights: ["400", "500", "600", "700"], styles: ["normal"], display: "swap" },
-		{ provider: fontProviders.google(), name: "Red Hat Mono", cssVariable: "--font-red-hat-mono", weights: ["400", "500", "600"], styles: ["normal"], display: "swap" },
+		{ provider: fontProviders.google(), name: "Besley", cssVariable: "--font-besley", weights: ["500", "600", "700", "800", "900"], styles: ["normal"], display: "swap" },
+		{ provider: fontProviders.google(), name: "Figtree", cssVariable: "--font-figtree", weights: ["400", "500", "600", "700"], styles: ["normal"], display: "swap" },
+		{ provider: fontProviders.google(), name: "Monaspace Neon", cssVariable: "--font-monaspace-neon", weights: ["400", "500", "600"], styles: ["normal"], display: "swap" },
 	],
 });

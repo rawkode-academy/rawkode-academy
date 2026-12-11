@@ -40,12 +40,12 @@ describe("Core Web Vitals Guardrails", () => {
 
 		expect(preloadedFonts).toHaveLength(2);
 		expect(source).toContain(
-			'<Font cssVariable="--font-red-hat-display" preload />',
+			'<Font cssVariable="--font-besley" preload />',
 		);
 		expect(source).toContain(
-			'<Font cssVariable="--font-red-hat-text" preload />',
+			'<Font cssVariable="--font-figtree" preload />',
 		);
-		expect(source).not.toContain('--font-red-hat-mono" preload');
+		expect(source).not.toContain('--font-monaspace-neon" preload');
 	});
 
 	it("avoids eager preconnects to non-critical analytics domains", () => {

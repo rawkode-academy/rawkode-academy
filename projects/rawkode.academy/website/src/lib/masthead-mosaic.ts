@@ -35,21 +35,21 @@ const TITLE_COLUMNS = 4;
 const clearOfTitle = ([x, y]: Slot, clearColumns: number) =>
 	x >= clearColumns && !(y < TITLE_ROWS && x < TITLE_COLUMNS);
 
-// Advance widths of Red Hat Display ExtraBold in em, measured from the font.
+// Advance widths of Besley ExtraBold in em, measured from the font.
 // Enough to size a collection name on the server; unknown glyphs take the
 // average.
 // biome-ignore format: a compact table reads better than one glyph per line.
 const GLYPH_EM: Record<string, number> = {
-	a: 0.556, b: 0.632, c: 0.532, d: 0.632, e: 0.586, f: 0.431, g: 0.628,
-	h: 0.594, i: 0.245, j: 0.245, k: 0.568, l: 0.245, m: 0.906, n: 0.594,
-	o: 0.616, p: 0.632, q: 0.632, r: 0.408, s: 0.491, t: 0.425, u: 0.594,
-	v: 0.58, w: 0.772, x: 0.555, y: 0.577, z: 0.5, A: 0.732, B: 0.691,
-	C: 0.718, D: 0.738, E: 0.645, F: 0.639, G: 0.794, H: 0.739, I: 0.272,
-	J: 0.642, K: 0.697, L: 0.628, M: 0.882, N: 0.749, O: 0.813, P: 0.681,
-	Q: 0.813, R: 0.679, S: 0.632, T: 0.652, U: 0.725, V: 0.732, W: 0.944,
-	X: 0.7, Y: 0.706, Z: 0.617, " ": 0.201,
+	a: 0.659, b: 0.71, c: 0.602, d: 0.71, e: 0.605, f: 0.441, g: 0.665,
+	h: 0.727, i: 0.405, j: 0.371, k: 0.737, l: 0.402, m: 1.046, n: 0.749,
+	o: 0.626, p: 0.709, q: 0.697, r: 0.61, s: 0.559, t: 0.449, u: 0.741,
+	v: 0.652, w: 0.922, x: 0.686, y: 0.689, z: 0.575, A: 0.926, B: 0.822,
+	C: 0.84, D: 0.894, E: 0.817, F: 0.788, G: 0.925, H: 0.976, I: 0.521,
+	J: 0.682, K: 0.944, L: 0.766, M: 1.159, N: 0.933, O: 0.888, P: 0.77,
+	Q: 0.888, R: 0.903, S: 0.722, T: 0.8, U: 0.909, V: 0.926, W: 1.26,
+	X: 0.906, Y: 0.858, Z: 0.793, " ": 0.3,
 };
-const AVERAGE_GLYPH_EM = 0.6;
+const AVERAGE_GLYPH_EM = 0.7;
 // The masthead at its widest: the title at 7.5rem with -0.05em tracking, the
 // count at a fifth of that in mono, and the mosaic origin 574px (half the
 // 1084px content width plus 2rem) from the title's left edge. Narrower wide
@@ -65,7 +65,7 @@ const CELL_PX = 64;
 /**
  * How many leading mosaic columns a masthead title needs kept clear so the
  * first tile starts at least one whole cell beyond the title (and its
- * count). Zero for the short collection names; Technologies needs four.
+ * count). Zero for the short collection names; Articles and Courses need one and Technologies five.
  */
 export function titleClearColumns(title: string, figure?: number | string) {
 	const em = [...title].reduce(

@@ -3,17 +3,21 @@ import { createElement, Fragment, useLayoutEffect } from "react";
 import "../src/styles/global.css";
 import "@rawkodeacademy/design-system/styles.css";
 
-// The site loads Red Hat through Astro's font integration, which Storybook
-// cannot call. These packages vendor the same variable fonts, so a story (and
+// The site loads Besley, Figtree and Monaspace Neon through Astro's font integration, which Storybook
+// cannot call. These packages vendor the same fonts, so a story (and
 // its screenshot baseline) renders identically on every machine, offline.
-import "@fontsource-variable/red-hat-display";
-import "@fontsource-variable/red-hat-text";
-import "@fontsource-variable/red-hat-mono";
+import "@fontsource-variable/besley";
+import "@fontsource-variable/figtree";
+import "@fontsource-variable/figtree/wght-italic.css";
+import "@fontsource/monaspace-neon/400.css";
+import "@fontsource/monaspace-neon/500.css";
+import "@fontsource/monaspace-neon/600.css";
+import "@fontsource/monaspace-neon/700.css";
 
 const fontStyles = `:root {
-	--font-red-hat-display: "Red Hat Display Variable";
-	--font-red-hat-text: "Red Hat Text Variable";
-	--font-red-hat-mono: "Red Hat Mono Variable";
+	--font-besley: "Besley Variable";
+	--font-figtree: "Figtree Variable";
+	--font-monaspace-neon: "Monaspace Neon";
 }`;
 
 const preview: Preview = {

@@ -62,11 +62,9 @@ describe("layoutMosaic", () => {
 	it("leaves the short collection names' mastheads as they were", () => {
 		for (const [title, figure] of [
 			["Videos", 330],
-			["Articles", 34],
 			["People", 212],
 			["News", 96],
 			["Shows", 10],
-			["Courses", 4],
 			["Series", 12],
 		] as const) {
 			expect(titleClearColumns(title, figure)).toBe(0);
@@ -76,9 +74,14 @@ describe("layoutMosaic", () => {
 		}
 	});
 
+	it("clears one column for Articles and Courses, which Besley sets wider than the others", () => {
+		expect(titleClearColumns("Articles", 34)).toBe(1);
+		expect(titleClearColumns("Courses", 4)).toBe(1);
+	});
+
 	it("keeps every tile a full cell beyond a long title", () => {
 		const clear = titleClearColumns("Technologies", 187);
-		expect(clear).toBe(4);
+		expect(clear).toBe(5);
 		const tiles = layoutMosaic(sources(40), "logo", "Technologies", clear);
 		expect(tiles.length).toBeGreaterThan(0);
 		for (const tile of tiles) expect(tile.x).toBeGreaterThanOrEqual(clear);

@@ -17,9 +17,9 @@ controls, and duplicate recommendations.
 
 ## Foundations
 
-- Red Hat Display: titles and section hierarchy, usually bold.
-- Red Hat Text: navigation, descriptions, forms, and reading.
-- Red Hat Mono: technical identifiers and concise metadata.
+- Besley: titles and section hierarchy, usually bold.
+- Figtree: navigation, descriptions, forms, and reading.
+- Monaspace Neon: technical identifiers and concise metadata.
 - Fonts resolve through Astro's generated CSS variables, not hardcoded family
   names.
 - Cool light canvas (`#f4f7fb`), navy text (`#0c1626`), pink action accent
@@ -73,11 +73,11 @@ controls, and duplicate recommendations.
   places so the homepage previews the page you land on; the two-digit day
   that leads every ledger row, the day the next stream starts, the
   session count beside a learning path on the homepage, and the ghost index on a learning path (quiet
-  by default, lit in the accent on hover). Numerals are Red Hat Display
+  by default, lit in the accent on hover). Numerals are Besley
   extrabold with tabular figures; their labels are sentence-case mono.
 - Status colors communicate actual status. A topic or decorative eyebrow is
   not a success, warning, or live state.
-- No uppercase tracked eyebrows. Metadata is sentence-case Red Hat Mono at
+- No uppercase tracked eyebrows. Metadata is sentence-case Monaspace Neon at
   small sizes and appears only where it carries information (a date, a
   runtime, a content kind, a difficulty). A kind indicator pairs a coloured
   dot with its label so colour is never the only signal.

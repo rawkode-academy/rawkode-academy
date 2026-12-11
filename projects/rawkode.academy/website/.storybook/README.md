@@ -29,7 +29,7 @@ The framework is `@storybook/react-vite`, so every story file is a
   story.
 - **Theme** comes from the toolbar global. `preview.ts` sets `light` or `dark`
   on `<html>`, which is what switches the Panda semantic tokens.
-- **Fonts** are the vendored `@fontsource-variable/red-hat-*` packages, so a
+- **Fonts** are the vendored `@fontsource` packages (Besley, Figtree, Monaspace Neon), so a
   story renders the same on every machine.
 
 ## Visual checks
