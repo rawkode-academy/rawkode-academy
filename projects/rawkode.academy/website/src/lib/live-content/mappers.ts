@@ -347,6 +347,7 @@ export function mapShow(raw: Raw): ShowData {
 		hosts: refs("people", raw.hosts),
 		publish: bool(raw.published, false),
 		cover: cover(raw.coverUrl, raw.coverAlt, raw.coverWidth, raw.coverHeight),
+		logo: cover(raw.logoUrl, raw.logoAlt, raw.logoWidth, raw.logoHeight),
 		podcast:
 			podcast && str(podcast.email)
 				? compact({
