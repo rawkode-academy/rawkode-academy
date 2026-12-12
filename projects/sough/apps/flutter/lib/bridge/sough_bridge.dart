@@ -29,6 +29,9 @@ abstract class SoughBridge {
   /// Broadcast stream of audio playback state changes (ExoPlayer / simulator).
   Stream<PlaybackState> get playbackStream;
 
+  /// Reports completion from a media session outside the Flutter UI.
+  void setEpisodePlayedListener(void Function(String id)? listener);
+
   /// Registers listener called when OAuth browser sign-in starts (`url`) or ends (`null`).
   void setPendingSignInListener(void Function(String? url)? listener);
 

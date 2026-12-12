@@ -29,11 +29,20 @@ class SoughController extends ChangeNotifier {
     articles.includeBookmark = isArticle;
     _playbackSub = bridge.playbackStream.listen((next) {
       final prev = _playback;
+      if (prev.episodeId != next.episodeId) _currentPlayed = null;
       _playback = next;
       playbackNotifier.value = next;
       if (prev.episodeId != next.episodeId ||
           prev.isPlaying != next.isPlaying ||
           prev.hasEpisode != next.hasEpisode) {
+        notifyListeners();
+      }
+    });
+    bridge.setEpisodePlayedListener((id) async {
+      try {
+        await _applyPlayed(id, true);
+      } catch (e) {
+        _errorMessage = 'Could not refresh played episodes: $e';
         notifyListeners();
       }
     });
@@ -541,6 +550,7 @@ class SoughController extends ChangeNotifier {
         }
         changed++;
       }
+      if (episodesOnly && ids.contains(_playback.episodeId)) _currentPlayed = true;
       final noun = episodesOnly ? 'episode' : 'article';
       _statusMessage = 'Marked $changed $noun${changed == 1 ? '' : 's'} as '
           '${episodesOnly ? 'played' : 'read'}.';
@@ -557,14 +567,32 @@ class SoughController extends ChangeNotifier {
     }
   }
 
+  bool? _currentPlayed;
+  bool? get currentPlayed => _currentPlayed;
+
+  Future<void> markPlayingEpisode(String id) async {
+    final current = _playback;
+    if (id != current.episodeId) return;
+    await bridge.updatePlaybackProgress(id, current.positionMs, played: true);
+    if (id == _playback.episodeId && _playback.isPlaying) {
+      await bridge.pausePlayback();
+    }
+    await _applyPlayed(id, true);
+  }
+
   Future<void> markEpisodePlayed(FeedItem episode, bool played) async {
     await bridge.updatePlaybackProgress(
       episode.id,
       played ? 0 : episode.positionMs,
       played: played,
     );
-    _patchEverywhere(episode.id, (i) => i.copyWith(isPlayed: played));
-    if (played && episodes.unreadOnly) episodes.remove(episode.id);
+    await _applyPlayed(episode.id, played);
+  }
+
+  Future<void> _applyPlayed(String id, bool played) async {
+    if (_playback.episodeId == id) _currentPlayed = played;
+    _patchEverywhere(id, (i) => i.copyWith(isPlayed: played, isRead: played || i.isRead));
+    if (played && episodes.unreadOnly) episodes.remove(id);
     await _refreshSummaries();
     notifyListeners();
   }
@@ -703,6 +731,7 @@ class SoughController extends ChangeNotifier {
     downloads.dispose();
     videos.dispose();
     playbackNotifier.dispose();
+    bridge.setEpisodePlayedListener(null);
     bridge.setPendingSignInListener(null);
     super.dispose();
   }

@@ -32,6 +32,7 @@ class _NowPlayingSheetBodyState extends State<_NowPlayingSheetBody> {
   String? _loadedEpisodeId;
   FeedItemDetail? _detail;
   double? _scrubMs;
+  bool _markingPlayed = false;
 
   @override
   void initState() {
@@ -48,12 +49,27 @@ class _NowPlayingSheetBodyState extends State<_NowPlayingSheetBody> {
 
   void _syncDetailIfNeeded() {
     final epId = widget.controller.playback.episodeId;
-    if (epId == null || epId == _loadedEpisodeId) return;
+    if (epId == _loadedEpisodeId) return;
     _loadedEpisodeId = epId;
+    _detail = null;
+    if (epId == null) return;
     widget.controller.getItemDetail(epId).then((detail) {
       if (!mounted || widget.controller.playback.episodeId != epId) return;
       setState(() => _detail = detail);
     }).catchError((Object _) {});
+  }
+
+  Future<void> _markPlayed(String id) async {
+    setState(() => _markingPlayed = true);
+    try {
+      await widget.controller.markPlayingEpisode(id);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
+      }
+    } finally {
+      if (mounted) setState(() => _markingPlayed = false);
+    }
   }
 
   Future<void> _moveQueueItemUp(List<FeedItem> queue, int index) async {
@@ -85,6 +101,8 @@ class _NowPlayingSheetBodyState extends State<_NowPlayingSheetBody> {
             final prefs = widget.controller.preferences;
             final queue = widget.controller.queue;
             final detail = _detail;
+            final id = pb.episodeId;
+            final played = widget.controller.currentPlayed ?? detail?.summary.isPlayed ?? false;
             final durationMs = pb.durationMs > 0 ? pb.durationMs : 1;
             final effectivePos = (_scrubMs ?? pb.positionMs.toDouble()).clamp(0.0, durationMs.toDouble());
             final remainingMs = (pb.durationMs - effectivePos.round()).clamp(0, durationMs);
@@ -108,10 +126,18 @@ class _NowPlayingSheetBodyState extends State<_NowPlayingSheetBody> {
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: <Widget>[
-                      Text(
-                        'Now playing',
-                        style: textTheme.titleSmall?.copyWith(color: scheme.onSurfaceVariant),
+                      Expanded(
+                        child: Text(
+                          'Now playing',
+                          style: textTheme.titleSmall?.copyWith(color: scheme.onSurfaceVariant),
+                        ),
                       ),
+                      if (id != null)
+                        TextButton.icon(
+                          onPressed: played || _markingPlayed ? null : () => _markPlayed(id),
+                          icon: Icon(played ? Icons.check_circle : Icons.check_circle_outline),
+                          label: Text(played ? 'Played' : 'Mark played'),
+                        ),
                       IconButton(
                         tooltip: 'Close player',
                         onPressed: () => Navigator.of(context).pop(),

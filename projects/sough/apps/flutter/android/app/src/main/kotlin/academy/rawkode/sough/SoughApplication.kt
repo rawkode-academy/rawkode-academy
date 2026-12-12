@@ -1,9 +1,12 @@
 package academy.rawkode.sough
 
 import android.app.Application
+import kotlinx.coroutines.flow.MutableSharedFlow
 import java.io.File
 
 class SoughApplication : Application() {
+    internal val playedEpisodes = MutableSharedFlow<String>()
+
     val soughDataDir: File by lazy {
         File(filesDir, "sough").apply { mkdirs() }
     }

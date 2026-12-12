@@ -20,6 +20,148 @@ class _TestThemePort implements ThemePlatformPort {
 }
 
 void main() {
+  testWidgets('Now playing marks the active episode and pauses without skipping', (tester) async {
+    final bridge = LocalSoughBridge(seedSamples: true);
+    final theme = ThemeController(platformPort: _TestThemePort(), initialPreset: ThemePresetId.sough);
+    addTearDown(() async {
+      await bridge.pausePlayback();
+      await tester.pumpWidget(const SizedBox.shrink());
+      bridge.dispose();
+      theme.dispose();
+    });
+    await tester.pumpWidget(SoughApp(bridge: bridge, themeController: theme));
+    await tester.pumpAndSettle();
+    final before = await bridge.listQueue();
+    await bridge.playEpisode(before.first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(before.first.title).last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Mark played'));
+    await tester.pumpAndSettle();
+    expect(find.text('Played'), findsOneWidget);
+    expect(find.byTooltip('Play'), findsWidgets);
+    final after = await bridge.listQueue();
+    expect(after.map((ep) => ep.id), before.map((ep) => ep.id));
+    expect(after.first.isPlayed, isTrue);
+    expect(after.last.isPlayed, isFalse);
+    expect((await bridge.countNewItems()).episodes, 2);
+  });
+
+  testWidgets('mark by age reaches all shows from Feeds, Shows and Episodes', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(360, 800);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final bridge = LocalSoughBridge(seedSamples: true);
+    final theme = ThemeController(platformPort: _TestThemePort(), initialPreset: ThemePresetId.sough);
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      bridge.dispose();
+      theme.dispose();
+    });
+    await tester.pumpWidget(SoughApp(bridge: bridge, themeController: theme));
+    await tester.pumpAndSettle();
+    Future<void> tap(Finder target) async {
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+    }
+
+    await tap(find.byIcon(Icons.library_books_outlined));
+    await tap(find.text('Podcasts · 2'));
+    await tap(find.text('Mark by age'));
+    await tap(find.text('90 days'));
+    await tap(find.text('Review'));
+    expect(find.textContaining('3 episodes older than 90 days across all shows'), findsOneWidget);
+    await tap(find.text('Cancel'));
+    await tap(find.byIcon(Icons.podcasts_outlined));
+    await tap(find.text('Mark by age'));
+    await tap(find.text('Cancel'));
+    await tap(find.text('Episodes · 3'));
+    await tap(find.text('Mark by age'));
+    await tester.enterText(find.byType(TextField), '0');
+    await tester.pumpAndSettle();
+    expect(tester.widget<FilledButton>(find.widgetWithText(FilledButton, 'Review')).onPressed, isNull);
+    await tester.enterText(find.byType(TextField), '12');
+    await tester.pumpAndSettle();
+    await tap(find.text('Review'));
+    expect(find.textContaining('3 episodes older than 12 days across all shows'), findsOneWidget);
+    await tap(find.text('Mark as played'));
+    expect((await bridge.countNewItems()).episodes, 0);
+  });
+
+  testWidgets('large libraries keep feeds visible and combine folder and search filters', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(360, 800);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final bridge = LocalSoughBridge(seedSamples: true);
+    for (var i = 0; i < 10; i++) {
+      await bridge.upsertFolder('Folder $i');
+    }
+    final theme = ThemeController(platformPort: _TestThemePort(), initialPreset: ThemePresetId.sough);
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      bridge.dispose();
+      theme.dispose();
+    });
+    await tester.pumpWidget(SoughApp(bridge: bridge, themeController: theme));
+    await tester.pumpAndSettle();
+    Future<void> tap(Finder target) async {
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+    }
+    await tap(find.byIcon(Icons.library_books_outlined));
+    expect(tester.getTopLeft(find.byTooltip('Feed options').first).dy, lessThan(220));
+    expect(find.text('Folder 9'), findsNothing);
+    await tap(find.text('All folders'));
+    await tester.enterText(find.byType(TextField), 'protocol');
+    await tester.pumpAndSettle();
+    await tap(find.text('Systems & Protocol'));
+    expect(find.byTooltip('Feed options'), findsNWidgets(2));
+    await tap(find.byTooltip('Search feeds'));
+    await tester.enterText(find.byType(TextField), 'open web');
+    await tester.pumpAndSettle();
+    expect(find.text('Open Web Reader Dispatch'), findsOneWidget);
+    expect(find.byTooltip('Feed options'), findsOneWidget);
+    await tap(find.byTooltip('Close search'));
+    await tap(find.byTooltip('Clear folder'));
+    expect(find.byTooltip('Feed options'), findsNWidgets(4));
+  });
+
+  testWidgets('podcast header and settings clear the system status bar', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.padding = const FakeViewPadding(top: 48);
+    addTearDown(tester.view.resetPadding);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final bridge = LocalSoughBridge(seedSamples: true);
+    final theme = ThemeController(platformPort: _TestThemePort(), initialPreset: ThemePresetId.sough);
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      bridge.dispose();
+      theme.dispose();
+    });
+
+    await tester.pumpWidget(SoughApp(bridge: bridge, themeController: theme));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.podcasts_outlined));
+    await tester.pumpAndSettle();
+    for (final target in [
+      find.text('Podcasts').first,
+      find.byTooltip('Search'),
+      find.byTooltip('Add podcast'),
+      find.byTooltip('Mark episodes as played'),
+    ]) {
+      expect(tester.getTopLeft(target).dy, greaterThanOrEqualTo(48));
+    }
+
+    await tester.tap(find.byIcon(Icons.settings_outlined));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(find.text('ATProto personal space')).dy, greaterThanOrEqualTo(48));
+  });
+
   testWidgets('boots immediately in local-first mode without login wall and plays sample podcast',
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(430, 900);

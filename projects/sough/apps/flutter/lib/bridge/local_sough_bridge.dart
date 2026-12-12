@@ -45,6 +45,9 @@ class LocalSoughBridge implements SoughBridge {
   Stream<PlaybackState> get playbackStream => _playbackController.stream;
 
   @override
+  void setEpisodePlayedListener(void Function(String id)? listener) {}
+
+  @override
   void setPendingSignInListener(void Function(String? url)? listener) {
     _pendingSignInListener = listener;
   }

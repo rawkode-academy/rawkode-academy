@@ -7,13 +7,17 @@
     <path
         android:fillColor="#B5F9D9"
         android:fillType="evenOdd"
-        android:pathData="M36 30A42 42 0 0 1 78 72A5 5 0 0 1 68 72A32 32 0 0 0 36 40A5 5 0 0 1 36 30Z" />
-    <path
-        android:fillColor="#36D6C0"
-        android:fillType="evenOdd"
-        android:pathData="M36 47A25 25 0 0 1 61 72A5 5 0 0 1 51 72A15 15 0 0 0 36 57A5 5 0 0 1 36 47Z" />
+        android:pathData="M28 44H33L44 34Q49 30 49 37V71Q49 78 44 74L33 64H28Q23 64 23 59V49Q23 44 28 44Z" />
     <path
         android:fillColor="#FFB454"
         android:fillType="evenOdd"
-        android:pathData="M44 70A7 7 0 1 1 30 70A7 7 0 1 1 44 70Z" />
+        android:pathData="M62 62A5 5 0 1 1 52 62A5 5 0 1 1 62 62Z" />
+    <path
+        android:fillColor="#36D6C0"
+        android:fillType="evenOdd"
+        android:pathData="M56 45A18 18 0 0 1 74 63A3.5 3.5 0 0 1 67 63A11 11 0 0 0 56 52A3.5 3.5 0 0 1 56 45Z" />
+    <path
+        android:fillColor="#B5F9D9"
+        android:fillType="evenOdd"
+        android:pathData="M56 33A30 30 0 0 1 86 63A3.5 3.5 0 0 1 79 63A23 23 0 0 0 56 40A3.5 3.5 0 0 1 56 33Z" />
 </vector>

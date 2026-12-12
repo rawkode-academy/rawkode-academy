@@ -122,6 +122,9 @@ class SoughBridgePlugin(
 
     fun attachChannel(channel: MethodChannel) {
         this.channel = channel
+        scope.launch {
+            app.playedEpisodes.collect { id -> channel.invokeMethod("onEpisodePlayed", id) }
+        }
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
