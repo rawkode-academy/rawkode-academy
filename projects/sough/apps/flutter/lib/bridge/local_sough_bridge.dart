@@ -91,6 +91,45 @@ class LocalSoughBridge implements SoughBridge {
     );
   }
 
+  int? _cutoff;
+  final _saved = <String, SavedItem>{};
+  final _firstSeen = <String, int>{};
+
+  @override
+  Future<int?> caughtUpThrough() async => _cutoff;
+
+  @override
+  Future<void> catchUpThrough(int seconds) async {
+    if (seconds < 0 || seconds > DateTime.now().millisecondsSinceEpoch ~/ 1000) {
+      throw ArgumentError('Invalid catch-up date');
+    }
+    if (seconds > (_cutoff ?? -1)) _cutoff = seconds;
+  }
+
+  bool _visible(FeedItem item) {
+    final timestamp = item.publishedAt > 0 ? item.publishedAt :
+        _firstSeen.putIfAbsent(item.id, () => DateTime.now().millisecondsSinceEpoch ~/ 1000);
+    return timestamp > (_cutoff ?? -1);
+  }
+
+  @override
+  Future<List<SavedItem>> savedItems() async => _saved.values.toList();
+
+  void _save(String id, {bool? bookmark, bool? later}) {
+    final item = _items[id]?.summary;
+    final old = _saved[id];
+    final b = bookmark ?? old?.bookmark ?? item?.isBookmarked ?? false;
+    final r = later ?? old?.readLater ?? false;
+    if (!b && !r) {
+      _saved.remove(id);
+    } else if (item != null || old != null) {
+      _saved[id] = SavedItem(id, item?.title ?? old!.title, item?.link ?? old?.link, b, r);
+    }
+  }
+
+  @override
+  Future<void> readLater(String id, bool enabled) async => _save(id, later: enabled);
+
   @override
   Future<List<SoughFolder>> listFolders() async {
     final list = _folders.values.toList()
@@ -409,6 +448,7 @@ class LocalSoughBridge implements SoughBridge {
 
     for (final detail in _items.values) {
       final item = detail.summary;
+      if (scope != ItemScope.bookmarks && scope != ItemScope.downloaded && !_visible(item)) continue;
       if (feedId != null && item.feedId != feedId) continue;
       if (folderId != null) {
         final sub = _subscriptions[item.feedId];
@@ -457,6 +497,7 @@ class LocalSoughBridge implements SoughBridge {
       final sub = _subscriptions[item.feedId];
       if (sub == null) continue;
       final cls = sub.kind.classify(isAudio: item.isAudio);
+      if (!_visible(item)) continue;
       final isNew = cls == ItemClass.podcast ? !item.isPlayed : !item.isRead;
       if (isNew) out[item.feedId] = (out[item.feedId] ?? 0) + 1;
     }
@@ -474,6 +515,7 @@ class LocalSoughBridge implements SoughBridge {
       final sub = _subscriptions[item.feedId];
       if (sub == null) continue;
       final cls = sub.kind.classify(isAudio: item.isAudio);
+      if (!_visible(item)) continue;
       final isNew = cls == ItemClass.podcast ? !item.isPlayed : !item.isRead;
       if (!isNew) continue;
       switch (cls) {
@@ -535,6 +577,7 @@ class LocalSoughBridge implements SoughBridge {
 
   @override
   Future<void> toggleBookmark(String itemId, bool bookmarked) async {
+    _save(itemId, bookmark: bookmarked);
     final existing = _items[itemId];
     if (existing == null) return;
     _items[itemId] = FeedItemDetail(
@@ -665,9 +708,6 @@ class LocalSoughBridge implements SoughBridge {
 
   @override
   Future<void> playEpisode(FeedItem episode) async {
-    if (!_queueIds.contains(episode.id)) {
-      _queueIds.insert(0, episode.id);
-    }
     final latest = _items[episode.id]?.summary ?? episode;
     final sub = _subscriptions[latest.feedId];
     final initialSpeed =
@@ -836,6 +876,8 @@ class LocalSoughBridge implements SoughBridge {
         durationMs: _playback.durationMs,
         played: true,
       );
+      final idx = _queueIds.indexOf(finishedId);
+      if (idx >= 0) await removeFromQueue(finishedId);
       if (_sleepEndOfEpisode) {
         _sleepEndOfEpisode = false;
         _stopTicker();
@@ -847,9 +889,8 @@ class LocalSoughBridge implements SoughBridge {
         _emitPlayback();
         return;
       }
-      final idx = _queueIds.indexOf(finishedId);
-      if (idx >= 0 && idx + 1 < _queueIds.length) {
-        final next = _items[_queueIds[idx + 1]]?.summary;
+      if (idx >= 0 && idx < _queueIds.length) {
+        final next = _items[_queueIds[idx]]?.summary;
         if (next != null) {
           await playEpisode(next);
           return;
@@ -1084,6 +1125,9 @@ class LocalSoughBridge implements SoughBridge {
           'Material You extracts harmonised neutral and accent tones directly from the listener’s Android wallpaper.',
     );
 
+    for (final row in _items.values) {
+      if (row.summary.isBookmarked) _save(row.summary.id, bookmark: true);
+    }
     if (!_queueIds.contains(ep1.id)) _queueIds.add(ep1.id);
     if (!_queueIds.contains(ep2.id)) _queueIds.add(ep2.id);
   }
@@ -1115,8 +1159,7 @@ class LocalSoughBridge implements SoughBridge {
         publishedAt: _publicationTime(
           _extractTag(block, 'pubDate') ??
               _extractTag(block, 'published') ??
-              _extractTag(block, 'dc:date') ??
-              _extractTag(block, 'updated'),
+              _extractTag(block, 'dc:date'),
         ),
         audioUrl: audioUrl,
       );

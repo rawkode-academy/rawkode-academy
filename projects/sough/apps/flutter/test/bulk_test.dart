@@ -4,6 +4,22 @@ import 'package:sough/bridge/models.dart';
 import 'package:sough/state/sough_controller.dart';
 
 void main() {
+  test('Saved survives catch-up and unsubscribe until the last reason is removed', () async {
+    final bridge = LocalSoughBridge(seedSamples: true);
+    addTearDown(bridge.dispose);
+    final item = (await bridge.listItems(scope: ItemScope.articles)).first;
+    await bridge.toggleBookmark(item.id, true);
+    await bridge.readLater(item.id, true);
+    await bridge.catchUpThrough(DateTime.now().millisecondsSinceEpoch ~/ 1000);
+    expect(await bridge.listItems(scope: ItemScope.articles), isEmpty);
+    await bridge.unsubscribeFeed(item.feedId);
+    await bridge.toggleBookmark(item.id, false);
+    final saved = (await bridge.savedItems()).singleWhere((s) => s.id == item.id);
+    expect(saved.readLater, isTrue);
+    expect(saved.bookmark, isFalse);
+    await bridge.readLater(item.id, false);
+    expect((await bridge.savedItems()).any((s) => s.id == item.id), isFalse);
+  });
   test('saved and filtered article actions exclude podcasts', () async {
     final bridge = LocalSoughBridge(seedSamples: true);
     final controller = SoughController(bridge: bridge);

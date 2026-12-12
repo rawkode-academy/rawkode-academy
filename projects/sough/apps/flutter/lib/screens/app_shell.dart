@@ -39,6 +39,7 @@ class _AppShellState extends State<AppShell> {
   void initState() {
     super.initState();
     widget.controller.addListener(_handleControllerMessages);
+    _handleControllerMessages();
   }
 
   @override
@@ -47,7 +48,48 @@ class _AppShellState extends State<AppShell> {
     super.dispose();
   }
 
+  bool _promptOpen = false;
+
+  Future<void> _chooseLookback() async {
+    final controller = widget.controller;
+    final now = DateTime.now();
+    final choice = await showDialog<int>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: const Text('How far back do you want to go?'),
+        children: [
+          const Padding(
+            padding: EdgeInsets.fromLTRB(24, 4, 24, 12),
+            child: Text('This sets the starting point for all feeds and podcasts. Saved items stay available.'),
+          ),
+          for (final option in {0: 'From now', 1: '24 hours', 7: '7 days', -1: 'Pick a date'}.entries)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(context, option.key),
+              child: Text(option.value),
+            ),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    final date = choice == -1 ? await showDatePicker(
+      context: context, firstDate: DateTime(1970, 1, 2), lastDate: now, initialDate: now,
+    ) : choice == null ? null : DateTime.now().subtract(Duration(days: choice));
+    if (!mounted) return;
+    if (date == null) {
+      controller.dismissLookback();
+    } else {
+      await controller.catchUp(date);
+    }
+    _promptOpen = false;
+  }
+
   void _handleControllerMessages() {
+    if (widget.controller.needsLookback && !_promptOpen) {
+      _promptOpen = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _chooseLookback();
+      });
+    }
     final err = widget.controller.errorMessage;
     final status = widget.controller.statusMessage;
     if ((err != null && err != _lastDisplayedError) ||

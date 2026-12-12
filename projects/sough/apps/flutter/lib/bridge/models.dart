@@ -654,3 +654,13 @@ class PickedOpmlFile {
   final String filename;
   final List<int> bytes;
 }
+
+/// A durable reference can outlive the cached article or episode.
+class SavedItem {
+  const SavedItem(this.id, this.title, this.link, this.bookmark, this.readLater);
+  final String id;
+  final String title;
+  final String? link;
+  final bool bookmark;
+  final bool readLater;
+}

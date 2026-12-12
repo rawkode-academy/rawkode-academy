@@ -1,6 +1,7 @@
 package academy.rawkode.sough
 
 internal interface SoughNativeRuntime {
+    suspend fun consumeQueueEntry(itemId: String) {}
     suspend fun listQueue(): List<AutoEpisodeRecord>
     suspend fun listAutoPodcasts(): List<AutoPodcastRecord>
     suspend fun listAutoEpisodes(

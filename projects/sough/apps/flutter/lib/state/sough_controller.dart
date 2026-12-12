@@ -160,11 +160,78 @@ class SoughController extends ChangeNotifier {
     notifyListeners();
   }
 
+  List<SavedItem> saved = const [];
+  bool needsLookback = false;
+  bool _dismissed = false;
+  bool _restored = false;
+  Timer? _syncTimer;
+  bool _closed = false;
+
+  bool isLater(String id) => saved.any((s) => s.id == id && s.readLater);
+
+  void _scheduleSync([Duration delay = const Duration(seconds: 2)]) {
+    if (!_accountStatus.signedIn || _closed) return;
+    _syncTimer?.cancel();
+    _syncTimer = Timer(delay, () {
+      if (_syncing) {
+        _scheduleSync();
+      } else {
+        unawaited(syncNow(quiet: true));
+      }
+    });
+  }
+
+  Future<void> _afterPull() async {
+    // Only a complete successful pull can establish a missing checkpoint.
+    final missing = await bridge.caughtUpThrough() == null;
+    needsLookback = missing && !_dismissed;
+    if (!_restored && !missing) {
+      _restored = true;
+      await _reloadState();
+      notifyListeners();
+      await bridge.refreshAllFeeds();
+    }
+    await _reloadState();
+  }
+
+  void dismissLookback() {
+    _dismissed = true;
+    needsLookback = false;
+    notifyListeners();
+  }
+
+  Future<void> catchUp(DateTime date) async {
+    try {
+      await bridge.catchUpThrough(date.toUtc().millisecondsSinceEpoch ~/ 1000);
+      needsLookback = false;
+      if (_accountStatus.signedIn) {
+        await syncNow(quiet: true);
+      } else {
+        await _reloadState();
+      }
+    } catch (e) {
+      _errorMessage = e.toString();
+    }
+    notifyListeners();
+  }
+
+  Future<void> readLater(String id, bool enabled) async {
+    await bridge.readLater(id, enabled);
+    saved = await bridge.savedItems();
+    _scheduleSync();
+    notifyListeners();
+  }
+
   Future<void> initialise() async {
     _loading = true;
     notifyListeners();
     try {
-      await _reloadState();
+      _accountStatus = await bridge.accountStatus();
+      if (_accountStatus.signedIn) {
+        await syncNow(quiet: true);
+      } else {
+        await _reloadState();
+      }
     } catch (e) {
       _errorMessage = e.toString();
     } finally {
@@ -189,6 +256,7 @@ class SoughController extends ChangeNotifier {
       bridge.listItems(scope: ItemScope.podcasts, unreadOnly: true, limit: 6),
       bridge.listItems(scope: ItemScope.articles, unreadOnly: true, limit: 6),
     ]);
+    saved = await bridge.savedItems();
     _accountStatus = results[0] as AccountStatus;
     _folders = results[1] as List<SoughFolder>;
     _subscriptions = results[2] as List<Subscription>;
@@ -264,15 +332,17 @@ class SoughController extends ChangeNotifier {
     }
   }
 
-  Future<void> syncNow() async {
+  Future<void> syncNow({bool quiet = false}) async {
     _syncing = true;
     _errorMessage = null;
     notifyListeners();
     try {
       final summary = await bridge.syncSpace();
-      await _reloadState();
-      _statusMessage = 'Synced ${summary.pulled} pulled, ${summary.pushed} pushed.';
+      await _afterPull();
+      if (!quiet) _statusMessage = 'Synced ${summary.pulled} pulled, ${summary.pushed} pushed.';
     } catch (e) {
+      await _reloadState();
+      _scheduleSync(const Duration(minutes: 1));
       _errorMessage = e.toString();
     } finally {
       _syncing = false;
@@ -287,10 +357,12 @@ class SoughController extends ChangeNotifier {
     try {
       _accountStatus = await bridge.signIn(handle);
       _pendingSignInUrl = null;
-      await _reloadState();
+      await _afterPull();
       _statusMessage = 'Connected ATProto space for ${_accountStatus.handle ?? handle}.';
       return true;
     } catch (e) {
+      await _reloadState();
+      _scheduleSync(const Duration(minutes: 1));
       _errorMessage = e.toString();
       return false;
     } finally {
@@ -327,6 +399,8 @@ class SoughController extends ChangeNotifier {
     _errorMessage = null;
     notifyListeners();
     try {
+      _syncTimer?.cancel();
+      _restored = needsLookback = _dismissed = false;
       await bridge.signOut();
       await _reloadState();
       _statusMessage = 'Signed out. Your local library remains on this device.';
@@ -351,8 +425,10 @@ class SoughController extends ChangeNotifier {
       final isYoutube = resolved.contains('youtube.com/feeds/videos.xml');
       if (isYoutube && (kind == null || kind == FeedKind.mixed)) kind = FeedKind.video;
       var sub = await bridge.subscribeFeed(resolved, folderIds: folderIds);
+      _scheduleSync();
       if (kind != null && kind != FeedKind.mixed && kind != sub.kind) {
         sub = await bridge.updateSubscription(sub.id, kind: kind);
+        _scheduleSync();
       }
       await _reloadState();
       _statusMessage = 'Subscribed to ${sub.displayTitle}.';
@@ -408,6 +484,7 @@ class SoughController extends ChangeNotifier {
         playbackSpeedMillis: playbackSpeedMillis,
         kind: kind,
       );
+      _scheduleSync();
       await _reloadState();
       notifyListeners();
       return updated;
@@ -421,6 +498,7 @@ class SoughController extends ChangeNotifier {
   Future<void> unsubscribeFeed(String feedId) async {
     try {
       await bridge.unsubscribeFeed(feedId);
+      _scheduleSync();
       await _reloadState();
       _statusMessage = 'Unsubscribed.';
       notifyListeners();
@@ -433,6 +511,7 @@ class SoughController extends ChangeNotifier {
   Future<SoughFolder?> upsertFolder(String name) async {
     try {
       final folder = await bridge.upsertFolder(name);
+      _scheduleSync();
       await _reloadState();
       notifyListeners();
       return folder;
@@ -446,6 +525,7 @@ class SoughController extends ChangeNotifier {
   Future<void> deleteFolder(String folderId) async {
     try {
       await bridge.deleteFolder(folderId);
+      _scheduleSync();
       if (_selectedFolderId == folderId) _selectedFolderId = null;
       await _reloadState();
       notifyListeners();
@@ -466,6 +546,7 @@ class SoughController extends ChangeNotifier {
     notifyListeners();
     try {
       final res = await bridge.importOpml(xmlBytes, refreshAfter: refreshAfter);
+      _scheduleSync();
       await _reloadState();
       _statusMessage =
           'Imported ${res.addedFeeds} feed${res.addedFeeds == 1 ? '' : 's'}'
@@ -606,6 +687,8 @@ class SoughController extends ChangeNotifier {
 
   Future<void> toggleBookmark(String itemId, bool bookmarked) async {
     await bridge.toggleBookmark(itemId, bookmarked);
+    saved = await bridge.savedItems();
+    _scheduleSync();
     _patchEverywhere(itemId, (i) => i.copyWith(isBookmarked: bookmarked));
     if (!bookmarked && _readFilter == ReadFilter.bookmarked) {
       articles.remove(itemId);
@@ -678,22 +761,26 @@ class SoughController extends ChangeNotifier {
 
   Future<void> enqueueItem(String itemId, {bool playNext = false}) async {
     _queue = await bridge.enqueueItem(itemId, playNext: playNext);
+    _scheduleSync();
     _statusMessage = playNext ? 'Added to play next.' : 'Added to queue.';
     notifyListeners();
   }
 
   Future<void> removeFromQueue(String itemId) async {
     _queue = await bridge.removeFromQueue(itemId);
+    _scheduleSync();
     notifyListeners();
   }
 
   Future<void> reorderQueue(List<String> orderedIds) async {
     _queue = await bridge.reorderQueue(orderedIds);
+    _scheduleSync();
     notifyListeners();
   }
 
   Future<void> clearQueue() async {
     await bridge.clearQueue();
+    _scheduleSync();
     _queue = const <FeedItem>[];
     notifyListeners();
   }
@@ -712,6 +799,7 @@ class SoughController extends ChangeNotifier {
       skipForwardSeconds: skipForwardSeconds,
       skipBackSeconds: skipBackSeconds,
     );
+    _scheduleSync();
     _statusMessage = 'Playback defaults saved.';
     notifyListeners();
   }
@@ -725,6 +813,8 @@ class SoughController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _closed = true;
+    _syncTimer?.cancel();
     unawaited(_playbackSub?.cancel());
     articles.dispose();
     episodes.dispose();

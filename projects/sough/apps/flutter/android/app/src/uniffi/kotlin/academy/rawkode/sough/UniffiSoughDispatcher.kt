@@ -84,6 +84,20 @@ private class UniffiSoughDispatcher(
                 client.signOut()
                 null
             }
+            "caughtUpThrough" -> client.caughtUpThrough()
+            "catchUpThrough" -> {
+                client.catchUpThrough(requireNotNull(call.argument<Number>("seconds")).toLong())
+                null
+            }
+            "savedItems" -> client.savedItems().map {
+                mapOf("id" to it.id, "title" to it.title, "link" to it.link,
+                    "bookmark" to it.bookmark, "readLater" to it.readLater)
+            }
+            "readLater" -> {
+                client.readLater(requireNotNull(call.argument<String>("itemId")),
+                    requireNotNull(call.argument<Boolean>("enabled")))
+                null
+            }
             "syncSpace" -> syncMap(client.syncSpace())
             "listFolders" -> client.listFolders().map(::folderMap)
             "upsertFolder" -> {

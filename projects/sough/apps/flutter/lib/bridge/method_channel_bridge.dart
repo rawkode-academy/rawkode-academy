@@ -123,6 +123,26 @@ class MethodChannelSoughBridge implements SoughBridge {
   }
 
   @override
+  Future<int?> caughtUpThrough() => _invoke<int?>('caughtUpThrough');
+
+  @override
+  Future<void> catchUpThrough(int seconds) =>
+      _invoke<void>('catchUpThrough', {'seconds': seconds});
+
+  @override
+  Future<void> readLater(String id, bool enabled) =>
+      _invoke<void>('readLater', {'itemId': id, 'enabled': enabled});
+
+  @override
+  Future<List<SavedItem>> savedItems() async {
+    final rows = await _invoke<List<dynamic>>('savedItems');
+    return rows.whereType<Map<dynamic, dynamic>>().map((m) => SavedItem(
+      m['id'] as String, m['title'] as String, m['link'] as String?,
+      m['bookmark'] as bool, m['readLater'] as bool,
+    )).toList();
+  }
+
+  @override
   Future<List<SoughFolder>> listFolders() async {
     final list = await _invoke<List<dynamic>>('listFolders');
     return list.whereType<Map<dynamic, dynamic>>().map((m) => SoughFolder.fromMap(_asStringKeyMap(m))).toList();

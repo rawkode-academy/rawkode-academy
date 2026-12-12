@@ -51,6 +51,8 @@ void handleEpisodeAction(
       } else {
         controller.downloadEpisode(ep.id);
       }
+    case 'later':
+      controller.readLater(ep.id, true);
     case 'bookmark':
       controller.toggleBookmark(ep.id, !ep.isBookmarked);
     case 'played':

@@ -99,7 +99,16 @@ class SoughMediaLibraryService : MediaLibraryService() {
                 }
             }
 
+            private var previousId: String? = null
+
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                val finished = previousId
+                previousId = extractEpisodeId(mediaItem?.mediaId)
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && finished != null) {
+                    serviceScope.launch(Dispatchers.IO) {
+                        runCatching { runtime.consumeQueueEntry(finished) }
+                    }
+                }
                 val status = mediaItem?.mediaMetadata?.extras?.getInt(MediaConstants.EXTRAS_KEY_COMPLETION_STATUS)
                 mediaLibrarySession?.setMediaButtonPreferences(
                     listOf(playedButton(status == MediaConstants.EXTRAS_VALUE_COMPLETION_STATUS_FULLY_PLAYED)),
@@ -122,6 +131,7 @@ class SoughMediaLibraryService : MediaLibraryService() {
                                     durationMs = dur,
                                     played = true,
                                 )
+                                runtime.consumeQueueEntry(epId)
                             }
                         }
                     }
