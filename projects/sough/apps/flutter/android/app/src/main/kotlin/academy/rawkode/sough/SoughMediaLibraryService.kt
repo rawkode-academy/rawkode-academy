@@ -227,28 +227,28 @@ class SoughMediaLibraryService : MediaLibraryService() {
         ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
             val safeLimit = pageSize.coerceIn(1, 100)
             return serviceScope.future(Dispatchers.IO) {
-                val items: List<MediaItem> = when {
-                    parentId == ROOT_ID -> rootCategories()
-                    parentId == QUEUE_ID -> runtime.listQueue().map(::episodeToMediaItem)
-                    parentId == DOWNLOADS_ID -> runtime
-                        .listAutoEpisodes(feedId = null, downloadedOnly = true, limit = safeLimit)
-                        .map(::episodeToMediaItem)
-                    parentId == LATEST_ID -> runtime
-                        .listAutoEpisodes(feedId = null, downloadedOnly = false, limit = safeLimit)
-                        .map(::episodeToMediaItem)
-                    parentId == PODCASTS_ID -> runtime.listAutoPodcasts().map(::podcastToMediaItem)
-                    parentId.startsWith(FEED_PREFIX) -> {
-                        val feedId = parentId.removePrefix(FEED_PREFIX)
-                        runtime
-                            .listAutoEpisodes(feedId = feedId, downloadedOnly = false, limit = safeLimit)
-                            .map(::episodeToMediaItem)
-                    }
+                val offset = browseOffset(page, safeLimit)
+                val items = when {
+                    parentId == ROOT_ID -> rootCategories().drop(offset).take(safeLimit)
+                    parentId == QUEUE_ID -> runtime.listQueue()
+                        .drop(offset).take(safeLimit).map(::episodeToMediaItem)
+                    parentId == PODCASTS_ID -> runtime.listAutoPodcasts()
+                        .sortedWith(
+                            compareByDescending<AutoPodcastRecord> { it.unplayedCount > 0 }
+                                .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title },
+                        )
+                        .drop(offset).take(safeLimit).map(::podcastToMediaItem)
+                    parentId == DOWNLOADS_ID || parentId == LATEST_ID || parentId.startsWith(FEED_PREFIX) ->
+                        runtime.listAutoEpisodes(
+                            feedId = parentId.takeIf { it.startsWith(FEED_PREFIX) }?.removePrefix(FEED_PREFIX),
+                            downloadedOnly = parentId == DOWNLOADS_ID,
+                            unplayedOnly = parentId == LATEST_ID,
+                            limit = safeLimit,
+                            offset = offset,
+                        ).map(::episodeToMediaItem)
                     else -> emptyList()
                 }
-                val start = (page * safeLimit).coerceAtMost(items.size)
-                val end = (start + safeLimit).coerceAtMost(items.size)
-                val pageItems = ImmutableList.copyOf(items.subList(start, end))
-                LibraryResult.ofItemList(pageItems, params)
+                LibraryResult.ofItemList(ImmutableList.copyOf(items), params)
             }
         }
 
@@ -294,10 +294,9 @@ class SoughMediaLibraryService : MediaLibraryService() {
         ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
             val safeLimit = pageSize.coerceIn(1, 50)
             return serviceScope.future(Dispatchers.IO) {
-                val results = runtime.searchAudioItems(query, safeLimit).map(::episodeToMediaItem)
-                val start = (page * safeLimit).coerceAtMost(results.size)
-                val end = (start + safeLimit).coerceAtMost(results.size)
-                LibraryResult.ofItemList(ImmutableList.copyOf(results.subList(start, end)), params)
+                val results = runtime.searchAudioItems(query, 30)
+                    .drop(browseOffset(page, safeLimit)).take(safeLimit).map(::episodeToMediaItem)
+                LibraryResult.ofItemList(ImmutableList.copyOf(results), params)
             }
         }
 
@@ -357,7 +356,7 @@ class SoughMediaLibraryService : MediaLibraryService() {
             return serviceScope.future(Dispatchers.IO) {
                 val queue = runtime.listQueue()
                 val candidate = queue.firstOrNull()
-                    ?: runtime.listAutoEpisodes(feedId = null, downloadedOnly = false, limit = 1).firstOrNull()
+                    ?: runtime.listAutoEpisodes(feedId = null, downloadedOnly = false, limit = 1, unplayedOnly = true).firstOrNull()
                 if (candidate == null) {
                     MediaSession.MediaItemsWithStartPosition(emptyList(), 0, C.TIME_UNSET)
                 } else {
@@ -380,9 +379,9 @@ class SoughMediaLibraryService : MediaLibraryService() {
 
     private fun rootCategories(): List<MediaItem> = listOf(
         browsableFolderItem(QUEUE_ID, "Up Next", MediaMetadata.MEDIA_TYPE_FOLDER_PLAYLISTS),
+        browsableFolderItem(LATEST_ID, "Unplayed", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS),
         browsableFolderItem(DOWNLOADS_ID, "Downloads", MediaMetadata.MEDIA_TYPE_FOLDER_ALBUMS),
-        browsableFolderItem(LATEST_ID, "Latest Episodes", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS),
-        browsableFolderItem(PODCASTS_ID, "Podcasts", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS),
+        browsableFolderItem(PODCASTS_ID, "Shows", MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS),
     )
 
     private fun browsableFolderItem(id: String, title: String, mediaType: Int): MediaItem =
@@ -452,6 +451,7 @@ class SoughMediaLibraryService : MediaLibraryService() {
 
         val mdBuilder = MediaMetadata.Builder()
             .setTitle(ep.title)
+            .setSubtitle(ep.browseSubtitle())
             .setArtist(ep.feedTitle)
             .setAlbumTitle(ep.feedTitle)
             .setDescription(ep.summary)

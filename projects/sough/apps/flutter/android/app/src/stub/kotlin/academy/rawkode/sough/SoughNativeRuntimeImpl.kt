@@ -13,6 +13,8 @@ private object StubSoughNativeRuntime : SoughNativeRuntime {
         feedId: String?,
         downloadedOnly: Boolean,
         limit: Int,
+        offset: Int,
+        unplayedOnly: Boolean,
     ): List<AutoEpisodeRecord> = emptyList()
 
     override suspend fun searchAudioItems(query: String, limit: Int): List<AutoEpisodeRecord> =

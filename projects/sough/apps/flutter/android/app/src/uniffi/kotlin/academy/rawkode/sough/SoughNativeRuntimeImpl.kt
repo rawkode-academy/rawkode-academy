@@ -31,9 +31,21 @@ private class UniffiSoughNativeRuntime(
         feedId: String?,
         downloadedOnly: Boolean,
         limit: Int,
+        offset: Int,
+        unplayedOnly: Boolean,
     ): List<AutoEpisodeRecord> =
         client
-            .listAutoEpisodes(feedId = feedId, downloadedOnly = downloadedOnly, limit = limit.coerceAtLeast(0).toUInt())
+            .listItems(
+                ItemQueryFilter(
+                    scope = if (downloadedOnly) ItemScopeDto.DOWNLOADED else ItemScopeDto.PODCASTS,
+                    feedId = feedId,
+                    folderId = null,
+                    query = null,
+                    unreadOnly = unplayedOnly,
+                    limit = limit.coerceAtLeast(0).toUInt(),
+                    offset = offset.coerceAtLeast(0).toUInt(),
+                ),
+            )
             .map(::summaryToAutoEpisode)
 
     override suspend fun searchAudioItems(query: String, limit: Int): List<AutoEpisodeRecord> =

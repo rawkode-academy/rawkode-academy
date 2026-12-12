@@ -18,7 +18,7 @@ progress, bookmarks, playback queue, and listener preferences to a personal
   back to standard OPML 2.0 XML.
 - **Podcast playback & Android Auto:** Native Android `Media3` `ExoPlayer` and
   `MediaLibraryService` (`academy.rawkode.sough.SoughMediaLibraryService`)
-  exposing *Up Next*, *Latest Episodes*, *Podcasts*, and *Downloaded* directly
+  exposing *Up Next*, *Unplayed*, *Downloads*, and *Shows* directly
   to Android Auto, plus voice search and playback resumption.
 - **Material You from the start:** Queries Android 12+ system tonal palettes
   (`system_accent1..3`, `system_neutral1..2`) on launch and resume, alongside
