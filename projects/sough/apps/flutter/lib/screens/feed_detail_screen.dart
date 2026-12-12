@@ -9,6 +9,7 @@ import '../widgets/formatters.dart';
 import '../widgets/item_rows.dart';
 import 'article_reader_screen.dart';
 import 'episode_actions.dart';
+import 'mark_played_button.dart';
 
 /// Feed & podcast detail screen for episodes/articles, folders, download/speed settings, and unsubscribe.
 class FeedDetailScreen extends StatefulWidget {
@@ -160,14 +161,17 @@ class _FeedDetailScreenState extends State<FeedDetailScreen> {
                               },
                         icon: const Icon(Icons.refresh),
                       ),
-                      IconButton(
-                        tooltip: 'Mark all read',
-                        onPressed: () async {
-                          await widget.controller.markFeedRead(sub.id);
-                          await _pager.reload();
-                        },
-                        icon: const Icon(Icons.done_all),
-                      ),
+                      if (isPodcast)
+                        MarkPlayedButton(controller: widget.controller, show: sub)
+                      else
+                        IconButton(
+                          tooltip: 'Mark all read',
+                          onPressed: () async {
+                            await widget.controller.markFeedRead(sub.id);
+                            await _pager.reload();
+                          },
+                          icon: const Icon(Icons.done_all),
+                        ),
                       PopupMenuButton<String>(
                         onSelected: (action) {
                           if (action == 'kind') showFeedKindSheet(context, widget.controller, sub);

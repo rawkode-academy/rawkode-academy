@@ -6,6 +6,7 @@ import '../widgets/formatters.dart';
 import '../widgets/item_rows.dart';
 import '../widgets/search_field.dart';
 import 'episode_actions.dart';
+import 'mark_played_button.dart';
 import 'now_playing_sheet.dart';
 import 'opml_screen.dart';
 
@@ -93,6 +94,7 @@ class _PodcastsScreenState extends State<PodcastsScreen> with SingleTickerProvid
                     icon: const Icon(Icons.add),
                     onPressed: widget.onAddFeed,
                   ),
+                  MarkPlayedButton(controller: controller),
                 ],
               ),
             ),

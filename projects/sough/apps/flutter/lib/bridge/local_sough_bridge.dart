@@ -559,6 +559,7 @@ class LocalSoughBridge implements SoughBridge {
         positionMs: positionMs,
         durationMs: effectiveDuration,
         isPlayed: nextPlayed,
+        isRead: nextPlayed || existing.summary.isRead,
       ),
       contentHtml: existing.contentHtml,
       contentText: existing.contentText,

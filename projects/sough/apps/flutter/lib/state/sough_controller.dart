@@ -502,6 +502,69 @@ class SoughController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Snapshot IDs before writing so the shrinking unread set cannot skip pages.
+  Future<List<String>> pendingIds({
+    required ItemScope scope,
+    String? feedId,
+    String? folderId,
+    String? query,
+    int? publishedBefore,
+  }) async {
+    const size = 200;
+    final ids = <String>{};
+    for (var offset = 0; ; offset += size) {
+      final page = await bridge.listItems(
+        scope: scope,
+        feedId: feedId,
+        folderId: folderId,
+        query: query,
+        unreadOnly: true,
+        limit: size,
+        offset: offset,
+      );
+      for (final item in page) {
+        if (publishedBefore == null ||
+            (item.publishedAt > 0 && item.publishedAt < publishedBefore)) {
+          ids.add(item.id);
+        }
+      }
+      if (page.length < size) return ids.toList();
+    }
+  }
+
+  bool _marking = false;
+  bool get marking => _marking;
+
+  Future<void> markPending(List<String> ids, {required bool episodesOnly}) async {
+    if (_marking || ids.isEmpty) return;
+    _marking = true;
+    notifyListeners();
+    var changed = 0;
+    try {
+      for (final id in ids) {
+        if (episodesOnly) {
+          await bridge.updatePlaybackProgress(id, 0, played: true);
+        } else {
+          await bridge.markItemRead(id, true);
+        }
+        changed++;
+      }
+      final noun = episodesOnly ? 'episode' : 'article';
+      _statusMessage = 'Marked $changed $noun${changed == 1 ? '' : 's'} as '
+          '${episodesOnly ? 'played' : 'read'}.';
+    } catch (e) {
+      _errorMessage = 'Updated $changed of ${ids.length}. $e';
+    } finally {
+      try {
+        await _reloadState();
+        await Future.wait([for (final pager in _extraPagers) pager.reload()]);
+      } finally {
+        _marking = false;
+        notifyListeners();
+      }
+    }
+  }
+
   Future<void> markEpisodePlayed(FeedItem episode, bool played) async {
     await bridge.updatePlaybackProgress(
       episode.id,
