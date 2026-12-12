@@ -106,10 +106,30 @@ class LocalSoughBridge implements SoughBridge {
     if (seconds > (_cutoff ?? -1)) _cutoff = seconds;
   }
 
-  bool _visible(FeedItem item) {
-    final timestamp = item.publishedAt > 0 ? item.publishedAt :
-        _firstSeen.putIfAbsent(item.id, () => DateTime.now().millisecondsSinceEpoch ~/ 1000);
-    return timestamp > (_cutoff ?? -1);
+  int _effectiveTime(FeedItem item) => item.publishedAt > 0
+      ? item.publishedAt
+      : _firstSeen.putIfAbsent(item.id, () => DateTime.now().millisecondsSinceEpoch ~/ 1000);
+
+  bool _visible(FeedItem item) => _effectiveTime(item) > (_cutoff ?? -1);
+
+  bool _protected(FeedItem item) =>
+      _saved.containsKey(item.id) ||
+      item.isDownloaded ||
+      _queueIds.contains(item.id) ||
+      _playback.episodeId == item.id;
+
+  void _prune(String feedId) {
+    final grace = DateTime.now().millisecondsSinceEpoch ~/ 1000 - 86400;
+    final rows = _items.values
+        .map((detail) => detail.summary)
+        .where((item) => item.feedId == feedId && !_protected(item))
+        .toList()
+      ..sort((a, b) => _effectiveTime(b).compareTo(_effectiveTime(a)));
+    for (final (index, item) in rows.indexed) {
+      if (index >= 1000 || (!_visible(item) && _effectiveTime(item) <= grace)) {
+        _items.remove(item.id);
+      }
+    }
   }
 
   @override
@@ -382,21 +402,23 @@ class LocalSoughBridge implements SoughBridge {
         );
       }
       final parsed = _parseSimpleRssOrAtom(sub, utf8.decode(resp.bodyBytes, allowMalformed: true));
+      final current = _subscriptions[feedId];
+      if (current == null) {
+        return const RefreshSummary(feedsChecked: 1, feedsUpdated: 0, newItems: 0);
+      }
       var added = 0;
       if (parsed.isNotEmpty) {
         for (final detail in parsed) {
+          if (!_visible(detail.summary) && !_protected(detail.summary)) continue;
           final existing = _items[detail.summary.id];
           if (existing == null) {
             _items[detail.summary.id] = detail;
             added++;
           }
         }
-        _subscriptions[feedId] = sub.copyWith(
-          kind: sub.kind,
-          lastFetchedAt: _nextEpoch(),
-          updatedAt: _nextEpoch(),
-        );
+        _subscriptions[feedId] = current.copyWith(lastFetchedAt: _nextEpoch());
       }
+      _prune(feedId);
       return RefreshSummary(
         feedsChecked: 1,
         feedsUpdated: parsed.isNotEmpty ? 1 : 0,
