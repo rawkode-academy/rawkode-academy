@@ -151,6 +151,7 @@ const staticPages: StaticPageDefinition[] = [
 	{ path: "/technology", changefreq: "weekly", priority: 0.9 },
 	// Secondary hubs.
 	{ path: "/about", changefreq: "monthly", priority: 0.8 },
+	{ path: "/apps", changefreq: "monthly", priority: 0.7 },
 	{ path: "/people", changefreq: "weekly", priority: 0.8 },
 	// Sub-listings and tooling.
 	{ path: "/technology/matrix", changefreq: "weekly", priority: 0.7 },

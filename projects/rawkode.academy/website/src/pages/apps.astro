@@ -1,0 +1,275 @@
+---
+import EditorialShell from "@/components/ui/EditorialShell.astro";
+import Page from "@/wrappers/page.astro";
+import { academyDocument } from "@rawkodeacademy/design-system";
+
+export const prerender = true;
+
+const doc = academyDocument();
+const title = "Apps";
+const description = "Explore the desktop apps, developer tools, and web projects built by David Flanagan and Rawkode Academy.";
+
+interface AppListing {
+	name: string;
+	category: string;
+	description: string;
+	href: string;
+	linkLabel?: string;
+	note?: string;
+}
+
+const groups: { id: string; label: string; description: string; apps: AppListing[] }[] = [
+	{
+		id: "linux",
+		label: "Linux",
+		description: "Desktop apps from Korora Tech.",
+		apps: [
+			{
+				name: "Antarctical",
+				category: "Calendar",
+				description: "Bring multiple Google calendars into one window, get desktop reminders, and check your next meeting from a penguin tray icon that never shows the date.",
+				note: "Demo mode needs no sign-in. Google Calendar access is limited to approved testers.",
+				href: "https://github.com/korora-tech/antarctical",
+			},
+			{
+				name: "Chinstrap",
+				category: "Recording studio",
+				description: "Record your screen, camera, and microphone together. Each input gets its own file, synced to a shared clock for editing.",
+				href: "https://github.com/korora-tech/chinstrap",
+			},
+			{
+				name: "Eloquawk",
+				category: "Email",
+				description: "Read, triage, and reply across several Gmail accounts in one keyboard-driven desktop app.",
+				note: "Demo mode needs no sign-in. The built-in Gmail connection is limited to approved testers.",
+				href: "https://github.com/korora-tech/eloquawk",
+			},
+			{
+				name: "Flipper",
+				category: "Browser picker",
+				description: "Choose which browser and profile opens a link, or let local rules pick for you.",
+				href: "https://github.com/korora-tech/flipper",
+			},
+			{
+				name: "Rockhopper",
+				category: "Launcher",
+				description: "Find apps, windows, and system commands from one search box on supported Wayland desktops.",
+				href: "https://github.com/korora-tech/rockhopper",
+			},
+		],
+	},
+	{
+		id: "android",
+		label: "Android",
+		description: "Apps for learning, reading, listening, and managing passwords on the go.",
+		apps: [
+			{
+				name: "Dern",
+				category: "Passwords & passkeys",
+				description: "A prototype password and secrets manager with support for passkeys.",
+				href: "https://github.com/rawkode-academy/rawkode-academy/tree/main/projects/dern",
+			},
+			{
+				name: "Sough",
+				category: "Podcasts & RSS",
+				description: "A local-first RSS reader and podcast player with offline listening and Android Auto support.",
+				href: "https://github.com/rawkode-academy/rawkode-academy/tree/main/projects/sough",
+			},
+			{
+				name: "Rawkode Academy Mobile",
+				category: "Courses, videos & games",
+				description: "A Flutter app for browsing Academy courses and videos and playing Kubele and CNIcon.",
+				note: "Work in progress; no public release listed.",
+				href: "https://github.com/rawkode-academy/rawkode-academy/tree/main/projects/rawkode.academy/mobile",
+			},
+		],
+	},
+	{
+		id: "developer-tools",
+		label: "Developer tools",
+		description: "Tools for working with CUE, hosting code, and keeping up with Academy projects.",
+		apps: [
+			{
+				name: "Cuenv",
+				category: "Environments, tasks & CI",
+				description: "Define typed environment variables, tasks, and CI in one CUE file. Run the same tasks locally and generate a GitHub Actions workflow from them.",
+				href: "https://github.com/cuenv/cuenv",
+			},
+			{
+				name: "rscue",
+				category: "CUE CLI & Rust library",
+				description: "A Rust implementation of CUE for evaluating and validating configuration, exporting JSON or YAML, or embedding CUE in Rust tools.",
+				href: "https://github.com/rawkode/rscue",
+			},
+			{
+				name: "Tartan",
+				category: "Git forge",
+				description: "Host Git repositories, browse code and changes, and add issue tracking with optional extensions.",
+				note: "The Academy’s instance requires sign-in.",
+				href: "https://code.rawkode.academy/",
+				linkLabel: "Open",
+			},
+			{
+				name: "Rawkode Tools MCP",
+				category: "Academy tools for AI clients",
+				description: "Connect an MCP client to Academy tools. Guests and hosts can look up their own episodes and viewing figures; operators have separate tools and permissions.",
+				note: "Sign-in and role-based access apply.",
+				href: "https://github.com/rawkode-academy/rawkode-academy/tree/main/projects/rawkode.tools/mcp",
+			},
+		],
+	},
+	{
+		id: "web",
+		label: "Web projects",
+		description: "Watch live shows, browse community links, and see how we produce events.",
+		apps: [
+			{
+				name: "Rawkode Live",
+				category: "Live show player",
+				description: "Watch Academy broadcasts and join audience activities when a producer opens participation.",
+				href: "https://play.rawkode.academy/",
+				linkLabel: "Open",
+			},
+			{
+				name: "Rawkode News",
+				category: "Community links",
+				description: "Browse links shared by the community, from Kubernetes and Linux to Rust and TypeScript.",
+				href: "https://rawkode.news/",
+				linkLabel: "Open",
+			},
+			{
+				name: "Rawkode Studio",
+				category: "Live production",
+				description: "A browser console for bringing guests into a show, composing the programme, and managing the live stream.",
+				note: "Production console for Academy operators.",
+				href: "https://github.com/rawkode-academy/rawkode-academy/tree/main/projects/rawkode.studio",
+			},
+		],
+	},
+	{
+		id: "games",
+		label: "Games",
+		description: "Play cloud native puzzles and games in your browser.",
+		apps: [
+			{
+				name: "CNIcon",
+				category: "Logo puzzle",
+				description: "Guess the cloud native project from its logo in a weekly puzzle.",
+				note: "Academy sign-in required.",
+				href: "/games/cnicon",
+				linkLabel: "Play",
+			},
+			{
+				name: "Kubele",
+				category: "Word game",
+				description: "Solve a daily cloud native word puzzle.",
+				href: "/games/kubele",
+				linkLabel: "Play",
+			},
+			{
+				name: "Secret of Kubernetes Island",
+				category: "Verbal combat",
+				description: "Breach Kubernetes clusters one insult at a time.",
+				href: "/games/secret-of-kubernetes-island",
+				linkLabel: "Play",
+			},
+		],
+	},
+];
+---
+
+<Page title={title} description={description}>
+	<EditorialShell
+		eyebrow="Apps & projects"
+		title={title}
+		lede="Software we use ourselves, from a calendar that lives in the Linux tray to the Git forge that hosts our code. Find the source or try the projects that are live."
+	>
+		<nav slot="actions" class="app-jumps" aria-label="Showcase sections">
+			{groups.map(({ id, label }) => <a href={`#${id}`} class={doc.link}>{label} ↓</a>)}
+		</nav>
+
+		{groups.map(({ id, label, description, apps }) => (
+			<section class="app-section" aria-labelledby={id}>
+				<header class="app-section-heading">
+					<h2 id={id} class={doc.sectionTitle}>{label}</h2>
+					<p class={doc.copy}>{description}</p>
+				</header>
+				<ul class="app-grid" role="list">
+					{apps.map((app) => (
+						<li class="app-card">
+							<p class="app-category">{app.category}</p>
+							<h3 class={doc.cardTitle}>{app.name}</h3>
+							<p class={doc.copy}>{app.description}</p>
+							{app.note && <p class="app-note">{app.note}</p>}
+							<a class:list={[doc.link, "app-link"]} href={app.href} aria-label={`${app.linkLabel ?? "View source for"} ${app.name}`}>
+								{app.linkLabel ?? "View source"} <span aria-hidden="true">↗</span>
+							</a>
+						</li>
+					))}
+				</ul>
+			</section>
+		))}
+	</EditorialShell>
+</Page>
+
+<style>
+	.app-jumps {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.75rem 1.5rem;
+	}
+	.app-jumps a, .app-link {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.4em;
+		min-height: 2.75rem;
+	}
+	.app-section {
+		padding: clamp(2rem, 5vw, 4rem) var(--spacing-academy-gutter);
+		border-top: 1px solid var(--colors-academy-border);
+	}
+	.app-section-heading {
+		margin-block-end: 1.5rem;
+	}
+	.app-section-heading h2 {
+		scroll-margin-top: 6rem;
+	}
+	.app-section-heading p {
+		margin-block: 0.5rem 0;
+	}
+	.app-grid {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+		gap: 1rem;
+		list-style: none;
+		padding: 0;
+		margin: 0;
+	}
+	.app-card {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: 0.75rem;
+		min-width: 0;
+		padding: clamp(1rem, 2vw, 1.5rem);
+		border: 1px solid var(--colors-academy-border);
+	}
+	.app-card h3, .app-card p { margin: 0; }
+	.app-category {
+		font: 600 0.75rem/1.4 var(--fonts-academy-mono), monospace;
+		text-transform: uppercase;
+		letter-spacing: 0.06em;
+		color: var(--colors-academy-accent);
+	}
+	.app-note {
+		font-size: 0.875rem;
+		line-height: 1.5;
+	}
+	.app-link {
+		margin-block-start: auto;
+	}
+	.app-jumps a:focus-visible, .app-link:focus-visible {
+		outline: 2px solid var(--colors-academy-accent);
+		outline-offset: 4px;
+	}
+</style>

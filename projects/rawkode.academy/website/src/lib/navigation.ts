@@ -15,6 +15,7 @@ export const primaryNavigation: NavigationItem[] = [
 	{ label: "Read", href: "/read" },
 	{ label: "Learn", href: "/learning-paths" },
 	{ label: "Matrix", href: "/technology/matrix" },
+	{ label: "Apps", href: "/apps" },
 ];
 
 export const navigationGroups: NavigationGroup[] = [
@@ -31,6 +32,7 @@ export const navigationGroups: NavigationGroup[] = [
 		{ label: "Technology Matrix", href: "/technology/matrix" },
 		{ label: "Technologies", href: "/technology" },
 		{ label: "Shows", href: "/shows" },
+		{ label: "Apps", href: "/apps" },
 		{ label: "News", href: "/news" },
 	] },
 	{ label: "Community", items: [
