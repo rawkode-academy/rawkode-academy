@@ -16,7 +16,7 @@ use crate::model::{
 use crate::opml::{OpmlPreview, export_opml, parse_opml, preview_opml};
 use crate::ports::{Clock, FeedFetchResult, FeedFetcher, LocalStore, SpaceTransport};
 use crate::sync::{
-    folder_to_record, item_state_to_record, preferences_to_record, queue_to_record, run_sync,
+    folder_to_record, preferences_to_record, queue_change, queue_to_record, run_sync,
     subscription_to_record,
 };
 use crate::{Error, Result};
@@ -41,6 +41,7 @@ pub struct SoughEngine<S, F, C> {
     store: Arc<S>,
     fetcher: Arc<F>,
     clock: C,
+    changes: tokio::sync::Mutex<()>,
     transport: RwLock<Option<Arc<dyn SpaceTransport>>>,
 }
 
@@ -51,6 +52,7 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
             store,
             fetcher,
             clock,
+            changes: tokio::sync::Mutex::new(()),
             transport: RwLock::new(None),
         }
     }
@@ -78,6 +80,7 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
 
     /// Creates or renames a folder and queues a sync mutation.
     pub async fn upsert_folder(&self, name: &str, sort_order: Option<u32>) -> Result<Folder> {
+        let _guard = self.changes.lock().await;
         let trimmed = name.trim();
         if trimmed.is_empty() || trimmed.len() > 128 {
             return Err(Error::malformed(
@@ -103,19 +106,27 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
         };
         self.store.upsert_folder(&folder).await?;
         let rec = folder_to_record(&folder);
-        self.store
-            .queue_mutation(&PendingMutation {
+        queue_change(
+            self.store.as_ref(),
+            PendingMutation {
                 collection: rec.collection,
                 rkey: rec.rkey,
-                payload: Some(rec.value),
+                payload: Some({
+                    let mut v = rec.value;
+                    v["_create"] =
+                        serde_json::json!(existing.as_ref().is_none_or(|old| old.deleted));
+                    v
+                }),
                 updated_at: now,
-            })
-            .await?;
+            },
+        )
+        .await?;
         Ok(folder)
     }
 
-    /// Soft-deletes a folder and detaches it from local subscriptions.
+    /// Queues removal of a folder and detaches it from local subscriptions.
     pub async fn delete_folder(&self, folder_id: &str) -> Result<()> {
+        let _guard = self.changes.lock().await;
         let folders = self.store.list_folders(true).await?;
         let Some(mut folder) = folders.into_iter().find(|f| f.id == folder_id) else {
             return Err(Error::NotFound(format!("folder {folder_id}")));
@@ -125,14 +136,16 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
         folder.updated_at = now;
         self.store.upsert_folder(&folder).await?;
         let rec = folder_to_record(&folder);
-        self.store
-            .queue_mutation(&PendingMutation {
+        queue_change(
+            self.store.as_ref(),
+            PendingMutation {
                 collection: rec.collection,
                 rkey: rec.rkey,
-                payload: Some(rec.value),
+                payload: None,
                 updated_at: now,
-            })
-            .await?;
+            },
+        )
+        .await?;
 
         for mut sub in self.store.list_subscriptions(false).await? {
             let before = sub.folder_ids.len();
@@ -141,14 +154,16 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
                 sub.updated_at = now;
                 self.store.upsert_subscription(&sub).await?;
                 let sub_rec = subscription_to_record(&sub);
-                self.store
-                    .queue_mutation(&PendingMutation {
+                queue_change(
+                    self.store.as_ref(),
+                    PendingMutation {
                         collection: sub_rec.collection,
                         rkey: sub_rec.rkey,
                         payload: Some(sub_rec.value),
                         updated_at: now,
-                    })
-                    .await?;
+                    },
+                )
+                .await?;
             }
         }
         Ok(())
@@ -165,6 +180,7 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
         raw_url: &str,
         folder_ids: Vec<String>,
     ) -> Result<Subscription> {
+        let _guard = self.changes.lock().await;
         let feed_url = canonicalize_feed_url(raw_url)?;
         let feed_id = feed_id_for_url(&feed_url)?;
         let now = self.clock.now_secs();
@@ -206,14 +222,21 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
         let items = to_feed_items(&feed_id, parsed.items);
         let _ = self.store.upsert_items(&feed_id, &items).await?;
         let rec = subscription_to_record(&sub);
-        self.store
-            .queue_mutation(&PendingMutation {
+        queue_change(
+            self.store.as_ref(),
+            PendingMutation {
                 collection: rec.collection,
                 rkey: rec.rkey,
-                payload: Some(rec.value),
+                payload: Some({
+                    let mut v = rec.value;
+                    v["_create"] =
+                        serde_json::json!(existing.as_ref().is_none_or(|old| old.deleted));
+                    v
+                }),
                 updated_at: now,
-            })
-            .await?;
+            },
+        )
+        .await?;
         Ok(sub)
     }
 
@@ -223,6 +246,7 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
         feed_id: &str,
         patch: SubscriptionPatch,
     ) -> Result<Subscription> {
+        let _guard = self.changes.lock().await;
         let Some(mut sub) = self.store.get_subscription(feed_id).await? else {
             return Err(Error::NotFound(format!("subscription {feed_id}")));
         };
@@ -257,19 +281,22 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
         sub.updated_at = now;
         self.store.upsert_subscription(&sub).await?;
         let rec = subscription_to_record(&sub);
-        self.store
-            .queue_mutation(&PendingMutation {
+        queue_change(
+            self.store.as_ref(),
+            PendingMutation {
                 collection: rec.collection,
                 rkey: rec.rkey,
                 payload: Some(rec.value),
                 updated_at: now,
-            })
-            .await?;
+            },
+        )
+        .await?;
         Ok(sub)
     }
 
-    /// Soft-deletes a subscription (tombstone propagated on sync).
+    /// Queues removal of the live subscription.
     pub async fn unsubscribe_feed(&self, feed_id: &str) -> Result<()> {
+        let _guard = self.changes.lock().await;
         let Some(mut sub) = self.store.get_subscription(feed_id).await? else {
             return Err(Error::NotFound(format!("subscription {feed_id}")));
         };
@@ -278,14 +305,16 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
         sub.updated_at = now;
         self.store.upsert_subscription(&sub).await?;
         let rec = subscription_to_record(&sub);
-        self.store
-            .queue_mutation(&PendingMutation {
+        queue_change(
+            self.store.as_ref(),
+            PendingMutation {
                 collection: rec.collection,
                 rkey: rec.rkey,
-                payload: Some(rec.value),
+                payload: None,
                 updated_at: now,
-            })
-            .await?;
+            },
+        )
+        .await?;
         Ok(())
     }
 
@@ -298,10 +327,12 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
 
     /// Imports folders and subscriptions from OPML XML bytes, optionally refreshing feeds.
     pub async fn import_opml(&self, bytes: &[u8], refresh_after: bool) -> Result<OpmlImportResult> {
+        let _guard = self.changes.lock().await;
         let parsed = parse_opml(bytes)?;
         let now = self.clock.now_secs();
         let created_folders = self.import_opml_folders(&parsed.folders, now).await?;
         let (added_feeds, merged_feeds) = self.import_opml_feeds(&parsed.feeds, now).await?;
+        drop(_guard);
         let refresh = if refresh_after {
             Some(self.refresh_all_feeds().await?)
         } else {
@@ -344,14 +375,20 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
                 created_folders = created_folders.saturating_add(1);
                 self.store.upsert_folder(&folder).await?;
                 let rec = folder_to_record(&folder);
-                self.store
-                    .queue_mutation(&PendingMutation {
+                queue_change(
+                    self.store.as_ref(),
+                    PendingMutation {
                         collection: rec.collection,
                         rkey: rec.rkey,
-                        payload: Some(rec.value),
+                        payload: Some({
+                            let mut v = rec.value;
+                            v["_create"] = serde_json::json!(true);
+                            v
+                        }),
                         updated_at: now,
-                    })
-                    .await?;
+                    },
+                )
+                .await?;
                 folder_map.insert(id, folder);
             }
         }
@@ -384,14 +421,16 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
                         existing.updated_at = now;
                         self.store.upsert_subscription(&existing).await?;
                         let rec = subscription_to_record(&existing);
-                        self.store
-                            .queue_mutation(&PendingMutation {
+                        queue_change(
+                            self.store.as_ref(),
+                            PendingMutation {
                                 collection: rec.collection,
                                 rkey: rec.rkey,
                                 payload: Some(rec.value),
                                 updated_at: now,
-                            })
-                            .await?;
+                            },
+                        )
+                        .await?;
                     }
                     merged_feeds = merged_feeds.saturating_add(1);
                 }
@@ -418,14 +457,20 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
                     };
                     self.store.upsert_subscription(&sub).await?;
                     let rec = subscription_to_record(&sub);
-                    self.store
-                        .queue_mutation(&PendingMutation {
+                    queue_change(
+                        self.store.as_ref(),
+                        PendingMutation {
                             collection: rec.collection,
                             rkey: rec.rkey,
-                            payload: Some(rec.value),
+                            payload: Some({
+                                let mut v = rec.value;
+                                v["_create"] = serde_json::json!(true);
+                                v
+                            }),
                             updated_at: now,
-                        })
-                        .await?;
+                        },
+                    )
+                    .await?;
                     added_feeds = added_feeds.saturating_add(1);
                 }
             }
@@ -485,6 +530,16 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
             )
             .await?;
 
+        let _guard = self.changes.lock().await;
+        let Some(current) = self
+            .store
+            .get_subscription(&sub.id)
+            .await?
+            .filter(|s| !s.deleted)
+        else {
+            return Ok(());
+        };
+        sub = current;
         match res {
             FeedFetchResult::NotModified => {
                 sub.last_fetched_at = Some(now);
@@ -496,18 +551,15 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
                 last_modified,
             } => {
                 let parsed = parse_feed(&bytes, &sub.feed_url)?;
-                let mut metadata_changed = false;
+
                 if !parsed.title.is_empty() && sub.title != parsed.title {
                     sub.title = parsed.title;
-                    metadata_changed = true;
                 }
                 if parsed.site_url.is_some() && sub.site_url != parsed.site_url {
                     sub.site_url = parsed.site_url;
-                    metadata_changed = true;
                 }
                 if parsed.artwork_url.is_some() && sub.artwork_url != parsed.artwork_url {
                     sub.artwork_url = parsed.artwork_url;
-                    metadata_changed = true;
                 }
                 if parsed.description.is_some() {
                     sub.description = parsed.description;
@@ -515,18 +567,6 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
                 sub.etag = etag;
                 sub.last_modified = last_modified;
                 sub.last_fetched_at = Some(now);
-                if metadata_changed {
-                    sub.updated_at = now;
-                    let rec = subscription_to_record(&sub);
-                    self.store
-                        .queue_mutation(&PendingMutation {
-                            collection: rec.collection,
-                            rkey: rec.rkey,
-                            payload: Some(rec.value),
-                            updated_at: now,
-                        })
-                        .await?;
-                }
                 self.store.upsert_subscription(&sub).await?;
                 let items = to_feed_items(&sub.id, parsed.items);
                 let new_count = self.store.upsert_items(&sub.id, &items).await?;
@@ -560,8 +600,9 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
             .ok_or_else(|| Error::NotFound(format!("item {item_id}")))
     }
 
-    /// Updates read state for a single item and queues a sync mutation.
+    /// Updates local read state for a single item.
     pub async fn mark_item_read(&self, item_id: &str, read: bool) -> Result<ItemState> {
+        let _guard = self.changes.lock().await;
         let mut st = self.ensure_item_state(item_id).await?;
         let now = self.clock.now_secs();
         st.is_read = read;
@@ -569,35 +610,55 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
         self.persist_item_state(st).await
     }
 
-    /// Marks every item in `feed_id` as read and queues sync mutations.
+    /// Marks every item in `feed_id` as read locally.
     pub async fn mark_feed_read(&self, feed_id: &str) -> Result<u32> {
         let now = self.clock.now_secs();
         let changed = self.store.mark_feed_read(feed_id, now).await?;
         let count = u32::try_from(changed.len()).unwrap_or(u32::MAX);
-        for st in changed {
-            let rec = item_state_to_record(&st);
-            self.store
-                .queue_mutation(&PendingMutation {
-                    collection: rec.collection,
-                    rkey: rec.rkey,
-                    payload: Some(rec.value),
-                    updated_at: now,
-                })
-                .await?;
-        }
         Ok(count)
     }
 
     /// Updates bookmark state for an item and queues a sync mutation.
     pub async fn toggle_bookmark(&self, item_id: &str, bookmarked: bool) -> Result<ItemState> {
-        let mut st = self.ensure_item_state(item_id).await?;
-        let now = self.clock.now_secs();
-        st.is_bookmarked = bookmarked;
-        st.updated_at = now;
-        self.persist_item_state(st).await
+        let _guard = self.changes.lock().await;
+        crate::sync::save_reason(
+            self.store.as_ref(),
+            item_id,
+            Some(bookmarked),
+            None,
+            self.clock.now_secs(),
+        )
+        .await
     }
-
-    /// Updates playback progress and played completion state, queuing a sync mutation.
+    /// Changes only the Read Later reason.
+    pub async fn read_later(&self, id: &str, enabled: bool) -> Result<ItemState> {
+        let _guard = self.changes.lock().await;
+        crate::sync::save_reason(
+            self.store.as_ref(),
+            id,
+            None,
+            Some(enabled),
+            self.clock.now_secs(),
+        )
+        .await
+    }
+    /// Lists durable references including items no longer served by a feed.
+    pub async fn saved_items(&self) -> Result<Vec<crate::sync::SavedItem>> {
+        Ok(crate::sync::saves(self.store.as_ref())
+            .await?
+            .into_values()
+            .collect())
+    }
+    /// Current inclusive account boundary, in Unix seconds.
+    pub async fn caught_up_through(&self) -> Result<Option<i64>> {
+        crate::sync::cutoff(self.store.as_ref()).await
+    }
+    /// Explicitly advances the shared boundary.
+    pub async fn catch_up_through(&self, t: i64) -> Result<()> {
+        let _guard = self.changes.lock().await;
+        crate::sync::advance(self.store.as_ref(), t, self.clock.now_secs()).await
+    }
+    /// Updates local resume and completion state.
     pub async fn update_playback_progress(
         &self,
         item_id: &str,
@@ -605,6 +666,7 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
         duration_ms: Option<u64>,
         played: Option<bool>,
     ) -> Result<ItemState> {
+        let _guard = self.changes.lock().await;
         let mut st = self.ensure_item_state(item_id).await?;
         let now = self.clock.now_secs();
         st.position_ms = position_ms;
@@ -635,17 +697,7 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
     }
 
     async fn persist_item_state(&self, st: ItemState) -> Result<ItemState> {
-        let now = st.updated_at;
         self.store.upsert_item_state(&st).await?;
-        let rec = item_state_to_record(&st);
-        self.store
-            .queue_mutation(&PendingMutation {
-                collection: rec.collection,
-                rkey: rec.rkey,
-                payload: Some(rec.value),
-                updated_at: now,
-            })
-            .await?;
         Ok(st)
     }
 
@@ -663,6 +715,7 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
 
     /// Adds an item to the Up Next queue (at the front when `play_next` is true).
     pub async fn enqueue_item(&self, item_id: &str, play_next: bool) -> Result<Vec<ItemWithState>> {
+        let _guard = self.changes.lock().await;
         let detail = self.get_item_detail(item_id).await?;
         let now = self.clock.now_secs();
         let mut queue = self.store.get_queue().await?;
@@ -685,6 +738,7 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
 
     /// Removes an episode from the Up Next queue.
     pub async fn remove_from_queue(&self, item_id: &str) -> Result<Vec<ItemWithState>> {
+        let _guard = self.changes.lock().await;
         let now = self.clock.now_secs();
         let mut queue = self.store.get_queue().await?;
         let before = queue.entries.len();
@@ -698,6 +752,7 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
 
     /// Reorders queue entries to match `ordered_item_ids`.
     pub async fn reorder_queue(&self, ordered_item_ids: &[String]) -> Result<Vec<ItemWithState>> {
+        let _guard = self.changes.lock().await;
         let now = self.clock.now_secs();
         let mut queue = self.store.get_queue().await?;
         let mut by_id: HashMap<String, QueueEntry> = queue
@@ -722,6 +777,7 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
 
     /// Clears the Up Next queue.
     pub async fn clear_queue(&self) -> Result<()> {
+        let _guard = self.changes.lock().await;
         let now = self.clock.now_secs();
         let queue = PlaybackQueue {
             entries: Vec::new(),
@@ -734,14 +790,16 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
         let now = queue.updated_at;
         self.store.save_queue(&queue).await?;
         let rec = queue_to_record(&queue);
-        self.store
-            .queue_mutation(&PendingMutation {
+        queue_change(
+            self.store.as_ref(),
+            PendingMutation {
                 collection: rec.collection,
                 rkey: rec.rkey,
                 payload: Some(rec.value),
                 updated_at: now,
-            })
-            .await
+            },
+        )
+        .await
     }
 
     /// Downloads a podcast episode audio file into `dest_dir/<item_id>.<ext>`.
@@ -791,6 +849,7 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
         skip_forward_seconds: u32,
         skip_back_seconds: u32,
     ) -> Result<UserPreferences> {
+        let _guard = self.changes.lock().await;
         let now = self.clock.now_secs();
         let prefs = UserPreferences {
             default_playback_speed_millis: speed_millis.clamp(250, 4000),
@@ -800,14 +859,16 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
         };
         self.store.save_preferences(&prefs).await?;
         let rec = preferences_to_record(&prefs);
-        self.store
-            .queue_mutation(&PendingMutation {
+        queue_change(
+            self.store.as_ref(),
+            PendingMutation {
                 collection: rec.collection,
                 rkey: rec.rkey,
                 payload: Some(rec.value),
                 updated_at: now,
-            })
-            .await?;
+            },
+        )
+        .await?;
         Ok(prefs)
     }
 
@@ -841,6 +902,7 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
 
     /// Synchronises the local library bidirectionally with the signed-in ATProto space.
     pub async fn sync_space(&self) -> Result<SyncSummary> {
+        let _guard = self.changes.lock().await;
         let guard = self.transport.read().await;
         let Some(transport) = guard.as_ref() else {
             return Err(Error::NotAuthorized(
@@ -1035,7 +1097,7 @@ mod tests {
 
         device_b.refresh_all_feeds().await.unwrap();
         let ep_b = device_b.get_item_detail(&ep_id).await.unwrap();
-        assert_eq!(ep_b.state.position_ms, 420_000);
+        assert_eq!(ep_b.state.position_ms, 0);
         assert!(ep_b.state.is_bookmarked);
         let q_b = device_b.list_queue_items().await.unwrap();
         assert_eq!(q_b.len(), 1);

@@ -52,6 +52,10 @@ impl Clock for SystemClock {
 /// Local database port storing subscriptions, items, states, queue, downloads and outbox.
 #[async_trait]
 pub trait LocalStore: Send + Sync {
+    /// Reads local sync metadata.
+    async fn meta(&self, key: &str) -> Result<Option<String>>;
+    /// Replaces local sync metadata.
+    async fn set_meta(&self, key: &str, value: Option<&str>) -> Result<()>;
     /// Lists all folders (including tombstones when `include_deleted` is true).
     async fn list_folders(&self, include_deleted: bool) -> Result<Vec<Folder>>;
 
@@ -156,6 +160,10 @@ pub trait LocalStore: Send + Sync {
 pub trait SpaceTransport: Send + Sync {
     /// Authenticated account DID.
     fn did(&self) -> &str;
+    /// Checks the expected space without creating it.
+    async fn library_exists(&self) -> Result<bool>;
+    /// Creates a fixed-key record without overwriting an existing value.
+    async fn create_record(&self, space: &SpaceRef, record: &SpaceRecord) -> Result<()>;
 
     /// Ensures the `academy.rawkode.sough.library` personal space exists and returns its [`SpaceRef`].
     async fn ensure_library_space(&self) -> Result<SpaceRef>;

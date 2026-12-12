@@ -16,8 +16,7 @@
           "folderIds",
           "autoDownload",
           "subscribedAt",
-          "updatedAt",
-          "deleted"
+          "updatedAt"
         ],
         "properties": {
           "feedUrl": {
@@ -75,9 +74,6 @@
           "updatedAt": {
             "type": "string",
             "format": "datetime"
-          },
-          "deleted": {
-            "type": "boolean"
           }
         }
       }

@@ -58,11 +58,13 @@ pub type GrantSink = Arc<dyn Fn(OAuthGrant) -> GrantSinkFuture + Send + Sync>;
 pub fn scope() -> String {
     format!(
         "atproto space:{space}?authority=*&collection={sub}&collection={folder}\
-         &collection={item_state}&collection={queue}&collection={prefs}\
+         &collection={catchup}&collection={saved}&collection={item_state}&collection={queue}&collection={prefs}\
          &manage=create&manage=update&manage=delete",
         space = nsid::LIBRARY_SPACE,
         sub = nsid::SUBSCRIPTION,
         folder = nsid::FOLDER,
+        catchup = nsid::CATCHUP,
+        saved = nsid::SAVED,
         item_state = nsid::ITEM_STATE,
         queue = nsid::QUEUE,
         prefs = nsid::PREFERENCES,

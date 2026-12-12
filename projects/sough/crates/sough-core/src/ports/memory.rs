@@ -45,6 +45,7 @@ impl Clock for FixedClock {
 
 #[derive(Default)]
 struct MemoryState {
+    meta: BTreeMap<String, String>,
     folders: BTreeMap<String, Folder>,
     subscriptions: BTreeMap<String, Subscription>,
     items: BTreeMap<String, FeedItem>,
@@ -492,6 +493,18 @@ impl LocalStore for MemoryStore {
         Ok(())
     }
 
+    async fn meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.inner.lock().await.meta.get(key).cloned())
+    }
+    async fn set_meta(&self, key: &str, value: Option<&str>) -> Result<()> {
+        let mut g = self.inner.lock().await;
+        if let Some(v) = value {
+            g.meta.insert(key.into(), v.into());
+        } else {
+            g.meta.remove(key);
+        }
+        Ok(())
+    }
     async fn get_space_uri(&self) -> Result<Option<String>> {
         Ok(self.inner.lock().await.space_uri.clone())
     }
@@ -527,6 +540,18 @@ impl SpaceTransport for MemorySpaceTransport {
         &self.did
     }
 
+    async fn library_exists(&self) -> Result<bool> {
+        Ok(*self.space_created.lock().await)
+    }
+    async fn create_record(&self, _space: &SpaceRef, r: &SpaceRecord) -> Result<()> {
+        let mut g = self.records.lock().await;
+        let key = (r.collection.clone(), r.rkey.clone());
+        if g.contains_key(&key) {
+            return Err(Error::Protocol("record exists".into()));
+        }
+        g.insert(key, r.value.clone());
+        Ok(())
+    }
     async fn ensure_library_space(&self) -> Result<SpaceRef> {
         *self.space_created.lock().await = true;
         Ok(SpaceRef::personal_library(&self.did))

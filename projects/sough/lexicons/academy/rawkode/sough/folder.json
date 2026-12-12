@@ -12,8 +12,7 @@
         "required": [
           "name",
           "sortOrder",
-          "updatedAt",
-          "deleted"
+          "updatedAt"
         ],
         "properties": {
           "name": {
@@ -27,9 +26,6 @@
           "updatedAt": {
             "type": "string",
             "format": "datetime"
-          },
-          "deleted": {
-            "type": "boolean"
           }
         }
       }

@@ -790,7 +790,6 @@ impl SoughClient {
             let _ = session.revoke().await;
         }
         engine.set_transport(None).await;
-        engine.store().set_space_uri(None).await?;
         self.session_store.clear()?;
         Ok(())
     }

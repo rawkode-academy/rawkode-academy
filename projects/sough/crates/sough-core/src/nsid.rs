@@ -12,7 +12,12 @@ pub const SUBSCRIPTION: &str = "academy.rawkode.sough.subscription";
 /// Folder collection NSID.
 pub const FOLDER: &str = "academy.rawkode.sough.folder";
 
-/// Per-item read/played/bookmark/progress state collection NSID.
+/// Shared catch-up boundary.
+pub const CATCHUP: &str = "academy.rawkode.sough.catchup";
+/// Deliberate saves.
+pub const SAVED: &str = "academy.rawkode.sough.savedItem";
+
+/// Legacy per-item read/played/bookmark/progress state collection NSID.
 pub const ITEM_STATE: &str = "academy.rawkode.sough.itemState";
 
 /// Playback queue collection NSID.

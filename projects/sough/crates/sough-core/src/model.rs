@@ -107,7 +107,7 @@ pub fn format_rfc3339(secs: i64) -> String {
 /// Parses an RFC 3339 / ISO 8601 UTC or offset timestamp into Unix epoch seconds.
 pub fn parse_rfc3339(raw: &str) -> Result<i64> {
     let s = raw.trim();
-    if s.len() < 19 {
+    if !s.is_ascii() || s.len() < 19 {
         return Err(Error::malformed("rfc3339 timestamp", "too short"));
     }
     let bytes = s.as_bytes();

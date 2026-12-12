@@ -1344,6 +1344,12 @@ impl LocalStore for TursoLibraryStore {
         self.set_meta_json("last_sync_at", owned.as_deref()).await
     }
 
+    async fn meta(&self, key: &str) -> Result<Option<String>> {
+        self.get_meta_json(key).await
+    }
+    async fn set_meta(&self, key: &str, value: Option<&str>) -> Result<()> {
+        self.set_meta_json(key, value).await
+    }
     async fn get_space_uri(&self) -> Result<Option<String>> {
         self.get_meta_json("space_uri").await
     }
