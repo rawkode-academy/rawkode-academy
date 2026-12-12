@@ -257,6 +257,10 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
                 )
                 result(["did": acc.did, "deviceId": acc.deviceId, "deviceName": acc.deviceName])
 
+            case "replacePasskeys":
+                try await client.replacePasskeys(count: UInt8(clamping: args["count"] as? Int ?? 0),
+                    settings: AccountRecovery.settings("Device"), provider: AccountRecovery())
+                result(nil)
             case "revokeDeviceWithPasskey":
                 let revoked = try await client.revokeDeviceWithPasskey(
                     deviceId: args["deviceId"] as? String ?? "", settings: AccountRecovery.settings("Device"),

@@ -154,7 +154,7 @@ async fn init_test_engine(
 ) -> dern_agent::Result<Engine<MemoryClient, MemoryTrust, FixedClock>> {
     let client = net.client(did, handle);
     let (engine, _kit) =
-        Engine::init_account(client, trust, FixedClock(1_700_000_000), device_name).await?;
+        Engine::test_account(client, trust, FixedClock(1_700_000_000), device_name).await?;
     let engine = engine.with_evaluator(Arc::new(CueEvaluator));
     let personal = engine.list_vaults().await?[0].clone();
     let selected =

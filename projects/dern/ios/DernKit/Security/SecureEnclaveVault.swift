@@ -78,7 +78,7 @@ public enum SecureEnclaveError: LocalizedError, Sendable {
         case .keyNotFound:
             return "No hardware-protected key is stored on this device."
         case .biometryInvalidated:
-            return "Face ID or Touch ID changed, so the device key was invalidated. Re-pair this iPhone or recover using your Emergency Kit."
+            return "Face ID or Touch ID changed, so the device key was invalidated. Re-pair this iPhone or recover with an enrolled passkey."
         case .encryptionFailed(let detail):
             return "Could not seal device key: \(detail)"
         case .decryptionFailed(let detail):

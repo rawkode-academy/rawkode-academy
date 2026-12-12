@@ -1,9 +1,29 @@
-# Passkey recovery prototype
+# Passkey recovery
 
-Keep real vaults out of this build. The Rust engine and mobile callback
-interface implement initial enrolment and recovery. The CLI and app setup
-screens still use the older account flow. No provider has been verified on
-a physical device. There has been no independent audit.
+Use synthetic data only. No provider has been verified on physical hardware.
+There has been no independent audit. Local device unlock and encrypted
+backup passwords are separate from account recovery.
+
+## Client requirements
+
+- The bundled RP ID is `dern.rawkode.academy`. Validate the production
+  domain, Apple associated domains and Android signing associations
+  before release. Native adapters target Apple AuthenticationServices
+  (iOS 18+) and Android Credential Manager. Verify PRF support for each
+  OS, provider and device combination. Browser support is unverified.
+- The CLI and desktop use a local USB CTAP2 adapter. Install python-fido2
+  2.x for `/usr/bin/python3` or build with `DERN_FIDO_PYTHON` pointing to
+  an absolute, trusted interpreter with that package. The isolated helper
+  handles sensitive PRF bytes. Connect one key at a time. Use built-in
+  verification for GUI use without a private terminal for PIN entry.
+- Use `dern init --credentials 2` for two hardware keys. Desktop setup
+  enrols one. Save the public output of `dern anchor` independently.
+  Use `dern recover --expected-anchor 'DID#fingerprint'` with the actual
+  saved value on a fresh installation. Omitting it trusts the first
+  valid account view that the credential opens.
+- Use `dern device rotate-root --credentials 2` to replace the whole
+  recovery set. Verify a current credential and enrol replacements.
+  Record the new anchor independently. Revoke compromised devices too.
 
 ## What the PDS can see
 
@@ -53,20 +73,14 @@ all usable credentials and devices can permanently lock you out.
 
 ## Release blockers
 
-- Implement and test native and CLI adapters, select a stable production
-  domain, validate app associations and remove the older account and
-  recovery paths across clients. Keep local device protection separate.
-  Make setup resumable if publishing the account succeeds and writing the
-  recovery record or saving the local keyring fails.
-- Support authenticated replacement and removal with a verified surviving
-  credential. Deleting a slot cannot revoke an envelope a hostile host
-  retained. Rotate compromised account and vault keys, reissue grants and
-  protect future writes with independently witnessed current state.
-  Previously copied plaintext or decryptable history cannot be recalled.
+- Verify the platform requirements above and make interrupted account
+  publication and multi-vault rotation safely resumable. A malicious
+  host can keep previous envelopes. Old keys may still open historical
+  data, and a split view can hide rotation from another device.
 - Verify account roots and membership freshness independently of the PDS.
   Online checks block offline fallback on sensitive writes, but a host can
   still hide updates. A fresh device lacks earlier local pins.
-- Restore a complete encrypted backup on an isolated new installation
+- Extend the synthetic restore test to an isolated installed client
   without the original PDS. Compare vault boundaries, history, attachments,
   passkeys and unsupported fields. Imports can partially succeed.
 - Audit endpoints, release artefacts and cryptography independently before

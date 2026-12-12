@@ -104,7 +104,6 @@ pub fn run_tauri_app() -> std::result::Result<(), Box<dyn std::error::Error>> {
             commands::tauri_commands::unshare_vault,
             commands::tauri_commands::sweep_vault,
             commands::tauri_commands::rotate_vault,
-            commands::tauri_commands::export_emergency_kit_pdf,
             commands::tauri_commands::list_approvals,
             commands::tauri_commands::resolve_approval,
             commands::tauri_commands::validate_url,
@@ -128,7 +127,7 @@ pub fn run_tauri_app() -> std::result::Result<(), Box<dyn std::error::Error>> {
             commands::tauri_commands::submit_oauth_callback,
             commands::tauri_commands::cancel_oauth_sign_in,
             commands::tauri_commands::open_external_url,
-            commands::tauri_commands::onboarding_init_2skd,
+            commands::tauri_commands::onboarding_init_passkey,
             commands::tauri_commands::onboarding_recover,
             commands::tauri_commands::onboarding_start_pairing,
         ])

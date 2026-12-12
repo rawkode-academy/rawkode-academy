@@ -45,7 +45,7 @@ fn fixture() -> &'static Fixture {
         rt.block_on(async {
             let net = MemoryNetwork::new();
             let init = |did: &str| {
-                Engine::init_account(
+                Engine::test_account(
                     net.client(did, "h"),
                     MemoryTrust::default(),
                     SystemClock,

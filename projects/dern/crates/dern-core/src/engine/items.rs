@@ -1540,7 +1540,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
     /// Authority-only compaction of superseded old-epoch records and expired
     /// tombstones beyond `retention_secs`. Never prunes `MetaRecord` logs,
-    /// `RecoveryRecord`s, or chains still referenced by non-owner items.
+    /// signed recovery sets, or chains still referenced by non-owner items.
     #[allow(clippy::too_many_lines)]
     pub async fn compact_vault(
         &self,

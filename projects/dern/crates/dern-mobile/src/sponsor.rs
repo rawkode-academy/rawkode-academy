@@ -55,7 +55,7 @@ impl SponsorHooks for PhoneSponsor<'_> {
 #[uniffi::export(async_runtime = "tokio")]
 impl DernClient {
     /// Adds a device to this account, vouched for by this phone, so no
-    /// recovery kit is needed. Uses `ticket` if the user scanned one from
+    /// recovery credential is needed. Uses `ticket` if the user scanned one from
     /// the new device (`dern device join` shows one), or else shows a
     /// ticket for the new device to use. Revoking this phone later also
     /// revokes the device it added.

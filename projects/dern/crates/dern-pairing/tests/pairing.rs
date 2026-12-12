@@ -180,7 +180,8 @@ async fn pairs_through_the_pds_mailbox_and_clears_it() {
     );
 }
 
-#[tokio::test]
+// Advance mailbox polling and cleanup on the same virtual clock under CI load.
+#[tokio::test(start_paused = true)]
 async fn sponsor_rejection_reaches_joiner_over_mailbox_before_cleanup() {
     let net = MemoryNetwork::new();
     let laptop = net.client("did:plc:alice", "alice.test");

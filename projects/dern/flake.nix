@@ -108,6 +108,7 @@
               ];
             };
             cargoLock.lockFile = ./Cargo.lock;
+            DERN_FIDO_PYTHON = "${pkgs.python3.withPackages (ps: [ ps.fido2 ])}/bin/python3";
             cargoBuildFlags = [
               "--package"
               cliToml.package.name

@@ -56,7 +56,7 @@ public struct QRCodeView: View {
     #endif
 }
 
-/// Camera-backed QR scanner sheet for `dernpair:`, `DERN-A1-...`, and `otpauth://` codes,
+/// Camera-backed QR scanner sheet for `dernpair:` and `otpauth://` codes,
 /// with manual paste fallback when camera access is unavailable.
 public struct QRScannerSheet: View {
     public let title: String

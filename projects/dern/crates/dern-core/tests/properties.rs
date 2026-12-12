@@ -27,7 +27,6 @@ use dern_core::passkey::{
     verify_assertion_response, verify_attestation_object,
 };
 use dern_core::records::{AuthorRef, MetaRecord};
-use dern_core::recovery::{RecoveryKit, SecretKey};
 use dern_core::schema;
 use dern_core::vault::{VaultKey, VaultRef};
 use proptest::prelude::*;
@@ -307,43 +306,8 @@ proptest! {
     }
 
     #[test]
-    fn recovery_kits_parse_or_fail_cleanly(s in ".*") {
-        let _ = RecoveryKit::parse(&s);
-    }
-
-    #[test]
-    fn secret_keys_parse_or_fail_cleanly(s in ".*") {
-        if let Ok(sk) = SecretKey::parse(&s) {
-            prop_assert_eq!(SecretKey::parse(&sk.display()).unwrap(), sk);
-        }
-    }
-
-    #[test]
-    fn secret_keys_round_trip_and_detect_single_char_typos(
-        raw in any::<[u8; 16]>(),
-        pos in 0usize..32,
-        delta in 1u8..32,
-    ) {
-        const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-        let sk = SecretKey::from_bytes(raw);
-        let shown = sk.display();
-        let noisy = shown.to_lowercase().replace('-', " ");
-        prop_assert_eq!(SecretKey::parse(&noisy).unwrap(), sk.clone());
-
-        // Mutating any Crockford symbol in the body to a different canonical
-        // symbol must fail the Bech32m checksum.
-        let mut chars: Vec<char> = shown.chars().collect();
-        let mut body_indices = Vec::with_capacity(32);
-        for (i, &c) in chars.iter().enumerate().skip("DERN-A1-".len()) {
-            if c != '-' {
-                body_indices.push(i);
-            }
-        }
-        let target = body_indices[pos];
-        let cur_idx = ALPHABET.iter().position(|&b| char::from(b) == chars[target]).unwrap();
-        chars[target] = char::from(ALPHABET[(cur_idx + usize::from(delta)) % 32]);
-        let corrupted: String = chars.into_iter().collect();
-        prop_assert!(SecretKey::parse(&corrupted).is_err());
+    fn registration_keys_reject_arbitrary_data(raw in prop::collection::vec(any::<u8>(), 0..512)) {
+        let _ = dern_core::passkey::registration_key(&raw, "dern.example", b"id");
     }
 
     // ── Cryptography ────────────────────────────────────────────────────
@@ -421,18 +385,6 @@ proptest! {
         other.push(1);
         prop_assert!(vk.verify("t", &other, &sig).is_err());
         prop_assert_eq!(MlDsaKey::from_seed(&seed).verifying_key(), vk);
-    }
-
-    #[test]
-    fn recovery_kits_round_trip_to_the_same_account(_n in 0u8..4) {
-        let kit = RecoveryKit::generate();
-        let shown = kit.display();
-        let noisy = shown.to_lowercase().replace('-', " ");
-        let again = RecoveryKit::parse(&noisy).unwrap();
-        prop_assert_eq!(
-            again.account_keys().root().verifying_key(),
-            kit.account_keys().root().verifying_key()
-        );
     }
 
     /// Items round-trip, and any change to the stored record is caught.

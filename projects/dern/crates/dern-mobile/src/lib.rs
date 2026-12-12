@@ -3,7 +3,7 @@
 //! [`DernClient`] is what the Android app calls, through bindings that `UniFFI`
 //! generates. It does what the CLI does for a device that joins an existing
 //! account: sign in with OAuth, enrol by pairing with an enrolled device or
-//! by entering the recovery kit, then read vaults and items. It can also add
+//! by verifying a recovery credential, then read vaults and items. It can also add
 //! other devices, vouching for them itself.
 //!
 //! Items are validated against their vault's CUE config with `dern-cue`,
@@ -2026,6 +2026,7 @@ fn from_grant(g: &OAuthGrant) -> OAuthSession {
 mod tests {
     use super::*;
     use dern_core::crypto::SymmetricKey;
+    use dern_core::ports::VaultTransport as _;
 
     #[tokio::test]
     async fn a_new_install_is_not_set_up() {
@@ -2372,8 +2373,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)] // full end-to-end 2SKD, PDF kit, vouch cascade, rich items, history, and outbox check
-    async fn two_skd_emergency_kit_vouch_cascade_rich_items_and_outbox_work() {
+    #[allow(clippy::too_many_lines)] // full end-to-end vouch cascade, rich items, history, and outbox check
+    async fn vouch_cascade_rich_items_and_outbox_work() {
         use dern_core::cert;
         use dern_core::item::{
             CustomField, CustomFieldKind, CustomSection, ItemType, UrlBinding, UrlMatchMode,
@@ -2385,27 +2386,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let net = MemoryNetwork::new();
         let did = "did:plc:twoskdaliceaaaaaaaaaaaaa";
-        let (eng1, sk1) = Engine::init_account_2skd(
+        let (eng1, sk1) = Engine::test_account(
             net.client(did, "alice.test"),
             TursoTrustStore::open(&dir.path().join("eng1.db"), &SymmetricKey::generate())
                 .await
                 .unwrap(),
             SystemClock,
-            "correct horse battery staple",
             "laptop",
         )
         .await
         .unwrap();
         let eng1 = eng1.with_evaluator(Arc::new(CueEvaluator));
-        assert!(sk1.display().starts_with("DERN-A1-"));
-
-        // Export Emergency Kit PDF and verify PDF header.
-        let pdf = eng1
-            .export_emergency_kit_pdf("alice.test", &sk1)
-            .await
-            .unwrap();
-        assert!(pdf.starts_with(b"%PDF-"));
-
         // Vouch device 2 from device 1, and device 3 from device 2.
         let acc_recs = net
             .client(did, "alice.test")
@@ -2465,14 +2456,12 @@ mod tests {
         assert!(!after_sim.devices.contains_key(&d2.id()));
         assert!(!after_sim.devices.contains_key(&d3.id()));
 
-        // Recover via 2SKD on a fresh device store.
-        let (eng_rec, failed) = Engine::recover_2skd(
+        let (eng_rec, failed) = Engine::test_recover(
             net.client(did, "alice.test"),
             TursoTrustStore::open(&dir.path().join("eng_rec.db"), &SymmetricKey::generate())
                 .await
                 .unwrap(),
             SystemClock,
-            "correct horse battery staple",
             &sk1,
             "pixel-phone",
         )
@@ -2975,7 +2964,7 @@ mod tests {
             personal.clone(),
             vec![
                 (nsid::META.into(), "s000000000000".into()),
-                (nsid::RECOVERY.into(), "self".into()),
+                (nsid::PASSKEY_RECOVERY.into(), "self".into()),
             ],
         );
         st.spaces.insert(
@@ -3101,24 +3090,18 @@ mod tests {
             assert_eq!(st.revoked_sessions, 1);
         }
 
-        // Immediate fresh 2SKD re-initialization succeeds cleanly against the purged PDS & home dir.
+        // Immediate fresh account initialization succeeds cleanly against the purged PDS & home dir.
         let (_, fresh_contents) = client.fresh_keyring(&prot).unwrap();
         let fresh_store = client.store(&fresh_contents).await.unwrap();
         let fresh_session = Session::login(xrpc, &base, "alice.test", "pw")
             .await
             .unwrap();
         let fresh_net = AtprotoNetwork::new(fresh_session, Arc::new(LocalStaticResolver(base)));
-        let (reinit_engine, sk) = Engine::init_account_2skd(
-            fresh_net,
-            fresh_store,
-            SystemClock,
-            "correct horse battery staple",
-            "phone-2",
-        )
-        .await
-        .unwrap();
+        let (reinit_engine, _) =
+            Engine::test_account(fresh_net, fresh_store, SystemClock, "phone-2")
+                .await
+                .unwrap();
         assert_eq!(reinit_engine.identity().did, did_a);
-        assert!(sk.display().starts_with("DERN-A1-"));
     }
 
     #[tokio::test]

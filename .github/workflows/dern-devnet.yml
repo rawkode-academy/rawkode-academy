@@ -29,6 +29,8 @@ on:
     - projects/dern/flake.nix/**
     - projects/dern/rustfmt.toml
     - projects/dern/rustfmt.toml/**
+    - projects/dern/scripts/devnet-credential.mjs
+    - projects/dern/scripts/devnet-credential.mjs/**
     - projects/dern/scripts/devnet.sh
     - projects/dern/scripts/devnet.sh/**
     - projects/dern/scripts/e2e.sh
@@ -61,6 +63,8 @@ on:
     - projects/dern/flake.nix/**
     - projects/dern/rustfmt.toml
     - projects/dern/rustfmt.toml/**
+    - projects/dern/scripts/devnet-credential.mjs
+    - projects/dern/scripts/devnet-credential.mjs/**
     - projects/dern/scripts/devnet.sh
     - projects/dern/scripts/devnet.sh/**
     - projects/dern/scripts/e2e.sh

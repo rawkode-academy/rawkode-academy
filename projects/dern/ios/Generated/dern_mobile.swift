@@ -1105,7 +1105,7 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     
     /**
      * Adds a device to this account, vouched for by this phone, so no
-     * recovery kit is needed. Uses `ticket` if the user scanned one from
+     * recovery credential is needed. Uses `ticket` if the user scanned one from
      * the new device (`dern device join` shows one), or else shows a
      * ticket for the new device to use. Revoking this phone later also
      * revokes the device it added.
@@ -2679,7 +2679,7 @@ open func listPasskeys(vault: String?, rpId: String?)async throws  -> [PasskeySu
     
     /**
      * Adds a device to this account, vouched for by this phone, so no
-     * recovery kit is needed. Uses `ticket` if the user scanned one from
+     * recovery credential is needed. Uses `ticket` if the user scanned one from
      * the new device (`dern device join` shows one), or else shows a
      * ticket for the new device to use. Revoking this phone later also
      * revokes the device it added.

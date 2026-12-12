@@ -678,6 +678,14 @@ private class UniffiDernDispatcher(
             "previewRevokeDevice" -> revokePreviewMap(
                 client.previewRevokeDevice(call.argument<String>("deviceId") ?: ""),
             )
+            "replacePasskeys" -> {
+                val provider = AccountRecovery(activity)
+                val count = requireNotNull(call.argument<Int>("count"))
+                require(count in 1..8)
+                client.replacePasskeys(count.toUByte(), provider.settings("Device"), provider)
+                LoginIndex.clear()
+                null
+            }
             "revokeDeviceWithPasskey" -> {
                 val provider = AccountRecovery(activity)
                 val res = client.revokeDeviceWithPasskey(

@@ -118,6 +118,9 @@ enum Command {
     Recover {
         #[command(flatten)]
         login: LoginArgs,
+        /// Current DID#fingerprint from an independent trusted source.
+        #[arg(long)]
+        expected_anchor: Option<String>,
         /// Name of this device.
         #[arg(long, default_value = "cli")]
         device_name: String,
@@ -345,9 +348,13 @@ async fn dispatch_command(ctx: context::Ctx, command: Command) -> anyhow::Result
         }
         Command::Recover {
             login,
+            expected_anchor,
             device_name,
             dir,
-        } => commands::account::recover(&ctx, &login, &device_name, &dir).await,
+        } => {
+            commands::account::recover(&ctx, &login, &device_name, &dir, expected_anchor.as_deref())
+                .await
+        }
         Command::Login { login } => commands::account::login(&ctx, &login).await,
         Command::Passwd => commands::account::passwd(&ctx),
         Command::Pull { dir, force } => commands::config::pull(&ctx, dir.as_deref(), force).await,

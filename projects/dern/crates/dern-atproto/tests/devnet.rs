@@ -64,7 +64,7 @@ async fn full_flow_against_real_pdses() {
         .unwrap()
         .to_owned();
 
-    let (alice, _kit): (DevEngine, _) = Engine::init_account(
+    let (alice, _kit): (DevEngine, _) = Engine::test_account(
         network(&devnet, "alice").await,
         MemoryTrust::default(),
         SystemClock,
@@ -72,7 +72,7 @@ async fn full_flow_against_real_pdses() {
     )
     .await
     .expect("alice init");
-    let (bob, _): (DevEngine, _) = Engine::init_account(
+    let (bob, _): (DevEngine, _) = Engine::test_account(
         network(&devnet, "bob").await,
         MemoryTrust::default(),
         SystemClock,
@@ -275,7 +275,7 @@ async fn verify_fresh_init_after_purge(
     personal: &VaultRef,
     team: &VaultRef,
 ) {
-    let (alice_fresh, _): (DevEngine, _) = Engine::init_account(
+    let (alice_fresh, _): (DevEngine, _) = Engine::test_account(
         network(devnet, "alice").await,
         MemoryTrust::default(),
         SystemClock,

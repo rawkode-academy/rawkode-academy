@@ -811,7 +811,7 @@ mod tests {
     #[allow(clippy::too_many_lines)] // end-to-end create, attach, assert, and CXF round-trip
     async fn mobile_passkey_create_list_assert_and_cxf_round_trip() {
         let net = MemoryNetwork::new();
-        let (engine, _) = Engine::init_account(
+        let (engine, _) = Engine::test_account(
             net.client("did:plc:alice", "alice.test"),
             dern_core::ports::memory::MemoryTrust::default(),
             SystemClock,
@@ -979,7 +979,7 @@ mod tests {
         // Populate a valid signed VaultSnapshot in MemoryNetwork, then mirror it into DernClient's TursoTrustStore.
         let mem = MemoryNetwork::new();
         let mem_client = mem.client(did, "alice.test");
-        let (mem_engine, _) = Engine::init_account(
+        let (mem_engine, _) = Engine::test_account(
             mem_client,
             dern_core::ports::memory::MemoryTrust::default(),
             SystemClock,

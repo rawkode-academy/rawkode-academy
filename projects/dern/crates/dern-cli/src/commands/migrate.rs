@@ -1029,7 +1029,7 @@ mod tests {
     #[tokio::test]
     async fn import_preview_conflict_resolution_and_backup_round_trip() {
         let net = MemoryNetwork::new();
-        let (engine, _) = Engine::init_account(
+        let (engine, _) = Engine::test_account(
             net.client("did:plc:alice", "alice.test"),
             MemoryTrust::default(),
             SystemClock,

@@ -5,8 +5,8 @@
 //! account key (X-Wing)       ◀── vault keys are also wrapped here, for recovery
 //! ```
 //!
-//! The root and account keys are derived from the recovery kit and exist only
-//! while it is entered (initial setup, enrolling or revoking a device,
+//! The root and account keys are unwrapped by a verified credential and exist only
+//! while needed (initial setup, enrolling or revoking a device,
 //! recovery). Devices hold their own device keys and nothing else.
 
 use serde::{Deserialize, Serialize};
@@ -244,7 +244,7 @@ pub struct LocalIdentity {
     pub kind: DeviceKind,
     /// Human-readable device name.
     pub name: String,
-    /// Account keys, present only while a recovery kit is entered.
+    /// Account keys, present only during account operations.
     pub account: Option<AccountKeys>,
 }
 
@@ -306,10 +306,10 @@ impl LocalIdentity {
         })
     }
 
-    /// Returns the account keys, or an error asking for the recovery kit.
+    /// Returns the account keys, or an error requesting verification.
     pub fn account(&self) -> Result<&AccountKeys> {
         self.account.as_ref().ok_or_else(|| {
-            Error::NotAuthorized("this needs the account keys: enter the recovery kit".into())
+            Error::NotAuthorized("this needs the account keys: verify a recovery credential".into())
         })
     }
 }

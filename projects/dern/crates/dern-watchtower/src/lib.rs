@@ -1613,7 +1613,7 @@ mod tests {
 
         let clk = FixedTestClock(Arc::clone(now));
         let net = MemoryNetwork::new();
-        let (alice, _) = Engine::init_account(
+        let (alice, _) = Engine::test_account(
             net.client("did:plc:alice", "alice.test"),
             MemoryTrust::default(),
             clk.clone(),
@@ -1621,7 +1621,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let (bob, _) = Engine::init_account(
+        let (bob, _) = Engine::test_account(
             net.client("did:plc:bob", "bob.test"),
             MemoryTrust::default(),
             clk.clone(),
@@ -1629,7 +1629,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let (carol, _) = Engine::init_account(
+        let (carol, _) = Engine::test_account(
             net.client("did:plc:carol", "carol.test"),
             MemoryTrust::default(),
             clk,

@@ -2861,7 +2861,7 @@ mod tests {
             personal.clone(),
             vec![
                 (nsid::META.into(), "s000000000000".into()),
-                (nsid::RECOVERY.into(), "self".into()),
+                (nsid::PASSKEY_RECOVERY.into(), "self".into()),
             ],
         );
         let state = Arc::new(Mutex::new(probe_state));

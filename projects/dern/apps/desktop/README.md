@@ -4,7 +4,7 @@ Tauri v2 desktop application and local Authorization Host for Dern, pairing a Ru
 
 ## Security Architecture
 
-- **Zero raw secrets over IPC**: Raw vault keys (`VaultKey`), device private keys (`DeviceKeys`), account keys (`AccountKeys`), Master Passwords, `DERN-A1` Secret Keys, and Passkey `privateKey` material never leave Rust memory across WebView IPC.
+- **Zero raw secrets over IPC**: Raw vault keys (`VaultKey`), device private keys (`DeviceKeys`), account keys (`AccountKeys`), account PRF results, and Passkey `privateKey` material never cross WebView IPC.
 - **Masked fields & concealed clipboard**: Item listings and Inspector details transmit masked placeholders (`secret: true`). Only an explicitly revealed single active field returns cleartext for display, and copy actions route directly through `dern_agent::ConcealedClipboard` in Rust with a 30-second auto-clear and immediate wipe on lock.
 - **Strict WebView CSP**: Configured in `src-tauri/tauri.conf.json` and `index.html` with `connect-src 'none'`, `script-src 'self'`, `object-src 'none'`, `base-uri 'none'`, `form-action 'none'`.
 - **Workspace Isolation**: `src-tauri/Cargo.toml` defines an isolated `[workspace]` so `projects/dern/Cargo.toml`, `cargo test --workspace`, and `nix build .#dern` remain completely unaffected.

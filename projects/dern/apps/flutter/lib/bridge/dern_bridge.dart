@@ -173,6 +173,7 @@ abstract class DernBridge {
   // ── Devices, vouch cascade, QR pairing, & vault sharing ───────────────────
   Future<List<DeviceSummary>> devices();
   Future<RevokePreview> previewRevokeDevice(String deviceId);
+  Future<void> replacePasskeys(int count);
   Future<RevokeDeviceResult> revokeDeviceWithPasskey({
     required String deviceId,
   });

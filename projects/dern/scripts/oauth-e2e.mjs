@@ -112,9 +112,7 @@ while True:
         sys.exit(code if code >= 0 else 128 - code)
 `
 
-// Runs dern; approves the first sign-in link it prints and answers the
-// recovery kit confirmation. When ttyApprove is set, wraps execution in a PTY
-// so /dev/tty SAS confirmation succeeds without reading from stdin.
+// Use a PTY for /dev/tty SAS confirmation succeeds without reading from stdin.
 function dern(
   args,
   { approve = true, input, home, onOutput, ttyApprove = false, omitHandle = false } = {},
@@ -128,7 +126,6 @@ function dern(
     const child = spawn(cmd, cmdArgs, { env: childEnv })
     let out = ''
     let linked = false
-    let kit = false
     const seen = (chunk) => {
       process.stdout.write(chunk)
       out += chunk
@@ -141,11 +138,6 @@ function dern(
           child.kill()
           reject(e)
         })
-      }
-      const k = out.match(/DERN-[0-9a-f-]+/)
-      if (k && !kit) {
-        kit = true
-        child.stdin.write(`${k[0].split('-').pop()}\n`)
       }
     }
     child.stdout.on('data', seen)
@@ -163,7 +155,7 @@ async function ok(args, opts) {
 
 try {
   step('a refused approval fails cleanly')
-  const denied = await dern(['init', '--device-name', 'laptop', '--dir', join(work, 'cfg')], {
+  const denied = await dern(['init', '--credentials', '1', '--device-name', 'laptop', '--dir', join(work, 'cfg')], {
     approve: false,
   })
   if (denied.code === 0 || !/refused|access_denied/i.test(denied.out)) {
@@ -171,7 +163,7 @@ try {
   }
 
   step('init with OAuth')
-  await ok(['init', '--device-name', 'laptop', '--dir', join(work, 'cfg'), '--core-types', 'Secret'])
+  await ok(['init', '--credentials', '1', '--device-name', 'laptop', '--dir', join(work, 'cfg'), '--core-types', 'Secret'])
 
   step('later commands refresh the session without a browser')
   await ok(['item', 'set', 'Personal', 'api', '-t', '#Secret', '-f', 'value=-'], {

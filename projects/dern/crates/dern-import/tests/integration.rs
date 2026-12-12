@@ -64,11 +64,10 @@ async fn make_engine(
     net: &MemoryNetwork,
     did: &str,
 ) -> Engine<MemoryClient, MemoryTrust, SystemClock> {
-    let (engine, _) = Engine::init_account_2skd(
+    let (engine, _) = Engine::test_account(
         net.client(did, &format!("{did}.test")),
         MemoryTrust::default(),
         SystemClock,
-        "test-master-password",
         "workstation",
     )
     .await

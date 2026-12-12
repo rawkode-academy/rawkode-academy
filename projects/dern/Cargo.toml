@@ -11,6 +11,7 @@ repository = "https://github.com/rawkode-academy/rawkode-academy"
 
 [workspace.dependencies]
 dern-core = { path = "crates/dern-core" }
+dern-ctap = { path = "crates/dern-ctap" }
 dern-atproto = { path = "crates/dern-atproto" }
 dern-store = { path = "crates/dern-store" }
 dern-pairing = { path = "crates/dern-pairing" }
@@ -38,7 +39,7 @@ salsa20 = { version = "0.10", features = ["zeroize"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2", "zeroize"] }
 # Pre-1.0 post-quantum crates are pinned exactly: account keys are derived
 # deterministically through them, so any change to seed expansion would stop
-# existing envelopes and recovery kits opening. Bump only with an explicit
+# existing envelopes and account key envelopes opening. Bump only with an explicit
 # edit here and green known-answer tests (crates/dern-core/tests/kat.rs).
 ml-dsa = { version = "=0.1.2", features = ["zeroize"] }
 hkdf = "0.12"

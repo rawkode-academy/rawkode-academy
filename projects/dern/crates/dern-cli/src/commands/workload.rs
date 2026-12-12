@@ -521,7 +521,7 @@ mod tests {
         let jwt = "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3QtazEifQ.eyJpc3MiOiJodHRwczovL3Rva2VuLmFjdGlvbnMuZ2l0aHVidXNlcmNvbnRlbnQuY29tIiwic3ViIjoicmVwbzpyYXdrb2RlL2Rlcm46cmVmOnJlZnMvaGVhZHMvbWFpbiIsImF1ZCI6ImRlcm4td29ya2xvYWRzIiwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjQxMDI0NDQ4MDB9.ccK-gxYK51dsOqQu9pgnbjp-sDq6Ab-_gsWDGLg3bXT62KOQ36we--KjGBlMA34KHMJq1qCKGMKfGxTZNVxkXQ";
 
         let net = MemoryNetwork::new();
-        let (engine, _) = Engine::init_account(
+        let (engine, _) = Engine::test_account(
             net.client("did:plc:alice", "alice.test"),
             MemoryTrust::default(),
             SystemClock,

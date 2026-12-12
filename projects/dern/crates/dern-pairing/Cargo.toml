@@ -15,5 +15,8 @@ sha2.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 zeroize.workspace = true
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true

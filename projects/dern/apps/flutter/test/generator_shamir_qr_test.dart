@@ -89,7 +89,7 @@ void main() {
 
   group('Shamir GF(256) M-of-N Secret Sharing', () {
     test('splits 3-of-5 and reconstructs secret from any 3 shares', () {
-      const secret = 'DERN-A1-ABCDE-FGHIJ-KLMNP-QRSTU-VWXYZ-23456';
+      const secret = 'synthetic-qr-payload-12345-67890-12345';
       final split = ShamirSharing.splitSecret(secret: secret, threshold: 3, total: 5);
       expect(split.shares.length, 5);
       for (final s in split.shares) {
@@ -129,8 +129,8 @@ void main() {
   });
 
   group('Pure-Dart QR Encoder & 20 CUE Item Templates', () {
-    test('encodes DERN-A1 secret key and pairing ticket with 7x7 corner finders', () {
-      final m = QrMatrix.encode('DERN-A1-ABCDE-FGHIJ-KLMNP-QRSTU-VWXYZ-23456');
+    test('encodes generic secret and pairing ticket with 7x7 corner finders', () {
+      final m = QrMatrix.encode('synthetic-qr-payload-12345-67890-12345');
       expect(m.size, greaterThanOrEqualTo(21));
       // Top-left 7x7 finder corners must be dark modules.
       expect(m.moduleAt(0, 0), isTrue);

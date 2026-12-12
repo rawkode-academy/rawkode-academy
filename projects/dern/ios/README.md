@@ -5,7 +5,7 @@ Native SwiftUI client and AutoFill Credential Provider extension backed by `dern
 ## Targets
 
 - **DernKit**: Embedded dynamic framework shared by the host app and AutoFill extension (`APPLICATION_EXTENSION_API_ONLY = YES`). Wraps `Generated/dern_mobile.swift` + `DernMobileFFI.xcframework`, `SecureEnclaveVault`, `AppGroupSessionStore`, `ClipboardManager`, `QRScannerSheet`, and `CredentialIdentitySync`.
-- **Dern (`DernApp`)**: SwiftUI host application (adaptive `NavigationSplitView` on regular width / iPad and `TabView` on compact width / iPhone). Supports 2SKD onboarding & Emergency Kit PDF export, pairing & recovery, vaults & all 20+ item types, live TOTP, Watchtower, Unified Generator, Offline Outbox & conflict resolution, Sharing & fingerprint verification, Device management & cascade revocation, and Migration Import / `.dern-backup`.
+- **Dern (`DernApp`)**: SwiftUI host application (adaptive `NavigationSplitView` on regular width / iPad and `TabView` on compact width / iPhone). Supports passkey onboarding, pairing & recovery, vaults & all 20+ item types, live TOTP, Watchtower, Unified Generator, Offline Outbox & conflict resolution, Sharing & fingerprint verification, Device management & cascade revocation, and Migration Import / `.dern-backup`.
 - **DernCredentialProvider (`DernCredentialProvider`)**: `ASCredentialProviderViewController` AutoFill extension providing passwords, WebAuthn passkeys (`create` & `get` with `ios:webcredentials:<rpId>` and hardware-backed `UV=1`), and TOTP verification codes.
 
 ## Building on macOS

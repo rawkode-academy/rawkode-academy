@@ -107,7 +107,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.enterText(
       find.byKey(const Key('shamir_secret_field')),
-      'DERN-A1-TEST-SECRET',
+      'synthetic-test-secret',
     );
     await tester.tap(find.byKey(const Key('shamir_split_btn')));
     await tester.pumpAndSettle();

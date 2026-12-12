@@ -89,7 +89,7 @@ export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
   const [itemName, setItemName] = useState('env');
   const [smartSplit, setSmartSplit] = useState(true);
   const [preview, setPreview] = useState<ImportPreview | null>(null);
-  const [defaultPolicy, setDefaultPolicy] = useState<ImportConflictPolicy>('merge');
+  const [defaultPolicy, setDefaultPolicy] = useState<ImportConflictPolicy>('rename');
   const [overrides, setOverrides] = useState<Record<string, ImportConflictPolicy>>({});
   const [newVaultPersonal, setNewVaultPersonal] = useState(true);
   const [continueOnError, setContinueOnError] = useState(false);
@@ -104,7 +104,7 @@ export const ImportBackupView: React.FC<ImportBackupViewProps> = ({
   const [restoreFileName, setRestoreFileName] = useState('');
   const [restoreHeader, setRestoreHeader] = useState<BackupHeader | null>(null);
   const [restorePassword, setRestorePassword] = useState('');
-  const [restorePolicy, setRestorePolicy] = useState<ImportConflictPolicy>('merge');
+  const [restorePolicy, setRestorePolicy] = useState<ImportConflictPolicy>('rename');
   const [restoreReport, setRestoreReport] = useState<ImportApplyReport | null>(null);
 
   const [busy, setBusy] = useState(false);

@@ -85,7 +85,7 @@ pub fn certify_device(
 }
 
 /// Certifies a device with an enrolled full device's own key, so adding a
-/// device does not need the recovery kit. The certificate counts only while
+/// device does not need a recovery credential. The certificate counts only while
 /// the issuer itself is certified and unrevoked, so revoking a device also
 /// revokes every device it vouched for.
 pub fn vouch_for_device(

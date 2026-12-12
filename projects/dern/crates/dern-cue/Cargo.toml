@@ -17,6 +17,7 @@ tokio.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+dern-core = { workspace = true, features = ["test-support"] }
 proptest.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true

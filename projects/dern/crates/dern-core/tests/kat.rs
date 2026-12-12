@@ -1,10 +1,10 @@
 //! Known-answer tests for the post-quantum primitives and the key derivations
 //! built on them.
 //!
-//! Account keys are derived deterministically from a recovery kit through
+//! Account keys are derived deterministically from seeds through
 //! ML-DSA-65 and X-Wing, both pre-1.0 crates pinned exactly in the workspace
 //! `Cargo.toml`. If a dependency bump or a draft change alters seed expansion,
-//! encapsulation or signing, every envelope and recovery kit could silently
+//! encapsulation or signing, every account envelope could silently
 //! stop opening. These tests pin the published vectors (NIST ACVP for ML-DSA,
 //! draft-connolly-cfrg-xwing-kem-06 for X-Wing) and Dern's own derived values,
 //! so such a change fails CI instead.
@@ -14,7 +14,6 @@
 
 use dern_core::crypto::{KemKey, MlDsaKey, Opener as _, Signer as _};
 use dern_core::encoding::{hex, sha256};
-use dern_core::recovery::RecoveryKit;
 use ml_dsa::{ExpandedSigningKeyBytes, MlDsa65};
 use serde::Deserialize;
 use x_wing::Decapsulate as _;
@@ -125,29 +124,6 @@ fn ml_dsa_65_acvp_vectors() {
             .unwrap();
         assert_eq!(sig.encode().as_slice(), unhex(&v.signature).as_slice());
     }
-}
-
-/// A fixed recovery kit must always derive the same account keys. If this
-/// changes, every existing recovery kit stops opening its account.
-#[test]
-fn recovery_kit_derives_pinned_account_keys() {
-    let kit = RecoveryKit::parse(
-        "DERN-0001-0203-0405-0607-0809-0a0b-0c0d-0e0f-1011-1213-1415-1617-1819-1a1b-1c1d-1e1f",
-    )
-    .unwrap();
-    let keys = kit.account_keys();
-    assert_eq!(
-        digest(keys.root().verifying_key().as_slice()),
-        "ab667cd59941104b42d4dcbaa809629554005a9ebe573902b1a08b39af5b8b86"
-    );
-    assert_eq!(
-        digest(keys.account().public_key().as_slice()),
-        "d2b6cbe44e1062f8d930b2136a77c0c932b30f1157d94e73e85cafed23ad6110"
-    );
-    assert_eq!(
-        digest(&keys.export()),
-        "84b328c141f43d767266671b3ad482014bcd2a425cc2450b1b086f5d7cd9ea58"
-    );
 }
 
 /// Dern signs with a fixed context, deterministically. A fixed seed and

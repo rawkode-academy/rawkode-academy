@@ -14,8 +14,6 @@ pub const ROOT_ROTATION: &str = "academy.rawkode.dern.rootRotation";
 pub const DEVICE: &str = "academy.rawkode.dern.device";
 /// Public record revoking a device.
 pub const REVOCATION: &str = "academy.rawkode.dern.revocation";
-/// 2SKD recovery record storing Argon2id parameters and sealed account keys (`rkey = self`).
-pub const RECOVERY: &str = "academy.rawkode.dern.recovery";
 /// Signed set of independently sealed passkey recovery envelopes.
 pub const PASSKEY_RECOVERY: &str = "academy.rawkode.dern.passkeyRecovery";
 /// Space record: a vault key wrapped to one recipient.

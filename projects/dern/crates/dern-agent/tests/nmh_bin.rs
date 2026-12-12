@@ -51,7 +51,7 @@ impl AgentBackendFactory for NmhTestFactory {
         let client = net.client(did, "nmh.test");
         let trust = MemoryTrust::default();
         let (engine, _) =
-            Engine::init_account(client, trust, FixedClock(1_700_000_000), "browser-host").await?;
+            Engine::test_account(client, trust, FixedClock(1_700_000_000), "browser-host").await?;
         let engine = engine.with_evaluator(Arc::new(CueEvaluator));
         let me = engine.identity().clone();
         let mut contents = KeyringContents::fresh();

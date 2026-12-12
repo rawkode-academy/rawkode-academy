@@ -9,8 +9,8 @@ It covers both individual and team workflows:
 
 - **Individual:** personal and shared vaults on your PDS, 20 built-in typed
   item schemas (logins, passkeys, TOTP, cards, passports, SSH keys and custom
-  CUE types), QR device pairing through your PDS, 2SKD (`SecretKey` + Master
-  Password) with printable Emergency Kit PDFs, Watchtower audits, migration
+  CUE types), QR device pairing through your PDS, WebAuthn PRF account
+  recovery, Watchtower audits, migration
   importers and encrypted `.dern-backup` archives.
 - **Team and developer:** role-based shared vaults (`reader`, `writer`,
   `owner`) with expiring grants, single-item sharing, crash-resumable key
@@ -29,9 +29,8 @@ local working copy with `dern pull` and `dern push`.
 > **Status:** prototype. The cryptography has not undergone an external
 > third-party audit. Do not store high-value production secrets in it yet.
 
-The [passkey recovery prototype](docs/passkey-recovery.md) is available in
-Rust and through a mobile callback interface. The apps and CLI still use
-the previous setup flow. Use synthetic data only.
+Read the [passkey recovery guide](docs/passkey-recovery.md) before setup.
+Use synthetic data only. Provider sync and physical keys still need verification.
 
 See [docs/security-design.md](docs/security-design.md) for the full threat
 model and cryptographic specification, and [specs/README.md](specs/README.md)
@@ -47,7 +46,7 @@ for its own protocol layer:
 | Signatures (root, devices, records, audit log, shares) | ML-DSA-65 (FIPS 204), hedged/randomised in production, context `dern/v1` |
 | Key encapsulation (envelopes, pairing, bundles, shares) | X-Wing: ML-KEM-768 + X25519 (draft-06) + HKDF-SHA256 + ChaCha20-Poly1305 / XChaCha20-Poly1305 |
 | Item, vault-name and attachment encryption | XChaCha20-Poly1305 with 256-bit keys (HKDF-SHA256); 64 KiB padded blob chunks |
-| 2SKD (`SecretKey` + Master Password -> `MUK`) | 128-bit Crockford Base32 + Bech32m `SecretKey` (`DERN-A1-...`), Argon2id (`64 MiB`, `t=3`, `p=1`) + HKDF-SHA256 |
+| Account recovery | One signed set of independent WebAuthn PRF envelopes using XChaCha20-Poly1305 |
 | Local keyring | Argon2id (`64 MiB`, `t=3`, `p=1`) + XChaCha20-Poly1305; or hardware-wrapped key (Android Keystore AES-256-GCM / Apple Secure Enclave / OS keychain / FIDO2 `hmac-secret`) |
 | Local database | Turso native encryption (AEGIS-256) + schema v4 application-layer XChaCha20-Poly1305 column AEAD |
 | Pairing & Native Messaging transport | XChaCha20-Poly1305 AEAD keyed via HKDF-SHA256 (AAD binds session/direction/sequence) |
@@ -79,7 +78,7 @@ apps (`apps/desktop`, `apps/extension`, `apps/flutter`, `ios/`).
                                                 │
                                     ┌───────────▼───────────┐
                                     │       dern-core       │
-                                    │ crypto · 2SKD · ports │
+                                    │ crypto · PRF  · ports │
                                     │ engine/* · view · FSMs│
                                     └───────────┬───────────┘
                                                 │
@@ -95,7 +94,7 @@ apps (`apps/desktop`, `apps/extension`, `apps/flutter`, `ios/`).
 
 | Crate | Path | Responsibility |
 | --- | --- | --- |
-| `dern-core` | `crates/dern-core` | Sans-IO domain model, PQ crypto, `Transcript`, 2SKD, WebAuthn PRF recovery, record types, pure `StateMachine`s (`pairing`, `rotation`, `device`), narrow `TrustStore` sub-trait `ports` (`PinStore`, `RollbackStore`, `VaultCacheStore`, `OutboxStore`, `RotationStore`, `GeneratorHistoryStore`, `TravelStore`), split `engine/*`, `view::build` / `view::build_scoped`, `bundle` + `env_policy`, `blob`, `passkey` (`ML-DSA-44/65/87`, `ES256`, `EdDSA`, `RS256` import via `ciborium`/`coset`/`pkcs8`/`passkey-authenticator`), `totp` (`totp-rs`), `export_auth` (`ExportAuthorization`), `generate`, `travel`, `audit_log`, `shamir` (`vsss-rs`), `workload` |
+| `dern-core` | `crates/dern-core` | Sans-IO domain model, PQ crypto, `Transcript`, WebAuthn PRF recovery, record types, pure `StateMachine`s (`pairing`, `rotation`, `device`), narrow `TrustStore` sub-trait `ports` (`PinStore`, `RollbackStore`, `VaultCacheStore`, `OutboxStore`, `RotationStore`, `GeneratorHistoryStore`, `TravelStore`), split `engine/*`, `view::build` / `view::build_scoped`, `bundle` + `env_policy`, `blob`, `passkey` (`ML-DSA-44/65/87`, `ES256`, `EdDSA`, `RS256` import via `ciborium`/`coset`/`pkcs8`/`passkey-authenticator`), `totp` (`totp-rs`), `export_auth` (`ExportAuthorization`), `generate`, `travel`, `audit_log`, `shamir` (`vsss-rs`), `workload` |
 | `dern-store` | `crates/dern-store` | `Keyring` (v3 multi-account, `fd-lock`, `O_NOFOLLOW`, `0600` atomic write) with `PassphraseProtector` / `DeviceKeyProtector`; `TursoTrustStore` (Turso AEGIS-256 + schema v4 XChaCha20-Poly1305 column AEAD) |
 | `dern-atproto` | `crates/dern-atproto` | PDS adapter: `AtprotoNetwork`, `Session`, loopback OAuth (`PAR`, `PKCE S256`, `ES256 DPoP`, singleflight refresh), `PlcResolver` (`did:plc:` / `did:web:`), `_dern.<handle>` DNS anchors, RFC 9421 `SpaceCredentials`, SSRF guards, Jetstream `EventStream`, PDS purge inventory/reset |
 | `dern-pairing` | `crates/dern-pairing` | `PairingChannel` (`MailboxChannel` / `MemoryChannel`), `SponsorHooks` / `JoinerHooks`, `drive_sponsor` / `drive_joiner`, and `PairingTicket` (`dernpair:...` + QR) |
@@ -131,10 +130,9 @@ effects for a driver to execute:
 Key trust properties enforced by `view::build` and verified in tests and Quint
 specs (see [docs/security-design.md](docs/security-design.md) for details):
 
-- **Account keys never live on devices.** Root keys (`ML-DSA-65`) and account
-  KEM keys (`X-Wing`) are derived only transiently during setup, recovery,
-  device revocation, or root rotation via 2SKD (`SecretKey` `DERN-A1-...` +
-  Master Password -> `MUK`) or legacy `RecoveryKit`.
+- **Account recovery.** Verified credentials unlock the root signing and
+  account KEM keys locally for account operations. The local device
+  keyring has its own protection.
 - **No silent third-party TOFU.** External accounts require explicit
   out-of-band fingerprint confirmation (`dern anchor` or `_dern.<handle>` DNS
   TXT) before keys are wrapped or shared vaults opened; confirmed contacts sync
@@ -163,7 +161,6 @@ Schemas live in [`lexicons/`](lexicons/) (NSID authority
 | `.rootRotation` | public repo | Signed `RootRotationRecord` key transition (`rkey = r<seq>`) |
 | `.device` / `.revocation` | public repo | Device certificates (root or device-vouched) and revocations |
 | `.passkeyRecovery` | personal vault | Root-signed set of independent PRF envelopes keyed by the root digest |
-| `.recovery` | personal vault | 2SKD signed `RecoveryRecord` (Argon2id params + `MUK`-sealed `AccountKeys`, `rkey = self`) |
 | `.vault` / `.pairing` | space types | Space declarations for vaults and ephemeral pairing mailboxes |
 | `.meta` | vault space | Membership log entry with encrypted vault name (`rkey = s<seq>`) |
 | `.envelope` | vault space | Vault key wrapped to one device or account X-Wing key |
@@ -187,14 +184,14 @@ cargo build --release          # or: nix build .#dern (./result/bin/dern)
 Global flags apply to every command: `--home <DIR>` (`DERN_HOME`, default
 `~/.dern`) and `--json` (machine-readable output).
 
-### 1. Onboarding, 2SKD, Emergency Kit & Accounts
+### 1. Onboarding, passkeys and accounts
 
 ```sh
 export DERN_HANDLE=you.example.com
 
 # Use independent USB security keys with user verification and PRF support.
 dern init --credentials 2 --device-name laptop --dir ~/dern
-dern recover --device-name desktop --dir ~/dern
+dern recover --expected-anchor 'DID#fingerprint' --device-name desktop --dir ~/dern
 
 # Credential & multi-account management
 dern passwd                                     # rekey local keyring passphrase
@@ -342,7 +339,7 @@ dern passkey delete Personal github
 dern device join --name laptop                  # displays QR/ticket for enrolled device
 dern device add -                               # enrolled device reads ticket from stdin (--passkey for root cert)
 dern device list
-dern device revoke <id>                         # requires kit/2SKD; cascades & rotates owned vaults
+dern device revoke <id>                         # verify a recovery credential
 dern device rotate-root --credentials 2
 
 # Offline machines & signed CRLs

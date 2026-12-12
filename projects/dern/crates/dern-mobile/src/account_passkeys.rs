@@ -241,6 +241,7 @@ impl DernClient {
                     SystemClock,
                     proof,
                     &settings.device_name,
+                    None,
                 )
                 .await?
             }

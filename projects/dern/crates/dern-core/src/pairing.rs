@@ -3,7 +3,7 @@
 //!
 //! The sponsor certifies the joiner with its own device key, vouching for
 //! it ([`Certifier::Device`]), or with the root key when the user entered
-//! the recovery kit ([`Certifier::Root`]). A vouched certificate counts only
+//! a recovery credential ([`Certifier::Root`]). A vouched certificate counts only
 //! while every device above it is unrevoked, so the welcome carries the
 //! sponsor's own chain for the joiner to check.
 //!
@@ -303,7 +303,7 @@ fn ack_transcript(welcome: &Transcript) -> Transcript {
 /// What signs the new device's certificate.
 #[derive(Debug, Clone)]
 pub enum Certifier {
-    /// The account keys, derived from the recovery kit.
+    /// The account keys, unwrapped by a verified credential.
     Root(AccountKeys),
     /// The sponsor's own device keys: it vouches for the new device.
     Device {

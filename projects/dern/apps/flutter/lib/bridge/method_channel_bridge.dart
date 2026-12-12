@@ -911,6 +911,10 @@ class MethodChannelBridge implements DernBridge {
   }
 
   @override
+  Future<void> replacePasskeys(int count) =>
+      _invoke<void>('replacePasskeys', <String, dynamic>{'count': count});
+
+  @override
   Future<RevokeDeviceResult> revokeDeviceWithPasskey({
     required String deviceId,
   }) async {

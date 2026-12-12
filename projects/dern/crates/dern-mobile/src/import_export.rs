@@ -642,7 +642,7 @@ mod tests {
         let mem = MemoryNetwork::new();
         let did = "did:plc:aliceimportaaaaaaaaaaaaa";
         let mem_client = mem.client(did, "alice.test");
-        let (mem_engine, _) = Engine::init_account(
+        let (mem_engine, _) = Engine::test_account(
             mem_client,
             dern_core::ports::memory::MemoryTrust::default(),
             SystemClock,

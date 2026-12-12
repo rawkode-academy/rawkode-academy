@@ -410,7 +410,16 @@ pub async fn init(
 }
 
 /// Recover using a single enrolled credential.
-pub async fn recover(ctx: &Ctx, login: &LoginArgs, device_name: &str, dir: &Path) -> Result<i32> {
+pub async fn recover(
+    ctx: &Ctx,
+    login: &LoginArgs,
+    device_name: &str,
+    dir: &Path,
+    expected: Option<&str>,
+) -> Result<i32> {
+    let anchor = expected
+        .map(dern_core::bundle::TrustAnchor::parse)
+        .transpose()?;
     let ring = ctx.setup_keyring()?;
     let mut contents = ring.load()?;
     contents.sync_active_profile();
@@ -430,9 +439,15 @@ pub async fn recover(ctx: &Ctx, login: &LoginArgs, device_name: &str, dir: &Path
     let store = ctx.store(&contents).await?;
     let a = crate::security_key::existing(&did)?;
     let signed = a.signed.clone();
-    let (engine, failed) =
-        Engine::recover_with_passkey(net, store, SystemClock, a.proof(&signed), device_name)
-            .await?;
+    let (engine, failed) = Engine::recover_with_passkey(
+        net,
+        store,
+        SystemClock,
+        a.proof(&signed),
+        device_name,
+        anchor.as_ref(),
+    )
+    .await?;
     let db_key = contents.db_key.clone();
     let engine = wire(engine);
     let me = engine.identity().clone();

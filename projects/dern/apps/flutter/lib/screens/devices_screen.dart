@@ -134,6 +134,39 @@ class _DevicesScreenState extends State<DevicesScreen> {
     await _startPairing(ctrl, choice.ticket);
   }
 
+  bool _replacing = false;
+
+  Future<void> _replaceCredentials(DernController ctrl) async {
+    final count = await showDialog<int>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Replace all recovery credentials?'),
+        content: const Text(
+          'Verify a current passkey and enrol new ones. Choose two separate '
+          'providers if possible. This rotates account and owned vault keys. '
+          'Old credentials may still open past backups. Revoke lost devices separately.',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(ctx, 1), child: const Text('Enrol one')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, 2), child: const Text('Enrol two')),
+        ],
+      ),
+    );
+    if (!mounted || count == null) return;
+    setState(() => _replacing = true);
+    try {
+      await ctrl.bridge.replacePasskeys(count);
+      await ctrl.refreshDevices();
+      await ctrl.refreshVaults();
+      ctrl.setNotice('Recovery credentials replaced. Save the new account fingerprint independently.');
+    } catch (_) {
+      ctrl.setNotice('Replacement was not confirmed. Keep all credentials and verify account and vault access before continuing.');
+    } finally {
+      if (mounted) setState(() => _replacing = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final ctrl = widget.controller;
@@ -144,6 +177,10 @@ class _DevicesScreenState extends State<DevicesScreen> {
     return DernPage(
       maxWidth: 780,
       children: <Widget>[
+        OutlinedButton(
+          onPressed: _replacing || _pairingBusy ? null : () => _replaceCredentials(ctrl),
+          child: const Text('Replace recovery credentials'),
+        ),
         DernSection(
           title: 'Enrolled devices (${devices.length})',
           trailing: FilledButton.tonalIcon(

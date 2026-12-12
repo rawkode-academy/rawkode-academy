@@ -196,18 +196,21 @@ class _CreateAccountScreenState extends State<CreateAccountScreen> {
                   key: const Key('create_submit_btn'),
                   onPressed: !ready || ctrl.busy
                       ? null
-                      : () {
+                      : () async {
                           final prot = _useBiometrics
                               ? KeyringProtection.deviceKey(
                                   invalidateOnNewBiometric: _invalidateOnNewBiometric,
                                 )
                               : KeyringProtection.passphrase(_localPassCtrl.text);
-                          ctrl.createWithPasskeys(
+                          await ctrl.createWithPasskeys(
                             handle: _handleCtrl.text.trim(),
                             count: _backup ? 2 : 1,
                             deviceName: _deviceCtrl.text.trim(),
                             protection: prot,
                           );
+                          if (context.mounted && ctrl.status == DeviceStatus.unlocked) {
+                            Navigator.of(context).popUntil((route) => route.isFirst);
+                          }
                         },
                   child: ctrl.busy
                       ? const SizedBox(

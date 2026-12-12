@@ -2225,6 +2225,11 @@ class PreviewBridge implements DernBridge {
   }
 
   @override
+  Future<void> replacePasskeys(int count) async {
+    throw UnsupportedError('Use a native device for account recovery.');
+  }
+
+  @override
   Future<RevokeDeviceResult> revokeDeviceWithPasskey({
     required String deviceId,
   }) async {

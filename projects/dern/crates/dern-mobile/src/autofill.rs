@@ -1078,7 +1078,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mem = MemoryNetwork::new();
         let did = "did:plc:alicetotpaaaaaaaaaaaaaaa";
-        let (mem_engine, _) = Engine::init_account(
+        let (mem_engine, _) = Engine::test_account(
             mem.client(did, "alice.test"),
             MemoryTrust::default(),
             SystemClock,

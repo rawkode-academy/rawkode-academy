@@ -2902,7 +2902,7 @@ mod tests {
     #[tokio::test]
     async fn totp_and_generator_requests_work_across_all_kinds() {
         let net = MemoryNetwork::new();
-        let (engine, _) = Engine::init_account(
+        let (engine, _) = Engine::test_account(
             net.client("did:plc:alice", "alice.test"),
             MemoryTrust::default(),
             SystemClock,
