@@ -502,6 +502,10 @@ async fn onepux_zip_all_categories_attachments_passkeys_and_cue_eval() {
     let report = apply_import(&engine, &batch, &ApplyOptions::default())
         .await
         .unwrap();
+    let saved = engine.get_item(&personal, "GitHub").await.unwrap();
+    assert_eq!(saved.plaintext.past_passwords[0].value, "OldPass99!");
+    assert_eq!(saved.plaintext.past_passwords[0].time, 1_690_000_000);
+    assert!(!saved.value.to_string().contains("OldPass99!"));
     assert_eq!(report.written_items, 19);
     assert_eq!(report.uploaded_attachments, 2);
     assert_eq!(report.imported_passkeys, 2);
@@ -548,6 +552,57 @@ async fn onepux_zip_all_categories_attachments_passkeys_and_cue_eval() {
         "https://github.com",
         challenge.as_slice(),
         &assertion,
+    )
+    .unwrap();
+
+    // A separate, empty PDS and keyring must suffice to restore this archive.
+    let archive = export_engine_backup(
+        &engine,
+        "synthetic",
+        &BackupOptions {
+            account_did: None,
+            created_at: 1_700_123_456,
+            argon2: fast_argon2(),
+        },
+    )
+    .await
+    .unwrap();
+    drop(engine);
+    drop(net);
+    let restored = make_engine(&MemoryNetwork::new(), "did:plc:restored").await;
+    let (_, report) =
+        restore_engine_backup(&restored, &archive, "synthetic", &ApplyOptions::default())
+            .await
+            .unwrap();
+    assert_eq!(report.written_items, 19);
+    assert_eq!(report.uploaded_attachments, 2);
+    assert_eq!(report.imported_passkeys, 2);
+    let target = personal_vault_ref("did:plc:restored");
+    let login = restored.get_item(&target, "GitHub").await.unwrap();
+    assert_eq!(
+        login.plaintext.past_passwords,
+        saved.plaintext.past_passwords
+    );
+    let doc = restored.get_item(&target, "Passport Scan").await.unwrap();
+    let (_, bytes) = restored
+        .download_attachment(
+            &target,
+            "Passport Scan",
+            &doc.plaintext.attachments[0].blob_id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(bytes.as_slice(), pdf_bytes);
+    let (_, signed) = restored
+        .get_passkey_assertion(Some(&target), &req, Some("GitHub"), true)
+        .await
+        .unwrap();
+    verify_assertion_response(
+        entry.credential.public_key_cose.as_slice(),
+        "github.com",
+        "https://github.com",
+        challenge.as_slice(),
+        &signed,
     )
     .unwrap();
 }
@@ -1521,9 +1576,16 @@ async fn preview_and_duplicate_policies() {
 #[tokio::test]
 async fn dern_backup_round_trip_tamper_and_reauth_export() {
     let (_net, engine, _personal, batch) = seed_github_engine().await;
-    apply_import(&engine, &batch, &ApplyOptions::default())
-        .await
-        .unwrap();
+    apply_import(
+        &engine,
+        &batch,
+        &ApplyOptions {
+            duplicate_policy: DuplicatePolicy::Merge,
+            ..ApplyOptions::default()
+        },
+    )
+    .await
+    .unwrap();
 
     let backup_opts = BackupOptions {
         account_did: Some("did:plc:alice".into()),
@@ -2955,4 +3017,96 @@ impl Twofish256Test {
         }
         out
     }
+}
+
+#[test]
+fn csv_preserves_password_whitespace() {
+    let batch =
+        import_1password_csv("Title,Password\nService,\"  secret  \"\nOther,\"   \"\n").unwrap();
+    let items = &batch.vaults[0].items;
+    assert_eq!(items[0].plaintext.fields["password"], "  secret  ");
+    assert_eq!(items[1].plaintext.fields["password"], "   ");
+}
+
+#[tokio::test]
+async fn duplicate_names_require_exact_destinations_and_scoped_exports() {
+    use dern_core::ports::SpacePolicy;
+    let (_net, engine, personal, batch) = seed_github_engine().await;
+    let other = engine
+        .create_vault("personal", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        apply_import(&engine, &batch, &ApplyOptions::default()).await,
+        Err(ImportError::Security { .. })
+    ));
+    assert!(engine.open_vault(&other).await.unwrap().items().is_empty());
+    let opts = ApplyOptions {
+        destination: Some(personal.clone()),
+        ..ApplyOptions::default()
+    };
+    let report = apply_import(&engine, &batch, &opts).await.unwrap();
+    assert_eq!(report.merged_items, 0);
+    assert_eq!(report.written_items, 2);
+    assert_eq!(
+        engine
+            .get_item(&personal, "GitHub (imported)")
+            .await
+            .unwrap()
+            .plaintext
+            .fields["password"],
+        "incoming-pw"
+    );
+    let export = dern_import::collect_vault_batch(&engine, &other)
+        .await
+        .unwrap();
+    assert_eq!(export.vaults.len(), 1);
+    assert_eq!(export.total_items(), 0);
+}
+
+#[tokio::test]
+async fn shared_target_requires_consent_and_rejects_membership_changes() {
+    use dern_core::membership::Role;
+    use dern_core::ports::SpacePolicy;
+    let net = MemoryNetwork::new();
+    let alice = make_engine(&net, "did:plc:alice").await;
+    let bob = make_engine(&net, "did:plc:bob").await;
+    alice
+        .confirm_account(&bob.trust_anchor().await.unwrap())
+        .await
+        .unwrap();
+    let team = alice
+        .create_vault("Team", SpacePolicy::Members, None)
+        .await
+        .unwrap();
+    let head = alice.open_vault(&team).await.unwrap().log.head().digest();
+    alice
+        .share(&team, "did:plc:bob", Role::Reader, None)
+        .await
+        .unwrap();
+    let batch = import_1password_csv("Vault,Title,Password\nTeam,Service,synthetic\n").unwrap();
+    let rich = batch.vaults[0].items[0].to_rich_item_input().unwrap();
+    assert!(
+        alice
+            .import_item(&team, rich, head, &batch.vaults[0].items[0].plaintext)
+            .await
+            .is_err()
+    );
+    let mut opts = ApplyOptions {
+        destination: Some(team.clone()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        apply_import(&alice, &batch, &opts).await,
+        Err(ImportError::Security { .. })
+    ));
+    assert!(alice.open_vault(&team).await.unwrap().items().is_empty());
+    opts.allow_shared = true;
+    assert_eq!(
+        apply_import(&alice, &batch, &opts)
+            .await
+            .unwrap()
+            .written_items,
+        1
+    );
 }

@@ -1051,7 +1051,8 @@ private class UniffiDernDispatcher(
         "skip" -> ImportDuplicatePolicy.SKIP
         "createConflictCopy" -> ImportDuplicatePolicy.CREATE_CONFLICT_COPY
         "overwrite" -> ImportDuplicatePolicy.OVERWRITE
-        else -> ImportDuplicatePolicy.MERGE
+        "merge" -> ImportDuplicatePolicy.MERGE
+        else -> ImportDuplicatePolicy.CREATE_CONFLICT_COPY
     }
 
     private fun accountMap(acc: AccountInfo): Map<String, Any?> = mapOf(

@@ -20,6 +20,7 @@ use crate::ports::{
 };
 use crate::records::{DeviceRecord, RecoveryRecord, RootRecord, RootRotationRecord};
 use crate::recovery::{self, RecoveryKit, SecretKey};
+use crate::recovery_prf::{Factor, Proof, RecoverySet};
 use crate::vault::{self, Recipient, VaultRef};
 use crate::view::VaultView;
 use crate::{Error, Result};
@@ -124,6 +125,18 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         cert::validate_device_name(device_name)?;
         Self::ensure_new_account(&net).await?;
         let account = kit.account_keys();
+        Ok(Self::bootstrap(net, trust, clock, account, device_name)
+            .await?
+            .0)
+    }
+
+    async fn bootstrap(
+        net: N,
+        trust: T,
+        clock: C,
+        account: AccountKeys,
+        device_name: &str,
+    ) -> Result<(Self, VaultRef)> {
         let device = DeviceKeys::generate();
         let did = net.did().to_owned();
         let now = clock.now();
@@ -150,10 +163,86 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             account: None,
         };
         let engine = Self::new(net, trust, clock, me);
-        engine
+        let personal = engine
             .create_vault("Personal", SpacePolicy::Personal, Some(PERSONAL_SKEY))
             .await?;
+        Ok((engine, personal))
+    }
+
+    /// Register independent passkeys without publishing credential IDs or PRF results.
+    /// Each factor must have completed an assertion after registration.
+    pub async fn init_with_passkeys(
+        net: N,
+        trust: T,
+        clock: C,
+        rp: &str,
+        factors: &[Factor],
+        device_name: &str,
+    ) -> Result<Self> {
+        cert::validate_device_name(device_name)?;
+        Self::ensure_new_account(&net).await?;
+        let account = AccountKeys::generate();
+        let set = RecoverySet::seal(net.did(), rp, &account, factors)?;
+        // Device certificates are public. Keep the descriptive label local.
+        let (mut engine, personal) = Self::bootstrap(net, trust, clock, account, "Device").await?;
+        device_name.clone_into(&mut engine.me.name);
+        engine
+            .put_record_if_match(
+                &personal,
+                &Self::record(nsid::PASSKEY_RECOVERY, "self".into(), &set),
+                crate::ports::RecordPrecondition::MustNotExist,
+            )
+            .await?;
         Ok(engine)
+    }
+
+    /// Recover with one independent passkey. Never fall back to a password.
+    pub async fn recover_with_passkey(
+        net: N,
+        trust: T,
+        clock: C,
+        proof: Proof<'_>,
+        device_name: &str,
+    ) -> Result<(Self, Vec<(VaultRef, String)>)> {
+        cert::validate_device_name(device_name)?;
+        let did = net.did().to_owned();
+        let published = net.account_records(&did).await?;
+        let (pinned, remembered) = load_pin_and_revocations(&trust, &did).await?;
+        let verified = VerifiedAccount::verify(&did, &published, pinned.as_ref(), &remembered)?;
+        let personal = Self::personal_vault(&did)?;
+        let snapshot = net.snapshot(&personal, None).await?;
+        if snapshot.vault != personal {
+            return Err(Error::Protocol("unexpected recovery vault".into()));
+        }
+        let mut records = snapshot
+            .repos
+            .iter()
+            .filter(|repo| repo.did == did)
+            .flat_map(|repo| &repo.records)
+            .filter(|rec| rec.collection == nsid::PASSKEY_RECOVERY && rec.rkey == "self");
+        let set: RecoverySet = records
+            .next()
+            .ok_or_else(|| Error::NotFound("passkey recovery".into()))?
+            .parse()?;
+        if records.next().is_some() {
+            return Err(Error::Protocol("ambiguous passkey recovery".into()));
+        }
+        let account = set.recover(&did, &verified.root, proof)?;
+        if account.account().public_key() != verified.account_key {
+            return Err(Error::Protocol("wrong recovery account key".into()));
+        }
+        let (mut engine, failed) = Self::recover_with_account(
+            net,
+            trust,
+            clock,
+            account,
+            &verified,
+            pinned.as_ref(),
+            "Device",
+        )
+        .await?;
+        device_name.clone_into(&mut engine.me.name);
+        Ok((engine, failed))
     }
 
     /// Creates a brand-new account using Two-Secret Key Derivation (2SKD):
@@ -176,36 +265,14 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Self::ensure_new_account(&net).await?;
         let secret_key = SecretKey::generate();
         let account = AccountKeys::generate();
-        let device = DeviceKeys::generate();
-        let did = net.did().to_owned();
-        let now = clock.now();
-        let recovery = recovery::seal_recovery(&did, &account, master_password, &secret_key, now)?;
-        let root = cert::sign_root(&did, &account, now);
-        let cert = cert::certify_device(
-            &did,
-            account.root(),
-            &device.public(),
-            device_name,
-            DeviceKind::Full,
-            now,
+        let recovery = recovery::seal_recovery(
+            net.did(),
+            &account,
+            master_password,
+            &secret_key,
+            clock.now(),
         )?;
-        net.publish_root(&root).await?;
-        net.publish_device(&cert).await?;
-        trust
-            .pin_root(&did, &account.root().verifying_key())
-            .await?;
-        drop(account);
-        let me = LocalIdentity {
-            did: did.clone(),
-            device,
-            kind: DeviceKind::Full,
-            name: device_name.into(),
-            account: None,
-        };
-        let engine = Self::new(net, trust, clock, me);
-        let personal = engine
-            .create_vault("Personal", SpacePolicy::Personal, Some(PERSONAL_SKEY))
-            .await?;
+        let (engine, personal) = Self::bootstrap(net, trust, clock, account, device_name).await?;
         engine
             .put_record(
                 &personal,
@@ -963,6 +1030,15 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         dids: &[String],
         warnings: &mut Vec<String>,
     ) -> Result<BTreeMap<String, VerifiedAccount>> {
+        self.accounts_for_sync(dids, warnings, true).await
+    }
+
+    pub(super) async fn accounts_for_sync(
+        &self,
+        dids: &[String],
+        warnings: &mut Vec<String>,
+        allow_cached: bool,
+    ) -> Result<BTreeMap<String, VerifiedAccount>> {
         let fetched =
             futures_util::future::join_all(dids.iter().map(|did| self.verified_account(did))).await;
         let mut out = BTreeMap::new();
@@ -970,7 +1046,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             // Offline, the records cached when the account last verified
             // stand in, verified again.
             let account = match account {
-                Err(e @ Error::Port { .. }) => self.cached_account(did).await?.ok_or(e),
+                Err(e @ Error::Port { .. }) if allow_cached => {
+                    self.cached_account(did).await?.ok_or(e)
+                }
+                Err(e @ Error::Port { .. }) => return Err(e),
                 other => other,
             };
             match account {

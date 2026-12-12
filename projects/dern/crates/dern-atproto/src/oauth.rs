@@ -68,7 +68,7 @@ pub fn scope() -> String {
     format!(
         "atproto repo:{root} repo:{root_rotation} repo:{device} repo:{revocation} \
          space:{space}?authority=*&collection={envelope}&collection={item}\
-         &collection={meta}&collection={recovery}&collection={blob}&collection={invite}\
+         &collection={meta}&collection={passkey_recovery}&collection={recovery}&collection={blob}&collection={invite}\
          &collection={audit}&collection={recovery_share}\
          &manage=create&manage=update&manage=delete \
          space:{pairing}?collection={pairing_message}&manage=create&manage=delete",
@@ -80,6 +80,7 @@ pub fn scope() -> String {
         envelope = nsid::ENVELOPE,
         item = nsid::ITEM,
         meta = nsid::META,
+        passkey_recovery = nsid::PASSKEY_RECOVERY,
         recovery = nsid::RECOVERY,
         blob = nsid::BLOB,
         invite = nsid::INVITE,
@@ -1476,6 +1477,7 @@ mod tests {
             nsid::ENVELOPE,
             nsid::ITEM,
             nsid::META,
+            nsid::PASSKEY_RECOVERY,
             nsid::RECOVERY,
             nsid::BLOB,
             nsid::INVITE,
@@ -1565,7 +1567,7 @@ mod tests {
         reordered["scope"] = json!(format!(
             "space:{}?manage=delete&manage=create&collection={} \
              repo:{} repo:{} repo:{} repo:{} \
-             space:{}?manage=delete&manage=update&manage=create&collection={}&collection={}&collection={}&collection={}&collection={}&collection={}&collection={}&collection={}&authority=* \
+             space:{}?manage=delete&manage=update&manage=create&collection={}&collection={}&collection={}&collection={}&collection={}&collection={}&collection={}&collection={}&collection={}&authority=* \
              atproto",
             nsid::PAIRING_SPACE,
             nsid::PAIRING_MESSAGE,
@@ -1578,6 +1580,7 @@ mod tests {
             nsid::AUDIT_LOG,
             nsid::INVITE,
             nsid::BLOB,
+            nsid::PASSKEY_RECOVERY,
             nsid::RECOVERY,
             nsid::META,
             nsid::ITEM,

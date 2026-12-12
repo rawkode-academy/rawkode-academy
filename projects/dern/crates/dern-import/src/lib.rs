@@ -25,8 +25,8 @@ pub mod onepux;
 pub mod preview;
 
 pub use apply::{
-    ApplyOptions, ApplyReport, apply_import, collect_engine_batch, export_engine_backup,
-    restore_engine_backup,
+    ApplyOptions, ApplyReport, apply_import, collect_engine_batch, collect_vault_batch,
+    export_engine_backup, restore_engine_backup,
 };
 pub use backup::{
     BackupHeader, BackupOptions, PLAINTEXT_EXPORT_WARNING, PlaintextExport, PlaintextExportFormat,

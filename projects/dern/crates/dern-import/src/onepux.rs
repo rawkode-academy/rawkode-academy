@@ -611,6 +611,13 @@ fn convert_pux_item(
 
     for hist in &item.details.password_history {
         if !hist.value.is_empty() {
+            imported
+                .plaintext
+                .past_passwords
+                .push(dern_core::item::PastPassword {
+                    time: hist.time,
+                    value: hist.value.clone(),
+                });
             let mut h_pt = ItemPlaintext::new(name.clone(), kind.clone());
             h_pt.fields.insert("password".into(), hist.value.clone());
             h_pt.updated_at = hist.time;
@@ -1598,7 +1605,10 @@ fn parse_1password_csv_row(
 
     let mut pt = ItemPlaintext::new(name.clone(), kind.clone());
     let username = get_col(&["username", "user"]);
-    let password = get_col(&["password", "pass"]);
+    let password = ["password", "pass"].into_iter().find_map(|label| {
+        let index = headers.iter().position(|h| h == label)?;
+        row.get(index).filter(|v| !v.is_empty()).map(str::to_owned)
+    });
     let url_raw = get_col(&["url", "website", "login_uri"]);
     let totp_raw = get_col(&["otpauth", "one-time password", "totp"]);
     let notes = get_col(&["notes", "note"]);

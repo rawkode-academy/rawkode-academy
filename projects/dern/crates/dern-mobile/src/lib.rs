@@ -50,6 +50,10 @@ use futures_util::future::join_all;
 use tokio::sync::Mutex;
 use zeroize::{Zeroize, Zeroizing};
 
+mod account_passkeys;
+pub use account_passkeys::{
+    PasskeySetup, PasskeySetupResult, RecoveryAssertion, RecoveryProvider, RecoverySettings,
+};
 mod autofill;
 mod import_export;
 mod items;

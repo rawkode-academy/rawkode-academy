@@ -854,7 +854,7 @@ class MethodChannelBridge implements DernBridge {
     String? password,
     Uint8List? keyfileBytes,
     String? defaultVaultName,
-    ImportDuplicatePolicy duplicatePolicy = ImportDuplicatePolicy.merge,
+    ImportDuplicatePolicy duplicatePolicy = ImportDuplicatePolicy.createConflictCopy,
     bool sharedNewVaults = false,
     bool continueOnItemError = true,
   }) async {
@@ -896,7 +896,7 @@ class MethodChannelBridge implements DernBridge {
   Future<ImportApplyResult> restoreDernBackup({
     required Uint8List backupBytes,
     required String backupPassword,
-    ImportDuplicatePolicy duplicatePolicy = ImportDuplicatePolicy.merge,
+    ImportDuplicatePolicy duplicatePolicy = ImportDuplicatePolicy.createConflictCopy,
     bool sharedNewVaults = false,
   }) async {
     final m = await _invokeMap('restoreDernBackup', <String, dynamic>{
@@ -1578,7 +1578,8 @@ class MethodChannelBridge implements DernBridge {
         'skip' => ImportDuplicatePolicy.skip,
         'createConflictCopy' => ImportDuplicatePolicy.createConflictCopy,
         'overwrite' => ImportDuplicatePolicy.overwrite,
-        _ => ImportDuplicatePolicy.merge,
+        'merge' => ImportDuplicatePolicy.merge,
+        _ => ImportDuplicatePolicy.createConflictCopy,
       };
 
   static ImportPreviewInfo _parseImportPreview(Map<String, dynamic> m) {

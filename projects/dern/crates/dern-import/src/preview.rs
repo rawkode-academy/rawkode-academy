@@ -30,9 +30,9 @@ pub enum DuplicatePolicy {
     /// Keep the existing vault item untouched and skip importing the duplicate.
     Skip,
     /// Merge non-conflicting URLs, tags, TOTP, custom sections, passkeys, and empty fields.
-    #[default]
     Merge,
     /// Keep both items by renaming the imported copy (`"<name> (imported)"`).
+    #[default]
     CreateConflictCopy,
     /// Replace the existing item with the imported item.
     Overwrite,
@@ -589,6 +589,11 @@ pub fn merge_item_plaintexts(
 ) -> Result<ItemPlaintext> {
     let mut merged = existing.clone();
     merged.favorite = existing.favorite || incoming.favorite;
+    for past in &incoming.past_passwords {
+        if !merged.past_passwords.contains(past) {
+            merged.past_passwords.push(past.clone());
+        }
+    }
 
     for tag in &incoming.tags {
         if !merged.tags.iter().any(|t| t == tag) {

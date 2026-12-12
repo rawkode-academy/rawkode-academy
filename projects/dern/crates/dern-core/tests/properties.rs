@@ -150,6 +150,7 @@ fn plaintext() -> impl Strategy<Value = ItemPlaintext> {
                 kind: ItemType::parse(&kind).unwrap(),
                 fields,
                 notes,
+                past_passwords: Vec::new(),
                 deleted: false,
                 needs_rotation: flag,
                 tags,

@@ -39,6 +39,7 @@ pub fn default_wanted_collections() -> Vec<String> {
         nsid::ROOT_ROTATION.to_owned(),
         nsid::DEVICE.to_owned(),
         nsid::REVOCATION.to_owned(),
+        nsid::PASSKEY_RECOVERY.to_owned(),
         nsid::RECOVERY.to_owned(),
     ]
 }

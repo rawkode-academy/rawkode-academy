@@ -405,8 +405,34 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         module: ConfigModule,
         base: Option<u64>,
     ) -> Result<u64> {
+        self.put_config_checked(vault, module, base, None).await
+    }
+
+    /// Install a new config only under the membership approved for import.
+    pub async fn import_config(
+        &self,
+        vault: &VaultRef,
+        module: ConfigModule,
+        head: [u8; 32],
+    ) -> Result<u64> {
+        self.put_config_checked(vault, module, None, Some(head))
+            .await
+    }
+
+    async fn put_config_checked(
+        &self,
+        vault: &VaultRef,
+        module: ConfigModule,
+        base: Option<u64>,
+        head: Option<[u8; 32]>,
+    ) -> Result<u64> {
         schema::validate_module(&module)?;
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_write(vault).await?;
+        if head.is_some_and(|digest| digest != view.log.head().digest()) {
+            return Err(Error::NotAuthorized(
+                "membership changed during import".into(),
+            ));
+        }
         if view.log.members().get(&self.me.did) != Some(&Role::Owner) {
             return Err(Error::NotAuthorized(
                 "only owners can change a vault's config".into(),
@@ -472,7 +498,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 "item names starting with '.' and dern.* types are reserved".into(),
             ));
         }
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_write(vault).await?;
         if let Some(link) = view.items().get(input.name.as_str())
             && let Some((target, name)) = trusted_link(&view, link)?
         {
@@ -496,13 +522,13 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 "item names starting with '.' and dern.* types are reserved".into(),
             ));
         }
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_write(vault).await?;
         if let Some(link) = view.items().get(input.name.as_str())
             && let Some((target, name)) = trusted_link(&view, link)?
         {
             let mut input = input;
             input.name = name;
-            return self.put_rich_item_direct(&target, input).await;
+            return self.put_rich_item_direct(&target, input, None, None).await;
         }
         self.put_item_in(&view, input, false).await
     }
@@ -515,7 +541,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         input: ItemInput,
         preserve_meta: bool,
     ) -> Result<ItemRecord> {
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_write(vault).await?;
         if view
             .items()
             .get(input.name.as_str())
@@ -526,20 +552,41 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         self.put_item_in(&view, input.into(), preserve_meta).await
     }
 
+    /// Writes only into the named vault. Imports must never follow shared links.
+    pub async fn import_item(
+        &self,
+        vault: &VaultRef,
+        input: RichItemInput,
+        head: [u8; 32],
+        source: &ItemPlaintext,
+    ) -> Result<ItemRecord> {
+        self.put_rich_item_direct(vault, input, Some(head), Some(source))
+            .await
+    }
+
     async fn put_rich_item_direct(
         &self,
         vault: &VaultRef,
         input: RichItemInput,
+        head: Option<[u8; 32]>,
+        source: Option<&ItemPlaintext>,
     ) -> Result<ItemRecord> {
-        let view = self.open_vault(vault).await?;
-        if view
-            .items()
-            .get(input.name.as_str())
+        if input.name.starts_with('.') || input.kind.is_internal() {
+            return Err(Error::Protocol("reserved import name or type".into()));
+        }
+        let view = self.open_for_write(vault).await?;
+        if head.is_some_and(|digest| digest != view.log.head().digest()) {
+            return Err(Error::NotAuthorized(
+                "membership changed during import".into(),
+            ));
+        }
+        if find_active_or_archived_by_name(&view, &input.name)
             .is_some_and(|i| i.plaintext.kind.as_str() == ItemType::LINK)
         {
             return Err(Error::Protocol("links do not chain".into()));
         }
-        self.put_item_in(&view, input, false).await
+        self.put_item_with_metadata(&view, input, false, source)
+            .await
     }
 
     pub(super) async fn put_item_in(
@@ -547,6 +594,17 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         view: &VaultView,
         input: RichItemInput,
         preserve_meta: bool,
+    ) -> Result<ItemRecord> {
+        self.put_item_with_metadata(view, input, preserve_meta, None)
+            .await
+    }
+
+    async fn put_item_with_metadata(
+        &self,
+        view: &VaultView,
+        input: RichItemInput,
+        preserve_meta: bool,
+        source: Option<&ItemPlaintext>,
     ) -> Result<ItemRecord> {
         let existing = find_active_or_archived_by_name(view, &input.name);
         let mut items = Self::item_data(view);
@@ -575,7 +633,22 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let mut plaintext = ItemPlaintext::new(input.name, input.kind);
         plaintext.fields = input.fields;
         plaintext.notes = input.notes;
-        plaintext.created_at = existing.map_or(now, |e| {
+        if let Some(previous) = existing {
+            plaintext
+                .past_passwords
+                .clone_from(&previous.plaintext.past_passwords);
+        }
+        for entry in source.into_iter().flat_map(|s| &s.past_passwords) {
+            if !plaintext.past_passwords.contains(entry) {
+                plaintext.past_passwords.push(entry.clone());
+            }
+        }
+        plaintext.deleted_at = source.and_then(|s| s.deleted_at);
+        let created = source
+            .map(|s| s.created_at)
+            .filter(|t| (1..=now).contains(t))
+            .unwrap_or(now);
+        plaintext.created_at = existing.map_or(created, |e| {
             if e.plaintext.created_at == 0 {
                 now
             } else {
@@ -951,15 +1024,46 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         data: &[u8],
     ) -> Result<AttachmentRef> {
         validate_attachment_meta(filename, mime_type)?;
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_write(vault).await?;
         let cur = find_user_item(&view, item_name_or_id)?;
         if let Some((target_vault, target_name)) = trusted_link(&view, cur)? {
-            let target_view = self.open_vault(&target_vault).await?;
+            let target_view = self.open_for_write(&target_vault).await?;
             let target_cur = find_user_item(&target_view, &target_name)?;
             return self
                 .upload_attachment_in(&target_view, target_cur, filename, mime_type, data)
                 .await;
         }
+        self.upload_attachment_in(&view, cur, filename, mime_type, data)
+            .await
+    }
+
+    /// Attach only to the exact imported item, never to a shared link or
+    /// another item with a matching display name.
+    pub async fn attach_imported_file(
+        &self,
+        record: &ItemRecord,
+        head: [u8; 32],
+        filename: &str,
+        mime_type: &str,
+        data: &[u8],
+    ) -> Result<AttachmentRef> {
+        validate_attachment_meta(filename, mime_type)?;
+        let vault = VaultRef::parse(&record.vault)?;
+        let view = self.open_for_write(&vault).await?;
+        if head != view.log.head().digest() {
+            return Err(Error::NotAuthorized(
+                "membership changed during import".into(),
+            ));
+        }
+        let cur = view
+            .latest
+            .get(&record.item_id)
+            .filter(|i| {
+                !i.plaintext.deleted
+                    && !i.plaintext.kind.is_internal()
+                    && i.record.epoch == record.epoch
+            })
+            .ok_or_else(|| Error::Protocol("import target changed".into()))?;
         self.upload_attachment_in(&view, cur, filename, mime_type, data)
             .await
     }
@@ -1242,7 +1346,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 });
                 continue;
             }
-            let view = match self.open_vault(&entry.vault).await {
+            let view = match self.open_for_write(&entry.vault).await {
                 Ok(v) => v,
                 Err(e @ Error::Port { .. }) => {
                     report.deferred.push((entry.id.clone(), e.to_string()));
@@ -1596,7 +1700,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         role: Role,
         expires_at: Option<u64>,
     ) -> Result<VaultRef> {
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_write(vault).await?;
         let item = view.item(name)?;
         if let Some((target, _)) = trusted_link(&view, item)? {
             self.share(&target, did, role, expires_at).await?;

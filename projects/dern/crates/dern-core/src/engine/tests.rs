@@ -4509,3 +4509,132 @@ async fn oidc_workload_federation_issues_ephemeral_bundle() {
     .unwrap();
     assert_eq!(env["API_SECRET"], "s3cr3t");
 }
+
+#[tokio::test]
+async fn passkey_recovery_independent_credentials_and_tampering() {
+    use crate::passkey::{
+        PasskeyCreateRequest, PasskeyGetRequest, create_credential, get_assertion,
+    };
+    use crate::recovery_prf::{Challenge, Proof};
+    use zeroize::Zeroizing;
+    let net = MemoryNetwork::new();
+    let did = "did:plc:alice";
+    let rp = "example.com";
+    let origin = "https://example.com";
+    let client = || net.client(did, "alice.test");
+    let create = || {
+        let mut req = PasskeyCreateRequest::new(
+            rp,
+            origin,
+            Bytes(vec![42; 16]),
+            "alice",
+            Bytes(vec![55; 32]),
+        );
+        req.pub_key_cred_params = vec![-7];
+        create_credential(&req, 1_700_000_100).unwrap()
+    };
+    let credentials = [create(), create()];
+    let request = |i: usize| {
+        let challenge = Challenge::new(did, rp, origin);
+        let get = PasskeyGetRequest::new(rp, origin, Bytes::from(challenge.nonce()));
+        let assertion = get_assertion(&credentials[i].credential, &get).unwrap();
+        (challenge, assertion)
+    };
+    let output = |i: usize| Zeroizing::new(vec![[42, 17][i]; 32]);
+    let factors = [0, 1].map(|i| {
+        let (challenge, assertion) = request(i);
+        challenge
+            .finish(&credentials[i].public_key_cose, &assertion, output(i))
+            .unwrap()
+    });
+    let original = TestEngine::init_with_passkeys(
+        client(),
+        MemoryTrust::default(),
+        SystemClock,
+        rp,
+        &factors,
+        "first",
+    )
+    .await
+    .unwrap();
+    drop(factors);
+    assert_eq!(original.identity().name, "first");
+    let vault = TestEngine::personal_vault(did).unwrap();
+    original
+        .put_item(&vault, login("Example", "synthetic"))
+        .await
+        .unwrap();
+    let recover = async |i: usize, key: usize, replay: bool| {
+        let (challenge, assertion) = request(i);
+        let proof = Proof {
+            challenge: if replay {
+                Challenge::new(did, rp, origin)
+            } else {
+                challenge
+            },
+            assertion: &assertion,
+            output: output(key),
+        };
+        TestEngine::recover_with_passkey(
+            client(),
+            MemoryTrust::default(),
+            SystemClock,
+            proof,
+            "new",
+        )
+        .await
+    };
+    for i in 0..2 {
+        let (fresh, failed) = recover(i, i, false).await.unwrap();
+        assert_eq!(failed.len(), 0);
+        let item = fresh.get_item(&vault, "Example").await.unwrap();
+        assert_eq!(item.plaintext.fields["password"], "synthetic");
+    }
+    let devices = &client().account_records(did).await.unwrap().devices;
+    assert!(devices.iter().all(|d| d.name == "Device"));
+    let before = client().account_records(did).await.unwrap().devices.len();
+    assert!(recover(0, 1, false).await.is_err());
+    assert!(recover(0, 0, true).await.is_err());
+    net.tamper(&vault, did, |records| {
+        let record = records
+            .get_mut(&(nsid::PASSKEY_RECOVERY.into(), "self".into()))
+            .unwrap();
+        record["slots"].as_array_mut().unwrap().pop();
+    });
+    assert!(recover(0, 0, false).await.is_err());
+    assert_eq!(
+        client().account_records(did).await.unwrap().devices.len(),
+        before
+    );
+}
+
+#[tokio::test]
+async fn cached_vault_remains_readable_but_cannot_authorise_new_writes() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let vault = TestEngine::personal_vault("did:plc:alice").unwrap();
+    alice
+        .put_item(&vault, login("Example", "before"))
+        .await
+        .unwrap();
+    alice.open_vault(&vault).await.unwrap();
+    net.set_unreachable(true);
+    assert!(alice.open_vault(&vault).await.is_ok());
+    assert!(alice.open_for_write(&vault).await.is_err());
+    assert!(
+        alice
+            .put_item(&vault, login("Example", "after"))
+            .await
+            .is_err()
+    );
+    net.set_unreachable(false);
+    assert_eq!(
+        alice
+            .get_item(&vault, "Example")
+            .await
+            .unwrap()
+            .plaintext
+            .fields["password"],
+        "before"
+    );
+}

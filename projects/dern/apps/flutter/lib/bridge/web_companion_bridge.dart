@@ -759,7 +759,7 @@ class WebCompanionBridge implements DernBridge {
     String? password,
     Uint8List? keyfileBytes,
     String? defaultVaultName,
-    ImportDuplicatePolicy duplicatePolicy = ImportDuplicatePolicy.merge,
+    ImportDuplicatePolicy duplicatePolicy = ImportDuplicatePolicy.createConflictCopy,
     bool sharedNewVaults = false,
     bool continueOnItemError = true,
   }) async =>
@@ -777,7 +777,7 @@ class WebCompanionBridge implements DernBridge {
   Future<ImportApplyResult> restoreDernBackup({
     required Uint8List backupBytes,
     required String backupPassword,
-    ImportDuplicatePolicy duplicatePolicy = ImportDuplicatePolicy.merge,
+    ImportDuplicatePolicy duplicatePolicy = ImportDuplicatePolicy.createConflictCopy,
     bool sharedNewVaults = false,
   }) async =>
       throw _unsupported('Encrypted backup restore');

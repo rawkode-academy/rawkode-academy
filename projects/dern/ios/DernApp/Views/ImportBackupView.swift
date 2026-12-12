@@ -35,7 +35,7 @@ struct ImportBackupView: View {
     @State private var keyfileName: String?
     @State private var sourcePassword = ""
     @State private var defaultVaultName = "Personal"
-    @State private var duplicatePolicy: ImportDuplicatePolicy = .merge
+    @State private var duplicatePolicy: ImportDuplicatePolicy = .createConflictCopy
     @State private var sharedNewVaults = false
     @State private var continueOnError = false
 

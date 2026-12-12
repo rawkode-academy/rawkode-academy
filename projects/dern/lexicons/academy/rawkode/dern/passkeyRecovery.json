@@ -1,0 +1,29 @@
+{
+  "lexicon": 1,
+  "id": "academy.rawkode.dern.passkeyRecovery",
+  "defs": {
+    "main": {
+      "type": "record",
+      "description": "Root-signed recovery envelopes in the personal vault. All byte strings use unpadded base64url.",
+      "key": "literal:self",
+      "record": {
+        "type": "object",
+        "required": ["slots", "sig"],
+        "properties": {
+          "slots": { "type": "array", "minLength": 1, "maxLength": 8, "items": { "type": "ref", "ref": "#slot" } },
+          "sig": { "type": "string", "maxLength": 4412 }
+        }
+      }
+    },
+    "slot": {
+      "type": "object",
+      "required": ["handle", "publicKey", "nonce", "ct"],
+      "properties": {
+        "handle": { "type": "string", "maxLength": 43 },
+        "publicKey": { "type": "string", "maxLength": 1366 },
+        "nonce": { "type": "string", "maxLength": 32 },
+        "ct": { "type": "string", "maxLength": 107 }
+      }
+    }
+  }
+}

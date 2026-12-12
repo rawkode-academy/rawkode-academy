@@ -29,6 +29,10 @@ local working copy with `dern pull` and `dern push`.
 > **Status:** prototype. The cryptography has not undergone an external
 > third-party audit. Do not store high-value production secrets in it yet.
 
+The [passkey recovery prototype](docs/passkey-recovery.md) is available in
+Rust and through a mobile callback interface. The apps and CLI still use
+the previous setup flow. Use synthetic data only.
+
 See [docs/security-design.md](docs/security-design.md) for the full threat
 model and cryptographic specification, and [specs/README.md](specs/README.md)
 for the Quint protocol models.
@@ -91,7 +95,7 @@ apps (`apps/desktop`, `apps/extension`, `apps/flutter`, `ios/`).
 
 | Crate | Path | Responsibility |
 | --- | --- | --- |
-| `dern-core` | `crates/dern-core` | Sans-IO domain model, PQ crypto, `Transcript`, 2SKD, `18` record types, pure `StateMachine`s (`pairing`, `rotation`, `device`), narrow `TrustStore` sub-trait `ports` (`PinStore`, `RollbackStore`, `VaultCacheStore`, `OutboxStore`, `RotationStore`, `GeneratorHistoryStore`, `TravelStore`), split `engine/*`, `view::build` / `view::build_scoped`, `bundle` + `env_policy`, `blob`, `passkey` (`ML-DSA-44/65/87`, `ES256`, `EdDSA`, `RS256` import via `ciborium`/`coset`/`pkcs8`/`passkey-authenticator`), `totp` (`totp-rs`), `export_auth` (`ExportAuthorization`), `generate`, `travel`, `audit_log`, `shamir` (`vsss-rs`), `workload` |
+| `dern-core` | `crates/dern-core` | Sans-IO domain model, PQ crypto, `Transcript`, 2SKD, WebAuthn PRF recovery, record types, pure `StateMachine`s (`pairing`, `rotation`, `device`), narrow `TrustStore` sub-trait `ports` (`PinStore`, `RollbackStore`, `VaultCacheStore`, `OutboxStore`, `RotationStore`, `GeneratorHistoryStore`, `TravelStore`), split `engine/*`, `view::build` / `view::build_scoped`, `bundle` + `env_policy`, `blob`, `passkey` (`ML-DSA-44/65/87`, `ES256`, `EdDSA`, `RS256` import via `ciborium`/`coset`/`pkcs8`/`passkey-authenticator`), `totp` (`totp-rs`), `export_auth` (`ExportAuthorization`), `generate`, `travel`, `audit_log`, `shamir` (`vsss-rs`), `workload` |
 | `dern-store` | `crates/dern-store` | `Keyring` (v3 multi-account, `fd-lock`, `O_NOFOLLOW`, `0600` atomic write) with `PassphraseProtector` / `DeviceKeyProtector`; `TursoTrustStore` (Turso AEGIS-256 + schema v4 XChaCha20-Poly1305 column AEAD) |
 | `dern-atproto` | `crates/dern-atproto` | PDS adapter: `AtprotoNetwork`, `Session`, loopback OAuth (`PAR`, `PKCE S256`, `ES256 DPoP`, singleflight refresh), `PlcResolver` (`did:plc:` / `did:web:`), `_dern.<handle>` DNS anchors, RFC 9421 `SpaceCredentials`, SSRF guards, Jetstream `EventStream`, PDS purge inventory/reset |
 | `dern-pairing` | `crates/dern-pairing` | `PairingChannel` (`MailboxChannel` / `MemoryChannel`), `SponsorHooks` / `JoinerHooks`, `drive_sponsor` / `drive_joiner`, and `PairingTicket` (`dernpair:...` + QR) |
@@ -158,6 +162,7 @@ Schemas live in [`lexicons/`](lexicons/) (NSID authority
 | `.root` | public repo | Root ML-DSA-65 and account X-Wing public keys (`rkey = self`) |
 | `.rootRotation` | public repo | Signed `RootRotationRecord` key transition (`rkey = r<seq>`) |
 | `.device` / `.revocation` | public repo | Device certificates (root or device-vouched) and revocations |
+| `.passkeyRecovery` | personal vault | Root-signed set of independent PRF envelopes, `rkey = self` |
 | `.recovery` | personal vault | 2SKD signed `RecoveryRecord` (Argon2id params + `MUK`-sealed `AccountKeys`, `rkey = self`) |
 | `.vault` / `.pairing` | space types | Space declarations for vaults and ephemeral pairing mailboxes |
 | `.meta` | vault space | Membership log entry with encrypted vault name (`rkey = s<seq>`) |
@@ -307,6 +312,14 @@ dern export -o ./backup.dern-backup --format dern-backup
 # Unencrypted CSV/JSON and FIDO CXF exports require keyring re-auth + explicit risk acknowledgement
 dern export -o ./passkeys.cxf.json --format cxf --acknowledge-risk
 ```
+
+For an existing vault, supply its exact `at:space/…` reference with
+`dern import --destination`. Only your own sole-member Personal vault can
+be selected automatically among existing vaults. Sharing requires the
+additional `--allow-shared` flag. Check the reference and recipients before
+approving. Import one source vault per explicit destination. Conflicts
+default to renaming. Use `dern export --vault` with an exact reference to
+limit the export to one vault.
 
 ### 5. Local Unlock Agent, SSH Agent, Passkeys, Devices & Machines
 

@@ -311,6 +311,16 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     /// cursors, and the encrypted item index. Falls back to the cached
     /// snapshot when the network is unreachable.
     pub async fn open_vault(&self, vault: &VaultRef) -> Result<VaultView> {
+        self.sync_view(vault, true).await
+    }
+
+    /// Require online synchronisation for sensitive writes. A successful sync
+    /// cannot prove a malicious host has disclosed its newest revision.
+    pub async fn open_for_write(&self, vault: &VaultRef) -> Result<VaultView> {
+        self.sync_view(vault, false).await
+    }
+
+    async fn sync_view(&self, vault: &VaultRef, allow_cached: bool) -> Result<VaultView> {
         self.require_travel_accessible(vault).await?;
         self.require_confirmed_authority(vault).await?;
         let generation = self.views.lock().expect("lock").generation;
@@ -320,14 +330,17 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let (snapshot, fresh, pending_cursors) =
             match self.sync_snapshot_incremental(vault, cached.as_ref()).await {
                 Ok((s, cursors)) => (s, true, cursors),
-                Err(e @ Error::Port { .. }) => {
+                Err(e @ Error::Port { .. }) if allow_cached => {
                     warnings.push(format!("offline, using cached copy: {e}"));
                     (cached.ok_or(e)?, false, Vec::new())
                 }
                 Err(e) => return Err(e),
             };
+        if snapshot.vault != *vault {
+            return Err(Error::Protocol("unexpected vault snapshot".into()));
+        }
         let accounts = self
-            .accounts(&view::involved_dids(&snapshot), &mut warnings)
+            .accounts_for_sync(&view::involved_dids(&snapshot), &mut warnings, allow_cached)
             .await?;
         let (mut view, item_hw) = self.build_view(&snapshot, &accounts).await?;
         view.warnings.splice(0..0, warnings);
@@ -375,7 +388,18 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             }
         }
         self.sync_item_index_from_view(&view).await?;
-        self.repair_envelopes(&mut view, accounts).await;
+        if !allow_cached
+            && (rotation_pending
+                || !view.revocation_alerts.is_empty()
+                || !view.expired_grants.is_empty())
+        {
+            return Err(Error::NotAuthorized(
+                "vault requires a sweep or key rotation before writing".into(),
+            ));
+        }
+        if fresh && !rotation_pending {
+            self.repair_envelopes(&mut view, accounts).await;
+        }
         self.keep_view(generation, &view);
         Ok(view)
     }

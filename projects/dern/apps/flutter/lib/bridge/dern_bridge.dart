@@ -162,7 +162,7 @@ abstract class DernBridge {
     String? password,
     Uint8List? keyfileBytes,
     String? defaultVaultName,
-    ImportDuplicatePolicy duplicatePolicy = ImportDuplicatePolicy.merge,
+    ImportDuplicatePolicy duplicatePolicy = ImportDuplicatePolicy.createConflictCopy,
     bool sharedNewVaults = false,
     bool continueOnItemError = true,
   });
@@ -171,7 +171,7 @@ abstract class DernBridge {
   Future<ImportApplyResult> restoreDernBackup({
     required Uint8List backupBytes,
     required String backupPassword,
-    ImportDuplicatePolicy duplicatePolicy = ImportDuplicatePolicy.merge,
+    ImportDuplicatePolicy duplicatePolicy = ImportDuplicatePolicy.createConflictCopy,
     bool sharedNewVaults = false,
   });
   Future<PlaintextExportResult> exportPlaintextAuthorized({

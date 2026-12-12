@@ -1,0 +1,218 @@
+//! Account recovery credentials live outside the vault. Platform callbacks
+//! run on a blocking worker and must use a trusted local credential manager.
+
+use std::sync::Arc;
+
+use dern_core::encoding::{Bytes, sha256};
+use dern_core::passkey::PasskeyAssertionResponse;
+use dern_core::ports::{Publisher as _, SystemClock};
+use dern_core::recovery_prf::{Challenge, MAX_FACTORS, Proof};
+use dern_core::vault::VaultRef;
+use dern_cue::{CueEvaluator, core_types};
+use zeroize::Zeroizing;
+
+use crate::{
+    AccountInfo, AccountProfile, DernClient, DernError, DeviceEvent, DeviceState, Keyring,
+    MobileEngine, PERSONAL_SKEY, Protection, Result, SetupListener, default_profile_label, nsid,
+    session_config,
+};
+use dern_core::fsm::StateMachine as _;
+
+/// Stable settings bundled with the app. Never take these from the PDS.
+#[derive(uniffi::Record)]
+pub struct RecoverySettings {
+    /// Domain associated with the native application.
+    pub rp_id: String,
+    /// Exact origin of this signed application.
+    pub origin: String,
+    /// Local display name. The public certificate carries a generic label.
+    pub device_name: String,
+}
+
+/// Requested account operation. Recovery never creates a new identity.
+#[derive(uniffi::Enum)]
+pub enum PasskeySetup {
+    /// Register distinct credentials, preferably with independent providers.
+    Create {
+        /// Number of registration and verification ceremonies.
+        count: u8,
+    },
+    /// Ask for a single existing discoverable passkey.
+    Recover,
+}
+
+/// Local platform assertion. Never log, persist or send this to a server.
+#[derive(uniffi::Record)]
+pub struct RecoveryAssertion {
+    /// Raw credential ID.
+    pub id: Vec<u8>,
+    /// COSE public key from registration. Empty on recovery.
+    pub public_key: Vec<u8>,
+    /// Raw signed authenticator data.
+    pub authenticator_data: Vec<u8>,
+    /// Original signed client data.
+    pub client_data_json: String,
+    /// Assertion signature.
+    pub signature: Vec<u8>,
+    /// Raw first PRF extension output.
+    pub prf: Vec<u8>,
+}
+
+/// Adapter supplied by the native app. Dispatch UI operations to its main thread.
+#[uniffi::export(with_foreign)]
+pub trait RecoveryProvider: Send + Sync {
+    /// When registering, create a new discoverable credential with a unique
+    /// random user handle, then assert with that exact credential. Require UV
+    /// and PRF support. Return None on cancellation or missing capability.
+    fn assert_passkey(
+        &self,
+        rp_id: String,
+        register: bool,
+        challenge: Vec<u8>,
+        prf_input: Vec<u8>,
+    ) -> Option<RecoveryAssertion>;
+}
+
+async fn request(
+    provider: Arc<dyn RecoveryProvider>,
+    settings: &RecoverySettings,
+    challenge: &Challenge<'_>,
+    register: bool,
+) -> Result<(PasskeyAssertionResponse, Bytes, Zeroizing<Vec<u8>>)> {
+    let rp = settings.rp_id.clone();
+    let nonce = challenge.nonce().to_vec();
+    let input = challenge.input().to_vec();
+    let raw =
+        tokio::task::spawn_blocking(move || provider.assert_passkey(rp, register, nonce, input))
+            .await
+            .map_err(|_| DernError::new("passkey provider failed"))?
+            .ok_or_else(|| DernError::new("passkey cancelled or PRF unavailable"))?;
+    let output = Zeroizing::new(raw.prf);
+    let assertion = PasskeyAssertionResponse {
+        credential_id: Bytes(raw.id),
+        rp_id: settings.rp_id.clone(),
+        user_handle: Bytes::default(),
+        authenticator_data: Bytes(raw.authenticator_data),
+        client_data_hash: sha256(raw.client_data_json.as_bytes()),
+        client_data_json: raw.client_data_json,
+        signature: Bytes(raw.signature),
+        authenticator_attachment: String::new(),
+    };
+    Ok((assertion, Bytes(raw.public_key), output))
+}
+
+/// Profile and any vaults that could not be opened on this device.
+#[derive(uniffi::Record)]
+pub struct PasskeySetupResult {
+    /// Newly activated account.
+    pub account: AccountInfo,
+    /// Vault references requiring follow-up.
+    pub unavailable: Vec<String>,
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl DernClient {
+    /// Use OAuth for transport and the platform's PRF-capable passkeys for account recovery.
+    pub async fn setup_with_passkeys(
+        &self,
+        handle: String,
+        settings: RecoverySettings,
+        mode: PasskeySetup,
+        protection: Protection,
+        listener: Arc<dyn SetupListener>,
+        provider: Arc<dyn RecoveryProvider>,
+    ) -> Result<PasskeySetupResult> {
+        let protection = Zeroizing::new(protection);
+        let (_, mut contents) = self.fresh_keyring(&protection)?;
+        let fresh = contents.profiles().is_empty() && contents.identity.is_none();
+        let net = self.sign_in(&handle, listener.as_ref()).await?;
+        let did = net.did().to_owned();
+        if contents.profile(&did).is_some_and(|p| p.identity.is_some()) {
+            return Err(DernError::new("account already set up on this device"));
+        }
+        let session = session_config(&net, &handle).await;
+        let store = self.store(&contents).await?;
+        let challenge = || Challenge::new(&did, &settings.rp_id, &settings.origin);
+        let (engine, failed) = match mode {
+            PasskeySetup::Create { count } => {
+                if !(1..=MAX_FACTORS).contains(&usize::from(count)) {
+                    return Err(DernError::new("invalid recovery credential count"));
+                }
+                MobileEngine::ensure_new_account(&net).await?;
+                let mut factors = Vec::new();
+                for _ in 0..count {
+                    let c = challenge();
+                    let (assertion, key, output) =
+                        request(provider.clone(), &settings, &c, true).await?;
+                    factors.push(c.finish(&key, &assertion, output)?);
+                }
+                let engine = MobileEngine::init_with_passkeys(
+                    net,
+                    store,
+                    SystemClock,
+                    &settings.rp_id,
+                    &factors,
+                    &settings.device_name,
+                )
+                .await?;
+                (engine, Vec::new())
+            }
+            PasskeySetup::Recover => {
+                let c = challenge();
+                let (assertion, _, output) = request(provider, &settings, &c, false).await?;
+                let proof = Proof {
+                    challenge: c,
+                    assertion: &assertion,
+                    output,
+                };
+                MobileEngine::recover_with_passkey(
+                    net,
+                    store,
+                    SystemClock,
+                    proof,
+                    &settings.device_name,
+                )
+                .await?
+            }
+        };
+        let me = engine.identity().clone();
+        let state = DeviceState::Fresh
+            .handle(DeviceEvent::InitAccount {
+                did: me.did.clone(),
+                device: me.device.id(),
+            })?
+            .0;
+        let label = default_profile_label(Some(&session), fresh);
+        contents.add_profile(AccountProfile::new(
+            label,
+            did.clone(),
+            Some(me),
+            state,
+            Some(session),
+        ))?;
+        contents.switch_profile(&did)?;
+        let path = self.keyring_path();
+        let protector = protection.protector()?;
+        let saved = contents.clone();
+        tokio::task::spawn_blocking(move || Keyring::new(&path, protector).save(&saved))
+            .await
+            .map_err(|_| DernError::new("keyring save failed"))??;
+        if matches!(mode, PasskeySetup::Create { .. }) {
+            let personal = VaultRef::parse(&format!(
+                "at:space/{did}/{}/{PERSONAL_SKEY}",
+                nsid::VAULT_SPACE
+            ))?;
+            let module = core_types::module_with(&core_types::names())
+                .map_err(|_| DernError::new("invalid core types"))?;
+            engine
+                .with_evaluator(Arc::new(CueEvaluator))
+                .put_config(&personal, module, None)
+                .await?;
+        }
+        let account = self.activate(contents, protection).await?;
+        Ok(PasskeySetupResult {
+            account,
+            unavailable: failed.into_iter().map(|(v, _)| v.to_string()).collect(),
+        })
+    }
+}

@@ -26,8 +26,7 @@ use dern_store::sealed_scheme;
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::context::{
-    Ctx, confirm, is_passphrase_scheme, print_json, resolve_vault, sanitize_terminal,
-    write_private_atomic,
+    Ctx, confirm, is_passphrase_scheme, print_json, sanitize_terminal, write_private_atomic,
 };
 
 const MAX_IMPORT_READ_BYTES: usize = 64 * 1024 * 1024;
@@ -87,11 +86,11 @@ pub enum ConflictPolicyArg {
     /// Keep existing item and skip duplicate.
     Skip,
     /// Import duplicate as `"<name> (imported)"`.
+    #[default]
     Rename,
     /// Replace existing item in place.
     Overwrite,
     /// Non-destructively merge missing fields, URLs, tags, TOTP, and passkeys.
-    #[default]
     Merge,
 }
 
@@ -135,6 +134,12 @@ pub struct ImportArgs {
     /// Override or target vault name for imported items.
     #[arg(long)]
     pub vault: Option<String>,
+    /// Approve one existing destination by exact at:space reference.
+    #[arg(long)]
+    pub destination: Option<String>,
+    /// Approve disclosure to other members of that exact destination.
+    #[arg(long, requires = "destination", conflicts_with = "personal")]
+    pub allow_shared: bool,
     /// Target item name (for `.env` and JSON secrets imports).
     #[arg(long)]
     pub item_name: Option<String>,
@@ -142,7 +147,7 @@ pub struct ImportArgs {
     #[arg(long)]
     pub keyfile: Option<PathBuf>,
     /// Policy for handling items colliding with existing vault entries.
-    #[arg(long = "on-conflict", value_enum, default_value = "merge")]
+    #[arg(long = "on-conflict", value_enum, default_value = "rename")]
     pub on_conflict: ConflictPolicyArg,
     /// Preview planned vaults, item counts, conflicts, and warnings without writing.
     #[arg(long)]
@@ -167,7 +172,7 @@ pub struct ExportArgs {
     /// Export format (`dern-backup`, `cxf`, `plaintext-csv`, `plaintext-json`).
     #[arg(long, value_enum, default_value = "dern-backup")]
     pub format: ExportFormatArg,
-    /// Restrict export to a single vault name or reference.
+    /// Restrict export to one exact at:space reference.
     #[arg(long)]
     pub vault: Option<String>,
     /// Explicitly acknowledge the risk of unencrypted export (`plaintext-csv`, `plaintext-json`, or `cxf`).
@@ -419,6 +424,9 @@ pub fn parse_import_batch(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        if batch.vaults.len() != 1 {
+            bail!("--vault requires one source vault");
+        }
         remap_batch_vault(&mut batch, target_vault);
     }
 
@@ -447,11 +455,35 @@ pub async fn collect_existing_summaries<N: Network, T: TrustStore, C: Clock>(
 ) -> Result<Vec<ExistingItemSummary>> {
     let mut existing = Vec::new();
     for vref in engine.list_vaults().await? {
-        if let Ok(view) = engine.open_vault(&vref).await {
-            existing.extend(ExistingItemSummary::from_vault_view(&view));
-        }
+        let view = engine.open_vault(&vref).await?;
+        existing.extend(ExistingItemSummary::from_vault_view(&view));
     }
     Ok(existing)
+}
+
+async fn approve_destination<N: Network, T: TrustStore, C: Clock>(
+    engine: &Engine<N, T, C>,
+    args: &ImportArgs,
+    batch: &mut ImportBatch,
+) -> Result<Option<VaultRef>> {
+    let destination = args
+        .destination
+        .as_deref()
+        .map(VaultRef::parse)
+        .transpose()?;
+    if let Some(target) = &destination {
+        if batch.vaults.len() != 1 {
+            bail!("--destination requires one source vault");
+        }
+        let view = engine.open_vault(target).await?;
+        remap_batch_vault(batch, &view.name);
+        eprintln!(
+            "Destination {} ({} members)",
+            target,
+            view.log.members().len()
+        );
+    }
+    Ok(destination)
 }
 
 /// Runs `dern import`.
@@ -489,8 +521,13 @@ pub async fn run_import(ctx: &Ctx, args: &ImportArgs) -> Result<i32> {
 
     let (engine, _) = ctx.engine().await?;
 
+    let destination = approve_destination(&engine, args, &mut batch).await?;
     if args.dry_run {
-        let existing = collect_existing_summaries(&engine).await?;
+        let existing = if let Some(target) = &destination {
+            ExistingItemSummary::from_vault_view(&engine.open_vault(target).await?)
+        } else {
+            collect_existing_summaries(&engine).await?
+        };
         let preview = build_preview(&batch, &existing);
         batch.zeroize();
         if ctx.is_json() {
@@ -502,6 +539,8 @@ pub async fn run_import(ctx: &Ctx, args: &ImportArgs) -> Result<i32> {
     }
 
     let options = ApplyOptions {
+        destination,
+        allow_shared: args.allow_shared,
         duplicate_policy: args.on_conflict.to_import(),
         per_item_overrides: BTreeMap::new(),
         new_vault_policy: if args.personal {
@@ -550,7 +589,7 @@ pub async fn run_export(ctx: &Ctx, args: &ExportArgs) -> Result<i32> {
     let (engine, _) = ctx.engine().await?;
     let now = SystemClock.now();
     let vref: Option<VaultRef> = match args.vault.as_deref() {
-        Some(v) => Some(resolve_vault(&engine, v).await?),
+        Some(v) => Some(VaultRef::parse(v)?),
         None => None,
     };
 
@@ -680,14 +719,10 @@ async fn collect_engine_batch_filtered<N: Network, T: TrustStore, C: Clock>(
     engine: &Engine<N, T, C>,
     vault_filter: Option<&VaultRef>,
 ) -> Result<ImportBatch> {
-    let mut batch = collect_engine_batch(engine).await?;
-    if let Some(target_ref) = vault_filter {
-        let view = engine.open_vault(target_ref).await?;
-        batch
-            .vaults
-            .retain(|v| v.name.eq_ignore_ascii_case(&view.name));
-    }
-    Ok(batch)
+    Ok(match vault_filter {
+        Some(target) => dern_import::collect_vault_batch(engine, target).await?,
+        None => collect_engine_batch(engine).await?,
+    })
 }
 
 /// Requires explicit risk acknowledgment (unless `acknowledge_risk` is `true`)
@@ -1017,6 +1052,8 @@ mod tests {
             vault: Some("Personal".into()),
             item_name: None,
             keyfile: None,
+            destination: None,
+            allow_shared: false,
             on_conflict: ConflictPolicyArg::Skip,
             dry_run: true,
             single_env_item: false,
@@ -1158,6 +1195,8 @@ mod tests {
                 vault: Some("Personal".into()),
                 item_name: Some("app".into()),
                 keyfile: None,
+                destination: None,
+                allow_shared: false,
                 on_conflict: ConflictPolicyArg::Merge,
                 dry_run: false,
                 single_env_item: true,
