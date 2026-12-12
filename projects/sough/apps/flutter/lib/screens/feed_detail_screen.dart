@@ -173,15 +173,37 @@ class _FeedDetailScreenState extends State<FeedDetailScreen> {
                           icon: const Icon(Icons.done_all),
                         ),
                       PopupMenuButton<String>(
-                        onSelected: (action) {
-                          if (action == 'kind') showFeedKindSheet(context, widget.controller, sub);
-                          if (action == 'rename') _rename(sub);
-                          if (action == 'unsubscribe') _unsubscribe(sub);
+                        onSelected: (action) async {
+                          if (action == 'articles') {
+                            final controller = widget.controller;
+                            try {
+                              final ids = await controller.pendingIds(
+                                scope: ItemScope.articles,
+                                feedId: sub.id,
+                              );
+                              await controller.markPending(ids, episodesOnly: false);
+                            } catch (e) {
+                              if (context.mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(content: Text('$e')),
+                                );
+                              }
+                            }
+                            return;
+                          }
+                          if (action == 'kind') await showFeedKindSheet(context, widget.controller, sub);
+                          if (action == 'rename') await _rename(sub);
+                          if (action == 'unsubscribe') await _unsubscribe(sub);
                         },
-                        itemBuilder: (ctx) => const <PopupMenuEntry<String>>[
-                          PopupMenuItem<String>(value: 'kind', child: Text('Change feed type')),
-                          PopupMenuItem<String>(value: 'rename', child: Text('Rename')),
-                          PopupMenuItem<String>(value: 'unsubscribe', child: Text('Unsubscribe')),
+                        itemBuilder: (ctx) => <PopupMenuEntry<String>>[
+                          if (sub.kind == FeedKind.mixed)
+                            const PopupMenuItem<String>(
+                              value: 'articles',
+                              child: Text('Mark articles as read'),
+                            ),
+                          const PopupMenuItem<String>(value: 'kind', child: Text('Change feed type')),
+                          const PopupMenuItem<String>(value: 'rename', child: Text('Rename')),
+                          const PopupMenuItem<String>(value: 'unsubscribe', child: Text('Unsubscribe')),
                         ],
                       ),
                     ],

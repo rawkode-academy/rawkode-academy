@@ -340,11 +340,13 @@ class LocalSoughBridge implements SoughBridge {
         );
       }
       final parsed = _parseSimpleRssOrAtom(sub, utf8.decode(resp.bodyBytes, allowMalformed: true));
+      var added = 0;
       if (parsed.isNotEmpty) {
         for (final detail in parsed) {
           final existing = _items[detail.summary.id];
           if (existing == null) {
             _items[detail.summary.id] = detail;
+            added++;
           }
         }
         _subscriptions[feedId] = sub.copyWith(
@@ -356,7 +358,7 @@ class LocalSoughBridge implements SoughBridge {
       return RefreshSummary(
         feedsChecked: 1,
         feedsUpdated: parsed.isNotEmpty ? 1 : 0,
-        newItems: parsed.length,
+        newItems: added,
       );
     } catch (e) {
       return RefreshSummary(
@@ -1107,7 +1109,12 @@ class LocalSoughBridge implements SoughBridge {
         title: title,
         summary: cleanText.length > 240 ? '${cleanText.substring(0, 240)}…' : cleanText,
         link: link,
-        publishedAt: _nextEpoch(),
+        publishedAt: _publicationTime(
+          _extractTag(block, 'pubDate') ??
+              _extractTag(block, 'published') ??
+              _extractTag(block, 'dc:date') ??
+              _extractTag(block, 'updated'),
+        ),
         audioUrl: audioUrl,
       );
       out.add(
@@ -1117,7 +1124,6 @@ class LocalSoughBridge implements SoughBridge {
           contentText: cleanText,
         ),
       );
-      if (out.length >= 25) break;
     }
     return out;
   }
@@ -1144,4 +1150,26 @@ class LocalSoughBridge implements SoughBridge {
     );
     return re.firstMatch(block)?.group(1)?.trim();
   }
+}
+
+/// Atom uses ISO 8601. RSS commonly uses RFC 822 with a numeric offset.
+int _publicationTime(String? value) {
+  if (value == null) return 0;
+  var date = DateTime.tryParse(value);
+  if (date == null) {
+    final match = RegExp(
+      r'^(?:[a-z]{3},\s*)?(\d{1,2})\s+([a-z]{3})\s+(\d{4})\s+'
+      r'(\d{2}:\d{2}(?::\d{2})?)\s+(GMT|UTC|UT|[+-]\d{4})$',
+      caseSensitive: false,
+    ).firstMatch(value);
+    if (match == null) return 0;
+    final month = 'jan feb mar apr may jun jul aug sep oct nov dec'
+        .split(' ').indexOf(match[2]!.toLowerCase()) + 1;
+    if (month == 0) return 0;
+    final zone = match[5]!.length == 5 ? match[5] : 'Z';
+    date = DateTime.tryParse(
+      '${match[3]}-${month.toString().padLeft(2, '0')}-${match[1]!.padLeft(2, '0')}T${match[4]}$zone',
+    );
+  }
+  return date == null ? 0 : date.millisecondsSinceEpoch ~/ 1000;
 }
