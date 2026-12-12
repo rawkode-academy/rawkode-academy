@@ -45,15 +45,13 @@ class Suggestions(
     private val form: LoginForm,
     private val keyboard: InlineSuggestionsRequest?,
 ) {
-    private var used = 0
-
-    /** How many unpinned keyboard suggestions fit, leaving room for the pinned one. */
-    private val room: Int
-        get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && keyboard != null) {
-            (keyboard.maxSuggestionCount - 1).coerceAtLeast(0)
+    private val slots = InlineSlots(
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && keyboard != null) {
+            keyboard.maxSuggestionCount
         } else {
             Int.MAX_VALUE
-        }
+        },
+    )
 
     /** Dern is locked: one suggestion that unlocks it, then offers matching items. */
     @Suppress("DEPRECATION") // The Presentations API needs Android 13; the app supports 9.
@@ -66,7 +64,7 @@ class Suggestions(
         }
         val menu = menu(title, context.getString(R.string.autofill_unlock_subtitle))
         val builder = FillResponse.Builder()
-        val chip = chip(title, null, pinned = false)
+        val chip = chip(title, null, pinned = slots.pinChooser)
         when {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
                 builder.setAuthentication(form.allIds.toTypedArray(), auth, presentations(menu, chip))
@@ -99,7 +97,7 @@ class Suggestions(
                     subtitle = null,
                     auth = pending(context, AutofillActivity.chooseIntent(context, form)),
                     ids = form.manualIds,
-                    pinned = room == 0,
+                    pinned = slots.pinChooser,
                     startIconRes = R.drawable.ic_autofill_key,
                 ),
             )
@@ -108,25 +106,28 @@ class Suggestions(
 
         val loginTargetIds = form.loginIds.ifEmpty { form.allIds }
 
-        if (form.newPassword && canGenerate && form.passwordIds.isNotEmpty() && used < room) {
+        fun addNewLogin() {
+            if (!canGenerate || !form.canCreateLogin || slots.full) return
             val intent = AutofillActivity.generateIntent(context, form)
             builder.addDataset(
                 placeholder(
                     title = context.getString(R.string.autofill_generate),
                     subtitle = context.getString(R.string.autofill_generate_subtitle),
                     auth = pending(context, intent),
-                    ids = loginTargetIds,
+                    ids = form.usernameIds + form.passwordIds,
                     startIconRes = R.drawable.ic_autofill_generate,
                     tooltipText = context.getString(R.string.autofill_generate_tooltip),
                 ),
             )
         }
 
+        if (form.newPassword) addNewLogin()
+
         if (form.isOtpOnly) {
             val otpTargetIds = form.otpIds
             val otpPrefix = context.getString(R.string.autofill_otp_subtitle)
             totpMatches.take(MAX_DATASETS).forEach { entry ->
-                if (used >= room) return@forEach
+                if (slots.full) return@forEach
                 val intent = AutofillActivity.fillIntent(context, form, entry.vault, entry.name)
                 val subtitle = listOfNotNull(
                     otpPrefix,
@@ -144,7 +145,7 @@ class Suggestions(
             }
         } else {
             matches.take(MAX_DATASETS).forEach { login ->
-                if (used >= room) return@forEach
+                if (slots.full) return@forEach
                 val intent = AutofillActivity.fillIntent(context, form, login.vault, login.name)
                 val filter = if (form.usernameIds.isNotEmpty()) {
                     prefixFilterPattern(login.username, login.name)
@@ -175,10 +176,15 @@ class Suggestions(
             }
         }
 
+        if (!form.newPassword) addNewLogin()
+
+        // Android displays only datasets for the focused field. A full row of
+        // logins must not consume the slots on card or contact fields.
         if (form.hasCard) {
+            slots.startGroup()
             val cardTargetIds = form.cards.allIds
             cards.take(MAX_CARD_DATASETS).forEach { card ->
-                if (used >= room) return@forEach
+                if (slots.full) return@forEach
                 val intent = AutofillActivity.fillCardIntent(context, form, card.vault, card.name)
                 val subtitle = listOfNotNull(
                     card.last4?.let { "•••• $it" },
@@ -197,9 +203,10 @@ class Suggestions(
             }
         }
         if (form.hasIdentity) {
+            slots.startGroup()
             val idTargetIds = form.identity.allIds
             identities.take(MAX_IDENTITY_DATASETS).forEach { entry ->
-                if (used >= room) return@forEach
+                if (slots.full) return@forEach
                 val intent = AutofillActivity.fillIdentityIntent(context, form, entry.vault, entry.name)
                 val subtitle = listOfNotNull(
                     entry.fullName,
@@ -219,14 +226,13 @@ class Suggestions(
         }
 
         val choose = context.getString(R.string.autofill_choose)
-        val pinChooser = used > 0 || room == 0
         builder.addDataset(
             placeholder(
                 title = choose,
                 subtitle = null,
                 auth = pending(context, AutofillActivity.chooseIntent(context, form)),
                 ids = form.allIds,
-                pinned = pinChooser,
+                pinned = slots.pinChooser,
                 startIconRes = R.drawable.ic_autofill_key,
             ),
         )
@@ -361,8 +367,8 @@ class Suggestions(
         val request = keyboard ?: return null
         val specs = request.inlinePresentationSpecs
         if (specs.isEmpty()) return null
-        if (!pinned && used >= room) return null
-        val spec: InlinePresentationSpec = specs[used.coerceAtMost(specs.size - 1)]
+        if (!pinned && slots.full) return null
+        val spec: InlinePresentationSpec = specs[slots.index.coerceAtMost(specs.size - 1)]
         if (UiVersions.INLINE_UI_VERSION_1 !in UiVersions.getVersions(spec.style)) return null
         val content = InlineSuggestionUi.newContentBuilder(attributionPendingIntent())
             .setContentDescription(listOfNotNull(title, subtitle).joinToString(", "))
@@ -374,7 +380,7 @@ class Suggestions(
             content.setTitle(title)
             if (!subtitle.isNullOrEmpty()) content.setSubtitle(subtitle)
         }
-        if (!pinned) used++
+        if (!pinned) slots.recordSuggestion()
         return InlinePresentation(content.build().slice, spec, pinned)
     }
 

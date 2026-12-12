@@ -162,3 +162,23 @@ fun matchesSearchQuery(query: String, vararg haystacks: String?): Boolean {
     if (lowerHaystacks.isEmpty()) return false
     return terms.all { term -> lowerHaystacks.any { it.contains(term) } }
 }
+
+/** Android shows only the datasets for the focused field. Reserve a chooser
+ * slot and start at the first presentation spec for each group of fields. */
+internal class InlineSlots(maxSuggestions: Int) {
+    private val room = (maxSuggestions - 1).coerceAtLeast(0)
+    var index = 0
+        private set
+    var pinChooser = room == 0
+        private set
+    val full get() = index >= room
+
+    fun recordSuggestion() {
+        index++
+        pinChooser = true
+    }
+
+    fun startGroup() {
+        index = 0
+    }
+}

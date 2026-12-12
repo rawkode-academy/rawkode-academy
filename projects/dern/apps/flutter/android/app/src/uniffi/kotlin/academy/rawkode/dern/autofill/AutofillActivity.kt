@@ -22,6 +22,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import academy.rawkode.dern.DernApplication
 import academy.rawkode.dern.DernClipboard
+import academy.rawkode.dern.R
 import academy.rawkode.dern.client
 import academy.rawkode.dern.core.CardEntry
 import academy.rawkode.dern.core.DernClient
@@ -533,6 +534,11 @@ class AutofillActivity : FragmentActivity() {
         container.addView(originBox)
     }
 
+    private fun newLoginButton() =
+        primaryButton(this, scaffold.colors, getString(R.string.autofill_generate)) {
+            lifecycleScope.launch { showGenerateAndSave() }
+        }
+
     private fun showManualChooser(items: List<ManualItemEntry>) {
         val colors = scaffold.colors
         var query = ""
@@ -540,6 +546,7 @@ class AutofillActivity : FragmentActivity() {
         scaffold.showContent { container ->
             container.addView(titleText(this, colors, "Fill from Dern"))
             addTargetBanner(container)
+            container.addView(newLoginButton())
             val listContainer = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(0, dp(this@AutofillActivity, 4), 0, 0)
@@ -702,6 +709,7 @@ class AutofillActivity : FragmentActivity() {
                 val q = query.trim().lowercase()
                 when (activeTab) {
                     ChooserTab.LOGINS -> {
+                        if (form.canCreateLogin) listContainer.addView(newLoginButton())
                         val matchedSet = matches.map { it.vault + "\n" + it.name }.toSet()
                         val shown = if (q.isEmpty()) {
                             matches + (all - matches.toSet())
@@ -958,7 +966,7 @@ class AutofillActivity : FragmentActivity() {
         val colors = scaffold.colors
         scaffold.setError(null)
         scaffold.showContent { container ->
-            container.addView(titleText(this, colors, "Generate & save password"))
+            container.addView(titleText(this, colors, getString(R.string.autofill_generate)))
             if (saveTarget.url.isNotEmpty()) {
                 container.addView(subtitleText(this, colors, saveTarget.url))
             }
@@ -982,22 +990,25 @@ class AutofillActivity : FragmentActivity() {
                 val exists = trimmed.isNotEmpty() && trimmed in existingNames
                 if (exists) {
                     warningBanner.text =
-                        "An item named \"$trimmed\" already exists in this vault. Saving updates it while preserving TOTP and notes."
+                        "An item named \"$trimmed\" already exists in this vault. Choose a different name for the new login."
                     warningBanner.visibility = View.VISIBLE
                 } else {
                     warningBanner.visibility = View.GONE
                 }
-                saveBtn.text = if (exists) "Update & fill" else "Save & fill"
-                saveBtn.isEnabled = !busy && selectedVault != null && trimmed.isNotEmpty() && passVal.isNotEmpty()
+                val hasTarget = form.hasManual || form.passwordIds.isNotEmpty() || !userInput.editText.text.isNullOrBlank()
+                saveBtn.isEnabled = !busy && !exists && selectedVault != null && trimmed.isNotEmpty() &&
+                    passVal.isNotEmpty() && hasTarget
             }
 
             container.addView(
                 buildVaultPickerView(this, colors, vaults, selectedVault) { pickedVault ->
                     selectedVault = pickedVault
                     lifecycleScope.launch {
-                        existingNames = runCatching {
+                        val names = runCatching {
                             client.items(pickedVault.reference).map { it.name }.toSet()
                         }.getOrDefault(emptySet())
+                        if (selectedVault != pickedVault) return@launch
+                        existingNames = names
                         syncButtonAndWarning()
                     }
                 },
@@ -1016,14 +1027,15 @@ class AutofillActivity : FragmentActivity() {
             userInput = labeledInput(
                 context = this,
                 colors = colors,
-                label = "Username (optional)",
+                label = if (!form.hasManual && form.passwordIds.isEmpty()) "Username" else "Username (optional)",
+                onChanged = { syncButtonAndWarning() },
             )
             container.addView(userInput.container)
 
             passInput = labeledInput(
                 context = this,
                 colors = colors,
-                label = "Generated password",
+                label = "Password",
                 initialValue = initialPassword,
                 isPassword = true,
                 showRegenerate = true,
@@ -1043,13 +1055,12 @@ class AutofillActivity : FragmentActivity() {
                 syncButtonAndWarning()
                 lifecycleScope.launch {
                     try {
-                        val existing = if (trimmedName in existingNames) {
-                            runCatching { client.item(targetVault.reference, trimmedName) }.getOrNull()
-                        } else {
-                            null
+                        // Recheck the selected vault in case the picker or cached list changed.
+                        check(client.items(targetVault.reference).none { it.name == trimmedName }) {
+                            "Choose a different name for the new login."
                         }
                         val input = mergeLoginItem(
-                            existing = existing,
+                            existing = null,
                             name = trimmedName,
                             username = username,
                             password = password,
@@ -1058,7 +1069,12 @@ class AutofillActivity : FragmentActivity() {
                         client.putItem(targetVault.reference, input)
                         LoginIndex.clear()
                         passInput.editText.setText("")
-                        deliverGenerated(trimmedName, username.ifEmpty { null }, password)
+                        if (form.hasManual) {
+                            // Never guess which secret belongs in an unrecognised field.
+                            showManualFieldPicker(client.item(targetVault.reference, trimmedName))
+                        } else {
+                            deliverGenerated(trimmedName, username.ifEmpty { null }, password)
+                        }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -1127,8 +1143,7 @@ class AutofillActivity : FragmentActivity() {
             form.passwordIds.forEach { put(it, password) }
         }
         val dataset = Suggestions(this, form, keyboard).filled(name, username, values)
-        setResult(Activity.RESULT_OK, Intent().putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, dataset))
-        finish()
+        finishWithDataset(dataset)
     }
 
     private fun finishWithDataset(dataset: Dataset) {

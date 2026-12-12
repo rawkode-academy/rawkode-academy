@@ -439,6 +439,14 @@ cargo deny check advisories sources licenses    # or: cuenv task deny
 
 ### Flutter (`apps/flutter`)
 
+On Android, use a build with `--with-rust-android` and select Dern as the
+autofill service. On a login field, tap **New login** or open **Choose from
+Dern** and select **New login**. Enter a password or keep the generated one,
+then tap **Save & fill**. Choose a distinct item name for each login.
+On checkout forms, select a saved card or an identity for contact details.
+For an unrecognised text field, use Android’s **Autofill** action and pick
+the exact field to fill after choosing or creating an item.
+
 ```sh
 scripts/flutter.sh all                          # flutter analyze --fatal-infos, flutter test, release Web CSP build
 scripts/flutter.sh apk [--with-rust-android]    # Android APK (optionally bundles dern-mobile UniFFI)
