@@ -6,6 +6,10 @@ use std::sync::Arc;
 struct Faults {
     inner: MemorySpaceTransport,
     fail_delete: bool,
+    fail_create: bool,
+    pause_listing: std::sync::atomic::AtomicBool,
+    listing: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
     fail_put: bool,
     competing_time: Option<i64>,
 }
@@ -15,6 +19,10 @@ impl Faults {
         Self {
             inner: MemorySpaceTransport::new("did:plc:alice"),
             fail_delete: false,
+            fail_create: false,
+            pause_listing: std::sync::atomic::AtomicBool::new(false),
+            listing: tokio::sync::Notify::new(),
+            resume: tokio::sync::Notify::new(),
             fail_put: false,
             competing_time: None,
         }
@@ -33,9 +41,19 @@ impl SpaceTransport for Faults {
         self.inner.ensure_library_space().await
     }
     async fn list_records(&self, space: &SpaceRef) -> Result<Vec<SpaceRecord>> {
+        if self
+            .pause_listing
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.listing.notify_one();
+            self.resume.notified().await;
+        }
         self.inner.list_records(space).await
     }
     async fn create_record(&self, space: &SpaceRef, r: &SpaceRecord) -> Result<()> {
+        if self.fail_create && r.collection == nsid::QUEUE {
+            return Err(Error::Protocol("interrupted".into()));
+        }
         if let Some(winner) = self.competing_time {
             self.inner.create_record(space, &checkpoint(winner)).await?;
         }
@@ -217,4 +235,85 @@ async fn stale_removal_preserves_the_other_devices_read_later() {
     assert_eq!(run_sync(&a, &net, &clock).await.unwrap().deleted, 1);
     run_sync(&b, &net, &clock).await.unwrap();
     assert_eq!(saves(&b).await.unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn reset_retries_only_own_records_and_rejects_unexpected_changes() {
+    let store = MemoryStore::new();
+    let mut net = Faults::new();
+    let space = net.ensure_library_space().await.unwrap();
+    let other = SpaceRecord {
+        collection: "example.other.data".into(),
+        rkey: "main".into(),
+        value: json!({"$type":"example.other.data"}),
+    };
+    net.put_record(&space, &other).await.unwrap();
+    net.put_record(&space, &checkpoint(1)).await.unwrap();
+    assert!(
+        reset::begin_clear(&store, &net, "did:plc:bob")
+            .await
+            .is_err()
+    );
+    assert_eq!(reset::state(&store).await.unwrap(), None);
+    assert!(reset::rebuild(&store, &net, net.did(), 500).await.is_err());
+    reset::begin_clear(&store, &net, net.did()).await.unwrap();
+    net.fail_delete = true;
+    assert!(reset::clear(&store, &net, net.did()).await.is_err());
+    let clock = FixedClock::new(500);
+    assert!(run_sync(&store, &net, &clock).await.is_err());
+    net.fail_delete = false;
+    reset::clear(&store, &net, net.did()).await.unwrap();
+    assert_eq!(net.list_records(&space).await.unwrap(), vec![other.clone()]);
+    net.fail_create = true;
+    assert!(reset::rebuild(&store, &net, net.did(), 500).await.is_err());
+    assert_eq!(
+        reset::state(&store).await.unwrap().as_deref(),
+        Some("rebuilding")
+    );
+    assert!(run_sync(&store, &net, &clock).await.is_err());
+    net.fail_create = false;
+    net.put_record(&space, &checkpoint(333)).await.unwrap();
+    assert!(reset::rebuild(&store, &net, net.did(), 500).await.is_err());
+    assert_eq!(cutoff(&store).await.unwrap(), None);
+    net.delete_record(&space, nsid::CATCHUP, "main")
+        .await
+        .unwrap();
+    reset::rebuild(&store, &net, net.did(), 500).await.unwrap();
+    assert!(net.list_records(&space).await.unwrap().contains(&other));
+    assert_eq!(reset::state(&store).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn clear_interrupts_a_pull_before_it_can_remove_local_data() {
+    let net = Arc::new(Faults::new());
+    let engine = SoughEngine::new(
+        Arc::new(MemoryStore::new()),
+        Arc::new(MemoryFeedFetcher::new()),
+        FixedClock::new(500),
+    );
+    engine.set_transport(Some(net.clone())).await;
+    let folder = engine.upsert_folder("Keep", None).await.unwrap();
+    engine.sync_space().await.unwrap();
+    let space = net.ensure_library_space().await.unwrap();
+    net.delete_record(&space, nsid::FOLDER, &folder.id)
+        .await
+        .unwrap();
+    net.pause_listing
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (sync, clear, ()) = tokio::join!(
+        engine.sync_space(),
+        async {
+            net.listing.notified().await;
+            engine.clear_remote_records(net.did()).await
+        },
+        async {
+            while engine.remote_reset_state().await.unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+            net.resume.notify_one();
+        }
+    );
+    assert!(sync.is_err());
+    clear.unwrap();
+    assert_eq!(engine.list_folders().await.unwrap(), vec![folder]);
 }
