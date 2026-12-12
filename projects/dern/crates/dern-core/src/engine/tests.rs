@@ -4511,6 +4511,7 @@ async fn oidc_workload_federation_issues_ephemeral_bundle() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // Keep the complete lifecycle in a single hostile-server scenario.
 async fn passkey_recovery_independent_credentials_and_tampering() {
     use crate::passkey::{
         PasskeyCreateRequest, PasskeyGetRequest, create_credential, get_assertion,
@@ -4592,16 +4593,57 @@ async fn passkey_recovery_independent_credentials_and_tampering() {
     }
     let devices = &client().account_records(did).await.unwrap().devices;
     assert!(devices.iter().all(|d| d.name == "Device"));
-    let before = client().account_records(did).await.unwrap().devices.len();
     assert!(recover(0, 1, false).await.is_err());
     assert!(recover(0, 0, true).await.is_err());
+    let replace = async |factors: &[crate::recovery_prf::Factor]| {
+        let (challenge, assertion) = request(0);
+        original
+            .replace_passkeys(
+                Proof {
+                    challenge,
+                    assertion: &assertion,
+                    output: output(0),
+                },
+                rp,
+                factors,
+            )
+            .await
+    };
+    assert!(replace(&[]).await.is_err());
+    let (challenge, assertion) = request(1);
+    let survivor = challenge
+        .finish(&credentials[1].public_key_cose, &assertion, output(1))
+        .unwrap();
+    let epoch = original.open_vault(&vault).await.unwrap().epoch();
+    replace(&[survivor]).await.unwrap();
+    assert!(original.open_vault(&vault).await.unwrap().epoch() > epoch);
+    original
+        .put_item(&vault, login("After", "fresh"))
+        .await
+        .unwrap();
+    assert!(recover(0, 0, false).await.is_err());
+    let (fresh, _) = recover(1, 1, false).await.unwrap();
+    assert_eq!(
+        fresh
+            .get_item(&vault, "After")
+            .await
+            .unwrap()
+            .plaintext
+            .fields["password"],
+        "fresh"
+    );
+    let before = client().account_records(did).await.unwrap().devices.len();
+    let root = original.verified_account(did).await.unwrap().root;
     net.tamper(&vault, did, |records| {
         let record = records
-            .get_mut(&(nsid::PASSKEY_RECOVERY.into(), "self".into()))
+            .get_mut(&(
+                nsid::PASSKEY_RECOVERY.into(),
+                crate::recovery_prf::RecoverySet::rkey(&root),
+            ))
             .unwrap();
         record["slots"].as_array_mut().unwrap().pop();
     });
-    assert!(recover(0, 0, false).await.is_err());
+    assert!(recover(1, 1, false).await.is_err());
     assert_eq!(
         client().account_records(did).await.unwrap().devices.len(),
         before

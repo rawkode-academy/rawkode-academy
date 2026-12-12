@@ -183,13 +183,14 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Self::ensure_new_account(&net).await?;
         let account = AccountKeys::generate();
         let set = RecoverySet::seal(net.did(), rp, &account, factors)?;
+        let rkey = RecoverySet::rkey(&account.root().verifying_key());
         // Device certificates are public. Keep the descriptive label local.
         let (mut engine, personal) = Self::bootstrap(net, trust, clock, account, "Device").await?;
         device_name.clone_into(&mut engine.me.name);
         engine
             .put_record_if_match(
                 &personal,
-                &Self::record(nsid::PASSKEY_RECOVERY, "self".into(), &set),
+                &Self::record(nsid::PASSKEY_RECOVERY, rkey, &set),
                 crate::ports::RecordPrecondition::MustNotExist,
             )
             .await?;
@@ -214,19 +215,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         if snapshot.vault != personal {
             return Err(Error::Protocol("unexpected recovery vault".into()));
         }
-        let mut records = snapshot
-            .repos
-            .iter()
-            .filter(|repo| repo.did == did)
-            .flat_map(|repo| &repo.records)
-            .filter(|rec| rec.collection == nsid::PASSKEY_RECOVERY && rec.rkey == "self");
-        let set: RecoverySet = records
-            .next()
-            .ok_or_else(|| Error::NotFound("passkey recovery".into()))?
-            .parse()?;
-        if records.next().is_some() {
-            return Err(Error::Protocol("ambiguous passkey recovery".into()));
-        }
+        let set = RecoverySet::from_snapshot(&snapshot, &did, &verified.root)?;
         let account = set.recover(&did, &verified.root, proof)?;
         if account.account().public_key() != verified.account_key {
             return Err(Error::Protocol("wrong recovery account key".into()));
@@ -243,6 +232,82 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         .await?;
         device_name.clone_into(&mut engine.me.name);
         Ok((engine, failed))
+    }
+
+    /// Re-authenticate a sensitive operation on a pinned, active full device.
+    pub async fn authorise_passkey(&self, proof: Proof<'_>) -> Result<AccountKeys> {
+        let did = &self.me.did;
+        if !self.is_confirmed(did).await? {
+            return Err(Error::NotAuthorized("account root is not pinned".into()));
+        }
+        let verified = self.confirmed_account(did).await?;
+        if self.me.kind != DeviceKind::Full || !verified.devices.contains_key(&self.me.device.id())
+        {
+            return Err(Error::NotAuthorized("active full device required".into()));
+        }
+        let personal = Self::personal_vault(did)?;
+        let snapshot = self.net.snapshot(&personal, None).await?;
+        if snapshot.vault != personal {
+            return Err(Error::Protocol("unexpected recovery vault".into()));
+        }
+        let set = RecoverySet::from_snapshot(&snapshot, did, &verified.root)?;
+        let account = set.recover(did, &verified.root, proof)?;
+        if account.account().public_key() != verified.account_key {
+            return Err(Error::Protocol("wrong recovery account key".into()));
+        }
+        Ok(account)
+    }
+
+    /// Replace the complete set after fresh user verification. Publish and
+    /// read back the new envelopes before switching roots. Never reuse an
+    /// epoch for future writes just because the account key changed.
+    pub async fn replace_passkeys(
+        &self,
+        proof: Proof<'_>,
+        rp: &str,
+        factors: &[Factor],
+    ) -> Result<RootRotationRecord> {
+        let old = self.authorise_passkey(proof).await?;
+        let did = &self.me.did;
+        let next = AccountKeys::generate();
+        let root = next.root().verifying_key();
+        let set = RecoverySet::seal(did, rp, &next, factors)?;
+        if self.trust.travel_state().await?.enabled {
+            return Err(Error::TravelModeActive {
+                vault: PERSONAL_SKEY.into(),
+            });
+        }
+        let personal = Self::personal_vault(did)?;
+        let mut vaults = self.list_vaults().await?;
+        if !vaults.contains(&personal) {
+            vaults.push(personal.clone());
+        }
+        for v in &vaults {
+            let view = self.open_for_write(v).await?;
+            self.require_authority_owner(&view)?;
+            for member in view.log.members().keys() {
+                self.confirmed_account(member).await?;
+            }
+        }
+        self.put_record_if_match(
+            &personal,
+            &Self::record(nsid::PASSKEY_RECOVERY, RecoverySet::rkey(&root), &set),
+            crate::ports::RecordPrecondition::MustNotExist,
+        )
+        .await?;
+        let snapshot = self.net.snapshot(&personal, None).await?;
+        if snapshot.vault != personal {
+            return Err(Error::Protocol("unexpected recovery vault".into()));
+        }
+        RecoverySet::from_snapshot(&snapshot, did, &root)?
+            .verify(&crate::recovery_prf::prf_input(did, rp), &root)?;
+        let record = self.rotate_root_key(&old, &next).await?;
+        for v in &vaults {
+            let view = self.open_for_write(v).await?;
+            self.require_authority_owner(&view)?;
+            self.run_rotation(&view, vec![], true).await?;
+        }
+        Ok(record)
     }
 
     /// Creates a brand-new account using Two-Secret Key Derivation (2SKD):

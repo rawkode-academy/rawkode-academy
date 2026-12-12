@@ -5,7 +5,7 @@
     "main": {
       "type": "record",
       "description": "Root-signed recovery envelopes in the personal vault. All byte strings use unpadded base64url.",
-      "key": "literal:self",
+      "key": "any",
       "record": {
         "type": "object",
         "required": ["slots", "sig"],

@@ -162,7 +162,7 @@ Schemas live in [`lexicons/`](lexicons/) (NSID authority
 | `.root` | public repo | Root ML-DSA-65 and account X-Wing public keys (`rkey = self`) |
 | `.rootRotation` | public repo | Signed `RootRotationRecord` key transition (`rkey = r<seq>`) |
 | `.device` / `.revocation` | public repo | Device certificates (root or device-vouched) and revocations |
-| `.passkeyRecovery` | personal vault | Root-signed set of independent PRF envelopes, `rkey = self` |
+| `.passkeyRecovery` | personal vault | Root-signed set of independent PRF envelopes keyed by the root digest |
 | `.recovery` | personal vault | 2SKD signed `RecoveryRecord` (Argon2id params + `MUK`-sealed `AccountKeys`, `rkey = self`) |
 | `.vault` / `.pairing` | space types | Space declarations for vaults and ephemeral pairing mailboxes |
 | `.meta` | vault space | Membership log entry with encrypted vault name (`rkey = s<seq>`) |
@@ -192,17 +192,12 @@ Global flags apply to every command: `--home <DIR>` (`DERN_HOME`, default
 ```sh
 export DERN_HANDLE=you.example.com
 
-# 2SKD onboarding (recommended): Master Password + DERN-A1-... Secret Key
-dern init --2skd --device-name laptop --dir ~/dern
-dern kit pdf --out ~/emergency-kit.pdf          # printable PDF with QR code
-
-# Recover on a fresh device with 2SKD (or omit --2skd for legacy 256-bit kit)
-dern recover --2skd --device-name desktop --dir ~/dern
+# Use independent USB security keys with user verification and PRF support.
+dern init --credentials 2 --device-name laptop --dir ~/dern
+dern recover --device-name desktop --dir ~/dern
 
 # Credential & multi-account management
 dern passwd                                     # rekey local keyring passphrase
-dern passwd-master                              # rotate 2SKD Master Password without vault rekey
-dern kit verify                                 # verify legacy kit against published root
 dern account list
 dern account current
 dern account switch <did-or-label>
@@ -345,10 +340,10 @@ dern passkey delete Personal github
 
 # Device pairing, revocation & root rotation
 dern device join --name laptop                  # displays QR/ticket for enrolled device
-dern device add -                               # enrolled device reads ticket from stdin (--kit for root cert)
+dern device add -                               # enrolled device reads ticket from stdin (--passkey for root cert)
 dern device list
 dern device revoke <id>                         # requires kit/2SKD; cascades & rotates owned vaults
-dern device rotate-root --2skd --rotate-secret-key
+dern device rotate-root --credentials 2
 
 # Offline machines & signed CRLs
 dern machine keygen --out machine.key
@@ -373,12 +368,6 @@ dern audit-log verify Team
 dern audit-log list Team --limit 20
 dern audit-log export Team --out-file audit.jsonl
 
-# M-of-N Shamir recovery shares (GF(256) via vsss-rs) + X-Wing contact wrapping
-dern recovery-share split -m 2 -n 3 --kind secret-key --out-dir ./shares
-dern recovery-share seal --to bob.example.com --share ./shares/share-1.dern-share --vault Team -o share-bob.json
-dern recovery-share open --vault Team --key-source account -o unwrapped.dern-share
-dern recovery-share verify ./shares/share-1.dern-share
-dern recovery-share reconstruct ./shares/share-1.dern-share ./shares/share-2.dern-share
 
 # OIDC workload identity federation & Kubernetes External Secrets
 dern workload verify-jwt --jwks jwks.json --issuer https://token.actions.githubusercontent.com --audience dern --token-file jwt.txt
@@ -394,9 +383,6 @@ dern workload secret-provider --policy policy.json --jwks jwks.json --vault Prod
   `DERN_NO_BROWSER`: sign-in & identity resolution.
 - `DERN_PASSPHRASE`, `DERN_NEW_PASSPHRASE`, `DERN_NO_AGENT`, `DERN_AGENT_SOCK`,
   `DERN_SSH_AUTH_SOCK`: keyring & daemon automation.
-- `DERN_SECRET_KEY`, `DERN_MASTER_PASSWORD`, `DERN_NEW_MASTER_PASSWORD`,
-  `DERN_RECOVERY_KIT`, `DERN_NEW_RECOVERY_KIT`, `DERN_RECOVERY_SHARE`:
-  2SKD / kit / Shamir automation.
 - `DERN_IMPORT_PASSWORD`, `DERN_BACKUP_PASSWORD`, `DERN_OIDC_TOKEN`:
   migration & workload token input.
 - `DERN_MACHINE_KEY`, `DERN_BUNDLE`, `DERN_TRUST_ANCHOR`, `DERN_CRL`,

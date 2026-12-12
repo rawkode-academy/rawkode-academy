@@ -13,6 +13,11 @@ use crate::keys::AccountKeys;
 use crate::passkey::{PasskeyAssertionResponse, verify_assertion_response};
 use crate::{Error, Result, nsid};
 
+/// Stable domain shared by production credential adapters.
+pub const RP_ID: &str = "dern.rawkode.academy";
+/// Web origin used by the hardware key client.
+pub const ORIGIN: &str = "https://dern.rawkode.academy";
+
 /// Maximum number of independent recovery credentials per account.
 pub const MAX_FACTORS: usize = 8;
 
@@ -189,6 +194,32 @@ pub(crate) struct RecoverySet {
 }
 
 impl RecoverySet {
+    pub(crate) fn rkey(root: &VerifyingKey) -> String {
+        crate::encoding::b64(&crate::encoding::sha256(root.as_slice()))
+    }
+
+    pub(crate) fn from_snapshot(
+        snapshot: &crate::ports::VaultSnapshot,
+        did: &str,
+        root: &VerifyingKey,
+    ) -> Result<Self> {
+        let rkey = Self::rkey(root);
+        let mut records = snapshot
+            .repos
+            .iter()
+            .filter(|repo| repo.did == did)
+            .flat_map(|repo| &repo.records)
+            .filter(|rec| rec.collection == nsid::PASSKEY_RECOVERY && rec.rkey == rkey);
+        let set = records
+            .next()
+            .ok_or_else(|| Error::NotFound("passkey recovery".into()))?
+            .parse()?;
+        if records.next().is_some() {
+            return Err(Error::Protocol("ambiguous passkey recovery".into()));
+        }
+        Ok(set)
+    }
+
     fn transcript(&self, scope: &[u8], root: &VerifyingKey) -> Result<Transcript> {
         if self.ty != nsid::PASSKEY_RECOVERY || !(1..=MAX_FACTORS).contains(&self.slots.len()) {
             return Err(Error::Protocol("invalid recovery set".into()));
@@ -276,7 +307,7 @@ impl RecoverySet {
         self.open_verified(&scope, root, &factor)
     }
 
-    fn verify(&self, scope: &[u8], root: &VerifyingKey) -> Result<()> {
+    pub(crate) fn verify(&self, scope: &[u8], root: &VerifyingKey) -> Result<()> {
         root.verify(
             "recovery set",
             self.transcript(scope, root)?.as_bytes(),
