@@ -1,0 +1,184 @@
+---
+import EditorialShell from "@/components/ui/EditorialShell.astro";
+import Page from "@/wrappers/page.astro";
+import { academyDocument } from "@rawkodeacademy/design-system";
+
+export const prerender = true;
+
+const doc = academyDocument();
+const title = "Apps";
+const description = "Explore the Linux desktop and Android apps David Flanagan builds for his own day-to-day work.";
+
+interface AppListing {
+	name: string;
+	category: string;
+	description: string;
+	href?: string;
+	note?: string;
+}
+
+const groups: { id: string; label: string; description: string; apps: AppListing[] }[] = [
+	{
+		id: "linux",
+		label: "Linux",
+		description: "Desktop apps from Korora Tech.",
+		apps: [
+			{
+				name: "Antarctical",
+				category: "Calendar",
+				description: "Bring multiple Google calendars into one window, get desktop reminders, and check your next meeting from a penguin tray icon that never shows the date.",
+				note: "Demo mode needs no sign-in. Google Calendar access is limited to approved testers.",
+				href: "https://github.com/korora-tech/antarctical",
+			},
+			{
+				name: "Chinstrap",
+				category: "Recording studio",
+				description: "Record your screen, camera, and microphone together. Each input gets its own file, synced to a shared clock for editing.",
+				href: "https://github.com/korora-tech/chinstrap",
+			},
+			{
+				name: "Eloquawk",
+				category: "Email",
+				description: "Read, triage, and reply across several Gmail accounts in one keyboard-driven desktop app.",
+				note: "Demo mode needs no sign-in. The built-in Gmail connection is limited to approved testers.",
+				href: "https://github.com/korora-tech/eloquawk",
+			},
+			{
+				name: "Flipper",
+				category: "Browser picker",
+				description: "Choose which browser and profile opens a link, or let local rules pick for you.",
+				href: "https://github.com/korora-tech/flipper",
+			},
+			{
+				name: "Rockhopper",
+				category: "Launcher",
+				description: "Find apps, windows, and system commands from one search box on supported Wayland desktops.",
+				href: "https://github.com/korora-tech/rockhopper",
+			},
+		],
+	},
+	{
+		id: "android",
+		label: "Android",
+		description: "Apps for reading, listening, and managing passwords on the go.",
+		apps: [
+			{
+				name: "Cuetch",
+				category: "RSS",
+				description: "An RSS reader for Android.",
+				note: "No public download listed.",
+			},
+			{
+				name: "Dern",
+				category: "Passwords & passkeys",
+				description: "A prototype password and secrets manager with support for passkeys.",
+				href: "https://github.com/rawkode-academy/rawkode-academy/tree/main/projects/dern",
+			},
+			{
+				name: "Sough",
+				category: "Podcasts & RSS",
+				description: "A local-first RSS reader and podcast player with offline listening and Android Auto support.",
+				href: "https://github.com/rawkode-academy/rawkode-academy/tree/main/projects/sough",
+			},
+		],
+	},
+];
+---
+
+<Page title={title} description={description}>
+	<EditorialShell
+		eyebrow="Personal software"
+		title={title}
+		lede="I build these apps for things I do every day: read feeds, record videos, manage passwords, or see what’s next on my calendar. Maybe one of them does something you need too."
+	>
+		<nav slot="actions" class="app-jumps" aria-label="App platforms">
+			{groups.map(({ id, label }) => <a href={`#${id}`} class={doc.link}>{label} ↓</a>)}
+		</nav>
+
+		{groups.map(({ id, label, description, apps }) => (
+			<section class="app-section" aria-labelledby={id}>
+				<header class="app-section-heading">
+					<h2 id={id} class={doc.sectionTitle}>{label}</h2>
+					<p class={doc.copy}>{description}</p>
+				</header>
+				<ul class="app-grid" role="list">
+					{apps.map((app) => (
+						<li class="app-card">
+							<p class="app-category">{app.category}</p>
+							<h3 class={doc.cardTitle}>{app.name}</h3>
+							<p class={doc.copy}>{app.description}</p>
+							{app.note && <p class="app-note">{app.note}</p>}
+							{app.href && (
+								<a class:list={[doc.link, "app-link"]} href={app.href} aria-label={`${app.name} source on GitHub`}>
+									View source <span aria-hidden="true">↗</span>
+								</a>
+							)}
+						</li>
+					))}
+				</ul>
+			</section>
+		))}
+	</EditorialShell>
+</Page>
+
+<style>
+	.app-jumps {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.75rem 1.5rem;
+	}
+	.app-jumps a, .app-link {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.4em;
+		min-height: 2.75rem;
+	}
+	.app-section {
+		padding: clamp(2rem, 5vw, 4rem) var(--spacing-academy-gutter);
+		border-top: 1px solid var(--colors-academy-border);
+	}
+	.app-section-heading {
+		margin-block-end: 1.5rem;
+	}
+	.app-section-heading h2 {
+		scroll-margin-top: 6rem;
+	}
+	.app-section-heading p {
+		margin-block: 0.5rem 0;
+	}
+	.app-grid {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+		gap: 1rem;
+		list-style: none;
+		padding: 0;
+		margin: 0;
+	}
+	.app-card {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: 0.75rem;
+		min-width: 0;
+		padding: clamp(1rem, 2vw, 1.5rem);
+		border: 1px solid var(--colors-academy-border);
+	}
+	.app-card h3, .app-card p { margin: 0; }
+	.app-category {
+		font: 600 0.75rem/1.4 var(--fonts-academy-mono), monospace;
+		text-transform: uppercase;
+		letter-spacing: 0.06em;
+		color: var(--colors-academy-accent);
+	}
+	.app-note {
+		font-size: 0.875rem;
+		line-height: 1.5;
+	}
+	.app-link {
+		margin-block-start: auto;
+	}
+	.app-jumps a:focus-visible, .app-link:focus-visible {
+		outline: 2px solid var(--colors-academy-accent);
+		outline-offset: 4px;
+	}
+</style>
