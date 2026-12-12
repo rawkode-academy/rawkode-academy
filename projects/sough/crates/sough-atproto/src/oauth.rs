@@ -480,7 +480,7 @@ fn parse_scope_token(tok: &str) -> (&str, Vec<(String, String)>) {
     }
 }
 
-fn scopes_cover(granted: &str, requested: &str) -> bool {
+pub(crate) fn scopes_cover(granted: &str, requested: &str) -> bool {
     let granted_tokens: Vec<(&str, Vec<(String, String)>)> = granted
         .split_ascii_whitespace()
         .map(parse_scope_token)
@@ -807,7 +807,7 @@ pub(crate) struct OAuthAuth {
     nonces: Nonces,
     token_endpoint: Url,
     revocation_endpoint: Option<Url>,
-    expected_scope: String,
+    pub(crate) expected_scope: String,
     sink: Option<GrantSink>,
 }
 
@@ -1331,6 +1331,8 @@ mod tests {
             nsid::SUBSCRIPTION,
             nsid::FOLDER,
             nsid::ITEM_STATE,
+            nsid::CATCHUP,
+            nsid::SAVED,
             nsid::QUEUE,
             nsid::PREFERENCES,
         ] {

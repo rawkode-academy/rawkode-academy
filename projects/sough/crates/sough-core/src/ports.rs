@@ -170,6 +170,10 @@ pub trait SpaceTransport: Send + Sync {
     fn did(&self) -> &str;
     /// Checks the expected space without creating it.
     async fn library_exists(&self) -> Result<bool>;
+    /// Verifies that the account holds a repo in the expected space.
+    async fn library_repo_exists(&self) -> Result<bool> {
+        self.library_exists().await
+    }
     /// Creates a fixed-key record without overwriting an existing value.
     async fn create_record(&self, space: &SpaceRef, record: &SpaceRecord) -> Result<()>;
 

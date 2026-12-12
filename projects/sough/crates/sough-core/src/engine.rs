@@ -665,6 +665,7 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
 
     /// Marks every item in `feed_id` as read locally.
     pub async fn mark_feed_read(&self, feed_id: &str) -> Result<u32> {
+        let _guard = self.changes.lock().await;
         let now = self.clock.now_secs();
         let changed = self.store.mark_feed_read(feed_id, now).await?;
         let count = u32::try_from(changed.len()).unwrap_or(u32::MAX);

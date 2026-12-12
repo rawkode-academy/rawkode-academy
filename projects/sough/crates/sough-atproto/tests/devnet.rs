@@ -49,6 +49,9 @@ async fn syncs_library_to_real_pds_personal_space() {
               <item><guid>ep1</guid><title>Hello Space</title>
                 <enclosure url="https://pod.example/ep1.mp3" type="audio/mpeg" />
               </item>
+              <item><guid>ep2</guid><title>Second</title>
+                <enclosure url="https://pod.example/ep2.mp3" type="audio/mpeg" />
+              </item>
             </channel></rss>"#
                 .to_vec(),
         )
@@ -77,6 +80,12 @@ async fn syncs_library_to_real_pds_personal_space() {
         .unwrap();
 
     let id = &items[0].item.id;
+    let second = &items[1].item.id;
+    engine_a.enqueue_item(second, false).await.unwrap();
+    engine_a
+        .reorder_queue(&[second.clone(), id.clone()])
+        .await
+        .unwrap();
     engine_a.toggle_bookmark(id, true).await.unwrap();
     engine_a.read_later(id, true).await.unwrap();
     engine_a.catch_up_through(9000).await.unwrap();
@@ -101,7 +110,10 @@ async fn syncs_library_to_real_pds_personal_space() {
         1500
     );
     engine_b.refresh_all_feeds().await.unwrap();
-    assert_eq!(engine_b.list_queue_items().await.unwrap().len(), 1);
+    let restored = engine_b.list_queue_items().await.unwrap();
+    assert_eq!(restored.len(), 2);
+    assert_eq!(&restored[0].item.id, second);
+    assert_eq!(&restored[1].item.id, id);
     assert_eq!(
         engine_b
             .get_item_detail(id)
@@ -168,4 +180,120 @@ async fn syncs_library_to_real_pds_personal_space() {
             .unwrap()
             .contains(&stale)
     );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn disposable_cleanup_requires_verified_bookmarks() {
+    use serde_json::json;
+    use sough_core::{
+        model::{SpaceRecord, item_id_for},
+        sync::cleanup_inventory,
+    };
+    let Ok(path) = std::env::var("SOUGH_DEVNET") else {
+        return;
+    };
+    let devnet: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let bob = &devnet["accounts"]["bob"];
+    let url = bob["pds"].as_str().unwrap();
+    let _: u16 = url
+        .strip_prefix("http://localhost:")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(bob["handle"], "bob.test2");
+    let session = Session::login(
+        Xrpc::new().with_insecure_local(true),
+        url,
+        "bob.test2",
+        bob["password"].as_str().unwrap(),
+    )
+    .await
+    .unwrap();
+    let pds = Arc::new(AtprotoSpaceTransport::new(session));
+    assert_eq!(pds.did(), bob["did"]);
+    let space = pds.ensure_library_space().await.unwrap();
+    assert_eq!(pds.list_records(&space).await.unwrap().len(), 0);
+    let feed = "f_1234567890abcdef";
+    for (c, id, mut value) in [
+        (
+            nsid::ITEM_STATE,
+            item_id_for(feed, "mixed"),
+            json!({"feedId":feed,"itemGuid":"mixed","isBookmarked":true,"positionMs":1234,"isPlayed":true}),
+        ),
+        (
+            nsid::ITEM_STATE,
+            item_id_for(feed, "read"),
+            json!({"feedId":feed,"itemGuid":"read","isBookmarked":false,"isRead":true}),
+        ),
+        (
+            nsid::SUBSCRIPTION,
+            feed.into(),
+            json!({"feedUrl":"https://example.org/old","deleted":true}),
+        ),
+        (
+            nsid::FOLDER,
+            "d_old".into(),
+            json!({"name":"Old","deleted":true}),
+        ),
+        (nsid::QUEUE, "main".into(), json!({"entries":[]})),
+        (
+            nsid::PREFERENCES,
+            "main".into(),
+            json!({"skipBackSeconds":15}),
+        ),
+    ] {
+        value["$type"] = json!(c);
+        pds.create_record(
+            &space,
+            &SpaceRecord {
+                collection: c.into(),
+                rkey: id,
+                value,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let dry = cleanup_inventory(pds.as_ref(), 10000).await.unwrap();
+    assert_eq!(dry.blocked_bookmarks.len(), 1);
+    assert_eq!(dry.candidates[nsid::ITEM_STATE].len(), 1);
+    assert_eq!(pds.list_records(&space).await.unwrap().len(), 6);
+    let engine = SoughEngine::new(
+        Arc::new(MemoryStore::new()),
+        Arc::new(MemoryFeedFetcher::new()),
+        FixedClock::new(10000),
+    );
+    engine.set_transport(Some(pds.clone())).await;
+    assert_eq!(engine.sync_space().await.unwrap().pushed, 1);
+    assert_eq!(engine.caught_up_through().await.unwrap(), None);
+    assert_eq!(engine.sync_space().await.unwrap().pushed, 0);
+    assert_eq!(engine.saved_items().await.unwrap().len(), 1);
+    let ready = cleanup_inventory(pds.as_ref(), 10000).await.unwrap();
+    assert_eq!(ready.blocked_bookmarks.len(), 0);
+    assert_eq!(ready.candidates[nsid::ITEM_STATE].len(), 2);
+    assert_eq!(ready.candidates[nsid::SUBSCRIPTION].len(), 1);
+    assert_eq!(ready.candidates[nsid::FOLDER].len(), 1);
+    for (collection, keys) in ready.candidates {
+        assert!(matches!(
+            collection.as_str(),
+            nsid::ITEM_STATE | nsid::SUBSCRIPTION | nsid::FOLDER
+        ));
+        for id in keys {
+            pds.delete_record(&space, &collection, &id).await.unwrap();
+        }
+    }
+    assert_eq!(
+        cleanup_inventory(pds.as_ref(), 10000)
+            .await
+            .unwrap()
+            .candidates
+            .len(),
+        0
+    );
+    let remaining = pds.list_records(&space).await.unwrap();
+    assert_eq!(remaining.len(), 3);
+    for c in [nsid::SAVED, nsid::QUEUE, nsid::PREFERENCES] {
+        assert!(remaining.iter().any(|r| r.collection == c));
+    }
 }

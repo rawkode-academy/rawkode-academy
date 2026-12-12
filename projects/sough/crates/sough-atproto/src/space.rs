@@ -31,15 +31,8 @@ impl AtprotoSpaceTransport {
     pub fn session(&self) -> &Session {
         &self.session
     }
-}
-
-#[async_trait]
-impl SpaceTransport for AtprotoSpaceTransport {
-    fn did(&self) -> &str {
-        self.session.did()
-    }
-
-    async fn library_exists(&self) -> Result<bool> {
+    async fn library_revision(&self) -> Result<Option<String>> {
+        self.session.ensure_library_scope()?;
         let expected = SpaceRef::personal_library(self.session.did());
         let mut cursor = String::new();
         let mut seen_cursors = HashSet::new();
@@ -56,8 +49,14 @@ impl SpaceTransport for AtprotoSpaceTransport {
                 .as_array()
                 .ok_or_else(|| Error::malformed("space.listSpaces", "missing spaces array"))?;
             for sp in spaces {
-                if sp["space"].as_str() == Some(expected.as_str()) {
-                    return Ok(true);
+                if sp["space"]
+                    .as_str()
+                    .ok_or_else(|| Error::Protocol("Malformed space list".into()))?
+                    == expected.as_str()
+                {
+                    // Newly created spaces have no repo revision until the first write.
+                    let revision = sp["repoRev"].as_str().unwrap_or_default();
+                    return Ok(Some(revision.to_owned()));
                 }
             }
             if res
@@ -75,11 +74,29 @@ impl SpaceTransport for AtprotoSpaceTransport {
                     }
                     c.clone_into(&mut cursor);
                 }
-                _ => return Ok(false),
+                _ => return Ok(None),
             }
         }
 
         Err(Error::Protocol("Incomplete space list".into()))
+    }
+}
+
+#[async_trait]
+impl SpaceTransport for AtprotoSpaceTransport {
+    fn did(&self) -> &str {
+        self.session.did()
+    }
+
+    async fn library_exists(&self) -> Result<bool> {
+        Ok(self.library_revision().await?.is_some())
+    }
+
+    async fn library_repo_exists(&self) -> Result<bool> {
+        Ok(self
+            .library_revision()
+            .await?
+            .is_some_and(|rev| !rev.is_empty()))
     }
 
     async fn ensure_library_space(&self) -> Result<SpaceRef> {
@@ -104,6 +121,13 @@ impl SpaceTransport for AtprotoSpaceTransport {
     }
 
     async fn list_records(&self, space: &SpaceRef) -> Result<Vec<SpaceRecord>> {
+        if space.as_str() != SpaceRef::personal_library(self.did()).as_str() {
+            return Err(Error::Protocol("Wrong library space".into()));
+        }
+        let rev = self
+            .library_revision()
+            .await?
+            .ok_or_else(|| Error::NotFound("Missing Sough library".into()))?;
         let mut out = Vec::new();
         let mut cursor = String::new();
         let mut seen_cursors = HashSet::new();
@@ -123,6 +147,9 @@ impl SpaceTransport for AtprotoSpaceTransport {
             let records = res["records"]
                 .as_array()
                 .ok_or_else(|| Error::malformed("space.listRecords", "missing records array"))?;
+            if records.len() == 1000 && res.get("cursor").is_none() {
+                return Err(Error::Protocol("Missing continuation cursor".into()));
+            }
             for rec in records {
                 if out.len() >= MAX_RECORDS {
                     return Err(Error::Protocol(format!(
@@ -150,7 +177,14 @@ impl SpaceTransport for AtprotoSpaceTransport {
                     }
                     c.clone_into(&mut cursor);
                 }
-                _ => return Ok(out),
+                _ => {
+                    if self.library_revision().await? != Some(rev) {
+                        return Err(Error::Conflict(
+                            "Library changed during pagination. Retry sync.".into(),
+                        ));
+                    }
+                    return Ok(out);
+                }
             }
         }
         Err(Error::Protocol(format!(

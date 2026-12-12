@@ -1,13 +1,13 @@
-//! Lexicon serialisation and deterministic LWW sync against an ATProto personal space.
+//! Lexicon serialisation and explicit outbox sync against an ATProto personal space.
 
 use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{Value, json};
 
 use crate::model::{
-    FeedKind, Folder, ItemState, PlaybackQueue, QueueEntry, SpaceRecord, Subscription, SyncSummary,
-    UserPreferences, canonicalize_feed_url, feed_id_for_url, format_rfc3339, item_id_for,
-    parse_rfc3339,
+    FeedKind, Folder, ItemState, PendingMutation, PlaybackQueue, QueueEntry, SpaceRecord, SpaceRef,
+    Subscription, SyncSummary, UserPreferences, canonicalize_feed_url, feed_id_for_url,
+    format_rfc3339, item_id_for, parse_rfc3339,
 };
 use crate::nsid;
 use crate::ports::{Clock, LocalStore, SpaceTransport};
@@ -283,8 +283,6 @@ pub fn preferences_from_record(value: &Value) -> Result<UserPreferences> {
     })
 }
 
-use crate::model::{PendingMutation, SpaceRef};
-
 /// A saved reference remains usable without a cached feed body.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -367,27 +365,34 @@ pub(crate) async fn save_reason(
     }
     state.is_bookmarked = entry.bookmark;
     state.updated_at = now;
-    let payload = if entry.bookmark || entry.read_later {
-        let mut v = saved_value(&entry);
-        if bookmark == Some(true) || later == Some(true) {
-            v["_create"] = json!(true);
-        }
+    // Carry only the reasons this device touched over a subsequent pull.
+    // The other reason may have changed while this device was offline.
+    let previous = store
+        .list_pending_mutations()
+        .await?
+        .into_iter()
+        .find(|p| p.collection == nsid::SAVED && p.rkey == id)
+        .and_then(|p| p.payload)
+        .unwrap_or(Value::Null);
+    let mut v = saved_value(&entry);
+    let changed_bookmark = bookmark.is_some() || previous["_bookmark"] == true;
+    let changed_later = later.is_some() || previous["_later"] == true;
+    v["_bookmark"] = json!(changed_bookmark);
+    v["_later"] = json!(changed_later);
+    v["_create"] = json!(changed_bookmark && entry.bookmark || changed_later && entry.read_later);
+    if entry.bookmark || entry.read_later {
         items.insert(id.into(), entry);
-        Some(v)
     } else {
         items.remove(id);
-        None
-    };
-    queue_change(
-        store,
-        PendingMutation {
+    }
+    store
+        .queue_mutation(&PendingMutation {
             collection: nsid::SAVED.into(),
             rkey: id.into(),
-            payload,
+            payload: Some(v),
             updated_at: now,
-        },
-    )
-    .await?;
+        })
+        .await?;
     persist_saves(store, &items).await?;
     store.upsert_item_state(&state).await?;
     Ok(state)
@@ -615,6 +620,7 @@ async fn migrate(store: &impl LocalStore, remote: &Records, now: i64) -> Result<
         entry.bookmark = true;
         let mut v = saved_value(&entry);
         v["_create"] = json!(true);
+        v["_bookmark"] = json!(true);
         store
             .queue_mutation(&PendingMutation {
                 collection: key.0,
@@ -631,6 +637,62 @@ async fn migrate(store: &impl LocalStore, remote: &Records, now: i64) -> Result<
     Ok(())
 }
 
+async fn detach_memberships(
+    store: &impl LocalStore,
+    remote: &Records,
+    pending: &mut Vec<PendingMutation>,
+    now: i64,
+) -> Result<HashSet<String>> {
+    // A second client may have joined another feed to this folder while we
+    // were offline. Enqueue that detachment before acknowledging deletion.
+    let deleted_folders: HashSet<_> = pending
+        .iter()
+        .filter(|p| p.collection == nsid::FOLDER && p.payload.is_none())
+        .map(|p| p.rkey.clone())
+        .collect();
+    if !deleted_folders.is_empty() {
+        for ((collection, id), v) in remote {
+            if collection != nsid::SUBSCRIPTION
+                || v["deleted"] == true
+                || pending
+                    .iter()
+                    .any(|p| &p.collection == collection && &p.rkey == id)
+            {
+                continue;
+            }
+            let mut sub = subscription_from_record(id, v)?;
+            let before = sub.folder_ids.len();
+            sub.folder_ids.retain(|f| !deleted_folders.contains(f));
+            if before != sub.folder_ids.len() {
+                sub.updated_at = now;
+                let change = PendingMutation {
+                    collection: collection.clone(),
+                    rkey: id.clone(),
+                    updated_at: now,
+                    payload: Some(subscription_to_record(&sub).value),
+                };
+                store.queue_mutation(&change).await?;
+                pending.push(change);
+            }
+        }
+    }
+    Ok(deleted_folders)
+}
+
+fn merge_reasons(p: &mut PendingMutation, remote: Option<&Value>) {
+    let Some(v) = &mut p.payload else {
+        return;
+    };
+    for (marker, reason) in [("_bookmark", "bookmark"), ("_later", "readLater")] {
+        if v[marker] != true {
+            v[reason] = json!(remote.is_some_and(|r| r[reason] == true));
+        }
+    }
+    if v["bookmark"] != true && v["readLater"] != true {
+        p.payload = None;
+    }
+}
+
 async fn flush(
     store: &impl LocalStore,
     transport: &dyn SpaceTransport,
@@ -639,6 +701,8 @@ async fn flush(
     summary: &mut SyncSummary,
 ) -> Result<()> {
     let mut pending = store.list_pending_mutations().await?;
+    let deleted_folders =
+        detach_memberships(store, remote, &mut pending, summary.synced_at).await?;
     let first = store.get_last_sync_at().await?.is_none();
     reconcile_time(
         store,
@@ -655,12 +719,11 @@ async fn flush(
         (nsid::FOLDER, true) => 2,
         _ => 1,
     });
-    let removed: HashSet<_> = pending
-        .iter()
-        .filter(|p| p.collection == nsid::FOLDER && p.payload.is_none())
-        .map(|p| p.rkey.clone())
-        .collect();
-    for p in pending {
+    for mut p in pending {
+        let key = (p.collection.clone(), p.rkey.clone());
+        if p.collection == nsid::SAVED {
+            merge_reasons(&mut p, remote.get(&key));
+        }
         let c = p.collection.as_str();
         if !matches!(
             c,
@@ -668,7 +731,6 @@ async fn flush(
         ) {
             continue;
         }
-        let key = (p.collection.clone(), p.rkey.clone());
         let exists = remote.get(&key).is_some_and(|v| v["deleted"] != true);
         if let Some(v) = p.payload.as_ref().filter(|v| v["deleted"] != true) {
             if !(exists
@@ -683,7 +745,7 @@ async fn flush(
                 nsid::SUBSCRIPTION => {
                     let mut sub = subscription_from_record(&p.rkey, v)?;
                     sub.folder_ids.retain(|id| {
-                        !removed.contains(id)
+                        !deleted_folders.contains(id)
                             && remote
                                 .get(&(nsid::FOLDER.into(), id.clone()))
                                 .is_some_and(|f| f["deleted"] != true)
@@ -703,7 +765,7 @@ async fn flush(
             transport.put_record(space, &rec).await?;
             remote.insert(key, value);
             summary.pushed += 1;
-        } else if remote.contains_key(&key)
+        } else if (exists || p.payload.is_none() && remote.contains_key(&key))
             && matches!(c, nsid::FOLDER | nsid::SUBSCRIPTION | nsid::SAVED)
         {
             transport.delete_record(space, c, &p.rkey).await?;
@@ -741,6 +803,11 @@ async fn apply(store: &impl LocalStore, records: &Records) -> Result<()> {
                 let mut sub = subscription_from_record(k, v)?;
                 sub.folder_ids.retain(|id| live(nsid::FOLDER, id));
                 if let Some(old) = store.get_subscription(k).await? {
+                    if old.last_fetched_at.is_some() && old.feed_url == sub.feed_url {
+                        sub.title = old.title;
+                        sub.artwork_url = old.artwork_url;
+                        sub.site_url = old.site_url;
+                    }
                     sub.etag = old.etag;
                     sub.last_modified = old.last_modified;
                     sub.last_fetched_at = old.last_fetched_at;
@@ -795,6 +862,20 @@ pub async fn run_sync<S: LocalStore, C: Clock>(
     }
     let now = clock.now_secs();
     let mut records = snapshot(transport, &expected, now).await?;
+    if records.is_empty()
+        && (store.meta("repo-established").await?.is_some()
+            || store.list_pending_mutations().await?.iter().any(|p| {
+                p.payload.is_none()
+                    || p.collection == nsid::SAVED
+                        && p.payload.as_ref().is_some_and(|v| v["_create"] != true)
+            })
+            || store.get_last_sync_at().await?.is_some() && store.meta("migrated").await?.is_none())
+        && !transport.library_repo_exists().await?
+    {
+        return Err(Error::Conflict(
+            "Missing personal library repo. Retrying is safe.".into(),
+        ));
+    }
     let mut summary = SyncSummary {
         synced_at: now,
         pulled: u32::try_from(records.len()).unwrap_or(u32::MAX),
@@ -802,7 +883,64 @@ pub async fn run_sync<S: LocalStore, C: Clock>(
     };
     migrate(store, &records, now).await?;
     flush(store, transport, &expected, &mut records, &mut summary).await?;
+    if !records.is_empty() || summary.pushed > 0 || summary.deleted > 0 {
+        store.set_meta("repo-established", Some("1")).await?;
+    }
     apply(store, &records).await?;
     store.set_last_sync_at(Some(now)).await?;
     Ok(summary)
 }
+
+/// Dry-run plan grouped by collection. Only the disposable integration test
+/// executes this plan. Production needs a server-side legacy write barrier.
+#[derive(Default, Debug)]
+pub struct CleanupInventory {
+    /// Candidate record keys, never entire collections.
+    pub candidates: BTreeMap<String, Vec<String>>,
+    /// Legacy bookmarks without a verified replacement in this snapshot.
+    pub blocked_bookmarks: Vec<String>,
+}
+
+/// Reads a complete snapshot without creating a space or mutating any record.
+pub async fn cleanup_inventory(
+    transport: &dyn SpaceTransport,
+    now: i64,
+) -> Result<CleanupInventory> {
+    let space = SpaceRef::personal_library(transport.did());
+    let map = snapshot(transport, &space, now).await?;
+    let mut plan = CleanupInventory::default();
+    for ((collection, id), value) in &map {
+        match collection.as_str() {
+            nsid::ITEM_STATE => {
+                let state = item_state_from_record(id, value)?;
+                if !value["isBookmarked"].is_boolean() {
+                    return Err(Error::malformed("legacy bookmark", "missing flag"));
+                }
+                if state.is_bookmarked {
+                    let key = (
+                        nsid::SAVED.to_owned(),
+                        item_id_for(&state.feed_id, &state.item_guid),
+                    );
+                    if !map.get(&key).is_some_and(|s| {
+                        s["bookmark"] == true
+                            && s["feedId"] == state.feed_id
+                            && s["itemGuid"] == state.item_guid
+                    }) {
+                        plan.blocked_bookmarks.push(id.clone());
+                        continue;
+                    }
+                }
+            }
+            nsid::SUBSCRIPTION | nsid::FOLDER if value["deleted"] == true => {}
+            _ => continue,
+        }
+        plan.candidates
+            .entry(collection.clone())
+            .or_default()
+            .push(id.clone());
+    }
+    Ok(plan)
+}
+
+#[cfg(test)]
+mod tests;
