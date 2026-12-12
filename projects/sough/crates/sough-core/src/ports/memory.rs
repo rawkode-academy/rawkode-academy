@@ -64,6 +64,14 @@ pub struct MemoryStore {
     inner: Mutex<MemoryState>,
 }
 
+impl MemoryState {
+    fn visible(&self, item: &FeedItem) -> bool {
+        self.meta
+            .get("cutoff")
+            .and_then(|v| v.parse::<i64>().ok())
+            .is_none_or(|t| item.published_at > t)
+    }
+}
 impl MemoryStore {
     /// Creates an empty in-memory store.
     #[must_use]
@@ -145,6 +153,33 @@ impl LocalStore for MemoryStore {
         Ok(inserted)
     }
 
+    async fn prune(
+        &self,
+        feed: &str,
+        through: i64,
+        keep: &std::collections::HashSet<String>,
+    ) -> Result<()> {
+        let mut g = self.inner.lock().await;
+        let mut rows: Vec<_> = g
+            .items
+            .values()
+            .filter(|i| i.feed_id == feed && !keep.contains(&i.id))
+            .map(|i| (i.published_at, i.id.clone()))
+            .collect();
+        rows.sort_unstable_by(|a, b| b.cmp(a));
+        for (index, (t, id)) in rows.into_iter().enumerate() {
+            if index >= 1000 || t <= through {
+                g.items.remove(&id);
+                if g.item_states
+                    .get(&id)
+                    .is_some_and(|s| !s.is_bookmarked && s.position_ms == 0)
+                {
+                    g.item_states.remove(&id);
+                }
+            }
+        }
+        Ok(())
+    }
     async fn list_items(&self, filter: &ItemFilter) -> Result<Vec<ItemWithState>> {
         let g = self.inner.lock().await;
         let query_lower = filter
@@ -159,7 +194,10 @@ impl LocalStore for MemoryStore {
             let Some(sub) = g.subscriptions.get(&item.feed_id) else {
                 continue;
             };
-            if sub.deleted {
+            if sub.deleted
+                || (!matches!(filter.scope, ItemScope::Downloaded | ItemScope::Bookmarks)
+                    && !g.visible(item))
+            {
                 continue;
             }
             if let Some(fid) = &filter.feed_id
@@ -246,7 +284,7 @@ impl LocalStore for MemoryStore {
             let Some(sub) = g.subscriptions.get(&item.feed_id) else {
                 continue;
             };
-            if sub.deleted {
+            if sub.deleted || !g.visible(item) {
                 continue;
             }
             let st = state_for(&g.item_states, item);
@@ -277,7 +315,7 @@ impl LocalStore for MemoryStore {
             let Some(sub) = g.subscriptions.get(&item.feed_id) else {
                 continue;
             };
-            if sub.deleted {
+            if sub.deleted || !g.visible(item) {
                 continue;
             }
             let st = state_for(&g.item_states, item);
@@ -321,7 +359,7 @@ impl LocalStore for MemoryStore {
             if item.is_audio() {
                 has_audio.insert(&item.feed_id, true);
                 let played = g.item_states.get(&item.id).is_some_and(|s| s.is_played);
-                if !played {
+                if !played && g.visible(item) {
                     *counts.entry(&item.feed_id).or_default() += 1;
                 }
             }

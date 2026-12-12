@@ -15,6 +15,7 @@ use sough_core::{
 };
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn syncs_library_to_real_pds_personal_space() {
     let Ok(path) = std::env::var("SOUGH_DEVNET") else {
         eprintln!("SOUGH_DEVNET not set; skipping");
@@ -115,7 +116,7 @@ async fn syncs_library_to_real_pds_personal_space() {
     engine_b.sync_space().await.unwrap();
     engine_a.sync_space().await.unwrap();
     assert!(engine_a.saved_items().await.unwrap()[0].read_later);
-    assert!(engine_a.list_queue_items().await.unwrap().is_empty());
+    assert_eq!(engine_a.list_queue_items().await.unwrap().len(), 0);
     engine_a.read_later(id, false).await.unwrap();
     engine_a.unsubscribe_feed(&sub.id).await.unwrap();
     assert_eq!(engine_a.sync_space().await.unwrap().deleted, 2);
@@ -130,8 +131,8 @@ async fn syncs_library_to_real_pds_personal_space() {
         .await
         .unwrap();
     assert_eq!(engine_b.sync_space().await.unwrap().pushed, 0);
-    assert!(engine_b.list_subscriptions().await.unwrap().is_empty());
-    assert!(engine_b.saved_items().await.unwrap().is_empty());
+    assert_eq!(engine_b.list_subscriptions().await.unwrap().len(), 0);
+    assert_eq!(engine_b.saved_items().await.unwrap().len(), 0);
     let space = transport.ensure_library_space().await.unwrap();
     let before = transport.list_records(&space).await.unwrap();
     assert!(!before.iter().any(|r| matches!(

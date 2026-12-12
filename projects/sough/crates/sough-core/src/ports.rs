@@ -74,6 +74,14 @@ pub trait LocalStore: Send + Sync {
     /// Upserts parsed feed items for `feed_id` (preserving existing item states).
     async fn upsert_items(&self, feed_id: &str, items: &[FeedItem]) -> Result<u32>;
 
+    /// Removes stale cache entries, retaining exceptions and a bounded normal view.
+    async fn prune(
+        &self,
+        feed: &str,
+        through: i64,
+        keep: &std::collections::HashSet<String>,
+    ) -> Result<()>;
+
     /// Queries items joined with subscription metadata, state and download info.
     async fn list_items(&self, filter: &ItemFilter) -> Result<Vec<ItemWithState>>;
 

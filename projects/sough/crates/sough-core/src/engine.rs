@@ -220,7 +220,7 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
         };
         self.store.upsert_subscription(&sub).await?;
         let items = to_feed_items(&feed_id, parsed.items);
-        let _ = self.store.upsert_items(&feed_id, &items).await?;
+        let _ = self.cache(&feed_id, &items).await?;
         let rec = subscription_to_record(&sub);
         queue_change(
             self.store.as_ref(),
@@ -327,12 +327,12 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
 
     /// Imports folders and subscriptions from OPML XML bytes, optionally refreshing feeds.
     pub async fn import_opml(&self, bytes: &[u8], refresh_after: bool) -> Result<OpmlImportResult> {
-        let _guard = self.changes.lock().await;
+        let guard = self.changes.lock().await;
         let parsed = parse_opml(bytes)?;
         let now = self.clock.now_secs();
         let created_folders = self.import_opml_folders(&parsed.folders, now).await?;
         let (added_feeds, merged_feeds) = self.import_opml_feeds(&parsed.feeds, now).await?;
-        drop(_guard);
+        drop(guard);
         let refresh = if refresh_after {
             Some(self.refresh_all_feeds().await?)
         } else {
@@ -519,6 +519,58 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
         Ok(summary)
     }
 
+    async fn cache(&self, feed: &str, items: &[FeedItem]) -> Result<u32> {
+        let now = self.clock.now_secs();
+        let boundary = self.caught_up_through().await?.unwrap_or(-1);
+        let mut keep: HashSet<_> = crate::sync::saves(self.store.as_ref())
+            .await?
+            .into_keys()
+            .collect();
+        keep.extend(
+            self.store
+                .get_queue()
+                .await?
+                .entries
+                .into_iter()
+                .map(|e| e.item_id),
+        );
+        keep.extend(
+            self.store
+                .list_downloads()
+                .await?
+                .into_iter()
+                .map(|d| d.item_id),
+        );
+        keep.extend(self.store.meta("active").await?);
+        let key = format!("first-seen:{feed}");
+        let mut seen: HashMap<String, i64> =
+            serde_json::from_str(&self.store.meta(&key).await?.unwrap_or_else(|| "{}".into()))
+                .map_err(|e| Error::malformed("first seen", e))?;
+        let mut rows = Vec::new();
+        for mut item in items.iter().cloned() {
+            if item.published_at <= 0 {
+                item.published_at = *seen.entry(item.id.clone()).or_insert(now);
+            }
+            if item.published_at > boundary || keep.contains(&item.id) {
+                rows.push(item);
+            }
+        }
+        if !seen.is_empty() {
+            let raw =
+                serde_json::to_string(&seen).map_err(|e| Error::malformed("first seen", e))?;
+            self.store.set_meta(&key, Some(&raw)).await?;
+        }
+        let count = if rows.is_empty() {
+            0
+        } else {
+            self.store.upsert_items(feed, &rows).await?
+        };
+        self.store
+            .prune(feed, boundary.min(now - 86400), &keep)
+            .await?;
+        Ok(count)
+    }
+
     async fn refresh_one(&self, mut sub: Subscription, summary: &mut RefreshSummary) -> Result<()> {
         let now = self.clock.now_secs();
         let res = self
@@ -542,6 +594,7 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
         sub = current;
         match res {
             FeedFetchResult::NotModified => {
+                self.cache(&sub.id, &[]).await?;
                 sub.last_fetched_at = Some(now);
                 self.store.upsert_subscription(&sub).await?;
             }
@@ -569,7 +622,7 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
                 sub.last_fetched_at = Some(now);
                 self.store.upsert_subscription(&sub).await?;
                 let items = to_feed_items(&sub.id, parsed.items);
-                let new_count = self.store.upsert_items(&sub.id, &items).await?;
+                let new_count = self.cache(&sub.id, &items).await?;
                 summary.feeds_updated = summary.feeds_updated.saturating_add(1);
                 summary.new_items = summary.new_items.saturating_add(new_count);
             }
@@ -669,6 +722,9 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
         let _guard = self.changes.lock().await;
         let mut st = self.ensure_item_state(item_id).await?;
         let now = self.clock.now_secs();
+        if played != Some(true) {
+            self.store.set_meta("active", Some(item_id)).await?;
+        }
         st.position_ms = position_ms;
         if let Some(dur) = duration_ms.filter(|d| *d > 0) {
             st.duration_ms = Some(dur);
@@ -808,6 +864,7 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
         item_id: &str,
         dest_dir: &Path,
     ) -> Result<DownloadedEpisode> {
+        let _guard = self.changes.lock().await;
         let detail = self.get_item_detail(item_id).await?;
         let audio_url = detail
             .item
@@ -997,6 +1054,71 @@ mod tests {
     use super::*;
     use crate::ports::memory::{FixedClock, MemoryFeedFetcher, MemorySpaceTransport, MemoryStore};
 
+    #[tokio::test]
+    async fn inclusive_boundary_and_first_seen_survive_refresh() {
+        let url = "https://example.org/feed";
+        let fetch = Arc::new(MemoryFeedFetcher::new());
+        fetch.register(url,br"<feed><title>Example</title>
+        <entry><id>old</id><title>Old</title><published>2026-01-01T00:00:00Z</published></entry>
+        <entry><id>exact</id><title>Exact</title><updated>2026-01-08T00:00:00Z</updated><published>2026-01-02T00:00:00Z</published></entry>
+        <entry><id>new</id><title>New</title><published>2026-01-03T00:00:00Z</published></entry>
+        <entry><id>unknown</id><title>Unknown</title><updated>2020-01-01T00:00:00Z</updated></entry>
+        </feed>".to_vec()).await;
+        let now = crate::model::parse_rfc3339("2026-01-09T00:00:00Z").unwrap();
+        let e = SoughEngine::new(Arc::new(MemoryStore::new()), fetch, FixedClock::new(now));
+        e.catch_up_through(now - 7 * 86400).await.unwrap();
+        let sub = e.subscribe_feed(url, vec![]).await.unwrap();
+        let rows = e.list_items(&ItemFilter::default()).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].item.published_at, now);
+        assert_eq!(e.count_new_items().await.unwrap().articles, 2);
+        e.read_later(&rows[1].item.id, true).await.unwrap();
+        e.catch_up_through(now).await.unwrap();
+        e.clock.advance(2 * 86400);
+        e.refresh_feed(&sub.id).await.unwrap();
+        assert_eq!(e.list_items(&ItemFilter::default()).await.unwrap().len(), 0);
+        assert_eq!(e.saved_items().await.unwrap()[0].title, "New");
+        assert!(e.get_item_detail(&rows[0].item.id).await.is_err());
+        assert!(e.get_item_detail(&rows[1].item.id).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn one_checkpoint_for_a_thousand_items() {
+        use std::fmt::Write as _;
+        let fetch = Arc::new(MemoryFeedFetcher::new());
+        let url = "https://example.org/news";
+        let mut entries = String::new();
+        for n in 0..1000 {
+            write!(entries, "<item><title>{n}</title><guid>{n}</guid></item>").unwrap();
+        }
+        fetch
+            .register(
+                url,
+                format!("<rss><channel><title>News</title>{entries}</channel></rss>").into_bytes(),
+            )
+            .await;
+        let e = SoughEngine::new(Arc::new(MemoryStore::new()), fetch, FixedClock::new(1000));
+        e.set_transport(Some(Arc::new(MemorySpaceTransport::new("did:plc:alice"))))
+            .await;
+        e.subscribe_feed(url, vec![]).await.unwrap();
+        e.sync_space().await.unwrap();
+        assert_eq!(e.count_new_items().await.unwrap().articles, 1000);
+        let id = &e.list_items(&ItemFilter::default()).await.unwrap()[0]
+            .item
+            .id;
+        e.mark_item_read(id, true).await.unwrap();
+        e.update_playback_progress(id, 2000, None, Some(true))
+            .await
+            .unwrap();
+        e.update_playback_progress(id, 0, None, Some(false))
+            .await
+            .unwrap();
+        assert_eq!(e.sync_space().await.unwrap().pushed, 0);
+        assert!(e.catch_up_through(1001).await.is_err());
+        e.catch_up_through(1000).await.unwrap();
+        assert_eq!(e.sync_space().await.unwrap().pushed, 1);
+        assert_eq!(e.count_new_items().await.unwrap().articles, 0);
+    }
     const RSS_BLOG: &[u8] = br#"<?xml version="1.0"?>
     <rss version="2.0"><channel>
       <title>Engineering Dispatch</title>

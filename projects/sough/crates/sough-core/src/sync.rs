@@ -671,10 +671,10 @@ async fn flush(
         let key = (p.collection.clone(), p.rkey.clone());
         let exists = remote.get(&key).is_some_and(|v| v["deleted"] != true);
         if let Some(v) = p.payload.as_ref().filter(|v| v["deleted"] != true) {
-            if !exists
-                && v["_create"] != true
-                && !matches!(c, nsid::QUEUE | nsid::PREFERENCES)
-                && !(first && v["deleted"] == false)
+            if !(exists
+                || v["_create"] == true
+                || matches!(c, nsid::QUEUE | nsid::PREFERENCES)
+                || first && v["deleted"] == false)
             {
                 clear(store, &p).await?;
                 continue;
@@ -753,7 +753,7 @@ async fn apply(store: &impl LocalStore, records: &Records) -> Result<()> {
             }
             nsid::QUEUE if k == nsid::MAIN_RKEY => store.save_queue(&queue_from_record(v)?).await?,
             nsid::PREFERENCES if k == nsid::MAIN_RKEY => {
-                store.save_preferences(&preferences_from_record(v)?).await?
+                store.save_preferences(&preferences_from_record(v)?).await?;
             }
             _ => {}
         }
