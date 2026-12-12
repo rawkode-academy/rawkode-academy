@@ -25,7 +25,8 @@ private class UniffiSoughNativeRuntime(
         // The engine queues a snapshot only if this episode was in Up Next.
         if (client.listQueue().none { it.id == itemId }) return
         client.removeFromQueue(itemId)
-        if (client.accountStatus().signedIn) client.syncSpace()
+        val status = client.accountStatus()
+        if (status.signedIn && status.remoteResetState == null) client.syncSpace()
     }
 
     override suspend fun listQueue(): List<AutoEpisodeRecord> =

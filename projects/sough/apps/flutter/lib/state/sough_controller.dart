@@ -91,6 +91,9 @@ class SoughController extends ChangeNotifier {
   bool _loading = false;
   bool _refreshing = false;
   bool _syncing = false;
+  bool _recovering = false;
+  bool get recovering => _recovering;
+  bool get canSync => _accountStatus.signedIn && !_accountStatus.syncPaused && !_recovering;
   bool _hasLoadedOnce = false;
   String? _errorMessage;
   String? _statusMessage;
@@ -112,7 +115,7 @@ class SoughController extends ChangeNotifier {
 
   bool get loading => _loading;
   bool get refreshing => _refreshing;
-  bool get syncing => _syncing;
+  bool get syncing => _syncing || _recovering;
   bool get hasLoadedOnce => _hasLoadedOnce;
   String? get errorMessage => _errorMessage;
   String? get statusMessage => _statusMessage;
@@ -170,7 +173,7 @@ class SoughController extends ChangeNotifier {
   bool isLater(String id) => saved.any((s) => s.id == id && s.readLater);
 
   void _scheduleSync([Duration delay = const Duration(seconds: 2)]) {
-    if (!_accountStatus.signedIn || _closed) return;
+    if (!canSync || _closed) return;
     _syncTimer?.cancel();
     _syncTimer = Timer(delay, () {
       if (_syncing) {
@@ -204,7 +207,7 @@ class SoughController extends ChangeNotifier {
     try {
       await bridge.catchUpThrough(date.toUtc().millisecondsSinceEpoch ~/ 1000);
       needsLookback = false;
-      if (_accountStatus.signedIn) {
+      if (canSync) {
         await syncNow(quiet: true);
       } else {
         await _reloadState();
@@ -227,7 +230,7 @@ class SoughController extends ChangeNotifier {
     notifyListeners();
     try {
       _accountStatus = await bridge.accountStatus();
-      if (_accountStatus.signedIn) {
+      if (canSync) {
         await syncNow(quiet: true);
       } else {
         await _reloadState();
@@ -332,15 +335,48 @@ class SoughController extends ChangeNotifier {
     }
   }
 
+  Future<void> recoverRemote(String confirmedDid, {required bool rebuild}) async {
+    if (_recovering || confirmedDid != _accountStatus.did || !_accountStatus.signedIn) return;
+    _recovering = true;
+    _syncTimer?.cancel();
+    _errorMessage = _statusMessage = null;
+    needsLookback = false;
+    notifyListeners();
+    try {
+      if (rebuild) {
+        await bridge.rebuildRemoteRecords(confirmedDid);
+        _statusMessage = 'Remote library verified. Sync has resumed.';
+      } else {
+        await bridge.clearRemoteRecords(confirmedDid);
+        _statusMessage = 'Remote Sough records cleared. Sync is paused.';
+      }
+    } catch (e) {
+      _errorMessage = e.toString();
+    } finally {
+      // Read only sync metadata. Never refresh feeds or import a remote
+      // snapshot as a side effect of clearing or reseeding the account.
+      try {
+        _accountStatus = await bridge.accountStatus();
+      } catch (e) {
+        _errorMessage = e.toString();
+      }
+      _recovering = false;
+      if (!_closed) notifyListeners();
+    }
+  }
+
   Future<void> syncNow({bool quiet = false}) async {
+    if (!canSync || _syncing) return;
     _syncing = true;
     _errorMessage = null;
     notifyListeners();
     try {
       final summary = await bridge.syncSpace();
+      if (!canSync) return;
       await _afterPull();
       if (!quiet) _statusMessage = 'Synced ${summary.pulled} pulled, ${summary.pushed} pushed.';
     } catch (e) {
+      if (_recovering) return;
       await _reloadState();
       _scheduleSync(const Duration(minutes: 1));
       _errorMessage = e.toString();
@@ -357,7 +393,11 @@ class SoughController extends ChangeNotifier {
     try {
       _accountStatus = await bridge.signIn(handle);
       _pendingSignInUrl = null;
-      await _afterPull();
+      if (_accountStatus.syncPaused) {
+        await _reloadState();
+      } else {
+        await _afterPull();
+      }
       _statusMessage = 'Connected ATProto space for ${_accountStatus.handle ?? handle}.';
       return true;
     } catch (e) {

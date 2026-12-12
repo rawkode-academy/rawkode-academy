@@ -98,6 +98,14 @@ private class UniffiSoughDispatcher(
                     requireNotNull(call.argument<Boolean>("enabled")))
                 null
             }
+            "clearRemoteRecords" -> {
+                client.clearRemoteRecords(requireNotNull(call.argument<String>("did")))
+                null
+            }
+            "rebuildRemoteRecords" -> {
+                client.rebuildRemoteRecords(requireNotNull(call.argument<String>("did")))
+                null
+            }
             "syncSpace" -> syncMap(client.syncSpace())
             "listFolders" -> client.listFolders().map(::folderMap)
             "upsertFolder" -> {
@@ -283,6 +291,7 @@ private class UniffiSoughDispatcher(
         "spaceUri" to a.spaceUri,
         "lastSyncAt" to a.lastSyncAt,
         "pendingMutations" to a.pendingMutations.toInt(),
+        "remoteResetState" to a.remoteResetState,
     )
 
     private fun folderMap(f: FolderInfo): Map<String, Any?> = mapOf(

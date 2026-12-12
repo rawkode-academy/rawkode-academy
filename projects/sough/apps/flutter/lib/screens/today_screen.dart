@@ -78,7 +78,7 @@ class TodayScreen extends StatelessWidget {
                   SliverAppBar.large(
                     title: const Text('Today'),
                     actions: <Widget>[
-                      if (controller.accountStatus.signedIn)
+                      if (controller.canSync)
                         IconButton(
                           tooltip: 'Sync ATProto personal space',
                           onPressed: controller.syncing
