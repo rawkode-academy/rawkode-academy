@@ -5,5 +5,5 @@
   "description": "Local PLC directory and two PDSes with spaces, for Sough integration tests.",
   "engines": { "node": ">=24" },
   "scripts": { "start": "node devnet.mjs" },
-  "dependencies": { "@atproto/dev-env": "0.8.3" }
+  "dependencies": { "@atproto/dev-env": "0.8.6" }
 }
