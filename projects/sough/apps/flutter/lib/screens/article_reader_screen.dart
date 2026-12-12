@@ -11,10 +11,12 @@ class ArticleReaderScreen extends StatefulWidget {
     super.key,
     required this.controller,
     required this.initialItem,
+    this.followInbox = false,
   });
 
   final SoughController controller;
   final FeedItem initialItem;
+  final bool followInbox;
 
   @override
   State<ArticleReaderScreen> createState() => _ArticleReaderScreenState();
@@ -92,11 +94,7 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: Text(
-          _item.feedTitle,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-        ),
+        title: Text(_item.feedTitle, maxLines: 1, overflow: TextOverflow.ellipsis),
         actions: <Widget>[
           IconButton(
             tooltip: _item.isBookmarked ? 'Remove bookmark' : 'Bookmark',
@@ -116,6 +114,35 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
             ),
         ],
       ),
+      bottomNavigationBar: widget.followInbox
+          ? ListenableBuilder(
+              listenable: widget.controller.articles,
+              builder: (context, _) {
+                final next = widget.controller.articles.items
+                    .where((i) => i.id != _item.id && !i.isRead)
+                    .firstOrNull;
+                if (next == null || _loading || _error != null) return const SizedBox.shrink();
+                return SafeArea(
+                  child: ListTile(
+                    title: const Text('Next unread'),
+                    subtitle: Text(next.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                    trailing: const Icon(Icons.arrow_forward),
+                    onTap: () => Navigator.of(context).pushReplacement(
+                      soughPageRoute<void>(
+                        context,
+                        (_) => ArticleReaderScreen(
+                          controller: widget.controller,
+                          initialItem: next,
+                          followInbox: true,
+                        ),
+                        title: next.feedTitle,
+                      ),
+                    ),
+                  ),
+                );
+              },
+            )
+          : null,
       body: SoughPage(
         maxWidth: SoughBreakpoints.detail,
         children: <Widget>[
@@ -124,10 +151,7 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
             runSpacing: SoughSpacing.xs,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: <Widget>[
-              SoughBadge(
-                label: _item.feedTitle,
-                tone: SoughBadgeTone.primary,
-              ),
+              SoughBadge(label: _item.feedTitle, tone: SoughBadgeTone.primary),
               Text(
                 formatRelativeUnixSeconds(_item.publishedAt),
                 style: textTheme.labelMedium?.copyWith(color: scheme.onSurfaceVariant),
@@ -142,10 +166,7 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
           const SizedBox(height: SoughSpacing.sm),
           SelectableText(
             _item.title,
-            style: textTheme.headlineMedium?.copyWith(
-              fontWeight: FontWeight.w700,
-              height: 1.25,
-            ),
+            style: textTheme.headlineMedium?.copyWith(fontWeight: FontWeight.w700, height: 1.25),
           ),
           const SizedBox(height: SoughSpacing.md),
           Divider(color: context.soughColors.divider),

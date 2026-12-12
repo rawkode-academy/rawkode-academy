@@ -4,6 +4,27 @@ import 'package:sough/bridge/models.dart';
 import 'package:sough/state/sough_controller.dart';
 
 void main() {
+  test('saved and filtered article actions exclude podcasts', () async {
+    final bridge = LocalSoughBridge(seedSamples: true);
+    final controller = SoughController(bridge: bridge);
+    addTearDown(bridge.dispose);
+    addTearDown(controller.dispose);
+    await controller.initialise();
+    await controller.setReadFilter(ReadFilter.bookmarked);
+    expect(controller.articles.items.single.isAudio, isFalse);
+    final matches = await controller.pendingIds(scope: ItemScope.articles, query: 'Calm');
+    expect(matches, [controller.articles.items.single.id]);
+    await controller.markPending(matches, episodesOnly: false);
+    expect(controller.counts.episodes, 3);
+    expect(controller.counts.articles, 1);
+    await controller.setReadFilter(ReadFilter.unread);
+    final id = controller.articles.items.single.id;
+    await controller.markItemRead(id, true);
+    expect(controller.articles.items, isEmpty);
+    await controller.markItemRead(id, false);
+    expect(controller.articles.items.single.id, id);
+  });
+
   test(
     'mark by publication date, show and library preserves saved items',
     () async {

@@ -27,6 +27,8 @@ class _ArticlesScreenState extends State<ArticlesScreen> {
   @override
   void initState() {
     super.initState();
+    _search.text = widget.controller.articles.query;
+    _searching = _search.text.isNotEmpty;
     widget.controller.articles.ensureLoaded();
   }
 
@@ -39,14 +41,50 @@ class _ArticlesScreenState extends State<ArticlesScreen> {
   void _closeSearch() {
     setState(() => _searching = false);
     _search.clear();
-    widget.controller.setSearchQuery('');
+    widget.controller.articles.search('');
+  }
+
+  Future<void> _markRead() async {
+    final controller = widget.controller;
+    final pager = controller.articles;
+    try {
+      final ids = await controller.pendingIds(
+        scope: pager.scope,
+        folderId: pager.folderId,
+        feedId: pager.feedId,
+        query: _search.text.trim(),
+      );
+      if (!mounted) return;
+      if (ids.isEmpty) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('No unread articles in this view.')));
+        return;
+      }
+      final confirmed = await showSoughConfirmDialog(
+        context,
+        title: 'Mark articles as read?',
+        message:
+            'This marks ${ids.length} unread article${ids.length == 1 ? '' : 's'} '
+            'matching your current filters, including results below the fold.',
+        confirmLabel: 'Mark as read',
+      );
+      if (confirmed && mounted) await controller.markPending(ids, episodesOnly: false);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
+      }
+    }
   }
 
   void _open(FeedItem article) {
     Navigator.of(context).push(
       soughPageRoute<void>(
         context,
-        (_) => ArticleReaderScreen(controller: widget.controller, initialItem: article),
+        (_) => ArticleReaderScreen(
+          controller: widget.controller,
+          initialItem: article,
+          followInbox: widget.controller.articles.unreadOnly,
+        ),
         title: article.feedTitle,
       ),
     );
@@ -62,25 +100,25 @@ class _ArticlesScreenState extends State<ArticlesScreen> {
         child: RefreshIndicator(
           onRefresh: controller.refreshAll,
           child: CustomScrollView(
+            physics: const AlwaysScrollableScrollPhysics(),
             slivers: <Widget>[
-              SliverAppBar.large(
+              SliverAppBar(
+                pinned: true,
                 title: const Text('Articles'),
                 actions: <Widget>[
                   IconButton(
                     tooltip: 'Search',
                     icon: const Icon(Icons.search),
-                    onPressed: () => setState(() => _searching = !_searching),
+                    onPressed: _searching
+                        ? _closeSearch
+                        : () {
+                            setState(() => _searching = true);
+                          },
                   ),
-                  PopupMenuButton<String>(
-                    tooltip: 'More',
-                    onSelected: (v) {
-                      if (v == 'markAll') controller.markAllArticlesRead();
-                      if (v == 'refresh') controller.refreshAll();
-                    },
-                    itemBuilder: (_) => const <PopupMenuEntry<String>>[
-                      PopupMenuItem<String>(value: 'markAll', child: Text('Mark all as read')),
-                      PopupMenuItem<String>(value: 'refresh', child: Text('Refresh feeds')),
-                    ],
+                  IconButton(
+                    tooltip: 'Refresh feeds',
+                    onPressed: controller.refreshAll,
+                    icon: const Icon(Icons.refresh),
                   ),
                 ],
               ),
@@ -89,11 +127,68 @@ class _ArticlesScreenState extends State<ArticlesScreen> {
                   child: SoughSearchField(
                     controller: _search,
                     hint: 'Search articles',
-                    onChanged: controller.setSearchQuery,
+                    onChanged: controller.articles.search,
                     onClose: _closeSearch,
                   ),
                 ),
               SliverToBoxAdapter(child: _FilterBar(controller: controller)),
+              SliverToBoxAdapter(
+                child: ListenableBuilder(
+                  listenable: Listenable.merge([controller, controller.articles]),
+                  builder: (context, _) {
+                    final pager = controller.articles;
+                    final feed = controller.subscriptionFor(pager.feedId ?? '');
+                    final folder = controller.selectedFolderId;
+                    return Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: SoughSpacing.md),
+                      child: Row(
+                        children: [
+                          Flexible(
+                            child: PopupMenuButton<String>(
+                              tooltip: 'Choose feed',
+                              onSelected: (id) =>
+                                  pager.configure(feedId: id, clearFeed: id.isEmpty),
+                              itemBuilder: (_) => [
+                                const PopupMenuItem(value: '', child: Text('All feeds')),
+                                for (final sub in controller.subscriptions)
+                                  if (sub.kind != FeedKind.video &&
+                                      sub.kind != FeedKind.podcast &&
+                                      (folder == null || sub.folderIds.contains(folder)))
+                                    PopupMenuItem(value: sub.id, child: Text(sub.displayTitle)),
+                              ],
+                              child: SizedBox(
+                                height: 48,
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Flexible(
+                                      child: Text(
+                                        feed?.displayTitle ?? 'All feeds',
+                                        overflow: TextOverflow.ellipsis,
+                                        style: Theme.of(context).textTheme.titleSmall,
+                                      ),
+                                    ),
+                                    const Icon(Icons.arrow_drop_down),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                          const Spacer(),
+                          if (controller.marking)
+                            const SizedBox.square(dimension: 20, child: CircularProgressIndicator())
+                          else
+                            TextButton.icon(
+                              onPressed: _markRead,
+                              icon: const Icon(Icons.done_all),
+                              label: const Text('Mark read'),
+                            ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ),
               PagedItemSliver(
                 pager: controller.articles,
                 emptyBuilder: (context) => _empty(context),
@@ -121,7 +216,31 @@ class _ArticlesScreenState extends State<ArticlesScreen> {
 
   Widget _empty(BuildContext context) {
     final controller = widget.controller;
-    final hasFeeds = controller.subscriptions.isNotEmpty;
+    final pager = controller.articles;
+    if (pager.query.isNotEmpty || pager.feedId != null || pager.folderId != null) {
+      return SoughEmptyState(
+        icon: Icons.filter_alt_off,
+        title: 'No matching articles',
+        action: TextButton(
+          onPressed: () {
+            _closeSearch();
+            controller.setSelectedFolderId(null);
+            pager.configure(clearFeed: true);
+          },
+          child: const Text('Clear filters'),
+        ),
+      );
+    }
+    if (controller.readFilter == ReadFilter.bookmarked) {
+      return const SoughEmptyState(
+        icon: Icons.bookmark_border,
+        title: 'No saved articles',
+        message: 'Swipe left on an article to save it for later.',
+      );
+    }
+    final hasFeeds = controller.subscriptions.any(
+      (s) => s.kind == FeedKind.article || s.kind == FeedKind.mixed,
+    );
     final unread = controller.readFilter == ReadFilter.unread;
     return SoughEmptyState(
       icon: unread && hasFeeds ? Icons.done_all : Icons.article_outlined,
@@ -170,12 +289,18 @@ class _FilterBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: controller,
+      listenable: Listenable.merge([controller, controller.articles]),
       builder: (context, _) {
-        final unread = controller.counts.articles;
+        final pager = controller.articles;
+        final unread = pager.folderId == null && pager.feedId == null && pager.query.isEmpty
+            ? controller.counts.articles
+            : 0;
         return SingleChildScrollView(
           scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.symmetric(horizontal: SoughSpacing.md, vertical: SoughSpacing.xs),
+          padding: const EdgeInsets.symmetric(
+            horizontal: SoughSpacing.md,
+            vertical: SoughSpacing.xs,
+          ),
           child: Row(
             children: <Widget>[
               for (final f in ReadFilter.values) ...<Widget>[

@@ -36,6 +36,8 @@ class _PodcastsScreenState extends State<PodcastsScreen> with SingleTickerProvid
   @override
   void initState() {
     super.initState();
+    _search.text = widget.controller.episodes.query;
+    _searching = _search.text.isNotEmpty;
     _tabs = TabController(length: 4, vsync: this, initialIndex: widget.initialTab);
     widget.controller.episodes.ensureLoaded();
     _tabs.addListener(() {
@@ -59,7 +61,7 @@ class _PodcastsScreenState extends State<PodcastsScreen> with SingleTickerProvid
   void _closeSearch() {
     setState(() => _searching = false);
     _search.clear();
-    widget.controller.setSearchQuery('');
+    widget.controller.episodes.search('');
   }
 
   @override
@@ -87,7 +89,10 @@ class _PodcastsScreenState extends State<PodcastsScreen> with SingleTickerProvid
                   IconButton(
                     tooltip: 'Search',
                     icon: const Icon(Icons.search),
-                    onPressed: () => setState(() => _searching = !_searching),
+                    onPressed: _searching ? _closeSearch : () {
+                      setState(() => _searching = true);
+                      _tabs.animateTo(1);
+                    },
                   ),
                   IconButton(
                     tooltip: 'Add podcast',
@@ -104,7 +109,7 @@ class _PodcastsScreenState extends State<PodcastsScreen> with SingleTickerProvid
                 child: SoughSearchField(
                   controller: _search,
                   hint: 'Search episodes',
-                  onChanged: controller.setSearchQuery,
+                  onChanged: controller.episodes.search,
                   onClose: _closeSearch,
                 ),
               ),

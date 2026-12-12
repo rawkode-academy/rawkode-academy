@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import '../bridge/models.dart';
@@ -30,6 +32,26 @@ class ItemPager extends ChangeNotifier {
   bool _loading = false;
   bool _initialised = false;
   int _generation = 0;
+  int _offset = 0;
+  bool Function(FeedItem)? includeBookmark;
+  Timer? _debounce;
+
+  void search(String value) {
+    _debounce?.cancel();
+    if (value.isEmpty) {
+      unawaited(configure(query: ''));
+    } else {
+      _debounce = Timer(const Duration(milliseconds: 250), () => configure(query: value));
+    }
+  }
+
+  @override
+  void dispose() {
+    _debounce?.cancel();
+    _generation++;
+    super.dispose();
+  }
+
   Object? _error;
 
   List<FeedItem> get items => _items;
@@ -90,10 +112,9 @@ class ItemPager extends ChangeNotifier {
     _error = null;
     notifyListeners();
     try {
-      final page = await _fetch(0);
+      final page = await _fetch(0, generation);
       if (generation != _generation) return;
       _items = page;
-      _hasMore = page.length >= pageSize;
       _initialised = true;
     } catch (e) {
       if (generation != _generation) return;
@@ -114,10 +135,9 @@ class ItemPager extends ChangeNotifier {
     _loading = true;
     notifyListeners();
     try {
-      final page = await _fetch(_items.length);
+      final page = await _fetch(_offset, generation);
       if (generation != _generation) return;
       _items = <FeedItem>[..._items, ...page];
-      _hasMore = page.length >= pageSize;
     } catch (e) {
       if (generation != _generation) return;
       _error = e;
@@ -143,11 +163,18 @@ class ItemPager extends ChangeNotifier {
   /// Drops the loaded row with [id] (for example when un-bookmarking in Saved).
   void remove(String id) {
     if (!_items.any((e) => e.id == id)) return;
+    _offset--;
     _items = _items.where((e) => e.id != id).toList(growable: false);
     notifyListeners();
+    if (_items.isEmpty && _hasMore) unawaited(loadMore());
   }
 
-  Future<List<FeedItem>> _fetch(int offset) => bridge.listItems(
+  // Saved includes other media in storage. Advance by source rows, even
+  // when an entire page consists of saved episodes.
+  Future<List<FeedItem>> _fetch(int offset, int generation) async {
+    final items = <FeedItem>[];
+    while (generation == _generation) {
+      final page = await bridge.listItems(
         scope: _scope,
         feedId: _feedId,
         folderId: _folderId,
@@ -156,4 +183,17 @@ class ItemPager extends ChangeNotifier {
         limit: pageSize,
         offset: offset,
       );
+      if (generation != _generation) break;
+      offset += page.length;
+      _offset = offset;
+      _hasMore = page.length >= pageSize;
+      if (_scope == ItemScope.bookmarks && includeBookmark != null) {
+        items.addAll(page.where(includeBookmark!));
+      } else {
+        items.addAll(page);
+      }
+      if (!_hasMore || items.isNotEmpty) break;
+    }
+    return items;
+  }
 }
