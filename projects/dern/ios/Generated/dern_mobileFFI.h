@@ -271,6 +271,13 @@ typedef void (*UniffiCallbackInterfaceSignInListenerMethod0)(uint64_t, RustBuffe
     );
 
 #endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_RECOVERY_PROVIDER_METHOD0
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_RECOVERY_PROVIDER_METHOD0
+typedef void (*UniffiCallbackInterfaceRecoveryProviderMethod0)(uint64_t, RustBuffer, int8_t, RustBuffer, RustBuffer, RustBuffer* _Nonnull,
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_SPONSOR_LISTENER_METHOD0
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_SPONSOR_LISTENER_METHOD0
 typedef void (*UniffiCallbackInterfaceSponsorListenerMethod0)(uint64_t, RustBuffer, void* _Nonnull, 
@@ -303,6 +310,15 @@ typedef struct UniffiVTableCallbackInterfaceSignInListener {
     UniffiCallbackInterfaceClone _Nonnull uniffiClone;
     UniffiCallbackInterfaceSignInListenerMethod0 _Nonnull openSignIn;
 } UniffiVTableCallbackInterfaceSignInListener;
+
+#endif
+#ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_RECOVERY_PROVIDER
+#define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_RECOVERY_PROVIDER
+typedef struct UniffiVTableCallbackInterfaceRecoveryProvider {
+    UniffiCallbackInterfaceFree _Nonnull uniffiFree;
+    UniffiCallbackInterfaceClone _Nonnull uniffiClone;
+    UniffiCallbackInterfaceRecoveryProviderMethod0 _Nonnull assertPasskey;
+} UniffiVTableCallbackInterfaceRecoveryProvider;
 
 #endif
 #ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_SPONSOR_LISTENER
@@ -353,16 +369,6 @@ uint64_t uniffi_dern_mobile_fn_method_dernclient_change_protection(uint64_t ptr,
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_DEVICES
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_DEVICES
 uint64_t uniffi_dern_mobile_fn_method_dernclient_devices(uint64_t ptr
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_EXPORT_EMERGENCY_KIT_PDF
-#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_EXPORT_EMERGENCY_KIT_PDF
-uint64_t uniffi_dern_mobile_fn_method_dernclient_export_emergency_kit_pdf(uint64_t ptr, RustBuffer secret_key
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_INIT_ACCOUNT_2SKD
-#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_INIT_ACCOUNT_2SKD
-uint64_t uniffi_dern_mobile_fn_method_dernclient_init_account_2skd(uint64_t ptr, RustBuffer handle, RustBuffer master_password, RustBuffer device_name, RustBuffer protection, uint64_t listener
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_ITEM
@@ -420,26 +426,6 @@ uint64_t uniffi_dern_mobile_fn_method_dernclient_purge_pds_with_sign_in(uint64_t
 uint64_t uniffi_dern_mobile_fn_method_dernclient_reauthorize(uint64_t ptr, uint64_t listener
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_RECOVER
-#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_RECOVER
-uint64_t uniffi_dern_mobile_fn_method_dernclient_recover(uint64_t ptr, RustBuffer handle, RustBuffer recovery_kit, RustBuffer device_name, RustBuffer protection, uint64_t listener
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_RECOVER_2SKD
-#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_RECOVER_2SKD
-uint64_t uniffi_dern_mobile_fn_method_dernclient_recover_2skd(uint64_t ptr, RustBuffer handle, RustBuffer master_password, RustBuffer secret_key, RustBuffer device_name, RustBuffer protection, uint64_t listener
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_REVOKE_DEVICE_WITH_2SKD
-#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_REVOKE_DEVICE_WITH_2SKD
-uint64_t uniffi_dern_mobile_fn_method_dernclient_revoke_device_with_2skd(uint64_t ptr, RustBuffer device_id, RustBuffer master_password, RustBuffer secret_key
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_REVOKE_DEVICE_WITH_KIT
-#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_REVOKE_DEVICE_WITH_KIT
-uint64_t uniffi_dern_mobile_fn_method_dernclient_revoke_device_with_kit(uint64_t ptr, RustBuffer device_id, RustBuffer recovery_kit
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_SEARCH_ITEMS
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_SEARCH_ITEMS
 uint64_t uniffi_dern_mobile_fn_method_dernclient_search_items(uint64_t ptr, RustBuffer query
@@ -483,6 +469,21 @@ RustBuffer uniffi_dern_mobile_fn_method_dernclient_unlock_method(uint64_t ptr, R
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_VAULTS
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_VAULTS
 uint64_t uniffi_dern_mobile_fn_method_dernclient_vaults(uint64_t ptr
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_REPLACE_PASSKEYS
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_REPLACE_PASSKEYS
+uint64_t uniffi_dern_mobile_fn_method_dernclient_replace_passkeys(uint64_t ptr, uint8_t count, RustBuffer settings, uint64_t provider
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_REVOKE_DEVICE_WITH_PASSKEY
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_REVOKE_DEVICE_WITH_PASSKEY
+uint64_t uniffi_dern_mobile_fn_method_dernclient_revoke_device_with_passkey(uint64_t ptr, RustBuffer device_id, RustBuffer settings, uint64_t provider
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_SETUP_WITH_PASSKEYS
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_SETUP_WITH_PASSKEYS
+uint64_t uniffi_dern_mobile_fn_method_dernclient_setup_with_passkeys(uint64_t ptr, RustBuffer handle, RustBuffer settings, RustBuffer mode, RustBuffer protection, uint64_t listener, uint64_t provider
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_CREDIT_CARDS
@@ -838,6 +839,26 @@ void uniffi_dern_mobile_fn_init_callback_vtable_signinlistener(const UniffiVTabl
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_SIGNINLISTENER_OPEN_SIGN_IN
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_SIGNINLISTENER_OPEN_SIGN_IN
 void uniffi_dern_mobile_fn_method_signinlistener_open_sign_in(uint64_t ptr, RustBuffer url, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_CLONE_RECOVERYPROVIDER
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_CLONE_RECOVERYPROVIDER
+uint64_t uniffi_dern_mobile_fn_clone_recoveryprovider(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FREE_RECOVERYPROVIDER
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FREE_RECOVERYPROVIDER
+void uniffi_dern_mobile_fn_free_recoveryprovider(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_INIT_CALLBACK_VTABLE_RECOVERYPROVIDER
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_INIT_CALLBACK_VTABLE_RECOVERYPROVIDER
+void uniffi_dern_mobile_fn_init_callback_vtable_recoveryprovider(const UniffiVTableCallbackInterfaceRecoveryProvider* _Nonnull vtable
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_RECOVERYPROVIDER_ASSERT_PASSKEY
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_RECOVERYPROVIDER_ASSERT_PASSKEY
+RustBuffer uniffi_dern_mobile_fn_method_recoveryprovider_assert_passkey(uint64_t ptr, RustBuffer rp_id, int8_t register, RustBuffer challenge, RustBuffer prf_input, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_CLONE_SPONSORLISTENER
@@ -1232,18 +1253,6 @@ uint16_t uniffi_dern_mobile_checksum_method_dernclient_devices(void
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_EXPORT_EMERGENCY_KIT_PDF
-#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_EXPORT_EMERGENCY_KIT_PDF
-uint16_t uniffi_dern_mobile_checksum_method_dernclient_export_emergency_kit_pdf(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_INIT_ACCOUNT_2SKD
-#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_INIT_ACCOUNT_2SKD
-uint16_t uniffi_dern_mobile_checksum_method_dernclient_init_account_2skd(void
-    
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_ITEM
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_ITEM
 uint16_t uniffi_dern_mobile_checksum_method_dernclient_item(void
@@ -1310,30 +1319,6 @@ uint16_t uniffi_dern_mobile_checksum_method_dernclient_reauthorize(void
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_RECOVER
-#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_RECOVER
-uint16_t uniffi_dern_mobile_checksum_method_dernclient_recover(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_RECOVER_2SKD
-#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_RECOVER_2SKD
-uint16_t uniffi_dern_mobile_checksum_method_dernclient_recover_2skd(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_REVOKE_DEVICE_WITH_2SKD
-#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_REVOKE_DEVICE_WITH_2SKD
-uint16_t uniffi_dern_mobile_checksum_method_dernclient_revoke_device_with_2skd(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_REVOKE_DEVICE_WITH_KIT
-#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_REVOKE_DEVICE_WITH_KIT
-uint16_t uniffi_dern_mobile_checksum_method_dernclient_revoke_device_with_kit(void
-    
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_SEARCH_ITEMS
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_SEARCH_ITEMS
 uint16_t uniffi_dern_mobile_checksum_method_dernclient_search_items(void
@@ -1385,6 +1370,24 @@ uint16_t uniffi_dern_mobile_checksum_method_dernclient_unlock_method(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_VAULTS
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_VAULTS
 uint16_t uniffi_dern_mobile_checksum_method_dernclient_vaults(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_REPLACE_PASSKEYS
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_REPLACE_PASSKEYS
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_replace_passkeys(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_REVOKE_DEVICE_WITH_PASSKEY
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_REVOKE_DEVICE_WITH_PASSKEY
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_revoke_device_with_passkey(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_SETUP_WITH_PASSKEYS
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_SETUP_WITH_PASSKEYS
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_setup_with_passkeys(void
     
 );
 #endif
@@ -1776,6 +1779,12 @@ uint16_t uniffi_dern_mobile_checksum_method_setuplistener_approve_pairing_code(v
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_SIGNINLISTENER_OPEN_SIGN_IN
 uint16_t uniffi_dern_mobile_checksum_method_signinlistener_open_sign_in(void
     
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_RECOVERYPROVIDER_ASSERT_PASSKEY
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_RECOVERYPROVIDER_ASSERT_PASSKEY
+uint16_t uniffi_dern_mobile_checksum_method_recoveryprovider_assert_passkey(void
+
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_SPONSORLISTENER_SHOW_TICKET

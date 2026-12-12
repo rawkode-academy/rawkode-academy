@@ -219,33 +219,24 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
                 case .none: result(nil)
                 }
 
-            case "initAccount2skd":
+            case "createWithPasskeys", "recoverWithPasskey":
                 defer { notifySignInFinished() }
-                let handle = args["handle"] as? String ?? ""
-                let masterPassword = args["masterPassword"] as? String ?? ""
-                let deviceName = args["deviceName"] as? String ?? ""
-                let prot = try await buildProtection(args["protection"] as? [String: Any] ?? [:])
-                let listener = BridgeSetupListener(
-                    channel: channel,
-                    allowPairingPrompts: false
-                )
-                let res = try await client.initAccount2skd(
-                    handle: handle,
-                    masterPassword: masterPassword,
-                    deviceName: deviceName,
-                    protection: prot,
-                    listener: listener
-                )
-                result([
-                    "account": [
-                        "did": res.account.did,
-                        "deviceId": res.account.deviceId,
-                        "deviceName": res.account.deviceName,
-                    ],
-                    "secretKey": res.secretKey,
-                    "emergencyKitPdf": FlutterStandardTypedData(bytes: res.emergencyKitPdf),
-                    "trustAnchor": res.trustAnchor,
-                ])
+                guard #available(iOS 18.0, *) else {
+                    result(FlutterError(code: "PRF_REQUIRED", message: "iOS 18 and PRF support required.", details: nil))
+                    return
+                }
+                let protection = try await buildProtection(args["protection"] as? [String: Any] ?? [:])
+                let mode: PasskeySetup = method == "createWithPasskeys" ?
+                    .create(count: UInt8(clamping: args["count"] as? Int ?? 0)) : .recover
+                let setup = try await client.setupWithPasskeys(
+                    handle: args["handle"] as? String ?? "",
+                    settings: AccountRecovery.settings(args["deviceName"] as? String ?? ""),
+                    mode: mode, protection: protection,
+                    listener: BridgeSetupListener(channel: channel, allowPairingPrompts: false),
+                    provider: AccountRecovery())
+                let acc = setup.account
+                result(["did": acc.did, "deviceId": acc.deviceId, "deviceName": acc.deviceName,
+                        "unavailable": setup.unavailable])
 
             case "pair":
                 defer { notifySignInFinished() }
@@ -266,45 +257,12 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
                 )
                 result(["did": acc.did, "deviceId": acc.deviceId, "deviceName": acc.deviceName])
 
-            case "recover2skd":
-                defer { notifySignInFinished() }
-                let handle = args["handle"] as? String ?? ""
-                let masterPassword = args["masterPassword"] as? String ?? ""
-                let secretKey = args["secretKey"] as? String ?? ""
-                let deviceName = args["deviceName"] as? String ?? ""
-                let prot = try await buildProtection(args["protection"] as? [String: Any] ?? [:])
-                let listener = BridgeSetupListener(
-                    channel: channel,
-                    allowPairingPrompts: false
-                )
-                let acc = try await client.recover2skd(
-                    handle: handle,
-                    masterPassword: masterPassword,
-                    secretKey: secretKey,
-                    deviceName: deviceName,
-                    protection: prot,
-                    listener: listener
-                )
-                result(["did": acc.did, "deviceId": acc.deviceId, "deviceName": acc.deviceName])
-
-            case "recover":
-                defer { notifySignInFinished() }
-                let handle = args["handle"] as? String ?? ""
-                let recoveryKit = args["recoveryKit"] as? String ?? ""
-                let deviceName = args["deviceName"] as? String ?? ""
-                let prot = try await buildProtection(args["protection"] as? [String: Any] ?? [:])
-                let listener = BridgeSetupListener(
-                    channel: channel,
-                    allowPairingPrompts: false
-                )
-                let acc = try await client.recover(
-                    handle: handle,
-                    recoveryKit: recoveryKit,
-                    deviceName: deviceName,
-                    protection: prot,
-                    listener: listener
-                )
-                result(["did": acc.did, "deviceId": acc.deviceId, "deviceName": acc.deviceName])
+            case "revokeDeviceWithPasskey":
+                let revoked = try await client.revokeDeviceWithPasskey(
+                    deviceId: args["deviceId"] as? String ?? "", settings: AccountRecovery.settings("Device"),
+                    provider: AccountRecovery())
+                result(["rotatedVaults": revoked.rotatedVaults, "failedVaults": revoked.failedVaults,
+                        "cascadeRevokedIds": revoked.cascadeRevokedIds])
 
             case "lock":
                 cancelActiveSponsor()

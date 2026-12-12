@@ -27,32 +27,23 @@ class DernBridgeException implements Exception {
 abstract class DernBridge {
   BackendMode get mode;
 
-  // ── Lifecycle, onboarding, 2SKD, and accounts ─────────────────────────────
+  // ── Lifecycle, onboarding, recovery, and accounts ─────────────────────────────
   Future<DeviceStatus> status();
   Future<UnlockMethod?> unlockMethod();
-  Future<Init2skdResult> initAccount2skd({
+  Future<AccountInfo> createWithPasskeys({
     required String handle,
-    required String masterPassword,
+    required int count,
     required String deviceName,
     required KeyringProtection protection,
   });
-  Future<Uint8List> exportEmergencyKitPdf(String secretKey);
   Future<AccountInfo> pair({
     required String handle,
     required String deviceName,
     required KeyringProtection protection,
     String? ticket,
   });
-  Future<AccountInfo> recover2skd({
+  Future<AccountInfo> recoverWithPasskey({
     required String handle,
-    required String masterPassword,
-    required String secretKey,
-    required String deviceName,
-    required KeyringProtection protection,
-  });
-  Future<AccountInfo> recoverWithKit({
-    required String handle,
-    required String recoveryKit,
     required String deviceName,
     required KeyringProtection protection,
   });
@@ -182,14 +173,8 @@ abstract class DernBridge {
   // ── Devices, vouch cascade, QR pairing, & vault sharing ───────────────────
   Future<List<DeviceSummary>> devices();
   Future<RevokePreview> previewRevokeDevice(String deviceId);
-  Future<RevokeDeviceResult> revokeDeviceWith2skd({
+  Future<RevokeDeviceResult> revokeDeviceWithPasskey({
     required String deviceId,
-    required String masterPassword,
-    required String secretKey,
-  });
-  Future<RevokeDeviceResult> revokeDeviceWithKit({
-    required String deviceId,
-    required String recoveryKit,
   });
   Future<PairingSessionInfo> startAddDevice({String? ticket});
   Future<PairingSessionInfo?> pollAddDevice();

@@ -435,9 +435,6 @@ class _DevicesScreenState extends State<DevicesScreen> {
   ) async {
     final preview = await ctrl.bridge.previewRevokeDevice(target.id);
     if (!context.mounted) return;
-    final masterCtrl = TextEditingController();
-    final secretKeyCtrl = TextEditingController();
-    try {
       await showDialog<void>(
         context: context,
         builder: (ctx) => AlertDialog(
@@ -462,20 +459,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
                     ),
                     const SizedBox(height: DernSpacing.sm),
                   ],
-                  TextField(
-                    controller: masterCtrl,
-                    obscureText: true,
-                    decoration: const InputDecoration(
-                      labelText: 'Master Password',
-                    ),
-                  ),
-                  const SizedBox(height: DernInsets.fieldGap),
-                  TextField(
-                    controller: secretKeyCtrl,
-                    decoration: const InputDecoration(
-                      labelText: 'Secret Key (DERN-A1-...)',
-                    ),
-                  ),
+                  const Text('Verify an account passkey to revoke this device.'),
                 ],
               ],
             ),
@@ -489,10 +473,8 @@ class _DevicesScreenState extends State<DevicesScreen> {
               FilledButton(
                 onPressed: () async {
                   Navigator.of(ctx).pop();
-                  final res = await ctrl.bridge.revokeDeviceWith2skd(
+                  final res = await ctrl.bridge.revokeDeviceWithPasskey(
                     deviceId: target.id,
-                    masterPassword: masterCtrl.text,
-                    secretKey: secretKeyCtrl.text.trim(),
                   );
                   await ctrl.refreshDevices();
                   ctrl.setNotice(
@@ -504,10 +486,6 @@ class _DevicesScreenState extends State<DevicesScreen> {
           ],
         ),
       );
-    } finally {
-      masterCtrl.dispose();
-      secretKeyCtrl.dispose();
-    }
   }
 }
 

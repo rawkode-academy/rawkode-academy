@@ -73,7 +73,6 @@ class DernController extends ChangeNotifier {
   AccountInfo? _account;
   List<AccountProfileSummary> _profiles = <AccountProfileSummary>[];
   String? _trustAnchor;
-  Init2skdResult? _pendingEmergencyKit;
 
   List<VaultSummary> _vaults = <VaultSummary>[];
   VaultSummary? _selectedVault;
@@ -115,7 +114,6 @@ class DernController extends ChangeNotifier {
   AccountInfo? get account => _account;
   List<AccountProfileSummary> get profiles => _profiles;
   String? get trustAnchor => _trustAnchor;
-  Init2skdResult? get pendingEmergencyKit => _pendingEmergencyKit;
   List<VaultSummary> get vaults => _vaults;
   VaultSummary? get selectedVault => _selectedVault;
   List<ItemSummary> get items => _items;
@@ -337,33 +335,25 @@ class DernController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> initAccount2skd({
+  Future<void> createWithPasskeys({
     required String handle,
-    required String masterPassword,
+    required int count,
     required String deviceName,
     required KeyringProtection protection,
   }) async {
     await _runGuarded(() async {
-      final res = await _bridge.initAccount2skd(
+      final res = await _bridge.createWithPasskeys(
         handle: handle,
-        masterPassword: masterPassword,
+        count: count,
         deviceName: deviceName,
         protection: protection,
       );
-      _pendingEmergencyKit = res;
-      _account = res.account;
-      _trustAnchor = res.trustAnchor;
+      _account = res;
       _status = DeviceStatus.unlocked;
       _unlockMethod = protection.kind;
       security.markUnlocked();
       await _loadUnlockedState();
     });
-  }
-
-  Future<void> completeEmergencyKitOnboarding() async {
-    _pendingEmergencyKit = null;
-    await _loadUnlockedState();
-    notifyListeners();
   }
 
   Future<void> pair({
@@ -386,38 +376,14 @@ class DernController extends ChangeNotifier {
     });
   }
 
-  Future<void> recover2skd({
+  Future<void> recoverWithPasskey({
     required String handle,
-    required String masterPassword,
-    required String secretKey,
     required String deviceName,
     required KeyringProtection protection,
   }) async {
     await _runGuarded(() async {
-      _account = await _bridge.recover2skd(
+      _account = await _bridge.recoverWithPasskey(
         handle: handle,
-        masterPassword: masterPassword,
-        secretKey: secretKey,
-        deviceName: deviceName,
-        protection: protection,
-      );
-      _status = DeviceStatus.unlocked;
-      _unlockMethod = protection.kind;
-      security.markUnlocked();
-      await _loadUnlockedState();
-    });
-  }
-
-  Future<void> recoverWithKit({
-    required String handle,
-    required String recoveryKit,
-    required String deviceName,
-    required KeyringProtection protection,
-  }) async {
-    await _runGuarded(() async {
-      _account = await _bridge.recoverWithKit(
-        handle: handle,
-        recoveryKit: recoveryKit,
         deviceName: deviceName,
         protection: protection,
       );
@@ -1095,7 +1061,6 @@ class DernController extends ChangeNotifier {
     _account = null;
     _profiles = <AccountProfileSummary>[];
     _trustAnchor = null;
-    _pendingEmergencyKit = null;
     _vaults = <VaultSummary>[];
     _selectedVault = null;
     _items = <ItemSummary>[];

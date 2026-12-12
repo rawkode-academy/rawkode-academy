@@ -532,18 +532,13 @@ class WebCompanionBridge implements DernBridge {
 
   // Operations delegated to native mobile FFI or CLI when running in Web Companion mode.
   @override
-  Future<Init2skdResult> initAccount2skd({
+  Future<AccountInfo> createWithPasskeys({
     required String handle,
-    required String masterPassword,
+    required int count,
     required String deviceName,
     required KeyringProtection protection,
   }) async =>
-      throw _unsupported('2SKD account creation');
-
-  @override
-  Future<Uint8List> exportEmergencyKitPdf(String secretKey) async =>
-      throw _unsupported('Emergency Kit PDF export');
-
+      throw _unsupported('Passkey enrolment');
   @override
   Future<AccountInfo> pair({
     required String handle,
@@ -554,24 +549,12 @@ class WebCompanionBridge implements DernBridge {
       throw _unsupported('Device pairing');
 
   @override
-  Future<AccountInfo> recover2skd({
+  Future<AccountInfo> recoverWithPasskey({
     required String handle,
-    required String masterPassword,
-    required String secretKey,
     required String deviceName,
     required KeyringProtection protection,
   }) async =>
-      throw _unsupported('2SKD recovery');
-
-  @override
-  Future<AccountInfo> recoverWithKit({
-    required String handle,
-    required String recoveryKit,
-    required String deviceName,
-    required KeyringProtection protection,
-  }) async =>
-      throw _unsupported('Legacy kit recovery');
-
+      throw _unsupported('Account recovery');
   @override
   Future<void> changeProtection(KeyringProtection protection) async =>
       throw _unsupported('Changing keyring protection');
@@ -797,17 +780,8 @@ class WebCompanionBridge implements DernBridge {
       throw _unsupported('Device revocation');
 
   @override
-  Future<RevokeDeviceResult> revokeDeviceWith2skd({
+  Future<RevokeDeviceResult> revokeDeviceWithPasskey({
     required String deviceId,
-    required String masterPassword,
-    required String secretKey,
-  }) async =>
-      throw _unsupported('Device revocation');
-
-  @override
-  Future<RevokeDeviceResult> revokeDeviceWithKit({
-    required String deviceId,
-    required String recoveryKit,
   }) async =>
       throw _unsupported('Device revocation');
 

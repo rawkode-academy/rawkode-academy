@@ -173,21 +173,6 @@ class AccountInfo {
       );
 }
 
-/// Output of initialising a new Dern account with 2SKD.
-class Init2skdResult {
-  const Init2skdResult({
-    required this.account,
-    required this.secretKey,
-    required this.emergencyKitPdf,
-    required this.trustAnchor,
-  });
-
-  final AccountInfo account;
-  final String secretKey;
-  final Uint8List emergencyKitPdf;
-  final String trustAnchor;
-}
-
 /// One account profile enrolled in the keyring.
 class AccountProfileSummary {
   const AccountProfileSummary({

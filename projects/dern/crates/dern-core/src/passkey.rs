@@ -2638,6 +2638,56 @@ pub fn verify_assertion_response(
     )
 }
 
+/// Extract the credential key from a platform registration. The registration
+/// is local and a fresh signed assertion must still prove possession. Platforms
+/// may use non-canonical map ordering for the outer attestation object.
+pub fn registration_key(raw: &[u8], rp: &str, id: &[u8]) -> Result<Bytes> {
+    if raw.len() > 65536 || id.is_empty() || id.len() > 1023 {
+        return Err(Error::Protocol("invalid registration size".into()));
+    }
+    let mut input = raw;
+    let value: CborValue =
+        ciborium::de::from_reader_with_recursion_limit(&mut input, MAX_CBOR_DEPTH)
+            .map_err(|e| Error::malformed("registration", e))?;
+    let mut fields = value
+        .as_map()
+        .ok_or_else(|| Error::malformed("registration", "expected map"))?
+        .iter()
+        .filter(|(k, _)| k.as_text() == Some("authData"));
+    let data = fields
+        .next()
+        .and_then(|(_, v)| v.as_bytes())
+        .ok_or_else(|| Error::malformed("registration", "missing authData"))?;
+    if !input.is_empty()
+        || fields.next().is_some()
+        || data.len() <= 55 + id.len()
+        || data[..32] != sha256(rp.as_bytes())
+        || data[32] & (FLAG_AT | FLAG_UP | 4) != FLAG_AT | FLAG_UP | 4
+        || usize::from(u16::from_be_bytes([data[53], data[54]])) != id.len()
+        || &data[55..55 + id.len()] != id
+    {
+        return Err(Error::Protocol("registration binding mismatch".into()));
+    }
+    let bytes = &data[55 + id.len()..];
+    let mut rest = bytes;
+    let _: CborValue = ciborium::de::from_reader_with_recursion_limit(&mut rest, MAX_CBOR_DEPTH)
+        .map_err(|e| Error::malformed("registration key", e))?;
+    let key = &bytes[..bytes.len() - rest.len()];
+    if data[32] & 0x80 != 0 {
+        let ext: CborValue =
+            ciborium::de::from_reader_with_recursion_limit(&mut rest, MAX_CBOR_DEPTH)
+                .map_err(|e| Error::malformed("registration extensions", e))?;
+        if ext.as_map().is_none() {
+            return Err(Error::Protocol("invalid registration extensions".into()));
+        }
+    }
+    if !rest.is_empty() {
+        return Err(Error::Protocol("trailing registration data".into()));
+    }
+    parse_cose_public_key(key)?;
+    Ok(Bytes(key.to_vec()))
+}
+
 /// Parses and validates a `WebAuthn` `attestationObject` (`fmt`, `attStmt`, `authData`,
 /// `rpIdHash`, `AT` flag, `aaguid`, `credentialId`, and canonical `COSE_Key`).
 pub fn verify_attestation_object(
@@ -3337,6 +3387,23 @@ mod tests {
         assert!(validate_rp_and_origin("github.com", "android:apk-key-hash:short").is_err());
         assert!(validate_rp_and_origin("github.com", "ios:").is_err());
         assert!(validate_rp_and_origin("github.com", "ios:webcredentials:evil.com").is_err());
+    }
+
+    #[test]
+    fn registration_key_binds_rp_credential_and_attestation() {
+        let req = sample_create_req(vec![-7]);
+        let created = create_credential(&req, 1_700_000_100).unwrap();
+        let raw = created.attestation_object.as_slice();
+        let id = created.credential_id.as_slice();
+        assert_eq!(
+            registration_key(raw, &req.rp_id, id).unwrap(),
+            created.public_key_cose
+        );
+        assert!(registration_key(raw, "other.example", id).is_err());
+        assert!(registration_key(raw, &req.rp_id, b"wrong").is_err());
+        for n in 0..raw.len() {
+            assert!(registration_key(&raw[..n], &req.rp_id, id).is_err());
+        }
     }
 
     #[test]

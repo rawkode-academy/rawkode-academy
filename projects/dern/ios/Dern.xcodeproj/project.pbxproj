@@ -18,6 +18,7 @@
 		591F99B195CCE95D2C324278 /* OAuthCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 854554A8B357B6E7ABB3EB4C /* OAuthCoordinator.swift */; };
 		9260839DF5094D0FD6496341 /* PrivacyShieldModifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7134016A877BA94B83DB5743 /* PrivacyShieldModifier.swift */; };
 		3988726B492363FFC9919EDA /* DernAppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2196399A2C66307BE239A0AF /* DernAppModel.swift */; };
+		DA0088DC4CD87EDDEF000002 = {isa = PBXBuildFile; fileRef = DA0088DC4CD87EDDEF000001; };
 		7A157AC91D60306AE9F06A72 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6A82C58F7AA2DF54A896C1E /* RootView.swift */; };
 		B6CCBE766E48A1DF366F0940 /* WelcomeAndOnboardingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D6AB5E4E5E8265FE57C3D25 /* WelcomeAndOnboardingView.swift */; };
 		B9EB3E6A5471E1EBCD3946AC /* LockScreenView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F27CF6AB321E483F7313E355 /* LockScreenView.swift */; };
@@ -112,6 +113,7 @@
 		EEDB6A27A79C5C07B050AB40 /* Dern.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "DernApp/Dern.entitlements"; sourceTree = "<group>"; };
 		AFC4D9B0631682CC6D759B9B /* DernApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DernApp/DernApp.swift"; sourceTree = "<group>"; };
 		2196399A2C66307BE239A0AF /* DernAppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DernApp/DernAppModel.swift"; sourceTree = "<group>"; };
+		DA0088DC4CD87EDDEF000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DernApp/AccountRecovery.swift"; sourceTree = SOURCE_ROOT; };
 		2157BB5DBB718DF84D109933 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "DernApp/Info.plist"; sourceTree = "<group>"; };
 		854554A8B357B6E7ABB3EB4C /* OAuthCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DernApp/OAuthCoordinator.swift"; sourceTree = "<group>"; };
 		7134016A877BA94B83DB5743 /* PrivacyShieldModifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DernApp/PrivacyShieldModifier.swift"; sourceTree = "<group>"; };
@@ -237,6 +239,7 @@
 				854554A8B357B6E7ABB3EB4C /* OAuthCoordinator.swift */,
 				7134016A877BA94B83DB5743 /* PrivacyShieldModifier.swift */,
 				2196399A2C66307BE239A0AF /* DernAppModel.swift */,
+				DA0088DC4CD87EDDEF000001,
 				C6A82C58F7AA2DF54A896C1E /* RootView.swift */,
 				0D6AB5E4E5E8265FE57C3D25 /* WelcomeAndOnboardingView.swift */,
 				F27CF6AB321E483F7313E355 /* LockScreenView.swift */,
@@ -422,6 +425,7 @@
 				591F99B195CCE95D2C324278,
 				9260839DF5094D0FD6496341,
 				3988726B492363FFC9919EDA,
+				DA0088DC4CD87EDDEF000002,
 				7A157AC91D60306AE9F06A72,
 				B6CCBE766E48A1DF366F0940,
 				B9EB3E6A5471E1EBCD3946AC,

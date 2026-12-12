@@ -33,14 +33,12 @@ use dern_core::fsm::StateMachine as _;
 use dern_core::keys::{DeviceId, DeviceKeys, DeviceKind, LocalIdentity};
 use dern_core::nsid;
 use dern_core::pairing::{Joiner, JoinerContext, PairingRole};
-use dern_core::ports::{
-    Clock as _, Directory as _, Publisher as _, SystemClock, VaultTransport as _,
-};
-use dern_core::records::{RecoveryRecord, RootRecord};
-use dern_core::recovery::{RecoveryKit, SecretKey};
+use dern_core::ports::{Clock as _, Directory as _, Publisher as _, SystemClock};
+use dern_core::records::RootRecord;
+
 use dern_core::vault::VaultRef;
 use dern_core::view::{VaultView, ViewItem};
-use dern_cue::{CueEvaluator, core_types as cue_core_types};
+use dern_cue::CueEvaluator;
 use dern_pairing::{JoinerHooks, MailboxChannel, PairingTicket, drive_joiner};
 use dern_store::{
     AccountProfile, AnyProtector, DeviceKeyProtector, Keyring, KeyringContents, OAuthSession,
@@ -225,19 +223,6 @@ pub struct AccountInfo {
     pub device_id: String,
     /// This device's name.
     pub device_name: String,
-}
-
-/// Output of initializing a brand-new Dern account using 2SKD.
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct Init2skdResult {
-    /// Account and device summary.
-    pub account: AccountInfo,
-    /// Formatted `DERN-A1-...` Secret Key. Show once for offline backup.
-    pub secret_key: String,
-    /// Printable Emergency Kit PDF bytes containing the Secret Key QR code.
-    pub emergency_kit_pdf: Vec<u8>,
-    /// Account trust anchor (`<did>#<fingerprint>`).
-    pub trust_anchor: String,
 }
 
 /// One account profile enrolled in this device's keyring.
@@ -906,235 +891,6 @@ impl DernClient {
         }
     }
 
-    /// Creates a brand-new Dern account using Two-Secret Key Derivation (2SKD),
-    /// installs the core item types into the Personal vault, seals this phone's
-    /// keyring with `protection`, and returns the `DERN-A1-...` Secret Key plus
-    /// printable Emergency Kit PDF bytes.
-    pub async fn init_account_2skd(
-        &self,
-        handle: String,
-        master_password: String,
-        device_name: String,
-        protection: Protection,
-        listener: Arc<dyn SetupListener>,
-    ) -> Result<Init2skdResult> {
-        let master_password = Zeroizing::new(master_password);
-        if master_password.chars().count() < 8 {
-            return Err(DernError::new(
-                "Master Password must be at least 8 characters",
-            ));
-        }
-        let protection = Zeroizing::new(protection);
-        let (_, mut contents) = self.fresh_keyring(&protection)?;
-        let fresh_device = contents.profiles().is_empty() && contents.identity.is_none();
-        let net = self.sign_in(&handle, listener.as_ref()).await?;
-        let did = net.did().to_owned();
-        if contents.profile(&did).is_some_and(|p| p.identity.is_some()) {
-            return Err(DernError::new(
-                "this account is already set up on this device",
-            ));
-        }
-        let session = session_config(&net, &handle).await;
-        let store = self.store(&contents).await?;
-        let (engine, secret_key) =
-            Engine::init_account_2skd(net, store, SystemClock, &master_password, &device_name)
-                .await?;
-        drop(master_password);
-        let engine = engine.with_evaluator(Arc::new(CueEvaluator));
-        let personal = VaultRef::parse(&format!(
-            "at:space/{did}/{}/{PERSONAL_SKEY}",
-            nsid::VAULT_SPACE
-        ))?;
-        let module = cue_core_types::module_with(&cue_core_types::names()).map_err(|unknown| {
-            DernError::new(format!("unknown core types: {}", unknown.join(", ")))
-        })?;
-        engine.put_config(&personal, module, None).await?;
-
-        let me = engine.identity().clone();
-        let next_state = DeviceState::Fresh
-            .handle(DeviceEvent::InitAccount {
-                did: me.did.clone(),
-                device: me.device.id(),
-            })?
-            .0;
-        let label = default_profile_label(Some(&session), fresh_device);
-        let resolved_handle = if session.identifier.trim().is_empty() {
-            did.clone()
-        } else {
-            session.identifier.clone()
-        };
-        contents.add_profile(AccountProfile::new(
-            label,
-            me.did.clone(),
-            Some(me),
-            next_state,
-            Some(session),
-        ))?;
-        contents.switch_profile(&did)?;
-        {
-            let path = self.keyring_path();
-            let protector = protection.protector()?;
-            let to_save = contents.clone();
-            tokio::task::spawn_blocking(move || Keyring::new(&path, protector).save(&to_save))
-                .await
-                .map_err(|e| DernError::new(format!("keyring save task failed: {e}")))??;
-        }
-        let emergency_kit_pdf = engine
-            .export_emergency_kit_pdf(&resolved_handle, &secret_key)
-            .await?;
-        let trust_anchor = engine.trust_anchor().await?.to_string();
-        let secret_key_display = (*secret_key.display()).clone();
-        drop(secret_key);
-        drop(engine);
-        let account = self.activate(contents, protection).await?;
-        Ok(Init2skdResult {
-            account,
-            secret_key: secret_key_display,
-            emergency_kit_pdf: emergency_kit_pdf.to_vec(),
-            trust_anchor,
-        })
-    }
-
-    /// Sets this device up from the recovery kit: signs in to `handle`'s
-    /// PDS with OAuth and certifies a new device with the kit. The keyring
-    /// is sealed with `protection`.
-    pub async fn recover(
-        &self,
-        handle: String,
-        recovery_kit: String,
-        device_name: String,
-        protection: Protection,
-        listener: Arc<dyn SetupListener>,
-    ) -> Result<AccountInfo> {
-        let protection = Zeroizing::new(protection);
-        let recovery_kit = Zeroizing::new(recovery_kit);
-        let kit = RecoveryKit::parse(&recovery_kit)?;
-        drop(recovery_kit);
-        let (_, mut contents) = self.fresh_keyring(&protection)?;
-        let fresh_device = contents.profiles().is_empty() && contents.identity.is_none();
-        let net = self.sign_in(&handle, listener.as_ref()).await?;
-        let did = net.did().to_owned();
-        if contents.profile(&did).is_some_and(|p| p.identity.is_some()) {
-            return Err(DernError::new(
-                "this account is already set up on this device",
-            ));
-        }
-        let session = session_config(&net, &handle).await;
-        let store = self.store(&contents).await?;
-        let (engine, _failed) =
-            Engine::recover(net, store, SystemClock, &kit, &device_name).await?;
-        drop(kit);
-        let me = engine.identity().clone();
-        let next_state = DeviceState::Fresh
-            .handle(DeviceEvent::InitAccount {
-                did: me.did.clone(),
-                device: me.device.id(),
-            })?
-            .0;
-        let label = default_profile_label(Some(&session), fresh_device);
-        contents.add_profile(AccountProfile::new(
-            label,
-            me.did.clone(),
-            Some(me),
-            next_state,
-            Some(session),
-        ))?;
-        contents.switch_profile(&did)?;
-        {
-            let path = self.keyring_path();
-            let protector = protection.protector()?;
-            let to_save = contents.clone();
-            tokio::task::spawn_blocking(move || Keyring::new(&path, protector).save(&to_save))
-                .await
-                .map_err(|e| DernError::new(format!("keyring save task failed: {e}")))??;
-        }
-        drop(engine);
-        self.activate(contents, protection).await
-    }
-
-    /// Sets this device up using 2SKD (`master_password` + `DERN-A1-...`
-    /// `secret_key`): signs in to `handle`'s PDS with OAuth, opens the sealed
-    /// `RecoveryRecord` locally, certifies this device, and re-wraps vaults.
-    pub async fn recover_2skd(
-        &self,
-        handle: String,
-        master_password: String,
-        secret_key: String,
-        device_name: String,
-        protection: Protection,
-        listener: Arc<dyn SetupListener>,
-    ) -> Result<AccountInfo> {
-        let protection = Zeroizing::new(protection);
-        let master_password = Zeroizing::new(master_password);
-        let secret_key_raw = Zeroizing::new(secret_key);
-        let sk = SecretKey::parse(&secret_key_raw)?;
-        drop(secret_key_raw);
-        let (_, mut contents) = self.fresh_keyring(&protection)?;
-        let fresh_device = contents.profiles().is_empty() && contents.identity.is_none();
-        let net = self.sign_in(&handle, listener.as_ref()).await?;
-        let did = net.did().to_owned();
-        if contents.profile(&did).is_some_and(|p| p.identity.is_some()) {
-            return Err(DernError::new(
-                "this account is already set up on this device",
-            ));
-        }
-        let session = session_config(&net, &handle).await;
-        let store = self.store(&contents).await?;
-        let (engine, _failed) =
-            Engine::recover_2skd(net, store, SystemClock, &master_password, &sk, &device_name)
-                .await?;
-        drop(master_password);
-        drop(sk);
-        let me = engine.identity().clone();
-        let next_state = DeviceState::Fresh
-            .handle(DeviceEvent::InitAccount {
-                did: me.did.clone(),
-                device: me.device.id(),
-            })?
-            .0;
-        let label = default_profile_label(Some(&session), fresh_device);
-        contents.add_profile(AccountProfile::new(
-            label,
-            me.did.clone(),
-            Some(me),
-            next_state,
-            Some(session),
-        ))?;
-        contents.switch_profile(&did)?;
-        {
-            let path = self.keyring_path();
-            let protector = protection.protector()?;
-            let to_save = contents.clone();
-            tokio::task::spawn_blocking(move || Keyring::new(&path, protector).save(&to_save))
-                .await
-                .map_err(|e| DernError::new(format!("keyring save task failed: {e}")))??;
-        }
-        drop(engine);
-        self.activate(contents, protection).await
-    }
-
-    /// Exports a printable Emergency Kit PDF containing the account's handle,
-    /// DID, root fingerprint, and `secret_key` QR code.
-    pub async fn export_emergency_kit_pdf(&self, secret_key: String) -> Result<Vec<u8>> {
-        let secret_key_raw = Zeroizing::new(secret_key);
-        let sk = SecretKey::parse(&secret_key_raw)?;
-        drop(secret_key_raw);
-        let (engine, handle) = {
-            let guard = self.unlocked.lock().await;
-            let unlocked = guard.as_ref().ok_or_else(locked)?;
-            let handle = unlocked
-                .contents
-                .session
-                .as_ref()
-                .map(|s| s.identifier.clone())
-                .filter(|h| !h.is_empty())
-                .unwrap_or_else(|| unlocked.engine.identity().did.clone());
-            (Arc::clone(&unlocked.engine), handle)
-        };
-        let pdf = engine.export_emergency_kit_pdf(&handle, &sk).await?;
-        Ok(pdf.to_vec())
-    }
-
     /// The account and device the app is unlocked as.
     pub async fn account(&self) -> Result<AccountInfo> {
         let guard = self.unlocked.lock().await;
@@ -1334,64 +1090,6 @@ impl DernClient {
             cascade_revoked,
             would_revoke_this_device,
         })
-    }
-
-    /// Revokes `device_id` (and every device it vouched for) using 2SKD
-    /// credentials (`master_password` + `DERN-A1-...` `secret_key`), rotating
-    /// every owned vault key.
-    pub async fn revoke_device_with_2skd(
-        &self,
-        device_id: String,
-        master_password: String,
-        secret_key: String,
-    ) -> Result<RevokeDeviceResult> {
-        let master_password = Zeroizing::new(master_password);
-        let secret_key_raw = Zeroizing::new(secret_key);
-        let sk = SecretKey::parse(&secret_key_raw)?;
-        drop(secret_key_raw);
-        let engine = self.engine().await?;
-        let did = engine.identity().did.clone();
-        let personal = VaultRef::parse(&format!(
-            "at:space/{did}/{}/{PERSONAL_SKEY}",
-            nsid::VAULT_SPACE
-        ))?;
-        let _ = engine.open_vault(&personal).await?;
-        let verified = engine.verified_account(&did).await?;
-        let snapshot = engine.network().snapshot(&personal, None).await?;
-        let raw_rec = snapshot
-            .repos
-            .iter()
-            .filter(|r| r.did == did)
-            .flat_map(|r| r.records.iter())
-            .find(|rec| rec.collection == nsid::RECOVERY && rec.rkey == RecoveryRecord::RKEY)
-            .ok_or_else(|| DernError::new(format!("2SKD recovery record for {did} not found")))?;
-        let recovery_rec: RecoveryRecord = raw_rec.parse()?;
-        let account = dern_core::recovery::open_recovery(
-            &recovery_rec,
-            &did,
-            &verified.root,
-            &master_password,
-            &sk,
-        )?;
-        drop(master_password);
-        drop(sk);
-        revoke_with_account(&engine, &account, &device_id).await
-    }
-
-    /// Revokes `device_id` (and every device it vouched for) using a legacy
-    /// `DERN-...` recovery kit, rotating every owned vault key.
-    pub async fn revoke_device_with_kit(
-        &self,
-        device_id: String,
-        recovery_kit: String,
-    ) -> Result<RevokeDeviceResult> {
-        let kit_raw = Zeroizing::new(recovery_kit);
-        let kit = RecoveryKit::parse(&kit_raw)?;
-        drop(kit_raw);
-        let engine = self.engine().await?;
-        let account = kit.account_keys();
-        drop(kit);
-        revoke_with_account(&engine, &account, &device_id).await
     }
 
     /// The vaults this device can open, synced with the network, all at

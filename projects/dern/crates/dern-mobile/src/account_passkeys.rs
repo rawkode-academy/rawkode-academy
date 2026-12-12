@@ -46,8 +46,8 @@ pub enum PasskeySetup {
 pub struct RecoveryAssertion {
     /// Raw credential ID.
     pub id: Vec<u8>,
-    /// COSE public key from registration. Empty on recovery.
-    pub public_key: Vec<u8>,
+    /// Attestation object from registration. Empty on recovery.
+    pub attestation: Vec<u8>,
     /// Raw signed authenticator data.
     pub authenticator_data: Vec<u8>,
     /// Original signed client data.
@@ -79,6 +79,12 @@ async fn request(
     challenge: &Challenge<'_>,
     register: bool,
 ) -> Result<(PasskeyAssertionResponse, Bytes, Zeroizing<Vec<u8>>)> {
+    if settings.rp_id != dern_core::recovery_prf::RP_ID
+        || !(settings.origin == dern_core::recovery_prf::ORIGIN
+            || settings.origin.starts_with("android:apk-key-hash:"))
+    {
+        return Err(DernError::new("untrusted recovery origin"));
+    }
     let rp = settings.rp_id.clone();
     let nonce = challenge.nonce().to_vec();
     let input = challenge.input().to_vec();
@@ -98,7 +104,16 @@ async fn request(
         signature: Bytes(raw.signature),
         authenticator_attachment: String::new(),
     };
-    Ok((assertion, Bytes(raw.public_key), output))
+    let key = if register {
+        dern_core::passkey::registration_key(
+            &raw.attestation,
+            &settings.rp_id,
+            assertion.credential_id.as_slice(),
+        )?
+    } else {
+        Bytes::default()
+    };
+    Ok((assertion, key, output))
 }
 
 /// Profile and any vaults that could not be opened on this device.
@@ -112,6 +127,61 @@ pub struct PasskeySetupResult {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl DernClient {
+    /// Require fresh user verification before revoking a device.
+    pub async fn revoke_device_with_passkey(
+        &self,
+        device_id: String,
+        settings: RecoverySettings,
+        provider: Arc<dyn RecoveryProvider>,
+    ) -> Result<crate::RevokeDeviceResult> {
+        let engine = self.engine().await?;
+        let challenge = Challenge::new(&engine.identity().did, &settings.rp_id, &settings.origin);
+        let (assertion, _, output) = request(provider, &settings, &challenge, false).await?;
+        let keys = engine
+            .authorise_passkey(Proof {
+                challenge,
+                assertion: &assertion,
+                output,
+            })
+            .await?;
+        crate::revoke_with_account(&engine, &keys, &device_id).await
+    }
+
+    /// Replace all credentials with freshly registered ones and rotate owned vaults.
+    pub async fn replace_passkeys(
+        &self,
+        count: u8,
+        settings: RecoverySettings,
+        provider: Arc<dyn RecoveryProvider>,
+    ) -> Result<()> {
+        if !(1..=MAX_FACTORS).contains(&usize::from(count)) {
+            return Err(DernError::new("invalid credential count"));
+        }
+        let engine = self.engine().await?;
+        let challenge =
+            || Challenge::new(&engine.identity().did, &settings.rp_id, &settings.origin);
+        let c = challenge();
+        let (assertion, _, output) = request(provider.clone(), &settings, &c, false).await?;
+        let mut factors = Vec::new();
+        for _ in 0..count {
+            let next = challenge();
+            let (a, key, prf) = request(provider.clone(), &settings, &next, true).await?;
+            factors.push(next.finish(&key, &a, prf)?);
+        }
+        engine
+            .replace_passkeys(
+                Proof {
+                    challenge: c,
+                    assertion: &assertion,
+                    output,
+                },
+                &settings.rp_id,
+                &factors,
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Use OAuth for transport and the platform's PRF-capable passkeys for account recovery.
     pub async fn setup_with_passkeys(
         &self,
