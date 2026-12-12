@@ -7,7 +7,7 @@ export const prerender = true;
 
 const doc = academyDocument();
 const title = "Apps";
-const description = "Explore the Linux desktop and Android apps David Flanagan builds for his own day-to-day work.";
+const description = "Explore David Flanagan’s Linux and Android apps and developer tools.";
 
 interface AppListing {
 	name: string;
@@ -76,6 +76,25 @@ const groups: { id: string; label: string; description: string; apps: AppListing
 			},
 		],
 	},
+	{
+		id: "developer-tools",
+		label: "Developer tools",
+		description: "Command-line tools and libraries for working with CUE.",
+		apps: [
+			{
+				name: "Cuenv",
+				category: "Environments, tasks & CI",
+				description: "Define typed environment variables, tasks, and CI in one CUE file. Run the same tasks locally and generate a GitHub Actions workflow from them.",
+				href: "https://github.com/cuenv/cuenv",
+			},
+			{
+				name: "rscue",
+				category: "CUE CLI & Rust library",
+				description: "A Rust implementation of CUE for evaluating and validating configuration, exporting JSON or YAML, or embedding CUE in Rust tools.",
+				href: "https://github.com/rawkode/rscue",
+			},
+		],
+	},
 ];
 ---
 
@@ -83,7 +102,7 @@ const groups: { id: string; label: string; description: string; apps: AppListing
 	<EditorialShell
 		eyebrow="Personal software"
 		title={title}
-		lede="I build these apps for things I do every day: read feeds, record videos, manage passwords, or see what’s next on my calendar. Maybe one of them does something you need too."
+		lede="I build these apps for things I do every day: read feeds, record videos, manage passwords, see what’s next on my calendar, and work with CUE. Maybe one of them does something you need too."
 	>
 		<nav slot="actions" class="app-jumps" aria-label="App platforms">
 			{groups.map(({ id, label }) => <a href={`#${id}`} class={doc.link}>{label} ↓</a>)}
