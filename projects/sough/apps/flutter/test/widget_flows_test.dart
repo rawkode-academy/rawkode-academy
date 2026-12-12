@@ -20,6 +20,40 @@ class _TestThemePort implements ThemePlatformPort {
 }
 
 void main() {
+  testWidgets('podcast header and settings clear the system status bar', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.padding = const FakeViewPadding(top: 48);
+    addTearDown(tester.view.resetPadding);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final bridge = LocalSoughBridge(seedSamples: true);
+    final theme = ThemeController(platformPort: _TestThemePort(), initialPreset: ThemePresetId.sough);
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      bridge.dispose();
+      theme.dispose();
+    });
+
+    await tester.pumpWidget(SoughApp(bridge: bridge, themeController: theme));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.podcasts_outlined));
+    await tester.pumpAndSettle();
+    for (final target in [
+      find.text('Podcasts').first,
+      find.byTooltip('Search'),
+      find.byTooltip('Add podcast'),
+      find.byTooltip('Mark episodes as played'),
+    ]) {
+      expect(tester.getTopLeft(target).dy, greaterThanOrEqualTo(48));
+    }
+
+    await tester.tap(find.byIcon(Icons.settings_outlined));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(find.text('ATProto personal space')).dy, greaterThanOrEqualTo(48));
+  });
+
   testWidgets('boots immediately in local-first mode without login wall and plays sample podcast',
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(430, 900);

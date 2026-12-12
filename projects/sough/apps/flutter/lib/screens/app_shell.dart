@@ -125,7 +125,7 @@ class _AppShellState extends State<AppShell> {
       },
     );
 
-    final body = _tab(_tabIndex);
+    final body = SafeArea(bottom: false, child: _tab(_tabIndex));
 
     return Scaffold(
       body: wide
