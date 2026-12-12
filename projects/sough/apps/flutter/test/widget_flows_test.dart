@@ -20,6 +20,45 @@ class _TestThemePort implements ThemePlatformPort {
 }
 
 void main() {
+  testWidgets('large libraries keep feeds visible and combine folder and search filters', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(360, 800);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final bridge = LocalSoughBridge(seedSamples: true);
+    for (var i = 0; i < 10; i++) {
+      await bridge.upsertFolder('Folder $i');
+    }
+    final theme = ThemeController(platformPort: _TestThemePort(), initialPreset: ThemePresetId.sough);
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      bridge.dispose();
+      theme.dispose();
+    });
+    await tester.pumpWidget(SoughApp(bridge: bridge, themeController: theme));
+    await tester.pumpAndSettle();
+    Future<void> tap(Finder target) async {
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+    }
+    await tap(find.byIcon(Icons.library_books_outlined));
+    expect(tester.getTopLeft(find.byTooltip('Feed options').first).dy, lessThan(220));
+    expect(find.text('Folder 9'), findsNothing);
+    await tap(find.text('All folders'));
+    await tester.enterText(find.byType(TextField), 'protocol');
+    await tester.pumpAndSettle();
+    await tap(find.text('Systems & Protocol'));
+    expect(find.byTooltip('Feed options'), findsNWidgets(2));
+    await tap(find.byTooltip('Search feeds'));
+    await tester.enterText(find.byType(TextField), 'open web');
+    await tester.pumpAndSettle();
+    expect(find.text('Open Web Reader Dispatch'), findsOneWidget);
+    expect(find.byTooltip('Feed options'), findsOneWidget);
+    await tap(find.byTooltip('Close search'));
+    await tap(find.byTooltip('Clear folder'));
+    expect(find.byTooltip('Feed options'), findsNWidgets(4));
+  });
+
   testWidgets('podcast header and settings clear the system status bar', (tester) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(390, 844);
