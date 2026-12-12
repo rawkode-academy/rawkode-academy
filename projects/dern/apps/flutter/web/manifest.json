@@ -3,7 +3,7 @@
   "short_name": "Dern",
   "start_url": ".",
   "display": "standalone",
-  "background_color": "#101418",
+  "background_color": "#101D38",
   "theme_color": "#006B56",
   "description": "Post-quantum password and secrets manager powered by ATProto.",
   "orientation": "portrait-primary",
