@@ -21,7 +21,13 @@ class MethodChannelSoughBridge implements SoughBridge {
   final MethodChannel _channel;
   final EventChannel _playbackChannel;
   Stream<PlaybackState>? _playbackStream;
+  void Function(String id)? _onEpisodePlayed;
   void Function(String? url)? _pendingSignInListener;
+
+  @override
+  void setEpisodePlayedListener(void Function(String id)? listener) {
+    _onEpisodePlayed = listener;
+  }
 
   @override
   SoughBackendMode get mode => SoughBackendMode.nativeAndroid;
@@ -44,6 +50,9 @@ class MethodChannelSoughBridge implements SoughBridge {
 
   Future<dynamic> _handleNativeCall(MethodCall call) async {
     switch (call.method) {
+      case 'onEpisodePlayed':
+        final id = call.arguments;
+        if (id is String) _onEpisodePlayed?.call(id);
       case 'onSignInPending':
         final args = call.arguments;
         final url = args is Map ? args['url'] as String? : null;

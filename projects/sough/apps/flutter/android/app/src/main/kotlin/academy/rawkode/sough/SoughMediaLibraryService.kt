@@ -15,21 +15,26 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.session.CommandButton
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaConstants
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
+import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionError
+import androidx.media3.session.SessionResult
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.guava.future
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
@@ -39,6 +44,17 @@ import java.io.File
  */
 @OptIn(UnstableApi::class)
 class SoughMediaLibraryService : MediaLibraryService() {
+
+    private val markPlayed = SessionCommand("academy.rawkode.sough.MARK_PLAYED", Bundle.EMPTY)
+
+    private fun playedButton(played: Boolean): CommandButton =
+        CommandButton.Builder(
+            if (played) CommandButton.ICON_CHECK_CIRCLE_FILLED else CommandButton.ICON_CHECK_CIRCLE_UNFILLED,
+        )
+            .setDisplayName(if (played) "Played" else "Mark played")
+            .setSessionCommand(markPlayed)
+            .setSlots(CommandButton.SLOT_FORWARD_SECONDARY, CommandButton.SLOT_OVERFLOW)
+            .build()
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -84,6 +100,10 @@ class SoughMediaLibraryService : MediaLibraryService() {
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                val status = mediaItem?.mediaMetadata?.extras?.getInt(MediaConstants.EXTRAS_KEY_COMPLETION_STATUS)
+                mediaLibrarySession?.setMediaButtonPreferences(
+                    listOf(playedButton(status == MediaConstants.EXTRAS_VALUE_COMPLETION_STATUS_FULLY_PLAYED)),
+                )
                 checkpointActiveEpisode(force = true)
             }
 
@@ -93,11 +113,12 @@ class SoughMediaLibraryService : MediaLibraryService() {
                     val epId = extractEpisodeId(item?.mediaId)
                     if (epId != null) {
                         val dur = player.duration.takeIf { it > 0L }
+                        val position = dur ?: player.currentPosition.coerceAtLeast(0L)
                         serviceScope.launch(Dispatchers.IO) {
                             runCatching {
                                 runtime.updatePlaybackProgress(
                                     itemId = epId,
-                                    positionMs = dur ?: player.currentPosition.coerceAtLeast(0L),
+                                    positionMs = position,
                                     durationMs = dur,
                                     played = true,
                                 )
@@ -131,6 +152,7 @@ class SoughMediaLibraryService : MediaLibraryService() {
 
         val session = MediaLibrarySession.Builder(this, player, LibraryCallback())
             .setId(SESSION_ID)
+            .setMediaButtonPreferences(listOf(playedButton(false)))
             .setSessionActivity(sessionActivityPendingIntent)
             .build()
 
@@ -178,6 +200,56 @@ class SoughMediaLibraryService : MediaLibraryService() {
     }
 
     private inner class LibraryCallback : MediaLibrarySession.Callback {
+
+        override fun onConnectAsync(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+        ): ListenableFuture<MediaSession.ConnectionResult> {
+            val result = MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller)
+            if (controller.isTrusted) {
+                result.setAvailableSessionCommands(
+                    MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS
+                        .buildUpon().add(markPlayed).build(),
+                )
+            }
+            return Futures.immediateFuture(result.build())
+        }
+
+        override fun onCustomCommand(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            customCommand: SessionCommand,
+            args: Bundle,
+        ): ListenableFuture<SessionResult> {
+            if (customCommand != markPlayed || !controller.isTrusted) {
+                return Futures.immediateFuture(SessionResult(SessionError.ERROR_NOT_SUPPORTED))
+            }
+            val player = session.player
+            val id = extractEpisodeId(player.currentMediaItem?.mediaId)
+                ?: return Futures.immediateFuture(SessionResult(SessionError.ERROR_INVALID_STATE))
+            val position = player.currentPosition.coerceAtLeast(0L)
+            val duration = player.duration.takeIf { it > 0L }
+            return serviceScope.future {
+                try {
+                    withContext(Dispatchers.IO) {
+                        runtime.updatePlaybackProgress(id, position, duration, played = true)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    return@future SessionResult(SessionError.ERROR_IO)
+                }
+                // The driver may have changed tracks while the write was pending.
+                if (id == extractEpisodeId(player.currentMediaItem?.mediaId)) {
+                    player.pause()
+                    session.setMediaButtonPreferences(listOf(playedButton(true)))
+                }
+                (application as SoughApplication).playedEpisodes.emit(id)
+                mediaLibrarySession?.notifyChildrenChanged(LATEST_ID, Int.MAX_VALUE, null)
+                mediaLibrarySession?.notifyChildrenChanged(PODCASTS_ID, Int.MAX_VALUE, null)
+                SessionResult(SessionResult.RESULT_SUCCESS)
+            }
+        }
 
         override fun onGetLibraryRoot(
             session: MediaLibrarySession,

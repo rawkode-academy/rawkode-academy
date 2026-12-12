@@ -20,6 +20,33 @@ class _TestThemePort implements ThemePlatformPort {
 }
 
 void main() {
+  testWidgets('Now playing marks the active episode and pauses without skipping', (tester) async {
+    final bridge = LocalSoughBridge(seedSamples: true);
+    final theme = ThemeController(platformPort: _TestThemePort(), initialPreset: ThemePresetId.sough);
+    addTearDown(() async {
+      await bridge.pausePlayback();
+      await tester.pumpWidget(const SizedBox.shrink());
+      bridge.dispose();
+      theme.dispose();
+    });
+    await tester.pumpWidget(SoughApp(bridge: bridge, themeController: theme));
+    await tester.pumpAndSettle();
+    final before = await bridge.listQueue();
+    await bridge.playEpisode(before.first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(before.first.title).last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Mark played'));
+    await tester.pumpAndSettle();
+    expect(find.text('Played'), findsOneWidget);
+    expect(find.byTooltip('Play'), findsWidgets);
+    final after = await bridge.listQueue();
+    expect(after.map((ep) => ep.id), before.map((ep) => ep.id));
+    expect(after.first.isPlayed, isTrue);
+    expect(after.last.isPlayed, isFalse);
+    expect((await bridge.countNewItems()).episodes, 2);
+  });
+
   testWidgets('mark by age reaches all shows from Feeds, Shows and Episodes', (tester) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(360, 800);
