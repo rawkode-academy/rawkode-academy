@@ -74,37 +74,30 @@ Future<String?> showSoughPromptDialog(
   String initialValue = '',
   String confirmLabel = 'Save',
 }) async {
-  final ctrl = TextEditingController(text: initialValue);
-  try {
-    final res = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(title),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          decoration: InputDecoration(
-            labelText: label,
-            hintText: hint,
-          ),
-          onSubmitted: (v) => Navigator.of(ctx).pop(v.trim()),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(ctrl.text.trim()),
-            child: Text(confirmLabel),
-          ),
-        ],
+  var value = initialValue;
+  return showDialog<String>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: Text(title),
+      content: TextFormField(
+        initialValue: initialValue,
+        autofocus: true,
+        decoration: InputDecoration(labelText: label, hintText: hint),
+        onChanged: (text) => value = text,
+        onFieldSubmitted: (text) => Navigator.of(ctx).pop(text.trim()),
       ),
-    );
-    return res;
-  } finally {
-    ctrl.dispose();
-  }
+      actions: <Widget>[
+        TextButton(
+          onPressed: () => Navigator.of(ctx).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(ctx).pop(value.trim()),
+          child: Text(confirmLabel),
+        ),
+      ],
+    ),
+  );
 }
 
 /// Shows an adaptive modal bottom sheet wrapping [child] with safe padding.

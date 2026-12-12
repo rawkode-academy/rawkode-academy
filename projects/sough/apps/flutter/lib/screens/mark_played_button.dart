@@ -27,6 +27,7 @@ class _MarkPlayedButtonState extends State<MarkPlayedButton> {
         title: 'Mark older episodes as played',
         label: 'Days since publication',
         initialValue: '30',
+        confirmLabel: 'Review',
       );
       if (!mounted || input == null) return;
       days = int.tryParse(input.trim());
@@ -61,6 +62,7 @@ class _MarkPlayedButtonState extends State<MarkPlayedButton> {
       final scope = show == null
           ? 'across all shows'
           : 'in “${show.displayTitle}”';
+      setState(() => _checking = false);
       final confirmed = await showSoughConfirmDialog(
         context,
         title: 'Mark as played?',
