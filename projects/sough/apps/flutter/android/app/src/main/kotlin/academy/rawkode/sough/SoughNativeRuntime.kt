@@ -7,6 +7,8 @@ internal interface SoughNativeRuntime {
         feedId: String?,
         downloadedOnly: Boolean,
         limit: Int,
+        offset: Int = 0,
+        unplayedOnly: Boolean = false,
     ): List<AutoEpisodeRecord>
 
     suspend fun searchAudioItems(query: String, limit: Int): List<AutoEpisodeRecord>

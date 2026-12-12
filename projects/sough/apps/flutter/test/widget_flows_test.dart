@@ -112,6 +112,10 @@ void main() {
     await tester.tap(find.text('Why Personal Spaces Fit Private Feed Libraries'));
     await tester.pumpAndSettle();
     expect(find.text('Read original webpage'), findsOneWidget);
+    await tester.tap(find.text('Next unread'));
+    await tester.pumpAndSettle();
+    expect(find.text('Calm Reading Surfaces with Android Dynamic Color'), findsOneWidget);
+    expect(find.text('Next unread'), findsNothing);
     await tester.pageBack();
     await tester.pumpAndSettle();
 

@@ -26,6 +26,7 @@ class SoughController extends ChangeNotifier {
         episodes = ItemPager(bridge: bridge, scope: ItemScope.podcasts),
         downloads = ItemPager(bridge: bridge, scope: ItemScope.downloaded),
         videos = ItemPager(bridge: bridge, scope: ItemScope.videos, unreadOnly: true) {
+    articles.includeBookmark = isArticle;
     _playbackSub = bridge.playbackStream.listen((next) {
       final prev = _playback;
       _playback = next;
@@ -44,7 +45,6 @@ class SoughController extends ChangeNotifier {
 
   final SoughBridge bridge;
   StreamSubscription<PlaybackState>? _playbackSub;
-  Timer? _searchDebounce;
 
   /// Paged article list (Articles tab).
   final ItemPager articles;
@@ -78,7 +78,6 @@ class SoughController extends ChangeNotifier {
   ListenFilter _listenFilter = ListenFilter.all;
   ReadFilter _readFilter = ReadFilter.unread;
   String? _selectedFolderId;
-  String _searchQuery = '';
 
   bool _loading = false;
   bool _refreshing = false;
@@ -101,7 +100,6 @@ class SoughController extends ChangeNotifier {
   ListenFilter get listenFilter => _listenFilter;
   ReadFilter get readFilter => _readFilter;
   String? get selectedFolderId => _selectedFolderId;
-  String get searchQuery => _searchQuery;
 
   bool get loading => _loading;
   bool get refreshing => _refreshing;
@@ -143,25 +141,7 @@ class SoughController extends ChangeNotifier {
     if (_selectedFolderId == folderId) return;
     _selectedFolderId = folderId;
     notifyListeners();
-    await Future.wait<void>(<Future<void>>[
-      articles.configure(folderId: folderId, clearFolder: folderId == null),
-      episodes.configure(folderId: folderId, clearFolder: folderId == null),
-    ]);
-  }
-
-  void setSearchQuery(String query) {
-    if (_searchQuery == query) return;
-    _searchQuery = query;
-    notifyListeners();
-    _searchDebounce?.cancel();
-    _searchDebounce = Timer(const Duration(milliseconds: 250), () {
-      unawaited(Future.wait<void>(<Future<void>>[
-        articles.configure(query: query),
-        episodes.configure(query: query),
-        videos.configure(query: query),
-        downloads.configure(query: query),
-      ]));
-    });
+    await articles.configure(folderId: folderId, clearFolder: folderId == null, clearFeed: true);
   }
 
   void clearMessages() {
@@ -498,8 +478,83 @@ class SoughController extends ChangeNotifier {
   Future<void> markItemRead(String itemId, bool read) async {
     await bridge.markItemRead(itemId, read);
     _patchEverywhere(itemId, (i) => i.copyWith(isRead: read));
+    if (articles.unreadOnly) {
+      if (read) {
+        articles.remove(itemId);
+      } else {
+        await articles.reload();
+      }
+    }
     await _refreshSummaries();
     notifyListeners();
+  }
+
+  bool isArticle(FeedItem item) =>
+      (subscriptionFor(item.feedId)?.kind ?? FeedKind.mixed)
+          .classify(isAudio: item.isAudio) == ItemClass.article;
+
+  /// Snapshot IDs before writing so the shrinking unread set cannot skip pages.
+  Future<List<String>> pendingIds({
+    required ItemScope scope,
+    String? feedId,
+    String? folderId,
+    String? query,
+    int? publishedBefore,
+  }) async {
+    const size = 200;
+    final ids = <String>{};
+    for (var offset = 0; ; offset += size) {
+      final page = await bridge.listItems(
+        scope: scope,
+        feedId: feedId,
+        folderId: folderId,
+        query: query,
+        unreadOnly: true,
+        limit: size,
+        offset: offset,
+      );
+      for (final item in page) {
+        if (scope == ItemScope.bookmarks && !isArticle(item)) continue;
+        if (publishedBefore == null ||
+            (item.publishedAt > 0 && item.publishedAt < publishedBefore)) {
+          ids.add(item.id);
+        }
+      }
+      if (page.length < size) return ids.toList();
+    }
+  }
+
+  bool _marking = false;
+  bool get marking => _marking;
+
+  Future<void> markPending(List<String> ids, {required bool episodesOnly}) async {
+    if (_marking || ids.isEmpty) return;
+    _marking = true;
+    notifyListeners();
+    var changed = 0;
+    try {
+      for (final id in ids) {
+        if (episodesOnly) {
+          await bridge.updatePlaybackProgress(id, 0, played: true);
+        } else {
+          await bridge.markItemRead(id, true);
+        }
+        changed++;
+      }
+      final noun = episodesOnly ? 'episode' : 'article';
+      _statusMessage = 'Marked $changed $noun${changed == 1 ? '' : 's'} as '
+          '${episodesOnly ? 'played' : 'read'}.';
+    } catch (e) {
+      _errorMessage = 'Updated $changed of ${ids.length}. $e';
+    } finally {
+      try {
+        await _reloadState();
+        await Future.wait([for (final pager in _extraPagers) pager.reload()]);
+      } finally {
+        _marking = false;
+        notifyListeners();
+      }
+    }
   }
 
   Future<void> markEpisodePlayed(FeedItem episode, bool played) async {
@@ -509,6 +564,7 @@ class SoughController extends ChangeNotifier {
       played: played,
     );
     _patchEverywhere(episode.id, (i) => i.copyWith(isPlayed: played));
+    if (played && episodes.unreadOnly) episodes.remove(episode.id);
     await _refreshSummaries();
     notifyListeners();
   }
@@ -517,18 +573,6 @@ class SoughController extends ChangeNotifier {
     final marked = await bridge.markFeedRead(feedId);
     await _reloadState();
     _statusMessage = 'Marked $marked item${marked == 1 ? '' : 's'} as read.';
-    notifyListeners();
-  }
-
-  /// Marks every article and video feed as read.
-  Future<void> markAllArticlesRead() async {
-    var total = 0;
-    for (final sub in _subscriptions) {
-      if (sub.kind == FeedKind.podcast || newCountFor(sub.id) == 0) continue;
-      total += await bridge.markFeedRead(sub.id);
-    }
-    await _reloadState();
-    _statusMessage = 'Marked $total item${total == 1 ? '' : 's'} as read.';
     notifyListeners();
   }
 
@@ -653,7 +697,6 @@ class SoughController extends ChangeNotifier {
 
   @override
   void dispose() {
-    _searchDebounce?.cancel();
     unawaited(_playbackSub?.cancel());
     articles.dispose();
     episodes.dispose();
