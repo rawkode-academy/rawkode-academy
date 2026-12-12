@@ -84,6 +84,14 @@ class LocalSoughBridge implements SoughBridge {
   Future<void> signOut() async {}
 
   @override
+  Future<void> clearRemoteRecords(String did) =>
+      throw const SoughBridgeException('Remote recovery requires a signed-in Android account.');
+
+  @override
+  Future<void> rebuildRemoteRecords(String did) =>
+      throw const SoughBridgeException('Remote recovery requires a signed-in Android account.');
+
+  @override
   Future<SyncSummary> syncSpace() async {
     throw const SoughBridgeException(
       'Sign in with ATProto on Android to sync your personal space.',

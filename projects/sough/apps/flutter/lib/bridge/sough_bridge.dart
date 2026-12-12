@@ -42,6 +42,8 @@ abstract class SoughBridge {
   Future<void> reopenSignInUrl(String url);
   Future<void> signOut();
   Future<SyncSummary> syncSpace();
+  Future<void> clearRemoteRecords(String did);
+  Future<void> rebuildRemoteRecords(String did);
   Future<int?> caughtUpThrough();
   Future<void> catchUpThrough(int seconds);
   Future<List<SavedItem>> savedItems();

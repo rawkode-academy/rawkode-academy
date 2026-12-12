@@ -1474,6 +1474,80 @@ mod tests {
         assert_eq!(detail.state.position_ms, 22_000);
         assert!(detail.state.is_bookmarked);
     }
+    #[tokio::test]
+    async fn remote_clear_preserves_library_and_outbox_across_reopen() {
+        use sough_core::{
+            SoughEngine,
+            ports::{
+                SpaceTransport,
+                memory::{FixedClock, MemoryFeedFetcher, MemorySpaceTransport},
+            },
+        };
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reset.db");
+        let did = "did:plc:alice";
+        let pds = Arc::new(MemorySpaceTransport::new(did));
+        let fetch = Arc::new(MemoryFeedFetcher::new());
+        let url = "https://pod.example/feed";
+        fetch.register(url,br#"<rss><channel><title>Show</title><item><title>Episode</title><guid>ep</guid><enclosure url="https://pod.example/ep.mp3" type="audio/mpeg"/></item></channel></rss>"#.to_vec()).await;
+        let db = Arc::new(TursoLibraryStore::open(&path).await.unwrap());
+        let engine = SoughEngine::new(db.clone(), fetch.clone(), FixedClock::new(1000));
+        engine.set_transport(Some(pds.clone())).await;
+        let folder = engine.upsert_folder("Shows", None).await.unwrap();
+        engine.subscribe_feed(url, vec![folder.id]).await.unwrap();
+        let id = engine.list_auto_episodes(None, false, 5).await.unwrap()[0]
+            .item
+            .id
+            .clone();
+        engine.enqueue_item(&id, false).await.unwrap();
+        engine.toggle_bookmark(&id, true).await.unwrap();
+        engine.update_preferences(1250, 45, 10).await.unwrap();
+        engine.catch_up_through(999).await.unwrap();
+        engine.sync_space().await.unwrap();
+        engine.download_episode(&id, dir.path()).await.unwrap();
+        engine
+            .update_playback_progress(&id, 12345, Some(90000), None)
+            .await
+            .unwrap();
+        engine.mark_item_read(&id, true).await.unwrap();
+        engine.read_later(&id, true).await.unwrap();
+        let pending = db.list_pending_mutations().await.unwrap();
+        let subs = engine.list_subscriptions().await.unwrap();
+        let folders = engine.list_folders().await.unwrap();
+        let detail = engine.get_item_detail(&id).await.unwrap();
+        let saved = engine.saved_items().await.unwrap();
+        let queue = db.get_queue().await.unwrap();
+        let prefs = db.get_preferences().await.unwrap();
+        let downloads = db.list_downloads().await.unwrap();
+        assert_eq!(pending.len(), 1);
+        engine.clear_remote_records(did).await.unwrap();
+        drop(engine);
+        drop(db);
+
+        let db = Arc::new(TursoLibraryStore::open(&path).await.unwrap());
+        let reopened = SoughEngine::new(db.clone(), fetch, FixedClock::new(1100));
+        reopened.set_transport(Some(pds.clone())).await;
+        assert!(reopened.sync_space().await.is_err());
+        let space = pds.ensure_library_space().await.unwrap();
+        assert_eq!(pds.list_records(&space).await.unwrap().len(), 0);
+        assert_eq!(db.list_pending_mutations().await.unwrap(), pending);
+        assert_eq!(reopened.list_subscriptions().await.unwrap(), subs);
+        assert_eq!(reopened.list_folders().await.unwrap(), folders);
+        assert_eq!(reopened.get_item_detail(&id).await.unwrap(), detail);
+        assert_eq!(reopened.saved_items().await.unwrap(), saved);
+        assert_eq!(reopened.caught_up_through().await.unwrap(), Some(999));
+        assert_eq!(db.get_queue().await.unwrap(), queue);
+        assert_eq!(db.get_preferences().await.unwrap(), prefs);
+        assert_eq!(db.list_downloads().await.unwrap(), downloads);
+        reopened.upsert_folder("After clear", None).await.unwrap();
+        reopened.rebuild_remote_records(did).await.unwrap();
+        assert_eq!(reopened.sync_space().await.unwrap().pushed, 0);
+        assert_eq!(reopened.get_item_detail(&id).await.unwrap(), detail);
+        assert_eq!(reopened.saved_items().await.unwrap(), saved);
+        assert_eq!(reopened.list_folders().await.unwrap().len(), 2);
+        assert_eq!(db.list_pending_mutations().await.unwrap().len(), 0);
+    }
     fn sub(id: &str, kind: FeedKind) -> Subscription {
         Subscription {
             id: id.into(),

@@ -177,6 +177,8 @@ pub struct AccountStatus {
     pub last_sync_at: Option<i64>,
     /// Number of queued local changes waiting for sync.
     pub pending_mutations: u32,
+    /// Persistent recovery phase while ordinary sync is suspended.
+    pub remote_reset_state: Option<String>,
 }
 
 /// Subscription folder DTO.
@@ -667,6 +669,7 @@ impl SoughClient {
         let space_uri = engine.store().get_space_uri().await?;
         let last_sync_at = engine.store().get_last_sync_at().await?;
         let pending_mutations = engine.pending_mutation_count().await?;
+        let remote_reset_state = engine.remote_reset_state().await?;
         Ok(match &session {
             Some(s) => AccountStatus {
                 signed_in: true,
@@ -676,6 +679,7 @@ impl SoughClient {
                 space_uri,
                 last_sync_at,
                 pending_mutations,
+                remote_reset_state,
             },
             None => AccountStatus {
                 signed_in: false,
@@ -685,6 +689,7 @@ impl SoughClient {
                 space_uri,
                 last_sync_at,
                 pending_mutations,
+                remote_reset_state,
             },
         })
     }
@@ -750,7 +755,9 @@ impl SoughClient {
         };
         self.session_store.save(&persisted)?;
         self.attach_session(engine, persisted.clone()).await?;
-        let _ = engine.sync_space().await?;
+        if engine.remote_reset_state().await?.is_none() {
+            engine.sync_space().await?;
+        }
         self.account_status().await
     }
 
@@ -813,6 +820,23 @@ impl SoughClient {
     pub async fn sync_space(&self) -> Result<SyncSummaryInfo> {
         let engine = self.engine().await?;
         Ok(engine.sync_space().await?.into())
+    }
+
+    /// Deletes the signed-in account's remote Sough records only.
+    pub async fn clear_remote_records(&self, confirmed_did: String) -> Result<()> {
+        Ok(self
+            .engine()
+            .await?
+            .clear_remote_records(&confirmed_did)
+            .await?)
+    }
+    /// Seeds the cleared library from this device.
+    pub async fn rebuild_remote_records(&self, confirmed_did: String) -> Result<()> {
+        Ok(self
+            .engine()
+            .await?
+            .rebuild_remote_records(&confirmed_did)
+            .await?)
     }
 
     /// Current inclusive checkpoint.

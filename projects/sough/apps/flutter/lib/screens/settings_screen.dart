@@ -26,6 +26,25 @@ class SettingsScreen extends StatefulWidget {
 class _SettingsScreenState extends State<SettingsScreen> {
   final TextEditingController _handleCtrl = TextEditingController();
 
+  Future<void> _confirmRecovery({required bool rebuild}) async {
+    final ctrl = widget.controller;
+    final account = ctrl.accountStatus;
+    final did = account.did;
+    if (did == null) return;
+    final name = account.handle ?? did;
+    final confirmed = await showSoughConfirmDialog(
+      context,
+      title: rebuild ? 'Rebuild from this device?' : 'Clear remote Sough records?',
+      message: rebuild
+          ? 'Upload the feeds, folders, saves, Up Next, playback settings and catch-up time on this device to $name. Sync resumes after verification.'
+          : 'Delete all Sough records on the PDS for $name, including old activity and any saves found only there. This cannot be undone.\n\n'
+            'This device keeps its library, downloads, progress and pending changes. Sync pauses here. Keep other devices offline until you rebuild.',
+      confirmLabel: rebuild ? 'Rebuild and resume' : 'Delete remote records',
+      destructive: !rebuild,
+    );
+    if (confirmed && mounted) await ctrl.recoverRemote(did, rebuild: rebuild);
+  }
+
   @override
   void dispose() {
     _handleCtrl.dispose();
@@ -48,7 +67,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             SoughSection(
               title: 'ATProto personal space',
               footer:
-                  'Sough runs 100% locally without requiring an account. Signing in stores your private folders, subscriptions, progress, queue, and defaults in an ATProto space on your PDS.',
+                  'Sough syncs your feeds, folders, saved items, Up Next, catch-up time and playback settings. Reading and playback progress stay on this device.',
               groupPadding: SoughInsets.card,
               divideChildren: false,
               children: <Widget>[
@@ -107,21 +126,50 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           ),
                     ),
                   ],
+                  if (status.syncPaused || ctrl.recovering) ...[
+                    const SizedBox(height: SoughSpacing.sm),
+                    Text(
+                      ctrl.recovering
+                          ? 'Updating remote records… Your library stays on this device.'
+                          : switch (status.remoteResetState) {
+                              'cleared' => 'Sync paused. Remote records cleared. Rebuild from this device when ready.',
+                              'rebuilding' => 'Sync paused. Rebuild incomplete. Retry to verify the upload.',
+                              _ => 'Sync paused. Clearing is incomplete. Retry to finish.',
+                            },
+                      style: Theme.of(context).textTheme.bodyMedium,
+                    ),
+                  ],
                   const SizedBox(height: SoughSpacing.md),
                   Wrap(
                     spacing: SoughSpacing.xs,
                     runSpacing: SoughSpacing.xs,
                     children: <Widget>[
-                      FilledButton.icon(
-                        onPressed: ctrl.syncing ? null : ctrl.syncNow,
-                        icon: const Icon(Icons.sync, size: 18),
-                        label: Text(ctrl.syncing ? 'Syncing…' : 'Sync now'),
-                      ),
+                      if (!status.syncPaused)
+                        FilledButton.icon(
+                          onPressed: ctrl.syncing ? null : ctrl.syncNow,
+                          icon: const Icon(Icons.sync, size: 18),
+                          label: Text(ctrl.syncing ? 'Syncing…' : 'Sync now'),
+                        )
+                      else if (status.remoteResetState == 'cleared' || status.remoteResetState == 'rebuilding')
+                        FilledButton.icon(
+                          onPressed: ctrl.syncing ? null : () => _confirmRecovery(rebuild: true),
+                          icon: const Icon(Icons.cloud_upload_outlined, size: 18),
+                          label: const Text('Rebuild from this device'),
+                        ),
                       OutlinedButton.icon(
                         onPressed: ctrl.syncing ? null : ctrl.signOut,
                         icon: const Icon(Icons.logout, size: 18),
                         label: const Text('Sign out'),
                       ),
+                      if (status.did != null)
+                        TextButton.icon(
+                          onPressed: ctrl.recovering ? null : () => _confirmRecovery(rebuild: false),
+                          style: TextButton.styleFrom(foregroundColor: scheme.error),
+                          icon: const Icon(Icons.delete_outline, size: 18),
+                          label: Text(status.remoteResetState == 'clearing'
+                              ? 'Retry clearing remote records'
+                              : 'Clear remote records'),
+                        ),
                     ],
                   ),
                 ] else ...<Widget>[

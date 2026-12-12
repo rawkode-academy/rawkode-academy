@@ -42,6 +42,7 @@ pub struct SoughEngine<S, F, C> {
     fetcher: Arc<F>,
     clock: C,
     changes: tokio::sync::Mutex<()>,
+    recovery: tokio::sync::Mutex<()>,
     transport: RwLock<Option<Arc<dyn SpaceTransport>>>,
 }
 
@@ -53,6 +54,7 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
             fetcher,
             clock,
             changes: tokio::sync::Mutex::new(()),
+            recovery: tokio::sync::Mutex::new(()),
             transport: RwLock::new(None),
         }
     }
@@ -956,6 +958,48 @@ impl<S: LocalStore, F: FeedFetcher, C: Clock> SoughEngine<S, F, C> {
     pub async fn pending_mutation_count(&self) -> Result<u32> {
         let count = self.store.list_pending_mutations().await?.len();
         Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
+    /// Recovery phase, persisted across app restarts and sign-out.
+    pub async fn remote_reset_state(&self) -> Result<Option<String>> {
+        crate::sync::reset::state(self.store.as_ref()).await
+    }
+
+    /// Pauses sync and clears only this account's remote Sough records.
+    pub async fn clear_remote_records(&self, confirmed_did: &str) -> Result<()> {
+        let _recovery = self.recovery.lock().await;
+        // Signal an in-flight sync before waiting for the mutation lock. It
+        // can stop between requests without cancelling an open DB transaction.
+        {
+            let session = self.transport.read().await;
+            let pds = session
+                .as_deref()
+                .ok_or_else(|| Error::NotAuthorized("Sign in before clearing records".into()))?;
+            crate::sync::reset::begin_clear(self.store.as_ref(), pds, confirmed_did).await?;
+        }
+        let _guard = self.changes.lock().await;
+        let transport = self.transport.read().await;
+        let pds = transport
+            .as_deref()
+            .ok_or_else(|| Error::NotAuthorized("Sign in before clearing records".into()))?;
+        crate::sync::reset::clear(self.store.as_ref(), pds, confirmed_did).await
+    }
+
+    /// Uploads the local durable library, resuming sync only after verification.
+    pub async fn rebuild_remote_records(&self, confirmed_did: &str) -> Result<()> {
+        let _recovery = self.recovery.lock().await;
+        let _guard = self.changes.lock().await;
+        let transport = self.transport.read().await;
+        let pds = transport
+            .as_deref()
+            .ok_or_else(|| Error::NotAuthorized("Sign in before rebuilding records".into()))?;
+        crate::sync::reset::rebuild(
+            self.store.as_ref(),
+            pds,
+            confirmed_did,
+            self.clock.now_secs(),
+        )
+        .await
     }
 
     /// Synchronises the local library bidirectionally with the signed-in ATProto space.

@@ -79,10 +79,12 @@ class AccountStatus {
     this.spaceUri,
     this.lastSyncAt,
     this.pendingMutations = 0,
+    this.remoteResetState,
   });
 
   const AccountStatus.localOnly({
     this.pendingMutations = 0,
+    this.remoteResetState,
     this.lastSyncAt,
   })  : signedIn = false,
         handle = null,
@@ -97,6 +99,7 @@ class AccountStatus {
         pds: map['pds'] as String?,
         spaceUri: map['spaceUri'] as String?,
         lastSyncAt: (map['lastSyncAt'] as num?)?.toInt(),
+        remoteResetState: map['remoteResetState'] as String?,
         pendingMutations: (map['pendingMutations'] as num?)?.toInt() ?? 0,
       );
 
@@ -107,6 +110,8 @@ class AccountStatus {
   final String? spaceUri;
   final int? lastSyncAt;
   final int pendingMutations;
+  final String? remoteResetState;
+  bool get syncPaused => remoteResetState != null;
 
   AccountStatus copyWith({
     bool? signedIn,
@@ -125,6 +130,7 @@ class AccountStatus {
         spaceUri: spaceUri ?? this.spaceUri,
         lastSyncAt: lastSyncAt ?? this.lastSyncAt,
         pendingMutations: pendingMutations ?? this.pendingMutations,
+        remoteResetState: remoteResetState,
       );
 }
 

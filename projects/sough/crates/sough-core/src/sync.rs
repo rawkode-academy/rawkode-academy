@@ -1,5 +1,7 @@
 //! Lexicon serialisation and explicit outbox sync against an ATProto personal space.
 
+pub(crate) mod reset;
+
 use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{Value, json};
@@ -556,6 +558,7 @@ async fn reconcile_time(
             ));
         }
     }
+    reset::require_running(store).await?;
     if let Some(t) = local.max(remote) {
         if t > now {
             return Err(Error::Protocol("Local checkpoint is in the future".into()));
@@ -704,6 +707,7 @@ async fn flush(
     let deleted_folders =
         detach_memberships(store, remote, &mut pending, summary.synced_at).await?;
     let first = store.get_last_sync_at().await?.is_none();
+    reset::require_running(store).await?;
     reconcile_time(
         store,
         transport,
@@ -720,6 +724,7 @@ async fn flush(
         _ => 1,
     });
     for mut p in pending {
+        reset::require_running(store).await?;
         let key = (p.collection.clone(), p.rkey.clone());
         if p.collection == nsid::SAVED {
             merge_reasons(&mut p, remote.get(&key));
@@ -772,6 +777,7 @@ async fn flush(
             remote.remove(&key);
             summary.deleted += 1;
         }
+        reset::require_running(store).await?;
         clear(store, &p).await?;
     }
     Ok(())
@@ -846,6 +852,7 @@ pub async fn run_sync<S: LocalStore, C: Clock>(
     transport: &dyn SpaceTransport,
     clock: &C,
 ) -> Result<SyncSummary> {
+    reset::require_running(store).await?;
     let expected = SpaceRef::personal_library(transport.did());
     if let Some(bound) = store.get_space_uri().await? {
         if bound != expected.as_str() || !transport.library_exists().await? {
@@ -881,11 +888,13 @@ pub async fn run_sync<S: LocalStore, C: Clock>(
         pulled: u32::try_from(records.len()).unwrap_or(u32::MAX),
         ..Default::default()
     };
+    reset::require_running(store).await?;
     migrate(store, &records, now).await?;
     flush(store, transport, &expected, &mut records, &mut summary).await?;
     if !records.is_empty() || summary.pushed > 0 || summary.deleted > 0 {
         store.set_meta("repo-established", Some("1")).await?;
     }
+    reset::require_running(store).await?;
     apply(store, &records).await?;
     store.set_last_sync_at(Some(now)).await?;
     Ok(summary)

@@ -23,13 +23,14 @@ async fn syncs_library_to_real_pds_personal_space() {
     };
     let devnet: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let alice = &devnet["accounts"]["alice"];
-    assert!(
-        alice["pds"]
-            .as_str()
-            .unwrap()
-            .starts_with("http://localhost:")
-    );
-
+    let _: u16 = alice["pds"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("http://localhost:")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(alice["handle"], "alice.test");
     let session = Session::login(
         Xrpc::new().with_insecure_local(true),
         alice["pds"].as_str().unwrap(),
@@ -180,6 +181,41 @@ async fn syncs_library_to_real_pds_personal_space() {
             .unwrap()
             .contains(&stale)
     );
+    // Start recovery with stale server data, an unsynced local edit and an
+    // obsolete legacy record. No part of the remote listing may be imported.
+    let did = transport.did();
+    assert_eq!(did, alice["did"]);
+    engine_a.upsert_folder("Only on phone", None).await.unwrap();
+    let pending = engine_a.pending_mutation_count().await.unwrap();
+    let folders = engine_a.list_folders().await.unwrap();
+    let prefs = engine_a.get_preferences().await.unwrap();
+    transport
+        .put_record(
+            &space,
+            &sough_core::model::SpaceRecord {
+                collection: nsid::ITEM_STATE.into(),
+                rkey: "i_legacy".into(),
+                value: serde_json::json!({"$type":nsid::ITEM_STATE,"positionMs":10}),
+            },
+        )
+        .await
+        .unwrap();
+    engine_a.clear_remote_records(did).await.unwrap();
+    assert_eq!(transport.list_records(&space).await.unwrap().len(), 0);
+    assert!(engine_a.sync_space().await.is_err());
+    assert_eq!(engine_a.pending_mutation_count().await.unwrap(), pending);
+    assert_eq!(engine_a.list_folders().await.unwrap(), folders);
+    assert_eq!(engine_a.get_preferences().await.unwrap(), prefs);
+    assert_eq!(engine_a.list_subscriptions().await.unwrap().len(), 0);
+    assert_eq!(engine_a.caught_up_through().await.unwrap(), Some(9900));
+    engine_a.rebuild_remote_records(did).await.unwrap();
+    assert_eq!(engine_a.pending_mutation_count().await.unwrap(), 0);
+    assert_eq!(engine_a.sync_space().await.unwrap().pushed, 0);
+    let restored = transport.list_records(&space).await.unwrap();
+    assert_eq!(restored.len(), 4);
+    for c in [nsid::CATCHUP, nsid::PREFERENCES, nsid::QUEUE, nsid::FOLDER] {
+        assert!(restored.iter().any(|r| r.collection == c));
+    }
 }
 
 #[tokio::test]

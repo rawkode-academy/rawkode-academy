@@ -117,6 +117,14 @@ class MethodChannelSoughBridge implements SoughBridge {
   Future<void> signOut() => _invoke<void>('signOut');
 
   @override
+  Future<void> clearRemoteRecords(String did) =>
+      _invoke<void>('clearRemoteRecords', {'did': did});
+
+  @override
+  Future<void> rebuildRemoteRecords(String did) =>
+      _invoke<void>('rebuildRemoteRecords', {'did': did});
+
+  @override
   Future<SyncSummary> syncSpace() async {
     final map = await _invoke<Map<dynamic, dynamic>>('syncSpace');
     return SyncSummary.fromMap(_asStringKeyMap(map));

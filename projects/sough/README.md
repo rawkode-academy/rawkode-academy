@@ -85,6 +85,27 @@ older than 24 hours and protects saves, Up Next, downloads and active playback.
 Local resume positions and first-seen identifiers can outlive the cached body.
 The cache policy does not expire deliberate saves.
 
+## Reset a failed sync from Android
+
+Keep other devices offline until the rebuild finishes. Older clients can
+republish stale records, and other devices can interpret missing records as
+deletions. Only the device performing the reset pauses automatically.
+
+1. Open **Settings → ATProto personal space → Clear remote records**. Check
+   the account and confirm **Delete remote records**. This removes live Sough
+   subscriptions, folders, saves, catch-up, queue, preferences and legacy item
+   state in that account's personal Sough space. Remote-only data is lost.
+   The space itself and other applications' records are left alone.
+2. The device retains its library, downloads, playback positions and pending
+   changes. Sync stays paused across restarts and reconnects. If deletion
+   fails, use **Retry clearing remote records**. You can keep using the
+   local library while paused.
+3. When ready, choose **Rebuild from this device** and confirm **Rebuild and
+   resume**. Sough uploads the current durable library, including changes
+   made while paused. It verifies the result before retiring pending changes
+   and resuming sync. If another writer added conflicting data, inspect the
+   other devices before deciding whether to clear again.
+
 ## Migration and release gates
 
 Keep this change out of Play until the following checks are resolved.
@@ -113,7 +134,7 @@ Merging to main can trigger the Play workflow.
    migration markers are per installation. A fresh installation can reimport
    a removed bookmark while the obsolete source survives. Finish verified
    cleanup before allowing normal multi-device edits.
-4. **Keep cleanup isolated.** The only cleanup executor lives in the
+4. **Keep cleanup isolated.** The selective legacy cleanup executor lives in the
    disposable integration test. Run `scripts/devnet.sh` with Node 24.
    The test targets an empty localhost test account, migrates and verifies
    mixed records, deletes only inventoried legacy item states and old folder

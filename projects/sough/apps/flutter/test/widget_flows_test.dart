@@ -40,7 +40,88 @@ class _PersonalBridge extends LocalSoughBridge {
   }
 }
 
+class _RecoveryBridge extends _PersonalBridge {
+  String? phase;
+  int clears = 0;
+  int rebuilds = 0;
+  int syncs = 0;
+
+  @override
+  Future<AccountStatus> accountStatus() async => AccountStatus(
+        signedIn: true,
+        handle: 'alice.test',
+        did: 'did:plc:alice',
+        pendingMutations: 123,
+        remoteResetState: phase,
+      );
+
+  @override
+  Future<SyncSummary> syncSpace() async {
+    syncs++;
+    return super.syncSpace();
+  }
+
+  @override
+  Future<void> clearRemoteRecords(String did) async {
+    expect(did, 'did:plc:alice');
+    clears++;
+    phase = 'cleared';
+  }
+
+  @override
+  Future<void> rebuildRemoteRecords(String did) async {
+    expect(did, 'did:plc:alice');
+    rebuilds++;
+    phase = null;
+  }
+}
+
 void main() {
+  testWidgets('remote clear requires confirmation and a separate rebuild', (tester) async {
+    final bridge = _RecoveryBridge();
+    await bridge.catchUpThrough(123);
+    final theme = ThemeController(platformPort: _TestThemePort(), initialPreset: ThemePresetId.sough);
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      bridge.dispose();
+      theme.dispose();
+    });
+    Future<void> tap(String label) async {
+      final target = find.text(label);
+      await tester.ensureVisible(target);
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> openSettings() async {
+      await tester.pumpWidget(SoughApp(bridge: bridge, themeController: theme));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(Icons.settings_outlined));
+      await tester.pumpAndSettle();
+    }
+
+    await openSettings();
+    await tap('Clear remote records');
+    expect(find.textContaining('PDS for alice.test'), findsOneWidget);
+    await tap('Cancel');
+    expect(bridge.clears, 0);
+    await tap('Clear remote records');
+    await tap('Delete remote records');
+    expect(bridge.clears, 1);
+    expect(bridge.rebuilds, 0);
+    expect(find.text('123 pending'), findsOneWidget);
+    expect(find.text('Sync now'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await openSettings();
+    expect(bridge.syncs, 1);
+    expect(find.text('How far back do you want to go?'), findsNothing);
+    await tap('Rebuild from this device');
+    await tap('Rebuild and resume');
+    expect(bridge.rebuilds, 1);
+    expect(find.text('Sync now'), findsOneWidget);
+    expect(await bridge.caughtUpThrough(), 123);
+  });
+
   for (final action in ['dismiss', '7 days', 'offline', 'restored']) {
     testWidgets('lookback $action', (tester) async {
       final bridge = _PersonalBridge()..offline = action == 'offline';
