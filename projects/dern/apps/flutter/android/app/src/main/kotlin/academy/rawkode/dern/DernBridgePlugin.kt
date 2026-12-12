@@ -249,6 +249,9 @@ class DernBridgePlugin(
                     try {
                         val value = dispatcher.dispatch(call)
                         replySuccess(value)
+                    } catch (_: LinkageError) {
+                        // Native loading failures are Errors and bypass the Exception handler.
+                        replyError("NATIVE_UNAVAILABLE", "Dern could not load its native library. Check for an app update.", null)
                     } catch (e: UnsupportedOperationException) {
                         replyError("UNIMPLEMENTED", e.message ?: "Method not implemented", null)
                     } catch (e: DernSessionExpiredException) {
