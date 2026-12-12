@@ -448,7 +448,7 @@ impl Sponsor {
                     &ctx.did,
                     account.root(),
                     &pending.public,
-                    &pending.name,
+                    "Device",
                     pending.kind,
                     ctx.now,
                 )?,
@@ -459,7 +459,7 @@ impl Sponsor {
                     &ctx.did,
                     keys,
                     &pending.public,
-                    &pending.name,
+                    "Device",
                     pending.kind,
                     ctx.now,
                 )?,
@@ -656,7 +656,7 @@ impl Joiner {
 
                 // Checks the root record, then the chain from it down to the cert.
                 let VerifiedDevice { public, .. } = cert::verify_chain(&did, &root, &chain, &cert)?;
-                if public != ctx.keys.public() || cert.kind != ctx.kind || cert.name != ctx.name {
+                if public != ctx.keys.public() || cert.kind != ctx.kind || cert.name != "Device" {
                     return Err(Error::Protocol("certificate is not for this device".into()));
                 }
                 let identity = Box::new(LocalIdentity {
@@ -858,10 +858,12 @@ mod tests {
         let (joiner, _) = joiner.handle(JoinerEvent::Approved).unwrap();
 
         let (sponsor, sfx) = sponsor.handle(SponsorEvent::Approved).unwrap();
+        assert!(matches!(&sfx[0], SponsorEffect::PublishDevice(cert) if cert.name == "Device"));
         let (joiner, jfx) = joiner.handle(JoinerEvent::Received(sent_s(&sfx))).unwrap();
         let Joiner::Enrolled(identity) = &joiner else {
             panic!("joiner not enrolled")
         };
+        assert_eq!(identity.name, "phone");
         assert!(identity.account.is_none(), "no account keys cross the wire");
         let (sponsor, sfx) = sponsor
             .handle(SponsorEvent::Received(sent_j(&jfx)))

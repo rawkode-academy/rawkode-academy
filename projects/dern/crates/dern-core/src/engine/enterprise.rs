@@ -141,7 +141,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             ));
         }
         let personal = Self::personal_vault(&self.me.did)?;
-        let view = self.open_vault(&personal).await?;
+        let view = self.open_for_write(&personal).await?;
         let travel = read_travel_state(&self.trust).await?;
         let now = self.clock.now();
         let mut to_save = index.clone();
@@ -183,7 +183,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         machine: &MachinePublic,
         ttl: u64,
     ) -> Result<Bundle> {
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_write(vault).await?;
         let env = self.env_from_view(&view)?;
         let (root, chain) = self.my_chain().await?;
         let (cert, above) = chain
@@ -504,7 +504,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         requested_ttl_secs: Option<u64>,
     ) -> Result<IssuedWorkloadBundle> {
         self.require_travel_accessible(vault).await?;
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_write(vault).await?;
         let env = self.env_from_view(&view)?;
         let (root, chain) = self.my_chain().await?;
         let (cert, above) = chain

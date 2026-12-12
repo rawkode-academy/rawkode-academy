@@ -2935,6 +2935,10 @@ async fn expires_at_enforced_against_signed_created_at_and_auto_sweep_detects_me
     );
     assert!(view_exp.item("valid").is_ok());
 
+    assert!(matches!(
+        alice.trash_item(&team, "valid").await,
+        Err(Error::NotAuthorized(_))
+    ));
     // Sweep removes Bob, then re-share with Carol + test revocation_alerts & sweep_auto.
     let swept = alice.sweep(&team).await.unwrap();
     assert_eq!(swept, vec!["did:plc:bob".to_owned()]);
@@ -2974,6 +2978,10 @@ async fn expires_at_enforced_against_signed_created_at_and_auto_sweep_detects_me
         alerted.revocation_alerts
     );
 
+    assert!(matches!(
+        alice.set_item_favorite(&team, "valid", true).await,
+        Err(Error::NotAuthorized(_))
+    ));
     // `sweep_auto` rotates the vault key automatically on revocation alerts!
     let auto_out = alice.sweep_auto(&team).await.unwrap();
     assert!(auto_out.rotated_for_revocations);

@@ -719,7 +719,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     /// Deletes an item immediately by writing a tombstone version. Deleting a
     /// link removes only the link.
     pub async fn delete_item(&self, vault: &VaultRef, name: &str) -> Result<()> {
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_write(vault).await?;
         let cur = view.item(name)?;
         let mut tomb = cur.plaintext.clone();
         tomb.deleted = true;
@@ -739,7 +739,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     /// Moves an active or archived item to Trash (`deleted_at = Some(now)`),
     /// keeping its payload intact for restore.
     pub async fn trash_item(&self, vault: &VaultRef, name_or_id: &str) -> Result<ItemRecord> {
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_write(vault).await?;
         let cur = find_user_item(&view, name_or_id)?;
         if cur.plaintext.deleted || cur.plaintext.is_trashed() {
             return Err(Error::Protocol(format!(
@@ -762,7 +762,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         vault: &VaultRef,
         name_or_id: &str,
     ) -> Result<ItemRecord> {
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_write(vault).await?;
         let cur = find_trashed_item(&view, name_or_id)?;
         let mut restored = cur.plaintext.clone();
         restored.deleted = false;
@@ -784,7 +784,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         vault: &VaultRef,
         name_or_id: &str,
     ) -> Result<ItemRecord> {
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_write(vault).await?;
         let cur = find_trashed_item(&view, name_or_id)?;
         let blob_ids: Vec<String> = cur
             .plaintext
@@ -818,7 +818,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         name_or_id: &str,
         favorite: bool,
     ) -> Result<ItemRecord> {
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_write(vault).await?;
         let cur = find_user_item(&view, name_or_id)?;
         if cur.plaintext.deleted || cur.plaintext.is_trashed() {
             return Err(Error::Protocol("cannot update a trashed item".into()));
@@ -836,7 +836,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         name_or_id: &str,
         archived: bool,
     ) -> Result<ItemRecord> {
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_write(vault).await?;
         let cur = find_user_item(&view, name_or_id)?;
         if cur.plaintext.deleted || cur.plaintext.is_trashed() {
             return Err(Error::Protocol("cannot archive a trashed item".into()));
@@ -870,10 +870,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         name_or_id: &str,
         version: u64,
     ) -> Result<ItemRecord> {
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_write(vault).await?;
         let cur = find_any_item(&view, name_or_id)?;
         if let Some((target, target_name)) = trusted_link(&view, cur)? {
-            let target_view = self.open_vault(&target).await?;
+            let target_view = self.open_for_write(&target).await?;
             let target_cur = find_any_item(&target_view, &target_name)?;
             return self
                 .restore_version_in(&target_view, &target_cur.record.item_id, version)
@@ -942,7 +942,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 "item names starting with '.' and dern.* types are reserved".into(),
             ));
         }
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_write(vault).await?;
         let cur = view.item_by_id(item_id)?;
         let mut items = Self::item_data(&view);
         if !chosen.archived {
@@ -982,7 +982,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         item_id: &str,
         branch_digest: [u8; 32],
     ) -> Result<ItemRecord> {
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_write(vault).await?;
         let winner = view.item_by_id(item_id)?;
         let chosen = if winner.record.digest() == branch_digest {
             winner
@@ -1243,10 +1243,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         item_name_or_id: &str,
         blob_id: &str,
     ) -> Result<ItemRecord> {
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_write(vault).await?;
         let cur = find_user_item(&view, item_name_or_id)?;
         if let Some((target_vault, target_name)) = trusted_link(&view, cur)? {
-            let target_view = self.open_vault(&target_vault).await?;
+            let target_view = self.open_for_write(&target_vault).await?;
             let target_cur = find_user_item(&target_view, &target_name)?;
             return self
                 .delete_attachment_in(&target_view, target_cur, blob_id)
@@ -1547,7 +1547,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         vault: &VaultRef,
         retention_secs: u64,
     ) -> Result<CompactionReport> {
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_write(vault).await?;
         self.require_authority_owner(&view)?;
         if has_pending_rotation(&self.trust, vault).await? {
             return Err(Error::Protocol(

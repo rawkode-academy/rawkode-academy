@@ -12,7 +12,7 @@ if (action === 'create') {
   writeFileSync(file, JSON.stringify({
     jwk: privateKey.export({ format: 'jwk' }),
     seed: randomBytes(32).toString('base64url'),
-  }), { flag: 'wx', mode: 0o600 })
+  }), { flag: 'w', mode: 0o600 })
 }
 const { jwk, seed } = JSON.parse(readFileSync(file))
 const cose = Buffer.concat([

@@ -161,18 +161,38 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Self::ensure_new_account(&net).await?;
         let account = AccountKeys::generate();
         let set = RecoverySet::seal(net.did(), rp, &account, factors)?;
-        let rkey = RecoverySet::rkey(&account.root().verifying_key());
+        let root = account.root().verifying_key();
         // Device certificates are public. Keep the descriptive label local.
         let (mut engine, personal) = Self::bootstrap(net, trust, clock, account, "Device").await?;
         device_name.clone_into(&mut engine.me.name);
         engine
-            .put_record_if_match(
-                &personal,
-                &Self::record(nsid::PASSKEY_RECOVERY, rkey, &set),
-                crate::ports::RecordPrecondition::MustNotExist,
-            )
+            .publish_recovery_set(&personal, rp, &root, &set)
             .await?;
         Ok(engine)
+    }
+
+    // Require a complete, verifiable read-back even when the PDS reports
+    // success. A later withholding attack still needs independent backups.
+    async fn publish_recovery_set(
+        &self,
+        personal: &VaultRef,
+        rp: &str,
+        root: &VerifyingKey,
+        set: &RecoverySet,
+    ) -> Result<()> {
+        self.put_record_if_match(
+            personal,
+            &Self::record(nsid::PASSKEY_RECOVERY, RecoverySet::rkey(root), set),
+            crate::ports::RecordPrecondition::MustNotExist,
+        )
+        .await?;
+        let snapshot = self.net.snapshot(personal, None).await?;
+        if snapshot.vault != *personal {
+            return Err(Error::Protocol("unexpected recovery vault".into()));
+        }
+        let did = &self.me.did;
+        RecoverySet::from_snapshot(&snapshot, did, root)?
+            .verify(&crate::recovery_prf::prf_input(did, rp), root)
     }
 
     /// Recover with one independent passkey. Never fall back to a password.
@@ -276,18 +296,8 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 self.confirmed_account(member).await?;
             }
         }
-        self.put_record_if_match(
-            &personal,
-            &Self::record(nsid::PASSKEY_RECOVERY, RecoverySet::rkey(&root), &set),
-            crate::ports::RecordPrecondition::MustNotExist,
-        )
-        .await?;
-        let snapshot = self.net.snapshot(&personal, None).await?;
-        if snapshot.vault != personal {
-            return Err(Error::Protocol("unexpected recovery vault".into()));
-        }
-        RecoverySet::from_snapshot(&snapshot, did, &root)?
-            .verify(&crate::recovery_prf::prf_input(did, rp), &root)?;
+        self.publish_recovery_set(&personal, rp, &root, &set)
+            .await?;
         let record = self.rotate_root_key(&old, &next).await?;
         for v in &vaults {
             let view = self.open_for_write(v).await?;
@@ -452,7 +462,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
         let new_acct_kem = new_account.account().public_key();
         for vault in self.list_vaults().await? {
-            if let Ok(view) = self.open_vault(&vault).await
+            if let Ok(view) = self.open_for_write(&vault).await
                 && view
                     .log
                     .members()
@@ -556,7 +566,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
     async fn record_contact(&self, did: &str, fingerprint: &str) -> Result<()> {
         let personal = Self::personal_vault(&self.me.did)?;
-        let view = match self.open_vault(&personal).await {
+        let view = match self.open_for_write(&personal).await {
             Ok(v) => v,
             Err(Error::NotFound(_) | Error::NotAuthorized(_)) => return Ok(()),
             Err(e) => return Err(e),
@@ -868,7 +878,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let mut outcome = RevokeOutcome::default();
         for vault in self.list_vaults().await? {
             let result = async {
-                let view = self.open_vault(&vault).await?;
+                let view = self.open_for_rotation(&vault).await?;
                 if view.vault.authority() == self.me.did
                     && view.log.members().get(&self.me.did) == Some(&Role::Owner)
                 {
@@ -909,6 +919,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             // stand in, verified again.
             let account = match account {
                 Err(e @ Error::Port { .. }) if allow_cached => {
+                    warnings.push(format!("using cached account for {did}"));
                     self.cached_account(did).await?.ok_or(e)
                 }
                 Err(e @ Error::Port { .. }) => return Err(e),

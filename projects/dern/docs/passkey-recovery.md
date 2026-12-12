@@ -31,7 +31,7 @@ Treat the personal data server (PDS) as hostile. It can copy records and
 blobs, count recovery credentials, observe activity, withhold records and
 serve an old view. The recovery record contains scoped credential handles,
 public keys, nonces, encrypted account seeds and a signature. Device
-certificates issued by this path use the label "Device". Public keys and
+certificates issued during setup, recovery and pairing use the label "Device". Public keys and
 timestamps can still link activity.
 
 A copy of those records alone should be insufficient to decrypt the vault.

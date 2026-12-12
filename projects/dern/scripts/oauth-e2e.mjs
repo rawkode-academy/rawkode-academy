@@ -219,6 +219,8 @@ try {
   }
   await ok([
     'init',
+    '--credentials',
+    '1',
     '--device-name',
     'laptop-reset',
     '--dir',

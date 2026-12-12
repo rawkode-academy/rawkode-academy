@@ -192,7 +192,7 @@ echo "carol's grant expired and was swept"
 step "alice: pair a phone through the PDS (the phone shows the code; the laptop vouches)"
 as_tty alice-phone alice device join --name phone > "$WORK/join.txt" 2>&1 &
 JOIN_PID=$!
-for _ in $(seq 1 50); do
+for _ in $(seq 1 150); do
   grep -q dernpair: "$WORK/join.txt" && break
   sleep 0.2
 done
@@ -202,12 +202,14 @@ wait $JOIN_PID
 grep -v dernpair "$WORK/join.txt" | grep -v '[▀▄█]' || true
 as alice-phone alice item get Personal db --field url
 as alice-laptop alice device list
-as alice-laptop alice device list | grep phone | grep -q 'added by' || fail "the phone was not vouched for"
+PHONE=$(as alice-phone alice device list | awk '/this device/ {print $1}')
+test -n "$PHONE" || fail "missing phone ID"
+as alice-laptop alice device list | grep -F "$PHONE" | grep -q 'added by' || fail "the phone was not vouched for"
 
 step "alice: pair a tablet the other way round (the phone shows the code)"
 as_tty alice-phone alice device add > "$WORK/add.txt" 2>&1 &
 ADD_PID=$!
-for _ in $(seq 1 50); do
+for _ in $(seq 1 150); do
   grep -q dernpair: "$WORK/add.txt" && break
   sleep 0.2
 done
@@ -215,8 +217,9 @@ TICKET=$(grep -o 'dernpair:[A-Za-z0-9_-]*' "$WORK/add.txt" | head -1)
 as_tty alice-tablet alice device join --name tablet --ticket - <<<"$TICKET"
 wait $ADD_PID
 as alice-tablet alice item get Personal db --field url
-as alice-laptop alice device list | grep tablet | grep -q 'added by' || fail "the tablet was not vouched for"
-PHONE=$(as alice-laptop alice device list | grep phone | cut -d' ' -f1)
+TABLET=$(as alice-tablet alice device list | awk '/this device/ {print $1}')
+test -n "$TABLET" || fail "missing tablet ID"
+as alice-laptop alice device list | grep -F "$TABLET" | grep -q 'added by' || fail "the tablet was not vouched for"
 
 step "machine: keygen, bundle, run, replay"
 MACHINE=$("$DERN" machine keygen --out "$WORK/machine.key")
@@ -235,7 +238,7 @@ echo "older bundle refused"
 
 step "alice: verify the credential and revoke the phone and its tablet"
 as alice-laptop alice device revoke "$PHONE" | tee "$WORK/revoke.txt"
-grep -q 'Also revoked .*tablet' "$WORK/revoke.txt" || fail "revocation did not cascade to the tablet"
+grep -Fq "Also revoked $TABLET " "$WORK/revoke.txt" || fail "revocation did not cascade to the tablet"
 if as alice-phone alice item get Personal db 2>/dev/null; then fail "revoked phone still reads"; fi
 if as alice-tablet alice item get Personal db 2>/dev/null; then fail "the tablet the phone added still reads"; fi
 echo "phone and tablet are locked out"
