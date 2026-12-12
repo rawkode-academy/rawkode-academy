@@ -50,10 +50,14 @@ pub type GrantSinkFuture = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 pub type GrantSink = Arc<dyn Fn(OAuthGrant) -> GrantSinkFuture + Send + Sync>;
 
 /// The OAuth permissions Sough requests for the user's personal library space.
+///
+/// `authority=*` is required so the grant covers the `listSpaces` filter: the
+/// PDS lists spaces the caller holds a repo in under any authority, and only
+/// answers when the grant covers that. It stays limited to the library space type.
 #[must_use]
 pub fn scope() -> String {
     format!(
-        "atproto space:{space}?collection={sub}&collection={folder}\
+        "atproto space:{space}?authority=*&collection={sub}&collection={folder}\
          &collection={item_state}&collection={queue}&collection={prefs}\
          &manage=create&manage=update&manage=delete",
         space = nsid::LIBRARY_SPACE,
@@ -1320,7 +1324,7 @@ mod tests {
     fn scope_requests_only_sough_library_space() {
         let s = scope();
         assert!(s.starts_with("atproto "));
-        assert!(s.contains("space:academy.rawkode.sough.library?"));
+        assert!(s.contains("space:academy.rawkode.sough.library?authority=*&"));
         for coll in [
             nsid::SUBSCRIPTION,
             nsid::FOLDER,
