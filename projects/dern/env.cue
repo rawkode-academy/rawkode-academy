@@ -257,7 +257,7 @@ tasks: {
 		description: "Run the devnet integration tests, the CLI walkthrough and the OAuth check"
 		command:     "bash"
 		args: ["scripts/devnet.sh"]
-		inputs: list.Concat([_rust, ["devnet/devnet.mjs", "devnet/package.json", "scripts/devnet.sh", "scripts/e2e.sh", "scripts/oauth-e2e.mjs"]])
+		inputs: list.Concat([_rust, ["devnet/devnet.mjs", "devnet/package.json", "scripts/devnet.sh", "scripts/devnet-credential.mjs", "scripts/e2e.sh", "scripts/oauth-e2e.mjs"]])
 	}
 
 	fuzz: schema.#Task & {

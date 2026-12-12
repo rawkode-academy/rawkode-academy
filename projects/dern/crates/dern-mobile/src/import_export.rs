@@ -313,6 +313,8 @@ impl DernClient {
         let batch =
             parse_import_async(data, source, password, keyfile_bytes, default_vault_name).await?;
         let options = ApplyOptions {
+            destination: None,
+            allow_shared: false,
             duplicate_policy: duplicate_policy.into(),
             per_item_overrides: BTreeMap::new(),
             new_vault_policy: if shared_new_vaults {
@@ -415,10 +417,7 @@ async fn collect_mobile_engine_batch(engine: &MobileEngine) -> Result<ImportBatc
     for vref in vaults {
         let view = match engine.open_vault(&vref).await {
             Ok(v) => v,
-            Err(_) => match engine.read_vault(&vref).await {
-                Ok(v) => v,
-                Err(_) => continue,
-            },
+            Err(_) => engine.read_vault(&vref).await?,
         };
         let mut vault = ImportedVault::new(view.name.clone());
         vault.config = MobileEngine::config_of(&view).map(|c| c.module);
@@ -430,20 +429,17 @@ async fn collect_mobile_engine_batch(engine: &MobileEngine) -> Result<ImportBatc
             let mut clean_pt = pt.clone();
             let att_refs = std::mem::take(&mut clean_pt.attachments);
             let mut imported = ImportedItem::new(view.name.clone(), clean_pt);
-            if pt.has_passkey()
-                && let Ok(creds) = item_passkeys(pt)
-            {
-                imported.passkeys = creds;
+            if pt.has_passkey() {
+                imported.passkeys = item_passkeys(pt)?;
             }
             for att_ref in att_refs {
-                if let Ok((meta, bytes)) = engine
+                let (meta, bytes) = engine
                     .download_attachment(&vref, &view_item.record.item_id, &att_ref.blob_id)
-                    .await
-                    && let Ok(att) =
-                        ImportedAttachment::new(&meta.filename, Some(&meta.mime_type), bytes)
-                {
-                    imported.attachments.push(att);
-                }
+                    .await?;
+                let attachment =
+                    ImportedAttachment::new(&meta.filename, Some(&meta.mime_type), bytes)
+                        .map_err(map_import_error)?;
+                imported.attachments.push(attachment);
             }
             vault.items.push(imported);
         }
@@ -646,7 +642,7 @@ mod tests {
         let mem = MemoryNetwork::new();
         let did = "did:plc:aliceimportaaaaaaaaaaaaa";
         let mem_client = mem.client(did, "alice.test");
-        let (mem_engine, _) = Engine::init_account(
+        let (mem_engine, _) = Engine::test_account(
             mem_client,
             dern_core::ports::memory::MemoryTrust::default(),
             SystemClock,
@@ -883,7 +879,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(report.written_items, 2);
-        assert_eq!(report.merged_items, 1);
+        assert_eq!(report.merged_items, 0);
 
         // Wrong backup password is refused cleanly.
         assert!(

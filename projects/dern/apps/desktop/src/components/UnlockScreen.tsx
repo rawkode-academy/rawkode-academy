@@ -151,7 +151,7 @@ export const UnlockScreen: React.FC<UnlockScreenProps> = ({ status, onUnlock, on
         )}
 
         <div style={{ marginTop: 14, fontSize: 11, color: 'var(--text-muted)' }}>
-          Zero raw vault keys, device private keys, or 2SKD secrets ever leave Rust memory.
+          The webview never receives vault keys, device private keys or account PRF output.
         </div>
 
         {onOpenSignIn && (

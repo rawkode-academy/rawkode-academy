@@ -1115,6 +1115,7 @@ dependencies = [
  "dern-agent",
  "dern-atproto",
  "dern-core",
+ "dern-ctap",
  "dern-cue",
  "dern-import",
  "dern-pairing",
@@ -1192,7 +1193,6 @@ dependencies = [
 name = "dern-core"
 version = "0.1.0"
 dependencies = [
- "argon2",
  "async-trait",
  "base64 0.22.1",
  "chacha20poly1305",
@@ -1211,7 +1211,6 @@ dependencies = [
  "pkcs8",
  "proptest",
  "psl",
- "qrcode",
  "rand 0.8.8",
  "ring",
  "sec1",
@@ -1225,6 +1224,16 @@ dependencies = [
  "url",
  "vsss-rs",
  "x-wing",
+ "zeroize",
+]
+
+[[package]]
+name = "dern-ctap"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dern-core",
+ "serde_json",
  "zeroize",
 ]
 

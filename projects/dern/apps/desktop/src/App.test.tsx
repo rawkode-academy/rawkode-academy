@@ -96,7 +96,7 @@ describe('Dern Desktop UI', () => {
     });
   });
 
-  it('opens CUE Studio, Devices & Team (vouch tree + pairing + Emergency Kit), and Authorization Host', async () => {
+  it('opens CUE Studio, Devices & Team (vouch tree + pairing), and Authorization Host', async () => {
     const api = createPreviewHost();
     render(<App api={api} />);
 
@@ -114,7 +114,7 @@ describe('Dern Desktop UI', () => {
       screen.getByText(/postgres:\/\/svc_api:••••••••@db\.prod\.internal:5432\/studio_db/i),
     ).toBeInTheDocument();
 
-    // Devices & Team view: vouch tree, QR pairing, and Emergency Kit PDF export
+    // Devices & Team view: vouch tree, QR pairing
     fireEvent.click(screen.getByRole('button', { name: /Devices & Team/i }));
     expect(await screen.findByText('MacBook Pro (M4 Max)')).toBeInTheDocument();
     expect(screen.getByText('Pixel 9 Pro')).toBeInTheDocument();
@@ -123,8 +123,7 @@ describe('Dern Desktop UI', () => {
     expect(await screen.findByText('4829 1037')).toBeInTheDocument();
     expect(screen.getByLabelText('Pairing QR Code')).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: /Export Emergency Kit PDF/i }));
-    expect(await screen.findByText(/Saved PDF:/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Export Emergency Kit PDF/i })).toBeNull();
 
     // Authorization Host view: 6-digit SAS browser pairing, Passkey UV=1, SSH sign
     fireEvent.click(screen.getByRole('button', { name: /Auth Host/i }));
@@ -314,7 +313,7 @@ describe('Dern Desktop UI', () => {
     expect(await screen.findByText(/merged, \d+ skipped\)/i)).toBeInTheDocument();
   });
 
-  it('shows SignInScreen on fresh device and completes ATProto OAuth + 2SKD account creation', async () => {
+  it('shows SignInScreen on fresh device and completes ATProto OAuth + Passkey account creation', async () => {
     const api = createPreviewHost({ keyringExists: false, existingAccount: false });
     render(<App api={api} />);
 
@@ -329,15 +328,15 @@ describe('Dern Desktop UI', () => {
     await screen.findByText(/Waiting for browser approval/i);
     expect(await screen.findByText(/New Dern account — ready to initialize/i)).toBeInTheDocument();
 
-    fireEvent.change(screen.getByLabelText(/Master Password \(min 8 chars\)/i), {
-      target: { value: 'correct-horse-2skd-pass' },
+    fireEvent.change(screen.getByLabelText(/Local Keyring Passphrase \(min 8 chars\)/i), {
+      target: { value: 'synthetic-local-pass' },
     });
-    fireEvent.change(screen.getByLabelText(/Confirm Master Password/i), {
-      target: { value: 'correct-horse-2skd-pass' },
+    fireEvent.change(screen.getByLabelText(/Confirm Local Keyring Passphrase/i), {
+      target: { value: 'synthetic-local-pass' },
     });
-    fireEvent.click(screen.getByRole('button', { name: /Create 2SKD Account/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Create Passkey Account/i }));
 
-    expect(await screen.findByText(/Account Created — Emergency Kit Saved/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Account Created — Passkey Registered/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Continue to Vaults/i }));
 
     expect(await screen.findByText('GitHub')).toBeInTheDocument();
@@ -368,7 +367,7 @@ describe('Dern Desktop UI', () => {
     expect(await screen.findByText('GitHub')).toBeInTheDocument();
     firstRender.unmount();
 
-    // 2) Existing account -> Recover flow (2SKD)
+    // 2) Existing account -> Recover flow (Passkey)
     const recoverApi = createPreviewHost({ keyringExists: false, existingAccount: true });
     const secondRender = render(<App api={recoverApi} />);
     fireEvent.change(await screen.findByLabelText(/ATProto Handle or DID/i), {
@@ -378,12 +377,8 @@ describe('Dern Desktop UI', () => {
     await screen.findByText(/Existing Dern account found/i);
 
     fireEvent.click(screen.getByRole('tab', { name: /^Recover$/i }));
-    fireEvent.change(screen.getByLabelText(/2SKD Master Password/i), {
-      target: { value: 'correct-horse-2skd' },
-    });
-    fireEvent.change(screen.getByLabelText(/DERN-A1 Secret Key/i), {
-      target: { value: 'DERN-A1-PREVIEW-KEY' },
-    });
+    fireEvent.change(screen.getByLabelText(/Local Keyring Passphrase \(min 8 chars\)/i), {target: {value: 'preview-password'}});
+    fireEvent.change(screen.getByLabelText(/Confirm Local Keyring Passphrase/i), {target: {value: 'preview-password'}});
     fireEvent.click(screen.getByRole('button', { name: /Recover & Unlock/i }));
     expect(await screen.findByText('GitHub')).toBeInTheDocument();
     secondRender.unmount();

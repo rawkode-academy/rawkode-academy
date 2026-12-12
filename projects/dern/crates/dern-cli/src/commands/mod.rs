@@ -11,7 +11,6 @@ pub mod machine;
 pub mod migrate;
 pub mod passkey;
 pub mod plugin;
-pub mod recovery_share;
 pub mod secret;
 pub mod ssh;
 pub mod travel;

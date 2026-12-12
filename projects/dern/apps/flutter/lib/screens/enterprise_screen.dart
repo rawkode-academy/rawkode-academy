@@ -160,7 +160,7 @@ class _EnterpriseScreenState extends State<EnterpriseScreen> {
                 controller: _shamirSecretCtrl,
                 obscureText: true,
                 decoration: const InputDecoration(
-                  labelText: 'Secret to split (e.g. DERN-A1-... Secret Key)',
+                  labelText: 'Secret to split',
                 ),
               ),
               const SizedBox(height: DernInsets.fieldGap),

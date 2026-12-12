@@ -33,7 +33,7 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>
-	<string>Dern uses the camera only to scan pairing QR codes, Emergency Kit Secret Keys, and authenticator otpauth:// setup codes.</string>
+	<string>Dern uses the camera only to scan pairing QR codes and authenticator otpauth:// setup codes.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Dern uses Face ID to unwrap this device's Secure Enclave protection key and verify your identity for passkeys.</string>
 	<key>UIApplicationSceneManifest</key>

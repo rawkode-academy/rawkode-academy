@@ -851,22 +851,6 @@ pub struct PairingSessionDto {
     pub error: Option<String>,
 }
 
-/// Safe metadata returned after exporting an Emergency Kit PDF directly from Rust.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EmergencyKitSummaryDto {
-    /// Account DID.
-    pub did: String,
-    /// Account handle or identifier.
-    pub handle: String,
-    /// Root key SHA-256 fingerprint.
-    pub root_fingerprint: String,
-    /// Output file path written with `0600` permissions (if written to disk).
-    pub saved_path: Option<String>,
-    /// PDF byte length.
-    pub size_bytes: usize,
-}
-
 /// Concealed clipboard status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1807,135 +1791,30 @@ pub struct SignInSessionDto {
     pub error: Option<String>,
 }
 
-/// Input payload for creating a brand-new 2SKD Dern account after OAuth sign-in.
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// Local device settings. Account secrets never cross the webview boundary.
+#[derive(Clone, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OnboardingInitInput {
-    /// Completed `SignInSessionDto` session ID.
+    /// Completed OAuth session.
     pub sign_in_session_id: String,
-    /// Human-readable device label (`Dern Desktop`, `Work Laptop`, ...).
+    /// Local label.
     pub device_name: String,
-    /// 2SKD Master Password (wiped on drop).
-    pub master_password: String,
-    /// Optional local keyring passphrase (defaults to `master_password` if omitted).
-    pub keyring_passphrase: Option<String>,
-    /// Optional Emergency Kit PDF output path (`0600`).
-    pub emergency_kit_path: Option<String>,
+    /// Passphrase for the local keyring only.
+    pub keyring_passphrase: String,
 }
 
-impl Zeroize for OnboardingInitInput {
-    fn zeroize(&mut self) {
-        self.sign_in_session_id.zeroize();
-        self.device_name.zeroize();
-        self.master_password.zeroize();
-        self.keyring_passphrase.zeroize();
-        self.emergency_kit_path.zeroize();
-    }
-}
-
-impl Drop for OnboardingInitInput {
-    fn drop(&mut self) {
-        self.zeroize();
-    }
-}
-
-impl ZeroizeOnDrop for OnboardingInitInput {}
-
-impl std::fmt::Debug for OnboardingInitInput {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OnboardingInitInput")
-            .field("sign_in_session_id", &self.sign_in_session_id)
-            .field("device_name", &self.device_name)
-            .field("master_password", &"[REDACTED]")
-            .field(
-                "keyring_passphrase",
-                &self.keyring_passphrase.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field("emergency_kit_path", &self.emergency_kit_path)
-            .finish()
-    }
-}
-
-/// Safe metadata returned after creating a new 2SKD Dern account.
-///
-/// The `DERN-A1-...` Secret Key never crosses IPC; it stays inside Rust memory
-/// and is written directly to the `0600` Emergency Kit PDF.
+/// Public setup result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OnboardingInitResultDto {
     /// Updated unlocked desktop status.
     pub status: DesktopStatusDto,
-    /// Metadata for the `0600` Emergency Kit PDF written by Rust.
-    pub emergency_kit: EmergencyKitSummaryDto,
     /// Public trust anchor (`did#fingerprint`) for out-of-band verification.
     pub trust_anchor: String,
 }
 
 /// Input payload for recovering an existing Dern account onto this desktop.
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OnboardingRecoverInput {
-    /// Completed `SignInSessionDto` session ID.
-    pub sign_in_session_id: String,
-    /// Recovery mode: `"twoSecret"` or `"recoveryKit"`.
-    pub mode: String,
-    /// Human-readable device label.
-    pub device_name: String,
-    /// 2SKD Master Password when `mode == "twoSecret"`.
-    pub master_password: Option<String>,
-    /// 2SKD `DERN-A1-...` Secret Key when `mode == "twoSecret"`.
-    pub secret_key: Option<String>,
-    /// Legacy `DERN-...` Recovery Kit when `mode == "recoveryKit"`.
-    pub recovery_kit: Option<String>,
-    /// Local keyring passphrase (required for `recoveryKit`, defaults to `master_password` for `twoSecret`).
-    pub keyring_passphrase: Option<String>,
-}
-
-impl Zeroize for OnboardingRecoverInput {
-    fn zeroize(&mut self) {
-        self.sign_in_session_id.zeroize();
-        self.mode.zeroize();
-        self.device_name.zeroize();
-        self.master_password.zeroize();
-        self.secret_key.zeroize();
-        self.recovery_kit.zeroize();
-        self.keyring_passphrase.zeroize();
-    }
-}
-
-impl Drop for OnboardingRecoverInput {
-    fn drop(&mut self) {
-        self.zeroize();
-    }
-}
-
-impl ZeroizeOnDrop for OnboardingRecoverInput {}
-
-impl std::fmt::Debug for OnboardingRecoverInput {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OnboardingRecoverInput")
-            .field("sign_in_session_id", &self.sign_in_session_id)
-            .field("mode", &self.mode)
-            .field("device_name", &self.device_name)
-            .field(
-                "master_password",
-                &self.master_password.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field(
-                "secret_key",
-                &self.secret_key.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field(
-                "recovery_kit",
-                &self.recovery_kit.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field(
-                "keyring_passphrase",
-                &self.keyring_passphrase.as_ref().map(|_| "[REDACTED]"),
-            )
-            .finish()
-    }
-}
+pub type OnboardingRecoverInput = OnboardingInitInput;
 
 /// Result returned after recovering an existing Dern account onto this desktop.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

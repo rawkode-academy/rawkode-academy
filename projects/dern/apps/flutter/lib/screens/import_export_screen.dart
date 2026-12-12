@@ -22,7 +22,7 @@ class ImportExportScreen extends StatefulWidget {
 
 class _ImportExportScreenState extends State<ImportExportScreen> {
   ImportSourceFormat _format = ImportSourceFormat.onePassword1Pux;
-  ImportDuplicatePolicy _policy = ImportDuplicatePolicy.merge;
+  ImportDuplicatePolicy _policy = ImportDuplicatePolicy.createConflictCopy;
   final TextEditingController _importPayloadCtrl = TextEditingController();
   final TextEditingController _importPasswordCtrl = TextEditingController();
   final TextEditingController _backupPassCtrl = TextEditingController();
@@ -311,7 +311,7 @@ class _ImportExportScreenState extends State<ImportExportScreen> {
                     )
                     .toList(),
                 onChanged: (v) =>
-                    setState(() => _policy = v ?? ImportDuplicatePolicy.merge),
+                    setState(() => _policy = v ?? ImportDuplicatePolicy.createConflictCopy),
               ),
               const SizedBox(height: DernSpacing.md),
               Wrap(

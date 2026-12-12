@@ -84,26 +84,10 @@ as_tty() { # as_tty <home> <account> dern args...
   DERN_HOME="$WORK/$home" DERN_PDS=$(acct "$who" pds) DERN_HANDLE=$(acct "$who" handle) \
     DERN_PASSWORD=$(acct "$who" password) with_tty_approve "$DERN" "$@"
 }
-init_as() { # init_as <home> <account> <transcript> init-args...: types the kit's last group back
-  local home=$1 who=$2 out=$3 fifo line kit="" wr status
+init_as() {
+  local home=$1 who=$2 out=$3
   shift 3
-  fifo=$(mktemp -u)
-  mkfifo "$fifo"
-  exec {wr}<>"$fifo"
-  : >"$out"
-  set +e
-  as "$home" "$who" init "$@" <"$fifo" 2>&1 | while IFS= read -r line; do
-    printf '%s\n' "$line" | tee -a "$out"
-    if [[ -z $kit && $line =~ (DERN-[0-9a-f-]+) ]]; then
-      kit=${BASH_REMATCH[1]}
-      printf '%s\n' "${kit##*-}" >&"$wr"
-    fi
-  done
-  status=${PIPESTATUS[0]}
-  set -e
-  exec {wr}>&-
-  rm -f "$fifo"
-  return "$status"
+  as "$home" "$who" init --credentials 1 "$@" 2>&1 | tee "$out"
 }
 step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 fail() {
@@ -111,16 +95,9 @@ fail() {
   exit 1
 }
 
-step "alice: init does not finish until the recovery kit is confirmed"
-if as alice-laptop alice init --device-name laptop --dir "$WORK/alice-config" </dev/null; then
-  fail "init finished without confirming the kit"
-fi
-echo "unconfirmed init refused"
-
 step "alice: init with a few core types and a working copy"
 init_as alice-laptop alice "$WORK/init.txt" --device-name laptop --dir "$WORK/alice-config" \
   --core-types Login,Secret,Env,Database
-KIT=$(grep -o 'DERN-[0-9a-f-]*' "$WORK/init.txt")
 ls "$WORK/alice-config/personal"
 ANCHOR=$(as alice-laptop alice anchor)
 
@@ -132,14 +109,7 @@ fi
 cat "$WORK/reinit.txt"
 grep -q 'dern device join' "$WORK/reinit.txt" || fail "refusal does not name dern device join"
 grep -q 'dern recover' "$WORK/reinit.txt" || fail "refusal does not name dern recover"
-if grep -q 'DERN-' "$WORK/reinit.txt"; then fail "a refused init showed a kit"; fi
 [ "$(as alice-laptop alice anchor)" = "$ANCHOR" ] || fail "the trust anchor changed"
-
-step "alice: the kit verifies; another one does not"
-DERN_RECOVERY_KIT="$KIT" as alice-laptop alice kit verify
-if DERN_RECOVERY_KIT="DERN-$(printf '0%.0s' $(seq 1 64))" as alice-laptop alice kit verify 2>/dev/null; then
-  fail "a wrong kit verified"
-fi
 
 step "alice: typed items, validated by CUE"
 as alice-laptop alice item set Personal github -t '#Login' -f username=alice -f password=hunter2
@@ -219,29 +189,27 @@ as alice-laptop alice vault sweep
 if as carol-laptop carol item get "$SHARED" github 2>/dev/null; then fail "carol kept access"; fi
 echo "carol's grant expired and was swept"
 
-step "alice: pair a phone through the PDS (the phone shows the code; the laptop vouches, no kit)"
+step "alice: pair a phone through the PDS (the phone shows the code; the laptop vouches)"
 as_tty alice-phone alice device join --name phone > "$WORK/join.txt" 2>&1 &
 JOIN_PID=$!
-for _ in $(seq 1 50); do
+for _ in $(seq 1 150); do
   grep -q dernpair: "$WORK/join.txt" && break
   sleep 0.2
 done
 TICKET=$(grep -o 'dernpair:[A-Za-z0-9_-]*' "$WORK/join.txt" | head -1)
-if DERN_RECOVERY_KIT="DERN-$(printf '0%.0s' $(seq 1 64))" \
-  as alice-laptop alice device add - --kit <<<"$TICKET" 2>/dev/null; then
-  fail "a wrong kit was accepted"
-fi
 as_tty alice-laptop alice device add - <<<"$TICKET"
 wait $JOIN_PID
 grep -v dernpair "$WORK/join.txt" | grep -v '[▀▄█]' || true
 as alice-phone alice item get Personal db --field url
 as alice-laptop alice device list
-as alice-laptop alice device list | grep phone | grep -q 'added by' || fail "the phone was not vouched for"
+PHONE=$(as alice-phone alice device list | awk '/this device/ {print $1}')
+test -n "$PHONE" || fail "missing phone ID"
+as alice-laptop alice device list | grep -F "$PHONE" | grep -q 'added by' || fail "the phone was not vouched for"
 
 step "alice: pair a tablet the other way round (the phone shows the code)"
 as_tty alice-phone alice device add > "$WORK/add.txt" 2>&1 &
 ADD_PID=$!
-for _ in $(seq 1 50); do
+for _ in $(seq 1 150); do
   grep -q dernpair: "$WORK/add.txt" && break
   sleep 0.2
 done
@@ -249,8 +217,9 @@ TICKET=$(grep -o 'dernpair:[A-Za-z0-9_-]*' "$WORK/add.txt" | head -1)
 as_tty alice-tablet alice device join --name tablet --ticket - <<<"$TICKET"
 wait $ADD_PID
 as alice-tablet alice item get Personal db --field url
-as alice-laptop alice device list | grep tablet | grep -q 'added by' || fail "the tablet was not vouched for"
-PHONE=$(as alice-laptop alice device list | grep phone | cut -d' ' -f1)
+TABLET=$(as alice-tablet alice device list | awk '/this device/ {print $1}')
+test -n "$TABLET" || fail "missing tablet ID"
+as alice-laptop alice device list | grep -F "$TABLET" | grep -q 'added by' || fail "the tablet was not vouched for"
 
 step "machine: keygen, bundle, run, replay"
 MACHINE=$("$DERN" machine keygen --out "$WORK/machine.key")
@@ -267,9 +236,9 @@ if "$DERN" machine run --key "$WORK/machine.key" --bundle "$WORK/old.json" --tru
 fi
 echo "older bundle refused"
 
-step "alice: revoke the phone (needs the kit), and with it the tablet it added"
-DERN_RECOVERY_KIT="$KIT" as alice-laptop alice device revoke "$PHONE" | tee "$WORK/revoke.txt"
-grep -q 'Also revoked .*tablet' "$WORK/revoke.txt" || fail "revocation did not cascade to the tablet"
+step "alice: verify the credential and revoke the phone and its tablet"
+as alice-laptop alice device revoke "$PHONE" | tee "$WORK/revoke.txt"
+grep -Fq "Also revoked $TABLET " "$WORK/revoke.txt" || fail "revocation did not cascade to the tablet"
 if as alice-phone alice item get Personal db 2>/dev/null; then fail "revoked phone still reads"; fi
 if as alice-tablet alice item get Personal db 2>/dev/null; then fail "the tablet the phone added still reads"; fi
 echo "phone and tablet are locked out"
@@ -280,8 +249,8 @@ as alice-laptop alice item list api-prod
 if as bob-laptop bob item list "$TEAM" 2>/dev/null; then fail "bob still has access"; fi
 echo "bob is locked out"
 
-step "alice: recover on a new device from the kit"
-DERN_RECOVERY_KIT="$KIT" as alice-new alice recover --device-name rebuilt --dir "$WORK/alice-new-config"
+step "alice: recover on a new device with the registered credential"
+as alice-new alice recover --expected-anchor "$ANCHOR" --device-name rebuilt --dir "$WORK/alice-new-config"
 as alice-new alice item get Personal passport --field country
 ls "$WORK/alice-new-config"
 

@@ -30,9 +30,9 @@ pub enum DuplicatePolicy {
     /// Keep the existing vault item untouched and skip importing the duplicate.
     Skip,
     /// Merge non-conflicting URLs, tags, TOTP, custom sections, passkeys, and empty fields.
-    #[default]
     Merge,
     /// Keep both items by renaming the imported copy (`"<name> (imported)"`).
+    #[default]
     CreateConflictCopy,
     /// Replace the existing item with the imported item.
     Overwrite,
@@ -297,11 +297,6 @@ fn find_conflict_for_item(
         .iter()
         .find(|ex| vault_matches(ex) && ex.name.eq_ignore_ascii_case(&item.plaintext.name))
     {
-        let suggested = if ex.kind == item.plaintext.kind.as_str() && ex.kind == "#Login" {
-            DuplicatePolicy::Merge
-        } else {
-            DuplicatePolicy::CreateConflictCopy
-        };
         return Some(ImportConflict {
             vault_name: item.vault_name.clone(),
             item_index: idx,
@@ -310,7 +305,7 @@ fn find_conflict_for_item(
             existing_item_id: ex.item_id.clone(),
             existing_name: ex.name.clone(),
             reason: ConflictReason::SameName,
-            suggested_policy: suggested,
+            suggested_policy: DuplicatePolicy::CreateConflictCopy,
         });
     }
 
@@ -347,7 +342,7 @@ fn find_conflict_for_item(
                 existing_item_id: ex.item_id.clone(),
                 existing_name: ex.name.clone(),
                 reason: ConflictReason::SameUrlAndUsername,
-                suggested_policy: DuplicatePolicy::Merge,
+                suggested_policy: DuplicatePolicy::CreateConflictCopy,
             });
         }
     }
@@ -589,6 +584,11 @@ pub fn merge_item_plaintexts(
 ) -> Result<ItemPlaintext> {
     let mut merged = existing.clone();
     merged.favorite = existing.favorite || incoming.favorite;
+    for past in &incoming.past_passwords {
+        if !merged.past_passwords.contains(past) {
+            merged.past_passwords.push(past.clone());
+        }
+    }
 
     for tag in &incoming.tags {
         if !merged.tags.iter().any(|t| t == tag) {

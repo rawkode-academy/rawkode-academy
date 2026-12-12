@@ -5,6 +5,7 @@ mod completions;
 mod context;
 mod masking;
 mod secret_ref;
+mod security_key;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -95,9 +96,7 @@ impl OptionalLoginArgs {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Create Dern keys for a new account, set up this device and a working
-    /// copy of the vault config. Refuses an account that already uses Dern,
-    /// and asks for the last group of the new recovery kit before finishing.
+    /// Create a new account with user-verified security keys.
     Init {
         #[command(flatten)]
         login: LoginArgs,
@@ -111,25 +110,23 @@ enum Command {
         /// such as `Login,ApiKey,Passport`.
         #[arg(long, default_value = "all")]
         core_types: String,
-        /// Use Two-Secret Key Derivation (2SKD: Master Password + Secret Key
-        /// `DERN-A1-...`) instead of a printed legacy recovery kit.
-        #[arg(long = "2skd")]
-        two_skd: bool,
+        /// Number of independent PRF-capable hardware credentials to register.
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=8))]
+        credentials: u8,
     },
-    /// Set up this device from the recovery kit (`DERN_RECOVERY_KIT`, or
-    /// asked for), or from 2SKD (`--2skd`).
+    /// Recover using one enrolled PRF-capable security key.
     Recover {
         #[command(flatten)]
         login: LoginArgs,
+        /// Current DID#fingerprint from an independent trusted source.
+        #[arg(long)]
+        expected_anchor: Option<String>,
         /// Name of this device.
         #[arg(long, default_value = "cli")]
         device_name: String,
         /// Working copy directory for vault config.
         #[arg(long, default_value = "dern")]
         dir: PathBuf,
-        /// Recover using 2SKD (`DERN_MASTER_PASSWORD` + `DERN_SECRET_KEY`).
-        #[arg(long = "2skd")]
-        two_skd: bool,
     },
     /// Sign this device in to its PDS again, for example when the OAuth
     /// session has ended (they last two weeks).
@@ -139,8 +136,6 @@ enum Command {
     },
     /// Change the passphrase protecting this device's keyring.
     Passwd,
-    /// Rotate the 2SKD Master Password without changing the Secret Key or vault keys.
-    PasswdMaster,
     /// Fetch vault config into the working copy.
     Pull {
         /// Working copy (default: the one from `dern init`).
@@ -158,9 +153,6 @@ enum Command {
     },
     /// List the built-in core types.
     Types,
-    /// Recovery kit and Emergency Kit PDF commands.
-    #[command(subcommand)]
-    Kit(KitCommand),
     /// Manage synced confirmed contacts stored in your Personal vault.
     #[command(subcommand)]
     Contacts(ContactsCommand),
@@ -259,9 +251,6 @@ enum Command {
     /// Inspect, verify, append, and export signed tamper-evident team audit logs.
     #[command(name = "audit-log", subcommand)]
     AuditLog(commands::audit_log::AuditLogCommand),
-    /// Split, seal, open, and reconstruct M-of-N Shamir recovery shares.
-    #[command(name = "recovery-share", subcommand)]
-    RecoveryShare(commands::recovery_share::RecoveryShareCommand),
     /// OIDC workload identity federation and Kubernetes External Secrets helpers.
     #[command(subcommand)]
     Workload(commands::workload::WorkloadCommand),
@@ -289,23 +278,6 @@ enum Command {
     /// Manage `WebAuthn` passkeys and FIDO Alliance CXF import/export.
     #[command(subcommand)]
     Passkey(commands::passkey::PasskeyCommand),
-}
-
-/// Recovery kit subcommands.
-#[derive(Subcommand)]
-enum KitCommand {
-    /// Check that a recovery kit (`DERN_RECOVERY_KIT`, or asked for) belongs
-    /// to this account.
-    Verify,
-    /// Export a printable Emergency Kit PDF containing your 2SKD Secret Key QR code.
-    Pdf {
-        /// Output PDF path.
-        #[arg(long)]
-        out: PathBuf,
-        /// Account handle to display on the Emergency Kit.
-        #[arg(long)]
-        handle: Option<String>,
-    },
 }
 
 /// Synced contacts subcommands.
@@ -369,24 +341,25 @@ async fn dispatch_command(ctx: context::Ctx, command: Command) -> anyhow::Result
             device_name,
             dir,
             core_types,
-            two_skd,
-        } => commands::account::init(&ctx, &login, &device_name, &dir, &core_types, two_skd).await,
+            credentials,
+        } => {
+            commands::account::init(&ctx, &login, &device_name, &dir, &core_types, credentials)
+                .await
+        }
         Command::Recover {
             login,
+            expected_anchor,
             device_name,
             dir,
-            two_skd,
-        } => commands::account::recover(&ctx, &login, &device_name, &dir, two_skd).await,
+        } => {
+            commands::account::recover(&ctx, &login, &device_name, &dir, expected_anchor.as_deref())
+                .await
+        }
         Command::Login { login } => commands::account::login(&ctx, &login).await,
         Command::Passwd => commands::account::passwd(&ctx),
-        Command::PasswdMaster => commands::account::passwd_master(&ctx).await,
         Command::Pull { dir, force } => commands::config::pull(&ctx, dir.as_deref(), force).await,
         Command::Push { dir } => commands::config::push(&ctx, dir.as_deref()).await,
         Command::Types => commands::config::types(&ctx),
-        Command::Kit(KitCommand::Verify) => commands::account::kit_verify(&ctx).await,
-        Command::Kit(KitCommand::Pdf { out, handle }) => {
-            commands::account::kit_pdf(&ctx, &out, handle.as_deref()).await
-        }
         Command::Contacts(ContactsCommand::List) => commands::account::contacts_list(&ctx).await,
         Command::Contacts(ContactsCommand::Sync) => commands::account::contacts_sync(&ctx).await,
         Command::Account(cmd) => commands::account::run_account(&ctx, cmd).await,
@@ -448,7 +421,6 @@ async fn dispatch_command(ctx: context::Ctx, command: Command) -> anyhow::Result
         Command::SshAgent(cmd) => commands::ssh::run(&ctx, cmd).await,
         Command::Travel(cmd) => commands::travel::run(&ctx, cmd).await,
         Command::AuditLog(cmd) => commands::audit_log::run(&ctx, cmd).await,
-        Command::RecoveryShare(cmd) => commands::recovery_share::run(&ctx, cmd).await,
         Command::Workload(cmd) => commands::workload::run(&ctx, cmd).await,
         Command::Machine(cmd) => commands::machine::run(ctx, cmd).await,
         Command::Agent(cmd) => commands::agent::run(&ctx, cmd).await,
@@ -464,7 +436,7 @@ async fn dispatch_command(ctx: context::Ctx, command: Command) -> anyhow::Result
 mod tests {
     use clap::Parser as _;
 
-    use super::{Cli, Command, ContactsCommand, KitCommand, disable_core_dumps};
+    use super::{Cli, Command, ContactsCommand, disable_core_dumps};
     use crate::commands::device::DeviceCommand;
     use crate::commands::item::{BlobCommand, ItemCommand};
     use crate::commands::machine::MachineCommand;
@@ -491,29 +463,17 @@ mod tests {
             Cli::try_parse_from(["dern", "passwd"]).unwrap().command,
             Command::Passwd
         ));
+        assert!(Cli::try_parse_from(["dern", "passwd-master"]).is_err());
+        assert!(Cli::try_parse_from(["dern", "init", "--handle", "a.test", "--2skd"]).is_err());
+        assert!(
+            Cli::try_parse_from(["dern", "init", "--handle", "a.test", "--credentials", "0"])
+                .is_err()
+        );
         assert!(matches!(
-            Cli::try_parse_from(["dern", "passwd-master"])
+            Cli::try_parse_from(["dern", "init", "--handle", "a.test"])
                 .unwrap()
                 .command,
-            Command::PasswdMaster
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["dern", "init", "--handle", "a.test", "--2skd"])
-                .unwrap()
-                .command,
-            Command::Init { two_skd: true, .. }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["dern", "recover", "--handle", "a.test", "--2skd"])
-                .unwrap()
-                .command,
-            Command::Recover { two_skd: true, .. }
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["dern", "kit", "pdf", "--out", "kit.pdf"])
-                .unwrap()
-                .command,
-            Command::Kit(KitCommand::Pdf { .. })
+            Command::Init { credentials: 2, .. }
         ));
         assert!(matches!(
             Cli::try_parse_from(["dern", "contacts", "sync"])
@@ -705,19 +665,10 @@ mod tests {
             Command::Sync
         ));
         assert!(matches!(
-            Cli::try_parse_from([
-                "dern",
-                "device",
-                "rotate-root",
-                "--2skd",
-                "--rotate-secret-key"
-            ])
-            .unwrap()
-            .command,
-            Command::Device(DeviceCommand::RotateRoot {
-                two_skd: true,
-                rotate_secret_key: true
-            })
+            Cli::try_parse_from(["dern", "device", "rotate-root", "--credentials", "1"])
+                .unwrap()
+                .command,
+            Command::Device(DeviceCommand::RotateRoot { credentials: 1 })
         ));
         assert!(matches!(
             Cli::try_parse_from(["dern", "vault", "sweep", "--auto"])
@@ -1057,58 +1008,6 @@ mod tests {
         assert!(matches!(
             Cli::try_parse_from([
                 "dern",
-                "recovery-share",
-                "split",
-                "--threshold",
-                "2",
-                "--total",
-                "3"
-            ])
-            .unwrap()
-            .command,
-            Command::RecoveryShare(
-                crate::commands::recovery_share::RecoveryShareCommand::Split {
-                    threshold: 2,
-                    total: 3,
-                    ..
-                }
-            )
-        ));
-        assert!(matches!(
-            Cli::try_parse_from([
-                "dern",
-                "recovery-share",
-                "reconstruct",
-                "--share",
-                "s1",
-                "--share",
-                "s2"
-            ])
-            .unwrap()
-            .command,
-            Command::RecoveryShare(
-                crate::commands::recovery_share::RecoveryShareCommand::Reconstruct { .. }
-            )
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["dern", "recovery-share", "combine", "s1", "s2"])
-                .unwrap()
-                .command,
-            Command::RecoveryShare(
-                crate::commands::recovery_share::RecoveryShareCommand::Reconstruct { .. }
-            )
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["dern", "recovery-share", "verify", "dern-share:abc"])
-                .unwrap()
-                .command,
-            Command::RecoveryShare(
-                crate::commands::recovery_share::RecoveryShareCommand::Verify { .. }
-            )
-        ));
-        assert!(matches!(
-            Cli::try_parse_from([
-                "dern",
                 "workload",
                 "verify-jwt",
                 "--jwks",
@@ -1305,10 +1204,9 @@ mod tests {
                 "ssh-agent",
                 "travel",
                 "audit-log",
-                "recovery-share",
                 "workload",
                 "set-safe",
-                "combine",
+                "rotate-root",
                 "verify-oidc",
                 "purge-pds",
                 "web-bridge",

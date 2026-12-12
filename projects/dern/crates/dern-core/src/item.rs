@@ -359,6 +359,21 @@ const fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
+/// A password retired before import. Never a candidate for autofill or CUE.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct PastPassword {
+    /// Timestamp supplied by the source archive.
+    pub time: u64,
+    /// Original password, including any whitespace.
+    pub value: String,
+}
+
+impl std::fmt::Debug for PastPassword {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PastPassword([redacted])")
+    }
+}
+
 /// The decrypted content of an item version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -374,6 +389,9 @@ pub struct ItemPlaintext {
     /// Free-text notes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    /// Historical passwords preserved inside the encrypted item.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub past_passwords: Vec<PastPassword>,
     /// Tombstone: the item was permanently deleted in this version.
     #[serde(default)]
     pub deleted: bool,
@@ -418,6 +436,7 @@ impl ItemPlaintext {
             kind,
             fields: BTreeMap::new(),
             notes: None,
+            past_passwords: Vec::new(),
             deleted: false,
             needs_rotation: false,
             tags: Vec::new(),
@@ -488,6 +507,7 @@ impl Zeroize for ItemPlaintext {
             v.zeroize();
         }
         self.notes.zeroize();
+        self.past_passwords.zeroize();
         self.deleted.zeroize();
         self.needs_rotation.zeroize();
         while let Some(mut tag) = self.tags.pop() {

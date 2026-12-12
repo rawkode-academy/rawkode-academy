@@ -26,6 +26,7 @@ tauri-desktop = ["dep:tauri", "dep:tauri-build"]
 
 [dependencies]
 dern-core = { path = "../../../crates/dern-core" }
+dern-ctap = { path = "../../../crates/dern-ctap" }
 dern-store = { path = "../../../crates/dern-store" }
 dern-cue = { path = "../../../crates/dern-cue" }
 dern-atproto = { path = "../../../crates/dern-atproto" }
@@ -59,6 +60,7 @@ tauri = { version = "2", optional = true }
 tauri-build = { version = "2", optional = true }
 
 [dev-dependencies]
+dern-core = { path = "../../../crates/dern-core", features = ["test-support"] }
 tempfile = "3"
 
 [lints.rust]

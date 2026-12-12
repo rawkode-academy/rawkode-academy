@@ -28,7 +28,12 @@ stop_devnet() {
     DEVNET_PID=
   fi
 }
-trap stop_devnet EXIT
+# Keep the synthetic authenticator and its CLI out of the normal target directory.
+fixture=$(mktemp -d)
+trap 'stop_devnet; rm -rf "$fixture"' EXIT
+printf '#!%s\n' "$(command -v node)" > "$fixture/key.mjs"
+cat scripts/devnet-credential.mjs >> "$fixture/key.mjs"
+chmod 700 "$fixture/key.mjs"
 
 (cd devnet && npm install --workspaces=false --no-audit --no-fund)
 
@@ -37,7 +42,8 @@ DERN_DEVNET=$ROOT/devnet/devnet.json cargo test -p dern-atproto --test devnet --
 stop_devnet
 
 start_devnet
-cargo build -p dern
+DERN_FIDO_PYTHON="$fixture/key.mjs" cargo build -p dern --target-dir "$fixture/target"
+export DERN_BIN="$fixture/target/debug/dern"
 scripts/e2e.sh devnet/devnet.json
 
 # The OAuth check approves sign-in in a headless Chromium: the one named by

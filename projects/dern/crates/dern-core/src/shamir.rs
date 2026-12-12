@@ -1,7 +1,7 @@
 //! M-of-N Shamir secret sharing over `GF(256)` and post-quantum recovery share
 //! sealing (`X-Wing` + `XChaCha20-Poly1305` + `ML-DSA-65`).
 //!
-//! Splits sensitive recovery material (such as a 2SKD `MUK` or [`crate::recovery::SecretKey`])
+//! Splits independent secret material
 //! across `N` trusted contacts (`2 <= M <= N <= 16`) using `vsss-rs` constant-time
 //! arithmetic in `GF(2^8)` with the AES irreducible polynomial `0x11b`. Each
 //! share carries a salted cryptographic commitment (information-theoretically
@@ -684,8 +684,6 @@ pub fn open_recovery_share_from_account(
 mod tests {
     use super::*;
     use crate::keys::{AccountKeys, DeviceKeys};
-    use crate::records::Argon2Params;
-    use crate::recovery::{SecretKey, derive_muk, open_recovery, seal_recovery_with_params};
 
     #[test]
     fn gf256_matches_aes_field_and_inverts_all_nonzero_bytes() {
@@ -699,114 +697,6 @@ mod tests {
             assert_eq!(Gf256(a) * inv.0, Gf256(1), "inverse failed for {a:#04x}");
         }
         assert!(IdentifierGf256(Gf256(0)).invert().is_err());
-    }
-
-    #[test]
-    fn shamir_split_combine_2_of_3_and_3_of_5_muk_and_secret_key_recovery() {
-        let did = "did:plc:alice";
-        let master_pw = "correct-horse-battery-staple";
-        let secret_key = SecretKey::generate();
-        let account = AccountKeys::generate();
-        let params = Argon2Params {
-            m_cost: Argon2Params::MIN_M_COST,
-            t_cost: 1,
-            p_cost: 1,
-        };
-        let rec =
-            seal_recovery_with_params(did, &account, master_pw, &secret_key, 1_700_000_000, params)
-                .unwrap();
-        let muk = derive_muk(did, master_pw, &secret_key, rec.salt.as_slice(), params).unwrap();
-
-        // 2-of-3 SecretKey split & sealed delivery to 3 trusted contacts.
-        let sk_shares = split_secret(secret_key.expose(), 2, 3).unwrap();
-        assert_eq!(sk_shares.len(), 3);
-        let contacts: Vec<(&str, AccountKeys)> = vec![
-            ("did:plc:carol", AccountKeys::generate()),
-            ("did:plc:dave", AccountKeys::generate()),
-            ("did:plc:erin", AccountKeys::generate()),
-        ];
-        let alice_device = DeviceKeys::generate();
-        let alice_dev_id = alice_device.id();
-        let alice_vk = alice_device.public().sign;
-
-        let mut sealed_records = Vec::new();
-        for (share, (contact_did, contact_keys)) in sk_shares.iter().zip(&contacts) {
-            let contact_pub = contact_keys.account().public_key();
-            let sealed = seal_recovery_share(
-                &SealRecoveryShare {
-                    issuer_did: did,
-                    issuer_device: Some(&alice_dev_id),
-                    signer: alice_device.signer(),
-                    recipient_did: contact_did,
-                    recipient_device: None,
-                    recipient_kem: &contact_pub,
-                    generation: 1,
-                    now: 1_700_000_100,
-                },
-                share,
-            )
-            .unwrap();
-            sealed_records.push(sealed);
-        }
-
-        // Any 2 contacts open and reconstruct SecretKey -> derive MUK -> recover AccountKeys!
-        let opened_0 = open_recovery_share(
-            &sealed_records[0],
-            did,
-            contacts[0].0,
-            &alice_vk,
-            contacts[0].1.account_kem(),
-        )
-        .unwrap();
-        let opened_2 = open_recovery_share(
-            &sealed_records[2],
-            did,
-            contacts[2].0,
-            &alice_vk,
-            contacts[2].1.account_kem(),
-        )
-        .unwrap();
-
-        let reconstructed_sk_bytes = combine_shares(&[opened_0.clone(), opened_2.clone()]).unwrap();
-        let sk_arr: [u8; 16] = reconstructed_sk_bytes.as_slice().try_into().unwrap();
-        let reconstructed_sk = SecretKey::from_bytes(sk_arr);
-        assert_eq!(reconstructed_sk, secret_key);
-
-        let recovered_acct = open_recovery(
-            &rec,
-            did,
-            &account.root().verifying_key(),
-            master_pw,
-            &reconstructed_sk,
-        )
-        .unwrap();
-        assert_eq!(
-            recovered_acct.root().verifying_key(),
-            account.root().verifying_key()
-        );
-
-        // Insufficient threshold (1 of 2) fails.
-        assert!(combine_shares(std::slice::from_ref(&opened_0)).is_err());
-
-        // Duplicate share index fails.
-        assert!(combine_shares(&[opened_0.clone(), opened_0]).is_err());
-
-        // 3-of-5 MUK reconstruction.
-        let muk_shares = split_secret(muk.expose(), 3, 5).unwrap();
-        assert_eq!(muk_shares.len(), 5);
-        assert!(combine_shares(&muk_shares[..2]).is_err());
-        let recovered_muk = combine_shares(&[
-            muk_shares[0].clone(),
-            muk_shares[2].clone(),
-            muk_shares[4].clone(),
-        ])
-        .unwrap();
-        assert_eq!(recovered_muk.as_slice(), muk.expose().as_slice());
-        // All 5 shares also combine cleanly.
-        assert_eq!(
-            combine_shares(&muk_shares).unwrap().as_slice(),
-            muk.expose().as_slice()
-        );
     }
 
     #[test]

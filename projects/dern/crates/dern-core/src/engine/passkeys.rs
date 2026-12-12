@@ -156,12 +156,12 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         item_name: Option<&str>,
         attach_to_login: Option<&str>,
     ) -> Result<(ItemRecord, PasskeyCreateResponse)> {
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_write(vault).await?;
         let mut effective_req = req.clone();
         if let Some(login_ref) = attach_to_login {
             let cur = find_user_item(&view, login_ref)?;
             if let Some((target_vault, target_name)) = trusted_link(&view, cur)? {
-                let target_view = self.open_vault(&target_vault).await?;
+                let target_view = self.open_for_write(&target_vault).await?;
                 let target_cur = find_user_item(&target_view, &target_name)?;
                 if target_cur.plaintext.kind.as_str() == ItemType::LINK {
                     return Err(Error::Protocol("links do not chain".into()));
@@ -246,10 +246,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         item_name_or_id: &str,
         cred: &PasskeyCredential,
     ) -> Result<ItemRecord> {
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_write(vault).await?;
         let cur = find_user_item(&view, item_name_or_id)?;
         if let Some((target_vault, target_name)) = trusted_link(&view, cur)? {
-            let target_view = self.open_vault(&target_vault).await?;
+            let target_view = self.open_for_write(&target_vault).await?;
             let target_cur = find_user_item(&target_view, &target_name)?;
             if target_cur.plaintext.kind.as_str() == ItemType::LINK {
                 return Err(Error::Protocol("links do not chain".into()));
@@ -284,10 +284,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         item_name_or_id: &str,
         credential_id: &[u8],
     ) -> Result<Option<PasskeyCredential>> {
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_write(vault).await?;
         let cur = find_user_item(&view, item_name_or_id)?;
         if let Some((target_vault, target_name)) = trusted_link(&view, cur)? {
-            let target_view = self.open_vault(&target_vault).await?;
+            let target_view = self.open_for_write(&target_vault).await?;
             let target_cur = find_user_item(&target_view, &target_name)?;
             if target_cur.plaintext.kind.as_str() == ItemType::LINK {
                 return Err(Error::Protocol("links do not chain".into()));
@@ -479,7 +479,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         )?;
 
         if increment_sign_count {
-            let target_view = self.open_vault(&entry.target_vault).await?;
+            let target_view = self.open_for_write(&entry.target_vault).await?;
             let now = self.clock.now();
             let my_role = target_view.log.members().get(&self.me.did).copied();
             let expired = target_view
@@ -547,10 +547,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         item_name_or_id: &str,
         credential_id: Option<&[u8]>,
     ) -> Result<()> {
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_write(vault).await?;
         let cur = find_user_item(&view, item_name_or_id)?;
         if let Some((target_vault, target_name)) = trusted_link(&view, cur)? {
-            let target_view = self.open_vault(&target_vault).await?;
+            let target_view = self.open_for_write(&target_vault).await?;
             let target_cur = find_user_item(&target_view, &target_name)?;
             if target_cur.plaintext.kind.as_str() == item::PASSKEY_ITEM_TYPE {
                 if let Some(cid) = credential_id {
@@ -664,7 +664,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         cxf_json: &str,
     ) -> Result<Vec<ItemRecord>> {
         let creds = passkey::import_cxf(cxf_json)?;
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_write(vault).await?;
         let mut existing_by_cred: BTreeMap<Vec<u8>, String> = BTreeMap::new();
         for item in view.items().into_values() {
             if item.plaintext.kind.as_str() == item::PASSKEY_ITEM_TYPE

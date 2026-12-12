@@ -12,7 +12,7 @@ struct AccountAndDevicesView: View {
     @Bindable var model: DernAppModel
     @State private var showingAddDevice = false
     @State private var showingSwitchProtection = false
-    @State private var showingEmergencyPdfSheet = false
+    @State private var replacingPasskeys = false
     @State private var revokingDevice: DeviceSummary?
 
     var body: some View {
@@ -45,11 +45,7 @@ struct AccountAndDevicesView: View {
                 } label: {
                     Label("Refresh PDS OAuth Session", systemImage: "arrow.clockwise.circle")
                 }
-                Button {
-                    showingEmergencyPdfSheet = true
-                } label: {
-                    Label("Export Emergency Kit PDF", systemImage: "doc.richtext")
-                }
+                Button("Replace recovery passkeys", role: .destructive) { replacingPasskeys = true }
             }
 
             if model.accounts.count > 1 {
@@ -219,8 +215,9 @@ struct AccountAndDevicesView: View {
         .sheet(isPresented: $showingSwitchProtection) {
             ChangeProtectionSheet(model: model)
         }
-        .sheet(isPresented: $showingEmergencyPdfSheet) {
-            EmergencyKitExportSheet(model: model)
+        .confirmationDialog("Verify a current passkey, then replace ALL recovery credentials and rotate your vault keys.", isPresented: $replacingPasskeys, titleVisibility: .visible) {
+            Button("Register two independent passkeys") { Task { await model.replaceRecoveryCredentials(count: 2) } }
+            Button("Register one passkey", role: .destructive) { Task { await model.replaceRecoveryCredentials(count: 1) } }
         }
         .sheet(isPresented: Binding(
             get: { model.pdsPurgePreview != nil && !model.pdsPurgeFromSignIn },
@@ -316,7 +313,7 @@ private struct AddDeviceSheet: View {
                         ProgressView("Waiting for new device...")
                     }
                 } else {
-                    Text("This iPhone can vouch for a new computer or phone without needing your Emergency Kit.")
+                    Text("This iPhone can vouch for a new computer or phone.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -419,83 +416,10 @@ private struct ChangeProtectionSheet: View {
     }
 }
 
-private struct EmergencyKitExportSheet: View {
-    @Bindable var model: DernAppModel
-    @Environment(\.dismiss) private var dismiss
-    @State private var secretKey = ""
-    @State private var pdfData: Data?
-    @State private var showingExporter = false
-    @State private var showingScanner = false
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("Verify Secret Key") {
-                    HStack {
-                        TextField("DERN-A1-...", text: $secretKey)
-                            .font(.system(.body, design: .monospaced))
-                            .textInputAutocapitalization(.characters)
-                            .autocorrectionDisabled()
-                        Button {
-                            showingScanner = true
-                        } label: {
-                            Image(systemName: "qrcode.viewfinder")
-                        }
-                    }
-                    Text("Dern verifies the Bech32m checksum of your Secret Key and renders an offline Emergency Kit PDF without writing your Master Password into the document.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Section {
-                    Button("Generate PDF") {
-                        Task {
-                            if let data = await model.exportEmergencyKitPdf(secretKey: secretKey) {
-                                pdfData = data
-                                showingExporter = true
-                            }
-                        }
-                    }
-                    .disabled(secretKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.busy)
-                }
-            }
-            .navigationTitle("Emergency Kit PDF")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") { dismiss() }
-                }
-            }
-            .fileExporter(
-                isPresented: $showingExporter,
-                document: BinaryFileDocument(data: pdfData ?? Data()),
-                contentType: .pdf,
-                defaultFilename: "dern-emergency-kit.pdf"
-            ) { _ in
-                dismiss()
-            }
-            .sheet(isPresented: $showingScanner) {
-                QRScannerSheet(
-                    title: "Scan Secret Key",
-                    subtitle: "Scan your DERN-A1-... QR code.",
-                    placeholder: "DERN-A1-..."
-                ) { raw in
-                    raw.uppercased().hasPrefix("DERN-") ? .success(raw) : .failure(QRScanValidationError("Expected DERN- key"))
-                } onScanned: { scanned in
-                    secretKey = scanned
-                }
-            }
-        }
-    }
-}
-
 private struct RevokeDeviceSheet: View {
     @Bindable var model: DernAppModel
     let device: DeviceSummary
     @Environment(\.dismiss) private var dismiss
-    @State private var use2skd = true
-    @State private var masterPassword = ""
-    @State private var secretKey = ""
-    @State private var legacyKit = ""
 
     var body: some View {
         NavigationStack {
@@ -520,38 +444,17 @@ private struct RevokeDeviceSheet: View {
                 }
 
                 Section("Root Authorization") {
-                    Picker("Method", selection: $use2skd) {
-                        Text("2SKD").tag(true)
-                        Text("Legacy Kit").tag(false)
-                    }
-                    .pickerStyle(.segmented)
-                    if use2skd {
-                        SecureField("Master Password", text: $masterPassword)
-                        TextField("Secret Key (DERN-A1-...)", text: $secretKey)
-                            .font(.system(.body, design: .monospaced))
-                            .textInputAutocapitalization(.characters)
-                            .autocorrectionDisabled()
-                    } else {
-                        SecureField("Recovery Kit", text: $legacyKit)
-                    }
+                    Text("Verify your account passkey to revoke this device.")
                 }
 
                 Section {
                     Button("Revoke Device & Rotate Vault Keys", role: .destructive) {
                         Task {
-                            if use2skd {
-                                await model.revokeDeviceWith2skd(
-                                    deviceId: device.id,
-                                    masterPassword: masterPassword,
-                                    secretKey: secretKey
-                                )
-                            } else {
-                                await model.revokeDeviceWithKit(deviceId: device.id, recoveryKit: legacyKit)
-                            }
+                            await model.revokeWithPasskey(deviceId: device.id)
                             dismiss()
                         }
                     }
-                    .disabled(model.busy || (use2skd ? (masterPassword.isEmpty || secretKey.isEmpty) : legacyKit.isEmpty))
+                    .disabled(model.busy)
                 }
             }
             .navigationTitle("Revoke \(device.name)")

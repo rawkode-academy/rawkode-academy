@@ -60,7 +60,6 @@ use dern_core::ports::{
     SpacePolicy, SystemClock, TrustStore,
 };
 use dern_core::records::{Argon2Params, DeviceRecord, ItemRecord, RootRecord};
-use dern_core::recovery::{self, RecoveryKit, SecretKey};
 use dern_core::schema::{ConfigModule, Evaluator, ItemData};
 use dern_core::totp::totp_at;
 use dern_core::vault::VaultRef;
@@ -100,13 +99,13 @@ use crate::state::{
     AccountCheckDto, ApprovalCoordinator, ApprovalKindDto, ApprovalRequestDto, AttachmentMetaDto,
     BackupExportSummaryDto, BackupHeaderDto, ClipboardStatusDto, ConfigFileDiffDto,
     ConflictBranchDto, CueEvalPreviewDto, CustomFieldDto, CustomSectionDto, DesktopError,
-    DesktopStatusDto, DeviceTreeDto, DeviceTreeNodeDto, EmergencyKitSummaryDto, FieldDiffDto,
-    FieldSpecDto, GeneratedSecretDto, GeneratorHistorySummaryDto, GeneratorInput,
-    GeneratorStrengthDto, ImportApplyReportDto, ImportConflictDto, ImportConflictPolicyDto,
-    ImportFormatDto, ImportItemPreviewDto, ImportOverrideInput, ImportPlannedVaultDto,
-    ImportPreviewDto, ImportPreviewInput, ImportWarningDto, ItemConflictDto, ItemDetailDto,
-    ItemFieldDto, ItemSummaryDto, ItemTypeSpecDto, ItemVersionDto, LockReasonDto, MemberDto,
-    OnboardingInitInput, OnboardingInitResultDto, OnboardingPairInput, OnboardingRecoverInput,
+    DesktopStatusDto, DeviceTreeDto, DeviceTreeNodeDto, FieldDiffDto, FieldSpecDto,
+    GeneratedSecretDto, GeneratorHistorySummaryDto, GeneratorInput, GeneratorStrengthDto,
+    ImportApplyReportDto, ImportConflictDto, ImportConflictPolicyDto, ImportFormatDto,
+    ImportItemPreviewDto, ImportOverrideInput, ImportPlannedVaultDto, ImportPreviewDto,
+    ImportPreviewInput, ImportWarningDto, ItemConflictDto, ItemDetailDto, ItemFieldDto,
+    ItemSummaryDto, ItemTypeSpecDto, ItemVersionDto, LockReasonDto, MemberDto, OnboardingInitInput,
+    OnboardingInitResultDto, OnboardingPairInput, OnboardingRecoverInput,
     OnboardingRecoverResultDto, PairingSessionDto, PasskeySummaryDto, ProfileSummaryDto,
     ProtectorKind, PutItemInput, Result, RevealedFieldDto, RevealedGeneratorEntryDto,
     SignInSessionDto, TotpDto, UnlockInput, VaultConfigDto, VaultSummaryDto, WatchtowerFindingDto,
@@ -288,20 +287,10 @@ pub trait EnginePort: Send + Sync {
     async fn accept_invite_link(&self, link: &str) -> Result<VaultView>;
     /// Creates a `dern://join/...` invite link for a vault.
     async fn create_invite_link(&self, vault: &VaultRef) -> Result<String>;
-    /// Exports a self-contained Emergency Kit PDF.
-    async fn export_emergency_kit_pdf(
-        &self,
-        handle: &str,
-        secret_key: &SecretKey,
-    ) -> Result<Zeroizing<Vec<u8>>>;
     /// Returns this account's trust anchor.
     async fn trust_anchor(&self) -> Result<TrustAnchor>;
-    /// Opens a 2SKD recovery record from the Personal vault (if present).
-    async fn open_2skd_account_keys(
-        &self,
-        master_password: &str,
-        secret_key: &SecretKey,
-    ) -> Result<AccountKeys>;
+    /// Verify a hardware key before a root-authorised operation.
+    async fn authorise_key(&self) -> Result<AccountKeys>;
     /// Lists cached/known vault references from the local encrypted trust store.
     async fn known_vaults(&self) -> Result<Vec<VaultRef>>;
     /// Syncs the encrypted `AccountIndex` (`dern.index`) from the Personal vault.
@@ -610,50 +599,15 @@ where
         Ok(Engine::create_invite_link(self, vault).await?)
     }
 
-    async fn export_emergency_kit_pdf(
-        &self,
-        handle: &str,
-        secret_key: &SecretKey,
-    ) -> Result<Zeroizing<Vec<u8>>> {
-        Ok(Engine::export_emergency_kit_pdf(self, handle, secret_key).await?)
-    }
-
     async fn trust_anchor(&self) -> Result<TrustAnchor> {
         Ok(Engine::trust_anchor(self).await?)
     }
 
-    async fn open_2skd_account_keys(
-        &self,
-        master_password: &str,
-        secret_key: &SecretKey,
-    ) -> Result<AccountKeys> {
-        let personal = VaultRef::parse(&format!(
-            "at:space/{}/{}/{}",
-            self.did(),
-            dern_core::nsid::VAULT_SPACE,
-            dern_core::engine::PERSONAL_SKEY
-        ))?;
-        let _ = self.open_vault(&personal).await?;
-        let verified = self.verified_account(self.did()).await?;
-        let snapshot = self.network().snapshot(&personal, None).await?;
-        let raw = snapshot
-            .repos
-            .iter()
-            .filter(|r| r.did == self.did())
-            .flat_map(|r| r.records.iter())
-            .find(|rec| {
-                rec.collection == dern_core::nsid::RECOVERY
-                    && rec.rkey == dern_core::records::RecoveryRecord::RKEY
-            })
-            .ok_or_else(|| DesktopError::NotFound("2SKD recovery record".into()))?;
-        let rec: dern_core::records::RecoveryRecord = raw.parse()?;
-        Ok(recovery::open_recovery(
-            &rec,
-            self.did(),
-            &verified.root,
-            master_password,
-            secret_key,
-        )?)
+    async fn authorise_key(&self) -> Result<AccountKeys> {
+        let key = dern_ctap::existing(self.did())
+            .map_err(|_| DesktopError::Unauthorized("Hardware key verification failed".into()))?;
+        let signed = key.signed.clone();
+        Ok(self.authorise_passkey(key.proof(&signed)).await?)
     }
 
     async fn known_vaults(&self) -> Result<Vec<VaultRef>> {
@@ -717,8 +671,6 @@ pub struct UnlockedSession {
     engines: BTreeMap<String, Arc<dyn EnginePort>>,
     protector: Option<Arc<AnyAgentProtector>>,
     keyring_store: Option<AgentKeyringStore>,
-    /// Optional per-DID Rust-held 2SKD secret keys (never exported over IPC).
-    secret_keys: BTreeMap<String, SecretKey>,
     /// Optional per-DID test/recovery account keys (never exported over IPC).
     account_keys: BTreeMap<String, AccountKeys>,
     /// Parsed import batches staged for dry-run preview (wiped & zeroized on lock).
@@ -749,7 +701,6 @@ impl UnlockedSession {
     pub fn new_in_memory(
         contents: KeyringContents,
         engines: BTreeMap<String, Arc<dyn EnginePort>>,
-        secret_keys: BTreeMap<String, SecretKey>,
         account_keys: BTreeMap<String, AccountKeys>,
     ) -> Self {
         let now_mono = Duration::ZERO;
@@ -759,7 +710,6 @@ impl UnlockedSession {
             engines,
             protector: None,
             keyring_store: None,
-            secret_keys,
             account_keys,
             staged_imports: BTreeMap::new(),
             cached_dismissals: BTreeSet::new(),
@@ -793,7 +743,6 @@ impl UnlockedSession {
         }
         self.protector = None;
         self.keyring_store = None;
-        self.secret_keys.clear();
         self.account_keys.clear();
         self.staged_imports.clear();
         self.cached_dismissals.clear();
@@ -910,14 +859,14 @@ pub trait DesktopFactory: Send + Sync {
             "OAuth sign-in is not supported by this backend factory".into(),
         ))
     }
-    /// Creates a brand-new 2SKD account after OAuth sign-in.
+    /// Creates a brand-new hardware key account after OAuth sign-in.
     async fn complete_onboarding_init(
         &self,
         _auth: &AuthenticatedSignIn,
         _input: &OnboardingInitInput,
-    ) -> Result<(UnlockedSession, EmergencyKitSummaryDto, String)> {
+    ) -> Result<(UnlockedSession, String)> {
         Err(DesktopError::Unsupported(
-            "2SKD account initialization is not supported by this backend factory".into(),
+            "hardware key account initialization is not supported by this backend factory".into(),
         ))
     }
     /// Recovers an existing Dern account onto this device after OAuth sign-in.
@@ -1234,7 +1183,6 @@ impl LiveDesktopFactory {
         identity: LocalIdentity,
         device_state: DeviceState,
         session_cfg: SessionConfig,
-        secret_key: Option<SecretKey>,
     ) -> Result<UnlockedSession> {
         let did = identity.did.clone();
         let label = default_profile_label(Some(&session_cfg), is_first);
@@ -1267,11 +1215,6 @@ impl LiveDesktopFactory {
         .await?;
         let mut engines = BTreeMap::new();
         engines.insert(did.clone(), engine);
-        let mut secret_keys = BTreeMap::new();
-        if let Some(sk) = secret_key {
-            secret_keys.insert(did, sk);
-        }
-
         let now_mono = Duration::ZERO;
         let now_wall = SystemTime::now();
         Ok(UnlockedSession {
@@ -1279,7 +1222,6 @@ impl LiveDesktopFactory {
             engines,
             protector: Some(protector),
             keyring_store: Some(store),
-            secret_keys,
             account_keys: BTreeMap::new(),
             staged_imports: BTreeMap::new(),
             cached_dismissals: BTreeSet::new(),
@@ -1363,7 +1305,6 @@ impl DesktopFactory for LiveDesktopFactory {
             engines,
             protector: Some(protector),
             keyring_store: Some(store),
-            secret_keys: BTreeMap::new(),
             account_keys: BTreeMap::new(),
             staged_imports: BTreeMap::new(),
             cached_dismissals: BTreeSet::new(),
@@ -1473,16 +1414,11 @@ impl DesktopFactory for LiveDesktopFactory {
         &self,
         auth: &AuthenticatedSignIn,
         input: &OnboardingInitInput,
-    ) -> Result<(UnlockedSession, EmergencyKitSummaryDto, String)> {
-        if input.master_password.chars().count() < 8 {
-            return Err(DesktopError::InvalidInput(
-                "Master Password must be at least 8 characters".into(),
-            ));
-        }
+    ) -> Result<(UnlockedSession, String)> {
         cert::validate_device_name(&input.device_name)?;
-        let keyring_pass = resolve_init_keyring_passphrase(input)?;
+        self.verify_onboarding_passphrase(&input.keyring_passphrase)?;
         let protector: Arc<AnyAgentProtector> = Arc::new(AnyAgentProtector::Passphrase(
-            PassphraseProtector::new((*keyring_pass).clone())?,
+            PassphraseProtector::new(input.keyring_passphrase.clone())?,
         ));
         let (store, contents, is_first) = self.load_or_init_keyring(Arc::clone(&protector)).await?;
         if contents
@@ -1500,24 +1436,21 @@ impl DesktopFactory for LiveDesktopFactory {
             .clone();
         let net_handle = net.clone();
         let trust = TursoTrustStore::open(&self.db_path(), &contents.db_key).await?;
-        let (engine, secret_key) = Engine::init_account_2skd(
+        Engine::<AtprotoNetwork, TursoTrustStore, SystemClock>::ensure_new_account(&net).await?;
+        let factor = dern_ctap::enrol(&auth.did)
+            .map_err(|_| DesktopError::Unauthorized("Hardware key registration failed".into()))?;
+        let engine = Engine::init_with_passkeys(
             net,
             trust,
             SystemClock,
-            &input.master_password,
+            dern_core::recovery_prf::RP_ID,
+            &[factor],
             &input.device_name,
         )
         .await?;
         let engine = engine.with_evaluator(Arc::new(CueEvaluator));
         install_personal_core_types(&engine, &auth.did).await?;
-        let (kit_summary, anchor) = export_init_emergency_kit(
-            &engine,
-            auth,
-            &secret_key,
-            &self.home,
-            input.emergency_kit_path.as_deref(),
-        )
-        .await?;
+        let anchor = engine.trust_anchor().await?.to_string();
 
         let me = engine.identity().clone();
         let next_state = DeviceState::Fresh
@@ -1541,10 +1474,9 @@ impl DesktopFactory for LiveDesktopFactory {
                 me,
                 next_state,
                 latest_session,
-                Some(secret_key),
             )
             .await?;
-        Ok((session, kit_summary, anchor))
+        Ok((session, anchor))
     }
 
     async fn complete_onboarding_recover(
@@ -1553,9 +1485,9 @@ impl DesktopFactory for LiveDesktopFactory {
         input: &OnboardingRecoverInput,
     ) -> Result<(UnlockedSession, Vec<String>)> {
         cert::validate_device_name(&input.device_name)?;
-        let creds = parse_recover_credentials(input)?;
+        self.verify_onboarding_passphrase(&input.keyring_passphrase)?;
         let protector: Arc<AnyAgentProtector> = Arc::new(AnyAgentProtector::Passphrase(
-            PassphraseProtector::new((*creds.keyring_pass).clone())?,
+            PassphraseProtector::new(input.keyring_passphrase.clone())?,
         ));
         let (store, contents, is_first) = self.load_or_init_keyring(Arc::clone(&protector)).await?;
         if contents
@@ -1574,19 +1506,18 @@ impl DesktopFactory for LiveDesktopFactory {
             .clone();
         let net_handle = net.clone();
         let trust = TursoTrustStore::open(&self.db_path(), &contents.db_key).await?;
-        let (engine, failed) = match (
-            &creds.master_password,
-            &creds.secret_key,
-            &creds.recovery_kit,
-        ) {
-            (Some(mp), Some(sk), None) => {
-                Engine::recover_2skd(net, trust, SystemClock, mp, sk, &input.device_name).await?
-            }
-            (None, None, Some(rk)) => {
-                Engine::recover(net, trust, SystemClock, rk, &input.device_name).await?
-            }
-            _ => unreachable!("validated by parse_recover_credentials"),
-        };
+        let key = dern_ctap::existing(&auth.did)
+            .map_err(|_| DesktopError::Unauthorized("Hardware key verification failed".into()))?;
+        let signed = key.signed.clone();
+        let (engine, failed) = Engine::recover_with_passkey(
+            net,
+            trust,
+            SystemClock,
+            key.proof(&signed),
+            &input.device_name,
+            None,
+        )
+        .await?;
 
         let me = engine.identity().clone();
         let next_state = DeviceState::Fresh
@@ -1614,7 +1545,6 @@ impl DesktopFactory for LiveDesktopFactory {
                 me,
                 next_state,
                 latest_session,
-                creds.secret_key,
             )
             .await?;
         Ok((session, failed_msgs))
@@ -1703,7 +1633,6 @@ impl DesktopFactory for LiveDesktopFactory {
             identity,
             next_state,
             latest_session,
-            None,
         )
         .await
     }
@@ -2139,17 +2068,15 @@ impl DesktopBackend {
         Ok(auth)
     }
 
-    /// Initializes a brand-new 2SKD account for a completed OAuth sign-in,
-    /// saves the `0600` Emergency Kit PDF inside Rust, and unlocks the desktop.
-    pub async fn onboarding_init_2skd(
+    /// Register a hardware passkey after OAuth and unlock the desktop.
+    pub async fn onboarding_init_passkey(
         &self,
         input: OnboardingInitInput,
     ) -> Result<OnboardingInitResultDto> {
         let auth = self
             .authenticated_sign_in(&input.sign_in_session_id)
             .await?;
-        let (session, emergency_kit, trust_anchor) =
-            self.factory.complete_onboarding_init(&auth, &input).await?;
+        let (session, trust_anchor) = self.factory.complete_onboarding_init(&auth, &input).await?;
         let status = self.activate_session(session, None).await?;
         self.sign_in_sessions
             .lock()
@@ -2157,13 +2084,11 @@ impl DesktopBackend {
             .remove(&input.sign_in_session_id);
         Ok(OnboardingInitResultDto {
             status,
-            emergency_kit,
             trust_anchor,
         })
     }
 
-    /// Recovers an existing Dern account onto this desktop using 2SKD or a
-    /// legacy Recovery Kit, and unlocks the desktop.
+    /// Recover with an enrolled hardware credential.
     pub async fn onboarding_recover(
         &self,
         input: OnboardingRecoverInput,
@@ -3428,8 +3353,7 @@ impl DesktopBackend {
     }
 
     /// Revokes a device (and all descendants it vouched for) and rotates owned
-    /// vaults. Requires root authorization via Recovery Kit, 2SKD credentials,
-    /// or test-registered `AccountKeys` inside Rust.
+    /// vaults. Requires a fresh account passkey assertion.
     pub async fn revoke_device(
         &self,
         device_id: &str,
@@ -3803,74 +3727,6 @@ impl DesktopBackend {
         })
     }
 
-    /// Exports a real Emergency Kit PDF directly to `output_path` (`0600`) inside
-    /// Rust using the session's Secret Key (or a Secret Key file/vault item),
-    /// ensuring the Secret Key never crosses IPC to JS.
-    pub async fn export_emergency_kit_pdf(
-        &self,
-        handle: Option<String>,
-        output_path: Option<PathBuf>,
-        secret_key_file: Option<PathBuf>,
-    ) -> Result<EmergencyKitSummaryDto> {
-        let engine = self.active_engine().await?;
-        let did = engine.did().to_owned();
-        let resolved_handle = {
-            let guard = self.session.lock().await;
-            let rt = guard.as_ref().ok_or(DesktopError::Locked)?;
-            handle
-                .filter(|h| !h.trim().is_empty())
-                .or_else(|| {
-                    rt.contents
-                        .0
-                        .session
-                        .as_ref()
-                        .map(|s| s.identifier.clone())
-                        .filter(|s| !s.is_empty())
-                })
-                .unwrap_or_else(|| did.clone())
-        };
-
-        let secret_key = if let Some(path) = secret_key_file {
-            let raw = Zeroizing::new(std::fs::read_to_string(&path).map_err(|e| {
-                DesktopError::InvalidInput(format!("reading secret key file: {e}"))
-            })?);
-            SecretKey::parse(raw.trim())?
-        } else {
-            let guard = self.session.lock().await;
-            let rt = guard.as_ref().ok_or(DesktopError::Locked)?;
-            if let Some(sk) = rt.secret_keys.get(&did) {
-                sk.clone()
-            } else if let Ok(env_sk) = std::env::var("DERN_SECRET_KEY")
-                && !env_sk.trim().is_empty()
-            {
-                SecretKey::parse(&env_sk)?
-            } else {
-                return Err(DesktopError::InvalidInput(
-                    "no 2SKD Secret Key is loaded in this Rust session; select your DERN-A1 key file".into(),
-                ));
-            }
-        };
-
-        let anchor = engine.trust_anchor().await?;
-        let pdf = engine
-            .export_emergency_kit_pdf(&resolved_handle, &secret_key)
-            .await?;
-        let target = output_path.unwrap_or_else(|| {
-            self.home
-                .join(format!("dern-emergency-kit-{}.pdf", engine.now_secs()))
-        });
-        write_private_file(&target, &pdf)?;
-        Ok(EmergencyKitSummaryDto {
-            did,
-            handle: resolved_handle,
-            root_fingerprint: anchor.fingerprint,
-            saved_path: Some(target.display().to_string()),
-            size_bytes: pdf.len(),
-        })
-    }
-
-    // ─── Watchtower Security Audit ────────────────────────────────────────────
-
     /// Runs a Watchtower security audit across all unlocked vaults, OAuth
     /// sessions, and synced `AccountIndex::watchtower_dismissals`.
     ///
@@ -4171,6 +4027,8 @@ impl DesktopBackend {
             );
         }
         let options = ApplyOptions {
+            destination: None,
+            allow_shared: false,
             duplicate_policy: map_conflict_policy(default_policy),
             per_item_overrides,
             new_vault_policy: if new_vault_personal {
@@ -4271,6 +4129,8 @@ impl DesktopBackend {
         let bytes = read_import_bytes(data_b64, file_path)?;
         let engine = self.active_engine().await?;
         let options = ApplyOptions {
+            destination: None,
+            allow_shared: false,
             duplicate_policy: map_conflict_policy(default_policy),
             per_item_overrides: BTreeMap::new(),
             new_vault_policy: if new_vault_personal {
@@ -4422,27 +4282,14 @@ impl DesktopBackend {
         engine: &Arc<dyn EnginePort>,
         auth: Option<RootAuthInput>,
     ) -> Result<AccountKeys> {
-        if let Some(ref input) = auth {
-            return match input {
-                RootAuthInput::RecoveryKit { kit } => Ok(RecoveryKit::parse(kit)?.account_keys()),
-                RootAuthInput::TwoSkd {
-                    master_password,
-                    secret_key,
-                } => {
-                    let sk = SecretKey::parse(secret_key)?;
-                    engine.open_2skd_account_keys(master_password, &sk).await
-                }
-            };
-        }
+        let _ = auth;
         let guard = self.session.lock().await;
         let rt = guard.as_ref().ok_or(DesktopError::Locked)?;
         if let Some(keys) = rt.account_keys.get(engine.did()) {
             return Ok(keys.clone());
         }
-        Err(DesktopError::Unauthorized(
-            "root authorization (Recovery Kit or 2SKD Master Password + Secret Key) required"
-                .into(),
-        ))
+        drop(guard);
+        engine.authorise_key().await
     }
 }
 
@@ -4482,26 +4329,15 @@ impl ZeroizeOnDrop for SampleCueItemInput {}
 #[derive(Clone, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum RootAuthInput {
-    /// Legacy 256-bit recovery kit (`DERN-...`).
-    RecoveryKit {
-        /// Recovery kit string.
-        kit: String,
-    },
-    /// 2SKD Master Password + Secret Key (`DERN-A1-...`).
-    TwoSkd {
-        /// Master Password.
-        master_password: String,
-        /// Secret Key.
-        secret_key: String,
-    },
+    /// Prompt for fresh verification with a hardware passkey.
+    Passkey,
 }
 
 /// In-memory [`DesktopFactory`] backed by real `MemoryNetwork`, `MemoryTrust`,
-/// `CueEvaluator`, `AccountKeys`, and `SecretKey` for tests and offline verification.
+/// `CueEvaluator`, `AccountKeys` for tests and offline verification.
 pub struct InMemoryDesktopFactory {
     contents: Mutex<KeyringContents>,
     engines: BTreeMap<String, Arc<dyn EnginePort>>,
-    secret_keys: BTreeMap<String, SecretKey>,
     account_keys: BTreeMap<String, AccountKeys>,
     expected_passphrase: Zeroizing<String>,
 }
@@ -4514,13 +4350,11 @@ impl InMemoryDesktopFactory {
         passphrase: impl Into<String>,
         contents: KeyringContents,
         engines: BTreeMap<String, Arc<dyn EnginePort>>,
-        secret_keys: BTreeMap<String, SecretKey>,
         account_keys: BTreeMap<String, AccountKeys>,
     ) -> Self {
         Self {
             contents: Mutex::new(contents),
             engines,
-            secret_keys,
             account_keys,
             expected_passphrase: Zeroizing::new(passphrase.into()),
         }
@@ -4558,7 +4392,6 @@ impl DesktopFactory for InMemoryDesktopFactory {
         Ok(UnlockedSession::new_in_memory(
             contents,
             self.engines.clone(),
-            self.secret_keys.clone(),
             self.account_keys.clone(),
         ))
     }
@@ -5276,23 +5109,6 @@ async fn complete_oauth_exchange(
     })
 }
 
-fn resolve_init_keyring_passphrase(input: &OnboardingInitInput) -> Result<Zeroizing<String>> {
-    let keyring_pass = input
-        .keyring_passphrase
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map_or_else(
-            || Zeroizing::new(input.master_password.clone()),
-            |s| Zeroizing::new(s.to_owned()),
-        );
-    if keyring_pass.chars().count() < 8 {
-        return Err(DesktopError::InvalidInput(
-            "keyring passphrase must be at least 8 characters".into(),
-        ));
-    }
-    Ok(keyring_pass)
-}
-
 async fn install_personal_core_types(
     engine: &Engine<AtprotoNetwork, TursoTrustStore, SystemClock>,
     did: &str,
@@ -5306,120 +5122,6 @@ async fn install_personal_core_types(
     })?;
     engine.put_config(&personal, module, None).await?;
     Ok(())
-}
-
-async fn export_init_emergency_kit(
-    engine: &Engine<AtprotoNetwork, TursoTrustStore, SystemClock>,
-    auth: &AuthenticatedSignIn,
-    secret_key: &SecretKey,
-    home: &Path,
-    explicit_path: Option<&str>,
-) -> Result<(EmergencyKitSummaryDto, String)> {
-    let resolved_handle = if auth.session_config.identifier.trim().is_empty() {
-        auth.did.clone()
-    } else {
-        auth.session_config.identifier.clone()
-    };
-    let pdf = engine
-        .export_emergency_kit_pdf(&resolved_handle, secret_key)
-        .await?;
-    let now_secs = SystemClock.now();
-    let target = explicit_path
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map_or_else(
-            || home.join(format!("dern-emergency-kit-{now_secs}.pdf")),
-            PathBuf::from,
-        );
-    write_private_file(&target, &pdf)?;
-    let anchor = engine.trust_anchor().await?;
-    let summary = EmergencyKitSummaryDto {
-        did: auth.did.clone(),
-        handle: resolved_handle,
-        root_fingerprint: anchor.fingerprint.clone(),
-        saved_path: Some(target.display().to_string()),
-        size_bytes: pdf.len(),
-    };
-    Ok((summary, anchor.to_string()))
-}
-
-struct ParsedRecoverCredentials {
-    master_password: Option<Zeroizing<String>>,
-    secret_key: Option<SecretKey>,
-    recovery_kit: Option<RecoveryKit>,
-    keyring_pass: Zeroizing<String>,
-}
-
-fn parse_recover_credentials(input: &OnboardingRecoverInput) -> Result<ParsedRecoverCredentials> {
-    let creds = match input.mode.trim() {
-        "twoSecret" => {
-            let mp = input
-                .master_password
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    DesktopError::InvalidInput("enter your 2SKD Master Password".into())
-                })?;
-            let sk_raw = input
-                .secret_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    DesktopError::InvalidInput("enter your DERN-A1 Secret Key".into())
-                })?;
-            let sk = SecretKey::parse(sk_raw)?;
-            let kp = input
-                .keyring_passphrase
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map_or_else(
-                    || Zeroizing::new(mp.to_owned()),
-                    |s| Zeroizing::new(s.to_owned()),
-                );
-            ParsedRecoverCredentials {
-                master_password: Some(Zeroizing::new(mp.to_owned())),
-                secret_key: Some(sk),
-                recovery_kit: None,
-                keyring_pass: kp,
-            }
-        }
-        "recoveryKit" => {
-            let rk_raw = input
-                .recovery_kit
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| DesktopError::InvalidInput("enter your Recovery Kit".into()))?;
-            let rk = RecoveryKit::parse(rk_raw)?;
-            let kp = input
-                .keyring_passphrase
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    DesktopError::InvalidInput(
-                        "enter a local keyring passphrase (at least 8 characters)".into(),
-                    )
-                })?;
-            ParsedRecoverCredentials {
-                master_password: None,
-                secret_key: None,
-                recovery_kit: Some(rk),
-                keyring_pass: Zeroizing::new(kp.to_owned()),
-            }
-        }
-        other => {
-            return Err(DesktopError::InvalidInput(format!(
-                "unsupported recovery mode {other:?}"
-            )));
-        }
-    };
-    if creds.keyring_pass.chars().count() < 8 {
-        return Err(DesktopError::InvalidInput(
-            "keyring passphrase must be at least 8 characters".into(),
-        ));
-    }
-    Ok(creds)
 }
 
 fn decode_or_generate_joiner_ticket(

@@ -56,7 +56,7 @@ pub enum DeviceCommand {
         ticket: Option<String>,
     },
     /// On an ENROLLED device: enroll a new device. This device vouches for
-    /// it, so no recovery kit is needed; revoking this device later also
+    /// it, so no security key is needed; revoking this device later also
     /// revokes the new one.
     Add {
         /// The `dernpair:` ticket the new device showed, or `-` to read it
@@ -64,15 +64,15 @@ pub enum DeviceCommand {
         /// device shows one for `dern device join --ticket` or the app to
         /// scan.
         ticket: Option<String>,
-        /// Certify with the root key from the recovery kit instead, so the
+        /// Certify with the root key from the security key instead, so the
         /// new device does not depend on this one.
         #[arg(long)]
-        kit: bool,
+        passkey: bool,
     },
     /// List this account's devices.
     List,
     /// Revoke a device, and every device it added, and rotate every vault
-    /// this account owns. Needs the recovery kit.
+    /// this account owns. Needs the security key.
     Revoke {
         /// Device id from `dern device list`.
         id: String,
@@ -80,13 +80,9 @@ pub enum DeviceCommand {
     /// Rotate the account's root and account keys, publishing a signed
     /// `RootRotationRecord` transition and re-wrapping account envelopes.
     RotateRoot {
-        /// Account uses 2SKD (Master Password + Secret Key) instead of a
-        /// legacy Recovery Kit.
-        #[arg(long = "2skd")]
-        two_skd: bool,
-        /// Also generate a fresh `DERN-A1-...` Secret Key (with `--2skd`).
-        #[arg(long)]
-        rotate_secret_key: bool,
+        /// Number of independent PRF-capable hardware credentials to register.
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=8))]
+        credentials: u8,
     },
 }
 
@@ -99,13 +95,10 @@ pub async fn run(ctx: &Ctx, cmd: DeviceCommand) -> Result<i32> {
             kind,
             ticket,
         } => join(ctx, &login, &name, kind, ticket.as_deref()).await,
-        DeviceCommand::Add { ticket, kit } => add(ctx, ticket.as_deref(), kit).await,
+        DeviceCommand::Add { ticket, passkey } => add(ctx, ticket.as_deref(), passkey).await,
         DeviceCommand::List => list(ctx).await,
         DeviceCommand::Revoke { id } => revoke(ctx, &id).await,
-        DeviceCommand::RotateRoot {
-            two_skd,
-            rotate_secret_key,
-        } => rotate_root(ctx, two_skd, rotate_secret_key).await,
+        DeviceCommand::RotateRoot { credentials } => rotate_root(ctx, credentials).await,
     }
 }
 
@@ -438,23 +431,22 @@ impl SponsorHooks for SponsorUi<'_> {
     }
 }
 
-async fn add(ctx: &Ctx, ticket: Option<&str>, kit: bool) -> Result<i32> {
+async fn add(ctx: &Ctx, ticket: Option<&str>, passkey: bool) -> Result<i32> {
     let (engine, _) = ctx.engine().await?;
-    let (root, certifier) = if kit {
+    let (root, certifier) = if passkey {
         let (root, _) = engine.my_records().await?;
-        let account = context::account_keys()?;
+        let account = crate::security_key::authorise(&engine).await?;
         if account.root().verifying_key().as_slice() != root.root_key.as_slice() {
             bail!(
-                "this recovery kit does not belong to {}",
+                "this security key does not belong to {}",
                 sanitize_terminal(&engine.identity().did)
             );
         }
         (root, Certifier::Root(account))
     } else {
-        engine
-            .vouching_certifier()
-            .await
-            .context("this device cannot vouch for others; pass --kit to use the recovery kit")?
+        engine.vouching_certifier().await.context(
+            "this device cannot vouch for others; pass --passkey to use the security key",
+        )?
     };
     let me = engine.identity();
     let ticket = ticket_or_show(
@@ -547,7 +539,7 @@ async fn list(ctx: &Ctx) -> Result<i32> {
 
 async fn revoke(ctx: &Ctx, id: &str) -> Result<i32> {
     let (engine, _) = ctx.engine().await?;
-    let account = context::account_keys()?;
+    let account = crate::security_key::authorise(&engine).await?;
     let before = engine.devices().await?;
     let outcome = engine.revoke_device(&account, &DeviceId(id.into())).await?;
     drop(account);
@@ -577,39 +569,16 @@ async fn revoke(ctx: &Ctx, id: &str) -> Result<i32> {
     Ok(i32::from(!outcome.failed.is_empty()))
 }
 
-async fn rotate_root(ctx: &Ctx, two_skd: bool, rotate_secret_key: bool) -> Result<i32> {
-    if rotate_secret_key && !two_skd {
-        bail!("--rotate-secret-key requires --2skd");
-    }
+async fn rotate_root(ctx: &Ctx, credentials: u8) -> Result<i32> {
     let (engine, _) = ctx.engine().await?;
-    if two_skd {
-        let master_pw = context::master_password(false, "Master Password: ")?;
-        let sk = context::secret_key()?;
-        let (rot, next_sk) = engine
-            .rotate_root_key_2skd(&master_pw, &sk, rotate_secret_key)
-            .await?;
-        println!("Rotated account root key (seq {}).", rot.seq);
-        if let Some(new_sk) = next_sk {
-            let shown = new_sk.display();
-            println!("New Secret Key (DERN-A1). Save this offline or export with `dern kit pdf`:");
-            println!("  {}", shown.as_str());
-        }
-    } else {
-        let old_account = context::account_keys()?;
-        let new_kit = if let Ok(raw) = std::env::var("DERN_NEW_RECOVERY_KIT") {
-            dern_core::recovery::RecoveryKit::parse(&raw)?
-        } else {
-            let k = dern_core::recovery::RecoveryKit::generate();
-            crate::commands::account::show_and_confirm_kit(&k)?;
-            k
-        };
-        let rot = engine
-            .rotate_root_key(&old_account, &new_kit.account_keys())
-            .await?;
-        drop(old_account);
-        drop(new_kit);
-        println!("Rotated account root key (seq {}).", rot.seq);
-    }
+    eprintln!("Verify one current key. All existing recovery credentials will be replaced.");
+    let a = crate::security_key::existing(&engine.identity().did)?;
+    let signed = a.signed.clone();
+    let factors = crate::security_key::register(&engine.identity().did, credentials)?;
+    let rot = engine
+        .replace_passkeys(a.proof(&signed), dern_core::recovery_prf::RP_ID, &factors)
+        .await?;
+    println!("Rotated account root key (seq {}).", rot.seq);
     let anchor = engine.trust_anchor().await?;
     println!("New trust anchor: {anchor}");
     Ok(0)

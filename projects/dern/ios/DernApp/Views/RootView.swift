@@ -13,8 +13,6 @@ struct RootView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             case .welcome:
                 WelcomeAndOnboardingView(model: model)
-            case .emergencyKit(let result):
-                EmergencyKitOnboardingView(model: model, result: result)
             case .locked:
                 LockScreenView(model: model)
             case .unlocked:

@@ -14,7 +14,7 @@ use dern_cue::{CueEvaluator, PullOutcome, PushOutcome, Workspace, core_types};
 async fn pull_edit_push_and_detect_conflicts() {
     let net = MemoryNetwork::new();
     let client = net.client("did:plc:alice", "alice.test");
-    let (laptop, _) = Engine::init_account(
+    let (laptop, _) = Engine::test_account(
         client.clone(),
         MemoryTrust::default(),
         SystemClock,

@@ -1255,7 +1255,7 @@ AAAAAQMAAAABBQAAAAEHAAAAAQsAAAANcnNhQGRlcm4udGVzdAEC
         use dern_core::vault::VaultRef;
 
         let net = MemoryNetwork::new();
-        let (engine, _) = Engine::init_account(
+        let (engine, _) = Engine::test_account(
             net.client("did:plc:alice", "alice.test"),
             MemoryTrust::default(),
             SystemClock,
@@ -1401,7 +1401,7 @@ AAAAAQMAAAABBQAAAAEHAAAAAQsAAAANcnNhQGRlcm4udGVzdAEC
         assert!(rsa_git_err.contains("no-rsa"));
 
         // When only an RSA key exists and `--key` is omitted, explicit deferral still surfaces.
-        let (rsa_only_engine, _) = Engine::init_account(
+        let (rsa_only_engine, _) = Engine::test_account(
             net.client("did:plc:bob", "bob.test"),
             MemoryTrust::default(),
             SystemClock,

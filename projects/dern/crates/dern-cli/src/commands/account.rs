@@ -1,4 +1,4 @@
-//! `dern init`, `dern recover`, `dern login`, `dern passwd`, `dern anchor`, `dern kit` and `dern account`.
+//! `dern init`, `dern recover`, `dern login`, `dern passwd`, `dern anchor`, and `dern account`.
 
 use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -11,7 +11,6 @@ use dern_core::engine::{Engine, PERSONAL_SKEY};
 use dern_core::fsm::StateMachine as _;
 use dern_core::nsid;
 use dern_core::ports::{Publisher as _, SystemClock};
-use dern_core::recovery::RecoveryKit;
 use dern_core::vault::VaultRef;
 use dern_cue::core_types;
 use dern_store::{
@@ -21,9 +20,7 @@ use dern_store::{
 use zeroize::Zeroizing;
 
 use crate::commands::config::report_pull;
-use crate::context::{
-    self, Ctx, DernEngine, format_fingerprint, print_json, sanitize_terminal, wire,
-};
+use crate::context::{Ctx, DernEngine, format_fingerprint, print_json, sanitize_terminal, wire};
 use crate::{LoginArgs, OptionalLoginArgs};
 
 /// Multi-account profile subcommands (`dern account ...`).
@@ -325,48 +322,14 @@ async fn pull_into(ctx: &Ctx, engine: &DernEngine, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// How many times `init` asks for the kit back before giving up.
-const KIT_CONFIRM_ATTEMPTS: usize = 3;
-
-/// Shows the new recovery kit and waits until the user types its last group
-/// back. Nothing has been published yet, so giving up loses nothing.
-pub(crate) fn show_and_confirm_kit(kit: &RecoveryKit) -> Result<()> {
-    use std::io::{BufRead as _, Write as _};
-    let shown = kit.display();
-    println!("Recovery kit. Write it down and keep it offline: it is shown once,");
-    println!("and you need it to add devices, revoke devices and recover.");
-    println!("  {}", shown.as_str());
-    println!();
-    let last = &shown[shown.len() - 4..];
-    let stdin = std::io::stdin();
-    for _ in 0..KIT_CONFIRM_ATTEMPTS {
-        eprint!("To confirm you saved it, type the last group of the kit: ");
-        std::io::stderr().flush()?;
-        let mut line = Zeroizing::new(String::new());
-        if stdin.lock().read_line(&mut line)? == 0 {
-            break;
-        }
-        if line.trim().eq_ignore_ascii_case(last) {
-            return Ok(());
-        }
-        eprintln!("That does not match the kit.");
-    }
-    bail!(
-        "the recovery kit was not confirmed, so nothing was set up; run `dern init` again \
-         for a new kit"
-    )
-}
-
-/// Creates account keys, sets up this device and the working copy. Refuses
-/// an account that already uses Dern, and publishes nothing until the user
-/// has confirmed the recovery kit (or created the 2SKD Secret Key + Master Password).
+/// Create a new account after verifying each hardware key.
 pub async fn init(
     ctx: &Ctx,
     login: &LoginArgs,
     device_name: &str,
     dir: &Path,
     core_types_arg: &str,
-    two_skd: bool,
+    credentials: u8,
 ) -> Result<i32> {
     let types = selected_types(core_types_arg)?;
     let ring = ctx.setup_keyring()?;
@@ -389,20 +352,17 @@ pub async fn init(
 
     let store = ctx.store(&contents).await?;
     let db_key = contents.db_key.clone();
-    let engine = if two_skd {
-        let master_pw = context::master_password(true, "Master Password: ")?;
-        let (engine, secret_key) =
-            Engine::init_account_2skd(net, store, SystemClock, &master_pw, device_name).await?;
-        let sk_display = secret_key.display();
-        println!("Secret Key (DERN-A1). Save this offline or run `dern kit pdf --out kit.pdf`:");
-        println!("  {}", sk_display.as_str());
-        println!();
-        engine
-    } else {
-        let kit = RecoveryKit::generate();
-        show_and_confirm_kit(&kit)?;
-        Engine::init_account_with_kit(net, store, SystemClock, &kit, device_name).await?
-    };
+    let factors = crate::security_key::register(&did, credentials)?;
+    let engine = Engine::init_with_passkeys(
+        net,
+        store,
+        SystemClock,
+        dern_core::recovery_prf::RP_ID,
+        &factors,
+        device_name,
+    )
+    .await?;
+    drop(factors);
     let engine = wire(engine);
 
     let me = engine.identity().clone();
@@ -449,52 +409,45 @@ pub async fn init(
     Ok(0)
 }
 
-/// Sets up this device from a recovery kit or 2SKD (`--2skd`).
+/// Recover using a single enrolled credential.
 pub async fn recover(
     ctx: &Ctx,
     login: &LoginArgs,
     device_name: &str,
     dir: &Path,
-    two_skd: bool,
+    expected: Option<&str>,
 ) -> Result<i32> {
+    let anchor = expected
+        .map(dern_core::bundle::TrustAnchor::parse)
+        .transpose()?;
     let ring = ctx.setup_keyring()?;
     let mut contents = ring.load()?;
     contents.sync_active_profile();
     let fresh_device = contents.profiles().is_empty() && contents.identity.is_none();
-    let (engine, failed) = if two_skd {
-        let master_pw = context::master_password(false, "Master Password: ")?;
-        let sk = context::secret_key()?;
-        let net = ctx.sign_in(login).await?;
-        let did = net.did().to_owned();
-        if contents.profile(&did).is_some_and(|p| p.identity.is_some()) {
-            bail!(
-                "account {} is already set up on this device ({})",
-                sanitize_terminal(&did),
-                ring.path().display()
-            );
-        }
-        if fresh_device {
-            ctx.discard_store()?;
-        }
-        let store = ctx.store(&contents).await?;
-        Engine::recover_2skd(net, store, SystemClock, &master_pw, &sk, device_name).await?
-    } else {
-        let kit = context::recovery_kit()?;
-        let net = ctx.sign_in(login).await?;
-        let did = net.did().to_owned();
-        if contents.profile(&did).is_some_and(|p| p.identity.is_some()) {
-            bail!(
-                "account {} is already set up on this device ({})",
-                sanitize_terminal(&did),
-                ring.path().display()
-            );
-        }
-        if fresh_device {
-            ctx.discard_store()?;
-        }
-        let store = ctx.store(&contents).await?;
-        Engine::recover(net, store, SystemClock, &kit, device_name).await?
-    };
+    let net = ctx.sign_in(login).await?;
+    let did = net.did().to_owned();
+    if contents.profile(&did).is_some_and(|p| p.identity.is_some()) {
+        bail!(
+            "account {} is already set up on this device ({})",
+            sanitize_terminal(&did),
+            ring.path().display()
+        );
+    }
+    if fresh_device {
+        ctx.discard_store()?;
+    }
+    let store = ctx.store(&contents).await?;
+    let a = crate::security_key::existing(&did)?;
+    let signed = a.signed.clone();
+    let (engine, failed) = Engine::recover_with_passkey(
+        net,
+        store,
+        SystemClock,
+        a.proof(&signed),
+        device_name,
+        anchor.as_ref(),
+    )
+    .await?;
     let db_key = contents.db_key.clone();
     let engine = wire(engine);
     let me = engine.identity().clone();
@@ -626,17 +579,6 @@ pub fn passwd(ctx: &Ctx) -> Result<i32> {
     Ok(0)
 }
 
-/// Rotates the 2SKD Master Password without changing the Secret Key or vault keys.
-pub async fn passwd_master(ctx: &Ctx) -> Result<i32> {
-    let (engine, _) = ctx.engine().await?;
-    let old_pw = context::master_password(false, "Current Master Password: ")?;
-    let new_pw = context::new_master_password()?;
-    let sk = context::secret_key()?;
-    engine.rotate_master_password(&old_pw, &new_pw, &sk).await?;
-    println!("Master Password updated.");
-    Ok(0)
-}
-
 /// Prints the trust anchor.
 pub async fn anchor(ctx: &Ctx) -> Result<i32> {
     let (engine, _) = ctx.engine().await?;
@@ -654,43 +596,6 @@ pub async fn anchor(ctx: &Ctx) -> Result<i32> {
             eprintln!("Fingerprint: {}", format_fingerprint(&anchor.fingerprint));
         }
     }
-    Ok(0)
-}
-
-/// Checks a recovery kit (`DERN_RECOVERY_KIT`, or asked for) against this
-/// account's published root, without using it for anything.
-pub async fn kit_verify(ctx: &Ctx) -> Result<i32> {
-    let (engine, _) = ctx.engine().await?;
-    let kit = context::recovery_kit()?;
-    engine.verify_kit(&kit).await?;
-    drop(kit);
-    println!(
-        "This recovery kit belongs to {}.",
-        sanitize_terminal(&engine.identity().did)
-    );
-    Ok(0)
-}
-
-/// Exports a printable Emergency Kit PDF containing the 2SKD Secret Key QR code.
-pub async fn kit_pdf(ctx: &Ctx, out: &Path, handle: Option<&str>) -> Result<i32> {
-    let (engine, contents) = ctx.engine().await?;
-    let sk = context::secret_key()?;
-    let resolved_handle = handle
-        .map(str::to_owned)
-        .or_else(|| {
-            contents
-                .session
-                .as_ref()
-                .map(|s| s.identifier.clone())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| engine.identity().did.clone());
-    let pdf = engine
-        .export_emergency_kit_pdf(&resolved_handle, &sk)
-        .await?;
-    context::write_private_new(out, &pdf)
-        .with_context(|| format!("writing Emergency Kit PDF to {}", out.display()))?;
-    println!("Wrote Emergency Kit PDF to {}.", out.display());
     Ok(0)
 }
 

@@ -4,7 +4,7 @@ import Foundation
 /// main app and the Credential Provider extension under
 /// `NSFileProtectionCompleteUnlessOpen`.
 ///
-/// Never stores passwords, keys, TOTP secrets, recovery kits, or plaintext item values.
+/// Never stores passwords, keys, TOTP secrets, account recovery material, or plaintext item values.
 public struct AppGroupSessionState: Codable, Equatable, Sendable {
     public var autoLockTimeoutSeconds: TimeInterval
     public var lockOnBackground: Bool

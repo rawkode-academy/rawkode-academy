@@ -8,7 +8,7 @@ import '../widgets/oauth_pending_card.dart';
 import '../widgets/pds_purge_sheet.dart';
 import 'create_account_screen.dart';
 
-/// Welcome & onboarding entry screen covering 2SKD creation, device pairing,
+/// Welcome & onboarding entry screen covering passkey creation, device pairing,
 /// recovery, Web Companion bridge connection, Preview Sandbox, and PDS reset.
 class WelcomeScreen extends StatefulWidget {
   const WelcomeScreen({super.key, required this.controller});
@@ -145,7 +145,7 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
                     ),
                   ),
           icon: const Icon(Icons.person_add_alt_1_outlined),
-          label: const Text('Create new 2SKD account'),
+          label: const Text('Create new passkey account'),
         ),
         const SizedBox(height: DernSpacing.sm),
         Row(
@@ -233,12 +233,8 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
     final handleCtrl = TextEditingController();
     final deviceCtrl = TextEditingController(text: 'Dern Mobile');
     final passCtrl = TextEditingController();
-    final masterCtrl = TextEditingController();
-    final secretKeyCtrl = TextEditingController();
     final ticketCtrl = TextEditingController();
-    var use2skd = true;
     var obscurePass = true;
-    var obscureMaster = true;
 
     await showDialog<void>(
       context: context,
@@ -274,58 +270,7 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
                     decoration: const InputDecoration(labelText: 'Device name'),
                   ),
                   const SizedBox(height: DernSpacing.sm),
-                  if (recover) ...<Widget>[
-                    DernSegmentedControl<bool>(
-                      selected: use2skd,
-                      onChanged: (v) => setDialogState(() => use2skd = v),
-                      segments: const <DernSegment<bool>>[
-                        DernSegment<bool>(value: true, label: '2SKD'),
-                        DernSegment<bool>(value: false, label: 'Legacy Kit'),
-                      ],
-                    ),
-                    const SizedBox(height: DernSpacing.sm),
-                    if (use2skd) ...<Widget>[
-                      TextField(
-                        controller: masterCtrl,
-                        obscureText: obscureMaster,
-                        decoration: InputDecoration(
-                          labelText: 'Master Password',
-                          suffixIcon: IconButton(
-                            onPressed: () =>
-                                setDialogState(() => obscureMaster = !obscureMaster),
-                            icon: Icon(
-                              obscureMaster
-                                  ? Icons.visibility_outlined
-                                  : Icons.visibility_off_outlined,
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: DernSpacing.sm),
-                      TextField(
-                        controller: secretKeyCtrl,
-                        textCapitalization: TextCapitalization.none,
-                        autocorrect: false,
-                        enableSuggestions: false,
-                        smartDashesType: SmartDashesType.disabled,
-                        smartQuotesType: SmartQuotesType.disabled,
-                        spellCheckConfiguration:
-                            const SpellCheckConfiguration.disabled(),
-                        decoration: const InputDecoration(labelText: 'Secret Key (DERN-A1-...)'),
-                      ),
-                    ] else
-                      TextField(
-                        controller: secretKeyCtrl,
-                        textCapitalization: TextCapitalization.none,
-                        autocorrect: false,
-                        enableSuggestions: false,
-                        smartDashesType: SmartDashesType.disabled,
-                        smartQuotesType: SmartQuotesType.disabled,
-                        spellCheckConfiguration:
-                            const SpellCheckConfiguration.disabled(),
-                        decoration: const InputDecoration(labelText: 'Recovery Kit (DERN-...)'),
-                      ),
-                  ] else
+                  if (recover) const Text('Verify one enrolled passkey to recover this account.') else
                     TextField(
                       controller: ticketCtrl,
                       keyboardType: TextInputType.url,
@@ -381,18 +326,9 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
                     protection: prot,
                     ticket: ticketCtrl.text.trim().isEmpty ? null : ticketCtrl.text.trim(),
                   );
-                } else if (use2skd) {
-                  await widget.controller.recover2skd(
-                    handle: handleCtrl.text.trim(),
-                    masterPassword: masterCtrl.text,
-                    secretKey: secretKeyCtrl.text.trim(),
-                    deviceName: deviceCtrl.text.trim(),
-                    protection: prot,
-                  );
                 } else {
-                  await widget.controller.recoverWithKit(
+                  await widget.controller.recoverWithPasskey(
                     handle: handleCtrl.text.trim(),
-                    recoveryKit: secretKeyCtrl.text.trim(),
                     deviceName: deviceCtrl.text.trim(),
                     protection: prot,
                   );

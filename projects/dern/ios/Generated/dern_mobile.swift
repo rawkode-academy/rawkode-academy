@@ -713,20 +713,6 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func devices() async throws  -> [DeviceSummary]
     
     /**
-     * Exports a printable Emergency Kit PDF containing the account's handle,
-     * DID, root fingerprint, and `secret_key` QR code.
-     */
-    func exportEmergencyKitPdf(secretKey: String) async throws  -> Data
-    
-    /**
-     * Creates a brand-new Dern account using Two-Secret Key Derivation (2SKD),
-     * installs the core item types into the Personal vault, seals this phone's
-     * keyring with `protection`, and returns the `DERN-A1-...` Secret Key plus
-     * printable Emergency Kit PDF bytes.
-     */
-    func initAccount2skd(handle: String, masterPassword: String, deviceName: String, protection: Protection, listener: SetupListener) async throws  -> Init2skdResult
-    
-    /**
      * One item, decrypted. A shared item's link is followed. Also opens
      * archived and trashed items by name or item ID.
      */
@@ -804,33 +790,6 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func reauthorize(listener: SignInListener) async throws 
     
     /**
-     * Sets this device up from the recovery kit: signs in to `handle`'s
-     * PDS with OAuth and certifies a new device with the kit. The keyring
-     * is sealed with `protection`.
-     */
-    func recover(handle: String, recoveryKit: String, deviceName: String, protection: Protection, listener: SetupListener) async throws  -> AccountInfo
-    
-    /**
-     * Sets this device up using 2SKD (`master_password` + `DERN-A1-...`
-     * `secret_key`): signs in to `handle`'s PDS with OAuth, opens the sealed
-     * `RecoveryRecord` locally, certifies this device, and re-wraps vaults.
-     */
-    func recover2skd(handle: String, masterPassword: String, secretKey: String, deviceName: String, protection: Protection, listener: SetupListener) async throws  -> AccountInfo
-    
-    /**
-     * Revokes `device_id` (and every device it vouched for) using 2SKD
-     * credentials (`master_password` + `DERN-A1-...` `secret_key`), rotating
-     * every owned vault key.
-     */
-    func revokeDeviceWith2skd(deviceId: String, masterPassword: String, secretKey: String) async throws  -> RevokeDeviceResult
-    
-    /**
-     * Revokes `device_id` (and every device it vouched for) using a legacy
-     * `DERN-...` recovery kit, rotating every owned vault key.
-     */
-    func revokeDeviceWithKit(deviceId: String, recoveryKit: String) async throws  -> RevokeDeviceResult
-    
-    /**
      * Searches the encrypted local Turso item index across all synced vaults
      * by case-insensitive substring (`name`, `kind`, `tags`, `urls`).
      */
@@ -883,6 +842,21 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * once. Vaults that fail to verify are left out.
      */
     func vaults() async throws  -> [VaultSummary]
+
+    /**
+     * Replace all credentials with freshly registered ones and rotate owned vaults.
+     */
+    func replacePasskeys(count: UInt8, settings: RecoverySettings, provider: RecoveryProvider) async throws
+
+    /**
+     * Require fresh user verification before revoking a device.
+     */
+    func revokeDeviceWithPasskey(deviceId: String, settings: RecoverySettings, provider: RecoveryProvider) async throws  -> RevokeDeviceResult
+
+    /**
+     * Use OAuth for transport and the platform's PRF-capable passkeys for account recovery.
+     */
+    func setupWithPasskeys(handle: String, settings: RecoverySettings, mode: PasskeySetup, protection: Protection, listener: SetupListener, provider: RecoveryProvider) async throws  -> PasskeySetupResult
     
     /**
      * Every `#CreditCard` item this device can read, without its card number,
@@ -1131,7 +1105,7 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     
     /**
      * Adds a device to this account, vouched for by this phone, so no
-     * recovery kit is needed. Uses `ticket` if the user scanned one from
+     * recovery credential is needed. Uses `ticket` if the user scanned one from
      * the new device (`dern device join` shows one), or else shows a
      * ticket for the new device to use. Revoking this phone later also
      * revokes the device it added.
@@ -1406,48 +1380,6 @@ open func devices()async throws  -> [DeviceSummary]  {
 }
     
     /**
-     * Exports a printable Emergency Kit PDF containing the account's handle,
-     * DID, root fingerprint, and `secret_key` QR code.
-     */
-open func exportEmergencyKitPdf(secretKey: String)async throws  -> Data  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_dern_mobile_fn_method_dernclient_export_emergency_kit_pdf(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(secretKey)
-                )
-            },
-            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterData.lift,
-            errorHandler: FfiConverterTypeDernError_lift
-        )
-}
-    
-    /**
-     * Creates a brand-new Dern account using Two-Secret Key Derivation (2SKD),
-     * installs the core item types into the Personal vault, seals this phone's
-     * keyring with `protection`, and returns the `DERN-A1-...` Secret Key plus
-     * printable Emergency Kit PDF bytes.
-     */
-open func initAccount2skd(handle: String, masterPassword: String, deviceName: String, protection: Protection, listener: SetupListener)async throws  -> Init2skdResult  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_dern_mobile_fn_method_dernclient_init_account_2skd(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(handle),FfiConverterString.lower(masterPassword),FfiConverterString.lower(deviceName),FfiConverterTypeProtection_lower(protection),FfiConverterTypeSetupListener_lower(listener)
-                )
-            },
-            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeInit2skdResult_lift,
-            errorHandler: FfiConverterTypeDernError_lift
-        )
-}
-    
-    /**
      * One item, decrypted. A shared item's link is followed. Also opens
      * archived and trashed items by name or item ID.
      */
@@ -1680,89 +1612,6 @@ open func reauthorize(listener: SignInListener)async throws   {
 }
     
     /**
-     * Sets this device up from the recovery kit: signs in to `handle`'s
-     * PDS with OAuth and certifies a new device with the kit. The keyring
-     * is sealed with `protection`.
-     */
-open func recover(handle: String, recoveryKit: String, deviceName: String, protection: Protection, listener: SetupListener)async throws  -> AccountInfo  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_dern_mobile_fn_method_dernclient_recover(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(handle),FfiConverterString.lower(recoveryKit),FfiConverterString.lower(deviceName),FfiConverterTypeProtection_lower(protection),FfiConverterTypeSetupListener_lower(listener)
-                )
-            },
-            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeAccountInfo_lift,
-            errorHandler: FfiConverterTypeDernError_lift
-        )
-}
-    
-    /**
-     * Sets this device up using 2SKD (`master_password` + `DERN-A1-...`
-     * `secret_key`): signs in to `handle`'s PDS with OAuth, opens the sealed
-     * `RecoveryRecord` locally, certifies this device, and re-wraps vaults.
-     */
-open func recover2skd(handle: String, masterPassword: String, secretKey: String, deviceName: String, protection: Protection, listener: SetupListener)async throws  -> AccountInfo  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_dern_mobile_fn_method_dernclient_recover_2skd(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(handle),FfiConverterString.lower(masterPassword),FfiConverterString.lower(secretKey),FfiConverterString.lower(deviceName),FfiConverterTypeProtection_lower(protection),FfiConverterTypeSetupListener_lower(listener)
-                )
-            },
-            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeAccountInfo_lift,
-            errorHandler: FfiConverterTypeDernError_lift
-        )
-}
-    
-    /**
-     * Revokes `device_id` (and every device it vouched for) using 2SKD
-     * credentials (`master_password` + `DERN-A1-...` `secret_key`), rotating
-     * every owned vault key.
-     */
-open func revokeDeviceWith2skd(deviceId: String, masterPassword: String, secretKey: String)async throws  -> RevokeDeviceResult  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_dern_mobile_fn_method_dernclient_revoke_device_with_2skd(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(deviceId),FfiConverterString.lower(masterPassword),FfiConverterString.lower(secretKey)
-                )
-            },
-            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeRevokeDeviceResult_lift,
-            errorHandler: FfiConverterTypeDernError_lift
-        )
-}
-    
-    /**
-     * Revokes `device_id` (and every device it vouched for) using a legacy
-     * `DERN-...` recovery kit, rotating every owned vault key.
-     */
-open func revokeDeviceWithKit(deviceId: String, recoveryKit: String)async throws  -> RevokeDeviceResult  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_dern_mobile_fn_method_dernclient_revoke_device_with_kit(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(deviceId),FfiConverterString.lower(recoveryKit)
-                )
-            },
-            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeRevokeDeviceResult_lift,
-            errorHandler: FfiConverterTypeDernError_lift
-        )
-}
-    
-    /**
      * Searches the encrypted local Turso item index across all synced vaults
      * by case-insensitive substring (`name`, `kind`, `tags`, `urls`).
      */
@@ -1925,6 +1774,63 @@ open func vaults()async throws  -> [VaultSummary]  {
             completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
             freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
             liftFunc: FfiConverterSequenceTypeVaultSummary.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+
+    /**
+     * Replace all credentials with freshly registered ones and rotate owned vaults.
+     */
+open func replacePasskeys(count: UInt8, settings: RecoverySettings, provider: RecoveryProvider)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_replace_passkeys(
+                        self.uniffiCloneHandle(),FfiConverterUInt8.lower(count),FfiConverterTypeRecoverySettings_lower(settings),FfiConverterTypeRecoveryProvider_lower(provider)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_void,
+            completeFunc: ffi_dern_mobile_rust_future_complete_void,
+            freeFunc: ffi_dern_mobile_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+
+    /**
+     * Require fresh user verification before revoking a device.
+     */
+open func revokeDeviceWithPasskey(deviceId: String, settings: RecoverySettings, provider: RecoveryProvider)async throws  -> RevokeDeviceResult  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_revoke_device_with_passkey(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(deviceId),FfiConverterTypeRecoverySettings_lower(settings),FfiConverterTypeRecoveryProvider_lower(provider)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeRevokeDeviceResult_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+
+    /**
+     * Use OAuth for transport and the platform's PRF-capable passkeys for account recovery.
+     */
+open func setupWithPasskeys(handle: String, settings: RecoverySettings, mode: PasskeySetup, protection: Protection, listener: SetupListener, provider: RecoveryProvider)async throws  -> PasskeySetupResult  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_setup_with_passkeys(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(handle),FfiConverterTypeRecoverySettings_lower(settings),FfiConverterTypePasskeySetup_lower(mode),FfiConverterTypeProtection_lower(protection),FfiConverterTypeSetupListener_lower(listener),FfiConverterTypeRecoveryProvider_lower(provider)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePasskeySetupResult_lift,
             errorHandler: FfiConverterTypeDernError_lift
         )
 }
@@ -2773,7 +2679,7 @@ open func listPasskeys(vault: String?, rpId: String?)async throws  -> [PasskeySu
     
     /**
      * Adds a device to this account, vouched for by this phone, so no
-     * recovery kit is needed. Uses `ticket` if the user scanned one from
+     * recovery credential is needed. Uses `ticket` if the user scanned one from
      * the new device (`dern device join` shows one), or else shows a
      * ticket for the new device to use. Revoking this phone later also
      * revokes the device it added.
@@ -3174,6 +3080,234 @@ public func FfiConverterTypeDernClient_lift(_ handle: UInt64) throws -> DernClie
 #endif
 @Sendable public func FfiConverterTypeDernClient_lower(_ value: DernClient) -> UInt64 {
     return FfiConverterTypeDernClient.lower(value)
+}
+
+
+
+
+
+
+/**
+ * Adapter supplied by the native app. Dispatch UI operations to its main thread.
+ */
+public protocol RecoveryProvider: AnyObject, Sendable {
+
+    /**
+     * When registering, create a new discoverable credential with a unique
+     * random user handle, then assert with that exact credential. Require UV
+     * and PRF support. Return None on cancellation or missing capability.
+     */
+    func assertPasskey(rpId: String, register: Bool, challenge: Data, prfInput: Data)  -> RecoveryAssertion?
+
+}
+/**
+ * Adapter supplied by the native app. Dispatch UI operations to its main thread.
+ */
+open class RecoveryProviderImpl: RecoveryProvider, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_dern_mobile_fn_clone_recoveryprovider(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_dern_mobile_fn_free_recoveryprovider(handle, $0) }
+    }
+
+
+
+
+    /**
+     * When registering, create a new discoverable credential with a unique
+     * random user handle, then assert with that exact credential. Require UV
+     * and PRF support. Return None on cancellation or missing capability.
+     */
+open func assertPasskey(rpId: String, register: Bool, challenge: Data, prfInput: Data) -> RecoveryAssertion?  {
+    return try!  FfiConverterOptionTypeRecoveryAssertion.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_method_recoveryprovider_assert_passkey(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(rpId),
+        FfiConverterBool.lower(register),
+        FfiConverterData.lower(challenge),
+        FfiConverterData.lower(prfInput),uniffiCallStatus
+    )
+})
+}
+
+
+
+}
+
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceRecoveryProvider {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceRecoveryProvider = UniffiVTableCallbackInterfaceRecoveryProvider(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterTypeRecoveryProvider.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface RecoveryProvider: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterTypeRecoveryProvider.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface RecoveryProvider: handle missing in uniffiClone")
+            }
+        },
+        assertPasskey: { (
+            uniffiHandle: UInt64,
+            rpId: RustBuffer,
+            register: Int8,
+            challenge: RustBuffer,
+            prfInput: RustBuffer,
+            uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let rpId = rpId
+            nonisolated(unsafe) let challenge = challenge
+            nonisolated(unsafe) let prfInput = prfInput
+
+            let makeCall: @Sendable () throws -> RecoveryAssertion? = {
+                () throws -> RecoveryAssertion? in
+                guard let uniffiObj = try? FfiConverterTypeRecoveryProvider.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.assertPasskey(
+                     rpId: try FfiConverterString.lift(rpId),
+                     register: try FfiConverterBool.lift(register),
+                     challenge: try FfiConverterData.lift(challenge),
+                     prfInput: try FfiConverterData.lift(prfInput)
+                )
+            }
+
+
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterOptionTypeRecoveryAssertion.lower($0) }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        }
+    )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceRecoveryProvider> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceRecoveryProvider>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
+}
+
+private func uniffiCallbackInitRecoveryProvider() {
+    uniffi_dern_mobile_fn_init_callback_vtable_recoveryprovider(UniffiCallbackInterfaceRecoveryProvider.vtablePtr)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRecoveryProvider: FfiConverter {
+    fileprivate static let handleMap = UniffiHandleMap<RecoveryProvider>()
+
+    typealias FfiType = UInt64
+    typealias SwiftType = RecoveryProvider
+
+    public static func lift(_ handle: UInt64) throws -> RecoveryProvider {
+        if ((handle & 1) == 0) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return RecoveryProviderImpl(unsafeFromHandle: handle)
+        } else {
+            // Swift-generated handle, get the object from the handle map
+            return try handleMap.remove(handle: handle)
+        }
+    }
+
+    public static func lower(_ value: RecoveryProvider) -> UInt64 {
+         if let rustImpl = value as? RecoveryProviderImpl {
+             // Rust-implemented object.  Clone the handle and return it
+            return rustImpl.uniffiCloneHandle()
+         } else {
+            // Swift object, generate a new vtable handle and return that.
+            return handleMap.insert(obj: value)
+         }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RecoveryProvider {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: RecoveryProvider, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRecoveryProvider_lift(_ handle: UInt64) throws -> RecoveryProvider {
+    return try FfiConverterTypeRecoveryProvider.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeRecoveryProvider_lower(_ value: RecoveryProvider) -> UInt64 {
+    return FfiConverterTypeRecoveryProvider.lower(value)
 }
 
 
@@ -6140,95 +6274,6 @@ public func FfiConverterTypeImportWarningInfo_lift(_ buf: RustBuffer) throws -> 
 
 
 /**
- * Output of initializing a brand-new Dern account using 2SKD.
- */
-public struct Init2skdResult: Equatable, Hashable {
-    /**
-     * Account and device summary.
-     */
-    public var account: AccountInfo
-    /**
-     * Formatted `DERN-A1-...` Secret Key. Show once for offline backup.
-     */
-    public var secretKey: String
-    /**
-     * Printable Emergency Kit PDF bytes containing the Secret Key QR code.
-     */
-    public var emergencyKitPdf: Data
-    /**
-     * Account trust anchor (`<did>#<fingerprint>`).
-     */
-    public var trustAnchor: String
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(
-        /**
-         * Account and device summary.
-         */account: AccountInfo, 
-        /**
-         * Formatted `DERN-A1-...` Secret Key. Show once for offline backup.
-         */secretKey: String, 
-        /**
-         * Printable Emergency Kit PDF bytes containing the Secret Key QR code.
-         */emergencyKitPdf: Data, 
-        /**
-         * Account trust anchor (`<did>#<fingerprint>`).
-         */trustAnchor: String) {
-        self.account = account
-        self.secretKey = secretKey
-        self.emergencyKitPdf = emergencyKitPdf
-        self.trustAnchor = trustAnchor
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension Init2skdResult: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeInit2skdResult: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Init2skdResult {
-        return
-            try Init2skdResult(
-                account: FfiConverterTypeAccountInfo.read(from: &buf), 
-                secretKey: FfiConverterString.read(from: &buf), 
-                emergencyKitPdf: FfiConverterData.read(from: &buf), 
-                trustAnchor: FfiConverterString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: Init2skdResult, into buf: inout [UInt8]) {
-        FfiConverterTypeAccountInfo.write(value.account, into: &buf)
-        FfiConverterString.write(value.secretKey, into: &buf)
-        FfiConverterData.write(value.emergencyKitPdf, into: &buf)
-        FfiConverterString.write(value.trustAnchor, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeInit2skdResult_lift(_ buf: RustBuffer) throws -> Init2skdResult {
-    return try FfiConverterTypeInit2skdResult.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-@Sendable public func FfiConverterTypeInit2skdResult_lower(_ value: Init2skdResult) -> RustBuffer {
-    return FfiConverterTypeInit2skdResult.lower(value)
-}
-
-
-/**
  * An item, decrypted.
  */
 public struct ItemDetail: Equatable, Hashable {
@@ -8224,9 +8269,9 @@ public struct PasskeyCreatedResult: Equatable, Hashable {
         self.transports = transports
     }
 
-    
 
-    
+
+
 }
 
 #if compiler(>=6)
@@ -8240,19 +8285,19 @@ public struct FfiConverterTypePasskeyCreatedResult: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PasskeyCreatedResult {
         return
             try PasskeyCreatedResult(
-                vault: FfiConverterString.read(from: &buf), 
-                itemId: FfiConverterString.read(from: &buf), 
-                itemName: FfiConverterString.read(from: &buf), 
-                rpId: FfiConverterString.read(from: &buf), 
-                credentialIdB64: FfiConverterString.read(from: &buf), 
-                attestationObjectB64: FfiConverterString.read(from: &buf), 
-                authenticatorDataB64: FfiConverterString.read(from: &buf), 
-                clientDataJson: FfiConverterString.read(from: &buf), 
-                clientDataJsonB64: FfiConverterString.read(from: &buf), 
-                publicKeyCoseB64: FfiConverterString.read(from: &buf), 
-                publicKeySpkiB64: FfiConverterString.read(from: &buf), 
-                algorithm: FfiConverterInt64.read(from: &buf), 
-                authenticatorAttachment: FfiConverterString.read(from: &buf), 
+                vault: FfiConverterString.read(from: &buf),
+                itemId: FfiConverterString.read(from: &buf),
+                itemName: FfiConverterString.read(from: &buf),
+                rpId: FfiConverterString.read(from: &buf),
+                credentialIdB64: FfiConverterString.read(from: &buf),
+                attestationObjectB64: FfiConverterString.read(from: &buf),
+                authenticatorDataB64: FfiConverterString.read(from: &buf),
+                clientDataJson: FfiConverterString.read(from: &buf),
+                clientDataJsonB64: FfiConverterString.read(from: &buf),
+                publicKeyCoseB64: FfiConverterString.read(from: &buf),
+                publicKeySpkiB64: FfiConverterString.read(from: &buf),
+                algorithm: FfiConverterInt64.read(from: &buf),
+                authenticatorAttachment: FfiConverterString.read(from: &buf),
                 transports: FfiConverterSequenceString.read(from: &buf)
         )
     }
@@ -8288,6 +8333,75 @@ public func FfiConverterTypePasskeyCreatedResult_lift(_ buf: RustBuffer) throws 
 #endif
 @Sendable public func FfiConverterTypePasskeyCreatedResult_lower(_ value: PasskeyCreatedResult) -> RustBuffer {
     return FfiConverterTypePasskeyCreatedResult.lower(value)
+}
+
+
+/**
+ * Profile and any vaults that could not be opened on this device.
+ */
+public struct PasskeySetupResult: Equatable, Hashable {
+    /**
+     * Newly activated account.
+     */
+    public var account: AccountInfo
+    /**
+     * Vault references requiring follow-up.
+     */
+    public var unavailable: [String]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Newly activated account.
+         */account: AccountInfo,
+        /**
+         * Vault references requiring follow-up.
+         */unavailable: [String]) {
+        self.account = account
+        self.unavailable = unavailable
+    }
+
+
+
+
+}
+
+#if compiler(>=6)
+extension PasskeySetupResult: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePasskeySetupResult: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PasskeySetupResult {
+        return
+            try PasskeySetupResult(
+                account: FfiConverterTypeAccountInfo.read(from: &buf),
+                unavailable: FfiConverterSequenceString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PasskeySetupResult, into buf: inout [UInt8]) {
+        FfiConverterTypeAccountInfo.write(value.account, into: &buf)
+        FfiConverterSequenceString.write(value.unavailable, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePasskeySetupResult_lift(_ buf: RustBuffer) throws -> PasskeySetupResult {
+    return try FfiConverterTypePasskeySetupResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypePasskeySetupResult_lower(_ value: PasskeySetupResult) -> RustBuffer {
+    return FfiConverterTypePasskeySetupResult.lower(value)
 }
 
 
@@ -8924,6 +9038,194 @@ public func FfiConverterTypePlannedImportVaultInfo_lift(_ buf: RustBuffer) throw
 #endif
 @Sendable public func FfiConverterTypePlannedImportVaultInfo_lower(_ value: PlannedImportVaultInfo) -> RustBuffer {
     return FfiConverterTypePlannedImportVaultInfo.lower(value)
+}
+
+
+/**
+ * Local platform assertion. Never log, persist or send this to a server.
+ */
+public struct RecoveryAssertion: Equatable, Hashable {
+    /**
+     * Raw credential ID.
+     */
+    public var id: Data
+    /**
+     * Attestation object from registration. Empty on recovery.
+     */
+    public var attestation: Data
+    /**
+     * Raw signed authenticator data.
+     */
+    public var authenticatorData: Data
+    /**
+     * Original signed client data.
+     */
+    public var clientDataJson: String
+    /**
+     * Assertion signature.
+     */
+    public var signature: Data
+    /**
+     * Raw first PRF extension output.
+     */
+    public var prf: Data
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Raw credential ID.
+         */id: Data,
+        /**
+         * Attestation object from registration. Empty on recovery.
+         */attestation: Data,
+        /**
+         * Raw signed authenticator data.
+         */authenticatorData: Data,
+        /**
+         * Original signed client data.
+         */clientDataJson: String,
+        /**
+         * Assertion signature.
+         */signature: Data,
+        /**
+         * Raw first PRF extension output.
+         */prf: Data) {
+        self.id = id
+        self.attestation = attestation
+        self.authenticatorData = authenticatorData
+        self.clientDataJson = clientDataJson
+        self.signature = signature
+        self.prf = prf
+    }
+
+
+
+
+}
+
+#if compiler(>=6)
+extension RecoveryAssertion: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRecoveryAssertion: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RecoveryAssertion {
+        return
+            try RecoveryAssertion(
+                id: FfiConverterData.read(from: &buf),
+                attestation: FfiConverterData.read(from: &buf),
+                authenticatorData: FfiConverterData.read(from: &buf),
+                clientDataJson: FfiConverterString.read(from: &buf),
+                signature: FfiConverterData.read(from: &buf),
+                prf: FfiConverterData.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: RecoveryAssertion, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.id, into: &buf)
+        FfiConverterData.write(value.attestation, into: &buf)
+        FfiConverterData.write(value.authenticatorData, into: &buf)
+        FfiConverterString.write(value.clientDataJson, into: &buf)
+        FfiConverterData.write(value.signature, into: &buf)
+        FfiConverterData.write(value.prf, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRecoveryAssertion_lift(_ buf: RustBuffer) throws -> RecoveryAssertion {
+    return try FfiConverterTypeRecoveryAssertion.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeRecoveryAssertion_lower(_ value: RecoveryAssertion) -> RustBuffer {
+    return FfiConverterTypeRecoveryAssertion.lower(value)
+}
+
+
+/**
+ * Stable settings bundled with the app. Never take these from the PDS.
+ */
+public struct RecoverySettings: Equatable, Hashable {
+    /**
+     * Domain associated with the native application.
+     */
+    public var rpId: String
+    /**
+     * Exact origin of this signed application.
+     */
+    public var origin: String
+    /**
+     * Local display name. The public certificate carries a generic label.
+     */
+    public var deviceName: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Domain associated with the native application.
+         */rpId: String,
+        /**
+         * Exact origin of this signed application.
+         */origin: String,
+        /**
+         * Local display name. The public certificate carries a generic label.
+         */deviceName: String) {
+        self.rpId = rpId
+        self.origin = origin
+        self.deviceName = deviceName
+    }
+
+
+
+
+}
+
+#if compiler(>=6)
+extension RecoverySettings: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRecoverySettings: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RecoverySettings {
+        return
+            try RecoverySettings(
+                rpId: FfiConverterString.read(from: &buf),
+                origin: FfiConverterString.read(from: &buf),
+                deviceName: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: RecoverySettings, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.rpId, into: &buf)
+        FfiConverterString.write(value.origin, into: &buf)
+        FfiConverterString.write(value.deviceName, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRecoverySettings_lift(_ buf: RustBuffer) throws -> RecoverySettings {
+    return try FfiConverterTypeRecoverySettings.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeRecoverySettings_lower(_ value: RecoverySettings) -> RustBuffer {
+    return FfiConverterTypeRecoverySettings.lower(value)
 }
 
 
@@ -11465,6 +11767,87 @@ public func FfiConverterTypeImportSourceFormat_lift(_ buf: RustBuffer) throws ->
 
 
 /**
+ * Requested account operation. Recovery never creates a new identity.
+ */
+
+public enum PasskeySetup: Equatable, Hashable {
+
+    /**
+     * Register distinct credentials, preferably with independent providers.
+     */
+    case create(
+        /**
+         * Number of registration and verification ceremonies.
+         */count: UInt8
+    )
+    /**
+     * Ask for a single existing discoverable passkey.
+     */
+    case recover
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension PasskeySetup: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePasskeySetup: FfiConverterRustBuffer {
+    typealias SwiftType = PasskeySetup
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PasskeySetup {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        case 1: return .create(count: try FfiConverterUInt8.read(from: &buf)
+        )
+
+        case 2: return .recover
+
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: PasskeySetup, into buf: inout [UInt8]) {
+        switch value {
+
+
+        case let .create(count):
+            writeInt(&buf, Int32(1))
+            FfiConverterUInt8.write(count, into: &buf)
+
+
+        case .recover:
+            writeInt(&buf, Int32(2))
+
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePasskeySetup_lift(_ buf: RustBuffer) throws -> PasskeySetup {
+    return try FfiConverterTypePasskeySetup.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypePasskeySetup_lower(_ value: PasskeySetup) -> RustBuffer {
+    return FfiConverterTypePasskeySetup.lower(value)
+}
+
+
+
+/**
  * What seals this phone's keyring.
  */
 
@@ -11717,6 +12100,30 @@ fileprivate struct FfiConverterOptionData: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterData.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeRecoveryAssertion: FfiConverterRustBuffer {
+    typealias SwiftType = RecoveryAssertion?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeRecoveryAssertion.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeRecoveryAssertion.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -12820,12 +13227,6 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_devices() != 48392) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_export_emergency_kit_pdf() != 10304) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_dern_mobile_checksum_method_dernclient_init_account_2skd() != 45782) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_dern_mobile_checksum_method_dernclient_item() != 7933) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -12859,18 +13260,6 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_reauthorize() != 58424) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_recover() != 21726) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_dern_mobile_checksum_method_dernclient_recover_2skd() != 13674) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_dern_mobile_checksum_method_dernclient_revoke_device_with_2skd() != 50154) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_dern_mobile_checksum_method_dernclient_revoke_device_with_kit() != 44441) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_dern_mobile_checksum_method_dernclient_search_items() != 51851) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -12896,6 +13285,15 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_vaults() != 34201) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_replace_passkeys() != 61763) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_revoke_device_with_passkey() != 50087) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_setup_with_passkeys() != 51961) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_credit_cards() != 39974) {
@@ -13093,6 +13491,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_signinlistener_open_sign_in() != 16504) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_recoveryprovider_assert_passkey() != 21354) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_sponsorlistener_show_ticket() != 23844) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -13103,6 +13504,7 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
 
+    uniffiCallbackInitRecoveryProvider()
     uniffiCallbackInitSetupListener()
     uniffiCallbackInitSignInListener()
     uniffiCallbackInitSponsorListener()

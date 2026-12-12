@@ -729,7 +729,7 @@ mod tests {
     #[tokio::test]
     async fn plugin_resolves_scoped_credentials_and_masks_output() {
         let net = MemoryNetwork::new();
-        let (engine, _) = Engine::init_account(
+        let (engine, _) = Engine::test_account(
             net.client("did:plc:alice", "alice.test"),
             MemoryTrust::default(),
             SystemClock,

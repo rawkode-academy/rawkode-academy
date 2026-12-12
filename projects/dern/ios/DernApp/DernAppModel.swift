@@ -9,7 +9,6 @@ import UIKit
 public enum AppLifecycleScreen: Equatable, Sendable {
     case loading
     case welcome
-    case emergencyKit(Init2skdResult)
     case locked
     case unlocked
 }
@@ -273,70 +272,23 @@ public final class DernAppModel {
 
     // MARK: - Onboarding, Pairing & Recovery
 
-    public func createAccount2skd(
-        handle: String,
-        masterPassword: String,
-        deviceName: String,
-        passphrase: String?,
-        requireCurrentBiometry: Bool
-    ) {
-        setupTask?.cancel()
-        errorMessage = nil
-        setupProgress = SetupProgressState(active: true, message: "Resolving account and starting OAuth...")
-
-        setupTask = Task {
-            var staged: StagedDeviceKey?
-            let listener = makeSetupListener()
-            self.setupListener = listener
-            do {
-                let protection: Protection
-                if let passphrase {
-                    protection = .passphrase(passphrase: passphrase)
-                } else {
-                    let s = try await enclave.createDeviceKey(
-                        requireCurrentBiometry: requireCurrentBiometry,
-                        reason: "Protect your new Dern account on this device"
-                    )
-                    staged = s
-                    protection = .deviceKey(key: s.keyData)
-                }
-
-                let result = try await client.initAccount2skd(
-                    handle: handle.trimmingCharacters(in: .whitespacesAndNewlines),
-                    masterPassword: masterPassword,
-                    deviceName: deviceName.trimmingCharacters(in: .whitespacesAndNewlines),
-                    protection: protection,
-                    listener: listener
-                )
-                try staged?.commit()
-                oauthController.dismissActiveSession()
-                if let updated = try? sessionStore.update({
-                    $0.requireCurrentBiometry = requireCurrentBiometry
-                    $0.lastActiveAccountDid = result.account.did
-                }) {
-                    sessionPolicy = updated
-                }
-                account = result.account
-                unlockMethod = passphrase != nil ? .passphrase : .deviceKey
-                setupProgress = SetupProgressState()
-                screen = .emergencyKit(result)
-            } catch is CancellationError {
-                staged?.rollback()
-                oauthController.dismissActiveSession()
-                setupProgress = SetupProgressState()
-            } catch {
-                staged?.rollback()
-                oauthController.dismissActiveSession()
-                setupProgress = SetupProgressState()
-                errorMessage = DernBridge.message(of: error)
-            }
-            self.setupListener = nil
+    public func setupPasskeys(handle: String, credentials: UInt8?, deviceName: String,
+                              passphrase: String?, requireCurrentBiometry: Bool) {
+        guard #available(iOS 18.0, *) else {
+            errorMessage = "Account passkeys require iOS 18 or later with PRF support."
+            return
         }
-    }
-
-    public func finishEmergencyKit() async {
-        screen = .unlocked
-        await loadUnlockedWorkspace(syncNetwork: true)
+        runSetup({ protection, listener in
+            let mode: PasskeySetup = credentials.map { .create(count: $0) } ?? .recover
+            let result = try await self.client.setupWithPasskeys(
+                handle: handle.trimmingCharacters(in: .whitespacesAndNewlines),
+                settings: AccountRecovery.settings(deviceName), mode: mode,
+                protection: protection, listener: listener, provider: AccountRecovery())
+            if !result.unavailable.isEmpty {
+                self.noticeMessage = "Some vaults could not be recovered. Check vault access before continuing."
+            }
+            return result.account
+        }, passphrase: passphrase, requireCurrentBiometry: requireCurrentBiometry)
     }
 
     public func pairDevice(
@@ -346,7 +298,7 @@ public final class DernAppModel {
         requireCurrentBiometry: Bool,
         ticket: String?
     ) {
-        runSetup { protection, listener in
+        runSetup({ protection, listener in
             try await self.client.pair(
                 handle: handle.trimmingCharacters(in: .whitespacesAndNewlines),
                 deviceName: deviceName.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -354,51 +306,7 @@ public final class DernAppModel {
                 ticket: ticket?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
                 listener: listener
             )
-        }
-        passphrase: passphrase
-        requireCurrentBiometry: requireCurrentBiometry
-    }
-
-    public func recover2skd(
-        handle: String,
-        masterPassword: String,
-        secretKey: String,
-        deviceName: String,
-        passphrase: String?,
-        requireCurrentBiometry: Bool
-    ) {
-        runSetup { protection, listener in
-            try await self.client.recover2skd(
-                handle: handle.trimmingCharacters(in: .whitespacesAndNewlines),
-                masterPassword: masterPassword,
-                secretKey: secretKey.trimmingCharacters(in: .whitespacesAndNewlines),
-                deviceName: deviceName.trimmingCharacters(in: .whitespacesAndNewlines),
-                protection: protection,
-                listener: listener
-            )
-        }
-        passphrase: passphrase
-        requireCurrentBiometry: requireCurrentBiometry
-    }
-
-    public func recoverLegacy(
-        handle: String,
-        recoveryKit: String,
-        deviceName: String,
-        passphrase: String?,
-        requireCurrentBiometry: Bool
-    ) {
-        runSetup { protection, listener in
-            try await self.client.recover(
-                handle: handle.trimmingCharacters(in: .whitespacesAndNewlines),
-                recoveryKit: recoveryKit.trimmingCharacters(in: .whitespacesAndNewlines),
-                deviceName: deviceName.trimmingCharacters(in: .whitespacesAndNewlines),
-                protection: protection,
-                listener: listener
-            )
-        }
-        passphrase: passphrase
-        requireCurrentBiometry: requireCurrentBiometry
+        }, passphrase: passphrase, requireCurrentBiometry: requireCurrentBiometry)
     }
 
     private func runSetup(
@@ -1110,13 +1018,10 @@ public final class DernAppModel {
         }
     }
 
-    public func revokeDeviceWith2skd(deviceId: String, masterPassword: String, secretKey: String) async {
+    public func revokeWithPasskey(deviceId: String) async {
         await performBusyAction {
-            let res = try await client.revokeDeviceWith2skd(
-                deviceId: deviceId,
-                masterPassword: masterPassword,
-                secretKey: secretKey
-            )
+            let res = try await client.revokeDeviceWithPasskey(
+                deviceId: deviceId, settings: AccountRecovery.settings("Device"), provider: AccountRecovery())
             lastRevokeResult = res
             revokePreview = nil
             devices = try await client.devices()
@@ -1124,24 +1029,10 @@ public final class DernAppModel {
         }
     }
 
-    public func revokeDeviceWithKit(deviceId: String, recoveryKit: String) async {
+    public func replaceRecoveryCredentials(count: UInt8) async {
         await performBusyAction {
-            let res = try await client.revokeDeviceWithKit(deviceId: deviceId, recoveryKit: recoveryKit)
-            lastRevokeResult = res
-            revokePreview = nil
-            devices = try await client.devices()
-            noticeMessage = "Revoked device & rotated \(res.rotatedVaults.count) vault(s)"
-        }
-    }
-
-    public func exportEmergencyKitPdf(secretKey: String) async -> Data? {
-        busy = true
-        defer { busy = false }
-        do {
-            return try await client.exportEmergencyKitPdf(secretKey: secretKey.trimmingCharacters(in: .whitespacesAndNewlines))
-        } catch {
-            handleError(error)
-            return nil
+            try await client.replacePasskeys(count: count, settings: AccountRecovery.settings("Device"), provider: AccountRecovery())
+            noticeMessage = "Recovery credentials replaced and owned vault keys rotated."
         }
     }
 

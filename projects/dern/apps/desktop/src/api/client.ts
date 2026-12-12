@@ -8,7 +8,6 @@ import type {
   CueEvalPreview,
   DesktopStatus,
   DeviceTree,
-  EmergencyKitSummary,
   GeneratedSecret,
   GeneratorHistorySummary,
   GeneratorInput,
@@ -123,11 +122,6 @@ export interface DesktopApi {
   sweepVault(vault: string): Promise<string[]>;
   rotateVault(vault: string): Promise<number>;
 
-  exportEmergencyKitPdf(
-    handle?: string,
-    outputPath?: string,
-    secretKeyFile?: string,
-  ): Promise<EmergencyKitSummary>;
 
   listApprovals(): Promise<ApprovalRequest[]>;
   resolveApproval(id: string, approved: boolean, confirmCode?: string): Promise<ApprovalRequest>;
@@ -172,7 +166,7 @@ export interface DesktopApi {
   submitOauthCallback(sessionId: string, callbackUrl: string): Promise<SignInSession>;
   cancelOauthSignIn(sessionId: string): Promise<SignInSession>;
   openExternalUrl(url: string): Promise<void>;
-  onboardingInit2skd(input: OnboardingInitInput): Promise<OnboardingInitResult>;
+  onboardingInitPasskey(input: OnboardingInitInput): Promise<OnboardingInitResult>;
   onboardingRecover(input: OnboardingRecoverInput): Promise<OnboardingRecoverResult>;
   onboardingStartPairing(input: OnboardingPairInput): Promise<PairingSession>;
 }
@@ -289,8 +283,6 @@ export function createTauriApi(): DesktopApi {
     sweepVault: (vault) => tauriInvoke('sweep_vault', { vault }),
     rotateVault: (vault) => tauriInvoke('rotate_vault', { vault }),
 
-    exportEmergencyKitPdf: (handle, outputPath, secretKeyFile) =>
-      tauriInvoke('export_emergency_kit_pdf', { handle, outputPath, secretKeyFile }),
 
     listApprovals: () => tauriInvoke('list_approvals'),
     resolveApproval: (id, approved, confirmCode) =>
@@ -343,7 +335,7 @@ export function createTauriApi(): DesktopApi {
       tauriInvoke('submit_oauth_callback', { sessionId, callbackUrl }),
     cancelOauthSignIn: (sessionId) => tauriInvoke('cancel_oauth_sign_in', { sessionId }),
     openExternalUrl: (url) => tauriInvoke('open_external_url', { url }),
-    onboardingInit2skd: (input) => tauriInvoke('onboarding_init_2skd', { input }),
+    onboardingInitPasskey: (input) => tauriInvoke('onboarding_init_passkey', { input }),
     onboardingRecover: (input) => tauriInvoke('onboarding_recover', { input }),
     onboardingStartPairing: (input) => tauriInvoke('onboarding_start_pairing', { input }),
   };

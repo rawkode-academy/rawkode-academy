@@ -311,6 +311,26 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     /// cursors, and the encrypted item index. Falls back to the cached
     /// snapshot when the network is unreachable.
     pub async fn open_vault(&self, vault: &VaultRef) -> Result<VaultView> {
+        self.sync_view(vault, true, false).await
+    }
+
+    /// Require online synchronisation for sensitive writes. A successful sync
+    /// cannot prove a malicious host has disclosed its newest revision.
+    pub async fn open_for_write(&self, vault: &VaultRef) -> Result<VaultView> {
+        self.sync_view(vault, false, false).await
+    }
+
+    // A sweep must be able to resolve alerts, but may never fall back to cached membership.
+    pub(super) async fn open_for_rotation(&self, vault: &VaultRef) -> Result<VaultView> {
+        self.sync_view(vault, false, true).await
+    }
+
+    async fn sync_view(
+        &self,
+        vault: &VaultRef,
+        allow_cached: bool,
+        rotating: bool,
+    ) -> Result<VaultView> {
         self.require_travel_accessible(vault).await?;
         self.require_confirmed_authority(vault).await?;
         let generation = self.views.lock().expect("lock").generation;
@@ -320,16 +340,43 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let (snapshot, fresh, pending_cursors) =
             match self.sync_snapshot_incremental(vault, cached.as_ref()).await {
                 Ok((s, cursors)) => (s, true, cursors),
-                Err(e @ Error::Port { .. }) => {
+                Err(e @ Error::Port { .. }) if allow_cached => {
                     warnings.push(format!("offline, using cached copy: {e}"));
                     (cached.ok_or(e)?, false, Vec::new())
                 }
                 Err(e) => return Err(e),
             };
-        let accounts = self
-            .accounts(&view::involved_dids(&snapshot), &mut warnings)
+        if snapshot.vault != *vault {
+            return Err(Error::Protocol("unexpected vault snapshot".into()));
+        }
+        let mut accounts = self
+            .accounts_for_sync(&view::involved_dids(&snapshot), &mut warnings, allow_cached)
             .await?;
-        let (mut view, item_hw) = self.build_view(&snapshot, &accounts).await?;
+        let (mut view, mut item_hw) = self.build_view(&snapshot, &accounts).await?;
+        // Members without a repository in this snapshot can still hold an
+        // envelope. Check their revocations before encrypting another write.
+        let mut can_repair = fresh && warnings.is_empty();
+        let missing: Vec<_> = view
+            .log
+            .members()
+            .into_keys()
+            .filter(|did| !accounts.contains_key(did))
+            .collect();
+        if !missing.is_empty() && fresh {
+            for did in missing {
+                match self.verified_account(&did).await {
+                    Ok(account) => {
+                        accounts.insert(did, account);
+                    }
+                    Err(e) if allow_cached || rotating => {
+                        can_repair = false;
+                        warnings.push(format!("cannot verify vault member {did}: {e}"));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            (view, item_hw) = self.build_view(&snapshot, &accounts).await?;
+        }
         view.warnings.splice(0..0, warnings);
         self.trust.remember_vault(vault).await?;
         self.trust
@@ -375,7 +422,15 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             }
         }
         self.sync_item_index_from_view(&view).await?;
-        self.repair_envelopes(&mut view, accounts).await;
+        let needs_rotation = !view.revocation_alerts.is_empty() || !view.expired_grants.is_empty();
+        if !allow_cached && (rotation_pending || (!rotating && needs_rotation)) {
+            return Err(Error::NotAuthorized(
+                "vault requires a sweep or key rotation before writing".into(),
+            ));
+        }
+        if can_repair && !rotation_pending && !needs_rotation {
+            self.repair_envelopes(&mut view, accounts).await;
+        }
         self.keep_view(generation, &view);
         Ok(view)
     }
@@ -689,7 +744,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         }
         let mut count = 0;
         for vault in self.list_vaults().await? {
-            let view = match self.open_vault(&vault).await {
+            let view = match self.open_for_write(&vault).await {
                 Ok(v) => v,
                 Err(Error::NotAuthorized(_) | Error::NotFound(_))
                     if vault.authority() != self.me.did =>
@@ -717,7 +772,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     /// account (for example, granting a [`DeviceKind::Machine`] device access
     /// to a single scoped vault).
     pub async fn wrap_for_device(&self, vault: &VaultRef, device: &DeviceId) -> Result<()> {
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_write(vault).await?;
         let account = self.verified_account(&self.me.did).await?;
         let verified = account.device(device)?;
         if !view.has_envelope(view.epoch(), &self.me.did, Some(&device.0)) {
@@ -737,7 +792,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
     /// Builds a `dern://join/<vault_ref>#<fingerprint>` deep link for `vault`.
     pub async fn create_invite_link(&self, vault: &VaultRef) -> Result<String> {
-        let _ = self.open_vault(vault).await?;
+        let _ = self.open_for_write(vault).await?;
         let authority = vault.authority();
         let anchor = if authority == self.me.did {
             self.trust_anchor().await?
@@ -768,7 +823,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         expires_at: Option<u64>,
     ) -> Result<VaultInvitation> {
         self.share(vault, recipient_did, role, expires_at).await?;
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_write(vault).await?;
         let key = view.current_key()?;
         let aad = InviteRecord::name_aad(
             vault.as_str(),
@@ -949,7 +1004,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         role: Role,
         expires_at: Option<u64>,
     ) -> Result<()> {
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_write(vault).await?;
         self.require_authority_owner(&view)?;
         if did == self.me.did {
             return Err(Error::Protocol(
@@ -986,7 +1041,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     /// anyone was removed. Returns the removed accounts.
     pub async fn sweep(&self, vault: &VaultRef) -> Result<Vec<String>> {
         let _ = self.resume_rotation(vault).await?;
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_rotation(vault).await?;
         let expired = view.log.expired(self.clock.now());
         if expired.is_empty() {
             return Ok(expired);
@@ -1000,7 +1055,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     /// revoked device holding access to the current epoch.
     pub async fn sweep_auto(&self, vault: &VaultRef) -> Result<SweepOutcome> {
         let _ = self.resume_rotation(vault).await?;
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_rotation(vault).await?;
         let expired = view.log.expired(self.clock.now());
         let has_revocations = !view.revocation_alerts.is_empty();
         if expired.is_empty() && !has_revocations {
@@ -1029,7 +1084,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 return Ok(epoch);
             }
         }
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_rotation(vault).await?;
         self.require_authority_owner(&view)?;
         if did == self.me.did {
             return Err(Error::Protocol("the authority cannot remove itself".into()));
@@ -1046,7 +1101,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         if let Some(epoch) = self.resume_rotation(vault).await? {
             return Ok(epoch);
         }
-        let view = self.open_vault(vault).await?;
+        let view = self.open_for_rotation(vault).await?;
         self.require_authority_owner(&view)?;
         self.run_rotation(&view, vec![], false).await
     }

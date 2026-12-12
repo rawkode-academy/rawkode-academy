@@ -10,7 +10,6 @@ import type {
   DesktopStatus,
   DeviceTree,
   DeviceTreeNode,
-  EmergencyKitSummary,
   GeneratedSecret,
   GeneratorHistorySummary,
   GeneratorInput,
@@ -1914,18 +1913,6 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
       return vObj?.epoch ?? 2;
     },
 
-    async exportEmergencyKitPdf(handle?: string, outputPath?: string): Promise<EmergencyKitSummary> {
-      requireUnlocked();
-      const prof = profiles.find((p) => p.did === activeDid);
-      return {
-        did: activeDid,
-        handle: handle || prof?.handle || activeDid,
-        rootFingerprint: '8f3c91a4d2b077e12a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f',
-        savedPath: outputPath || `/Users/alice/.dern/dern-emergency-kit-${Math.floor(Date.now() / 1000)}.pdf`,
-        sizeBytes: 14820,
-      };
-    },
-
     async listApprovals() {
       return approvals.map((a) => ({ ...a }));
     },
@@ -2552,7 +2539,7 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
             existingItemId: existing.itemId,
             existingName: existing.name,
             reason: 'sameName',
-            suggestedPolicy: 'merge',
+            suggestedPolicy: 'rename',
           });
         }
       }
@@ -2869,13 +2856,13 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
       }
     },
 
-    async onboardingInit2skd(input: OnboardingInitInput): Promise<OnboardingInitResult> {
+    async onboardingInitPasskey(input: OnboardingInitInput): Promise<OnboardingInitResult> {
       const s = signInSessions.get(input.signInSessionId);
       if (!s || s.state !== 'authenticated') {
         throw new Error('ATProto OAuth sign-in has not completed yet');
       }
-      if (input.masterPassword.length < 8) {
-        throw new Error('Master Password must be at least 8 characters');
+      if (input.keyringPassphrase.length < 8) {
+        throw new Error('Local Keyring Passphrase must be at least 8 characters');
       }
       const did = s.did ?? 'did:plc:personal001';
       if (!profiles.some((p) => p.did === did)) {
@@ -2900,13 +2887,6 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
       const fp = '8f3c91a4d2b077e12a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f';
       return {
         status: currentStatus(),
-        emergencyKit: {
-          did,
-          handle: s.handle,
-          rootFingerprint: fp,
-          savedPath: input.emergencyKitPath || `/home/user/.dern/dern-emergency-kit-${now}.pdf`,
-          sizeBytes: 4280,
-        },
         trustAnchor: `${did}#${fp}`,
       };
     },
@@ -2916,12 +2896,7 @@ export function createPreviewHost(options: PreviewHostOptions = {}): DesktopApi 
       if (!s || s.state !== 'authenticated') {
         throw new Error('ATProto OAuth sign-in has not completed yet');
       }
-      if (input.mode === 'twoSecret' && (!input.masterPassword || !input.secretKey)) {
-        throw new Error('enter your Master Password and DERN-A1 Secret Key');
-      }
-      if (input.mode === 'recoveryKit' && (!input.recoveryKit || !input.keyringPassphrase)) {
-        throw new Error('enter your Recovery Kit and local keyring passphrase');
-      }
+      if (input.keyringPassphrase.length < 8) throw new Error('Local passphrase too short');
       const did = s.did ?? 'did:plc:personal001';
       activeDid = did;
       keyringExists = true;

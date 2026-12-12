@@ -108,7 +108,7 @@ impl RootRotationRecord {
     }
 }
 
-/// Argon2id cost parameters stored in a [`RecoveryRecord`].
+/// Argon2id cost parameters for portable encrypted backups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Argon2Params {
@@ -159,64 +159,6 @@ impl Argon2Params {
 impl Default for Argon2Params {
     fn default() -> Self {
         Self::DEFAULT
-    }
-}
-
-/// 2SKD recovery record (`academy.rawkode.dern.recovery`): stores Argon2id
-/// parameters and a random salt together with `AccountKeys` sealed under the
-/// client-derived `MUK`. Neither the Secret Key nor the Master Password ever
-/// leaves the client.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RecoveryRecord {
-    /// Lexicon type (`academy.rawkode.dern.recovery`).
-    #[serde(rename = "$type")]
-    pub ty: String,
-    /// Account DID this recovery record belongs to.
-    pub did: String,
-    /// ML-DSA-65 root public key corresponding to the sealed account keys.
-    pub root_key: Bytes,
-    /// Random salt (16..=64 bytes) mixed with `did` before Argon2id.
-    pub salt: Bytes,
-    /// Argon2id cost parameters.
-    pub argon2: Argon2Params,
-    /// XChaCha20-Poly1305 nonce (24 bytes).
-    pub nonce: Bytes,
-    /// Sealed 64-byte `AccountKeys` export encrypted under `MUK`.
-    pub ct: Bytes,
-    /// Unix seconds when this record was created or rewrapped.
-    pub created_at: u64,
-    /// ML-DSA-65 signature by the root key over [`Self::transcript`].
-    pub sig: Bytes,
-}
-
-impl RecoveryRecord {
-    /// Canonical record key (`self`).
-    pub const RKEY: &'static str = "self";
-
-    /// Associated data binding `(did, root_key, created_at)` and Argon2id
-    /// parameters into the AEAD ciphertext.
-    #[must_use]
-    pub fn aad(&self) -> Vec<u8> {
-        let mut t = Transcript::new("dern/v2/recovery-aad");
-        t.append_str("did", &self.did)
-            .append("rootKey", self.root_key.as_slice())
-            .append_u64("createdAt", self.created_at)
-            .append("salt", self.salt.as_slice())
-            .append_u64("mCost", u64::from(self.argon2.m_cost))
-            .append_u64("tCost", u64::from(self.argon2.t_cost))
-            .append_u64("pCost", u64::from(self.argon2.p_cost));
-        t.as_bytes().to_vec()
-    }
-
-    /// Transcript signed by the account root key.
-    #[must_use]
-    pub fn transcript(&self) -> Transcript {
-        let mut t = Transcript::new("dern/v2/recovery");
-        t.append("aad", &self.aad())
-            .append("nonce", self.nonce.as_slice())
-            .append("ct", self.ct.as_slice());
-        t
     }
 }
 
@@ -717,8 +659,8 @@ pub mod types {
     pub const DEVICE: &str = nsid::DEVICE;
     /// [`super::RevocationRecord`].
     pub const REVOCATION: &str = nsid::REVOCATION;
-    /// [`super::RecoveryRecord`].
-    pub const RECOVERY: &str = nsid::RECOVERY;
+    /// Signed account passkey envelopes.
+    pub const PASSKEY_RECOVERY: &str = nsid::PASSKEY_RECOVERY;
     /// [`super::MetaRecord`].
     pub const META: &str = nsid::META;
     /// [`super::EnvelopeRecord`].

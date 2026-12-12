@@ -531,18 +531,15 @@ class PreviewBridge implements DernBridge {
       _status == DeviceStatus.notSetUp ? null : _unlockMethod;
 
   @override
-  Future<Init2skdResult> initAccount2skd({
+  Future<AccountInfo> createWithPasskeys({
     required String handle,
-    required String masterPassword,
+    required int count,
     required String deviceName,
     required KeyringProtection protection,
   }) async {
     final cleanHandle = handle.trim().replaceFirst(RegExp(r'^@'), '');
     if (cleanHandle.isEmpty) {
       throw const DernBridgeException('Enter your handle or DID.');
-    }
-    if (masterPassword.length < 8) {
-      throw const DernBridgeException('Master Password must be at least 8 characters.');
     }
     if (deviceName.trim().isEmpty) {
       throw const DernBridgeException('Enter a device name.');
@@ -555,7 +552,6 @@ class PreviewBridge implements DernBridge {
         ? cleanHandle
         : 'did:plc:${Csprng.hex(12)}';
     final devId = 'dev_${Csprng.hex(6)}';
-    final secretKey = _generateFormattedSecretKey();
     final fp = Csprng.hex(32);
     final anchor = '$did#$fp';
 
@@ -597,34 +593,7 @@ class PreviewBridge implements DernBridge {
       ),
     ];
 
-    final pdfBytes = _buildEmergencyKitPdf(handle: cleanHandle, did: did, anchor: anchor, secretKey: secretKey);
-    return Init2skdResult(
-      account: AccountInfo(
-        did: did,
-        deviceId: devId,
-        deviceName: deviceName.trim(),
-        handle: cleanHandle,
-      ),
-      secretKey: secretKey,
-      emergencyKitPdf: pdfBytes,
-      trustAnchor: anchor,
-    );
-  }
-
-  @override
-  Future<Uint8List> exportEmergencyKitPdf(String secretKey) async {
-    _requireUnlocked();
-    final trimmed = secretKey.trim();
-    if (!trimmed.startsWith('DERN-A1-')) {
-      throw const DernBridgeException('Secret Key must start with DERN-A1-.');
-    }
-    final prof = _profiles.firstWhere((p) => p.did == _activeDid);
-    return _buildEmergencyKitPdf(
-      handle: prof.handle ?? prof.did,
-      did: prof.did,
-      anchor: prof.trustAnchor,
-      secretKey: trimmed,
-    );
+    return AccountInfo(did: did, deviceId: devId, deviceName: deviceName.trim(), handle: cleanHandle);
   }
 
   @override
@@ -650,29 +619,11 @@ class PreviewBridge implements DernBridge {
   }
 
   @override
-  Future<AccountInfo> recover2skd({
+  Future<AccountInfo> recoverWithPasskey({
     required String handle,
-    required String masterPassword,
-    required String secretKey,
     required String deviceName,
     required KeyringProtection protection,
   }) async {
-    if (masterPassword.isEmpty || !secretKey.trim().startsWith('DERN-')) {
-      throw const DernBridgeException('Enter your Master Password and DERN-A1-... Secret Key.');
-    }
-    return pair(handle: handle, deviceName: deviceName, protection: protection);
-  }
-
-  @override
-  Future<AccountInfo> recoverWithKit({
-    required String handle,
-    required String recoveryKit,
-    required String deviceName,
-    required KeyringProtection protection,
-  }) async {
-    if (!recoveryKit.trim().startsWith('DERN-')) {
-      throw const DernBridgeException('Enter a valid DERN-... Recovery Kit.');
-    }
     return pair(handle: handle, deviceName: deviceName, protection: protection);
   }
 
@@ -2010,7 +1961,7 @@ class PreviewBridge implements DernBridge {
     String? password,
     Uint8List? keyfileBytes,
     String? defaultVaultName,
-    ImportDuplicatePolicy duplicatePolicy = ImportDuplicatePolicy.merge,
+    ImportDuplicatePolicy duplicatePolicy = ImportDuplicatePolicy.createConflictCopy,
     bool sharedNewVaults = false,
     bool continueOnItemError = true,
   }) async {
@@ -2175,7 +2126,7 @@ class PreviewBridge implements DernBridge {
   Future<ImportApplyResult> restoreDernBackup({
     required Uint8List backupBytes,
     required String backupPassword,
-    ImportDuplicatePolicy duplicatePolicy = ImportDuplicatePolicy.merge,
+    ImportDuplicatePolicy duplicatePolicy = ImportDuplicatePolicy.createConflictCopy,
     bool sharedNewVaults = false,
   }) async {
     return applyImport(
@@ -2274,25 +2225,14 @@ class PreviewBridge implements DernBridge {
   }
 
   @override
-  Future<RevokeDeviceResult> revokeDeviceWith2skd({
-    required String deviceId,
-    required String masterPassword,
-    required String secretKey,
-  }) async {
-    if (masterPassword.isEmpty || !secretKey.trim().startsWith('DERN-')) {
-      throw const DernBridgeException('Master Password and Secret Key are required to revoke.');
-    }
-    return _applyRevokeDevice(deviceId);
+  Future<void> replacePasskeys(int count) async {
+    throw UnsupportedError('Use a native device for account recovery.');
   }
 
   @override
-  Future<RevokeDeviceResult> revokeDeviceWithKit({
+  Future<RevokeDeviceResult> revokeDeviceWithPasskey({
     required String deviceId,
-    required String recoveryKit,
   }) async {
-    if (!recoveryKit.trim().startsWith('DERN-')) {
-      throw const DernBridgeException('Recovery Kit must start with DERN-.');
-    }
     return _applyRevokeDevice(deviceId);
   }
 
@@ -2976,33 +2916,6 @@ class PreviewBridge implements DernBridge {
       diff |= a[i] ^ b[i];
     }
     return diff == 0;
-  }
-
-  static String _generateFormattedSecretKey() {
-    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-    final groups = List<String>.generate(6, (_) {
-      final chars = List<String>.generate(5, (_) => alphabet[Csprng.nextInt(alphabet.length)]);
-      return chars.join();
-    });
-    return 'DERN-A1-${groups.join('-')}';
-  }
-
-  static Uint8List _buildEmergencyKitPdf({
-    required String handle,
-    required String did,
-    required String anchor,
-    required String secretKey,
-  }) {
-    final text = 'Dern Emergency Kit | Handle: $handle | DID: $did | Anchor: $anchor | Key: $secretKey';
-    final safeText = text.replaceAll('(', '[').replaceAll(')', ']');
-    final stream = 'BT /F1 10 Tf 36 740 Td ($safeText) Tj ET';
-    final pdf = '%PDF-1.4\n'
-        '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n'
-        '2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n'
-        '3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >> endobj\n'
-        '4 0 obj << /Length ${stream.length} >> stream\n$stream\nendstream endobj\n'
-        '%%EOF\n';
-    return Uint8List.fromList(utf8.encode(pdf));
   }
 
   static String _computeAuditHash({

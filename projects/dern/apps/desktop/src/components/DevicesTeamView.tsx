@@ -1,9 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
-  FileDown,
   GitFork,
-  KeyRound,
   Laptop,
   Link2,
   QrCode,
@@ -17,7 +15,6 @@ import type {
   AccountCheck,
   DeviceTree,
   DeviceTreeNode,
-  EmergencyKitSummary,
   MemberInfo,
   PairingSession,
   RootAuthInput,
@@ -41,7 +38,6 @@ interface DevicesTeamViewProps {
   onUnshareVault: (vault: string, did: string) => Promise<number>;
   onSweepVault: (vault: string) => Promise<string[]>;
   onRotateVault: (vault: string) => Promise<number>;
-  onExportEmergencyKitPdf: (handle?: string, outputPath?: string) => Promise<EmergencyKitSummary>;
 }
 
 const TTL_PRESETS: Array<{ label: string; secs: number | undefined }> = [
@@ -68,12 +64,10 @@ export const DevicesTeamView: React.FC<DevicesTeamViewProps> = ({
   onUnshareVault,
   onSweepVault,
   onRotateVault,
-  onExportEmergencyKitPdf,
 }) => {
   const [tree, setTree] = useState<DeviceTree | null>(null);
   const [hoveredRevokeId, setHoveredRevokeId] = useState<string | null>(null);
   const [selectedRevokeTarget, setSelectedRevokeTarget] = useState<DeviceTreeNode | null>(null);
-  const [revokeKit, setRevokeKit] = useState('');
 
   // Pairing
   const [pairingMode, setPairingMode] = useState<'sponsor' | 'joiner'>('sponsor');
@@ -91,9 +85,6 @@ export const DevicesTeamView: React.FC<DevicesTeamViewProps> = ({
   const [inviteTtlIdx, setInviteTtlIdx] = useState(0);
   const [inviteDeepLink, setInviteDeepLink] = useState<string | null>(null);
 
-  // Emergency Kit PDF
-  const [kitHandle, setKitHandle] = useState('');
-  const [kitSummary, setKitSummary] = useState<EmergencyKitSummary | null>(null);
 
   const [banner, setBanner] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -139,10 +130,7 @@ export const DevicesTeamView: React.FC<DevicesTeamViewProps> = ({
     if (!selectedRevokeTarget) return;
     setError(null);
     try {
-      const auth: RootAuthInput | undefined = revokeKit.trim()
-        ? { kind: 'recoveryKit', kit: revokeKit.trim() }
-        : undefined;
-      setRevokeKit('');
+      const auth: RootAuthInput = {kind: 'passkey'};
       const rotated = await onRevokeDevice(selectedRevokeTarget.deviceId, auth);
       setBanner(
         `Revoked ${selectedRevokeTarget.name} (and ${selectedRevokeTarget.cascadeRevokeIds.length} vouched descendants). Rotated ${rotated.length} vault(s).`,
@@ -320,14 +308,7 @@ export const DevicesTeamView: React.FC<DevicesTeamViewProps> = ({
               <div style={{ fontSize: 12, marginBottom: 8 }}>
                 This revokes {selectedRevokeTarget.cascadeRevokeIds.length + 1} device(s) and rotates every owned vault.
               </div>
-              <input
-                type="password"
-                className="input mono"
-                placeholder="Optional Recovery Kit (DERN-...) if required"
-                value={revokeKit}
-                onChange={(e) => setRevokeKit(e.target.value)}
-                style={{ marginBottom: 8 }}
-              />
+              <p>Verify your account security key to revoke this device.</p>
               <div style={{ display: 'flex', gap: 8 }}>
                 <button type="button" className="btn btn-danger btn-sm" onClick={() => void confirmRevoke()}>
                   Confirm Revoke &amp; Rotate
@@ -337,7 +318,6 @@ export const DevicesTeamView: React.FC<DevicesTeamViewProps> = ({
                   className="btn btn-sm"
                   onClick={() => {
                     setSelectedRevokeTarget(null);
-                    setRevokeKit('');
                   }}
                 >
                   Cancel
@@ -641,64 +621,6 @@ export const DevicesTeamView: React.FC<DevicesTeamViewProps> = ({
         ))}
       </div>
 
-      {/* Emergency Kit PDF Export */}
-      <div className="card">
-        <div className="card-header">
-          <div className="card-title">
-            <KeyRound size={14} />
-            2SKD Emergency Kit PDF Export
-          </div>
-        </div>
-        <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 10 }}>
-          Generates a printable PDF 1.4 Emergency Kit inside Rust containing your DID, Root Fingerprint, `DERN-A1` QR code, and a blank hand-write-in box for your Master Password. Neither your Secret Key nor Master Password ever crosses IPC to the UI.
-        </div>
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-          <input
-            type="text"
-            className="input"
-            style={{ width: 260 }}
-            placeholder="Handle override (optional)"
-            value={kitHandle}
-            onChange={(e) => setKitHandle(e.target.value)}
-          />
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            onClick={async () => {
-              setError(null);
-              try {
-                const res = await onExportEmergencyKitPdf(kitHandle || undefined);
-                setKitSummary(res);
-                setBanner(`Emergency Kit PDF written (${res.sizeBytes} bytes).`);
-              } catch (err) {
-                setError(err instanceof Error ? err.message : String(err));
-              }
-            }}
-          >
-            <FileDown size={14} />
-            Export Emergency Kit PDF
-          </button>
-        </div>
-        {kitSummary && (
-          <div
-            style={{
-              marginTop: 10,
-              padding: 10,
-              borderRadius: 8,
-              background: 'var(--accent-dim)',
-              border: '1px solid var(--accent-border)',
-              fontSize: 12,
-            }}
-          >
-            <div>
-              <strong>Saved PDF:</strong> <span className="mono">{kitSummary.savedPath}</span> ({kitSummary.sizeBytes} bytes)
-            </div>
-            <div>
-              <strong>Root Fingerprint:</strong> <span className="mono">{kitSummary.rootFingerprint}</span>
-            </div>
-          </div>
-        )}
-      </div>
     </div>
   );
 };

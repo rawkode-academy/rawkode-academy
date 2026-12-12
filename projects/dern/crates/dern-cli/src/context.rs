@@ -13,9 +13,7 @@ use dern_atproto::{
 use dern_core::bundle::TrustAnchor;
 use dern_core::engine::Engine;
 use dern_core::env_policy::is_dern_var;
-use dern_core::keys::AccountKeys;
 use dern_core::ports::SystemClock;
-use dern_core::recovery::{RecoveryKit, SecretKey};
 use dern_core::vault::VaultRef;
 use dern_cue::{CueEvaluator, Workspace};
 use dern_store::{
@@ -434,82 +432,6 @@ pub fn allow_insecure_local(pds: Option<&str>, plc: &str) -> bool {
 /// Attaches the CUE evaluator to an engine.
 pub fn wire(engine: DernEngine) -> DernEngine {
     engine.with_evaluator(Arc::new(CueEvaluator))
-}
-
-/// Reads the recovery kit from `DERN_RECOVERY_KIT`, or asks for it.
-pub fn recovery_kit() -> Result<RecoveryKit> {
-    let raw = Zeroizing::new(match std::env::var("DERN_RECOVERY_KIT") {
-        Ok(k) => k,
-        Err(_) => rpassword::prompt_password("Recovery kit: ").context("reading recovery kit")?,
-    });
-    Ok(RecoveryKit::parse(&raw)?)
-}
-
-/// The account keys, from the recovery kit.
-pub fn account_keys() -> Result<AccountKeys> {
-    Ok(recovery_kit()?.account_keys())
-}
-
-/// Reads the 2SKD Secret Key from `DERN_SECRET_KEY`, or asks for it.
-pub fn secret_key() -> Result<SecretKey> {
-    let raw = Zeroizing::new(match std::env::var("DERN_SECRET_KEY") {
-        Ok(k) => k,
-        Err(_) => rpassword::prompt_password("Secret key (DERN-A1-...): ")
-            .context("reading secret key")?,
-    });
-    Ok(SecretKey::parse(&raw)?)
-}
-
-/// Reads the 2SKD Master Password from `DERN_MASTER_PASSWORD`, or asks for it.
-/// When `confirm_new` is `true` and prompting interactively, prompts twice.
-pub fn master_password(confirm_new: bool, prompt: &str) -> Result<Zeroizing<String>> {
-    let pw = Zeroizing::new(if let Ok(p) = std::env::var("DERN_MASTER_PASSWORD") {
-        p
-    } else {
-        let p =
-            Zeroizing::new(rpassword::prompt_password(prompt).context("reading master password")?);
-        if confirm_new {
-            let confirm = Zeroizing::new(
-                rpassword::prompt_password("Confirm Master Password: ")
-                    .context("reading master password confirmation")?,
-            );
-            if *p != *confirm {
-                bail!("master passwords do not match");
-            }
-        }
-        (*p).clone()
-    });
-    if pw.is_empty() {
-        bail!("an empty master password is not allowed");
-    }
-    Ok(pw)
-}
-
-/// Reads a new 2SKD Master Password from `DERN_NEW_MASTER_PASSWORD`, or prompts twice.
-pub fn new_master_password() -> Result<Zeroizing<String>> {
-    let pw = Zeroizing::new(if let Ok(p) = std::env::var("DERN_NEW_MASTER_PASSWORD") {
-        p
-    } else {
-        let p = Zeroizing::new(
-            rpassword::prompt_password("New Master Password: ")
-                .context("reading new master password")?,
-        );
-        if p.is_empty() {
-            bail!("an empty master password is not allowed");
-        }
-        let confirm = Zeroizing::new(
-            rpassword::prompt_password("Confirm new Master Password: ")
-                .context("reading master password confirmation")?,
-        );
-        if *p != *confirm {
-            bail!("master passwords do not match");
-        }
-        (*p).clone()
-    });
-    if pw.is_empty() {
-        bail!("an empty master password is not allowed");
-    }
-    Ok(pw)
 }
 
 /// Creates a private file (`0600` on Unix) refusing symlinks and overwriting.

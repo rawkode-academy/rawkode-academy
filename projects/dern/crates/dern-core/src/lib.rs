@@ -44,7 +44,7 @@ pub mod pairing;
 pub mod passkey;
 pub mod ports;
 pub mod records;
-pub mod recovery;
+pub mod recovery_prf;
 pub mod rotation;
 pub mod schema;
 pub mod shamir;

@@ -11,14 +11,13 @@ use crate::backend::{DesktopBackend, RootAuthInput, SampleCueItemInput, open_bro
 use crate::state::{
     AccountCheckDto, ApprovalRequestDto, AttachmentMetaDto, BackupExportSummaryDto,
     BackupHeaderDto, ClipboardStatusDto, CueEvalPreviewDto, DesktopStatusDto, DeviceTreeDto,
-    EmergencyKitSummaryDto, GeneratedSecretDto, GeneratorHistorySummaryDto, GeneratorInput,
-    GeneratorStrengthDto, ImportApplyReportDto, ImportConflictPolicyDto, ImportOverrideInput,
-    ImportPreviewDto, ImportPreviewInput, ItemConflictDto, ItemDetailDto, ItemSummaryDto,
-    ItemTypeSpecDto, ItemVersionDto, LockReasonDto, MemberDto, OnboardingInitInput,
-    OnboardingInitResultDto, OnboardingPairInput, OnboardingRecoverInput,
-    OnboardingRecoverResultDto, PairingSessionDto, PutItemInput, RevealedFieldDto,
-    RevealedGeneratorEntryDto, SignInSessionDto, TotpDto, UnlockInput, VaultConfigDto,
-    VaultSummaryDto, WatchtowerReportDto,
+    GeneratedSecretDto, GeneratorHistorySummaryDto, GeneratorInput, GeneratorStrengthDto,
+    ImportApplyReportDto, ImportConflictPolicyDto, ImportOverrideInput, ImportPreviewDto,
+    ImportPreviewInput, ItemConflictDto, ItemDetailDto, ItemSummaryDto, ItemTypeSpecDto,
+    ItemVersionDto, LockReasonDto, MemberDto, OnboardingInitInput, OnboardingInitResultDto,
+    OnboardingPairInput, OnboardingRecoverInput, OnboardingRecoverResultDto, PairingSessionDto,
+    PutItemInput, RevealedFieldDto, RevealedGeneratorEntryDto, SignInSessionDto, TotpDto,
+    UnlockInput, VaultConfigDto, VaultSummaryDto, WatchtowerReportDto,
 };
 
 /// Shared application state managed by Tauri (or held directly in headless tests).
@@ -545,24 +544,6 @@ pub async fn dispatch_rotate_vault(
     map_err(backend.rotate_vault(&vault).await)
 }
 
-/// Exports a self-contained Emergency Kit PDF to disk (`0600`).
-pub async fn dispatch_export_emergency_kit_pdf(
-    backend: &DesktopBackend,
-    handle: Option<String>,
-    output_path: Option<String>,
-    secret_key_file: Option<String>,
-) -> std::result::Result<EmergencyKitSummaryDto, String> {
-    map_err(
-        backend
-            .export_emergency_kit_pdf(
-                handle,
-                output_path.map(PathBuf::from),
-                secret_key_file.map(PathBuf::from),
-            )
-            .await,
-    )
-}
-
 /// Lists Authorization Host requests.
 pub fn dispatch_list_approvals(backend: &DesktopBackend) -> Vec<ApprovalRequestDto> {
     backend.list_approvals()
@@ -797,16 +778,16 @@ pub fn dispatch_open_external_url(url: &str) -> std::result::Result<(), String> 
     map_err(open_browser_url(url))
 }
 
-/// Creates a brand-new 2SKD account after OAuth sign-in, saves the `0600`
+/// Creates a brand-new hardware key account after OAuth sign-in, saves the `0600`
 /// Emergency Kit PDF, and unlocks the desktop.
-pub async fn dispatch_onboarding_init_2skd(
+pub async fn dispatch_onboarding_init_passkey(
     backend: &DesktopBackend,
     input: OnboardingInitInput,
 ) -> std::result::Result<OnboardingInitResultDto, String> {
-    map_err(backend.onboarding_init_2skd(input).await)
+    map_err(backend.onboarding_init_passkey(input).await)
 }
 
-/// Recovers an existing Dern account onto this desktop using 2SKD or a
+/// Recovers an existing Dern account onto this desktop using hardware key or a
 /// legacy Recovery Kit, and unlocks the desktop.
 pub async fn dispatch_onboarding_recover(
     backend: &DesktopBackend,
@@ -1279,17 +1260,6 @@ pub mod tauri_commands {
     }
 
     #[tauri::command]
-    pub async fn export_emergency_kit_pdf(
-        state: State<'_, AppState>,
-        handle: Option<String>,
-        output_path: Option<String>,
-        secret_key_file: Option<String>,
-    ) -> std::result::Result<EmergencyKitSummaryDto, String> {
-        dispatch_export_emergency_kit_pdf(&state.backend, handle, output_path, secret_key_file)
-            .await
-    }
-
-    #[tauri::command]
     pub fn list_approvals(state: State<'_, AppState>) -> Vec<ApprovalRequestDto> {
         dispatch_list_approvals(&state.backend)
     }
@@ -1503,13 +1473,13 @@ pub mod tauri_commands {
         dispatch_open_external_url(&url)
     }
 
-    /// Creates a brand-new 2SKD account after OAuth sign-in and unlocks the desktop.
+    /// Creates a brand-new hardware key account after OAuth sign-in and unlocks the desktop.
     #[tauri::command]
-    pub async fn onboarding_init_2skd(
+    pub async fn onboarding_init_passkey(
         state: State<'_, AppState>,
         input: OnboardingInitInput,
     ) -> std::result::Result<OnboardingInitResultDto, String> {
-        dispatch_onboarding_init_2skd(&state.backend, input).await
+        dispatch_onboarding_init_passkey(&state.backend, input).await
     }
 
     /// Recovers an existing Dern account onto this desktop and unlocks it.

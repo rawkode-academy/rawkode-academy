@@ -337,7 +337,7 @@ mod tests {
     #[allow(clippy::too_many_lines)] // end-to-end list, get, export-cxf, delete, and import-cxf flow
     async fn passkey_cli_commands_list_get_export_import_and_delete() {
         let net = MemoryNetwork::new();
-        let (engine, _) = Engine::init_account(
+        let (engine, _) = Engine::test_account(
             net.client("did:plc:alice", "alice.test"),
             MemoryTrust::default(),
             SystemClock,

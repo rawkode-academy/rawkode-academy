@@ -27,7 +27,6 @@ interface SignInScreenProps {
 }
 
 type OnboardingTab = 'pair' | 'recover' | 'create';
-type RecoverMode = 'twoSecret' | 'recoveryKit';
 
 export const SignInScreen: React.FC<SignInScreenProps> = ({
   api,
@@ -55,16 +54,12 @@ export const SignInScreen: React.FC<SignInScreenProps> = ({
   const [pairingSession, setPairingSession] = useState<PairingSession | null>(null);
 
   // Recover tab state
-  const [recoverMode, setRecoverMode] = useState<RecoverMode>('twoSecret');
-  const [recoverMasterPw, setRecoverMasterPw] = useState('');
-  const [recoverSecretKey, setRecoverSecretKey] = useState('');
-  const [recoverKit, setRecoverKit] = useState('');
   const [recoverKeyringPw, setRecoverKeyringPw] = useState('');
   const [recoverKeyringPwConfirm, setRecoverKeyringPwConfirm] = useState('');
 
-  // Create Account (2SKD) tab state
-  const [createMasterPw, setCreateMasterPw] = useState('');
-  const [createMasterPwConfirm, setCreateMasterPwConfirm] = useState('');
+  // Create Account (Passkey) tab state
+  const [createLocalPw, setCreateLocalPw] = useState('');
+  const [createLocalPwConfirm, setCreateLocalPwConfirm] = useState('');
   const [initResult, setInitResult] = useState<OnboardingInitResult | null>(null);
 
   const [busy, setBusy] = useState(false);
@@ -269,20 +264,6 @@ export const SignInScreen: React.FC<SignInScreenProps> = ({
       setError('Enter a device name.');
       return;
     }
-    if (recoverMode === 'twoSecret') {
-      if (!recoverMasterPw || !recoverSecretKey.trim()) {
-        setError('Enter both your Master Password and DERN-A1 Secret Key.');
-        return;
-      }
-      if (recoverKeyringPw && recoverKeyringPw !== recoverKeyringPwConfirm) {
-        setError('Local keyring passphrases do not match.');
-        return;
-      }
-    } else {
-      if (!recoverKit.trim()) {
-        setError('Enter your DERN Recovery Kit.');
-        return;
-      }
       if (recoverKeyringPw.length < 8) {
         setError('Local keyring passphrase must be at least 8 characters.');
         return;
@@ -291,29 +272,18 @@ export const SignInScreen: React.FC<SignInScreenProps> = ({
         setError('Local keyring passphrases do not match.');
         return;
       }
-    }
 
     setBusy(true);
     setError(null);
-    const mp = recoverMasterPw;
-    const sk = recoverSecretKey.trim();
-    const rk = recoverKit.trim();
     const kp = recoverKeyringPw;
     // Clear secret values from React state immediately before crossing IPC.
-    setRecoverMasterPw('');
-    setRecoverSecretKey('');
-    setRecoverKit('');
     setRecoverKeyringPw('');
     setRecoverKeyringPwConfirm('');
     try {
       await api.onboardingRecover({
         signInSessionId: signInSession.sessionId,
-        mode: recoverMode,
         deviceName: deviceName.trim(),
-        masterPassword: recoverMode === 'twoSecret' ? mp : undefined,
-        secretKey: recoverMode === 'twoSecret' ? sk : undefined,
-        recoveryKit: recoverMode === 'recoveryKit' ? rk : undefined,
-        keyringPassphrase: kp || undefined,
+        keyringPassphrase: kp,
       });
       await onComplete();
     } catch (err) {
@@ -330,26 +300,26 @@ export const SignInScreen: React.FC<SignInScreenProps> = ({
       setError('Enter a device name.');
       return;
     }
-    if (createMasterPw.length < 8) {
-      setError('Master Password must be at least 8 characters.');
+    if (createLocalPw.length < 8) {
+      setError('Local Keyring Passphrase must be at least 8 characters.');
       return;
     }
-    if (createMasterPw !== createMasterPwConfirm) {
-      setError('Master Passwords do not match.');
+    if (createLocalPw !== createLocalPwConfirm) {
+      setError('Local Keyring Passphrases do not match.');
       return;
     }
 
     setBusy(true);
     setError(null);
-    const mp = createMasterPw;
+    const mp = createLocalPw;
     // Clear secret values from React state immediately before crossing IPC.
-    setCreateMasterPw('');
-    setCreateMasterPwConfirm('');
+    setCreateLocalPw('');
+    setCreateLocalPwConfirm('');
     try {
-      const result = await api.onboardingInit2skd({
+      const result = await api.onboardingInitPasskey({
         signInSessionId: signInSession.sessionId,
         deviceName: deviceName.trim(),
-        masterPassword: mp,
+        keyringPassphrase: mp,
       });
       setInitResult(result);
     } catch (err) {
@@ -405,13 +375,12 @@ export const SignInScreen: React.FC<SignInScreenProps> = ({
           )}
         </div>
 
-        {/* Account created summary (Emergency Kit PDF saved in Rust) */}
         {initResult && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <span className="pill emerald">
                 <CheckCircle2 size={12} />
-                Account Created — Emergency Kit Saved
+                Account Created — Passkey Registered
               </span>
             </div>
             <div
@@ -426,12 +395,7 @@ export const SignInScreen: React.FC<SignInScreenProps> = ({
               }}
             >
               <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                Your 2SKD Emergency Kit PDF (containing your <span className="mono">DERN-A1</span>{' '}
-                Secret Key and recovery QR) was saved directly by Rust with{' '}
-                <span className="mono">0600</span> permissions:
-              </div>
-              <div className="mono" style={{ fontSize: 11, wordBreak: 'break-all', color: '#6ee7b7' }}>
-                {initResult.emergencyKit.savedPath ?? 'Saved in Dern home directory'}
+                Test recovery on a second device before adding secrets. Use the CLI to register a backup key and rotate credentials.
               </div>
               <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                 Trust Anchor
@@ -891,23 +855,7 @@ export const SignInScreen: React.FC<SignInScreenProps> = ({
             {/* Tab: Recover Account */}
             {activeTab === 'recover' && (
               <form onSubmit={handleRecoverSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <button
-                    type="button"
-                    className={`btn btn-sm ${recoverMode === 'twoSecret' ? 'btn-primary' : ''}`}
-                    onClick={() => setRecoverMode('twoSecret')}
-                  >
-                    2SKD (Password + Secret Key)
-                  </button>
-                  <button
-                    type="button"
-                    className={`btn btn-sm ${recoverMode === 'recoveryKit' ? 'btn-primary' : ''}`}
-                    onClick={() => setRecoverMode('recoveryKit')}
-                  >
-                    Legacy Recovery Kit
-                  </button>
-                </div>
-
+                <p>Connect one enrolled PRF-capable security key and verify when prompted.</p>
                 <label htmlFor="recover-device-name" style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)' }}>
                   Device Name
                 </label>
@@ -920,66 +868,19 @@ export const SignInScreen: React.FC<SignInScreenProps> = ({
                   disabled={busy}
                 />
 
-                {recoverMode === 'twoSecret' ? (
-                  <>
-                    <label htmlFor="recover-master-pw" style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)' }}>
-                      2SKD Master Password
-                    </label>
-                    <input
-                      id="recover-master-pw"
-                      type="password"
-                      className="input"
-                      placeholder="Enter your 2SKD Master Password..."
-                      value={recoverMasterPw}
-                      onChange={(e) => setRecoverMasterPw(e.target.value)}
-                      disabled={busy}
-                    />
-                    <label htmlFor="recover-secret-key" style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)' }}>
-                      DERN-A1 Secret Key
-                    </label>
-                    <input
-                      id="recover-secret-key"
-                      type="password"
-                      className="input mono"
-                      placeholder="DERN-A1-..."
-                      value={recoverSecretKey}
-                      onChange={(e) => setRecoverSecretKey(e.target.value)}
-                      disabled={busy}
-                    />
-                  </>
-                ) : (
-                  <>
-                    <label htmlFor="recover-kit" style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)' }}>
-                      Recovery Kit
-                    </label>
-                    <input
-                      id="recover-kit"
-                      type="password"
-                      className="input mono"
-                      placeholder="DERN-..."
-                      value={recoverKit}
-                      onChange={(e) => setRecoverKit(e.target.value)}
-                      disabled={busy}
-                    />
-                  </>
-                )}
-
                 <label htmlFor="recover-keyring-pw" style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)' }}>
-                  {recoverMode === 'twoSecret'
-                    ? 'Local Keyring Passphrase (optional, defaults to Master Password)'
-                    : 'Local Keyring Passphrase (min 8 chars)'}
+                    Local Keyring Passphrase (min 8 chars)
                 </label>
                 <input
                   id="recover-keyring-pw"
                   type="password"
                   className="input"
-                  placeholder={recoverMode === 'twoSecret' ? 'Optional local passphrase...' : 'Create local passphrase...'}
                   value={recoverKeyringPw}
                   onChange={(e) => setRecoverKeyringPw(e.target.value)}
                   disabled={busy}
                 />
 
-                {(recoverMode === 'recoveryKit' || recoverKeyringPw.length > 0) && (
+                {recoverKeyringPw.length > 0 && (
                   <>
                     <label htmlFor="recover-keyring-pw-confirm" style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)' }}>
                       Confirm Local Keyring Passphrase
@@ -1008,7 +909,7 @@ export const SignInScreen: React.FC<SignInScreenProps> = ({
               </form>
             )}
 
-            {/* Tab: Create New 2SKD Account */}
+            {/* Tab: Create New Passkey Account */}
             {activeTab === 'create' && (
               <form onSubmit={handleCreateSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 <label htmlFor="create-device-name" style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)' }}>
@@ -1022,30 +923,30 @@ export const SignInScreen: React.FC<SignInScreenProps> = ({
                   onChange={(e) => setDeviceName(e.target.value)}
                   disabled={busy}
                 />
-
-                <label htmlFor="create-master-pw" style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)' }}>
-                  Master Password (min 8 chars)
+                <p>Connect one security key with built-in verification and PRF support. For two keys at setup, use the CLI. The local passphrase only unlocks this device.</p>
+                <label htmlFor="create-local-pw" style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)' }}>
+                  Local Keyring Passphrase (min 8 chars)
                 </label>
                 <input
-                  id="create-master-pw"
+                  id="create-local-pw"
                   type="password"
                   className="input"
-                  placeholder="Choose a strong Master Password..."
-                  value={createMasterPw}
-                  onChange={(e) => setCreateMasterPw(e.target.value)}
+                  placeholder="Choose a strong Local Keyring Passphrase..."
+                  value={createLocalPw}
+                  onChange={(e) => setCreateLocalPw(e.target.value)}
                   disabled={busy}
                 />
 
-                <label htmlFor="create-master-pw-confirm" style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)' }}>
-                  Confirm Master Password
+                <label htmlFor="create-local-pw-confirm" style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)' }}>
+                  Confirm Local Keyring Passphrase
                 </label>
                 <input
-                  id="create-master-pw-confirm"
+                  id="create-local-pw-confirm"
                   type="password"
                   className="input"
-                  placeholder="Re-enter Master Password..."
-                  value={createMasterPwConfirm}
-                  onChange={(e) => setCreateMasterPwConfirm(e.target.value)}
+                  placeholder="Re-enter Local Keyring Passphrase..."
+                  value={createLocalPwConfirm}
+                  onChange={(e) => setCreateLocalPwConfirm(e.target.value)}
                   disabled={busy}
                 />
 
@@ -1056,7 +957,7 @@ export const SignInScreen: React.FC<SignInScreenProps> = ({
                   style={{ width: '100%', padding: '9px 14px', marginTop: 4 }}
                 >
                   <PlusCircle size={14} />
-                  {busy ? 'Initializing 2SKD Account...' : 'Create 2SKD Account'}
+                  {busy ? 'Initializing Passkey Account...' : 'Create Passkey Account'}
                 </button>
               </form>
             )}
@@ -1081,7 +982,7 @@ export const SignInScreen: React.FC<SignInScreenProps> = ({
         )}
 
         <div style={{ marginTop: 14, fontSize: 11, color: 'var(--text-muted)' }}>
-          Zero raw vault keys, device private keys, or 2SKD secrets ever leave Rust memory.
+          The webview never receives vault keys, device private keys or account PRF output.
         </div>
       </div>
     </div>

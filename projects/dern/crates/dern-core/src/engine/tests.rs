@@ -21,15 +21,14 @@ use crate::ports::{
     Clock, Directory as _, ItemMark, Publisher as _, SpacePolicy, SystemClock, VaultTransport as _,
 };
 use crate::records::{ItemRecord, RootRecord};
-use crate::recovery::RecoveryKit;
 use crate::vault::VaultKey;
 use crate::view::{self, ViewContext};
 use crate::{Error, Result};
 
 type TestEngine = Engine<MemoryClient, MemoryTrust, SystemClock>;
 
-async fn account(net: &MemoryNetwork, did: &str) -> (TestEngine, RecoveryKit) {
-    Engine::init_account(
+async fn account(net: &MemoryNetwork, did: &str) -> (TestEngine, AccountKeys) {
+    Engine::test_account(
         net.client(did, &format!("{did}.test")),
         MemoryTrust::default(),
         SystemClock,
@@ -337,7 +336,7 @@ async fn pairing_enrolls_a_device_that_can_open_vaults() {
     );
 
     let (root, _) = alice.my_records().await.unwrap();
-    let paired = pair(&alice, Certifier::Root(kit.account_keys()), root, "phone")
+    let paired = pair(&alice, Certifier::Root(kit.clone()), root, "phone")
         .await
         .unwrap();
     let phone = engine_for(&net, paired).await;
@@ -453,17 +452,9 @@ async fn revoking_a_device_revokes_every_device_it_vouched_for() {
 
     // The tablet cannot revoke the phone that vouched for it: that would
     // revoke the tablet too.
-    assert!(
-        tablet
-            .revoke_device(&kit.account_keys(), &phone_id)
-            .await
-            .is_err()
-    );
+    assert!(tablet.revoke_device(&kit, &phone_id).await.is_err());
 
-    let outcome = laptop
-        .revoke_device(&kit.account_keys(), &phone_id)
-        .await
-        .unwrap();
+    let outcome = laptop.revoke_device(&kit, &phone_id).await.unwrap();
     assert_eq!(outcome.failed, []);
     let devices = laptop.devices().await.unwrap();
     assert!(!devices.devices.contains_key(&phone_id));
@@ -491,10 +482,7 @@ async fn a_stolen_device_cannot_add_devices_once_revoked() {
     let (root, certifier) = laptop.vouching_certifier().await.unwrap();
     let phone = engine_for(&net, pair(&laptop, certifier, root, "phone").await.unwrap()).await;
     let stolen = phone.identity().device.clone();
-    laptop
-        .revoke_device(&kit.account_keys(), &stolen.id())
-        .await
-        .unwrap();
+    laptop.revoke_device(&kit, &stolen.id()).await.unwrap();
 
     // The thief signs a certificate with the stolen key, backdated, and the
     // host publishes it.
@@ -534,12 +522,7 @@ async fn forged_vouches_are_ignored() {
     // Vouched for by a machine: machines cannot add devices.
     let machine = DeviceKeys::generate();
     laptop
-        .certify(
-            &kit.account_keys(),
-            &machine.public(),
-            "ci",
-            DeviceKind::Machine,
-        )
+        .certify(&kit, &machine.public(), "ci", DeviceKind::Machine)
         .await
         .unwrap();
     let vouch = |issuer: &DeviceKeys, dev: &DeviceKeys, name: &str, kind: DeviceKind| {
@@ -588,14 +571,14 @@ async fn forged_vouches_are_ignored() {
 }
 
 #[tokio::test]
-async fn recovery_kit_restores_access_on_a_new_device() {
+async fn account_key_restores_access_on_a_new_device() {
     let net = MemoryNetwork::new();
     let (alice, kit) = account(&net, "did:plc:alice").await;
     let v = personal("did:plc:alice");
     alice.put_item(&v, login("github", "pw")).await.unwrap();
     drop(alice);
 
-    let (restored, failed) = Engine::recover(
+    let (restored, failed) = Engine::test_recover(
         net.client("did:plc:alice", "did:plc:alice.test"),
         MemoryTrust::default(),
         SystemClock,
@@ -620,11 +603,11 @@ async fn recovery_kit_restores_access_on_a_new_device() {
         "recovery wraps the vault key to the new device"
     );
     assert!(
-        Engine::recover(
+        Engine::test_recover(
             net.client("did:plc:alice", "x"),
             MemoryTrust::default(),
             SystemClock,
-            &RecoveryKit::generate(),
+            &AccountKeys::generate(),
             "evil"
         )
         .await
@@ -641,12 +624,7 @@ async fn revoked_devices_lose_access_to_new_epochs() {
 
     let stolen = DeviceKeys::generate();
     alice
-        .certify(
-            &kit.account_keys(),
-            &stolen.public(),
-            "stolen phone",
-            DeviceKind::Full,
-        )
+        .certify(&kit, &stolen.public(), "stolen phone", DeviceKind::Full)
         .await
         .unwrap();
     alice.open_vault(&v).await.unwrap(); // repairs envelopes for the new device
@@ -667,14 +645,11 @@ async fn revoked_devices_lose_access_to_new_epochs() {
     // A wrong kit is refused.
     assert!(
         alice
-            .revoke_device(&RecoveryKit::generate().account_keys(), &stolen.id())
+            .revoke_device(&AccountKeys::generate(), &stolen.id())
             .await
             .is_err()
     );
-    let outcome = alice
-        .revoke_device(&kit.account_keys(), &stolen.id())
-        .await
-        .unwrap();
+    let outcome = alice.revoke_device(&kit, &stolen.id()).await.unwrap();
     assert_eq!(outcome.rotated.len(), 1);
     assert_eq!(outcome.failed, []);
     assert!(thief.open_vault(&v).await.is_err());
@@ -747,7 +722,7 @@ async fn ttl_grants_are_swept_with_rotation() {
     let time = FixedClock(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
         1_000,
     )));
-    let (alice, _) = Engine::init_account(
+    let (alice, _) = Engine::test_account(
         net.client("did:plc:alice", "alice.test"),
         MemoryTrust::default(),
         time.clone(),
@@ -1171,12 +1146,7 @@ async fn a_revoked_authors_items_survive_until_rotation() {
     let v = personal("did:plc:alice");
     let phone_keys = DeviceKeys::generate();
     alice
-        .certify(
-            &kit.account_keys(),
-            &phone_keys.public(),
-            "phone",
-            DeviceKind::Full,
-        )
+        .certify(&kit, &phone_keys.public(), "phone", DeviceKind::Full)
         .await
         .unwrap();
     alice.open_vault(&v).await.unwrap();
@@ -1198,10 +1168,7 @@ async fn a_revoked_authors_items_survive_until_rotation() {
         .unwrap();
     alice.open_vault(&v).await.unwrap();
     // Revoking the phone re-encrypts what it wrote, so nothing is lost.
-    let outcome = alice
-        .revoke_device(&kit.account_keys(), &phone_keys.id())
-        .await
-        .unwrap();
+    let outcome = alice.revoke_device(&kit, &phone_keys.id()).await.unwrap();
     assert_eq!(outcome.rotated, vec![v.clone()]);
     let view = alice.open_vault(&v).await.unwrap();
     assert_eq!(
@@ -1452,17 +1419,12 @@ async fn a_removed_owner_cannot_fork_the_log() {
     // both follow Alice's branch, and nobody wraps a key to Mallory.
     let tablet_keys = DeviceKeys::generate();
     alice
-        .certify(
-            &kit.account_keys(),
-            &tablet_keys.public(),
-            "tablet",
-            DeviceKind::Full,
-        )
+        .certify(&kit, &tablet_keys.public(), "tablet", DeviceKind::Full)
         .await
         .unwrap();
     alice.open_vault(&team).await.unwrap();
     let tablet = device_of(&net, "did:plc:alice", &tablet_keys, "tablet");
-    let (recovered, _) = Engine::recover(
+    let (recovered, _) = Engine::test_recover(
         net.client("did:plc:alice", "did:plc:alice.test"),
         MemoryTrust::default(),
         SystemClock,
@@ -1520,12 +1482,7 @@ async fn devices_paired_after_a_revocation_open_every_vault() {
     // Pair a phone, then revoke the laptop that ran `dern init` from it.
     let phone_keys = DeviceKeys::generate();
     laptop
-        .certify(
-            &kit.account_keys(),
-            &phone_keys.public(),
-            "phone",
-            DeviceKind::Full,
-        )
+        .certify(&kit, &phone_keys.public(), "phone", DeviceKind::Full)
         .await
         .unwrap();
     for vault in [&v, &team] {
@@ -1543,7 +1500,7 @@ async fn devices_paired_after_a_revocation_open_every_vault() {
         phone.open_vault(vault).await.unwrap();
     }
     let outcome = phone
-        .revoke_device(&kit.account_keys(), &laptop.identity().device.id())
+        .revoke_device(&kit, &laptop.identity().device.id())
         .await
         .unwrap();
     assert_eq!(outcome.failed, []);
@@ -1552,12 +1509,7 @@ async fn devices_paired_after_a_revocation_open_every_vault() {
     // A tablet paired afterwards opens both vaults at the current epoch.
     let tablet_keys = DeviceKeys::generate();
     phone
-        .certify(
-            &kit.account_keys(),
-            &tablet_keys.public(),
-            "tablet",
-            DeviceKind::Full,
-        )
+        .certify(&kit, &tablet_keys.public(), "tablet", DeviceKind::Full)
         .await
         .unwrap();
     for vault in [&v, &team] {
@@ -1596,12 +1548,7 @@ async fn devices_paired_after_a_revocation_open_every_vault() {
     // Nor can it hand a key it chose to a device that has no other envelope.
     let watch_keys = DeviceKeys::generate();
     phone
-        .certify(
-            &kit.account_keys(),
-            &watch_keys.public(),
-            "watch",
-            DeviceKind::Full,
-        )
+        .certify(&kit, &watch_keys.public(), "watch", DeviceKind::Full)
         .await
         .unwrap();
     laptop
@@ -1781,7 +1728,7 @@ async fn writers_cannot_choose_env_variable_names() {
 #[tokio::test]
 async fn init_refuses_an_account_that_already_uses_dern() {
     let net = MemoryNetwork::new();
-    let (alice, kit) = account(&net, "did:plc:alice").await;
+    let (alice, _kit) = account(&net, "did:plc:alice").await;
     let anchor = alice.trust_anchor().await.unwrap();
     let records = |net: &MemoryNetwork| {
         let net = net.clone();
@@ -1795,7 +1742,7 @@ async fn init_refuses_an_account_that_already_uses_dern() {
     let before = records(&net).await;
 
     // A second `init`, from a fresh device, is refused and writes nothing.
-    let again = Engine::init_account(
+    let again = Engine::test_account(
         net.client("did:plc:alice", "did:plc:alice.test"),
         MemoryTrust::default(),
         SystemClock,
@@ -1816,19 +1763,6 @@ async fn init_refuses_an_account_that_already_uses_dern() {
     assert_eq!(after.devices.len(), before.devices.len());
     assert_eq!(alice.trust_anchor().await.unwrap(), anchor);
 
-    // Even with the old kit, `init` does not republish.
-    assert!(matches!(
-        Engine::init_account_with_kit(
-            net.client("did:plc:alice", "did:plc:alice.test"),
-            MemoryTrust::default(),
-            SystemClock,
-            &kit,
-            "desktop",
-        )
-        .await,
-        Err(Error::AccountExists { .. })
-    ));
-
     // A leftover device or revocation without a root still counts as in use.
     net.tamper_account("did:plc:alice", |recs| recs.root = None);
     assert!(matches!(
@@ -1845,14 +1779,6 @@ async fn init_refuses_an_account_that_already_uses_dern() {
     )
     .await
     .unwrap();
-}
-
-#[tokio::test]
-async fn verify_kit_accepts_only_this_accounts_kit() {
-    let net = MemoryNetwork::new();
-    let (alice, kit) = account(&net, "did:plc:alice").await;
-    alice.verify_kit(&kit).await.unwrap();
-    assert!(alice.verify_kit(&RecoveryKit::generate()).await.is_err());
 }
 
 /// The same device after a restart: nothing in memory, the same trust
@@ -2185,7 +2111,7 @@ async fn machines_are_never_auto_wrapped_and_require_explicit_vault_grant() {
     let machine_keys = DeviceKeys::generate();
     alice
         .certify(
-            &kit.account_keys(),
+            &kit,
             &machine_keys.public(),
             "ci-runner",
             DeviceKind::Machine,
@@ -2499,7 +2425,7 @@ async fn joiner_requires_expected_did_approval_and_authenticates_reject() {
     let sponsor = Sponsor::new(SponsorContext {
         secret: secret.clone(),
         did: "did:plc:alice".into(),
-        certifier: Certifier::Root(kit.account_keys()),
+        certifier: Certifier::Root(kit.clone()),
         root: root.clone(),
         now: 1,
     });
@@ -2538,7 +2464,7 @@ async fn joiner_requires_expected_did_approval_and_authenticates_reject() {
     let sponsor2 = Sponsor::new(SponsorContext {
         secret: secret.clone(),
         did: "did:plc:mallory".into(),
-        certifier: Certifier::Root(kit.account_keys()),
+        certifier: Certifier::Root(kit.clone()),
         root,
         now: 1,
     });
@@ -2724,181 +2650,6 @@ async fn writer_cue_quarantine_isolates_malformed_writer_items_without_breaking_
             .await
             .is_err()
     );
-}
-
-#[tokio::test]
-#[allow(clippy::too_many_lines)]
-async fn two_skd_init_recover_password_rotation_and_root_rotation() {
-    let net = MemoryNetwork::new();
-    let (alice, sk1) = Engine::init_account_2skd(
-        net.client("did:plc:alice", "alice.test"),
-        MemoryTrust::default(),
-        SystemClock,
-        "master-password-one",
-        "laptop",
-    )
-    .await
-    .unwrap();
-    let (bob, _bob_kit) = account(&net, "did:plc:bob").await;
-    introduce(&alice, &bob).await;
-
-    let personal = personal("did:plc:alice");
-    alice
-        .put_item(&personal, login("mail", "s3cr3t"))
-        .await
-        .unwrap();
-    let team = alice
-        .create_vault("Team", SpacePolicy::Members, None)
-        .await
-        .unwrap();
-    alice
-        .put_item(&team, login("aws", "root-pw"))
-        .await
-        .unwrap();
-    alice
-        .share(&team, "did:plc:bob", Role::Writer, None)
-        .await
-        .unwrap();
-    assert_eq!(
-        bob.open_vault(&team)
-            .await
-            .unwrap()
-            .item("aws")
-            .unwrap()
-            .plaintext
-            .fields["password"],
-        "root-pw"
-    );
-
-    // Neither secret key nor master password ever appears in PDS records.
-    let snap = net
-        .client("did:plc:alice", "alice.test")
-        .snapshot(&personal, None)
-        .await
-        .unwrap();
-    let dump = serde_json::to_string(&snap).unwrap();
-    assert!(!dump.contains("master-password-one"));
-    assert!(!dump.contains(sk1.display().as_str()));
-
-    // Emergency Kit PDF contains the handle, DID, and formatted Secret Key.
-    let pdf = alice
-        .export_emergency_kit_pdf("alice.test", &sk1)
-        .await
-        .unwrap();
-    assert!(pdf.starts_with(b"%PDF-1.4"));
-    let pdf_text = String::from_utf8_lossy(&pdf);
-    assert!(pdf_text.contains("alice.test"));
-    assert!(pdf_text.contains(sk1.display().as_str()));
-
-    // Rotate Master Password: old password fails, new password recovers.
-    alice
-        .rotate_master_password("master-password-one", "master-password-two", &sk1)
-        .await
-        .unwrap();
-    assert!(
-        Engine::recover_2skd(
-            net.client("did:plc:alice", "alice.test"),
-            MemoryTrust::default(),
-            SystemClock,
-            "master-password-one",
-            &sk1,
-            "new-phone",
-        )
-        .await
-        .is_err()
-    );
-    let (recovered1, failed1) = Engine::recover_2skd(
-        net.client("did:plc:alice", "alice.test"),
-        MemoryTrust::default(),
-        SystemClock,
-        "master-password-two",
-        &sk1,
-        "recovered-laptop",
-    )
-    .await
-    .unwrap();
-    assert_eq!(failed1, []);
-    assert_eq!(
-        recovered1
-            .open_vault(&team)
-            .await
-            .unwrap()
-            .item("aws")
-            .unwrap()
-            .plaintext
-            .fields["password"],
-        "root-pw"
-    );
-
-    // Rotate account root key + secret key: Bob follows signed RootRotationRecord
-    // automatically and updates his pinned root without RootKeyChanged.
-    let old_anchor = alice.trust_anchor().await.unwrap();
-    let (rot_rec, next_sk) = alice
-        .rotate_root_key_2skd("master-password-two", &sk1, true)
-        .await
-        .unwrap();
-    let sk2 = next_sk.unwrap();
-    assert_eq!(rot_rec.seq, 1);
-    let new_anchor = alice.trust_anchor().await.unwrap();
-    assert_ne!(new_anchor, old_anchor);
-
-    let bob_view = bob.open_vault(&team).await.unwrap();
-    assert_eq!(
-        bob_view.item("aws").unwrap().plaintext.fields["password"],
-        "root-pw"
-    );
-    assert_eq!(
-        TrustAnchor::for_root(
-            "did:plc:alice",
-            bob.trust()
-                .pinned_root("did:plc:alice")
-                .await
-                .unwrap()
-                .unwrap()
-                .as_slice()
-        ),
-        new_anchor
-    );
-
-    // Old Secret Key can no longer recover after Secret Key rotation; new Secret Key works.
-    assert!(
-        Engine::recover_2skd(
-            net.client("did:plc:alice", "alice.test"),
-            MemoryTrust::default(),
-            SystemClock,
-            "master-password-two",
-            &sk1,
-            "old-sk",
-        )
-        .await
-        .is_err()
-    );
-    let (recovered2, failed2) = Engine::recover_2skd(
-        net.client("did:plc:alice", "alice.test"),
-        MemoryTrust::default(),
-        SystemClock,
-        "master-password-two",
-        &sk2,
-        "new-sk-device",
-    )
-    .await
-    .unwrap();
-    assert_eq!(failed2, []);
-    assert_eq!(
-        recovered2
-            .open_vault(&team)
-            .await
-            .unwrap()
-            .item("aws")
-            .unwrap()
-            .plaintext
-            .fields["password"],
-        "root-pw"
-    );
-
-    // Engine::issue_crl produces a valid SignedCrl verifiable against the new anchor.
-    let crl = alice.issue_crl(300).await.unwrap();
-    bundle::verify_crl(&crl, &new_anchor, SystemClock.now()).unwrap();
 }
 
 #[tokio::test]
@@ -3093,7 +2844,7 @@ async fn expires_at_enforced_against_signed_created_at_and_auto_sweep_detects_me
     let clk = SharedClock(now.clone());
     let net = MemoryNetwork::new();
 
-    let (alice, _) = Engine::init_account(
+    let (alice, _) = Engine::test_account(
         net.client("did:plc:alice", "a"),
         MemoryTrust::default(),
         clk.clone(),
@@ -3101,7 +2852,7 @@ async fn expires_at_enforced_against_signed_created_at_and_auto_sweep_detects_me
     )
     .await
     .unwrap();
-    let (bob, bob_kit) = Engine::init_account(
+    let (bob, bob_kit) = Engine::test_account(
         net.client("did:plc:bob", "b"),
         MemoryTrust::default(),
         clk.clone(),
@@ -3184,6 +2935,10 @@ async fn expires_at_enforced_against_signed_created_at_and_auto_sweep_detects_me
     );
     assert!(view_exp.item("valid").is_ok());
 
+    assert!(matches!(
+        alice.trash_item(&team, "valid").await,
+        Err(Error::NotAuthorized(_))
+    ));
     // Sweep removes Bob, then re-share with Carol + test revocation_alerts & sweep_auto.
     let swept = alice.sweep(&team).await.unwrap();
     assert_eq!(swept, vec!["did:plc:bob".to_owned()]);
@@ -3212,9 +2967,7 @@ async fn expires_at_enforced_against_signed_created_at_and_auto_sweep_detects_me
     ));
 
     // Bob revokes bob_phone on his own account; Alice detects it via revocation_alerts!
-    bob.revoke_device(&bob_kit.account_keys(), &bob_phone_id)
-        .await
-        .unwrap();
+    bob.revoke_device(&bob_kit, &bob_phone_id).await.unwrap();
     let alerted = alice.open_vault(&team).await.unwrap();
     assert!(
         alerted
@@ -3225,6 +2978,10 @@ async fn expires_at_enforced_against_signed_created_at_and_auto_sweep_detects_me
         alerted.revocation_alerts
     );
 
+    assert!(matches!(
+        alice.set_item_favorite(&team, "valid", true).await,
+        Err(Error::NotAuthorized(_))
+    ));
     // `sweep_auto` rotates the vault key automatically on revocation alerts!
     let auto_out = alice.sweep_auto(&team).await.unwrap();
     assert!(auto_out.rotated_for_revocations);
@@ -3263,9 +3020,7 @@ async fn encrypted_synced_contacts_auto_import_after_local_root_verification() {
     // device syncing `dern.contacts` verifies the RootRotationRecord chain from the
     // old fingerprint and pins the new root!
     let bob_new_acct = AccountKeys::generate();
-    bob.rotate_root_key(&bob_kit.account_keys(), &bob_new_acct)
-        .await
-        .unwrap();
+    bob.rotate_root_key(&bob_kit, &bob_new_acct).await.unwrap();
     let bob_new_anchor = bob.trust_anchor().await.unwrap();
     assert_ne!(bob_new_anchor, bob_anchor);
 
@@ -4338,108 +4093,6 @@ async fn team_audit_log_multi_member_verify_and_siem_export() {
 }
 
 #[tokio::test]
-async fn shamir_recovery_shares_reconstruct_2skd_account_keys() {
-    use crate::records::Argon2Params;
-    use crate::recovery::{SecretKey, open_recovery, seal_recovery_with_params};
-    use crate::shamir::{combine_shares, open_recovery_share, seal_recovery_share, split_secret};
-
-    let net = MemoryNetwork::new();
-    let (alice, _) = account(&net, "did:plc:alice").await;
-    let (carol_eng, _) = account(&net, "did:plc:carol").await;
-    introduce(&alice, &carol_eng).await;
-
-    let carol_acct = AccountKeys::generate();
-    let dave_acct = AccountKeys::generate();
-    let sk = SecretKey::generate();
-    let alice_acct = AccountKeys::generate();
-    let params = Argon2Params {
-        m_cost: Argon2Params::MIN_M_COST,
-        t_cost: 1,
-        p_cost: 1,
-    };
-    let rec = seal_recovery_with_params(
-        "did:plc:alice",
-        &alice_acct,
-        "alice-master-passphrase",
-        &sk,
-        1_700_000_000,
-        params,
-    )
-    .unwrap();
-
-    let shares = split_secret(sk.expose(), 2, 3).unwrap();
-    let sealed_carol_engine = alice
-        .seal_recovery_share_for("did:plc:carol", &shares[0], 1)
-        .await
-        .unwrap();
-    let alice_verified = carol_eng.confirmed_account("did:plc:alice").await.unwrap();
-    let alice_dev_vk = &alice_verified
-        .device(sealed_carol_engine.issuer_device.as_ref().unwrap())
-        .unwrap()
-        .public
-        .sign;
-    crate::shamir::verify_recovery_share_record(
-        &sealed_carol_engine,
-        "did:plc:alice",
-        alice_dev_vk,
-    )
-    .unwrap();
-
-    let mut sealed = Vec::new();
-    for (share, (did, keys)) in shares
-        .iter()
-        .zip([("did:plc:carol", &carol_acct), ("did:plc:dave", &dave_acct)])
-    {
-        let pub_kem = keys.account().public_key();
-        sealed.push(
-            seal_recovery_share(
-                &crate::shamir::SealRecoveryShare {
-                    issuer_did: "did:plc:alice",
-                    issuer_device: None,
-                    signer: alice_acct.root(),
-                    recipient_did: did,
-                    recipient_device: None,
-                    recipient_kem: &pub_kem,
-                    generation: 1,
-                    now: 1_700_000_000,
-                },
-                share,
-            )
-            .unwrap(),
-        );
-    }
-    let alice_vk = alice_acct.root().verifying_key();
-    let s0 = open_recovery_share(
-        &sealed[0],
-        "did:plc:alice",
-        "did:plc:carol",
-        &alice_vk,
-        carol_acct.account_kem(),
-    )
-    .unwrap();
-    let s1 = open_recovery_share(
-        &sealed[1],
-        "did:plc:alice",
-        "did:plc:dave",
-        &alice_vk,
-        dave_acct.account_kem(),
-    )
-    .unwrap();
-
-    let recovered = combine_shares(&[s0, s1]).unwrap();
-    let recovered_sk = SecretKey::from_bytes(recovered.as_slice().try_into().unwrap());
-    let opened = open_recovery(
-        &rec,
-        "did:plc:alice",
-        &alice_vk,
-        "alice-master-passphrase",
-        &recovered_sk,
-    )
-    .unwrap();
-    assert_eq!(opened.root().verifying_key(), alice_vk);
-}
-
-#[tokio::test]
 async fn oidc_workload_federation_issues_ephemeral_bundle() {
     use crate::bundle::ReplayGuard;
     use crate::encoding::b64;
@@ -4508,4 +4161,178 @@ async fn oidc_workload_federation_issues_ephemeral_bundle() {
     )
     .unwrap();
     assert_eq!(env["API_SECRET"], "s3cr3t");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // Keep the complete lifecycle in a single hostile-server scenario.
+async fn passkey_recovery_independent_credentials_and_tampering() {
+    use crate::passkey::{
+        PasskeyCreateRequest, PasskeyGetRequest, create_credential, get_assertion,
+    };
+    use crate::recovery_prf::{Challenge, Proof};
+    use zeroize::Zeroizing;
+    let net = MemoryNetwork::new();
+    let did = "did:plc:alice";
+    let rp = "example.com";
+    let origin = "https://example.com";
+    let client = || net.client(did, "alice.test");
+    let create = || {
+        let mut req = PasskeyCreateRequest::new(
+            rp,
+            origin,
+            Bytes(vec![42; 16]),
+            "alice",
+            Bytes(vec![55; 32]),
+        );
+        req.pub_key_cred_params = vec![-7];
+        create_credential(&req, 1_700_000_100).unwrap()
+    };
+    let credentials = [create(), create()];
+    let request = |i: usize| {
+        let challenge = Challenge::new(did, rp, origin);
+        let get = PasskeyGetRequest::new(rp, origin, Bytes::from(challenge.nonce()));
+        let assertion = get_assertion(&credentials[i].credential, &get).unwrap();
+        (challenge, assertion)
+    };
+    let output = |i: usize| Zeroizing::new(vec![[42, 17][i]; 32]);
+    let factors = [0, 1].map(|i| {
+        let (challenge, assertion) = request(i);
+        challenge
+            .finish(&credentials[i].public_key_cose, &assertion, output(i))
+            .unwrap()
+    });
+    let original = TestEngine::init_with_passkeys(
+        client(),
+        MemoryTrust::default(),
+        SystemClock,
+        rp,
+        &factors,
+        "first",
+    )
+    .await
+    .unwrap();
+    drop(factors);
+    assert_eq!(original.identity().name, "first");
+    let vault = TestEngine::personal_vault(did).unwrap();
+    original
+        .put_item(&vault, login("Example", "synthetic"))
+        .await
+        .unwrap();
+    let anchor = original.trust_anchor().await.unwrap();
+    let recover = async |i: usize, key: usize, replay: bool, pinned: bool| {
+        let (challenge, assertion) = request(i);
+        let proof = Proof {
+            challenge: if replay {
+                Challenge::new(did, rp, origin)
+            } else {
+                challenge
+            },
+            assertion: &assertion,
+            output: output(key),
+        };
+        TestEngine::recover_with_passkey(
+            client(),
+            MemoryTrust::default(),
+            SystemClock,
+            proof,
+            "new",
+            pinned.then_some(&anchor),
+        )
+        .await
+    };
+    for i in 0..2 {
+        let (fresh, failed) = recover(i, i, false, true).await.unwrap();
+        assert_eq!(failed.len(), 0);
+        let item = fresh.get_item(&vault, "Example").await.unwrap();
+        assert_eq!(item.plaintext.fields["password"], "synthetic");
+    }
+    let devices = &client().account_records(did).await.unwrap().devices;
+    assert!(devices.iter().all(|d| d.name == "Device"));
+    assert!(recover(0, 1, false, false).await.is_err());
+    assert!(recover(0, 0, true, false).await.is_err());
+    let replace = async |factors: &[crate::recovery_prf::Factor]| {
+        let (challenge, assertion) = request(0);
+        original
+            .replace_passkeys(
+                Proof {
+                    challenge,
+                    assertion: &assertion,
+                    output: output(0),
+                },
+                rp,
+                factors,
+            )
+            .await
+    };
+    assert!(replace(&[]).await.is_err());
+    let (challenge, assertion) = request(1);
+    let survivor = challenge
+        .finish(&credentials[1].public_key_cose, &assertion, output(1))
+        .unwrap();
+    let epoch = original.open_vault(&vault).await.unwrap().epoch();
+    replace(&[survivor]).await.unwrap();
+    assert!(original.open_vault(&vault).await.unwrap().epoch() > epoch);
+    original
+        .put_item(&vault, login("After", "fresh"))
+        .await
+        .unwrap();
+    assert!(recover(0, 0, false, false).await.is_err());
+    assert!(recover(1, 1, false, true).await.is_err());
+    let (fresh, _) = recover(1, 1, false, false).await.unwrap();
+    assert_eq!(
+        fresh
+            .get_item(&vault, "After")
+            .await
+            .unwrap()
+            .plaintext
+            .fields["password"],
+        "fresh"
+    );
+    let before = client().account_records(did).await.unwrap().devices.len();
+    let root = original.verified_account(did).await.unwrap().root;
+    net.tamper(&vault, did, |records| {
+        let record = records
+            .get_mut(&(
+                nsid::PASSKEY_RECOVERY.into(),
+                crate::recovery_prf::RecoverySet::rkey(&root),
+            ))
+            .unwrap();
+        record["slots"].as_array_mut().unwrap().pop();
+    });
+    assert!(recover(1, 1, false, false).await.is_err());
+    assert_eq!(
+        client().account_records(did).await.unwrap().devices.len(),
+        before
+    );
+}
+
+#[tokio::test]
+async fn cached_vault_remains_readable_but_cannot_authorise_new_writes() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let vault = TestEngine::personal_vault("did:plc:alice").unwrap();
+    alice
+        .put_item(&vault, login("Example", "before"))
+        .await
+        .unwrap();
+    alice.open_vault(&vault).await.unwrap();
+    net.set_unreachable(true);
+    assert!(alice.open_vault(&vault).await.is_ok());
+    assert!(alice.open_for_write(&vault).await.is_err());
+    assert!(
+        alice
+            .put_item(&vault, login("Example", "after"))
+            .await
+            .is_err()
+    );
+    net.set_unreachable(false);
+    assert_eq!(
+        alice
+            .get_item(&vault, "Example")
+            .await
+            .unwrap()
+            .plaintext
+            .fields["password"],
+        "before"
+    );
 }

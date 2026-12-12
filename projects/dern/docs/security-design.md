@@ -25,7 +25,7 @@ Dern (Scots for *secret* or *hidden*) is a post-quantum, end-to-end encrypted pa
                                                 │
                                     ┌───────────▼───────────┐
                                     │       dern-core       │
-                                    │ crypto · 2SKD · ports │
+                                    │ crypto · PRF  · ports │
                                     │ engine/* · view · FSMs│
                                     └───────────┬───────────┘
                                                 │
@@ -45,7 +45,7 @@ Dern operates under a **zero-trust storage & transport model**:
 
 | Component | Trust Level | Assumed Capabilities / Threats |
 | --- | --- | --- |
-| **PDS & atproto transport** | **Untrusted** | Reads all stored ciphertext and metadata; modifies, reorders, duplicates, backdates, or withholds any record (`RootRecord`, `RootRotationRecord`, `DeviceRecord`, `RevocationRecord`, `RecoveryRecord`, `MetaRecord`, `EnvelopeRecord`, `ItemRecord`, `BlobRecord`, `InviteRecord`, `AuditEntry`, `RecoveryShareRecord`, `PairingMessage`); serves stale snapshots or removed members' repos ("leaky host"); breaks TLS/ES256/P-256 classical auth (including post-quantum "harvest now, decrypt later"). |
+| **PDS & atproto transport** | **Untrusted** | Reads all stored ciphertext and metadata; modifies, reorders, duplicates, backdates, or withholds any record (`RootRecord`, `RootRotationRecord`, `DeviceRecord`, `RevocationRecord`, `RecoverySet`, `MetaRecord`, `EnvelopeRecord`, `ItemRecord`, `BlobRecord`, `InviteRecord`, `AuditEntry`, `RecoveryShareRecord`, `PairingMessage`); serves stale snapshots or removed members' repos ("leaky host"); breaks TLS/ES256/P-256 classical auth (including post-quantum "harvest now, decrypt later"). |
 | **Pairing network / ticket carrier** | **Untrusted** | Observes, drops, replays, reorders, or injects pairing mailbox messages; may observe a leaked pairing QR/ticket out of band. |
 | **Browser page / WebView DOM** | **Untrusted** | Executes arbitrary page JavaScript; inspects regular DOM nodes; calls `navigator.credentials.create/get`; may attempt synthetic clickjacking, origin spoofing, or reading extension storage. |
 | **Vault non-owner writers** | **Constrained** | Hold valid device keys and current vault epoch keys; may write malformed item types, attempt CUE/env injection, collide on owner item names, write after grant expiry, or race concurrent rotations. |
@@ -85,12 +85,9 @@ Dern **never** hashes, signs, or authenticates raw JSON strings. A PDS can reord
 
 ```mermaid
 flowchart TD
-    PW["Master Password (memorised)"] --> ARGON["Argon2id (salt = HKDF('dern/v2/pwhash', did || salt))"]
-    SK["SecretKey DERN-A1-... (128-bit random)"] --> MUK["HKDF-SHA256('dern/v2/muk') -> MUK"]
-    ARGON --> MUK
-    MUK --> REC["RecoveryRecord (XChaCha20-Poly1305, signed by RootKey)"]
-    KIT["Legacy RecoveryKit (256-bit hex)"] --> ACCT["AccountKeys (ML-DSA-65 RootKey + X-Wing AccountKey)"]
-    REC --> ACCT
+    UV["Verified passkey or security key"] --> PRF["Local PRF result"]
+    PRF --> REC["Per-credential envelope in a root-signed set"]
+    REC --> ACCT["AccountKeys (ML-DSA-65 RootKey + X-Wing AccountKey)"]
 
     ACCT -->|RootKey signs| D1["DeviceKeys (Full / Machine: ML-DSA-65 + X-Wing)"]
     D1 -->|Full device vouches| D2["DeviceKeys (Vouched Full / Machine)"]
@@ -101,35 +98,28 @@ flowchart TD
     VK -->|XChaCha20-Poly1305| ITEM["ItemPlaintext (padded 256B..256KiB) + Vault Name + BlobKey"]
 ```
 
-**Enrolled devices never store `AccountKeys`** (`RootKey` or `AccountKey` private halves). A compromised laptop can write to vaults it holds envelopes for and vouch for new devices, **but cannot revoke devices, mint root rotations, or recover other devices' vaults without the recovery secret**.
+**Enrolled devices never store `AccountKeys`** (`RootKey` or `AccountKey` private halves). A compromised laptop can write to vaults it holds envelopes for and vouch for new devices, **but cannot revoke devices, mint root rotations, or recover other devices' vaults without account key access**.
 
 ---
 
-## 3. Two-Secret Key Derivation (2SKD), Emergency Kit & Root Rotation
+## 3. Credential replacement and root rotation
 
-### 3.1 2SKD (`SecretKey` + Master Password)
+See [passkey recovery](passkey-recovery.md) for enrolment and platform requirements.
+Each credential opens a separate authenticated envelope for the same account seeds.
+The personal vault contains a signed set indexed by the digest of the signing root.
 
-Accounts initialised with `--2skd` (CLI, Desktop, Android, iOS) protect `AccountKeys` with **Two-Secret Key Derivation (`dern_core::recovery`)**:
+On an enrolled device, `Engine::replace_passkeys` requires a fresh proof from
+the current set and at least one verified replacement. It rejects travel mode
+and requires authority over every known vault. It stages and verifies the
+new set before switching signing and account encryption keys, certifying
+active devices and rotating owned vault epochs. Revoke a lost device separately.
 
-1. **Secret Key (`SecretKey`):** 128-bit OS-CSPRNG secret formatted as `DERN-A1-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX` using Crockford Base32 (26 data symbols with verified 2 zero padding bits) and a 30-bit Bech32m BCH checksum (`hrp = "dern-a1"`). Only QR Alphanumeric characters are used, and parsing normalises `I/L -> 1` and `O -> 0` while rejecting invalid checksums or non-canonical padding bits.
-2. **Master Unlock Key (`MUK`):**
-   ```text
-   pwhash_salt = HKDF-SHA256(salt = "dern/v2/pwhash", ikm = Transcript(did, salt), info = "dern/v2/pwhash")
-   pwhash      = Argon2id(master_password, pwhash_salt, m_cost, t_cost, p_cost)
-   MUK         = HKDF-SHA256(salt = "dern/v2/muk", ikm = pwhash || secret_key, info = "dern/v2/muk")
-   ```
-3. **Zero secrets sent to the PDS:** Neither `SecretKey`, Master Password, nor `MUK` ever leaves the client. The account's Personal vault on the PDS stores only the signed `RecoveryRecord` (`academy.rawkode.dern.recovery`, `rkey = self`), sealing the 64-byte `AccountKeys` seeds under `MUK` with XChaCha20-Poly1305 (`dern/v2/recovery-aad` binding `(did, rootKey, createdAt, salt, mCost, tCost, pCost)`) and signed by `RootKey` (`dern/v2/recovery`).
-   - **Pre-KDF DoS mitigation:** `open_recovery` validates `expected_did`, `expected_root`, `Argon2Params::validate()`, and the **ML-DSA-65 signature** *before* executing Argon2id.
-   - **Credential rotation without vault re-encryption:** `rewrap_recovery` (`dern passwd-master`) and `rewrap_recovery_with_secret_key` unwrap `AccountKeys` with the old `MUK` and seal a fresh `RecoveryRecord` under a fresh salt and `MUK`, leaving all vault keys untouched.
-4. **Emergency Kit PDF (`emergency_kit_pdf` / `dern kit pdf --out`):** Renders a self-contained PDF 1.4 document with handle, DID, root fingerprint, formatted `DERN-A1-...` key, QR code, and a blank hand-write-in box for the Master Password (which is never written digitally into the PDF).
-
-### 3.2 Root & Account Key Rotation (`RootRotationRecord`)
-
-`Engine::rotate_root_key` / `rotate_root_key_2skd` (`dern device rotate-root`):
-
-1. Signs a `RootRotationRecord` (`academy.rawkode.dern.rootRotation`, `rkey = r<seq>`) using `old_root_key`, committing to `(did, seq, old_root_key, new_root_key, new_account_key, rotated_at)`.
-2. Publishes the updated `RootRecord`, re-certifies active unrevoked devices under `new_root_key`, re-wraps active vaults' current keys to `new_account_key`, and seals a fresh `RecoveryRecord` when using 2SKD.
-3. Verifying clients (`VerifiedAccount::verify`) accept the new `RootRecord` **only** if an unbroken chain of signed `RootRotationRecord`s links the locally pinned `expected_old` root key to `new_root_key`. `TrustStore::set_pinned_root(did, expected_old, new_key)` atomically compares-and-swaps the pin (`Error::RootKeyChanged` otherwise) while preserving all `remembered` revocations.
+A pinned client checks the signed root transition. A fresh CLI installation
+can compare the current DID and fingerprint with an independent copy using
+`dern recover --expected-anchor`. Update that copy after rotation. Old
+credentials may still decrypt retained history. Publication across vaults
+is non-atomic and a malicious PDS can withhold updates or present a fork.
+Do not treat replacement as complete after a partial failure.
 
 ---
 
@@ -187,7 +177,7 @@ Accounts initialised with `--2skd` (CLI, Desktop, Android, iOS) protect `Account
 
 - **Strict WebView CSP:** Configured identically in `src-tauri/tauri.conf.json` and `index.html`:
   `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'` (`withGlobalTauri: false`). The WebView cannot make network requests directly.
-- **Zero-secret WebView IPC:** All cryptography, `Engine`, keyring, and PDS networking live strictly inside Rust (`src-tauri/src/backend.rs`). Raw `VaultKey`, `DeviceKeys`, `AccountKeys`, Master Passwords, `DERN-A1` Secret Keys, and passkey `privateKey`s never cross Tauri IPC. Item listings and Inspector responses carry masked placeholders (`secret: true`) until an explicit single-field reveal, and copy actions route directly through `dern_agent::ConcealedClipboard` (30-second auto-clear + immediate lock wipe).
+- **Zero-secret WebView IPC:** All cryptography, `Engine`, keyring, and PDS networking live strictly inside Rust (`src-tauri/src/backend.rs`). Raw `VaultKey`, `DeviceKeys`, `AccountKeys`, account PRF results, and passkey `privateKey`s never cross Tauri IPC. Item listings and Inspector responses carry masked placeholders (`secret: true`) until an explicit single-field reveal, and copy actions route directly through `dern_agent::ConcealedClipboard` (30-second auto-clear + immediate lock wipe).
 
 ### 5.2 Local Unlock Daemon (`dern-agent`), Native Messaging (`dern-nmh`) & Loopback Companion Bridge
 
@@ -304,7 +294,7 @@ Native Android, iOS, and Flutter native shells bind `crates/dern-mobile` (`DernC
 
 | Security Property / Component | Unit & KAT Tests | Scenario & Property Tests | Quint Formal Models (`specs/`) | Fuzz Targets (`fuzz/`) |
 | --- | --- | --- | --- | --- |
-| PQ crypto, transcripts, padding, 2SKD | `dern-core` (`kat.rs`, `crypto.rs`, `recovery.rs`) | `properties.rs` (round-trips, tamper, padding, 2SKD) | — | `parsers` (`SecretKey`, `RecoveryRecord`, unb64) |
+| PQ crypto, transcripts, padding, PRF | `dern-core` (`kat.rs`, `crypto.rs`, `recovery_prf.rs`) | `properties.rs`, engine recovery tests | — | `parsers` (registration key, unb64) |
 | Cert chains, duplicates, root rotation, CRLs | `cert.rs`, `bundle.rs` | `engine/tests.rs`, `properties.rs` | `certs.qnt` (`CASCADE`, duplicates, `verifyChain`, `RootRotationRecord`, withholding) | `cert`, `bundle` |
 | Membership log forks, withholding, rkey races | `membership.rs` | `properties.rs` (subset/order independence) | `membershiplog.qnt` (`seen`, failed rotation, PDS withholding, rkey race) | `view` |
 | 4-step key rotation, crash/resume, expiry | `rotation.rs`, `engine/tests.rs` | `engine/tests.rs` (crash/resume, racing writers, expiry) | `membership.qnt` (4-step FSM, crash, racing writes, post-expiry) | `view` |

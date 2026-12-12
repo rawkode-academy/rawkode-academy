@@ -343,9 +343,7 @@ export interface DeviceTree {
   revokedIds: string[];
 }
 
-export type RootAuthInput =
-  | { kind: 'recoveryKit'; kit: string }
-  | { kind: 'twoSkd'; masterPassword: string; secretKey: string };
+export type RootAuthInput = {kind: 'passkey'};
 
 export interface PairingSession {
   sessionId: string;
@@ -358,14 +356,6 @@ export interface PairingSession {
   peerDeviceKind: string | null;
   peerDeviceId: string | null;
   error: string | null;
-}
-
-export interface EmergencyKitSummary {
-  did: string;
-  handle: string;
-  rootFingerprint: string;
-  savedPath: string | null;
-  sizeBytes: number;
 }
 
 export interface ClipboardStatus {
@@ -682,26 +672,15 @@ export interface SignInSession {
 export interface OnboardingInitInput {
   signInSessionId: string;
   deviceName: string;
-  masterPassword: string;
-  keyringPassphrase?: string;
-  emergencyKitPath?: string;
+  keyringPassphrase: string;
 }
 
 export interface OnboardingInitResult {
   status: DesktopStatus;
-  emergencyKit: EmergencyKitSummary;
   trustAnchor: string;
 }
 
-export interface OnboardingRecoverInput {
-  signInSessionId: string;
-  mode: 'twoSecret' | 'recoveryKit';
-  deviceName: string;
-  masterPassword?: string;
-  secretKey?: string;
-  recoveryKit?: string;
-  keyringPassphrase?: string;
-}
+export type OnboardingRecoverInput = OnboardingInitInput;
 
 export interface OnboardingRecoverResult {
   status: DesktopStatus;

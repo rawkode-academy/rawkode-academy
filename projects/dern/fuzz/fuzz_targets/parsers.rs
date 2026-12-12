@@ -1,6 +1,6 @@
 //! Every parser of untrusted text and wire envelopes: tickets, Keyring wire/AAD,
 //! `LocalIdentity::from_secret_json`, `totp`, `env_policy`, `validate_module_path`,
-//! `SecretKey::parse`, `passkey` (CBOR/COSE/PKCS#8/ML-DSA/CXF), `shamir` (`vsss-rs`),
+//! registration data, `passkey` (CBOR/COSE/PKCS#8/ML-DSA/CXF), `shamir` (`vsss-rs`),
 //! `export_auth`, `inspect_dern_backup`, and all ATProto record types.
 #![no_main]
 
@@ -23,9 +23,8 @@ use dern_core::passkey::{
 };
 use dern_core::records::{
     BlobRecord, DeviceRecord, EnvelopeRecord, InviteRecord, ItemRecord, MetaRecord, RawRecord,
-    RecoveryRecord, RevocationRecord, RootRecord, RootRotationRecord,
+    RevocationRecord, RootRecord, RootRotationRecord,
 };
-use dern_core::recovery::{RecoveryKit, SecretKey};
 use dern_core::schema::{self, ConfigModule};
 use dern_core::shamir::{self, RecoveryShareRecord, ShamirShare};
 use dern_core::totp;
@@ -329,23 +328,8 @@ fuzz_target!(|data: &[u8]| {
                 assert_eq!(VaultRef::parse(v.as_str()).unwrap(), v);
             }
         }
-        1 => {
-            if let Ok(s) = std::str::from_utf8(rest)
-                && let Ok(kit) = RecoveryKit::parse(s)
-            {
-                let again = RecoveryKit::parse(&kit.display()).unwrap();
-                assert_eq!(
-                    again.account_keys().root().verifying_key(),
-                    kit.account_keys().root().verifying_key()
-                );
-            }
-        }
-        2 => {
-            if let Ok(s) = std::str::from_utf8(rest)
-                && let Ok(sk) = SecretKey::parse(s)
-            {
-                assert_eq!(SecretKey::parse(&sk.display()).unwrap(), sk);
-            }
+        1 | 2 => {
+            let _ = dern_core::passkey::registration_key(rest, "dern.example", b"id");
         }
         3 => {
             if let Ok(s) = std::str::from_utf8(rest)
@@ -461,7 +445,6 @@ fuzz_target!(|data: &[u8]| {
             let _ = raw.parse::<MetaRecord>().map(|m| m.digest());
             let _ = raw.parse::<EnvelopeRecord>();
             let _ = raw.parse::<ItemRecord>().map(|i| i.digest());
-            let _ = raw.parse::<RecoveryRecord>();
             let _ = raw.parse::<RootRotationRecord>();
             let _ = raw.parse::<BlobRecord>();
             let _ = raw.parse::<InviteRecord>();

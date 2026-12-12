@@ -10,7 +10,7 @@ use dern_core::ports::{Clock, Network, SpacePolicy, TrustStore};
 use dern_core::vault::VaultRef;
 
 use crate::backup::{BackupHeader, BackupOptions, export_backup, import_backup};
-use crate::error::Result;
+use crate::error::{ImportError, Result};
 use crate::model::{
     ImportBatch, ImportSource, ImportWarning, ImportedAttachment, ImportedItem, ImportedVault,
     WarningCode,
@@ -20,6 +20,10 @@ use crate::preview::{DuplicatePolicy, ResolutionAction, resolve_import_batch};
 /// Options controlling how an [`ImportBatch`] is written into an [`Engine`].
 #[derive(Debug, Clone)]
 pub struct ApplyOptions {
+    /// Explicitly approved existing destination for a single source vault.
+    pub destination: Option<VaultRef>,
+    /// Allow other members to receive this import at the approved reference.
+    pub allow_shared: bool,
     /// Default policy when an imported item matches an existing item.
     pub duplicate_policy: DuplicatePolicy,
     /// Optional per-item overrides keyed by `(vault_name, item_name)`.
@@ -34,7 +38,9 @@ pub struct ApplyOptions {
 impl Default for ApplyOptions {
     fn default() -> Self {
         Self {
-            duplicate_policy: DuplicatePolicy::Merge,
+            destination: None,
+            allow_shared: false,
+            duplicate_policy: DuplicatePolicy::CreateConflictCopy,
             per_item_overrides: BTreeMap::new(),
             new_vault_policy: SpacePolicy::Personal,
             continue_on_item_error: false,
@@ -61,6 +67,76 @@ pub struct ApplyReport {
     pub warnings: Vec<ImportWarning>,
 }
 
+#[derive(Default)]
+struct Destinations {
+    vaults: BTreeMap<String, (VaultRef, [u8; 32])>,
+    configured: std::collections::BTreeSet<VaultRef>,
+    items: Vec<(String, ItemPlaintext)>,
+}
+
+async fn preflight<N: Network, T: TrustStore, C: Clock>(
+    engine: &Engine<N, T, C>,
+    batch: &ImportBatch,
+    options: &ApplyOptions,
+) -> Result<Destinations> {
+    let mut targets = Destinations::default();
+    let names: std::collections::BTreeSet<_> = batch
+        .vaults
+        .iter()
+        .map(|v| v.name.to_ascii_lowercase())
+        .collect();
+    if names.len() != batch.vaults.len() || (options.destination.is_some() && names.len() != 1) {
+        return Err(ImportError::security(
+            "vault destination",
+            "ambiguous source vault names or multiple sources for one target",
+        ));
+    }
+    let destinations = match &options.destination {
+        Some(v) => vec![v.clone()],
+        None => engine.list_vaults().await?,
+    };
+    for vref in destinations {
+        let view = engine.open_for_write(&vref).await?;
+        let name = view.name.to_ascii_lowercase();
+        if !names.contains(&name) {
+            if options.destination.is_some() {
+                return Err(ImportError::security(
+                    "vault destination",
+                    "name differs from the approved reference",
+                ));
+            }
+            continue;
+        }
+        let own = vref.authority() == engine.identity().did;
+        let shared = !own || view.log.members().len() != 1;
+        if view.vault != vref
+            || !view.revocation_alerts.is_empty()
+            || !view.expired_grants.is_empty()
+            || (shared && !(options.allow_shared && options.destination.is_some()))
+            || (options.destination.is_none() && vref.skey() != dern_core::engine::PERSONAL_SKEY)
+            || targets
+                .vaults
+                .insert(name, (vref.clone(), view.log.head().digest()))
+                .is_some()
+        {
+            return Err(ImportError::security(
+                "vault destination",
+                "confirm an exact vault reference and any sharing, or resolve outstanding revocations",
+            ));
+        }
+        if Engine::<N, T, C>::config_of(&view).is_some() {
+            targets.configured.insert(vref.clone());
+        }
+        for item in view.items().into_values().chain(view.archived_items()) {
+            targets
+                .items
+                .push((view.name.clone(), item.plaintext.clone()));
+        }
+    }
+
+    Ok(targets)
+}
+
 /// Applies `batch` into `engine`, creating missing vaults, resolving duplicates,
 /// writing rich items, attaching passkeys, and uploading encrypted attachments.
 pub async fn apply_import<N: Network, T: TrustStore, C: Clock>(
@@ -68,25 +144,10 @@ pub async fn apply_import<N: Network, T: TrustStore, C: Clock>(
     batch: &ImportBatch,
     options: &ApplyOptions,
 ) -> Result<ApplyReport> {
-    let mut existing_vaults: BTreeMap<String, VaultRef> = BTreeMap::new();
-    let mut existing_configs: BTreeMap<VaultRef, u64> = BTreeMap::new();
-    let mut existing_items: Vec<(String, ItemPlaintext)> = Vec::new();
-
-    for vref in engine.list_vaults().await? {
-        if let Ok(view) = engine.open_vault(&vref).await {
-            existing_vaults.insert(view.name.to_ascii_lowercase(), vref.clone());
-            if let Some(cfg) = Engine::<N, T, C>::config_of(&view) {
-                existing_configs.insert(vref.clone(), cfg.version);
-            }
-            for item in view.items().into_values().chain(view.archived_items()) {
-                existing_items.push((view.name.clone(), item.plaintext.clone()));
-            }
-        }
-    }
-
+    let targets = preflight(engine, batch, options).await?;
     let resolved = resolve_import_batch(
         batch,
-        &existing_items,
+        &targets.items,
         options.duplicate_policy,
         &options.per_item_overrides,
     )?;
@@ -107,32 +168,39 @@ pub async fn apply_import<N: Network, T: TrustStore, C: Clock>(
 
     for vault in &resolved.vaults {
         let vault_key = vault.name.to_ascii_lowercase();
-        let vref = if let Some(existing) = existing_vaults.get(&vault_key) {
+        let (vref, head) = if let Some(existing) = targets.vaults.get(&vault_key) {
             existing.clone()
         } else {
             let created = engine
                 .create_vault(&vault.name, options.new_vault_policy, None)
                 .await?;
-            existing_vaults.insert(vault_key, created.clone());
+            let view = engine.open_for_write(&created).await?;
+            if created.authority() != engine.identity().did
+                || view.log.members().len() != 1
+                || view.name != vault.name
+            {
+                return Err(ImportError::security(
+                    "new vault",
+                    "unexpected owner, name or membership",
+                ));
+            }
             report
                 .created_vaults
                 .push((vault.name.clone(), created.clone()));
-            created
+            (created, view.log.head().digest())
         };
 
         if let Some(cfg) = &vault.config
-            && !existing_configs.contains_key(&vref)
+            && !targets.configured.contains(&vref)
         {
-            let ver = engine.put_config(&vref, cfg.clone(), None).await?;
-            existing_configs.insert(vref.clone(), ver);
+            engine.import_config(&vref, cfg.clone(), head).await?;
         }
 
         for item in &vault.items {
             let rich = item.to_rich_item_input()?;
             let item_name = rich.name.clone();
-            let was_trashed = item.plaintext.is_trashed();
-            match engine.put_rich_item(&vref, rich).await {
-                Ok(_) => {
+            match engine.import_item(&vref, rich, head, &item.plaintext).await {
+                Ok(record) => {
                     report.written_items += 1;
                     report.imported_passkeys +=
                         if item.plaintext.kind.as_str() == "#Passkey" && item.passkeys.is_empty() {
@@ -142,9 +210,9 @@ pub async fn apply_import<N: Network, T: TrustStore, C: Clock>(
                         };
                     for att in &item.attachments {
                         engine
-                            .upload_attachment(
-                                &vref,
-                                &item_name,
+                            .attach_imported_file(
+                                &record,
+                                head,
                                 &att.filename,
                                 &att.mime_type,
                                 &att.bytes,
@@ -152,16 +220,15 @@ pub async fn apply_import<N: Network, T: TrustStore, C: Clock>(
                             .await?;
                         report.uploaded_attachments += 1;
                     }
-                    if was_trashed {
-                        engine.trash_item(&vref, &item_name).await?;
-                    }
                 }
-                Err(e) if options.continue_on_item_error => {
+                Err(dern_core::Error::Protocol(reason))
+                    if options.continue_on_item_error && reason.starts_with("CUE:") =>
+                {
                     report.warnings.push(ImportWarning::new(
                         Some(&vault.name),
                         Some(&item_name),
                         WarningCode::MalformedField,
-                        format!("skipped item rejected by vault schema: {e}"),
+                        "skipped item rejected by vault schema",
                     ));
                 }
                 Err(e) => return Err(e.into()),
@@ -177,11 +244,30 @@ pub async fn apply_import<N: Network, T: TrustStore, C: Clock>(
 pub async fn collect_engine_batch<N: Network, T: TrustStore, C: Clock>(
     engine: &Engine<N, T, C>,
 ) -> Result<ImportBatch> {
+    collect_selected(engine, engine.list_vaults().await?).await
+}
+
+/// Collect exactly one vault by reference, without opening unrelated vaults.
+pub async fn collect_vault_batch<N: Network, T: TrustStore, C: Clock>(
+    engine: &Engine<N, T, C>,
+    target: &VaultRef,
+) -> Result<ImportBatch> {
+    collect_selected(engine, vec![target.clone()]).await
+}
+
+async fn collect_selected<N: Network, T: TrustStore, C: Clock>(
+    engine: &Engine<N, T, C>,
+    selected: Vec<VaultRef>,
+) -> Result<ImportBatch> {
     let mut batch = ImportBatch::new(ImportSource::DernBackup);
-    for vref in engine.list_vaults().await? {
-        let Ok(view) = engine.open_vault(&vref).await else {
-            continue;
-        };
+    for vref in selected {
+        let view = engine.open_vault(&vref).await?;
+        if view.vault != vref {
+            return Err(ImportError::security(
+                "backup",
+                "unexpected vault reference",
+            ));
+        }
         let mut vault = ImportedVault::new(view.name.clone());
         vault.config = Engine::<N, T, C>::config_of(&view).map(|c| c.module);
 
@@ -193,10 +279,8 @@ pub async fn collect_engine_batch<N: Network, T: TrustStore, C: Clock>(
             let mut clean_pt = pt.clone();
             let att_refs = std::mem::take(&mut clean_pt.attachments);
             let mut imported = ImportedItem::new(view.name.clone(), clean_pt);
-            if pt.has_passkey()
-                && let Ok(creds) = item_passkeys(pt)
-            {
-                imported.passkeys = creds;
+            if pt.has_passkey() {
+                imported.passkeys = item_passkeys(pt)?;
             }
             for att_ref in att_refs {
                 let (meta, bytes) = engine

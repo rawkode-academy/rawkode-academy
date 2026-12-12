@@ -884,7 +884,6 @@ export const App: React.FC<AppProps> = ({ api: injectedApi }) => {
             onUnshareVault={(v, d) => api.unshareVault(v, d)}
             onSweepVault={(v) => api.sweepVault(v)}
             onRotateVault={(v) => api.rotateVault(v)}
-            onExportEmergencyKitPdf={(h, out) => api.exportEmergencyKitPdf(h, out)}
           />
         )}
 

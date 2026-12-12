@@ -189,35 +189,19 @@ class MethodChannelBridge implements DernBridge {
   }
 
   @override
-  Future<Init2skdResult> initAccount2skd({
+  Future<AccountInfo> createWithPasskeys({
     required String handle,
-    required String masterPassword,
+    required int count,
     required String deviceName,
     required KeyringProtection protection,
   }) async {
-    final m = await _invokeMap('initAccount2skd', <String, dynamic>{
+    final m = await _invokeMap('createWithPasskeys', <String, dynamic>{
       'handle': handle,
-      'masterPassword': masterPassword,
+      'count': count,
       'deviceName': deviceName,
       'protection': protection.toJson(),
     });
-    final pdfRaw = m['emergencyKitPdf'];
-    final pdfBytes = pdfRaw is Uint8List
-        ? pdfRaw
-        : Uint8List.fromList((pdfRaw as List<dynamic>).cast<int>());
-    return Init2skdResult(
-      account: AccountInfo.fromJson(m['account'] as Map<String, dynamic>),
-      secretKey: m['secretKey'] as String? ?? '',
-      emergencyKitPdf: pdfBytes,
-      trustAnchor: m['trustAnchor'] as String? ?? '',
-    );
-  }
-
-  @override
-  Future<Uint8List> exportEmergencyKitPdf(String secretKey) async {
-    return _invoke<Uint8List>('exportEmergencyKitPdf', <String, dynamic>{
-      'secretKey': secretKey,
-    });
+    return AccountInfo.fromJson(m);
   }
 
   @override
@@ -237,33 +221,13 @@ class MethodChannelBridge implements DernBridge {
   }
 
   @override
-  Future<AccountInfo> recover2skd({
+  Future<AccountInfo> recoverWithPasskey({
     required String handle,
-    required String masterPassword,
-    required String secretKey,
     required String deviceName,
     required KeyringProtection protection,
   }) async {
-    final m = await _invokeMap('recover2skd', <String, dynamic>{
+    final m = await _invokeMap('recoverWithPasskey', <String, dynamic>{
       'handle': handle,
-      'masterPassword': masterPassword,
-      'secretKey': secretKey,
-      'deviceName': deviceName,
-      'protection': protection.toJson(),
-    });
-    return AccountInfo.fromJson(m);
-  }
-
-  @override
-  Future<AccountInfo> recoverWithKit({
-    required String handle,
-    required String recoveryKit,
-    required String deviceName,
-    required KeyringProtection protection,
-  }) async {
-    final m = await _invokeMap('recover', <String, dynamic>{
-      'handle': handle,
-      'recoveryKit': recoveryKit,
       'deviceName': deviceName,
       'protection': protection.toJson(),
     });
@@ -854,7 +818,7 @@ class MethodChannelBridge implements DernBridge {
     String? password,
     Uint8List? keyfileBytes,
     String? defaultVaultName,
-    ImportDuplicatePolicy duplicatePolicy = ImportDuplicatePolicy.merge,
+    ImportDuplicatePolicy duplicatePolicy = ImportDuplicatePolicy.createConflictCopy,
     bool sharedNewVaults = false,
     bool continueOnItemError = true,
   }) async {
@@ -896,7 +860,7 @@ class MethodChannelBridge implements DernBridge {
   Future<ImportApplyResult> restoreDernBackup({
     required Uint8List backupBytes,
     required String backupPassword,
-    ImportDuplicatePolicy duplicatePolicy = ImportDuplicatePolicy.merge,
+    ImportDuplicatePolicy duplicatePolicy = ImportDuplicatePolicy.createConflictCopy,
     bool sharedNewVaults = false,
   }) async {
     final m = await _invokeMap('restoreDernBackup', <String, dynamic>{
@@ -947,32 +911,15 @@ class MethodChannelBridge implements DernBridge {
   }
 
   @override
-  Future<RevokeDeviceResult> revokeDeviceWith2skd({
-    required String deviceId,
-    required String masterPassword,
-    required String secretKey,
-  }) async {
-    final m = await _invokeMap('revokeDeviceWith2skd', <String, dynamic>{
-      'deviceId': deviceId,
-      'masterPassword': masterPassword,
-      'secretKey': secretKey,
-    });
-    return RevokeDeviceResult(
-      rotatedVaults: (m['rotatedVaults'] as List<dynamic>? ?? const <dynamic>[]).cast<String>(),
-      failedVaults: (m['failedVaults'] as List<dynamic>? ?? const <dynamic>[]).cast<String>(),
-      cascadeRevokedIds:
-          (m['cascadeRevokedIds'] as List<dynamic>? ?? const <dynamic>[]).cast<String>(),
-    );
-  }
+  Future<void> replacePasskeys(int count) =>
+      _invoke<void>('replacePasskeys', <String, dynamic>{'count': count});
 
   @override
-  Future<RevokeDeviceResult> revokeDeviceWithKit({
+  Future<RevokeDeviceResult> revokeDeviceWithPasskey({
     required String deviceId,
-    required String recoveryKit,
   }) async {
-    final m = await _invokeMap('revokeDeviceWithKit', <String, dynamic>{
+    final m = await _invokeMap('revokeDeviceWithPasskey', <String, dynamic>{
       'deviceId': deviceId,
-      'recoveryKit': recoveryKit,
     });
     return RevokeDeviceResult(
       rotatedVaults: (m['rotatedVaults'] as List<dynamic>? ?? const <dynamic>[]).cast<String>(),
@@ -1578,7 +1525,8 @@ class MethodChannelBridge implements DernBridge {
         'skip' => ImportDuplicatePolicy.skip,
         'createConflictCopy' => ImportDuplicatePolicy.createConflictCopy,
         'overwrite' => ImportDuplicatePolicy.overwrite,
-        _ => ImportDuplicatePolicy.merge,
+        'merge' => ImportDuplicatePolicy.merge,
+        _ => ImportDuplicatePolicy.createConflictCopy,
       };
 
   static ImportPreviewInfo _parseImportPreview(Map<String, dynamic> m) {

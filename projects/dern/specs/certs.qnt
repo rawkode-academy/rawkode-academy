@@ -1,7 +1,7 @@
 // -*- mode: Bluespec; -*-
 /**
  * Which devices count for an account (`dern_core::cert::VerifiedAccount`),
- * now that enrolled devices vouch for new devices without the recovery kit,
+ * now that enrolled devices vouch for new devices without a recovery credential,
  * root keys can rotate via `RootRotationRecord`, certificates are ordered
  * (first-valid-wins on duplicate `device_id`), offline `verify_chain` sees
  * no revocations unless given a CRL, and a PDS may withhold revocations

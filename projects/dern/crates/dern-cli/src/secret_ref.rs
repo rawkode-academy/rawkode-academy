@@ -1240,7 +1240,7 @@ mod tests {
 
     async fn seed_github_resolver_engine() -> Engine<MemoryClient, MemoryTrust, SystemClock> {
         let net = MemoryNetwork::new();
-        let (engine, _) = Engine::init_account(
+        let (engine, _) = Engine::test_account(
             net.client("did:plc:alice", "alice.test"),
             MemoryTrust::default(),
             SystemClock,
@@ -1409,7 +1409,7 @@ mod tests {
     #[tokio::test]
     async fn resolver_disambiguates_duplicate_vaults_with_at_space_ref() {
         let net = MemoryNetwork::new();
-        let (engine, _) = Engine::init_account(
+        let (engine, _) = Engine::test_account(
             net.client("did:plc:alice", "alice.test"),
             MemoryTrust::default(),
             SystemClock,

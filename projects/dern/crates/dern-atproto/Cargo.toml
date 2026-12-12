@@ -30,6 +30,7 @@ webpki-roots.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+dern-core = { workspace = true, features = ["test-support"] }
 tokio.workspace = true
 
 [lints]

@@ -1269,7 +1269,7 @@ mod tests {
     #[tokio::test]
     async fn inject_preserves_env_yaml_json_toml_syntax_and_handles_allow_empty() {
         let net = MemoryNetwork::new();
-        let (engine, _) = Engine::init_account(
+        let (engine, _) = Engine::test_account(
             net.client("did:plc:alice", "alice.test"),
             MemoryTrust::default(),
             SystemClock,
@@ -1361,7 +1361,7 @@ mod tests {
 
     async fn seed_multi_vault_engine() -> Engine<MemoryClient, MemoryTrust, SystemClock> {
         let net = MemoryNetwork::new();
-        let (engine, _) = Engine::init_account(
+        let (engine, _) = Engine::test_account(
             net.client("did:plc:alice", "alice.test"),
             MemoryTrust::default(),
             SystemClock,
@@ -1480,7 +1480,7 @@ mod tests {
     #[tokio::test]
     async fn run_env_syntax_ignores_helm_and_rejects_unclosed_dern_placeholders() {
         let net = MemoryNetwork::new();
-        let (engine, _) = Engine::init_account(
+        let (engine, _) = Engine::test_account(
             net.client("did:plc:alice", "alice.test"),
             MemoryTrust::default(),
             SystemClock,

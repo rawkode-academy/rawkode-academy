@@ -250,7 +250,7 @@ mod tests {
 
     async fn seed_audit_test_engine() -> Engine<MemoryClient, MemoryTrust, SystemClock> {
         let net = MemoryNetwork::new();
-        let (engine, _) = Engine::init_account(
+        let (engine, _) = Engine::test_account(
             net.client("did:plc:alice", "alice.test"),
             MemoryTrust::default(),
             SystemClock,

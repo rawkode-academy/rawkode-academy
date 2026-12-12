@@ -5,7 +5,7 @@
 
 #![allow(clippy::too_many_lines)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -14,8 +14,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use dern_agent::{
     ActionKind, ApprovalHandler, ClipboardBackend, ClockSource, ConcealedClipboard, LockReason,
 };
-use dern_core::bundle::TrustAnchor;
-use dern_core::cert::{self, certify_device, sign_root, vouch_for_device};
+use dern_core::cert::{certify_device, sign_root, vouch_for_device};
 use dern_core::device::{DeviceEvent, DeviceState};
 use dern_core::encoding::Bytes;
 use dern_core::engine::{Engine, RichItemInput};
@@ -27,7 +26,6 @@ use dern_core::keys::{AccountKeys, DeviceKeys, DeviceKind, LocalIdentity};
 use dern_core::passkey::{PasskeyCreateRequest, create_credential, export_cxf};
 use dern_core::ports::memory::{MemoryClient, MemoryNetwork, MemoryTrust};
 use dern_core::ports::{Directory as _, Publisher as _, SpacePolicy, SystemClock};
-use dern_core::recovery::{self, RecoveryKit, SecretKey};
 use dern_cue::CueEvaluator;
 use dern_cue::core_types;
 use dern_desktop_lib::backend::{
@@ -36,8 +34,8 @@ use dern_desktop_lib::backend::{
 };
 use dern_desktop_lib::commands::validate_launch_url;
 use dern_desktop_lib::state::{
-    ApprovalKindDto, DesktopError, EmergencyKitSummaryDto, GeneratorInput, ImportConflictPolicyDto,
-    ImportFormatDto, ImportPreviewInput, LockReasonDto, OnboardingInitInput, OnboardingPairInput,
+    ApprovalKindDto, DesktopError, GeneratorInput, ImportConflictPolicyDto, ImportFormatDto,
+    ImportPreviewInput, LockReasonDto, OnboardingInitInput, OnboardingPairInput,
     OnboardingRecoverInput, ProtectorKind, PutItemInput, SignInSessionDto, UnlockInput,
 };
 use dern_pairing::{MailboxChannel, PairingTicket, SponsorHooks, drive_sponsor};
@@ -112,7 +110,6 @@ struct TestRig {
     personal_did: String,
     work_did: String,
     personal_vault: String,
-    personal_kit: RecoveryKit,
     personal_acct: AccountKeys,
     device_b_id: String,
     device_c_id: String,
@@ -124,18 +121,14 @@ async fn setup_account(
     handle: &str,
     device_name: &str,
 ) -> (
-    RecoveryKit,
     AccountKeys,
-    SecretKey,
     DeviceKeys,
     Engine<MemoryClient, MemoryTrust, SystemClock>,
     String,
 ) {
     let client = net.client(did, handle);
     let trust = MemoryTrust::default();
-    let kit = RecoveryKit::generate();
-    let acct = kit.account_keys();
-    let sk = SecretKey::generate();
+    let acct = AccountKeys::generate();
     let dev = DeviceKeys::generate();
     let root = sign_root(did, &acct, 100);
     let cert = certify_device(
@@ -172,8 +165,7 @@ async fn setup_account(
         .put_config(&personal, cfg, None)
         .await
         .expect("put_config");
-    let _rec = recovery::seal_recovery(did, &acct, "master-pw-1", &sk, 100).expect("seal");
-    (kit, acct, sk, dev, engine, personal.as_str().to_owned())
+    (acct, dev, engine, personal.as_str().to_owned())
 }
 
 async fn build_rig() -> TestRig {
@@ -183,9 +175,9 @@ async fn build_rig() -> TestRig {
     let personal_did = "did:plc:alicepersonal01".to_owned();
     let work_did = "did:plc:alicework0002".to_owned();
 
-    let (p_kit, p_acct, p_sk, p_dev, p_eng, p_vault) =
+    let (p_acct, p_dev, p_eng, p_vault) =
         setup_account(&net, &personal_did, "alice.test", "MacBook Pro").await;
-    let (_w_kit, w_acct, w_sk, _w_dev, w_eng, w_vault) =
+    let (w_acct, _w_dev, w_eng, w_vault) =
         setup_account(&net, &work_did, "alice.work", "MacBook Pro").await;
 
     // Build vouch chain: MacBook Pro (root-signed) -> Device B -> Device C
@@ -383,10 +375,6 @@ async fn build_rig() -> TestRig {
     engines.insert(personal_did.clone(), Arc::new(p_eng));
     engines.insert(work_did.clone(), Arc::new(w_eng));
 
-    let mut secret_keys = BTreeMap::new();
-    secret_keys.insert(personal_did.clone(), p_sk);
-    secret_keys.insert(work_did.clone(), w_sk);
-
     let mut acct_keys = BTreeMap::new();
     acct_keys.insert(personal_did.clone(), p_acct.clone());
     acct_keys.insert(work_did.clone(), w_acct);
@@ -395,7 +383,6 @@ async fn build_rig() -> TestRig {
         "desktop-passphrase",
         contents,
         engines,
-        secret_keys,
         acct_keys,
     ));
 
@@ -426,7 +413,6 @@ async fn build_rig() -> TestRig {
         personal_did,
         work_did,
         personal_vault: p_vault,
-        personal_kit: p_kit,
         personal_acct: p_acct,
         device_b_id: dev_b.id().0,
         device_c_id: dev_c.id().0,
@@ -782,7 +768,7 @@ async fn item_history_restore_trash_attachments_and_cue_studio() {
 }
 
 #[tokio::test]
-async fn device_vouch_tree_cascade_revoke_qr_pairing_team_and_emergency_kit() {
+async fn device_vouch_tree_cascade_revoke_qr_pairing_team() {
     let rig = build_rig().await;
     rig.backend
         .unlock(
@@ -880,12 +866,7 @@ async fn device_vouch_tree_cascade_revoke_qr_pairing_team_and_emergency_kit() {
     // Revoke Device B -> cascade revokes Device C too
     let rotated = rig
         .backend
-        .revoke_device(
-            &rig.device_b_id,
-            Some(RootAuthInput::RecoveryKit {
-                kit: rig.personal_kit.display().to_string(),
-            }),
-        )
+        .revoke_device(&rig.device_b_id, Some(RootAuthInput::Passkey))
         .await
         .expect("revoke B");
     assert_ne!(rotated, Vec::<String>::new());
@@ -940,30 +921,6 @@ async fn device_vouch_tree_cascade_revoke_qr_pairing_team_and_emergency_kit() {
         .expect("unshare");
     assert!(new_epoch >= 2);
 
-    // Emergency Kit PDF export (never sends SecretKey over IPC)
-    let pdf_path = rig.tmp.path().join("emergency-kit.pdf");
-    let kit_summary = rig
-        .backend
-        .export_emergency_kit_pdf(Some("alice.test".into()), Some(pdf_path.clone()), None)
-        .await
-        .expect("export pdf");
-    let pdf_bytes = std::fs::read(&pdf_path).unwrap();
-    assert!(pdf_bytes.starts_with(b"%PDF-1.4"));
-    assert_eq!(kit_summary.size_bytes, pdf_bytes.len());
-    let verified_acct = cert::VerifiedAccount::verify(
-        &rig.personal_did,
-        &rig.net
-            .client(&rig.personal_did, "alice.test")
-            .account_records(&rig.personal_did)
-            .await
-            .unwrap(),
-        None,
-        &BTreeSet::default(),
-    )
-    .unwrap();
-    let expected_fp =
-        TrustAnchor::for_root(&rig.personal_did, verified_acct.root.as_slice()).fingerprint;
-    assert_eq!(kit_summary.root_fingerprint, expected_fp);
     let _ = rig.personal_acct;
 }
 
@@ -1715,12 +1672,14 @@ struct MockOnboardingFactory {
     did: String,
     handle: String,
     keyring_exists: Arc<std::sync::atomic::AtomicBool>,
+    test_keys: Option<AccountKeys>,
     engine: Arc<Mutex<Option<Arc<dyn EnginePort>>>>,
 }
 
 impl MockOnboardingFactory {
     fn new(net: MemoryNetwork, did: &str, handle: &str, existing_account: bool) -> Self {
         Self {
+            test_keys: None,
             net,
             existing_account,
             did: did.to_owned(),
@@ -1847,17 +1806,11 @@ impl DesktopFactory for MockOnboardingFactory {
         &self,
         auth: &AuthenticatedSignIn,
         input: &OnboardingInitInput,
-    ) -> dern_desktop_lib::state::Result<(UnlockedSession, EmergencyKitSummaryDto, String)> {
+    ) -> dern_desktop_lib::state::Result<(UnlockedSession, String)> {
         let client = self.net.client(&auth.did, &auth.handle);
         let trust = MemoryTrust::default();
-        let (engine, sk) = Engine::init_account_2skd(
-            client,
-            trust,
-            SystemClock,
-            &input.master_password,
-            &input.device_name,
-        )
-        .await?;
+        let (engine, _) =
+            Engine::test_account(client, trust, SystemClock, &input.device_name).await?;
         let engine = engine.with_evaluator(Arc::new(CueEvaluator));
         let anchor = engine.trust_anchor().await?;
         let me = engine.identity().clone();
@@ -1883,17 +1836,8 @@ impl DesktopFactory for MockOnboardingFactory {
             .store(true, std::sync::atomic::Ordering::Release);
 
         let engines = BTreeMap::from([(auth.did.clone(), engine_arc)]);
-        let secret_keys = BTreeMap::from([(auth.did.clone(), sk)]);
-        let session =
-            UnlockedSession::new_in_memory(contents, engines, secret_keys, BTreeMap::new());
-        let kit = EmergencyKitSummaryDto {
-            did: auth.did.clone(),
-            handle: auth.handle.clone(),
-            root_fingerprint: anchor.fingerprint.clone(),
-            saved_path: Some("/tmp/mock-emergency-kit.pdf".to_owned()),
-            size_bytes: 2048,
-        };
-        Ok((session, kit, anchor.to_string()))
+        let session = UnlockedSession::new_in_memory(contents, engines, BTreeMap::new());
+        Ok((session, anchor.to_string()))
     }
 
     async fn complete_onboarding_recover(
@@ -1903,20 +1847,14 @@ impl DesktopFactory for MockOnboardingFactory {
     ) -> dern_desktop_lib::state::Result<(UnlockedSession, Vec<String>)> {
         let client = self.net.client(&auth.did, &auth.handle);
         let trust = MemoryTrust::default();
-        let (engine, failed) = match input.mode.as_str() {
-            "twoSecret" => {
-                let mp = input.master_password.as_deref().unwrap_or("");
-                let sk = SecretKey::parse(input.secret_key.as_deref().unwrap_or(""))?;
-                Engine::recover_2skd(client, trust, SystemClock, mp, &sk, &input.device_name)
-                    .await?
-            }
-            "recoveryKit" => {
-                let rk = RecoveryKit::parse(input.recovery_kit.as_deref().unwrap_or(""))?;
-                Engine::recover(client, trust, SystemClock, &rk, &input.device_name).await?
-            }
-            other => return Err(DesktopError::InvalidInput(format!("bad mode {other}"))),
-        };
-        let engine = engine.with_evaluator(Arc::new(CueEvaluator));
+        let (engine, failed) = Engine::test_recover(
+            client,
+            trust,
+            SystemClock,
+            self.test_keys.as_ref().unwrap(),
+            &input.device_name,
+        )
+        .await?;
         let me = engine.identity().clone();
         let engine_arc: Arc<dyn EnginePort> = Arc::new(engine);
         let mut contents = KeyringContents::fresh();
@@ -1942,7 +1880,7 @@ impl DesktopFactory for MockOnboardingFactory {
             .map(|(v, err)| format!("{}: {err}", v.skey()))
             .collect();
         Ok((
-            UnlockedSession::new_in_memory(contents, engines, BTreeMap::new(), BTreeMap::new()),
+            UnlockedSession::new_in_memory(contents, engines, BTreeMap::new()),
             failed_msgs,
         ))
     }
@@ -2001,7 +1939,6 @@ impl DesktopFactory for MockOnboardingFactory {
             contents,
             engines,
             BTreeMap::new(),
-            BTreeMap::new(),
         ))
     }
 }
@@ -2032,7 +1969,7 @@ impl SponsorHooks for AutoApproveSponsorHooks {
 }
 
 #[tokio::test]
-async fn onboarding_oauth_2skd_init_recovery_and_pairing_flows() {
+async fn onboarding_oauth_passkey_init_recovery_and_pairing_flows() {
     // 0) Safe URL validation rejects unsafe schemes and non-loopback HTTP
     assert!(validate_launch_url("javascript:alert(1)").is_err());
     assert!(validate_launch_url("file:///etc/passwd").is_err());
@@ -2041,7 +1978,7 @@ async fn onboarding_oauth_2skd_init_recovery_and_pairing_flows() {
     assert!(validate_launch_url("http://127.0.0.1:43123/callback").is_ok());
     assert!(open_browser_url("javascript:alert(1)").is_err());
 
-    // 1) Fresh device: OAuth sign-in cancel, manual callback validation, then 2SKD init
+    // 1) Fresh device: OAuth sign-in cancel, manual callback validation, then hardware key init
     let tmp = tempfile::tempdir().expect("tempdir");
     let net = MemoryNetwork::new();
     let did = "did:plc:onboard001";
@@ -2106,35 +2043,30 @@ async fn onboarding_oauth_2skd_init_recovery_and_pairing_flows() {
     assert_eq!(polled.state, "authenticated");
     assert_eq!(polled.account_exists, Some(false));
 
-    // Complete 2SKD init and verify zero raw DERN-A1 secret key crosses IPC
+    // Complete hardware key init and verify zero raw DERN-A1 secret key crosses IPC
     let init_res = backend
-        .onboarding_init_2skd(OnboardingInitInput {
+        .onboarding_init_passkey(OnboardingInitInput {
             sign_in_session_id: s2.session_id.clone(),
             device_name: "Linux Desktop".into(),
-            master_password: "correct-horse-2skd-password".into(),
-            keyring_passphrase: None,
-            emergency_kit_path: None,
+            keyring_passphrase: "local-passphrase-99".into(),
         })
         .await
-        .expect("onboarding init 2skd");
+        .expect("onboarding init");
     assert!(init_res.status.unlocked);
     assert!(init_res.status.keyring_exists);
     assert_eq!(init_res.status.active_did.as_deref(), Some(did));
     let serialized = serde_json::to_string(&init_res).expect("serialize");
     assert!(!serialized.contains("DERN-A1-"));
 
-    // 2) Existing account recovery (RecoveryKit) onto a second fresh desktop backend
+    // 2) Existing account recovery onto a second fresh desktop backend
     let tmp_rec = tempfile::tempdir().expect("tempdir rec");
     let net_rec = MemoryNetwork::new();
     let rec_did = "did:plc:recover002";
-    let (kit, _acct, _sk, dev_a, _eng, _vault) =
+    let (keys, dev_a, _eng, _vault) =
         setup_account(&net_rec, rec_did, "recover.test", "Seed Laptop").await;
-    let rec_factory = Arc::new(MockOnboardingFactory::new(
-        net_rec.clone(),
-        rec_did,
-        "recover.test",
-        true,
-    ));
+    let mut factory = MockOnboardingFactory::new(net_rec.clone(), rec_did, "recover.test", true);
+    factory.test_keys = Some(keys);
+    let rec_factory = Arc::new(factory);
     let rec_backend = DesktopBackend::with_components(
         tmp_rec.path(),
         rec_factory,
@@ -2173,12 +2105,8 @@ async fn onboarding_oauth_2skd_init_recovery_and_pairing_flows() {
     let rec_res = rec_backend
         .onboarding_recover(OnboardingRecoverInput {
             sign_in_session_id: sr.session_id,
-            mode: "recoveryKit".into(),
             device_name: "Recovered Desktop".into(),
-            master_password: None,
-            secret_key: None,
-            recovery_kit: Some((*kit.display()).clone()),
-            keyring_passphrase: Some("local-passphrase-99".into()),
+            keyring_passphrase: "local-passphrase-99".into(),
         })
         .await
         .expect("recover");

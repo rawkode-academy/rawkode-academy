@@ -68,7 +68,7 @@ pub fn scope() -> String {
     format!(
         "atproto repo:{root} repo:{root_rotation} repo:{device} repo:{revocation} \
          space:{space}?authority=*&collection={envelope}&collection={item}\
-         &collection={meta}&collection={recovery}&collection={blob}&collection={invite}\
+         &collection={meta}&collection={passkey_recovery}&collection={blob}&collection={invite}\
          &collection={audit}&collection={recovery_share}\
          &manage=create&manage=update&manage=delete \
          space:{pairing}?collection={pairing_message}&manage=create&manage=delete",
@@ -80,7 +80,7 @@ pub fn scope() -> String {
         envelope = nsid::ENVELOPE,
         item = nsid::ITEM,
         meta = nsid::META,
-        recovery = nsid::RECOVERY,
+        passkey_recovery = nsid::PASSKEY_RECOVERY,
         blob = nsid::BLOB,
         invite = nsid::INVITE,
         audit = nsid::AUDIT_LOG,
@@ -1476,7 +1476,7 @@ mod tests {
             nsid::ENVELOPE,
             nsid::ITEM,
             nsid::META,
-            nsid::RECOVERY,
+            nsid::PASSKEY_RECOVERY,
             nsid::BLOB,
             nsid::INVITE,
             nsid::AUDIT_LOG,
@@ -1578,7 +1578,7 @@ mod tests {
             nsid::AUDIT_LOG,
             nsid::INVITE,
             nsid::BLOB,
-            nsid::RECOVERY,
+            nsid::PASSKEY_RECOVERY,
             nsid::META,
             nsid::ITEM,
             nsid::ENVELOPE,

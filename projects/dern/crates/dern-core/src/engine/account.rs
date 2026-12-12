@@ -3,8 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use zeroize::Zeroizing;
-
 use super::{CONTACTS_ITEM, Engine, PERSONAL_SKEY};
 use crate::bundle::TrustAnchor;
 use crate::cert::{self, VerifiedAccount};
@@ -16,10 +14,9 @@ use crate::nsid;
 use crate::pairing::Certifier;
 use crate::ports::{
     Clock, Network, PinStore, RollbackStore, SpacePolicy, TravelStore, TrustStore, VaultCacheStore,
-    VaultSnapshot,
 };
-use crate::records::{DeviceRecord, RecoveryRecord, RootRecord, RootRotationRecord};
-use crate::recovery::{self, RecoveryKit, SecretKey};
+use crate::records::{DeviceRecord, RootRecord, RootRotationRecord};
+use crate::recovery_prf::{Factor, Proof, RecoverySet};
 use crate::vault::{self, Recipient, VaultRef};
 use crate::view::VaultView;
 use crate::{Error, Result};
@@ -73,22 +70,24 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         ))
     }
 
-    /// Creates a brand-new account on this network with a fresh recovery
-    /// kit. See [`Engine::init_account_with_kit`].
-    pub async fn init_account(
+    /// Synthetic account fixture for tests that exercise other protocols.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn test_account(
         net: N,
         trust: T,
         clock: C,
         device_name: &str,
-    ) -> Result<(Self, RecoveryKit)> {
-        let kit = RecoveryKit::generate();
-        let engine = Self::init_account_with_kit(net, trust, clock, &kit, device_name).await?;
-        Ok((engine, kit))
+    ) -> Result<(Self, AccountKeys)> {
+        cert::validate_device_name(device_name)?;
+        Self::ensure_new_account(&net).await?;
+        let keys = AccountKeys::generate();
+        let (engine, _) = Self::bootstrap(net, trust, clock, keys.clone(), device_name).await?;
+        Ok((engine, keys))
     }
 
     /// Fails with [`Error::AccountExists`] if `net`'s account already
     /// publishes a root, root rotation, device or revocation. Run it before
-    /// showing a new recovery kit or secret key, so that nothing is shown or
+    /// enrolling a credential, so that nothing is shown or
     /// written for an account that is already set up.
     ///
     /// This guards against mistakes, not attackers: a PDS that hides the
@@ -109,21 +108,13 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Ok(())
     }
 
-    /// Creates a brand-new account on this network from `kit`: the account
-    /// keys derived from it, this device's certificate and the personal
-    /// vault. Refuses an account that already has Dern records (see
-    /// [`Engine::ensure_new_account`]). The account keys are dropped before
-    /// returning: only the kit can bring them back.
-    pub async fn init_account_with_kit(
+    async fn bootstrap(
         net: N,
         trust: T,
         clock: C,
-        kit: &RecoveryKit,
+        account: AccountKeys,
         device_name: &str,
-    ) -> Result<Self> {
-        cert::validate_device_name(device_name)?;
-        Self::ensure_new_account(&net).await?;
-        let account = kit.account_keys();
+    ) -> Result<(Self, VaultRef)> {
         let device = DeviceKeys::generate();
         let did = net.did().to_owned();
         let now = clock.now();
@@ -150,69 +141,170 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             account: None,
         };
         let engine = Self::new(net, trust, clock, me);
-        engine
+        let personal = engine
             .create_vault("Personal", SpacePolicy::Personal, Some(PERSONAL_SKEY))
+            .await?;
+        Ok((engine, personal))
+    }
+
+    /// Register independent passkeys without publishing credential IDs or PRF results.
+    /// Each factor must have completed an assertion after registration.
+    pub async fn init_with_passkeys(
+        net: N,
+        trust: T,
+        clock: C,
+        rp: &str,
+        factors: &[Factor],
+        device_name: &str,
+    ) -> Result<Self> {
+        cert::validate_device_name(device_name)?;
+        Self::ensure_new_account(&net).await?;
+        let account = AccountKeys::generate();
+        let set = RecoverySet::seal(net.did(), rp, &account, factors)?;
+        let root = account.root().verifying_key();
+        // Device certificates are public. Keep the descriptive label local.
+        let (mut engine, personal) = Self::bootstrap(net, trust, clock, account, "Device").await?;
+        device_name.clone_into(&mut engine.me.name);
+        engine
+            .publish_recovery_set(&personal, rp, &root, &set)
             .await?;
         Ok(engine)
     }
 
-    /// Creates a brand-new account using Two-Secret Key Derivation (2SKD):
-    /// generates a fresh [`SecretKey`] (`DERN-A1-...`) and independent
-    /// [`AccountKeys`], seals the keys inside a [`RecoveryRecord`] under
-    /// `MUK(master_password, secret_key)`, publishes the root and device
-    /// certificate, creates the Personal vault, and stores the
-    /// [`RecoveryRecord`] in the Personal vault.
-    ///
-    /// Neither `master_password` nor `secret_key` ever leaves the client or
-    /// reaches the PDS.
-    pub async fn init_account_2skd(
+    // Require a complete, verifiable read-back even when the PDS reports
+    // success. A later withholding attack still needs independent backups.
+    async fn publish_recovery_set(
+        &self,
+        personal: &VaultRef,
+        rp: &str,
+        root: &VerifyingKey,
+        set: &RecoverySet,
+    ) -> Result<()> {
+        self.put_record_if_match(
+            personal,
+            &Self::record(nsid::PASSKEY_RECOVERY, RecoverySet::rkey(root), set),
+            crate::ports::RecordPrecondition::MustNotExist,
+        )
+        .await?;
+        let snapshot = self.net.snapshot(personal, None).await?;
+        if snapshot.vault != *personal {
+            return Err(Error::Protocol("unexpected recovery vault".into()));
+        }
+        let did = &self.me.did;
+        RecoverySet::from_snapshot(&snapshot, did, root)?
+            .verify(&crate::recovery_prf::prf_input(did, rp), root)
+    }
+
+    /// Recover with one independent passkey. Never fall back to a password.
+    /// Supply an independently confirmed current anchor to reject stale roots before enrolment.
+    pub async fn recover_with_passkey(
         net: N,
         trust: T,
         clock: C,
-        master_password: &str,
+        proof: Proof<'_>,
         device_name: &str,
-    ) -> Result<(Self, SecretKey)> {
+        expected: Option<&TrustAnchor>,
+    ) -> Result<(Self, Vec<(VaultRef, String)>)> {
         cert::validate_device_name(device_name)?;
-        Self::ensure_new_account(&net).await?;
-        let secret_key = SecretKey::generate();
-        let account = AccountKeys::generate();
-        let device = DeviceKeys::generate();
         let did = net.did().to_owned();
-        let now = clock.now();
-        let recovery = recovery::seal_recovery(&did, &account, master_password, &secret_key, now)?;
-        let root = cert::sign_root(&did, &account, now);
-        let cert = cert::certify_device(
-            &did,
-            account.root(),
-            &device.public(),
-            device_name,
-            DeviceKind::Full,
-            now,
-        )?;
-        net.publish_root(&root).await?;
-        net.publish_device(&cert).await?;
-        trust
-            .pin_root(&did, &account.root().verifying_key())
+        let published = net.account_records(&did).await?;
+        let (pinned, remembered) = load_pin_and_revocations(&trust, &did).await?;
+        let verified = VerifiedAccount::verify(&did, &published, pinned.as_ref(), &remembered)?;
+        if expected
+            .is_some_and(|anchor| TrustAnchor::for_root(&did, verified.root.as_slice()) != *anchor)
+        {
+            return Err(Error::NotAuthorized(
+                "account does not match the confirmed trust anchor".into(),
+            ));
+        }
+        let personal = Self::personal_vault(&did)?;
+        let snapshot = net.snapshot(&personal, None).await?;
+        if snapshot.vault != personal {
+            return Err(Error::Protocol("unexpected recovery vault".into()));
+        }
+        let set = RecoverySet::from_snapshot(&snapshot, &did, &verified.root)?;
+        let account = set.recover(&did, &verified.root, proof)?;
+        if account.account().public_key() != verified.account_key {
+            return Err(Error::Protocol("wrong recovery account key".into()));
+        }
+        let (mut engine, failed) = Self::recover_with_account(
+            net,
+            trust,
+            clock,
+            account,
+            &verified,
+            pinned.as_ref(),
+            "Device",
+        )
+        .await?;
+        device_name.clone_into(&mut engine.me.name);
+        Ok((engine, failed))
+    }
+
+    /// Re-authenticate a sensitive operation on a pinned, active full device.
+    pub async fn authorise_passkey(&self, proof: Proof<'_>) -> Result<AccountKeys> {
+        let did = &self.me.did;
+        if !self.is_confirmed(did).await? {
+            return Err(Error::NotAuthorized("account root is not pinned".into()));
+        }
+        let verified = self.confirmed_account(did).await?;
+        if self.me.kind != DeviceKind::Full || !verified.devices.contains_key(&self.me.device.id())
+        {
+            return Err(Error::NotAuthorized("active full device required".into()));
+        }
+        let personal = Self::personal_vault(did)?;
+        let snapshot = self.net.snapshot(&personal, None).await?;
+        if snapshot.vault != personal {
+            return Err(Error::Protocol("unexpected recovery vault".into()));
+        }
+        let set = RecoverySet::from_snapshot(&snapshot, did, &verified.root)?;
+        let account = set.recover(did, &verified.root, proof)?;
+        if account.account().public_key() != verified.account_key {
+            return Err(Error::Protocol("wrong recovery account key".into()));
+        }
+        Ok(account)
+    }
+
+    /// Replace the complete set after fresh user verification. Publish and
+    /// read back the new envelopes before switching roots. Never reuse an
+    /// epoch for future writes just because the account key changed.
+    pub async fn replace_passkeys(
+        &self,
+        proof: Proof<'_>,
+        rp: &str,
+        factors: &[Factor],
+    ) -> Result<RootRotationRecord> {
+        let old = self.authorise_passkey(proof).await?;
+        let did = &self.me.did;
+        let next = AccountKeys::generate();
+        let root = next.root().verifying_key();
+        let set = RecoverySet::seal(did, rp, &next, factors)?;
+        if self.trust.travel_state().await?.enabled {
+            return Err(Error::TravelModeActive {
+                vault: PERSONAL_SKEY.into(),
+            });
+        }
+        let personal = Self::personal_vault(did)?;
+        let mut vaults = self.list_vaults().await?;
+        if !vaults.contains(&personal) {
+            vaults.push(personal.clone());
+        }
+        for v in &vaults {
+            let view = self.open_for_write(v).await?;
+            self.require_authority_owner(&view)?;
+            for member in view.log.members().keys() {
+                self.confirmed_account(member).await?;
+            }
+        }
+        self.publish_recovery_set(&personal, rp, &root, &set)
             .await?;
-        drop(account);
-        let me = LocalIdentity {
-            did: did.clone(),
-            device,
-            kind: DeviceKind::Full,
-            name: device_name.into(),
-            account: None,
-        };
-        let engine = Self::new(net, trust, clock, me);
-        let personal = engine
-            .create_vault("Personal", SpacePolicy::Personal, Some(PERSONAL_SKEY))
-            .await?;
-        engine
-            .put_record(
-                &personal,
-                &Self::record(nsid::RECOVERY, RecoveryRecord::RKEY.into(), &recovery),
-            )
-            .await?;
-        Ok((engine, secret_key))
+        let record = self.rotate_root_key(&old, &next).await?;
+        for v in &vaults {
+            let view = self.open_for_write(v).await?;
+            self.require_authority_owner(&view)?;
+            self.run_rotation(&view, vec![], true).await?;
+        }
+        Ok(record)
     }
 
     async fn recover_with_account(
@@ -270,28 +362,24 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Ok((engine, failed))
     }
 
-    /// Enrols a new device from a recovery kit: derives the account keys,
-    /// checks them against the published root, certifies this device, and
-    /// opens every vault through the envelopes wrapped to the account key,
-    /// wrapping their current keys to this device. The account keys are
-    /// dropped before returning. Returns the engine and any vaults that could
-    /// not be repaired, with the reason.
-    pub async fn recover(
+    /// Simulate access to test account keys on a fresh device.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn test_recover(
         net: N,
         trust: T,
         clock: C,
-        kit: &RecoveryKit,
+        keys: &AccountKeys,
         device_name: &str,
     ) -> Result<(Self, Vec<(VaultRef, String)>)> {
         cert::validate_device_name(device_name)?;
-        let account = kit.account_keys();
+        let account = keys.clone();
         let did = net.did().to_owned();
         let published = net.account_records(&did).await?;
         let (pinned, remembered) = load_pin_and_revocations(&trust, &did).await?;
         let verified = VerifiedAccount::verify(&did, &published, pinned.as_ref(), &remembered)?;
         if verified.root != account.root().verifying_key() {
             return Err(Error::Protocol(
-                "this recovery kit does not belong to this account".into(),
+                "the account keys do not match the verified identity".into(),
             ));
         }
         Self::recover_with_account(
@@ -302,95 +390,6 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             &verified,
             pinned.as_ref(),
             device_name,
-        )
-        .await
-    }
-
-    fn find_recovery_record(did: &str, snapshot: &VaultSnapshot) -> Result<RecoveryRecord> {
-        let raw = snapshot
-            .repos
-            .iter()
-            .filter(|r| r.did == did)
-            .flat_map(|r| r.records.iter())
-            .find(|rec| rec.collection == nsid::RECOVERY && rec.rkey == RecoveryRecord::RKEY)
-            .ok_or_else(|| Error::NotFound(format!("2SKD recovery record for {did}")))?;
-        raw.parse()
-    }
-
-    /// Enrols a new device using 2SKD (`master_password` + `secret_key`):
-    /// fetches the account's [`RecoveryRecord`] from its Personal vault,
-    /// verifies it against the account's verified root key, unwraps the
-    /// [`AccountKeys`] locally, certifies this device, and re-wraps all vaults.
-    pub async fn recover_2skd(
-        net: N,
-        trust: T,
-        clock: C,
-        master_password: &str,
-        secret_key: &SecretKey,
-        device_name: &str,
-    ) -> Result<(Self, Vec<(VaultRef, String)>)> {
-        cert::validate_device_name(device_name)?;
-        let did = net.did().to_owned();
-        let published = net.account_records(&did).await?;
-        let (pinned, remembered) = load_pin_and_revocations(&trust, &did).await?;
-        let verified = VerifiedAccount::verify(&did, &published, pinned.as_ref(), &remembered)?;
-        let personal = Self::personal_vault(&did)?;
-        let snapshot = net.snapshot(&personal, None).await?;
-        let recovery_rec = Self::find_recovery_record(&did, &snapshot)?;
-        let account = recovery::open_recovery(
-            &recovery_rec,
-            &did,
-            &verified.root,
-            master_password,
-            secret_key,
-        )?;
-        Self::recover_with_account(
-            net,
-            trust,
-            clock,
-            account,
-            &verified,
-            pinned.as_ref(),
-            device_name,
-        )
-        .await
-    }
-
-    /// Loads this account's verified [`RecoveryRecord`] from its Personal vault.
-    async fn load_recovery_record(&self) -> Result<(VaultRef, VerifiedAccount, RecoveryRecord)> {
-        let verified = self.verified_account(&self.me.did).await?;
-        let personal = Self::personal_vault(&self.me.did)?;
-        // Verify this device still has access to the personal vault.
-        let _ = self.open_vault(&personal).await?;
-        let snapshot = self.net.snapshot(&personal, None).await?;
-        let rec = Self::find_recovery_record(&self.me.did, &snapshot)?;
-        Ok((personal, verified, rec))
-    }
-
-    /// Rotates the 2SKD Master Password without changing the [`SecretKey`],
-    /// account root key, or any vault keys: verifies and opens the existing
-    /// [`RecoveryRecord`], re-seals the underlying [`AccountKeys`] under the
-    /// new Master Password with a fresh salt, and publishes the new record to
-    /// the Personal vault.
-    pub async fn rotate_master_password(
-        &self,
-        old_master_password: &str,
-        new_master_password: &str,
-        secret_key: &SecretKey,
-    ) -> Result<()> {
-        let (personal, verified, old_rec) = self.load_recovery_record().await?;
-        let new_rec = recovery::rewrap_recovery(
-            &old_rec,
-            &self.me.did,
-            &verified.root,
-            old_master_password,
-            new_master_password,
-            secret_key,
-            self.clock.now(),
-        )?;
-        self.put_record(
-            &personal,
-            &Self::record(nsid::RECOVERY, RecoveryRecord::RKEY.into(), &new_rec),
         )
         .await
     }
@@ -463,7 +462,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
         let new_acct_kem = new_account.account().public_key();
         for vault in self.list_vaults().await? {
-            if let Ok(view) = self.open_vault(&vault).await
+            if let Ok(view) = self.open_for_write(&vault).await
                 && view
                     .log
                     .members()
@@ -491,60 +490,6 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             }
         }
         Ok(rotation_rec)
-    }
-
-    /// Rotates a 2SKD account's root and account keys (and optionally its
-    /// [`SecretKey`]): opens the existing [`RecoveryRecord`], generates fresh
-    /// [`AccountKeys`], executes [`Self::rotate_root_key`], and seals a new
-    /// [`RecoveryRecord`] in the Personal vault.
-    pub async fn rotate_root_key_2skd(
-        &self,
-        master_password: &str,
-        secret_key: &SecretKey,
-        rotate_secret_key: bool,
-    ) -> Result<(RootRotationRecord, Option<SecretKey>)> {
-        let (personal, verified, old_rec) = self.load_recovery_record().await?;
-        let old_account = recovery::open_recovery(
-            &old_rec,
-            &self.me.did,
-            &verified.root,
-            master_password,
-            secret_key,
-        )?;
-        let new_account = AccountKeys::generate();
-        let next_sk = rotate_secret_key.then(SecretKey::generate);
-        let active_sk = next_sk.as_ref().unwrap_or(secret_key);
-        let new_rec = recovery::seal_recovery(
-            &self.me.did,
-            &new_account,
-            master_password,
-            active_sk,
-            self.clock.now(),
-        )?;
-        let rotation = self.rotate_root_key(&old_account, &new_account).await?;
-        drop(old_account);
-        drop(new_account);
-        self.put_record(
-            &personal,
-            &Self::record(nsid::RECOVERY, RecoveryRecord::RKEY.into(), &new_rec),
-        )
-        .await?;
-        Ok((rotation, next_sk))
-    }
-
-    /// Renders a self-contained Emergency Kit PDF for printing and offline storage.
-    pub async fn export_emergency_kit_pdf(
-        &self,
-        handle: &str,
-        secret_key: &SecretKey,
-    ) -> Result<Zeroizing<Vec<u8>>> {
-        let anchor = self.trust_anchor().await?;
-        Ok(recovery::emergency_kit_pdf(
-            &self.me.did,
-            handle,
-            secret_key,
-            &anchor.fingerprint,
-        ))
     }
 
     /// Fetches and verifies an account against its pinned root, if any.
@@ -621,7 +566,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
     async fn record_contact(&self, did: &str, fingerprint: &str) -> Result<()> {
         let personal = Self::personal_vault(&self.me.did)?;
-        let view = match self.open_vault(&personal).await {
+        let view = match self.open_for_write(&personal).await {
             Ok(v) => v,
             Err(Error::NotFound(_) | Error::NotAuthorized(_)) => return Ok(()),
             Err(e) => return Err(e),
@@ -817,7 +762,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     }
 
     /// What this device certifies a new device with when it vouches for it,
-    /// without the recovery kit. Only full devices that count may vouch.
+    /// without a recovery credential. Only full devices that count may vouch.
     pub async fn vouching_certifier(&self) -> Result<(RootRecord, Certifier)> {
         if self.me.kind != DeviceKind::Full {
             return Err(Error::NotAuthorized(
@@ -886,17 +831,11 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         Ok(cert)
     }
 
-    /// Checks that `kit` belongs to this account, against its verified,
-    /// published root.
-    pub async fn verify_kit(&self, kit: &RecoveryKit) -> Result<()> {
-        self.check_account_keys(&kit.account_keys()).await
-    }
-
     async fn check_account_keys(&self, account: &AccountKeys) -> Result<()> {
         let published = self.verified_account(&self.me.did).await?;
         if published.root != account.root().verifying_key() {
             return Err(Error::Protocol(
-                "this recovery kit does not belong to this account".into(),
+                "the account keys do not match the verified identity".into(),
             ));
         }
         Ok(())
@@ -939,7 +878,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let mut outcome = RevokeOutcome::default();
         for vault in self.list_vaults().await? {
             let result = async {
-                let view = self.open_vault(&vault).await?;
+                let view = self.open_for_rotation(&vault).await?;
                 if view.vault.authority() == self.me.did
                     && view.log.members().get(&self.me.did) == Some(&Role::Owner)
                 {
@@ -963,6 +902,15 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         dids: &[String],
         warnings: &mut Vec<String>,
     ) -> Result<BTreeMap<String, VerifiedAccount>> {
+        self.accounts_for_sync(dids, warnings, true).await
+    }
+
+    pub(super) async fn accounts_for_sync(
+        &self,
+        dids: &[String],
+        warnings: &mut Vec<String>,
+        allow_cached: bool,
+    ) -> Result<BTreeMap<String, VerifiedAccount>> {
         let fetched =
             futures_util::future::join_all(dids.iter().map(|did| self.verified_account(did))).await;
         let mut out = BTreeMap::new();
@@ -970,7 +918,11 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             // Offline, the records cached when the account last verified
             // stand in, verified again.
             let account = match account {
-                Err(e @ Error::Port { .. }) => self.cached_account(did).await?.ok_or(e),
+                Err(e @ Error::Port { .. }) if allow_cached => {
+                    warnings.push(format!("using cached account for {did}"));
+                    self.cached_account(did).await?.ok_or(e)
+                }
+                Err(e @ Error::Port { .. }) => return Err(e),
                 other => other,
             };
             match account {

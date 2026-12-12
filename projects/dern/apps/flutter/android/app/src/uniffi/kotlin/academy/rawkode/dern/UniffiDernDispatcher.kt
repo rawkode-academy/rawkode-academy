@@ -1,5 +1,6 @@
 package academy.rawkode.dern
 
+import academy.rawkode.dern.core.PasskeySetup
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -118,7 +119,7 @@ private class UniffiDernDispatcher(
     @Suppress("CyclomaticComplexMethod", "LongMethod")
     private suspend fun dispatchInternal(call: MethodCall): Any? {
         return when (call.method) {
-            // ── Lifecycle, onboarding, 2SKD, and accounts ────────────────────
+            // ── Lifecycle, onboarding, recovery, and accounts ────────────────────
             "status" -> when (client.status()) {
                 DeviceStatus.UNLOCKED -> "unlocked"
                 DeviceStatus.LOCKED -> "locked"
@@ -129,36 +130,27 @@ private class UniffiDernDispatcher(
                 UnlockMethod.DEVICE_KEY -> "deviceKey"
                 null -> null
             }
-            "initAccount2skd" -> {
-                val handle = call.argument<String>("handle") ?: ""
-                val masterPassword = call.argument<String>("masterPassword") ?: ""
-                val deviceName = call.argument<String>("deviceName") ?: ""
-                val protMap = argMap(call, "protection")
+            "createWithPasskeys", "recoverWithPasskey" -> {
+                val provider = AccountRecovery(activity)
+                val mode = if (call.method == "createWithPasskeys") {
+                    val count = requireNotNull(call.argument<Int>("count"))
+                    require(count in 1..8)
+                    PasskeySetup.Create(count.toUByte())
+                } else PasskeySetup.Recover
                 try {
-                    val res = withNewProtection(protMap) { prot ->
-                        client.initAccount2skd(
-                            handle = handle,
-                            masterPassword = masterPassword,
-                            deviceName = deviceName,
-                            protection = prot,
-                            listener = signInOnlySetupListener(),
+                    val result = withNewProtection(argMap(call, "protection")) { protection ->
+                        client.setupWithPasskeys(
+                            call.argument<String>("handle") ?: "",
+                            provider.settings(call.argument<String>("deviceName") ?: ""),
+                            mode, protection, signInOnlySetupListener(), provider,
                         )
                     }
                     LoginIndex.clear()
                     app.onUnlocked()
-                    mapOf(
-                        "account" to accountMap(res.account),
-                        "secretKey" to res.secretKey,
-                        "emergencyKitPdf" to res.emergencyKitPdf,
-                        "trustAnchor" to res.trustAnchor,
-                    )
+                    accountMap(result.account) + mapOf("unavailable" to result.unavailable)
                 } finally {
                     onSignInEnded()
                 }
-            }
-            "exportEmergencyKitPdf" -> {
-                val secretKey = call.argument<String>("secretKey") ?: ""
-                client.exportEmergencyKitPdf(secretKey)
             }
             "pair" -> {
                 val handle = call.argument<String>("handle") ?: ""
@@ -257,52 +249,6 @@ private class UniffiDernDispatcher(
                     accountMap(acc)
                 } finally {
                     dismissTicketDialog()
-                    onSignInEnded()
-                }
-            }
-            "recover2skd" -> {
-                val handle = call.argument<String>("handle") ?: ""
-                val masterPassword = call.argument<String>("masterPassword") ?: ""
-                val secretKey = call.argument<String>("secretKey") ?: ""
-                val deviceName = call.argument<String>("deviceName") ?: ""
-                val protMap = argMap(call, "protection")
-                try {
-                    val acc = withNewProtection(protMap) { prot ->
-                        client.recover2skd(
-                            handle = handle,
-                            masterPassword = masterPassword,
-                            secretKey = secretKey,
-                            deviceName = deviceName,
-                            protection = prot,
-                            listener = signInOnlySetupListener(),
-                        )
-                    }
-                    LoginIndex.clear()
-                    app.onUnlocked()
-                    accountMap(acc)
-                } finally {
-                    onSignInEnded()
-                }
-            }
-            "recover" -> {
-                val handle = call.argument<String>("handle") ?: ""
-                val recoveryKit = call.argument<String>("recoveryKit") ?: ""
-                val deviceName = call.argument<String>("deviceName") ?: ""
-                val protMap = argMap(call, "protection")
-                try {
-                    val acc = withNewProtection(protMap) { prot ->
-                        client.recover(
-                            handle = handle,
-                            recoveryKit = recoveryKit,
-                            deviceName = deviceName,
-                            protection = prot,
-                            listener = signInOnlySetupListener(),
-                        )
-                    }
-                    LoginIndex.clear()
-                    app.onUnlocked()
-                    accountMap(acc)
-                } finally {
                     onSignInEnded()
                 }
             }
@@ -732,19 +678,18 @@ private class UniffiDernDispatcher(
             "previewRevokeDevice" -> revokePreviewMap(
                 client.previewRevokeDevice(call.argument<String>("deviceId") ?: ""),
             )
-            "revokeDeviceWith2skd" -> {
-                val res = client.revokeDeviceWith2skd(
-                    deviceId = call.argument<String>("deviceId") ?: "",
-                    masterPassword = call.argument<String>("masterPassword") ?: "",
-                    secretKey = call.argument<String>("secretKey") ?: "",
-                )
+            "replacePasskeys" -> {
+                val provider = AccountRecovery(activity)
+                val count = requireNotNull(call.argument<Int>("count"))
+                require(count in 1..8)
+                client.replacePasskeys(count.toUByte(), provider.settings("Device"), provider)
                 LoginIndex.clear()
-                revokeDeviceResultMap(res)
+                null
             }
-            "revokeDeviceWithKit" -> {
-                val res = client.revokeDeviceWithKit(
-                    deviceId = call.argument<String>("deviceId") ?: "",
-                    recoveryKit = call.argument<String>("recoveryKit") ?: "",
+            "revokeDeviceWithPasskey" -> {
+                val provider = AccountRecovery(activity)
+                val res = client.revokeDeviceWithPasskey(
+                    call.argument<String>("deviceId") ?: "", provider.settings("Device"), provider
                 )
                 LoginIndex.clear()
                 revokeDeviceResultMap(res)
@@ -1051,7 +996,8 @@ private class UniffiDernDispatcher(
         "skip" -> ImportDuplicatePolicy.SKIP
         "createConflictCopy" -> ImportDuplicatePolicy.CREATE_CONFLICT_COPY
         "overwrite" -> ImportDuplicatePolicy.OVERWRITE
-        else -> ImportDuplicatePolicy.MERGE
+        "merge" -> ImportDuplicatePolicy.MERGE
+        else -> ImportDuplicatePolicy.CREATE_CONFLICT_COPY
     }
 
     private fun accountMap(acc: AccountInfo): Map<String, Any?> = mapOf(

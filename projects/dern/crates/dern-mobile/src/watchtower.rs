@@ -681,7 +681,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let net = MemoryNetwork::new();
-        let (seed_eng, _) = Engine::init_account(
+        let (seed_eng, _) = Engine::test_account(
             net.client("did:plc:watchtoweraliceaaaaaaaaa", "alice.test"),
             TursoTrustStore::open(
                 &dir.path().join("seed.db"),

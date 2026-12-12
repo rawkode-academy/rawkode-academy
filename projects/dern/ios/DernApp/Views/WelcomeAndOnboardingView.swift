@@ -3,7 +3,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 private enum OnboardingRoute: Hashable {
-    case create2skd
+    case createPasskeys
     case pair
     case recover
 }
@@ -40,7 +40,7 @@ struct WelcomeAndOnboardingView: View {
                     VStack(spacing: 12) {
                         Button {
                             model.pdsResetBanner = nil
-                            path.append(.create2skd)
+                            path.append(.createPasskeys)
                         } label: {
                             Label("Create a New Dern Account", systemImage: "person.badge.plus")
                                 .frame(maxWidth: .infinity)
@@ -48,7 +48,7 @@ struct WelcomeAndOnboardingView: View {
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
 
-                        Text("Derives your account root key locally via 2SKD (Master Password + Secret Key) and generates a printable Emergency Kit PDF.")
+                        Text("Verify your account with a passkey and add an independent backup.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -67,7 +67,7 @@ struct WelcomeAndOnboardingView: View {
                             model.pdsResetBanner = nil
                             path.append(.recover)
                         } label: {
-                            Label("Recover With Secret Key or Kit", systemImage: "lifepreserver")
+                            Label("Recover with a passkey", systemImage: "lifepreserver")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.bordered)
@@ -88,8 +88,8 @@ struct WelcomeAndOnboardingView: View {
             }
             .navigationDestination(for: OnboardingRoute.self) { route in
                 switch route {
-                case .create2skd:
-                    CreateAccount2skdView(model: model)
+                case .createPasskeys:
+                    CreatePasskeysView(model: model)
                 case .pair:
                     PairDeviceView(model: model)
                 case .recover:
@@ -111,12 +111,11 @@ struct WelcomeAndOnboardingView: View {
     }
 }
 
-private struct CreateAccount2skdView: View {
+private struct CreatePasskeysView: View {
     @Bindable var model: DernAppModel
     @State private var handle = ""
     @State private var deviceName = ""
-    @State private var masterPassword = ""
-    @State private var confirmMaster = ""
+    @State private var backup = true
     @State private var useSecureEnclave = true
     @State private var requireCurrentBiometry = false
     @State private var localPassphrase = ""
@@ -130,8 +129,6 @@ private struct CreateAccount2skdView: View {
     private var ready: Bool {
         !handle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         !deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-        masterPassword.count >= 8 &&
-        masterPassword == confirmMaster &&
         (effectiveEnclave || (localPassphrase.count >= 8 && localPassphrase == confirmLocal))
     }
 
@@ -145,7 +142,7 @@ private struct CreateAccount2skdView: View {
                 }
             }
             Section {
-                Text("Dern derives your account key locally from your Master Password and a generated Secret Key (2SKD). Neither ever leaves this iPhone.")
+                Text("Use a separate provider for your second passkey. Either can recover your account. Synced copies can be lost together.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -156,15 +153,7 @@ private struct CreateAccount2skdView: View {
                     .keyboardType(.URL)
                 TextField("Name of this device", text: $deviceName)
             }
-            Section("Master Password (min 8 characters)") {
-                SecureField("Master Password", text: $masterPassword)
-                SecureField("Confirm Master Password", text: $confirmMaster)
-                if !confirmMaster.isEmpty && confirmMaster != masterPassword {
-                    Text("Master Passwords do not match")
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                }
-            }
+            Toggle("Register a second passkey", isOn: $backup)
             DeviceUnlockMethodSection(
                 model: model,
                 useSecureEnclave: $useSecureEnclave,
@@ -174,9 +163,8 @@ private struct CreateAccount2skdView: View {
             )
             Section {
                 Button("Sign In & Create Account") {
-                    model.createAccount2skd(
-                        handle: handle,
-                        masterPassword: masterPassword,
+                    model.setupPasskeys(
+                        handle: handle, credentials: backup ? 2 : 1,
                         deviceName: deviceName,
                         passphrase: effectiveEnclave ? nil : localPassphrase,
                         requireCurrentBiometry: requireCurrentBiometry
@@ -292,11 +280,6 @@ private struct RecoverAccountView: View {
     @Bindable var model: DernAppModel
     @State private var handle = ""
     @State private var deviceName = ""
-    @State private var use2skd = true
-    @State private var masterPassword = ""
-    @State private var secretKey = ""
-    @State private var legacyKit = ""
-    @State private var showingKeyScanner = false
     @State private var useSecureEnclave = true
     @State private var requireCurrentBiometry = false
     @State private var localPassphrase = ""
@@ -306,16 +289,9 @@ private struct RecoverAccountView: View {
         model.deviceAuthAvailable && useSecureEnclave
     }
 
-    private var recoverReady: Bool {
-        use2skd
-            ? (!masterPassword.isEmpty && !secretKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            : !legacyKit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
     private var ready: Bool {
         !handle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         !deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-        recoverReady &&
         (effectiveEnclave || (localPassphrase.count >= 8 && localPassphrase == confirmLocal))
     }
 
@@ -328,30 +304,7 @@ private struct RecoverAccountView: View {
                     .keyboardType(.URL)
                 TextField("Name of this device", text: $deviceName)
             }
-            Section("Recovery Credentials") {
-                Picker("Method", selection: $use2skd) {
-                    Text("2SKD (Password + Secret Key)").tag(true)
-                    Text("Legacy Recovery Kit").tag(false)
-                }
-                .pickerStyle(.segmented)
-
-                if use2skd {
-                    SecureField("Master Password", text: $masterPassword)
-                    HStack {
-                        TextField("Secret Key (DERN-A1-...)", text: $secretKey)
-                            .font(.system(.body, design: .monospaced))
-                            .textInputAutocapitalization(.characters)
-                            .autocorrectionDisabled()
-                        Button {
-                            showingKeyScanner = true
-                        } label: {
-                            Image(systemName: "qrcode.viewfinder")
-                        }
-                    }
-                } else {
-                    SecureField("Recovery Kit", text: $legacyKit)
-                }
-            }
+            Text("Verify an enrolled passkey to recover this account.")
             DeviceUnlockMethodSection(
                 model: model,
                 useSecureEnclave: $useSecureEnclave,
@@ -362,24 +315,8 @@ private struct RecoverAccountView: View {
             Section {
                 Button("Sign In & Recover") {
                     let passphrase = effectiveEnclave ? nil : localPassphrase
-                    if use2skd {
-                        model.recover2skd(
-                            handle: handle,
-                            masterPassword: masterPassword,
-                            secretKey: secretKey,
-                            deviceName: deviceName,
-                            passphrase: passphrase,
-                            requireCurrentBiometry: requireCurrentBiometry
-                        )
-                    } else {
-                        model.recoverLegacy(
-                            handle: handle,
-                            recoveryKit: legacyKit,
-                            deviceName: deviceName,
-                            passphrase: passphrase,
-                            requireCurrentBiometry: requireCurrentBiometry
-                        )
-                    }
+                    model.setupPasskeys(handle: handle, credentials: nil, deviceName: deviceName,
+                                        passphrase: passphrase, requireCurrentBiometry: requireCurrentBiometry)
                 }
                 .disabled(!ready || model.setupProgress.active)
             }
@@ -388,20 +325,6 @@ private struct RecoverAccountView: View {
         .onAppear {
             if deviceName.isEmpty { deviceName = model.defaultDeviceName }
             useSecureEnclave = model.deviceAuthAvailable
-        }
-        .sheet(isPresented: $showingKeyScanner) {
-            QRScannerSheet(
-                title: "Scan Secret Key",
-                subtitle: "Scan the DERN-A1-... QR code on your Emergency Kit PDF.",
-                placeholder: "DERN-A1-..."
-            ) { raw in
-                if raw.uppercased().hasPrefix("DERN-") {
-                    return .success(raw)
-                }
-                return .failure(QRScanValidationError("Expected a DERN- Secret Key"))
-            } onScanned: { scanned in
-                secretKey = scanned
-            }
         }
     }
 }
@@ -520,93 +443,6 @@ private struct SetupProgressSheet: View {
     }
 }
 
-struct EmergencyKitOnboardingView: View {
-    @Bindable var model: DernAppModel
-    let result: Init2skdResult
-
-    @State private var acknowledged = false
-    @State private var pdfSaved = false
-    @State private var showingPdfExporter = false
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    HStack(alignment: .top, spacing: 12) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.red)
-                        Text("Save your Secret Key and Emergency Kit PDF offline now. If you lose all enrolled devices and your Secret Key, your encrypted vaults cannot be recovered.")
-                            .font(.subheadline)
-                    }
-                    .padding()
-                    .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Secret Key")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Text(result.secretKey)
-                            .font(.system(.body, design: .monospaced).weight(.semibold))
-                            .textSelection(.enabled)
-                        Button {
-                            ClipboardManager.shared.copy(result.secretKey, sensitive: true)
-                            model.noticeMessage = "Copied Secret Key (clears in 60s)"
-                        } label: {
-                            Label("Copy Secret Key", systemImage: "doc.on.doc")
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                    .padding()
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-
-                    HStack {
-                        Spacer()
-                        QRCodeView(payload: result.secretKey)
-                        Spacer()
-                    }
-
-                    Button {
-                        showingPdfExporter = true
-                    } label: {
-                        Label(
-                            pdfSaved ? "Emergency Kit PDF Saved ✓" : "Save Emergency Kit PDF",
-                            systemImage: "arrow.down.doc.fill"
-                        )
-                        .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
-
-                    Toggle("I have saved my Secret Key and Master Password safely.", isOn: $acknowledged)
-
-                    Button {
-                        Task { await model.finishEmergencyKit() }
-                    } label: {
-                        Text("Continue to Vaults")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .disabled(!acknowledged)
-                }
-                .padding(24)
-            }
-            .navigationTitle("Emergency Kit")
-            .fileExporter(
-                isPresented: $showingPdfExporter,
-                document: BinaryFileDocument(data: result.emergencyKitPdf),
-                contentType: .pdf,
-                defaultFilename: "dern-emergency-kit.pdf"
-            ) { res in
-                if case .success = res {
-                    pdfSaved = true
-                }
-            }
-        }
-    }
-}
-
 struct BinaryFileDocument: FileDocument {
     static var readableContentTypes: [UTType] { [.data, .pdf, .json, .commaSeparatedText, .plainText] }
     static var writableContentTypes: [UTType] { [.data, .pdf, .json, .commaSeparatedText, .plainText] }
@@ -675,7 +511,7 @@ struct ResetPdsDataSheet: View {
                 NavigationStack {
                     Form {
                         Section {
-                            Text("If this atproto account already holds Dern records from a prior install or lost Emergency Kit, sign in with OAuth to inspect and remove them before creating a fresh Dern account.")
+                            Text("If this atproto account already holds Dern records from a prior installation or lost passkeys, sign in with OAuth to inspect and remove them before creating a fresh Dern account.")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
