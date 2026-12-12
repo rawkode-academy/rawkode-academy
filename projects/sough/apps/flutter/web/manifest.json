@@ -3,7 +3,7 @@
   "short_name": "Sough",
   "start_url": ".",
   "display": "standalone",
-  "background_color": "#0E1416",
+  "background_color": "#073A40",
   "theme_color": "#0D6E6E",
   "description": "RSS reader and podcast player with Android Auto and ATProto personal space sync.",
   "orientation": "portrait-primary",
