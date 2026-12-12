@@ -136,6 +136,22 @@ class _PodcastsScreenState extends State<PodcastsScreen> with SingleTickerProvid
                 ],
               ),
             ),
+            ListenableBuilder(
+              listenable: Listenable.merge([_tabs, controller]),
+              builder: (context, _) {
+                if (_tabs.index != 0 || controller.podcastSubscriptions.isEmpty) {
+                  return const SizedBox.shrink();
+                }
+                return Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: SoughSpacing.md),
+                  child: Row(children: [
+                    Expanded(child: Text('${controller.counts.episodes} unplayed',
+                        style: Theme.of(context).textTheme.labelLarge)),
+                    MarkPlayedButton(controller: controller, ageShortcut: true),
+                  ]),
+                );
+              },
+            ),
             Expanded(
               child: TabBarView(
                 controller: _tabs,
@@ -292,6 +308,7 @@ class _EpisodesTab extends StatelessWidget {
                       showCheckmark: false,
                       onSelected: (_) => controller.setListenFilter(ListenFilter.unplayed),
                     ),
+                    MarkPlayedButton(controller: controller, ageShortcut: true),
                   ],
                 ),
               ),

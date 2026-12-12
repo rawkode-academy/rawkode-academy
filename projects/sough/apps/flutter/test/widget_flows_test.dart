@@ -20,6 +20,48 @@ class _TestThemePort implements ThemePlatformPort {
 }
 
 void main() {
+  testWidgets('mark by age reaches all shows from Feeds, Shows and Episodes', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(360, 800);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final bridge = LocalSoughBridge(seedSamples: true);
+    final theme = ThemeController(platformPort: _TestThemePort(), initialPreset: ThemePresetId.sough);
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      bridge.dispose();
+      theme.dispose();
+    });
+    await tester.pumpWidget(SoughApp(bridge: bridge, themeController: theme));
+    await tester.pumpAndSettle();
+    Future<void> tap(Finder target) async {
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+    }
+
+    await tap(find.byIcon(Icons.library_books_outlined));
+    await tap(find.text('Podcasts · 2'));
+    await tap(find.text('Mark by age'));
+    await tap(find.text('90 days'));
+    await tap(find.text('Review'));
+    expect(find.textContaining('3 episodes older than 90 days across all shows'), findsOneWidget);
+    await tap(find.text('Cancel'));
+    await tap(find.byIcon(Icons.podcasts_outlined));
+    await tap(find.text('Mark by age'));
+    await tap(find.text('Cancel'));
+    await tap(find.text('Episodes · 3'));
+    await tap(find.text('Mark by age'));
+    await tester.enterText(find.byType(TextField), '0');
+    await tester.pumpAndSettle();
+    expect(tester.widget<FilledButton>(find.widgetWithText(FilledButton, 'Review')).onPressed, isNull);
+    await tester.enterText(find.byType(TextField), '12');
+    await tester.pumpAndSettle();
+    await tap(find.text('Review'));
+    expect(find.textContaining('3 episodes older than 12 days across all shows'), findsOneWidget);
+    await tap(find.text('Mark as played'));
+    expect((await bridge.countNewItems()).episodes, 0);
+  });
+
   testWidgets('large libraries keep feeds visible and combine folder and search filters', (tester) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(360, 800);

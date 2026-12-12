@@ -5,6 +5,7 @@ import '../design_system/design_system.dart';
 import '../state/sough_controller.dart';
 import '../widgets/feed_kind.dart';
 import 'feed_detail_screen.dart';
+import 'mark_played_button.dart';
 import 'opml_screen.dart';
 
 /// Feeds tab: every subscription with its type, new-item count and quick type
@@ -180,25 +181,30 @@ class _LibraryScreenState extends State<LibraryScreen> {
                     padding: const EdgeInsets.symmetric(horizontal: SoughSpacing.xs),
                     child: Row(
                       children: [
-                        Flexible(
-                          child: TextButton(
-                            onPressed: _pickFolder,
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                const Icon(Icons.folder_outlined, size: 20),
-                                const SizedBox(width: 6),
-                                Flexible(
-                                  child: Text(
-                                    folder?.name ?? 'All folders',
-                                    overflow: TextOverflow.ellipsis,
+                        Expanded(
+                          child: Align(
+                            alignment: Alignment.centerLeft,
+                            child: TextButton(
+                              onPressed: _pickFolder,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(Icons.folder_outlined, size: 20),
+                                  const SizedBox(width: 6),
+                                  Flexible(
+                                    child: Text(
+                                      folder?.name ?? 'All folders',
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
                                   ),
-                                ),
-                                const Icon(Icons.arrow_drop_down),
-                              ],
+                                  const Icon(Icons.arrow_drop_down),
+                                ],
+                              ),
                             ),
                           ),
                         ),
+                        if (_filter == FeedKind.podcast && folder == null && _query.isEmpty)
+                          MarkPlayedButton(controller: controller, ageShortcut: true),
                         if (folder != null)
                           IconButton(
                             tooltip: 'Clear folder',
