@@ -8,6 +8,7 @@ import '../widgets/item_rows.dart';
 import 'article_reader_screen.dart';
 import 'episode_actions.dart';
 import 'opml_screen.dart';
+import 'saved_screen.dart';
 import 'videos_screen.dart';
 
 /// Home tab: how much is new across every feed, with one tap into episodes,
@@ -121,9 +122,24 @@ class TodayScreen extends StatelessWidget {
                       ),
                     ],
                   ),
+                  SliverToBoxAdapter(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: SoughSpacing.md),
+                      child: Wrap(
+                        alignment: WrapAlignment.spaceBetween,
+                        children: [
+                          TextButton.icon(
+                            onPressed: () => openSaved(context, controller),
+                            icon: const Icon(Icons.bookmarks_outlined),
+                            label: Text('Saved · ${controller.saved.length}'),
+                          ),
+                          if (hasFeeds) CatchUpButton(controller),
+                        ],
+                      ),
+                    ),
+                  ),
                   if (!hasFeeds && controller.hasLoadedOnce)
-                    SliverFillRemaining(
-                      hasScrollBody: false,
+                    SliverToBoxAdapter(
                       child: _EmptyToday(
                         controller: controller,
                         onAddFeed: onAddFeed,

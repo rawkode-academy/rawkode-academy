@@ -5,6 +5,26 @@ import 'package:sough/bridge/local_sough_bridge.dart';
 import 'package:sough/bridge/models.dart';
 
 void main() {
+  test('cutoff filters before caching and ignores later Atom edits', () async {
+    final bridge = LocalSoughBridge();
+    addTearDown(bridge.dispose);
+    await bridge.catchUpThrough(DateTime.utc(2020).millisecondsSinceEpoch ~/ 1000);
+    const feed = '''
+      <feed>
+        <entry><id>old</id><title>Old</title><published>2019-12-31T23:59:59Z</published>
+          <updated>2024-05-03T00:00:00Z</updated></entry>
+        <entry><id>exact</id><title>Exact</title><published>2020-01-01T00:00:00Z</published></entry>
+        <entry><id>unknown</id><title>Undated</title><updated>2010-01-01T00:00:00Z</updated></entry>
+      </feed>''';
+    await http.runWithClient(() async {
+      final sub = await bridge.subscribeFeed('https://articles.test/news');
+      expect((await bridge.listItems()).single.title, 'Undated');
+      expect((await bridge.refreshFeed(sub.id)).newItems, 0);
+      await bridge.catchUpThrough(DateTime.now().millisecondsSinceEpoch ~/ 1000);
+      expect(await bridge.listItems(), isEmpty);
+    }, () => MockClient((request) async => http.Response(feed, 200)));
+  });
+
   test('web refresh keeps the full feed and uses source timestamps', () async {
     final bridge = LocalSoughBridge();
     addTearDown(bridge.dispose);

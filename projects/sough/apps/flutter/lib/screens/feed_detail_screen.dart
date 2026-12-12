@@ -165,7 +165,7 @@ class _FeedDetailScreenState extends State<FeedDetailScreen> {
                         MarkPlayedButton(controller: widget.controller, show: sub)
                       else
                         IconButton(
-                          tooltip: 'Mark all read',
+                          tooltip: 'Mark this feed read on this device',
                           onPressed: () async {
                             await widget.controller.markFeedRead(sub.id);
                             await _pager.reload();

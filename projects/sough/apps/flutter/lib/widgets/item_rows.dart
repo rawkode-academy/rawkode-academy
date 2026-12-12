@@ -395,6 +395,7 @@ class EpisodeRow extends StatelessWidget {
                   value: 'download',
                   child: Text(episode.isDownloaded ? 'Remove download' : 'Download'),
                 ),
+                const PopupMenuItem<String>(value: 'later', child: Text('Read Later')),
                 PopupMenuItem<String>(
                   value: 'bookmark',
                   child: Text(episode.isBookmarked ? 'Remove bookmark' : 'Bookmark'),

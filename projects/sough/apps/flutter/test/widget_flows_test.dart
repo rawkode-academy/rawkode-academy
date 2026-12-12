@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:sough/bridge/local_sough_bridge.dart';
+import 'package:sough/bridge/models.dart';
 import 'package:sough/design_system/design_system.dart';
 import 'package:sough/main.dart';
 
@@ -19,7 +20,59 @@ class _TestThemePort implements ThemePlatformPort {
   }) async {}
 }
 
+class _PersonalBridge extends LocalSoughBridge {
+  bool offline = false;
+  int writes = 0;
+
+  @override
+  Future<AccountStatus> accountStatus() async => const AccountStatus(signedIn: true);
+
+  @override
+  Future<SyncSummary> syncSpace() async {
+    if (offline) throw StateError('Incomplete pull');
+    return SyncSummary.fromMap({});
+  }
+
+  @override
+  Future<void> catchUpThrough(int seconds) async {
+    writes++;
+    await super.catchUpThrough(seconds);
+  }
+}
+
 void main() {
+  for (final action in ['dismiss', '7 days', 'offline', 'restored']) {
+    testWidgets('lookback $action', (tester) async {
+      final bridge = _PersonalBridge()..offline = action == 'offline';
+      if (action == 'restored') await bridge.catchUpThrough(123);
+      final theme = ThemeController(platformPort: _TestThemePort(), initialPreset: ThemePresetId.sough);
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        bridge.dispose();
+        theme.dispose();
+      });
+      await tester.pumpWidget(SoughApp(bridge: bridge, themeController: theme));
+      await tester.pumpAndSettle();
+      final prompt = find.text('How far back do you want to go?');
+      if (action == 'offline' || action == 'restored') {
+        expect(prompt, findsNothing);
+        expect(await bridge.caughtUpThrough(), action == 'restored' ? 123 : null);
+        return;
+      }
+      expect(prompt, findsOneWidget);
+      for (final label in ['From now', '24 hours', '7 days', 'Pick a date']) {
+        expect(find.text(label), findsOneWidget);
+      }
+      if (action == 'dismiss') {
+        await tester.tapAt(const Offset(2, 2));
+      } else {
+        await tester.tap(find.text(action));
+      }
+      await tester.pumpAndSettle();
+      expect(prompt, findsNothing);
+      expect(bridge.writes, action == 'dismiss' ? 0 : 1);
+    });
+  }
   testWidgets('Now playing marks the active episode and pauses without skipping', (tester) async {
     final bridge = LocalSoughBridge(seedSamples: true);
     final theme = ThemeController(platformPort: _TestThemePort(), initialPreset: ThemePresetId.sough);

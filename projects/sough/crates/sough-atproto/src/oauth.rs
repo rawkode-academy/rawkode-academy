@@ -58,11 +58,13 @@ pub type GrantSink = Arc<dyn Fn(OAuthGrant) -> GrantSinkFuture + Send + Sync>;
 pub fn scope() -> String {
     format!(
         "atproto space:{space}?authority=*&collection={sub}&collection={folder}\
-         &collection={item_state}&collection={queue}&collection={prefs}\
+         &collection={catchup}&collection={saved}&collection={item_state}&collection={queue}&collection={prefs}\
          &manage=create&manage=update&manage=delete",
         space = nsid::LIBRARY_SPACE,
         sub = nsid::SUBSCRIPTION,
         folder = nsid::FOLDER,
+        catchup = nsid::CATCHUP,
+        saved = nsid::SAVED,
         item_state = nsid::ITEM_STATE,
         queue = nsid::QUEUE,
         prefs = nsid::PREFERENCES,
@@ -478,7 +480,7 @@ fn parse_scope_token(tok: &str) -> (&str, Vec<(String, String)>) {
     }
 }
 
-fn scopes_cover(granted: &str, requested: &str) -> bool {
+pub(crate) fn scopes_cover(granted: &str, requested: &str) -> bool {
     let granted_tokens: Vec<(&str, Vec<(String, String)>)> = granted
         .split_ascii_whitespace()
         .map(parse_scope_token)
@@ -805,7 +807,7 @@ pub(crate) struct OAuthAuth {
     nonces: Nonces,
     token_endpoint: Url,
     revocation_endpoint: Option<Url>,
-    expected_scope: String,
+    pub(crate) expected_scope: String,
     sink: Option<GrantSink>,
 }
 
@@ -1329,6 +1331,8 @@ mod tests {
             nsid::SUBSCRIPTION,
             nsid::FOLDER,
             nsid::ITEM_STATE,
+            nsid::CATCHUP,
+            nsid::SAVED,
             nsid::QUEUE,
             nsid::PREFERENCES,
         ] {

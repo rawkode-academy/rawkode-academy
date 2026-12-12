@@ -554,7 +554,7 @@ fn handle_text_target_tag(
             *ctx.target = Some(TextTarget::ItemAuthor);
             ctx.text_buf.clear();
         }
-        "pubdate" | "published" | "updated" | "date" if *ctx.in_item && !self_closing => {
+        "pubdate" | "published" | "date" if *ctx.in_item && !self_closing => {
             *ctx.target = Some(TextTarget::ItemPublished);
             ctx.text_buf.clear();
         }

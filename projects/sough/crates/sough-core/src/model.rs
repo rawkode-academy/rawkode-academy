@@ -107,7 +107,7 @@ pub fn format_rfc3339(secs: i64) -> String {
 /// Parses an RFC 3339 / ISO 8601 UTC or offset timestamp into Unix epoch seconds.
 pub fn parse_rfc3339(raw: &str) -> Result<i64> {
     let s = raw.trim();
-    if s.len() < 19 {
+    if !s.is_ascii() || s.len() < 19 {
         return Err(Error::malformed("rfc3339 timestamp", "too short"));
     }
     let bytes = s.as_bytes();
@@ -336,7 +336,7 @@ pub struct Folder {
     pub sort_order: u32,
     /// Last modification timestamp in Unix seconds.
     pub updated_at: i64,
-    /// Soft-delete tombstone for sync convergence.
+    /// Local deletion flag. Remote deletion removes the live record.
     pub deleted: bool,
 }
 
@@ -375,7 +375,7 @@ pub struct Subscription {
     pub subscribed_at: i64,
     /// Last metadata change timestamp in Unix seconds.
     pub updated_at: i64,
-    /// Soft-delete tombstone for sync convergence.
+    /// Local deletion flag. Remote deletion removes the live record.
     pub deleted: bool,
 }
 
@@ -454,7 +454,7 @@ impl FeedItem {
     }
 }
 
-/// Synchronisable per-item read, played, bookmark and progress state.
+/// Local item state, including the cached bookmark flag.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemState {
     /// Deterministic item identifier (`i_<hex>`).
@@ -631,7 +631,7 @@ pub struct ItemWithState {
     pub feed_title: String,
     /// Effective artwork URL (item artwork falling back to feed artwork).
     pub effective_artwork_url: Option<String>,
-    /// Synchronisable read/played/bookmark/progress state.
+    /// Local read, playback and bookmark state.
     pub state: ItemState,
     /// Local downloaded file path if downloaded.
     pub downloaded_path: Option<String>,

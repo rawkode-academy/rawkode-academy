@@ -42,6 +42,10 @@ abstract class SoughBridge {
   Future<void> reopenSignInUrl(String url);
   Future<void> signOut();
   Future<SyncSummary> syncSpace();
+  Future<int?> caughtUpThrough();
+  Future<void> catchUpThrough(int seconds);
+  Future<List<SavedItem>> savedItems();
+  Future<void> readLater(String id, bool enabled);
 
   Future<List<SoughFolder>> listFolders();
   Future<SoughFolder> upsertFolder(String name, {int? sortOrder});

@@ -57,7 +57,7 @@ class _MarkPlayedButtonState extends State<MarkPlayedButton> {
         title: 'Mark as played?',
         message:
             'This marks ${ids.length} episode${ids.length == 1 ? '' : 's'}'
-            '$age $scope as played, including episodes in progress. '
+            '$age $scope as played on this device, including episodes in progress. '
             'Downloads and Up Next stay in place.',
         confirmLabel: 'Mark as played',
       );

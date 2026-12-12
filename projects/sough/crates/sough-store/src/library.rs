@@ -477,6 +477,7 @@ fn row_to_joined_item(r: &[Value]) -> Result<ItemWithState> {
 }
 
 /// SQL predicate: item belongs to a feed treated as podcast and carries audio.
+const VISIBLE: &str = "i.published_at > COALESCE((SELECT CAST(value_json AS INTEGER) FROM kv_meta WHERE key='cutoff'), -1)";
 const PODCAST_SQL: &str =
     "(s.kind IN ('podcast', 'mixed') AND i.audio_url IS NOT NULL AND i.audio_url != '')";
 
@@ -706,6 +707,29 @@ impl LocalStore for TursoLibraryStore {
         }
     }
 
+    async fn prune(&self, feed: &str, through: i64, keep: &HashSet<String>) -> Result<()> {
+        let _busy = self.busy.lock().await;
+        let rows = rows_with(
+            &self.conn,
+            "SELECT id,published_at FROM items WHERE feed_id=?1 ORDER BY published_at DESC,id DESC",
+            vec![text(feed)],
+        )
+        .await?;
+        let tx = self.conn.unchecked_transaction().await.map_err(db_err)?;
+        let mut count = 0;
+        for r in rows {
+            let id = as_text(&r[0])?;
+            if keep.contains(&id) {
+                continue;
+            }
+            count += 1;
+            if count > 1000 || as_i64(&r[1])? <= through {
+                exec_with(&self.conn, "DELETE FROM items WHERE id=?1", vec![text(&id)]).await?;
+                exec_with(&self.conn,"DELETE FROM item_states WHERE item_id=?1 AND is_bookmarked=0 AND position_ms=0",vec![text(&id)]).await?;
+            }
+        }
+        tx.commit().await.map_err(db_err)
+    }
     async fn list_items(&self, filter: &ItemFilter) -> Result<Vec<ItemWithState>> {
         use std::fmt::Write as _;
 
@@ -729,6 +753,9 @@ impl LocalStore for TursoLibraryStore {
             let _ = write!(sql, " AND INSTR(s.folder_ids_json, ?{next_param}) > 0");
             params.push(text(&needle));
             next_param += 1;
+        }
+        if !matches!(filter.scope, ItemScope::Downloaded | ItemScope::Bookmarks) {
+            let _ = write!(sql, " AND {VISIBLE}");
         }
         match filter.scope {
             ItemScope::All => {}
@@ -803,7 +830,7 @@ impl LocalStore for TursoLibraryStore {
             "FROM items i
              JOIN subscriptions s ON s.id = i.feed_id
              LEFT JOIN item_states st ON st.item_id = i.id
-             WHERE s.deleted = 0
+             WHERE s.deleted = 0 AND {VISIBLE}
                AND (({PODCAST_SQL} AND COALESCE(st.is_played, 0) = 0)
                     OR (NOT {PODCAST_SQL} AND COALESCE(st.is_read, 0) = 0))"
         );
@@ -846,7 +873,7 @@ impl LocalStore for TursoLibraryStore {
                  FROM items i
                  JOIN subscriptions s ON s.id = i.feed_id
                  LEFT JOIN item_states st ON st.item_id = i.id
-                 WHERE s.deleted = 0
+                 WHERE s.deleted = 0 AND {VISIBLE}
                    AND (({PODCAST_SQL} AND COALESCE(st.is_played, 0) = 0)
                         OR (NOT {PODCAST_SQL} AND COALESCE(st.is_read, 0) = 0))
                  GROUP BY i.feed_id"
@@ -882,13 +909,13 @@ impl LocalStore for TursoLibraryStore {
         .await?;
         let count_rows = rows_with(
             &self.conn,
-            "SELECT i.feed_id,
-                    SUM(CASE WHEN COALESCE(st.is_played, 0) = 0 THEN 1 ELSE 0 END) AS unplayed,
+            &format!("SELECT i.feed_id,
+                    SUM(CASE WHEN {VISIBLE} AND COALESCE(st.is_played, 0) = 0 THEN 1 ELSE 0 END) AS unplayed,
                     COUNT(*) AS audio_total
              FROM items i
              LEFT JOIN item_states st ON st.item_id = i.id
              WHERE i.audio_url IS NOT NULL AND i.audio_url != ''
-             GROUP BY i.feed_id",
+             GROUP BY i.feed_id"),
             vec![],
         )
         .await?;
@@ -1344,6 +1371,12 @@ impl LocalStore for TursoLibraryStore {
         self.set_meta_json("last_sync_at", owned.as_deref()).await
     }
 
+    async fn meta(&self, key: &str) -> Result<Option<String>> {
+        self.get_meta_json(key).await
+    }
+    async fn set_meta(&self, key: &str, value: Option<&str>) -> Result<()> {
+        self.set_meta_json(key, value).await
+    }
     async fn get_space_uri(&self) -> Result<Option<String>> {
         self.get_meta_json("space_uri").await
     }
@@ -1486,6 +1519,39 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn boundary_applies_to_lists_counts_and_auto_but_not_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TursoLibraryStore::open(&dir.path().join("cutoff.db"))
+            .await
+            .unwrap();
+        store
+            .upsert_subscription(&sub("pod", FeedKind::Podcast))
+            .await
+            .unwrap();
+        store
+            .upsert_items("pod", &[item("one", "pod", true)])
+            .await
+            .unwrap();
+        store.set_meta("cutoff", Some("10")).await.unwrap();
+        assert_eq!(
+            store
+                .list_items(&filter(ItemScope::All))
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(store.count_new_items().await.unwrap().episodes, 0);
+        assert_eq!(store.count_new_by_feed().await.unwrap().len(), 0);
+        assert_eq!(
+            store.list_auto_podcasts().await.unwrap()[0].unplayed_count,
+            0
+        );
+        assert!(store.get_item("one").await.unwrap().is_some());
+        store.prune("pod", 10, &HashSet::new()).await.unwrap();
+        assert!(store.get_item("one").await.unwrap().is_none());
+    }
     fn filter(scope: ItemScope) -> ItemFilter {
         ItemFilter {
             scope,

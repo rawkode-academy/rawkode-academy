@@ -7,6 +7,7 @@ import '../widgets/item_rows.dart';
 import '../widgets/search_field.dart';
 import 'article_reader_screen.dart';
 import 'opml_screen.dart';
+import 'saved_screen.dart';
 
 /// Reeder-style reading inbox: large title, quiet typographic rows, swipe to
 /// read or save, and lazily paged so very large libraries stay smooth.
@@ -42,38 +43,6 @@ class _ArticlesScreenState extends State<ArticlesScreen> {
     setState(() => _searching = false);
     _search.clear();
     widget.controller.articles.search('');
-  }
-
-  Future<void> _markRead() async {
-    final controller = widget.controller;
-    final pager = controller.articles;
-    try {
-      final ids = await controller.pendingIds(
-        scope: pager.scope,
-        folderId: pager.folderId,
-        feedId: pager.feedId,
-        query: _search.text.trim(),
-      );
-      if (!mounted) return;
-      if (ids.isEmpty) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('No unread articles in this view.')));
-        return;
-      }
-      final confirmed = await showSoughConfirmDialog(
-        context,
-        title: 'Mark articles as read?',
-        message:
-            'This marks ${ids.length} unread article${ids.length == 1 ? '' : 's'} '
-            'matching your current filters, including results below the fold.',
-        confirmLabel: 'Mark as read',
-      );
-      if (confirmed && mounted) await controller.markPending(ids, episodesOnly: false);
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
-      }
-    }
   }
 
   void _open(FeedItem article) {
@@ -175,14 +144,7 @@ class _ArticlesScreenState extends State<ArticlesScreen> {
                             ),
                           ),
                           const Spacer(),
-                          if (controller.marking)
-                            const SizedBox.square(dimension: 20, child: CircularProgressIndicator())
-                          else
-                            TextButton.icon(
-                              onPressed: _markRead,
-                              icon: const Icon(Icons.done_all),
-                              label: const Text('Mark read'),
-                            ),
+                          CatchUpButton(controller),
                         ],
                       ),
                     );
@@ -312,7 +274,7 @@ class _FilterBar extends StatelessWidget {
                   }),
                   selected: controller.readFilter == f,
                   showCheckmark: false,
-                  onSelected: (_) => controller.setReadFilter(f),
+                  onSelected: (_) => f == ReadFilter.bookmarked ? openSaved(context, controller) : controller.setReadFilter(f),
                 ),
                 const SizedBox(width: SoughSpacing.xs),
               ],

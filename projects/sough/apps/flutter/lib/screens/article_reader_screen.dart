@@ -96,6 +96,17 @@ class _ArticleReaderScreenState extends State<ArticleReaderScreen> {
       appBar: AppBar(
         title: Text(_item.feedTitle, maxLines: 1, overflow: TextOverflow.ellipsis),
         actions: <Widget>[
+          ListenableBuilder(
+            listenable: widget.controller,
+            builder: (context, _) {
+              final later = widget.controller.isLater(_item.id);
+              return IconButton(
+                tooltip: later ? 'Remove from Read Later' : 'Read Later',
+                icon: Icon(later ? Icons.watch_later : Icons.watch_later_outlined),
+                onPressed: () => widget.controller.readLater(_item.id, !later),
+              );
+            },
+          ),
           IconButton(
             tooltip: _item.isBookmarked ? 'Remove bookmark' : 'Bookmark',
             onPressed: _toggleBookmark,

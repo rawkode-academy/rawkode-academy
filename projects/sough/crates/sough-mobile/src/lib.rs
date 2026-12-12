@@ -145,6 +145,21 @@ impl From<ItemScopeDto> for ItemScope {
     }
 }
 
+/// Small reference independent of local feed cache.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SavedInfo {
+    /// Stable item key.
+    pub id: String,
+    /// Saved title.
+    pub title: String,
+    /// Publisher link.
+    pub link: Option<String>,
+    /// Bookmark reason.
+    pub bookmark: bool,
+    /// Reading list reason.
+    pub read_later: bool,
+}
+
 /// Current `ATProto` account and sync status.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct AccountStatus {
@@ -790,7 +805,6 @@ impl SoughClient {
             let _ = session.revoke().await;
         }
         engine.set_transport(None).await;
-        engine.store().set_space_uri(None).await?;
         self.session_store.clear()?;
         Ok(())
     }
@@ -799,6 +813,39 @@ impl SoughClient {
     pub async fn sync_space(&self) -> Result<SyncSummaryInfo> {
         let engine = self.engine().await?;
         Ok(engine.sync_space().await?.into())
+    }
+
+    /// Current inclusive checkpoint.
+    pub async fn caught_up_through(&self) -> Result<Option<i64>> {
+        Ok(self.engine().await?.caught_up_through().await?)
+    }
+    /// Applies an explicit catch-up choice.
+    pub async fn catch_up_through(&self, seconds: i64) -> Result<()> {
+        let engine = self.engine().await?;
+        engine.catch_up_through(seconds).await?;
+        Ok(())
+    }
+    /// Changes Read Later independently of bookmarks.
+    pub async fn read_later(&self, id: String, enabled: bool) -> Result<()> {
+        self.engine().await?.read_later(&id, enabled).await?;
+        Ok(())
+    }
+    /// Lists all deliberate saves, including unsubscribed feeds.
+    pub async fn saved_items(&self) -> Result<Vec<SavedInfo>> {
+        Ok(self
+            .engine()
+            .await?
+            .saved_items()
+            .await?
+            .into_iter()
+            .map(|s| SavedInfo {
+                id: sough_core::model::item_id_for(&s.feed_id, &s.item_guid),
+                title: s.title,
+                link: s.link,
+                bookmark: s.bookmark,
+                read_later: s.read_later,
+            })
+            .collect())
     }
 
     /// Lists active folders.

@@ -263,8 +263,24 @@ fn map_error_response(nsid: &str, status: StatusCode, text: &str) -> Error {
 }
 
 pub(crate) fn parse(nsid: &str, res: Response) -> Result<Value> {
-    let Response { status, text, .. } = res;
+    let Response {
+        status,
+        text,
+        headers,
+    } = res;
     if status.is_success() {
+        // A fast phone must not advance the account through future publications.
+        if nsid == "com.atproto.space.listRecords"
+            && let Some(server) = headers
+                .get(reqwest::header::DATE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(sough_core::feed_parser::parse_feed_date)
+            && server.abs_diff(sough_core::ports::Clock::now_secs(
+                &sough_core::ports::SystemClock,
+            )) > 60
+        {
+            return Err(Error::Conflict("Device and PDS clocks differ by over a minute. Check automatic time before syncing.".into()));
+        }
         return if text.is_empty() {
             Ok(Value::Null)
         } else {
@@ -415,6 +431,17 @@ impl Session {
             did,
             auth: Arc::new(Auth::OAuth(Box::new(auth))),
         })
+    }
+
+    pub(crate) fn ensure_library_scope(&self) -> Result<()> {
+        if let Auth::OAuth(o) = self.auth.as_ref()
+            && !crate::oauth::scopes_cover(&o.expected_scope, &crate::oauth::scope())
+        {
+            return Err(Error::NotAuthorized(
+                "Sign out and reconnect Sough to grant access to saved items and catch-up.".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Revokes session tokens and wipes in-memory secrets.

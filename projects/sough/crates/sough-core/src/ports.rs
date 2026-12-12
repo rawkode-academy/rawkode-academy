@@ -52,6 +52,10 @@ impl Clock for SystemClock {
 /// Local database port storing subscriptions, items, states, queue, downloads and outbox.
 #[async_trait]
 pub trait LocalStore: Send + Sync {
+    /// Reads local sync metadata.
+    async fn meta(&self, key: &str) -> Result<Option<String>>;
+    /// Replaces local sync metadata.
+    async fn set_meta(&self, key: &str, value: Option<&str>) -> Result<()>;
     /// Lists all folders (including tombstones when `include_deleted` is true).
     async fn list_folders(&self, include_deleted: bool) -> Result<Vec<Folder>>;
 
@@ -69,6 +73,14 @@ pub trait LocalStore: Send + Sync {
 
     /// Upserts parsed feed items for `feed_id` (preserving existing item states).
     async fn upsert_items(&self, feed_id: &str, items: &[FeedItem]) -> Result<u32>;
+
+    /// Removes stale cache entries, retaining exceptions and a bounded normal view.
+    async fn prune(
+        &self,
+        feed: &str,
+        through: i64,
+        keep: &std::collections::HashSet<String>,
+    ) -> Result<()>;
 
     /// Queries items joined with subscription metadata, state and download info.
     async fn list_items(&self, filter: &ItemFilter) -> Result<Vec<ItemWithState>>;
@@ -156,6 +168,14 @@ pub trait LocalStore: Send + Sync {
 pub trait SpaceTransport: Send + Sync {
     /// Authenticated account DID.
     fn did(&self) -> &str;
+    /// Checks the expected space without creating it.
+    async fn library_exists(&self) -> Result<bool>;
+    /// Verifies that the account holds a repo in the expected space.
+    async fn library_repo_exists(&self) -> Result<bool> {
+        self.library_exists().await
+    }
+    /// Creates a fixed-key record without overwriting an existing value.
+    async fn create_record(&self, space: &SpaceRef, record: &SpaceRecord) -> Result<()>;
 
     /// Ensures the `academy.rawkode.sough.library` personal space exists and returns its [`SpaceRef`].
     async fn ensure_library_space(&self) -> Result<SpaceRef>;
