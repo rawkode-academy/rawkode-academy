@@ -1,0 +1,478 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:sough/bridge/local_sough_bridge.dart';
+import 'package:sough/bridge/models.dart';
+import 'package:sough/bridge/sough_bridge.dart';
+import 'package:sough/briefings/briefing_android.dart';
+import 'package:sough/briefings/briefing_files.dart';
+import 'package:sough/briefings/genfm.dart';
+import 'package:sough/design_system/design_system.dart';
+import 'package:sough/screens/articles_screen.dart';
+import 'package:sough/screens/settings_screen.dart';
+import 'package:sough/state/sough_controller.dart';
+
+const _key = 'test-key-only';
+const _source = BriefingSource('An article', 1, 0);
+const _created = '{"project":{"project_id":"abc"}}';
+
+class _Android extends LocalSoughBridge {
+  _Android() : super(seedSamples: true);
+  FeedItem? played;
+  @override
+  SoughBackendMode get mode => SoughBackendMode.nativeAndroid;
+  @override
+  Future<void> playEpisode(FeedItem episode) async => played = episode;
+}
+
+class _MemoryFiles implements BriefingFiles {
+  String? project;
+  @override
+  bool isAutoPending() => false;
+  @override
+  Future<bool> claimAutoSource(String text) async => true;
+  final items = <FeedItem>[];
+
+  @override
+  Future<void> remember(String id, {bool fromCar = false}) async =>
+      project = id;
+  @override
+  Future<String?> pending() async => project;
+  @override
+  Future<void> forget() async => project = null;
+  @override
+  Future<List<FeedItem>> episodes() async => items;
+  @override
+  Future<void> remove(FeedItem item) async => items.remove(item);
+  @override
+  Future<void> download(String id, Stream<List<int>> audio) async {
+    final bytes = await audio.expand((e) => e).toList();
+    expect(bytes, [73, 68, 51]);
+    items.add(
+      FeedItem(
+        id: 'briefing:$id',
+        guid: id,
+        feedId: 'briefings',
+        feedTitle: 'Sough',
+        title: 'Test episode',
+        summary: '',
+        downloadedPath: '/test/abc.mp3',
+      ),
+    );
+    await forget();
+  }
+}
+
+class _ManyArticles extends LocalSoughBridge {
+  final offsets = <int>[];
+  @override
+  Future<List<FeedItem>> listItems({
+    ItemScope scope = ItemScope.all,
+    String? feedId,
+    String? folderId,
+    String? query,
+    bool unreadOnly = false,
+    int limit = 200,
+    int offset = 0,
+  }) async {
+    expect(scope, ItemScope.articles);
+    expect(unreadOnly, isTrue);
+    expect(folderId, 'infra');
+    offsets.add(offset);
+    return [
+      for (var i = offset; i < 205 && i < offset + limit; i++) _item('$i'),
+    ];
+  }
+
+  FeedItem _item(String id) => FeedItem(
+    id: id,
+    guid: 'private-id',
+    feedId: 'f1',
+    feedTitle: 'https://example.org/?token=SECRET',
+    title: 'Title $id.',
+    summary: '',
+    link: 'https://example.org/?token=SECRET',
+  );
+
+  @override
+  Future<FeedItemDetail> getItemDetail(String itemId) async => FeedItemDetail(
+    summary: _item(itemId),
+    contentHtml: '<b>SECRET</b>',
+    contentText: 'https://news.example/?token=SECRET ${'long ' * 250}',
+  );
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('reads all unread pages in the chosen folder, without URLs, GUIDs or hidden drops', () async {
+    final bridge = _ManyArticles();
+    final ctrl = SoughController(bridge: bridge);
+    addTearDown(ctrl.dispose);
+    final source = await BriefingSource.collect(ctrl, 'infra');
+    expect(bridge.offsets, [0, 200]);
+    expect(source.count, 205);
+    expect(source.shortened, 205);
+    expect(source.text.length, lessThanOrEqualTo(100000));
+    expect(source.text, contains('Title 204.'));
+    expect(source.text, isNot(contains('SECRET')));
+    expect(source.text, isNot(contains('private-id')));
+  });
+
+  test(
+    'respects read state, excludes podcasts and does not move catch-up',
+    () async {
+      final bridge = _Android();
+      final ctrl = SoughController(bridge: bridge);
+      addTearDown(ctrl.dispose);
+      await ctrl.initialise();
+      await bridge.markItemRead('art_sample_material_you', true);
+      final before = await bridge.caughtUpThrough();
+      final source = await BriefingSource.collect(ctrl, null);
+      expect(source.count, 1);
+      expect(source.text, contains('Personal Spaces'));
+      expect(source.text, isNot(contains('Calm Reading')));
+      await expectLater(
+        BriefingSource.collect(ctrl, 'fld_podcasts_sample'),
+        throwsA(isA<BriefingError>()),
+      );
+      expect(await bridge.caughtUpThrough(), before);
+      expect((await bridge.countNewItems()).articles, 1);
+    },
+  );
+
+  for (final hosts in Hosts.values) {
+    test(
+      'GenFM sends only text and ${hosts.name} host mode, no redirect or duplicate create',
+      () async {
+        final requests = <http.Request>[];
+        final api = GenFm(
+          MockClient((r) async {
+            requests.add(r);
+            return http.Response(_created, 200);
+          }),
+          _key,
+        );
+        expect(await api.create(_source, hosts, '  In Scots  '), 'abc');
+        final r = requests.single;
+        expect(r.method, 'POST');
+        expect(
+          r.url.toString(),
+          'https://api.elevenlabs.io/v1/studio/podcasts',
+        );
+        expect(r.headers['xi-api-key'], _key);
+        expect(r.followRedirects, isFalse);
+        expect(r.body, isNot(contains(_key)));
+        final body = jsonDecode(r.body) as Map<String, dynamic>;
+        expect(body['source'], {'type': 'text', 'text': 'An article'});
+        expect(body['instructions_prompt'], 'In Scots');
+        final type = hosts == Hosts.one ? 'bulletin' : 'conversation';
+        final mode = body['mode'] as Map;
+        expect(mode['type'], type);
+        final voices = mode[type] as Map;
+        expect(voices['host_voice_id'], isNotEmpty);
+        expect(voices.containsKey('guest_voice_id'), hosts == Hosts.two);
+        expect(voices['guest_voice_id'], isNot(voices['host_voice_id']));
+      },
+    );
+  }
+
+  test(
+    'rejects long instructions and invalid IDs before any network call',
+    () async {
+      final api = GenFm(
+        MockClient((r) async => fail('unexpected API request')),
+        _key,
+      );
+      await expectLater(
+        api.create(_source, Hosts.one, 'x' * 3001),
+        throwsA(isA<BriefingError>()),
+      );
+      await expectLater(
+        api.snapshot('../elsewhere'),
+        throwsA(isA<BriefingError>()),
+      );
+    },
+  );
+
+  test(
+    'never surfaces server echoes or repeats a rejected paid request',
+    () async {
+      var calls = 0;
+      final api = GenFm(
+        MockClient((r) async {
+          calls++;
+          return http.Response('$_key private content', 403);
+        }),
+        _key,
+      );
+      await expectLater(
+        api.create(_source, Hosts.one, ''),
+        throwsA(
+          isA<BriefingError>()
+              .having((e) => e.message, 'error', isNot(contains(_key)))
+              .having(
+                (e) => e.message,
+                'error',
+                isNot(contains('private content')),
+              ),
+        ),
+      );
+      expect(calls, 1);
+    },
+  );
+
+  test(
+    'pending conversion waits; failed creation stops; non-audio is rejected',
+    () async {
+      final responses = [
+        http.Response('{"state":"converting"}', 200),
+        http.Response('{"state":"default"}', 200),
+        http.Response('{"snapshots":[]}', 200),
+        http.Response('{"creation_meta":{"status":"failed"}}', 200),
+        http.Response('{}', 200, headers: {'content-type': 'application/json'}),
+      ];
+      final api = GenFm(MockClient((_) async => responses.removeAt(0)), _key);
+      expect(await api.snapshot('abc'), isNull);
+      expect(await api.snapshot('abc'), isNull);
+      await expectLater(api.snapshot('abc'), throwsA(isA<BriefingError>()));
+      await expectLater(
+        api.audio('abc', 's').drain<void>(),
+        throwsA(isA<BriefingError>()),
+      );
+      expect(responses, isEmpty);
+    },
+  );
+
+  test('partial audio never becomes playable; restart and complete the same project', () async {
+    final dir = await Directory.systemTemp.createTemp('sough-test-');
+    addTearDown(() => dir.delete(recursive: true));
+    final files = BriefingFiles(dir);
+    await files.remember('abc');
+    await expectLater(
+      files.download('abc', Stream.error(const BriefingError('offline'))),
+      throwsA(isA<BriefingError>()),
+    );
+    expect(await files.episodes(), isEmpty);
+    expect(dir.listSync().length, 1);
+    final resumed = BriefingFiles(dir);
+    expect(await resumed.pending(), 'abc');
+    await resumed.download('abc', Stream.value([73, 68, 51]));
+    expect(await resumed.pending(), isNull);
+    final item = (await resumed.episodes()).single;
+    expect(item.id, 'briefing:abc');
+    expect(File(item.downloadedPath!).readAsBytesSync(), [73, 68, 51]);
+    await resumed.remove(item);
+    expect(await resumed.episodes(), isEmpty);
+  });
+
+  test('valid streamed audio is written to the private store', () async {
+    final dir = await Directory.systemTemp.createTemp('sough-audio-');
+    addTearDown(() => dir.delete(recursive: true));
+    final files = BriefingFiles(dir);
+    final api = GenFm(
+      MockClient(
+        (request) async => http.Response.bytes(
+          [73, 68, 51],
+          200,
+          headers: {'content-type': 'audio/mpeg'},
+        ),
+      ),
+      _key,
+    );
+    await files.remember('abc');
+    await files.download('abc', api.audio('abc', 'snap'));
+    expect((await files.episodes()).single.id, 'briefing:abc');
+    expect(await files.pending(), isNull);
+  });
+
+  testWidgets(
+    'Android Settings saves a masked key and removes it without showing it again',
+    (tester) async {
+      final ctrl = SoughController(bridge: _Android());
+      final theme = ThemeController();
+      addTearDown(ctrl.dispose);
+      addTearDown(theme.dispose);
+      String? stored;
+      var optedIn = false;
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(BriefingFiles.channel, (call) async {
+        if (call.method == 'hasElevenLabsKey') return stored != null;
+        if (call.method == 'autoBriefingsEnabled') return optedIn;
+        if (call.method == 'setAutoBriefingsEnabled') {
+          optedIn = call.arguments as bool;
+          return null;
+        }
+        expect(call.method, 'setElevenLabsKey');
+        stored = (call.arguments as Map)['key'] as String?;
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(BriefingFiles.channel, null),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SettingsScreen(controller: ctrl, themeController: theme),
+          ),
+        ),
+      );
+      final tile = find.text('ElevenLabs API key');
+      await tester.ensureVisible(tile);
+      await tester.pumpAndSettle();
+      await tester.tap(tile);
+      await tester.pumpAndSettle();
+      final field = find.widgetWithText(TextField, 'API key');
+      expect(tester.widget<TextField>(field).obscureText, isTrue);
+      await tester.enterText(field, _key);
+      await tester.tap(find.text('Save key'));
+      await tester.pumpAndSettle();
+      expect(stored, _key);
+      expect(optedIn, isFalse);
+      final toggle = find.text('Generate from Android Auto');
+      await tester.ensureVisible(toggle);
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(optedIn, isFalse);
+      await tester.tap(find.text('Allow paid generation'));
+      await tester.pumpAndSettle();
+      expect(optedIn, isTrue);
+      await tester.ensureVisible(tile);
+      await tester.tap(tile);
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+      await tester.tap(find.text('Remove key'));
+      await tester.pumpAndSettle();
+      expect(stored, isNull);
+    },
+  );
+
+  testWidgets('Articles offers briefings on Android only', (tester) async {
+    for (final bridge in [LocalSoughBridge(), _Android()]) {
+      final ctrl = SoughController(bridge: bridge);
+      addTearDown(ctrl.dispose);
+      await ctrl.initialise();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ArticlesScreen(
+              key: ObjectKey(bridge),
+              controller: ctrl,
+              onAddFeed: () {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byTooltip('Audio briefings'),
+        bridge is _Android ? findsOneWidget : findsNothing,
+      );
+    }
+  });
+
+  testWidgets(
+    'confirm before sending; resume without paying again, play locally, leave articles unread',
+    (tester) async {
+      final bridge = _Android();
+      final ctrl = SoughController(bridge: bridge);
+      addTearDown(ctrl.dispose);
+      await ctrl.initialise();
+      final files = _MemoryFiles();
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        BriefingFiles.channel,
+        (call) async => switch (call.method) {
+          'hasElevenLabsKey' || 'acquireBriefing' => true,
+          'readElevenLabsKey' => _key,
+          _ => null,
+        },
+      );
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(BriefingFiles.channel, null),
+      );
+      final calls = <http.Request>[];
+      final responses = [
+        http.Response(_created, 200),
+        http.Response('busy', 429),
+        http.Response('{"state":"default"}', 200),
+        http.Response('{"snapshots":[{"project_snapshot_id":"snap"}]}', 200),
+        http.Response.bytes(
+          [73, 68, 51],
+          200,
+          headers: {'content-type': 'audio/mpeg'},
+        ),
+      ];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: BriefingScreen(
+            controller: ctrl,
+            openFiles: () async => files,
+            clientFactory: () => MockClient((request) async {
+              calls.add(request);
+              return responses.removeAt(0);
+            }),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('All folders'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Systems & Protocol').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Two hosts'));
+      await tester.enterText(find.byType(TextField), 'Explain upgrade risks');
+      await tester.tap(find.text('Review before generating'));
+      // The progress indicator under the confirmation dialog keeps animating.
+      await tester.pump();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 450));
+      expect(find.text('Send 2 unread articles?'), findsOneWidget);
+      expect(find.textContaining('paid credits'), findsOneWidget);
+      expect(calls, isEmpty);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(calls, isEmpty);
+      await tester.tap(find.text('Review before generating'));
+      // The progress indicator under the confirmation dialog keeps animating.
+      await tester.pump();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 450));
+      await tester.tap(find.text('Send and generate'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(calls, hasLength(2));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(files.project, 'abc');
+      expect(find.textContaining('rate limited'), findsOneWidget);
+      await tester.tap(find.text('Resume existing project'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(calls.map((r) => '${r.method} ${r.url.path}'), [
+        'POST /v1/studio/podcasts',
+        'GET /v1/studio/projects/abc',
+        'GET /v1/studio/projects/abc',
+        'GET /v1/studio/projects/abc/snapshots',
+        'POST /v1/studio/projects/abc/snapshots/snap/stream',
+      ]);
+      expect(calls.first.body, contains('conversation'));
+      expect(calls.first.body, contains('Explain upgrade risks'));
+      expect(calls.last.body, contains('convert_to_mpeg'));
+      // Allow the stream cancellation future to cross the fake-clock zone.
+      for (var i = 0; i < 4 && files.project != null; i++) {
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(files.project, isNull);
+      await tester.tap(find.text('Test episode'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(bridge.played?.id, 'briefing:abc');
+      expect((await bridge.countNewItems()).articles, 2);
+    },
+  );
+}

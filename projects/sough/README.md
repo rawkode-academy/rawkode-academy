@@ -85,6 +85,52 @@ older than 24 hours and protects saves, Up Next, downloads and active playback.
 Local resume positions and first-seen identifiers can outlive the cached body.
 The cache policy does not expire deliberate saves.
 
+## Audio briefings on Android
+
+In **Settings → Audio briefings**, add an ElevenLabs API key with Studio
+access. A paid plan and credits are required. Sough protects the key with
+Google Tink and Android Keystore. Replace or remove it in the same place.
+
+In **Articles**, tap the voice icon. Choose all unread articles or a folder,
+one host (bulletin) or two (conversation), and optional instructions. Check
+the count before you choose **Send and generate**. This sends cached titles,
+article text or summaries, and your instructions to [ElevenLabs
+Studio](https://elevenlabs.io/docs/api-reference/studio/create-podcast).
+It can include private content. Sough does not send feed URLs as sources.
+The local 100,000-character budget is shared across articles; Sough tells
+you how many are shortened. For more than 781 articles, pick a smaller folder.
+
+Return to **Audio briefings** to resume a pending project or play and delete
+downloaded episodes. A resume checks the existing Studio project rather than
+paying for another one. If submission is interrupted before an ID comes back,
+check Studio before trying again. Removing a local episode or forgetting a
+project does not delete it from ElevenLabs or cancel charges.
+
+Audio stays in private app storage, with a 64 MiB limit per episode. These
+briefings never enter your synced Up Next queue. Generating or playing one
+does not mark articles read or change the catch-up time.
+
+### Android Auto (on demand only)
+
+While parked, save your key and separately enable **Generate from Android Auto**
+in Settings. A key alone does not opt you in. Each new request sends all
+unread article titles and cached text (including private content) to ElevenLabs
+for a one-host briefing. It costs credits and leaves a Studio project on the
+provider, even after local deletion. Studio does not offer zero retention.
+
+On Android Auto hosts supporting custom browse actions, use **Up Next → Audio
+briefings** and tap the **Generate all unread · paid** action on that row.
+Opening the folder, reconnecting and playing audio never generate a briefing.
+Hosts without browse actions can only play completed briefings. Reopen Up Next
+to check status if your display caches it. Open Audio briefings and select a
+completed recording to play it. Playback never starts automatically.
+
+A car request can run without opening Sough on the phone. If Android stops
+the process, tap again to resume an existing car project. Phone projects must
+be resumed on the phone. A repeat tap with unchanged input does not resubmit,
+even when the provider never returned an ID. In that case check Studio when
+parked before deciding whether to retry manually on the phone.
+
 ## Reset a failed sync from Android
 
 Keep other devices offline until the rebuild finishes. Older clients can

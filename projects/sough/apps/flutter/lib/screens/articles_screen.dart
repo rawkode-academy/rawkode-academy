@@ -1,6 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../bridge/models.dart';
+import '../bridge/sough_bridge.dart';
+import '../briefings/briefing_widgets.dart';
 import '../design_system/design_system.dart';
 import '../state/sough_controller.dart';
 import '../widgets/item_rows.dart';
@@ -75,6 +77,7 @@ class _ArticlesScreenState extends State<ArticlesScreen> {
                 pinned: true,
                 title: const Text('Articles'),
                 actions: <Widget>[
+                  if (controller.bridge.mode == SoughBackendMode.nativeAndroid) briefingAction(controller),
                   IconButton(
                     tooltip: 'Search',
                     icon: const Icon(Icons.search),

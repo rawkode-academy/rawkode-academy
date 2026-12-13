@@ -52,7 +52,7 @@ class _NowPlayingSheetBodyState extends State<_NowPlayingSheetBody> {
     if (epId == _loadedEpisodeId) return;
     _loadedEpisodeId = epId;
     _detail = null;
-    if (epId == null) return;
+    if (epId == null || epId.startsWith('briefing:')) return;
     widget.controller.getItemDetail(epId).then((detail) {
       if (!mounted || widget.controller.playback.episodeId != epId) return;
       setState(() => _detail = detail);
@@ -132,7 +132,7 @@ class _NowPlayingSheetBodyState extends State<_NowPlayingSheetBody> {
                           style: textTheme.titleSmall?.copyWith(color: scheme.onSurfaceVariant),
                         ),
                       ),
-                      if (id != null)
+                      if (id != null && !id.startsWith('briefing:'))
                         TextButton.icon(
                           onPressed: played || _markingPlayed ? null : () => _markPlayed(id),
                           icon: Icon(played ? Icons.check_circle : Icons.check_circle_outline),

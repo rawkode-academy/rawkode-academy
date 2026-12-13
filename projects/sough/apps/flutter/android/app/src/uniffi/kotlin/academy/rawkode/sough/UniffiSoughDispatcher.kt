@@ -18,27 +18,23 @@ import academy.rawkode.sough.core.SoughException
 import academy.rawkode.sough.core.SubscriptionInfo
 import academy.rawkode.sough.core.SubscriptionUpdate
 import academy.rawkode.sough.core.SyncSummaryInfo
-import androidx.fragment.app.FragmentActivity
 import io.flutter.plugin.common.MethodCall
 
 internal fun createNativeDispatcher(
-    activity: FragmentActivity,
+    app: SoughApplication,
     openUrl: (String) -> Unit,
     onSignInEnded: () -> Unit,
 ): SoughNativeDispatcher = UniffiSoughDispatcher(
-    activity = activity,
+    app = app,
     openUrl = openUrl,
     onSignInEnded = onSignInEnded,
 )
 
 private class UniffiSoughDispatcher(
-    private val activity: FragmentActivity,
+    private val app: SoughApplication,
     private val openUrl: (String) -> Unit,
     private val onSignInEnded: () -> Unit,
 ) : SoughNativeDispatcher {
-
-    private val app: SoughApplication
-        get() = activity.application as SoughApplication
 
     private val client: SoughClient
         get() = app.client

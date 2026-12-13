@@ -5,6 +5,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import java.io.File
 
 class SoughApplication : Application() {
+    internal val briefings by lazy { AutoBriefings(this) }
     internal val playedEpisodes = MutableSharedFlow<String>()
 
     val soughDataDir: File by lazy {

@@ -36,6 +36,8 @@ import kotlinx.coroutines.guava.future
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.text.DateFormat
+import java.util.Date
 
 /**
  * Jetpack Media3 [MediaLibraryService] powering background podcast playback,
@@ -44,6 +46,15 @@ import java.io.File
  */
 @OptIn(UnstableApi::class)
 class SoughMediaLibraryService : MediaLibraryService() {
+
+    private val briefings: AutoBriefings get() = (application as SoughApplication).briefings
+    private val generateBriefing = SessionCommand(GENERATE_BRIEFING, Bundle.EMPTY)
+
+    private fun isCar(session: MediaSession, controller: MediaSession.ControllerInfo): Boolean =
+        controller.isTrusted && controller.isPackageNameVerified && session.isAutoCompanionController(controller)
+
+    private fun supportsBriefings(session: MediaSession, controller: MediaSession.ControllerInfo): Boolean =
+        isCar(session, controller) && controller.maxCommandsForMediaItems > 0
 
     private val markPlayed = SessionCommand("academy.rawkode.sough.MARK_PLAYED", Bundle.EMPTY)
 
@@ -111,7 +122,8 @@ class SoughMediaLibraryService : MediaLibraryService() {
                 }
                 val status = mediaItem?.mediaMetadata?.extras?.getInt(MediaConstants.EXTRAS_KEY_COMPLETION_STATUS)
                 mediaLibrarySession?.setMediaButtonPreferences(
-                    listOf(playedButton(status == MediaConstants.EXTRAS_VALUE_COMPLETION_STATUS_FULLY_PLAYED)),
+                    if (mediaItem?.mediaId?.startsWith(BRIEFING_PREFIX) == true) emptyList()
+                    else listOf(playedButton(status == MediaConstants.EXTRAS_VALUE_COMPLETION_STATUS_FULLY_PLAYED)),
                 )
                 checkpointActiveEpisode(force = true)
             }
@@ -162,12 +174,28 @@ class SoughMediaLibraryService : MediaLibraryService() {
 
         val session = MediaLibrarySession.Builder(this, player, LibraryCallback())
             .setId(SESSION_ID)
+            .setCommandButtonsForMediaItems(
+                listOf(
+                    CommandButton.Builder(CommandButton.ICON_RADIO)
+                        .setIconUri(Uri.parse("android.resource://$packageName/${R.drawable.ic_sough_notification}"))
+                        .setDisplayName("Generate all unread · paid")
+                        .setSessionCommand(generateBriefing)
+                        .build(),
+                ),
+            )
             .setMediaButtonPreferences(listOf(playedButton(false)))
             .setSessionActivity(sessionActivityPendingIntent)
             .build()
 
         exoPlayer = player
         mediaLibrarySession = session
+
+        serviceScope.launch {
+            briefings.changes.collect {
+                session.notifyChildrenChanged(QUEUE_ID, Int.MAX_VALUE, null)
+                session.notifyChildrenChanged(BRIEFINGS_ID, Int.MAX_VALUE, null)
+            }
+        }
 
         serviceScope.launch {
             runCatching {
@@ -219,7 +247,9 @@ class SoughMediaLibraryService : MediaLibraryService() {
             if (controller.isTrusted) {
                 result.setAvailableSessionCommands(
                     MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS
-                        .buildUpon().add(markPlayed).build(),
+                        .buildUpon().add(markPlayed)
+                        .apply { if (supportsBriefings(session, controller)) add(generateBriefing) }
+                        .build(),
                 )
             }
             return Futures.immediateFuture(result.build())
@@ -231,6 +261,18 @@ class SoughMediaLibraryService : MediaLibraryService() {
             customCommand: SessionCommand,
             args: Bundle,
         ): ListenableFuture<SessionResult> {
+            // This is the only dispatch point. Browsing, media resolution,
+            // search, reconnection and playback resumption are read-only.
+            if (customCommand == generateBriefing) {
+                val allowed = supportsBriefings(session, controller) &&
+                    args.getString(MediaConstants.EXTRA_KEY_MEDIA_ID) == BRIEFINGS_ID
+                val code = when {
+                    !allowed || !briefings.enabled() -> SessionError.ERROR_NOT_SUPPORTED
+                    !briefings.start() -> SessionError.ERROR_INVALID_STATE
+                    else -> SessionResult.RESULT_SUCCESS
+                }
+                return Futures.immediateFuture(SessionResult(code))
+            }
             if (customCommand != markPlayed || !controller.isTrusted) {
                 return Futures.immediateFuture(SessionResult(SessionError.ERROR_NOT_SUPPORTED))
             }
@@ -312,8 +354,21 @@ class SoughMediaLibraryService : MediaLibraryService() {
                 val offset = browseOffset(page, safeLimit)
                 val items = when {
                     parentId == ROOT_ID -> rootCategories().drop(offset).take(safeLimit)
-                    parentId == QUEUE_ID -> runtime.listQueue()
-                        .drop(offset).take(safeLimit).map(::episodeToMediaItem)
+                    parentId == QUEUE_ID -> {
+                        val folder = briefingFolder(session, browser)
+                        val queue = runtime.listQueue()
+                        val first = if (folder == null) 0 else 1
+                        buildList {
+                            if (offset == 0 && folder != null) add(folder)
+                            addAll(queue.drop((offset - first).coerceAtLeast(0))
+                                .take(safeLimit - size).map(::episodeToMediaItem))
+                        }
+                    }
+                    parentId == BRIEFINGS_ID && isCar(session, browser) && briefings.enabled() ->
+                        BriefingStorage.directory(applicationContext).listFiles().orEmpty()
+                            .filter { it.isFile && it.length() > 0L && BRIEFING_FILE.matches(it.name) }
+                            .sortedByDescending { it.lastModified() }.drop(offset).take(safeLimit)
+                            .map(::briefingItem)
                     parentId == PODCASTS_ID -> runtime.listAutoPodcasts()
                         .sortedWith(
                             compareByDescending<AutoPodcastRecord> { it.unplayedCount > 0 }
@@ -339,6 +394,14 @@ class SoughMediaLibraryService : MediaLibraryService() {
             browser: MediaSession.ControllerInfo,
             mediaId: String,
         ): ListenableFuture<LibraryResult<MediaItem>> {
+            if (mediaId == BRIEFINGS_ID || mediaId.startsWith(BRIEFING_PREFIX)) {
+                return serviceScope.future(Dispatchers.IO) {
+                    val item = if (mediaId == BRIEFINGS_ID) briefingFolder(session, browser)
+                        else localBriefing(session, browser, mediaId)
+                    if (item == null) LibraryResult.ofError(SessionError.ERROR_BAD_VALUE)
+                    else LibraryResult.ofItem(item, null)
+                }
+            }
             val epId = extractEpisodeId(mediaId)
                 ?: return Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
             return serviceScope.future(Dispatchers.IO) {
@@ -390,7 +453,11 @@ class SoughMediaLibraryService : MediaLibraryService() {
             return serviceScope.future(Dispatchers.IO) {
                 val resolved = mutableListOf<MediaItem>()
                 for (item in mediaItems) {
-                    resolved.add(resolveMediaItem(item))
+                    if (item.mediaId.startsWith(BRIEFING_PREFIX)) {
+                        resolved.add(requireNotNull(localBriefing(mediaSession, controller, item.mediaId)))
+                    } else {
+                        resolved.add(resolveMediaItem(item))
+                    }
                 }
                 resolved
             }
@@ -407,6 +474,10 @@ class SoughMediaLibraryService : MediaLibraryService() {
                 val resolved = mutableListOf<MediaItem>()
                 var resumePos = startPositionMs
                 for ((idx, item) in mediaItems.withIndex()) {
+                    if (item.mediaId.startsWith(BRIEFING_PREFIX)) {
+                        resolved.add(requireNotNull(localBriefing(mediaSession, controller, item.mediaId)))
+                        continue
+                    }
                     val epId = extractEpisodeId(item.mediaId)
                     val ep = epId?.let { runtime.getEpisode(it) }
                     val finalItem = if (ep != null) {
@@ -457,6 +528,51 @@ class SoughMediaLibraryService : MediaLibraryService() {
             val ep = runtime.getEpisode(epId) ?: return item
             return episodeToMediaItem(ep)
         }
+    }
+
+    private fun briefingFolder(session: MediaSession, browser: MediaSession.ControllerInfo): MediaItem? {
+        if (!isCar(session, browser) || !briefings.enabled()) return null
+        val supported = supportsBriefings(session, browser)
+        val metadata = MediaMetadata.Builder()
+            .setTitle("Audio briefings")
+            .setSubtitle(if (supported) briefings.status else "Generation unavailable on this display")
+            .setIsBrowsable(true)
+            .setIsPlayable(false)
+            .setMediaType(MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS)
+        if (supported && briefings.status != AutoBriefings.BUSY) {
+            metadata.setSupportedCommands(listOf(GENERATE_BRIEFING))
+        }
+        return MediaItem.Builder().setMediaId(BRIEFINGS_ID).setMediaMetadata(metadata.build()).build()
+    }
+
+    private fun localBriefing(
+        session: MediaSession,
+        controller: MediaSession.ControllerInfo,
+        mediaId: String,
+    ): MediaItem? {
+        if (controller.uid != applicationInfo.uid && !(isCar(session, controller) && briefings.enabled())) return null
+        val name = mediaId.removePrefix(BRIEFING_PREFIX) + ".mp3"
+        if (!BRIEFING_FILE.matches(name)) return null
+        val file = File(BriefingStorage.directory(applicationContext), name)
+        return if (file.isFile && file.length() > 0L) briefingItem(file) else null
+    }
+
+    private fun briefingItem(file: File): MediaItem {
+        val date = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(file.lastModified()))
+        return MediaItem.Builder()
+            .setMediaId(BRIEFING_PREFIX + file.nameWithoutExtension)
+            .setUri(Uri.fromFile(file))
+            .setMimeType("audio/mpeg")
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle("Briefing · $date")
+                    .setArtist("Sough · ElevenLabs")
+                    .setIsBrowsable(false)
+                    .setIsPlayable(true)
+                    .setMediaType(MediaMetadata.MEDIA_TYPE_PODCAST_EPISODE)
+                    .build(),
+            )
+            .build()
     }
 
     private fun rootCategories(): List<MediaItem> = listOf(
@@ -560,11 +676,15 @@ class SoughMediaLibraryService : MediaLibraryService() {
         private const val SESSION_ID = "sough_media_session"
         private const val ROOT_ID = "sough://root"
         private const val QUEUE_ID = "sough://queue"
+        private const val BRIEFINGS_ID = "sough://briefings"
+        private const val GENERATE_BRIEFING = "academy.rawkode.sough.GENERATE_UNREAD"
+        private val BRIEFING_FILE = Regex("[A-Za-z0-9_-]{1,128}[.]mp3")
         private const val DOWNLOADS_ID = "sough://downloads"
         private const val LATEST_ID = "sough://latest"
         private const val PODCASTS_ID = "sough://podcasts"
         private const val FEED_PREFIX = "sough://feed/"
         const val EPISODE_PREFIX = "sough://episode/"
+        const val BRIEFING_PREFIX = "${EPISODE_PREFIX}briefing:"
         const val EXTRA_FEED_ID = "sough.feedId"
         const val EXTRA_EPISODE_ID = "sough.episodeId"
         const val EXTRA_AUDIO_URL = "sough.audioUrl"
@@ -576,7 +696,9 @@ class SoughMediaLibraryService : MediaLibraryService() {
         private const val DEFAULT_SKIP_FORWARD_MS = 30_000L
 
         fun extractEpisodeId(mediaId: String?): String? {
-            if (mediaId.isNullOrBlank()) return null
+            // Device-only briefings are not library episodes. Never checkpoint,
+            // mark played, or consume a synced queue entry for one.
+            if (mediaId.isNullOrBlank() || mediaId.startsWith(BRIEFING_PREFIX)) return null
             return if (mediaId.startsWith(EPISODE_PREFIX)) {
                 mediaId.removePrefix(EPISODE_PREFIX)
             } else {

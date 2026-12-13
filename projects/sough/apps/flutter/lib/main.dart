@@ -4,9 +4,14 @@ import 'package:material_ui/material_ui.dart';
 
 import 'bridge/method_channel_bridge.dart';
 import 'bridge/sough_bridge.dart';
+import 'briefings/auto_briefing_stub.dart'
+    if (dart.library.io) 'briefings/auto_briefing.dart';
 import 'design_system/design_system.dart';
 import 'screens/app_shell.dart';
 import 'state/sough_controller.dart';
+
+@pragma('vm:entry-point')
+Future<void> autoBriefingMain() => startCarBriefing();
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
