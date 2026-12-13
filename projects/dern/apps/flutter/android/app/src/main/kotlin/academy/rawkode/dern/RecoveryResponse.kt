@@ -1,6 +1,7 @@
 package academy.rawkode.dern
 
 import java.util.Base64
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** Only fixed descriptions may leave the credential callback. Provider errors can contain JSON. */
@@ -26,15 +27,41 @@ internal object RecoveryResponse {
         return bytes
     }
 
-    // Use resident credential discovery for both enrolment and recovery. The caller still
-    // checks the returned rawId against the newly registered ID before accepting an assertion.
-    fun verificationRequest(domain: String, challenge: ByteArray, prfInput: ByteArray): JSONObject =
-        JSONObject()
+    // Do not constrain transports. A synced passkey can have several transports.
+    fun verificationRequest(
+        domain: String, challenge: ByteArray, prfInput: ByteArray, target: ByteArray? = null
+    ): JSONObject {
+        val request = JSONObject()
             .put("rpId", domain).put("challenge", encode(challenge))
             .put("userVerification", "required").put("timeout", 90000)
             .put("extensions", JSONObject().put("prf", JSONObject().put(
                 "eval", JSONObject().put("first", encode(prfInput))
             )))
+        if (target != null) {
+            request.put("allowCredentials", JSONArray().put(
+                JSONObject().put("type", "public-key").put("id", encode(target))
+            ))
+        }
+        return request
+    }
+
+    enum class Lookup { EXACT, BROWSE, CANCEL }
+
+    // Only a missing credential or a well-formed but different ID allows another lookup.
+    // Never retry malformed responses, cancellation, missing PRF or signature failures.
+    suspend fun enrolledAssertion(
+        expected: ByteArray,
+        lookup: suspend (ByteArray?) -> JSONObject?,
+        choose: suspend (mismatch: Boolean) -> Lookup
+    ): JSONObject {
+        var mode = Lookup.EXACT
+        while (true) {
+            val result = lookup(if (mode == Lookup.EXACT) expected else null)
+            if (result != null && bytes(result, "rawId").contentEquals(expected)) return result
+            mode = choose(result != null)
+            if (mode == Lookup.CANCEL) throw RecoveryFailure("Verification stopped. The saved passkey was not enrolled.")
+        }
+    }
 
     fun checkRegistration(json: JSONObject) {
         // Missing extension output at creation is inconclusive. Always require PRF on assertion.
