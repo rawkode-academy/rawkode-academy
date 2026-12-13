@@ -200,6 +200,110 @@ void main() {
   );
 
   test(
+    'only known codes are shown and each denied step is identified',
+    () async {
+      var calls = 0;
+      final api = GenFm(
+        MockClient((r) async {
+          calls++;
+          if (calls == 3) return http.Response('{"state":"default"}', 200);
+          final detail = switch (calls) {
+            1 => {'code': 'missing_permissions'},
+            2 => {'status': 'invalid_api_key'},
+            4 => {'code': 'quota_exceeded'},
+            6 => {'code': 'insufficient_permissions'},
+            _ => {'status': 'payment_required'},
+          };
+          return http.Response(
+            jsonEncode({
+              'detail': {...detail, 'message': _key},
+            }),
+            switch (calls) {
+              1 => 403,
+              5 => 402,
+              _ => 401,
+            },
+          );
+        }),
+        _key,
+      );
+      Matcher denied(String text) => throwsA(
+        isA<BriefingError>().having(
+          (e) => e.message,
+          'message',
+          allOf(contains(text), isNot(contains(_key))),
+        ),
+      );
+      await expectLater(
+        api.create(_source, Hosts.one, ''),
+        denied('submit · HTTP 403 · missing_permissions'),
+      );
+      await expectLater(
+        api.snapshot('abc'),
+        denied('poll · HTTP 401 · invalid_api_key'),
+      );
+      await expectLater(
+        api.snapshot('abc'),
+        denied('snapshot · HTTP 401 · quota_exceeded'),
+      );
+      await expectLater(
+        api.audio('abc', 'snap').drain<void>(),
+        denied('audio · HTTP 402 · payment_required'),
+      );
+      await expectLater(
+        api.checkKey(),
+        denied('key check · HTTP 401 · insufficient_permissions'),
+      );
+      expect(calls, 6);
+    },
+  );
+
+  test('key check is one read, does not parse projects, and fails closed on unsafe codes', () async {
+    for (final body in [
+      'private project',
+      jsonEncode({
+        'detail': {'code': _key, 'status': 'unknown'},
+      }),
+      jsonEncode({
+        'detail': {'status': 'invalid_api_key', 'message': 'x' * 8192},
+      }),
+      '<private>',
+    ]) {
+      var calls = 0;
+      final api = GenFm(
+        MockClient((r) async {
+          calls++;
+          expect(r.method, 'GET');
+          expect(
+            r.url.toString(),
+            'https://api.elevenlabs.io/v1/studio/projects',
+          );
+          expect(r.followRedirects, isFalse);
+          expect(r.body, isEmpty);
+          expect(r.headers['xi-api-key'], _key);
+          return http.Response(body, body == 'private project' ? 200 : 401);
+        }),
+        _key,
+      );
+      if (body == 'private project') {
+        await api.checkKey();
+      } else {
+        await expectLater(
+          api.checkKey(),
+          throwsA(
+            isA<BriefingError>().having(
+              (e) => e.message,
+              'message',
+              'ElevenLabs key check · HTTP 401. Studio denied access. Check the saved key and Projects permissions.',
+            ),
+          ),
+        );
+      }
+      expect(calls, 1);
+    }
+  });
+
+  test(
     'never surfaces server echoes or repeats a rejected paid request',
     () async {
       var calls = 0;
@@ -302,6 +406,7 @@ void main() {
       final messenger = tester.binding.defaultBinaryMessenger;
       messenger.setMockMethodCallHandler(BriefingFiles.channel, (call) async {
         if (call.method == 'hasElevenLabsKey') return stored != null;
+        if (call.method == 'readElevenLabsKey') return stored;
         if (call.method == 'autoBriefingsEnabled') return optedIn;
         if (call.method == 'setAutoBriefingsEnabled') {
           optedIn = call.arguments as bool;
@@ -333,6 +438,24 @@ void main() {
       await tester.pumpAndSettle();
       expect(stored, _key);
       expect(optedIn, isFalse);
+      final check = find.text('Test saved key');
+      await tester.ensureVisible(check);
+      var checks = 0;
+      await http.runWithClient(
+        () async {
+          await tester.tap(check);
+          await tester.pumpAndSettle();
+        },
+        () => MockClient((r) async {
+          checks++;
+          expect(r.method, 'GET');
+          return http.Response('private project', 200);
+        }),
+      );
+      expect(checks, 1);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Studio read access works'), findsOneWidget);
+      expect(find.textContaining('private project'), findsNothing);
       final toggle = find.text('Generate from Android Auto');
       await tester.ensureVisible(toggle);
       await tester.tap(toggle);

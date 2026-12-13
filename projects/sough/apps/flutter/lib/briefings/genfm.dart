@@ -115,7 +115,7 @@ class GenFm {
       );
     }
     final mode = hosts == Hosts.two ? 'conversation' : 'bulletin';
-    final result = await _json('/podcasts', {
+    final result = await _json('submit', '/podcasts', {
       'model_id': 'eleven_multilingual_v2',
       'quality_preset': 'standard',
       'mode': {
@@ -136,7 +136,7 @@ class GenFm {
   /// GenFM automatically converts the project. Never POST a second conversion.
   Future<String?> snapshot(String project) async {
     final path = '/projects/${checkedId(project)}';
-    final status = await _json(path);
+    final status = await _json('poll', path);
     if (status['creation_meta'] case {'status': 'failed'}) {
       throw const BriefingError(
         'ElevenLabs could not create the podcast. Check Studio.',
@@ -147,13 +147,15 @@ class GenFm {
         status['state'] == 'converting') {
       return null;
     }
-    final snapshots = (await _json('$path/snapshots'))['snapshots'] as List;
+    final snapshots =
+        (await _json('snapshot', '$path/snapshots'))['snapshots'] as List;
     if (snapshots.isEmpty) return null;
     return checkedId((snapshots.first as Map)['project_snapshot_id']);
   }
 
   Stream<List<int>> audio(String project, String snapshot) async* {
     final response = await _request(
+      'audio',
       '/projects/${checkedId(project)}/snapshots/${checkedId(snapshot)}/stream',
       {'convert_to_mpeg': true},
     );
@@ -184,10 +186,11 @@ class GenFm {
   }
 
   Future<Map<String, dynamic>> _json(
+    String stage,
     String path, [
     Map<String, Object>? body,
   ]) async {
-    final response = await _request(path, body);
+    final response = await _request(stage, path, body);
     final text = await response.stream.bytesToString().timeout(
       const Duration(seconds: 30),
     );
@@ -195,6 +198,7 @@ class GenFm {
   }
 
   Future<http.StreamedResponse> _request(
+    String stage,
     String path,
     Map<String, Object>? body,
   ) async {
@@ -213,20 +217,72 @@ class GenFm {
         .send(request)
         .timeout(const Duration(seconds: 60));
     if (response.statusCode == 200) return response;
-    // Do not surface response bodies: these can echo source text or credentials.
-    // Release the connection without waiting on an unbounded error stream.
+    final status = response.statusCode;
+    final code = await _safeCode(response);
+    final fallback = switch (status) {
+      401 || 403 =>
+        'Studio denied access. Check the saved key and Projects permissions.',
+      402 => 'Check billing in ElevenLabs.',
+      400 || 413 || 422 => 'ElevenLabs rejected the request. Check the input size and instructions.',
+      429 => 'ElevenLabs is rate limited. Try again later.',
+      _ => 'Check Studio before generating again.',
+    };
+    final hint = code == null ? fallback : _hints[code]!;
+    final label = code == null ? '' : ' · $code';
+    throw BriefingError('ElevenLabs $stage · HTTP $status$label. $hint');
+  }
+
+  /// GET only. Never decode or retain project listings, even on success.
+  Future<void> checkKey() async {
+    final response = await _request('key check', '/projects', null);
     unawaited(
       response.stream
           .listen(null, onError: (Object _) {})
           .cancel()
           .catchError((Object _) {}),
     );
-    throw BriefingError(switch (response.statusCode) {
-      401 || 403 => 'Check the API key, paid plan, credits and Studio permissions in ElevenLabs.',
-      400 || 413 || 422 => 'ElevenLabs rejected this request. Try a smaller folder or shorter instructions.',
-      429 => 'ElevenLabs is busy or rate limited. Try again later.',
-      _ =>
-        'ElevenLabs returned HTTP ${response.statusCode}. Check Studio before generating again.',
-    });
+  }
+
+  static const _hints = {
+    'invalid_api_key': 'Replace the saved API key.',
+    'missing_permissions': 'Check Projects permissions on this key.',
+    'insufficient_permissions': 'Check Studio access for this key and account.',
+    'quota_exceeded': 'Check available credits and the key spending limit.',
+    'payment_required': 'Check billing in ElevenLabs.',
+    'subscription_required': 'Check plan eligibility in ElevenLabs.',
+    'voice_not_found': 'A configured voice was not found.',
+    'model_not_found': 'The configured model was not found.',
+    'max_character_limit_exceeded': 'Choose a smaller folder.',
+    'detected_unusual_activity': 'Check account restrictions with ElevenLabs.',
+    'insufficient_credits': 'Check available credits in ElevenLabs.',
+  };
+
+  // Never surface server messages, request echoes, IDs or unrecognised codes.
+  // Studio uses detail.code and older endpoints use detail.status.
+  static Future<String?> _safeCode(http.StreamedResponse response) async {
+    const limit = 8192;
+    final chunks = StreamIterator<List<int>>(response.stream);
+    final bytes = <int>[];
+    Future<String?> parse() async {
+      while (await chunks.moveNext()) {
+        if (bytes.length + chunks.current.length > limit) return null;
+        bytes.addAll(chunks.current);
+      }
+      if (jsonDecode(utf8.decode(bytes)) case {'detail': final Map detail}) {
+        for (final field in ['code', 'status']) {
+          final value = detail[field];
+          if (value is String && _hints.containsKey(value)) return value;
+        }
+      }
+      return null;
+    }
+
+    try {
+      return await parse().timeout(const Duration(seconds: 3));
+    } catch (_) {
+      return null;
+    } finally {
+      unawaited(chunks.cancel().catchError((Object _) {}));
+    }
   }
 }

@@ -35,6 +35,33 @@ class _BriefingSettings extends StatefulWidget {
 class _BriefingSettingsState extends State<_BriefingSettings> {
   bool _hasKey = false;
   bool _enabled = false;
+  bool _checking = false;
+  String? _checkResult;
+
+  Future<void> _checkKey() async {
+    if (_checking) return;
+    setState(() => _checking = true);
+    final client = http.Client();
+    String result;
+    try {
+      final key = await BriefingFiles.readKey();
+      await GenFm(client, key).checkKey();
+      result = 'Studio read access works. This does not test podcast creation or credits.';
+    } on BriefingError catch (error) {
+      result = error.message;
+    } catch (_) {
+      result =
+          'Could not check Studio access. Check your connection and saved key.';
+    } finally {
+      client.close();
+    }
+    if (mounted) {
+      setState(() {
+        _checking = false;
+        _checkResult = result;
+      });
+    }
+  }
 
   @override
   void initState() {
@@ -98,11 +125,23 @@ class _BriefingSettingsState extends State<_BriefingSettings> {
               ? 'Saved securely on this device'
               : 'Encrypted on this device only',
         ),
-        onTap: () async {
-          await _editKey(context);
-          await _reloadSettings();
-        },
+        onTap: _checking
+            ? null
+            : () async {
+                _checkResult = null;
+                await _editKey(context);
+                await _reloadSettings();
+              },
       ),
+      if (_hasKey)
+        ListTile(
+          title: Text(_checking ? 'Checking Studio access…' : 'Test saved key'),
+          subtitle: Text(
+            _checkResult ??
+                'Read-only Studio check · no articles sent or credits used',
+          ),
+          onTap: _checking ? null : _checkKey,
+        ),
       SwitchListTile(
         title: const Text('Generate from Android Auto'),
         subtitle: const Text(
