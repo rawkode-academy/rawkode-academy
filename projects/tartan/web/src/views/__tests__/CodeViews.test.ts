@@ -2,7 +2,7 @@ import { expect, test, vi } from "vitest";
 import { setAccount } from "../../lib/account.ts";
 import { sampleOwner, sampleState } from "../../lib/sandbox.ts";
 import { SAMPLE_COMMITS, SAMPLE_CONFLICTED, SAMPLE_EARLIER_REVISION } from "../../lib/sandbox/code.ts";
-import { gateway, mountAt, settleUntil } from "../../test-utils.ts";
+import { appRouter, gateway, mountAt, settleUntil } from "../../test-utils.ts";
 
 const [tip, middle] = SAMPLE_COMMITS;
 
@@ -18,7 +18,59 @@ test("the Code tab lists the default branch's root, with its README and latest c
 	expect(wrapper.find("[aria-label=README]").text()).toContain("The sample service");
 	expect(wrapper.find("[data-testid=code-tree]").exists()).toBe(true);
 	expect(calls).toContain("GET /-/api/tree/acme/api/-/code/resolve/");
+	expect(calls.filter((call) => call.includes("/code/tree/"))).toEqual(["GET /-/api/tree/acme/api/-/code/tree/HEAD"]);
+});
+
+test("a push between the default tree and ref reads falls back to the resolved commit", async () => {
+	const { fetch, calls } = gateway();
+	const answer = fetch.getMockImplementation()!;
+	fetch.mockImplementation(async (input, init) => {
+		if (String(input).endsWith("/code/tree/HEAD")) {
+			return Response.json({ sha: middle!.sha, entries: [], readme: { name: "README.md", contents: "Stale" } });
+		}
+		return answer(input, init);
+	});
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt("/acme/api");
+	await settleUntil(() => wrapper.text().includes("The sample service"));
+	expect(wrapper.text()).toContain("The sample service");
+	expect(wrapper.text()).not.toContain("Stale");
 	expect(calls).toContain(`GET /-/api/tree/acme/api/-/code/tree/${tip!.sha}`);
+});
+
+test("the overview and Code share a verified root while resolving the branch on every visit", async () => {
+	const { calls } = gateway();
+	setAccount(sampleOwner());
+	const { wrapper, router } = await mountAt("/acme/api");
+	await settleUntil(() => wrapper.text().includes("The sample service"));
+	await router.push("/acme/api/-/tree");
+	await settleUntil(() => wrapper.find("[aria-label=Directory]").exists());
+	expect(wrapper.text()).toContain("The sample service");
+	expect(calls).toContain("GET /-/api/tree/acme/api/-/code/resolve/");
+	expect(calls.filter((call) => call.includes("/code/tree/"))).toHaveLength(1);
+});
+
+test("changing accounts drops the previous caller's root listing", async () => {
+	const { calls } = gateway();
+	setAccount(sampleOwner());
+	const { wrapper, router } = await mountAt("/acme/api");
+	await settleUntil(() => wrapper.text().includes("The sample service"));
+	setAccount(null, "unknown");
+	setAccount(sampleOwner());
+	await router.push("/acme/api/-/tree");
+	await settleUntil(() => wrapper.find("[aria-label=Directory]").exists());
+	expect(calls.filter((call) => call.includes("/code/tree/"))).toHaveLength(2);
+});
+
+test("leaving a route cancels the reads its view never claimed", async () => {
+	const { fetch } = gateway();
+	setAccount(sampleOwner());
+	const router = appRouter();
+	await router.push("/acme/api/-/tree");
+	const reads = fetch.mock.calls.filter(([url]) => String(url).includes("/code/"));
+	expect(reads).toHaveLength(2);
+	await router.push("/-/settings");
+	for (const [, init] of reads) expect(init?.signal?.aborted).toBe(true);
 });
 
 test("a branch whose name holds a slash resolves, and its file opens", async () => {
@@ -95,11 +147,12 @@ test("a missing path says what the forge said", async () => {
 });
 
 test("Changes lists history by day, leading with change ids", async () => {
-	gateway();
+	const { calls } = gateway();
 	setAccount(sampleOwner());
 	const { wrapper } = await mountAt("/acme/api/-/changes");
 	await settleUntil(() => wrapper.findAll("[data-testid=change-row]").length === 3);
 	const rows = wrapper.findAll("[data-testid=change-row]").map((row) => row.text());
+	expect(calls.filter((call) => call.endsWith("/code/commits"))).toHaveLength(1);
 	expect(rows[0]).toContain("Document the layout");
 	expect(rows[0]).toContain("–");
 	expect(rows[1]).toContain(middle!.change_id!.slice(0, 8));

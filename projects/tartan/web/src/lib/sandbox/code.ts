@@ -189,6 +189,7 @@ const TAGS: RefHead[] = [{ name: "v0.1.0", sha: first.commit.sha }];
 export class CodeMissing extends Error {}
 
 const bySha = (rev: string): SampleCommit => {
+	if (rev === "HEAD") return third;
 	const named = [...BRANCHES, ...TAGS].find((r) => r.name === rev);
 	const full = named?.sha ?? rev;
 	const found = ALL.find((c) => c.commit.sha === full || (rev.length >= 7 && c.commit.sha.startsWith(rev)));

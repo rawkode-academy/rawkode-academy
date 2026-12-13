@@ -71,6 +71,9 @@ export const treeNav = {
 		if (!state.listings.has(path)) void load(path);
 		return state.listings.get(path) ?? { loading: true };
 	},
+	remember: (path: string, children: TreeChild[]): void => {
+		state.listings.set(path, { children, loading: false, loadedAt: Date.now() });
+	},
 	/** Reuse a fresh sidebar listing when visiting the home page, refresh older ones in place. */
 	visitRoot: (): void => {
 		const top = state.listings.get("");

@@ -26,6 +26,7 @@ import { isNotFound } from "../lib/api.ts";
 import { client } from "../lib/client.ts";
 import { ancestorDirs, isConflictBookkeeping, shortChange, shortSha, statusOf, totals, type Revision } from "../lib/code.ts";
 import { interdiff } from "../lib/interdiff.ts";
+import { changeRead } from "../lib/page-reads.ts";
 import { useRepo } from "../lib/repo-context.ts";
 import { useRefLabels } from "../lib/ref-labels.ts";
 import { useResource } from "../lib/resource.ts";
@@ -37,7 +38,7 @@ const { org, repo } = useRepo();
 const labelsAt = useRefLabels(org, repo);
 
 const detail = useResource(
-	(signal) => client.code.commit(org.value, repo.value, props.sha, signal),
+	(signal) => changeRead.take(signal, org.value, repo.value, props.sha),
 	[org, repo, () => props.sha],
 );
 

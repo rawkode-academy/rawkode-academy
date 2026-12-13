@@ -14,6 +14,7 @@ import Icon from "../ui/Icon.vue";
 import Id from "../ui/Id.vue";
 import Skeleton from "../ui/Skeleton.vue";
 import { client } from "../../lib/client.ts";
+import { directoryAt, refsRead } from "../../lib/page-reads.ts";
 import { shortChange } from "../../lib/code.ts";
 import { settings } from "../../lib/settings.ts";
 import { useResource } from "../../lib/resource.ts";
@@ -29,7 +30,7 @@ const emit = defineEmits<{ code: [hasCode: boolean] }>();
 const RECENT = 5;
 
 const repoSources = [() => props.org, () => props.repo, () => settings.sandbox];
-const refs = useResource((signal) => client.code.refs(props.org, props.repo, signal), repoSources);
+const refs = useResource((signal) => refsRead.take(signal, props.org, props.repo), repoSources);
 const head = computed(() => refs.data.value?.head);
 watch(head, (value) => emit("code", !!value));
 
@@ -39,7 +40,7 @@ watch(head, (value) => emit("code", !!value));
 const root = () => props.root ?? "";
 const listing = useResource(async (signal) => {
 	const branch = head.value;
-	if (branch) return client.code.tree(props.org, props.repo, branch.sha, root(), signal);
+	if (branch) return directoryAt(props.org, props.repo, branch.sha, root(), signal);
 }, [head, root]);
 const recent = useResource(async (signal) => {
 	const branch = head.value;

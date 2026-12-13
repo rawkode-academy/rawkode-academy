@@ -17,6 +17,7 @@ import Id from "../components/ui/Id.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import Skeleton from "../components/ui/Skeleton.vue";
 import { client } from "../lib/client.ts";
+import { HISTORY_PAGE, historyRead, refsRead } from "../lib/page-reads.ts";
 import { byDay, shortChange, type Commit } from "../lib/code.ts";
 import { useRefLabels } from "../lib/ref-labels.ts";
 import { useRepo } from "../lib/repo-context.ts";
@@ -24,23 +25,34 @@ import { useResource } from "../lib/resource.ts";
 import { absoluteTime, relativeTime } from "../lib/time.ts";
 import { repoParams } from "../lib/paths.ts";
 
-/** Commits per page. */
-const PAGE = 35;
-
 const { org, repo } = useRepo();
 const route = useRoute();
 const router = useRouter();
 const labelsAt = useRefLabels(org, repo);
 
 const path = computed(() => (typeof route.query.path === "string" ? route.query.path : ""));
-const head = useResource((signal) => client.code.refs(org.value, repo.value, signal), [org, repo]);
+const head = useResource((signal) => refsRead.take(signal, org.value, repo.value), [org, repo]);
 const refName = computed(() =>
 	typeof route.query.ref === "string" && route.query.ref ? route.query.ref : head.data.value?.head?.name ?? ""
 );
 
 const first = useResource(async (signal) => {
 	if (!refName.value) return null;
-	return client.code.commits(org.value, repo.value, { ref: refName.value, path: path.value, n: PAGE }, signal);
+	const ref = refName.value;
+	const directory = path.value;
+	const group = org.value;
+	const name = repo.value;
+	const branch = head.data.value?.head;
+	if (!route.query.ref && branch) {
+		// Use the parallel history only if the branch did not move underneath it.
+		const pending = historyRead.claim(signal, group, name, "HEAD", directory);
+		if (pending) {
+			const page = await pending.catch(() => undefined);
+			signal.throwIfAborted();
+			if (page?.sha === branch.sha) return page;
+		}
+	}
+	return historyRead.take(signal, group, name, ref, directory);
 }, [org, repo, refName, path]);
 
 const commits = ref<Commit[]>([]);
@@ -63,7 +75,7 @@ const older = async () => {
 			ref: sha,
 			path: path.value,
 			skip: commits.value.length,
-			n: PAGE,
+			n: HISTORY_PAGE,
 		});
 		commits.value = [...commits.value, ...page.commits];
 		more.value = page.more;

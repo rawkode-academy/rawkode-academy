@@ -23,6 +23,7 @@ import { useWide } from "../lib/layout.ts";
 import { isNotFound } from "../lib/api.ts";
 import { settings } from "../lib/settings.ts";
 import { client } from "../lib/client.ts";
+import { codeRest, directoryAt, resolveRead } from "../lib/page-reads.ts";
 import {
 	crumbs,
 	formatBytes,
@@ -53,10 +54,7 @@ const route = useRoute();
 const router = useRouter();
 
 const mode = computed<"tree" | "blob">(() => (route.name === "code-blob" ? "blob" : "tree"));
-const rest = computed(() => {
-	const value = route.params.rest;
-	return (Array.isArray(value) ? value.join("/") : value ?? "").replace(/^\/+|\/+$/g, "");
-});
+const rest = computed(() => codeRest(route.params.rest));
 const selectedLine = computed(() => {
 	const line = Number(route.query.L);
 	return Number.isInteger(line) && line > 0 ? line : null;
@@ -70,7 +68,7 @@ interface Page {
 
 const resolved = useResource(async (signal) => {
 	try {
-		return await client.code.resolve(org.value, repo.value, rest.value, signal);
+		return await resolveRead.take(signal, org.value, repo.value, rest.value);
 	} catch (error) {
 		// Only a missing ref can mean the repository is empty.
 		if (isNotFound(error) && !signal.aborted) {
@@ -88,7 +86,7 @@ watch([org, repo, () => settings.sandbox], () => directories.clear(), { flush: "
 const directory = async (at: Resolved, path: string, signal: AbortSignal) => {
 	const known = directories.get(path);
 	if (known?.sha === at.sha) return known;
-	const listing = await client.code.tree(org.value, repo.value, at.sha, path, signal);
+	const listing = await directoryAt(org.value, repo.value, at.sha, path, signal);
 	if (!signal.aborted) directories.set(path, listing);
 	return listing;
 };
