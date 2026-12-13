@@ -28,6 +28,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
@@ -93,19 +94,16 @@ internal class AccountRecovery(private val activity: FragmentActivity) : Recover
         return try {
             require(rpId == domain)
             runBlocking(Dispatchers.Main) {
-                val request = JSONObject()
-                    .put("rpId", domain).put("challenge", encode(challenge))
-                    .put("userVerification", "required").put("timeout", 90000)
-                    .put("extensions", JSONObject().put("prf", JSONObject().put(
-                        "eval", JSONObject().put("first", encode(prfInput))
-                    )))
+                val request = RecoveryResponse.verificationRequest(domain, challenge, prfInput)
                 var attestation = byteArrayOf()
                 var id: ByteArray? = null
                 if (register) {
+                    // A public, random label distinguishes repeat attempts without exposing the DID.
+                    val accountLabel = "Dern " + encode(ByteArray(6).also { SecureRandom().nextBytes(it) })
                     val options = JSONObject()
                         .put("rp", JSONObject().put("id", domain).put("name", "Dern"))
-                        .put("user", JSONObject().put("id", random()).put("name", "Dern")
-                            .put("displayName", "Dern"))
+                        .put("user", JSONObject().put("id", random()).put("name", accountLabel)
+                            .put("displayName", accountLabel))
                         .put("challenge", random()).put("attestation", "none")
                         .put("pubKeyCredParams", JSONArray().put(JSONObject()
                             .put("type", "public-key").put("alg", -7)))
@@ -117,17 +115,30 @@ internal class AccountRecovery(private val activity: FragmentActivity) : Recover
                         CreatePublicKeyCredentialRequest(options.toString())) as CreatePublicKeyCredentialResponse
                     stage = "registration response"
                     val data = JSONObject(created.registrationResponseJson)
+                    RecoveryResponse.checkRegistration(data)
                     id = bytes(data, "rawId")
                     attestation = bytes(data.getJSONObject("response"), "attestationObject")
-                    request.put("allowCredentials", JSONArray().put(
-                        RecoveryResponse.descriptor(data, id)
-                    ))
                 }
                 stage = if (register) "verification after saving" else "verification"
-                awaitForeground()
-                val result = manager.getCredential(activity, GetCredentialRequest(
-                    listOf(GetPublicKeyCredentialOption(request.toString()))
-                )).credential as PublicKeyCredential
+                suspend fun discover(): PublicKeyCredential {
+                    awaitForeground()
+                    return manager.getCredential(activity, GetCredentialRequest(
+                        listOf(GetPublicKeyCredentialOption(request.toString()))
+                    )).credential as PublicKeyCredential
+                }
+                val result = try {
+                    discover()
+                } catch (e: NoCredentialException) {
+                    if (!register) throw e
+                    // Allow the provider to index the new resident credential. Never repeat
+                    // creation, or retry cancellation, security errors or a failed assertion.
+                    delay(1500L)
+                    try {
+                        discover()
+                    } catch (_: NoCredentialException) {
+                        throw RecoveryFailure("The passkey was saved, but Android offered no Dern passkey for verification. PRF support could not be confirmed.")
+                    }
+                }
                 stage = "verification response"
                 val assertion = JSONObject(result.authenticationResponseJson)
                 val verifiedId = RecoveryResponse.credentialId(assertion, id)

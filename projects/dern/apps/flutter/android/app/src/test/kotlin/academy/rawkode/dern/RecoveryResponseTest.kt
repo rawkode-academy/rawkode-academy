@@ -11,19 +11,24 @@ class RecoveryResponseTest {
     private fun assertion(first: Any) = JSONObject().put("clientExtensionResults",
         JSONObject().put("prf", JSONObject().put("results", JSONObject().put("first", first))))
 
-    @Test fun platformVerificationUsesTheSavedCredentialOnThisDevice() {
-        val registration = JSONObject("""{"authenticatorAttachment":"platform","response":{"transports":["internal","hybrid"]}}""")
-        val descriptor = RecoveryResponse.descriptor(registration, byteArrayOf(-1))
-        assertEquals("_w", descriptor.getString("id"))
-        assertEquals("public-key", descriptor.getString("type"))
-        assertEquals("""["internal"]""", descriptor.getJSONArray("transports").toString())
+    @Test fun verificationDiscoversResidentPasskeysAndStillRequiresPrfAndVerification() {
+        val nonce = ByteArray(32) { it.toByte() }
+        val input = ByteArray(32) { (it + 1).toByte() }
+        val request = RecoveryResponse.verificationRequest("dern.rawkode.academy", nonce, input)
+        assertFalse(request.has("allowCredentials"))
+        assertEquals("dern.rawkode.academy", request.getString("rpId"))
+        assertEquals(RecoveryResponse.encode(nonce), request.getString("challenge"))
+        assertEquals("required", request.getString("userVerification"))
+        val eval = request.getJSONObject("extensions").getJSONObject("prf").getJSONObject("eval")
+        assertEquals(RecoveryResponse.encode(input), eval.getString("first"))
     }
 
-    @Test fun externalKeysKeepTheirTransportsAndUnknownKeysRemainUnrestricted() {
-        val key = JSONObject("""{"authenticatorAttachment":"cross-platform","response":{"transports":["usb","nfc"]}}""")
-        val id = byteArrayOf(1)
-        assertEquals("""["usb","nfc"]""", RecoveryResponse.descriptor(key, id).getJSONArray("transports").toString())
-        assertFalse(RecoveryResponse.descriptor(JSONObject(), id).has("transports"))
+    @Test fun explicitPrfRejectionIsDifferentFromAnUnknownRegistrationCapability() {
+        RecoveryResponse.checkRegistration(JSONObject())
+        RecoveryResponse.checkRegistration(JSONObject("""{"clientExtensionResults":{"prf":{"enabled":true}}}"""))
+        assertThrows(RecoveryFailure::class.java) {
+            RecoveryResponse.checkRegistration(JSONObject("""{"clientExtensionResults":{"prf":{"enabled":false}}}"""))
+        }
     }
 
     @Test fun credentialIdsCompareByBytes() {

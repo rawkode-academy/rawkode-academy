@@ -10,6 +10,13 @@ assertion and a 32-byte PRF result for the credential just saved. Enrolling
 a backup is optional. If enabled, repeat both steps with an independent
 provider or compatible security key. Either credential can recover the account.
 
+On Android, note the short label shown when saving (for example, `Dern 4wZjV2ka`).
+Select that same label when verifying. The picker can show older credentials
+for the same domain. Dern checks the selected ID against the registration
+and rejects a mismatch. If Android returns no credentials immediately after
+saving, Dern repeats the lookup once without creating another passkey.
+A saved entry alone does not confirm that account setup completed.
+
 ## Client requirements
 
 - The bundled RP ID is `dern.rawkode.academy`. Validate the production

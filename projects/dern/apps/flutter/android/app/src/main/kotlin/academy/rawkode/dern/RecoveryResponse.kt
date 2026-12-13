@@ -1,7 +1,6 @@
 package academy.rawkode.dern
 
 import java.util.Base64
-import org.json.JSONArray
 import org.json.JSONObject
 
 /** Only fixed descriptions may leave the credential callback. Provider errors can contain JSON. */
@@ -27,17 +26,22 @@ internal object RecoveryResponse {
         return bytes
     }
 
-    // Route the immediate assertion back to the authenticator that saved the passkey.
-    // Transport hints never replace the credential ID or signature checks.
-    fun descriptor(registration: JSONObject, id: ByteArray): JSONObject {
-        val descriptor = JSONObject().put("type", "public-key").put("id", encode(id))
-        val reported = registration.optJSONObject("response")?.optJSONArray("transports")
-        if (registration.optString("authenticatorAttachment") == "platform") {
-            descriptor.put("transports", JSONArray().put("internal"))
-        } else if (reported != null && reported.length() > 0) {
-            descriptor.put("transports", reported)
+    // Use resident credential discovery for both enrolment and recovery. The caller still
+    // checks the returned rawId against the newly registered ID before accepting an assertion.
+    fun verificationRequest(domain: String, challenge: ByteArray, prfInput: ByteArray): JSONObject =
+        JSONObject()
+            .put("rpId", domain).put("challenge", encode(challenge))
+            .put("userVerification", "required").put("timeout", 90000)
+            .put("extensions", JSONObject().put("prf", JSONObject().put(
+                "eval", JSONObject().put("first", encode(prfInput))
+            )))
+
+    fun checkRegistration(json: JSONObject) {
+        // Missing extension output at creation is inconclusive. Always require PRF on assertion.
+        val enabled = json.optJSONObject("clientExtensionResults")?.optJSONObject("prf")?.opt("enabled")
+        if (enabled == false) {
+            throw RecoveryFailure("The saved passkey reports PRF is disabled. Use a provider or security key with PRF support.")
         }
-        return descriptor
     }
 
     // Some providers pad rawId on only one of the two calls. Compare decoded IDs.
