@@ -454,8 +454,8 @@ async fn cli_hand_off(forge: &Forge) {
     .await;
     assert_eq!(status, 401);
 
-    // A person the forge does not let read can complete the hand-off; the CLI session has no
-    // rights, exactly like their browser session.
+    // A CLI session with no forge rights can browse the public tree. Creating a group
+    // still requires permission.
     let carol = sign_in(base, "carol.test", "/", None).await.session();
     let (verifier, challenge) = pkce();
     let (status, approved) = approve(
@@ -484,5 +484,13 @@ async fn cli_hand_off(forge: &Forge) {
         .send()
         .await
         .expect("orgs");
+    assert_eq!(response.status(), 200);
+    let response = browser()
+        .post(format!("{base}/-/api/tree"))
+        .bearer_auth(secret)
+        .json(&json!({"kind": "group", "slug": "carol-group"}))
+        .send()
+        .await
+        .expect("create group");
     assert_eq!(response.status(), 403);
 }

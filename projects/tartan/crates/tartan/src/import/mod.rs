@@ -493,6 +493,13 @@ impl Run {
             &self.meta.clone_url,
             self.github.git_header(),
             &std::env::temp_dir(),
+            |detail| {
+                self.update(
+                    "code",
+                    StepState::Running,
+                    Some(format!("Cloning from GitHub · {detail}")),
+                )
+            },
         )
         .await
         .map_err(|e| fail("code", e))?;
@@ -545,7 +552,13 @@ impl Run {
             headers.push(format!("X-Walgit-Principal: {}", self.principal.account));
         }
         clone
-            .push(&url, &headers, &git::refspecs(refs, renamed))
+            .push(&url, &headers, &git::refspecs(refs, renamed), |detail| {
+                self.update(
+                    "code",
+                    StepState::Running,
+                    Some(format!("Pushing to Tartan · {detail}")),
+                )
+            })
             .await
             .map_err(|e| fail(format!("{e:#}")))?;
         let branches = refs.iter().filter(|r| r.starts_with("refs/heads/")).count();
