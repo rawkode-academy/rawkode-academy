@@ -1,5 +1,6 @@
 package academy.rawkode.sough
 
+import androidx.lifecycle.lifecycleScope
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
@@ -76,6 +77,14 @@ class MainActivity : FlutterFragmentActivity() {
             SoughBridgePlugin.PLAYBACK_CHANNEL_NAME,
         )
         playbackChannel.setStreamHandler(plugin.mediaBridge)
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "sough/priority")
+            .setMethodCallHandler(
+                ArticlePriorityHandler(
+                    { getSharedPreferences("article_priority", MODE_PRIVATE) },
+                    lifecycleScope,
+                ),
+            )
 
         bridgePlugin = plugin
     }
