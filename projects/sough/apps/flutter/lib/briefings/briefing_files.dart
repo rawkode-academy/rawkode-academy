@@ -7,7 +7,7 @@ import 'package:flutter/services.dart';
 import '../bridge/models.dart';
 import 'genfm.dart';
 
-/// Only the API key is encrypted. Audio and the resumable project ID live in
+/// The API keys are encrypted independently. Audio and the resumable project ID live in
 /// the app's private no-backup directory, outside the RSS and sync databases.
 class BriefingFiles {
   BriefingFiles(this._dir);
@@ -27,6 +27,18 @@ class BriefingFiles {
 
   static Future<bool> hasKey() async =>
       await channel.invokeMethod<bool>('hasElevenLabsKey') ?? false;
+
+  static Future<void> setGeminiKey(String? key) =>
+      channel.invokeMethod<void>('setGeminiKey', {'key': key});
+  static Future<bool> hasGeminiKey() async =>
+      await channel.invokeMethod<bool>('hasGeminiKey') ?? false;
+  static Future<String> readGeminiKey() async {
+    final key = await channel.invokeMethod<String>('readGeminiKey');
+    if (key == null || key.isEmpty) {
+      throw const BriefingError('Add a Gemini key in Settings.');
+    }
+    return key;
+  }
 
   static Future<bool> autoEnabled() async =>
       await channel.invokeMethod<bool>('autoBriefingsEnabled') ?? false;
@@ -50,10 +62,10 @@ class BriefingFiles {
 
   File get _pending => File('${_dir.path}/pending');
   File _audio(String project) =>
-      File('${_dir.path}/${GenFm.checkedId(project)}.mp3');
+      File('${_dir.path}/${ElevenLabs.checkedId(project)}.mp3');
 
   // A chargeable car tap is idempotent for the same input, even across a
-  // process restart or a timeout before Studio returns its project ID.
+  // process restart or an ambiguous provider response.
   Future<bool> claimAutoSource(String text) async {
     final last = File('${_dir.path}/auto-source');
     final digest = sha256.convert(utf8.encode(text)).toString();
@@ -69,7 +81,7 @@ class BriefingFiles {
 
   Future<void> remember(String project, {bool fromCar = false}) async {
     final temp = File('${_pending.path}.tmp');
-    final id = GenFm.checkedId(project);
+    final id = ElevenLabs.checkedId(project);
     await temp.writeAsString(fromCar ? 'auto:$id' : id, flush: true);
     await temp.rename(_pending.path);
   }
@@ -77,7 +89,7 @@ class BriefingFiles {
   Future<String?> pending() async {
     if (!_pending.existsSync()) return null;
     final saved = await _pending.readAsString();
-    final project = GenFm.checkedId(
+    final project = ElevenLabs.checkedId(
       saved.startsWith('auto:') ? saved.substring(5) : saved,
     );
     if (!_audio(project).existsSync()) return project;
@@ -114,7 +126,7 @@ class BriefingFiles {
     await for (final f in _dir.list(followLinks: false)) {
       if (f is! File || !f.path.endsWith('.mp3')) continue;
       final name = f.uri.pathSegments.last;
-      final id = GenFm.checkedId(name.substring(0, name.length - 4));
+      final id = ElevenLabs.checkedId(name.substring(0, name.length - 4));
       final time = f.lastModifiedSync();
       items.add(
         FeedItem(

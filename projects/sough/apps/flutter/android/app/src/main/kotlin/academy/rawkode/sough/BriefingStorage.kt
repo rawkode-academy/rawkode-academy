@@ -8,35 +8,35 @@ import java.io.File
 /** Device-only. Never fall back to an unencrypted key if the Keystore fails. */
 internal class BriefingStorage(private val context: Context) {
     private val prefs = context.getSharedPreferences("sough_briefings", Context.MODE_PRIVATE)
-    private val keyName = "elevenlabs"
-    private val associatedData = "academy.rawkode.sough/elevenlabs".toByteArray()
+    enum class Provider(val pref: String) { ELEVEN("elevenlabs"), GEMINI("gemini") }
+    private fun associatedData(provider: Provider) = "academy.rawkode.sough/${provider.pref}".toByteArray()
     private val aead by lazy {
         AndroidKeystoreKmsClient.getOrGenerateNewAeadKey("android-keystore://sough.elevenlabs")
     }
 
-    fun hasKey() = prefs.contains(keyName)
+    fun hasKey(provider: Provider = Provider.ELEVEN) = prefs.contains(provider.pref)
 
-    fun autoEnabled() = hasKey() && prefs.getBoolean("allowAuto", false)
+    fun autoEnabled() = hasKey() && hasKey(Provider.GEMINI) && prefs.getBoolean("allowDialogueAuto", false)
 
     fun setAutoEnabled(enabled: Boolean) {
-        check(!enabled || hasKey())
-        check(prefs.edit().putBoolean("allowAuto", enabled).commit())
+        check(!enabled || (hasKey() && hasKey(Provider.GEMINI)))
+        check(prefs.edit().putBoolean("allowDialogueAuto", enabled).commit())
     }
 
-    fun readKey(): String? {
-        val encrypted = prefs.getString(keyName, null) ?: return null
-        return aead.decrypt(Base64.decode(encrypted, Base64.NO_WRAP), associatedData).decodeToString()
+    fun readKey(provider: Provider = Provider.ELEVEN): String? {
+        val encrypted = prefs.getString(provider.pref, null) ?: return null
+        return aead.decrypt(Base64.decode(encrypted, Base64.NO_WRAP), associatedData(provider)).decodeToString()
     }
 
-    fun setKey(key: String?) {
+    fun setKey(key: String?, provider: Provider = Provider.ELEVEN) {
         // A replacement key needs its own separate paid-generation consent.
-        val editor = prefs.edit().remove("allowAuto")
+        val editor = prefs.edit().remove("allowAuto").remove("allowDialogueAuto")
         if (key == null) {
-            editor.remove(keyName)
+            editor.remove(provider.pref)
         } else {
             require(key.isNotBlank())
-            val encrypted = aead.encrypt(key.toByteArray(), associatedData)
-            editor.putString(keyName, Base64.encodeToString(encrypted, Base64.NO_WRAP))
+            val encrypted = aead.encrypt(key.toByteArray(), associatedData(provider))
+            editor.putString(provider.pref, Base64.encodeToString(encrypted, Base64.NO_WRAP))
         }
         check(editor.commit())
     }

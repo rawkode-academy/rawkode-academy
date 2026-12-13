@@ -3,97 +3,20 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
-import '../bridge/models.dart';
-import '../state/sough_controller.dart';
+import 'bounded_json.dart';
+import 'briefing_source.dart';
+import 'script.dart';
 
-class BriefingError implements Exception {
-  const BriefingError(this.message, {this.carStatus = 'failed'});
-  final String carStatus;
-  final String message;
-}
+export 'briefing_source.dart';
+export 'script.dart';
 
-/// Freeze the actual source material before asking for permission to send it.
-/// List rows can contain clipped summaries; fetch the local plain text instead.
-class BriefingSource {
-  const BriefingSource(this.text, this.count, this.shortened);
-
-  final String text;
-  final int count;
-  final int shortened;
-
-  static Future<BriefingSource> collect(
-    SoughController controller,
-    String? folder,
-  ) async {
-    final ids = await controller.pendingIds(
-      scope: ItemScope.articles,
-      folderId: folder,
-    );
-    if (ids.isEmpty) {
-      throw const BriefingError(
-        'No unread articles in this selection.',
-        carStatus: 'empty',
-      );
-    }
-
-    // A local request budget, not an ElevenLabs guarantee. Share it fairly
-    // instead of sending only the first page or dropping the oldest stories.
-    const sourceBudget = 100000;
-    const minimumPerArticle = 128;
-    final perArticle = sourceBudget ~/ ids.length;
-    if (perArticle < minimumPerArticle) {
-      throw const BriefingError(
-        'Too many articles for one briefing. Select a smaller folder.',
-        carStatus: 'large',
-      );
-    }
-    final source = StringBuffer();
-    final links = RegExp(r'https?://\S+', caseSensitive: false);
-    var shortened = 0;
-    for (final id in ids) {
-      final detail = await controller.getItemDetail(id);
-      final item = detail.summary;
-      if (item.isRead || !controller.isArticle(item)) {
-        throw const BriefingError(
-          'Your unread selection changed. Please try again.',
-        );
-      }
-      final body = detail.contentText.trim();
-      final raw = '${item.title}\n${body.isEmpty ? item.summary : body}';
-      // Do not forward signed feed or article URLs in the source text.
-      final text = raw.replaceAll(links, '[link]').trim();
-      if (text.isEmpty) {
-        throw const BriefingError(
-          'An article has no cached text. Refresh your feeds first.',
-        );
-      }
-      if (text.length > perArticle - 3) {
-        shortened++;
-        final end = perArticle - 4;
-        final cut = text.codeUnitAt(end - 1);
-        source.write(
-          text.substring(0, cut >= 0xd800 && cut <= 0xdbff ? end - 1 : end),
-        );
-        source.write('…');
-      } else {
-        source.write(text);
-      }
-      source.write('\n\n');
-    }
-    return BriefingSource(source.toString(), ids.length, shortened);
-  }
-}
-
-enum Hosts { one, two }
-
-/// A paid create is never retried. Resume using the saved project ID instead.
-/// https://elevenlabs.io/docs/api-reference/studio/create-podcast
-class GenFm {
-  GenFm(this._client, this._key);
+/// New audio uses Text to Dialogue. Studio is only used to recover existing IDs.
+class ElevenLabs {
+  ElevenLabs(this._client, this._key);
 
   final http.Client _client;
   final String _key;
-  static const maxInstructions = 3000;
+
   static const maxAudioBytes = 64 * 1024 * 1024;
   static final _idPattern = RegExp(r'^[a-zA-Z0-9_-]{1,128}$');
 
@@ -104,33 +27,29 @@ class GenFm {
     );
   }
 
-  Future<String> create(
-    BriefingSource source,
-    Hosts hosts,
-    String instructions,
-  ) async {
-    if (instructions.length > maxInstructions) {
+  // https://elevenlabs.io/docs/api-reference/text-to-dialogue/convert
+  Stream<List<int>> speak(Script script) async* {
+    try {
+      final response = await _request('dialogue', '/text-to-dialogue', {
+        'model_id': 'eleven_v3',
+        'inputs': [
+          for (final line in script.lines)
+            {
+              'text': line.text,
+              'voice_id': line.speaker == 'A'
+                  ? 'JBFqnCBsd6RMkjVDRZzb'
+                  : 'Aw4FAjKCGjjNkVhN1Xmq',
+            },
+        ],
+      });
+      yield* _mp3(response);
+    } on BriefingError {
+      rethrow;
+    } catch (_) {
       throw const BriefingError(
-        'Shorten your instructions to 3,000 characters.',
+        'ElevenLabs dialogue interrupted. Check usage before trying again.',
       );
     }
-    final mode = hosts == Hosts.two ? 'conversation' : 'bulletin';
-    final result = await _json('submit', '/podcasts', {
-      'model_id': 'eleven_multilingual_v2',
-      'quality_preset': 'standard',
-      'mode': {
-        'type': mode,
-        mode: {
-          'host_voice_id': '6lCwbsX1yVjD49QmpkTR',
-          if (hosts == Hosts.two) 'guest_voice_id': 'bYTqZQo3Jz7LQtmGTgwi',
-        },
-      },
-      'source': {'type': 'text', 'text': source.text},
-      if (instructions.trim().isNotEmpty)
-        'instructions_prompt': instructions.trim(),
-    });
-    final project = result['project'] as Map<String, dynamic>;
-    return checkedId(project['project_id']);
   }
 
   /// GenFM automatically converts the project. Never POST a second conversion.
@@ -159,6 +78,10 @@ class GenFm {
       '/projects/${checkedId(project)}/snapshots/${checkedId(snapshot)}/stream',
       {'convert_to_mpeg': true},
     );
+    yield* _mp3(response);
+  }
+
+  Stream<List<int>> _mp3(http.StreamedResponse response) async* {
     final mime = response.headers['content-type']?.split(';').first;
     if (!const {
       'audio/mpeg',
@@ -166,7 +89,7 @@ class GenFm {
       'application/octet-stream',
     }.contains(mime)) {
       throw const BriefingError(
-        'ElevenLabs did not return an MP3. Check Studio.',
+        'ElevenLabs did not return an MP3. Check usage.',
       );
     }
     var bytes = 0;
@@ -181,7 +104,7 @@ class GenFm {
     }
     if (bytes == 0 ||
         (response.contentLength != null && bytes != response.contentLength)) {
-      throw const BriefingError('Incomplete audio. Resume the download.');
+      throw const BriefingError('Incomplete ElevenLabs audio. Check usage.');
     }
   }
 
@@ -191,10 +114,7 @@ class GenFm {
     Map<String, Object>? body,
   ]) async {
     final response = await _request(stage, path, body);
-    final text = await response.stream.bytesToString().timeout(
-      const Duration(seconds: 30),
-    );
-    return jsonDecode(text) as Map<String, dynamic>;
+    return boundedJson(response, limit: 1024 * 1024);
   }
 
   Future<http.StreamedResponse> _request(
@@ -205,7 +125,11 @@ class GenFm {
     final request =
         http.Request(
             body == null ? 'GET' : 'POST',
-            Uri.https('api.elevenlabs.io', '/v1/studio$path'),
+            Uri.https(
+              'api.elevenlabs.io',
+              stage == 'dialogue' ? '/v1$path' : '/v1/studio$path',
+              stage == 'dialogue' ? {'output_format': 'mp3_44100_128'} : null,
+            ),
           )
           ..followRedirects = false
           ..headers['xi-api-key'] = _key;
@@ -220,14 +144,23 @@ class GenFm {
     final status = response.statusCode;
     final code = await _safeCode(response);
     final fallback = switch (status) {
+      401 || 403 when stage == 'dialogue' =>
+        'Check the ElevenLabs key and speech access.',
       401 || 403 =>
         'Studio denied access. Check the saved key and Projects permissions.',
       402 => 'Check billing in ElevenLabs.',
       400 || 413 || 422 => 'ElevenLabs rejected the request. Check the input size and instructions.',
       429 => 'ElevenLabs is rate limited. Try again later.',
-      _ => 'Check Studio before generating again.',
+      _ => 'Check usage before generating again.',
     };
-    final hint = code == null ? fallback : _hints[code]!;
+    final hint =
+        stage == 'dialogue' &&
+            (code == 'missing_permissions' ||
+                code == 'insufficient_permissions')
+        ? 'Check speech permissions on your key and account.'
+        : code == null
+        ? fallback
+        : _hints[code]!;
     final label = code == null ? '' : ' · $code';
     throw BriefingError('ElevenLabs $stage · HTTP $status$label. $hint');
   }

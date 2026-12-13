@@ -34,6 +34,7 @@ class _BriefingSettings extends StatefulWidget {
 
 class _BriefingSettingsState extends State<_BriefingSettings> {
   bool _hasKey = false;
+  bool _hasGemini = false;
   bool _enabled = false;
   bool _checking = false;
   String? _checkResult;
@@ -45,7 +46,7 @@ class _BriefingSettingsState extends State<_BriefingSettings> {
     String result;
     try {
       final key = await BriefingFiles.readKey();
-      await GenFm(client, key).checkKey();
+      await ElevenLabs(client, key).checkKey();
       result = 'Studio read access works. This does not test podcast creation or credits.';
     } on BriefingError catch (error) {
       result = error.message;
@@ -72,10 +73,12 @@ class _BriefingSettingsState extends State<_BriefingSettings> {
   Future<void> _reloadSettings() async {
     try {
       final hasKey = await BriefingFiles.hasKey();
-      final enabled = hasKey && await BriefingFiles.autoEnabled();
+      final hasGemini = await BriefingFiles.hasGeminiKey();
+      final enabled = hasKey && hasGemini && await BriefingFiles.autoEnabled();
       if (mounted) {
         setState(() {
           _hasKey = hasKey;
+          _hasGemini = hasGemini;
           _enabled = enabled;
         });
       }
@@ -84,6 +87,7 @@ class _BriefingSettingsState extends State<_BriefingSettings> {
         setState(() {
           _enabled = false;
           _hasKey = false;
+          _hasGemini = false;
         });
       }
     }
@@ -94,7 +98,7 @@ class _BriefingSettingsState extends State<_BriefingSettings> {
       final ok = await showSoughConfirmDialog(
         context,
         title: 'Allow paid Android Auto briefings?',
-        message: 'Set up while parked. Each Generate tap sends all unread article titles and cached text, including private content, to ElevenLabs for a one-host briefing. It uses paid credits. Studio retains a project even if you delete the local MP3. Zero retention is not available. Nothing runs on a schedule.',
+        message: 'Set up while parked. Each new request sends all unread article titles and cached text, including private content, to Google Gemini. ElevenLabs receives only the resulting one-host script, which can contain private details. Both can charge and retain data. No schedule or autoplay.',
         confirmLabel: 'Allow paid generation',
       );
       if (!ok || !mounted) return;
@@ -105,9 +109,7 @@ class _BriefingSettingsState extends State<_BriefingSettings> {
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Check your ElevenLabs key and try again.'),
-          ),
+          const SnackBar(content: Text('Check both API keys and try again.')),
         );
       }
     }
@@ -133,12 +135,28 @@ class _BriefingSettingsState extends State<_BriefingSettings> {
                 await _reloadSettings();
               },
       ),
+      ListTile(
+        leading: const Icon(Icons.key_outlined),
+        title: const Text('Gemini API key'),
+        subtitle: Text(
+          _hasGemini
+              ? 'Saved securely on this device'
+              : 'Required for scripts · no automatic uploads',
+        ),
+        onTap: _checking
+            ? null
+            : () async {
+                await _editKey(context, gemini: true);
+                await _reloadSettings();
+              },
+      ),
       if (_hasKey)
         ListTile(
-          title: Text(_checking ? 'Checking Studio access…' : 'Test saved key'),
+          title: Text(
+            _checking ? 'Checking Studio access…' : 'Test legacy Studio access',
+          ),
           subtitle: Text(
-            _checkResult ??
-                'Read-only Studio check · no articles sent or credits used',
+            _checkResult ?? 'Only for old projects · does not test dialogue',
           ),
           onTap: _checking ? null : _checkKey,
         ),
@@ -148,17 +166,21 @@ class _BriefingSettingsState extends State<_BriefingSettings> {
           'Up Next → Audio briefings · all unread · uses credits',
         ),
         value: _enabled,
-        onChanged: _hasKey ? _toggle : null,
+        onChanged: _hasKey && _hasGemini ? _toggle : null,
       ),
     ],
   );
 }
 
-Future<void> _editKey(BuildContext context) =>
-    showDialog<void>(context: context, builder: (_) => const _KeyDialog());
+Future<void> _editKey(BuildContext context, {bool gemini = false}) =>
+    showDialog<void>(
+      context: context,
+      builder: (_) => _KeyDialog(gemini: gemini),
+    );
 
 class _KeyDialog extends StatefulWidget {
-  const _KeyDialog();
+  const _KeyDialog({required this.gemini});
+  final bool gemini;
   @override
   State<_KeyDialog> createState() => _KeyDialogState();
 }
@@ -182,7 +204,11 @@ class _KeyDialogState extends State<_KeyDialog> {
     }
     setState(() => _saving = true);
     try {
-      await BriefingFiles.setKey(key);
+      if (widget.gemini) {
+        await BriefingFiles.setGeminiKey(key);
+      } else {
+        await BriefingFiles.setKey(key);
+      }
       if (mounted) Navigator.pop(context);
     } catch (_) {
       if (mounted) {
@@ -196,13 +222,18 @@ class _KeyDialogState extends State<_KeyDialog> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
-    title: const Text('ElevenLabs API key'),
+    title: Text(widget.gemini ? 'Gemini API key' : 'ElevenLabs API key'),
     scrollable: true,
     content: Column(
       mainAxisSize: MainAxisSize.min,
       children: [
+        Text(
+          widget.gemini
+              ? 'Use a Google Gemini API key. Article text and instructions are sent only when you request a script. Review your plan’s data-use terms before sending private material.'
+              : 'Use an ElevenLabs key with speech access. Studio is not needed for new briefings.',
+        ),
         const Text(
-          'Use a key with Studio access. Saving replaces any existing key. Generate from Articles → Audio briefings.',
+          'Saving replaces this key on this device and turns off Android Auto generation.',
         ),
         TextField(
           controller: _input,
@@ -254,6 +285,7 @@ class _BriefingScreenState extends State<BriefingScreen> {
   String? _folder;
   Hosts _hosts = Hosts.one;
   bool _hasKey = false;
+  bool _hasGemini = false;
   String? _pending;
   List<FeedItem> _episodes = const [];
   String? _progress;
@@ -284,11 +316,13 @@ class _BriefingScreenState extends State<BriefingScreen> {
       final pending = await files.pending();
       final episodes = await files.episodes();
       final hasKey = await BriefingFiles.hasKey();
+      final hasGemini = await BriefingFiles.hasGeminiKey();
       if (mounted) {
         setState(() {
           _pending = pending;
           _episodes = episodes;
           _hasKey = hasKey;
+          _hasGemini = hasGemini;
         });
       }
     } catch (_) {
@@ -309,8 +343,9 @@ class _BriefingScreenState extends State<BriefingScreen> {
       title:
           'Send ${source.count} unread article${source.count == 1 ? '' : 's'}?',
       message:
-          'ElevenLabs will receive cached titles, text and any instructions, including private content.$clipped '
-          'This creates a project in Studio and uses paid credits. Your articles will stay unread.',
+          'Google Gemini receives cached titles, text and instructions, including private content.$clipped '
+          'ElevenLabs receives only the short highlights script (up to 2,000 characters), which may contain private details. '
+          'Both services may retain data and use paid credits. Articles stay unread.',
       confirmLabel: 'Send and generate',
     );
   }
@@ -331,6 +366,10 @@ class _BriefingScreenState extends State<BriefingScreen> {
       }
       final files = await _files;
       final project = await files.pending();
+      if (isDialogue(project)) {
+        await _reload();
+        return;
+      }
       if (!mounted) return;
       BriefingSource? source;
       if (project == null) {
@@ -342,11 +381,15 @@ class _BriefingScreenState extends State<BriefingScreen> {
         if (!mounted || !await _confirm(source) || !mounted) return;
       }
       final key = await BriefingFiles.readKey();
+      final geminiKey = project == null
+          ? await BriefingFiles.readGeminiKey()
+          : null;
       if (!mounted) return;
       final client = _client = widget.clientFactory?.call() ?? http.Client();
       await runBriefingJob(
         files: files,
-        api: GenFm(client, key),
+        api: ElevenLabs(client, key),
+        gemini: geminiKey == null ? null : Gemini(client, geminiKey),
         pending: project,
         source: source,
         hosts: _hosts,
@@ -356,9 +399,12 @@ class _BriefingScreenState extends State<BriefingScreen> {
         progress: (phase) {
           if (!mounted) return;
           setState(() {
-            _submitting = phase == BriefingPhase.creating;
+            _submitting =
+                phase == BriefingPhase.scripting ||
+                phase == BriefingPhase.speaking;
             _progress = switch (phase) {
-              BriefingPhase.creating => 'Creating a Studio project…',
+              BriefingPhase.scripting => 'Writing highlights with Gemini…',
+              BriefingPhase.speaking => 'Generating speech with ElevenLabs…',
               BriefingPhase.generating =>
                 'Generating audio. You can come back and resume.',
               BriefingPhase.downloading => 'Downloading the episode…',
@@ -369,7 +415,9 @@ class _BriefingScreenState extends State<BriefingScreen> {
     } catch (e) {
       if (mounted) {
         setState(() {
-          _error = e is BriefingError ? e.message : 'Could not finish. Check Studio before trying again to avoid a second charge.';
+          _error = e is BriefingError
+              ? e.message
+              : 'Could not finish. Check provider usage before trying again.';
         });
       }
     } finally {
@@ -389,9 +437,11 @@ class _BriefingScreenState extends State<BriefingScreen> {
   Future<void> _forget() async {
     final ok = await showSoughConfirmDialog(
       context,
-      title: 'Forget this pending project?',
-      message: 'This removes the local reference only. It cannot cancel work or charges in Studio.',
-      confirmLabel: 'Forget project',
+      title: isDialogue(_pending)
+          ? 'Clear the last request?'
+          : 'Forget this pending project?',
+      message: 'This only clears the local reference. It cannot undo charges. Generating again may incur another charge.',
+      confirmLabel: isDialogue(_pending) ? 'Clear request' : 'Forget project',
       destructive: true,
     );
     if (!ok || !mounted) return;
@@ -425,7 +475,8 @@ class _BriefingScreenState extends State<BriefingScreen> {
     if (!await showSoughConfirmDialog(
       context,
       title: 'Delete this episode?',
-      message: 'The project in ElevenLabs Studio is unaffected.',
+      message:
+          'Only the local recording is removed. Provider data is unaffected.',
       confirmLabel: 'Delete from device',
       destructive: true,
     )) {
@@ -456,6 +507,15 @@ class _BriefingScreenState extends State<BriefingScreen> {
                 },
                 icon: const Icon(Icons.key),
                 label: const Text('Add ElevenLabs API key'),
+              ),
+            if (!_hasGemini && _pending == null)
+              OutlinedButton.icon(
+                onPressed: () async {
+                  await _editKey(context, gemini: true);
+                  await _reload();
+                },
+                icon: const Icon(Icons.key),
+                label: const Text('Add Gemini API key'),
               ),
             if (_pending == null) ...[
               DropdownButtonFormField<String>(
@@ -491,7 +551,7 @@ class _BriefingScreenState extends State<BriefingScreen> {
                 enabled: !busy,
                 minLines: 2,
                 maxLines: 5,
-                maxLength: GenFm.maxInstructions,
+                maxLength: Gemini.maxInstructions,
                 decoration: const InputDecoration(
                   labelText: 'Custom instructions (optional)',
                   hintText: 'Lead with breaking changes and skip tutorials.',
@@ -508,19 +568,30 @@ class _BriefingScreenState extends State<BriefingScreen> {
                   error,
                   style: TextStyle(color: Theme.of(context).colorScheme.error),
                 ),
-              FilledButton.icon(
-                onPressed: _hasKey ? _generate : null,
-                icon: const Icon(Icons.podcasts),
-                label: Text(
-                  _pending == null
-                      ? 'Review before generating'
-                      : 'Resume existing project',
+              if (isDialogue(_pending))
+                const Text(
+                  'Previous request incomplete. Check Gemini and ElevenLabs usage before clearing it. It will not be retried.',
+                )
+              else
+                FilledButton.icon(
+                  onPressed: _hasKey && (_hasGemini || _pending != null)
+                      ? _generate
+                      : null,
+                  icon: const Icon(Icons.podcasts),
+                  label: Text(
+                    _pending == null
+                        ? 'Review before generating'
+                        : 'Resume existing project',
+                  ),
                 ),
-              ),
               if (_pending != null)
                 TextButton(
                   onPressed: _forget,
-                  child: const Text('Forget pending project'),
+                  child: Text(
+                    isDialogue(_pending)
+                        ? 'Clear previous request'
+                        : 'Forget pending project',
+                  ),
                 ),
             ],
             if (_episodes.isNotEmpty) ...[

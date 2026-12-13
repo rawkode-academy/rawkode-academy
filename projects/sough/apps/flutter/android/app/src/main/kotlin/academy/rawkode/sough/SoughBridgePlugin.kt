@@ -148,6 +148,7 @@ class SoughBridgePlugin(
                 replySuccess(null)
             }
             "autoBriefingsEnabled", "setAutoBriefingsEnabled",
+            "hasGeminiKey", "readGeminiKey", "setGeminiKey",
             "briefingDirectory", "hasElevenLabsKey", "readElevenLabsKey", "setElevenLabsKey" -> {
                 scope.launch {
                     try {
@@ -160,6 +161,12 @@ class SoughBridgePlugin(
                                     store.setAutoEnabled(call.arguments == true)
                                     null
                                 }
+                                "hasGeminiKey" -> store.hasKey(BriefingStorage.Provider.GEMINI)
+                                "readGeminiKey" -> store.readKey(BriefingStorage.Provider.GEMINI)
+                                "setGeminiKey" -> {
+                                    store.setKey(call.argument<String>("key"), BriefingStorage.Provider.GEMINI)
+                                    null
+                                }
                                 "hasElevenLabsKey" -> store.hasKey()
                                 "readElevenLabsKey" -> store.readKey()
                                 else -> {
@@ -168,7 +175,7 @@ class SoughBridgePlugin(
                                 }
                             }
                         }
-                        if (call.method == "setAutoBriefingsEnabled" || call.method == "setElevenLabsKey") {
+                        if (call.method == "setAutoBriefingsEnabled" || call.method == "setElevenLabsKey" || call.method == "setGeminiKey") {
                             app.briefings.settingsChanged()
                         }
                         replySuccess(value)

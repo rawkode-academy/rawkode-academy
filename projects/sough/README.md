@@ -87,49 +87,46 @@ The cache policy does not expire deliberate saves.
 
 ## Audio briefings on Android
 
-In **Settings → Audio briefings**, add an ElevenLabs API key with Studio
-access. A paid plan and credits are required. Sough protects the key with
-Google Tink and Android Keystore. Replace or remove it in the same place.
+In **Settings → Audio briefings** save separate Google Gemini API and
+ElevenLabs speech keys. Android Keystore protects both on this device.
+There is no Studio requirement for new recordings. The optional legacy
+Studio check is not a speech permission test.
 
-In **Articles**, tap the voice icon. Choose all unread articles or a folder,
-one host (bulletin) or two (conversation), and optional instructions. Check
-the count before you choose **Send and generate**. This sends cached titles,
-article text or summaries, and your instructions to [ElevenLabs
-Studio](https://elevenlabs.io/docs/api-reference/studio/create-podcast).
-It can include private content. Sough does not send feed URLs as sources.
-The local 100,000-character budget is shared across articles; Sough tells
-you how many are shortened. For more than 781 articles, pick a smaller folder.
+In **Articles → Audio briefings**, choose all unread articles or a folder,
+one or two hosts and optional instructions. Review before sending. No
+background generation. Both providers can charge and retain data. Check
+their terms before including private feeds.
 
-Return to **Audio briefings** to resume a pending project or play and delete
-downloaded episodes. A resume checks the existing Studio project rather than
-paying for another one. If submission is interrupted before an ID comes back,
-check Studio before trying again. Removing a local episode or forgetting a
-project does not delete it from ElevenLabs or cancel charges.
+1. Sough sends cached titles, text (or summaries) and preferences to
+   [Gemini 3.6 Flash](https://ai.google.dev/gemini-api/docs/models/gemini-3.6-flash).
+   The 100,000-character budget is shared across all articles, with a
+   shortening count and a hard stop above 781 articles. Podcasts are excluded.
+2. Gemini selects highlights. Sough requires structured turns, valid speakers
+   and a matching source excerpt for each turn. This is not factual verification.
+3. Only the spoken lines, preset voice IDs and synthesis options go to
+   [ElevenLabs Text to Dialogue](https://elevenlabs.io/docs/api-reference/text-to-dialogue/convert).
+   A script may contain private details. The 2,000-character ceiling keeps
+   the entire briefing in one request. No stitching or automatic retries.
+4. Select the downloaded MP3 in **Audio briefings** to play. Sough stores
+   completed audio privately (64 MiB cap), not in PDS or Up Next. Generation
+   and playback do not change unread state or catch-up time.
 
-Audio stays in private app storage, with a 64 MiB limit per episode. These
-briefings never enter your synced Up Next queue. Generating or playing one
-does not mark articles read or change the catch-up time.
+Old recordings remain playable. A saved Studio project can still be resumed
+by ID without recreating it. New jobs have no resumable project ID. After
+an interruption check both providers’ usage before clearing the local
+request marker. Generating again can cost money. Local deletion does not
+cancel charges or remove provider records.
 
 ### Android Auto (on demand only)
 
-While parked, save your key and separately enable **Generate from Android Auto**
-in Settings. A key alone does not opt you in. Each new request sends all
-unread article titles and cached text (including private content) to ElevenLabs
-for a one-host briefing. It costs credits and leaves a Studio project on the
-provider, even after local deletion. Studio does not offer zero retention.
-
-On Android Auto hosts supporting custom browse actions, use **Up Next → Audio
-briefings** and tap the **Generate all unread · paid** action on that row.
-Opening the folder, reconnecting and playing audio never generate a briefing.
-Hosts without browse actions can only play completed briefings. Reopen Up Next
-to check status if your display caches it. Open Audio briefings and select a
-completed recording to play it. Playback never starts automatically.
-
-A car request can run without opening Sough on the phone. If Android stops
-the process, tap again to resume an existing car project. Phone projects must
-be resumed on the phone. A repeat tap with unchanged input does not resubmit,
-even when the provider never returned an ID. In that case check Studio when
-parked before deciding whether to retry manually on the phone.
+While parked, enable **Generate from Android Auto** after setting both keys.
+Old Studio opt-ins do not transfer. Changing either key disables the feature.
+On compatible hosts tap **Generate all unread · paid** on the **Up Next →
+Audio briefings** row for a one-host digest. Opening a folder, connecting
+or playing never triggers generation. Select the finished recording to play.
+An unchanged request is suppressed; an interrupted dialogue requires review
+on the phone when parked. Displays without custom browse actions can only
+play completed recordings.
 
 ## Reset a failed sync from Android
 
