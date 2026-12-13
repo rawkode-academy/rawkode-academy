@@ -6,14 +6,15 @@
 use axum::Json;
 use axum::extract::State;
 use axum::routing::get;
+use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tartan_extensions::contributions::{Right, SlotKind, SlotScope};
 use tartan_extensions::{Contributes, SLOT_CATALOGUE};
 use tartan_forge::{
     Act, Badges, CallReply, CallTool, InstallationInfo, InstallationQuery, ListInstallations,
-    ListPackages, NodeInfo, PackageInfo, PackageQuery, Render, ViewContext, ViewEntity,
-    extension_handle, forge_handle, repo_handle,
+    ListPackages, NodeInfo, PackageInfo, PackageQuery, ProjectInfo, Render, ViewContext,
+    ViewEntity, extension_handle, forge_handle, repo_handle,
 };
 
 use crate::ApiError;
@@ -34,17 +35,20 @@ async fn list_packages(
     ))
 }
 
-/// `GET …/-/extensions`: the repository's installations, or with `project` a project's
-/// (`""` is the repository).
+/// Project resolution already read the enabled installations in the same snapshot.
+/// Only repository-scoped requests need a separate trip to the repository actor.
 pub(crate) async fn list_on_repo(
     state: &GatewayState,
     repo: &NodeInfo,
-    project: &str,
+    project: Option<ProjectInfo>,
 ) -> Result<Json<Vec<InstallationInfo>>, ApiError> {
+    if let Some(project) = project {
+        return Ok(Json(project.installations));
+    }
     Ok(Json(
         repo_handle(&state.client, &repo.id, repo.pool.clone())?
             .send(ListInstallations {
-                project: project.to_owned(),
+                project: String::new(),
             })
             .await?,
     ))
@@ -372,23 +376,20 @@ pub(crate) async fn contributions_on_repo(
     state: &GatewayState,
     principal: &Principal,
     repo: &NodeInfo,
-    project: &str,
+    project: Option<ProjectInfo>,
 ) -> Result<Json<ContributionsView>, ApiError> {
-    let installations = repo_handle(&state.client, &repo.id, repo.pool.clone())?
-        .send(ListInstallations {
-            project: project.to_owned(),
-        })
-        .await?;
+    let Json(installations) = list_on_repo(state, repo, project).await?;
     let rights: Vec<String> = principal
         .rights
         .names()
         .into_iter()
         .map(str::to_owned)
         .collect();
-    let mut installed = Vec::new();
-    for installation in installations {
+    // Each installation has its own actor. Bound the number of concurrent badge
+    // calls while retaining the installation order used for tabs and aliases.
+    let read = async |installation: InstallationInfo| -> Result<_, ApiError> {
         let Some(manifest) = installed_manifest(state, &installation).await? else {
-            continue;
+            return Ok(None);
         };
         // Registered manifests were checked; one that no longer parses contributes nothing.
         let contributes = match Contributes::parse(manifest.get("contributes")) {
@@ -396,7 +397,7 @@ pub(crate) async fn contributions_on_repo(
             Err(error) => {
                 tracing::warn!(extension = %installation.extension_id, %error,
                     "a registered manifest's contributions do not parse");
-                continue;
+                return Ok(None);
             }
         };
         let badges = if contributes.has_badges() && Right::set(&rights).contains(&Right::Read) {
@@ -430,7 +431,14 @@ pub(crate) async fn contributions_on_repo(
             .as_str()
             .unwrap_or(&installation.extension_id)
             .to_owned();
-        installed.push((installation, name, contributes, badges));
+        Ok(Some((installation, name, contributes, badges)))
+    };
+    let mut results = stream::iter(installations)
+        .map(|installation| read(installation))
+        .buffered(4);
+    let mut installed = Vec::new();
+    while let Some(result) = results.next().await {
+        installed.extend(result?);
     }
     Ok(Json(merge_contributions(
         principal.rights.names(),

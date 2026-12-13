@@ -13,7 +13,7 @@ use crate::actors::repo::{Reconciled, Repo, RepoNode};
 use crate::event_log::append;
 use crate::outbox::SubscriberSource;
 use crate::services::services;
-use crate::sql::{param_text, text};
+use crate::sql::{optional_text, param_text, text};
 
 /// The projects table. A project that is gone keeps its row (`present` 0), so its
 /// installations are found again if it comes back under the same name. `discovery` records the
@@ -89,26 +89,50 @@ pub(crate) async fn present<A: Actor>(ctx: &Ctx<A>) -> Result<Vec<ProjectRef>> {
         .collect()
 }
 
-/// Every present project with its installations.
+/// Include projects with no enabled extensions. Keep the enabled check in the join so
+/// disabling the last installation never removes a project from the switcher.
+const PROJECTS: &str =
+    "SELECT p.name, p.root, p.sha, i.extension_id, i.installation_id, i.version, i.digest
+    FROM projects AS p LEFT JOIN installations AS i ON i.project = p.name AND i.enabled = 1
+    WHERE p.present = 1";
+
+/// Rows are ordered first by project, then by extension as in `installations::list`.
+fn project_rows(rows: &[Vec<rivetkit::ColumnValue>]) -> Result<Vec<ProjectInfo>> {
+    let mut projects: Vec<ProjectInfo> = Vec::new();
+    for row in rows {
+        let name = text(row, 0)?;
+        let project = match projects.last_mut() {
+            Some(project) if project.name == name => project,
+            _ => {
+                projects.push(ProjectInfo {
+                    name,
+                    root: text(row, 1)?,
+                    sha: text(row, 2)?,
+                    installations: Vec::new(),
+                });
+                projects.last_mut().expect("just inserted a project")
+            }
+        };
+        if let Some(extension_id) = optional_text(row, 3)? {
+            project.installations.push(InstallationInfo {
+                project: project.name.clone(),
+                extension_id,
+                installation_id: text(row, 4)?,
+                version: text(row, 5)?,
+                digest: text(row, 6)?,
+            });
+        }
+    }
+    Ok(projects)
+}
+
+/// Every present project with its installations, in a single read regardless of project count.
 pub(crate) async fn list<A: Actor>(ctx: &Ctx<A>) -> Result<Vec<ProjectInfo>> {
     let result = ctx
         .sql()
-        .query(
-            "SELECT name, root, sha FROM projects WHERE present = 1 ORDER BY name",
-            None,
-        )
+        .query(format!("{PROJECTS} ORDER BY p.name, i.extension_id"), None)
         .await?;
-    let mut projects = Vec::new();
-    for row in &result.rows {
-        let name = text(row, 0)?;
-        projects.push(ProjectInfo {
-            installations: installations::list(ctx, &name).await?,
-            name,
-            root: text(row, 1)?,
-            sha: text(row, 2)?,
-        });
-    }
-    Ok(projects)
+    project_rows(&result.rows)
 }
 
 /// The present project `name`, with its installations.
@@ -116,19 +140,11 @@ pub(crate) async fn get<A: Actor>(ctx: &Ctx<A>, name: &str) -> Result<Option<Pro
     let result = ctx
         .sql()
         .query(
-            "SELECT name, root, sha FROM projects WHERE present = 1 AND name = ?",
+            format!("{PROJECTS} AND p.name = ? ORDER BY i.extension_id"),
             Some(vec![param_text(name)]),
         )
         .await?;
-    let Some(row) = result.rows.first() else {
-        return Ok(None);
-    };
-    Ok(Some(ProjectInfo {
-        installations: installations::list(ctx, name).await?,
-        name: text(row, 0)?,
-        root: text(row, 1)?,
-        sha: text(row, 2)?,
-    }))
+    Ok(project_rows(&result.rows)?.pop())
 }
 
 /// How the project graph changed: projects added, removed, and moved (old root, new root).
@@ -432,6 +448,35 @@ impl Repo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joined_installations_stay_with_their_project() {
+        use rivetkit::ColumnValue::{Null, Text};
+
+        let row = |name: &str, extension: &str| {
+            vec![
+                Text(name.into()),
+                Text(format!("apps/{name}")),
+                Text("sha".into()),
+                Text(extension.into()),
+                Text(format!("id-{extension}")),
+                Text("v1".into()),
+                Text("digest".into()),
+            ]
+        };
+        let mut empty = row("site", "");
+        empty[3..].fill(Null);
+        let projects = project_rows(&[row("api", "issues"), row("api", "kanban"), empty])
+            .expect("valid project rows");
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects[0].installations.len(), 2);
+        assert_eq!(projects[0].installations[0].extension_id, "issues");
+        assert_eq!(projects[0].installations[1].installation_id, "id-kanban");
+        assert_eq!(projects[0].installations[1].project, "api");
+        assert_eq!(projects[1].root, "apps/site");
+        assert!(projects[1].installations.is_empty());
+        assert!(project_rows(&[]).expect("no projects").is_empty());
+    }
 
     fn project(name: &str, root: &str) -> ProjectRef {
         ProjectRef {
