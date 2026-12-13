@@ -1202,13 +1202,13 @@ mod tests {
         let preview = engine.preview_feed(url).await.unwrap();
         assert_eq!(preview.title, "Engineering Dispatch");
         assert_eq!(preview.items[0].title, "Local-first Sync");
-        assert!(engine.list_subscriptions().await.unwrap().is_empty());
-        assert!(
-            engine
-                .list_items(&ItemFilter::default())
-                .await
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            engine.list_subscriptions().await.unwrap(),
+            [] as [Subscription; 0]
+        );
+        assert_eq!(
+            engine.list_items(&ItemFilter::default()).await.unwrap(),
+            [] as [ItemWithState; 0]
         );
         assert_eq!(engine.sync_space().await.unwrap().pushed, 0);
         assert!(
