@@ -21,6 +21,7 @@ modules: [
 	"tartan.rawkode.academy/kanban@v0.4.2",
 	"tartan.rawkode.academy/openspec@v0.1.0",
 	"github.com/cuenv/cuenv@v0.86.0",
+	"github.com/cuenv/cuenv@v0.89.0",
 ]
 
 auth: oidc: "rawkode-academy": {

@@ -285,7 +285,10 @@ mod tests {
         let found = discover(files(&[
             // A `#Base` root: no name.
             ("env.cue", "package cuenv\nenv: FOO: \"bar\"\n"),
-            ("apps/env.cue", "package cuenv\ngroup: *\"Applications\" | string\n"),
+            (
+                "apps/env.cue",
+                "package cuenv\ngroup: *\"Applications\" | string\n",
+            ),
             (
                 "apps/chat/env.cue",
                 "package cuenv\ndisplayName: \"Chat Room\"\nname: \"chat\"\n",

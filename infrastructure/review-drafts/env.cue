@@ -2,7 +2,7 @@ package cuenv
 
 import "github.com/cuenv/cuenv/schema"
 
-#AcademyProject
+schema.#Project
 
 // The partner portal's private drafts bucket (projects/collab.rawkode.academy)
 // and the two bucket-scoped tokens it signs URLs with. Kept apart from the

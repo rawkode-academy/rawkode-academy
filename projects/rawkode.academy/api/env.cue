@@ -2,7 +2,7 @@ package cuenv
 
 import "github.com/cuenv/cuenv/schema"
 
-#AcademyProject
+schema.#Project
 
 name:        "rawkode-academy-api"
 displayName: "API"

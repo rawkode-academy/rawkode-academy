@@ -2,7 +2,7 @@ package cuenv
 
 import "github.com/cuenv/cuenv/schema"
 
-#AcademyProject
+schema.#Project
 
 name:        "presentation-lets-meet-cdktf-python"
 displayName: "Let’s Meet CDKTF with Python"

@@ -2,7 +2,7 @@ package cuenv
 
 import "github.com/cuenv/cuenv/schema"
 
-#AcademyProject
+schema.#Project
 
 // Tartan's R2 bucket (projects/tartan): Git objects, the forge's CUE registry
 // and extension packages, with the bucket-scoped token the forge uses. Kept

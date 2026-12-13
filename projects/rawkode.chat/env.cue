@@ -2,7 +2,7 @@ package cuenv
 
 import "github.com/cuenv/cuenv/schema"
 
-#AcademyProject
+schema.#Project
 
 // rawkode.chat: the Waddle chat embedded in a static shell, deployed from the
 // library build Waddle's CI publishes (ghcr.io/waddle-social/waddle/chat-lib:main) and pointed at the

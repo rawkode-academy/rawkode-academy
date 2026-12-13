@@ -6,7 +6,7 @@ import (
 	"github.com/cuenv/cuenv/schema"
 )
 
-#AcademyProject
+schema.#Project
 
 name:        "rawkode-academy-collab"
 displayName: "Collaboration"

@@ -6,7 +6,7 @@ import (
 	"github.com/cuenv/cuenv/schema"
 )
 
-#AcademyProject
+schema.#Project
 
 name:        "rawkode-dev"
 displayName: "Rawkode Dev"

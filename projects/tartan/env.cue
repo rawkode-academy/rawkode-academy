@@ -6,7 +6,7 @@ import (
 	"github.com/cuenv/cuenv/schema"
 )
 
-#AcademyProject
+schema.#Project
 
 // Tartan: a Git forge configured as code, extended with WebAssembly. Tasks run
 // in this directory's flake.nix dev shell (rustup, node, cue, wasm-tools,

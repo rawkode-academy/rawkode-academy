@@ -1,6 +1,8 @@
 package cuenv
 
-#AcademyProject
+import "github.com/cuenv/cuenv/schema"
+
+schema.#Project
 
 name:        "rawkode-academy-platform-changelog"
 displayName: "Changelog"

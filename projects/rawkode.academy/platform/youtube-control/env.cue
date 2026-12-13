@@ -6,7 +6,7 @@ import (
 	"github.com/cuenv/cuenv/schema"
 )
 
-#AcademyProject
+schema.#Project
 
 name:        "rawkode-academy-platform-youtube-control"
 displayName: "YouTube Control"
