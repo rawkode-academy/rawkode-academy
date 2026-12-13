@@ -7,7 +7,6 @@
 //! configured with `projects` alone.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -97,31 +96,35 @@ fn discover_blocking(
     for (path, contents) in files.iter() {
         write(temp.path(), path, contents)?;
     }
-    let options = cuengine::ModuleEvalOptions {
-        recursive: true,
-        package_name: Some(CUENV_PACKAGE.to_owned()),
-        export_paths: vec!["name".to_owned()],
-        instance_failures: cuengine::InstanceFailures::Skip,
-        ..cuengine::ModuleEvalOptions::default()
-    };
-    let result = cuengine::evaluate_module(temp.path(), CUENV_PACKAGE, Some(&options))
-        .map_err(|error| classify(error.to_string()))?;
+    use rscue_core::ValueView;
     let mut named: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut problems = Vec::new();
     for dir in dirs {
-        let key = if dir.is_empty() { "." } else { dir.as_str() };
         let shown = if dir.is_empty() {
             "the root"
         } else {
             dir.as_str()
         };
-        match result.instances.get(key) {
-            None => problems.push(format!("{shown}: the package cuenv did not evaluate")),
-            Some(value) => match &value["name"] {
-                Value::String(name) if valid_project_name(name) => {
-                    named.entry(name.clone()).or_default().push(dir.clone());
+        let output = crate::evaluate_dir(&temp.path().join(dir), CUENV_PACKAGE);
+        match output {
+            Ok(output)
+                if output
+                    .value
+                    .lookup_field("name")
+                    .is_some_and(ValueView::is_bottom) =>
+            {
+                problems.push(format!("{shown}: the package cuenv did not evaluate"))
+            }
+            Err(e) => problems.push(format!("{shown}: {e}")),
+            Ok(output) => match output
+                .value
+                .lookup_field("name")
+                .and_then(ValueView::as_str)
+            {
+                Some(name) if valid_project_name(name) => {
+                    named.entry(name.to_owned()).or_default().push(dir.clone());
                 }
-                Value::String(name) => problems.push(format!(
+                Some(name) => problems.push(format!(
                     "{shown}: {name:?} is not a project name (lower-case letters, digits, \
                      '.', '_' and '-', starting with a letter or digit, at most 100)"
                 )),
@@ -234,8 +237,7 @@ fn evaluate_project_blocking(
         )?;
     }
     let target = temp.path().join(root);
-    let value = evaluate_module_package(temp.path(), Some(Path::new(&target)), PACKAGE, root)
-        .map_err(classify)?;
+    let value = evaluate_module_package(&target, PACKAGE).map_err(classify)?;
     check(value)
 }
 

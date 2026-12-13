@@ -28,9 +28,11 @@ Names are lowercase letters, digits, `.`, `_` and `-`, starting with a letter or
 
 ## When projects are found
 
-The forge looks for projects each time it applies the repository's [configuration](/configuration/#when-it-applies), so on a push to `main`, and only when a `.cue` file or `cue.mod/` changed since the last time it looked. It reads every `.cue` file of the module, skipping directories that start with `.` or `_`, `testdata`, `node_modules` and nested modules, within 4,000 files, 2,000 directories and 32 MiB.
+The forge looks for projects each time it applies the repository's [configuration](/configuration/#when-it-applies), so on a push to `main`, and only when a `.cue` file or `cuenv.lock` or `cue.mod/` changed since the last time it looked. It reads every `.cue` file of the module, skipping directories that start with `.` or `_`, `testdata`, `node_modules` and nested modules, within 4,000 files, 2,000 directories and 32 MiB.
 
 The module is evaluated as `cue` evaluates it, so it must declare a language version the forge's evaluator knows: up to `v0.18.0`. A module that imports cuenv's schema depends on `github.com/cuenv/cuenv`, which the deployment must then list in `modules` (see [Deploying](/deploying/#cuenv)).
+
+The Academy image build runs `cuenv sync infrastructure` with the deployment's lockfile to generate provider schemas. On a push, Tartan reads the repository's `cuenv.lock` and restores the generated files for matching provider pins in the temporary CUE module before rscue evaluates it. Committed files take precedence. Providers with different pins need an updated image or committed types. Tartan never runs provider plugins from a pushed repository.
 
 A project removed from the module is gone: its installations are disabled, as a removed entry's are, and its pages answer 404. Its data is kept, and the project comes back with it when the same name does.
 

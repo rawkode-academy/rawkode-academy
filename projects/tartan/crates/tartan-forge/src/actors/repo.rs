@@ -273,6 +273,7 @@ impl Actor for Repo {
                 tracing::warn!(repo = %repo.id, %error, "could not replay verified signature records");
             }
         });
+        projects::resume_timed_out_discovery(&ctx).await?;
         // A configuration recorded but not applied before the actor stopped is applied now.
         self.reconcile_later(&ctx);
         // A repository not counted yet asks its installations for their counts; one counted

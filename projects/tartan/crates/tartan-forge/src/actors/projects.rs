@@ -32,6 +32,45 @@ pub(crate) const PROJECTS_SCHEMA: &str = "
     );
 ";
 
+/// Cuengine timeouts left the head marked applied even though discovery never finished.
+/// Reopen only the current failed head after the evaluator upgrade. A successful discovery
+/// stores its SHA, and any new refusal supersedes the old timeout.
+pub(crate) async fn resume_timed_out_discovery(ctx: &Ctx<Repo>) -> Result<()> {
+    let rows = ctx
+        .sql()
+        .query(
+            "SELECT sha, (SELECT data FROM _tartan_events WHERE type = 'projects.refused'
+                      ORDER BY seq DESC LIMIT 1)
+         FROM config_head WHERE id = 1 AND applied = 1
+         AND NOT EXISTS (SELECT 1 FROM project_discovery WHERE sha = config_head.sha)",
+            None,
+        )
+        .await?;
+    if let Some(row) = rows.rows.first()
+        && let Some(data) = optional_text(row, 1)?
+    {
+        let sha = text(row, 0)?;
+        if timed_out(&sha, &serde_json::from_str(&data)?) {
+            ctx.sql()
+                .execute(
+                    "UPDATE config_head SET applied = 0 WHERE id = 1 AND sha = ?",
+                    Some(vec![param_text(sha)]),
+                )
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+fn timed_out(sha: &str, data: &Value) -> bool {
+    data["sha"] == sha
+        && data["problems"][0].as_str().is_some_and(|reason| {
+            reason.starts_with(
+                "FFI operation failed in cue_eval_module: CUE evaluation timed out after ",
+            )
+        })
+}
+
 /// A project of the repository, with its enabled installations.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectInfo {
@@ -450,6 +489,17 @@ impl Repo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_reopens_a_timeout_for_the_current_head() {
+        let timeout = json!({"sha": "abc", "problems": ["FFI operation failed in cue_eval_module: CUE evaluation timed out after 60s for module /tmp/example"]});
+        assert!(timed_out("abc", &timeout));
+        assert!(!timed_out("def", &timeout));
+        assert!(!timed_out(
+            "abc",
+            &json!({"sha":"abc", "problems":["invalid module"]})
+        ));
+    }
 
     #[test]
     fn joined_installations_stay_with_their_project() {

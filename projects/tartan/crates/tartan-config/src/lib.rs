@@ -41,6 +41,7 @@ pub mod did;
 mod files;
 pub mod identity_ref;
 mod projects;
+mod providers;
 pub mod signing;
 
 use std::collections::BTreeMap;
@@ -62,7 +63,7 @@ pub const PACKAGE: &str = "tartan";
 /// The file that makes a directory a CUE module.
 pub(crate) const MODULE_FILE: &str = "cue.mod/module.cue";
 
-/// The newest CUE language version the evaluator (cuengine, CUE v0.18) takes. The evaluator
+/// The newest CUE language version the evaluator (rscue, CUE v0.18) takes. The evaluator
 /// leaves out a package whose module declares a newer one without saying why, so the forge
 /// checks it first and says so.
 pub const LANGUAGE_VERSION: &str = "v0.18.0";
@@ -172,7 +173,7 @@ fn evaluate_blocking(files: &ConfigFiles) -> Result<Config, ConfigError> {
     for (path, contents) in files.iter() {
         write(dir.path(), path, contents)?;
     }
-    let value = evaluate_module_package(dir.path(), None, PACKAGE, ".").map_err(classify)?;
+    let value = evaluate_module_package(dir.path(), PACKAGE).map_err(classify)?;
     check(value)
 }
 
@@ -204,30 +205,39 @@ pub(crate) fn classify(message: String) -> ConfigError {
     }
 }
 
-/// Evaluates the CUE package `package` of the module rooted at `root` as `cue export` would, and
-/// returns the value of the instance `instance` (its directory relative to `root`); `target` is
-/// that directory when it is not the root.
-pub(crate) fn evaluate_module_package(
-    root: &Path,
-    target: Option<&Path>,
-    package: &str,
-    instance: &str,
-) -> Result<Value, String> {
-    let options = cuengine::ModuleEvalOptions {
-        package_name: Some(package.to_owned()),
-        target_dir: target.map(|dir| dir.display().to_string()),
-        // A package that does not evaluate is an error with CUE's message, as with `cue export`,
-        // not an instance left out of the result.
-        instance_failures: cuengine::InstanceFailures::Fail,
-        ..cuengine::ModuleEvalOptions::default()
-    };
-    let result =
-        cuengine::evaluate_module(root, package, Some(&options)).map_err(|e| e.to_string())?;
-    result
-        .instances
-        .get(instance)
-        .cloned()
-        .ok_or_else(|| format!("the package {package} did not evaluate"))
+/// Export one concrete package, preserving CUE paths in configuration errors.
+pub(crate) fn evaluate_module_package(dir: &Path, package: &str) -> Result<Value, String> {
+    let output = evaluate_dir(dir, package)?;
+    let json = rscue_export::export_json(&output.value).map_err(|error| {
+        if error.is_incomplete()
+            && let Some(path) = error.path()
+        {
+            return format!("{path} is not concrete");
+        }
+        error.to_string()
+    })?;
+    serde_json::from_str(&json).map_err(|e| e.to_string())
+}
+
+fn evaluate_dir(dir: &Path, package: &str) -> Result<rscue_evaluator::EvalOutput, String> {
+    let options = rscue_evaluator::EvalOptions::new().with_package(package);
+    let result = rscue_evaluator::CueEvaluator::new()
+        .eval_dir(dir, &[&format!(".:{package}")], &options)
+        .map_err(|e| e.to_string())?;
+    if result.has_errors() {
+        let problems = result
+            .diagnostics
+            .iter()
+            .chain(result.value.diagnostics())
+            .map(|d| d.message.as_str())
+            .take(5)
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(format!(
+            "the package {package} did not evaluate: {problems}"
+        ));
+    }
+    Ok(result)
 }
 
 /// The path of the first `null` in `value`, written as CUE writes a path (`a.b[0]."c.d"`), if
