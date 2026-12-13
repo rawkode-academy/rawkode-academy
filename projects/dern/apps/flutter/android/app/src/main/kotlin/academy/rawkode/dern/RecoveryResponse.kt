@@ -10,6 +10,48 @@ internal class RecoveryFailure(val description: String) : Exception()
 internal object RecoveryResponse {
     fun encode(value: ByteArray): String = Base64.getUrlEncoder().withoutPadding().encodeToString(value)
 
+    // Reviewed Play app signing SHA-256 from infrastructure/dns/dern.cue.
+    // Neither an assertion nor a network response may choose the expected origin.
+    const val PLAY_SHA256 = "23:E4:4E:4E:FB:88:09:CE:33:41:0D:14:6B:C3:27:82:7A:DE:69:FC:CA:A4:D0:9D:18:18:D4:25:CA:17:38:E0"
+    private const val PREFIX = "android:apk-key-hash:"
+    private val playHash = PLAY_SHA256.split(':').map { it.toInt(16).toByte() }.toByteArray()
+
+    class SigningIdentity(current: List<ByteArray>, history: List<ByteArray>) {
+        private val active = current.singleOrNull()
+            ?: throw RecoveryFailure("Dern requires exactly one current Android app signer.")
+        private val previous = history.filterNot { it.contentEquals(active) }
+        val origin: String
+
+        init {
+            if (!active.contentEquals(playHash) && previous.none { it.contentEquals(playHash) }) {
+                throw RecoveryFailure("The Play signing certificate is absent from this installation's signing history. Setup stopped before requesting a passkey.")
+            }
+            origin = PREFIX + encode(playHash)
+        }
+
+        // Diagnose only. Rust independently verifies the unmodified signed JSON against origin.
+        fun checkAssertion(json: String, registrationOrigin: String?) {
+            val supplied = JSONObject(json).optString("origin")
+            if (!supplied.startsWith(PREFIX)) return
+            val hash = supplied.removePrefix(PREFIX)
+            if (hash.length !in 43..44) return
+            val digest = try {
+                Base64.getUrlDecoder().decode(hash.replace('+', '-').replace('/', '_'))
+            } catch (_: IllegalArgumentException) {
+                return
+            }
+            if (digest.size != 32 || digest.contentEquals(playHash)) return
+            val reason = when {
+                active.contentEquals(digest) -> "current signer is not the published Play signer"
+                previous.any { it.contentEquals(digest) } -> "unlisted former signer"
+                registrationOrigin == origin -> "registration matched Play but verification used an unrelated signer"
+                registrationOrigin == supplied -> "both prompts used the same unrelated signer"
+                else -> "signer outside this installation's history"
+            }
+            throw RecoveryFailure("Android origin mismatch ($reason).")
+        }
+    }
+
     fun bytes(json: JSONObject, key: String): ByteArray {
         val value = json.opt(key) as? String ?: throw RecoveryFailure("Missing $key in passkey response.")
         return decode(value, key)

@@ -18,8 +18,13 @@ in memory and reject any other credential. Cancel or leave the dialog idle for
 two minutes to stop the pending verification.
 A saved entry alone does not confirm that account setup completed.
 
-The Android app expects an `android:apk-key-hash:` origin bound to the installed
-signing certificate. The verifier accepts padded or unpadded Base64 and
+The Android app expects an `android:apk-key-hash:` origin bound to the reviewed
+Play app signing certificate. Android must report that certificate as the
+single active signer or a verified ancestor of the single active signer.
+A different active key does not become trusted for assertions through rotation.
+Review the Play signing certificate against the cuenv domain configuration
+before changing the pin. Never copy an origin from a failed assertion into
+the trust list. The verifier accepts padded or unpadded Base64 and
 Base64url only for the same 32-byte digest. It verifies the signature over
 the original client data. A successful Digital Asset Links check does not
 make the website an acceptable substitute for the native app origin.

@@ -12,6 +12,41 @@ class RecoveryResponseTest {
     private fun assertion(first: Any) = JSONObject().put("clientExtensionResults",
         JSONObject().put("prf", JSONObject().put("results", JSONObject().put("first", first))))
 
+    private val playOrigin = "android:apk-key-hash:I-ROTvuICc4zQQ0Ua8MngnreafzKpNCdGBjUJcoXOOA"
+    private val play = java.util.Base64.getUrlDecoder().decode(playOrigin.substringAfterLast(':'))
+    private val other = ByteArray(32) { 1 }
+
+    @Test fun onlyPublishedPlaySignerInVerifiedLineageDefinesOrigin() {
+        val current = RecoveryResponse.SigningIdentity(listOf(play), emptyList())
+        val rotated = RecoveryResponse.SigningIdentity(listOf(other), listOf(play, other))
+        for (identity in listOf(current, rotated)) {
+            assertEquals(playOrigin, identity.origin)
+            identity.checkAssertion(JSONObject().put("origin", playOrigin).toString(), null)
+        }
+        for (signers in listOf(emptyList(), listOf(play, other), listOf(other))) {
+            assertThrows(RecoveryFailure::class.java) {
+                RecoveryResponse.SigningIdentity(signers, listOf(other))
+            }
+        }
+    }
+
+    @Test fun mismatchReportsOnlySignerCategories() {
+        val identity = RecoveryResponse.SigningIdentity(listOf(play), listOf(other, play))
+        fun rejected(digest: ByteArray, registration: String?): String {
+            val origin = "android:apk-key-hash:" + RecoveryResponse.encode(digest)
+            val json = JSONObject().put("origin", origin).put("challenge", "secret").toString()
+            val failure = assertThrows(RecoveryFailure::class.java) {
+                identity.checkAssertion(json, registration)
+            }
+            assertFalse(failure.description.contains(origin))
+            assertFalse(failure.description.contains("secret"))
+            return failure.description
+        }
+        assertEquals("Android origin mismatch (unlisted former signer).", rejected(other, null))
+        assertEquals("Android origin mismatch (registration matched Play but verification used an unrelated signer).",
+            rejected(ByteArray(32), playOrigin))
+    }
+
     @Test fun verificationDiscoversResidentPasskeysAndStillRequiresPrfAndVerification() {
         val nonce = ByteArray(32) { it.toByte() }
         val input = ByteArray(32) { (it + 1).toByte() }

@@ -1,6 +1,7 @@
 // Run with node --test infrastructure/dns/dern.test.mjs and CUE on PATH.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
 function evaluate(expression) {
@@ -21,6 +22,16 @@ async function loadWorker(source) {
 
 const url = 'https://dern.rawkode.academy/.well-known/assetlinks.json'
 const cert = Array(32).fill('AB').join(':')
+
+test('the Android recovery pin is authorized by the production domain', () => {
+  const source = readFileSync(new URL(
+    '../../projects/dern/apps/flutter/android/app/src/main/kotlin/academy/rawkode/dern/RecoveryResponse.kt',
+    import.meta.url,
+  ), 'utf8')
+  const pin = source.match(/const val PLAY_SHA256 = "([0-9A-F:]+)"/)?.[1]
+  assert.ok(pin, 'Android must pin the reviewed Play app signing certificate')
+  assert.ok(evaluate('_dernLinks.fingerprints').includes(pin), 'review the Android pin before removing a signer')
+})
 
 test('the custom domain depends on the Worker and only serves the association path', async () => {
   const domain = evaluate('infrastructure.resources.dern_passkey_domain.configuration')
