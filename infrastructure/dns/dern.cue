@@ -20,7 +20,12 @@ _dernLinks: #DernLinks & {
 #DernLinks: {
 	fingerprints: [...string & =~"^([0-9A-F]{2}:){31}[0-9A-F]{2}$"] & list.UniqueItems()
 	statements: [for fingerprint in fingerprints {
-		relation: ["delegate_permission/common.get_login_creds"]
+		// Publish both relations documented for Android Credential Manager.
+		// https://developer.android.com/identity/credential-manager/prerequisites
+		relation: [
+			"delegate_permission/common.handle_all_urls",
+			"delegate_permission/common.get_login_creds",
+		]
 		target: {
 			namespace:                "android_app"
 			package_name:             "academy.rawkode.dern"

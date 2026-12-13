@@ -46,7 +46,10 @@ test('no certificate grants no access, and only reviewed certificates are associ
   for (const fingerprints of [[], [cert], [cert, other]]) {
     const worker = await loadWorker(evaluate(configuration(fingerprints)).source)
     assert.deepEqual(await worker.fetch(new Request(url)).json(), fingerprints.map(fingerprint => ({
-      relation: ['delegate_permission/common.get_login_creds'],
+      relation: [
+        'delegate_permission/common.handle_all_urls',
+        'delegate_permission/common.get_login_creds',
+      ],
       target: {
         namespace: 'android_app',
         package_name: 'academy.rawkode.dern',
