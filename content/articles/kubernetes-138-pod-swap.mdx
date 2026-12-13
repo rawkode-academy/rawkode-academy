@@ -60,7 +60,7 @@ Give the container a 64 MiB memory request and 128 MiB memory limit and use CPU 
 | --- | --- | --- | --- |
 | A: container only | Unset | Container rules apply. | Container rules still apply. |
 | B: Pod closes memory gap | 256 MiB request / 256 MiB limit | Container's memory gap can qualify on an otherwise eligible Pod. | Pod and leaf swap ceilings are zero. |
-| C: Pod leaves memory gap | 192 MiB request / 256 MiB limit | Container rules apply. | Pod has its own ceiling; the leaf is also constrained by the parent. |
+| C: Pod leaves memory gap | 192 MiB request / 256 MiB limit | Container rules apply. | Parent ceiling uses `192 MiB / node RAM × available swap`. The leaf still has its own, tighter `64 MiB / node RAM × available swap` ceiling. |
 
 For each of the six cases capture the Pod UID, QoS, picked runtime PID, leaf and parent cgroup values, node RAM/swap and exact component versions. Report the fields first. Then, if useful, touch anonymous memory with the same bounded fixture and measure changes in swap usage and pressure. File-cache churn by itself is not a test that anonymous pages were swapped. If the source prediction fails, keep the manifests unchanged and check admission defaults, the Pod's QoS, the actual runtime and any tighter ancestor.
 

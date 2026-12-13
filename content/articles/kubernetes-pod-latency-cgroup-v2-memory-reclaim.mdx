@@ -47,7 +47,7 @@ Pair begin and end by TID; don't key by CPU, because the thread can move. Filter
 
 In a second six-phase pass, ftrace recorded **338 / 339 / 339 matched cgroup reclaim pairs** from the worker in the three treatment runs and none in the controls. The generic direct-reclaim probes had produced no pairs in the first pass. The names matter.
 
-I then ran a separate one-control/one-treatment pass with **bpftrace 0.23.5**. The worker changed its comm to `reclaim-base` or `reclaim-high` after warmup and restored it after sorting and printing the latency summary. The eBPF program recorded **113 matched treatment pairs**, **36.703 ms** summed after truncating each observed interval to integer microseconds, with most individual observations in **256–512 µs**. Buffered-read p99 was 153.318 µs in the baseline and 380.584 µs under pressure in that extra pass. It reported no baseline pairs. The eBPF and ftrace counts come from different passes and filters. They aren’t interchangeable or measurements of probe overhead.
+I then ran a separate one-control/one-treatment pass with **bpftrace 0.23.5**. The worker changed its comm to `reclaim-base` or `reclaim-high` after warmup and renamed it to `reclaim-off` after sorting and printing the latency summary. The eBPF program recorded **113 matched treatment pairs**, **36.703 ms** summed after truncating each observed interval to integer microseconds, with most individual observations in **256–512 µs**. Buffered-read p99 was 153.318 µs in the baseline and 380.584 µs under pressure in that extra pass. It reported no baseline pairs. The eBPF and ftrace counts come from different passes and filters. They aren’t interchangeable or measurements of probe overhead.
 
 ```bpftrace
 tracepoint:vmscan:mm_vmscan_memcg_reclaim_begin
