@@ -1,5 +1,5 @@
 /**
- * Configures the Vue app Astro creates for each island: the router, what a 401 does, and the
+ * Configures the Vue app: the router, what a 401 does, and the
  * theme.
  */
 

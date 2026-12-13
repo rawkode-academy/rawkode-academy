@@ -17,17 +17,15 @@ import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import Skeleton from "../components/ui/Skeleton.vue";
 import { describe, shown, type ActivityEvent, type ActivityTone } from "../lib/activity.ts";
 import { client } from "../lib/client.ts";
+import { ACTIVITY_PAGE, activityRead } from "../lib/page-reads.ts";
 import { useRepo } from "../lib/repo-context.ts";
 import { useResource } from "../lib/resource.ts";
 import { absoluteTime, relativeTime } from "../lib/time.ts";
 import { repoParams } from "../lib/paths.ts";
 
-/** Events per page. */
-const PAGE = 30;
-
 const { org, repo } = useRepo();
 
-const first = useResource((signal) => client.activity(org.value, repo.value, { n: PAGE }, signal), [org, repo]);
+const first = useResource((signal) => activityRead.take(signal, org.value, repo.value), [org, repo]);
 const events = ref<ActivityEvent[]>([]);
 const more = ref(false);
 const loadingMore = ref(false);
@@ -43,7 +41,7 @@ const older = async () => {
 	if (!last) return;
 	loadingMore.value = true;
 	try {
-		const page = await client.activity(org.value, repo.value, { before: last.seq, n: PAGE });
+		const page = await client.activity(org.value, repo.value, { before: last.seq, n: ACTIVITY_PAGE });
 		events.value = [...events.value, ...page.events];
 		more.value = page.more;
 		moreError.value = undefined;

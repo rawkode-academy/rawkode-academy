@@ -4,7 +4,7 @@
  * full width, so moving between pages never moves the page.
  */
 
-import { reactive, watch } from "vue";
+import { onBeforeUnmount, reactive, ref, watch } from "vue";
 
 const KEY = "tartan.shell.v1";
 
@@ -31,6 +31,16 @@ watch(
 		}
 	},
 );
+
+/** Keep hidden navigation trees from loading their modules and data on small screens. */
+export const useWide = () => {
+	const query = globalThis.matchMedia?.(WIDE_QUERY);
+	const wide = ref(query?.matches ?? true);
+	const update = (event: MediaQueryListEvent) => { wide.value = event.matches; };
+	query?.addEventListener?.("change", update);
+	onBeforeUnmount(() => query?.removeEventListener?.("change", update));
+	return wide;
+};
 
 const isWide = () => globalThis.matchMedia?.(WIDE_QUERY).matches ?? true;
 

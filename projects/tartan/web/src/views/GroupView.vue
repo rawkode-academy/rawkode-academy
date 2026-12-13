@@ -1,11 +1,12 @@
 <script setup lang="ts">
 /** A group: its subgroups and repositories, and, for owners, creating either. */
-import { computed, ref } from "vue";
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from "vue";
 import { RouterLink, useRouter } from "vue-router";
 import { css } from "styled-system/css";
-import { Avatar, Badge, Button } from "../components/ds";
+import Avatar from "../components/ds/Avatar.vue";
+import Badge from "../components/ds/Badge.vue";
+import Button from "../components/ds/Button.vue";
 import CreateSlugForm from "../components/CreateSlugForm.vue";
-import DeleteNodeDialog from "../components/DeleteNodeDialog.vue";
 import CopyButton from "../components/ui/CopyButton.vue";
 import EmptyState from "../components/ui/EmptyState.vue";
 import Icon from "../components/ui/Icon.vue";
@@ -17,6 +18,7 @@ import { treeNav } from "../lib/tree-nav.ts";
 import { notify } from "../lib/toast.ts";
 import type { TreeNode } from "../lib/types.ts";
 
+const DeleteNodeDialog = defineAsyncComponent(() => import("../components/DeleteNodeDialog.vue"));
 const props = defineProps<{ path: string; node: Extract<TreeNode, { kind: "group" }> }>();
 const emit = defineEmits<{ changed: [] }>();
 const router = useRouter();
@@ -36,6 +38,19 @@ const create = async (slug: string) => {
 };
 
 const repos = computed(() => children.value.filter((c) => c.kind === "repo").length);
+// Once the group is painted, warm the shared view for its repository links.
+// No repository data is requested until navigation.
+let warm: number | undefined;
+onMounted(() => {
+	const connection = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
+	if (repos.value && !connection?.saveData) {
+		warm = window.requestIdleCallback?.(() => void import("./RepoLayout.vue").catch(() => {}));
+	}
+});
+onBeforeUnmount(() => {
+	if (warm !== undefined) window.cancelIdleCallback(warm);
+});
+
 const groups = computed(() => children.value.length - repos.value);
 const summary = computed(() =>
 	[

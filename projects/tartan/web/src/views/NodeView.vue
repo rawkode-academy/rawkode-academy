@@ -3,23 +3,33 @@
  * A node of the tree at its path (`/acme/platform` or `/acme/platform/api`): the tree API says
  * whether it is a group, shown with its children, or a repository, shown with its overview.
  */
-import { computed } from "vue";
+import { computed, defineAsyncComponent, watch } from "vue";
 import MissingNotice from "../components/ui/MissingNotice.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import Skeleton from "../components/ui/Skeleton.vue";
 import { isNotFound, repoFromNode } from "../lib/api.ts";
-import { client } from "../lib/client.ts";
+import { nodeRead } from "../lib/page-reads.ts";
 import { nodeLocation, splitPath } from "../lib/paths.ts";
 import { useResource } from "../lib/resource.ts";
 import { settings } from "../lib/settings.ts";
+import { treeNav } from "../lib/tree-nav.ts";
 import GroupView from "./GroupView.vue";
-import RepoLayout from "./RepoLayout.vue";
+
+const RepoLayout = defineAsyncComponent({
+	loader: () => import("./RepoLayout.vue"),
+	loadingComponent: Skeleton,
+	delay: 0,
+});
 
 const props = defineProps<{ path: string }>();
 
-const node = useResource((signal) => client.node(props.path, signal), [() => props.path, () => settings.sandbox]);
+const node = useResource((signal) => nodeRead.take(signal, props.path), [() => props.path, () => settings.sandbox]);
 /** The node, once the one loaded is the one asked for. */
 const current = computed(() => (node.data.value?.path === props.path ? node.data.value : undefined));
+// The group response contains the same children the sidebar would request.
+watch(current, (value) => {
+	if (value?.kind === "group") treeNav.remember(value.path, value.children ?? []);
+});
 const parent = computed(() => splitPath(props.path).org);
 const place = computed(() => splitPath(props.path));
 const repoInfo = computed(() => current.value?.kind === "repo" ? repoFromNode(current.value, place.value.org) : undefined);

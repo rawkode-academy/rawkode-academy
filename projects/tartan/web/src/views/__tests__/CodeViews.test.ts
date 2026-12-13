@@ -1,8 +1,8 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { setAccount } from "../../lib/account.ts";
 import { sampleOwner, sampleState } from "../../lib/sandbox.ts";
 import { SAMPLE_COMMITS, SAMPLE_CONFLICTED, SAMPLE_EARLIER_REVISION } from "../../lib/sandbox/code.ts";
-import { gateway, mountAt, settleUntil } from "../../test-utils.ts";
+import { appRouter, gateway, mountAt, settleUntil } from "../../test-utils.ts";
 
 const [tip, middle] = SAMPLE_COMMITS;
 
@@ -10,7 +10,7 @@ test("the Code tab lists the default branch's root, with its README and latest c
 	const { calls } = gateway();
 	setAccount(sampleOwner());
 	const { wrapper } = await mountAt("/acme/api/-/tree");
-	await settleUntil(() => wrapper.find("[aria-label=Directory]").exists());
+	await settleUntil(() => wrapper.find("[aria-label=Directory]").exists() && wrapper.find("[data-testid=code-tree]").exists());
 	const listing = wrapper.find("[aria-label=Directory]").text();
 	expect(listing).toContain("docs");
 	expect(listing).toContain("Cargo.toml");
@@ -18,7 +18,59 @@ test("the Code tab lists the default branch's root, with its README and latest c
 	expect(wrapper.find("[aria-label=README]").text()).toContain("The sample service");
 	expect(wrapper.find("[data-testid=code-tree]").exists()).toBe(true);
 	expect(calls).toContain("GET /-/api/tree/acme/api/-/code/resolve/");
+	expect(calls.filter((call) => call.includes("/code/tree/"))).toEqual(["GET /-/api/tree/acme/api/-/code/tree/HEAD"]);
+});
+
+test("a push between the default tree and ref reads falls back to the resolved commit", async () => {
+	const { fetch, calls } = gateway();
+	const answer = fetch.getMockImplementation()!;
+	fetch.mockImplementation(async (input, init) => {
+		if (String(input).endsWith("/code/tree/HEAD")) {
+			return Response.json({ sha: middle!.sha, entries: [], readme: { name: "README.md", contents: "Stale" } });
+		}
+		return answer(input, init);
+	});
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt("/acme/api");
+	await settleUntil(() => wrapper.text().includes("The sample service"));
+	expect(wrapper.text()).toContain("The sample service");
+	expect(wrapper.text()).not.toContain("Stale");
 	expect(calls).toContain(`GET /-/api/tree/acme/api/-/code/tree/${tip!.sha}`);
+});
+
+test("the overview and Code share a verified root while resolving the branch on every visit", async () => {
+	const { calls } = gateway();
+	setAccount(sampleOwner());
+	const { wrapper, router } = await mountAt("/acme/api");
+	await settleUntil(() => wrapper.text().includes("The sample service"));
+	await router.push("/acme/api/-/tree");
+	await settleUntil(() => wrapper.find("[aria-label=Directory]").exists());
+	expect(wrapper.text()).toContain("The sample service");
+	expect(calls).toContain("GET /-/api/tree/acme/api/-/code/resolve/");
+	expect(calls.filter((call) => call.includes("/code/tree/"))).toHaveLength(1);
+});
+
+test("changing accounts drops the previous caller's root listing", async () => {
+	const { calls } = gateway();
+	setAccount(sampleOwner());
+	const { wrapper, router } = await mountAt("/acme/api");
+	await settleUntil(() => wrapper.text().includes("The sample service"));
+	setAccount(null, "unknown");
+	setAccount(sampleOwner());
+	await router.push("/acme/api/-/tree");
+	await settleUntil(() => wrapper.find("[aria-label=Directory]").exists());
+	expect(calls.filter((call) => call.includes("/code/tree/"))).toHaveLength(2);
+});
+
+test("leaving a route cancels the reads its view never claimed", async () => {
+	const { fetch } = gateway();
+	setAccount(sampleOwner());
+	const router = appRouter();
+	await router.push("/acme/api/-/tree");
+	const reads = fetch.mock.calls.filter(([url]) => String(url).includes("/code/"));
+	expect(reads).toHaveLength(2);
+	await router.push("/-/settings");
+	for (const [, init] of reads) expect(init?.signal?.aborted).toBe(true);
 });
 
 test("a branch whose name holds a slash resolves, and its file opens", async () => {
@@ -33,6 +85,59 @@ test("a branch whose name holds a slash resolves, and its file opens", async () 
 	expect(calls).toContain(`GET /-/api/tree/acme/api/-/code/tree/${middle!.sha}/src`);
 });
 
+test("a narrow screen skips the hidden file tree and all parent directory requests", async () => {
+	const media = vi.spyOn(globalThis, "matchMedia").mockImplementation(
+		(query) => ({ matches: false, media: query }) as MediaQueryList,
+	);
+	try {
+		const { calls } = gateway();
+		setAccount(sampleOwner());
+		const { wrapper } = await mountAt("/acme/api/-/blob/main/src/lib.rs");
+		await settleUntil(() => wrapper.find("[data-testid=code-file]").exists());
+		expect(wrapper.find("[data-testid=code-file]").exists()).toBe(true);
+		expect(wrapper.find("[data-testid=code-tree]").exists()).toBe(false);
+		expect(calls.some((call) => call.includes("/code/tree/"))).toBe(false);
+	} finally {
+		media.mockRestore();
+	}
+});
+
+test("the file is readable before the sidebar finishes listing its parent", async () => {
+	const { fetch } = gateway();
+	const answer = fetch.getMockImplementation()!;
+	const pending = Promise.withResolvers<void>();
+	fetch.mockImplementation(async (input, init) => {
+		if (String(input).includes(`/code/tree/${tip!.sha}/src`)) await pending.promise;
+		return answer(input, init);
+	});
+	setAccount(sampleOwner());
+	const { wrapper } = await mountAt("/acme/api/-/blob/main/src/lib.rs");
+	try {
+		await settleUntil(() => wrapper.find("[data-testid=code-file]").exists());
+		expect(wrapper.find("[aria-label='lib.rs']").exists()).toBe(true);
+		expect(wrapper.find("[data-testid=code-tree]").exists()).toBe(false);
+	} finally {
+		pending.resolve();
+	}
+	await settleUntil(() => wrapper.find("[data-testid=code-tree]").exists());
+	expect(wrapper.find("[data-testid=code-tree]").exists()).toBe(true);
+});
+
+test("sibling files share directory reads only at the same commit", async () => {
+	const { calls } = gateway();
+	setAccount(sampleOwner());
+	const { wrapper, router } = await mountAt("/acme/api/-/blob/main/src/lib.rs");
+	await settleUntil(() => wrapper.find("[data-testid=code-tree]").exists());
+	await router.push("/acme/api/-/blob/main/src/main.rs");
+	await settleUntil(() => wrapper.find("[aria-label='main.rs']").exists());
+	expect(calls.filter((call) => call.includes("/code/tree/"))).toHaveLength(2);
+	expect(calls.some((call) => call.endsWith("/code/refs"))).toBe(false);
+	await router.push("/acme/api/-/blob/feature/routes/src/lib.rs");
+	await settleUntil(() => wrapper.find("[aria-label='lib.rs']").exists());
+	expect(calls).toContain(`GET /-/api/tree/acme/api/-/code/tree/${middle!.sha}/src`);
+	expect(calls).toContain(`GET /-/api/tree/acme/api/-/code/blob/${middle!.sha}/src/lib.rs`);
+});
+
 test("a missing path says what the forge said", async () => {
 	gateway();
 	setAccount(sampleOwner());
@@ -42,11 +147,12 @@ test("a missing path says what the forge said", async () => {
 });
 
 test("Changes lists history by day, leading with change ids", async () => {
-	gateway();
+	const { calls } = gateway();
 	setAccount(sampleOwner());
 	const { wrapper } = await mountAt("/acme/api/-/changes");
 	await settleUntil(() => wrapper.findAll("[data-testid=change-row]").length === 3);
 	const rows = wrapper.findAll("[data-testid=change-row]").map((row) => row.text());
+	expect(calls.filter((call) => call.endsWith("/code/commits"))).toHaveLength(1);
 	expect(rows[0]).toContain("Document the layout");
 	expect(rows[0]).toContain("–");
 	expect(rows[1]).toContain(middle!.change_id!.slice(0, 8));

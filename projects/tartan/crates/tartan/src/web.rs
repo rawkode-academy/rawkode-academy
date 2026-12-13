@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use axum::extract::Request;
-use axum::http::{Method, StatusCode};
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -36,13 +36,37 @@ pub(crate) async fn serve(dir: &Path, request: Request) -> Response {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
     let index = dir.join("index.html");
-    let answer = if is_app_route(path) {
+    // Only Astro's fingerprinted build outputs are immutable. A new deployment must
+    // be able to update the app shell and unversioned files immediately.
+    let app = is_app_route(path);
+    let asset = path.starts_with("/_astro/");
+    let answer = if app {
         ServeFile::new(index).try_call(request).await
+    } else if asset {
+        ServeDir::new(dir)
+            .precompressed_br()
+            .precompressed_gzip()
+            .try_call(request)
+            .await
     } else {
         ServeDir::new(dir).try_call(request).await
     };
     match answer {
-        Ok(response) => response.into_response(),
+        Ok(mut response) => {
+            if response.status().is_success() || response.status() == StatusCode::NOT_MODIFIED {
+                let headers = response.headers_mut();
+                if asset {
+                    headers.append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+                    headers.insert(
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("public, max-age=31536000, immutable"),
+                    );
+                } else if app {
+                    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                }
+            }
+            response.into_response()
+        }
         Err(error) => {
             tracing::error!(%error, "serving the web interface");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -84,6 +108,49 @@ mod tests {
             .await
             .expect("body");
         (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[tokio::test]
+    async fn negotiates_static_assets_without_caching_the_shell_or_errors_as_immutable() {
+        let dir = tempfile::tempdir().expect("dir");
+        let assets = dir.path().join("_astro");
+        std::fs::create_dir(&assets).expect("assets");
+        std::fs::write(dir.path().join("index.html"), "app").expect("index");
+        for suffix in ["", ".br", ".gz"] {
+            std::fs::write(assets.join(format!("app.12345678.js{suffix}")), suffix).expect("js");
+        }
+        let request = |path: &str, encoding: &str| {
+            Request::builder()
+                .uri(path)
+                .header(header::ACCEPT_ENCODING, encoding)
+                .body(axum::body::Body::empty())
+                .expect("request")
+        };
+        for (accept, encoding) in [
+            ("br", Some("br")),
+            ("gzip", Some("gzip")),
+            ("identity", None),
+        ] {
+            let response = serve(dir.path(), request("/_astro/app.12345678.js", accept)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let headers = response.headers();
+            assert_eq!(headers[header::VARY], "Accept-Encoding");
+            assert_eq!(
+                headers[header::CACHE_CONTROL],
+                "public, max-age=31536000, immutable"
+            );
+            assert_eq!(
+                headers
+                    .get(header::CONTENT_ENCODING)
+                    .and_then(|v| v.to_str().ok()),
+                encoding
+            );
+        }
+        let shell = serve(dir.path(), request("/acme/api", "br")).await;
+        assert_eq!(shell.headers()[header::CACHE_CONTROL], "no-cache");
+        let missing = serve(dir.path(), request("/_astro/missing.js", "br")).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert!(!missing.headers().contains_key(header::CACHE_CONTROL));
     }
 
     #[tokio::test]

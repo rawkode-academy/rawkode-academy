@@ -17,7 +17,7 @@ import { badge, button, card } from "styled-system/recipes";
 import { account, describeMe, isParticipant, isPrivate, isReadOnly, signedIn } from "../lib/account.ts";
 import { PARTICIPANT_MESSAGE, READ_ONLY_MESSAGE } from "../lib/api.ts";
 import { client, loadAccount, signOut } from "../lib/client.ts";
-import { shell, toggleSidebar } from "../lib/layout.ts";
+import { shell, toggleSidebar, useWide } from "../lib/layout.ts";
 import { inbox } from "../lib/notifications.ts";
 import { settings, type ThemePreference } from "../lib/settings.ts";
 import { OPEN_TO_EVERYONE_SIGNED_IN } from "../router.ts";
@@ -54,6 +54,7 @@ const crumbs = computed(() => {
 });
 /** The sidebar: everywhere a person who reads the forge browses it. */
 const showTree = computed(() => !showPrivate.value && !open.value && !showError.value && Boolean(signedIn.value));
+const wide = useWide();
 const sidebar = ref<HTMLElement | null>(null);
 // The drawer closes on navigating and on Escape, and takes focus when it opens.
 watch(() => route.fullPath, () => (shell.drawer = false));
@@ -84,7 +85,11 @@ const refreshUnread = async () => {
 		// The count is a hint; the inbox page shows any failure.
 	}
 };
-watch([showInbox, () => route.fullPath, () => settings.sandbox], () => void refreshUnread(), { immediate: true });
+// The initial route isn't known until the guard completes. The inbox's own
+// first page already supplies the count, and changing a line/hash is not a visit.
+watch([showInbox, () => route.name, () => route.path, () => settings.sandbox], () => {
+	if (route.matched.length && route.name !== "inbox") void refreshUnread();
+}, { immediate: true });
 const poll = setInterval(() => void refreshUnread(), UNREAD_EVERY_MS);
 onBeforeUnmount(() => clearInterval(poll));
 const unreadLabel = computed(() => (inbox.unread > 99 ? "99+" : String(inbox.unread)));
@@ -312,7 +317,7 @@ const cardStyles = card();
 					<Icon name="settings" :size="16" /> Settings
 				</RouterLink>
 			</nav>
-			<div :class="styles.tree"><TreeNav /></div>
+			<div :class="styles.tree"><TreeNav v-if="shell.drawer || (wide && !shell.collapsed)" /></div>
 			<div v-if="settings.sandbox" :class="styles.sideFoot">
 				<RouterLink
 					:to="{ name: 'settings' }"

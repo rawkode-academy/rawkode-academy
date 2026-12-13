@@ -28,7 +28,6 @@ watch(active, (path) => path && treeNav.reveal(path), { immediate: true });
 watch(
 	() => settings.sandbox,
 	() => {
-		treeNav.reset();
 		paths.value = null;
 	},
 );

@@ -1,10 +1,11 @@
 <script setup lang="ts">
 /** The top of the forge's tree: its top-level groups and repositories, and creating either. */
-import { ref } from "vue";
+import { computed, ref } from "vue";
 import { RouterLink, useRouter } from "vue-router";
 import { css } from "styled-system/css";
 import { card, stepNumber } from "styled-system/recipes";
-import { Avatar, Button } from "../components/ds";
+import Avatar from "../components/ds/Avatar.vue";
+import Button from "../components/ds/Button.vue";
 import CreateSlugForm from "../components/CreateSlugForm.vue";
 import EmptyState from "../components/ui/EmptyState.vue";
 import Icon from "../components/ui/Icon.vue";
@@ -12,15 +13,14 @@ import PageHeader from "../components/ui/PageHeader.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import Skeleton from "../components/ui/Skeleton.vue";
 import { client } from "../lib/client.ts";
-import { useResource } from "../lib/resource.ts";
 import { hasRight } from "../lib/account.ts";
-import { settings } from "../lib/settings.ts";
 import { notify } from "../lib/toast.ts";
 import { nodeLocation } from "../lib/paths.ts";
 import { treeNav } from "../lib/tree-nav.ts";
 
 const router = useRouter();
-const orgs = useResource((signal) => client.children("", signal), [() => settings.sandbox]);
+treeNav.visitRoot();
+const orgs = computed(() => treeNav.listing(""));
 const creating = ref<"group" | "repo" | null>(null);
 const toggle = (kind: "group" | "repo") => (creating.value = creating.value === kind ? null : kind);
 
@@ -114,10 +114,10 @@ const styles = {
 		/>
 	</div>
 
-	<ProblemAlert v-if="orgs.error.value" :error="orgs.error.value" @retry="orgs.reload()" />
-	<Skeleton v-else-if="orgs.loading.value && !orgs.data.value" :rows="3" variant="tiles" />
-	<template v-else-if="orgs.data.value">
-		<div v-if="orgs.data.value.length === 0" :class="styles.intro">
+	<ProblemAlert v-if="orgs.error" :error="orgs.error" @retry="treeNav.invalidate('')" />
+	<Skeleton v-else-if="orgs.loading && !orgs.children" :rows="3" variant="tiles" />
+	<template v-else-if="orgs.children">
+		<div v-if="orgs.children.length === 0" :class="styles.intro">
 			<EmptyState
 				icon="org"
 				title="Nothing here yet"
@@ -136,10 +136,10 @@ const styles = {
 		</div>
 		<template v-else>
 			<div :class="styles.section">
-				{{ orgs.data.value.length === 1 ? "1 item" : `${orgs.data.value.length} items` }}
+				{{ orgs.children.length === 1 ? "1 item" : `${orgs.children.length} items` }}
 			</div>
 			<ul :class="styles.grid" role="list">
-				<li v-for="org in orgs.data.value" :key="org.path">
+				<li v-for="org in orgs.children" :key="org.path">
 					<RouterLink :to="nodeLocation(org.path)" :class="styles.tile">
 						<Avatar :name="org.slug" shape="square" size="lg" />
 						<span :class="styles.text">

@@ -9,7 +9,8 @@ import { computed, ref, watch } from "vue";
 import { RouterLink } from "vue-router";
 import { css } from "styled-system/css";
 import { segmented } from "styled-system/recipes";
-import { Button, IconButton } from "../components/ds";
+import Button from "../components/ds/Button.vue";
+import IconButton from "../components/ds/IconButton.vue";
 import PersonDisplay from "../components/PersonDisplay.vue";
 import EmptyState from "../components/ui/EmptyState.vue";
 import Icon from "../components/ui/Icon.vue";
@@ -19,16 +20,17 @@ import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import Skeleton from "../components/ui/Skeleton.vue";
 import type { ActivityTone } from "../lib/activity.ts";
 import { client } from "../lib/client.ts";
+import { INBOX_PAGE, inboxRead } from "../lib/page-reads.ts";
 import { explain, inbox, repoOf, type Notification } from "../lib/notifications.ts";
 import { repoLocation, repoParams } from "../lib/paths.ts";
+import { settings } from "../lib/settings.ts";
 import { useResource } from "../lib/resource.ts";
 import { absoluteTime, relativeTime } from "../lib/time.ts";
 
-/** Notifications per page. */
-const PAGE = 30;
-
 const onlyUnread = ref(false);
-const first = useResource((signal) => client.notifications({ unread: onlyUnread.value, n: PAGE }, signal), [onlyUnread]);
+const first = useResource((signal) => onlyUnread.value
+	? client.notifications({ unread: true, n: INBOX_PAGE }, signal)
+	: inboxRead.take(signal), [onlyUnread, () => settings.sandbox]);
 const items = ref<Notification[]>([]);
 const more = ref(false);
 const loadingMore = ref(false);
@@ -45,7 +47,7 @@ const older = async () => {
 	if (!last) return;
 	loadingMore.value = true;
 	try {
-		const page = await client.notifications({ unread: onlyUnread.value, before: last.n, n: PAGE });
+		const page = await client.notifications({ unread: onlyUnread.value, before: last.n, n: INBOX_PAGE });
 		items.value = [...items.value, ...page.notifications];
 		more.value = page.more;
 		inbox.unread = page.unread;

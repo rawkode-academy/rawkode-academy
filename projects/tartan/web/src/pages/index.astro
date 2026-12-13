@@ -2,7 +2,6 @@
 import "@fontsource-variable/inter";
 import "@fontsource-variable/jetbrains-mono";
 import "../styles/global.css";
-import App from "../components/App.vue";
 ---
 
 <!doctype html>
@@ -17,19 +16,40 @@ import App from "../components/App.vue";
 		<script is:inline>
 			// Sets the theme before first paint so a dark preference never flashes light.
 			(() => {
-				let theme = "system";
+				let preferences = {};
 				try {
-					theme = JSON.parse(localStorage.getItem("tartan.settings.v1") || "{}").theme || "system";
+					preferences = JSON.parse(localStorage.getItem("tartan.settings.v1") || "{}") || {};
 				} catch {}
+				// The router will need this session as soon as the entry module runs.
+				// Match fetch's same-origin credentials and skip public and sandbox pages.
+				if (preferences.sandbox !== true && !location.hash.startsWith("#/") &&
+					!/^\/-\/(sign-in|design)\/?$/i.test(location.pathname)) {
+					const link = document.createElement("link");
+					link.rel = "preload";
+					link.as = "fetch";
+					link.crossOrigin = "anonymous";
+					link.href = "/-/api/me";
+					document.head.append(link);
+				}
+				const theme = preferences.theme || "system";
 				const dark = theme === "dark" || (theme === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
 				document.documentElement.dataset.theme = dark ? "dark" : "light";
 			})();
 		</script>
 	</head>
 	<body>
-		<App client:only="vue">
-			<div slot="fallback" class="boot">Loading Tartan…</div>
-		</App>
+		<div id="app"><div class="boot">Loading Tartan…</div></div>
+		<script>
+			// A single entry lets the browser discover the shell without waiting
+			// for the island loader, Vue renderer and app setup in succession.
+			import { createApp } from "vue";
+			import setup from "../app-setup.ts";
+			import App from "../components/App.vue";
+
+			const app = createApp(App);
+			setup(app);
+			app.mount("#app");
+		</script>
 		<style is:global>
 			.boot {
 				display: grid;

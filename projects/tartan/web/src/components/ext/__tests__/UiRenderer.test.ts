@@ -71,6 +71,7 @@ describe("each node type renders", () => {
 		const [node, shows] = samples[t];
 		const w = renderDoc(node, fakeContext({ tool: (async () => ({ issues: [{ title: "Row" }] })) as never }));
 		await flushPromises();
+		if (t === "diff") await vi.dynamicImportSettled();
 		expect(w.html().length).toBeGreaterThan(0);
 		if (shows) expect(w.text()).toContain(shows);
 	});

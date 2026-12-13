@@ -4,7 +4,9 @@
  * after creating a child. The groups above the page being shown are always expanded.
  */
 
-import { reactive } from "vue";
+import { reactive, watch } from "vue";
+import { account } from "./account.ts";
+import { settings } from "./settings.ts";
 import { client } from "./client.ts";
 import { ancestry } from "./paths.ts";
 import type { TreeChild } from "./types.ts";
@@ -16,6 +18,7 @@ export interface Listing {
 	children?: TreeChild[];
 	error?: unknown;
 	loading: boolean;
+	loadedAt?: number;
 }
 
 const stored = (): string[] => {
@@ -44,16 +47,20 @@ const save = () => {
 };
 
 const load = async (path: string) => {
-	const listing: Listing = state.listings.get(path) ?? { loading: true };
-	listing.loading = true;
-	state.listings.set(path, listing);
+	// A refresh can supersede an earlier read, including across a sign-out.
+	state.listings.set(path, { children: state.listings.get(path)?.children, loading: true });
+	const listing = state.listings.get(path);
 	try {
 		const children = await client.children(path);
-		state.listings.set(path, { children, loading: false });
+		if (state.listings.get(path) === listing) {
+			state.listings.set(path, { children, loading: false, loadedAt: Date.now() });
+		}
 	} catch (error) {
-		state.listings.set(path, { error, loading: false });
+		if (state.listings.get(path) === listing) state.listings.set(path, { error, loading: false });
 	}
 };
+
+watch([() => account.me, () => settings.sandbox], () => state.listings.clear(), { flush: "sync" });
 
 export const treeNav = {
 	state,
@@ -64,6 +71,14 @@ export const treeNav = {
 		if (!state.listings.has(path)) void load(path);
 		return state.listings.get(path) ?? { loading: true };
 	},
+	remember: (path: string, children: TreeChild[]): void => {
+		state.listings.set(path, { children, loading: false, loadedAt: Date.now() });
+	},
+	/** Reuse a fresh sidebar listing when visiting the home page, refresh older ones in place. */
+	visitRoot: (): void => {
+		const top = state.listings.get("");
+		if (!top?.loading && (!top?.loadedAt || Date.now() - top.loadedAt >= 10_000)) void load("");
+	},
 	toggle: (path: string): void => {
 		if (state.expanded.has(path)) state.expanded.delete(path);
 		else state.expanded.add(path);
@@ -73,7 +88,10 @@ export const treeNav = {
 	reveal: (path: string): void => {
 		const above = ancestry(path).slice(0, -1);
 		let changed = false;
-		for (const { path: group } of above) {
+		for (const [index, { path: group }] of above.entries()) {
+			// Fetch the first few ancestors together. Very deep or invalid URLs
+			// leave the rest to lazy expansion instead of flooding the gateway.
+			if (index < 4 && !state.listings.has(group)) void load(group);
 			if (!state.expanded.has(group)) {
 				state.expanded.add(group);
 				changed = true;

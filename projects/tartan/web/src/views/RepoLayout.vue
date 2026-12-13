@@ -61,13 +61,19 @@ const unknownProject = computed(() => project.value !== null && projects.data.va
 /** Where this page's installations are: the repository's own, or its project's. */
 const scope = computed(() => scopeOf(props.repo, project.value));
 const scopeSources = [...sources, () => project.value];
-const extensions = useResource((signal) => client.listExtensions(props.org, scope.value, signal), scopeSources);
+// The project listing already includes each project's installations. Only the
+// repository overview and its admin controls need the separate repository list.
+const needsExtensions = computed(() => !project.value && (props.overview || hasRight("admin")));
+const extensions = useResource(async (signal) => {
+	if (!needsExtensions.value) return [];
+	return client.listExtensions(props.org, props.repo, signal);
+}, [...sources, needsExtensions]);
 // The contributions: listed once per scope, and again when stale.
 watch(scopeSources, () => void registry.ensure(props.org, scope.value), { immediate: true });
 const contributions = computed(() => registry.get(props.org, scope.value));
 /** The scopes whose tabs the header shows: the current project's, or the repository's and its single project's. */
 const tabScopes = computed(() => {
-	if (focused.value && project.value) return [scope.value];
+	if (project.value && !single.value) return [scope.value];
 	return single.value ? [props.repo, scopeOf(props.repo, single.value.name)] : [props.repo];
 });
 watch([tabScopes, () => settings.sandbox], () => {
@@ -129,7 +135,10 @@ const tabStyles = tabsRecipe();
 const cloneOpen = ref(false);
 const deleting = ref(false);
 /** Issues can be imported only into a repository that runs Issues. */
-const runsIssues = computed(() => (extensions.data.value ?? []).some((i) => i.extension_id === "issues.tartan.rawkode.academy"));
+const runsIssues = computed(() => {
+	const installed = project.value ? currentProject.value?.installations : extensions.data.value;
+	return installed?.some((i) => i.extension_id === "issues.tartan.rawkode.academy");
+});
 const styles = {
 	head: css({ mb: { base: "5", md: "6" }, display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: { base: "3", md: "4" } }),
 	titleRow: css({

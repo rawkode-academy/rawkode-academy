@@ -24,8 +24,9 @@ const router = useRouter();
 
 /** Whether the repository itself runs Issues, as a move to it needs. */
 const repositoryIssues = useResource(
-	async (signal) => (await client.listExtensions(org.value, repo.value, signal)).some((i) => i.extension_id === ISSUES),
-	[org, repo, () => settings.sandbox],
+	async (signal) => project.value !== null && hasRight("write") &&
+		(await client.listExtensions(org.value, repo.value, signal)).some((i) => i.extension_id === ISSUES),
+	[org, repo, () => project.value !== null, () => settings.sandbox],
 );
 const REPOSITORY = "\u0000repository";
 const options = computed<Option[]>(() => [

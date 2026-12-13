@@ -412,18 +412,18 @@ async fn handle(
         .await?;
     // A project's installation resources answer 404 when the repository has no such project,
     // as a repository's do when it does not exist.
-    let scope = match &target.project {
-        Some(name) => {
+    let project = match &target.project {
+        Some(name) => Some(
             timing
                 .stage(
                     "project",
                     crate::project_routes::project(state, &repo, name),
                 )
-                .await?;
-            name.clone()
-        }
-        None => String::new(),
+                .await?,
+        ),
+        None => None,
     };
+    let scope = target.project.as_deref().unwrap_or_default();
     match (&target.resource, reading) {
         (Resource::Projects, true) => crate::project_routes::list(state, &repo)
             .await
@@ -431,15 +431,19 @@ async fn handle(
         (Resource::Project(name), true) => crate::project_routes::get(state, &repo, name)
             .await
             .map(IntoResponse::into_response),
-        (Resource::Extensions, true) => crate::extension_routes::list_on_repo(state, &repo, &scope)
-            .await
-            .map(IntoResponse::into_response),
+        (Resource::Extensions, true) => {
+            crate::extension_routes::list_on_repo(state, &repo, project)
+                .await
+                .map(IntoResponse::into_response)
+        }
         (Resource::Contributions, true) => {
             let principal = caller.0.as_ref().ok_or(ApiError::Unauthorized)?;
             timing
                 .stage(
                     "contributions",
-                    crate::extension_routes::contributions_on_repo(state, principal, &repo, &scope),
+                    crate::extension_routes::contributions_on_repo(
+                        state, principal, &repo, project,
+                    ),
                 )
                 .await
                 .map(IntoResponse::into_response)
@@ -454,7 +458,7 @@ async fn handle(
             let principal = caller.0.as_ref().ok_or(ApiError::Unauthorized)?;
             let input: Value = serde_json::from_slice(&body)
                 .map_err(|error| ApiError::BadRequest(format!("body: {error}")))?;
-            crate::move_routes::move_issue(state, principal, &repo, &scope, *number, input)
+            crate::move_routes::move_issue(state, principal, &repo, scope, *number, input)
                 .await
                 .map(IntoResponse::into_response)
         }
@@ -482,7 +486,7 @@ async fn handle(
                     crate::extension_routes::call_extension(
                         state,
                         &repo,
-                        &scope,
+                        scope,
                         extension,
                         call,
                         name.clone(),

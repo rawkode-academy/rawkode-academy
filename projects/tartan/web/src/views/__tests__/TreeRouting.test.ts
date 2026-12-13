@@ -166,6 +166,7 @@ describe("the sidebar tree", () => {
 		const { calls } = as(sampleOwner());
 		const { wrapper } = await mountAt("/", App);
 		await settleUntil(() => wrapper.find("[data-testid='tree-link-acme']").exists());
+		expect(calls.filter((c) => c === "GET /-/api/tree")).toHaveLength(1);
 		expect(calls.filter((c) => c === "GET /-/api/tree/acme")).toHaveLength(0);
 		await wrapper.find("[data-testid='tree-toggle-acme']").trigger("click");
 		await settleUntil(() => wrapper.find("[data-testid='tree-link-acme/platform']").exists());
