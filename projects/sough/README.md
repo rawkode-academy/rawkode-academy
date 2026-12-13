@@ -85,6 +85,31 @@ older than 24 hours and protects saves, Up Next, downloads and active playback.
 Local resume positions and first-seen identifiers can outlive the cached body.
 The cache policy does not expire deliberate saves.
 
+## Audio briefings on Android
+
+In **Settings → Audio briefings**, add an ElevenLabs API key with Studio
+access. A paid plan and credits are required. Sough protects the key with
+Google Tink and Android Keystore. Replace or remove it in the same place.
+
+In **Articles**, tap the voice icon. Choose all unread articles or a folder,
+one host (bulletin) or two (conversation), and optional instructions. Check
+the count before you choose **Send and generate**. This sends cached titles,
+article text or summaries, and your instructions to [ElevenLabs
+Studio](https://elevenlabs.io/docs/api-reference/studio/create-podcast).
+It can include private content. Sough does not send feed URLs as sources.
+The local 100,000-character budget is shared across articles; Sough tells
+you how many are shortened. For more than 781 articles, pick a smaller folder.
+
+Return to **Audio briefings** to resume a pending project or play and delete
+downloaded episodes. A resume checks the existing Studio project rather than
+paying for another one. If submission is interrupted before an ID comes back,
+check Studio before trying again. Removing a local episode or forgetting a
+project does not delete it from ElevenLabs or cancel charges.
+
+Audio stays in private app storage, with a 64 MiB limit per episode. These
+briefings never enter your synced Up Next queue. Generating or playing one
+does not mark articles read or change the catch-up time.
+
 ## Reset a failed sync from Android
 
 Keep other devices offline until the rebuild finishes. Older clients can

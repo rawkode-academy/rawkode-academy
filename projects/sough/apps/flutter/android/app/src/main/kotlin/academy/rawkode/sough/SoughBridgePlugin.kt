@@ -142,6 +142,27 @@ class SoughBridgePlugin(
         }
 
         when (call.method) {
+            "briefingDirectory", "hasElevenLabsKey", "readElevenLabsKey", "setElevenLabsKey" -> {
+                scope.launch {
+                    try {
+                        val value = withContext(Dispatchers.IO) {
+                            val store = BriefingStorage(activity.applicationContext)
+                            when (call.method) {
+                                "briefingDirectory" -> BriefingStorage.directory(activity).absolutePath
+                                "hasElevenLabsKey" -> store.hasKey()
+                                "readElevenLabsKey" -> store.readKey()
+                                else -> {
+                                    store.setKey(call.argument<String>("key"))
+                                    null
+                                }
+                            }
+                        }
+                        replySuccess(value)
+                    } catch (_: Exception) {
+                        replyError("BRIEFING_STORAGE", "Cannot access private briefing storage.", null)
+                    }
+                }
+            }
             "getDynamicColorPalette" -> replySuccess(readDynamicColorPalette())
             "loadAppearancePrefs" -> replySuccess(loadAppearancePrefs())
             "saveAppearancePrefs" -> {

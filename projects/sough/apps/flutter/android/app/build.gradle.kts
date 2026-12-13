@@ -111,6 +111,7 @@ kotlin {
 }
 
 dependencies {
+    implementation("com.google.crypto.tink:tink-android:1.24.0")
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.9.1")
     implementation("androidx.browser:browser:1.8.0")

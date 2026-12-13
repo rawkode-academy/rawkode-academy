@@ -1,5 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../bridge/sough_bridge.dart';
+import '../briefings/briefing_widgets.dart';
 import '../design_system/design_system.dart';
 import '../state/sough_controller.dart';
 import '../widgets/formatters.dart';
@@ -263,6 +265,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ],
             ),
             const SizedBox(height: SoughInsets.sectionGap),
+            if (ctrl.bridge.mode == SoughBackendMode.nativeAndroid) ...[
+              briefingSettings(),
+              const SizedBox(height: SoughInsets.sectionGap),
+            ],
             SoughSection(
               title: 'Podcast playback defaults',
               groupPadding: SoughInsets.card,

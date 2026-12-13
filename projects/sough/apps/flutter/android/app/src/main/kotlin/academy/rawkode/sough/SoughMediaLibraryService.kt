@@ -111,7 +111,8 @@ class SoughMediaLibraryService : MediaLibraryService() {
                 }
                 val status = mediaItem?.mediaMetadata?.extras?.getInt(MediaConstants.EXTRAS_KEY_COMPLETION_STATUS)
                 mediaLibrarySession?.setMediaButtonPreferences(
-                    listOf(playedButton(status == MediaConstants.EXTRAS_VALUE_COMPLETION_STATUS_FULLY_PLAYED)),
+                    if (mediaItem?.mediaId?.startsWith(BRIEFING_PREFIX) == true) emptyList()
+                    else listOf(playedButton(status == MediaConstants.EXTRAS_VALUE_COMPLETION_STATUS_FULLY_PLAYED)),
                 )
                 checkpointActiveEpisode(force = true)
             }
@@ -407,6 +408,17 @@ class SoughMediaLibraryService : MediaLibraryService() {
                 val resolved = mutableListOf<MediaItem>()
                 var resumePos = startPositionMs
                 for ((idx, item) in mediaItems.withIndex()) {
+                    if (item.mediaId.startsWith(BRIEFING_PREFIX)) {
+                        // Media3 may strip local URIs crossing the session boundary.
+                        // Resolve only our own app's opaque IDs inside private storage.
+                        require(controller.uid == applicationInfo.uid)
+                        val id = item.mediaId.removePrefix(BRIEFING_PREFIX)
+                        require(id.matches(Regex("[A-Za-z0-9_-]{1,128}")))
+                        val file = File(BriefingStorage.directory(applicationContext), "$id.mp3")
+                        require(file.isFile && file.length() > 0)
+                        resolved.add(item.buildUpon().setUri(Uri.fromFile(file)).build())
+                        continue
+                    }
                     val epId = extractEpisodeId(item.mediaId)
                     val ep = epId?.let { runtime.getEpisode(it) }
                     val finalItem = if (ep != null) {
@@ -565,6 +577,7 @@ class SoughMediaLibraryService : MediaLibraryService() {
         private const val PODCASTS_ID = "sough://podcasts"
         private const val FEED_PREFIX = "sough://feed/"
         const val EPISODE_PREFIX = "sough://episode/"
+        const val BRIEFING_PREFIX = "${EPISODE_PREFIX}briefing:"
         const val EXTRA_FEED_ID = "sough.feedId"
         const val EXTRA_EPISODE_ID = "sough.episodeId"
         const val EXTRA_AUDIO_URL = "sough.audioUrl"
@@ -576,7 +589,9 @@ class SoughMediaLibraryService : MediaLibraryService() {
         private const val DEFAULT_SKIP_FORWARD_MS = 30_000L
 
         fun extractEpisodeId(mediaId: String?): String? {
-            if (mediaId.isNullOrBlank()) return null
+            // Device-only briefings are not library episodes. Never checkpoint,
+            // mark played, or consume a synced queue entry for one.
+            if (mediaId.isNullOrBlank() || mediaId.startsWith(BRIEFING_PREFIX)) return null
             return if (mediaId.startsWith(EPISODE_PREFIX)) {
                 mediaId.removePrefix(EPISODE_PREFIX)
             } else {

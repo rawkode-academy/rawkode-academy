@@ -334,7 +334,7 @@ internal class SoughMediaControllerBridge(
         val item = ctrl?.currentMediaItem
         val meta = item?.mediaMetadata
         val extras = meta?.extras
-        val episodeId = SoughMediaLibraryService.extractEpisodeId(item?.mediaId)
+        val episodeId = item?.mediaId?.removePrefix(SoughMediaLibraryService.EPISODE_PREFIX)
         val feedId = extras?.getString(SoughMediaLibraryService.EXTRA_FEED_ID)
         val audioUrl = extras?.getString(SoughMediaLibraryService.EXTRA_AUDIO_URL)
         val extraDur = extras?.getLong(SoughMediaLibraryService.EXTRA_DURATION_MS, -1L)?.takeIf { it > 0L }
