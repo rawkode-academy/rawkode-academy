@@ -115,7 +115,7 @@ impl DernClient {
         if vaults.is_empty() {
             vaults = engine.list_vaults().await?;
         }
-        let views = join_all(vaults.iter().map(|v| engine.read_vault(v))).await;
+        let views = join_all(vaults.iter().map(|v| engine.local_items(v))).await;
         let mut out = Vec::new();
         for (vault, view) in vaults.iter().zip(views) {
             let Ok(view) = view else {
@@ -123,7 +123,7 @@ impl DernClient {
             };
             for (name, item) in view.items() {
                 let pt = if item.plaintext.kind.as_str() == ItemType::LINK {
-                    match engine.read_item(vault, name).await {
+                    match engine.local_item(vault, name).await {
                         Ok(resolved) => resolved.plaintext,
                         Err(_) => continue,
                     }
@@ -157,7 +157,7 @@ impl DernClient {
         if vaults.is_empty() {
             vaults = engine.list_vaults().await?;
         }
-        let views = join_all(vaults.iter().map(|v| engine.read_vault(v))).await;
+        let views = join_all(vaults.iter().map(|v| engine.local_items(v))).await;
         let mut out = Vec::new();
         for (vault, view) in vaults.iter().zip(views) {
             let Ok(view) = view else {
@@ -165,7 +165,7 @@ impl DernClient {
             };
             for (name, item) in view.items() {
                 let pt = if item.plaintext.kind.as_str() == ItemType::LINK {
-                    match engine.read_item(vault, name).await {
+                    match engine.local_item(vault, name).await {
                         Ok(resolved) => resolved.plaintext,
                         Err(_) => continue,
                     }
@@ -207,7 +207,7 @@ impl DernClient {
         if vaults.is_empty() {
             vaults = engine.list_vaults().await?;
         }
-        let views = join_all(vaults.iter().map(|v| engine.read_vault(v))).await;
+        let views = join_all(vaults.iter().map(|v| engine.local_items(v))).await;
         let mut out = Vec::new();
         for (vault, view) in vaults.iter().zip(views) {
             let Ok(view) = view else {
@@ -215,7 +215,7 @@ impl DernClient {
             };
             for (name, item) in view.items() {
                 let pt = if item.plaintext.kind.as_str() == ItemType::LINK {
-                    match engine.read_item(vault, name).await {
+                    match engine.local_item(vault, name).await {
                         Ok(resolved) => resolved.plaintext,
                         Err(_) => continue,
                     }
@@ -271,7 +271,7 @@ impl DernClient {
         if vaults.is_empty() {
             vaults = engine.list_vaults().await?;
         }
-        let views = join_all(vaults.iter().map(|v| engine.read_vault(v))).await;
+        let views = join_all(vaults.iter().map(|v| engine.local_items(v))).await;
         let mut out = Vec::new();
         for (vault, view) in vaults.iter().zip(views) {
             let Ok(view) = view else {
@@ -279,7 +279,7 @@ impl DernClient {
             };
             for (name, item) in view.items() {
                 let pt = if item.plaintext.kind.as_str() == ItemType::LINK {
-                    match engine.read_item(vault, name).await {
+                    match engine.local_item(vault, name).await {
                         Ok(resolved) => resolved.plaintext,
                         Err(_) => continue,
                     }

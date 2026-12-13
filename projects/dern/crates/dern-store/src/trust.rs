@@ -1692,91 +1692,24 @@ impl TursoTrustStore {
         vault: &VaultRef,
         items: &[IndexedItemMeta],
     ) -> Result<()> {
-        let mut prepared = Vec::new();
-        let mut keep = BTreeSet::new();
-        for item in items {
-            if &item.vault != vault {
-                continue;
-            }
-            let sql_updated_at = int(item.updated_at)?;
-            let row_key = composite_row_key(vault.as_str(), &item.item_id);
-            let sealed = seal_json_blob(&self.col_key, "item_index", &row_key, "item index", item)?;
-            keep.insert(item.item_id.clone());
-            prepared.push((item.clone(), sql_updated_at, sealed));
-        }
-
+        let keep: BTreeMap<_, _> = items
+            .iter()
+            .filter(|i| &i.vault == vault)
+            .map(|i| (i.item_id.as_str(), i))
+            .collect();
         let _busy = self.busy.lock().await;
         let tx = self.conn.unchecked_transaction().await.map_err(db_err)?;
-        let res = async {
-            if keep.is_empty() {
-                exec_with(
-                    &self.conn,
-                    "DELETE FROM item_index WHERE vault = ?1",
-                    vec![text(vault.as_str())],
-                )
-                .await?;
-            } else {
-                let existing = rows_with(
-                    &self.conn,
-                    "SELECT item_id FROM item_index WHERE vault = ?1",
-                    vec![text(vault.as_str())],
-                )
-                .await?;
-                let mut stale = Vec::new();
-                for row in &existing {
-                    let id = as_text(&row[0])?;
-                    if !keep.contains(&id) {
-                        stale.push(id);
-                    }
-                }
-                if !stale.is_empty() {
-                    let mut del_stmt = self
-                        .conn
-                        .prepare("DELETE FROM item_index WHERE vault = ?1 AND item_id = ?2")
-                        .await
-                        .map_err(db_err)?;
-                    for id in stale {
-                        del_stmt
-                            .execute(vec![text(vault.as_str()), text(&id)])
-                            .await
-                            .map_err(db_err)?;
-                    }
-                }
-                let mut upsert_stmt = self
-                    .conn
-                    .prepare(
-                        "INSERT INTO item_index (vault, item_id, updated_at, blob)
-                         VALUES (?1, ?2, ?3, ?4)
-                         ON CONFLICT (vault, item_id) DO UPDATE
-                         SET updated_at = excluded.updated_at, blob = excluded.blob",
-                    )
-                    .await
-                    .map_err(db_err)?;
-                for (meta, sql_updated_at, sealed) in &prepared {
-                    upsert_stmt
-                        .execute(vec![
-                            text(vault.as_str()),
-                            text(&meta.item_id),
-                            sql_updated_at.clone(),
-                            Value::Blob(sealed.clone()),
-                        ])
-                        .await
-                        .map_err(db_err)?;
-                }
-            }
-            Ok(())
-        }
-        .await;
+        let res = self.reconcile_index(vault, &keep).await;
         match res {
             Ok(()) => {
                 tx.commit().await.map_err(db_err)?;
                 harden_db_files(&self.path)?;
                 let mut cache = self.index_cache.write().expect("item index cache lock");
                 cache.retain(|(v, _), _| v != vault.as_str());
-                for (meta, _, _) in prepared {
+                for meta in keep.into_values() {
                     cache.insert(
                         (vault.as_str().to_owned(), meta.item_id.clone()),
-                        CachedIndexEntry::from_meta(meta),
+                        CachedIndexEntry::from_meta(meta.clone()),
                     );
                 }
                 Ok(())
@@ -1786,6 +1719,88 @@ impl TursoTrustStore {
                 Err(e)
             }
         }
+    }
+
+    async fn reconcile_index(
+        &self,
+        vault: &VaultRef,
+        keep: &BTreeMap<&str, &IndexedItemMeta>,
+    ) -> Result<()> {
+        if keep.is_empty() {
+            exec_with(
+                &self.conn,
+                "DELETE FROM item_index WHERE vault = ?1",
+                vec![text(vault.as_str())],
+            )
+            .await?;
+        } else {
+            let existing = rows_with(
+                &self.conn,
+                "SELECT item_id, updated_at, blob FROM item_index WHERE vault = ?1",
+                vec![text(vault.as_str())],
+            )
+            .await?;
+            // Compare authenticated metadata, never just timestamps.
+            // A changed password need not rewrite the entire search index.
+            let mut changed = keep.clone();
+            let mut stale = Vec::new();
+            for row in &existing {
+                let id = as_text(&row[0])?;
+                if let Some(meta) = keep.get(id.as_str()) {
+                    if open_item_index_row(
+                        &self.col_key,
+                        vault.as_str(),
+                        &id,
+                        as_int(&row[1])?,
+                        &as_blob(&row[2])?,
+                    )
+                    .is_ok_and(|old| old == **meta)
+                    {
+                        changed.remove(id.as_str());
+                    }
+                } else {
+                    stale.push(id);
+                }
+            }
+            if !stale.is_empty() {
+                let mut del_stmt = self
+                    .conn
+                    .prepare("DELETE FROM item_index WHERE vault = ?1 AND item_id = ?2")
+                    .await
+                    .map_err(db_err)?;
+                for id in stale {
+                    del_stmt
+                        .execute(vec![text(vault.as_str()), text(&id)])
+                        .await
+                        .map_err(db_err)?;
+                }
+            }
+            let mut upsert_stmt = self
+                .conn
+                .prepare(
+                    "INSERT INTO item_index (vault, item_id, updated_at, blob)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT (vault, item_id) DO UPDATE
+                         SET updated_at = excluded.updated_at, blob = excluded.blob",
+                )
+                .await
+                .map_err(db_err)?;
+            for meta in changed.values() {
+                let row_key = composite_row_key(vault.as_str(), &meta.item_id);
+                let sealed =
+                    seal_json_blob(&self.col_key, "item_index", &row_key, "item index", *meta)?;
+                upsert_stmt
+                    .execute(vec![
+                        text(vault.as_str()),
+                        text(&meta.item_id),
+                        int(meta.updated_at)?,
+                        Value::Blob(sealed),
+                    ])
+                    .await
+                    .map_err(db_err)?;
+            }
+        }
+        Ok(())
     }
 
     async fn remove_item_index_inner(&self, vault: &VaultRef, item_id: &str) -> Result<()> {
@@ -1942,47 +1957,9 @@ impl TursoTrustStore {
     }
 
     async fn mark_write_synced_inner(&self, id: &str) -> Result<()> {
-        let _busy = self.busy.lock().await;
-        let tx = self.conn.unchecked_transaction().await.map_err(db_err)?;
-        let res = async {
-            let rows = rows_with(
-                &self.conn,
-                "SELECT vault, item_id, created_at, blob FROM write_outbox WHERE id = ?1",
-                vec![text(id)],
-            )
-            .await?;
-            let Some(row) = rows.first() else {
-                return Ok(());
-            };
-            let vault = as_text(&row[0])?;
-            let item_id = as_text(&row[1])?;
-            let created_at = as_int(&row[2])?;
-            let blob = as_blob(&row[3])?;
-            let mut entry =
-                open_outbox_row(&self.col_key, id, &vault, &item_id, created_at, &blob)?;
-            entry.synced = true;
-            entry.conflict = None;
-            let resealed =
-                seal_json_blob(&self.col_key, "write_outbox", id, "write outbox", &entry)?;
-            exec_with(
-                &self.conn,
-                "UPDATE write_outbox SET blob = ?1 WHERE id = ?2",
-                vec![Value::Blob(resealed), text(id)],
-            )
-            .await
-        }
-        .await;
-        match res {
-            Ok(()) => {
-                tx.commit().await.map_err(db_err)?;
-                harden_db_files(&self.path)?;
-                Ok(())
-            }
-            Err(e) => {
-                let _ = tx.rollback().await;
-                Err(e)
-            }
-        }
+        // Once verified, the snapshot owns the record. Keeping old encrypted
+        // passwords here would require decrypting all of them on every read.
+        self.drop_pending_write_inner(id).await
     }
 
     async fn drop_pending_write_inner(&self, id: &str) -> Result<()> {
@@ -3910,6 +3887,16 @@ mod tests {
         let store = TursoTrustStore::open(&path, &key).await.unwrap();
         store.upsert_item_index(&vault_a, &items).await.unwrap();
 
+        let sql = "SELECT blob FROM item_index WHERE vault = ?1 AND item_id = 'item-0001'";
+        let before = cell_blob(&store.conn, sql, vault_a.as_str()).await;
+        store.upsert_item_index(&vault_a, &items).await.unwrap();
+        assert_eq!(cell_blob(&store.conn, sql, vault_a.as_str()).await, before);
+        let mut edited = items.clone();
+        edited[0].favorite = !edited[0].favorite;
+        store.upsert_item_index(&vault_a, &edited).await.unwrap();
+        assert_ne!(cell_blob(&store.conn, sql, vault_a.as_str()).await, before);
+        store.upsert_item_index(&vault_a, &items).await.unwrap();
+
         for (needle, inc_arch, inc_trash, expected) in [
             ("0003", false, false, 0usize),
             ("0003", true, false, 1),
@@ -4110,6 +4097,12 @@ mod tests {
             Some("swapRecord mismatch")
         );
 
+        let w2_blob = cell_blob(
+            &store.conn,
+            "SELECT blob FROM write_outbox WHERE id = ?1",
+            "w-2",
+        )
+        .await;
         store.mark_write_synced("w-2").await.unwrap();
         assert_eq!(
             write_ids(&store.pending_writes(None).await.unwrap()),
@@ -4128,12 +4121,6 @@ mod tests {
         .unwrap();
         assert!(store.pending_writes(None).await.is_err());
 
-        let w2_blob = cell_blob(
-            &store.conn,
-            "SELECT blob FROM write_outbox WHERE id = ?1",
-            "w-2",
-        )
-        .await;
         exec_with(
             &store.conn,
             "UPDATE write_outbox SET created_at = 100, blob = ?1 WHERE id = ?2",

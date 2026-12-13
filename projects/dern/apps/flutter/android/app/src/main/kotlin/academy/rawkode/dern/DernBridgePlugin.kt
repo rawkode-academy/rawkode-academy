@@ -131,6 +131,11 @@ class DernBridgePlugin(
 
     fun attachChannel(channel: MethodChannel) {
         this.channel = channel
+        scope.launch {
+            (activity.application as DernApplication).runtime.syncChanges.collect {
+                channel.invokeMethod("onVaultSync", null)
+            }
+        }
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {

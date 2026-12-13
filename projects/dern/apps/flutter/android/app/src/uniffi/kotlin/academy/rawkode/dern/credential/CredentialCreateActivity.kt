@@ -464,6 +464,7 @@ class CredentialCreateActivity : FragmentActivity() {
                             url = targetUrl,
                         )
                         client.createLogin(target.reference, input)
+                        app.runtime.scheduleSync()
                         LoginIndex.clear()
                         val res = Intent()
                         PendingIntentHandler.setCreateCredentialResponse(res, CreatePasswordResponse())

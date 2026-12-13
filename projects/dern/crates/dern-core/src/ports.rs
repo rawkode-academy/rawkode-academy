@@ -222,6 +222,7 @@ pub trait VaultTransport: Send + Sync {
         &self,
         vault: &VaultRef,
         repo_did: &str,
+        remote_rev: Option<&str>,
         cursor: Option<&SyncCursor>,
     ) -> Result<RepoDelta>;
     /// Fetches every writer's records. A repo whose host reports the same

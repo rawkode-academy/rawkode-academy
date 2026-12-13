@@ -891,8 +891,8 @@ class AutofillActivity : FragmentActivity() {
                                         mode = "exact",
                                         label = pkg,
                                     )
-                                    client.putRichItem(
-                                        detail.vault,
+                                    client.queueOfflineWrite(
+                                        detail.vault, null, "save",
                                         RichItemInput(
                                             name = detail.name,
                                             kind = detail.kind,
@@ -905,6 +905,7 @@ class AutofillActivity : FragmentActivity() {
                                             sections = detail.sections,
                                         ),
                                     )
+                                    app.runtime.scheduleSync()
                                     LoginIndex.clear()
                                 }
                             }
@@ -1064,6 +1065,7 @@ class AutofillActivity : FragmentActivity() {
                             url = saveTarget.url,
                         )
                         client.createLogin(targetVault.reference, input)
+                        app.runtime.scheduleSync()
                         LoginIndex.clear()
                         passInput.editText.setText("")
                         if (form.hasManual) {

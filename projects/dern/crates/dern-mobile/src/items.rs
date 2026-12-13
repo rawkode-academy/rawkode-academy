@@ -223,19 +223,24 @@ impl DernClient {
     /// defines, or the core types when it has no config.
     pub async fn item_types(&self, vault: String) -> Result<Vec<ItemTypeInfo>> {
         let engine = self.engine().await?;
-        let config = engine.config(&VaultRef::parse(&vault)?).await?;
+        let view = engine.read_vault(&VaultRef::parse(&vault)?).await?;
+        let config = crate::MobileEngine::config_of(&view);
         Ok(match config {
             Some(cfg) => types_in(cfg.module.values().map(String::as_str)),
             None => core_types(),
         })
     }
 
-    /// Save a new login from the autofill sheet. Wait for publication, but
-    /// avoid decrypting and evaluating the item a second time for an unused result.
+    /// Commit an autofill login to the encrypted outbox before dismissing the sheet.
     pub async fn create_login(&self, vault: String, input: ItemInput) -> Result<()> {
         let engine = self.engine().await?;
+        let _save = self.draft_saves.lock().await;
+        let input = to_core(input)?;
+        if input.kind.as_str() != "#Login" {
+            return Err(DernError::new("expected login"));
+        }
         engine
-            .create_login(&VaultRef::parse(&vault)?, to_core(input)?)
+            .stage_item(&VaultRef::parse(&vault)?, input.into(), None, true, false)
             .await?;
         Ok(())
     }
@@ -338,7 +343,7 @@ impl DernClient {
     /// Archived items in `vault` from the local/cached view.
     pub async fn archived_items(&self, vault: String) -> Result<Vec<ItemSummary>> {
         let engine = self.engine().await?;
-        let view = engine.read_vault(&VaultRef::parse(&vault)?).await?;
+        let view = engine.local_items(&VaultRef::parse(&vault)?).await?;
         Ok(view
             .archived_items()
             .into_iter()
@@ -350,7 +355,7 @@ impl DernClient {
     pub async fn all_trashed_items(&self) -> Result<Vec<VaultItemSummary>> {
         let engine = self.engine().await?;
         let vaults = known_or_listed_vaults(&engine).await?;
-        let views = join_all(vaults.iter().map(|v| engine.read_vault(v))).await;
+        let views = join_all(vaults.iter().map(|v| engine.local_items(v))).await;
         let mut out = Vec::new();
         for (vref, view) in vaults.iter().zip(views) {
             let Ok(view) = view else { continue };
@@ -369,7 +374,7 @@ impl DernClient {
     pub async fn all_archived_items(&self) -> Result<Vec<VaultItemSummary>> {
         let engine = self.engine().await?;
         let vaults = known_or_listed_vaults(&engine).await?;
-        let views = join_all(vaults.iter().map(|v| engine.read_vault(v))).await;
+        let views = join_all(vaults.iter().map(|v| engine.local_items(v))).await;
         let mut out = Vec::new();
         for (vref, view) in vaults.iter().zip(views) {
             let Ok(view) = view else { continue };

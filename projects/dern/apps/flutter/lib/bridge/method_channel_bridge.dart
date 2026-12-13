@@ -57,6 +57,7 @@ class MethodChannelBridge implements DernBridge {
   static const String channelName = 'academy.rawkode.dern/bridge';
 
   final MethodChannel _channel;
+  void Function()? onVaultSync;
   void Function(String? url)? _pendingSignInListener;
 
   @override
@@ -74,6 +75,9 @@ class MethodChannelBridge implements DernBridge {
 
   Future<dynamic> _handleHostCall(MethodCall call) async {
     switch (call.method) {
+      case 'onVaultSync':
+        onVaultSync?.call();
+        return null;
       case 'onSignInPending':
         final args = call.arguments;
         if (args is Map<dynamic, dynamic>) {

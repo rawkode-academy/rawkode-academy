@@ -535,6 +535,8 @@ struct PendingPurgeSession {
 pub struct DernClient {
     home: PathBuf,
     unlocked: Mutex<Option<Unlocked>>,
+    draft_saves: Mutex<()>,
+    publishing: Mutex<()>,
     /// How the keyring is sealed while unlocked, read by the OAuth grant
     /// sink each time a refresh token rotates.
     protection: Arc<std::sync::Mutex<Option<Zeroizing<Protection>>>>,
@@ -552,6 +554,8 @@ impl DernClient {
         Arc::new(Self {
             home: PathBuf::from(home),
             unlocked: Mutex::new(None),
+            draft_saves: Mutex::new(()),
+            publishing: Mutex::new(()),
             protection: Arc::new(std::sync::Mutex::new(None)),
             pending_oauth: Arc::new(PendingOAuthSlot::default()),
             pending_purge: Mutex::new(None),
@@ -967,7 +971,7 @@ impl DernClient {
     /// by case-insensitive substring (`name`, `kind`, `tags`, `urls`).
     pub async fn search_items(&self, query: String) -> Result<Vec<SearchItemSummary>> {
         let engine = self.engine().await?;
-        let hits = engine.search_items(None, &query, false, false).await?;
+        let hits = engine.local_search(&query).await?;
         Ok(hits
             .into_iter()
             .map(|m| SearchItemSummary {
@@ -1130,7 +1134,7 @@ impl DernClient {
     /// [`DernClient::sync_vault`].
     pub async fn items(&self, vault: String) -> Result<Vec<ItemSummary>> {
         let engine = self.engine().await?;
-        let view = engine.read_vault(&VaultRef::parse(&vault)?).await?;
+        let view = engine.local_items(&VaultRef::parse(&vault)?).await?;
         Ok(view
             .items()
             .values()
@@ -1144,8 +1148,8 @@ impl DernClient {
     pub async fn item(&self, vault: String, name: String) -> Result<ItemDetail> {
         let engine = self.engine().await?;
         let vref = VaultRef::parse(&vault)?;
-        if let Ok(item) = engine.read_item(&vref, &name).await {
-            let view = engine.read_vault(&item.vault).await.ok();
+        if let Ok(item) = engine.local_item(&vref, &name).await {
+            let view = engine.local_items(&item.vault).await.ok();
             let found = view
                 .as_ref()
                 .and_then(|v| items::find_item_including_archived_trashed(v, &item.plaintext.name));
@@ -1171,7 +1175,7 @@ impl DernClient {
                 deleted_at: item.plaintext.deleted_at,
             })
         } else {
-            let view = engine.read_vault(&vref).await?;
+            let view = engine.local_items(&vref).await?;
             let vi = items::find_item_including_archived_trashed(&view, &name)
                 .ok_or_else(|| DernError::new(format!("item {name:?} not found")))?;
             Ok(detail_of_view_item(

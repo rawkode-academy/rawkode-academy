@@ -20,6 +20,8 @@ import kotlinx.coroutines.flow.update
 import java.io.File
 
 internal interface DernNativeRuntime {
+    fun scheduleSync() {}
+    val syncChanges: kotlinx.coroutines.flow.Flow<Unit> get() = kotlinx.coroutines.flow.emptyFlow()
     fun clearAutofillCaches()
     fun onLock(context: Context)
     fun onAccountReset(context: Context)
@@ -84,6 +86,7 @@ class DernApplication : Application() {
      * inside autofill or credential provider), arms the bounded auto-lock deadline.
      */
     fun onUnlocked() {
+        runtime.scheduleSync()
         if (mainForegroundCount == 0) {
             scheduleAutoLock()
         } else {

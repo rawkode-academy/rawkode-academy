@@ -114,6 +114,23 @@ impl DernClient {
     ) -> Result<PendingWriteSummary> {
         let engine = self.engine().await?;
         let vref = VaultRef::parse(&vault)?;
+        if op_kind == "save" {
+            let _save = self.draft_saves.lock().await;
+            // New drafts never wait for network I/O. Only an edit to an
+            // already publishing draft must wait for its acknowledgement.
+            let publication = self.publishing.try_lock().ok();
+            let input = to_core_rich(item.ok_or_else(|| DernError::new("missing item"))?)?;
+            let entry = engine
+                .stage_item(
+                    &vref,
+                    input,
+                    item_id.as_deref(),
+                    false,
+                    publication.is_some(),
+                )
+                .await?;
+            return Ok(summarize_write(&entry, vault, None));
+        }
         let op = match op_kind.trim().to_ascii_lowercase().as_str() {
             "upsert" => {
                 let rich = item.ok_or_else(|| {
@@ -187,6 +204,7 @@ impl DernClient {
     /// Flushes queued offline mutations against the PDS using optimistic
     /// concurrency (`swapRecord` preconditions).
     pub async fn flush_outbox(&self, vault: Option<String>) -> Result<OutboxFlushSummary> {
+        let _publisher = self.publishing.lock().await;
         let engine = self.engine().await?;
         let filter = vault.as_deref().map(VaultRef::parse).transpose()?;
         let pending_before = engine.pending_writes(filter.as_ref()).await?;
@@ -227,6 +245,7 @@ impl DernClient {
 
     /// Discards a queued offline mutation from the outbox without syncing it.
     pub async fn drop_pending_write(&self, write_id: String) -> Result<()> {
+        let _publisher = self.publishing.lock().await;
         let engine = self.engine().await?;
         engine.trust().drop_pending_write(&write_id).await?;
         Ok(())
@@ -236,6 +255,7 @@ impl DernClient {
     /// on top of the latest remote version (`keep_local = true`) or discarding
     /// the local write in favour of the remote item (`keep_local = false`).
     pub async fn resolve_outbox_conflict(&self, write_id: String, keep_local: bool) -> Result<()> {
+        let _publisher = self.publishing.lock().await;
         let engine = self.engine().await?;
         let writes = engine.pending_writes(None).await?;
         let entry = writes

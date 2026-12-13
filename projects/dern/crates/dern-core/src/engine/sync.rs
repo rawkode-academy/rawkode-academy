@@ -233,7 +233,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             });
             match self
                 .net
-                .list_space_records_since(vault, &did, effective_cursor)
+                .list_space_records_since(vault, &did, remote_rev.as_deref(), effective_cursor)
                 .await?
             {
                 RepoDelta::Unchanged { .. } => {
@@ -336,13 +336,13 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let generation = self.views.lock().expect("lock").generation;
         let mut warnings = Vec::new();
         // A cache that no longer parses is only a cache: list everything.
-        let cached = self.trust.cached_snapshot(vault).await.ok().flatten();
+        let mut cached = self.trust.cached_snapshot(vault).await.ok().flatten();
         let (snapshot, fresh, pending_cursors) =
             match self.sync_snapshot_incremental(vault, cached.as_ref()).await {
                 Ok((s, cursors)) => (s, true, cursors),
                 Err(e @ Error::Port { .. }) if allow_cached => {
                     warnings.push(format!("offline, using cached copy: {e}"));
-                    (cached.ok_or(e)?, false, Vec::new())
+                    (cached.take().ok_or(e)?, false, Vec::new())
                 }
                 Err(e) => return Err(e),
             };
@@ -414,7 +414,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         // the cache never holds a snapshot older than the marks. Also avoid
         // overwriting the pre-removal snapshot while a rotation is pending.
         if fresh {
-            if !rotation_pending {
+            if !rotation_pending
+                && (!pending_cursors.is_empty() || cached.as_ref() != Some(&snapshot))
+            {
                 persist_fresh_cache_in(&self.trust, &snapshot, &pending_cursors).await?;
             }
             if Self::personal_vault(&self.me.did).is_ok_and(|p| p == *vault) {
