@@ -58,6 +58,18 @@ class DernController extends ChangeNotifier {
       };
 
   DernBridge get bridge => _bridge;
+
+  Future<String> suggestedDeviceName() async {
+    if (_bridge case final MethodChannelBridge native) {
+      if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+        final name = (await native.localDeviceName())?.trim();
+        if (name != null && name.isNotEmpty) {
+          return String.fromCharCodes(name.runes.take(128));
+        }
+      }
+    }
+    return 'Device';
+  }
   BackendMode get backendMode => _bridge.mode;
   bool get isPreviewSandbox => _bridge.mode == BackendMode.previewSandbox;
   bool get isWebCompanion => _bridge.mode == BackendMode.webCompanion;

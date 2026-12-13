@@ -9,6 +9,10 @@ class _RecordingController extends DernController {
   _RecordingController() : super(bridge: PreviewBridge());
 
   final counts = <int>[];
+  final names = <String>[];
+
+  @override
+  Future<String> suggestedDeviceName() async => 'My Pixel';
 
   @override
   Future<void> createWithPasskeys({
@@ -18,6 +22,7 @@ class _RecordingController extends DernController {
     required KeyringProtection protection,
   }) async {
     counts.add(count);
+    names.add(deviceName);
   }
 }
 
@@ -41,9 +46,12 @@ void main() {
     final submit = find.byKey(const Key('create_submit_btn'));
     await tester.tap(submit);
     expect(ctrl.counts, [1]);
+    expect(ctrl.names, ['My Pixel']);
+    await tester.enterText(find.byKey(const Key('create_device_field')), 'Personal phone');
     await tester.tap(find.text('Add a backup passkey (optional)'));
     await tester.pumpAndSettle();
     await tester.tap(submit);
     expect(ctrl.counts, [1, 2]);
+    expect(ctrl.names, ['My Pixel', 'Personal phone']);
   });
 }

@@ -210,7 +210,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
                   iconColor: dev.revoked ? colors.danger : scheme.primary,
                   showChevron: false,
                   title: Text(
-                    dev.name,
+                    dev.thisDevice ? (ctrl.account?.deviceName ?? dev.name) : dev.name,
                     style: TextStyle(
                       decoration:
                           dev.revoked ? TextDecoration.lineThrough : null,

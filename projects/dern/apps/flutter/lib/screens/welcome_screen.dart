@@ -230,8 +230,10 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
   }
 
   Future<void> _showPairOrRecoverDialog(BuildContext context, {required bool recover}) async {
+    final name = await widget.controller.suggestedDeviceName();
+    if (!context.mounted) return;
     final handleCtrl = TextEditingController();
-    final deviceCtrl = TextEditingController(text: 'Dern Mobile');
+    final deviceCtrl = TextEditingController(text: name);
     final passCtrl = TextEditingController();
     final ticketCtrl = TextEditingController();
     var obscurePass = true;
