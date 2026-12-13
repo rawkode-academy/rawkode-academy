@@ -54,6 +54,8 @@ abstract class SoughBridge {
   Future<void> deleteFolder(String folderId);
 
   Future<List<Subscription>> listSubscriptions();
+  /// Fetches a few recent stories without adding anything to the library.
+  Future<List<FeedPreviewStory>> previewFeed(String feedUrl);
   Future<Subscription> subscribeFeed(String feedUrl, {List<String> folderIds = const <String>[]});
   Future<Subscription> updateSubscription(
     String feedId, {

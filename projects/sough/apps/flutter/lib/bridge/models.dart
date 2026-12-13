@@ -278,6 +278,21 @@ class EpisodeChapter {
   final String? imageUrl;
 }
 
+/// A publisher story shown without adding it to the local library.
+class FeedPreviewStory {
+  const FeedPreviewStory({required this.title, this.link, this.publishedAt = 0});
+
+  factory FeedPreviewStory.fromMap(Map<String, dynamic> map) => FeedPreviewStory(
+    title: map['title'] as String,
+    link: map['link'] as String?,
+    publishedAt: map['publishedAt'] as int? ?? 0,
+  );
+
+  final String title;
+  final String? link;
+  final int publishedAt;
+}
+
 /// Summary of an article or podcast episode.
 class FeedItem {
   const FeedItem({

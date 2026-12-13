@@ -4,6 +4,7 @@ import '../bridge/models.dart';
 import '../design_system/design_system.dart';
 import '../state/sough_controller.dart';
 import '../widgets/feed_kind.dart';
+import 'discover_feeds_screen.dart';
 import 'feed_detail_screen.dart';
 import 'mark_played_button.dart';
 import 'opml_screen.dart';
@@ -119,6 +120,20 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       }),
                     ),
                     if (!_searching) ...[
+                      IconButton(
+                        tooltip: 'Discover feeds',
+                        icon: const Icon(Icons.explore_outlined),
+                        onPressed: () => Navigator.of(context).push(
+                          soughPageRoute<void>(
+                            context,
+                            (_) => DiscoverFeedsScreen(
+                              controller: controller,
+                              onAddFeed: widget.onAddFeed,
+                            ),
+                            title: 'Discover feeds',
+                          ),
+                        ),
+                      ),
                       IconButton(
                         key: const Key('library_add_feed_button'),
                         tooltip: 'Add feed',

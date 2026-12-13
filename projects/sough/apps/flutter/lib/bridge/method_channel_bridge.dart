@@ -181,6 +181,18 @@ class MethodChannelSoughBridge implements SoughBridge {
   }
 
   @override
+  Future<List<FeedPreviewStory>> previewFeed(String feedUrl) async {
+    final list = await _invoke<List<dynamic>>(
+      'previewFeed',
+      <String, dynamic>{'feedUrl': feedUrl},
+    );
+    return list
+        .whereType<Map<dynamic, dynamic>>()
+        .map((map) => FeedPreviewStory.fromMap(_asStringKeyMap(map)))
+        .toList();
+  }
+
+  @override
   Future<Subscription> subscribeFeed(
     String feedUrl, {
     List<String> folderIds = const <String>[],

@@ -103,3 +103,19 @@ void downloadWebTextFile(String filename, String contents) {
   anchor.callMethod<JSAny?>('click'.toJS);
   anchor.callMethod<JSAny?>('remove'.toJS);
 }
+
+void openWebHttpLink(String url) {
+  final uri = Uri.tryParse(url);
+  if (uri == null ||
+      (uri.scheme != 'http' && uri.scheme != 'https') ||
+      uri.host.isEmpty ||
+      uri.userInfo.isNotEmpty) {
+    return;
+  }
+  _window.callMethod<JSObject?>(
+    'open'.toJS,
+    uri.toString().toJS,
+    '_blank'.toJS,
+    'noopener,noreferrer'.toJS,
+  );
+}

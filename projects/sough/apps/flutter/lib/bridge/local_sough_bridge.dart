@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
@@ -204,6 +205,60 @@ class LocalSoughBridge implements SoughBridge {
     final list = _subscriptions.values.toList()
       ..sort((a, b) => a.displayTitle.toLowerCase().compareTo(b.displayTitle.toLowerCase()));
     return list;
+  }
+
+  @override
+  Future<List<FeedPreviewStory>> previewFeed(String feedUrl) async {
+    final canonical = canonicalizeFeedUrlDart(feedUrl);
+    if (canonical == null) {
+      throw const SoughBridgeException('Enter a valid HTTP(S) feed URL.');
+    }
+    final uri = Uri.parse(canonical);
+    final client = http.Client();
+    late final String xml;
+    try {
+      xml = await _fetchPreviewXml(client, uri).timeout(const Duration(seconds: 6));
+    } finally {
+      client.close();
+    }
+    // This is the browser-only fallback. Reuse the local reader's parser,
+    // but reject HTML error pages instead of treating them as empty feeds.
+    if (!RegExp(
+      r'^\s*(?:<\?.*?\?>\s*|<!--.*?-->\s*)*<(?:rss|feed|rdf:RDF)\b',
+      caseSensitive: false,
+      dotAll: true,
+    ).hasMatch(xml)) {
+      throw const SoughBridgeException('The publisher did not return an RSS or Atom feed.');
+    }
+    final sub = Subscription(
+      id: deterministicId('f_', canonical),
+      feedUrl: canonical,
+      kind: FeedKind.mixed,
+      title: uri.host,
+    );
+    final items = _parseSimpleRssOrAtom(sub, xml).map((item) => item.summary).toList()
+      ..sort((a, b) => b.publishedAt.compareTo(a.publishedAt));
+    return items.take(6).map((item) => FeedPreviewStory(
+      title: item.title,
+      link: item.link,
+      publishedAt: item.publishedAt,
+    )).toList();
+  }
+
+  Future<String> _fetchPreviewXml(http.Client client, Uri uri) async {
+    final response = await client.send(http.Request('GET', uri));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw SoughBridgeException('Feed returned HTTP ${response.statusCode}.');
+    }
+    const maxBytes = 10 * 1024 * 1024;
+    final bytes = BytesBuilder(copy: false);
+    await for (final chunk in response.stream) {
+      if (bytes.length + chunk.length > maxBytes) {
+        throw const SoughBridgeException('Feed exceeds the preview size limit.');
+      }
+      bytes.add(chunk);
+    }
+    return utf8.decode(bytes.takeBytes(), allowMalformed: true);
   }
 
   @override
@@ -859,7 +914,7 @@ class LocalSoughBridge implements SoughBridge {
   }
 
   @override
-  Future<void> openExternalUrl(String url) async {}
+  Future<void> openExternalUrl(String url) async => openWebHttpLink(url);
 
   @override
   Future<void> loadSampleLibrary() async {

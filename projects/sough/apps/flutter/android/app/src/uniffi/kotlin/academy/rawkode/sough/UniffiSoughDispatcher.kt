@@ -119,6 +119,12 @@ private class UniffiSoughDispatcher(
                 null
             }
             "listSubscriptions" -> client.listSubscriptions().map(::subscriptionMap)
+            "previewFeed" -> {
+                val feedUrl = call.argument<String>("feedUrl") ?: ""
+                client.previewFeed(feedUrl).map {
+                    mapOf("title" to it.title, "link" to it.link, "publishedAt" to it.publishedAt)
+                }
+            }
             "subscribeFeed" -> {
                 val feedUrl = call.argument<String>("feedUrl") ?: ""
                 val folderIds = call.argument<List<String>>("folderIds") ?: emptyList()
