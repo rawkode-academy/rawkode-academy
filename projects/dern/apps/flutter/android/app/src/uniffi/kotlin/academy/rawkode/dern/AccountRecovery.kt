@@ -109,13 +109,22 @@ internal class AccountRecovery(private val activity: FragmentActivity) : Recover
         }
     }
 
-    fun settings(name: String): RecoverySettings {
+    private val signingIdentity by lazy {
         val info = activity.packageManager.getPackageInfo(
             activity.packageName, PackageManager.GET_SIGNING_CERTIFICATES
         )
-        val cert = requireNotNull(info.signingInfo).apkContentsSigners.single().toByteArray()
-        val digest = MessageDigest.getInstance("SHA-256").digest(cert)
-        return RecoverySettings(domain, "android:apk-key-hash:" + encode(digest), name)
+        val signing = requireNotNull(info.signingInfo)
+        val sha256 = MessageDigest.getInstance("SHA-256")
+        RecoveryResponse.SigningIdentity(
+            signing.apkContentsSigners.map { sha256.digest(it.toByteArray()) },
+            signing.signingCertificateHistory.orEmpty().map { sha256.digest(it.toByteArray()) }
+        )
+    }
+
+    fun settings(name: String): RecoverySettings = try {
+        RecoverySettings(domain, signingIdentity.origin, name)
+    } catch (e: RecoveryFailure) {
+        throw PasskeyOperationException(e.description)
     }
 
     override fun assertPasskey(
@@ -135,6 +144,7 @@ internal class AccountRecovery(private val activity: FragmentActivity) : Recover
                     return JSONObject(credential.authenticationResponseJson)
                 }
                 var attestation = byteArrayOf()
+                var registrationOrigin: String? = null
                 val id: ByteArray?
                 val assertion = if (register) {
                     // A public, random label distinguishes repeat attempts without exposing the DID.
@@ -156,7 +166,12 @@ internal class AccountRecovery(private val activity: FragmentActivity) : Recover
                     val data = JSONObject(created.registrationResponseJson)
                     RecoveryResponse.checkRegistration(data)
                     id = bytes(data, "rawId")
-                    attestation = bytes(data.getJSONObject("response"), "attestationObject")
+                    val registration = data.getJSONObject("response")
+                    attestation = bytes(registration, "attestationObject")
+                    if (registration.has("clientDataJSON")) {
+                        registrationOrigin = JSONObject(bytes(registration, "clientDataJSON").decodeToString())
+                            .optString("origin")
+                    }
                     stage = "verification after saving"
                     // Give the provider time to publish the new resident credential.
                     delay(1500L)
@@ -174,8 +189,10 @@ internal class AccountRecovery(private val activity: FragmentActivity) : Recover
                 stage = "verification response"
                 val verifiedId = RecoveryResponse.credentialId(assertion, id)
                 val response = assertion.getJSONObject("response")
+                val clientData = bytes(response, "clientDataJSON").decodeToString()
+                signingIdentity.checkAssertion(clientData, registrationOrigin)
                 RecoveryAssertion(verifiedId, attestation,
-                    bytes(response, "authenticatorData"), bytes(response, "clientDataJSON").decodeToString(),
+                    bytes(response, "authenticatorData"), clientData,
                     bytes(response, "signature"), RecoveryResponse.prf(assertion))
             }
         } catch (e: Exception) {

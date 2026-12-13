@@ -19,6 +19,8 @@ on:
       - 'projects/dern/crates/dern-mobile/**'
       - 'projects/dern/apps/flutter/**'
       - 'projects/dern/scripts/flutter.sh'
+      - 'projects/dern/scripts/android-signer.test.mjs'
+      - 'infrastructure/dns/dern.cue'
       - '.github/workflows/dern-flutter.yml'
   push:
     branches: [main]
@@ -36,6 +38,8 @@ on:
       - 'projects/dern/crates/dern-mobile/**'
       - 'projects/dern/apps/flutter/**'
       - 'projects/dern/scripts/flutter.sh'
+      - 'projects/dern/scripts/android-signer.test.mjs'
+      - 'infrastructure/dns/dern.cue'
       - '.github/workflows/dern-flutter.yml'
   workflow_dispatch:
 permissions:
@@ -70,6 +74,8 @@ jobs:
         working-directory: projects/dern
     steps:
       - uses: actions/checkout@v4
+      - name: Check Android signing pin against the Dern domain
+        run: node scripts/android-signer.test.mjs
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
