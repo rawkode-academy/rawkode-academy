@@ -119,8 +119,9 @@ internal class AccountRecovery(private val activity: FragmentActivity) : Recover
                     val data = JSONObject(created.registrationResponseJson)
                     id = bytes(data, "rawId")
                     attestation = bytes(data.getJSONObject("response"), "attestationObject")
-                    request.put("allowCredentials", JSONArray().put(JSONObject()
-                        .put("type", "public-key").put("id", encode(id))))
+                    request.put("allowCredentials", JSONArray().put(
+                        RecoveryResponse.descriptor(data, id)
+                    ))
                 }
                 stage = if (register) "verification after saving" else "verification"
                 awaitForeground()

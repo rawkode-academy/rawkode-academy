@@ -4,6 +4,12 @@ Use synthetic data only. No provider has been verified on physical hardware.
 There has been no independent audit. Local device unlock and encrypted
 backup passwords are separate from account recovery.
 
+Mobile setup defaults to one passkey. Saving and verifying it are separate
+steps. Use the same provider for both. Verification must return a valid
+assertion and a 32-byte PRF result for the credential just saved. Enrolling
+a backup is optional. If enabled, repeat both steps with an independent
+provider or compatible security key. Either credential can recover the account.
+
 ## Client requirements
 
 - The bundled RP ID is `dern.rawkode.academy`. Validate the production
