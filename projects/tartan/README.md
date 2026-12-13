@@ -152,8 +152,8 @@ migrations.
 
 ## License
 
-The forge (`crates/*`) is AGPL-3.0-or-later (`LICENSE`): it links [cuengine](https://crates.io/crates/cuengine), which
-is AGPL-licensed, to evaluate CUE. The extension SDK (`sdk/`) and the first-party extensions (`extensions/`) are MIT
+The forge (`crates/*`) is AGPL-3.0-or-later (`LICENSE`) and evaluates CUE with [rscue](https://github.com/rawkode/rscue).
+The extension SDK (`sdk/`) and the first-party extensions (`extensions/`) are MIT
 (`sdk/LICENSE`, `extensions/LICENSE`); they are separate WebAssembly components and do not link the forge.
 
 ## Style

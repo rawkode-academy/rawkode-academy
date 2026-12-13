@@ -14,8 +14,6 @@ ARG DEBIAN_RELEASE=trixie
 # Matches rust-toolchain.toml.
 ARG RUST_VERSION=1.100.1
 ARG NODE_VERSION=22
-# The CUE evaluator (the cuengine crate) builds a Go bridge, which needs Go 1.25 or newer.
-ARG GO_VERSION=1.26
 
 # ---- Rust toolchain: protoc and the well-known types for walgit, jq for extension packages ----
 FROM docker.io/library/rust:${RUST_VERSION}-${DEBIAN_RELEASE} AS rust
@@ -50,12 +48,7 @@ RUN --mount=type=cache,target=/root/.npm \
 	&& test -f dist/index.html
 
 # ---- tartan and tt -----------------------------------------------------------------------------
-FROM docker.io/library/golang:${GO_VERSION}-${DEBIAN_RELEASE} AS go
-
 FROM rust AS tartan
-COPY --from=go /usr/local/go /usr/local/go
-ENV PATH="/usr/local/go/bin:${PATH}" \
-	GOTOOLCHAIN=local
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
@@ -124,7 +117,7 @@ COPY --from=tartan /out/ /usr/local/bin/
 COPY --from=walgit /out/ /usr/local/bin/
 COPY --from=rivet /out/ /usr/local/bin/
 COPY --from=web /src/web/dist /usr/share/tartan/web
-COPY container/walgit.toml /usr/share/tartan/walgit.toml
+COPY container/ /usr/share/tartan/
 COPY --chmod=0755 container/tartan-container /usr/local/bin/tartan-container
 
 # Everything that must survive a restart is under /var/lib/tartan: the Rivet engine's data (every
@@ -133,6 +126,7 @@ COPY --chmod=0755 container/tartan-container /usr/local/bin/tartan-container
 ENV HOME=/var/lib/tartan \
 	TARTAN_LISTEN=0.0.0.0:8080 \
 	CUE_REGISTRY=127.0.0.1:8080+insecure \
+	TARTAN_CUENV_CACHE=/usr/share/tartan/provider-types \
 	TARTAN_WEB_DIR=/usr/share/tartan/web \
 	TARTAN_CONFIG=/etc/tartan/forge.cue \
 	TARTAN_STATE_DIR=/var/lib/tartan/state \
