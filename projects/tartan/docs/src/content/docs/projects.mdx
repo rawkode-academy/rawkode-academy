@@ -26,6 +26,14 @@ The project's name is its identity: it addresses the project in URLs and the API
 
 Names are lowercase letters, digits, `.`, `_` and `-`, starting with a letter or digit, at most 100 characters. A directory whose `package cuenv` does not evaluate, or whose name is invalid or already taken by another directory, is left out and reported in `projects.changed` (see [Events](#events)); the other projects still apply.
 
+### Display names and groups
+
+Set `group: *"Rawkode Academy" | string` in a parent directory's `package cuenv` and
+`displayName: "Website"` in the website project. A child directory can choose another
+group by setting a concrete string. The project index groups the evaluated labels and
+lets you filter by group, display name, project name or path. Both labels are optional.
+Projects without a display name show their unique `name`.
+
 ## When projects are found
 
 The forge looks for projects each time it applies the repository's [configuration](/configuration/#when-it-applies), so on a push to `main`, and only when a `.cue` file or `cuenv.lock` or `cue.mod/` changed since the last time it looked. It reads every `.cue` file of the module, skipping directories that start with `.` or `_`, `testdata`, `node_modules` and nested modules, within 4,000 files, 2,000 directories and 32 MiB.
@@ -85,7 +93,7 @@ The API reaches a project below the repository's `/-/` with the same routes and 
 
 | Route | Does |
 | --- | --- |
-| `GET /-/api/tree/<repo>/-/projects` | the projects: `name`, `root`, the commit `sha` they were found at, and their `installations` |
+| `GET /-/api/tree/<repo>/-/projects` | each project's `name`, `root`, optional `displayName` and `group`, commit `sha` and `installations` |
 | `GET …/-/projects/<name>` | one project, or 404 |
 | `GET …/-/projects/<name>/extensions` | its installations |
 | `GET …/-/projects/<name>/contributions` | the UI they contribute |

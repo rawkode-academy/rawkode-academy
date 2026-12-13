@@ -2,9 +2,10 @@ package cuenv
 
 import "github.com/cuenv/cuenv/schema"
 
-schema.#Project
+#AcademyProject
 
-name: "rawkode-academy-design-system"
+name:        "rawkode-academy-design-system"
+displayName: "Design System"
 
 let _t = tasks
 

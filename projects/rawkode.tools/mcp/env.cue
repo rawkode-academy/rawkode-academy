@@ -6,9 +6,10 @@ import (
 	"github.com/cuenv/cuenv/schema"
 )
 
-schema.#Project
+#AcademyProject
 
-name: "rawkode-tools-mcp"
+name:        "rawkode-tools-mcp"
+displayName: "MCP"
 
 // Tasks run in this directory's flake.nix dev shell (Node), pinned by
 // flake.lock.

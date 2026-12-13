@@ -1,10 +1,9 @@
 package cuenv
 
-import "github.com/cuenv/cuenv/schema"
+#AcademyProject
 
-schema.#Project
-
-name: "rawkode-academy-game-sok-player-learned-phrases"
+name:        "rawkode-academy-game-sok-player-learned-phrases"
+displayName: "Player Learned Phrases"
 
 ci:      _service.ci
 tasks:   _service.tasks

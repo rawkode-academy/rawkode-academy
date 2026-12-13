@@ -6,9 +6,10 @@ import (
 	"github.com/cuenv/cuenv/schema"
 )
 
-schema.#Project
+#AcademyProject
 
-name: "rawkode-tools-observability-collector"
+name:        "rawkode-tools-observability-collector"
+displayName: "Observability Collector"
 
 // Tools (Bun, Node, curl, and Python with PyIceberg for basin/) come from
 // flake.nix, locally and in CI.

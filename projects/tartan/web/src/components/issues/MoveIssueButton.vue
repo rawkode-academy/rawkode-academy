@@ -5,6 +5,7 @@
  * Shown to writers when there is somewhere else running Issues; the forge closes this issue
  * with a link to the new one, and the page follows it there.
  */
+import { compareProjects, projectOption } from "../../lib/projects.ts";
 import { computed, ref } from "vue";
 import { useRouter } from "vue-router";
 import { notify, Picker } from "../ds/index.ts";
@@ -35,7 +36,8 @@ const options = computed<Option[]>(() => [
 		: []),
 	...(projects.data.value ?? [])
 		.filter((p) => p.name !== project.value && p.installations.some((i) => i.extension_id === ISSUES))
-		.map((p) => ({ value: p.name, label: p.name, description: p.root || "/", icon: "folder" as const })),
+		.sort(compareProjects)
+		.map(projectOption),
 ]);
 
 const moving = ref(false);

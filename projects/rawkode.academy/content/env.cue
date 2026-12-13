@@ -1,10 +1,9 @@
 package cuenv
 
-import "github.com/cuenv/cuenv/schema"
+#AcademyProject
 
-schema.#Project
-
-name: "rawkode-academy-content"
+name:        "rawkode-academy-content"
+displayName: "Content"
 
 env: {
 	SERVICE_NAME: "content"

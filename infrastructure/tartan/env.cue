@@ -2,12 +2,13 @@ package cuenv
 
 import "github.com/cuenv/cuenv/schema"
 
-schema.#Project
+#AcademyProject
 
 // Tartan's R2 bucket (projects/tartan): Git objects, the forge's CUE registry
 // and extension packages, with the bucket-scoped token the forge uses. Kept
 // apart from projects/tartan so its pull request jobs carry no Infisical identity.
-name: "infrastructure-tartan"
+name:        "infrastructure-tartan"
+displayName: "Tartan"
 
 _ciInfisicalInfrastructure: true
 

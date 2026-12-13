@@ -2,8 +2,10 @@ package cuenv
 
 import "github.com/cuenv/cuenv/schema"
 
-schema.#Project & {
-	name: "rawkode-cloud"
+#AcademyProject & {
+	name:        "rawkode-cloud"
+	displayName: "Rawkode Cloud"
+	group:       "Sites"
 
 	env: {
 		environment: production: {

@@ -242,6 +242,9 @@ impl Actor for Repo {
         installations::migrate(ctx.sql()).await?;
         apply_schema(ctx.sql(), INSTALLATIONS_SCHEMA).await?;
         apply_schema(ctx.sql(), PROJECTS_SCHEMA).await?;
+        for column in ["display_name", "group_name"] {
+            crate::actors::add_column(ctx.sql(), "projects", column, "TEXT").await?;
+        }
         apply_schema(ctx.sql(), SIGNING_SCHEMA).await?;
         apply_schema(ctx.sql(), REVISIONS_SCHEMA).await?;
         apply_schema(ctx.sql(), ROLLUP_SCHEMA).await?;

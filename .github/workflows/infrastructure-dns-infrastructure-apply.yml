@@ -31,6 +31,7 @@ on:
     - infrastructure/dns/*.cue
     - infrastructure/dns/domains/*.cue
     - infrastructure/dns/zone/*.cue
+    - infrastructure/env.cue
   workflow_dispatch: {}
 concurrency:
   group: ${{ github.workflow }}

@@ -30,6 +30,7 @@ on:
     - cuenv.lock
     - env.cue
     - infrastructure/*.cue
+    - infrastructure/env.cue
     - infrastructure/review-drafts/**
     - infrastructure/review-drafts/*.cue
   workflow_dispatch: {}

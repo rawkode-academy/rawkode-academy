@@ -1,10 +1,9 @@
 package cuenv
 
-import "github.com/cuenv/cuenv/schema"
+#AcademyProject
 
-schema.#Project
-
-name: "rawkode-academy-platform-video-technologies"
+name:        "rawkode-academy-platform-video-technologies"
+displayName: "Video Technologies"
 
 ci:      _service.ci
 tasks:   _service.tasks

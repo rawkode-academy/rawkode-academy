@@ -13,7 +13,7 @@ use crate::actors::repo::{Reconciled, Repo, RepoNode};
 use crate::event_log::append;
 use crate::outbox::SubscriberSource;
 use crate::services::services;
-use crate::sql::{optional_text, param_text, text};
+use crate::sql::{optional_text, param_optional_text, param_text, text};
 
 /// The projects table. A project that is gone keeps its row (`present` 0), so its
 /// installations are found again if it comes back under the same name. `discovery` records the
@@ -78,6 +78,16 @@ pub struct ProjectInfo {
     pub name: String,
     /// Its directory, relative to the repository root, `""` for the root.
     pub root: String,
+    /// Human-readable label, independent of the stable name.
+    #[serde(
+        default,
+        rename = "displayName",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub display_name: Option<String>,
+    /// Optional group inherited from the cuenv package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     /// The commit it was found at.
     pub sha: String,
     /// Its enabled installations.
@@ -131,7 +141,7 @@ pub(crate) async fn present<A: Actor>(ctx: &Ctx<A>) -> Result<Vec<ProjectRef>> {
 /// Include projects with no enabled extensions. Keep the enabled check in the join so
 /// disabling the last installation never removes a project from the switcher.
 const PROJECTS: &str =
-    "SELECT p.name, p.root, p.sha, i.extension_id, i.installation_id, i.version, i.digest
+    "SELECT p.name, p.root, p.sha, i.extension_id, i.installation_id, i.version, i.digest, p.display_name, p.group_name
     FROM projects AS p LEFT JOIN installations AS i ON i.project = p.name AND i.enabled = 1
     WHERE p.present = 1";
 
@@ -147,6 +157,8 @@ fn project_rows(rows: &[Vec<rivetkit::ColumnValue>]) -> Result<Vec<ProjectInfo>>
                     name,
                     root: text(row, 1)?,
                     sha: text(row, 2)?,
+                    display_name: optional_text(row, 7)?,
+                    group: optional_text(row, 8)?,
                     installations: Vec::new(),
                 });
                 projects.last_mut().expect("just inserted a project")
@@ -313,8 +325,14 @@ impl Repo {
             .collect();
         let before = present(ctx).await?;
         let change = graph_change(&before, &after);
-        self.record_graph(ctx, sha, &after, &change, &discovered.problems)
-            .await?;
+        self.record_graph(
+            ctx,
+            sha,
+            &discovered.projects,
+            &change,
+            &discovered.problems,
+        )
+        .await?;
 
         let target = |project: Option<ProjectRef>| InstallTarget {
             parent_id: node.parent_id.clone(),
@@ -412,7 +430,7 @@ impl Repo {
         &self,
         ctx: &Ctx<Self>,
         sha: &str,
-        after: &[ProjectRef],
+        after: &[tartan_config::Project],
         change: &GraphChange,
         problems: &[String],
     ) -> Result<()> {
@@ -435,13 +453,16 @@ impl Repo {
                     tx.execute("UPDATE projects SET present = 0", None).await?;
                     for project in &after {
                         tx.execute(
-                            "INSERT INTO projects (name, root, sha, present) VALUES (?, ?, ?, 1)
+                            "INSERT INTO projects (name, root, sha, present, display_name, group_name) VALUES (?, ?, ?, 1, ?, ?)
                              ON CONFLICT (name) DO UPDATE SET root = excluded.root,
-                               sha = excluded.sha, present = 1",
+                               sha = excluded.sha, present = 1,
+                               display_name = excluded.display_name, group_name = excluded.group_name",
                             Some(vec![
                                 param_text(project.name.as_str()),
                                 param_text(project.root.as_str()),
                                 param_text(sha.as_str()),
+                                param_optional_text(project.display_name.clone()),
+                                param_optional_text(project.group.clone()),
                             ]),
                         )
                         .await?;
@@ -514,6 +535,8 @@ mod tests {
                 Text(format!("id-{extension}")),
                 Text("v1".into()),
                 Text("digest".into()),
+                Text("API".into()),
+                Text("Services".into()),
             ]
         };
         let mut empty = row("site", "");
@@ -521,6 +544,9 @@ mod tests {
         let projects = project_rows(&[row("api", "issues"), row("api", "kanban"), empty])
             .expect("valid project rows");
         assert_eq!(projects.len(), 2);
+        assert_eq!(projects[0].display_name.as_deref(), Some("API"));
+        assert_eq!(projects[0].group.as_deref(), Some("Services"));
+        assert!(projects[1].group.is_none());
         assert_eq!(projects[0].installations.len(), 2);
         assert_eq!(projects[0].installations[0].extension_id, "issues");
         assert_eq!(projects[0].installations[1].installation_id, "id-kanban");

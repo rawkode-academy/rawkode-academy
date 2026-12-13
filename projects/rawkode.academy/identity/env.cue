@@ -2,9 +2,10 @@ package cuenv
 
 import "github.com/cuenv/cuenv/schema"
 
-schema.#Project
+#AcademyProject
 
-name: "rawkode-academy-identity"
+name:        "rawkode-academy-identity"
+displayName: "Identity"
 
 let _t = tasks
 

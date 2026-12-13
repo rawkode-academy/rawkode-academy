@@ -2,9 +2,10 @@ package cuenv
 
 import "github.com/cuenv/cuenv/schema"
 
-schema.#Project
+#AcademyProject
 
-name: "rawkode-academy-platform-notifications"
+name:        "rawkode-academy-platform-notifications"
+displayName: "Notifications"
 
 let _t = tasks
 let _taskPath = "/home/runner/.bun/bin:/Users/rawkode/.bun/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"

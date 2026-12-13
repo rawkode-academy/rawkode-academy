@@ -75,6 +75,28 @@ describe("pages", () => {
 		wrapper.unmount();
 	});
 
+	test("groups display names and filters by group, title or stable name", async () => {
+		as(sampleOwner(), withProjects([
+			{ ...project("site", "apps/web"), group: "Academy", displayName: "Website" },
+			{ ...project("portal", "apps/docs"), group: "Docs", displayName: "Website" },
+			project("tools", "scripts"),
+		]));
+		const { wrapper } = await mountAt("/acme/platform/web", App);
+		await settleUntil(() => wrapper.find("[data-testid=project-index]").exists());
+		const index = wrapper.get("[data-testid=project-index]");
+		expect(index.findAll("h2").map((h) => h.text())).toEqual(["Ungrouped", "Academy", "Docs"]);
+		const filter = index.get("input");
+		await filter.setValue("ACADEMY");
+		expect(index.findAll("a")).toHaveLength(1);
+		expect(index.get("a").text()).toBe("Website");
+		expect(index.get("a").attributes("href")).toBe("/acme/platform/web/-/p/site");
+		await filter.setValue("website");
+		expect(index.findAll("a")).toHaveLength(2);
+		await filter.setValue("portal");
+		expect(index.get("h2").text()).toBe("Docs");
+		wrapper.unmount();
+	});
+
 	test("a project's page reaches the project's installations", async () => {
 		const { calls } = as(sampleOwner(), withProjects([project("api", "services/api"), project("site", "site")]));
 		const { wrapper } = await mountAt("/acme/platform/web/-/p/api", App);

@@ -2,9 +2,10 @@ package cuenv
 
 import "github.com/cuenv/cuenv/schema"
 
-schema.#Project
+#AcademyProject
 
-name: "rawkode-academy-platform-zitadel-zulip-connector"
+name:        "rawkode-academy-platform-zitadel-zulip-connector"
+displayName: "Zitadel Zulip Connector"
 
 let _t = tasks
 

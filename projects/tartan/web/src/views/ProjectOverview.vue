@@ -4,6 +4,7 @@
  * its installations contribute to the overview, and its README and recent changes from its
  * root path.
  */
+import { projectLabel } from "../lib/projects.ts";
 import { computed } from "vue";
 import { css } from "styled-system/css";
 import { card } from "styled-system/recipes";
@@ -32,7 +33,7 @@ const styles = {
 	<div v-if="info" :class="styles.page" data-testid="project-overview">
 		<section :class="cardStyles.root" aria-label="Project">
 			<div :class="cardStyles.header">
-				<h2 :class="[cardStyles.title, styles.head]"><Icon name="folder" :size="15" /> {{ info.name }}</h2>
+				<h2 :class="[cardStyles.title, styles.head]"><Icon name="folder" :size="15" /> {{ projectLabel(info) }}</h2>
 			</div>
 			<div :class="styles.facts">
 				<span>In <code :class="styles.root">{{ info.root || "/" }}</code></span>

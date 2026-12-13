@@ -2,9 +2,11 @@ package cuenv
 
 import "github.com/cuenv/cuenv/schema"
 
-schema.#Project
+#AcademyProject
 
-name: "rawkode-link"
+name:        "rawkode-link"
+displayName: "Rawkode Link"
+group:       "Sites"
 
 let _t = tasks
 

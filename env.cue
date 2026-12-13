@@ -60,6 +60,14 @@ let _NamespaceNix = schema.#Contributor & {
 
 schema.#Base...
 
+// Cuenv v0.86.0 predates cuenv/cuenv#838. Keep the schema closed until
+// we can switch back to schema.#Project with native displayName and group.
+#AcademyProject: {
+	schema.#Project...
+	displayName!: string
+	group!:       string
+}
+
 // A project may set _cuenvBinary to pin a different cuenv release for its own
 // generated workflows; every other project keeps the repository-wide pin.
 _cuenvBinary?: string

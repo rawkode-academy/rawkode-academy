@@ -18,6 +18,7 @@ on:
     - cuenv.lock
     - env.cue
     - infrastructure/*.cue
+    - infrastructure/env.cue
     - infrastructure/platform-databases/**
     - infrastructure/platform-databases/*.cue
 concurrency:

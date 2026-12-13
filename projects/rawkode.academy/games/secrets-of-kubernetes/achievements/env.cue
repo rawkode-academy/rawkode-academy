@@ -1,10 +1,9 @@
 package cuenv
 
-import "github.com/cuenv/cuenv/schema"
+#AcademyProject
 
-schema.#Project
-
-name: "rawkode-academy-game-sok-achievements"
+name:        "rawkode-academy-game-sok-achievements"
+displayName: "Achievements"
 
 ci:      _service.ci
 tasks:   _service.tasks

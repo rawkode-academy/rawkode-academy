@@ -1,10 +1,9 @@
 package cuenv
 
-import "github.com/cuenv/cuenv/schema"
+#AcademyProject
 
-schema.#Project
-
-name: "rawkode-academy-platform-email-service"
+name:        "rawkode-academy-platform-email-service"
+displayName: "Email Service"
 
 ci:      _service.ci
 tasks:   _service.tasks

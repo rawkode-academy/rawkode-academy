@@ -1,10 +1,9 @@
 package cuenv
 
-import "github.com/cuenv/cuenv/schema"
+#AcademyProject
 
-schema.#Project
-
-name: "rawkode-academy-platform-brackets"
+name:        "rawkode-academy-platform-brackets"
+displayName: "Brackets"
 
 ci:      _service.ci
 tasks:   _service.tasks

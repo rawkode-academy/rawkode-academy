@@ -1,10 +1,9 @@
 package cuenv
 
-import "github.com/cuenv/cuenv/schema"
+#AcademyProject
 
-schema.#Project
-
-name: "rawkode-academy-game-sok-leaderboard"
+name:        "rawkode-academy-game-sok-leaderboard"
+displayName: "Leaderboard"
 
 ci:      _service.ci
 tasks:   _service.tasks

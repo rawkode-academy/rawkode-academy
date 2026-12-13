@@ -6,9 +6,11 @@ import (
 	"github.com/cuenv/cuenv/schema"
 )
 
-schema.#Project
+#AcademyProject
 
-name: "rawkode-dev"
+name:        "rawkode-dev"
+displayName: "Rawkode Dev"
+group:       "Sites"
 
 // Tools (Bun, Node and workerd) come from flake.nix, locally and in CI.
 

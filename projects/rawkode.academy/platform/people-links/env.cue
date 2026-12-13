@@ -1,10 +1,9 @@
 package cuenv
 
-import "github.com/cuenv/cuenv/schema"
+#AcademyProject
 
-schema.#Project
-
-name: "rawkode-academy-platform-people-links"
+name:        "rawkode-academy-platform-people-links"
+displayName: "People Links"
 
 ci:      _service.ci
 tasks:   _service.tasks

@@ -1,10 +1,9 @@
 package cuenv
 
-import "github.com/cuenv/cuenv/schema"
+#AcademyProject
 
-schema.#Project
-
-name: "rawkode-academy-platform-courses"
+name:        "rawkode-academy-platform-courses"
+displayName: "Courses"
 
 ci:      _service.ci
 tasks:   _service.tasks

@@ -6,9 +6,10 @@ import (
 	"github.com/cuenv/cuenv/schema"
 )
 
-schema.#Project
+#AcademyProject
 
-name: "rawkode-academy-platform-collaboration-publisher"
+name:        "rawkode-academy-platform-collaboration-publisher"
+displayName: "Collaboration Publisher"
 
 // Publishes approved review cuts: a cron starts a Cloudflare Workflow for each
 // publication collaboration-reviews queues, which copies the cut out of the

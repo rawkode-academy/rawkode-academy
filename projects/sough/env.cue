@@ -6,9 +6,11 @@ import (
 	"github.com/cuenv/cuenv/schema"
 )
 
-schema.#Project
+#AcademyProject
 
-name: "sough"
+name:        "sough"
+displayName: "Sough"
+group:       "Applications"
 
 // playRelease reads Android signing and Play Developer credentials from
 // Infisical via GitHub OIDC (`labels: ["infisical"]`). Pull-request and non-deploy

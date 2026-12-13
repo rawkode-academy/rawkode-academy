@@ -1,10 +1,9 @@
 package cuenv
 
-import "github.com/cuenv/cuenv/schema"
+#AcademyProject
 
-schema.#Project
-
-name: "rawkode-academy-platform-watch-history"
+name:        "rawkode-academy-platform-watch-history"
+displayName: "Watch History"
 
 ci:      _service.ci
 tasks:   _service.tasks

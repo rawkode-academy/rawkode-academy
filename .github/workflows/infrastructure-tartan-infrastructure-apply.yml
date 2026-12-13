@@ -28,6 +28,7 @@ on:
     - cuenv.lock
     - env.cue
     - infrastructure/*.cue
+    - infrastructure/env.cue
     - infrastructure/tartan/**
     - infrastructure/tartan/*.cue
   workflow_dispatch: {}

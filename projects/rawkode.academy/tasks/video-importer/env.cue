@@ -2,9 +2,10 @@ package cuenv
 
 import "github.com/cuenv/cuenv/schema"
 
-schema.#Project
+#AcademyProject
 
-name: "rawkode-academy-task-video-importer"
+name:        "rawkode-academy-task-video-importer"
+displayName: "Video Importer"
 
 env: {
 	VIDEOS_ENDPOINT:    "https://0aeb879de8e3cdde5fb3d413025222ce.eu.r2.cloudflarestorage.com"

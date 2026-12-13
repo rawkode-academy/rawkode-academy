@@ -6,9 +6,10 @@ import (
 	"github.com/cuenv/cuenv/schema"
 )
 
-schema.#Project
+#AcademyProject
 
-name: "rawkode-academy-platform-youtube-sync"
+name:        "rawkode-academy-platform-youtube-sync"
+displayName: "YouTube Sync"
 
 // Writes video metadata (title, description footer) to the Academy YouTube
 // channel from the Academy catalogue. Its write credential is separate from

@@ -1,7 +1,6 @@
 package cuenv
 
-import "github.com/cuenv/cuenv/schema"
+#AcademyProject
 
-schema.#Project
-
-name: "rawkode-academy-task-random-social-post"
+name:        "rawkode-academy-task-random-social-post"
+displayName: "Random Social Post"

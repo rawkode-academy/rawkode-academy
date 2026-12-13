@@ -1,9 +1,8 @@
 package cuenv
 
-import "github.com/cuenv/cuenv/schema"
+#AcademyProject
 
-schema.#Project
-
-name: "infrastructure-dns"
+name:        "infrastructure-dns"
+displayName: "DNS"
 
 _ciInfisicalInfrastructure: true

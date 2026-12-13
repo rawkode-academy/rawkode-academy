@@ -2,12 +2,13 @@ package cuenv
 
 import "github.com/cuenv/cuenv/schema"
 
-schema.#Project
+#AcademyProject
 
 // The partner portal's private drafts bucket (projects/collab.rawkode.academy)
 // and the two bucket-scoped tokens it signs URLs with. Kept apart from the
 // portal so the portal's pull request jobs carry no Infisical identity.
-name: "infrastructure-review-drafts"
+name:        "infrastructure-review-drafts"
+displayName: "Review Drafts"
 
 _ciInfisicalInfrastructure: true
 

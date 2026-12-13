@@ -2,9 +2,10 @@ package cuenv
 
 import "github.com/cuenv/cuenv/schema"
 
-schema.#Project
+#AcademyProject
 
-name: "rawkode-academy-task-remove-content-prefix"
+name:        "rawkode-academy-task-remove-content-prefix"
+displayName: "Remove Content Prefix"
 
 env: {
 	R2_BUCKET_NAME: "rawkode-academy-content"

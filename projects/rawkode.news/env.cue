@@ -2,9 +2,11 @@ package cuenv
 
 import "github.com/cuenv/cuenv/schema"
 
-schema.#Project
+#AcademyProject
 
-name: "rawkode-news"
+name:        "rawkode-news"
+displayName: "Rawkode News"
+group:       "Sites"
 
 let _t = tasks
 // CI tasks resolve their tools through Nix directly, the way the platform

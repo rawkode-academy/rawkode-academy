@@ -33,6 +33,7 @@ on:
     - projects/*.cue
     - projects/env.cue
     - projects/rawkode.tools/*.cue
+    - projects/rawkode.tools/env.cue
     - projects/rawkode.tools/observability-collector/**
     - projects/rawkode.tools/observability-collector/*.cue
     - projects/rawkode.tools/observability-collector/basin/archive.sql

@@ -10,14 +10,25 @@ import { css } from "styled-system/css";
 import { Avatar, Badge } from "../ds/index.ts";
 import Icon from "../ui/Icon.vue";
 import { projectLocation } from "../../lib/paths.ts";
+import { compareProjects, projectTitle } from "../../lib/projects.ts";
 import type { ProjectInfo } from "../../lib/types.ts";
 
 const props = defineProps<{ org: string; repo: string; projects: ProjectInfo[] }>();
 
 const filter = ref("");
-const shown = computed(() => {
+const groups = computed(() => {
 	const text = filter.value.trim().toLowerCase();
-	return text ? props.projects.filter((p) => p.name.includes(text) || p.root.toLowerCase().includes(text)) : props.projects;
+	const matches = props.projects.filter((p) =>
+		!text || [p.name, p.root, projectTitle(p), p.group].some((field) => field?.toLowerCase().includes(text)),
+	);
+	const grouped = new Map<string, ProjectInfo[]>();
+	for (const project of matches.sort(compareProjects)) {
+		const group = project.group ?? "";
+		const entries = grouped.get(group) ?? [];
+		entries.push(project);
+		grouped.set(group, entries);
+	}
+	return Array.from(grouped, ([name, projects]) => ({ name, projects }));
 });
 
 /** An extension's short name: its id's first label (`issues` for `issues.tartan.rawkode.academy`). */
@@ -95,21 +106,24 @@ const styles = {
 			<span>{{ props.projects.length }} projects</span>
 			<input v-model="filter" type="search" :class="styles.filter" placeholder="Filter projects" aria-label="Filter projects" />
 		</div>
-		<ul v-if="shown.length > 0" :class="styles.rows" role="list">
-			<li v-for="project in shown" :key="project.name" :class="styles.row" :data-testid="`project-${project.name}`">
-				<Avatar :name="project.name" shape="square" size="md" />
-				<div :class="styles.main">
-					<RouterLink :to="projectLocation(props.org, props.repo, project.name)" :class="styles.link">{{ project.name }}</RouterLink>
-					<span :class="styles.root">{{ project.root || "/" }}</span>
-				</div>
-				<div :class="styles.end">
-					<Badge v-for="installation in project.installations" :key="installation.extension_id" tone="neutral">
-						{{ shortName(installation.extension_id) }}
-					</Badge>
-					<Icon name="chevron-right" :class="styles.chevron" />
-				</div>
-			</li>
-		</ul>
-		<p v-else :class="styles.none">No project matches “{{ filter }}”.</p>
+		<section v-for="group in groups" :key="group.name">
+			<h2 v-if="group.name || groups.length > 1" :class="styles.head">{{ group.name || "Ungrouped" }}</h2>
+			<ul :class="styles.rows" role="list">
+				<li v-for="project in group.projects" :key="project.name" :class="styles.row" :data-testid="`project-${project.name}`">
+					<Avatar :name="projectTitle(project)" shape="square" size="md" />
+					<div :class="styles.main">
+						<RouterLink :to="projectLocation(props.org, props.repo, project.name)" :class="styles.link">{{ projectTitle(project) }}</RouterLink>
+						<span :class="styles.root">{{ project.root || "/" }}</span>
+					</div>
+					<div :class="styles.end">
+						<Badge v-for="installation in project.installations" :key="installation.extension_id" tone="neutral">
+							{{ shortName(installation.extension_id) }}
+						</Badge>
+						<Icon name="chevron-right" :class="styles.chevron" />
+					</div>
+				</li>
+			</ul>
+		</section>
+		<p v-if="!groups.length" :class="styles.none">No project matches “{{ filter }}”.</p>
 	</section>
 </template>

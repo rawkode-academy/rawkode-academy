@@ -1,10 +1,9 @@
 package cuenv
 
-import "github.com/cuenv/cuenv/schema"
+#AcademyProject
 
-schema.#Project
-
-name: "rawkode-academy-platform-show-hosts"
+name:        "rawkode-academy-platform-show-hosts"
+displayName: "Show Hosts"
 
 ci:      _service.ci
 tasks:   _service.tasks
