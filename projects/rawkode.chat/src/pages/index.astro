@@ -1,0 +1,60 @@
+---
+import WaddleChat from "../../vendor/waddle-chat/astro/WaddleChat.astro";
+---
+
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+		<title>Rawkode Chat</title>
+		<link rel="icon" type="image/svg+xml" href="/academy-monogram.svg" />
+		<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
+		<link rel="manifest" href="/manifest.webmanifest" />
+		<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+		<meta name="color-scheme" content="dark light" />
+		<meta name="theme-color" content="#0a1220" />
+		<style is:inline>
+			html, body { height: 100%; margin: 0; }
+			/* Rawkode Academy's public brand palette. Waddle switches its own
+			   data-theme attribute when its appearance preference changes. */
+			:root {
+				color-scheme: dark;
+				--colors-bg: #0a1220;
+				--colors-fg: #e8eef8;
+				--colors-action: #ff7ab6;
+				--colors-action-hover: color-mix(in srgb, var(--colors-action) 80%, white);
+				--colors-action-text: var(--colors-action);
+				--colors-action-subtle: color-mix(in srgb, var(--colors-action) 14%, var(--colors-bg));
+				--colors-action-fg: #0c1626;
+				--colors-focus: #ff7ab6;
+				--academy-sign-in-mark: url("/academy-wordmark-light.svg");
+			}
+			:root[data-theme="daylight"] {
+				color-scheme: light;
+				--colors-bg: #f4f7fb;
+				--colors-fg: #0c1626;
+				--colors-action: #c2185b;
+				--colors-action-hover: color-mix(in srgb, var(--colors-action) 85%, #0c1626);
+				--colors-action-fg: #f4f7fb;
+				--colors-focus: #c2185b;
+				--academy-sign-in-mark: url("/academy-wordmark-ink.svg");
+			}
+			/* LoginScreen's sign-in illustration is not covered by embed brand.logo.
+			   Its explicit alt and dimensions distinguish it from the chat rail icon
+			   or content images. Keep the existing sign-in heading and controls. */
+			[data-waddle-chat] img[alt="Rawkode Chat"][width="120"][height="120"] {
+				content: var(--academy-sign-in-mark);
+				width: min(224px, 75vw);
+				height: 56px;
+				object-fit: contain;
+			}
+		</style>
+		<script>
+			import "../../vendor/waddle-chat/astro/theme-boot.js";
+		</script>
+	</head>
+	<body>
+		<WaddleChat />
+	</body>
+</html>
