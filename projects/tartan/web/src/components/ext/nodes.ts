@@ -429,6 +429,7 @@ export const renderers = (): Record<NodeType, Component> => (table ??= {
 	select: UiField,
 	checkbox: UiField,
 	board: UiBoard,
+	markdownLibrary: defineAsyncComponent(() => import("./UiMarkdownLibrary.vue")),
 	propertyEditor: UiPropertyEditor,
 	markdownEditor: UiMarkdownEditor,
 	diff: defineAsyncComponent(() => import("./UiDiff.vue")),

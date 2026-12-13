@@ -125,6 +125,20 @@ const first = make("first", null, 3, "Start the service", "", "zxqkwvmlnrtpsoyuz
 	"Cargo.toml": CARGO,
 	"README.md": README_1,
 	"src/main.rs": MAIN_1,
+	"openspec/specs/health/spec.md": `# Health checks
+
+## Requirements
+
+### Requirement: Report service availability
+The API SHALL expose a health endpoint for monitoring.
+
+#### Scenario: The service is ready
+- **WHEN** a client requests GET /health
+- **THEN** the service responds with HTTP 200
+`,
+	"openspec/changes/add-readiness/proposal.md": "# Separate readiness from health\n\nLet the load balancer wait until the API can accept traffic.",
+	"openspec/changes/add-readiness/tasks.md": "# Tasks\n\n- [ ] Add GET /ready\n- [ ] Test dependency failures",
+	"openspec/changes/add-readiness/specs/health/spec.md": "## ADDED Requirements\n\n### Requirement: Signal readiness\nThe API SHALL return HTTP 503 until dependencies are available.",
 });
 const second = make(
 	"second",

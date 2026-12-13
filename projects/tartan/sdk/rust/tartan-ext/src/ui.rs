@@ -355,6 +355,35 @@ pub fn checkbox(name: &str, label: Option<&str>, value: bool) -> Node {
 	)
 }
 
+/// A directory of document folders. Each opens at its index file when present.
+/// A nested directory groups additional Markdown files by subfolder.
+#[derive(Default)]
+pub struct Collection<'a> {
+	pub label: &'a str,
+	pub path: &'a str,
+	pub index: &'a str,
+	pub exclude: Option<&'a str>,
+	/// Subdirectory and the Markdown filename in each of its child folders.
+	pub nested: Option<(&'a str, &'a str)>,
+	pub newest_first: bool,
+}
+
+pub fn markdown_library(title: &str, collections: &[Collection<'_>]) -> Node {
+	let groups = collections.iter().map(|c| {
+		let mut group = json!({
+			"label": c.label, "path": c.path, "index": c.index, "newestFirst": c.newest_first
+		});
+		if let Some(name) = c.exclude {
+			group["exclude"] = json!(name);
+		}
+		if let Some((path, index)) = c.nested {
+			group["nested"] = json!({ "path": path, "index": index });
+		}
+		group
+	}).collect();
+	node("markdownLibrary", vec![("title", json!(title)), ("collections", Value::Array(groups))])
+}
+
 /// A board column.
 pub struct Column<'a> {
 	pub id: &'a str,
@@ -1015,6 +1044,7 @@ mod tests {
 					"Create",
 					action("create", None, None),
 				),
+				markdown_library("Docs", &[Collection { label: "Guides", path: "docs", index: "intro.md", ..Default::default() }]),
 				board(
 					&[Column { id: "todo", title: "To do", tone: None }, Column { id: "done", title: "Done", tone: Some(Tone::Success) }],
 					&[Lane { id: "alice", title: "Alice", header: Some(person("did:plc:ewvi7nxzyoun6zhxrhs64oiz")) }],

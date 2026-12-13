@@ -74,6 +74,7 @@ describe("aliases", () => {
 		expect(Object.fromEntries(aliases(all))).toEqual({
 			"issues.tartan.rawkode.academy": "issues",
 			"kanban.tartan.rawkode.academy": "boards",
+			"openspec.tartan.rawkode.academy": "openspec",
 			"tartan.fixture": "fixture",
 		});
 	});

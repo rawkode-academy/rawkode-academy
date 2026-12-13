@@ -2,7 +2,7 @@
 // modules, and copies its manifest and migrations beside them.
 //
 //   node transpile-extension.mjs <jco install prefix> <package dir> <out dir> <name>
-import { cp, mkdir, writeFile } from "node:fs/promises";
+import { cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -28,4 +28,7 @@ for (const [file, data] of Object.entries(files)) {
 	await writeFile(file, data);
 }
 await cp(path.join(pkg, "tartan.json"), path.join(out, "tartan.json"));
-await cp(path.join(pkg, "migrations"), path.join(out, "migrations"), { recursive: true });
+const manifest = JSON.parse(await readFile(path.join(pkg, "tartan.json"), "utf8"));
+if (manifest.storage?.migrations?.length) {
+	await cp(path.join(pkg, "migrations"), path.join(out, "migrations"), { recursive: true });
+}

@@ -67,6 +67,7 @@ pub const NODE_TYPES: &[&str] = &[
     "select",
     "checkbox",
     "board",
+    "markdownLibrary",
     "propertyEditor",
     "markdownEditor",
     "diff",

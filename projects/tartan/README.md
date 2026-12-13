@@ -89,6 +89,7 @@ comment).
 | --- | --- | --- |
 | `extensions/issues` (`issues.tartan.rawkode.academy`) | a repository | numbered issues with typed properties from `tartan.rawkode.academy/types`; emits `x.issues.tartan.rawkode.academy.issue.created` and `.updated` snapshots |
 | `extensions/kanban` (`kanban.tartan.rawkode.academy`) | a repository | boards for the repository or a project, with columns, lanes and groups from Issues' properties; cards follow Issues' snapshots, and moving one calls Issues' `update`; requires Issues |
+| `extensions/openspec` (`openspec.tartan.rawkode.academy`) | a repository | [Browse specs, proposals and archived changes](docs/src/content/docs/openspec.mdx) on the default branch |
 | `extensions/fixture` (`tartan.fixture`) | a repository | test extension for event delivery |
 
 ### Goal 3: the web frontend

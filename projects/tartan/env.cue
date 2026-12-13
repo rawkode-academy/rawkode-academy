@@ -65,7 +65,7 @@ tasks: {
 		env:         _env
 		command:     "bash"
 		args: ["-euo", "pipefail", "-c", """
-			for extension in issues kanban fixture; do
+			for extension in issues kanban openspec fixture; do
 			  (cd "extensions/$extension" && cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked)
 			done
 			"""]
