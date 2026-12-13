@@ -388,6 +388,8 @@ impl Rights {
 /// How a principal authenticated.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrincipalKind {
+    /// Read-only access to the public tree, without account privileges.
+    Guest,
     /// A browser or CLI session: the person.
     Session {
         /// The session's id.
@@ -427,6 +429,7 @@ impl Principal {
     /// The caller extensions see.
     pub fn caller(&self) -> Caller {
         match &self.kind {
+            PrincipalKind::Guest => Caller::user("anonymous"),
             PrincipalKind::Session { .. } => Caller::user(&self.account),
             PrincipalKind::Token { id, .. } => Caller::agent(id, &self.account),
         }
@@ -436,13 +439,14 @@ impl Principal {
     pub fn session_id(&self) -> Option<&str> {
         match &self.kind {
             PrincipalKind::Session { id, .. } => Some(id),
-            PrincipalKind::Token { .. } => None,
+            PrincipalKind::Guest | PrincipalKind::Token { .. } => None,
         }
     }
 
     /// `browser`, `cli` or `token`.
     pub fn kind_name(&self) -> &'static str {
         match &self.kind {
+            PrincipalKind::Guest => "guest",
             PrincipalKind::Session { kind, .. } => kind.as_str(),
             PrincipalKind::Token { .. } => "token",
         }
@@ -593,7 +597,20 @@ pub async fn authenticate(
     };
     // A reader's or participant's tool call is admitted here; the extension actor runs it only
     // when the manifest declares the tool's access within the caller's rights.
-    let rights = principal.as_ref().map_or(Rights::NONE, |p| p.rights);
+    // A session without forge read access can still browse the public tree.
+    // Never widen a token's scopes or fall back from a rejected bearer.
+    let guest = tree
+        && principal
+            .as_ref()
+            .is_none_or(|p| matches!(p.kind, PrincipalKind::Session { .. }) && !p.rights.read);
+    let rights = if guest {
+        Rights {
+            read: true,
+            ..Rights::NONE
+        }
+    } else {
+        principal.as_ref().map_or(Rights::NONE, |p| p.rights)
+    };
     let class = if tree {
         tree_class(&method, target.as_ref(), rights)
     } else {
@@ -608,6 +625,19 @@ pub async fn authenticate(
         })
     };
 
+    let principal = if guest && class == RouteClass::Read {
+        Some(Principal {
+            account: "anonymous".into(),
+            name: None,
+            did: None,
+            references: Vec::new(),
+            kind: PrincipalKind::Guest,
+            rights,
+            owner: false,
+        })
+    } else {
+        principal
+    };
     let Some(principal) = principal else {
         if class == RouteClass::Me {
             request.extensions_mut().insert(RequestPrincipal(None));

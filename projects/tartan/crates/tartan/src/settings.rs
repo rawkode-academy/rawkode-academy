@@ -256,9 +256,9 @@ pub fn refuse_arguments(args: &[String]) -> Result<(), String> {
 pub fn read_mode_line(readers: &tartan_config::deployment::Readers) -> String {
     use tartan_config::deployment::Readers;
     match readers {
-        Readers::Owners => "readers: owners (only owners can read; other people who sign in see \
-                            a private-forge page)"
-            .to_owned(),
+        Readers::Owners => {
+            "readers: owners (no additional readers of private repositories)".to_owned()
+        }
         Readers::SignedIn => "readers: signed_in (anyone who can sign in with a configured \
                               provider can read every group and repository)"
             .to_owned(),
@@ -614,7 +614,7 @@ mod tests {
     #[test]
     fn the_read_mode_is_named() {
         use tartan_config::deployment::Readers;
-        assert!(read_mode_line(&Readers::Owners).contains("only owners can read"));
+        assert!(read_mode_line(&Readers::Owners).contains("no additional readers"));
         assert!(read_mode_line(&Readers::SignedIn).contains("configured provider"));
         let did = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb".parse().expect("a DID");
         assert!(read_mode_line(&Readers::Listed(vec![did])).starts_with("readers: 1 listed"));

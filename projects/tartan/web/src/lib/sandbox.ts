@@ -4,7 +4,7 @@
  * running the real extensions' WebAssembly components in the browser (`sandbox/host.ts`). It
  * backs the client's tests and the sandbox setting, which lets the interface be explored
  * without a running forge. The caller is `state.me`, a signed-in owner by default, and the
- * sandbox applies the gateway's rights to it (design D4): anonymous callers get 401, and a
+ * sandbox applies the gateway's rights to it (design D4): anonymous writes get 401, and a
  * call needing a right the caller lacks gets 403. People are DIDs shown by handle.
  */
 
@@ -332,13 +332,10 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 		const resource = separator < 0 ? [] : raw.slice(separator + 1).map(decodeURIComponent);
 		const [extSeg, extension, call, name] = resource;
 		// `render` and a reader's tool calls are read routes (the forge then runs only read tools).
-		const me = needs(
-			method === "GET" || (extSeg === "extensions" && (call === "render" || call === "tools"))
-				? "read"
-				: extSeg === "extensions"
-				? "write"
-				: "admin",
-		);
+		const reading = method === "GET" || (extSeg === "extensions" && (call === "render" || call === "tools"));
+		const me = reading && !signedIn()?.rights.includes("read")
+			? { account: "anonymous", rights: ["read"] as Right[] }
+			: needs(reading ? "read" : extSeg === "extensions" ? "write" : "admin");
 		// Walks the path: every segment but the last names a group.
 		const root: SandboxGroup = { id: "root", groups: state.orgs, repos: state.repos };
 		let group = root;

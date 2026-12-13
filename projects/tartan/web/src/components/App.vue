@@ -1,8 +1,7 @@
 <script setup lang="ts">
 /**
  * The application shell: the header with breadcrumbs, theme, settings and the account menu,
- * and the routed view. A signed-in person the forge does not admit sees only the private-forge
- * page (design D15), which makes no request beyond `GET /-/api/me`; a reader sees the
+ * and the routed view. Visitors can browse the public tree. A reader sees the
  * read-only notice under the header, and a participant what they may do. Beside the page, the
  * sidebar shows the tree of groups and repositories, and the breadcrumbs name the page's node
  * by its path. The inbox button shows the unread count, read when the
@@ -38,7 +37,7 @@ const route = useRoute();
 const router = useRouter();
 
 const open = computed(() => OPEN_TO_EVERYONE_SIGNED_IN.includes(String(route.name)));
-const showPrivate = computed(() => isPrivate.value && !open.value);
+const showPrivate = computed(() => isPrivate.value && route.meta.requiresAuth && !open.value);
 const showError = computed(() => account.status === "error" && route.name !== "sign-in");
 
 const leave = async () => {
@@ -53,7 +52,7 @@ const crumbs = computed(() => {
 	return [];
 });
 /** The sidebar: everywhere a person who reads the forge browses it. */
-const showTree = computed(() => !showPrivate.value && !open.value && !showError.value && Boolean(signedIn.value));
+const showTree = computed(() => !showPrivate.value && !open.value && !showError.value && Boolean(account.me));
 const wide = useWide();
 const sidebar = ref<HTMLElement | null>(null);
 // The drawer closes on navigating and on Escape, and takes focus when it opens.
@@ -76,7 +75,7 @@ const themes: { value: ThemePreference; icon: IconName; label: string }[] = [
 ];
 /** How often the unread count is read again while the page stays open. */
 const UNREAD_EVERY_MS = 60_000;
-const showInbox = computed(() => Boolean(signedIn.value) && !showPrivate.value);
+const showInbox = computed(() => Boolean(signedIn.value) && !isPrivate.value);
 const refreshUnread = async () => {
 	if (!showInbox.value) return;
 	try {
@@ -390,7 +389,7 @@ const cardStyles = card();
 						<span v-if="inbox.unread" :class="styles.unread" data-testid="unread-count">{{ unreadLabel }}</span>
 					</RouterLink>
 					<RouterLink
-						v-if="!showPrivate"
+						v-if="signedIn && !isPrivate"
 						:to="{ name: 'settings' }"
 						:class="[button({ variant: 'ghost', size: 'sm', iconOnly: true }), showTree && styles.hideWide]"
 						aria-label="Settings"
@@ -398,12 +397,17 @@ const cardStyles = card();
 					>
 						<Icon name="settings" />
 					</RouterLink>
-					<AccountMenu v-if="!showPrivate" />
+					<AccountMenu v-if="signedIn && !showPrivate" />
+					<RouterLink
+						v-else-if="account.me?.anonymous && route.name !== 'sign-in'"
+						:to="{ name: 'sign-in', query: { return_to: route.fullPath } }"
+						:class="button({ size: 'sm' })"
+					>Sign in</RouterLink>
 				</div>
 				<div v-if="isParticipant && !showPrivate" :class="styles.notice" role="note" data-participant-notice>
 					<Icon name="issue-open" :size="14" /> {{ PARTICIPANT_MESSAGE }}
 				</div>
-				<div v-else-if="isReadOnly && !showPrivate" :class="styles.notice" role="note" data-read-only-notice>
+				<div v-else-if="isReadOnly && !showPrivate && !open" :class="styles.notice" role="note" data-read-only-notice>
 					<Icon name="lock" :size="14" /> {{ READ_ONLY_MESSAGE }}
 				</div>
 			</header>
@@ -411,7 +415,7 @@ const cardStyles = card();
 				<section v-if="showPrivate" :class="[cardStyles.root, styles.private]" data-private-forge>
 					<div :class="[cardStyles.body, styles.privateBody]">
 						<Icon name="lock" :size="28" />
-						<p :class="styles.privateTitle">This forge is private; ask an owner for access.</p>
+						<p :class="styles.privateTitle">Ask an owner for access to this page.</p>
 						<p>
 							You are signed in as
 							<strong>{{ signedIn ? describeMe(signedIn) : "" }}</strong>.

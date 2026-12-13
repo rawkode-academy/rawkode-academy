@@ -97,6 +97,9 @@ pub(crate) fn newer(a: &str, b: &str) -> bool {
 /// An evaluated configuration.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Config {
+    /// Only forge readers may browse this repository.
+    #[serde(default)]
+    pub private: bool,
     /// Each extension the configuration installs, by id.
     #[serde(default)]
     pub extensions: BTreeMap<String, ExtensionEntry>,
@@ -301,6 +304,12 @@ pub fn check(value: Value) -> Result<Config, ConfigError> {
         return invalid("the package tartan is not a struct".into());
     };
     let mut config = Config::default();
+    if let Some(private) = root.remove("private") {
+        let Value::Bool(private) = private else {
+            return invalid("private must be a boolean".into());
+        };
+        config.private = private;
+    }
     if let Some(projects) = root.remove("projects") {
         if !projects.is_object() {
             return invalid("projects is not a struct".into());
@@ -654,6 +663,17 @@ extensions: "kanban.tartan.rawkode.academy": version: "0.2.0"
             !classify("404 Not Found: module example.com/x@v0.1.0 not found".into()).is_transient()
         );
         assert!(!classify("conflicting values 1 and 2".into()).is_transient());
+    }
+
+    #[tokio::test]
+    async fn privacy_is_opt_in() {
+        assert!(!check(json!({})).expect("empty").private);
+        assert!(!check(json!({"private": false})).expect("public").private);
+        let config = evaluate(one("package tartan\nprivate: true\n"))
+            .await
+            .expect("private");
+        assert!(config.private);
+        assert!(check(json!({"private": "true"})).is_err());
     }
 
     #[test]

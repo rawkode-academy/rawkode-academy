@@ -6,6 +6,7 @@
  */
 
 import { reactive } from "vue";
+import { account, isPrivate } from "./account.ts";
 import { isAccountId, shortAccount } from "./account-id.ts";
 import { PEOPLE_BATCH } from "./api.ts";
 import { client } from "./client.ts";
@@ -40,6 +41,7 @@ const flush = async (): Promise<void> => {
 
 /** Asks about the people `ids` names (each once per page load). */
 export const requestPeople = (ids: Iterable<string>): void => {
+	if (account.me?.anonymous || isPrivate.value) return;
 	for (const id of ids) {
 		if (!isPerson(id) || asked.has(id)) continue;
 		asked.add(id);

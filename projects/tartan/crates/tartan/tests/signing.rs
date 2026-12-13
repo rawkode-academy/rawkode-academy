@@ -330,7 +330,7 @@ async fn signatures_are_verified_and_the_rule_gates_configuration() {
     let anonymous = reqwest::get(format!("{}{proof_url}", world.forge.base))
         .await
         .expect("answers");
-    assert_eq!(anonymous.status(), 401);
+    assert_eq!(anonymous.status(), 200);
     let (status, _) = world
         .forge
         .get(&format!("/-/api/tree/acme/api/-/proofs/{}", "0".repeat(64)))

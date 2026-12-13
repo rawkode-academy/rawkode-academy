@@ -792,13 +792,14 @@ async fn participants(forge: &Forge, issues_tool: &dyn Fn(&str) -> String) {
         .collect();
     assert_eq!(actions, vec!["create", "comment"], "{offered}");
     assert!(offered.to_string().contains("new-issue-page"), "{offered}");
-    let (status, refused_contributions) = as_who(
+    let (status, public_contributions) = as_who(
         &bob,
         "/-/api/tree/acme/api/-/contributions".to_owned(),
         None,
     )
     .await;
-    assert_eq!(status, 403, "{refused_contributions}");
+    assert_eq!(status, 200, "{public_contributions}");
+    assert_eq!(public_contributions["rights"], json!(["read"]));
     let (status, refusal) = as_who(
         &bob,
         issues_tool("comment"),
@@ -807,7 +808,7 @@ async fn participants(forge: &Forge, issues_tool: &dyn Fn(&str) -> String) {
     .await;
     assert_eq!(status, 403, "{refusal}");
     let (status, _) = as_who(&bob, issues_tool("list"), Some(json!({}))).await;
-    assert_eq!(status, 403);
+    assert_eq!(status, 200);
 
     // Reading spends nothing: after four participating calls (the refused create counts), a
     // dozen reads leave six of her ten; then commenting runs out with 429.

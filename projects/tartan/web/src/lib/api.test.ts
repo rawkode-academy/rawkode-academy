@@ -258,12 +258,18 @@ const KANBAN = "kanban.tartan.rawkode.academy";
 describe("against the sandbox gateway", () => {
 	const client = () => createClient({ fetch: createSandboxFetch() });
 
-	test("answers an anonymous caller 401 and me as anonymous", async () => {
+	test("allows anonymous browsing and refuses writes", async () => {
 		const state = sampleState();
 		state.me = { anonymous: true, dev_identity: true };
 		const c = createClient({ fetch: createSandboxFetch({ state }) });
 		expect(await c.me()).toEqual({ anonymous: true, dev_identity: true });
-		await expect(c.listOrgs()).rejects.toMatchObject({ status: 401, message: "unauthorized" });
+		expect((await c.listOrgs()).map((org) => org.slug)).toEqual(["acme"]);
+		await expect(c.render("acme", "api", ISSUES, "issues", { route: "" })).resolves.toMatchObject({ v: 2 });
+		await expect(c.tool("acme", "api", ISSUES, "get", { number: 1 }, undefined, "read")).resolves.toMatchObject({
+			issue: { number: 1 },
+		});
+		await expect(c.act("acme", "api", ISSUES, "create", { payload: { title: "x" } })).rejects.toMatchObject({ status: 401 });
+		await expect(c.createOrg("globex")).rejects.toMatchObject({ status: 401, message: "unauthorized" });
 	});
 
 	test("refuses a reader's write with the explained message", async () => {

@@ -15,6 +15,7 @@ use axum::http::{HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::{Extension, Json, Router};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tartan_forge::{
@@ -23,7 +24,7 @@ use tartan_forge::{
 };
 
 use crate::ApiError;
-use crate::access::RequestPrincipal;
+use crate::access::{PrincipalKind, RequestPrincipal};
 use crate::gateway::{GatewayState, create_child};
 
 /// The prefix every tree request starts with.
@@ -357,7 +358,15 @@ async fn dispatch(
     )
     .await;
     let mut response = result.unwrap_or_else(|error| error.into_response());
-    timing.finish(&mut response, started);
+    // A private node must look like an unknown path, including timing headers.
+    if response.status() != StatusCode::NOT_FOUND
+        || !caller
+            .0
+            .as_ref()
+            .is_some_and(|p| matches!(p.kind, PrincipalKind::Guest))
+    {
+        timing.finish(&mut response, started);
+    }
     response
 }
 
@@ -373,6 +382,8 @@ async fn handle(
     body: Bytes,
     timing: &mut TreeTiming,
 ) -> Result<Response, ApiError> {
+    let principal = caller.0.as_ref().ok_or(ApiError::Unauthorized)?;
+    let guest = matches!(principal.kind, PrincipalKind::Guest);
     let reading = method == Method::GET || method == Method::HEAD;
     let not_found = || ApiError::NotFound("no such group or repository".to_owned());
 
@@ -382,7 +393,6 @@ async fn handle(
         if *method != Method::POST {
             return Err(method_not_allowed());
         }
-        let principal = caller.0.as_ref().ok_or(ApiError::Unauthorized)?;
         let repo = match &target.path {
             Some(path) => state.tree.repo(&state.client, path).await,
             None => Err(not_found()),
@@ -397,10 +407,10 @@ async fn handle(
         return match *method {
             Method::GET | Method::HEAD if path.segments().is_empty() => {
                 timing
-                    .stage("top_level", list_top_level(state, target.flat))
+                    .stage("top_level", list_top_level(state, target.flat, guest))
                     .await
             }
-            Method::GET | Method::HEAD => read_node(state, &path, timing).await,
+            Method::GET | Method::HEAD => read_node(state, &path, guest, timing).await,
             Method::POST => create(state, &path, &body).await,
             Method::DELETE => delete(state, &path).await,
             _ => Err(method_not_allowed()),
@@ -410,6 +420,9 @@ async fn handle(
     let repo = timing
         .stage("path", state.tree.repo(&state.client, &path))
         .await?;
+    if guest && is_private(state, &repo).await? {
+        return Err(ApiError::NotFound(format!("repository {path}")));
+    }
     // A project's installation resources answer 404 when the repository has no such project,
     // as a repository's do when it does not exist.
     let project = match &target.project {
@@ -436,18 +449,13 @@ async fn handle(
                 .await
                 .map(IntoResponse::into_response)
         }
-        (Resource::Contributions, true) => {
-            let principal = caller.0.as_ref().ok_or(ApiError::Unauthorized)?;
-            timing
-                .stage(
-                    "contributions",
-                    crate::extension_routes::contributions_on_repo(
-                        state, principal, &repo, project,
-                    ),
-                )
-                .await
-                .map(IntoResponse::into_response)
-        }
+        (Resource::Contributions, true) => timing
+            .stage(
+                "contributions",
+                crate::extension_routes::contributions_on_repo(state, principal, &repo, project),
+            )
+            .await
+            .map(IntoResponse::into_response),
         (Resource::ExtensionCall { .. } | Resource::MoveIssue(_), true) => {
             Err(method_not_allowed())
         }
@@ -455,7 +463,6 @@ async fn handle(
             if *method != Method::POST {
                 return Err(method_not_allowed());
             }
-            let principal = caller.0.as_ref().ok_or(ApiError::Unauthorized)?;
             let input: Value = serde_json::from_slice(&body)
                 .map_err(|error| ApiError::BadRequest(format!("body: {error}")))?;
             crate::move_routes::move_issue(state, principal, &repo, scope, *number, input)
@@ -473,7 +480,6 @@ async fn handle(
             if *method != Method::POST {
                 return Err(method_not_allowed());
             }
-            let principal = caller.0.as_ref().ok_or(ApiError::Unauthorized)?;
             let input: Value = if body.is_empty() {
                 Value::Null
             } else {
@@ -551,23 +557,35 @@ pub(crate) fn node_view(node: &NodeInfo) -> Value {
     view
 }
 
-fn child_view(node: &NodeInfo) -> Value {
+fn child_view(node: &NodeInfo, guest: bool) -> Value {
     let mut view = json!({
         "kind": node.kind,
         "slug": node.slug(),
         "path": node.path,
-        "open_issues": node.open_issues,
     });
+    // Group rollups can include private descendants.
+    if !guest || node.kind == NodeKind::Repo {
+        view["open_issues"] = json!(node.open_issues);
+    }
     if node.kind == NodeKind::Repo {
         view["clone_url"] = json!(node.clone_url);
     }
     view
 }
 
+/// Read the applied policy from the repository actor, never the path cache.
+pub(crate) async fn is_private(state: &GatewayState, repo: &NodeInfo) -> Result<bool, ApiError> {
+    Ok(repo_handle(&state.client, &repo.id, repo.pool.clone())?
+        .send(RepoStatusQuery {})
+        .await?
+        .private)
+}
+
 async fn children(
     state: &GatewayState,
     group_id: &str,
     pool: Option<String>,
+    guest: bool,
 ) -> Result<Vec<NodeInfo>, ApiError> {
     let children = group_handle(&state.client, group_id, pool)?
         .send(ListChildren {})
@@ -575,26 +593,46 @@ async fn children(
     for child in &children {
         state.tree.remember(child);
     }
-    Ok(children)
+    if !guest {
+        return Ok(children);
+    }
+    let visible: Vec<Option<NodeInfo>> = stream::iter(children)
+        .map(|child| async move {
+            if child.kind == NodeKind::Repo && is_private(state, &child).await? {
+                return Ok::<_, ApiError>(None);
+            }
+            Ok(Some(child))
+        })
+        .buffered(8)
+        .try_collect()
+        .await?;
+    Ok(visible.into_iter().flatten().collect())
 }
 
 /// `GET /-/api/tree`: the top level; with `?flat=1`, every node's path and kind.
-async fn list_top_level(state: &GatewayState, flat: bool) -> Result<Response, ApiError> {
+async fn list_top_level(
+    state: &GatewayState,
+    flat: bool,
+    guest: bool,
+) -> Result<Response, ApiError> {
     let root = state.tree.root_id(&state.client).await?;
-    let top = children(state, &root, None).await?;
+    let top = children(state, &root, None, guest).await?;
     if !flat {
-        let listed: Vec<Value> = top.iter().map(child_view).collect();
-        let total = group_handle(&state.client, &root, None)?
-            .send(GroupStatusQuery {})
-            .await?
-            .open_issues;
-        return Ok(Json(json!({ "children": listed, "open_issues": total })).into_response());
+        let listed: Vec<Value> = top.iter().map(|node| child_view(node, guest)).collect();
+        let mut view = json!({ "children": listed });
+        if !guest {
+            let status = group_handle(&state.client, &root, None)?
+                .send(GroupStatusQuery {})
+                .await?;
+            view["open_issues"] = json!(status.open_issues);
+        }
+        return Ok(Json(view).into_response());
     }
     let mut all = Vec::new();
     let mut pending = top;
     while let Some(node) = pending.pop() {
         if node.kind == NodeKind::Group {
-            pending.extend(children(state, &node.id, node.pool.clone()).await?);
+            pending.extend(children(state, &node.id, node.pool.clone(), guest).await?);
         }
         all.push(json!({ "kind": node.kind, "path": node.path }));
     }
@@ -606,6 +644,7 @@ async fn list_top_level(state: &GatewayState, flat: bool) -> Result<Response, Ap
 async fn read_node(
     state: &GatewayState,
     path: &NodePath,
+    guest: bool,
     timing: &mut TreeTiming,
 ) -> Result<Response, ApiError> {
     let node = timing
@@ -620,20 +659,26 @@ async fn read_node(
                 .stage("group_status", group.send(GroupStatusQuery {}))
                 .await?;
             view["hosted_in"] = json!(status.pool);
-            view["open_issues"] = json!(status.open_issues);
-            let listed: Vec<Value> = timing
-                .stage("children", children(state, &node.id, node.pool.clone()))
-                .await?
-                .iter()
-                .map(child_view)
-                .collect();
-            view["children"] = Value::Array(listed);
+            let visible = timing
+                .stage(
+                    "children",
+                    children(state, &node.id, node.pool.clone(), guest),
+                )
+                .await?;
+            if !guest {
+                view["open_issues"] = json!(status.open_issues);
+            }
+            view["children"] =
+                Value::Array(visible.iter().map(|node| child_view(node, guest)).collect());
         }
         NodeKind::Repo => {
             let repository = repo_handle(&state.client, &node.id, node.pool.clone())?;
             let status = timing
                 .stage("repo_status", repository.send(RepoStatusQuery {}))
                 .await?;
+            if guest && status.private {
+                return Err(ApiError::NotFound(format!("{path}")));
+            }
             view["hosted_in"] = json!(status.pool);
             view["open_issues"] = json!(status.open_issues);
         }

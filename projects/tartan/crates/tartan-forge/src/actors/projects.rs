@@ -328,6 +328,7 @@ impl Repo {
                 wanted,
                 available,
                 None,
+                false,
             )
             .await?;
         }
@@ -352,6 +353,7 @@ impl Repo {
                 BTreeMap::new(),
                 available,
                 None,
+                false,
             )
             .await?;
         }

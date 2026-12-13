@@ -7,12 +7,11 @@
  * `/-/sign-in`, `/-/cli-login`) cannot collide with a node, and `/-/` always ends a node's path.
  *
  * Every page but sign-in needs to know who the caller is: the guard reads `GET /-/api/me`
- * once and sends an anonymous visitor to sign in, with `return_to` naming the page they asked
- * for. There is no public view: anonymous callers get 401 on all of `/-/api`.
+ * once. Only account and administration pages require sign-in.
  */
 
 import { createRouter, createWebHistory, type Router, type RouteRecordRaw } from "vue-router";
-import { account } from "./lib/account.ts";
+import { account, signedIn } from "./lib/account.ts";
 import { loadAccount } from "./lib/client.ts";
 import { cancelPageReads, preparePage } from "./lib/page-reads.ts";
 import { legacyHashPath, orgParam } from "./lib/paths.ts";
@@ -36,9 +35,9 @@ const SLUG = "[^/-][^/]*";
  */
 export const routes: RouteRecordRaw[] = [
 	{ path: "/", name: "orgs", component: () => import("./views/OrgsView.vue") },
-	{ path: "/-/settings", name: "settings", component: () => import("./views/SettingsView.vue") },
-	{ path: "/-/inbox", name: "inbox", component: () => import("./views/InboxView.vue") },
-	{ path: "/-/import", name: "import", component: () => import("./views/ImportView.vue") },
+	{ path: "/-/settings", name: "settings", meta: { requiresAuth: true }, component: () => import("./views/SettingsView.vue") },
+	{ path: "/-/inbox", name: "inbox", meta: { requiresAuth: true }, component: () => import("./views/InboxView.vue") },
+	{ path: "/-/import", name: "import", meta: { requiresAuth: true }, component: () => import("./views/ImportView.vue") },
 	{
 		path: "/-/sign-in",
 		name: "sign-in",
@@ -51,7 +50,7 @@ export const routes: RouteRecordRaw[] = [
 		component: () => import("./views/DesignView.vue"),
 		meta: { public: true },
 	},
-	{ path: "/-/cli-login", name: "cli-login", component: () => import("./views/CliLoginView.vue") },
+	{ path: "/-/cli-login", name: "cli-login", meta: { requiresAuth: true }, component: () => import("./views/CliLoginView.vue") },
 	{
 		path: `/:org(${SLUG})*/:repo(${SLUG})/-`,
 		component: () => import("./views/RepoLayout.vue"),
@@ -98,7 +97,7 @@ export const routes: RouteRecordRaw[] = [
 /** Pages a person the forge does not admit may still use: sign-in and approving `tt`. */
 export const OPEN_TO_EVERYONE_SIGNED_IN = ["sign-in", "cli-login", "design"];
 
-/** Sends anonymous visitors to sign in, keeping where they were going. */
+/** Preserve the destination when a page requires sign-in. */
 export const guard = (router: Router): void => {
 	// Overlap route downloads with reads only after checking access. A later
 	// navigation supersedes any guard still waiting for the session.
@@ -108,13 +107,14 @@ export const guard = (router: Router): void => {
 		const current = ++navigation;
 		cancelPageReads();
 		if (!to.meta.public) void loadAccount().then(() => {
-			if (current === navigation) preparePage(to);
+			if (current !== navigation || (to.meta.requiresAuth && !signedIn.value?.rights.length)) return;
+			preparePage(to);
 		});
 	});
 	router.beforeResolve(async (to) => {
 		if (to.meta.public) return true;
 		if (account.status === "loading") await loadAccount();
-		if (account.status === "ready" && account.me?.anonymous) {
+		if (to.meta.requiresAuth && account.status === "ready" && account.me?.anonymous) {
 			return { name: "sign-in", query: { return_to: returnToFor(to.fullPath) } };
 		}
 		return true;

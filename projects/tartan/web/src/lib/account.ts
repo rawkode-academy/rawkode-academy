@@ -26,12 +26,14 @@ export const signedIn = computed(() => {
 export const describeMe = (me: SignedInMe): string =>
 	me.handle ? `@${me.handle}` : me.name?.trim() || me.did || me.account;
 
-/** The caller's rights; empty while unknown or anonymous. */
-export const rights = computed<readonly Right[]>(() => signedIn.value?.rights ?? []);
+/** Public browsing is also available to sessions without forge-wide rights. */
+export const rights = computed<readonly Right[]>(() =>
+	signedIn.value?.rights.length ? signedIn.value.rights : account.me ? ["read"] : [],
+);
 
 export const hasRight = (right: Right): boolean => rights.value.includes(right);
 
-/** A signed-in person the forge's `readers` does not admit: the page shows only who they are. */
+/** A session limited to public browsing. */
 export const isPrivate = computed(() => signedIn.value !== null && signedIn.value.rights.length === 0);
 
 /** Can read but not write: the page hides write controls and says why. */
