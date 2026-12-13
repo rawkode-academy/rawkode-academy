@@ -211,6 +211,7 @@ void main() {
             1 => {'code': 'missing_permissions'},
             2 => {'status': 'invalid_api_key'},
             4 => {'code': 'quota_exceeded'},
+            6 => {'code': 'insufficient_permissions'},
             _ => {'status': 'payment_required'},
           };
           return http.Response(
@@ -249,7 +250,11 @@ void main() {
         api.audio('abc', 'snap').drain<void>(),
         denied('audio · HTTP 402 · payment_required'),
       );
-      expect(calls, 5);
+      await expectLater(
+        api.checkKey(),
+        denied('key check · HTTP 401 · insufficient_permissions'),
+      );
+      expect(calls, 6);
     },
   );
 

@@ -246,6 +246,7 @@ class GenFm {
   static const _hints = {
     'invalid_api_key': 'Replace the saved API key.',
     'missing_permissions': 'Check Projects permissions on this key.',
+    'insufficient_permissions': 'Check Studio access for this key and account.',
     'quota_exceeded': 'Check available credits and the key spending limit.',
     'payment_required': 'Check billing in ElevenLabs.',
     'subscription_required': 'Check plan eligibility in ElevenLabs.',
