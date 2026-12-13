@@ -1,5 +1,5 @@
 ---
-title: "Why Kubernetes Pods Stall Without an OOM: cgroup v2 Direct Reclaim"
+title: "How memory.high Can Stall a Kubernetes Pod: Tracing cgroup v2 Reclaim with eBPF"
 description: "Reproduce a cgroup v2 memory.high stall on Linux, measure the latency tail, and trace synchronous reclaim with eBPF before blaming the scheduler or the OOM killer."
 type: guide
 draft: true
@@ -43,11 +43,11 @@ The first trace was empty. I had attached to `mm_vmscan_direct_reclaim_begin/end
 
 In Linux 6.12, [`mem_cgroup_handle_over_high()` and `reclaim_high()`](https://github.com/torvalds/linux/blob/v6.12/mm/memcontrol.c#L1887-L1910) can charge the allocating task for reclaim, including on the return-to-userspace path. `reclaim_high()` enters PSI memory-stall accounting and calls [`try_to_free_mem_cgroup_pages()`](https://github.com/torvalds/linux/blob/v6.12/mm/vmscan.c#L6563-L6601), which emits **`mm_vmscan_memcg_reclaim_begin/end`**. This is the pair to trace. A userspace timer around `pread` includes time spent before the kernel returns to the application.
 
-Pair begin and end by TID; don't key by CPU, because the thread can move. Filter the beginning to the workload and discard incomplete pairs at the end. In the eBPF pass the worker sets its tracing name only for the timed loop, so the probe excludes the warm pass. The ftrace dump is less precise about the name at event time. Match by cgroup and TID for shared hosts where a thread name is not unique.
+Pair begin and end by TID; don't key by CPU, because the thread can move. Filter the beginning to the workload and discard incomplete pairs at the end. The eBPF comm filter excludes the warm pass, but also covers the brief result-sorting and output phase. The ftrace dump is less precise about the name at event time. Match by cgroup and TID for shared hosts where a thread name is not unique.
 
 In a second six-phase pass, ftrace recorded **338 / 339 / 339 matched cgroup reclaim pairs** from the worker in the three treatment runs and none in the controls. The generic direct-reclaim probes had produced no pairs in the first pass. The names matter.
 
-I then ran a separate one-control/one-treatment pass with **bpftrace 0.23.5**. The worker used `reclaim-base` or `reclaim-high` as its comm during the timed loop. The eBPF program recorded **113 matched treatment pairs**, **36.703 ms** summed, with most individual observations in **256–512 µs**. Buffered-read p99 was 153.318 µs in the baseline and 380.584 µs under pressure in that extra pass. It reported no baseline pairs. The eBPF and ftrace counts come from different passes and filters. They aren’t interchangeable or measurements of probe overhead.
+I then ran a separate one-control/one-treatment pass with **bpftrace 0.23.5**. The worker changed its comm to `reclaim-base` or `reclaim-high` after warmup and restored it after sorting and printing the latency summary. The eBPF program recorded **113 matched treatment pairs**, **36.703 ms** summed after truncating each observed interval to integer microseconds, with most individual observations in **256–512 µs**. Buffered-read p99 was 153.318 µs in the baseline and 380.584 µs under pressure in that extra pass. It reported no baseline pairs. The eBPF and ftrace counts come from different passes and filters. They aren’t interchangeable or measurements of probe overhead.
 
 ```bpftrace
 tracepoint:vmscan:mm_vmscan_memcg_reclaim_begin

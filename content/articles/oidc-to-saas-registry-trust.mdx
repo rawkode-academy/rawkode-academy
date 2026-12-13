@@ -1,0 +1,41 @@
+---
+title: "Keyless CI Isn't Trustless: What Docker Hub Accepts From GitHub Actions"
+description: "Separate identity-token issuance, SaaS federation, and registry authorization, then test each decision with a disposable repository."
+publishedAt: 2026-12-13
+type: guide
+draft: true
+authors:
+  - rawkode
+---
+
+Removing a registry token from GitHub Secrets is worthwhile. It does not tell you which job can push an image. With OpenID Connect, that decision moved into the relationship between the job's identity, the SaaS provider's rules, and permissions on the target repository. Read all three before you call the pipeline safer.
+
+Docker Hub makes a useful example because a passing exchange and a failed image push are distinct. You can find where the request was rejected instead of debugging every 401 as if the runner had the wrong password.
+
+## Two tokens and three decisions
+
+First, GitHub decides whether the job can request an identity token. The [GitHub Actions OIDC reference](https://docs.github.com/en/actions/reference/security/oidc) describes `id-token: write` as permission to request the token, not general permission to write to external services. Grant it to the narrowly scoped job that needs it. A job performing compilation or untrusted input processing does not need that capability merely because a later job releases the artifact.
+
+Second, Docker verifies the GitHub-issued token and evaluates the connection's subject rules. The issuer identifies the authority that made the assertion, the audience identifies the intended recipient, and the subject identifies the context Docker is meant to trust. GitHub's subject depends on the job context. For example, a job referencing a GitHub Environment has an environment-shaped default subject; it does not also put the branch in the same default subject string. If the intended restriction is a protected release branch, check the environment's deployment controls as well as the Docker rule. Do not assume a claim is present or enforced: verify the exact subject format in use and the SaaS provider's matching rules.
+
+Third, Docker returns its own access token. The GitHub JWT is the input to federation; it isn't the registry credential. Docker documents the [exchange and resource model](https://docs.docker.com/security/authentication/oidc-connections/) and the [scopes for repository resources](https://docs.docker.com/security/authentication/oidc-connections/rulesets-claims/). Which token failed matters: debugging identity-token creation will not fix a registry access token without Image Push on that repository.
+
+## Test the effective grant, not the rule you meant to write
+
+Docker checks a token's subject against every ruleset on the connection. If multiple rules match, it grants the union of their scopes and resources. A narrow rule for one test image repository says little if a second rule also matches. Review the complete matching set and check the target repository from the issued credential's behavior. Never infer authorization from a successful login.
+
+Start with one disposable connection and two disposable repositories. Register one exact expected subject and Image Push on just the first repository. Use a job intended only for the fixture, a harmless scratch image, and test tags. Do not use production images, organizations or credentials.
+
+**Planned acceptance matrix, not measured results:**
+
+| Scenario | Expected observation |
+| --- | --- |
+| Approved job, expected audience, permitted repository | Identity request succeeds, Docker exchange succeeds, and push to the fixture repository succeeds. |
+| Expected job, unrelated audience | Docker rejects federation; no registry credential is issued. |
+| Different job context with a non-matching subject | Identity issuance may succeed; Docker refuses the exchange. |
+| Approved exchange, ungranted repository | Login succeeds; the registry refuses the operation on that repository. |
+| Job without identity-token permission | The job cannot acquire a GitHub identity token; there is no request to Docker to debug. |
+
+Log the provider's phase and status, expected non-secret claim values where needed, and the destination used for the test. Do not log either token. If GitHub rejects identity issuance, inspect the job permissions. If Docker rejects the exchange, check the connection and the issuer, audience and subject against its [OIDC troubleshooting guide](https://docs.docker.com/security/authentication/oidc-connections/troubleshoot/). If the registry rejects the push after successful exchange, review resource scopes and matching rules.
+
+The same separation applies to other SaaS providers, but the policy vocabulary and claims differ. [PyPI Trusted Publishing](https://docs.pypi.org/trusted-publishers/security-model/) also exchanges identity for a short-lived, project-scoped credential. That does not make a Docker ruleset a portable policy. For each recipient, write down who can get the assertion, what gets exchanged, and the strongest operation the resulting credential can perform.

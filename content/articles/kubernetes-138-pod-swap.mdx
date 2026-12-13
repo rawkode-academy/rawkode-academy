@@ -1,0 +1,67 @@
+---
+title: "Why a Pod Can Lose Swap in Kubernetes 1.38"
+description: Trace a pod-level memory budget through kubelet and the container runtime to the cgroup v2 swap ceiling, then check the change before an upgrade.
+type: guide
+draft: true
+publishedAt: 2026-12-13
+authors:
+  - rawkode
+technologies:
+  - kubernetes
+---
+
+Your container asks for 64 MiB and has a 128 MiB memory limit. The node has swap; kubelet is configured for `LimitedSwap`. Read only the container manifest and you might expect it to get a swap allowance. On Kubernetes 1.38 there is another question: what memory budget did you set on the Pod itself?
+
+**Evidence status:** This draft compares upstream `v1.37.4` and `v1.38.0-rc.1` source. The node experiment below is a test plan, not a completed comparison. Verify the final release tag before publishing.
+
+## A budget above the container
+
+In [1.37.4's `GetContainerSwapBehavior`](https://github.com/kubernetes/kubernetes/blob/v1.37.4/pkg/kubelet/kuberuntime/kuberuntime_container_linux.go#L303-L327), kubelet checks whether the Pod is Burstable and non-critical, then uses the container’s own memory request and limit for eligibility. A container with a positive request below its limit can qualify. That logic does not calculate a pod-level swap budget from `spec.resources`.
+
+[KEP-2837's 1.38 design](https://www.kubernetes.dev/resources/keps/2837/#node-swap-support) adds that parent budget for Pods that set pod-level memory. In the `LimitedSwap` path, the Pod must be non-critical and Burstable, with a nonzero memory request different from its limit. Kubelet derives the Pod's ceiling from its request as a fraction of physical node memory, using the proportional formula in the KEP: `pod memory request / node total memory × swap available to Pods`. If the pod-level memory request equals the limit, the Pod and its containers get zero swap through this path. A CPU request below its limit can keep the Pod Burstable. It cannot make an equal Pod memory budget eligible.
+
+The governing change is easy to miss in the manifests: [the rc.1 Pod cgroup manager](https://github.com/kubernetes/kubernetes/blob/v1.38.0-rc.1/pkg/kubelet/cm/pod_container_manager_linux.go#L205-L220) sets this value when the Pod cgroup is created. A kubelet restart alone does not recalculate it for a cgroup that already exists. The upstream [equal-memory test fixture](https://github.com/kubernetes/kubernetes/blob/v1.38.0-rc.1/pkg/kubelet/cm/helpers_linux_test.go#L2105-L2128) keeps the Pod Burstable through CPU and expects a zero Pod swap ceiling.
+
+In [the rc.1 container code](https://github.com/kubernetes/kubernetes/blob/v1.38.0-rc.1/pkg/kubelet/kuberuntime/kuberuntime_container_linux.go#L286-L332), kubelet encodes the container’s resulting swap setting for the runtime. Keep the alpha `WorkloadControlledSwap` gate **off** for this comparison. Explicit workload swap limits are a different feature and policy path, not the explanation for this change.
+
+## Read both cgroups
+
+When the OCI runtime writes the leaf's `memory.swap.max`, it doesn't erase the parent’s limit. A leaf that says `max` can still be constrained by the Pod's finite ceiling and by other ancestors; siblings can use the same parent budget. A leaf value on its own is not the effective allowance. `memory.swap.current` is usage, not permission. A workload can have permission and use zero bytes over the entire sample.
+
+On a disposable containerd node, get the container’s host PID from the runtime and inspect its unified cgroup entry in `/proc/<pid>/cgroup`. Read from the node rather than a shell inside the workload: the container’s cgroup namespace can hide the ancestors you need. For one known live host PID, the read-only inspection looks like this:
+
+```sh
+pid=1234 # substitute the workload's actual host PID, not the pause process
+root=/sys/fs/cgroup
+test "$(stat -fc %T "$root")" = cgroup2fs || exit 1
+path=$(awk -F: '$1 == "0" && $2 == "" { print $3; exit }' "/proc/$pid/cgroup")
+case "$path" in /?*) ;; *) exit 1 ;; esac
+cg="$root$path"
+while [ "$cg" != "$root" ]; do
+  printf "%s\n" "$cg"
+  for name in memory.max memory.swap.max memory.swap.current memory.events; do
+    if [ -r "$cg/$name" ]; then
+      printf "  %s=" "$name"; tr "\n" " " < "$cg/$name"; printf "\n"
+    fi
+  done
+  cg=${cg%/*}
+done
+```
+
+Also record `memory.pressure` and, where available, `memory.swap.events` at the two cgroups. Pressure is a useful follow-up, not how to establish the configured ceiling. The definition of each file is in the [Linux cgroup v2 documentation](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory).
+
+## The three-Pod upgrade test
+
+Use two otherwise identical fresh Linux nodes or reproducible VM snapshots: same kernel, same containerd, same actual available swap, cgroup v2 and `failSwapOn: false` with `memorySwap.swapBehavior: LimitedSwap`. Confirm PodLevelResources is enabled on both and save the admitted Pod, not just the input YAML. Keep the namespace free of resource-defaulting policies for the experiment. Use no production workloads, no priority class and no in-place resizing. Recreate the Pod for each case so old swap charges and stale cgroup settings cannot muddy the result.
+
+Give the container a 64 MiB memory request and 128 MiB memory limit and use CPU request `100m`, limit `200m`. In cases B and C, set the same CPU request and limit at Pod level so that equal memory in B does not turn the Pod into Guaranteed. Check the actual `status.qosClass` for each admitted object.
+
+| Case | `spec.resources` memory | Expected `1.37.4` behavior | Expected `1.38.0-rc.1` behavior |
+| --- | --- | --- | --- |
+| A: container only | Unset | Container rules apply. | Container rules still apply. |
+| B: Pod closes memory gap | 256 MiB request / 256 MiB limit | Container's memory gap can qualify on an otherwise eligible Pod. | Pod and leaf swap ceilings are zero. |
+| C: Pod leaves memory gap | 192 MiB request / 256 MiB limit | Container rules apply. | Pod has its own ceiling; the leaf is also constrained by the parent. |
+
+For each of the six cases capture the Pod UID, QoS, picked runtime PID, leaf and parent cgroup values, node RAM/swap and exact component versions. Report the fields first. Then, if useful, touch anonymous memory with the same bounded fixture and measure changes in swap usage and pressure. File-cache churn by itself is not a test that anonymous pages were swapped. If the source prediction fails, keep the manifests unchanged and check admission defaults, the Pod's QoS, the actual runtime and any tighter ancestor.
+
+The upgrade warning is specific: if a workload depends on swap because its **container** has slack, inspect its **Pod** budget before you assume it still does. Don’t remove a memory limit or turn swap on fleet-wide just to preserve an observed number.

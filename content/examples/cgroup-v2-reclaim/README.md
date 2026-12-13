@@ -1,7 +1,7 @@
 # Isolated memory.high benchmark evidence
 
 Synthetic workload and disposable Linux guest, not Kubernetes. Do not modify a
-live cluster's cgroups. All instrumented kernel operations ran inside an
+live cluster's cgroups. The `init*` files are guest PID 1 scripts, not host scripts: they mount filesystems, write guest cgroups and power off the machine. Boot them only in an isolated guest. All instrumented kernel operations ran inside an
 x86_64 QEMU 10.0.13 TCG guest (q35, CPU max, 2 vCPUs, 512 MiB, networking
 disabled), Alpine linux-virt 6.12.121-0-virt, cgroup v2, ext4 on a
 read-only virtio block device. Boot flag psi=1. GCC Debian 14.2.0-19.
@@ -50,4 +50,4 @@ flags; it expects QEMU and its distro packages extracted under sys as in
 the test, or adapt executable, firmware and library paths for your install.
 For the BPF variant use the BPF init and C file, copy extracted Nix store
 closure and probe into the disk, and put a symlink bpftrace on the disk to
-the /nix/store executable. Raw logs and CSV are the measured data.
+the /nix/store executable. Raw logs and CSV are the measured data; the repository stores serial line endings as LF. `SHA256SUMS` covers those checked-in bytes.

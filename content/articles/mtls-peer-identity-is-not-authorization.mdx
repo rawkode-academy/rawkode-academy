@@ -1,0 +1,40 @@
+---
+title: "mTLS Told You Who Called. Did You Check What They Can Do?"
+description: "Trace SPIFFE peer verification, application authorization, and which connections actually pick up certificate and trust changes."
+publishedAt: 2026-12-13
+type: guide
+draft: true
+authors:
+  - rawkode
+---
+
+The server returns HTTP 200 to a caller you expected it to refuse. The packet capture shows TLS. Both peers presented valid certificates. None of that contradicts the bug: the TLS layer verified a caller from a trusted domain, but the service never checked that this caller could use the endpoint.
+
+Take an `invoice-read` endpoint. It should accept the billing reader, not the telemetry collector. Both are legitimate workloads under the same trust domain and can be issued equally valid certificates. A policy that says only “present a client certificate signed by our CA” cannot tell those two apart.
+
+## A chain is not a grant
+
+A [SPIFFE X.509-SVID](https://spiffe.io/docs/latest/spiffe-specs/x509-svid/) binds a workload identity to a certificate with a SPIFFE ID in the URI subject alternative name. Verification ties the peer to an identity in the relevant trust domain, using that domain's bundle. It says nothing about which service methods that identity can use. With federation, the set of acceptable trust domains can grow, but that need not make any new peer eligible for a particular operation.
+
+Make the policy about the verified SPIFFE ID and the operation. An example rule is “allow `spiffe://lab.example/billing/reader` to call `GET /invoice-read`.” Compare the complete ID after verification, not a substring or a caller-supplied identity header. The [SPIFFE trust-domain and bundle specification](https://spiffe.io/docs/latest/spiffe-specs/spiffe_trust_domain_and_bundle/) explains why you associate bundles with particular trust domains instead of putting unrelated anchors in one undifferentiated set.
+
+Choose where the allowlist runs, then make the observability prove it. In this example, transport verification authenticates the peer and the HTTP handler returns 403 to a verified but unauthorized ID. A proxy could enforce identity at the TLS verifier or in a later routing decision instead. Don't promise that every legitimate policy denial returns an HTTP status if, in your implementation, the request never reaches HTTP. If a proxy terminates mTLS, the app must not trust an identity header from arbitrary clients; the authorization decision must either happen at that proxy or use identity conveyed over an explicitly trusted hop.
+
+## Rotation does not re-run yesterday's handshake
+
+The [SPIFFE Workload API](https://spiffe.io/docs/latest/spiffe-specs/spiffe_workload_api/) streams updated SVIDs and bundles. A subscriber seeing a new bundle does not prove the service installed the update, and a service installing it does not mean an existing connection has performed a new handshake. An HTTP/2 connection can keep carrying requests over the authentication context established earlier, depending on the implementation and connection policy.
+
+Measure three paths separately: a brand-new full handshake, a pooled request on a previously open connection, and a resumed TLS session if your stack enables tickets. [TLS 1.3](https://www.rfc-editor.org/rfc/rfc8446.html#section-2.2) can resume from a pre-shared key rather than repeat the original certificate exchange. Turning off resumption in the first fixture helps establish which peer certificate and trust bundle were actually evaluated. Re-enable it for a separate run if it is part of the deployed behavior. Set a deliberate connection-draining and reauthentication policy if your security requirement needs a trust or policy change to take effect before long-lived connections would naturally close.
+
+## Planned lab: separate the failures
+
+Run two clients, one server and disposable trust roots using SPIRE. Configure actual mTLS and let a server-side handler enforce the verified identity rule. Use a harmless fixture endpoint. This is the expected test matrix, not a report of completed tests.
+
+| Scenario | Expected observation |
+| --- | --- |
+| Billing reader, trusted issuer | Handshake and endpoint authorization both succeed. |
+| Telemetry collector, same issuer | Handshake succeeds; endpoint returns 403 with an authorization denial in the server log. |
+| Fixture caller whose root is not trusted | Transport rejects the handshake before an HTTP request is processed. |
+| Rotate the leaf and then the trust bundle | Record which credential a fresh handshake verified, what resumed sessions do, and what changes on an already-open connection before and after draining. |
+
+Record TLS version, whether the connection was resumed or reused, verified SPIFFE ID, the certificate's public fingerprint, and the point of denial. Never collect private keys or application credentials. The useful output is not “we turned on mTLS.” It is evidence that the right identity can perform the right operation, and that you know exactly when a trust change takes effect.
