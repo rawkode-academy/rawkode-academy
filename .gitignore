@@ -59,6 +59,7 @@ devenv.local.nix
 # BEGIN cuenv infrastructure
 /cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/
 /cue.mod/gen/registry.terraform.io/dnsimple/dnsimple/
+/cue.mod/gen/registry.terraform.io/hashicorp/google/
 /cue.mod/gen/registry.terraform.io/hashicorp/random/
 /cue.mod/gen/registry.terraform.io/infisical/infisical/
 /cue.mod/gen/registry.terraform.io/integrations/github/

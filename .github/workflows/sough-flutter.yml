@@ -10,6 +10,15 @@ on:
     - '*.cue'
     - .github/workflows/sough-flutter.yml
     - cue.mod/**
+    - cue.mod/*.cue
+    - cue.mod/gen/*.cue
+    - cue.mod/gen/registry.terraform.io/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/google/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/google/resources/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/google/resources/google_project/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/google/resources/google_project_iam_member/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/google/resources/google_project_service/*.cue
     - projects/*.cue
     - projects/sough/*.cue
     - projects/sough/Cargo.lock
@@ -35,6 +44,8 @@ on:
     - projects/sough/flake.lock/**
     - projects/sough/flake.nix
     - projects/sough/flake.nix/**
+    - projects/sough/infrastructure.cue
+    - projects/sough/infrastructure.cue/**
     - projects/sough/rustfmt.toml
     - projects/sough/rustfmt.toml/**
     - projects/sough/scripts/flutter.sh
@@ -46,6 +57,15 @@ on:
     - '*.cue'
     - .github/workflows/sough-flutter.yml
     - cue.mod/**
+    - cue.mod/*.cue
+    - cue.mod/gen/*.cue
+    - cue.mod/gen/registry.terraform.io/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/google/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/google/resources/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/google/resources/google_project/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/google/resources/google_project_iam_member/*.cue
+    - cue.mod/gen/registry.terraform.io/hashicorp/google/resources/google_project_service/*.cue
     - projects/*.cue
     - projects/sough/*.cue
     - projects/sough/Cargo.lock
@@ -71,6 +91,8 @@ on:
     - projects/sough/flake.lock/**
     - projects/sough/flake.nix
     - projects/sough/flake.nix/**
+    - projects/sough/infrastructure.cue
+    - projects/sough/infrastructure.cue/**
     - projects/sough/rustfmt.toml
     - projects/sough/rustfmt.toml/**
     - projects/sough/scripts/flutter.sh
@@ -193,6 +215,7 @@ jobs:
         GITHUB_REF_NAME: ${{ github.ref_name }}
         SOUGH_ANDROID_ABIS: arm64-v8a
         SOUGH_BUILD_MODE: release
+        SOUGH_NOTEBOOK_PROJECT: ''
     - name: Upload arm64-v8a release APK
       uses: actions/upload-artifact@v4
       with:

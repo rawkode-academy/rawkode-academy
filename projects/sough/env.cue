@@ -44,6 +44,7 @@ let _flutterInputs = [
 let _androidInputs = list.Concat([
 	_rust,
 	[
+		"infrastructure.cue",
 		"apps/flutter/pubspec.yaml",
 		"apps/flutter/pubspec.lock",
 		"apps/flutter/lib/**",
@@ -275,8 +276,9 @@ tasks: {
 		command:     "bash"
 		args: ["scripts/flutter.sh", "apk", "--with-rust-android"]
 		env: {
-			SOUGH_BUILD_MODE:   "release"
-			SOUGH_ANDROID_ABIS: "arm64-v8a"
+			SOUGH_NOTEBOOK_PROJECT: _notebookBuildProject
+			SOUGH_BUILD_MODE:       "release"
+			SOUGH_ANDROID_ABIS:     "arm64-v8a"
 		}
 		inputs: _androidInputs
 		ci: github: steps: {
@@ -311,6 +313,7 @@ tasks: {
 		inputs: _playInputs
 		labels: ["infisical"]
 		env: {
+			SOUGH_NOTEBOOK_PROJECT:           _notebookBuildProject
 			ANDROID_UPLOAD_KEYSTORE_BASE64:   _soughSecret & {secretName: "ANDROID_UPLOAD_KEYSTORE_BASE64"}
 			ANDROID_UPLOAD_KEYSTORE_PASSWORD: _soughSecret & {secretName: "ANDROID_UPLOAD_KEYSTORE_PASSWORD"}
 			ANDROID_UPLOAD_KEY_ALIAS:         _soughSecret & {secretName: "ANDROID_UPLOAD_KEY_ALIAS"}
