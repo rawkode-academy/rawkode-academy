@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use base64::Engine as _;
+use futures_util::{StreamExt, TryStreamExt, stream};
 use serde_json::Value;
 
 /// GitHub's REST API, unless `TARTAN_GITHUB_API_URL` names another (a GitHub Enterprise
@@ -57,6 +58,41 @@ pub(crate) struct GitHub {
     api: String,
     token: Option<String>,
     http: reqwest::Client,
+}
+
+/// One listing, following GitHub's cursor without retaining previous pages.
+pub(crate) struct Pages<'a> {
+    client: &'a GitHub,
+    what: &'a str,
+    next: Option<String>,
+    remaining: usize,
+}
+
+impl Pages<'_> {
+    async fn page(&mut self) -> Result<Option<Vec<Value>>, GitHubError> {
+        let Some(url) = self.next.take() else {
+            return Ok(None);
+        };
+        self.remaining = self.remaining.checked_sub(1).ok_or_else(|| {
+            GitHubError::Other(format!("{} exceeded {MAX_PAGES} pages", self.what))
+        })?;
+        let (listed, next) = self.client.fetch(&url, self.what).await?;
+        let Value::Array(listed) = listed else {
+            return Err(GitHubError::Other(format!("{}: not a list", self.what)));
+        };
+        // Never forward the token to a different API.
+        self.next = next.filter(|url| url.starts_with(&format!("{}/", self.client.api)));
+        Ok(Some(listed))
+    }
+
+    /// Keep an empty page of pull requests distinct from the end of the listing.
+    pub(crate) async fn next_issues(&mut self) -> Result<Option<Vec<Value>>, GitHubError> {
+        let Some(mut issues) = self.page().await? else {
+            return Ok(None);
+        };
+        issues.retain(|issue| issue.get("pull_request").is_none());
+        Ok(Some(issues))
+    }
 }
 
 impl GitHub {
@@ -137,23 +173,21 @@ impl GitHub {
         }
     }
 
-    /// Every item of a listing, following the `next` links GitHub sends: past a point GitHub
-    /// refuses `page=` numbers and pages only by cursor, which those links carry.
-    async fn all(&self, path: &str, what: &str) -> Result<Vec<Value>, GitHubError> {
+    fn pages<'a>(&'a self, path: &str, what: &'a str) -> Pages<'a> {
         let separator = if path.contains('?') { '&' } else { '?' };
-        let mut url = format!("{}{path}{separator}per_page={PER_PAGE}", self.api);
+        Pages {
+            client: self,
+            what,
+            next: Some(format!("{}{path}{separator}per_page={PER_PAGE}", self.api)),
+            remaining: MAX_PAGES,
+        }
+    }
+
+    async fn all(&self, path: &str, what: &str) -> Result<Vec<Value>, GitHubError> {
+        let mut pages = self.pages(path, what);
         let mut items = Vec::new();
-        for _ in 0..MAX_PAGES {
-            let (listed, next) = self.fetch(&url, what).await?;
-            let Value::Array(listed) = listed else {
-                return Err(GitHubError::Other(format!("{what}: not a list")));
-            };
-            items.extend(listed);
-            // The token goes only to the API it was given for.
-            match next {
-                Some(next) if next.starts_with(&format!("{}/", self.api)) => url = next,
-                _ => break,
-            }
+        while let Some(page) = pages.page().await? {
+            items.extend(page);
         }
         Ok(items)
     }
@@ -183,29 +217,43 @@ impl GitHub {
             .collect())
     }
 
-    /// Every issue, open and closed, oldest first; pull requests are left out.
-    pub(crate) async fn issues(&self, repository: &str) -> Result<Vec<Value>, GitHubError> {
-        let mut issues = self
-            .all(
-                &format!("/repos/{repository}/issues?state=all&sort=created&direction=asc"),
-                repository,
-            )
-            .await?;
-        issues.retain(|issue| issue.get("pull_request").is_none());
-        Ok(issues)
-    }
-
-    /// An issue's comments, oldest first.
-    pub(crate) async fn comments(
-        &self,
-        repository: &str,
-        number: u64,
-    ) -> Result<Vec<Value>, GitHubError> {
-        self.all(
-            &format!("/repos/{repository}/issues/{number}/comments"),
+    /// All issues, open and closed, oldest first.
+    pub(crate) fn issues<'a>(&'a self, repository: &'a str) -> Pages<'a> {
+        self.pages(
+            &format!("/repos/{repository}/issues?state=all&sort=created&direction=asc"),
             repository,
         )
-        .await
+    }
+
+    /// Read independent comment threads concurrently, keeping the input order and
+    /// following each thread's cursor sequentially. Drop outstanding reads on error.
+    pub(crate) async fn comments_for(
+        &self,
+        repository: &str,
+        issues: &[Value],
+    ) -> Result<Vec<Vec<Value>>, GitHubError> {
+        let threads: Vec<_> = issues
+            .iter()
+            .map(|issue| {
+                issue["number"]
+                    .as_u64()
+                    .filter(|_| issue["comments"].as_u64().unwrap_or(0) > 0)
+            })
+            .collect();
+        stream::iter(threads)
+            .map(|number| async move {
+                let Some(number) = number else {
+                    return Ok(Vec::new());
+                };
+                self.all(
+                    &format!("/repos/{repository}/issues/{number}/comments"),
+                    repository,
+                )
+                .await
+            })
+            .buffered(4)
+            .try_collect()
+            .await
     }
 }
 
@@ -323,7 +371,13 @@ mod tests {
             let start: u64 = query.get("after").and_then(|a| a.parse().ok()).unwrap_or(0);
             let end = (start + 100).min(250);
             let page: Vec<Value> = (start..end)
-                .map(|n| serde_json::json!({"number": n + 1}))
+                .map(|n| {
+                    if n < 100 {
+                        serde_json::json!({"number": n + 1, "pull_request": {}})
+                    } else {
+                        serde_json::json!({"number": n + 1})
+                    }
+                })
                 .collect();
             let mut response = axum::Json(page).into_response();
             if end < 250 {
@@ -345,12 +399,56 @@ mod tests {
             .route("/repos/a/b/issues", axum::routing::get(issues))
             .with_state(base.clone());
         tokio::spawn(async move { axum::serve(listener, app).await });
-        let listed = GitHub::new(&base, None)
-            .issues("a/b")
+        let github = GitHub::new(&base, None);
+        let mut pages = github.issues("a/b");
+        let mut listed = Vec::new();
+        while let Some(page) = pages.next_issues().await.expect("page") {
+            listed.extend(page);
+        }
+        assert_eq!(listed.len(), 150);
+        assert_eq!(listed[0]["number"], 101);
+        assert_eq!(listed[149]["number"], 250);
+    }
+
+    #[tokio::test]
+    async fn concurrent_comments_keep_their_issue_and_skip_empty_threads() {
+        use axum::extract::Path;
+        use serde_json::json;
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+        let gate = Arc::new(Barrier::new(2));
+        let app = axum::Router::new().route(
+            "/repos/a/b/issues/{number}/comments",
+            axum::routing::get(move |Path(n): Path<u64>| {
+                let gate = gate.clone();
+                async move {
+                    gate.wait().await;
+                    axum::Json(json!([{"issue": n}]))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("every page is read");
-        assert_eq!(listed.len(), 250);
-        assert_eq!(listed[249]["number"], 250);
+            .expect("bind");
+        let github = GitHub::new(
+            &format!("http://{}", listener.local_addr().expect("address")),
+            None,
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let issues = [
+            json!({"number":5,"comments":1}),
+            json!({"number":6,"comments":0}),
+            json!({"number":7,"comments":1}),
+        ];
+        let comments =
+            tokio::time::timeout(Duration::from_secs(5), github.comments_for("a/b", &issues))
+                .await
+                .expect("both requests in flight")
+                .expect("comments");
+        assert_eq!(
+            comments,
+            vec![vec![json!({"issue":5})], vec![], vec![json!({"issue":7})]]
+        );
     }
 
     #[test]

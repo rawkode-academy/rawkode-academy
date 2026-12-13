@@ -23,7 +23,7 @@ mod config;
 mod git;
 mod github;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -575,6 +575,45 @@ impl Run {
         Ok(())
     }
 
+    /// A retry can skip GitHub comment reads for occupied numbers. The import tool
+    /// still checks for races. Older installations without pagination can import too.
+    async fn existing_numbers(&self) -> HashSet<u64> {
+        let mut numbers = HashSet::new();
+        let mut before = u64::MAX;
+        loop {
+            let mut args = json!({"state":"all","limit":100});
+            if before != u64::MAX {
+                args["before"] = json!(before);
+            }
+            let Ok(reply) = crate::extension_routes::call_extension(
+                &self.state,
+                &self.repo,
+                "",
+                ISSUES,
+                "tools",
+                "list".to_owned(),
+                args,
+                &self.principal,
+            )
+            .await
+            else {
+                break;
+            };
+            let Some(page) = reply.0["issues"].as_array() else {
+                break;
+            };
+            numbers.extend(page.iter().filter_map(|issue| issue["number"].as_u64()));
+            let Some(next) = reply.0["nextBefore"]
+                .as_u64()
+                .filter(|n| *n > 0 && *n < before)
+            else {
+                break;
+            };
+            before = next;
+        }
+        numbers
+    }
+
     /// Reads the issues and their comments from GitHub and imports them in batches.
     async fn import_issues(&self, labels: &[String]) -> StepResult<()> {
         let fail = |message: String| {
@@ -587,47 +626,56 @@ impl Run {
             Some("Reading issues from GitHub".to_owned()),
         );
         let repository = &self.meta.full_name;
-        let issues = self
-            .github
-            .issues(repository)
-            .await
-            .map_err(|e| fail(e.to_string()))?;
+        let existing = self.existing_numbers().await;
+        let mut pages = self.github.issues(repository);
         let options = config::label_options(labels);
-        let (mut imported, mut skipped) = (0usize, 0usize);
-        let total = issues.len();
-        for chunk in issues.chunks(BATCH) {
-            let mut batch = Vec::with_capacity(chunk.len());
-            for issue in chunk {
-                let number = issue["number"].as_u64().unwrap_or_default();
-                let comments = if issue["comments"].as_u64().unwrap_or(0) > 0 {
-                    self.github
-                        .comments(repository, number)
-                        .await
-                        .map_err(|e| fail(e.to_string()))?
-                } else {
-                    Vec::new()
-                };
-                batch.push(issue_args(issue, &comments, &options));
+        let (mut imported, mut skipped, mut page) = (0usize, 0usize, 0usize);
+        while let Some(mut issues) = pages.next_issues().await.map_err(|e| fail(e.to_string()))? {
+            page += 1;
+            let read = issues.len();
+            issues.retain(|issue| {
+                !issue["number"]
+                    .as_u64()
+                    .is_some_and(|n| existing.contains(&n))
+            });
+            skipped += read - issues.len();
+            let progress = |imported: usize, skipped: usize| {
+                self.update(
+                    "issues",
+                    StepState::Running,
+                    Some(format!(
+                        "GitHub page {page} · {imported} imported · {skipped} already there"
+                    )),
+                );
+            };
+            progress(imported, skipped);
+            for chunk in issues.chunks(BATCH) {
+                let comments = self
+                    .github
+                    .comments_for(repository, chunk)
+                    .await
+                    .map_err(|e| fail(e.to_string()))?;
+                let batch: Vec<_> = chunk
+                    .iter()
+                    .zip(comments)
+                    .map(|(issue, thread)| issue_args(issue, &thread, &options))
+                    .collect();
+                let reply = crate::extension_routes::call_extension(
+                    &self.state,
+                    &self.repo,
+                    "",
+                    ISSUES,
+                    "tools",
+                    "import".to_owned(),
+                    json!({ "source": "github", "issues": batch }),
+                    &self.principal,
+                )
+                .await
+                .map_err(|error| fail(format!("Issues refused the import: {error}")))?;
+                imported += reply.0["imported"].as_array().map_or(0, Vec::len);
+                skipped += reply.0["skipped"].as_array().map_or(0, Vec::len);
+                progress(imported, skipped);
             }
-            let reply = crate::extension_routes::call_extension(
-                &self.state,
-                &self.repo,
-                "",
-                ISSUES,
-                "tools",
-                "import".to_owned(),
-                json!({ "source": "github", "issues": batch }),
-                &self.principal,
-            )
-            .await
-            .map_err(|error| fail(format!("Issues refused the import: {error}")))?;
-            imported += reply.0["imported"].as_array().map_or(0, Vec::len);
-            skipped += reply.0["skipped"].as_array().map_or(0, Vec::len);
-            self.update(
-                "issues",
-                StepState::Running,
-                Some(format!("Imported {} of {total}", imported + skipped)),
-            );
         }
         let mut detail = format!(
             "Imported {imported} {}",
