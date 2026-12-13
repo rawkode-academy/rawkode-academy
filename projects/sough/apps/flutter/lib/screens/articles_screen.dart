@@ -8,6 +8,7 @@ import '../state/sough_controller.dart';
 import '../widgets/item_rows.dart';
 import '../widgets/search_field.dart';
 import 'article_reader_screen.dart';
+import 'notebook_screen.dart';
 import 'opml_screen.dart';
 import 'saved_screen.dart';
 
@@ -77,6 +78,18 @@ class _ArticlesScreenState extends State<ArticlesScreen> {
                 pinned: true,
                 title: const Text('Articles'),
                 actions: <Widget>[
+                  if (controller.bridge.mode == SoughBackendMode.nativeAndroid)
+                    IconButton(
+                      tooltip: 'Export unread to Gemini Notebook',
+                      icon: const Icon(Icons.menu_book_outlined),
+                      onPressed: () => Navigator.of(context).push(
+                        soughPageRoute<void>(
+                          context,
+                          (_) => NotebookScreen(bridge: controller.bridge),
+                          title: 'Gemini Notebook',
+                        ),
+                      ),
+                    ),
                   if (controller.bridge.mode == SoughBackendMode.nativeAndroid) briefingAction(controller),
                   IconButton(
                     tooltip: 'Search',
