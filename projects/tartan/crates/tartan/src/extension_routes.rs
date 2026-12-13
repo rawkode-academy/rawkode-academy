@@ -433,9 +433,7 @@ pub(crate) async fn contributions_on_repo(
             .to_owned();
         Ok(Some((installation, name, contributes, badges)))
     };
-    let mut results = stream::iter(installations)
-        .map(|installation| read(installation))
-        .buffered(4);
+    let mut results = stream::iter(installations).map(read).buffered(4);
     let mut installed = Vec::new();
     while let Some(result) = results.next().await {
         installed.extend(result?);
