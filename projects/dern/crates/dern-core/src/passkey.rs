@@ -2613,7 +2613,7 @@ pub fn verify_assertion(
 // The caller has already validated the locally configured origin. Compare only
 // equivalent encodings of that same APK certificate, never another signer or
 // the RP website. Keep the original clientDataJSON intact for signature checks.
-fn verify_client_origin(expected: &str, received: &str, rp: &str) -> Result<()> {
+pub(crate) fn verify_client_origin(expected: &str, received: &str, rp: &str) -> Result<()> {
     use base64::Engine as _;
     use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 

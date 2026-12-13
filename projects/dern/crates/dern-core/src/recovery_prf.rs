@@ -37,6 +37,7 @@ pub struct Challenge<'a> {
     did: &'a str,
     rp: &'a str,
     origin: &'a str,
+    android_original: Option<&'a str>,
     nonce: [u8; 32],
 }
 
@@ -48,8 +49,22 @@ impl<'a> Challenge<'a> {
             did,
             rp,
             origin,
+            android_original: None,
             nonce: crate::crypto::random(),
         }
+    }
+
+    /// The trusted Android adapter may supply the original APK origin from the
+    /// OS-verified signing lineage of the currently pinned app, before discovery.
+    pub fn with_android_original(mut self, original: &'a str) -> Result<Self> {
+        for origin in [self.origin, original] {
+            if !origin.starts_with("android:apk-key-hash:") {
+                return Err(Error::Protocol("expected Android signing origins".into()));
+            }
+            crate::passkey::validate_rp_and_origin(self.rp, origin)?;
+        }
+        self.android_original = Some(original);
+        Ok(self)
     }
 
     /// Fresh challenge for the assertion.
@@ -74,6 +89,7 @@ impl<'a> Challenge<'a> {
     ) -> Result<Factor> {
         #[derive(Deserialize)]
         struct ClientContext {
+            origin: String,
             // The assertion verifier permits omission only for the exact trusted APK origin.
             #[serde(default, rename = "crossOrigin")]
             cross_origin: bool,
@@ -96,10 +112,18 @@ impl<'a> Challenge<'a> {
                 "expected same-origin user verification".into(),
             ));
         }
+        // Select only between the two preauthenticated local identities. Never
+        // substitute the provider's origin or change the signed bytes.
+        let expected = self
+            .android_original
+            .filter(|original| {
+                crate::passkey::verify_client_origin(original, &client.origin, self.rp).is_ok()
+            })
+            .unwrap_or(self.origin);
         verify_assertion_response(
             public_key.as_slice(),
             self.rp,
-            self.origin,
+            expected,
             &self.nonce,
             response,
         )?;
@@ -431,6 +455,50 @@ mod tests {
         ] {
             assert!(check(&apk, &apk, extra, false).is_err());
         }
+    }
+
+    #[test]
+    fn android_rotation_accepts_only_configured_endpoints_and_checks_signatures() {
+        use crate::encoding::b64;
+        use crate::passkey::{
+            PasskeyCreateRequest, PasskeyGetRequest, create_credential, get_assertion,
+        };
+        let origin = |n| format!("android:apk-key-hash:{}", b64(&[n; 32]));
+        let (current, original, unrelated) = (origin(1), origin(2), origin(3));
+        let challenge = || Challenge::new("did:example:alice", RP_ID, &current);
+        assert!(challenge().with_android_original(ORIGIN).is_err());
+        assert!(
+            Challenge::new("did:example:alice", RP_ID, ORIGIN)
+                .with_android_original(&original)
+                .is_err()
+        );
+        let mut create = PasskeyCreateRequest::new(
+            RP_ID,
+            &current,
+            Bytes(vec![1; 16]),
+            "test",
+            Bytes(vec![2; 32]),
+        );
+        create.pub_key_cred_params = vec![-7];
+        let key = create_credential(&create, 1_700_000_000).unwrap();
+        let verify = |signed: &str, tamper: bool| {
+            let c = challenge().with_android_original(&original).unwrap();
+            let get = PasskeyGetRequest::new(RP_ID, signed, Bytes::from(c.nonce()));
+            let mut assertion = get_assertion(&key.credential, &get).unwrap();
+            if tamper {
+                assertion.signature.0[0] ^= 1;
+            }
+            c.finish(
+                &key.public_key_cose,
+                &assertion,
+                Zeroizing::new(vec![7; 32]),
+            )
+        };
+        verify(&current, false).unwrap();
+        verify(&original, false).unwrap();
+        assert!(verify(&original, true).is_err());
+        assert!(verify(&unrelated, false).is_err());
+        assert!(verify(ORIGIN, false).is_err());
     }
 
     proptest::proptest! {

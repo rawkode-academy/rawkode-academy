@@ -122,7 +122,7 @@ internal class AccountRecovery(private val activity: FragmentActivity) : Recover
     }
 
     fun settings(name: String): RecoverySettings = try {
-        RecoverySettings(domain, signingIdentity.origin, name)
+        RecoverySettings(domain, signingIdentity.origin, name, signingIdentity.originalOrigin)
     } catch (e: RecoveryFailure) {
         throw PasskeyOperationException(e.description)
     }

@@ -21,7 +21,13 @@ A saved entry alone does not confirm that account setup completed.
 The Android app expects an `android:apk-key-hash:` origin bound to the reviewed
 Play app signing certificate. Android must report that certificate as the
 single active signer or a verified ancestor of the single active signer.
-A different active key does not become trusted for assertions through rotation.
+When the pinned signer is current, Dern also recognizes the original signer
+at the start of the Android-verified rotation history. Android's older
+[PackageInfo.signatures API](https://developer.android.com/reference/android/content/pm/PackageInfo#signatures)
+reports that identity after rotation. The history must end at the pinned key.
+Intermediate signers receive no such exception. A different active key does
+not become trusted for assertions through rotation. Both expected origins
+come from local configuration and OS data before the passkey prompt.
 Review the Play signing certificate against the cuenv domain configuration
 before changing the pin. Never copy an origin from a failed assertion into
 the trust list. The verifier accepts padded or unpadded Base64 and

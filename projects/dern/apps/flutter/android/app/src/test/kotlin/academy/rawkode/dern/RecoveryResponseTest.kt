@@ -16,7 +16,7 @@ class RecoveryResponseTest {
     private val play = java.util.Base64.getUrlDecoder().decode(playOrigin.substringAfterLast(':'))
     private val other = ByteArray(32) { 1 }
 
-    @Test fun onlyPublishedPlaySignerInVerifiedLineageDefinesOrigin() {
+    @Test fun publishedPlaySignerIsRequiredInVerifiedLineage() {
         val current = RecoveryResponse.SigningIdentity(listOf(play), emptyList())
         val rotated = RecoveryResponse.SigningIdentity(listOf(other), listOf(play, other))
         for (identity in listOf(current, rotated)) {
@@ -30,8 +30,31 @@ class RecoveryResponseTest {
         }
     }
 
+    @Test fun pinnedCurrentSignerAllowsOnlyTheOriginalCompatibilityIdentity() {
+        val middle = ByteArray(32) { 2 }
+        val identity = RecoveryResponse.SigningIdentity(listOf(play), listOf(other, middle, play))
+        val original = "android:apk-key-hash:" + RecoveryResponse.encode(other)
+        assertEquals(playOrigin, identity.origin)
+        assertEquals(original, identity.originalOrigin)
+        for (origin in listOf(playOrigin, original)) {
+            identity.checkAssertion(JSONObject().put("origin", origin).toString(), null)
+        }
+        val unlisted = "android:apk-key-hash:" + RecoveryResponse.encode(middle)
+        assertThrows(RecoveryFailure::class.java) {
+            identity.checkAssertion(JSONObject().put("origin", unlisted).toString(), unlisted)
+        }
+    }
+
+    @Test fun incompleteHistoryOrAnUnpinnedCurrentSignerCannotAddAnOrigin() {
+        for (history in listOf(emptyList(), listOf(play), listOf(other), listOf(play, other))) {
+            assertEquals(null, RecoveryResponse.SigningIdentity(listOf(play), history).originalOrigin)
+        }
+        val rotated = RecoveryResponse.SigningIdentity(listOf(other), listOf(ByteArray(32), play, other))
+        assertEquals(null, rotated.originalOrigin)
+    }
+
     @Test fun mismatchReportsOnlySignerCategories() {
-        val identity = RecoveryResponse.SigningIdentity(listOf(play), listOf(other, play))
+        val identity = RecoveryResponse.SigningIdentity(listOf(play), listOf(ByteArray(32) { 2 }, other, play))
         fun rejected(digest: ByteArray, registration: String?): String {
             val origin = "android:apk-key-hash:" + RecoveryResponse.encode(digest)
             val json = JSONObject().put("origin", origin).put("challenge", "secret").toString()
