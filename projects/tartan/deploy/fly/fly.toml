@@ -52,7 +52,6 @@ timeout = "5s"
 grace_period = "120s"
 
 [[vm]]
-size = "shared-cpu-1x"
-# walgit, the forge and an import's git push share the Machine: a 150 MB repository took more
-# than 1 GB between them.
-memory = "2gb"
+# Give the HTTP gateway and walgit dedicated CPU capacity while Git work is running.
+size = "performance-2x"
+memory = "4gb"
