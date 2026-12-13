@@ -5,6 +5,7 @@ import '../bridge/sough_bridge.dart';
 import '../briefings/briefing_widgets.dart';
 import '../design_system/design_system.dart';
 import '../state/sough_controller.dart';
+import '../widgets/article_priority.dart';
 import '../widgets/item_rows.dart';
 import '../widgets/search_field.dart';
 import 'article_reader_screen.dart';
@@ -25,11 +26,17 @@ class ArticlesScreen extends StatefulWidget {
 
 class _ArticlesScreenState extends State<ArticlesScreen> {
   final TextEditingController _search = TextEditingController();
+  final _priorities = ArticlePriorities();
+
+  void _updatePriorities() => setState(() {});
+
   bool _searching = false;
 
   @override
   void initState() {
     super.initState();
+    priorityRevision.addListener(_priorities.reset);
+    _priorities.addListener(_updatePriorities);
     _search.text = widget.controller.articles.query;
     _searching = _search.text.isNotEmpty;
     widget.controller.articles.ensureLoaded();
@@ -37,6 +44,8 @@ class _ArticlesScreenState extends State<ArticlesScreen> {
 
   @override
   void dispose() {
+    priorityRevision.removeListener(_priorities.reset);
+    _priorities.dispose();
     _search.dispose();
     super.dispose();
   }
@@ -154,11 +163,40 @@ class _ArticlesScreenState extends State<ArticlesScreen> {
                   },
                 ),
               ),
+              if (controller.bridge.mode == SoughBackendMode.nativeAndroid)
+                SliverToBoxAdapter(
+                  child: ListenableBuilder(
+                    listenable: controller.articles,
+                    builder: (context, _) {
+                      final pager = controller.articles;
+                      if (!pager.unreadOnly || pager.items.isEmpty) return const SizedBox.shrink();
+                      return Column(children: [
+                        Wrap(children: [
+                          TextButton(
+                            onPressed: _priorities.busy ? null : () => _priorities.rank(pager.items),
+                            child: Text(_priorities.busy ? 'Prioritising…' : 'Prioritise up to 8'),
+                          ),
+                          if (_priorities.busy || _priorities.message != null)
+                            TextButton(onPressed: _priorities.reset, child: const Text('Newest first')),
+                        ]),
+                        if (_priorities.message != null) Text(_priorities.message!),
+                      ]);
+                    },
+                  ),
+                ),
               PagedItemSliver(
+                orderItems: (items) => controller.articles.unreadOnly ? _priorities.order(items) : items,
                 pager: controller.articles,
                 emptyBuilder: (context) => _empty(context),
                 itemBuilder: (context, article) => Column(
                   children: <Widget>[
+                    if (controller.articles.unreadOnly)
+                      if (_priorities.forItem(article) case final score?)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+                          child: Text('${score.priority.label} · ${score.reason}',
+                            style: Theme.of(context).textTheme.labelLarge),
+                        ),
                     ArticleRow(
                       article: article,
                       feedArtworkUrl: controller.subscriptionFor(article.feedId)?.artworkUrl,

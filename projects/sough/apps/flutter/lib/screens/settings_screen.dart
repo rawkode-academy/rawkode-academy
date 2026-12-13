@@ -4,6 +4,7 @@ import '../bridge/sough_bridge.dart';
 import '../briefings/briefing_widgets.dart';
 import '../design_system/design_system.dart';
 import '../state/sough_controller.dart';
+import '../widgets/article_priority.dart';
 import '../widgets/formatters.dart';
 import '../widgets/oauth_pending_card.dart';
 import 'appearance_screen.dart';
@@ -266,6 +267,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             const SizedBox(height: SoughInsets.sectionGap),
             if (ctrl.bridge.mode == SoughBackendMode.nativeAndroid) ...[
+              const PrioritySettings(),
+              const SizedBox(height: SoughInsets.sectionGap),
               briefingSettings(),
               const SizedBox(height: SoughInsets.sectionGap),
             ],

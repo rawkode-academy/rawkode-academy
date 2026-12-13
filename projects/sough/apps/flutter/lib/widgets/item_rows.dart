@@ -14,19 +14,21 @@ class PagedItemSliver extends StatelessWidget {
     required this.itemBuilder,
     this.emptyBuilder,
     this.prefetchDistance = 10,
+    this.orderItems,
   });
 
   final ItemPager pager;
   final Widget Function(BuildContext context, FeedItem item) itemBuilder;
   final WidgetBuilder? emptyBuilder;
   final int prefetchDistance;
+  final List<FeedItem> Function(List<FeedItem>)? orderItems;
 
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
       listenable: pager,
       builder: (context, _) {
-        final items = pager.items;
+        final items = orderItems?.call(pager.items) ?? pager.items;
         if (!pager.initialised || (pager.loading && items.isEmpty)) {
           return const SliverFillRemaining(
             hasScrollBody: false,

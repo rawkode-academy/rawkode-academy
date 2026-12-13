@@ -1,5 +1,6 @@
 package academy.rawkode.sough
 
+import androidx.lifecycle.lifecycleScope
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -27,6 +28,14 @@ class MainActivity : FlutterFragmentActivity() {
             SoughBridgePlugin.PLAYBACK_CHANNEL_NAME,
         )
         playbackChannel.setStreamHandler(plugin.mediaBridge)
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "sough/priority")
+            .setMethodCallHandler(
+                ArticlePriorityHandler(
+                    { getSharedPreferences("article_priority", MODE_PRIVATE) },
+                    lifecycleScope,
+                ),
+            )
 
         bridgePlugin = plugin
     }
