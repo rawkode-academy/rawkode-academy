@@ -22,7 +22,7 @@ test("the inbox lists the caller's notifications newest first, unread ones count
 	expect(rows[0]!.find(`a[href$="/acme/api/-/change/${tip!.sha}"]`).exists()).toBe(true);
 	expect(rows[1]!.text()).toContain("Assigned you issue #1");
 	expect(rows[2]!.attributes("data-read")).toBe("true");
-	expect(calls).toContain("GET /-/api/notifications");
+	expect(calls.filter((c) => c === "GET /-/api/notifications")).toHaveLength(1);
 	await settleUntil(() => wrapper.find("[data-testid=unread-count]").exists());
 	expect(wrapper.find("[data-testid=unread-count]").text()).toBe("2");
 	expect(wrapper.find("[data-testid=inbox-link]").attributes("aria-label")).toBe("Inbox, 2 unread");

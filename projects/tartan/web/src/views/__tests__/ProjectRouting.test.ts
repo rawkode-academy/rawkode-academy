@@ -81,7 +81,10 @@ describe("pages", () => {
 		await settleUntil(() => wrapper.find("[data-testid=project-overview]").exists());
 		expect(wrapper.find("[data-testid=project-overview]").text()).toContain("services/api");
 		expect(calls).toContain("GET /-/api/tree/acme/platform/web/-/projects/api/contributions");
-		expect(calls).toContain("GET /-/api/tree/acme/platform/web/-/projects/api/extensions");
+		expect(wrapper.get("[data-testid=project-overview]").text()).toContain("0.10.0");
+		expect(wrapper.find("[data-testid=import-issues]").exists()).toBe(true);
+		expect(calls).not.toContain("GET /-/api/tree/acme/platform/web/-/projects/api/extensions");
+		expect(calls).not.toContain("GET /-/api/tree/acme/platform/web/-/contributions");
 		wrapper.unmount();
 	});
 
@@ -111,11 +114,12 @@ describe("pages", () => {
 		if (withProjects) {
 			state.orgs.get("acme")!.repos.get("api")!.projects = [project("server", "server"), project("site", "site")];
 		}
-		as(who === "owner" ? sampleOwner() : sampleReader(), state);
+		const { calls } = as(who === "owner" ? sampleOwner() : sampleReader(), state);
 		const { wrapper } = await mountAt("/acme/api/-/issues/1");
 		await settleUntil(() => wrapper.text().includes("Accept pushes over HTTP/2"));
 		await settleUntil(() => wrapper.find("[data-testid=move-issue]").exists(), offered ? 5000 : 300);
 		expect(wrapper.find("[data-testid=move-issue]").exists()).toBe(offered);
+		expect(calls.filter((call) => call.endsWith("/-/extensions"))).toHaveLength(who === "owner" ? 1 : 0);
 		wrapper.unmount();
 	});
 });

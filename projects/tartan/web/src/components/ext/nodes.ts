@@ -5,7 +5,7 @@
  * recipes: an extension cannot style the page, and its documents carry no HTML.
  */
 
-import { type Component, type PropType, defineComponent, h, type VNode } from "vue";
+import { defineAsyncComponent, type Component, type PropType, defineComponent, h, type VNode } from "vue";
 import { RouterLink, useRouter } from "vue-router";
 import { css, cx } from "styled-system/css";
 import { badge, button, card } from "styled-system/recipes";
@@ -28,7 +28,6 @@ import {
 } from "../../lib/tartan-ui.ts";
 import UiBoard from "./UiBoard.vue";
 import UiButton from "./UiButton.vue";
-import UiDiff from "./UiDiff.vue";
 import UiField from "./UiField.vue";
 import UiFilterBar from "./UiFilterBar.vue";
 import UiCompose from "./UiCompose.vue";
@@ -432,7 +431,7 @@ export const renderers = (): Record<NodeType, Component> => (table ??= {
 	board: UiBoard,
 	propertyEditor: UiPropertyEditor,
 	markdownEditor: UiMarkdownEditor,
-	diff: UiDiff,
+	diff: defineAsyncComponent(() => import("./UiDiff.vue")),
 	query: UiQuery,
 	timeline: UiTimeline,
 	filterBar: UiFilterBar,

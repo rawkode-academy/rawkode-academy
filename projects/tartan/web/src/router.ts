@@ -99,9 +99,14 @@ export const OPEN_TO_EVERYONE_SIGNED_IN = ["sign-in", "cli-login", "design"];
 
 /** Sends anonymous visitors to sign in, keeping where they were going. */
 export const guard = (router: Router): void => {
-	router.beforeEach(async (to) => {
+	// Fetch the account alongside the matched route's JavaScript. Vue waits for
+	// beforeResolve before mounting the page and starting any protected reads.
+	router.beforeEach((to) => {
+		if (!to.meta.public) void loadAccount();
+	});
+	router.beforeResolve(async (to) => {
 		if (to.meta.public) return true;
-		await loadAccount();
+		if (account.status === "loading") await loadAccount();
 		if (account.status === "ready" && account.me?.anonymous) {
 			return { name: "sign-in", query: { return_to: returnToFor(to.fullPath) } };
 		}

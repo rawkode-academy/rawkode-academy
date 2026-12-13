@@ -5,13 +5,11 @@
  * every read names the commit it resolved to. Pierre's file tree sits beside the page and
  * loads directories as they open.
  */
-import { computed, ref, watch } from "vue";
+import { computed, defineAsyncComponent, ref, watch } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 import { css } from "styled-system/css";
 import { card, segmented } from "styled-system/recipes";
 import { Avatar, Button } from "../components/ds/index.ts";
-import CodeFile from "../components/code/CodeFile.vue";
-import CodeTree from "../components/code/CodeTree.vue";
 import RefPicker from "../components/code/RefPicker.vue";
 import ExtSlot from "../components/ext/ExtSlot.vue";
 import ExtView from "../components/ext/ExtView.vue";
@@ -21,6 +19,9 @@ import Icon from "../components/ui/Icon.vue";
 import Id from "../components/ui/Id.vue";
 import ProblemAlert from "../components/ui/ProblemAlert.vue";
 import Skeleton from "../components/ui/Skeleton.vue";
+import { useWide } from "../lib/layout.ts";
+import { isNotFound } from "../lib/api.ts";
+import { settings } from "../lib/settings.ts";
 import { client } from "../lib/client.ts";
 import {
 	crumbs,
@@ -39,6 +40,13 @@ import { useResource } from "../lib/resource.ts";
 import { absoluteTime, relativeTime } from "../lib/time.ts";
 import { repoParams } from "../lib/paths.ts";
 
+const wide = useWide();
+const CodeFile = defineAsyncComponent({
+	loader: () => import("../components/code/CodeFile.vue"),
+	loadingComponent: Skeleton,
+});
+const CodeTree = defineAsyncComponent(() => import("../components/code/CodeTree.vue"));
+
 const { org, repo, contributions } = useRepo();
 const RENDERER = "file.renderer:";
 const route = useRoute();
@@ -56,46 +64,65 @@ const selectedLine = computed(() => {
 
 interface Page {
 	at: Resolved;
-	/** Every directory listed for the tree: the root and the page's ancestors. */
-	paths: string[];
-	expanded: string[];
 	listing?: TreeListing;
 	blob?: Blob;
 }
 
-const page = useResource<Page | null>(async (signal) => {
-	const at = await client.code.resolve(org.value, repo.value, rest.value, signal);
-	const isBlob = mode.value === "blob";
-	// The directories to list: the root, and each directory on the way to the page.
-	const dirs = [""];
-	const parts = at.path.split("/").filter(Boolean);
-	const depth = isBlob ? parts.length - 1 : parts.length;
-	for (let i = 1; i <= depth; i++) dirs.push(parts.slice(0, i).join("/"));
-	const [listings, blob] = await Promise.all([
-		Promise.all(dirs.map((dir) => client.code.tree(org.value, repo.value, at.sha, dir, signal))),
-		isBlob ? client.code.blob(org.value, repo.value, at.sha, at.path, signal) : Promise.resolve(undefined),
-	]);
-	const paths = listings.flatMap((listing, i) => treePaths(dirs[i] ?? "", listing.entries));
-	return {
-		at,
-		paths,
-		expanded: dirs.slice(1).map((dir) => `${dir}/`),
-		listing: isBlob ? undefined : listings.at(-1),
-		blob,
-	};
-}, [org, repo, rest, mode]);
+const resolved = useResource(async (signal) => {
+	try {
+		return await client.code.resolve(org.value, repo.value, rest.value, signal);
+	} catch (error) {
+		// Only a missing ref can mean the repository is empty.
+		if (isNotFound(error) && !signal.aborted) {
+			const refs = await client.code.refs(org.value, repo.value, signal);
+			if (!refs.head) return null;
+		}
+		throw error;
+	}
+}, [org, repo, rest, mode, () => settings.sandbox]);
 
-// An empty repository answers 404 to resolve; tell it from a missing path by asking for its head.
-const head = useResource((signal) => client.code.refs(org.value, repo.value, signal), [org, repo]);
-const empty = computed(() => head.data.value?.head === null);
-
-/** The tree keeps its rows while the commit stays the same. */
-const treeKey = computed(() => page.data.value?.at.sha ?? "");
-const treePathsState = ref<string[]>([]);
-watch(() => page.data.value, (value) => {
-	if (!value) return;
-	treePathsState.value = value.paths;
+// Only keep the directories on the current path, at this exact commit. Browsing
+// sibling files can reuse their parents without caching mutable branch resolutions.
+const directories = new Map<string, TreeListing>();
+watch([org, repo, () => settings.sandbox], () => directories.clear(), { flush: "sync" });
+const directory = async (at: Resolved, path: string, signal: AbortSignal) => {
+	const known = directories.get(path);
+	if (known?.sha === at.sha) return known;
+	const listing = await client.code.tree(org.value, repo.value, at.sha, path, signal);
+	if (!signal.aborted) directories.set(path, listing);
+	return listing;
+};
+const dirs = computed(() => {
+	const at = resolved.data.value;
+	if (!at) return [];
+	const path = mode.value === "blob" ? parentOf(at.path) : at.path;
+	return ["", ...crumbs(path).map((crumb) => crumb.path)];
 });
+
+const page = useResource<Page | undefined>(async (signal) => {
+	const at = resolved.data.value;
+	if (!at) return;
+	for (const path of directories.keys()) if (!dirs.value.includes(path)) directories.delete(path);
+	if (mode.value === "blob") return { at, blob: await client.code.blob(org.value, repo.value, at.sha, at.path, signal) };
+	return { at, listing: await directory(at, at.path, signal) };
+}, [resolved.data]);
+
+// A slow parent directory must not hold up the file or directory the user requested.
+const parents = useResource(async (signal) => {
+	const at = resolved.data.value;
+	if (!at || !wide.value) return [];
+	const paths = mode.value === "blob" ? dirs.value : dirs.value.slice(0, -1);
+	return (await Promise.all(paths.map(async (path) => {
+		const listing = await directory(at, path, signal);
+		return treePaths(path, listing.entries);
+	}))).flat();
+}, [resolved.data, wide]);
+const treePathsState = computed(() => {
+	const current = page.data.value;
+	const paths = parents.data.value ?? [];
+	return current?.listing ? paths.concat(treePaths(current.at.path, current.listing.entries)) : paths;
+});
+const expanded = computed(() => dirs.value.slice(1).map((dir) => `${dir}/`));
 
 const refName = computed(() => page.data.value?.at.ref ?? "");
 const here = computed(() => page.data.value?.at.path ?? "");
@@ -265,19 +292,23 @@ const styles = {
 
 <template>
 	<EmptyState
-		v-if="empty"
+		v-if="resolved.data.value === null"
 		icon="code"
 		title="Nothing pushed yet"
 		description="This repository has no commits. Push a branch and its files appear here."
 	/>
+	<ProblemAlert v-else-if="resolved.error.value" :error="resolved.error.value" @retry="resolved.reload()" />
 	<ProblemAlert v-else-if="page.error.value" :error="page.error.value" @retry="page.reload()" />
 	<Skeleton v-else-if="!page.data.value" :rows="8" />
 	<div v-else :class="styles.layout">
-		<aside :class="styles.side">
+		<aside v-if="wide" :class="styles.side">
+			<ProblemAlert v-if="parents.error.value" :error="parents.error.value" @retry="parents.reload()" />
+			<Skeleton v-else-if="!parents.data.value" :rows="5" />
 			<CodeTree
-				:key="treeKey"
+				v-else
+				:key="page.data.value.at.sha"
 				:paths="treePathsState"
-				:expanded="page.data.value.expanded"
+				:expanded="expanded"
 				:selected="selected"
 				:load="loadDir"
 				label="Files"

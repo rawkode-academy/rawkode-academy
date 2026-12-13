@@ -4,7 +4,7 @@ import { computed, nextTick, onMounted, ref, useId } from "vue";
 import { css } from "styled-system/css";
 import { field } from "styled-system/recipes";
 import { slugProblem } from "../lib/slug.ts";
-import { Button } from "./ds";
+import Button from "./ds/Button.vue";
 import ProblemAlert from "./ui/ProblemAlert.vue";
 
 const props = defineProps<{

@@ -18,7 +18,7 @@ export interface RepoContext {
 	 * `scopeOf`). Pass it instead of `repo` to reach extensions.
 	 */
 	scope: ComputedRef<string>;
-	/** The installations of `scope`. */
+	/** Repository installations for the overview and admin controls. Projects carry their own. */
 	extensions: Resource<Installation[]>;
 	/** The UI the installations of `scope` contribute, once listed. */
 	contributions: ComputedRef<Contributions | undefined>;
