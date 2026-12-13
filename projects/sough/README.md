@@ -85,6 +85,43 @@ older than 24 hours and protects saves, Up Next, downloads and active playback.
 Local resume positions and first-seen identifiers can outlive the cached body.
 The cache policy does not expire deliberate saves.
 
+## Export unread articles on Android
+
+In **Articles**, tap the book icon to preview the exact text locally. This
+uses the first 50 unread articles across all feeds, regardless of search,
+folder or filter. It skips entries that do not fit the 900,000-byte budget.
+It uses cached titles and plain text (or summaries), omitting URL fields,
+feed configuration and HTML. Review the text for private material.
+
+**Upload to Google** requests Google access and creates a fresh *Sough unread
+articles* notebook with one plain text source. Google may still be processing
+it when you open NotebookLM. Check there before repeating a failed export,
+as a notebook may already exist. Export does not mark items read or write
+to the PDS.
+
+### Enable upload for a configured build
+
+By default only the local preview is available. The
+[Gemini Notebook API preview](https://developers.google.com/notebook/docs)
+supports personal Google accounts only. For a controlled test build:
+
+1. Enable `notebook.googleapis.com` in a Google Cloud project. The caller
+   needs `serviceusage.services.use` on the quota project sent in
+   `x-goog-user-project`. Use authorised testers only.
+2. Configure Google Auth Platform branding, External audience, test users
+   and Data Access with `https://www.googleapis.com/auth/notebook` (read
+   and write). Complete applicable OAuth verification before distribution.
+3. Register an [Android OAuth client](https://developer.android.com/identity/authorization)
+   for `academy.rawkode.sough` with the installed build's signing certificate
+   SHA-1. Register debug and Play App Signing certificates separately.
+   Google Play services resolves the client from this identity. No client
+   secret, API key or refresh token belongs in Sough.
+4. From this directory run
+   `SOUGH_NOTEBOOK_PROJECT=my-project-id scripts/flutter.sh apk --with-rust-android`
+   (or use `aab` for release). The script passes the public project ID via
+   `--dart-define=SOUGH_NOTEBOOK_PROJECT=my-project-id`. Leave it unset
+   for public builds until OAuth and quota access are verified.
+
 ## Audio briefings on Android
 
 In **Settings → Audio briefings** save separate Google Gemini API and
