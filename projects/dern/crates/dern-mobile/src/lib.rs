@@ -50,7 +50,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod account_passkeys;
 pub use account_passkeys::{
-    PasskeySetup, PasskeySetupResult, RecoveryAssertion, RecoveryProvider, RecoverySettings,
+    PasskeySetup, PasskeySetupResult, RecoveryAction, RecoveryAssertion, RecoveryPasskeys,
+    RecoveryProvider, RecoverySettings,
 };
 mod autofill;
 mod import_export;
@@ -537,6 +538,8 @@ pub struct DernClient {
     unlocked: Mutex<Option<Unlocked>>,
     draft_saves: Mutex<()>,
     publishing: Mutex<()>,
+    /// Prevent competing ceremonies in the same app, including replace-all.
+    recovery_operation: Mutex<()>,
     /// How the keyring is sealed while unlocked, read by the OAuth grant
     /// sink each time a refresh token rotates.
     protection: Arc<std::sync::Mutex<Option<Zeroizing<Protection>>>>,
@@ -556,6 +559,7 @@ impl DernClient {
             unlocked: Mutex::new(None),
             draft_saves: Mutex::new(()),
             publishing: Mutex::new(()),
+            recovery_operation: Mutex::new(()),
             protection: Arc::new(std::sync::Mutex::new(None)),
             pending_oauth: Arc::new(PendingOAuthSlot::default()),
             pending_purge: Mutex::new(None),

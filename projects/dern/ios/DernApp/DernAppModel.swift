@@ -76,6 +76,8 @@ public final class DernAppModel {
 
     public var account: AccountInfo?
     public var accounts: [AccountProfileSummary] = []
+    public var recoveryPasskeys: RecoveryPasskeys?
+    public var testedRecoveryHandle: String?
     public var trustAnchor: String?
     public var unlockMethod: UnlockMethod?
     public var sessionPolicy: AppGroupSessionState
@@ -225,6 +227,8 @@ public final class DernAppModel {
     private func wipeInMemoryState() {
         account = nil
         accounts = []
+        recoveryPasskeys = nil
+        testedRecoveryHandle = nil
         trustAnchor = nil
         vaults = []
         selectedVault = nil
@@ -931,6 +935,8 @@ public final class DernAppModel {
     public func switchAccount(did: String) async {
         await performBusyAction {
             account = try await client.switchAccount(did: did)
+            recoveryPasskeys = nil
+            testedRecoveryHandle = nil
             if let updated = try? sessionStore.update({ $0.lastActiveAccountDid = did }) {
                 sessionPolicy = updated
             }
@@ -1029,9 +1035,54 @@ public final class DernAppModel {
         }
     }
 
-    public func replaceRecoveryCredentials(count: UInt8) async {
+    func loadRecoveryPasskeys() async {
         await performBusyAction {
-            try await client.replacePasskeys(count: count, settings: AccountRecovery.settings("Device"), provider: AccountRecovery())
+            recoveryPasskeys = nil
+            testedRecoveryHandle = nil
+            recoveryPasskeys = try await client.recoveryPasskeys()
+        }
+    }
+
+    func managePasskey(_ action: RecoveryAction, revision: String, target: String?) async {
+        guard !busy else { return }
+        await performBusyAction {
+            testedRecoveryHandle = nil
+            do {
+                let handle = try await client.manageRecoveryPasskey(
+                    action: action, revision: revision, target: target,
+                    settings: AccountRecovery.settings("Device"), provider: AccountRecovery())
+                if action == .test {
+                    testedRecoveryHandle = handle
+                    return
+                }
+                if target != nil {
+                    await loadUnlockedWorkspace(syncNetwork: true)
+                }
+                recoveryPasskeys = try await client.recoveryPasskeys()
+                noticeMessage = target == nil ? "Passkey added. Test it on another device."
+                    : "Recovery updated. Save the new fingerprint independently."
+            } catch {
+                if action != .test {
+                    recoveryPasskeys = nil
+                    trustAnchor = try? await client.trustAnchor()
+                    noticeMessage = "Change unconfirmed. Keep all passkeys and check account and vault access."
+                }
+                throw error
+            }
+        }
+    }
+
+    public func replaceRecoveryCredentials(count: UInt8) async {
+        recoveryPasskeys = nil
+        testedRecoveryHandle = nil
+        await performBusyAction {
+            do {
+                try await client.replacePasskeys(count: count, settings: AccountRecovery.settings("Device"), provider: AccountRecovery())
+            } catch {
+                trustAnchor = try? await client.trustAnchor()
+                throw error
+            }
+            await loadUnlockedWorkspace(syncNetwork: true)
             noticeMessage = "Recovery credentials replaced and owned vault keys rotated."
         }
     }

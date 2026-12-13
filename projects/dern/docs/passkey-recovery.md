@@ -58,6 +58,39 @@ number. Keep the raw assertion and client data private.
   recovery set. Verify a current credential and enrol replacements.
   Record the new anchor independently. Revoke compromised devices too.
 
+## Managing recovery passkeys
+
+On an enrolled full device open **Devices → Manage recovery passkeys**.
+In the native iOS app use **Account and Devices**. Update your recovery
+clients first. Older clients only see the initial set for a signing root
+and cannot recover with a passkey added later to that root.
+
+- **Test passkey** asks you to select a credential. A check mark identifies
+  the matching entry after the credential opens its encrypted account keys.
+  The short label is local to Dern and may differ from your provider's label.
+  This test does not add a device or test syncing to a new device.
+- **Add passkey** verifies one current credential, then saves and verifies
+  a new one. All existing credentials keep working. Each of the up to eight
+  credentials can independently recover the account. Prefer a separate
+  provider or security key. Test it on another device.
+- **Replace** retires the selected entry. Verify every passkey you are
+  keeping, once each, in any order. When replacing your only credential,
+  verify that one first. Save and verify the replacement.
+- **Remove** also requires every remaining passkey. You cannot remove the
+  last one. Use **Replace all** if you have one working credential but
+  cannot verify the others and want to start a new set.
+
+Replacement and removal rotate account and owned vault keys. They require
+authority over all known vaults and cannot run in Travel Mode. Save the new
+fingerprint independently. A retired credential can still open old copies.
+Revoke lost devices separately. Removing an entry from Dern leaves the
+credential with its provider.
+
+Make one change at a time. If verification fails, the app closes or the
+connection drops, keep all credentials. Reload the set, test the passkeys
+and check vault access before retrying. A saved passkey can exist without
+a confirmed enrolment. A rotation may have finished for only some vaults.
+
 ## What the PDS can see
 
 Treat the personal data server (PDS) as hostile. It can copy records and

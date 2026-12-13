@@ -591,6 +591,9 @@ pub trait PinStore: Send + Sync {
 /// Anti-rollback high-water marks and remembered device revocations.
 #[async_trait]
 pub trait RollbackStore: Send + Sync {
+    /// Accept only extensions of the last signed recovery set seen for this root.
+    /// Each digest covers an ordered prefix, including the new head.
+    async fn observe_recovery(&self, root: &str, prefixes: &[[u8; 32]]) -> Result<()>;
     /// Newest accepted version of each item of a vault.
     async fn item_high_water(&self, vault: &VaultRef) -> Result<BTreeMap<String, ItemMark>>;
     /// Records the newest accepted versions of a vault's items.

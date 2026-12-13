@@ -132,7 +132,10 @@ specs (see [docs/security-design.md](docs/security-design.md) for details):
 
 - **Account recovery.** Verified credentials unlock the root signing and
   account KEM keys locally for account operations. The local device
-  keyring has its own protection.
+  keyring has its own protection. Mobile clients can add or test a recovery
+  credential without rotating keys. Removing or replacing one rotates keys
+  after verification of the credentials being kept. Update recovery clients
+  before relying on a newly added passkey.
 - **No silent third-party TOFU.** External accounts require explicit
   out-of-band fingerprint confirmation (`dern anchor` or `_dern.<handle>` DNS
   TXT) before keys are wrapped or shared vaults opened; confirmed contacts sync
@@ -160,7 +163,7 @@ Schemas live in [`lexicons/`](lexicons/) (NSID authority
 | `.root` | public repo | Root ML-DSA-65 and account X-Wing public keys (`rkey = self`) |
 | `.rootRotation` | public repo | Signed `RootRotationRecord` key transition (`rkey = r<seq>`) |
 | `.device` / `.revocation` | public repo | Device certificates (root or device-vouched) and revocations |
-| `.passkeyRecovery` | personal vault | Root-signed set of independent PRF envelopes keyed by the root digest |
+| `.passkeyRecovery` | personal vault | Root-signed PRF envelopes keyed by root digest, with append generations suffixed by slot count |
 | `.vault` / `.pairing` | space types | Space declarations for vaults and ephemeral pairing mailboxes |
 | `.meta` | vault space | Membership log entry with encrypted vault name (`rkey = s<seq>`) |
 | `.envelope` | vault space | Vault key wrapped to one device or account X-Wing key |

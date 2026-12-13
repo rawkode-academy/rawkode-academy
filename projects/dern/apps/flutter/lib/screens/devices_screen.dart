@@ -7,6 +7,7 @@ import '../bridge/models.dart';
 import '../design_system/design_system.dart';
 import '../security/qr_code.dart';
 import '../state/dern_controller.dart';
+import 'recovery_passkeys.dart';
 
 /// Devices, vouch-tree cascade revocation, QR SAS pairing, shared vault
 /// members, offline outbox, and concurrent edit conflict resolution.
@@ -157,9 +158,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
     if (!mounted || count == null) return;
     setState(() => _replacing = true);
     try {
-      await ctrl.bridge.replacePasskeys(count);
-      await ctrl.refreshDevices();
-      await ctrl.refreshVaults();
+      await ctrl.withRecoveryRotation(() => ctrl.bridge.replacePasskeys(count));
       ctrl.setNotice('Recovery credentials replaced. Save the new account fingerprint independently.');
     } catch (e) {
       if (e is DernBridgeException && e.code == 'PASSKEY_FAILED') {
@@ -182,9 +181,14 @@ class _DevicesScreenState extends State<DevicesScreen> {
     return DernPage(
       maxWidth: 780,
       children: <Widget>[
+        if (ctrl.backendMode == BackendMode.nativeMethodChannel)
+          RecoveryPasskeyManager(
+            key: ValueKey((ctrl.account?.did, _replacing)),
+            controller: ctrl,
+          ),
         OutlinedButton(
           onPressed: _replacing || _pairingBusy ? null : () => _replaceCredentials(ctrl),
-          child: const Text('Replace recovery credentials'),
+          child: const Text('Replace all recovery credentials'),
         ),
         DernSection(
           title: 'Enrolled devices (${devices.length})',

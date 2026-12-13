@@ -4,7 +4,7 @@
   "defs": {
     "main": {
       "type": "record",
-      "description": "Root-signed recovery envelopes in the personal vault. All byte strings use unpadded base64url.",
+      "description": "Root-signed recovery envelopes in the personal vault. The root digest identifies the initial set. Each append adds a dot and the new slot count to that digest. All byte strings use unpadded base64url.",
       "key": "any",
       "record": {
         "type": "object",

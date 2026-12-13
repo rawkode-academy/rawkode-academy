@@ -27,6 +27,8 @@ mod account;
 mod enterprise;
 mod items;
 mod passkeys;
+mod recovery;
+pub use recovery::RecoveryEdit;
 mod sync;
 
 #[cfg(test)]

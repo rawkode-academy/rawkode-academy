@@ -35,7 +35,7 @@ pub fn prf_input(did: &str, rp: &str) -> [u8; 32] {
 /// the platform together, requesting a discoverable credential and required UV.
 pub struct Challenge<'a> {
     did: &'a str,
-    rp: &'a str,
+    pub(crate) rp: &'a str,
     origin: &'a str,
     android_original: Option<&'a str>,
     nonce: [u8; 32],
@@ -164,6 +164,12 @@ pub struct Factor {
 }
 
 impl Factor {
+    /// Public, account-scoped identifier. Never expose the underlying credential ID.
+    #[must_use]
+    pub fn handle(&self) -> String {
+        crate::encoding::b64(&self.handle)
+    }
+
     /// Consume a verified assertion's raw credential ID and PRF first result.
     /// Missing extension output is an error even for a valid login.
     fn from_verified_assertion(
@@ -192,6 +198,21 @@ impl Factor {
         })
     }
 
+    fn seal_slot(&self, scope: &[u8; 32], root: &VerifyingKey, seeds: &[u8]) -> Result<Slot> {
+        if &self.scope != scope {
+            return Err(Error::Protocol("wrong recovery account or RP".into()));
+        }
+        let context = self.context(root);
+        let key = self.key.derive(context.as_bytes());
+        let (nonce, ct) = key.seal(context.as_bytes(), seeds);
+        Ok(Slot {
+            handle: self.handle.into(),
+            public_key: self.public_key.clone(),
+            nonce,
+            ct,
+        })
+    }
+
     fn context(&self, root: &VerifyingKey) -> Transcript {
         let mut t = Transcript::new("dern/v1/recovery-envelope");
         t.append("scope", &self.scope)
@@ -201,7 +222,7 @@ impl Factor {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Slot {
     handle: Bytes,
@@ -209,6 +230,15 @@ struct Slot {
     public_key: Bytes,
     nonce: Bytes,
     ct: Bytes,
+}
+
+impl Slot {
+    fn append_to(&self, t: &mut Transcript) {
+        t.append("handle", self.handle.as_slice())
+            .append("publicKey", self.public_key.as_slice())
+            .append("nonce", self.nonce.as_slice())
+            .append("ct", self.ct.as_slice());
+    }
 }
 
 /// The entire set is signed together so a host cannot splice or omit slots.
@@ -226,24 +256,64 @@ impl RecoverySet {
         crate::encoding::b64(&crate::encoding::sha256(root.as_slice()))
     }
 
+    // The original (unsuffixed) record remains readable by older clients.
+    // Each append occupies a unique, create-only slot for its signed count.
+    pub(crate) fn append_rkey(&self, root: &VerifyingKey) -> String {
+        format!("{}.{}", Self::rkey(root), self.slots.len())
+    }
+
+    fn generation(suffix: &str) -> Result<usize> {
+        suffix
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (2..=MAX_FACTORS).contains(n) && n.to_string() == suffix)
+            .ok_or_else(|| Error::Protocol("invalid recovery generation".into()))
+    }
+
     pub(crate) fn from_snapshot(
         snapshot: &crate::ports::VaultSnapshot,
         did: &str,
         root: &VerifyingKey,
+        scope: &[u8],
     ) -> Result<Self> {
         let rkey = Self::rkey(root);
-        let mut records = snapshot
+        let prefix = format!("{rkey}.");
+        let mut generations = std::collections::BTreeMap::new();
+        for rec in snapshot
             .repos
             .iter()
             .filter(|repo| repo.did == did)
             .flat_map(|repo| &repo.records)
-            .filter(|rec| rec.collection == nsid::PASSKEY_RECOVERY && rec.rkey == rkey);
-        let set = records
-            .next()
+            .filter(|rec| rec.collection == nsid::PASSKEY_RECOVERY)
+        {
+            let n = if rec.rkey == rkey {
+                0
+            } else if let Some(suffix) = rec.rkey.strip_prefix(&prefix) {
+                Self::generation(suffix)?
+            } else {
+                continue;
+            };
+            if generations.insert(n, rec).is_some() {
+                return Err(Error::Protocol("ambiguous passkey recovery".into()));
+            }
+        }
+        let mut set: Self = generations
+            .remove(&0)
             .ok_or_else(|| Error::NotFound("passkey recovery".into()))?
             .parse()?;
-        if records.next().is_some() {
-            return Err(Error::Protocol("ambiguous passkey recovery".into()));
+        set.verify(scope, root)?;
+        for (n, record) in generations {
+            let next: Self = record.parse()?;
+            if n != set.slots.len() + 1
+                || next.slots.len() != n
+                || !next.slots.starts_with(&set.slots)
+            {
+                return Err(Error::Protocol(
+                    "missing or conflicting recovery generation".into(),
+                ));
+            }
+            next.verify(scope, root)?;
+            set = next;
         }
         Ok(set)
     }
@@ -266,12 +336,55 @@ impl RecoverySet {
                     "invalid or duplicate recovery credential".into(),
                 ));
             }
-            t.append("handle", s.handle.as_slice())
-                .append("publicKey", s.public_key.as_slice())
-                .append("nonce", s.nonce.as_slice())
-                .append("ct", s.ct.as_slice());
+            s.append_to(&mut t);
         }
         Ok(t)
+    }
+
+    pub(crate) fn handles(&self) -> Vec<String> {
+        self.slots
+            .iter()
+            .map(|s| crate::encoding::b64(s.handle.as_slice()))
+            .collect()
+    }
+
+    // Within a signing root the ordered slots are append-only. Their signed
+    // count is the generation. Pin the digest of each observed prefix so a
+    // fork or a shorter set cannot silently replace it on this device.
+    pub(crate) async fn observe<T: crate::ports::RollbackStore>(
+        &self,
+        trust: &T,
+        scope: &[u8],
+        root: &VerifyingKey,
+    ) -> Result<()> {
+        let mut prefixes = Vec::new();
+        let mut t = Transcript::new("dern/v1/recovery-set");
+        t.append("scope", scope).append("root", root.as_slice());
+        for slot in &self.slots {
+            slot.append_to(&mut t);
+            prefixes.push(t.digest());
+        }
+        trust.observe_recovery(&Self::rkey(root), &prefixes).await
+    }
+
+    pub(crate) fn revision(&self) -> String {
+        crate::encoding::b64(&crate::encoding::sha256(self.sig.as_slice()))
+    }
+
+    pub(crate) fn append(
+        &mut self,
+        did: &str,
+        rp: &str,
+        account: &AccountKeys,
+        factor: &Factor,
+    ) -> Result<()> {
+        let root = account.root().verifying_key();
+        let scope = prf_input(did, rp);
+        self.slots
+            .push(factor.seal_slot(&scope, &root, account.export().as_slice())?);
+        let transcript = self.transcript(&scope, &root)?;
+        self.sig = account.root().sign(transcript.as_bytes());
+        Ok(())
     }
 
     pub(crate) fn seal(
@@ -288,21 +401,10 @@ impl RecoverySet {
         let scope = prf_input(did, rp);
         let root = account.root().verifying_key();
         let seeds = account.export();
-        let mut slots = Vec::new();
-        for f in factors {
-            if f.scope != scope {
-                return Err(Error::Protocol("wrong recovery account or RP".into()));
-            }
-            let context = f.context(&root);
-            let key = f.key.derive(context.as_bytes());
-            let (nonce, ct) = key.seal(context.as_bytes(), seeds.as_slice());
-            slots.push(Slot {
-                handle: f.handle.into(),
-                public_key: f.public_key.clone(),
-                nonce,
-                ct,
-            });
-        }
+        let slots = factors
+            .iter()
+            .map(|f| f.seal_slot(&scope, &root, seeds.as_slice()))
+            .collect::<Result<Vec<_>>>()?;
         let mut set = Self {
             ty: nsid::PASSKEY_RECOVERY.into(),
             slots,
@@ -320,6 +422,15 @@ impl RecoverySet {
         root: &VerifyingKey,
         proof: Proof<'_>,
     ) -> Result<AccountKeys> {
+        self.prove(did, root, proof).map(|(account, _)| account)
+    }
+
+    pub(crate) fn prove(
+        &self,
+        did: &str,
+        root: &VerifyingKey,
+        proof: Proof<'_>,
+    ) -> Result<(AccountKeys, Factor)> {
         let rp = proof.challenge.rp;
         let scope = prf_input(did, rp);
         self.verify(&scope, root)?;
@@ -332,7 +443,8 @@ impl RecoverySet {
         let factor = proof
             .challenge
             .finish(&slot.public_key, proof.assertion, proof.output)?;
-        self.open_verified(&scope, root, &factor)
+        let account = self.open_verified(&scope, root, &factor)?;
+        Ok((account, factor))
     }
 
     pub(crate) fn verify(&self, scope: &[u8], root: &VerifyingKey) -> Result<()> {
@@ -503,12 +615,76 @@ mod tests {
 
     proptest::proptest! {
         #[test]
+        fn only_canonical_generation_numbers_are_accepted(
+            suffix in proptest::prop_oneof!["[+0-9.]{0,22}", "[0-9]", ".{0,64}"]
+        ) {
+            let expected = (2..=MAX_FACTORS).find(|n| n.to_string() == suffix);
+            proptest::prop_assert_eq!(RecoverySet::generation(&suffix).ok(), expected);
+        }
+
+        #[test]
         fn only_exact_prf_outputs_are_accepted(len in 0usize..128) {
             let result = Factor::from_verified_assertion(
                 "did:example:alice", "dern.example", b"id", Zeroizing::new(vec![7; len])
             );
             proptest::prop_assert_eq!(result.is_ok(), len == 32);
         }
+    }
+
+    #[test]
+    fn appended_sets_require_every_signed_prefix() {
+        use crate::ports::{RepoSnapshot, VaultSnapshot};
+        use crate::records::{RawRecord, to_value};
+        let account = AccountKeys::generate();
+        let root = account.root().verifying_key();
+        let did = "did:plc:alice";
+        let rp = "dern.example";
+        let factor = |id| {
+            Factor::from_verified_assertion(did, rp, &[id], Zeroizing::new(vec![id; 32])).unwrap()
+        };
+        let record = |set: &RecoverySet, rkey: String| RawRecord {
+            collection: nsid::PASSKEY_RECOVERY.into(),
+            rkey,
+            value: to_value(set),
+        };
+        let read = |records| {
+            RecoverySet::from_snapshot(
+                &VaultSnapshot {
+                    vault: crate::vault::VaultRef::parse(&format!(
+                        "at:space/{did}/{}/personal",
+                        nsid::VAULT_SPACE
+                    ))
+                    .unwrap(),
+                    repos: vec![RepoSnapshot {
+                        did: did.into(),
+                        records,
+                        rev: None,
+                    }],
+                },
+                did,
+                &root,
+                &prf_input(did, rp),
+            )
+        };
+        let mut set = RecoverySet::seal(did, rp, &account, &[factor(1)]).unwrap();
+        let base = record(&set, RecoverySet::rkey(&root));
+        set.append(did, rp, &account, &factor(2)).unwrap();
+        let second = record(&set, set.append_rkey(&root));
+        set.append(did, rp, &account, &factor(3)).unwrap();
+        let third = record(&set, set.append_rkey(&root));
+        let accepted = read(vec![third.clone(), base.clone(), second.clone()]).unwrap();
+        assert_eq!(accepted.revision(), set.revision());
+        assert!(read(vec![base.clone(), third]).is_err());
+        assert!(read(vec![base.clone(), second.clone(), second.clone()]).is_err());
+        let other = RecoverySet::seal(did, rp, &account, &[factor(1), factor(2)]).unwrap();
+        assert!(read(vec![base.clone(), record(&other, other.append_rkey(&root))]).is_err());
+        let mut invalid = second;
+        invalid.value["sig"] = serde_json::json!("AA");
+        assert!(read(vec![base, invalid]).is_err());
+        for id in 4..=8 {
+            set.append(did, rp, &account, &factor(id)).unwrap();
+        }
+        assert!(set.append(did, rp, &account, &factor(9)).is_err());
     }
 
     #[test]

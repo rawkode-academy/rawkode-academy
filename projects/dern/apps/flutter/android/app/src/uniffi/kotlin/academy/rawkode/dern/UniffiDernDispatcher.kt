@@ -1,6 +1,7 @@
 package academy.rawkode.dern
 
 import academy.rawkode.dern.core.PasskeySetup
+import academy.rawkode.dern.core.RecoveryAction
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -682,6 +683,21 @@ private class UniffiDernDispatcher(
             "previewRevokeDevice" -> revokePreviewMap(
                 client.previewRevokeDevice(call.argument<String>("deviceId") ?: ""),
             )
+            "recoveryPasskeys" -> client.recoveryPasskeys().let {
+                mapOf("revision" to it.revision, "handles" to it.handles)
+            }
+            "manageRecoveryPasskey" -> {
+                val provider = AccountRecovery(activity)
+                val action = RecoveryAction.valueOf(requireNotNull(call.argument<String>("action")).uppercase())
+                val verified = provider.perform {
+                    client.manageRecoveryPasskey(
+                        action, requireNotNull(call.argument<String>("revision")),
+                        call.argument<String>("target"), provider.settings("Device"), provider
+                    )
+                }
+                if (action != RecoveryAction.TEST) LoginIndex.clear()
+                verified
+            }
             "replacePasskeys" -> {
                 val provider = AccountRecovery(activity)
                 val count = requireNotNull(call.argument<Int>("count"))

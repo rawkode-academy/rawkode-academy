@@ -191,8 +191,20 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             return Err(Error::Protocol("unexpected recovery vault".into()));
         }
         let did = &self.me.did;
-        RecoverySet::from_snapshot(&snapshot, did, root)?
-            .verify(&crate::recovery_prf::prf_input(did, rp), root)
+        let received = RecoverySet::from_snapshot(
+            &snapshot,
+            did,
+            root,
+            &crate::recovery_prf::prf_input(did, rp),
+        )?;
+        if received.revision() != set.revision() {
+            return Err(Error::Protocol(
+                "unexpected recovery set on read-back".into(),
+            ));
+        }
+        received
+            .observe(&self.trust, &crate::recovery_prf::prf_input(did, rp), root)
+            .await
     }
 
     /// Recover with one independent passkey. Never fall back to a password.
@@ -222,8 +234,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         if snapshot.vault != personal {
             return Err(Error::Protocol("unexpected recovery vault".into()));
         }
-        let set = RecoverySet::from_snapshot(&snapshot, &did, &verified.root)?;
+        let scope = proof.challenge.input();
+        let set = RecoverySet::from_snapshot(&snapshot, &did, &verified.root, &scope)?;
         let account = set.recover(&did, &verified.root, proof)?;
+        set.observe(&trust, &scope, &verified.root).await?;
         if account.account().public_key() != verified.account_key {
             return Err(Error::Protocol("wrong recovery account key".into()));
         }
@@ -257,8 +271,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         if snapshot.vault != personal {
             return Err(Error::Protocol("unexpected recovery vault".into()));
         }
-        let set = RecoverySet::from_snapshot(&snapshot, did, &verified.root)?;
+        let scope = proof.challenge.input();
+        let set = RecoverySet::from_snapshot(&snapshot, did, &verified.root, &scope)?;
         let account = set.recover(did, &verified.root, proof)?;
+        set.observe(&self.trust, &scope, &verified.root).await?;
         if account.account().public_key() != verified.account_key {
             return Err(Error::Protocol("wrong recovery account key".into()));
         }
@@ -275,6 +291,16 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         factors: &[Factor],
     ) -> Result<RootRotationRecord> {
         let old = self.authorise_passkey(proof).await?;
+        self.rotate_recovery(&old, rp, factors, None).await
+    }
+
+    pub(super) async fn rotate_recovery(
+        &self,
+        old: &AccountKeys,
+        rp: &str,
+        factors: &[Factor],
+        expected: Option<&str>,
+    ) -> Result<RootRotationRecord> {
         let did = &self.me.did;
         let next = AccountKeys::generate();
         let root = next.root().verifying_key();
@@ -298,7 +324,10 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         }
         self.publish_recovery_set(&personal, rp, &root, &set)
             .await?;
-        let record = self.rotate_root_key(&old, &next).await?;
+        if let Some(revision) = expected {
+            self.recovery_edit(rp).await?.check_revision(revision)?;
+        }
+        let record = self.rotate_root_key(old, &next).await?;
         for v in &vaults {
             let view = self.open_for_write(v).await?;
             self.require_authority_owner(&view)?;
