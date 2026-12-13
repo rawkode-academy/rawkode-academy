@@ -349,11 +349,13 @@ class CredentialCreateActivity : FragmentActivity() {
             caller.packageName,
             caller.certSha256s.firstOrNull(),
         )
+        // CreatePasswordRequest exposes an origin but no document title.
+        val name = if (caller.webDomain.isNullOrBlank()) saveTarget.name else ""
 
         fun showUnlockOrForm() {
             lifecycleScope.launch {
                 if (client.status() == DeviceStatus.UNLOCKED) {
-                    showPasswordCreateSheet(pwRequest, saveTarget.name, saveTarget.url, preferredVault)
+                    showPasswordCreateSheet(pwRequest, name, saveTarget.url, preferredVault)
                 } else {
                     renderUnlockSheet(
                         scaffold = scaffold,
@@ -363,7 +365,7 @@ class CredentialCreateActivity : FragmentActivity() {
                         reason = "To save login for ${caller.displayLabel}",
                     ) {
                         lifecycleScope.launch {
-                            showPasswordCreateSheet(pwRequest, saveTarget.name, saveTarget.url, preferredVault)
+                            showPasswordCreateSheet(pwRequest, name, saveTarget.url, preferredVault)
                         }
                     }
                 }
@@ -432,7 +434,7 @@ class CredentialCreateActivity : FragmentActivity() {
                 context = this,
                 colors = colors,
                 label = "Item name",
-                initialValue = suggestedName.ifBlank { pwRequest.id },
+                initialValue = suggestedName,
                 onChanged = { syncButton() },
             )
             userInput = labeledInput(
@@ -454,17 +456,14 @@ class CredentialCreateActivity : FragmentActivity() {
                 syncButton()
                 lifecycleScope.launch {
                     try {
-                        val existing = runCatching {
-                            client.item(target.reference, trimmedName)
-                        }.getOrNull()
                         val input = mergeLoginItem(
-                            existing = existing,
+                            existing = null,
                             name = trimmedName,
                             username = username,
                             password = pwRequest.password,
                             url = targetUrl,
                         )
-                        client.putItem(target.reference, input)
+                        client.createLogin(target.reference, input)
                         LoginIndex.clear()
                         val res = Intent()
                         PendingIntentHandler.setCreateCredentialResponse(res, CreatePasswordResponse())

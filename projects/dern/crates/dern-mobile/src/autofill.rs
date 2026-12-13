@@ -139,7 +139,7 @@ impl DernClient {
                     name: name.to_owned(),
                     username: USERNAME_FIELDS
                         .iter()
-                        .find_map(|k| pt.fields.get(*k))
+                        .find_map(|k| pt.fields.get(*k).filter(|s| !s.trim().is_empty()))
                         .cloned(),
                     url: pt.fields.get(URL_FIELD).cloned(),
                     url_bindings: url_entries_of(&pt.urls),
@@ -295,7 +295,7 @@ impl DernClient {
                     name: name.to_owned(),
                     username: USERNAME_FIELDS
                         .iter()
-                        .find_map(|k| pt.fields.get(*k))
+                        .find_map(|k| pt.fields.get(*k).filter(|s| !s.trim().is_empty()))
                         .cloned(),
                     url: pt.fields.get(URL_FIELD).cloned(),
                     url_bindings: url_entries_of(&pt.urls),
@@ -312,9 +312,17 @@ impl DernClient {
 
     /// Vaults this account can write to, for saving a new login.
     pub async fn writable_vaults(&self) -> Result<Vec<crate::VaultSummary>> {
-        Ok(self
-            .vaults()
-            .await?
+        // Picker hints only. Every actual save still checks fresh membership.
+        let cached = self.cached_vaults().await.unwrap_or_default();
+        let vaults = if cached
+            .iter()
+            .any(|v| v.role == "owner" || v.role == "writer")
+        {
+            cached
+        } else {
+            self.vaults().await?
+        };
+        Ok(vaults
             .into_iter()
             .filter(|v| v.role == "owner" || v.role == "writer")
             .collect())

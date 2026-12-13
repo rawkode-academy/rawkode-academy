@@ -96,6 +96,7 @@ class DernApplication : Application() {
      * sensitive clipboard entries, bumps [lockEpoch], and locks the native client.
      */
     fun lockNow() {
+        allowScreenCapture(false)
         cancelAutoLock()
         runtime.onLock(this)
         _lockEpoch.update { it + 1 }
@@ -106,6 +107,7 @@ class DernApplication : Application() {
      * and bumps [lockEpoch] after a full local account reset (e.g. PDS purge).
      */
     fun onAccountReset() {
+        allowScreenCapture(false)
         cancelAutoLock()
         runtime.onAccountReset(this)
         _lockEpoch.update { it + 1 }
@@ -149,8 +151,27 @@ class DernApplication : Application() {
         )
     }
 
+    // Only resumed windows may opt out of capture protection for this unlock.
+    @Volatile
+    var screenshotsAllowed = false
+        private set
+    private val resumed = mutableSetOf<Activity>()
+    private val mainHandler by lazy { android.os.Handler(mainLooper) }
+
+    fun allowScreenCapture(allowed: Boolean) {
+        screenshotsAllowed = allowed
+        mainHandler.post { resumed.forEach { protectWindow(it, !screenshotsAllowed) } }
+    }
+
+    private fun protectWindow(activity: Activity, secure: Boolean) {
+        val flag = android.view.WindowManager.LayoutParams.FLAG_SECURE
+        if (secure) activity.window.addFlags(flag) else activity.window.clearFlags(flag)
+    }
+
     private val lifecycleCallbacks = object : ActivityLifecycleCallbacks {
-        override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
+        override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
+            if (Build.VERSION.SDK_INT >= 33) activity.setRecentsScreenshotEnabled(false)
+        }
 
         override fun onActivityStarted(activity: Activity) {
             checkAutoLockDeadline()
@@ -166,9 +187,14 @@ class DernApplication : Application() {
 
         override fun onActivityResumed(activity: Activity) {
             checkAutoLockDeadline()
+            resumed.add(activity)
+            protectWindow(activity, !screenshotsAllowed)
         }
 
-        override fun onActivityPaused(activity: Activity) {}
+        override fun onActivityPaused(activity: Activity) {
+            resumed.remove(activity)
+            protectWindow(activity, true)
+        }
 
         override fun onActivityStopped(activity: Activity) {
             if (activity is MainActivity) {
@@ -192,7 +218,7 @@ class DernApplication : Application() {
         }
 
         override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
-        override fun onActivityDestroyed(activity: Activity) {}
+        override fun onActivityDestroyed(activity: Activity) { resumed.remove(activity) }
     }
 
     private companion object {

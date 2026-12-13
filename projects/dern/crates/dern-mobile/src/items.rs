@@ -230,6 +230,16 @@ impl DernClient {
         })
     }
 
+    /// Save a new login from the autofill sheet. Wait for publication, but
+    /// avoid decrypting and evaluating the item a second time for an unused result.
+    pub async fn create_login(&self, vault: String, input: ItemInput) -> Result<()> {
+        let engine = self.engine().await?;
+        engine
+            .create_login(&VaultRef::parse(&vault)?, to_core(input)?)
+            .await?;
+        Ok(())
+    }
+
     /// Creates or updates an item. The vault's config must accept it.
     pub async fn put_item(&self, vault: String, input: ItemInput) -> Result<ItemDetail> {
         let engine = self.engine().await?;
@@ -246,35 +256,7 @@ impl DernClient {
         let engine = self.engine().await?;
         let vref = VaultRef::parse(&vault)?;
         let name = input.name.trim().to_owned();
-        let mut core_input = to_core_rich(input)?;
-
-        // Preserve attachments from existing item (following link if needed).
-        let view = engine.open_vault(&vref).await?;
-        if let Some(existing) = view
-            .latest
-            .values()
-            .find(|i| !i.plaintext.deleted && i.plaintext.name == name)
-        {
-            if existing.plaintext.kind.as_str() == ItemType::LINK
-                && let Some(target_ref) = existing
-                    .plaintext
-                    .fields
-                    .get("vault")
-                    .and_then(|s| VaultRef::parse(s).ok())
-                && let Some(target_name) = existing.plaintext.fields.get("item")
-                && let Ok(target_view) = engine.open_vault(&target_ref).await
-                && let Some(target_item) = target_view
-                    .latest
-                    .values()
-                    .find(|i| !i.plaintext.deleted && i.plaintext.name == *target_name)
-            {
-                core_input.attachments = target_item.plaintext.attachments.clone();
-            } else {
-                core_input.attachments = existing.plaintext.attachments.clone();
-            }
-        }
-
-        engine.put_rich_item(&vref, core_input).await?;
+        engine.edit_rich_item(&vref, to_core_rich(input)?).await?;
         drop(engine);
         self.item(vault, name).await
     }

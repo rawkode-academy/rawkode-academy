@@ -12,6 +12,7 @@ class PendingSave(
     val webScheme: String?,
     val packageName: String?,
     val certSha256: String?,
+    val pageTitle: String? = null,
 ) {
     fun wipe() {
         password.fill('\u0000')

@@ -554,10 +554,23 @@ class DernController extends ChangeNotifier {
     await _runGuarded(() async {
       saved = await _bridge.putRichItem(vaultRef, input);
       _selectedItem = saved;
-      await _loadVaultItems(vaultRef);
+      // Saving does not change trash or type definitions. Avoid opening
+      // every remote vault just to refresh one item count.
+      final active = await _bridge.items(vaultRef);
+      if (_selectedVault?.reference == vaultRef) {
+        _items = active;
+        _archivedItems = await _bridge.archivedItems(vaultRef);
+        _selectedVault = _selectedVault?.copyWith(itemCount: active.length);
+      }
+      _vaults = [
+        for (final vault in _vaults)
+          if (vault.reference == vaultRef)
+            vault.copyWith(itemCount: active.length)
+          else
+            vault,
+      ];
       _allSearchableItems = await _bridge.searchItems('');
       _applyLocalSearchFilter();
-      _vaults = await _bridge.vaults();
       _notice = 'Saved "${saved!.name}".';
     });
     return saved;

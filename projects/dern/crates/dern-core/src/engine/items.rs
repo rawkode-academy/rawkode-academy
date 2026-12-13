@@ -509,6 +509,24 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         self.put_item_in(&view, input.into(), true).await
     }
 
+    /// Create a login without replacing an existing item or following a shared link.
+    /// Check the name in the same fresh snapshot used to authorize the write.
+    pub async fn create_login(&self, vault: &VaultRef, input: ItemInput) -> Result<ItemRecord> {
+        if input.name.trim().is_empty()
+            || input.name.starts_with('.')
+            || input.kind.as_str() != "#Login"
+        {
+            return Err(Error::Protocol("invalid new login".into()));
+        }
+        let view = self.open_for_write(vault).await?;
+        if find_active_or_archived_by_name(&view, &input.name).is_some() {
+            return Err(Error::Protocol(
+                "Choose a different name for the new login.".into(),
+            ));
+        }
+        self.put_item_in(&view, input.into(), false).await
+    }
+
     /// Creates or updates a full 1Password-class item by name, setting all
     /// rich metadata (`tags`, `favorite`, `archived`, `urls`, `sections`,
     /// `attachments`) and validating against the vault's config.
@@ -517,18 +535,48 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         vault: &VaultRef,
         input: RichItemInput,
     ) -> Result<ItemRecord> {
+        self.write_rich_item(vault, input, false).await
+    }
+
+    /// Update editor fields without re-fetching the vault to preserve attachments.
+    pub async fn edit_rich_item(
+        &self,
+        vault: &VaultRef,
+        input: RichItemInput,
+    ) -> Result<ItemRecord> {
+        self.write_rich_item(vault, input, true).await
+    }
+
+    async fn write_rich_item(
+        &self,
+        vault: &VaultRef,
+        mut input: RichItemInput,
+        preserve_files: bool,
+    ) -> Result<ItemRecord> {
         if input.name.starts_with('.') || input.kind.is_internal() {
-            return Err(Error::Protocol(
-                "item names starting with '.' and dern.* types are reserved".into(),
-            ));
+            return Err(Error::Protocol("reserved item name or type".into()));
         }
-        let view = self.open_for_write(vault).await?;
+        let mut view = self.open_for_write(vault).await?;
         if let Some(link) = view.items().get(input.name.as_str())
             && let Some((target, name)) = trusted_link(&view, link)?
         {
-            let mut input = input;
+            if name.starts_with('.') {
+                return Err(Error::Protocol("reserved link target".into()));
+            }
             input.name = name;
-            return self.put_rich_item_direct(&target, input, None, None).await;
+            view = self.open_for_write(&target).await?;
+            if find_active_or_archived_by_name(&view, &input.name)
+                .is_some_and(|i| i.plaintext.kind.as_str() == ItemType::LINK)
+            {
+                return Err(Error::Protocol("links do not chain".into()));
+            }
+        }
+        if preserve_files
+            && let Some(existing) = find_active_or_archived_by_name(&view, &input.name)
+        {
+            input
+                .attachments
+                .clone_from(&existing.plaintext.attachments);
         }
         self.put_item_in(&view, input, false).await
     }

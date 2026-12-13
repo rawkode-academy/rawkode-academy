@@ -70,6 +70,34 @@ fn personal(did: &str) -> VaultRef {
 }
 
 #[tokio::test]
+async fn autofill_creation_never_replaces_a_matching_title() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let v = personal("did:plc:alice");
+    alice
+        .create_login(&v, login("Sign in", "first"))
+        .await
+        .unwrap();
+    assert!(
+        alice
+            .create_login(&v, login("Sign in", "second"))
+            .await
+            .is_err()
+    );
+    let view = alice.open_vault(&v).await.unwrap();
+    assert_eq!(
+        view.item("Sign in").unwrap().plaintext.fields["password"],
+        "first"
+    );
+    assert!(
+        alice
+            .create_login(&v, login(".reserved", "pw"))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn personal_vault_round_trip_and_updates() {
     let net = MemoryNetwork::new();
     let (alice, _) = account(&net, "did:plc:alice").await;
@@ -3088,6 +3116,10 @@ async fn encrypted_file_attachments_upload_download_tamper_and_delete() {
         .await
         .unwrap();
 
+    alice
+        .edit_rich_item(&team, login("ssh-bundle", "edited").into())
+        .await
+        .unwrap();
     let (meta, decrypted) = bob
         .download_attachment(&team, "ssh-bundle", &att.blob_id)
         .await

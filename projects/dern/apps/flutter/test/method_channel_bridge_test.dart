@@ -201,6 +201,17 @@ void main() {
   });
 
   group('Android Autofill & Credential Manager bridge and AccountSecurityScreen', () {
+    test('screenshot access is explicitly enabled and revoked', () async {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        expect(call.method, 'setScreenshotsAllowed');
+        return (call.arguments as Map<dynamic, dynamic>)['allowed'];
+      });
+      final bridge = MethodChannelBridge(channel: channel);
+      expect(await bridge.setScreenshotsAllowed(true), isTrue);
+      expect(await bridge.setScreenshotsAllowed(false), isFalse);
+    });
+
     test(
         'autofillStatus, requestSetAutofillService, and requestOpenCredentialProviderSettings invoke expected channel methods',
         () async {

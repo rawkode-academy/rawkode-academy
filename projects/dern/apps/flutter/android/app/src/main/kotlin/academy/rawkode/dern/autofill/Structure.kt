@@ -72,7 +72,9 @@ data class LoginForm(
     val identity: IdentityFields = IdentityFields(),
     /** Focused visible text target for explicit `FillRequest.FLAG_MANUAL_REQUEST` when the field is unrecognised. */
     val manualIds: List<AutofillId> = emptyList(),
+    val pageTitle: String? = null,
 ) {
+    val usernameOnly get() = usernameIds.isNotEmpty() && passwordIds.isEmpty() && otpIds.isEmpty()
     val canCreateLogin get() = passwordIds.isNotEmpty() || usernameIds.isNotEmpty()
     val hasLogin get() = canCreateLogin || otpIds.isNotEmpty()
     val hasCard get() = !cards.isEmpty
@@ -88,6 +90,7 @@ private val NON_TEXT_HTML_INPUT_TYPES = setOf(
     "hidden", "submit", "button", "reset", "checkbox", "radio", "file", "image", "range", "color",
 )
 
+private val LOGIN_LABEL = Regex("(?i)user[ _-]?name|e-?mail or (phone|mobile)|phone or e-?mail")
 private val USERNAME_WORDS = Regex("(?i)user|e-?mail|login|account|identifier")
 private val OTP_WORDS = Regex("(?i)one.?time|otp|totp|2fa|mfa|two.?factor|verification.?code|auth.?code")
 private val NEW_PASSWORD_WORDS = Regex("(?i)new.?pass|confirm|sign.?up|register|create")
@@ -143,6 +146,8 @@ fun parseLoginForm(
     val trustedBrowser = TrustedBrowsers.isTrustedBrowser(context, packageName)
 
     val ordered = mutableListOf<Pair<AssistStructure.ViewNode, Kind>>()
+    var documentTitle: String? = null
+    var windowTitle: String? = null
     val seenDomains = LinkedHashSet<String>()
     val seenSchemes = LinkedHashSet<String>()
     var focusedManualId: AutofillId? = null
@@ -162,6 +167,17 @@ fun parseLoginForm(
     }
 
     fun visit(node: AssistStructure.ViewNode, ancestorHidden: Boolean) {
+        if (trustedBrowser && documentTitle == null) {
+            val html = node.htmlInfo
+            val candidate = when (html?.tag?.lowercase()) {
+                "title" -> node.text
+                "html", "#document" -> html.attributes?.firstOrNull {
+                    it.first.equals("title", ignoreCase = true)
+                }?.second ?: node.contentDescription
+                else -> if (node.className == "android.webkit.WebView") node.contentDescription else null
+            }
+            documentTitle = cleanPageTitle(candidate?.toString())
+        }
         node.webDomain
             ?.trim()
             ?.trimEnd('.')
@@ -211,7 +227,11 @@ fun parseLoginForm(
     }
 
     for (i in 0 until structure.windowNodeCount) {
-        visit(structure.getWindowNodeAt(i).rootViewNode, ancestorHidden = false)
+        val window = structure.getWindowNodeAt(i)
+        if (trustedBrowser && structure.windowNodeCount == 1) {
+            windowTitle = cleanPageTitle(window.title?.toString())
+        }
+        visit(window.rootViewNode, ancestorHidden = false)
     }
 
     val conflicting = trustedBrowser && (seenDomains.size > 1 || seenSchemes.size > 1)
@@ -279,6 +299,9 @@ fun parseLoginForm(
         passwordIds = passwordIds,
         otpIds = otpIds,
         newPassword = newPassword,
+        pageTitle = (documentTitle ?: windowTitle)?.takeIf {
+            webDomain != null && !it.equals(webDomain, ignoreCase = true)
+        },
         webDomain = webDomain,
         webScheme = webScheme,
         packageName = packageName,
@@ -307,7 +330,7 @@ fun parseLoginForm(
 }
 
 internal fun includeEmailAsUsername(fields: List<Kind>): Boolean =
-    fields.singleOrNull() == Kind.ID_EMAIL ||
+    fields.filterNot { it == Kind.OTHER_TEXT || it == Kind.NONE }.singleOrNull() == Kind.ID_EMAIL ||
         fields.any { it == Kind.PASSWORD || it == Kind.NEW_PASSWORD || it == Kind.OTP }
 
 private fun isManualTextTarget(node: AssistStructure.ViewNode, kind: Kind): Boolean {
@@ -352,7 +375,7 @@ private fun kindOf(node: AssistStructure.ViewNode): Kind {
         val type = attrs["type"]?.lowercase() ?: "text"
         val autocomplete = attrs["autocomplete"]?.lowercase().orEmpty()
         val words = listOf("name", "id", "autocomplete", "placeholder", "aria-label")
-            .map { attrs[it].orEmpty() } + listOfNotNull(node.hint?.toString(), node.idEntry)
+            .map { attrs[it].orEmpty() } + listOfNotNull(node.hint?.toString(), node.idEntry, node.contentDescription?.toString())
         if (type == "hidden") return Kind.NONE
         hintKind(autocomplete.split(' '))?.let { return it }
         return when {
@@ -360,7 +383,7 @@ private fun kindOf(node: AssistStructure.ViewNode): Kind {
             type == "password" && "new-password" in autocomplete -> Kind.NEW_PASSWORD
             type == "password" && words.any { NEW_PASSWORD_WORDS.containsMatchIn(it) } -> Kind.NEW_PASSWORD
             type == "password" -> Kind.PASSWORD
-            type == "email" -> Kind.ID_EMAIL
+            type == "email" || attrs["inputmode"].equals("email", true) -> Kind.ID_EMAIL
             html.tag.equals("textarea", true) -> classifyWords(words) ?: Kind.NONE
             type == "tel" -> classifyWords(words, default = Kind.ID_PHONE) ?: Kind.ID_PHONE
             type != "text" && type != "number" -> Kind.NONE
@@ -372,7 +395,7 @@ private fun kindOf(node: AssistStructure.ViewNode): Kind {
         }
     }
 
-    val words = listOfNotNull(node.idEntry, node.hint?.toString())
+    val words = listOfNotNull(node.idEntry, node.hint?.toString(), node.contentDescription?.toString())
     val input = node.inputType
     if (input and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_TEXT) {
         when (input and InputType.TYPE_MASK_VARIATION) {
@@ -405,8 +428,8 @@ private fun kindOf(node: AssistStructure.ViewNode): Kind {
 internal fun hintKind(hints: List<String>): Kind? {
     for (h in hints) {
         when (h.lowercase()) {
-            "username", "newusername", "new-username" -> return Kind.USERNAME
-            "emailaddress", "email" -> return Kind.ID_EMAIL
+            "username", "user-name", "identifier", "newusername", "new-username" -> return Kind.USERNAME
+            "emailaddress", "email-address", "email", "e-mail" -> return Kind.ID_EMAIL
             View.AUTOFILL_HINT_CREDIT_CARD_NUMBER.lowercase(), "cc-number" -> return Kind.CC_NUMBER
             View.AUTOFILL_HINT_CREDIT_CARD_SECURITY_CODE.lowercase(), "cc-csc" -> return Kind.CC_CVC
             View.AUTOFILL_HINT_CREDIT_CARD_EXPIRATION_DATE.lowercase(), "cc-exp" -> return Kind.CC_EXPIRY
@@ -440,6 +463,7 @@ internal fun classifyWords(words: List<String>, default: Kind? = null): Kind? = 
     words.any { CC_HOLDER_WORDS.containsMatchIn(it) } -> Kind.CC_HOLDER
     words.any { DOC_NUMBER_WORDS.containsMatchIn(it) } -> Kind.ID_DOC_NUMBER
     words.any { it.equals("email", true) || it.equals("emailAddress", true) } -> Kind.ID_EMAIL
+    words.any { LOGIN_LABEL.containsMatchIn(it) } -> Kind.USERNAME
     words.any { FIRST_NAME_WORDS.containsMatchIn(it) } -> Kind.ID_FIRST_NAME
     words.any { LAST_NAME_WORDS.containsMatchIn(it) } -> Kind.ID_LAST_NAME
     words.any { it.equals("name", true) || FULL_NAME_WORDS.containsMatchIn(it) } -> Kind.ID_FULL_NAME
