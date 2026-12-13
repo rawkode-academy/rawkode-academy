@@ -1,0 +1,73 @@
+#!/lab/bin/busybox sh
+B=/lab/bin/busybox
+$B mkdir -p /proc /sys /dev /mnt /run
+$B mount -t proc proc /proc
+$B mount -t sysfs sysfs /sys
+$B mount -t devtmpfs devtmpfs /dev
+$B mount -t cgroup2 cgroup2 /sys/fs/cgroup
+$B mount -t tracefs tracefs /sys/kernel/tracing || :
+set -e
+$B uname -a
+C=/sys/fs/cgroup
+T=/sys/kernel/tracing
+echo "LAB cgroup controllers: $($B cat "$C/cgroup.controllers")"
+echo +memory > "$C/cgroup.subtree_control"
+while IFS= read -r module; do "$B" insmod "$module"; done < /lab/mod/order
+if ! $B mount -t ext4 -o ro /dev/sda /mnt; then
+  if ! $B mount -t ext4 -o ro /dev/vda /mnt; then
+    echo 'LAB disk mount failed'; $B ls /dev; $B ls -R /lib/modules | $B head -140; $B poweroff -f
+  fi
+fi
+"$B" mkdir -p /tmp
+"$B" chmod 1777 /tmp
+"$B" ln -s /mnt/nix /nix
+echo BPF_VERSION
+/mnt/bpftrace -V
+/mnt/bpftrace -B line /mnt/reclaim.bt >/run/bpftrace.log 2>&1 &
+bpid=$!
+n=0
+until "$B" grep -q RECLAIM_PROBE_READY /run/bpftrace.log; do
+  if ! kill -0 "$bpid" || [ "$n" -ge 80 ]; then
+    cat /run/bpftrace.log 2>/dev/null || "$B" cat /run/bpftrace.log
+    echo BPF_ATTACH_FAILED
+    "$B" poweroff -f
+  fi
+  n=$((n+1)); "$B" sleep 0.25
+done
+set -- base-1 high-1
+for mode in "$@"; do
+  g="$C/lab-$mode"
+  $B mkdir "$g"
+  echo $((160*1024*1024)) >"$g/memory.max"
+  echo 0 >"$g/memory.swap.max"
+  case "$mode" in high*) echo $((40*1024*1024)) >"$g/memory.high";; esac
+  i=$($B echo "$mode" | $B cut -d- -f2)
+  echo "PHASE before $mode"; $B cat "$g/memory.events.local" "$g/memory.pressure"; $B grep -e '^pgscan_direct ' -e '^pgsteal_direct ' -e '^workingset_refault_file ' "$g/memory.stat"
+  if false; then
+    echo 0 >"$T/tracing_on"
+    echo >"$T/trace"
+    echo 8192 >"$T/buffer_size_kb"
+    echo 1 >"$T/events/vmscan/mm_vmscan_direct_reclaim_begin/enable"
+    echo 1 >"$T/events/vmscan/mm_vmscan_direct_reclaim_end/enable"
+    echo 1 >"$T/tracing_on"
+  fi
+  "$B" sh -c 'echo $$ >"$1/cgroup.procs"; exec /reclaim "$2" "$3"' sh "$g" "/mnt/$mode.bin" "$mode"
+  if false; then
+    echo 0 >"$T/tracing_on"
+    echo "TRACE $mode"
+    "$B" awk '
+      /reclaim-lab/ && /mm_vmscan_direct_reclaim_begin/ { starts[$1]=$4+0 }
+      /reclaim-lab/ && /mm_vmscan_direct_reclaim_end/ && ($1 in starts) { lat=($4-starts[$1])*1e6; sum+=lat; if(lat>peak)peak=lat; delete starts[$1]; n++ }
+      END { printf "paired=%d total_ms=%.3f max_us=%.3f\n",n,sum/1000,peak }
+    ' "$T/trace"
+    "$B" grep -m 3 reclaim-lab "$T/trace" || :
+  fi
+  echo "PHASE after $mode"; $B cat "$g/memory.events.local" "$g/memory.pressure"; $B grep -e '^pgscan_direct ' -e '^pgsteal_direct ' -e '^workingset_refault_file ' "$g/memory.stat"
+  echo "ENDPHASE $mode"
+  $B rmdir "$g"
+done
+kill -INT "$bpid"
+wait "$bpid" || :
+"$B" cat /run/bpftrace.log
+echo "LAB COMPLETE"
+$B poweroff -f
