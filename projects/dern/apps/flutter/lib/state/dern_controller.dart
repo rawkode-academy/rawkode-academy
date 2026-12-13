@@ -1092,7 +1092,9 @@ class DernController extends ChangeNotifier {
       final types = selected ? await _bridge.itemTypes(ref) : <ItemTypeInfo>[];
       final search = await _bridge.searchItems('');
       if (session != _session || refresh != _refresh || _busy ||
-          _status != DeviceStatus.unlocked || ref != _selectedVault?.reference) return;
+          _status != DeviceStatus.unlocked || ref != _selectedVault?.reference) {
+        return;
+      }
       _pendingWrites = pending;
       _vaults = [
         for (final v in vaults)
