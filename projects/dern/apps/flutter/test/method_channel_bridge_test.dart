@@ -19,6 +19,23 @@ void main() {
         .setMockMethodCallHandler(channel, null);
   });
 
+  test('Android device name is read from the native bridge and bounded for Dern', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    var name = '  My Pixel  ';
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'localDeviceName') return name;
+      return null;
+    });
+    final ctrl = DernController(bridge: MethodChannelBridge(channel: channel));
+    addTearDown(ctrl.dispose);
+    expect(await ctrl.suggestedDeviceName(), 'My Pixel');
+    name = '📱' * 130;
+    expect(await ctrl.suggestedDeviceName(), '📱' * 128);
+    name = ' ';
+    expect(await ctrl.suggestedDeviceName(), 'Device');
+  });
+
   group('MethodChannelBridge PDS purge and error round-trips', () {
     test('round-trips canonical UniffiDernDispatcher previewPurgePds and purgePdsAndReset shapes',
         () async {

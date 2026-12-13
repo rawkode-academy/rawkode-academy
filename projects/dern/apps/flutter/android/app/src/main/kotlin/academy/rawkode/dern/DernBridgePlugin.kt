@@ -164,6 +164,12 @@ class DernBridgePlugin(
                 clearSensitiveClipboardNow()
                 replySuccess(null)
             }
+            "localDeviceName" -> {
+                val configured = runCatching {
+                    Settings.Global.getString(activity.contentResolver, Settings.Global.DEVICE_NAME)
+                }.getOrNull()
+                replySuccess(configured?.trim()?.takeIf { it.isNotEmpty() } ?: Build.MODEL)
+            }
             "autofillStatus" -> {
                 val am = activity.getSystemService(AutofillManager::class.java)
                 val supported = runCatching { am?.isAutofillSupported == true }.getOrDefault(false)

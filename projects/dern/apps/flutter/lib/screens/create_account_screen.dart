@@ -19,7 +19,7 @@ class CreateAccountScreen extends StatefulWidget {
 
 class _CreateAccountScreenState extends State<CreateAccountScreen> {
   final TextEditingController _handleCtrl = TextEditingController();
-  final TextEditingController _deviceCtrl = TextEditingController(text: 'Dern Device');
+  final TextEditingController _deviceCtrl = TextEditingController();
   final TextEditingController _localPassCtrl = TextEditingController();
   final TextEditingController _confirmLocalPassCtrl = TextEditingController();
 
@@ -27,6 +27,19 @@ class _CreateAccountScreenState extends State<CreateAccountScreen> {
   bool _invalidateOnNewBiometric = false;
   bool _backup = false;
   bool _obscureLocal = true;
+  bool _editedDeviceName = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_prefillDeviceName());
+  }
+
+  Future<void> _prefillDeviceName() async {
+    final name = await widget.controller.suggestedDeviceName();
+    if (!mounted || _editedDeviceName) return;
+    setState(() => _deviceCtrl.text = name);
+  }
 
   @override
   void dispose() {
@@ -107,7 +120,7 @@ class _CreateAccountScreenState extends State<CreateAccountScreen> {
                           key: const Key('create_device_field'),
                           controller: _deviceCtrl,
                           decoration: const InputDecoration(labelText: 'Device name'),
-                          onChanged: (_) => setState(() {}),
+                          onChanged: (_) => setState(() => _editedDeviceName = true),
                         ),
                       ],
                     ),

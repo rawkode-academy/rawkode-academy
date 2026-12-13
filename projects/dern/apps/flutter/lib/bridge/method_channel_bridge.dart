@@ -1158,6 +1158,16 @@ class MethodChannelBridge implements DernBridge {
 
   // ── Android Autofill & Credential Manager ──────────────────────────────────
 
+  Future<String?> localDeviceName() async {
+    try {
+      return await _channel.invokeMethod<String>('localDeviceName');
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
   /// Queries whether Android Autofill is supported on this device and whether
   /// Dern is currently enabled as the system Autofill / Passkey provider.
   Future<Map<String, bool>?> autofillStatus() async {
