@@ -10,15 +10,19 @@ import 'package:sough/bridge/models.dart';
 import 'package:sough/bridge/sough_bridge.dart';
 import 'package:sough/briefings/briefing_android.dart';
 import 'package:sough/briefings/briefing_files.dart';
+import 'package:sough/briefings/briefing_job.dart';
 import 'package:sough/briefings/genfm.dart';
 import 'package:sough/design_system/design_system.dart';
 import 'package:sough/screens/articles_screen.dart';
 import 'package:sough/screens/settings_screen.dart';
 import 'package:sough/state/sough_controller.dart';
 
+import 'script_fixture.dart';
+
 const _key = 'test-key-only';
-const _source = BriefingSource('An article', 1, 0);
-const _created = '{"project":{"project_id":"abc"}}';
+const _source = BriefingSource(['An article'], 0);
+Script get _script =>
+    Script.validate(scriptText('An article'), _source, Hosts.one);
 
 class _Android extends LocalSoughBridge {
   _Android() : super(seedSamples: true);
@@ -145,51 +149,161 @@ void main() {
     },
   );
 
+  test('a lost speech response leaves a durable marker that cannot be submitted again', () async {
+    final dir = await Directory.systemTemp.createTemp('sough-interrupt-');
+    addTearDown(() => dir.delete(recursive: true));
+    final calls = <String>[];
+    final client = MockClient((request) async {
+      calls.add(request.url.path);
+      if (calls.length == 1) {
+        return scriptResponse(request);
+      }
+      throw http.ClientException('sensitive stream failure');
+    });
+    Future<void> run() async {
+      final files = BriefingFiles(dir);
+      await runBriefingJob(
+        files: files,
+        api: ElevenLabs(client, _key),
+        gemini: Gemini(client, 'fake'),
+        pending: await files.pending(),
+        source: _source,
+        hosts: Hosts.one,
+        instructions: '',
+        fromCar: false,
+        cancelled: () => false,
+        progress: (_) {},
+      );
+    }
+
+    await expectLater(
+      run(),
+      throwsA(
+        isA<BriefingError>().having(
+          (e) => e.message,
+          'stage',
+          contains('ElevenLabs dialogue interrupted'),
+        ),
+      ),
+    );
+    expect(await BriefingFiles(dir).pending(), startsWith('dialogue_'));
+    await expectLater(run(), throwsA(isA<BriefingError>()));
+    expect(calls, hasLength(2));
+    expect(await BriefingFiles(dir).episodes(), isEmpty);
+  });
+
   for (final hosts in Hosts.values) {
     test(
-      'GenFM sends only text and ${hosts.name} host mode, no redirect or duplicate create',
+      'separate credentials and one dialogue request for ${hosts.name}',
       () async {
         final requests = <http.Request>[];
-        final api = GenFm(
-          MockClient((r) async {
-            requests.add(r);
-            return http.Response(_created, 200);
-          }),
-          _key,
-        );
-        expect(await api.create(_source, hosts, '  In Scots  '), 'abc');
-        final r = requests.single;
-        expect(r.method, 'POST');
+        final client = MockClient((r) async {
+          requests.add(r);
+          if (requests.length == 1) {
+            return scriptResponse(r, two: hosts == Hosts.two);
+          }
+          return http.Response.bytes(
+            [73, 68, 51],
+            200,
+            headers: {'content-type': 'audio/mpeg'},
+          );
+        });
+        final script = await Gemini(
+          client,
+          'google-test',
+        ).write(_source, hosts, '  In Scots  ');
+        await ElevenLabs(client, _key).speak(script).drain<void>();
+        expect(requests, hasLength(2));
+        final first = requests.first;
+        final last = requests.last;
+        expect(first.url.host, 'generativelanguage.googleapis.com');
+        expect(first.url.path, endsWith(':generateContent'));
+        expect(first.headers['x-goog-api-key'], 'google-test');
+        expect(first.headers.containsKey('xi-api-key'), isFalse);
+        expect(first.body, contains('An article'));
+        expect(first.body, contains('In Scots'));
+        for (final r in requests) {
+          expect(r.method, 'POST');
+          expect(r.followRedirects, isFalse);
+          expect(r.body, isNot(contains('google-test')));
+          expect(r.body, isNot(contains(_key)));
+        }
+        expect(last.url.host, 'api.elevenlabs.io');
+        expect(last.url.path, '/v1/text-to-dialogue');
+        expect(last.headers['xi-api-key'], _key);
+        expect(last.headers.containsKey('x-goog-api-key'), isFalse);
+        final body = jsonDecode(last.body) as Map;
+        expect(body['model_id'], 'eleven_v3');
+        final inputs = body['inputs'] as List;
         expect(
-          r.url.toString(),
-          'https://api.elevenlabs.io/v1/studio/podcasts',
+          inputs.cast<Map>().map((i) => i['voice_id']).toSet(),
+          hasLength(hosts == Hosts.two ? 2 : 1),
         );
-        expect(r.headers['xi-api-key'], _key);
-        expect(r.followRedirects, isFalse);
-        expect(r.body, isNot(contains(_key)));
-        final body = jsonDecode(r.body) as Map<String, dynamic>;
-        expect(body['source'], {'type': 'text', 'text': 'An article'});
-        expect(body['instructions_prompt'], 'In Scots');
-        final type = hosts == Hosts.one ? 'bulletin' : 'conversation';
-        final mode = body['mode'] as Map;
-        expect(mode['type'], type);
-        final voices = mode[type] as Map;
-        expect(voices['host_voice_id'], isNotEmpty);
-        expect(voices.containsKey('guest_voice_id'), hosts == Hosts.two);
-        expect(voices['guest_voice_id'], isNot(voices['host_voice_id']));
+        for (final field in ['article', 'In Scots', 'evidence', 'source']) {
+          expect(last.body, isNot(contains(field)));
+        }
       },
     );
   }
+  test(
+    'reject unsupported evidence, invalid hosts, excessive speech and links',
+    () {
+      final valid = scriptText('An article');
+      for (final text in [
+        valid.replaceFirst('An article', 'invented'),
+        valid.replaceFirst('Here', 'x' * 2001),
+        valid.replaceFirst('Here', 'https://example.com'),
+        valid.replaceFirst('"A"', '"B"'),
+      ]) {
+        expect(
+          () => Script.validate(text, _source, Hosts.one),
+          throwsA(isA<BriefingError>()),
+        );
+      }
+      expect(
+        () => Script.validate(valid, _source, Hosts.two),
+        throwsA(isA<BriefingError>()),
+      );
+    },
+  );
+  test('oversize, malformed, redirect, and denied Gemini results cannot reach ElevenLabs', () async {
+    for (final response in [
+      http.Response('x' * 65537, 200),
+      http.Response('private', 200),
+      http.Response('private', 307),
+      http.Response('private', 403),
+    ]) {
+      var calls = 0;
+      final client = MockClient((r) async {
+        calls++;
+        return response;
+      });
+      await expectLater(
+        Gemini(client, 'fake').write(_source, Hosts.one, ''),
+        throwsA(
+          isA<BriefingError>().having(
+            (e) => e.message,
+            'safe message',
+            allOf(contains('Gemini'), isNot(contains('private'))),
+          ),
+        ),
+      );
+      expect(calls, 1);
+    }
+  });
 
   test(
     'rejects long instructions and invalid IDs before any network call',
     () async {
-      final api = GenFm(
+      final api = ElevenLabs(
         MockClient((r) async => fail('unexpected API request')),
         _key,
       );
       await expectLater(
-        api.create(_source, Hosts.one, 'x' * 3001),
+        Gemini(
+          MockClient((r) async => fail('unexpected request')),
+          'fake',
+        ).write(_source, Hosts.one, 'x' * 3001),
         throwsA(isA<BriefingError>()),
       );
       await expectLater(
@@ -203,7 +317,7 @@ void main() {
     'only known codes are shown and each denied step is identified',
     () async {
       var calls = 0;
-      final api = GenFm(
+      final api = ElevenLabs(
         MockClient((r) async {
           calls++;
           if (calls == 3) return http.Response('{"state":"default"}', 200);
@@ -235,8 +349,8 @@ void main() {
         ),
       );
       await expectLater(
-        api.create(_source, Hosts.one, ''),
-        denied('submit · HTTP 403 · missing_permissions'),
+        api.speak(_script).drain<void>(),
+        denied('dialogue · HTTP 403 · missing_permissions'),
       );
       await expectLater(
         api.snapshot('abc'),
@@ -270,7 +384,7 @@ void main() {
       '<private>',
     ]) {
       var calls = 0;
-      final api = GenFm(
+      final api = ElevenLabs(
         MockClient((r) async {
           calls++;
           expect(r.method, 'GET');
@@ -307,7 +421,7 @@ void main() {
     'never surfaces server echoes or repeats a rejected paid request',
     () async {
       var calls = 0;
-      final api = GenFm(
+      final api = ElevenLabs(
         MockClient((r) async {
           calls++;
           return http.Response('$_key private content', 403);
@@ -315,7 +429,7 @@ void main() {
         _key,
       );
       await expectLater(
-        api.create(_source, Hosts.one, ''),
+        api.speak(_script).drain<void>(),
         throwsA(
           isA<BriefingError>()
               .having((e) => e.message, 'error', isNot(contains(_key)))
@@ -340,7 +454,10 @@ void main() {
         http.Response('{"creation_meta":{"status":"failed"}}', 200),
         http.Response('{}', 200, headers: {'content-type': 'application/json'}),
       ];
-      final api = GenFm(MockClient((_) async => responses.removeAt(0)), _key);
+      final api = ElevenLabs(
+        MockClient((_) async => responses.removeAt(0)),
+        _key,
+      );
       expect(await api.snapshot('abc'), isNull);
       expect(await api.snapshot('abc'), isNull);
       await expectLater(api.snapshot('abc'), throwsA(isA<BriefingError>()));
@@ -378,7 +495,7 @@ void main() {
     final dir = await Directory.systemTemp.createTemp('sough-audio-');
     addTearDown(() => dir.delete(recursive: true));
     final files = BriefingFiles(dir);
-    final api = GenFm(
+    final api = ElevenLabs(
       MockClient(
         (request) async => http.Response.bytes(
           [73, 68, 51],
@@ -402,9 +519,15 @@ void main() {
       addTearDown(ctrl.dispose);
       addTearDown(theme.dispose);
       String? stored;
+      String? google;
       var optedIn = false;
       final messenger = tester.binding.defaultBinaryMessenger;
       messenger.setMockMethodCallHandler(BriefingFiles.channel, (call) async {
+        if (call.method == 'hasGeminiKey') return google != null;
+        if (call.method == 'setGeminiKey') {
+          google = (call.arguments as Map)['key'] as String?;
+          return null;
+        }
         if (call.method == 'hasElevenLabsKey') return stored != null;
         if (call.method == 'readElevenLabsKey') return stored;
         if (call.method == 'autoBriefingsEnabled') return optedIn;
@@ -438,7 +561,17 @@ void main() {
       await tester.pumpAndSettle();
       expect(stored, _key);
       expect(optedIn, isFalse);
-      final check = find.text('Test saved key');
+      final gemini = find.text('Gemini API key');
+      await tester.ensureVisible(gemini);
+      await tester.tap(gemini);
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(field).obscureText, isTrue);
+      await tester.enterText(field, 'another-key');
+      await tester.tap(find.text('Save key'));
+      await tester.pumpAndSettle();
+      expect(google, 'another-key');
+      expect(stored, _key);
+      final check = find.text('Test legacy Studio access');
       await tester.ensureVisible(check);
       var checks = 0;
       await http.runWithClient(
@@ -499,7 +632,7 @@ void main() {
   });
 
   testWidgets(
-    'confirm before sending; resume without paying again, play locally, leave articles unread',
+    'confirm both providers before sending; play locally, leave articles unread',
     (tester) async {
       final bridge = _Android();
       final ctrl = SoughController(bridge: bridge);
@@ -510,7 +643,8 @@ void main() {
       messenger.setMockMethodCallHandler(
         BriefingFiles.channel,
         (call) async => switch (call.method) {
-          'hasElevenLabsKey' || 'acquireBriefing' => true,
+          'hasElevenLabsKey' || 'hasGeminiKey' || 'acquireBriefing' => true,
+          'readGeminiKey' => 'google-test',
           'readElevenLabsKey' => _key,
           _ => null,
         },
@@ -520,10 +654,6 @@ void main() {
       );
       final calls = <http.Request>[];
       final responses = [
-        http.Response(_created, 200),
-        http.Response('busy', 429),
-        http.Response('{"state":"default"}', 200),
-        http.Response('{"snapshots":[{"project_snapshot_id":"snap"}]}', 200),
         http.Response.bytes(
           [73, 68, 51],
           200,
@@ -537,6 +667,7 @@ void main() {
             openFiles: () async => files,
             clientFactory: () => MockClient((request) async {
               calls.add(request);
+              if (calls.length == 1) return scriptResponse(request, two: true);
               return responses.removeAt(0);
             }),
           ),
@@ -556,6 +687,8 @@ void main() {
       await tester.pump(const Duration(milliseconds: 450));
       expect(find.text('Send 2 unread articles?'), findsOneWidget);
       expect(find.textContaining('paid credits'), findsOneWidget);
+      expect(find.textContaining('Google Gemini'), findsOneWidget);
+      expect(find.textContaining('ElevenLabs'), findsOneWidget);
       expect(calls, isEmpty);
       await tester.tap(find.text('Cancel'));
       await tester.pumpAndSettle();
@@ -570,31 +703,21 @@ void main() {
       await tester.pump(const Duration(milliseconds: 500));
       expect(calls, hasLength(2));
       await tester.pump(const Duration(milliseconds: 300));
-      expect(files.project, 'abc');
-      expect(find.textContaining('rate limited'), findsOneWidget);
-      await tester.tap(find.text('Resume existing project'));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 500));
-      expect(calls.map((r) => '${r.method} ${r.url.path}'), [
-        'POST /v1/studio/podcasts',
-        'GET /v1/studio/projects/abc',
-        'GET /v1/studio/projects/abc',
-        'GET /v1/studio/projects/abc/snapshots',
-        'POST /v1/studio/projects/abc/snapshots/snap/stream',
-      ]);
-      expect(calls.first.body, contains('conversation'));
+      expect(calls.last.url.path, '/v1/text-to-dialogue');
       expect(calls.first.body, contains('Explain upgrade risks'));
-      expect(calls.last.body, contains('convert_to_mpeg'));
+      expect(calls.last.body, isNot(contains('Explain upgrade risks')));
+      expect((jsonDecode(calls.last.body) as Map)['inputs'], hasLength(2));
       // Allow the stream cancellation future to cross the fake-clock zone.
       for (var i = 0; i < 4 && files.project != null; i++) {
         await tester.runAsync(() => Future<void>.delayed(Duration.zero));
         await tester.pump(const Duration(milliseconds: 50));
       }
       expect(files.project, isNull);
+      await tester.ensureVisible(find.text('Test episode'));
       await tester.tap(find.text('Test episode'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 500));
-      expect(bridge.played?.id, 'briefing:abc');
+      expect(bridge.played?.id, startsWith('briefing:dialogue_'));
       expect((await bridge.countNewItems()).articles, 2);
     },
   );

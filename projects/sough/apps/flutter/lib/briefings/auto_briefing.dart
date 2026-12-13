@@ -24,6 +24,8 @@ Future<void> startCarBriefing() async {
   var result = 'failed';
   try {
     result = await generateFromCar(controller, client);
+  } on BriefingError catch (e) {
+    result = e.carStatus;
   } catch (_) {
     // Never forward exception strings, keys or source material to a car.
   } finally {
@@ -44,7 +46,9 @@ Future<String> generateFromCar(
   if (!await BriefingFiles.autoEnabled()) return 'disabled';
   final files = await BriefingFiles.open();
   final pending = await files.pending();
-  if (pending != null && !files.isAutoPending()) return 'phone';
+  if (pending != null && (isDialogue(pending) || !files.isAutoPending())) {
+    return 'phone';
+  }
   BriefingSource? source;
   if (pending == null) {
     try {
@@ -55,12 +59,16 @@ Future<String> generateFromCar(
   }
   // Native code checks the key and parked opt-in again before decrypting.
   final key = await BriefingFiles.readKey();
+  final gemini = pending == null
+      ? Gemini(client, await BriefingFiles.readGeminiKey())
+      : null;
   if (source != null && !await files.claimAutoSource(source.text)) {
     return 'unchanged';
   }
   await runBriefingJob(
     files: files,
-    api: GenFm(client, key),
+    api: ElevenLabs(client, key),
+    gemini: gemini,
     pending: pending,
     source: source,
     hosts: Hosts.one,

@@ -58,7 +58,7 @@ internal class AutoBriefings(private val app: SoughApplication) {
         val token = Any()
         if (!acquire(token)) return false
         scope.launch {
-            var message = "Check Studio when parked"
+            var message = "Check briefing and billing when parked"
             try {
                 // Pending IDs survive an interrupted engine. No timer retries
                 // a create: resumption requires a new, explicit user action.
@@ -68,7 +68,8 @@ internal class AutoBriefings(private val app: SoughApplication) {
                     "empty" -> "No unread articles"
                     "large" -> "Too many articles · choose a folder when parked"
                     "unchanged" -> "Already requested · no new charge"
-                    "phone" -> "Resume phone project when parked"
+                    "phone" -> "Check previous request when parked"
+                    "script" -> "Script failed · no audio requested"
                     "disabled" -> "Disabled in Settings"
                     else -> message
                 }
@@ -100,6 +101,7 @@ internal class AutoBriefings(private val app: SoughApplication) {
                                     "briefingDirectory" -> BriefingStorage.directory(app).absolutePath
                                     "autoBriefingsEnabled" -> store.autoEnabled()
                                     "readElevenLabsKey" -> store.readKey()
+                                    "readGeminiKey" -> store.readKey(BriefingStorage.Provider.GEMINI)
                                     "listItems", "getItemDetail" -> dispatcher.dispatch(call)
                                     else -> error("Unsupported briefing operation")
                                 }
