@@ -13,7 +13,8 @@ import (
 // production app signing certificates. Never use an Actions debug key or
 // the Play upload key. With no verified certificate the response is [].
 _dernLinks: #DernLinks & {
-	fingerprints: []
+	// Google Play app signing certificate for academy.rawkode.dern.
+	fingerprints: ["23:E4:4E:4E:FB:88:09:CE:33:41:0D:14:6B:C3:27:82:7A:DE:69:FC:CA:A4:D0:9D:18:18:D4:25:CA:17:38:E0"]
 }
 
 #DernLinks: {
