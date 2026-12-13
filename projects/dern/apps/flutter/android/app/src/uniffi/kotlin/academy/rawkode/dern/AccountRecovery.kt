@@ -6,6 +6,7 @@ import academy.rawkode.dern.core.DernException
 import academy.rawkode.dern.core.RecoveryAssertion
 import academy.rawkode.dern.core.RecoveryProvider
 import academy.rawkode.dern.core.RecoverySettings
+import android.app.AlertDialog
 import android.content.pm.PackageManager
 import androidx.credentials.CreatePublicKeyCredentialRequest
 import androidx.credentials.CreatePublicKeyCredentialResponse
@@ -23,14 +24,18 @@ import androidx.credentials.exceptions.domerrors.SecurityError
 import androidx.credentials.exceptions.publickeycredential.CreatePublicKeyCredentialDomException
 import androidx.credentials.exceptions.publickeycredential.GetPublicKeyCredentialDomException
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.withResumed
 import java.security.MessageDigest
 import java.security.SecureRandom
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -54,6 +59,33 @@ internal class AccountRecovery(private val activity: FragmentActivity) : Recover
     private suspend fun awaitForeground() {
         // The sign-in custom tab or the previous credential sheet may still cover Dern.
         withTimeout(90_000L) { activity.lifecycle.withResumed { Unit } }
+    }
+
+    private suspend fun retryLookup(label: String, mismatch: Boolean): RecoveryResponse.Lookup {
+        awaitForeground()
+        val choice = CompletableDeferred<RecoveryResponse.Lookup>()
+        val reason = if (mismatch) "Android returned a different passkey."
+            else "Android could not find the new passkey."
+        val dialog = AlertDialog.Builder(activity)
+            .setTitle("Verify $label")
+            .setMessage("$reason Wait for $label to appear in your password manager, then retry. " +
+                "You can also browse and select $label. Neither option creates a new passkey.")
+            .setPositiveButton("Retry") { _, _ -> choice.complete(RecoveryResponse.Lookup.EXACT) }
+            .setNeutralButton("Browse") { _, _ -> choice.complete(RecoveryResponse.Lookup.BROWSE) }
+            .setNegativeButton("Cancel") { _, _ -> choice.complete(RecoveryResponse.Lookup.CANCEL) }
+            .setOnCancelListener { choice.complete(RecoveryResponse.Lookup.CANCEL) }
+            .create()
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_DESTROY) choice.complete(RecoveryResponse.Lookup.CANCEL)
+        }
+        activity.lifecycle.addObserver(observer)
+        try {
+            dialog.show()
+            return withTimeoutOrNull(120_000L) { choice.await() } ?: RecoveryResponse.Lookup.CANCEL
+        } finally {
+            activity.lifecycle.removeObserver(observer)
+            dialog.dismiss()
+        }
     }
 
     private fun describe(e: Exception): String {
@@ -94,10 +126,17 @@ internal class AccountRecovery(private val activity: FragmentActivity) : Recover
         return try {
             require(rpId == domain)
             runBlocking(Dispatchers.Main) {
-                val request = RecoveryResponse.verificationRequest(domain, challenge, prfInput)
+                suspend fun lookup(target: ByteArray?): JSONObject {
+                    awaitForeground()
+                    val request = RecoveryResponse.verificationRequest(domain, challenge, prfInput, target)
+                    val credential = manager.getCredential(activity, GetCredentialRequest(
+                        listOf(GetPublicKeyCredentialOption(request.toString()))
+                    )).credential as PublicKeyCredential
+                    return JSONObject(credential.authenticationResponseJson)
+                }
                 var attestation = byteArrayOf()
-                var id: ByteArray? = null
-                if (register) {
+                val id: ByteArray?
+                val assertion = if (register) {
                     // A public, random label distinguishes repeat attempts without exposing the DID.
                     val accountLabel = "Dern " + encode(ByteArray(6).also { SecureRandom().nextBytes(it) })
                     val options = JSONObject()
@@ -118,29 +157,21 @@ internal class AccountRecovery(private val activity: FragmentActivity) : Recover
                     RecoveryResponse.checkRegistration(data)
                     id = bytes(data, "rawId")
                     attestation = bytes(data.getJSONObject("response"), "attestationObject")
-                }
-                stage = if (register) "verification after saving" else "verification"
-                suspend fun discover(): PublicKeyCredential {
-                    awaitForeground()
-                    return manager.getCredential(activity, GetCredentialRequest(
-                        listOf(GetPublicKeyCredentialOption(request.toString()))
-                    )).credential as PublicKeyCredential
-                }
-                val result = try {
-                    discover()
-                } catch (e: NoCredentialException) {
-                    if (!register) throw e
-                    // Allow the provider to index the new resident credential. Never repeat
-                    // creation, or retry cancellation, security errors or a failed assertion.
+                    stage = "verification after saving"
+                    // Give the provider time to publish the new resident credential.
                     delay(1500L)
-                    try {
-                        discover()
-                    } catch (_: NoCredentialException) {
-                        throw RecoveryFailure("The passkey was saved, but Android offered no Dern passkey for verification. PRF support could not be confirmed.")
-                    }
+                    RecoveryResponse.enrolledAssertion(id, { target ->
+                        try {
+                            lookup(target)
+                        } catch (_: NoCredentialException) {
+                            null
+                        }
+                    }, { mismatch -> retryLookup(accountLabel, mismatch) })
+                } else {
+                    id = null
+                    lookup(null)
                 }
                 stage = "verification response"
-                val assertion = JSONObject(result.authenticationResponseJson)
                 val verifiedId = RecoveryResponse.credentialId(assertion, id)
                 val response = assertion.getJSONObject("response")
                 RecoveryAssertion(verifiedId, attestation,

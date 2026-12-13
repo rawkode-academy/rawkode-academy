@@ -1,5 +1,6 @@
 package academy.rawkode.dern
 
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -21,6 +22,50 @@ class RecoveryResponseTest {
         assertEquals("required", request.getString("userVerification"))
         val eval = request.getJSONObject("extensions").getJSONObject("prf").getJSONObject("eval")
         assertEquals(RecoveryResponse.encode(input), eval.getString("first"))
+    }
+
+    @Test fun exactLookupConstrainsOnlyTheId() {
+        val request = RecoveryResponse.verificationRequest("dern.rawkode.academy", ByteArray(32), ByteArray(32), byteArrayOf(-1))
+        val allowed = request.getJSONArray("allowCredentials")
+        assertEquals(1, allowed.length())
+        val descriptor = allowed.getJSONObject(0)
+        assertEquals("_w", descriptor.getString("id"))
+        assertEquals("public-key", descriptor.getString("type"))
+        assertFalse(descriptor.has("transports"))
+    }
+
+    @Test fun staleAndMissingResultsCanRetryTheSameRegistration() = runBlocking {
+        val targets = mutableListOf<String?>()
+        val prompts = mutableListOf<Boolean>()
+        val saved = JSONObject().put("rawId", "_w")
+        val result = RecoveryResponse.enrolledAssertion(byteArrayOf(-1), { target ->
+            targets.add(target?.let { RecoveryResponse.encode(it) })
+            when (targets.size) {
+                1 -> null
+                2 -> JSONObject().put("rawId", "AA")
+                else -> saved
+            }
+        }, { mismatch ->
+            prompts.add(mismatch)
+            if (mismatch) RecoveryResponse.Lookup.EXACT else RecoveryResponse.Lookup.BROWSE
+        })
+        assertEquals(saved, result)
+        assertEquals(listOf("_w", null, "_w"), targets)
+        assertEquals(listOf(false, true), prompts)
+    }
+
+    @Test fun cancellationAndInvalidResponsesStopVerification() {
+        assertThrows(RecoveryFailure::class.java) {
+            runBlocking {
+                RecoveryResponse.enrolledAssertion(byteArrayOf(-1), { JSONObject().put("rawId", "AA") },
+                    { RecoveryResponse.Lookup.CANCEL })
+            }
+        }
+        assertThrows(RecoveryFailure::class.java) {
+            runBlocking {
+                RecoveryResponse.enrolledAssertion(byteArrayOf(-1), { JSONObject() }, { error("unexpected retry") })
+            }
+        }
     }
 
     @Test fun explicitPrfRejectionIsDifferentFromAnUnknownRegistrationCapability() {

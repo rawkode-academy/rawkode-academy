@@ -11,10 +11,11 @@ a backup is optional. If enabled, repeat both steps with an independent
 provider or compatible security key. Either credential can recover the account.
 
 On Android, note the short label shown when saving (for example, `Dern 4wZjV2ka`).
-Select that same label when verifying. The picker can show older credentials
-for the same domain. Dern checks the selected ID against the registration
-and rejects a mismatch. If Android returns no credentials immediately after
-saving, Dern repeats the lookup once without creating another passkey.
+Dern requests the newly saved ID first. If Android cannot find it or returns a
+different ID, wait for that label to appear and choose **Retry** for the same ID
+or **Browse** to select it from the provider. Both keep the original registration
+in memory and reject any other credential. Cancel or leave the dialog idle for
+two minutes to stop the pending verification.
 A saved entry alone does not confirm that account setup completed.
 
 ## Client requirements
