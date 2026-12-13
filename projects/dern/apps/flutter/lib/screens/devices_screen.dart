@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../bridge/dern_bridge.dart';
 import '../bridge/models.dart';
 import '../design_system/design_system.dart';
 import '../security/qr_code.dart';
@@ -160,8 +161,12 @@ class _DevicesScreenState extends State<DevicesScreen> {
       await ctrl.refreshDevices();
       await ctrl.refreshVaults();
       ctrl.setNotice('Recovery credentials replaced. Save the new account fingerprint independently.');
-    } catch (_) {
-      ctrl.setNotice('Replacement was not confirmed. Keep all credentials and verify account and vault access before continuing.');
+    } catch (e) {
+      if (e is DernBridgeException && e.code == 'PASSKEY_FAILED') {
+        ctrl.setError(e.message);
+      } else {
+        ctrl.setNotice('Replacement was not confirmed. Keep all credentials and verify account and vault access before continuing.');
+      }
     } finally {
       if (mounted) setState(() => _replacing = false);
     }
@@ -510,13 +515,19 @@ class _DevicesScreenState extends State<DevicesScreen> {
               FilledButton(
                 onPressed: () async {
                   Navigator.of(ctx).pop();
-                  final res = await ctrl.bridge.revokeDeviceWithPasskey(
-                    deviceId: target.id,
-                  );
-                  await ctrl.refreshDevices();
-                  ctrl.setNotice(
-                    'Revoked ${target.name}; rotated ${res.rotatedVaults.length} vault(s).',
-                  );
+                  try {
+                    final res = await ctrl.bridge.revokeDeviceWithPasskey(
+                      deviceId: target.id,
+                    );
+                    await ctrl.refreshDevices();
+                    ctrl.setNotice(
+                      'Revoked ${target.name}; rotated ${res.rotatedVaults.length} vault(s).',
+                    );
+                  } on DernBridgeException catch (e) {
+                    ctrl.setError(e.code == 'PASSKEY_FAILED'
+                        ? e.message
+                        : 'Revocation was not confirmed. Check device access before continuing.');
+                  }
                 },
                 child: const Text('Revoke device'),
               ),

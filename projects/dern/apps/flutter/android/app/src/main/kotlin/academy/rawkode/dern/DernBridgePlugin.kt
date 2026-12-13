@@ -37,6 +37,8 @@ internal class DernSessionExpiredException(
     cause: Throwable? = null,
 ) : Exception(message, cause)
 
+internal class PasskeyOperationException(val description: String) : Exception()
+
 internal class DernBridgeFailedException(
     message: String,
     cause: Throwable? = null,
@@ -256,6 +258,8 @@ class DernBridgePlugin(
                         replyError("UNIMPLEMENTED", e.message ?: "Method not implemented", null)
                     } catch (e: DernSessionExpiredException) {
                         replyError("SESSION_EXPIRED", e.message ?: "Session expired", null)
+                    } catch (e: PasskeyOperationException) {
+                        replyError("PASSKEY_FAILED", e.description, null)
                     } catch (e: DernBridgeFailedException) {
                         val msg = e.message ?: "Operation failed"
                         val code = if (msg.contains("session expired", ignoreCase = true)) {

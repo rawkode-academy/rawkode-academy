@@ -69,7 +69,7 @@ class _CreateAccountScreenState extends State<CreateAccountScreen> {
                 ),
                 const SizedBox(height: DernSpacing.xs),
                 Text(
-                  'Either credential can recover your account. Use separate providers or a compatible security key. Losing all credentials can lock you out.',
+                  'After signing in, return to Dern. Save each passkey, then verify it with the same provider. Use a different provider or security key for the backup. Losing all credentials can lock you out.',
                   style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                         color: Theme.of(context).colorScheme.onSurfaceVariant,
                       ),
