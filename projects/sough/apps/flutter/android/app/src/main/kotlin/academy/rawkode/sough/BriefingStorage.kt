@@ -16,13 +16,21 @@ internal class BriefingStorage(private val context: Context) {
 
     fun hasKey() = prefs.contains(keyName)
 
+    fun autoEnabled() = hasKey() && prefs.getBoolean("allowAuto", false)
+
+    fun setAutoEnabled(enabled: Boolean) {
+        check(!enabled || hasKey())
+        check(prefs.edit().putBoolean("allowAuto", enabled).commit())
+    }
+
     fun readKey(): String? {
         val encrypted = prefs.getString(keyName, null) ?: return null
         return aead.decrypt(Base64.decode(encrypted, Base64.NO_WRAP), associatedData).decodeToString()
     }
 
     fun setKey(key: String?) {
-        val editor = prefs.edit()
+        // A replacement key needs its own separate paid-generation consent.
+        val editor = prefs.edit().remove("allowAuto")
         if (key == null) {
             editor.remove(keyName)
         } else {

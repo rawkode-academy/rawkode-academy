@@ -1,5 +1,7 @@
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
 
 import '../bridge/models.dart';
@@ -26,6 +28,18 @@ class BriefingFiles {
   static Future<bool> hasKey() async =>
       await channel.invokeMethod<bool>('hasElevenLabsKey') ?? false;
 
+  static Future<bool> autoEnabled() async =>
+      await channel.invokeMethod<bool>('autoBriefingsEnabled') ?? false;
+
+  static Future<void> setAutoEnabled(bool enabled) =>
+      channel.invokeMethod<void>('setAutoBriefingsEnabled', enabled);
+
+  static Future<bool> acquire() async =>
+      await channel.invokeMethod<bool>('acquireBriefing') ?? false;
+
+  static Future<void> release() =>
+      channel.invokeMethod<void>('releaseBriefing');
+
   static Future<String> readKey() async {
     final key = await channel.invokeMethod<String>('readElevenLabsKey');
     if (key == null || key.isEmpty) {
@@ -38,15 +52,34 @@ class BriefingFiles {
   File _audio(String project) =>
       File('${_dir.path}/${GenFm.checkedId(project)}.mp3');
 
-  Future<void> remember(String project) async {
+  // A chargeable car tap is idempotent for the same input, even across a
+  // process restart or a timeout before Studio returns its project ID.
+  Future<bool> claimAutoSource(String text) async {
+    final last = File('${_dir.path}/auto-source');
+    final digest = sha256.convert(utf8.encode(text)).toString();
+    if (last.existsSync() && await last.readAsString() == digest) return false;
+    final temp = File('${last.path}.tmp');
+    await temp.writeAsString(digest, flush: true);
+    await temp.rename(last.path);
+    return true;
+  }
+
+  bool isAutoPending() =>
+      _pending.existsSync() && _pending.readAsStringSync().startsWith('auto:');
+
+  Future<void> remember(String project, {bool fromCar = false}) async {
     final temp = File('${_pending.path}.tmp');
-    await temp.writeAsString(GenFm.checkedId(project), flush: true);
+    final id = GenFm.checkedId(project);
+    await temp.writeAsString(fromCar ? 'auto:$id' : id, flush: true);
     await temp.rename(_pending.path);
   }
 
   Future<String?> pending() async {
     if (!_pending.existsSync()) return null;
-    final project = GenFm.checkedId(await _pending.readAsString());
+    final saved = await _pending.readAsString();
+    final project = GenFm.checkedId(
+      saved.startsWith('auto:') ? saved.substring(5) : saved,
+    );
     if (!_audio(project).existsSync()) return project;
     await forget();
     return null;

@@ -7,6 +7,7 @@ import '../bridge/models.dart';
 import '../design_system/design_system.dart';
 import '../state/sough_controller.dart';
 import 'briefing_files.dart';
+import 'briefing_job.dart';
 import 'genfm.dart';
 
 Widget briefingAction(SoughController controller) => Builder(
@@ -23,19 +24,96 @@ Widget briefingAction(SoughController controller) => Builder(
   ),
 );
 
-Widget briefingSettings() => SoughSection(
-  title: 'Audio briefings',
-  children: [
-    Builder(
-      builder: (context) => ListTile(
+Widget briefingSettings() => const _BriefingSettings();
+
+class _BriefingSettings extends StatefulWidget {
+  const _BriefingSettings();
+  @override
+  State<_BriefingSettings> createState() => _BriefingSettingsState();
+}
+
+class _BriefingSettingsState extends State<_BriefingSettings> {
+  bool _hasKey = false;
+  bool _enabled = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_reloadSettings());
+  }
+
+  Future<void> _reloadSettings() async {
+    try {
+      final hasKey = await BriefingFiles.hasKey();
+      final enabled = hasKey && await BriefingFiles.autoEnabled();
+      if (mounted) {
+        setState(() {
+          _hasKey = hasKey;
+          _enabled = enabled;
+        });
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _enabled = false;
+          _hasKey = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _toggle(bool enabled) async {
+    if (enabled) {
+      final ok = await showSoughConfirmDialog(
+        context,
+        title: 'Allow paid Android Auto briefings?',
+        message: 'Set up while parked. Each Generate tap sends all unread article titles and cached text, including private content, to ElevenLabs for a one-host briefing. It uses paid credits. Studio retains a project even if you delete the local MP3. Zero retention is not available. Nothing runs on a schedule.',
+        confirmLabel: 'Allow paid generation',
+      );
+      if (!ok || !mounted) return;
+    }
+    try {
+      await BriefingFiles.setAutoEnabled(enabled);
+      await _reloadSettings();
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Check your ElevenLabs key and try again.'),
+          ),
+        );
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => SoughSection(
+    title: 'Audio briefings',
+    children: [
+      ListTile(
         leading: const Icon(Icons.key_outlined),
         title: const Text('ElevenLabs API key'),
-        subtitle: const Text('Encrypted on this device only'),
-        onTap: () => _editKey(context),
+        subtitle: Text(
+          _hasKey
+              ? 'Saved securely on this device'
+              : 'Encrypted on this device only',
+        ),
+        onTap: () async {
+          await _editKey(context);
+          await _reloadSettings();
+        },
       ),
-    ),
-  ],
-);
+      SwitchListTile(
+        title: const Text('Generate from Android Auto'),
+        subtitle: const Text(
+          'Up Next → Audio briefings · all unread · uses credits',
+        ),
+        value: _enabled,
+        onChanged: _hasKey ? _toggle : null,
+      ),
+    ],
+  );
+}
 
 Future<void> _editKey(BuildContext context) =>
     showDialog<void>(context: context, builder: (_) => const _KeyDialog());
@@ -204,47 +282,50 @@ class _BriefingScreenState extends State<BriefingScreen> {
       _error = null;
       _progress = 'Checking unread articles…';
     });
+    var acquired = false;
     try {
+      acquired = await BriefingFiles.acquire();
+      if (!acquired) {
+        throw const BriefingError(
+          'A briefing is already in progress. Check back shortly.',
+        );
+      }
       final files = await _files;
-      var project = await files.pending();
+      final project = await files.pending();
       if (!mounted) return;
       BriefingSource? source;
       if (project == null) {
+        if (_pending != null) {
+          await _reload();
+          return;
+        }
         source = await BriefingSource.collect(widget.controller, _folder);
         if (!mounted || !await _confirm(source) || !mounted) return;
       }
       final key = await BriefingFiles.readKey();
       if (!mounted) return;
       final client = _client = widget.clientFactory?.call() ?? http.Client();
-      final api = GenFm(client, key);
-      if (project == null) {
-        setState(() {
-          _submitting = true;
-          _progress = 'Creating a Studio project…';
-        });
-        project = await api.create(source!, _hosts, _instructions.text);
-        await files.remember(project);
-        if (!mounted) return;
-        setState(() => _pending = project);
-      }
-      setState(() {
-        _submitting = false;
-        _progress = 'Generating audio. You can come back and resume.';
-      });
-      for (var attempt = 0; attempt < 60; attempt++) {
-        if (!mounted) return;
-        final snapshot = await api.snapshot(project);
-        if (!mounted) return;
-        if (snapshot != null) {
-          setState(() => _progress = 'Downloading the episode…');
-          await files.download(project, api.audio(project, snapshot));
-          await _reload();
-          return;
-        }
-        await Future<void>.delayed(const Duration(seconds: 10));
-      }
-      throw const BriefingError(
-        'Still waiting for Studio. Resume later without generating again.',
+      await runBriefingJob(
+        files: files,
+        api: GenFm(client, key),
+        pending: project,
+        source: source,
+        hosts: _hosts,
+        instructions: _instructions.text,
+        fromCar: false,
+        cancelled: () => !mounted,
+        progress: (phase) {
+          if (!mounted) return;
+          setState(() {
+            _submitting = phase == BriefingPhase.creating;
+            _progress = switch (phase) {
+              BriefingPhase.creating => 'Creating a Studio project…',
+              BriefingPhase.generating =>
+                'Generating audio. You can come back and resume.',
+              BriefingPhase.downloading => 'Downloading the episode…',
+            };
+          });
+        },
       );
     } catch (e) {
       if (mounted) {
@@ -255,6 +336,8 @@ class _BriefingScreenState extends State<BriefingScreen> {
     } finally {
       _client?.close();
       _client = null;
+      if (acquired) await BriefingFiles.release();
+      if (mounted) await _reload();
       if (mounted) {
         setState(() {
           _progress = null;
@@ -274,7 +357,13 @@ class _BriefingScreenState extends State<BriefingScreen> {
     );
     if (!ok || !mounted) return;
     try {
-      await (await _files).forget();
+      if (!await BriefingFiles.acquire()) throw const BriefingError('Busy');
+      try {
+        final files = await _files;
+        if (await files.pending() == _pending) await files.forget();
+      } finally {
+        await BriefingFiles.release();
+      }
       if (mounted) setState(() => _error = null);
       await _reload();
     } catch (_) {

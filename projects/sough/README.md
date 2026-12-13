@@ -110,6 +110,27 @@ Audio stays in private app storage, with a 64 MiB limit per episode. These
 briefings never enter your synced Up Next queue. Generating or playing one
 does not mark articles read or change the catch-up time.
 
+### Android Auto (on demand only)
+
+While parked, save your key and separately enable **Generate from Android Auto**
+in Settings. A key alone does not opt you in. Each new request sends all
+unread article titles and cached text (including private content) to ElevenLabs
+for a one-host briefing. It costs credits and leaves a Studio project on the
+provider, even after local deletion. Studio does not offer zero retention.
+
+On Android Auto hosts supporting custom browse actions, use **Up Next → Audio
+briefings** and tap the **Generate all unread · paid** action on that row.
+Opening the folder, reconnecting and playing audio never generate a briefing.
+Hosts without browse actions can only play completed briefings. Reopen Up Next
+to check status if your display caches it. Open Audio briefings and select a
+completed recording to play it. Playback never starts automatically.
+
+A car request can run without opening Sough on the phone. If Android stops
+the process, tap again to resume an existing car project. Phone projects must
+be resumed on the phone. A repeat tap with unchanged input does not resubmit,
+even when the provider never returned an ID. In that case check Studio when
+parked before deciding whether to retry manually on the phone.
+
 ## Reset a failed sync from Android
 
 Keep other devices offline until the rebuild finishes. Older clients can

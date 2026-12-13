@@ -7,7 +7,8 @@ import '../bridge/models.dart';
 import '../state/sough_controller.dart';
 
 class BriefingError implements Exception {
-  const BriefingError(this.message);
+  const BriefingError(this.message, {this.carStatus = 'failed'});
+  final String carStatus;
   final String message;
 }
 
@@ -29,7 +30,10 @@ class BriefingSource {
       folderId: folder,
     );
     if (ids.isEmpty) {
-      throw const BriefingError('No unread articles in this selection.');
+      throw const BriefingError(
+        'No unread articles in this selection.',
+        carStatus: 'empty',
+      );
     }
 
     // A local request budget, not an ElevenLabs guarantee. Share it fairly
@@ -40,6 +44,7 @@ class BriefingSource {
     if (perArticle < minimumPerArticle) {
       throw const BriefingError(
         'Too many articles for one briefing. Select a smaller folder.',
+        carStatus: 'large',
       );
     }
     final source = StringBuffer();

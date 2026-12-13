@@ -114,7 +114,7 @@ class SoughBridgePlugin(
 
     private val dispatcher: SoughNativeDispatcher by lazy {
         createNativeDispatcher(
-            activity = activity,
+            app = app,
             openUrl = ::openSignInUrl,
             onSignInEnded = ::notifySignInFinished,
         )
@@ -142,6 +142,12 @@ class SoughBridgePlugin(
         }
 
         when (call.method) {
+            "acquireBriefing" -> replySuccess(app.briefings.acquire(this))
+            "releaseBriefing" -> {
+                app.briefings.release(this)
+                replySuccess(null)
+            }
+            "autoBriefingsEnabled", "setAutoBriefingsEnabled",
             "briefingDirectory", "hasElevenLabsKey", "readElevenLabsKey", "setElevenLabsKey" -> {
                 scope.launch {
                     try {
@@ -149,6 +155,11 @@ class SoughBridgePlugin(
                             val store = BriefingStorage(activity.applicationContext)
                             when (call.method) {
                                 "briefingDirectory" -> BriefingStorage.directory(activity).absolutePath
+                                "autoBriefingsEnabled" -> store.autoEnabled()
+                                "setAutoBriefingsEnabled" -> {
+                                    store.setAutoEnabled(call.arguments == true)
+                                    null
+                                }
                                 "hasElevenLabsKey" -> store.hasKey()
                                 "readElevenLabsKey" -> store.readKey()
                                 else -> {
@@ -156,6 +167,9 @@ class SoughBridgePlugin(
                                     null
                                 }
                             }
+                        }
+                        if (call.method == "setAutoBriefingsEnabled" || call.method == "setElevenLabsKey") {
+                            app.briefings.settingsChanged()
                         }
                         replySuccess(value)
                     } catch (_: Exception) {
@@ -551,6 +565,7 @@ class SoughBridgePlugin(
             pendingSaveResult = null
             pendingSaveContent = null
         }
+        app.briefings.release(this)
         mediaBridge.dispose()
         OAuthKeepAliveService.forceStop(activity.applicationContext)
         channel = null

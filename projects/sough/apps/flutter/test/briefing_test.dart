@@ -31,10 +31,15 @@ class _Android extends LocalSoughBridge {
 
 class _MemoryFiles implements BriefingFiles {
   String? project;
+  @override
+  bool isAutoPending() => false;
+  @override
+  Future<bool> claimAutoSource(String text) async => true;
   final items = <FeedItem>[];
 
   @override
-  Future<void> remember(String id) async => project = id;
+  Future<void> remember(String id, {bool fromCar = false}) async =>
+      project = id;
   @override
   Future<String?> pending() async => project;
   @override
@@ -293,8 +298,15 @@ void main() {
       addTearDown(ctrl.dispose);
       addTearDown(theme.dispose);
       String? stored;
+      var optedIn = false;
       final messenger = tester.binding.defaultBinaryMessenger;
       messenger.setMockMethodCallHandler(BriefingFiles.channel, (call) async {
+        if (call.method == 'hasElevenLabsKey') return stored != null;
+        if (call.method == 'autoBriefingsEnabled') return optedIn;
+        if (call.method == 'setAutoBriefingsEnabled') {
+          optedIn = call.arguments as bool;
+          return null;
+        }
         expect(call.method, 'setElevenLabsKey');
         stored = (call.arguments as Map)['key'] as String?;
         return null;
@@ -320,6 +332,16 @@ void main() {
       await tester.tap(find.text('Save key'));
       await tester.pumpAndSettle();
       expect(stored, _key);
+      expect(optedIn, isFalse);
+      final toggle = find.text('Generate from Android Auto');
+      await tester.ensureVisible(toggle);
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(optedIn, isFalse);
+      await tester.tap(find.text('Allow paid generation'));
+      await tester.pumpAndSettle();
+      expect(optedIn, isTrue);
+      await tester.ensureVisible(tile);
       await tester.tap(tile);
       await tester.pumpAndSettle();
       expect(tester.widget<TextField>(field).controller!.text, isEmpty);
@@ -364,7 +386,11 @@ void main() {
       final messenger = tester.binding.defaultBinaryMessenger;
       messenger.setMockMethodCallHandler(
         BriefingFiles.channel,
-        (call) async => call.method == 'hasElevenLabsKey' ? true : _key,
+        (call) async => switch (call.method) {
+          'hasElevenLabsKey' || 'acquireBriefing' => true,
+          'readElevenLabsKey' => _key,
+          _ => null,
+        },
       );
       addTearDown(
         () => messenger.setMockMethodCallHandler(BriefingFiles.channel, null),
