@@ -933,6 +933,12 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * Archived items in `vault` from the local/cached view.
      */
     func archivedItems(vault: String) async throws  -> [ItemSummary]
+
+    /**
+     * Save a new login from the autofill sheet. Wait for publication, but
+     * avoid decrypting and evaluating the item a second time for an unused result.
+     */
+    func createLogin(vault: String, input: ItemInput) async throws
     
     /**
      * Removes an attachment from an item.
@@ -2089,6 +2095,26 @@ open func archivedItems(vault: String)async throws  -> [ItemSummary]  {
             completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
             freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
             liftFunc: FfiConverterSequenceTypeItemSummary.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+
+    /**
+     * Save a new login from the autofill sheet. Wait for publication, but
+     * avoid decrypting and evaluating the item a second time for an unused result.
+     */
+open func createLogin(vault: String, input: ItemInput)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_create_login(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(vault),FfiConverterTypeItemInput_lower(input)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_void,
+            completeFunc: ffi_dern_mobile_rust_future_complete_void,
+            freeFunc: ffi_dern_mobile_rust_future_free_void,
+            liftFunc: { $0 },
             errorHandler: FfiConverterTypeDernError_lift
         )
 }
@@ -13343,6 +13369,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_archived_items() != 47903) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_create_login() != 51020) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_delete_attachment() != 44355) {

@@ -70,6 +70,34 @@ fn personal(did: &str) -> VaultRef {
 }
 
 #[tokio::test]
+async fn autofill_creation_never_replaces_a_matching_title() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let v = personal("did:plc:alice");
+    alice
+        .create_login(&v, login("Sign in", "first"))
+        .await
+        .unwrap();
+    assert!(
+        alice
+            .create_login(&v, login("Sign in", "second"))
+            .await
+            .is_err()
+    );
+    let view = alice.open_vault(&v).await.unwrap();
+    assert_eq!(
+        view.item("Sign in").unwrap().plaintext.fields["password"],
+        "first"
+    );
+    assert!(
+        alice
+            .create_login(&v, login(".reserved", "pw"))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn personal_vault_round_trip_and_updates() {
     let net = MemoryNetwork::new();
     let (alice, _) = account(&net, "did:plc:alice").await;
@@ -201,6 +229,12 @@ async fn writers_cannot_change_membership_and_readers_cannot_write() {
         .unwrap();
     assert!(matches!(
         bob.share(&team, "did:plc:carol", Role::Owner, None).await,
+        Err(Error::NotAuthorized(_))
+    ));
+    assert!(matches!(
+        carol
+            .stage_item(&team, login("x", "y").into(), None, true, true)
+            .await,
         Err(Error::NotAuthorized(_))
     ));
     assert!(matches!(
@@ -3088,6 +3122,10 @@ async fn encrypted_file_attachments_upload_download_tamper_and_delete() {
         .await
         .unwrap();
 
+    alice
+        .edit_rich_item(&team, login("ssh-bundle", "edited").into())
+        .await
+        .unwrap();
     let (meta, decrypted) = bob
         .download_attachment(&team, "ssh-bundle", &att.blob_id)
         .await
@@ -4334,5 +4372,90 @@ async fn cached_vault_remains_readable_but_cannot_authorise_new_writes() {
             .plaintext
             .fields["password"],
         "before"
+    );
+}
+
+#[tokio::test]
+async fn offline_drafts_are_visible_reeditable_and_reconciled() {
+    let net = MemoryNetwork::new();
+    let (alice, _) = account(&net, "did:plc:alice").await;
+    let v = personal("did:plc:alice");
+    alice.open_vault(&v).await.unwrap();
+    net.set_unreachable(true);
+    let first = alice
+        .stage_item(&v, login("draft", "one").into(), None, true, true)
+        .await
+        .unwrap();
+    assert!(
+        alice
+            .stage_item(&v, login("draft", "dup").into(), None, true, true)
+            .await
+            .is_err()
+    );
+    let edited = alice
+        .stage_item(&v, login("draft", "two").into(), None, false, true)
+        .await
+        .unwrap();
+    assert_eq!(first.id, edited.id);
+    assert_eq!(
+        alice
+            .local_items(&v)
+            .await
+            .unwrap()
+            .item("draft")
+            .unwrap()
+            .plaintext
+            .fields["password"],
+        "two"
+    );
+    assert_eq!(alice.local_search("dra").await.unwrap().len(), 1);
+    assert!(
+        alice
+            .open_cached(&v)
+            .await
+            .unwrap()
+            .unwrap()
+            .item("draft")
+            .is_err()
+    );
+    assert_eq!(alice.flush_outbox(None).await.unwrap().deferred.len(), 1);
+    net.set_unreachable(false);
+    assert_eq!(alice.flush_outbox(None).await.unwrap().synced.len(), 1);
+    net.set_unreachable(true);
+    assert_eq!(alice.pending_writes(None).await.unwrap().len(), 0);
+    assert_eq!(
+        alice
+            .local_items(&v)
+            .await
+            .unwrap()
+            .item("draft")
+            .unwrap()
+            .plaintext
+            .fields["password"],
+        "two"
+    );
+}
+
+#[tokio::test]
+async fn offline_new_item_does_not_replace_concurrent_same_name() {
+    let net = MemoryNetwork::new();
+    let (alice, bob, team) = team_with_bob(&net).await;
+    alice.open_vault(&team).await.unwrap();
+    alice
+        .stage_item(&team, login("same", "alice").into(), None, true, true)
+        .await
+        .unwrap();
+    bob.put_item(&team, login("same", "bob")).await.unwrap();
+    assert_eq!(alice.flush_outbox(None).await.unwrap().conflicts.len(), 1);
+    assert_eq!(
+        alice
+            .local_items(&team)
+            .await
+            .unwrap()
+            .item("same")
+            .unwrap()
+            .plaintext
+            .fields["password"],
+        "bob"
     );
 }

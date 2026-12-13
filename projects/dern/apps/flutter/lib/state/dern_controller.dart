@@ -28,6 +28,11 @@ class DernController extends ChangeNotifier {
     _bridge.setPendingSignInListener(_onPendingSignInChanged);
     if (_bridge case final MethodChannelBridge nativeBridge) {
       this.security.attachClipboardPort(nativeBridge.nativeClipboardPort);
+      nativeBridge.onVaultSync = () {
+        if (_localFirst && _status == DeviceStatus.unlocked && !_busy) {
+          unawaited(_reloadLocalChanges(_session));
+        }
+      };
     }
     this.security.onAutoLockTriggered = () {
       _wipeDecryptedState();
@@ -76,6 +81,13 @@ class DernController extends ChangeNotifier {
 
   DeviceStatus _status = DeviceStatus.notSetUp;
   UnlockMethod? _unlockMethod;
+  int _session = 0;
+  int _refresh = 0;
+  bool _syncing = false;
+  bool get syncing => _syncing;
+  bool get _localFirst => _bridge.mode == BackendMode.nativeMethodChannel &&
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
   bool _busy = false;
   String? _error;
   String? _notice;
@@ -437,6 +449,8 @@ class DernController extends ChangeNotifier {
         _wipeDecryptedState();
         _status = live;
         notifyListeners();
+      } else if (_localFirst && !_busy) {
+        unawaited(_reloadLocalChanges(_session));
       }
     } on DernBridgeException {
       // Ignore transient bridge errors on lifecycle resume.
@@ -474,6 +488,28 @@ class DernController extends ChangeNotifier {
   }
 
   // ── Vaults, search (<10ms local filter), & items ─────────────────────────
+
+  Future<void> syncNow() async {
+    if (!_localFirst) return refreshVaults();
+    if (_syncing || _status != DeviceStatus.unlocked) return;
+    final session = _session;
+    _syncing = true;
+    notifyListeners();
+    try {
+      if (_pendingWrites.isNotEmpty) await _bridge.flushOutbox();
+      if (session != _session) return;
+      final verified = await _bridge.vaults();
+      if (session != _session) return;
+      await _reloadLocalChanges(session, verified: verified);
+    } on DernBridgeException catch (e) {
+      if (session == _session) _error = e.message;
+    } finally {
+      if (session == _session) {
+        _syncing = false;
+        notifyListeners();
+      }
+    }
+  }
 
   Future<void> refreshVaults() async {
     await _runGuarded(() async {
@@ -554,11 +590,29 @@ class DernController extends ChangeNotifier {
     await _runGuarded(() async {
       saved = await _bridge.putRichItem(vaultRef, input);
       _selectedItem = saved;
-      await _loadVaultItems(vaultRef);
+      // Saving does not change trash or type definitions. Avoid opening
+      // every remote vault just to refresh one item count.
+      final active = await _bridge.items(vaultRef);
+      if (_selectedVault?.reference == vaultRef) {
+        _items = active;
+        _archivedItems = await _bridge.archivedItems(vaultRef);
+        _selectedVault = _selectedVault?.copyWith(itemCount: active.length);
+      }
+      _vaults = [
+        for (final vault in _vaults)
+          if (vault.reference == vaultRef)
+            vault.copyWith(itemCount: active.length)
+          else
+            vault,
+      ];
       _allSearchableItems = await _bridge.searchItems('');
       _applyLocalSearchFilter();
-      _vaults = await _bridge.vaults();
-      _notice = 'Saved "${saved!.name}".';
+      if (_localFirst) {
+        _pendingWrites = await _bridge.pendingWrites();
+        _notice = 'Saved "${saved!.name}" on this device. Sync pending.';
+      } else {
+        _notice = 'Saved "${saved!.name}".';
+      }
     });
     return saved;
   }
@@ -953,6 +1007,17 @@ class DernController extends ChangeNotifier {
     });
   }
 
+  Future<void> discardPending(PendingWriteSummary draft) async {
+    final session = _session;
+    await _runGuarded(() async {
+      await _bridge.dropPendingWrite(draft.id);
+      if (session != _session) return;
+      if (_selectedItem?.itemId == draft.itemId) _selectedItem = null;
+      _pendingWrites = await _bridge.pendingWrites();
+    });
+    if (session == _session && _localFirst) await _reloadLocalChanges(session);
+  }
+
   Future<void> refreshOutbox() async {
     await _runGuarded(() async {
       _pendingWrites = await _bridge.pendingWrites();
@@ -1011,18 +1076,90 @@ class DernController extends ChangeNotifier {
 
   // ── Internal helpers ───────────────────────────────────────────────────────
 
+  // Apply background results only to the session and selection that
+  // requested them. Never let an older refresh overwrite an editor save.
+  Future<void> _reloadLocalChanges(int session, {List<VaultSummary>? verified}) async {
+    final refresh = ++_refresh;
+    final ref = _selectedVault?.reference;
+    try {
+      final pending = await _bridge.pendingWrites();
+      final vaults = verified ?? await _bridge.cachedVaults();
+      final allowed = vaults.map((v) => v.reference).toSet();
+      final selected = ref != null && allowed.contains(ref);
+      final active = selected ? await _bridge.items(ref) : <ItemSummary>[];
+      final archived = selected ? await _bridge.archivedItems(ref) : <ItemSummary>[];
+      final trash = selected ? await _bridge.trashedItems(ref) : <ItemSummary>[];
+      final types = selected ? await _bridge.itemTypes(ref) : <ItemTypeInfo>[];
+      final search = await _bridge.searchItems('');
+      if (session != _session || refresh != _refresh || _busy ||
+          _status != DeviceStatus.unlocked || ref != _selectedVault?.reference) {
+        return;
+      }
+      _pendingWrites = pending;
+      _vaults = [
+        for (final v in vaults)
+          if (v.reference == ref) v.copyWith(itemCount: active.length) else v,
+      ];
+      _selectedVault = _vaults.where((v) => v.reference == ref).firstOrNull;
+      _items = active;
+      _archivedItems = archived;
+      _trashedItems = trash;
+      _itemTypes = types;
+      if (!selected) _selectedItem = null;
+      _allSearchableItems = search.where((i) => allowed.contains(i.vault)).toList();
+      _applyLocalSearchFilter();
+      notifyListeners();
+    } on DernBridgeException {
+      // Lock or account reset can cancel a native refresh.
+    }
+  }
+
+  Future<void> _syncAfterUnlock(int session, {required bool fromCache}) async {
+    try {
+      if (fromCache && _pendingWrites.isEmpty) {
+        final verified = await _bridge.vaults();
+        if (session != _session) return;
+        await _reloadLocalChanges(session, verified: verified);
+      }
+      if (session != _session) return;
+      final anchor = await _bridge.trustAnchor();
+      if (session != _session) return;
+      final devices = await _bridge.devices();
+      if (session != _session) return;
+      _trustAnchor = anchor;
+      _devices = devices;
+      notifyListeners();
+    } on DernBridgeException catch (e) {
+      if (session != _session || e.isUnsupportedInMode) return;
+      _notice = 'Showing local data. Could not finish syncing.';
+      notifyListeners();
+    }
+  }
+
   Future<void> _loadUnlockedState() async {
+    _syncing = false;
+    final session = ++_session;
+    var fromCache = false;
     _account = await _bridge.account();
     _profiles = await _bridge.listAccounts();
-    _trustAnchor = await _bridge.trustAnchor();
-    _vaults = await _bridge.vaults();
+    if (_localFirst) {
+      _trustAnchor = null;
+      _devices = [];
+      _auditChain = null;
+      _vaults = await _bridge.cachedVaults();
+      fromCache = _vaults.isNotEmpty;
+      if (!fromCache) _vaults = await _bridge.vaults();
+    } else {
+      _trustAnchor = await _bridge.trustAnchor();
+      _vaults = await _bridge.vaults();
+    }
     _selectedVault = _vaults.isNotEmpty ? _vaults.first : null;
     if (_selectedVault != null) {
       await _loadVaultItems(_selectedVault!.reference);
     }
     _allSearchableItems = await _bridge.searchItems('');
     _passkeys = await _bridge.listPasskeys();
-    _devices = await _bridge.devices();
+    if (!_localFirst) _devices = await _bridge.devices();
     try {
       _travelMode = await _bridge.travelModeState();
     } on DernBridgeException catch (e) {
@@ -1030,7 +1167,17 @@ class DernController extends ChangeNotifier {
     }
     _generatorHistory = await _bridge.generatorHistory(limit: 30);
     _pendingWrites = await _bridge.pendingWrites();
-    if (_vaults.isNotEmpty) {
+    if (_localFirst && _selectedVault != null && _pendingWrites.isNotEmpty) {
+      final selected = _selectedVault!.copyWith(itemCount: _items.length);
+      _selectedVault = selected;
+      _vaults = [
+        for (final vault in _vaults)
+          if (vault.reference == selected.reference) selected else vault,
+      ];
+    }
+    if (_localFirst) {
+      unawaited(_syncAfterUnlock(session, fromCache: fromCache));
+    } else if (_vaults.isNotEmpty) {
       try {
         _auditChain = await _bridge.auditLog(_vaults.first.reference);
       } on DernBridgeException catch (e) {
@@ -1048,6 +1195,7 @@ class DernController extends ChangeNotifier {
   }
 
   Future<void> _runGuarded(Future<void> Function() action) async {
+    _refresh++;
     _busy = true;
     _error = null;
     _pendingSignInUrl = null;
@@ -1068,6 +1216,7 @@ class DernController extends ChangeNotifier {
   }
 
   void _wipeDecryptedState({bool keepPurgeSummary = false}) {
+    _session++;
     _pendingSignInUrl = null;
     _oauthCallbackError = null;
     _account = null;
@@ -1099,6 +1248,10 @@ class DernController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _session++;
+    if (_bridge case final MethodChannelBridge native) {
+      native.onVaultSync = null;
+    }
     _bridge.setPendingSignInListener(null);
     security.dispose();
     super.dispose();

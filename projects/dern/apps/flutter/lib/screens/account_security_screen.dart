@@ -77,6 +77,42 @@ class _AccountSecurityScreenState extends State<AccountSecurityScreen>
     });
   }
 
+  Future<void> _toggleScreenshots(MethodChannelBridge bridge, bool allow) async {
+    if (allow) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Allow screenshots until Dern locks?'),
+          content: const Text(
+            'Screenshots, screen sharing and recordings can capture visible '
+            'passwords and codes. Hide sensitive details before sharing.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Allow'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || confirmed != true) return;
+    }
+    try {
+      await bridge.setScreenshotsAllowed(allow);
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not change screenshot protection.')),
+        );
+      }
+    }
+    if (mounted) await _refreshAutofillStatus();
+  }
+
   Future<void> _requestAutofillProvider(MethodChannelBridge bridge) async {
     final launched = await bridge.requestSetAutofillService();
     if (!launched && mounted) {
@@ -193,8 +229,17 @@ class _AccountSecurityScreenState extends State<AccountSecurityScreen>
           const SizedBox(height: DernInsets.sectionGap),
         ],
         DernSection(
-          title: 'Auto-lock & clipboard protection',
+          title: 'Auto-lock & privacy',
           children: <Widget>[
+            if (androidBridge != null && _autofillStatus?['screenshotsAllowed'] != null)
+              SwitchListTile.adaptive(
+                title: const Text('Allow screenshots'),
+                subtitle: const Text('Also allows screen recording until Dern locks.'),
+                value: _autofillStatus?['screenshotsAllowed'] == true,
+                onChanged: _loadingAutofill
+                    ? null
+                    : (value) => _toggleScreenshots(androidBridge, value),
+              ),
             Padding(
               padding: DernInsets.card,
               child: DropdownButtonFormField<int>(

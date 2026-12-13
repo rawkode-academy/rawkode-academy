@@ -691,6 +691,7 @@ impl VaultTransport for MemoryClient {
         &self,
         vault: &VaultRef,
         repo_did: &str,
+        _remote_rev: Option<&str>,
         cursor: Option<&SyncCursor>,
     ) -> Result<RepoDelta> {
         self.reachable()?;

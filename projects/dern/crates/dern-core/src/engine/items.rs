@@ -237,12 +237,7 @@ async fn has_pending_rotation<S: RotationStore>(trust: &S, vault: &VaultRef) -> 
 impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
     // ─── Items ──────────────────────────────────────────────────────────────
 
-    pub(super) async fn write_version(
-        &self,
-        view: &VaultView,
-        item_id: &str,
-        plaintext: &ItemPlaintext,
-    ) -> Result<ItemRecord> {
+    fn require_item_writer(&self, view: &VaultView) -> Result<()> {
         let now = self.clock.now();
         let my_role = view.log.members().get(&self.me.did).copied();
         if !my_role.is_some_and(Role::can_write) {
@@ -259,6 +254,17 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 self.me.did
             )));
         }
+        Ok(())
+    }
+
+    pub(super) async fn write_version(
+        &self,
+        view: &VaultView,
+        item_id: &str,
+        plaintext: &ItemPlaintext,
+    ) -> Result<ItemRecord> {
+        self.require_item_writer(view)?;
+        let now = self.clock.now();
         let (version, prev) = match view.latest.get(item_id) {
             Some(cur) => (next_version(cur.record.version)?, Some(cur.record.digest())),
             None => (1, None),
@@ -509,6 +515,24 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         self.put_item_in(&view, input.into(), true).await
     }
 
+    /// Create a login without replacing an existing item or following a shared link.
+    /// Check the name in the same fresh snapshot used to authorize the write.
+    pub async fn create_login(&self, vault: &VaultRef, input: ItemInput) -> Result<ItemRecord> {
+        if input.name.trim().is_empty()
+            || input.name.starts_with('.')
+            || input.kind.as_str() != "#Login"
+        {
+            return Err(Error::Protocol("invalid new login".into()));
+        }
+        let view = self.open_for_write(vault).await?;
+        if find_active_or_archived_by_name(&view, &input.name).is_some() {
+            return Err(Error::Protocol(
+                "Choose a different name for the new login.".into(),
+            ));
+        }
+        self.put_item_in(&view, input.into(), false).await
+    }
+
     /// Creates or updates a full 1Password-class item by name, setting all
     /// rich metadata (`tags`, `favorite`, `archived`, `urls`, `sections`,
     /// `attachments`) and validating against the vault's config.
@@ -517,18 +541,48 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         vault: &VaultRef,
         input: RichItemInput,
     ) -> Result<ItemRecord> {
+        self.write_rich_item(vault, input, false).await
+    }
+
+    /// Update editor fields without re-fetching the vault to preserve attachments.
+    pub async fn edit_rich_item(
+        &self,
+        vault: &VaultRef,
+        input: RichItemInput,
+    ) -> Result<ItemRecord> {
+        self.write_rich_item(vault, input, true).await
+    }
+
+    async fn write_rich_item(
+        &self,
+        vault: &VaultRef,
+        mut input: RichItemInput,
+        preserve_files: bool,
+    ) -> Result<ItemRecord> {
         if input.name.starts_with('.') || input.kind.is_internal() {
-            return Err(Error::Protocol(
-                "item names starting with '.' and dern.* types are reserved".into(),
-            ));
+            return Err(Error::Protocol("reserved item name or type".into()));
         }
-        let view = self.open_for_write(vault).await?;
+        let mut view = self.open_for_write(vault).await?;
         if let Some(link) = view.items().get(input.name.as_str())
             && let Some((target, name)) = trusted_link(&view, link)?
         {
-            let mut input = input;
+            if name.starts_with('.') {
+                return Err(Error::Protocol("reserved link target".into()));
+            }
             input.name = name;
-            return self.put_rich_item_direct(&target, input, None, None).await;
+            view = self.open_for_write(&target).await?;
+            if find_active_or_archived_by_name(&view, &input.name)
+                .is_some_and(|i| i.plaintext.kind.as_str() == ItemType::LINK)
+            {
+                return Err(Error::Protocol("links do not chain".into()));
+            }
+        }
+        if preserve_files
+            && let Some(existing) = find_active_or_archived_by_name(&view, &input.name)
+        {
+            input
+                .attachments
+                .clone_from(&existing.plaintext.attachments);
         }
         self.put_item_in(&view, input, false).await
     }
@@ -606,6 +660,17 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         preserve_meta: bool,
         source: Option<&ItemPlaintext>,
     ) -> Result<ItemRecord> {
+        let (item_id, plaintext) = self.prepare_item(view, input, preserve_meta, source)?;
+        self.write_version(view, &item_id, &plaintext).await
+    }
+
+    fn prepare_item(
+        &self,
+        view: &VaultView,
+        input: RichItemInput,
+        preserve_meta: bool,
+        source: Option<&ItemPlaintext>,
+    ) -> Result<(String, ItemPlaintext)> {
         let existing = find_active_or_archived_by_name(view, &input.name);
         let mut items = Self::item_data(view);
         if input.archived {
@@ -671,7 +736,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             plaintext.sections = input.sections;
             plaintext.attachments = input.attachments;
         }
-        self.write_version(view, &item_id, &plaintext).await
+        Ok((item_id, plaintext))
     }
 
     /// Reads an item, following a shared link, evaluated against its config.
@@ -696,6 +761,21 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         let item = view.item(name)?;
         if let Some((target, target_item)) = trusted_link(&view, item)? {
             let view = self.read_vault(&target).await?;
+            let item = view.item(&target_item)?;
+            if item.plaintext.kind.as_str() == ItemType::LINK {
+                return Err(Error::Protocol("links do not chain".into()));
+            }
+            return self.resolve(&view, &target_item, item);
+        }
+        self.resolve(&view, name, item)
+    }
+
+    /// Resolve an item for mobile display, including encrypted local edits.
+    pub async fn local_item(&self, vault: &VaultRef, name: &str) -> Result<ResolvedItem> {
+        let view = self.local_items(vault).await?;
+        let item = view.item(name)?;
+        if let Some((target, target_item)) = trusted_link(&view, item)? {
+            let view = self.local_items(&target).await?;
             let item = view.item(&target_item)?;
             if item.plaintext.kind.as_str() == ItemType::LINK {
                 return Err(Error::Protocol("links do not chain".into()));
@@ -1275,6 +1355,169 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
 
     // ─── Offline Outbox, Search Index & Compaction ──────────────────────────
 
+    /// Stage a validated editor or autofill save in the encrypted outbox.
+    /// The caller serializes replacement of a draft with publication.
+    pub async fn stage_item(
+        &self,
+        vault: &VaultRef,
+        mut input: RichItemInput,
+        expected_id: Option<&str>,
+        create_only: bool,
+        replace_pending: bool,
+    ) -> Result<PendingWrite> {
+        if input.name.trim().is_empty() || input.name.starts_with('.') || input.kind.is_internal() {
+            return Err(Error::Protocol("invalid draft name or type".into()));
+        }
+        self.require_confirmed_authority(vault).await?;
+        let view = self.read_vault(vault).await?;
+        self.require_item_writer(&view)?;
+        if !view.revocation_alerts.is_empty()
+            || !view.expired_grants.is_empty()
+            || has_pending_rotation(&self.trust, vault).await?
+        {
+            return Err(Error::NotAuthorized(
+                "vault requires rotation before saving".into(),
+            ));
+        }
+        let existing = find_active_or_archived_by_name(&view, &input.name);
+        let pending = self
+            .pending_writes(Some(vault))
+            .await?
+            .into_iter()
+            .find(|w| {
+                matches!(&w.op,OfflineWriteOp::Upsert(pt) if pt.name == input.name)
+                    || existing.is_some_and(|e| e.record.item_id == w.item_id)
+            });
+        if let Some(id) = expected_id
+            && existing
+                .map(|e| e.record.item_id.as_str())
+                .or_else(|| pending.as_ref().map(|w| w.item_id.as_str()))
+                != Some(id)
+        {
+            return Err(Error::Protocol("item changed since selection".into()));
+        }
+        if create_only && (existing.is_some() || pending.is_some()) {
+            return Err(Error::Protocol(
+                "Choose a different name for the new login.".into(),
+            ));
+        }
+        if let Some(cur) = existing {
+            if cur.plaintext.kind.is_internal() {
+                return Err(Error::Protocol(
+                    "edit shared links in their source vault".into(),
+                ));
+            }
+            input.attachments.clone_from(&cur.plaintext.attachments);
+        }
+        let (item_id, pt) = self.prepare_item(&view, input, false, None)?;
+        let write = if let Some(mut w) = pending {
+            if !replace_pending
+                || w.conflict.is_some()
+                || !matches!(w.op, OfflineWriteOp::Upsert(_))
+                || w.base_digest != existing.map(|e| e.record.digest())
+            {
+                return Err(Error::Protocol(
+                    "Finish syncing or resolve the pending change before editing this item.".into(),
+                ));
+            }
+            w.op = OfflineWriteOp::Upsert(pt);
+            w
+        } else {
+            PendingWrite {
+                id: format!("w-{}", item::new_item_id()),
+                vault: vault.clone(),
+                item_id,
+                base_version: existing.map(|e| e.record.version),
+                base_digest: existing.map(|e| e.record.digest()),
+                created_at: self.clock.now(),
+                synced: false,
+                conflict: None,
+                op: OfflineWriteOp::Upsert(pt),
+            }
+        };
+        self.trust.enqueue_write(&write).await?;
+        Ok(write)
+    }
+
+    /// Local display only. Drafts never enter verified history, sync cursors,
+    /// high-water marks or the snapshot used for write authorization.
+    pub async fn local_items(&self, vault: &VaultRef) -> Result<VaultView> {
+        let mut view = self.read_vault(vault).await?;
+        for w in self.pending_writes(Some(vault)).await? {
+            let OfflineWriteOp::Upsert(pt) = &w.op else {
+                continue;
+            };
+            if w.conflict.is_some()
+                || pt.kind.is_internal()
+                || pt.name.starts_with('.')
+                || view.latest.get(&w.item_id).map(|e| e.record.digest()) != w.base_digest
+                || find_active_or_archived_by_name(&view, &pt.name)
+                    .is_some_and(|e| e.record.item_id != w.item_id)
+            {
+                continue;
+            }
+            let record = item::seal(
+                &SealItem {
+                    vault,
+                    item_id: &w.item_id,
+                    epoch: view.epoch(),
+                    key: view.current_key()?,
+                    version: next_version(w.base_version.unwrap_or(0))?,
+                    prev: w.base_digest,
+                    created_at: Some(w.created_at),
+                    author: &self.author(),
+                },
+                self.me.device.signer(),
+                pt,
+            )?;
+            view.latest.insert(
+                w.item_id.clone(),
+                ViewItem {
+                    record,
+                    plaintext: pt.clone(),
+                },
+            );
+        }
+        Ok(view)
+    }
+
+    /// Mobile search includes unacknowledged edits without mutating the verified index.
+    pub async fn local_search(&self, query: &str) -> Result<Vec<IndexedItemMeta>> {
+        let mut hits = self.search_items(None, query, false, false).await?;
+        let writes = self.pending_writes(None).await?;
+        if writes.is_empty() {
+            return Ok(hits);
+        }
+        let needle = query.trim().to_lowercase();
+        for vault in writes.iter().map(|w| &w.vault).collect::<BTreeSet<_>>() {
+            let view = self.local_items(vault).await?;
+            for w in writes.iter().filter(|w| w.vault == *vault) {
+                let Some(i) = view.latest.get(&w.item_id) else {
+                    continue;
+                };
+                if !matches!(&w.op, OfflineWriteOp::Upsert(pt) if *pt == i.plaintext) {
+                    continue;
+                }
+                hits.retain(|m| m.vault != *vault || m.item_id != w.item_id);
+                let m = indexed_meta_for(vault, &i.record, &i.plaintext);
+                if !m.archived
+                    && !m.trashed
+                    && !i.plaintext.deleted
+                    && (m.name.to_lowercase().contains(&needle)
+                        || m.kind.as_str().to_lowercase().contains(&needle)
+                        || m.tags
+                            .iter()
+                            .chain(&m.urls)
+                            .any(|x| x.to_lowercase().contains(&needle)))
+                {
+                    hits.push(m);
+                }
+            }
+        }
+        hits.sort_by_cached_key(|m| (!m.favorite, m.name.to_lowercase(), m.item_id.clone()));
+        Ok(hits)
+    }
+
     /// Queues an item mutation locally in the encrypted outbox when offline (or
     /// preparing an optimistic batch), capturing local `base_version` and
     /// `base_digest` if the item exists in cache.
@@ -1335,7 +1578,7 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
         if let Some(v) = vault {
             travel.require_vault_accessible(v)?;
         }
-        let entries = self.trust.pending_writes(vault).await?;
+        let entries = self.pending_writes(vault).await?;
         let mut report = OutboxFlushReport::default();
         for mut entry in entries {
             if let Some(ref reason) = entry.conflict {
@@ -1354,7 +1597,18 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 }
                 Err(e) => return Err(e),
             };
+            self.require_item_writer(&view)?;
             let current = view.latest.get(&entry.item_id);
+            // A previous request may have committed before the reply was lost.
+            if let (Some(cur), OfflineWriteOp::Upsert(pt)) = (current, &entry.op)
+                && cur.record.author == self.author()
+                && cur.record.version == next_version(entry.base_version.unwrap_or(0))?
+                && cur.plaintext == *pt
+            {
+                self.trust.mark_write_synced(&entry.id).await?;
+                report.synced.push(entry.id.clone());
+                continue;
+            }
             let conflict_reason = match (entry.base_version, entry.base_digest, current) {
                 (None, _, Some(cur)) => Some(format!(
                     "item {} already exists remotely at v{}",
@@ -1372,6 +1626,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                     "item {} no longer exists remotely (queued on v{bv})",
                     entry.item_id
                 )),
+                _ if matches!(&entry.op, OfflineWriteOp::Upsert(pt) if find_active_or_archived_by_name(&view,&pt.name).is_some_and(|i| i.record.item_id != entry.item_id)) => {
+                    Some("A different item now has this name.".into())
+                }
                 _ => None,
             };
             if let Some(reason) = conflict_reason {
@@ -1402,7 +1659,9 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                             }
                         },
                     );
-                    next.updated_at = now;
+                    if next.updated_at == 0 {
+                        next.updated_at = now;
+                    }
                     if !next.archived && !next.deleted {
                         let mut items = Self::item_data(&view);
                         items.insert(next.name.clone(), item_data_of(&next));
@@ -1491,13 +1750,28 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
                 ItemRecord::rkey_for(&entry.item_id, version),
                 &rec,
             );
+            // Keep the old verified view + outbox readable through the upload.
+            // Retire a draft only once the verified cache contains its record.
             match self
+                .net
                 .put_record_if_match(&entry.vault, &raw, RecordPrecondition::MustNotExist)
                 .await
             {
                 Ok(_) => {
-                    self.update_item_index_after_write(&view, &rec, &plaintext)
-                        .await?;
+                    let confirmed = self.open_for_write(&entry.vault).await;
+                    match confirmed {
+                        Ok(v)
+                            if v.latest
+                                .get(&entry.item_id)
+                                .is_some_and(|i| i.record.digest() == rec.digest()) => {}
+                        Ok(_) | Err(Error::Port { .. }) => {
+                            report
+                                .deferred
+                                .push((entry.id.clone(), "Awaiting verified sync".into()));
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
                     self.trust.mark_write_synced(&entry.id).await?;
                     report.synced.push(entry.id.clone());
                 }

@@ -443,6 +443,26 @@ On checkout forms, select a saved card or an identity for contact details.
 For an unrecognised text field, use Android’s **Autofill** action and pick
 the exact field to fill after choosing or creating an item.
 
+After a vault has synced once, Android can open its verified local copy and
+save editor and autofill changes to the encrypted outbox without a connection.
+The cloud icon counts changes still on this device. Tap it to retry, or open
+**Settings → Devices & Sync** to inspect pending changes and conflicts. Keep the app installed
+and its data intact until sync completes. Other devices and account recovery
+cannot retrieve a change that has only been saved locally.
+
+Dern retries while unlocked and resumes on unlock. Publication checks current
+membership, key rotation and the original item version. Conflicting drafts
+stay in the outbox. Shared links must be edited in the source vault. Opening
+a new vault, changing membership and registering passkeys still require the
+network.
+
+Sync reuses unchanged writer revisions. For this account's changed repository
+it requests paginated `com.atproto.space.listRepoOps` changes, including the
+last verified commit as a continuity check. It falls back to listing records
+when the checkpoint is missing, the head moves, or delta reads are unavailable.
+Other writers' changed repositories still use full listings. Both paths verify
+the resulting snapshot before saving its cursor.
+
 ```sh
 scripts/flutter.sh all                          # flutter analyze --fatal-infos, flutter test, release Web CSP build
 scripts/flutter.sh apk [--with-rust-android]    # Android APK (optionally bundles dern-mobile UniFFI)

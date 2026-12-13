@@ -131,6 +131,11 @@ class DernBridgePlugin(
 
     fun attachChannel(channel: MethodChannel) {
         this.channel = channel
+        scope.launch {
+            (activity.application as DernApplication).runtime.syncChanges.collect {
+                channel.invokeMethod("onVaultSync", null)
+            }
+        }
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -170,6 +175,11 @@ class DernBridgePlugin(
                 }.getOrNull()
                 replySuccess(configured?.trim()?.takeIf { it.isNotEmpty() } ?: Build.MODEL)
             }
+            "setScreenshotsAllowed" -> {
+                val app = activity.application as DernApplication
+                app.allowScreenCapture(call.argument<Boolean>("allowed") == true)
+                replySuccess(app.screenshotsAllowed)
+            }
             "autofillStatus" -> {
                 val am = activity.getSystemService(AutofillManager::class.java)
                 val supported = runCatching { am?.isAutofillSupported == true }.getOrDefault(false)
@@ -178,6 +188,7 @@ class DernBridgePlugin(
                 }.getOrDefault(false)
                 replySuccess(
                     mapOf(
+                        "screenshotsAllowed" to (activity.application as DernApplication).screenshotsAllowed,
                         "supported" to supported,
                         "enabled" to enabled,
                     ),

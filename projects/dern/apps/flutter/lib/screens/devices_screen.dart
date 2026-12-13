@@ -395,12 +395,31 @@ class _DevicesScreenState extends State<DevicesScreen> {
                   showChevron: false,
                   icon: Icons.schedule_send_outlined,
                   title: Text('${pw.opKind.toUpperCase()} · ${pw.itemName}'),
-                  subtitle: Text(pw.vaultName),
+                  subtitle: Text(pw.conflict == null
+                      ? '${pw.vaultName} · Saved locally'
+                      : '${pw.vaultName} · Conflict · ${pw.conflict}'),
                   trailing: IconButton(
                     tooltip: 'Drop pending write',
                     onPressed: () async {
-                      await ctrl.bridge.dropPendingWrite(pw.id);
-                      await ctrl.refreshOutbox();
+                      final discard = await showDialog<bool>(
+                        context: context,
+                        builder: (context) => AlertDialog(
+                          title: const Text('Discard local changes?'),
+                          content: Text('Unsynced changes to "${pw.itemName}" will be lost.'),
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(context, false),
+                              child: const Text('Cancel'),
+                            ),
+                            FilledButton(
+                              onPressed: () => Navigator.pop(context, true),
+                              child: const Text('Discard'),
+                            ),
+                          ],
+                        ),
+                      );
+                      if (discard != true || !mounted) return;
+                      await ctrl.discardPending(pw);
                     },
                     icon: const Icon(Icons.delete_outline, size: 20),
                   ),

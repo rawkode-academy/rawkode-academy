@@ -21,6 +21,7 @@ import academy.rawkode.dern.client
 import academy.rawkode.dern.core.DernClient
 import academy.rawkode.dern.core.DeviceStatus
 import academy.rawkode.dern.core.ItemDetail
+import academy.rawkode.dern.core.RichItemInput
 import academy.rawkode.dern.core.VaultSummary
 import academy.rawkode.dern.core.autofillSaveTarget
 import kotlinx.coroutines.CancellationException
@@ -88,7 +89,7 @@ class AutofillSaveActivity : FragmentActivity() {
             payload.packageName,
             payload.certSha256,
         )
-        suggestedName = target.name
+        suggestedName = suggestedLoginName(payload.webDomain, payload.pageTitle, target.name)
         targetUrl = target.url
         typedUsername = payload.username.orEmpty()
         typedPassword = String(payload.password)
@@ -231,27 +232,41 @@ class AutofillSaveActivity : FragmentActivity() {
                 primaryBtn.isEnabled = !busy && selectedVault != null && trimmed.isNotEmpty() && passVal.isNotEmpty()
             }
 
+            var revision = 0
             fun refreshExistingItem() {
                 val v = selectedVault
                 val trimmed = nameInput.editText.text?.toString()?.trim().orEmpty()
+                val request = ++revision
                 confirmOverwrite = false
+                existingItem = null
                 lifecycleScope.launch {
-                    existingItem = if (v != null && trimmed in existingNames) {
+                    val item = if (v != null && trimmed in existingNames) {
                         runCatching { client.item(v.reference, trimmed) }.getOrNull()
                     } else {
                         null
+                    }
+                    if (request != revision) return@launch
+                    existingItem = item?.takeIf { detail ->
+                        detail.name == trimmed && detail.kind == "#Login" &&
+                            detail.fields.any { it.key == "url" && it.value == targetUrl && targetUrl.isNotBlank() }
                     }
                     updateUiState()
                 }
             }
 
             fun loadExistingNamesForVault(v: VaultSummary?) {
+                revision++
+                existingNames = emptySet()
+                existingItem = null
+                confirmOverwrite = false
                 lifecycleScope.launch {
-                    existingNames = if (v != null) {
+                    val names = if (v != null) {
                         runCatching { client.items(v.reference).map { it.name }.toSet() }.getOrDefault(emptySet())
                     } else {
                         emptySet()
                     }
+                    if (v != selectedVault) return@launch
+                    existingNames = names
                     refreshExistingItem()
                 }
             }
@@ -300,7 +315,8 @@ class AutofillSaveActivity : FragmentActivity() {
                 val username = userInput.editText.text?.toString()?.trim().orEmpty()
                 val password = passInput.editText.text?.toString().orEmpty()
                 if (busy || trimmedName.isEmpty() || password.isEmpty()) return@primaryButton
-                if (existingItem != null && !confirmOverwrite) {
+                val existing = existingItem
+                if (existing != null && !confirmOverwrite) {
                     confirmOverwrite = true
                     updateUiState()
                     return@primaryButton
@@ -311,13 +327,26 @@ class AutofillSaveActivity : FragmentActivity() {
                 lifecycleScope.launch {
                     try {
                         val input = mergeLoginItem(
-                            existing = existingItem,
+                            existing = existing,
                             name = trimmedName,
                             username = username,
                             password = password,
                             url = targetUrl,
                         )
-                        client.putItem(targetVault.reference, input)
+                        if (existing == null) {
+                            client.createLogin(targetVault.reference, input)
+                        } else {
+                            client.queueOfflineWrite(
+                                targetVault.reference, existing.itemId, "save",
+                                RichItemInput(
+                                    name = input.name, kind = input.kind, fields = input.fields,
+                                    notes = input.notes, tags = existing.tags, urls = existing.urls,
+                                    favorite = existing.favorite, archived = existing.archived,
+                                    sections = existing.sections,
+                                ),
+                            )
+                        }
+                        app.runtime.scheduleSync()
                         LoginIndex.clear()
                         passInput.editText.setText("")
                         userInput.editText.setText("")

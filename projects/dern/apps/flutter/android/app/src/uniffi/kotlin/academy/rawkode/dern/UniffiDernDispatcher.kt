@@ -346,7 +346,7 @@ private class UniffiDernDispatcher(
             }
 
             // ── Vaults, items, search, history, attachments, trash/archive ───
-            "vaults" -> client.vaults().map(::vaultMap)
+            "vaults" -> client.vaults().map(::vaultMap).also { LoginIndex.clear() }
             "cachedVaults" -> client.cachedVaults().map(::vaultMap)
             "syncVault" -> {
                 val v = client.syncVault(call.argument<String>("vault") ?: "")
@@ -375,9 +375,11 @@ private class UniffiDernDispatcher(
             "putRichItem" -> {
                 val vault = call.argument<String>("vault") ?: ""
                 val inputMap = argMap(call, "input")
-                val detail = client.putRichItem(vault, parseRichItemInput(inputMap))
+                val input = parseRichItemInput(inputMap)
+                client.queueOfflineWrite(vault, null, "save", input)
                 LoginIndex.clear()
-                itemDetailMap(detail)
+                app.runtime.scheduleSync()
+                itemDetailMap(client.item(vault, input.name.trim()))
             }
             "deleteItem" -> {
                 client.deleteItem(

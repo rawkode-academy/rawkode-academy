@@ -242,10 +242,26 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                     appBar: AppBar(
                       title: Text(_destinations[_selectedIndex].label),
                       actions: <Widget>[
+                        if (ctrl.pendingWrites.isNotEmpty)
+                          IconButton(
+                            tooltip: 'Sync ${ctrl.pendingWrites.length} local changes',
+                            onPressed: ctrl.busy || ctrl.syncing ? null : ctrl.syncNow,
+                            icon: Badge.count(
+                              count: ctrl.pendingWrites.length,
+                              child: Icon(ctrl.pendingWrites.any((w) => w.conflict != null)
+                                  ? Icons.sync_problem
+                                  : Icons.cloud_upload_outlined),
+                            ),
+                          ),
                         IconButton(
                           tooltip: 'Refresh vaults',
-                          onPressed: ctrl.busy ? null : ctrl.refreshVaults,
-                          icon: Icon(apple ? CupertinoIcons.refresh : Icons.refresh),
+                          onPressed: ctrl.busy || ctrl.syncing ? null : ctrl.syncNow,
+                          icon: ctrl.syncing
+                              ? const SizedBox.square(
+                                  dimension: 20,
+                                  child: CircularProgressIndicator(strokeWidth: 2),
+                                )
+                              : Icon(apple ? CupertinoIcons.refresh : Icons.refresh),
                         ),
                         IconButton(
                           key: const Key('shell_lock_btn'),

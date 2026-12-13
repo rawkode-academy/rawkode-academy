@@ -115,7 +115,7 @@ impl DernClient {
         if vaults.is_empty() {
             vaults = engine.list_vaults().await?;
         }
-        let views = join_all(vaults.iter().map(|v| engine.read_vault(v))).await;
+        let views = join_all(vaults.iter().map(|v| engine.local_items(v))).await;
         let mut out = Vec::new();
         for (vault, view) in vaults.iter().zip(views) {
             let Ok(view) = view else {
@@ -123,7 +123,7 @@ impl DernClient {
             };
             for (name, item) in view.items() {
                 let pt = if item.plaintext.kind.as_str() == ItemType::LINK {
-                    match engine.read_item(vault, name).await {
+                    match engine.local_item(vault, name).await {
                         Ok(resolved) => resolved.plaintext,
                         Err(_) => continue,
                     }
@@ -139,7 +139,7 @@ impl DernClient {
                     name: name.to_owned(),
                     username: USERNAME_FIELDS
                         .iter()
-                        .find_map(|k| pt.fields.get(*k))
+                        .find_map(|k| pt.fields.get(*k).filter(|s| !s.trim().is_empty()))
                         .cloned(),
                     url: pt.fields.get(URL_FIELD).cloned(),
                     url_bindings: url_entries_of(&pt.urls),
@@ -157,7 +157,7 @@ impl DernClient {
         if vaults.is_empty() {
             vaults = engine.list_vaults().await?;
         }
-        let views = join_all(vaults.iter().map(|v| engine.read_vault(v))).await;
+        let views = join_all(vaults.iter().map(|v| engine.local_items(v))).await;
         let mut out = Vec::new();
         for (vault, view) in vaults.iter().zip(views) {
             let Ok(view) = view else {
@@ -165,7 +165,7 @@ impl DernClient {
             };
             for (name, item) in view.items() {
                 let pt = if item.plaintext.kind.as_str() == ItemType::LINK {
-                    match engine.read_item(vault, name).await {
+                    match engine.local_item(vault, name).await {
                         Ok(resolved) => resolved.plaintext,
                         Err(_) => continue,
                     }
@@ -207,7 +207,7 @@ impl DernClient {
         if vaults.is_empty() {
             vaults = engine.list_vaults().await?;
         }
-        let views = join_all(vaults.iter().map(|v| engine.read_vault(v))).await;
+        let views = join_all(vaults.iter().map(|v| engine.local_items(v))).await;
         let mut out = Vec::new();
         for (vault, view) in vaults.iter().zip(views) {
             let Ok(view) = view else {
@@ -215,7 +215,7 @@ impl DernClient {
             };
             for (name, item) in view.items() {
                 let pt = if item.plaintext.kind.as_str() == ItemType::LINK {
-                    match engine.read_item(vault, name).await {
+                    match engine.local_item(vault, name).await {
                         Ok(resolved) => resolved.plaintext,
                         Err(_) => continue,
                     }
@@ -271,7 +271,7 @@ impl DernClient {
         if vaults.is_empty() {
             vaults = engine.list_vaults().await?;
         }
-        let views = join_all(vaults.iter().map(|v| engine.read_vault(v))).await;
+        let views = join_all(vaults.iter().map(|v| engine.local_items(v))).await;
         let mut out = Vec::new();
         for (vault, view) in vaults.iter().zip(views) {
             let Ok(view) = view else {
@@ -279,7 +279,7 @@ impl DernClient {
             };
             for (name, item) in view.items() {
                 let pt = if item.plaintext.kind.as_str() == ItemType::LINK {
-                    match engine.read_item(vault, name).await {
+                    match engine.local_item(vault, name).await {
                         Ok(resolved) => resolved.plaintext,
                         Err(_) => continue,
                     }
@@ -295,7 +295,7 @@ impl DernClient {
                     name: name.to_owned(),
                     username: USERNAME_FIELDS
                         .iter()
-                        .find_map(|k| pt.fields.get(*k))
+                        .find_map(|k| pt.fields.get(*k).filter(|s| !s.trim().is_empty()))
                         .cloned(),
                     url: pt.fields.get(URL_FIELD).cloned(),
                     url_bindings: url_entries_of(&pt.urls),
@@ -312,9 +312,17 @@ impl DernClient {
 
     /// Vaults this account can write to, for saving a new login.
     pub async fn writable_vaults(&self) -> Result<Vec<crate::VaultSummary>> {
-        Ok(self
-            .vaults()
-            .await?
+        // Picker hints only. Every actual save still checks fresh membership.
+        let cached = self.cached_vaults().await.unwrap_or_default();
+        let vaults = if cached
+            .iter()
+            .any(|v| v.role == "owner" || v.role == "writer")
+        {
+            cached
+        } else {
+            self.vaults().await?
+        };
+        Ok(vaults
             .into_iter()
             .filter(|v| v.role == "owner" || v.role == "writer")
             .collect())

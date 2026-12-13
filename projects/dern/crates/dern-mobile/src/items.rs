@@ -223,11 +223,26 @@ impl DernClient {
     /// defines, or the core types when it has no config.
     pub async fn item_types(&self, vault: String) -> Result<Vec<ItemTypeInfo>> {
         let engine = self.engine().await?;
-        let config = engine.config(&VaultRef::parse(&vault)?).await?;
+        let view = engine.read_vault(&VaultRef::parse(&vault)?).await?;
+        let config = crate::MobileEngine::config_of(&view);
         Ok(match config {
             Some(cfg) => types_in(cfg.module.values().map(String::as_str)),
             None => core_types(),
         })
+    }
+
+    /// Commit an autofill login to the encrypted outbox before dismissing the sheet.
+    pub async fn create_login(&self, vault: String, input: ItemInput) -> Result<()> {
+        let engine = self.engine().await?;
+        let _save = self.draft_saves.lock().await;
+        let input = to_core(input)?;
+        if input.kind.as_str() != "#Login" {
+            return Err(DernError::new("expected login"));
+        }
+        engine
+            .stage_item(&VaultRef::parse(&vault)?, input.into(), None, true, false)
+            .await?;
+        Ok(())
     }
 
     /// Creates or updates an item. The vault's config must accept it.
@@ -246,35 +261,7 @@ impl DernClient {
         let engine = self.engine().await?;
         let vref = VaultRef::parse(&vault)?;
         let name = input.name.trim().to_owned();
-        let mut core_input = to_core_rich(input)?;
-
-        // Preserve attachments from existing item (following link if needed).
-        let view = engine.open_vault(&vref).await?;
-        if let Some(existing) = view
-            .latest
-            .values()
-            .find(|i| !i.plaintext.deleted && i.plaintext.name == name)
-        {
-            if existing.plaintext.kind.as_str() == ItemType::LINK
-                && let Some(target_ref) = existing
-                    .plaintext
-                    .fields
-                    .get("vault")
-                    .and_then(|s| VaultRef::parse(s).ok())
-                && let Some(target_name) = existing.plaintext.fields.get("item")
-                && let Ok(target_view) = engine.open_vault(&target_ref).await
-                && let Some(target_item) = target_view
-                    .latest
-                    .values()
-                    .find(|i| !i.plaintext.deleted && i.plaintext.name == *target_name)
-            {
-                core_input.attachments = target_item.plaintext.attachments.clone();
-            } else {
-                core_input.attachments = existing.plaintext.attachments.clone();
-            }
-        }
-
-        engine.put_rich_item(&vref, core_input).await?;
+        engine.edit_rich_item(&vref, to_core_rich(input)?).await?;
         drop(engine);
         self.item(vault, name).await
     }
@@ -356,7 +343,7 @@ impl DernClient {
     /// Archived items in `vault` from the local/cached view.
     pub async fn archived_items(&self, vault: String) -> Result<Vec<ItemSummary>> {
         let engine = self.engine().await?;
-        let view = engine.read_vault(&VaultRef::parse(&vault)?).await?;
+        let view = engine.local_items(&VaultRef::parse(&vault)?).await?;
         Ok(view
             .archived_items()
             .into_iter()
@@ -368,7 +355,7 @@ impl DernClient {
     pub async fn all_trashed_items(&self) -> Result<Vec<VaultItemSummary>> {
         let engine = self.engine().await?;
         let vaults = known_or_listed_vaults(&engine).await?;
-        let views = join_all(vaults.iter().map(|v| engine.read_vault(v))).await;
+        let views = join_all(vaults.iter().map(|v| engine.local_items(v))).await;
         let mut out = Vec::new();
         for (vref, view) in vaults.iter().zip(views) {
             let Ok(view) = view else { continue };
@@ -387,7 +374,7 @@ impl DernClient {
     pub async fn all_archived_items(&self) -> Result<Vec<VaultItemSummary>> {
         let engine = self.engine().await?;
         let vaults = known_or_listed_vaults(&engine).await?;
-        let views = join_all(vaults.iter().map(|v| engine.read_vault(v))).await;
+        let views = join_all(vaults.iter().map(|v| engine.local_items(v))).await;
         let mut out = Vec::new();
         for (vref, view) in vaults.iter().zip(views) {
             let Ok(view) = view else { continue };

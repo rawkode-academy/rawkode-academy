@@ -114,6 +114,7 @@ class AutofillActivity : FragmentActivity() {
             passwordIds = ids(EXTRA_PASSWORD_IDS),
             otpIds = ids(EXTRA_OTP_IDS),
             newPassword = intent.getBooleanExtra(EXTRA_NEW_PASSWORD, false),
+            pageTitle = intent.getStringExtra(EXTRA_PAGE_TITLE)?.takeIf { webDomain != null },
             webDomain = webDomain,
             webScheme = webScheme,
             packageName = pkg,
@@ -237,7 +238,7 @@ class AutofillActivity : FragmentActivity() {
             val allLogins = if (form.hasLogin) LoginIndex.get(client) else emptyList()
             val allCards = if (form.hasCard) LoginIndex.cards(client) else emptyList()
             val allIdentities = if (form.hasIdentity) LoginIndex.identities(client) else emptyList()
-            val totpKeys = if (form.hasLogin) LoginIndex.totps(client).map { it.vault to it.name }.toSet() else emptySet()
+            val totpKeys = if (form.hasLogin && !form.usernameOnly) LoginIndex.totps(client).map { it.vault to it.name }.toSet() else emptySet()
             val matches = autofillMatches(allLogins, form.webDomain, form.webScheme, form.packageName, certs)
             if (justUnlocked && afterUnlock(matches, allCards, allIdentities, emptyList(), totpKeys)) {
                 return
@@ -301,9 +302,9 @@ class AutofillActivity : FragmentActivity() {
 
     private fun handleLoginDelivery(item: ItemDetail, includeTotp: Boolean?) {
         val fields = item.fields.associate { it.key to it.value }
-        val username = listOf("username", "email", "user").firstNotNullOfOrNull { fields[it] }
+        val username = loginUsername(fields)
         val password = fields["password"]
-        val code = extractTotpSecret(item)?.let { secret -> runCatching { totpNow(secret).code }.getOrNull() }
+        val code = if (form.usernameOnly) null else extractTotpSecret(item)?.let { secret -> runCatching { totpNow(secret).code }.getOrNull() }
 
         if (includeTotp == null &&
             form.passwordIds.isNotEmpty() &&
@@ -890,8 +891,8 @@ class AutofillActivity : FragmentActivity() {
                                         mode = "exact",
                                         label = pkg,
                                     )
-                                    client.putRichItem(
-                                        detail.vault,
+                                    client.queueOfflineWrite(
+                                        detail.vault, null, "save",
                                         RichItemInput(
                                             name = detail.name,
                                             kind = detail.kind,
@@ -904,6 +905,7 @@ class AutofillActivity : FragmentActivity() {
                                             sections = detail.sections,
                                         ),
                                     )
+                                    app.runtime.scheduleSync()
                                     LoginIndex.clear()
                                 }
                             }
@@ -1018,7 +1020,7 @@ class AutofillActivity : FragmentActivity() {
                 context = this,
                 colors = colors,
                 label = "Name",
-                initialValue = saveTarget.name,
+                initialValue = suggestedLoginName(form.webDomain, form.pageTitle, saveTarget.name),
                 onChanged = { syncButtonAndWarning() },
             )
             container.addView(nameInput.container)
@@ -1055,10 +1057,6 @@ class AutofillActivity : FragmentActivity() {
                 syncButtonAndWarning()
                 lifecycleScope.launch {
                     try {
-                        // Recheck the selected vault in case the picker or cached list changed.
-                        check(client.items(targetVault.reference).none { it.name == trimmedName }) {
-                            "Choose a different name for the new login."
-                        }
                         val input = mergeLoginItem(
                             existing = null,
                             name = trimmedName,
@@ -1066,7 +1064,8 @@ class AutofillActivity : FragmentActivity() {
                             password = password,
                             url = saveTarget.url,
                         )
-                        client.putItem(targetVault.reference, input)
+                        client.createLogin(targetVault.reference, input)
+                        app.runtime.scheduleSync()
                         LoginIndex.clear()
                         passInput.editText.setText("")
                         if (form.hasManual) {
@@ -1223,6 +1222,7 @@ class AutofillActivity : FragmentActivity() {
         private const val EXTRA_ID_DOC_EXPIRY_IDS = "idDocExpiryIds"
 
         private const val EXTRA_NEW_PASSWORD = "newPassword"
+        private const val EXTRA_PAGE_TITLE = "pageTitle"
         private const val EXTRA_WEB_DOMAIN = "webDomain"
         private const val EXTRA_WEB_SCHEME = "webScheme"
         private const val EXTRA_PACKAGE = "package"
@@ -1260,6 +1260,7 @@ class AutofillActivity : FragmentActivity() {
                 .putParcelableArrayListExtra(EXTRA_ID_DOC_NUMBER_IDS, ArrayList(form.identity.docNumberIds))
                 .putParcelableArrayListExtra(EXTRA_ID_DOC_EXPIRY_IDS, ArrayList(form.identity.docExpiryIds))
                 .putExtra(EXTRA_NEW_PASSWORD, form.newPassword)
+                .putExtra(EXTRA_PAGE_TITLE, form.pageTitle)
                 .putExtra(EXTRA_WEB_DOMAIN, form.webDomain)
                 .putExtra(EXTRA_WEB_SCHEME, form.webScheme)
                 .putExtra(EXTRA_PACKAGE, form.packageName)

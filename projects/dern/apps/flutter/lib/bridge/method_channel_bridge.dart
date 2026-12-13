@@ -57,6 +57,7 @@ class MethodChannelBridge implements DernBridge {
   static const String channelName = 'academy.rawkode.dern/bridge';
 
   final MethodChannel _channel;
+  void Function()? onVaultSync;
   void Function(String? url)? _pendingSignInListener;
 
   @override
@@ -74,6 +75,9 @@ class MethodChannelBridge implements DernBridge {
 
   Future<dynamic> _handleHostCall(MethodCall call) async {
     switch (call.method) {
+      case 'onVaultSync':
+        onVaultSync?.call();
+        return null;
       case 'onSignInPending':
         final args = call.arguments;
         if (args is Map<dynamic, dynamic>) {
@@ -1175,6 +1179,8 @@ class MethodChannelBridge implements DernBridge {
       final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>('autofillStatus');
       if (raw == null) return null;
       return <String, bool>{
+        if (raw.containsKey('screenshotsAllowed'))
+          'screenshotsAllowed': raw['screenshotsAllowed'] == true,
         'supported': raw['supported'] == true,
         'enabled': raw['enabled'] == true,
       };
@@ -1183,6 +1189,14 @@ class MethodChannelBridge implements DernBridge {
     } on PlatformException {
       return null;
     }
+  }
+
+  Future<bool> setScreenshotsAllowed(bool allowed) async {
+    return await _channel.invokeMethod<bool>(
+          'setScreenshotsAllowed',
+          <String, bool>{'allowed': allowed},
+        ) ??
+        false;
   }
 
   /// Launches Android Settings to select Dern as the system Autofill & Passkey

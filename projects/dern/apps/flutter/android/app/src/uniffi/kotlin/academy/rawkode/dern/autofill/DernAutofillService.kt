@@ -76,7 +76,9 @@ class DernAutofillService : AutofillService() {
                             form.packageName,
                             certs,
                         )
-                        totpKeys = LoginIndex.totps(client).map { it.vault to it.name }.toSet()
+                        totpKeys = if (form.usernameOnly) emptySet() else {
+                            LoginIndex.totps(client).map { it.vault to it.name }.toSet()
+                        }
                         totpMatches = emptyList()
                     } else {
                         matches = emptyList()
@@ -84,7 +86,9 @@ class DernAutofillService : AutofillService() {
                         totpKeys = emptySet()
                     }
                     val cards = if (form.hasCard) LoginIndex.cards(client) else emptyList()
-                    val identities = if (form.hasIdentity) LoginIndex.identities(client) else emptyList()
+                    val identities = if (form.hasIdentity && !(form.usernameOnly && matches.isNotEmpty() && form.identity.allIds.all { it in form.usernameIds })) {
+                        LoginIndex.identities(client)
+                    } else emptyList()
                     suggestions.unlocked(
                         matches = matches,
                         cards = cards,
@@ -143,6 +147,7 @@ class DernAutofillService : AutofillService() {
         val certSha256 = TrustedBrowsers.apkCertSha256s(this, latest.packageName).firstOrNull()
         val token = PendingSaveRegistry.put(
             PendingSave(
+                pageTitle = latest.pageTitle,
                 username = resolvedUsername,
                 password = password.toCharArray(),
                 webDomain = latest.webDomain,

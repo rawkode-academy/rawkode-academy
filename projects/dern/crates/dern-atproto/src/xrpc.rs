@@ -321,7 +321,7 @@ fn map_error_response(nsid: &str, status: StatusCode, text: &str) -> Error {
         (404, _) | (_, "RecordNotFound" | "SpaceNotFound" | "RepoNotFound") => {
             Error::NotFound(detail)
         }
-        (409, _) | (_, "InvalidSwap") => Error::Port {
+        (409, _) | (_, "InvalidSwap" | "RecordAlreadyExists") => Error::Port {
             port: "conflict",
             detail,
         },
