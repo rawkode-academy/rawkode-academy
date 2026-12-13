@@ -1029,6 +1029,9 @@ impl VaultTransport for AtprotoNetwork {
         let method = match precondition {
             RecordPrecondition::MustNotExist => "com.atproto.space.createRecord",
             RecordPrecondition::Cid(c) => {
+                if record.collection == nsid::PASSKEY_RECOVERY {
+                    return Err(Error::Protocol("recovery generations are immutable".into()));
+                }
                 body["swapRecord"] = json!(c);
                 "com.atproto.space.putRecord"
             }
@@ -1899,6 +1902,42 @@ mod tests {
             .unwrap();
         let net = AtprotoNetwork::new(session, Arc::new(StaticResolver(base)));
         (net, port)
+    }
+
+    #[tokio::test]
+    async fn recovery_uses_create_only_space_writes() {
+        let (net, _) = mock_session(|req| {
+            if req.contains("createSession") {
+                (
+                    200,
+                    json!({"did": DID_A, "accessJwt":"at", "refreshJwt":"rt"}).to_string(),
+                )
+            } else if req.contains("com.atproto.space.createRecord") && req.contains("example.2") {
+                (200, json!({"cid":"created"}).to_string())
+            } else {
+                (400, "{}".into())
+            }
+        })
+        .await;
+        let vault =
+            VaultRef::parse(&format!("at:space/{DID_A}/{}/personal", nsid::VAULT_SPACE)).unwrap();
+        let rec = RawRecord {
+            collection: nsid::PASSKEY_RECOVERY.into(),
+            rkey: "example.2".into(),
+            value: json!({}),
+        };
+        assert_eq!(
+            net.put_record_if_match(&vault, &rec, RecordPrecondition::MustNotExist)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("created")
+        );
+        assert!(
+            net.put_record_if_match(&vault, &rec, RecordPrecondition::Cid("old"))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

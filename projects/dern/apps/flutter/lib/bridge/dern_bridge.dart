@@ -1,6 +1,11 @@
 import 'dart:typed_data';
 import 'models.dart';
 
+/// Verified account recovery metadata. Never contains raw credential IDs.
+typedef RecoveryPasskeys = ({String revision, List<String> handles});
+
+enum RecoveryAction { test, add, replace, remove }
+
 /// Error raised by any [DernBridge] backend.
 class DernBridgeException implements Exception {
   const DernBridgeException(
@@ -173,6 +178,10 @@ abstract class DernBridge {
   // ── Devices, vouch cascade, QR pairing, & vault sharing ───────────────────
   Future<List<DeviceSummary>> devices();
   Future<RevokePreview> previewRevokeDevice(String deviceId);
+  Future<RecoveryPasskeys> recoveryPasskeys();
+  Future<String?> manageRecoveryPasskey(
+    RecoveryAction action, String revision, {String? target}
+  );
   Future<void> replacePasskeys(int count);
   Future<RevokeDeviceResult> revokeDeviceWithPasskey({
     required String deviceId,

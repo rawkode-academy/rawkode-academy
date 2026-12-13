@@ -1001,6 +1001,36 @@ class DernController extends ChangeNotifier {
 
   // ── Devices, Outbox, Travel Mode, Audit Log ──────────────────────────────
 
+  /// Root publication may succeed before a later vault rotation fails.
+  /// Never leave the old fingerprint on screen after an uncertain result.
+  Future<T> withRecoveryRotation<T>(Future<T> Function() rotate) async {
+    final account = _account;
+    late final T result;
+    try {
+      result = await rotate();
+    } finally {
+      if (account != null && identical(account, _account)) {
+        _trustAnchor = null;
+        notifyListeners();
+        try {
+          final anchor = await _bridge.trustAnchor();
+          if (identical(account, _account)) {
+            _trustAnchor = anchor;
+            notifyListeners();
+          }
+        } catch (_) {
+          // Preserve the original rotation error and hide the old fingerprint.
+        }
+      }
+    }
+    if (!identical(account, _account) || _trustAnchor == null) {
+      throw StateError('Could not confirm the updated account');
+    }
+    await refreshDevices();
+    await refreshVaults();
+    return result;
+  }
+
   Future<void> refreshDevices() async {
     await _runGuarded(() async {
       _devices = await _bridge.devices();

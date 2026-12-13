@@ -915,6 +915,22 @@ class MethodChannelBridge implements DernBridge {
   }
 
   @override
+  Future<RecoveryPasskeys> recoveryPasskeys() async {
+    final data = await _invokeMap('recoveryPasskeys');
+    return (
+      revision: data['revision'] as String,
+      handles: (data['handles'] as List<dynamic>).cast<String>(),
+    );
+  }
+
+  @override
+  Future<String?> manageRecoveryPasskey(
+    RecoveryAction action, String revision, {String? target}
+  ) => _invoke<String?>('manageRecoveryPasskey', <String, dynamic>{
+    'action': action.name, 'revision': revision, 'target': target,
+  });
+
+  @override
   Future<void> replacePasskeys(int count) =>
       _invoke<void>('replacePasskeys', <String, dynamic>{'count': count});
 

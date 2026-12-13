@@ -107,6 +107,22 @@ flowchart TD
 See [passkey recovery](passkey-recovery.md) for enrolment and platform requirements.
 Each credential opens a separate authenticated envelope for the same account seeds.
 The personal vault contains a signed set indexed by the digest of the signing root.
+Adding a passkey keeps the existing envelopes byte for byte and appends one.
+After verifying a current credential and the new one, the client signs the
+complete ordered set and uses `space.createRecord` with key
+`<root digest>.<slot count>`. A concurrent addition at the same count must
+fail on an honest host. The client verifies the exact published revision.
+Readers require the unsuffixed initial record and each consecutive signed
+extension. Devices remember an encrypted digest of the latest observed set
+per root and reject shorter sets and divergent branches. A fresh device
+without that history cannot detect a withheld final addition. Older clients
+see the initial set only. Updates across roots and vaults remain non-atomic.
+
+Testing a credential verifies its assertion and opens its own envelope.
+A selective replacement or removal requires a fresh proof from every retained
+credential. Each retained credential protects newly generated account keys
+after rotation. Replacing the sole credential requires proving it and enrolling
+a verified successor. Removing the sole credential is forbidden.
 
 On an enrolled device, `Engine::replace_passkeys` requires a fresh proof from
 the current set and at least one verified replacement. It rejects travel mode

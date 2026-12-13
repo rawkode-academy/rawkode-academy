@@ -854,6 +854,7 @@ impl VaultTransport for MemoryClient {
 
 #[derive(Default)]
 struct TrustState {
+    recovery: BTreeMap<String, [u8; 32]>,
     pins: BTreeMap<String, VerifyingKey>,
     items: BTreeMap<VaultRef, BTreeMap<String, ItemMark>>,
     metas: BTreeMap<VaultRef, (u64, [u8; 32])>,
@@ -1618,6 +1619,22 @@ impl PinStore for MemoryTrust {
 
 #[async_trait]
 impl RollbackStore for MemoryTrust {
+    async fn observe_recovery(&self, root: &str, prefixes: &[[u8; 32]]) -> Result<()> {
+        let head = prefixes
+            .last()
+            .ok_or_else(|| Error::Protocol("empty recovery set".into()))?;
+        let mut state = self.state.lock().expect("lock");
+        if state
+            .recovery
+            .get(root)
+            .is_some_and(|old| !prefixes.contains(old))
+        {
+            return Err(Error::Protocol("stale or conflicting recovery set".into()));
+        }
+        state.recovery.insert(root.into(), *head);
+        Ok(())
+    }
+
     async fn item_high_water(&self, vault: &VaultRef) -> Result<BTreeMap<String, ItemMark>> {
         Ok(self.item_high_water_inner(vault))
     }

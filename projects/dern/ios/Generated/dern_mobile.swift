@@ -844,6 +844,17 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func vaults() async throws  -> [VaultSummary]
 
     /**
+     * Use only native assertions. No secret material crosses into the UI.
+     * Test returns the matching handle. Edits return no handle.
+     */
+    func manageRecoveryPasskey(action: RecoveryAction, revision: String, target: String?, settings: RecoverySettings, provider: RecoveryProvider) async throws  -> String?
+
+    /**
+     * Show the latest signed recovery set for the active account.
+     */
+    func recoveryPasskeys() async throws  -> RecoveryPasskeys
+
+    /**
      * Replace all credentials with freshly registered ones and rotate owned vaults.
      */
     func replacePasskeys(count: UInt8, settings: RecoverySettings, provider: RecoveryProvider) async throws
@@ -935,8 +946,7 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func archivedItems(vault: String) async throws  -> [ItemSummary]
 
     /**
-     * Save a new login from the autofill sheet. Wait for publication, but
-     * avoid decrypting and evaluating the item a second time for an unused result.
+     * Commit an autofill login to the encrypted outbox before dismissing the sheet.
      */
     func createLogin(vault: String, input: ItemInput) async throws
     
@@ -1785,6 +1795,45 @@ open func vaults()async throws  -> [VaultSummary]  {
 }
 
     /**
+     * Use only native assertions. No secret material crosses into the UI.
+     * Test returns the matching handle. Edits return no handle.
+     */
+open func manageRecoveryPasskey(action: RecoveryAction, revision: String, target: String?, settings: RecoverySettings, provider: RecoveryProvider)async throws  -> String?  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_manage_recovery_passkey(
+                        self.uniffiCloneHandle(),FfiConverterTypeRecoveryAction_lower(action),FfiConverterString.lower(revision),FfiConverterOptionString.lower(target),FfiConverterTypeRecoverySettings_lower(settings),FfiConverterTypeRecoveryProvider_lower(provider)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterOptionString.lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+
+    /**
+     * Show the latest signed recovery set for the active account.
+     */
+open func recoveryPasskeys()async throws  -> RecoveryPasskeys  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_recovery_passkeys(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeRecoveryPasskeys_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+
+    /**
      * Replace all credentials with freshly registered ones and rotate owned vaults.
      */
 open func replacePasskeys(count: UInt8, settings: RecoverySettings, provider: RecoveryProvider)async throws   {
@@ -2100,8 +2149,7 @@ open func archivedItems(vault: String)async throws  -> [ItemSummary]  {
 }
 
     /**
-     * Save a new login from the autofill sheet. Wait for publication, but
-     * avoid decrypting and evaluating the item a second time for an unused result.
+     * Commit an autofill login to the encrypted outbox before dismissing the sheet.
      */
 open func createLogin(vault: String, input: ItemInput)async throws   {
     return
@@ -9177,6 +9225,75 @@ public func FfiConverterTypeRecoveryAssertion_lift(_ buf: RustBuffer) throws -> 
 
 
 /**
+ * Public metadata only. Handles are account-scoped, never raw credential IDs.
+ */
+public struct RecoveryPasskeys: Equatable, Hashable {
+    /**
+     * Signed snapshot identifier to carry across confirmation.
+     */
+    public var revision: String
+    /**
+     * Ordered credential handles.
+     */
+    public var handles: [String]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Signed snapshot identifier to carry across confirmation.
+         */revision: String,
+        /**
+         * Ordered credential handles.
+         */handles: [String]) {
+        self.revision = revision
+        self.handles = handles
+    }
+
+
+
+
+}
+
+#if compiler(>=6)
+extension RecoveryPasskeys: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRecoveryPasskeys: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RecoveryPasskeys {
+        return
+            try RecoveryPasskeys(
+                revision: FfiConverterString.read(from: &buf),
+                handles: FfiConverterSequenceString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: RecoveryPasskeys, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.revision, into: &buf)
+        FfiConverterSequenceString.write(value.handles, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRecoveryPasskeys_lift(_ buf: RustBuffer) throws -> RecoveryPasskeys {
+    return try FfiConverterTypeRecoveryPasskeys.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeRecoveryPasskeys_lower(_ value: RecoveryPasskeys) -> RustBuffer {
+    return FfiConverterTypeRecoveryPasskeys.lower(value)
+}
+
+
+/**
  * Stable settings bundled with the app. Never take these from the PDS.
  */
 public struct RecoverySettings: Equatable, Hashable {
@@ -11972,6 +12089,101 @@ public func FfiConverterTypeProtection_lift(_ buf: RustBuffer) throws -> Protect
 
 
 /**
+ * A single user-confirmed change to the signed recovery set.
+ */
+
+public enum RecoveryAction: Equatable, Hashable {
+
+    /**
+     * Identify a working passkey without changing recovery.
+     */
+    case test
+    /**
+     * Append one credential, preserving all existing envelopes.
+     */
+    case add
+    /**
+     * Retire the selected credential and enrol one new credential.
+     */
+    case replace
+    /**
+     * Retire the selected credential and retain all others.
+     */
+    case remove
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension RecoveryAction: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRecoveryAction: FfiConverterRustBuffer {
+    typealias SwiftType = RecoveryAction
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RecoveryAction {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        case 1: return .test
+
+        case 2: return .add
+
+        case 3: return .replace
+
+        case 4: return .remove
+
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: RecoveryAction, into buf: inout [UInt8]) {
+        switch value {
+
+
+        case .test:
+            writeInt(&buf, Int32(1))
+
+
+        case .add:
+            writeInt(&buf, Int32(2))
+
+
+        case .replace:
+            writeInt(&buf, Int32(3))
+
+
+        case .remove:
+            writeInt(&buf, Int32(4))
+
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRecoveryAction_lift(_ buf: RustBuffer) throws -> RecoveryAction {
+    return try FfiConverterTypeRecoveryAction.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeRecoveryAction_lower(_ value: RecoveryAction) -> RustBuffer {
+    return FfiConverterTypeRecoveryAction.lower(value)
+}
+
+
+
+/**
  * How the stored keyring is sealed, so the app asks for the right thing.
  */
 
@@ -13323,6 +13535,12 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_vaults() != 34201) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_manage_recovery_passkey() != 52391) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_recovery_passkeys() != 41633) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_replace_passkeys() != 61763) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -13371,7 +13589,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_archived_items() != 47903) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_create_login() != 51020) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_create_login() != 51142) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_delete_attachment() != 44355) {

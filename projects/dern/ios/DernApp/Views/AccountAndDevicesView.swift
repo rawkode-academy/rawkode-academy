@@ -45,8 +45,10 @@ struct AccountAndDevicesView: View {
                 } label: {
                     Label("Refresh PDS OAuth Session", systemImage: "arrow.clockwise.circle")
                 }
-                Button("Replace recovery passkeys", role: .destructive) { replacingPasskeys = true }
             }
+
+            RecoveryPasskeySection(model: model, replacingAll: $replacingPasskeys)
+                .id(model.account?.did)
 
             if model.accounts.count > 1 {
                 Section("Switch Account") {
@@ -247,6 +249,72 @@ struct AccountAndDevicesView: View {
 private struct RevokeSheetItem: Identifiable {
     let device: DeviceSummary
     var id: String { device.id }
+}
+
+private struct RecoveryPasskeySection: View {
+    @Bindable var model: DernAppModel
+    @Binding var replacingAll: Bool
+    @State private var action: RecoveryAction?
+    @State private var target: String?
+
+    var body: some View {
+        Section("Recovery passkeys") {
+            if let current = model.recoveryPasskeys {
+                Text("Any one passkey can recover your account. Test one to identify it.")
+                    .font(.footnote)
+                ForEach(current.handles, id: \.self) { handle in
+                    Menu {
+                        Button("Replace") { target = handle; action = .replace }
+                        Button("Remove", role: .destructive) { target = handle; action = .remove }
+                            .disabled(current.handles.count <= 1)
+                    } label: {
+                        HStack {
+                            Text("Passkey \(handle.prefix(10))")
+                            Spacer()
+                            if handle == model.testedRecoveryHandle {
+                                Label("Verified", systemImage: "checkmark.circle")
+                            }
+                            Image(systemName: "ellipsis.circle")
+                        }
+                    }
+                }
+                Button("Add passkey") { target = nil; action = .add }
+                    .disabled(current.handles.count >= 8)
+                Button("Test passkey") {
+                    Task { await model.managePasskey(.test, revision: current.revision, target: nil) }
+                }
+            }
+            Button(model.recoveryPasskeys == nil ? "Manage recovery passkeys" : "Reload passkeys") {
+                Task { await model.loadRecoveryPasskeys() }
+            }
+            Button("Replace all recovery passkeys", role: .destructive) { replacingAll = true }
+        }
+        .disabled(model.busy)
+        .confirmationDialog(
+            target.map { "\(action == .remove ? "Remove" : "Replace") passkey \($0.prefix(10))?" }
+                ?? "Add a recovery passkey?",
+            isPresented: Binding(get: { action != nil }, set: { if !$0 { action = nil } }),
+            titleVisibility: .visible,
+            presenting: action
+        ) { choice in
+            if let current = model.recoveryPasskeys {
+                Button("Continue", role: choice == .add ? nil : .destructive) {
+                    let selected = target
+                    Task { await model.managePasskey(choice, revision: current.revision, target: selected) }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { choice in
+            if choice == .add {
+                Text("Verify a current passkey, then save and verify an independent one. Either can recover your account.")
+            } else {
+                let verify = model.recoveryPasskeys?.handles.count == 1
+                    ? "Verify your current passkey." : "Verify each passkey you are keeping once, in any order."
+                let enrol = choice == .replace ? " Save and verify a replacement." : ""
+                Text("\(verify)\(enrol) Account and vault keys will rotate. Old copies may remain readable. Revoke lost devices separately.")
+            }
+        }
+    }
 }
 
 private struct AddDeviceSheet: View {

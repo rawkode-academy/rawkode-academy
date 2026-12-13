@@ -41,6 +41,9 @@ const BUSY_TIMEOUT_MS: u64 = 5000;
 const COL_KEY_CONTEXT: &[u8] = b"dern/v2/turso-col";
 const NONCE_LEN: usize = 24;
 
+const RECOVERY_TABLE_SQL: &str =
+    "CREATE TABLE IF NOT EXISTS recovery_heads (root TEXT PRIMARY KEY, head BLOB NOT NULL)";
+
 const TRAVEL_STATE_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS travel_state (
   id TEXT PRIMARY KEY,
   blob BLOB NOT NULL
@@ -56,6 +59,7 @@ const SCHEMA_V4_ONLY_TABLES: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_generator_history_created_at
       ON generator_history (created_at DESC, seq DESC)",
     TRAVEL_STATE_TABLE_SQL,
+    RECOVERY_TABLE_SQL,
 ];
 
 const SCHEMA_V3_ONLY_TABLES: &[&str] = &[
@@ -387,6 +391,7 @@ fn open_travel_state_row(col_key: &SymmetricKey, sealed: &[u8]) -> Result<Travel
 }
 
 async fn ensure_v4_additive_tables(conn: &turso::Connection) -> Result<()> {
+    exec_with(conn, RECOVERY_TABLE_SQL, vec![]).await?;
     exec_with(conn, TRAVEL_STATE_TABLE_SQL, vec![]).await
 }
 
@@ -2513,6 +2518,56 @@ impl PinStore for TursoTrustStore {
 
 #[async_trait]
 impl RollbackStore for TursoTrustStore {
+    async fn observe_recovery(&self, root: &str, prefixes: &[[u8; 32]]) -> Result<()> {
+        let head = prefixes
+            .last()
+            .ok_or_else(|| Error::Protocol("empty recovery set".into()))?;
+        let _busy = self.busy.lock().await;
+        let tx = self.conn.unchecked_transaction().await.map_err(db_err)?;
+        let res = async {
+            let rows = rows_with(
+                &self.conn,
+                "SELECT head FROM recovery_heads WHERE root = ?1",
+                vec![text(root)],
+            )
+            .await?;
+            if let Some(row) = rows.first() {
+                let old = open_column_blob(
+                    &self.col_key,
+                    "recovery_heads",
+                    root,
+                    SCHEMA_VERSION,
+                    &as_blob(&row[0])?,
+                )?;
+                if !prefixes.iter().any(|p| p.as_slice() == old.as_slice()) {
+                    return Err(Error::Protocol("stale or conflicting recovery set".into()));
+                }
+                if old.as_slice() == head {
+                    return Ok(());
+                }
+            }
+            let sealed =
+                seal_column_blob(&self.col_key, "recovery_heads", root, SCHEMA_VERSION, head);
+            exec_with(
+                &self.conn,
+                "INSERT OR REPLACE INTO recovery_heads (root,head) VALUES (?1,?2)",
+                vec![text(root), Value::Blob(sealed)],
+            )
+            .await
+        }
+        .await;
+        match res {
+            Ok(()) => {
+                tx.commit().await.map_err(db_err)?;
+                harden_db_files(&self.path)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
+    }
+
     async fn item_high_water(&self, vault: &VaultRef) -> Result<BTreeMap<String, ItemMark>> {
         self.item_high_water_inner(vault).await
     }
@@ -3352,6 +3407,28 @@ mod tests {
         assert_eq!(store.pinned_root("did:a").await.unwrap(), None);
         // Nothing to discard is fine too.
         TursoTrustStore::discard(&dir.path().join("absent.db")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn recovery_prefix_pin_survives_reopen_and_rejects_forks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dern.db");
+        let key = SymmetricKey::generate();
+        let store = TursoTrustStore::open(&path, &key).await.unwrap();
+        let pins = [[1; 32], [2; 32]];
+        store.observe_recovery("a", &pins[..1]).await.unwrap();
+        store.observe_recovery("a", &pins).await.unwrap();
+        drop(store);
+        let store = TursoTrustStore::open(&path, &key).await.unwrap();
+        assert!(store.observe_recovery("a", &pins[..1]).await.is_err());
+        assert!(
+            store
+                .observe_recovery("a", &[[1; 32], [3; 32]])
+                .await
+                .is_err()
+        );
+        store.observe_recovery("b", &pins[..1]).await.unwrap();
+        store.observe_recovery("a", &pins).await.unwrap();
     }
 
     #[tokio::test]

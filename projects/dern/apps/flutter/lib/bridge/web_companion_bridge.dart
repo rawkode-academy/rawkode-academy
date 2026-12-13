@@ -780,6 +780,15 @@ class WebCompanionBridge implements DernBridge {
       throw _unsupported('Device revocation');
 
   @override
+  Future<RecoveryPasskeys> recoveryPasskeys() async =>
+      throw UnsupportedError('Use a native device for account recovery.');
+
+  @override
+  Future<String?> manageRecoveryPasskey(
+    RecoveryAction action, String revision, {String? target}
+  ) async => throw UnsupportedError('Use a native device for account recovery.');
+
+  @override
   Future<void> replacePasskeys(int count) async {
     throw UnsupportedError('Use a native device for account recovery.');
   }

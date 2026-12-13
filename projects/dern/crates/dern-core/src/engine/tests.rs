@@ -4345,6 +4345,151 @@ async fn passkey_recovery_independent_credentials_and_tampering() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // Follow a single device across recovery generations.
+async fn manage_recovery_passkeys_preserves_verified_survivors() {
+    use crate::passkey::{
+        PasskeyCreateRequest, PasskeyGetRequest, create_credential, get_assertion,
+    };
+    use crate::recovery_prf::{Challenge, Proof};
+    use zeroize::Zeroizing;
+    let net = MemoryNetwork::new();
+    let did = "did:plc:alice";
+    let rp = "example.com";
+    let origin = "https://example.com";
+    let client = || net.client(did, "alice.test");
+    let create = || {
+        let mut req = PasskeyCreateRequest::new(
+            rp,
+            origin,
+            Bytes(vec![42; 16]),
+            "alice",
+            Bytes(vec![55; 32]),
+        );
+        req.pub_key_cred_params = vec![-7];
+        create_credential(&req, 1_700_000_100).unwrap()
+    };
+    let credentials = [create(), create(), create()];
+    let request = |i: usize| {
+        let challenge = Challenge::new(did, rp, origin);
+        let get = PasskeyGetRequest::new(rp, origin, Bytes::from(challenge.nonce()));
+        let assertion = get_assertion(&credentials[i].credential, &get).unwrap();
+        (challenge, assertion)
+    };
+    let output = |i: usize| Zeroizing::new(vec![[42, 17, 10][i]; 32]);
+    let factor = |i: usize| {
+        let (c, a) = request(i);
+        c.finish(&credentials[i].public_key_cose, &a, output(i))
+            .unwrap()
+    };
+    let engine = TestEngine::init_with_passkeys(
+        client(),
+        MemoryTrust::default(),
+        SystemClock,
+        rp,
+        &[factor(0)],
+        "first",
+    )
+    .await
+    .unwrap();
+    let vault = TestEngine::personal_vault(did).unwrap();
+    let anchor = engine.trust_anchor().await.unwrap();
+    let epoch = engine.open_vault(&vault).await.unwrap().epoch();
+    let prove = |edit: &mut crate::engine::RecoveryEdit, i: usize, key: usize| {
+        let (challenge, assertion) = request(i);
+        edit.prove(Proof {
+            challenge,
+            assertion: &assertion,
+            output: output(key),
+        })
+    };
+    let start = async |i: usize| {
+        let mut edit = engine.recovery_edit(rp).await.unwrap();
+        prove(&mut edit, i, i).unwrap();
+        edit
+    };
+    let recover = async |i: usize| {
+        let (challenge, assertion) = request(i);
+        TestEngine::recover_with_passkey(
+            client(),
+            MemoryTrust::default(),
+            SystemClock,
+            Proof {
+                challenge,
+                assertion: &assertion,
+                output: output(i),
+            },
+            "new",
+            None,
+        )
+        .await
+    };
+    let mut unproven = engine.recovery_edit(rp).await.unwrap();
+    assert!(prove(&mut unproven, 0, 1).is_err());
+    assert!(
+        engine
+            .add_recovery_passkey(unproven, factor(1))
+            .await
+            .is_err()
+    );
+    assert!(
+        engine
+            .retire_recovery_passkey(start(0).await, &factor(0).handle(), None)
+            .await
+            .is_err()
+    );
+    assert!(
+        engine
+            .add_recovery_passkey(start(0).await, factor(0))
+            .await
+            .is_err()
+    );
+    let stale = start(0).await;
+    let mut old = None;
+    net.tamper(&vault, did, |records| old = Some(records.clone()));
+    engine
+        .add_recovery_passkey(start(0).await, factor(1))
+        .await
+        .unwrap();
+    assert_eq!(engine.trust_anchor().await.unwrap(), anchor);
+    assert_eq!(engine.open_vault(&vault).await.unwrap().epoch(), epoch);
+    assert!(engine.add_recovery_passkey(stale, factor(2)).await.is_err());
+    let mut before = old.unwrap();
+    net.tamper(&vault, did, |records| std::mem::swap(records, &mut before));
+    assert!(engine.recovery_edit(rp).await.is_err());
+    net.tamper(&vault, did, |records| std::mem::swap(records, &mut before));
+    assert!(recover(0).await.is_ok());
+    assert!(recover(1).await.is_ok());
+    let lost = factor(1).handle();
+    assert!(
+        engine
+            .retire_recovery_passkey(start(1).await, &lost, None)
+            .await
+            .is_err()
+    );
+    engine
+        .retire_recovery_passkey(start(0).await, &lost, Some(factor(2)))
+        .await
+        .unwrap();
+    assert_ne!(engine.trust_anchor().await.unwrap(), anchor);
+    assert!(engine.open_vault(&vault).await.unwrap().epoch() > epoch);
+    assert!(recover(0).await.is_ok());
+    assert!(recover(1).await.is_err());
+    assert!(recover(2).await.is_ok());
+    engine
+        .retire_recovery_passkey(start(2).await, &factor(0).handle(), None)
+        .await
+        .unwrap();
+    assert!(recover(0).await.is_err());
+    assert!(recover(2).await.is_ok());
+    engine
+        .retire_recovery_passkey(start(2).await, &factor(2).handle(), Some(factor(1)))
+        .await
+        .unwrap();
+    assert!(recover(1).await.is_ok());
+    assert!(recover(2).await.is_err());
+}
+
+#[tokio::test]
 async fn cached_vault_remains_readable_but_cannot_authorise_new_writes() {
     let net = MemoryNetwork::new();
     let (alice, _) = account(&net, "did:plc:alice").await;
