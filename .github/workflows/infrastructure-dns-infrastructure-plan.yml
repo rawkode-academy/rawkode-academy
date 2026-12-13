@@ -18,6 +18,8 @@ on:
     - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_dns_record/*.cue
     - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_ruleset/*.cue
     - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_universal_ssl_setting/*.cue
+    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_workers_custom_domain/*.cue
+    - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_workers_script/*.cue
     - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_zone_dnssec/*.cue
     - cue.mod/gen/registry.terraform.io/cloudflare/cloudflare/resources/cloudflare_zone_setting/*.cue
     - cuenv.lock
