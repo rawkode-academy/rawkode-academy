@@ -40,6 +40,8 @@ void main() {
           return empty ? [] : [article];
         case 'getItemDetail':
           return {'summary': article, 'contentText': 'Body'};
+        case 'briefingVoices':
+          return <String, String>{};
         case 'readGeminiKey':
           return 'google-test';
         case 'readElevenLabsKey':
@@ -63,6 +65,9 @@ void main() {
       () => MockClient((request) async {
         final path = request.url.path;
         requests.add(path);
+        if (path == '/v2/voices') {
+          return availableVoices(request);
+        }
         if (path.endsWith(':generateContent')) return scriptResponse(request);
         if (path.endsWith('/abc')) {
           return http.Response('{"state":"default"}', 200);
@@ -96,8 +101,12 @@ void main() {
       );
       await run();
       expect(outcome, 'unchanged');
-      expect(requests, hasLength(2));
-      expect(requests.last, '/v1/text-to-dialogue');
+      expect(requests, hasLength(4));
+      expect(
+        requests.where((path) => path == '/v1/text-to-dialogue'),
+        hasLength(1),
+      );
+      expect(requests.first, '/v2/voices');
     },
   );
   test('an interrupted dialogue is never treated as a resumable project or recharged', () async {

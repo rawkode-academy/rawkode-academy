@@ -62,12 +62,12 @@ Future<String> generateFromCar(
   final gemini = pending == null
       ? Gemini(client, await BriefingFiles.readGeminiKey())
       : null;
-  if (source != null && !await files.claimAutoSource(source.text)) {
-    return 'unchanged';
-  }
   await runBriefingJob(
     files: files,
     api: ElevenLabs(client, key),
+    voices: pending == null
+        ? await BriefingFiles.voices()
+        : const BriefingVoices(),
     gemini: gemini,
     pending: pending,
     source: source,

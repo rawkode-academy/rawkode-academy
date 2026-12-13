@@ -40,6 +40,24 @@ class BriefingFiles {
     return key;
   }
 
+  static Future<BriefingVoices> voices() async {
+    final saved = await channel.invokeMapMethod<String, String>(
+      'briefingVoices',
+    );
+    return BriefingVoices(
+      first: saved?['first'] ?? BriefingVoices.eldrin,
+      second: saved?['second'] ?? BriefingVoices.alicia,
+    );
+  }
+
+  static Future<void> saveVoices(BriefingVoices voices) async {
+    voices.ids(Hosts.two);
+    await channel.invokeMethod<void>('setBriefingVoices', {
+      'first': voices.first,
+      'second': voices.second,
+    });
+  }
+
   static Future<bool> autoEnabled() async =>
       await channel.invokeMethod<bool>('autoBriefingsEnabled') ?? false;
 

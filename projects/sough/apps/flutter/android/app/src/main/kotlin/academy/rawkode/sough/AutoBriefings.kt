@@ -69,6 +69,7 @@ internal class AutoBriefings(private val app: SoughApplication) {
                     "large" -> "Too many articles · choose a folder when parked"
                     "unchanged" -> "Already requested · no new charge"
                     "phone" -> "Check previous request when parked"
+                    "voices" -> "Check briefing voices when parked"
                     "script" -> "Script failed · no audio requested"
                     "disabled" -> "Disabled in Settings"
                     else -> message
@@ -101,6 +102,7 @@ internal class AutoBriefings(private val app: SoughApplication) {
                                     "briefingDirectory" -> BriefingStorage.directory(app).absolutePath
                                     "autoBriefingsEnabled" -> store.autoEnabled()
                                     "readElevenLabsKey" -> store.readKey()
+                                    "briefingVoices" -> store.voices()
                                     "readGeminiKey" -> store.readKey(BriefingStorage.Provider.GEMINI)
                                     "listItems", "getItemDetail" -> dispatcher.dispatch(call)
                                     else -> error("Unsupported briefing operation")
