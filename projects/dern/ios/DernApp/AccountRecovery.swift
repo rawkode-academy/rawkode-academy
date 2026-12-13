@@ -12,7 +12,7 @@ final class AccountRecovery: RecoveryProvider, @unchecked Sendable {
     static let domain = "dern.rawkode.academy"
 
     static func settings(_ device: String) -> RecoverySettings {
-        RecoverySettings(rpId: domain, origin: "https://" + domain, deviceName: device)
+        RecoverySettings(rpId: domain, origin: "https://" + domain, deviceName: device, androidOriginalOrigin: nil)
     }
 
     func assertPasskey(rpId: String, register: Bool, challenge: Data, prfInput: Data) -> RecoveryAssertion? {

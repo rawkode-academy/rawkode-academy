@@ -27,6 +27,18 @@ pub struct RecoverySettings {
     pub origin: String,
     /// Local display name. The public certificate carries a generic label.
     pub device_name: String,
+    /// Original APK signer verified by Android for a currently pinned Play installation.
+    pub android_original_origin: Option<String>,
+}
+
+impl RecoverySettings {
+    fn challenge<'a>(&'a self, did: &'a str) -> Result<Challenge<'a>> {
+        let challenge = Challenge::new(did, &self.rp_id, &self.origin);
+        match self.android_original_origin.as_deref() {
+            Some(original) => Ok(challenge.with_android_original(original)?),
+            None => Ok(challenge),
+        }
+    }
 }
 
 /// Requested account operation. Recovery never creates a new identity.
@@ -135,7 +147,7 @@ impl DernClient {
         provider: Arc<dyn RecoveryProvider>,
     ) -> Result<crate::RevokeDeviceResult> {
         let engine = self.engine().await?;
-        let challenge = Challenge::new(&engine.identity().did, &settings.rp_id, &settings.origin);
+        let challenge = settings.challenge(&engine.identity().did)?;
         let (assertion, _, output) = request(provider, &settings, &challenge, false).await?;
         let keys = engine
             .authorise_passkey(Proof {
@@ -158,13 +170,12 @@ impl DernClient {
             return Err(DernError::new("invalid credential count"));
         }
         let engine = self.engine().await?;
-        let challenge =
-            || Challenge::new(&engine.identity().did, &settings.rp_id, &settings.origin);
-        let c = challenge();
+        let challenge = || settings.challenge(&engine.identity().did);
+        let c = challenge()?;
         let (assertion, _, output) = request(provider.clone(), &settings, &c, false).await?;
         let mut factors = Vec::new();
         for _ in 0..count {
-            let next = challenge();
+            let next = challenge()?;
             let (a, key, prf) = request(provider.clone(), &settings, &next, true).await?;
             factors.push(next.finish(&key, &a, prf)?);
         }
@@ -202,7 +213,7 @@ impl DernClient {
         }
         let session = session_config(&net, &handle).await;
         let store = self.store(&contents).await?;
-        let challenge = || Challenge::new(&did, &settings.rp_id, &settings.origin);
+        let challenge = || settings.challenge(&did);
         let (engine, failed) = match mode {
             PasskeySetup::Create { count } => {
                 if !(1..=MAX_FACTORS).contains(&usize::from(count)) {
@@ -211,7 +222,7 @@ impl DernClient {
                 MobileEngine::ensure_new_account(&net).await?;
                 let mut factors = Vec::new();
                 for _ in 0..count {
-                    let c = challenge();
+                    let c = challenge()?;
                     let (assertion, key, output) =
                         request(provider.clone(), &settings, &c, true).await?;
                     factors.push(c.finish(&key, &assertion, output)?);
@@ -228,7 +239,7 @@ impl DernClient {
                 (engine, Vec::new())
             }
             PasskeySetup::Recover => {
-                let c = challenge();
+                let c = challenge()?;
                 let (assertion, _, output) = request(provider, &settings, &c, false).await?;
                 let proof = Proof {
                     challenge: c,

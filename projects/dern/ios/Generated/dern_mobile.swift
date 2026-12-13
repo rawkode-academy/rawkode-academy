@@ -9166,6 +9166,10 @@ public struct RecoverySettings: Equatable, Hashable {
      * Local display name. The public certificate carries a generic label.
      */
     public var deviceName: String
+    /**
+     * Original APK signer verified by Android for a currently pinned Play installation.
+     */
+    public var androidOriginalOrigin: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -9178,10 +9182,14 @@ public struct RecoverySettings: Equatable, Hashable {
          */origin: String,
         /**
          * Local display name. The public certificate carries a generic label.
-         */deviceName: String) {
+         */deviceName: String,
+        /**
+         * Original APK signer verified by Android for a currently pinned Play installation.
+         */androidOriginalOrigin: String?) {
         self.rpId = rpId
         self.origin = origin
         self.deviceName = deviceName
+        self.androidOriginalOrigin = androidOriginalOrigin
     }
 
 
@@ -9202,7 +9210,8 @@ public struct FfiConverterTypeRecoverySettings: FfiConverterRustBuffer {
             try RecoverySettings(
                 rpId: FfiConverterString.read(from: &buf),
                 origin: FfiConverterString.read(from: &buf),
-                deviceName: FfiConverterString.read(from: &buf)
+                deviceName: FfiConverterString.read(from: &buf),
+                androidOriginalOrigin: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -9210,6 +9219,7 @@ public struct FfiConverterTypeRecoverySettings: FfiConverterRustBuffer {
         FfiConverterString.write(value.rpId, into: &buf)
         FfiConverterString.write(value.origin, into: &buf)
         FfiConverterString.write(value.deviceName, into: &buf)
+        FfiConverterOptionString.write(value.androidOriginalOrigin, into: &buf)
     }
 }
 
@@ -13425,7 +13435,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_list_passkeys() != 17735) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_add_device() != 53750) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_add_device() != 34318) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_check_account() != 58279) {

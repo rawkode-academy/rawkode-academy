@@ -21,6 +21,14 @@ internal object RecoveryResponse {
             ?: throw RecoveryFailure("Dern requires exactly one current Android app signer.")
         private val previous = history.filterNot { it.contentEquals(active) }
         val origin: String
+        // PackageInfo.signatures reports the original signer after rotation. SigningInfo
+        // orders the verified lineage from original to current. Only an APK currently
+        // signed by the reviewed Play key can use that compatibility identity.
+        private val original = history.firstOrNull()?.takeIf {
+            active.contentEquals(playHash) && history.size > 1 &&
+                history.last().contentEquals(active) && it.size == 32 && !it.contentEquals(active)
+        }
+        val originalOrigin = original?.let { PREFIX + encode(it) }
 
         init {
             if (!active.contentEquals(playHash) && previous.none { it.contentEquals(playHash) }) {
@@ -29,7 +37,7 @@ internal object RecoveryResponse {
             origin = PREFIX + encode(playHash)
         }
 
-        // Diagnose only. Rust independently verifies the unmodified signed JSON against origin.
+        // Diagnose only. Rust independently verifies the unmodified signed JSON against the local origins.
         fun checkAssertion(json: String, registrationOrigin: String?) {
             val supplied = JSONObject(json).optString("origin")
             if (!supplied.startsWith(PREFIX)) return
@@ -40,7 +48,7 @@ internal object RecoveryResponse {
             } catch (_: IllegalArgumentException) {
                 return
             }
-            if (digest.size != 32 || digest.contentEquals(playHash)) return
+            if (digest.size != 32 || digest.contentEquals(playHash) || digest.contentEquals(original)) return
             val reason = when {
                 active.contentEquals(digest) -> "current signer is not the published Play signer"
                 previous.any { it.contentEquals(digest) } -> "unlisted former signer"
