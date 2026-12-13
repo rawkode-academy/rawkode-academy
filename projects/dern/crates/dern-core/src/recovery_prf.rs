@@ -372,7 +372,8 @@ mod tests {
         use crate::passkey::{
             PasskeyCreateRequest, PasskeyGetRequest, create_credential, get_assertion,
         };
-        let apk = format!("android:apk-key-hash:{}", b64(&[7; 32]));
+        // Exercise both alphabets and padding with the public Play signing digest.
+        let apk = "android:apk-key-hash:I-ROTvuICc4zQQ0Ua8MngnreafzKpNCdGBjUJcoXOOA".to_owned();
         let other = format!("android:apk-key-hash:{}", b64(&[8; 32]));
         let mut create =
             PasskeyCreateRequest::new(RP_ID, &apk, Bytes(vec![1; 16]), "test", Bytes(vec![2; 32]));
@@ -385,7 +386,7 @@ mod tests {
                 r#"{{"type":"webauthn.get","origin":"{origin}","challenge":"{}"{extra}}}"#,
                 b64(&nonce)
             );
-            let mut req = PasskeyGetRequest::new(RP_ID, origin, Bytes::from(nonce));
+            let mut req = PasskeyGetRequest::new(RP_ID, expected, Bytes::from(nonce));
             req.client_data_hash = Some(sha256(json.as_bytes()));
             let mut assertion = get_assertion(&key.credential, &req).unwrap();
             assertion.client_data_json = json;
@@ -398,11 +399,30 @@ mod tests {
                 Zeroizing::new(vec![7; 32]),
             )
         };
-        check(&apk, &apk, "", false).unwrap();
+        let standard = apk.replace("I-", "I+");
+        for signed in [&apk, &format!("{apk}="), &standard, &format!("{standard}=")] {
+            check(&apk, signed, "", false).unwrap();
+            assert!(check(&apk, signed, "", true).is_err());
+        }
+        for signed in [
+            format!("{apk}=="),
+            format!("{apk}/"),
+            format!("{apk} "),
+            format!("{other}="),
+            apk.replace("OOA", "OOB"),
+            ORIGIN.to_owned(),
+            "https://other.example".to_owned(),
+            "android:apk-key-hash:short".to_owned(),
+        ] {
+            let Err(error) = check(&apk, &signed, "", false) else {
+                panic!("accepted a different or malformed origin");
+            };
+            assert!(error.to_string().contains("origin mismatch"));
+            assert!(!error.to_string().contains(&signed));
+        }
         check(ORIGIN, ORIGIN, r#","crossOrigin":false"#, false).unwrap();
         assert!(check(ORIGIN, ORIGIN, "", false).is_err());
         assert!(check(&apk, &other, "", false).is_err());
-        assert!(check(&apk, &apk, "", true).is_err());
         for extra in [
             r#","crossOrigin":true"#,
             r#","crossOrigin":null"#,

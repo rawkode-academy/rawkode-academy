@@ -2610,6 +2610,51 @@ pub fn verify_assertion(
     cose.verify_signature(&signed_data, signature)
 }
 
+// The caller has already validated the locally configured origin. Compare only
+// equivalent encodings of that same APK certificate, never another signer or
+// the RP website. Keep the original clientDataJSON intact for signature checks.
+fn verify_client_origin(expected: &str, received: &str, rp: &str) -> Result<()> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+
+    const APK: &str = "android:apk-key-hash:";
+    if received == expected {
+        return Ok(());
+    }
+    let Some(expected_hash) = expected.strip_prefix(APK) else {
+        return Err(Error::BadSignature("clientDataJSON origin mismatch"));
+    };
+    let Some(hash) = received.strip_prefix(APK) else {
+        // Report only fixed categories. Never echo provider-controlled data.
+        return Err(Error::BadSignature(
+            if received == format!("https://{rp}") {
+                "clientDataJSON origin mismatch (RP website instead of Android app)"
+            } else if received.starts_with("https://") {
+                "clientDataJSON origin mismatch (other HTTPS origin)"
+            } else {
+                "clientDataJSON origin mismatch (unrecognized Android origin)"
+            },
+        ));
+    };
+    if matches!(hash.len(), 43 | 44) {
+        for engine in [URL_SAFE_NO_PAD, URL_SAFE, STANDARD_NO_PAD, STANDARD] {
+            if let Ok(bytes) = engine.decode(hash)
+                && bytes.len() == 32
+            {
+                if b64(&bytes) == expected_hash {
+                    return Ok(());
+                }
+                return Err(Error::BadSignature(
+                    "clientDataJSON origin mismatch (different Android signing certificate)",
+                ));
+            }
+        }
+    }
+    Err(Error::BadSignature(
+        "clientDataJSON origin mismatch (malformed Android certificate hash)",
+    ))
+}
+
 /// Verifies a full [`PasskeyAssertionResponse`] including `clientDataJSON`,
 /// `rpId`, `origin`, `challenge`, and the cryptographic signature.
 pub fn verify_assertion_response(
@@ -2627,9 +2672,7 @@ pub fn verify_assertion_response(
             "clientDataJSON type is not webauthn.get",
         ));
     }
-    if client_data.origin != expected_origin {
-        return Err(Error::BadSignature("clientDataJSON origin mismatch"));
-    }
+    verify_client_origin(expected_origin, &client_data.origin, expected_rp_id)?;
     // Android Credential Manager can omit crossOrigin for an APK-bound assertion.
     // Verify the original signed JSON bytes, never a normalized replacement.
     if client_data.cross_origin.is_none() && !expected_origin.starts_with("android:apk-key-hash:") {

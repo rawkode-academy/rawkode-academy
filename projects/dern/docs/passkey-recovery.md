@@ -18,6 +18,14 @@ in memory and reject any other credential. Cancel or leave the dialog idle for
 two minutes to stop the pending verification.
 A saved entry alone does not confirm that account setup completed.
 
+The Android app expects an `android:apk-key-hash:` origin bound to the installed
+signing certificate. The verifier accepts padded or unpadded Base64 and
+Base64url only for the same 32-byte digest. It verifies the signature over
+the original client data. A successful Digital Asset Links check does not
+make the website an acceptable substitute for the native app origin.
+When reporting an origin mismatch, share only the error category and build
+number. Keep the raw assertion and client data private.
+
 ## Client requirements
 
 - The bundled RP ID is `dern.rawkode.academy`. Validate the production
