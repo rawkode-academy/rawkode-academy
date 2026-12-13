@@ -138,12 +138,14 @@ private class UniffiDernDispatcher(
                     PasskeySetup.Create(count.toUByte())
                 } else PasskeySetup.Recover
                 try {
-                    val result = withNewProtection(argMap(call, "protection")) { protection ->
-                        client.setupWithPasskeys(
-                            call.argument<String>("handle") ?: "",
-                            provider.settings(call.argument<String>("deviceName") ?: ""),
-                            mode, protection, signInOnlySetupListener(), provider,
-                        )
+                    val result = provider.perform {
+                        withNewProtection(argMap(call, "protection")) { protection ->
+                            client.setupWithPasskeys(
+                                call.argument<String>("handle") ?: "",
+                                provider.settings(call.argument<String>("deviceName") ?: ""),
+                                mode, protection, signInOnlySetupListener(), provider,
+                            )
+                        }
                     }
                     LoginIndex.clear()
                     app.onUnlocked()
@@ -682,15 +684,19 @@ private class UniffiDernDispatcher(
                 val provider = AccountRecovery(activity)
                 val count = requireNotNull(call.argument<Int>("count"))
                 require(count in 1..8)
-                client.replacePasskeys(count.toUByte(), provider.settings("Device"), provider)
+                provider.perform {
+                    client.replacePasskeys(count.toUByte(), provider.settings("Device"), provider)
+                }
                 LoginIndex.clear()
                 null
             }
             "revokeDeviceWithPasskey" -> {
                 val provider = AccountRecovery(activity)
-                val res = client.revokeDeviceWithPasskey(
-                    call.argument<String>("deviceId") ?: "", provider.settings("Device"), provider
-                )
+                val res = provider.perform {
+                    client.revokeDeviceWithPasskey(
+                        call.argument<String>("deviceId") ?: "", provider.settings("Device"), provider
+                    )
+                }
                 LoginIndex.clear()
                 revokeDeviceResultMap(res)
             }

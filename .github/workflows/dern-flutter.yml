@@ -97,6 +97,10 @@ jobs:
         run: |
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           scripts/flutter.sh apk --with-rust-android
+      - name: Test Android recovery response handling
+        run: |
+          cd apps/flutter/android
+          ./gradlew :app:testDebugUnitTest --tests academy.rawkode.dern.RecoveryResponseTest
       - uses: actions/upload-artifact@v4
         with:
           name: dern-flutter-debug-apk

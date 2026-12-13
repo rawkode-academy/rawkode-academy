@@ -1,21 +1,35 @@
 package academy.rawkode.dern
 
+import academy.rawkode.dern.RecoveryResponse.bytes
+import academy.rawkode.dern.RecoveryResponse.encode
+import academy.rawkode.dern.core.DernException
 import academy.rawkode.dern.core.RecoveryAssertion
 import academy.rawkode.dern.core.RecoveryProvider
 import academy.rawkode.dern.core.RecoverySettings
 import android.content.pm.PackageManager
-import android.util.Base64
 import androidx.credentials.CreatePublicKeyCredentialRequest
 import androidx.credentials.CreatePublicKeyCredentialResponse
 import androidx.credentials.CredentialManager
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.GetPublicKeyCredentialOption
 import androidx.credentials.PublicKeyCredential
+import androidx.credentials.exceptions.CreateCredentialCancellationException
+import androidx.credentials.exceptions.CreateCredentialProviderConfigurationException
+import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialProviderConfigurationException
+import androidx.credentials.exceptions.NoCredentialException
+import androidx.credentials.exceptions.domerrors.NotSupportedError
+import androidx.credentials.exceptions.domerrors.SecurityError
+import androidx.credentials.exceptions.publickeycredential.CreatePublicKeyCredentialDomException
+import androidx.credentials.exceptions.publickeycredential.GetPublicKeyCredentialDomException
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.withResumed
 import java.security.MessageDigest
 import java.security.SecureRandom
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -23,10 +37,44 @@ import org.json.JSONObject
 internal class AccountRecovery(private val activity: FragmentActivity) : RecoveryProvider {
     private val domain = "dern.rawkode.academy"
     private val manager = CredentialManager.create(activity)
-    private val flags = Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
-    private fun encode(bytes: ByteArray) = Base64.encodeToString(bytes, flags)
     private fun random() = encode(ByteArray(32).also { SecureRandom().nextBytes(it) })
-    private fun JSONObject.bytes(key: String) = Base64.decode(getString(key), flags)
+
+    // Each operation gets its own callback. Never pass exceptions or credential data through UniFFI.
+    @Volatile private var failure: String? = null
+    private var registrations = 0
+
+    suspend fun <T> perform(block: suspend () -> T): T = try {
+        block()
+    } catch (e: DernException.Failed) {
+        val message = failure ?: throw e
+        throw PasskeyOperationException(message)
+    }
+
+    private suspend fun awaitForeground() {
+        // The sign-in custom tab or the previous credential sheet may still cover Dern.
+        withTimeout(90_000L) { activity.lifecycle.withResumed { Unit } }
+    }
+
+    private fun describe(e: Exception): String {
+        val dom = when (e) {
+            is CreatePublicKeyCredentialDomException -> e.domError
+            is GetPublicKeyCredentialDomException -> e.domError
+            else -> null
+        }
+        return when {
+            e is RecoveryFailure -> e.description
+            e is TimeoutCancellationException -> "Return to Dern after sign-in and retry."
+            e is CreateCredentialCancellationException || e is GetCredentialCancellationException ->
+                "Android reported cancellation. No credential response was received."
+            e is NoCredentialException -> "No matching passkey found. Check the selected provider and account."
+            e is CreateCredentialProviderConfigurationException || e is GetCredentialProviderConfigurationException ->
+                "Enable a passkey provider in Android settings."
+            dom is SecurityError || e is SecurityException ->
+                "Android refused the security check. Check the Play installation and domain association."
+            dom is NotSupportedError -> "The provider does not support the requested passkey operation."
+            else -> "Android could not complete the passkey request. Check the provider and retry."
+        }
+    }
 
     fun settings(name: String): RecoverySettings {
         val info = activity.packageManager.getPackageInfo(
@@ -39,49 +87,57 @@ internal class AccountRecovery(private val activity: FragmentActivity) : Recover
 
     override fun assertPasskey(
         rpId: String, register: Boolean, challenge: ByteArray, prfInput: ByteArray
-    ): RecoveryAssertion? = try {
-        require(rpId == domain)
-        runBlocking(Dispatchers.Main) {
-            val request = JSONObject()
-                .put("rpId", domain).put("challenge", encode(challenge))
-                .put("userVerification", "required").put("timeout", 90000)
-                .put("extensions", JSONObject().put("prf", JSONObject().put(
-                    "eval", JSONObject().put("first", encode(prfInput))
-                )))
-            var attestation = byteArrayOf()
-            var id: String? = null
-            if (register) {
-                val options = JSONObject()
-                    .put("rp", JSONObject().put("id", domain).put("name", "Dern"))
-                    .put("user", JSONObject().put("id", random()).put("name", "Dern")
-                        .put("displayName", "Dern"))
-                    .put("challenge", random()).put("attestation", "none")
-                    .put("pubKeyCredParams", JSONArray().put(JSONObject()
-                        .put("type", "public-key").put("alg", -7)))
-                    .put("authenticatorSelection", JSONObject().put("residentKey", "required")
-                        .put("requireResidentKey", true).put("userVerification", "required"))
-                    .put("extensions", JSONObject().put("prf", JSONObject()))
-                val created = manager.createCredential(activity,
-                    CreatePublicKeyCredentialRequest(options.toString())) as CreatePublicKeyCredentialResponse
-                val data = JSONObject(created.registrationResponseJson)
-                id = data.getString("rawId")
-                attestation = data.getJSONObject("response").bytes("attestationObject")
-                request.put("allowCredentials", JSONArray().put(JSONObject()
-                    .put("type", "public-key").put("id", id)))
+    ): RecoveryAssertion? {
+        val label = if (register) "Passkey ${++registrations}" else "Passkey"
+        var stage = if (register) "creation" else "verification"
+        return try {
+            require(rpId == domain)
+            runBlocking(Dispatchers.Main) {
+                val request = JSONObject()
+                    .put("rpId", domain).put("challenge", encode(challenge))
+                    .put("userVerification", "required").put("timeout", 90000)
+                    .put("extensions", JSONObject().put("prf", JSONObject().put(
+                        "eval", JSONObject().put("first", encode(prfInput))
+                    )))
+                var attestation = byteArrayOf()
+                var id: ByteArray? = null
+                if (register) {
+                    val options = JSONObject()
+                        .put("rp", JSONObject().put("id", domain).put("name", "Dern"))
+                        .put("user", JSONObject().put("id", random()).put("name", "Dern")
+                            .put("displayName", "Dern"))
+                        .put("challenge", random()).put("attestation", "none")
+                        .put("pubKeyCredParams", JSONArray().put(JSONObject()
+                            .put("type", "public-key").put("alg", -7)))
+                        .put("authenticatorSelection", JSONObject().put("residentKey", "required")
+                            .put("requireResidentKey", true).put("userVerification", "required"))
+                        .put("extensions", JSONObject().put("prf", JSONObject()))
+                    awaitForeground()
+                    val created = manager.createCredential(activity,
+                        CreatePublicKeyCredentialRequest(options.toString())) as CreatePublicKeyCredentialResponse
+                    stage = "registration response"
+                    val data = JSONObject(created.registrationResponseJson)
+                    id = bytes(data, "rawId")
+                    attestation = bytes(data.getJSONObject("response"), "attestationObject")
+                    request.put("allowCredentials", JSONArray().put(JSONObject()
+                        .put("type", "public-key").put("id", encode(id))))
+                }
+                stage = if (register) "verification after saving" else "verification"
+                awaitForeground()
+                val result = manager.getCredential(activity, GetCredentialRequest(
+                    listOf(GetPublicKeyCredentialOption(request.toString()))
+                )).credential as PublicKeyCredential
+                stage = "verification response"
+                val assertion = JSONObject(result.authenticationResponseJson)
+                val verifiedId = RecoveryResponse.credentialId(assertion, id)
+                val response = assertion.getJSONObject("response")
+                RecoveryAssertion(verifiedId, attestation,
+                    bytes(response, "authenticatorData"), bytes(response, "clientDataJSON").decodeToString(),
+                    bytes(response, "signature"), RecoveryResponse.prf(assertion))
             }
-            val result = manager.getCredential(activity, GetCredentialRequest(
-                listOf(GetPublicKeyCredentialOption(request.toString()))
-            )).credential as PublicKeyCredential
-            val assertion = JSONObject(result.authenticationResponseJson)
-            require(id == null || id == assertion.getString("rawId"))
-            val response = assertion.getJSONObject("response")
-            val prf = assertion.getJSONObject("clientExtensionResults")
-                .getJSONObject("prf").getJSONObject("results").bytes("first")
-            RecoveryAssertion(assertion.bytes("rawId"), attestation,
-                response.bytes("authenticatorData"), response.bytes("clientDataJSON").decodeToString(),
-                response.bytes("signature"), prf)
+        } catch (e: Exception) {
+            failure = "$label $stage failed. ${describe(e)}"
+            null
         }
-    } catch (_: Exception) {
-        null
     }
 }
