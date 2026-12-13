@@ -25,7 +25,7 @@ class _CreateAccountScreenState extends State<CreateAccountScreen> {
 
   bool _useBiometrics = false;
   bool _invalidateOnNewBiometric = false;
-  bool _backup = true;
+  bool _backup = false;
   bool _obscureLocal = true;
 
   @override
@@ -62,14 +62,14 @@ class _CreateAccountScreenState extends State<CreateAccountScreen> {
               maxWidth: DernBreakpoints.form,
               children: <Widget>[
                 Text(
-                  'Protect your account with passkeys',
+                  'Protect your account with a passkey',
                   style: Theme.of(context).textTheme.headlineSmall?.copyWith(
                         fontWeight: FontWeight.w600,
                       ),
                 ),
                 const SizedBox(height: DernSpacing.xs),
                 Text(
-                  'After signing in, return to Dern. Save each passkey, then verify it with the same provider. Use a different provider or security key for the backup. Losing all credentials can lock you out.',
+                  'After signing in, return to Dern. Save a passkey, then verify that same passkey with the same provider. Losing your only passkey can lock you out.',
                   style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                         color: Theme.of(context).colorScheme.onSurfaceVariant,
                       ),
@@ -117,8 +117,8 @@ class _CreateAccountScreenState extends State<CreateAccountScreen> {
                 SwitchListTile.adaptive(
                   value: _backup,
                   onChanged: (v) => setState(() => _backup = v),
-                  title: const Text('Register a second passkey'),
-                  subtitle: const Text('Choose a different provider for the second prompt. Two synced copies can be lost together.'),
+                  title: const Text('Add a backup passkey (optional)'),
+                  subtitle: const Text('After verifying the first passkey, save another with a different provider or a security key. Either can recover your account.'),
                 ),
                 const SizedBox(height: DernInsets.sectionGap),
                 DernSection(
@@ -218,7 +218,7 @@ class _CreateAccountScreenState extends State<CreateAccountScreen> {
                           height: 18,
                           child: CircularProgressIndicator(strokeWidth: 2),
                         )
-                      : const Text('Create account with passkeys'),
+                      : Text(_backup ? 'Create account with two passkeys' : 'Create account with one passkey'),
                 ),
               ],
             ),

@@ -2,6 +2,7 @@ package academy.rawkode.dern
 
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Test
@@ -9,6 +10,21 @@ import org.junit.Test
 class RecoveryResponseTest {
     private fun assertion(first: Any) = JSONObject().put("clientExtensionResults",
         JSONObject().put("prf", JSONObject().put("results", JSONObject().put("first", first))))
+
+    @Test fun platformVerificationUsesTheSavedCredentialOnThisDevice() {
+        val registration = JSONObject("""{"authenticatorAttachment":"platform","response":{"transports":["internal","hybrid"]}}""")
+        val descriptor = RecoveryResponse.descriptor(registration, byteArrayOf(-1))
+        assertEquals("_w", descriptor.getString("id"))
+        assertEquals("public-key", descriptor.getString("type"))
+        assertEquals("""["internal"]""", descriptor.getJSONArray("transports").toString())
+    }
+
+    @Test fun externalKeysKeepTheirTransportsAndUnknownKeysRemainUnrestricted() {
+        val key = JSONObject("""{"authenticatorAttachment":"cross-platform","response":{"transports":["usb","nfc"]}}""")
+        val id = byteArrayOf(1)
+        assertEquals("""["usb","nfc"]""", RecoveryResponse.descriptor(key, id).getJSONArray("transports").toString())
+        assertFalse(RecoveryResponse.descriptor(JSONObject(), id).has("transports"))
+    }
 
     @Test fun credentialIdsCompareByBytes() {
         val expected = byteArrayOf(-1)

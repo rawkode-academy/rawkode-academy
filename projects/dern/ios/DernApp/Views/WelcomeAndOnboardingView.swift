@@ -48,7 +48,7 @@ struct WelcomeAndOnboardingView: View {
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
 
-                        Text("Verify your account with a passkey and add an independent backup.")
+                        Text("Protect your account with a passkey. A backup is optional.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -115,7 +115,7 @@ private struct CreatePasskeysView: View {
     @Bindable var model: DernAppModel
     @State private var handle = ""
     @State private var deviceName = ""
-    @State private var backup = true
+    @State private var backup = false
     @State private var useSecureEnclave = true
     @State private var requireCurrentBiometry = false
     @State private var localPassphrase = ""
@@ -142,7 +142,7 @@ private struct CreatePasskeysView: View {
                 }
             }
             Section {
-                Text("Use a separate provider for your second passkey. Either can recover your account. Synced copies can be lost together.")
+                Text("Save a passkey and verify it with the same provider. Losing your only passkey can lock you out. For an optional backup, use a different provider.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -153,7 +153,7 @@ private struct CreatePasskeysView: View {
                     .keyboardType(.URL)
                 TextField("Name of this device", text: $deviceName)
             }
-            Toggle("Register a second passkey", isOn: $backup)
+            Toggle("Add a backup passkey (optional)", isOn: $backup)
             DeviceUnlockMethodSection(
                 model: model,
                 useSecureEnclave: $useSecureEnclave,

@@ -1,6 +1,7 @@
 package academy.rawkode.dern
 
 import java.util.Base64
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** Only fixed descriptions may leave the credential callback. Provider errors can contain JSON. */
@@ -24,6 +25,19 @@ internal object RecoveryResponse {
             throw RecoveryFailure("Invalid $key in passkey response.")
         }
         return bytes
+    }
+
+    // Route the immediate assertion back to the authenticator that saved the passkey.
+    // Transport hints never replace the credential ID or signature checks.
+    fun descriptor(registration: JSONObject, id: ByteArray): JSONObject {
+        val descriptor = JSONObject().put("type", "public-key").put("id", encode(id))
+        val reported = registration.optJSONObject("response")?.optJSONArray("transports")
+        if (registration.optString("authenticatorAttachment") == "platform") {
+            descriptor.put("transports", JSONArray().put("internal"))
+        } else if (reported != null && reported.length() > 0) {
+            descriptor.put("transports", reported)
+        }
+        return descriptor
     }
 
     // Some providers pad rawId on only one of the two calls. Compare decoded IDs.
