@@ -4,7 +4,8 @@ import "github.com/cuenv/cuenv/schema"
 
 schema.#Project
 
-name: "rawkode-academy-website"
+name:        "rawkode-academy-website"
+displayName: "Website"
 
 // deploy.main and deploy.preview read BASIN_SQL_TOKEN from Infisical.
 _ciInfisicalOidc: true

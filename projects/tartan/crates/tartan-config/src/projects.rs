@@ -50,6 +50,16 @@ pub struct Project {
     pub name: String,
     /// Its directory, relative to the repository root, `""` for the root itself.
     pub root: String,
+    /// Human-readable label, independent of the stable name.
+    #[serde(
+        default,
+        rename = "displayName",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub display_name: Option<String>,
+    /// Optional group inherited from the cuenv package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 /// What discovery found: the projects, by name, and what kept other directories from being
@@ -97,7 +107,7 @@ fn discover_blocking(
         write(temp.path(), path, contents)?;
     }
     use rscue_core::ValueView;
-    let mut named: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut named: BTreeMap<String, Vec<Project>> = BTreeMap::new();
     let mut problems = Vec::new();
     for dir in dirs {
         let shown = if dir.is_empty() {
@@ -122,7 +132,22 @@ fn discover_blocking(
                 .and_then(ValueView::as_str)
             {
                 Some(name) if valid_project_name(name) => {
-                    named.entry(name.to_owned()).or_default().push(dir.clone());
+                    let label = |field: &str| {
+                        output
+                            .value
+                            .lookup_field(field)
+                            .map(|v| v.default_view().unwrap_or(v))
+                            .and_then(ValueView::as_str)
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_owned)
+                    };
+                    named.entry(name.to_owned()).or_default().push(Project {
+                        name: name.to_owned(),
+                        root: dir.clone(),
+                        display_name: label("displayName"),
+                        group: label("group"),
+                    });
                 }
                 Some(name) => problems.push(format!(
                     "{shown}: {name:?} is not a project name (lower-case letters, digits, \
@@ -134,15 +159,13 @@ fn discover_blocking(
         }
     }
     let mut projects = Vec::new();
-    for (name, roots) in named {
-        if let [root] = roots.as_slice() {
-            projects.push(Project {
-                name,
-                root: root.clone(),
-            });
+    for (name, mut entries) in named {
+        if entries.len() == 1 {
+            projects.append(&mut entries);
         } else {
-            let listed = roots
+            let listed = entries
                 .iter()
+                .map(|entry| &entry.root)
                 .map(|r| if r.is_empty() { "the root" } else { r.as_str() })
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -262,7 +285,14 @@ mod tests {
         let found = discover(files(&[
             // A `#Base` root: no name.
             ("env.cue", "package cuenv\nenv: FOO: \"bar\"\n"),
-            ("apps/chat/env.cue", "package cuenv\nname: \"chat\"\n"),
+            (
+                "apps/env.cue",
+                "package cuenv\ngroup: *\"Applications\" | string\n",
+            ),
+            (
+                "apps/chat/env.cue",
+                "package cuenv\ndisplayName: \"Chat Room\"\nname: \"chat\"\n",
+            ),
             (
                 "apps/web/env.cue",
                 "package cuenv\n_suffix: \"site\"\nname: \"web-\\(_suffix)\"\n",
@@ -281,11 +311,15 @@ mod tests {
             vec![
                 Project {
                     name: "chat".into(),
-                    root: "apps/chat".into()
+                    root: "apps/chat".into(),
+                    display_name: Some("Chat Room".into()),
+                    group: Some("Applications".into()),
                 },
                 Project {
                     name: "web-site".into(),
-                    root: "apps/web".into()
+                    root: "apps/web".into(),
+                    display_name: None,
+                    group: Some("Applications".into()),
                 },
             ]
         );

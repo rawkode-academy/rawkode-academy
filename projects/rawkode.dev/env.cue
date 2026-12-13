@@ -8,7 +8,9 @@ import (
 
 schema.#Project
 
-name: "rawkode-dev"
+name:        "rawkode-dev"
+displayName: "Rawkode Dev"
+group:       "Sites"
 
 // Tools (Bun, Node and workerd) come from flake.nix, locally and in CI.
 

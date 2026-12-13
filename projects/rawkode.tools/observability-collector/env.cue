@@ -8,7 +8,8 @@ import (
 
 schema.#Project
 
-name: "rawkode-tools-observability-collector"
+name:        "rawkode-tools-observability-collector"
+displayName: "Observability Collector"
 
 // Tools (Bun, Node, curl, and Python with PyIceberg for basin/) come from
 // flake.nix, locally and in CI.

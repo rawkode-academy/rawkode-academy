@@ -8,7 +8,9 @@ import (
 
 schema.#Project
 
-name: "rawkode-academy-collab"
+name:        "rawkode-academy-collab"
+displayName: "Collaboration"
+group:       "Rawkode Academy"
 
 // Tasks run in this directory's flake.nix dev shell (Node), pinned by
 // flake.lock. Sign-in is a public PKCE client of id.rawkode.academy and

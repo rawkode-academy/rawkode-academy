@@ -4,7 +4,8 @@ import "github.com/cuenv/cuenv/schema"
 
 schema.#Project
 
-name: "rawkode-academy-platform-transcriptions"
+name:        "rawkode-academy-platform-transcriptions"
+displayName: "Transcriptions"
 
 let _t = tasks
 

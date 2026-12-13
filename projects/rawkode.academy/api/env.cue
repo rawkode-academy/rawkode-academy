@@ -4,7 +4,8 @@ import "github.com/cuenv/cuenv/schema"
 
 schema.#Project
 
-name: "rawkode-academy-api"
+name:        "rawkode-academy-api"
+displayName: "API"
 
 let _t = tasks
 

@@ -11,7 +11,9 @@ schema.#Project
 // Tartan: a Git forge configured as code, extended with WebAssembly. Tasks run
 // in this directory's flake.nix dev shell (rustup, node, cue, wasm-tools,
 // protoc, rustfs, rclone and the CNCF registry).
-name: "tartan"
+name:        "tartan"
+displayName: "Tartan"
+group:       "Applications"
 
 let _t = tasks
 

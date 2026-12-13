@@ -20,6 +20,7 @@ on:
     - cuenv.lock
     - env.cue
     - infrastructure/*.cue
+    - infrastructure/env.cue
     - infrastructure/platform-databases/**
     - infrastructure/platform-databases/*.cue
   workflow_dispatch: {}
@@ -76,7 +77,7 @@ jobs:
           Darwin-arm64) cuenv_asset="cuenv-darwin-arm64" ;;
           *) echo "Unsupported platform: $platform" >&2; exit 1 ;;
         esac
-        cuenv_version="0.86.0"
+        cuenv_version="0.89.0"
         if [ -z "$cuenv_version" ]; then
           cuenv_version="latest"
         fi

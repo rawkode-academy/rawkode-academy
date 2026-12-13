@@ -4,7 +4,8 @@ import "github.com/cuenv/cuenv/schema"
 
 schema.#Project
 
-name: "rawkode-academy-platform-chapters"
+name:        "rawkode-academy-platform-chapters"
+displayName: "Chapters"
 
 ci:      _service.ci
 tasks:   _service.tasks

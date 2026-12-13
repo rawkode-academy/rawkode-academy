@@ -8,7 +8,9 @@ import (
 
 schema.#Project
 
-name: "dern"
+name:        "dern"
+displayName: "Dern"
+group:       "Applications"
 
 // Tools (Rust, Go, Node 24, jq, cargo-deny, cargo-fuzz, Flutter and the
 // Android SDK) come from flake.nix, locally and in CI.

@@ -8,7 +8,8 @@ import (
 
 schema.#Project
 
-name: "rawkode-academy-platform-video-processing"
+name:        "rawkode-academy-platform-video-processing"
+displayName: "Video Processing"
 
 // Video processing: MP3 extraction and HLS transcoding, run by ffmpeg in
 // Cloudflare Containers. Jobs arrive on a queue or by RPC from another Worker;

@@ -8,7 +8,8 @@ import (
 
 schema.#Project
 
-name: "rawkode-academy-platform-video-updates"
+name:        "rawkode-academy-platform-video-updates"
+displayName: "Video Updates"
 
 // Updates a video and everything attached to it as a Cloudflare Workflow, then
 // publishes an event the YouTube sync consumes. Tasks run in this directory's

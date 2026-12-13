@@ -1,5 +1,6 @@
 <script setup lang="ts">
 /** A repository: its header and tabs, and the identity and extensions its pages share. */
+import { compareProjects, projectOption } from "../lib/projects.ts";
 import { computed, nextTick, provide, ref, watch } from "vue";
 import { RouterLink, RouterView, useRoute, useRouter } from "vue-router";
 import { css } from "styled-system/css";
@@ -91,7 +92,7 @@ provide(repoContextKey, { org, repo, info, projects, project, scope, extensions,
 const REPOSITORY = "";
 const switcherOptions = computed<Option[]>(() => [
 	{ value: REPOSITORY, label: "Repository", icon: "repo", description: "Its own installations" },
-	...projectList.value.map((p) => ({ value: p.name, label: p.name, description: p.root || "/", icon: "folder" as const })),
+	...[...projectList.value].sort(compareProjects).map(projectOption),
 ]);
 const switched = computed({
 	get: () => project.value ?? REPOSITORY,

@@ -101,6 +101,8 @@ export interface IssueMove {
 
 /** A cuenv project of a repository (spec monorepo-projects). */
 export interface ProjectInfo {
+	displayName?: string;
+	group?: string;
 	/** Its cuenv name, which addresses it. */
 	name: string;
 	/** Its directory, relative to the repository root; empty for the root. */

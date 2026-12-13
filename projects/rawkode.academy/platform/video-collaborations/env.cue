@@ -4,7 +4,8 @@ import "github.com/cuenv/cuenv/schema"
 
 schema.#Project
 
-name: "rawkode-academy-platform-video-collaborations"
+name:        "rawkode-academy-platform-video-collaborations"
+displayName: "Video Collaborations"
 
 ci:      _service.ci
 tasks:   _service.tasks

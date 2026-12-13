@@ -4,7 +4,9 @@ import "github.com/cuenv/cuenv/schema"
 
 schema.#Project
 
-name: "klustered-dev"
+name:        "klustered-dev"
+displayName: "Klustered"
+group:       "Sites"
 
 let _t = tasks
 // CI tasks resolve their tools through Nix directly, the way the platform

@@ -4,6 +4,7 @@ import "github.com/cuenv/cuenv/schema"
 
 schema.#Project
 
-name: "infrastructure-dns"
+name:        "infrastructure-dns"
+displayName: "DNS"
 
 _ciInfisicalInfrastructure: true

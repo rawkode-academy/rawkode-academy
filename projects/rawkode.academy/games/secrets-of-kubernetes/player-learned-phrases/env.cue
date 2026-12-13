@@ -4,7 +4,8 @@ import "github.com/cuenv/cuenv/schema"
 
 schema.#Project
 
-name: "rawkode-academy-game-sok-player-learned-phrases"
+name:        "rawkode-academy-game-sok-player-learned-phrases"
+displayName: "Player Learned Phrases"
 
 ci:      _service.ci
 tasks:   _service.tasks

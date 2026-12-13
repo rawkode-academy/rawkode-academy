@@ -4,7 +4,8 @@ import "github.com/cuenv/cuenv/schema"
 
 schema.#Project
 
-name: "rawkode-academy-game-sok-leaderboard"
+name:        "rawkode-academy-game-sok-leaderboard"
+displayName: "Leaderboard"
 
 ci:      _service.ci
 tasks:   _service.tasks
