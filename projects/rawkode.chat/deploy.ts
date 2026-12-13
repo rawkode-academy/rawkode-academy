@@ -7,7 +7,7 @@
 // site with Waddle's integration and deploys dist/ as a Cloudflare Worker with
 // static assets. Nothing of Waddle is cloned or built here.
 //
-// Usage: bun deploy.ts [wrangler deploy flags, e.g. --dry-run]
+// Usage: bun deploy.ts [--build-only | wrangler deploy flags, e.g. --dry-run]
 //
 // WADDLE_CHAT_LIB selects the build: an OCI reference (default
 // ghcr.io/waddle-social/waddle/chat-lib:main) or a local chat-lib.tar.gz.
@@ -19,6 +19,8 @@ import { $ } from "bun";
 
 const source = process.env.WADDLE_CHAT_LIB || "ghcr.io/waddle-social/waddle/chat-lib:main";
 const project = import.meta.dir;
+const args = process.argv.slice(2);
+const buildOnly = args.length === 1 && args[0] === "--build-only";
 const vendor = join(project, "vendor", "waddle-chat");
 
 const work = await mkdtemp(join(process.env.RUNNER_TEMP || tmpdir(), "rawkode-chat-"));
@@ -39,11 +41,13 @@ try {
 		if (!(await Bun.file(join(project, "dist", required)).exists())) throw new Error(`dist/${required} is missing`);
 	}
 
-	const deploy = Bun.spawn(["bun", "x", "wrangler", "deploy", ...process.argv.slice(2)], {
-		cwd: project,
-		stdio: ["inherit", "inherit", "inherit"],
-	});
-	process.exitCode = await deploy.exited;
+	if (!buildOnly) {
+		const deploy = Bun.spawn(["bun", "x", "wrangler", "deploy", ...args], {
+			cwd: project,
+			stdio: ["inherit", "inherit", "inherit"],
+		});
+		process.exitCode = await deploy.exited;
+	}
 } finally {
 	await rm(work, { recursive: true, force: true });
 }
