@@ -36,7 +36,7 @@ participants: ["did:plc:bcdefghijklmnopqrstuvwxy"]
 | `sources` | module path prefixes and the OCI registry each is copied from, written as `CUE_REGISTRY` writes one: `host[:port][/repository-prefix]`, with `+insecure` for plain HTTP |
 | `auth: oidc:` | the OpenID Connect providers people sign in with, by id (see below) |
 | `owners` | identity references of the forge's administrators: at least one, each listed once |
-| `readers` | who else may read: `"owners"` (the default when left out), `"signed_in"` or a list of identity references |
+| `readers` | who else may read private repositories: `"owners"` (the default when left out), `"signed_in"` or a list of identity references |
 | `participants` | who may also open issues and comment: `"owners"` (the default when left out), `"signed_in"` or a list of identity references |
 
 ### Sign-in providers
@@ -85,11 +85,11 @@ Each person is a forge account (`acct_…`), created at their first sign-in. Onc
 
 A DID is a `did:plc` (`did:plc:` and 24 characters from `a-z` and `2-7`) or a hostname-level `did:web` (`did:web:rawkode.dev`); a `did:web` with a path, such as `did:web:example.com:alice`, is refused. Find a person's DID from their handle with `tt identity resolve <handle>`, or any ATProto tool. A reference must name a listed provider.
 
-`readers` decides who other than the owners may read:
+Anyone can browse public repositories. `readers` grants access to [private repositories](/configuration/#repository-visibility) in addition to owners and participants.
 
 | Value | Who may read |
 | --- | --- |
-| `"owners"` (the default) | only the owners: the forge stays private, and other people who sign in are told so |
+| `"owners"` (the default) | no additional readers |
 | `"signed_in"` | anyone who can sign in with a listed provider: they may read every group, repository and issue |
 | a list of references | the owners and the people listed |
 
@@ -114,7 +114,7 @@ People sign in with a listed OpenID provider and link their ATProto account; the
 | `TARTAN_JETSTREAM_URL` | the Jetstream the forge follows to learn of deleted signature records and account changes; default `wss://jetstream2.us-east.bsky.network/subscribe`, empty to disable |
 | `TARTAN_STATE_DIR` | where the Git object cache lives (default `$XDG_STATE_HOME/tartan`, else `~/.local/state/tartan`); disposable |
 
-**Owners** are the accounts the configuration's `owners` references name. **Readers** default to `"owners"`, which keeps the forge private: other people who sign in see a private-forge page. A list of references admits those people to read, and `"signed_in"` lets anyone who can sign in with a listed provider read every group, repository, issue and proof bundle; with a public provider, that is anyone. **Participants** default to `"owners"` too, so only owners open issues until the configuration names others. The forge logs both modes in force when it starts, for example `readers: owners (only owners can read; other people who sign in see a private-forge page)`.
+**Owners** are the accounts the configuration's `owners` references name. **Readers** default to `"owners"`, which grants no additional access to private repositories. A list of references admits those people to read, and `"signed_in"` lets anyone who can sign in with a listed provider read every group, repository, issue and proof bundle; with a public provider, that is anyone. **Participants** default to `"owners"` too, so only owners open issues until the configuration names others. The forge logs both modes in force when it starts, for example `readers: owners (no additional readers of private repositories)`.
 
 **The public URL is load-bearing for signing.** `tt`'s signing sessions use the forge's client metadata (`<TARTAN_PUBLIC_URL>/-/auth/tt/client-metadata.json`), and authorization servers fetch it again at each token refresh, caching it for only about 10 minutes. While the forge is down for longer, `tt` queues signatures and publishes them once it is back. A decommissioned forge, or a changed `TARTAN_PUBLIC_URL`, ends every signing session made through it: people run `tt sign --login --forge <new URL>`. A private forge that ATProto authorization servers cannot reach cannot link ATProto accounts; people still sign in with an OpenID provider that can redirect to it, and it can be administered with operator tokens (below).
 
@@ -130,7 +130,7 @@ People sign in with a listed OpenID provider and link their ATProto account; the
 
 ### Upgrading a forge that used the admin token
 
-1. Deploy the new binary with an `auth: oidc:` provider and its client secret, `owners` in the configuration, `TARTAN_PUBLIC_URL`, and `TARTAN_OAUTH_KEYS_FILE` from `tt admin oauth keygen`, and remove `TARTAN_ADMIN_TOKEN`. The forge refuses to start until all of this is done, so a half-migrated forge never starts. Leaving `readers` out keeps the forge as private as the admin token kept it; check the startup log for the mode in force.
+1. Deploy the new binary with an `auth: oidc:` provider and its client secret, `owners` in the configuration, `TARTAN_PUBLIC_URL`, and `TARTAN_OAUTH_KEYS_FILE` from `tt admin oauth keygen`, and remove `TARTAN_ADMIN_TOKEN`. The forge refuses to start until all of this is done, so a half-migrated forge never starts. Before enabling public access, ensure each restricted repository has an applied `private: true` configuration.
 2. Replace scripts' admin token with an operator token from `tt admin token create`.
 3. List `tartan.rawkode.academy/types@v0.2.0` and the matching Issues and Kanban versions in `modules`, and bump repositories' dependencies when they want people stored as account ids or DIDs; repositories on `v0.1.0` keep working.
 

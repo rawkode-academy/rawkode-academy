@@ -95,11 +95,17 @@ test("the development shortcut shows only on a dev-identity forge", async () => 
 	expect(dev.find("input[name=login_hint]").element.getAttribute("value")).toBe("alice");
 });
 
-test("an anonymous visit to a page goes to sign-in with return_to", async () => {
+test("a public repository deep link keeps its URL without a session", async () => {
 	anonymous();
-	const { router } = await mountAt("/acme/api/-/issues?x=1");
+	const { router } = await mountAt("/acme/api/-/tree/main?x=1");
+	expect(router.currentRoute.value.fullPath).toBe("/acme/api/-/tree/main?x=1");
+});
+
+test("an anonymous visit to settings goes to sign-in with return_to", async () => {
+	anonymous();
+	const { router } = await mountAt("/-/settings?x=1");
 	expect(router.currentRoute.value.name).toBe("sign-in");
-	expect(router.currentRoute.value.query.return_to).toBe("/acme/api/-/issues?x=1");
+	expect(router.currentRoute.value.query.return_to).toBe("/-/settings?x=1");
 });
 
 test("each provider is a form posting its id", async () => {

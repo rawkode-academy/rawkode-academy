@@ -303,8 +303,8 @@ async fn tree_durations_only_describe_authorized_requests(forge: &Forge) {
         .send()
         .await
         .expect("the gateway answers");
-    assert_eq!(anonymous.status(), 401);
-    assert!(!anonymous.headers().contains_key("server-timing"));
+    assert_eq!(anonymous.status(), 200);
+    assert!(anonymous.headers().contains_key("server-timing"));
 
     for (request, code, stages) in [
         (

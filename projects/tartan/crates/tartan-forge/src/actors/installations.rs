@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::actors::extension::{Disable, Init as InitExtension, InstallationSpec};
 use crate::event_log::append;
 use crate::outbox::{Flush, Outbox, SubscriberSource};
-use crate::sql::{integer, param_text, text};
+use crate::sql::{integer, param_integer, param_text, text};
 use crate::{
     EventPattern, PackageInfo, PackageQuery, SubscribeInstallation, extension_handle, forge_handle,
 };
@@ -190,6 +190,7 @@ pub(crate) async fn reconcile<A>(
     wanted: BTreeMap<String, Wanted>,
     available: &BTreeSet<String>,
     signing: Option<&tartan_config::signing::SigningRule>,
+    private: bool,
 ) -> Result<bool>
 where
     A: Actor + Handler<Flush>,
@@ -344,6 +345,12 @@ where
         .transaction(
             move |tx| async move {
                 if repository {
+                    // Apply visibility atomically with the accepted repository config.
+                    tx.execute(
+                        "INSERT OR REPLACE INTO repo_visibility (id, private) VALUES (1, ?)",
+                        Some(vec![param_integer(i64::from(private))]),
+                    )
+                    .await?;
                     match &rule {
                         Some(rule) => {
                             tx.execute(

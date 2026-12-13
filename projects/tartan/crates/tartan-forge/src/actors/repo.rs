@@ -66,6 +66,10 @@ const SCHEMA: &str = "
         ref_name TEXT NOT NULL,
         PRIMARY KEY (seq, ref_name)
     );
+    CREATE TABLE IF NOT EXISTS repo_visibility (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        private INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS config_head (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         sha TEXT NOT NULL,
@@ -76,6 +80,8 @@ const SCHEMA: &str = "
 /// Where a repository actor runs, and what it is.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoStatus {
+    /// Whether the applied configuration restricts browsing to forge readers.
+    pub private: bool,
     /// The repository actor's id.
     pub id: String,
     /// The parent group's id.
@@ -655,6 +661,46 @@ impl Handler<Destroy> for Repo {
     }
 }
 
+impl Repo {
+    async fn is_private(&self, ctx: &Ctx<Self>, node: &RepoNode) -> Result<bool> {
+        let visibility = ctx
+            .sql()
+            .query("SELECT private FROM repo_visibility", None)
+            .await?;
+        if let Some(row) = visibility.rows.first() {
+            return Ok(crate::sql::integer(row, 0)? != 0);
+        }
+        // Before visibility was stored, "private" was an ignored CUE field. Recover it
+        // from the last accepted commit, never a newer refused or unsigned head.
+        let applied = ctx
+            .sql()
+            .query("SELECT sha FROM config_applied WHERE id = 1", None)
+            .await?;
+        let Some(row) = applied.rows.first() else {
+            return Ok(false);
+        };
+        let source = HostSource {
+            owner: node.git_owner.clone(),
+            name: node.git_name.clone(),
+            rev: text(row, 0)?,
+        };
+        let files = tartan_config::load(&source, tartan_config::LIMITS).await?;
+        let private = tartan_config::evaluate(files).await?.private;
+        // A concurrent reconciliation always wins.
+        ctx.sql()
+            .execute(
+                "INSERT OR IGNORE INTO repo_visibility (id, private) VALUES (1, ?)",
+                Some(vec![param_integer(i64::from(private))]),
+            )
+            .await?;
+        let current = ctx
+            .sql()
+            .query("SELECT private FROM repo_visibility", None)
+            .await?;
+        Ok(crate::sql::integer(&current.rows[0], 0)? != 0)
+    }
+}
+
 impl Handler<RepoStatusQuery> for Repo {
     async fn handle(
         self: Arc<Self>,
@@ -663,6 +709,7 @@ impl Handler<RepoStatusQuery> for Repo {
     ) -> Result<RepoStatus> {
         let node = self.node(&ctx).await?;
         Ok(RepoStatus {
+            private: self.is_private(&ctx, &node).await?,
             id: self.id.clone(),
             git_location: node.git_location(),
             parent_id: node.parent_id,
@@ -849,6 +896,7 @@ impl Repo {
                 wanted,
                 &available,
                 config.signing.as_ref(),
+                config.private,
             )
             .await?;
             if applied && !signers.is_empty() {

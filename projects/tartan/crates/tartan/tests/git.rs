@@ -42,6 +42,8 @@ import (
 	"tartan.rawkode.academy/issues"
 )
 
+private: true
+
 extensions: "issues.tartan.rawkode.academy": issues.#Extension & {settings: properties: {
 	status:   types.#Select & {options: ["todo", "done"], default: "todo"}
 	estimate: types.#Number & {min: 0}
@@ -903,6 +905,40 @@ async fn git_round_trips_through_walgit_and_emits_ref_events() {
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+    // The same applied config hides the repository from discovery and direct reads.
+    for path in [
+        "acme/platform/api",
+        "acme/platform/api/-/extensions",
+        "acme/platform/api/-/code/refs",
+    ] {
+        let response = http
+            .get(format!("{base}/-/api/tree/{path}"))
+            .send()
+            .await
+            .expect("answers");
+        assert_eq!(response.status(), 404, "{path}");
+    }
+    for suffix in ["/acme/platform", "?flat=1"] {
+        let listing = http
+            .get(format!("{base}/-/api/tree{suffix}"))
+            .send()
+            .await
+            .expect("answers");
+        assert_eq!(listing.status(), 200);
+        assert!(
+            !listing
+                .text()
+                .await
+                .expect("listing")
+                .contains("acme/platform/api")
+        );
+    }
+    let fetch = http
+        .get(format!("{clone_url}/info/refs?service=git-upload-pack"))
+        .send()
+        .await
+        .expect("answers");
+    assert_eq!(fetch.status(), 401);
     // The person who pushed the configuration is told the forge applied it.
     let start = Instant::now();
     let inbox = loop {

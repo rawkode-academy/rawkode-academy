@@ -82,6 +82,7 @@ export const cancelPageReads = () => {
 };
 watch([() => account.me, () => settings.sandbox], () => {
 	cancelPageReads();
+	registry.clear();
 	lastRoot = undefined;
 }, { flush: "sync" });
 

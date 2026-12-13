@@ -6,7 +6,7 @@ Git repositories are hosted by walgit in an object store; the forge turns walgit
 ## Requirements
 
 ### Requirement: Git over smart HTTP
-Clients SHALL clone, fetch and push over smart HTTP at the repository's clone URL. A push SHALL send the Git host token as `Authorization: Bearer <token>` (for example with `git -c http.extraHeader=…`); anonymous reads are allowed.
+Clients SHALL clone, fetch and push over smart HTTP at the repository's clone URL. A push SHALL send the Git host token as `Authorization: Bearer <token>` (for example with `git -c http.extraHeader=…`); anonymous reads are allowed only for public repositories.
 
 #### Scenario: Round trip
 - **WHEN** a client pushes `main`, creates and deletes a branch, and clones

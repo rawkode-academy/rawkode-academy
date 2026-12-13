@@ -121,8 +121,28 @@ async fn rights_by_read_mode() {
     let bob = sign_in(&private, "bob.test", "/", None).await.session();
     let carol = sign_in(&private, "carol.test", "/", None).await.session();
 
-    // Anonymous: 401 everywhere but /me.
-    assert_eq!(get(&private, As::Nobody, "/-/api/tree").await, 401);
+    // Public reads do not grant account or write privileges.
+    for path in [
+        "/-/api/tree",
+        "/-/api/tree?flat=1",
+        "/-/api/tree/acme",
+        "/-/api/tree/acme/api",
+        "/-/api/tree/acme/api/-/contributions",
+    ] {
+        assert_eq!(get(&private, As::Nobody, path).await, 200, "{path}");
+        assert_eq!(get(&private, As::Cookie(&bob), path).await, 200, "{path}");
+    }
+    assert_eq!(get(&private, As::Nobody, "/-/api/notifications").await, 401);
+    assert_eq!(
+        post(
+            &private,
+            As::Nobody,
+            "/-/api/tree",
+            json!({"kind":"group","slug":"new"})
+        )
+        .await,
+        401
+    );
     let (status, me, _) = call(
         &private,
         As::Nobody,
@@ -146,13 +166,8 @@ async fn rights_by_read_mode() {
         201
     );
 
-    // readers absent ("owners"): a signed-in non-owner gets 403 everywhere but /me.
-    for path in [
-        "/-/api/tree",
-        "/-/api/tree/acme",
-        "/-/api/packages",
-        "/-/api/tokens",
-    ] {
+    // Public browsing does not grant forge-wide rights.
+    for path in ["/-/api/packages", "/-/api/tokens"] {
         assert_eq!(get(&private, As::Cookie(&bob), path).await, 403, "{path}");
     }
     assert_eq!(
@@ -228,9 +243,60 @@ async fn rights_by_read_mode() {
     .await;
     assert_eq!(me["rights"], json!(["read"]));
 
-    // A reader list: only the listed DID reads.
+    // A cached path must never confer access. Visibility follows accepted
+    // CUE changes, including a return to public when the configuration is removed.
+    let web = "/-/api/tree/acme/web";
+    assert_eq!(get(&private, As::Nobody, web).await, 200);
+    let apply = async |config: Option<&str>| {
+        let commit = forge.push_config("acme/web", config).await;
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                let (_, status) = forge.get("/-/api/tree/acme/web/-/config/status").await;
+                if status["applied"]["commit"] == commit {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("configuration applied");
+    };
+    apply(Some("package tartan\nprivate: true\n")).await;
+    for suffix in ["", "/-/code/refs", "/-/contributions", "/-/config/status"] {
+        let (status, _, headers) = call(
+            &private,
+            As::Nobody,
+            reqwest::Method::GET,
+            &format!("{web}{suffix}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 404);
+        assert!(!headers.contains_key("server-timing"));
+    }
+    assert_eq!(
+        get(
+            &private,
+            As::Nobody,
+            "/acme/web.git/info/refs?service=git-upload-pack"
+        )
+        .await,
+        401
+    );
+    for path in ["/-/api/tree/acme", "/-/api/tree?flat=1"] {
+        let (code, listing, _) = call(&private, As::Nobody, reqwest::Method::GET, path, None).await;
+        assert_eq!(code, 200);
+        assert!(listing.to_string().contains("acme/api"));
+        assert!(!listing.to_string().contains("acme/web"));
+    }
+    assert_eq!(get(&listed, As::Cookie(&bob), web).await, 200);
+    assert_eq!(get(&listed, As::Cookie(&carol), web).await, 404);
+    assert_eq!(get(&private, As::Cookie(&alice), web).await, 200);
+    apply(None).await;
+    assert_eq!(get(&private, As::Nobody, web).await, 200);
+
     assert_eq!(get(&listed, As::Cookie(&bob), "/-/api/tree").await, 200);
-    assert_eq!(get(&listed, As::Cookie(&carol), "/-/api/tree").await, 403);
+    assert_eq!(get(&listed, As::Cookie(&carol), "/-/api/tree").await, 200);
 
     // A CLI session has its person's rights and needs no Origin.
     let cli = cli_session(&forge, &forge.identity.owner).await;
@@ -247,7 +313,7 @@ async fn rights_by_read_mode() {
     let bob_cli = cli_session(&forge, &bob_did).await;
     assert_eq!(
         get(&private, As::Bearer(&bob_cli), "/-/api/tree").await,
-        403
+        200
     );
     assert_eq!(get(&open, As::Bearer(&bob_cli), "/-/api/tree").await, 200);
 
@@ -547,7 +613,7 @@ async fn rights_by_read_mode() {
 
 /// Participants (spec forge-access): on a private forge (`readers` left at `"owners"`), carol,
 /// listed in `participants`, reads and holds `participate`, but creates no group, and her tokens
-/// only read; erin, listed nowhere, is still refused.
+/// only read; erin, listed nowhere, can only browse public repositories.
 async fn participants_on_a_private_forge(forge: &Forge) {
     let carol_did = forge
         .identity
@@ -588,7 +654,7 @@ async fn participants_on_a_private_forge(forge: &Forge) {
         .await,
         403
     );
-    assert_eq!(get(&joining, As::Cookie(&erin), "/-/api/tree").await, 403);
+    assert_eq!(get(&joining, As::Cookie(&erin), "/-/api/tree").await, 200);
 
     // Her tokens only read: whatever scopes she asks for, a token acts with read and nothing more,
     // so participation stays with her own sessions.

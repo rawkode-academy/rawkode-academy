@@ -5,13 +5,13 @@ import { sampleOwner, sampleReader, sampleState } from "../../lib/sandbox.ts";
 import { gateway, mountAt } from "../../test-utils.ts";
 import App from "../App.vue";
 
-test("a person the forge does not admit sees only the private-forge page, with no other API call", async () => {
+test("a restricted account cannot access the inbox", async () => {
 	const state = sampleState();
 	state.me = { ...sampleReader(), rights: [] };
 	const { calls } = gateway(state);
-	const { wrapper } = await mountAt("/acme/api/-/issues", App);
+	const { wrapper } = await mountAt("/-/inbox", App);
 	const page = wrapper.find("[data-private-forge]");
-	expect(page.text()).toContain("This forge is private; ask an owner for access.");
+	expect(page.text()).toContain("Ask an owner for access to this page.");
 	expect(page.text()).toContain("@bob.test");
 	expect(page.find("button").text()).toContain("Sign out");
 	expect(calls).toEqual(["GET /-/api/me"]);
@@ -21,10 +21,20 @@ test("signing out from the private-forge page ends the session", async () => {
 	const state = sampleState();
 	state.me = { ...sampleReader(), rights: [] };
 	const { calls } = gateway(state);
-	const { wrapper, router } = await mountAt("/", App);
+	const { wrapper, router } = await mountAt("/-/inbox", App);
 	await wrapper.find("[data-private-forge] button").trigger("click");
 	await vi.waitFor(() => expect(router.currentRoute.value.name).toBe("sign-in"));
 	expect(calls).toContain("POST /-/auth/logout");
+});
+
+test("anonymous visitors can browse with a sign-in link and no inbox", async () => {
+	const state = sampleState();
+	state.me = { anonymous: true, dev_identity: false };
+	const { calls } = gateway(state);
+	const { wrapper } = await mountAt("/", App);
+	expect(calls).toContain("GET /-/api/tree");
+	expect(wrapper.find('a[href^="/-/sign-in"]').text()).toBe("Sign in");
+	expect(wrapper.find('[data-testid="inbox-link"]').exists()).toBe(false);
 });
 
 test("a reader sees the read-only notice", async () => {

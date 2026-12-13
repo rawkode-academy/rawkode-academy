@@ -12,7 +12,7 @@
 //! repository (write to push, read to fetch) and the token's repository limits, then forwards
 //! with the forge's own Git host credential and names the account in `X-Walgit-Principal`, so
 //! the Git host records who pushed. The Git host must list the forge's credential among its
-//! `trusted_forwarders`. Any other credential (the Git host's own token) is forwarded unchanged.
+//! `trusted_forwarders`. The Git host's configured token is forwarded unchanged.
 
 use std::sync::OnceLock;
 
@@ -183,6 +183,34 @@ pub(crate) async fn git_smart_http(
         Ok(_) => return not_found(),
         Err(error) => return error.into_response(),
     };
+    let push = is_push(suffix, request.uri().query());
+    let account = match person(&state, request.headers(), &path, push).await {
+        Ok(account) => account,
+        Err(response) => return *response,
+    };
+    if account.is_none() {
+        match crate::tree_routes::is_private(&state, &repo).await {
+            Ok(true) => {
+                // The host also accepts anonymous reads. Only pass through its
+                // configured credential, never an arbitrary Authorization header.
+                let trusted = match (
+                    presented_secret(request.headers()),
+                    git_host_forwarding_token(),
+                ) {
+                    (Some(secret), Ok(Some(token))) => {
+                        !token.is_empty()
+                            && crate::auth::constant_time_eq(secret.as_bytes(), token.as_bytes())
+                    }
+                    _ => false,
+                };
+                if !trusted {
+                    return challenge("sign in to access this repository");
+                }
+            }
+            Ok(false) => {}
+            Err(error) => return error.into_response(),
+        }
+    }
     let Some((owner, name)) = repo.git_location.as_deref().and_then(|l| l.split_once('/')) else {
         tracing::error!(repo = %repo.id, "repository has no Git host location");
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -197,11 +225,6 @@ pub(crate) async fn git_smart_http(
         url.push_str(query);
     }
 
-    let push = is_push(suffix, request.uri().query());
-    let account = match person(&state, request.headers(), &path, push).await {
-        Ok(account) => account,
-        Err(response) => return *response,
-    };
     let (parts, body) = request.into_parts();
     let mut forwarded = reqwest::header::HeaderMap::new();
     for name in REQUEST_HEADERS {
