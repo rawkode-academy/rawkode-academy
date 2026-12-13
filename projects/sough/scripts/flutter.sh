@@ -117,6 +117,9 @@ bundle_rust_android() {
 }
 
 append_flutter_android_args() {
+  if [[ -n "${SOUGH_NOTEBOOK_PROJECT:-}" ]]; then
+    flutter_args+=("--dart-define=SOUGH_NOTEBOOK_PROJECT=$SOUGH_NOTEBOOK_PROJECT")
+  fi
   if [[ "$with_rust_android" == "true" ]]; then
     local abis="${SOUGH_ANDROID_ABIS:-arm64-v8a}"
     export SOUGH_ANDROID_ABIS="${abis// /,}"

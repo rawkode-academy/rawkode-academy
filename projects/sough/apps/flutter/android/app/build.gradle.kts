@@ -113,6 +113,7 @@ kotlin {
 dependencies {
     testImplementation("junit:junit:4.13.2")
     implementation("com.google.mlkit:genai-prompt:1.0.0")
+    implementation("com.google.android.gms:play-services-auth:21.5.1")
     implementation("com.google.crypto.tink:tink-android:1.24.0")
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.9.1")
