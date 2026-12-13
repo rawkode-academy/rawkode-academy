@@ -870,7 +870,15 @@ struct ClientDataJson {
     ty: String,
     challenge: String,
     origin: String,
-    cross_origin: bool,
+    #[serde(default, deserialize_with = "present_cross_origin")]
+    cross_origin: Option<bool>,
+}
+
+// Distinguish an omitted native field from an explicit null or a non-boolean.
+fn present_cross_origin<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<bool>, D::Error> {
+    bool::deserialize(deserializer).map(Some)
 }
 
 fn normalize_opt(s: Option<&str>) -> Option<String> {
@@ -2236,7 +2244,7 @@ fn serialize_client_data_json(
         ty: ty.to_owned(),
         challenge: b64(challenge),
         origin: origin.to_owned(),
-        cross_origin,
+        cross_origin: Some(cross_origin),
     };
     serde_json::to_string(&data).map_err(|e| Error::malformed("clientDataJSON", e))
 }
@@ -2621,6 +2629,11 @@ pub fn verify_assertion_response(
     }
     if client_data.origin != expected_origin {
         return Err(Error::BadSignature("clientDataJSON origin mismatch"));
+    }
+    // Android Credential Manager can omit crossOrigin for an APK-bound assertion.
+    // Verify the original signed JSON bytes, never a normalized replacement.
+    if client_data.cross_origin.is_none() && !expected_origin.starts_with("android:apk-key-hash:") {
+        return Err(Error::BadSignature("clientDataJSON missing crossOrigin"));
     }
     let challenge = unb64(&client_data.challenge)?;
     if challenge != expected_challenge {

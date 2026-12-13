@@ -74,12 +74,16 @@ impl<'a> Challenge<'a> {
     ) -> Result<Factor> {
         #[derive(Deserialize)]
         struct ClientContext {
-            #[serde(rename = "crossOrigin")]
+            // The assertion verifier permits omission only for the exact trusted APK origin.
+            #[serde(default, rename = "crossOrigin")]
             cross_origin: bool,
+            #[serde(rename = "topOrigin")]
+            top_origin: Option<String>,
         }
         let client: ClientContext = serde_json::from_str(&response.client_data_json)
             .map_err(|e| Error::malformed("client context", e))?;
         if client.cross_origin
+            || client.top_origin.is_some()
             || response.rp_id != self.rp
             || response
                 .authenticator_data
@@ -361,6 +365,53 @@ impl RecoverySet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_android_recovery_allows_omitted_cross_origin_only_for_the_expected_app() {
+        use crate::encoding::{b64, sha256};
+        use crate::passkey::{
+            PasskeyCreateRequest, PasskeyGetRequest, create_credential, get_assertion,
+        };
+        let apk = format!("android:apk-key-hash:{}", b64(&[7; 32]));
+        let other = format!("android:apk-key-hash:{}", b64(&[8; 32]));
+        let mut create =
+            PasskeyCreateRequest::new(RP_ID, &apk, Bytes(vec![1; 16]), "test", Bytes(vec![2; 32]));
+        create.pub_key_cred_params = vec![-7];
+        let key = create_credential(&create, 1_700_000_000).unwrap();
+        let check = |expected: &str, origin: &str, extra: &str, tamper: bool| {
+            let c = Challenge::new("did:example:alice", RP_ID, expected);
+            let nonce = c.nonce();
+            let json = format!(
+                r#"{{"type":"webauthn.get","origin":"{origin}","challenge":"{}"{extra}}}"#,
+                b64(&nonce)
+            );
+            let mut req = PasskeyGetRequest::new(RP_ID, origin, Bytes::from(nonce));
+            req.client_data_hash = Some(sha256(json.as_bytes()));
+            let mut assertion = get_assertion(&key.credential, &req).unwrap();
+            assertion.client_data_json = json;
+            if tamper {
+                assertion.signature.0[0] ^= 1;
+            }
+            c.finish(
+                &key.public_key_cose,
+                &assertion,
+                Zeroizing::new(vec![7; 32]),
+            )
+        };
+        check(&apk, &apk, "", false).unwrap();
+        check(ORIGIN, ORIGIN, r#","crossOrigin":false"#, false).unwrap();
+        assert!(check(ORIGIN, ORIGIN, "", false).is_err());
+        assert!(check(&apk, &other, "", false).is_err());
+        assert!(check(&apk, &apk, "", true).is_err());
+        for extra in [
+            r#","crossOrigin":true"#,
+            r#","crossOrigin":null"#,
+            r#","crossOrigin":"false""#,
+            r#","topOrigin":"https://example.com""#,
+        ] {
+            assert!(check(&apk, &apk, extra, false).is_err());
+        }
+    }
 
     proptest::proptest! {
         #[test]
