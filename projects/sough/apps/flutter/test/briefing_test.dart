@@ -155,7 +155,10 @@ void main() {
     final calls = <String>[];
     final client = MockClient((request) async {
       calls.add(request.url.path);
-      if (calls.length == 1) {
+      if (request.url.path == '/v2/voices') {
+        return availableVoices(request);
+      }
+      if (calls.length == 2) {
         return scriptResponse(request);
       }
       throw http.ClientException('sensitive stream failure');
@@ -165,6 +168,7 @@ void main() {
       await runBriefingJob(
         files: files,
         api: ElevenLabs(client, _key),
+        voices: const BriefingVoices(),
         gemini: Gemini(client, 'fake'),
         pending: await files.pending(),
         source: _source,
@@ -188,8 +192,112 @@ void main() {
     );
     expect(await BriefingFiles(dir).pending(), startsWith('dialogue_'));
     await expectLater(run(), throwsA(isA<BriefingError>()));
-    expect(calls, hasLength(2));
+    expect(calls, hasLength(3));
     expect(await BriefingFiles(dir).episodes(), isEmpty);
+  });
+
+  test('missing or denied voices never create a marker, script, audio or car charge claim', () async {
+    for (final status in [200, 401, 403, 404, 307, 429]) {
+      final files = _MemoryFiles();
+      var reads = 0;
+      final client = MockClient((r) async {
+        reads++;
+        expect(r.method, 'GET');
+        expect(r.url.path, '/v2/voices');
+        expect(r.url.queryParametersAll['voice_ids'], [
+          '6WwXjDDEMyNmFG95zycZ',
+          'BFd5oBc2DDna33pSi4Gf',
+        ]);
+        expect(r.headers['xi-api-key'], _key);
+        expect(r.followRedirects, isFalse);
+        expect(r.body, isEmpty);
+        return http.Response(
+          jsonEncode({
+            'voices': [
+              {'voice_id': BriefingVoices.eldrin},
+            ],
+            'detail': {'status': 'missing_permissions', 'message': _key},
+          }),
+          status,
+        );
+      });
+      await expectLater(
+        runBriefingJob(
+          files: files,
+          api: ElevenLabs(client, _key),
+          voices: const BriefingVoices(),
+          gemini: Gemini(client, 'fake'),
+          pending: null,
+          source: _source,
+          hosts: Hosts.two,
+          instructions: '',
+          fromCar: true,
+          cancelled: () => false,
+          progress: (_) {},
+        ),
+        throwsA(
+          isA<BriefingError>().having(
+            (e) => e.message,
+            'safe message',
+            allOf(
+              isNot(contains(_key)),
+              contains(
+                status == 200
+                    ? 'Host B'
+                    : status == 401 || status == 403
+                    ? 'Voices → Read'
+                    : 'HTTP $status',
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(reads, 1);
+      expect(files.project, isNull);
+      expect(files.items, isEmpty);
+    }
+  });
+
+  test('custom solo voice: exactly the verified host goes to speech', () async {
+    const voices = BriefingVoices(first: 'myCustomVoice123');
+    final calls = <String>[];
+    final files = _MemoryFiles();
+    final client = MockClient((r) async {
+      calls.add(r.url.path);
+      if (r.url.path == '/v2/voices') {
+        expect(r.url.queryParametersAll['voice_ids'], ['myCustomVoice123']);
+        return availableVoices(r);
+      }
+      if (r.url.host == 'generativelanguage.googleapis.com') {
+        return scriptResponse(r);
+      }
+      final inputs = (jsonDecode(r.body) as Map)['inputs'] as List;
+      expect((inputs.single as Map)['voice_id'], 'myCustomVoice123');
+      return http.Response.bytes(
+        [73, 68, 51],
+        200,
+        headers: {'content-type': 'audio/mpeg'},
+      );
+    });
+    await runBriefingJob(
+      files: files,
+      api: ElevenLabs(client, _key),
+      voices: voices,
+      gemini: Gemini(client, 'fake'),
+      pending: null,
+      source: _source,
+      hosts: Hosts.one,
+      instructions: '',
+      fromCar: false,
+      cancelled: () => false,
+      progress: (_) {},
+    );
+    expect(calls, [
+      '/v2/voices',
+      endsWith(':generateContent'),
+      '/v1/text-to-dialogue',
+    ]);
+    expect(files.items, hasLength(1));
   });
 
   for (final hosts in Hosts.values) {
@@ -212,7 +320,10 @@ void main() {
           client,
           'google-test',
         ).write(_source, hosts, '  In Scots  ');
-        await ElevenLabs(client, _key).speak(script).drain<void>();
+        await ElevenLabs(
+          client,
+          _key,
+        ).speak(script, const BriefingVoices()).drain<void>();
         expect(requests, hasLength(2));
         final first = requests.first;
         final last = requests.last;
@@ -349,7 +460,7 @@ void main() {
         ),
       );
       await expectLater(
-        api.speak(_script).drain<void>(),
+        api.speak(_script, const BriefingVoices()).drain<void>(),
         denied('dialogue · HTTP 403 · missing_permissions'),
       );
       await expectLater(
@@ -429,7 +540,7 @@ void main() {
         _key,
       );
       await expectLater(
-        api.speak(_script).drain<void>(),
+        api.speak(_script, const BriefingVoices()).drain<void>(),
         throwsA(
           isA<BriefingError>()
               .having((e) => e.message, 'error', isNot(contains(_key)))
@@ -523,6 +634,7 @@ void main() {
       var optedIn = false;
       final messenger = tester.binding.defaultBinaryMessenger;
       messenger.setMockMethodCallHandler(BriefingFiles.channel, (call) async {
+        if (call.method == 'briefingVoices') return <String, String>{};
         if (call.method == 'hasGeminiKey') return google != null;
         if (call.method == 'setGeminiKey') {
           google = (call.arguments as Map)['key'] as String?;
@@ -571,6 +683,28 @@ void main() {
       await tester.pumpAndSettle();
       expect(google, 'another-key');
       expect(stored, _key);
+      final voices = find.text('Briefing voices');
+      await tester.ensureVisible(voices);
+      await tester.tap(voices);
+      await tester.pumpAndSettle();
+      expect(find.text(BriefingVoices.eldrin), findsOneWidget);
+      var lookups = 0;
+      await http.runWithClient(
+        () async {
+          await tester.tap(find.text('Test both'));
+          await tester.pumpAndSettle();
+        },
+        () => MockClient((r) async {
+          lookups++;
+          expect(r.method, 'GET');
+          return availableVoices(r);
+        }),
+      );
+      await tester.pumpAndSettle();
+      expect(lookups, 1);
+      expect(find.textContaining('Both hosts are visible'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
       final check = find.text('Test legacy Studio access');
       await tester.ensureVisible(check);
       var checks = 0;
@@ -667,7 +801,10 @@ void main() {
             openFiles: () async => files,
             clientFactory: () => MockClient((request) async {
               calls.add(request);
-              if (calls.length == 1) return scriptResponse(request, two: true);
+              if (request.url.path == '/v2/voices') {
+                return availableVoices(request);
+              }
+              if (calls.length == 2) return scriptResponse(request, two: true);
               return responses.removeAt(0);
             }),
           ),
@@ -701,10 +838,11 @@ void main() {
       await tester.tap(find.text('Send and generate'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 500));
-      expect(calls, hasLength(2));
+      expect(calls, hasLength(3));
       await tester.pump(const Duration(milliseconds: 300));
       expect(calls.last.url.path, '/v1/text-to-dialogue');
-      expect(calls.first.body, contains('Explain upgrade risks'));
+      expect(calls.first.url.path, '/v2/voices');
+      expect(calls[1].body, contains('Explain upgrade risks'));
       expect(calls.last.body, isNot(contains('Explain upgrade risks')));
       expect((jsonDecode(calls.last.body) as Map)['inputs'], hasLength(2));
       // Allow the stream cancellation future to cross the fake-clock zone.

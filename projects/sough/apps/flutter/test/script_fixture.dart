@@ -38,3 +38,13 @@ http.Response scriptResponse(http.Request request, {bool two = false}) {
     headers: {'content-type': 'application/json; charset=utf-8'},
   );
 }
+
+http.Response availableVoices(http.Request request) => http.Response(
+  jsonEncode({
+    'voices': [
+      for (final id in request.url.queryParametersAll['voice_ids']!)
+        {'voice_id': id},
+    ],
+  }),
+  200,
+);

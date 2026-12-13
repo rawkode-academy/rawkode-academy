@@ -1,7 +1,13 @@
 import 'briefing_files.dart';
 import 'genfm.dart';
 
-enum BriefingPhase { scripting, speaking, generating, downloading }
+enum BriefingPhase {
+  checkingVoices,
+  scripting,
+  speaking,
+  generating,
+  downloading,
+}
 
 // Not a Studio project ID. Persist a local marker BEFORE either paid call.
 // A crash, timeout or ambiguous response must never cause an automatic retry.
@@ -12,6 +18,7 @@ bool isDialogue(String? id) => id?.startsWith('dialogue_') ?? false;
 Future<void> runBriefingJob({
   required BriefingFiles files,
   required ElevenLabs api,
+  required BriefingVoices voices,
   required Gemini? gemini,
   required String? pending,
   required BriefingSource? source,
@@ -28,6 +35,17 @@ Future<void> runBriefingJob({
     );
   }
   if (project == null) {
+    progress(BriefingPhase.checkingVoices);
+    await api.checkVoices(voices, hosts);
+    if (cancelled()) return;
+    if (fromCar) {
+      if (!await BriefingFiles.autoEnabled()) {
+        throw const BriefingError('Disabled.', carStatus: 'disabled');
+      }
+      if (!await files.claimAutoSource(source!.text)) {
+        throw const BriefingError('Already requested.', carStatus: 'unchanged');
+      }
+    }
     final id = 'dialogue_${DateTime.now().microsecondsSinceEpoch}';
     if (cancelled()) return;
     await files.remember(id, fromCar: fromCar);
@@ -42,7 +60,7 @@ Future<void> runBriefingJob({
       );
     }
     progress(BriefingPhase.speaking);
-    await files.download(id, api.speak(script));
+    await files.download(id, api.speak(script, voices));
     return;
   }
   if (cancelled()) return;

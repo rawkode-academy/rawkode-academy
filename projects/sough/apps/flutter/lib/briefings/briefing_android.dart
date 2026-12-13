@@ -152,6 +152,22 @@ class _BriefingSettingsState extends State<_BriefingSettings> {
       ),
       if (_hasKey)
         ListTile(
+          title: const Text('Briefing voices'),
+          subtitle: const Text(
+            'Choose or test ElevenLabs voices · no credits used',
+          ),
+          onTap: _checking
+              ? null
+              : () async {
+                  await showDialog<void>(
+                    context: context,
+                    builder: (_) => const _VoicesDialog(),
+                  );
+                  await _reloadSettings();
+                },
+        ),
+      if (_hasKey)
+        ListTile(
           title: Text(
             _checking ? 'Checking Studio access…' : 'Test legacy Studio access',
           ),
@@ -230,7 +246,7 @@ class _KeyDialogState extends State<_KeyDialog> {
         Text(
           widget.gemini
               ? 'Use a Google Gemini API key. Article text and instructions are sent only when you request a script. Review your plan’s data-use terms before sending private material.'
-              : 'Use an ElevenLabs key with speech access. Studio is not needed for new briefings.',
+              : 'Use an ElevenLabs key with Voices → Read and speech access. Studio is not needed for new briefings.',
         ),
         const Text(
           'Saving replaces this key on this device and turns off Android Auto generation.',
@@ -259,6 +275,131 @@ class _KeyDialogState extends State<_KeyDialog> {
       FilledButton(
         onPressed: _saving ? null : () => _save(_input.text.trim()),
         child: const Text('Save key'),
+      ),
+    ],
+  );
+}
+
+class _VoicesDialog extends StatefulWidget {
+  const _VoicesDialog();
+  @override
+  State<_VoicesDialog> createState() => _VoicesDialogState();
+}
+
+class _VoicesDialogState extends State<_VoicesDialog> {
+  final _a = TextEditingController();
+  final _b = TextEditingController();
+  bool _busy = true;
+  String? _message;
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  Future<void> _load() async {
+    try {
+      final voices = await BriefingFiles.voices();
+      if (!mounted) return;
+      _a.text = voices.first;
+      _b.text = voices.second;
+    } catch (_) {
+      _message = 'Could not load your saved voices.';
+    }
+    if (mounted) setState(() => _busy = false);
+  }
+
+  @override
+  void dispose() {
+    _a.dispose();
+    _b.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit(Hosts? test) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    final voices = BriefingVoices(
+      first: _a.text.trim(),
+      second: _b.text.trim(),
+    );
+    final client = http.Client();
+    try {
+      if (test == null) {
+        await BriefingFiles.saveVoices(voices);
+        if (mounted) Navigator.pop(context);
+        return;
+      }
+      final key = await BriefingFiles.readKey();
+      await ElevenLabs(client, key).checkVoices(voices, test);
+      _message = test == Hosts.one
+          ? 'Host A is visible. No speech generated.'
+          : 'Both hosts are visible. No speech generated.';
+    } on BriefingError catch (e) {
+      _message = e.message;
+    } catch (_) {
+      _message = 'Could not access voice settings.';
+    } finally {
+      client.close();
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    scrollable: true,
+    title: const Text('Briefing voices'),
+    content: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const Text(
+          'Paste voice IDs from My Voices, or use Eldrin and Alicia. Solo and Android Auto use A. Testing needs Voices → Read. Visibility does not guarantee synthesis. Saving turns off Android Auto generation.',
+        ),
+        for (final field in [_a, _b])
+          TextField(
+            controller: field,
+            enabled: !_busy,
+            autocorrect: false,
+            enableSuggestions: false,
+            onChanged: (_) => setState(() => _message = null),
+            decoration: InputDecoration(
+              labelText: field == _a ? 'Host A voice ID' : 'Host B voice ID',
+            ),
+          ),
+        TextButton(
+          onPressed: _busy
+              ? null
+              : () => setState(() {
+                  _a.text = BriefingVoices.eldrin;
+                  _b.text = BriefingVoices.alicia;
+                  _message = null;
+                }),
+          child: const Text('Restore defaults'),
+        ),
+        Wrap(
+          children: [
+            TextButton(
+              onPressed: _busy ? null : () => _submit(Hosts.one),
+              child: const Text('Test A'),
+            ),
+            TextButton(
+              onPressed: _busy ? null : () => _submit(Hosts.two),
+              child: const Text('Test both'),
+            ),
+          ],
+        ),
+        if (_busy) const LinearProgressIndicator(),
+        if (_message case final m?) Text(m),
+      ],
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Cancel'),
+      ),
+      FilledButton(
+        onPressed: _busy ? null : () => _submit(null),
+        child: const Text('Save voices'),
       ),
     ],
   );
@@ -389,6 +530,9 @@ class _BriefingScreenState extends State<BriefingScreen> {
       await runBriefingJob(
         files: files,
         api: ElevenLabs(client, key),
+        voices: project == null
+            ? await BriefingFiles.voices()
+            : const BriefingVoices(),
         gemini: geminiKey == null ? null : Gemini(client, geminiKey),
         pending: project,
         source: source,
@@ -403,6 +547,7 @@ class _BriefingScreenState extends State<BriefingScreen> {
                 phase == BriefingPhase.scripting ||
                 phase == BriefingPhase.speaking;
             _progress = switch (phase) {
+              BriefingPhase.checkingVoices => 'Checking ElevenLabs voices…',
               BriefingPhase.scripting => 'Writing highlights with Gemini…',
               BriefingPhase.speaking => 'Generating speech with ElevenLabs…',
               BriefingPhase.generating =>

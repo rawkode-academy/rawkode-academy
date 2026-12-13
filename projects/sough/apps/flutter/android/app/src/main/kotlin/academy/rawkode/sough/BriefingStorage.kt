@@ -16,6 +16,17 @@ internal class BriefingStorage(private val context: Context) {
 
     fun hasKey(provider: Provider = Provider.ELEVEN) = prefs.contains(provider.pref)
 
+    fun voices() = mapOf(
+        "first" to prefs.getString("voiceA", null),
+        "second" to prefs.getString("voiceB", null),
+    ).mapNotNull { (key, value) -> value?.let { key to it } }.toMap()
+
+    fun setVoices(first: String, second: String) {
+        check(first != second && listOf(first, second).all { it.matches(Regex("[a-zA-Z0-9_-]{1,128}")) })
+        check(prefs.edit().putString("voiceA", first).putString("voiceB", second)
+            .remove("allowDialogueAuto").commit())
+    }
+
     fun autoEnabled() = hasKey() && hasKey(Provider.GEMINI) && prefs.getBoolean("allowDialogueAuto", false)
 
     fun setAutoEnabled(enabled: Boolean) {

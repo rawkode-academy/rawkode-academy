@@ -10,6 +10,28 @@ import 'script.dart';
 export 'briefing_source.dart';
 export 'script.dart';
 
+/// Infinity replacements from ElevenLabs' default voice retirement notice.
+/// Never substitute an arbitrary account voice, especially a private clone.
+class BriefingVoices {
+  const BriefingVoices({this.first = eldrin, this.second = alicia});
+  static const eldrin = '6WwXjDDEMyNmFG95zycZ';
+  static const alicia = 'BFd5oBc2DDna33pSi4Gf';
+  final String first;
+  final String second;
+
+  List<String> ids(Hosts hosts) {
+    final selected = [first, if (hosts == Hosts.two) second];
+    if (selected.any((id) => !RegExp(r'^[a-zA-Z0-9_-]{1,128}$').hasMatch(id)) ||
+        selected.toSet().length != selected.length) {
+      throw const BriefingError(
+        'Use distinct ElevenLabs voice IDs, not names or links.',
+        carStatus: 'voices',
+      );
+    }
+    return selected;
+  }
+}
+
 /// New audio uses Text to Dialogue. Studio is only used to recover existing IDs.
 class ElevenLabs {
   ElevenLabs(this._client, this._key);
@@ -27,21 +49,63 @@ class ElevenLabs {
     );
   }
 
-  // https://elevenlabs.io/docs/api-reference/text-to-dialogue/convert
-  Stream<List<int>> speak(Script script) async* {
+  // https://elevenlabs.io/docs/api-reference/voices/search
+  // Scope the read to the requested IDs. This proves visibility, not that
+  // speech synthesis will succeed. Never test access with a paid generation.
+  Future<void> checkVoices(BriefingVoices voices, Hosts hosts) async {
+    final ids = voices.ids(hosts);
+    final uri = Uri.https('api.elevenlabs.io', '/v2/voices', {
+      'voice_ids': ids,
+      'include_total_count': 'false',
+      'include_custom_rates': 'false',
+      'include_live_moderated': 'false',
+    });
     try {
-      final response = await _request('dialogue', '/text-to-dialogue', {
-        'model_id': 'eleven_v3',
-        'inputs': [
-          for (final line in script.lines)
-            {
-              'text': line.text,
-              'voice_id': line.speaker == 'A'
-                  ? 'JBFqnCBsd6RMkjVDRZzb'
-                  : 'Aw4FAjKCGjjNkVhN1Xmq',
-            },
-        ],
-      });
+      final response = await _request('voice check', uri, null);
+      final json = await boundedJson(response, limit: 512 * 1024);
+      final found = (json['voices'] as List)
+          .cast<Map>()
+          .map((v) => v['voice_id'])
+          .toSet();
+      final missing = [
+        for (final id in ids)
+          if (!found.contains(id)) id == voices.first ? 'A' : 'B',
+      ];
+      if (missing.isNotEmpty) {
+        throw BriefingError(
+          'Host ${missing.join(' and ')} unavailable. Choose a voice in your ElevenLabs library under Settings → Briefing voices. No generation started.',
+          carStatus: 'voices',
+        );
+      }
+    } on BriefingError {
+      rethrow;
+    } catch (_) {
+      throw const BriefingError(
+        'Could not verify ElevenLabs voices. No generation started.',
+        carStatus: 'voices',
+      );
+    }
+  }
+
+  // https://elevenlabs.io/docs/api-reference/text-to-dialogue/convert
+  Stream<List<int>> speak(Script script, BriefingVoices voices) async* {
+    try {
+      final response = await _request(
+        'dialogue',
+        Uri.https('api.elevenlabs.io', '/v1/text-to-dialogue', {
+          'output_format': 'mp3_44100_128',
+        }),
+        {
+          'model_id': 'eleven_v3',
+          'inputs': [
+            for (final line in script.lines)
+              {
+                'text': line.text,
+                'voice_id': line.speaker == 'A' ? voices.first : voices.second,
+              },
+          ],
+        },
+      );
       yield* _mp3(response);
     } on BriefingError {
       rethrow;
@@ -75,7 +139,9 @@ class ElevenLabs {
   Stream<List<int>> audio(String project, String snapshot) async* {
     final response = await _request(
       'audio',
-      '/projects/${checkedId(project)}/snapshots/${checkedId(snapshot)}/stream',
+      _studio(
+        '/projects/${checkedId(project)}/snapshots/${checkedId(snapshot)}/stream',
+      ),
       {'convert_to_mpeg': true},
     );
     yield* _mp3(response);
@@ -113,26 +179,20 @@ class ElevenLabs {
     String path, [
     Map<String, Object>? body,
   ]) async {
-    final response = await _request(stage, path, body);
+    final response = await _request(stage, _studio(path), body);
     return boundedJson(response, limit: 1024 * 1024);
   }
 
+  Uri _studio(String path) => Uri.https('api.elevenlabs.io', '/v1/studio$path');
+
   Future<http.StreamedResponse> _request(
     String stage,
-    String path,
+    Uri uri,
     Map<String, Object>? body,
   ) async {
-    final request =
-        http.Request(
-            body == null ? 'GET' : 'POST',
-            Uri.https(
-              'api.elevenlabs.io',
-              stage == 'dialogue' ? '/v1$path' : '/v1/studio$path',
-              stage == 'dialogue' ? {'output_format': 'mp3_44100_128'} : null,
-            ),
-          )
-          ..followRedirects = false
-          ..headers['xi-api-key'] = _key;
+    final request = http.Request(body == null ? 'GET' : 'POST', uri)
+      ..followRedirects = false
+      ..headers['xi-api-key'] = _key;
     if (body != null) {
       request.headers['Content-Type'] = 'application/json';
       request.bodyBytes = utf8.encode(jsonEncode(body));
@@ -143,6 +203,19 @@ class ElevenLabs {
     if (response.statusCode == 200) return response;
     final status = response.statusCode;
     final code = await _safeCode(response);
+    if (stage == 'voice check') {
+      final message = switch (status) {
+        401 || 403 when code != 'invalid_api_key' => 'Enable Voices → Read for the saved key in ElevenLabs, then test in Settings → Briefing voices.',
+        401 || 403 => 'Replace the saved ElevenLabs key in Settings.',
+        429 => 'Voice check rate limited. Try later.',
+        _ => 'Check the selected IDs in Settings → Briefing voices.',
+      };
+      final label = code == null ? '' : ' · $code';
+      throw BriefingError(
+        'ElevenLabs voice check · HTTP $status$label. $message No generation started.',
+        carStatus: 'voices',
+      );
+    }
     final fallback = switch (status) {
       401 || 403 when stage == 'dialogue' =>
         'Check the ElevenLabs key and speech access.',
@@ -167,7 +240,7 @@ class ElevenLabs {
 
   /// GET only. Never decode or retain project listings, even on success.
   Future<void> checkKey() async {
-    final response = await _request('key check', '/projects', null);
+    final response = await _request('key check', _studio('/projects'), null);
     unawaited(
       response.stream
           .listen(null, onError: (Object _) {})
@@ -183,7 +256,7 @@ class ElevenLabs {
     'quota_exceeded': 'Check available credits and the key spending limit.',
     'payment_required': 'Check billing in ElevenLabs.',
     'subscription_required': 'Check plan eligibility in ElevenLabs.',
-    'voice_not_found': 'A configured voice was not found.',
+    'voice_not_found': 'Check Settings → Briefing voices. Visibility does not guarantee speech access.',
     'model_not_found': 'The configured model was not found.',
     'max_character_limit_exceeded': 'Choose a smaller folder.',
     'detected_unusual_activity': 'Check account restrictions with ElevenLabs.',

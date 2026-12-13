@@ -88,9 +88,23 @@ The cache policy does not expire deliberate saves.
 ## Audio briefings on Android
 
 In **Settings → Audio briefings** save separate Google Gemini API and
-ElevenLabs speech keys. Android Keystore protects both on this device.
+ElevenLabs keys with speech access and **Voices → Read**. Android Keystore
+protects both on this device.
 There is no Studio requirement for new recordings. The optional legacy
 Studio check is not a speech permission test.
+
+In **Settings → Audio briefings → Briefing voices**, use **Test A** for solo
+or Android Auto, or **Test both** for a conversation. Sough defaults to
+[Eldrin and Alicia](https://elevenlabs.io/docs/help-center/product/voices/my-voices/what-are-default-voices).
+To change them, paste voice IDs from your ElevenLabs My Voices, test and save.
+Saving turns off car generation until you explicitly enable it again.
+
+Before new generation, the saved key must see every selected ID in a
+[read-only lookup](https://elevenlabs.io/docs/api-reference/voices/search).
+No articles are sent during this check, and no Gemini or speech request
+follows a failed lookup. Visibility does not guarantee synthesis access.
+There is no automatic substitution or paid retry. If an earlier build left
+a failed request marker, check usage before manually clearing it.
 
 In **Articles → Audio briefings**, choose all unread articles or a folder,
 one or two hosts and optional instructions. Review before sending. No
@@ -103,7 +117,7 @@ their terms before including private feeds.
    shortening count and a hard stop above 781 articles. Podcasts are excluded.
 2. Gemini selects highlights. Sough requires structured turns, valid speakers
    and a matching source excerpt for each turn. This is not factual verification.
-3. Only the spoken lines, preset voice IDs and synthesis options go to
+3. Only the spoken lines, verified voice IDs and synthesis options go to
    [ElevenLabs Text to Dialogue](https://elevenlabs.io/docs/api-reference/text-to-dialogue/convert).
    A script may contain private details. The 2,000-character ceiling keeps
    the entire briefing in one request. No stitching or automatic retries.
