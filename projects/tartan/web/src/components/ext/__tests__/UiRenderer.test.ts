@@ -54,6 +54,7 @@ const samples: Record<NodeType, [UiNode, string]> = {
 	textarea: [{ t: "textarea", name: "body", label: "Body" }, "Body"],
 	select: [{ t: "select", name: "s", label: "Pick", options: [{ value: "a", label: "Ay" }] }, "Pick"],
 	checkbox: [{ t: "checkbox", name: "c", label: "Check" }, "Check"],
+	markdownLibrary: [{ t: "markdownLibrary", title: "Docs", collections: [{ label: "Guides", path: "docs", index: "intro.md" }] }, "Docs"],
 	board: [{ t: "board", columns: [{ id: "todo", title: "To do" }], cards: [{ id: "1", column: "todo", title: "#1 Card" }] }, "#1 Card"],
 	propertyEditor: [{ t: "propertyEditor", defs: [{ name: "priority", kind: "select", label: "Priority", options: ["p1"] }], values: { priority: "p1" } }, "Priority"],
 	markdownEditor: [{ t: "markdownEditor", name: "body", label: "Description", value: "Some *text*" }, "Some text"],
@@ -71,7 +72,7 @@ describe("each node type renders", () => {
 		const [node, shows] = samples[t];
 		const w = renderDoc(node, fakeContext({ tool: (async () => ({ issues: [{ title: "Row" }] })) as never }));
 		await flushPromises();
-		if (t === "diff") await vi.dynamicImportSettled();
+		if (t === "diff" || t === "markdownLibrary") await vi.dynamicImportSettled();
 		expect(w.html().length).toBeGreaterThan(0);
 		if (shows) expect(w.text()).toContain(shows);
 	});

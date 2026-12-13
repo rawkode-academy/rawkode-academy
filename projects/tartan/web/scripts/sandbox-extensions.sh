@@ -10,7 +10,7 @@
 #
 # Needs what scripts/build-extension.sh needs (cargo with wasm32-unknown-unknown, jq,
 # wasm-tools or WASM_TOOLS) and npm. With TARTAN_EXTENSION_PACKAGES set to a directory holding
-# already built packages (<dir>/issues, <dir>/kanban and <dir>/fixture, each a module directory
+# already built packages (<dir>/issues, <dir>/kanban, <dir>/openspec and <dir>/fixture, each a module directory
 # from scripts/build-extension.sh, or one pulled from the registry the modules are published
 # to), it builds nothing and only transpiles them, so it needs only npm.
 set -euo pipefail
@@ -26,7 +26,7 @@ npm install --silent --no-save --prefix "$work/jco" @bytecodealliance/jco-transp
 
 rm -rf "$out"
 mkdir -p "$out"
-for extension in issues kanban fixture; do
+for extension in issues kanban openspec fixture; do
 	if [[ -n "${TARTAN_EXTENSION_PACKAGES:-}" ]]; then
 		package="$TARTAN_EXTENSION_PACKAGES/$extension"
 		[[ -f "$package/component.wasm" ]] || { echo "$package/component.wasm is missing" >&2; exit 1; }

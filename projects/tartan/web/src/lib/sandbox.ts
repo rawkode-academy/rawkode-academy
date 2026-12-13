@@ -588,7 +588,7 @@ export const createSandboxFetch = (options: SandboxOptions = {}): typeof fetch =
 
 const DAY = 86_400_000;
 
-/** An org `acme` with a repository `api` that installs Issues, Kanban and the fixture, and some issues. */
+/** An org `acme` with a repository `api` that installs Issues, Kanban, OpenSpec and the fixture, and some issues. */
 export const sampleState = (): SandboxState => {
 	const properties: (PropertyDef & { default?: PropertyValue })[] = [
 		{
@@ -736,6 +736,7 @@ export const sampleState = (): SandboxState => {
 		installs: [
 			{ extension: issuesId, settings: { properties: settings } },
 			{ extension: kanbanId, settings: { boards } },
+			{ extension: "openspec.tartan.rawkode.academy" },
 			{ extension: "tartan.fixture" },
 		],
 		seed: calls,

@@ -19,6 +19,7 @@ modules: [
 	"tartan.rawkode.academy/kanban@v0.4.0",
 	"tartan.rawkode.academy/kanban@v0.4.1",
 	"tartan.rawkode.academy/kanban@v0.4.2",
+	"tartan.rawkode.academy/openspec@v0.1.0",
 	"github.com/cuenv/cuenv@v0.86.0",
 ]
 
