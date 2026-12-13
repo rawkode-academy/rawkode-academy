@@ -1,0 +1,73 @@
+Linux (none) 6.12.121-0-virt #1-Alpine SMP PREEMPT_DYNAMIC 2026-12-07 21:12:50 x86_64 GNU/Linux
+LAB cgroup controllers: cpuset cpu io memory hugetlb pids
+[    2.405578] /dev/sda: Can't lookup blockdev
+mount: mounting /dev/sda on /mnt failed: No such file or directory
+BPF_VERSION
+bpftrace v0.23.5
+PHASE before base-1
+low 0
+high 0
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=0
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+workingset_refault_file 0
+pgscan_direct 0
+pgsteal_direct 0
+CASE base-1 samples=12000 p50_us=11.183 p95_us=49.611 p99_us=153.318 max_us=750.719 checksum=0
+PHASE after base-1
+low 0
+high 0
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=0
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+workingset_refault_file 0
+pgscan_direct 0
+pgsteal_direct 0
+ENDPHASE base-1
+PHASE before high-1
+low 0
+high 0
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=0
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+workingset_refault_file 0
+pgscan_direct 0
+pgsteal_direct 0
+CASE high-1 samples=12000 p50_us=31.544 p95_us=135.995 p99_us=380.584 max_us=2993.276 checksum=0
+PHASE after high-1
+low 0
+high 339
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+some avg10=0.00 avg60=0.00 avg300=0.00 total=66999
+full avg10=0.00 avg60=0.00 avg300=0.00 total=66999
+workingset_refault_file 7149
+pgscan_direct 21696
+pgsteal_direct 21696
+ENDPHASE high-1
+Attaching 4 probes...
+RECLAIM_PROBE_READY
+
+
+
+@calls[reclaim-high]: 113
+@latency_us[reclaim-high]:
+[128, 256)            34 |@@@@@@@@@@@@@@@@@@@@@@@@@                           |
+[256, 512)            70 |@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@|
+[512, 1K)              8 |@@@@@                                               |
+[1K, 2K)               1 |                                                    |
+
+@total_us[reclaim-high]: 36703
+LAB COMPLETE
+[   11.451520] reboot: Power down
