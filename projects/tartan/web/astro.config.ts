@@ -32,9 +32,20 @@ const proxy = {
 export default defineConfig({
 	output: "static",
 	server: { port: 4321, host: "127.0.0.1" },
-	integrations: [vue({ appEntrypoint: "/src/app-setup.ts" })],
+	integrations: [vue()],
 	vite: {
 		plugins: [pandacss()],
+		// One download for the static shell. Keep route views and their optional
+		// renderers in lazy chunks, outside the initial dependency graph.
+		environments: {
+			client: {
+				build: {
+					rolldownOptions: {
+						output: { codeSplitting: { groups: [{ name: "shell", tags: ["$initial"] }] } },
+					},
+				},
+			},
+		},
 		resolve: {
 			alias: {
 				"styled-system": fileURLToPath(new URL("./styled-system", import.meta.url)),
