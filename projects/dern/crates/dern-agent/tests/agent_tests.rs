@@ -2100,6 +2100,85 @@ async fn nmh_paired_session_cannot_reach_pairing_codes_or_approvals() {
     assert!(!pending[0].confirmed);
 }
 
+async fn pending_pairings(server: &AgentServer) -> Vec<dern_agent::PendingPairing> {
+    let AgentResponse::Pairing { pending, .. } = server
+        .handle_request(
+            AgentRequest::PairingCode {
+                action: PairingCodeAction::ListPending,
+            },
+            None,
+        )
+        .await
+    else {
+        panic!("expected Pairing response");
+    };
+    pending
+}
+
+#[tokio::test]
+async fn nmh_sessions_are_superseded_expired_capped_and_rate_limited() {
+    let clock = Arc::new(ManualClockSource::new(1_700_000_000));
+    let (server, origin) = nmh_test_server(Arc::clone(&clock));
+
+    // A new handshake supersedes an unpaired session of the same origin.
+    let (first_pending, first_hello) = PendingNmhClientHandshake::initiate(&origin);
+    let first = first_pending
+        .complete(&nmh_exchange_via_server(&server, &origin, first_hello).await)
+        .unwrap();
+    let (second_pending, second_hello) = PendingNmhClientHandshake::initiate(&origin);
+    let second = second_pending
+        .complete(&nmh_exchange_via_server(&server, &origin, second_hello).await)
+        .unwrap();
+    let pending = pending_pairings(&server).await;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].session_id, second.session_id());
+    assert_ne!(pending[0].session_id, first.session_id());
+
+    // An unpaired session expires.
+    clock.advance(Duration::from_secs(300));
+    assert_eq!(pending_pairings(&server).await.len(), 0);
+
+    // Handshakes are rate limited.
+    for _ in 0..10 {
+        let (_pending, hello) = PendingNmhClientHandshake::initiate(&origin);
+        nmh_exchange_via_server(&server, &origin, hello).await;
+    }
+    let (_pending, hello) = PendingNmhClientHandshake::initiate(&origin);
+    assert!(matches!(
+        server
+            .handle_request(
+                AgentRequest::NmhExchange {
+                    origin: origin.clone(),
+                    message: hello,
+                },
+                None,
+            )
+            .await,
+        AgentResponse::Error {
+            code: dern_agent::AgentErrorCode::ActionDenied,
+            ..
+        }
+    ));
+
+    // The session map is capped; the oldest session goes first.
+    clock.advance(Duration::from_mins(1));
+    let mut paired_ids = Vec::new();
+    for _ in 0..33 {
+        clock.advance(Duration::from_secs(6));
+        let (pending, hello) = PendingNmhClientHandshake::initiate(&origin);
+        let client = pending
+            .complete(&nmh_exchange_via_server(&server, &origin, hello).await)
+            .unwrap();
+        confirm_pairing_locally(&server, client.session_id(), client.sas_code()).await;
+        paired_ids.push(client.session_id().to_owned());
+    }
+    let pending = pending_pairings(&server).await;
+    assert_eq!(pending.len(), 32);
+    assert!(pending.iter().all(|p| p.confirmed));
+    assert!(!pending.iter().any(|p| p.session_id == paired_ids[0]));
+    assert!(pending.iter().any(|p| p.session_id == paired_ids[32]));
+}
+
 #[test]
 fn secret_fields_and_zeroize_behavior_are_redacted() {
     let mut item = ItemPlaintext::new("gh", ItemType::parse("#Login").unwrap());
