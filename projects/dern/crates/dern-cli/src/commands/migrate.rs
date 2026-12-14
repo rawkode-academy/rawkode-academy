@@ -180,11 +180,13 @@ pub struct ExportArgs {
     /// Explicitly acknowledge the risk of unencrypted export (`plaintext-csv`, `plaintext-json`, or `cxf`).
     #[arg(long = "acknowledge-plaintext-risk", alias = "acknowledge-risk")]
     pub acknowledge_plaintext_risk: bool,
-    /// For `plaintext-csv`, put a single quote before every cell (passwords
-    /// included) that a spreadsheet would run as a formula. The file is then
-    /// safe to open in a spreadsheet but no longer re-imports exactly.
-    #[arg(long = "spreadsheet-safe")]
-    pub spreadsheet_safe: bool,
+    /// For `plaintext-csv`, write every cell exactly as stored so another
+    /// password manager re-imports the same values. By default every cell
+    /// (passwords included) that a spreadsheet would run as a formula gets a
+    /// leading single quote; with `--exact` the file must not be opened in a
+    /// spreadsheet.
+    #[arg(long)]
+    pub exact: bool,
 }
 
 fn read_file_bytes_bounded(path: &Path, what: &str) -> Result<Zeroizing<Vec<u8>>> {
@@ -697,8 +699,8 @@ pub async fn run_import(ctx: &Ctx, args: &ImportArgs) -> Result<i32> {
 
 /// Runs `dern export`.
 pub async fn run_export(ctx: &Ctx, args: &ExportArgs) -> Result<i32> {
-    if args.spreadsheet_safe && !matches!(args.format, ExportFormatArg::PlaintextCsv) {
-        bail!("--spreadsheet-safe applies only to --format plaintext-csv");
+    if args.exact && !matches!(args.format, ExportFormatArg::PlaintextCsv) {
+        bail!("--exact applies only to --format plaintext-csv");
     }
     let (engine, _) = ctx.engine().await?;
     let now = SystemClock.now();
@@ -797,11 +799,7 @@ async fn export_plaintext_to_file<N: Network, T: TrustStore, C: Clock>(
     let verify_now = SystemClock.now();
     let exported = match args.format {
         ExportFormatArg::PlaintextCsv => {
-            let mode = if args.spreadsheet_safe {
-                PlaintextCsvMode::SpreadsheetSafe
-            } else {
-                PlaintextCsvMode::Exact
-            };
+            let mode = PlaintextCsvMode::from_exact(args.exact);
             export_plaintext_csv_authorized(&batch, &auth, verify_now, mode)?
         }
         ExportFormatArg::PlaintextJson => {

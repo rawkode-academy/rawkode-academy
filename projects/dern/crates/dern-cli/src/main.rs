@@ -560,6 +560,40 @@ mod tests {
                 .command,
             Command::Passkey(crate::commands::passkey::PasskeyCommand::ExportCxf { .. })
         ));
+        // Plaintext CSV export neutralises spreadsheet formulas unless the
+        // person opts out with --exact.
+        assert!(matches!(
+            Cli::try_parse_from(["dern", "export", "--format", "plaintext-csv", "-o", "v.csv"])
+                .unwrap()
+                .command,
+            Command::Export(crate::commands::migrate::ExportArgs { exact: false, .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dern",
+                "export",
+                "--format",
+                "plaintext-csv",
+                "-o",
+                "v.csv",
+                "--exact",
+            ])
+            .unwrap()
+            .command,
+            Command::Export(crate::commands::migrate::ExportArgs { exact: true, .. })
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "dern",
+                "export",
+                "--format",
+                "plaintext-csv",
+                "-o",
+                "v.csv",
+                "--spreadsheet-safe",
+            ])
+            .is_err()
+        );
         assert!(matches!(
             Cli::try_parse_from(["dern", "passkey", "import-cxf", "Personal", "p.cxf.json"])
                 .unwrap()

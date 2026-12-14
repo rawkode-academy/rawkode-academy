@@ -885,10 +885,12 @@ class MethodChannelBridge implements DernBridge {
   Future<PlaintextExportResult> exportPlaintextAuthorized({
     required ExportFormatKind format,
     required ExportAuthorization auth,
+    bool exactCsv = false,
   }) async {
     final m = await _invokeMap('exportPlaintextAuthorized', <String, dynamic>{
       'format': format == ExportFormatKind.plaintextJson ? 'json' : 'csv',
       'auth': auth.toJson(),
+      'exactCsv': exactCsv,
     });
     return PlaintextExportResult(
       format: m['format'] as String? ?? 'csv',

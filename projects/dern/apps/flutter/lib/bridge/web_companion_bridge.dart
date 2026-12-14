@@ -967,6 +967,7 @@ class WebCompanionBridge implements DernBridge {
   Future<PlaintextExportResult> exportPlaintextAuthorized({
     required ExportFormatKind format,
     required ExportAuthorization auth,
+    bool exactCsv = false,
   }) async =>
       throw _unsupported('Plaintext export');
 

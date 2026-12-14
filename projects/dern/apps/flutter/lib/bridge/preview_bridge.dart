@@ -2126,6 +2126,7 @@ class PreviewBridge implements DernBridge {
   Future<PlaintextExportResult> exportPlaintextAuthorized({
     required ExportFormatKind format,
     required ExportAuthorization auth,
+    bool exactCsv = false,
   }) async {
     _requireUnlocked();
     if (!auth.isValidFor(format)) {
@@ -2147,7 +2148,12 @@ class PreviewBridge implements DernBridge {
       formatLabel = 'csv';
       final buf = StringBuffer('vault,name,kind,username,password,url,notes\n');
       for (final i in exportedItems) {
-        String esc(String? s) => '"${(s ?? '').replaceAll('"', '""')}"';
+        String esc(String? s) {
+          var cell = s ?? '';
+          // Spreadsheet-safe by default, like the native export.
+          if (!exactCsv && _startsLikeSpreadsheetFormula(cell)) cell = "'$cell";
+          return '"${cell.replaceAll('"', '""')}"';
+        }
         buf.writeln(
           '${esc(_vaults[i.vault]?.name)},${esc(i.name)},${esc(i.kind)},'
           '${esc(i.fieldValue('username'))},${esc(i.fieldValue('password'))},'
@@ -2876,6 +2882,10 @@ class PreviewBridge implements DernBridge {
   }
 
   static int _nowSecs() => DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
+
+  /// Whether a spreadsheet application would run [cell] as a formula.
+  static bool _startsLikeSpreadsheetFormula(String cell) =>
+      cell.isNotEmpty && '=+-@\t\r'.contains(cell[0]);
 }
 
 class _PreviewProfile {

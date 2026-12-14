@@ -384,11 +384,18 @@ impl DernClient {
     /// Exports all readable items as unencrypted `csv` or `json`, requiring
     /// fresh local keyring re-authentication (`protection`) and explicit
     /// plaintext risk acknowledgement.
+    ///
+    /// CSV cells that a spreadsheet would run as a formula get a leading
+    /// single quote unless `exact_csv` is set; pass `true` only when the
+    /// person asks for exact values to migrate to another password manager.
+    /// `exact_csv` is ignored for `json`.
+    #[uniffi::method(default(exact_csv = false))]
     pub async fn export_plaintext_reauth(
         &self,
         format: String,
         protection: Protection,
         acknowledged_risk: bool,
+        exact_csv: bool,
     ) -> Result<PlaintextExportResult> {
         let export_format = match format.trim().to_ascii_lowercase().as_str() {
             "csv" => ExportFormat::PlaintextCsv,
@@ -405,11 +412,14 @@ impl DernClient {
         let engine = self.engine().await?;
         let mut batch = collect_mobile_engine_batch(&engine).await?;
         let exported = match export_format {
-            // Exact values so the file re-imports elsewhere; the warning says
-            // when a cell would run as a spreadsheet formula.
-            ExportFormat::PlaintextCsv => {
-                export_plaintext_csv_authorized(&batch, &auth, now, PlaintextCsvMode::Exact)
-            }
+            // Spreadsheet-safe unless the caller explicitly asks for exact
+            // values; the warning says which and why.
+            ExportFormat::PlaintextCsv => export_plaintext_csv_authorized(
+                &batch,
+                &auth,
+                now,
+                PlaintextCsvMode::from_exact(exact_csv),
+            ),
             ExportFormat::PlaintextJson => export_plaintext_json_authorized(&batch, &auth, now),
             _ => unreachable!(),
         }
@@ -689,6 +699,22 @@ mod tests {
             )
             .await
             .unwrap();
+        // A vault member can plant a spreadsheet formula in any cell.
+        mem_engine
+            .put_item(
+                &personal,
+                ItemInput {
+                    name: "Planted Formula".into(),
+                    kind: ItemType::parse("#Login").unwrap(),
+                    fields: BTreeMap::from([
+                        ("username".into(), "@SUM(1+1)".into()),
+                        ("password".into(), "planted-password-value".into()),
+                    ]),
+                    notes: Some("=HYPERLINK(\"https://evil.example/\")".into()),
+                },
+            )
+            .await
+            .unwrap();
         let _ = mem_engine.open_vault(&personal).await.unwrap();
         let snap = mem
             .client(did, "alice.test")
@@ -825,6 +851,7 @@ mod tests {
                         passphrase: "wrong-pass".into(),
                     },
                     true,
+                    false,
                 )
                 .await
                 .is_err()
@@ -835,6 +862,7 @@ mod tests {
                     "csv".into(),
                     Protection::DeviceKey { key: vec![7; 32] },
                     true,
+                    false,
                 )
                 .await
                 .is_err()
@@ -847,6 +875,7 @@ mod tests {
                         passphrase: "pass".into(),
                     },
                     false,
+                    false,
                 )
                 .await
                 .is_err()
@@ -858,11 +887,41 @@ mod tests {
                     passphrase: "pass".into(),
                 },
                 true,
+                false,
             )
             .await
             .unwrap();
         assert!(csv_export.contents.contains("Existing Service"));
         assert!(csv_export.security_warning.contains("WARNING"));
+        // The default CSV neutralises formulas a vault member planted.
+        assert!(csv_export.contents.contains("'@SUM(1+1)"));
+        assert!(
+            csv_export
+                .contents
+                .contains("'=HYPERLINK(\"\"https://evil.example/\"\")")
+        );
+        assert!(csv_export.security_warning.contains("single quote"));
+
+        // Exact values only on explicit request, with a warning not to open
+        // the file in a spreadsheet.
+        let exact_export = client
+            .export_plaintext_reauth(
+                "csv".into(),
+                Protection::Passphrase {
+                    passphrase: "pass".into(),
+                },
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(exact_export.contents.contains(",@SUM(1+1),"));
+        assert!(!exact_export.contents.contains("'@SUM(1+1)"));
+        assert!(
+            exact_export
+                .security_warning
+                .contains("Do not open it in a spreadsheet")
+        );
 
         let json_export = client
             .export_plaintext_reauth(
@@ -871,6 +930,7 @@ mod tests {
                     passphrase: "pass".into(),
                 },
                 true,
+                false,
             )
             .await
             .unwrap();
@@ -894,6 +954,7 @@ mod tests {
                     "csv".into(),
                     Protection::DeviceKey { key: vec![8; 32] },
                     true,
+                    false,
                 )
                 .await
                 .is_err()
@@ -906,18 +967,19 @@ mod tests {
                         passphrase: "pass".into(),
                     },
                     true,
+                    false,
                 )
                 .await
                 .is_err()
         );
         assert!(
             client
-                .export_plaintext_reauth("csv".into(), device_key.clone(), false)
+                .export_plaintext_reauth("csv".into(), device_key.clone(), false, false)
                 .await
                 .is_err()
         );
         let dk_export = client
-            .export_plaintext_reauth("csv".into(), device_key, true)
+            .export_plaintext_reauth("csv".into(), device_key, true, false)
             .await
             .unwrap();
         assert!(dk_export.contents.contains("Existing Service"));

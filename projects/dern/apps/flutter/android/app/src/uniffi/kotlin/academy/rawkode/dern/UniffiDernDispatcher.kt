@@ -718,8 +718,10 @@ private class UniffiDernDispatcher(
                 val format = call.argument<String>("format") ?: "csv"
                 val authMap = argMap(call, "auth")
                 val acknowledged = authMap["acknowledgedRisk"] as? Boolean ?: false
+                // Spreadsheet-safe CSV unless the caller explicitly asks for exact values.
+                val exactCsv = call.argument<Boolean>("exactCsv") ?: false
                 val res = withReauthProtection(authMap) { prot ->
-                    client.exportPlaintextReauth(format, prot, acknowledged)
+                    client.exportPlaintextReauth(format, prot, acknowledged, exactCsv)
                 }
                 plaintextExportMap(res)
             }

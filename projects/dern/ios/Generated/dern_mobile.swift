@@ -707,7 +707,7 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * the `current` passphrase or device key, which must open the keyring:
      * being unlocked alone does not let anyone replace the unlock secret.
      */
-    func changeProtection(current: Protection, protection: Protection) async throws
+    func changeProtection(current: Protection, protection: Protection) async throws 
     
     /**
      * This account's devices (active and revoked, with vouch lineage).
@@ -853,7 +853,7 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * owned vaults a retirement could not rotate.
      */
     func manageRecoveryPasskey(action: RecoveryAction, revision: String, target: String?, settings: RecoverySettings, provider: RecoveryProvider) async throws  -> RecoveryPasskeyResult
-
+    
     /**
      * Show the latest signed recovery set for the active account.
      */
@@ -865,7 +865,7 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * (`vault: reason`); the replacement has taken effect either way.
      */
     func replacePasskeys(count: UInt8, settings: RecoverySettings, provider: RecoveryProvider) async throws  -> [String]
-
+    
     /**
      * Require fresh user verification before revoking a device.
      */
@@ -926,8 +926,13 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * Exports all readable items as unencrypted `csv` or `json`, requiring
      * fresh local keyring re-authentication (`protection`) and explicit
      * plaintext risk acknowledgement.
+     *
+     * CSV cells that a spreadsheet would run as a formula get a leading
+     * single quote unless `exact_csv` is set; pass `true` only when the
+     * person asks for exact values to migrate to another password manager.
+     * `exact_csv` is ignored for `json`.
      */
-    func exportPlaintextReauth(format: String, protection: Protection, acknowledgedRisk: Bool) async throws  -> PlaintextExportResult
+    func exportPlaintextReauth(format: String, protection: Protection, acknowledgedRisk: Bool, exactCsv: Bool) async throws  -> PlaintextExportResult
     
     /**
      * Parses an import payload in memory and builds a dry-run preview against
@@ -2063,13 +2068,18 @@ open func exportDernBackup(protection: Protection, backupPassword: String)async 
      * Exports all readable items as unencrypted `csv` or `json`, requiring
      * fresh local keyring re-authentication (`protection`) and explicit
      * plaintext risk acknowledgement.
+     *
+     * CSV cells that a spreadsheet would run as a formula get a leading
+     * single quote unless `exact_csv` is set; pass `true` only when the
+     * person asks for exact values to migrate to another password manager.
+     * `exact_csv` is ignored for `json`.
      */
-open func exportPlaintextReauth(format: String, protection: Protection, acknowledgedRisk: Bool)async throws  -> PlaintextExportResult  {
+open func exportPlaintextReauth(format: String, protection: Protection, acknowledgedRisk: Bool, exactCsv: Bool = false)async throws  -> PlaintextExportResult  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_export_plaintext_reauth(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(format),FfiConverterTypeProtection_lower(protection),FfiConverterBool.lower(acknowledgedRisk)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(format),FfiConverterTypeProtection_lower(protection),FfiConverterBool.lower(acknowledgedRisk),FfiConverterBool.lower(exactCsv)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
@@ -13716,7 +13726,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_export_dern_backup() != 7526) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_export_plaintext_reauth() != 41499) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_export_plaintext_reauth() != 29256) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_preview_import() != 60655) {

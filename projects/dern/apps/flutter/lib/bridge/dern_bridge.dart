@@ -185,9 +185,12 @@ abstract class DernBridge {
     ImportDuplicatePolicy duplicatePolicy = ImportDuplicatePolicy.createConflictCopy,
     bool sharedNewVaults = false,
   });
+  /// A CSV export neutralises spreadsheet formulas unless [exactCsv] is set,
+  /// which only a migration to another password manager should ask for.
   Future<PlaintextExportResult> exportPlaintextAuthorized({
     required ExportFormatKind format,
     required ExportAuthorization auth,
+    bool exactCsv = false,
   });
 
   // ── Devices, vouch cascade, QR pairing, & vault sharing ───────────────────

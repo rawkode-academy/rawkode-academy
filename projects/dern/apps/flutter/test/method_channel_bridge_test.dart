@@ -71,6 +71,29 @@ void main() {
     });
   });
 
+  test('exportPlaintextAuthorized asks for a spreadsheet-safe CSV unless exact is requested',
+      () async {
+    final calls = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return <String, dynamic>{'format': 'csv', 'contents': '', 'securityWarning': 'WARNING'};
+    });
+    final bridge = MethodChannelBridge(channel: channel);
+    final auth = ExportAuthorization.issue(
+      format: ExportFormatKind.plaintextCsv,
+      acknowledgedRisk: true,
+      reauthenticatedAt: DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000,
+    );
+    await bridge.exportPlaintextAuthorized(format: ExportFormatKind.plaintextCsv, auth: auth);
+    await bridge.exportPlaintextAuthorized(
+      format: ExportFormatKind.plaintextCsv,
+      auth: auth,
+      exactCsv: true,
+    );
+    expect(calls.map((c) => (c.arguments as Map)['exactCsv']).toList(), <bool>[false, true]);
+  });
+
   group('MethodChannelBridge PDS purge and error round-trips', () {
     test('round-trips canonical UniffiDernDispatcher previewPurgePds and purgePdsAndReset shapes',
         () async {

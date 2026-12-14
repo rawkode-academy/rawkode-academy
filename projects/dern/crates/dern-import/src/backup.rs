@@ -578,18 +578,37 @@ impl ZeroizeOnDrop for PlaintextExport {}
 
 /// How [`export_plaintext_csv_authorized`] writes cells that a spreadsheet
 /// application would run as a formula.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// The default is [`PlaintextCsvMode::SpreadsheetSafe`]: a vault member can
+/// plant a formula in a shared item, so every caller neutralises formulas
+/// unless the person explicitly asks for exact values to migrate elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PlaintextCsvMode {
-    /// Every cell, the password included, is written exactly as stored, so
-    /// another password manager re-imports the same values. When a cell
-    /// starts with a formula character the export's `security_warning` says
-    /// how many do and that the file must not be opened in a spreadsheet.
-    Exact,
     /// Every cell, the password included, that starts with `=`, `+`, `-`,
     /// `@`, tab or carriage return gets a leading single quote, so a
     /// spreadsheet shows it as text instead of running it. Those values no
     /// longer re-import exactly.
+    #[default]
     SpreadsheetSafe,
+    /// Explicit opt-out: every cell, the password included, is written
+    /// exactly as stored, so another password manager re-imports the same
+    /// values. When a cell starts with a formula character the export's
+    /// `security_warning` says how many do and that the file must not be
+    /// opened in a spreadsheet.
+    Exact,
+}
+
+impl PlaintextCsvMode {
+    /// Returns [`PlaintextCsvMode::Exact`] when `exact` is set, otherwise the
+    /// spreadsheet-safe default.
+    #[must_use]
+    pub fn from_exact(exact: bool) -> Self {
+        if exact {
+            Self::Exact
+        } else {
+            Self::SpreadsheetSafe
+        }
+    }
 }
 
 /// Exports `batch` as unencrypted CSV in `mode`, gated by
@@ -660,8 +679,8 @@ fn plaintext_csv_warning(mode: PlaintextCsvMode, formula_cells: usize) -> String
         PlaintextCsvMode::Exact if formula_cells > 0 => format!(
             "{PLAINTEXT_EXPORT_WARNING} {formula_cells} cell(s) start with =, +, -, @, tab or \
              carriage return, which a spreadsheet application may run as a formula over the \
-             secrets in this file. Do not open it in a spreadsheet; export it again in \
-             spreadsheet-safe mode to view it in one."
+             secrets in this file. Do not open it in a spreadsheet; export it again without the exact \
+             option to view it in one."
         ),
         PlaintextCsvMode::Exact => PLAINTEXT_EXPORT_WARNING.to_owned(),
         PlaintextCsvMode::SpreadsheetSafe => format!(
@@ -939,6 +958,33 @@ mod tests {
         assert_eq!(&row[1], "GitHub");
         assert_eq!(&row[3], "alice");
         assert_eq!(&row[4], "hunter2");
+    }
+
+    #[test]
+    fn default_csv_mode_neutralises_formulas_unless_exact_is_requested() {
+        assert_eq!(
+            PlaintextCsvMode::default(),
+            PlaintextCsvMode::SpreadsheetSafe
+        );
+        assert_eq!(
+            PlaintextCsvMode::from_exact(false),
+            PlaintextCsvMode::SpreadsheetSafe
+        );
+        assert_eq!(PlaintextCsvMode::from_exact(true), PlaintextCsvMode::Exact);
+
+        let auth = ExportAuthorization::new(ExportFormat::PlaintextCsv, true, 1, 1).unwrap();
+        let export = export_plaintext_csv_authorized(
+            &formula_batch(),
+            &auth,
+            1,
+            PlaintextCsvMode::default(),
+        )
+        .unwrap();
+        let mut reader = csv::Reader::from_reader(export.contents.as_bytes());
+        let row = reader.records().next().unwrap().unwrap();
+        for cell in &row {
+            assert!(!starts_like_spreadsheet_formula(cell), "{cell:?}");
+        }
     }
 
     #[test]

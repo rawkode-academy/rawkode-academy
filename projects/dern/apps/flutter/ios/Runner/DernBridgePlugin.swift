@@ -378,11 +378,14 @@ public final class DernBridgePlugin: NSObject, FlutterPlugin {
                 let format = args["format"] as? String ?? "csv"
                 let auth = args["auth"] as? [String: Any] ?? [:]
                 let acknowledged = auth["acknowledgedRisk"] as? Bool ?? false
+                // Spreadsheet-safe CSV unless the caller explicitly asks for exact values.
+                let exactCsv = args["exactCsv"] as? Bool ?? false
                 let prot = try await buildProtectionFromReauth(auth)
                 let res = try await client.exportPlaintextReauth(
                     format: format,
                     protection: prot,
-                    acknowledgedRisk: acknowledged
+                    acknowledgedRisk: acknowledged,
+                    exactCsv: exactCsv
                 )
                 result([
                     "format": res.format,

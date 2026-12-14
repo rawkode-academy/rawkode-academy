@@ -1398,10 +1398,12 @@ public final class DernAppModel {
 
     /// Requires a fresh local biometric/Secure Enclave unwrap or passphrase
     /// verification immediately before generating an unencrypted plaintext export.
+    /// A CSV export neutralises spreadsheet formulas unless `exactCsv` is set.
     public func exportPlaintextAfterReauth(
         format: String,
         passphrase: String? = nil,
-        acknowledgedRisk: Bool
+        acknowledgedRisk: Bool,
+        exactCsv: Bool = false
     ) async -> PlaintextExportResult? {
         guard acknowledgedRisk else {
             errorMessage = "Acknowledge the unencrypted export warning first."
@@ -1418,7 +1420,8 @@ public final class DernAppModel {
                 try await client.exportPlaintextReauth(
                     format: format,
                     protection: protection,
-                    acknowledgedRisk: acknowledgedRisk
+                    acknowledgedRisk: acknowledgedRisk,
+                    exactCsv: exactCsv
                 )
             }
         } catch {

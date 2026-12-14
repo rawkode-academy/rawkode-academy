@@ -36,6 +36,9 @@ class _ImportExportScreenState extends State<ImportExportScreen> {
   DernBackupHeaderInfo? _backupHeader;
   PlaintextExportResult? _plaintextExport;
 
+  /// Off by default so a CSV export neutralises spreadsheet formulas.
+  bool _exactCsvExport = false;
+
   @override
   void dispose() {
     _importPayloadCtrl.dispose();
@@ -562,6 +565,17 @@ class _ImportExportScreenState extends State<ImportExportScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
+              SwitchListTile.adaptive(
+                key: const Key('export_plaintext_csv_exact_switch'),
+                contentPadding: EdgeInsets.zero,
+                value: _exactCsvExport,
+                onChanged: (v) => setState(() => _exactCsvExport = v),
+                title: const Text('Exact CSV values for another password manager'),
+                subtitle: const Text(
+                  'Off: cells that a spreadsheet would run as a formula start with a single quote. '
+                  'On: never open the CSV in a spreadsheet.',
+                ),
+              ),
               Wrap(
                 spacing: DernSpacing.xs,
                 runSpacing: DernSpacing.xs,
@@ -623,6 +637,7 @@ class _ImportExportScreenState extends State<ImportExportScreen> {
     final res = await ctrl.bridge.exportPlaintextAuthorized(
       format: format,
       auth: auth,
+      exactCsv: format == ExportFormatKind.plaintextCsv && _exactCsvExport,
     );
     if (mounted) setState(() => _plaintextExport = res);
   }

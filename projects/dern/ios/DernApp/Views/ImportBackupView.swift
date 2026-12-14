@@ -56,6 +56,8 @@ struct ImportBackupView: View {
 
     @State private var sensitiveExportFormat = "csv"
     @State private var acknowledgePlaintextRisk = false
+    /// Off by default so a CSV export neutralises spreadsheet formulas.
+    @State private var exactCsvExport = false
     @State private var sensitiveExportData: Data?
     @State private var exportingSensitiveFile = false
     @State private var showingPassphrasePrompt = false
@@ -237,6 +239,9 @@ struct ImportBackupView: View {
                     Text("Passkeys (CXF)").tag("cxf")
                 }
                 .pickerStyle(.segmented)
+                if sensitiveExportFormat == "csv" {
+                    Toggle("Exact values for another password manager (never open the file in a spreadsheet)", isOn: $exactCsvExport)
+                }
                 Toggle("I understand this export exposes unencrypted secrets or passkey private keys on disk.", isOn: $acknowledgePlaintextRisk)
                 Button("Authenticate & Export", role: .destructive) {
                     if model.unlockMethod == .deviceKey {
@@ -337,7 +342,8 @@ struct ImportBackupView: View {
         } else if let res = await model.exportPlaintextAfterReauth(
             format: sensitiveExportFormat,
             passphrase: passphrase,
-            acknowledgedRisk: acknowledgePlaintextRisk
+            acknowledgedRisk: acknowledgePlaintextRisk,
+            exactCsv: exactCsvExport
         ) {
             sensitiveExportData = Data(res.contents.utf8)
             exportingSensitiveFile = true
