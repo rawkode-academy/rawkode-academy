@@ -69,6 +69,7 @@ pub struct VaultView {
     /// Latest version of every item, deleted, trashed and archived ones included, by item id.
     pub latest: BTreeMap<String, ViewItem>,
     /// All verified, decryptable historical versions per item id, sorted ascending by `(version, epoch, digest)`.
+    /// Versions by since-revoked devices appear only if this device accepted them before.
     pub history: BTreeMap<String, Vec<ViewItem>>,
     /// Competing concurrent versions at the winning height per item id (excluding the winner in `latest`).
     pub conflicts: BTreeMap<String, Vec<ViewItem>>,
@@ -772,7 +773,12 @@ fn resolve_item(
     let mut history: Vec<ViewItem> = Vec::new();
     for a in chained {
         let seen = mark.is_some_and(|m| m.version == a.rec.version && m.digest == a.digest);
-        if a.rec.epoch == current_epoch && !a.active && !seen {
+        // A revoked device still holds the keys of the epochs it saw, so it
+        // can sign new versions there after the rotation. Nothing tells those
+        // apart from its earlier ones, so none enter history (from which a
+        // restore makes them live) unless this device accepted them before.
+        // They still count as links in the chain above.
+        if !a.active && !seen {
             continue;
         }
         let Some(key) = keys.get(&a.rec.epoch) else {
@@ -1423,6 +1429,104 @@ mod tests {
         assert_eq!(
             resolved_view.item("github").unwrap().plaintext.fields["password"],
             "pw3-resolved"
+        );
+    }
+
+    #[test]
+    fn a_revoked_device_cannot_add_history_in_an_earlier_epoch() {
+        let tv = setup_test_vault();
+        let mut pt_v1 = ItemPlaintext::new("github", ItemType::parse("#Login").unwrap());
+        pt_v1.fields.insert("password".into(), "pw1".into());
+        let r1 = item_rec(
+            &tv.vault_ref,
+            &tv.alice,
+            "item-1",
+            (1, &tv.key1),
+            (1, None),
+            &pt_v1,
+        );
+        let r2 = item_rec(
+            &tv.vault_ref,
+            &tv.alice,
+            "item-1",
+            (2, &tv.key2),
+            (2, Some(r1.digest())),
+            &pt_v1,
+        );
+        // After the rotation to epoch 2, Bob's stolen device signs a version
+        // under the epoch 1 key it kept, chained to the current version.
+        let mut rogue_pt = pt_v1.clone();
+        rogue_pt.fields.insert("password".into(), "pw-rogue".into());
+        let rogue = item::seal(
+            &SealItem {
+                vault: &tv.vault_ref,
+                item_id: "item-1",
+                epoch: 1,
+                key: &tv.key1,
+                version: 3,
+                prev: Some(r2.digest()),
+                created_at: Some(1_003),
+                author: &AuthorRef {
+                    did: tv.bob.did.clone(),
+                    device: tv.bob_revoked_dev.id(),
+                },
+            },
+            tv.bob_revoked_dev.signer(),
+            &rogue_pt,
+        )
+        .unwrap();
+        let mut alice_records = tv.base_alice_records.clone();
+        alice_records.push(raw(
+            nsid::ITEM,
+            ItemRecord::rkey_for("item-1", 1),
+            to_value(&r1),
+        ));
+        alice_records.push(raw(
+            nsid::ITEM,
+            ItemRecord::rkey_for("item-1", 2),
+            to_value(&r2),
+        ));
+        let snap = VaultSnapshot {
+            vault: tv.vault_ref.clone(),
+            repos: vec![
+                RepoSnapshot {
+                    did: tv.alice.did.clone(),
+                    rev: None,
+                    records: alice_records,
+                },
+                RepoSnapshot {
+                    did: tv.bob.did.clone(),
+                    rev: None,
+                    records: vec![raw(
+                        nsid::ITEM,
+                        ItemRecord::rkey_for("item-1", 3),
+                        to_value(&rogue),
+                    )],
+                },
+            ],
+        };
+        let me = tv.alice.identity();
+        let view = build(
+            &snap,
+            &ViewContext {
+                me: &me,
+                accounts: &tv.accounts,
+                item_high_water: &BTreeMap::new(),
+                meta_high_water: None,
+                now: 2_000,
+            },
+        )
+        .unwrap();
+        let versions = view.item_versions("item-1");
+        assert_eq!(versions.len(), 2);
+        assert!(
+            versions
+                .iter()
+                .all(|v| v.record.author.device != tv.bob_revoked_dev.id())
+        );
+        assert_eq!(
+            view.item("github").unwrap().plaintext.fields["password"],
+            "pw1"
         );
     }
 
