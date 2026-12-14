@@ -5,6 +5,9 @@ import academy.rawkode.dern.core.GeneratorParams
 import academy.rawkode.dern.core.LockReason
 import academy.rawkode.dern.core.PasskeySetup
 import academy.rawkode.dern.core.Protection
+import academy.rawkode.dern.core.ReauthChallenge
+import academy.rawkode.dern.core.ReauthScope
+import academy.rawkode.dern.core.ReauthTicket
 import academy.rawkode.dern.core.RecoveryProvider
 import academy.rawkode.dern.core.RecoverySettings
 import academy.rawkode.dern.core.RichItemInput
@@ -64,6 +67,15 @@ private fun sample(type: Class<*>): Any? = when (type) {
     Protection::class.java -> Protection.Passphrase("correct horse")
     PasskeySetup::class.java -> PasskeySetup.Recover
     GeneratorParams::class.java -> GeneratorParams.SshKey("test")
+    ReauthChallenge::class.java -> ReauthChallenge(
+        nonce = ByteArray(32),
+        scope = ReauthScope.EXPORT,
+        did = "did:plc:example",
+        signedMessage = ByteArray(8),
+        acknowledgedRisk = false,
+        expiresInSecs = 60u,
+    )
+    ReauthTicket::class.java -> ReauthTicket(ByteArray(16) { 1 }, ReauthScope.EXPORT)
     RichItemInput::class.java -> RichItemInput(
         name = "Example",
         kind = "#Login",

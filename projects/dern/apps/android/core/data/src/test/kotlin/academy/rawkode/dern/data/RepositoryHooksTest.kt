@@ -55,7 +55,7 @@ class RepositoryHooksTest {
         for (
             name in listOf(
                 "setSessionPolicy", "reauthorize", "submitOauthCallback", "cancelPendingOauth",
-                "dismissWatchtowerAlert", "clearGeneratorHistory", "addDevice",
+                "dismissWatchtowerAlert", "clearGeneratorHistory", "addDevice", "provePassphrase",
             )
         ) {
             put(name, emptyList())

@@ -61,6 +61,8 @@ dependencies {
     // The generated UniFFI records (ItemDetail, VaultSummary, ...) pass
     // through the repository to the screens, so the bindings are api.
     api(project(":platform"))
+    // Passphrases reach the protection helpers as wiped SecretInput buffers.
+    api(project(":core:security"))
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.jna) {
         artifact {

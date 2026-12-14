@@ -71,6 +71,44 @@ fun interface DeviceKeyStorage {
     fun deleteStoredKey()
 }
 
+/**
+ * A new device key, sealed in the Keystore but not yet in place: [commit]
+ * makes it the stored key once Rust re-sealed the keyring with it,
+ * [rollback] drops it when that failed. Whoever holds it zeroes [key].
+ */
+interface StagedDeviceKey {
+    /** The raw key Rust seals the keyring with. */
+    val key: ByteArray
+
+    /** Replaces the stored key with this one. */
+    fun commit()
+
+    /** Drops this key and leaves the stored one as it was. */
+    fun rollback()
+}
+
+/**
+ * The Keystore-wrapped device key that protects a keyring sealed with
+ * biometrics or the screen lock. Every [unwrap] shows a fresh system
+ * prompt: nothing is cached across calls.
+ */
+interface DeviceKeyVault : DeviceKeyStorage {
+    /** Whether a wrapped key is stored on this device. */
+    val stored: Boolean
+
+    /** Whether a screen lock or a strong biometric is enrolled. */
+    val available: Boolean
+
+    /** Whether a class 3 biometric is enrolled, which a biometric-only key needs. */
+    val strongBiometricAvailable: Boolean
+
+    /** Creates and seals a new key; the prompt confirms the user. */
+    suspend fun create(biometricOnly: Boolean): StagedDeviceKey
+
+    /** Unwraps the stored key after a prompt that names [purpose]. */
+    suspend fun unwrap(purpose: UnlockPurpose): ByteArray
+}
+
 /** One passkey ceremony with Credential Manager, bound to the current activity. */
 interface RecoveryCeremony {
     /** The provider Rust calls back for the passkey assertions. */

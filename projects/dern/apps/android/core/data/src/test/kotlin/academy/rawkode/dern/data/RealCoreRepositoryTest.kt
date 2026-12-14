@@ -14,6 +14,7 @@ import academy.rawkode.dern.core.SessionConfiguration
 import academy.rawkode.dern.core.SessionProcess
 import academy.rawkode.dern.core.UnlockOrigin
 import academy.rawkode.dern.core.UrlBindingEntry
+import academy.rawkode.dern.security.SecretInput
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -191,6 +192,33 @@ class RealCoreRepositoryTest {
         val slow = SlowClient(client) { decryptedItem() }
         val (repository, _) = repository(slow)
         assertEquals("Example", runBlocking { repository.item("at:space/vault", "Example") }.name)
+    }
+
+    @Test
+    fun rustChecksTheClientGatedPassphraseAndRefusesWithoutAnUnlockedKeyring() {
+        val (repository, _) = repository(client)
+        val vault = object : DeviceKeyVault {
+            override val stored = false
+            override val available = false
+            override val strongBiometricAvailable = false
+            override suspend fun create(biometricOnly: Boolean): StagedDeviceKey = error("no prompt expected")
+            override suspend fun unwrap(purpose: UnlockPurpose): ByteArray = error("no prompt expected")
+            override fun deleteStoredKey() {}
+        }
+        val protection = ProtectionProvider(vault, repository)
+        val characters = "correct horse battery".toCharArray()
+        var ran = false
+        try {
+            runBlocking {
+                protection.withReauthentication(ReauthenticationScope.DeletePasskey, SecretInput.adopt(characters)) {
+                    ran = true
+                }
+            }
+            fail("expected Locked")
+        } catch (_: DernFailure.Locked) {
+            assertTrue("the gated operation never ran", !ran)
+            assertTrue("the passphrase was wiped", characters.all { it == '\u0000' })
+        }
     }
 
     private fun decryptedItem() = ItemDetail(

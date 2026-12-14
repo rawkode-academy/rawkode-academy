@@ -4,7 +4,7 @@ import academy.rawkode.dern.adapters.AccountRecoveryCeremonies
 import academy.rawkode.dern.adapters.ActivityHost
 import academy.rawkode.dern.adapters.ApplicationClientHandle
 import academy.rawkode.dern.adapters.ApplicationLockController
-import academy.rawkode.dern.adapters.KeystoreDeviceKeyStorage
+import academy.rawkode.dern.adapters.KeystoreDeviceKeyVault
 import academy.rawkode.dern.adapters.RuntimeAutofillCaches
 import academy.rawkode.dern.adapters.RuntimeSyncScheduler
 import academy.rawkode.dern.adapters.SystemDeviceName
@@ -15,6 +15,7 @@ import academy.rawkode.dern.data.DeviceName
 import academy.rawkode.dern.data.DernRepository
 import academy.rawkode.dern.data.LockController
 import academy.rawkode.dern.data.PendingApprovals
+import academy.rawkode.dern.data.ProtectionProvider
 import academy.rawkode.dern.data.SessionActivity
 import android.content.Context
 import kotlinx.coroutines.CoroutineScope
@@ -47,17 +48,23 @@ class AppContainer(application: DernApplication) {
     /** This device's name, to prefill set-up. */
     val deviceName: DeviceName = SystemDeviceName(application)
 
+    /** The Keystore device key, prompting on the attached activity. */
+    private val deviceKeys = KeystoreDeviceKeyVault(activityHost)
+
     /** The typed repository over the client. */
     val repository = DernRepository(
         handle = clientHandle,
         lock = lockController,
         autofillCaches = RuntimeAutofillCaches(application),
         sync = RuntimeSyncScheduler(application),
-        deviceKeys = KeystoreDeviceKeyStorage(activityHost),
+        deviceKeys = deviceKeys,
         signIn = UnavailableSignInLauncher(clientHandle),
         recovery = AccountRecoveryCeremonies(activityHost),
         approvals = approvals,
     )
+
+    /** New protections, unlock protections and re-authentication, a fresh prompt every time. */
+    val protection = ProtectionProvider(deviceKeys, repository)
 
     companion object {
         @Volatile

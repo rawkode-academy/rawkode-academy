@@ -6,11 +6,13 @@ import academy.rawkode.dern.core.RecoveryProvider
 import academy.rawkode.dern.core.RecoverySettings
 import academy.rawkode.dern.data.ClientHandle
 import academy.rawkode.dern.data.DernFailure
-import academy.rawkode.dern.data.DeviceKeyStorage
+import academy.rawkode.dern.data.DeviceKeyVault
 import academy.rawkode.dern.data.DeviceName
 import academy.rawkode.dern.data.RecoveryCeremonies
 import academy.rawkode.dern.data.RecoveryCeremony
 import academy.rawkode.dern.data.SignInLauncher
+import academy.rawkode.dern.data.StagedDeviceKey
+import academy.rawkode.dern.data.UnlockPurpose
 import academy.rawkode.dern.keyringDir
 import android.content.Context
 import android.os.Build
@@ -66,11 +68,41 @@ class AccountRecoveryCeremonies(private val host: ActivityHost) : RecoveryCeremo
     }
 }
 
-/** [DeviceKeyStorage] over [AndroidKeystoreWrapper] for the keyring in `filesDir/dern`. */
-class KeystoreDeviceKeyStorage(private val host: ActivityHost) : DeviceKeyStorage {
-    override fun deleteStoredKey() {
+/**
+ * [DeviceKeyVault] over [AndroidKeystoreWrapper] for the keyring in
+ * `filesDir/dern`, bound to the attached activity for every call: the
+ * wrapper's BiometricPrompt needs one. Each [unwrap] prompts again, with
+ * the purpose as the prompt's title; nothing is cached here.
+ */
+class KeystoreDeviceKeyVault(private val host: ActivityHost) : DeviceKeyVault {
+    private fun wrapper(): AndroidKeystoreWrapper {
         val activity = host.require()
-        AndroidKeystoreWrapper(activity, keyringDir(activity)).deleteStoredKey()
+        return AndroidKeystoreWrapper(activity, keyringDir(activity))
+    }
+
+    override val stored: Boolean
+        get() = wrapper().stored
+
+    override val available: Boolean
+        get() = wrapper().available
+
+    override val strongBiometricAvailable: Boolean
+        get() = wrapper().strongBiometricAvailable
+
+    override suspend fun create(biometricOnly: Boolean): StagedDeviceKey {
+        val staged = wrapper().create(biometricOnly)
+        return object : StagedDeviceKey {
+            override val key: ByteArray = staged.key
+            override fun commit() = staged.commit()
+            override fun rollback() = staged.rollback()
+        }
+    }
+
+    override suspend fun unwrap(purpose: UnlockPurpose): ByteArray =
+        wrapper().unwrap(purpose.title, purpose.subtitle)
+
+    override fun deleteStoredKey() {
+        wrapper().deleteStoredKey()
     }
 }
 

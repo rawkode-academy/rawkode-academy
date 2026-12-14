@@ -37,6 +37,8 @@ import academy.rawkode.dern.core.Protection
 import academy.rawkode.dern.core.RecoveryAction
 import academy.rawkode.dern.core.RecoveryPasskeyResult
 import academy.rawkode.dern.core.RecoveryPasskeys
+import academy.rawkode.dern.core.ReauthProof
+import academy.rawkode.dern.core.ReauthScope
 import academy.rawkode.dern.core.RevokeDeviceResult
 import academy.rawkode.dern.core.RevokePreview
 import academy.rawkode.dern.core.RichItemInput
@@ -99,7 +101,7 @@ class DernRepository(
     private val functions: DernFunctions = BindingsFunctions,
     private val io: CoroutineDispatcher = Dispatchers.IO,
     private val random: SecureRandom = SecureRandom(),
-) {
+) : ReauthenticationAuthority {
     /** Emits whenever a background sync changed what the vaults hold. */
     val syncChanges: Flow<Unit>
         get() = sync.syncChanges
@@ -171,7 +173,21 @@ class DernRepository(
     suspend fun status(): DeviceStatus = call(CallKind.Read) { it.status() }
 
     /** How the stored keyring is sealed, or `null` when none is stored. */
-    suspend fun unlockMethod(): UnlockMethod? = call(CallKind.Read) { it.unlockMethod() }
+    override suspend fun unlockMethod(): UnlockMethod? = call(CallKind.Read) { it.unlockMethod() }
+
+    /**
+     * Has Rust check [passphrase] against the keyring for [scope], through a
+     * re-authentication challenge: the attempt counts against the
+     * wrong-secret limit. The ticket it yields is dropped; operations that
+     * take one adopt it with WP-C4 (A31).
+     */
+    override suspend fun provePassphrase(scope: ReauthScope, passphrase: String) {
+        call(CallKind.change()) { client ->
+            val challenge = client.beginReauth(scope, false)
+            val ticket = client.completeReauth(challenge.nonce, ReauthProof.Passphrase(passphrase))
+            ticket.id.fill(0)
+        }
+    }
 
     /** Opens the keyring from the main app. */
     suspend fun unlock(protection: Protection): AccountInfo =
