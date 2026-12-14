@@ -2,7 +2,7 @@
 # Ephemeral GitHub-hosted runner only. Do not attach to an existing device.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-[[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
+[[ ${GITHUB_ACTIONS:-} == true && ${SOUGH_RUNNER:-} == github-hosted ]]
 test -c /dev/kvm
 if [[ ! -w /dev/kvm ]]; then
   sudo chgrp "$(id -gn)" /dev/kvm
