@@ -11,7 +11,7 @@ use dern_atproto::{
     resolve_dns_anchor, resolve_identity,
 };
 use dern_core::bundle::TrustAnchor;
-use dern_core::engine::Engine;
+use dern_core::engine::{Engine, UnopenedVaults};
 use dern_core::env_policy::is_dern_var;
 use dern_core::ports::SystemClock;
 use dern_core::vault::VaultRef;
@@ -664,43 +664,21 @@ pub fn print_warnings(warnings: &[String]) {
     }
 }
 
-/// Decides whether a vault that failed to open may be left out of a search
-/// by name. Leaving out a vault that could have matched would let whoever
-/// breaks it (its host, or a writer's own repository) hand the search to
-/// another vault, so this returns `error` unless the vault cannot match:
-/// its authority was never confirmed, so it was never usable here, or the
-/// copy this device holds shows that `could_match` is false for it.
-pub async fn skip_unopened_vault<N, T, C>(
-    engine: &Engine<N, T, C>,
-    vault: &VaultRef,
-    error: dern_core::Error,
-    could_match: impl Fn(&dern_core::view::VaultView) -> bool,
-) -> Result<()>
-where
-    N: dern_core::ports::Network,
-    T: dern_core::ports::TrustStore,
-    C: dern_core::ports::Clock,
-{
-    if matches!(
-        error,
-        dern_core::Error::Rollback(_) | dern_core::Error::RootKeyChanged { .. }
-    ) {
-        return Err(error.into());
+/// Fails a search by name that a vault it could neither open nor rule out
+/// stops from settling on `matches`: see [`UnopenedVaults::blocking`].
+pub fn check_unopened_vaults(
+    unopened: UnopenedVaults,
+    me: &str,
+    matches: &[&VaultRef],
+) -> Result<()> {
+    match unopened.blocking(me, matches) {
+        None => Ok(()),
+        Some((vault, error)) => Err(anyhow::Error::from(error).context(format!(
+            "vault {} could not be opened, so a search by name cannot rule it out; \
+             pass its `at:space/...` reference instead",
+            sanitize_terminal(vault.as_str())
+        ))),
     }
-    let authority = vault.authority();
-    if authority != engine.identity().did && !engine.is_confirmed(authority).await? {
-        return Ok(());
-    }
-    if let Ok(Some(cached)) = engine.open_cached(vault).await
-        && !could_match(&cached)
-    {
-        return Ok(());
-    }
-    Err(anyhow::Error::from(error).context(format!(
-        "vault {} could not be opened, so a search by name cannot rule it out; \
-         pass its `at:space/...` reference instead",
-        sanitize_terminal(vault.as_str())
-    )))
 }
 
 /// Resolves a vault argument: a full `at:space/...` reference, or the name of
@@ -716,6 +694,7 @@ where
         return Ok(VaultRef::parse(arg)?);
     }
     let mut found = Vec::new();
+    let mut unopened = UnopenedVaults::default();
     for vault in engine.list_vaults().await? {
         match engine.open_vault(&vault).await {
             Ok(view) => {
@@ -724,13 +703,19 @@ where
                 }
             }
             Err(e) => {
-                skip_unopened_vault(engine, &vault, e, |view| {
-                    view.name.eq_ignore_ascii_case(arg)
-                })
-                .await?;
+                engine
+                    .note_unopened_vault(&mut unopened, &vault, e, |view| {
+                        view.name.eq_ignore_ascii_case(arg)
+                    })
+                    .await?;
             }
         }
     }
+    check_unopened_vaults(
+        unopened,
+        &engine.identity().did,
+        &found.iter().collect::<Vec<_>>(),
+    )?;
     match found.len() {
         0 => bail!("no vault named {arg:?}; use `dern vault list`"),
         1 => Ok(found.remove(0)),
@@ -923,6 +908,7 @@ pub fn parse_duration(s: &str) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use dern_core::engine::Engine;
+    use dern_core::membership::Role;
     use dern_core::nsid;
     use dern_core::ports::memory::{MemoryNetwork, MemoryTrust};
     use dern_core::ports::{SpacePolicy, SystemClock};
@@ -1066,6 +1052,75 @@ mod tests {
             "the broken vault is named: {error:#}"
         );
         assert_eq!(resolve_vault(&engine, "Staging").await.unwrap(), staging);
+    }
+
+    /// A vault someone else owns that fails to open, with no copy on this
+    /// device, stops a search that might find it, but not one that settles
+    /// on a vault of this account's own: its owner, writers or host must not
+    /// be able to stop every lookup by name.
+    #[tokio::test]
+    async fn a_joined_vault_that_fails_to_open_blocks_only_searches_it_could_change() {
+        let net = MemoryNetwork::new();
+        let alice_trust = MemoryTrust::default();
+        let (alice, _) = Engine::test_account(
+            net.client("did:plc:alice", "alice.test"),
+            alice_trust.clone(),
+            SystemClock,
+            "cli",
+        )
+        .await
+        .unwrap();
+        let (bob, _) = Engine::test_account(
+            net.client("did:plc:bob", "bob.test"),
+            MemoryTrust::default(),
+            SystemClock,
+            "cli",
+        )
+        .await
+        .unwrap();
+        alice
+            .confirm_account(&bob.trust_anchor().await.unwrap())
+            .await
+            .unwrap();
+        bob.confirm_account(&alice.trust_anchor().await.unwrap())
+            .await
+            .unwrap();
+        let prod = alice
+            .create_vault("Prod", SpacePolicy::Personal, None)
+            .await
+            .unwrap();
+        let mut shared = Vec::new();
+        for name in ["Team", "Other"] {
+            let vault = bob
+                .create_vault(name, SpacePolicy::Members, None)
+                .await
+                .unwrap();
+            bob.share(&vault, "did:plc:alice", Role::Writer, None)
+                .await
+                .unwrap();
+            alice.join_vault(&vault, None).await.unwrap();
+            shared.push(vault);
+        }
+        net.tamper(&shared[0], "did:plc:bob", |records| {
+            records.retain(|(collection, _), _| collection != nsid::META);
+        });
+        // A fresh process on a device that no longer holds a copy of Team.
+        alice_trust.purge_vault_data(&shared[0]).await.unwrap();
+        let alice = Engine::new(
+            net.client("did:plc:alice", "alice.test"),
+            alice_trust,
+            SystemClock,
+            alice.identity().clone(),
+        );
+
+        assert_eq!(resolve_vault(&alice, "Prod").await.unwrap(), prod);
+        for name in ["Team", "Other"] {
+            let error = resolve_vault(&alice, name).await.unwrap_err();
+            assert!(
+                error.to_string().contains(shared[0].as_str()),
+                "{name}: {error:#}"
+            );
+        }
     }
 
     /// Removing a profile revokes its OAuth refresh token at the

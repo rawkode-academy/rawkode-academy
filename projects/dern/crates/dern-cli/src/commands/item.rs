@@ -9,7 +9,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use dern_core::blob::MAX_BLOB_PLAINTEXT_BYTES;
 use dern_core::crypto::random;
 use dern_core::encoding::hex;
-use dern_core::engine::{Engine, ItemInput, RichItemInput};
+use dern_core::engine::{Engine, ItemInput, RichItemInput, UnopenedVaults};
 use dern_core::env_policy::is_dern_var;
 use dern_core::generate::{
     ApiTokenFormat, ApiTokenOptions, GeneratedKind, GeneratorRequest, PassphraseOptions,
@@ -28,9 +28,9 @@ use dern_store::sealed_scheme;
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::context::{
-    Ctx, confirm_account_with_dns, parse_duration, print_join, print_json, print_warnings,
-    resolve_account, resolve_vault, sanitize_terminal, sanitize_terminal_keep_newlines,
-    skip_unopened_vault, write_private_new,
+    Ctx, check_unopened_vaults, confirm_account_with_dns, parse_duration, print_join, print_json,
+    print_warnings, resolve_account, resolve_vault, sanitize_terminal,
+    sanitize_terminal_keep_newlines, write_private_new,
 };
 pub use crate::masking::spawn_env;
 use crate::secret_ref::{ResolveError, SecretRef, extract_item_totp_secret};
@@ -1621,14 +1621,16 @@ async fn resolve_target_in_engine<N: Network, T: TrustStore, C: Clock>(
     }
 
     let mut matches = Vec::new();
+    let mut unopened = UnopenedVaults::default();
     for vref in engine.list_vaults().await? {
         let view = match engine.open_vault(&vref).await {
             Ok(view) => view,
             Err(e) => {
-                skip_unopened_vault(engine, &vref, e, |view| {
-                    find_editable_item(view, target).is_ok()
-                })
-                .await?;
+                engine
+                    .note_unopened_vault(&mut unopened, &vref, e, |view| {
+                        find_editable_item(view, target).is_ok()
+                    })
+                    .await?;
                 continue;
             }
         };
@@ -1636,6 +1638,11 @@ async fn resolve_target_in_engine<N: Network, T: TrustStore, C: Clock>(
             matches.push(found);
         }
     }
+    check_unopened_vaults(
+        unopened,
+        &engine.identity().did,
+        &matches.iter().map(|found| &found.vault).collect::<Vec<_>>(),
+    )?;
     match matches.len() {
         0 => bail!(
             "item {:?} not found in any readable vault",
@@ -3399,5 +3406,64 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// A vault someone else owns that fails to open and held an item of the
+    /// name searched for does not stop the search finding that item in a
+    /// vault of this account's own.
+    #[tokio::test]
+    async fn item_search_settles_on_an_own_vault_past_a_joined_vault_that_fails_to_open() {
+        let net = MemoryNetwork::new();
+        let (alice, _) = Engine::test_account(
+            net.client("did:plc:alice", "alice.test"),
+            MemoryTrust::default(),
+            SystemClock,
+            "laptop",
+        )
+        .await
+        .unwrap();
+        let (bob, _) = Engine::test_account(
+            net.client("did:plc:bob", "bob.test"),
+            MemoryTrust::default(),
+            SystemClock,
+            "laptop",
+        )
+        .await
+        .unwrap();
+        alice
+            .confirm_account(&bob.trust_anchor().await.unwrap())
+            .await
+            .unwrap();
+        bob.confirm_account(&alice.trust_anchor().await.unwrap())
+            .await
+            .unwrap();
+        let mine = alice
+            .create_vault("Mine", SpacePolicy::Personal, None)
+            .await
+            .unwrap();
+        alice
+            .put_rich_item(&mine, login_input("db", "mine"))
+            .await
+            .unwrap();
+        let team = bob
+            .create_vault("Team", SpacePolicy::Members, None)
+            .await
+            .unwrap();
+        bob.put_rich_item(&team, login_input("db", "team"))
+            .await
+            .unwrap();
+        bob.share(&team, "did:plc:alice", Role::Writer, None)
+            .await
+            .unwrap();
+        alice.open_vault(&team).await.unwrap();
+        net.tamper(&team, "did:plc:bob", |records| {
+            records.retain(|(collection, _), _| collection != nsid::META);
+        });
+
+        let (found, _, _) = resolve_target_in_engine(&alice, "db", None, None)
+            .await
+            .unwrap();
+        assert_eq!(found.vault, mine);
+        assert_eq!(found.plaintext.fields["password"], "mine");
     }
 }

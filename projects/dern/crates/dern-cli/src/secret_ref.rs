@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context as _, Result, bail};
 use dern_agent::{AgentClient, ItemDetail};
-use dern_core::engine::Engine;
+use dern_core::engine::{Engine, UnopenedVaults};
 use dern_core::item::{CustomField, CustomFieldKind, ItemPlaintext, ItemType};
 use dern_core::ports::{Clock, Network, SystemClock, TrustStore};
 use dern_core::totp::{totp_at, validate_totp_secret};
@@ -23,7 +23,7 @@ use dern_core::view::{VaultView, ViewItem};
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::context::{Ctx, json_value_to_string_opt, sanitize_terminal, skip_unopened_vault};
+use crate::context::{Ctx, check_unopened_vaults, json_value_to_string_opt, sanitize_terminal};
 
 /// Supported `?attribute=...` query selectors on a `dern://` secret reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -841,6 +841,7 @@ impl<'a, N: Network, T: TrustStore, C: Clock> EngineSecretResolver<'a, N, T, C> 
         let all = self.vault_list.clone().unwrap_or_default();
         let mut exact_matches = Vec::new();
         let mut ci_matches = Vec::new();
+        let mut unopened = UnopenedVaults::default();
         for vref in all {
             if !self.views.contains_key(&vref) {
                 match self.engine.open_vault(&vref).await {
@@ -852,11 +853,12 @@ impl<'a, N: Network, T: TrustStore, C: Clock> EngineSecretResolver<'a, N, T, C> 
                         // an absent vault: passing over it could hand its
                         // name to another vault, or let `--allow-empty`
                         // blank a tampered secret.
-                        skip_unopened_vault(self.engine, &vref, e, |view| {
-                            view.name.eq_ignore_ascii_case(vault_arg)
-                        })
-                        .await
-                        .map_err(ResolveError::Other)?;
+                        self.engine
+                            .note_unopened_vault(&mut unopened, &vref, e, |view| {
+                                view.name.eq_ignore_ascii_case(vault_arg)
+                            })
+                            .await
+                            .map_err(|e| ResolveError::Other(e.into()))?;
                         continue;
                     }
                 }
@@ -874,6 +876,12 @@ impl<'a, N: Network, T: TrustStore, C: Clock> EngineSecretResolver<'a, N, T, C> 
         } else {
             exact_matches
         };
+        check_unopened_vaults(
+            unopened,
+            &self.engine.identity().did,
+            &matches.iter().collect::<Vec<_>>(),
+        )
+        .map_err(ResolveError::Other)?;
         match matches.len() {
             0 => Err(ResolveError::NotFound(format!(
                 "no vault named {:?}",

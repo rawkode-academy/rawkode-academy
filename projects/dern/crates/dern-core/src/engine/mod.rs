@@ -43,7 +43,8 @@ pub use items::{
 };
 pub use passkeys::PasskeyEntry;
 pub use sync::{
-    DiscoveredInvite, SweepOutcome, VaultInvitation, format_invite_link, parse_invite_link,
+    DiscoveredInvite, SweepOutcome, UnopenedVaults, VaultInvitation, format_invite_link,
+    parse_invite_link,
 };
 
 /// Space key of every account's personal vault.

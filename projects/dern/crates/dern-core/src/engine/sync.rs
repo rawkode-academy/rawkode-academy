@@ -55,6 +55,48 @@ pub struct VaultInvitation {
     pub link: String,
 }
 
+/// Vaults that a search by name could neither open nor rule out, gathered
+/// by [`Engine::note_unopened_vault`].
+///
+/// Passing over a vault that fails to open would let whoever breaks it (its
+/// host, or a writer's own repository) hand its name to another vault, or
+/// turn a tampered secret into one that is merely absent. The search instead
+/// asks [`UnopenedVaults::blocking`] whether its result still stands.
+#[derive(Debug, Default)]
+pub struct UnopenedVaults {
+    vaults: Vec<(VaultRef, Error)>,
+}
+
+impl UnopenedVaults {
+    /// The vault, and why it failed to open, that stops a search by name
+    /// settling on `matches`; `None` if the search may settle.
+    ///
+    /// A search may settle when nothing was left unopened, when it found
+    /// several matches (the caller reports those as ambiguous anyway), or
+    /// when its only match is a vault `me` is the authority of and every
+    /// vault left unopened belongs to someone else. Whoever broke those
+    /// (their owner, a writer or their host) cannot have handed the search
+    /// a vault of their own, and cannot stop `me` reaching `me`'s vaults by
+    /// name. A broken vault of `me`'s own still stops the search, since it
+    /// may share its name with the match.
+    #[must_use]
+    pub fn blocking(self, me: &str, matches: &[&VaultRef]) -> Option<(VaultRef, Error)> {
+        let only_others_unopened = self.vaults.iter().all(|(vault, _)| vault.authority() != me);
+        let first = self.vaults.into_iter().next()?;
+        match matches {
+            [only] if only.authority() == me && only_others_unopened => None,
+            [_, _, ..] => None,
+            _ => Some(first),
+        }
+    }
+
+    /// Whether no vault was left unopened.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.vaults.is_empty()
+    }
+}
+
 /// A shared vault discovered via [`Engine::discover_invites`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredInvite {
@@ -567,6 +609,37 @@ impl<N: Network, T: TrustStore, C: Clock> Engine<N, T, C> {
             Some(view) => Ok(view),
             None => self.open_vault(vault).await,
         }
+    }
+
+    /// Notes a vault that failed to open with `error` during a search by
+    /// name, unless it cannot be the vault the search is after: its
+    /// authority was never confirmed, so it was never usable here; Travel
+    /// Mode hides it; or the copy this device holds shows `could_match` is
+    /// false for it. A rollback or a changed root key is returned, since
+    /// either stops every search.
+    pub async fn note_unopened_vault(
+        &self,
+        unopened: &mut UnopenedVaults,
+        vault: &VaultRef,
+        error: Error,
+        could_match: impl Fn(&VaultView) -> bool,
+    ) -> Result<()> {
+        match error {
+            Error::Rollback(_) | Error::RootKeyChanged { .. } => return Err(error),
+            Error::TravelModeActive { .. } => return Ok(()),
+            _ => {}
+        }
+        let authority = vault.authority();
+        if authority != self.me.did && !self.is_confirmed(authority).await? {
+            return Ok(());
+        }
+        if let Ok(Some(cached)) = self.open_cached(vault).await
+            && !could_match(&cached)
+        {
+            return Ok(());
+        }
+        unopened.vaults.push((vault.clone(), error));
+        Ok(())
     }
 
     pub(super) async fn require_travel_accessible(&self, vault: &VaultRef) -> Result<()> {
