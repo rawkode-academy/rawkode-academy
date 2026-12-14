@@ -1171,10 +1171,12 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * Locks, telling the lock listener `reason`. [`DernClient::lock`] is
      * the same with [`LockReason::Explicit`]. Every lock runs, in order:
      * the lock generation is bumped; the engine and the in-memory
-     * protection are dropped; a pending OAuth sign-in is cancelled, a
-     * pending PDS purge session revoked and every blocked set-up or
-     * sponsor approval resolved as refused; then, with no Rust lock held,
-     * the listener is called.
+     * protection are dropped; a pending OAuth sign-in is cancelled (on a
+     * client made with [`DernClient::with_session`] only: a legacy client
+     * keeps it, so a screen-off during set-up does not end the browser
+     * sign-in), a pending PDS purge session revoked and every blocked
+     * set-up or sponsor approval resolved as refused; then, with no Rust
+     * lock held, the listener is called.
      */
     func lockWithReason(reason: LockReason) async 
     
@@ -3002,10 +3004,12 @@ open func appForegrounded()async   {
      * Locks, telling the lock listener `reason`. [`DernClient::lock`] is
      * the same with [`LockReason::Explicit`]. Every lock runs, in order:
      * the lock generation is bumped; the engine and the in-memory
-     * protection are dropped; a pending OAuth sign-in is cancelled, a
-     * pending PDS purge session revoked and every blocked set-up or
-     * sponsor approval resolved as refused; then, with no Rust lock held,
-     * the listener is called.
+     * protection are dropped; a pending OAuth sign-in is cancelled (on a
+     * client made with [`DernClient::with_session`] only: a legacy client
+     * keeps it, so a screen-off during set-up does not end the browser
+     * sign-in), a pending PDS purge session revoked and every blocked
+     * set-up or sponsor approval resolved as refused; then, with no Rust
+     * lock held, the listener is called.
      */
 open func lockWithReason(reason: LockReason)async   {
     return
@@ -15173,7 +15177,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_app_foregrounded() != 9983) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_dern_mobile_checksum_method_dernclient_lock_with_reason() != 392) {
+    if (uniffi_dern_mobile_checksum_method_dernclient_lock_with_reason() != 1908) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_os_locked() != 52488) {
