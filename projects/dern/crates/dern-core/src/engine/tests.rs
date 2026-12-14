@@ -2624,7 +2624,7 @@ async fn joiner_requires_expected_did_approval_and_authenticates_reject() {
     assert!(matches!(failed_sponsor, Sponsor::Failed(_)));
     assert!(sfx.is_empty(), "sponsor must not certify on joiner reject");
 
-    // Wrong expected_did refuses Welcome even after approval.
+    // Wrong expected_did refuses the challenge before any code is shown.
     let sponsor2 = Sponsor::new(SponsorContext {
         secret: secret.clone(),
         did: "did:plc:mallory".into(),
@@ -2643,7 +2643,7 @@ async fn joiner_requires_expected_did_approval_and_authenticates_reject() {
     let JoinerEffect::Send(hello2) = jfx.into_iter().next().unwrap() else {
         panic!("expected hello")
     };
-    let (sponsor2, sfx) = sponsor2.handle(SponsorEvent::Received(hello2)).unwrap();
+    let (_, sfx) = sponsor2.handle(SponsorEvent::Received(hello2)).unwrap();
     let challenge2 = sfx
         .into_iter()
         .find_map(|e| match e {
@@ -2651,18 +2651,8 @@ async fn joiner_requires_expected_did_approval_and_authenticates_reject() {
             _ => None,
         })
         .unwrap();
-    let (joiner2, _) = joiner2.handle(JoinerEvent::Received(challenge2)).unwrap();
-    let (joiner2, _) = joiner2.handle(JoinerEvent::Approved).unwrap();
-    let (_, wfx) = sponsor2.handle(SponsorEvent::Approved).unwrap();
-    let welcome = wfx
-        .into_iter()
-        .find_map(|e| match e {
-            SponsorEffect::Send(m) => Some(m),
-            _ => None,
-        })
-        .unwrap();
     assert!(matches!(
-        joiner2.handle(JoinerEvent::Received(welcome)),
+        joiner2.handle(JoinerEvent::Received(challenge2)),
         Err(Error::NotAuthorized(_))
     ));
 }

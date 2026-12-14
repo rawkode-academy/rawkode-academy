@@ -22,16 +22,18 @@
 //! before the sponsor certifies or the joiner stores an identity or pins the
 //! root key. The code mixes in a random challenge the sponsor picks only after
 //! the hello is fixed, so someone who holds the ticket cannot grind key pairs
-//! until their code matches.
+//! until their code matches. The code also covers the account DID and the
+//! sponsor's root record, and the joiner refuses a welcome whose root differs,
+//! so confirming the code is what lets the joiner pin that root.
 //!
 //! ```text
 //! Joiner                                     Sponsor
 //!   │ Hello{device keys, name, kind} ─────────▶ │ decrypt/auth (joiner, 0)
-//!   │ ◀──────────────────────── Challenge{nonce} │ show code, ask approval
+//!   │ ◀──────────── Challenge{nonce, did, root}  │ show code, ask approval
 //!   │ show code, ask approval                    │
 //!   │ approve                                    │ approve: certify
 //!   │ ◀───────────── Welcome{cert, chain, root}  │
-//!   │ check expected_did, chain, store identity  │
+//!   │ check did, root, chain, store identity     │
 //!   │ Ack ──────────────────────────────────────▶ │ wrap vault keys to device
 //! ```
 //!
@@ -87,6 +89,11 @@ pub enum PairingPayload {
         nonce: Bytes,
         /// Digest of the hello transcript this challenge responds to.
         hello_digest: [u8; 32],
+        /// The sponsor's account DID.
+        did: String,
+        /// Digest of the sponsor's root record transcript, which the welcome
+        /// must carry.
+        root_digest: [u8; 32],
     },
     /// Sponsor → joiner: the certificate.
     #[serde(rename_all = "camelCase")]
@@ -264,10 +271,25 @@ fn hello_transcript(sign: &Bytes, kem: &Bytes, name: &str, kind: DeviceKind) -> 
     t
 }
 
-fn challenge_transcript(hello: &Transcript, nonce: &Bytes) -> Transcript {
+/// Digest that pins a root record: its content for `did` and the signature.
+fn root_digest(did: &str, root: &RootRecord) -> [u8; 32] {
+    let mut t = Transcript::new("dern/v1/pair-root");
+    t.append("root", &root.transcript(did).digest())
+        .append("rootSig", root.sig.as_slice());
+    t.digest()
+}
+
+fn challenge_transcript(
+    hello: &Transcript,
+    nonce: &Bytes,
+    did: &str,
+    root_digest: &[u8; 32],
+) -> Transcript {
     let mut t = Transcript::new("dern/v1/pair-challenge");
     t.append("hello", &hello.digest())
-        .append("nonce", nonce.as_slice());
+        .append("nonce", nonce.as_slice())
+        .append_str("did", did)
+        .append("root", root_digest);
     t
 }
 
@@ -406,7 +428,8 @@ impl Sponsor {
                 let sign = VerifyingKey::from_bytes(&sign_key)?;
                 let kem = KemPublicKey::from_bytes(&kem_key)?;
                 let nonce = Bytes::from(crate::crypto::random::<32>());
-                let challenge = challenge_transcript(&hello, &nonce);
+                let root = root_digest(&ctx.did, &ctx.root);
+                let challenge = challenge_transcript(&hello, &nonce, &ctx.did, &root);
                 let pending = PendingDevice {
                     public: DevicePublic {
                         id: DeviceId::of(&sign, &kem),
@@ -423,6 +446,8 @@ impl Sponsor {
                     &PairingPayload::Challenge {
                         nonce,
                         hello_digest: hello.digest(),
+                        did: ctx.did.clone(),
+                        root_digest: root,
                     },
                 );
                 Ok((
@@ -578,6 +603,14 @@ pub struct JoinerContext {
     pub kind: DeviceKind,
 }
 
+/// What the joiner's short code covers, kept until the welcome arrives so
+/// the welcome can be checked against it.
+#[derive(Debug, Clone)]
+pub struct ConfirmedChallenge {
+    transcript: Transcript,
+    root_digest: [u8; 32],
+}
+
 /// Joiner-side pairing state.
 #[allow(clippy::large_enum_variant)] // moved a handful of times per pairing
 #[derive(Debug, Clone)]
@@ -587,9 +620,9 @@ pub enum Joiner {
     /// Hello sent; waiting for the sponsor's challenge.
     AwaitingChallenge(JoinerContext, Transcript),
     /// Challenge received and code shown; waiting for explicit user approval.
-    AwaitingApproval(JoinerContext, Transcript),
+    AwaitingApproval(JoinerContext, ConfirmedChallenge),
     /// Code approved by user; waiting for the sponsor's welcome.
-    AwaitingWelcome(JoinerContext, Transcript),
+    AwaitingWelcome(JoinerContext, ConfirmedChallenge),
     /// Enrolled.
     Enrolled(Box<LocalIdentity>),
     /// Pairing was abandoned.
@@ -631,9 +664,10 @@ impl Joiner {
 
     fn on_welcome(
         ctx: &JoinerContext,
-        challenge: &Transcript,
+        confirmed: &ConfirmedChallenge,
         msg: &PairingMessage,
     ) -> Result<(Self, Vec<JoinerEffect>)> {
+        let challenge = &confirmed.transcript;
         match ctx.secret.open_message(PairingRole::Sponsor, 1, msg)? {
             PairingPayload::Reject { reason } => Ok((Self::Failed(reason), vec![])),
             PairingPayload::Welcome {
@@ -651,6 +685,11 @@ impl Joiner {
                         "welcome is for {did}, expected {}",
                         ctx.expected_did
                     )));
+                }
+                // The code the user confirmed covers the sponsor's root, so a
+                // welcome carrying any other root is not from that sponsor.
+                if root_digest(&did, &root) != confirmed.root_digest {
+                    return Err(Error::BadSignature("pairing welcome root"));
                 }
                 let welcome = welcome_transcript(challenge, &did, &root, &cert, &chain);
 
@@ -730,14 +769,28 @@ impl StateMachine for Joiner {
                     PairingPayload::Challenge {
                         nonce,
                         hello_digest,
+                        did,
+                        root_digest,
                     } => {
                         if hello_digest != hello.digest() {
                             return Err(Error::BadSignature("pairing challenge"));
                         }
-                        let challenge = challenge_transcript(&hello, &nonce);
-                        let sas = ctx.secret.sas(&challenge);
+                        if did != ctx.expected_did {
+                            return Err(Error::NotAuthorized(format!(
+                                "challenge is for {did}, expected {}",
+                                ctx.expected_did
+                            )));
+                        }
+                        let transcript = challenge_transcript(&hello, &nonce, &did, &root_digest);
+                        let sas = ctx.secret.sas(&transcript);
                         Ok((
-                            Self::AwaitingApproval(ctx, challenge),
+                            Self::AwaitingApproval(
+                                ctx,
+                                ConfirmedChallenge {
+                                    transcript,
+                                    root_digest,
+                                },
+                            ),
                             vec![JoinerEffect::AskApproval(sas)],
                         ))
                     }
@@ -1071,6 +1124,85 @@ mod tests {
         assert!(matches!(
             secret.open_message(PairingRole::Joiner, 1, &joiner_hello),
             Err(Error::Decrypt(_))
+        ));
+    }
+
+    #[test]
+    fn a_welcome_with_a_root_the_code_did_not_cover_is_refused() {
+        // Someone holding the ticket relays the real hello and challenge, so
+        // both screens show the same code, then swaps in a welcome that
+        // carries their own root and certifies the joiner's real keys.
+        let (sponsor, joiner) = setup(DeviceKind::Full);
+        let Joiner::Start(ctx) = &joiner else {
+            unreachable!()
+        };
+        let (secret, joiner_public) = (ctx.secret.clone(), ctx.keys.public());
+        let (joiner, fx) = joiner.handle(JoinerEvent::Begin).unwrap();
+        let (_, sfx) = sponsor.handle(SponsorEvent::Received(sent_j(&fx))).unwrap();
+        let challenge = sent_s(&sfx);
+        let PairingPayload::Challenge { .. } = secret
+            .open_message(PairingRole::Sponsor, 0, &challenge)
+            .unwrap()
+        else {
+            panic!("expected challenge")
+        };
+        let (joiner, _) = joiner.handle(JoinerEvent::Received(challenge)).unwrap();
+        let (joiner, _) = joiner.handle(JoinerEvent::Approved).unwrap();
+        let Joiner::AwaitingWelcome(_, confirmed) = &joiner else {
+            panic!("joiner not waiting for the welcome")
+        };
+
+        let attacker = AccountKeys::generate();
+        let attacker_root = cert::sign_root("did:plc:alice", &attacker, 1);
+        let cert = cert::certify_device(
+            "did:plc:alice",
+            attacker.root(),
+            &joiner_public,
+            "Device",
+            DeviceKind::Full,
+            2,
+        )
+        .unwrap();
+        let forged = secret.seal_message(
+            PairingRole::Sponsor,
+            1,
+            &PairingPayload::Welcome {
+                did: "did:plc:alice".into(),
+                root: attacker_root,
+                cert,
+                chain: vec![],
+                challenge_digest: confirmed.transcript.digest(),
+            },
+        );
+        assert!(matches!(
+            joiner.handle(JoinerEvent::Received(forged)),
+            Err(Error::BadSignature("pairing welcome root"))
+        ));
+    }
+
+    #[test]
+    fn a_challenge_for_another_account_is_refused() {
+        let account = AccountKeys::generate();
+        let secret = PairingSecret::generate();
+        let sponsor = Sponsor::new(SponsorContext {
+            secret: secret.clone(),
+            did: "did:plc:mallory".into(),
+            certifier: Certifier::Root(account.clone()),
+            root: cert::sign_root("did:plc:mallory", &account, 1),
+            now: 2,
+        });
+        let joiner = Joiner::new(JoinerContext {
+            secret,
+            expected_did: "did:plc:alice".into(),
+            keys: DeviceKeys::generate(),
+            name: "phone".into(),
+            kind: DeviceKind::Full,
+        });
+        let (joiner, fx) = joiner.handle(JoinerEvent::Begin).unwrap();
+        let (_, sfx) = sponsor.handle(SponsorEvent::Received(sent_j(&fx))).unwrap();
+        assert!(matches!(
+            joiner.handle(JoinerEvent::Received(sent_s(&sfx))),
+            Err(Error::NotAuthorized(_))
         ));
     }
 
