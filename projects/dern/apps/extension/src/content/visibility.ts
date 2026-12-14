@@ -3,6 +3,8 @@
  * autofill or TOTP injection to prevent hidden-field exfiltration attacks.
  */
 
+import { isDernHost } from "./presentation.js";
+
 export type FillableElement = HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
 
 export function isFillableControl(el: Element | null | undefined): el is FillableElement {
@@ -63,8 +65,9 @@ function isUnobstructedAt(el: Element, doc: Document, x: number, y: number): boo
   const hit = hitTest.call(doc, x, y);
   if (!hit) return false;
   if (hit === el || el.contains(hit)) return true;
-  // Dern's own icon may sit over the edge of the field.
-  if (hit.tagName.toLowerCase() === "dern-ui-portal") return true;
+  // Dern's own icon may sit over the edge of the field. Only a host Dern made
+  // counts: the page can create a `dern-ui-portal` element of its own.
+  if (isDernHost(hit)) return true;
   if (hit.tagName.toUpperCase() === "LABEL" && (hit as HTMLLabelElement).control === el) return true;
   // A field inside a web component's shadow root hit-tests as its host.
   let root = el.getRootNode();

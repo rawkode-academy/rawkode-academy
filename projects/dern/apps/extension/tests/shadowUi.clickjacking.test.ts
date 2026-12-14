@@ -40,10 +40,10 @@ function setup() {
     }
     return originalRect.call(this);
   };
-  let painted: (() => Element | null) | null = null;
+  let painted: ((x: number, y: number) => Element | null) | null = null;
   Object.defineProperty(doc, "elementFromPoint", {
     configurable: true,
-    value: () => (painted ? painted() : null)
+    value: (x: number, y: number) => (painted ? painted(x, y) : null)
   });
   const ui = new ClosedShadowUi(doc, win, { requireTrustedEvent: false, requirePresentedUi: true });
   return {
@@ -51,7 +51,7 @@ function setup() {
     win,
     anchor,
     ui,
-    paint: (fn: () => Element | null) => {
+    paint: (fn: (x: number, y: number) => Element | null) => {
       painted = fn;
     }
   };
@@ -177,4 +177,85 @@ describe("Clickjacking defences for in-page Dern UI", () => {
     expect(onSave).toHaveBeenCalledWith({ targetVault: "v1", mode: "update" });
     ui.destroyAll();
   });
+
+  it("treats a page-made dern-ui-portal in the top layer as foreign", () => {
+    const { doc, anchor, ui, paint, topLayer } = setupWithTopLayer();
+    const activated = vi.fn();
+    ui.showFieldIcon(anchor, activated);
+    const host = doc.querySelector("dern-ui-portal[data-dern-icon]") as HTMLElement;
+    const button = ui._getInternalShadowsForTest().icon!.querySelector(".dern-icon-btn") as HTMLButtonElement;
+    paint(() => host);
+    vi.advanceTimersByTime(1_000);
+
+    // The page opens its own "dern-ui-portal" popover above Dern's. With
+    // pointer-events: none it is skipped by hit testing, so Dern's host is
+    // still what elementFromPoint reports, but the decoy paints over it.
+    const decoy = doc.createElement("dern-ui-portal");
+    decoy.setAttribute("popover", "manual");
+    decoy.setAttribute("style", "pointer-events: none");
+    doc.body.appendChild(decoy);
+    topLayer.show(decoy);
+    vi.advanceTimersByTime(50);
+    button.click();
+    expect(activated).not.toHaveBeenCalled();
+    ui.destroyAll();
+  });
 });
+
+/**
+ * jsdom has no top layer. This stands one in: `showPopover` puts an element on
+ * top, `hidePopover` takes it out, both fire `beforetoggle` as browsers do, and
+ * `:popover-open` matches what is in it.
+ */
+function setupWithTopLayer() {
+  const base = setup();
+  const { doc, win } = base;
+  const layer: Element[] = [];
+  const EventCtor = (win as unknown as { Event: typeof Event }).Event;
+  const elementProto = (win as unknown as { HTMLElement: typeof HTMLElement }).HTMLElement.prototype as HTMLElement & {
+    showPopover: () => void;
+    hidePopover: () => void;
+  };
+  const show = (el: Element) => {
+    el.dispatchEvent(new EventCtor("beforetoggle"));
+    const at = layer.indexOf(el);
+    if (at >= 0) layer.splice(at, 1);
+    layer.push(el);
+  };
+  const hide = (el: Element) => {
+    const at = layer.indexOf(el);
+    if (at < 0) return;
+    el.dispatchEvent(new EventCtor("beforetoggle"));
+    layer.splice(at, 1);
+  };
+  elementProto.showPopover = function (this: Element) {
+    show(this);
+  };
+  elementProto.hidePopover = function (this: Element) {
+    hide(this);
+  };
+  const originalMatches = (win as unknown as { Element: typeof Element }).Element.prototype.matches;
+  (win as unknown as { Element: typeof Element }).Element.prototype.matches = function (this: Element, selector: string) {
+    if (selector === ":popover-open") return layer.includes(this);
+    return originalMatches.call(this, selector);
+  };
+  const querySelectorAllFor = (root: Document | ShadowRoot | Element, original: (s: string) => NodeListOf<Element>) =>
+    function (selector: string): NodeListOf<Element> {
+      if (selector === ":popover-open") {
+        return layer.filter((el) => el.getRootNode() === (root instanceof (win as unknown as { Element: typeof Element }).Element ? root.getRootNode() : root)) as unknown as NodeListOf<Element>;
+      }
+      if (selector === "dialog:modal" || selector === ":fullscreen") return [] as unknown as NodeListOf<Element>;
+      return original.call(root, selector);
+    };
+  const docProto = (win as unknown as { Document: typeof Document }).Document.prototype;
+  const originalDocQuery = docProto.querySelectorAll;
+  docProto.querySelectorAll = function (this: Document, selector: string) {
+    return querySelectorAllFor(this, originalDocQuery as never)(selector);
+  } as never;
+  const shadowProto = (win as unknown as { ShadowRoot: typeof ShadowRoot }).ShadowRoot.prototype;
+  const originalShadowQuery = shadowProto.querySelectorAll;
+  shadowProto.querySelectorAll = function (this: ShadowRoot, selector: string) {
+    return querySelectorAllFor(this, originalShadowQuery as never)(selector);
+  } as never;
+  return { ...base, topLayer: { show, hide, elements: layer } };
+}

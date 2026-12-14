@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { JSDOM } from "jsdom";
+import { lockHost } from "../src/content/presentation.js";
 import { isElementFillableAndVisible } from "../src/content/visibility.js";
 
 function makeVisibleRect(
@@ -132,6 +133,7 @@ describe("Computed Visibility & Anti-Exfiltration Filtering", () => {
         <input id="phone" type="tel" />
         <div id="cover"></div>
         <dern-ui-portal id="dern"></dern-ui-portal>
+        <dern-ui-portal id="spoofed-dern"></dern-ui-portal>
       </body></html>`,
       { url: "https://shop.example/checkout" }
     );
@@ -162,7 +164,12 @@ describe("Computed Visibility & Anti-Exfiltration Filtering", () => {
     painted = doc.getElementById("phone-label");
     expect(isElementFillableAndVisible(phone, win)).toBe(true);
 
+    lockHost(doc.getElementById("dern")!);
     painted = doc.getElementById("dern");
     expect(isElementFillableAndVisible(phone, win)).toBe(true);
+
+    // A `dern-ui-portal` the page made itself is just another cover.
+    painted = doc.getElementById("spoofed-dern");
+    expect(isElementFillableAndVisible(phone, win)).toBe(false);
   });
 });

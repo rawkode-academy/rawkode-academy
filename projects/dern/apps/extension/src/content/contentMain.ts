@@ -9,6 +9,7 @@ import type {
   TotpResult
 } from "../shared/protocol.js";
 import { AutofillController, type AutofillBridge } from "./autofill.js";
+import { isDernHost } from "./presentation.js";
 import { ClosedShadowUi } from "./shadowUi.js";
 import { IsolatedWebAuthnBridge } from "./webauthnBridge.js";
 
@@ -114,7 +115,7 @@ function initDomScan(): void {
 
   document.addEventListener("click", (e) => {
     const target = e.target as Node | null;
-    if (target && (target as Element).tagName?.toLowerCase() === "dern-ui-portal") return;
+    if (isDernHost(target as Element | null)) return;
     ui.hideDropdown();
   });
 }

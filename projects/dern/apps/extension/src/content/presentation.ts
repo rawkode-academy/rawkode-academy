@@ -45,8 +45,15 @@ export const DEFAULT_SAMPLE_INTERVAL_MS = 100;
 
 const TOP_LAYER_SELECTORS = [":popover-open", "dialog:modal", ":fullscreen"];
 
-function isDernHost(el: Element): boolean {
-  return el.tagName.toLowerCase() === "dern-ui-portal";
+/**
+ * The hosts Dern created. A page can create its own `dern-ui-portal` element,
+ * so a host is recognised by identity, never by its tag name.
+ */
+const dernHosts = new WeakSet<Element>();
+
+/** True only for a host element that Dern itself created and locked. */
+export function isDernHost(el: Element | null | undefined): boolean {
+  return el !== null && el !== undefined && dernHosts.has(el);
 }
 
 /** Page elements currently in the top layer (they can paint over Dern's). */
@@ -68,6 +75,7 @@ function foreignTopLayerElements(doc: Document): Set<Element> {
 
 /** Applies the locked style to a host and, where supported, raises it into the top layer. */
 export function lockHost(host: HTMLElement): void {
+  dernHosts.add(host);
   host.setAttribute("style", LOCKED_HOST_STYLE);
   host.setAttribute("popover", "manual");
 }
