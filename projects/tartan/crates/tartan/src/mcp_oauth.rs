@@ -1,4 +1,4 @@
-//! A single pre-registered public MCP client and one repository per gateway.
+//! A single pre-registered public MCP client and optional repository restriction.
 //! Grants are ephemeral: restarting this gateway revokes all of them.
 use crate::{
     Access, ApiError, GatewayState, Principal,
@@ -32,15 +32,16 @@ const READ: &str = "repo:read";
 const WRITE: &str = "repo:write";
 
 pub(crate) struct Server {
-    repo: NodePath,
+    repo: Option<NodePath>,
+    adapter: reqwest::Client,
     redirect: reqwest::Url,
     grants: Mutex<HashMap<String, Entry>>,
 }
 
 impl Access {
-    /// Enable MCP OAuth for one repository and an exact, trusted public-client callback.
-    pub fn enable_mcp(&mut self, repo: &str, redirect: &str) -> anyhow::Result<()> {
-        let path: NodePath = repo.parse()?;
+    /// Enable MCP OAuth with an optional repository restriction and an exact, trusted public-client callback.
+    pub fn enable_mcp(&mut self, repo: Option<&str>, redirect: &str) -> anyhow::Result<()> {
+        let path = repo.map(str::parse).transpose()?;
         let url = reqwest::Url::parse(redirect)?;
         anyhow::ensure!(
             url.as_str() == redirect
@@ -57,6 +58,11 @@ impl Access {
         );
         self.mcp = Some(Server {
             repo: path,
+            adapter: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(40))
+                .build()?,
             redirect: url,
             grants: Mutex::default(),
         });
@@ -67,7 +73,7 @@ impl Access {
 #[derive(Clone)]
 struct User {
     session: String, // only the SHA-256 of the authenticated browser session
-    repo_id: String,
+    restriction: Option<(NodePath, String)>,
     write: bool,
     until: i64,
 }
@@ -84,6 +90,7 @@ enum Grant {
     Access(User, Audience),
     Device {
         pairing: String,
+        path: NodePath,
         push: bool,
         approved: Option<User>,
     },
@@ -188,11 +195,29 @@ async fn current(state: &GatewayState, session: &str) -> Result<Principal, ApiEr
     Ok(principal)
 }
 
-async fn bound(state: &GatewayState, user: &User) -> Result<(Principal, NodeInfo), ApiError> {
+// Session rights are forge-wide in Tartan. A fixed-repository installation
+// additionally pins its grants to the original path and repository identity.
+// Every Git grant has this restriction even in an account-wide installation.
+async fn bound(
+    state: &GatewayState,
+    user: &User,
+    path: &NodePath,
+) -> Result<(Principal, NodeInfo), ApiError> {
     let mut principal = current(state, &user.session).await?;
     principal.rights.write &= user.write;
-    let repo = state.tree.repo(&state.client, &server(state)?.repo).await?;
-    if repo.id != user.repo_id {
+    if user
+        .restriction
+        .as_ref()
+        .is_some_and(|(allowed, _)| allowed != path)
+    {
+        return Err(forbidden());
+    }
+    let repo = state.tree.repo(&state.client, path).await?;
+    if user
+        .restriction
+        .as_ref()
+        .is_some_and(|(_, id)| id != &repo.id)
+    {
         return Err(forbidden());
     }
     Ok((principal, repo))
@@ -208,8 +233,7 @@ pub(crate) async fn git(
     let auth = server(state)?;
     let user = auth.access(secret, Audience::Git, now(state))?;
     let principal = current(state, &user.session).await?;
-    if path != &auth.repo
-        || repo_id != user.repo_id
+    if !matches!(&user.restriction, Some((allowed,id)) if allowed==path && id==repo_id)
         || (push && !(user.write && principal.rights.write))
     {
         return Err(forbidden());
@@ -228,6 +252,7 @@ pub(crate) fn routes() -> Router<GatewayState> {
     Router::new()
         .route("/.well-known/oauth-authorization-server", get(metadata))
         .route("/.well-known/oauth-protected-resource/mcp", get(protected))
+        .route("/mcp", get(adapter).post(adapter))
         .route("/-/oauth/register", post(register))
         .route("/-/oauth/authorize", get(consent).post(approve))
         .route("/-/oauth/token", post(token))
@@ -238,6 +263,46 @@ pub(crate) fn routes() -> Router<GatewayState> {
         .route("/-/oauth/api/runner", post(authorize_runner))
         .layer(axum::extract::DefaultBodyLimit::max(65536))
         .layer(axum::middleware::map_response(oauth_headers))
+}
+
+// The stateless SDK adapter speaks JSON on loopback. Do not forward cookies,
+// Host, proxy headers, arbitrary destinations or browser-originated requests.
+async fn adapter(
+    State(state): State<GatewayState>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let auth = server(&state)?;
+    if headers.contains_key(header::ORIGIN)
+        || headers.get_all(header::AUTHORIZATION).iter().count() > 1
+    {
+        return Err(forbidden());
+    }
+    let mut request = auth.adapter.request(method, "http://127.0.0.1:8787/mcp");
+    for name in [
+        "authorization",
+        "content-type",
+        "accept",
+        "mcp-protocol-version",
+    ] {
+        if let Some(value) = headers.get(name) {
+            request = request.header(name, value);
+        }
+    }
+    let unavailable = |_: reqwest::Error| ApiError::Upstream("MCP adapter unavailable".into());
+    let response = request.body(body).send().await.map_err(unavailable)?;
+    let mut result = Response::builder().status(response.status());
+    for name in ["content-type", "www-authenticate", "allow"] {
+        if let Some(value) = response.headers().get(name) {
+            result = result.header(name, value);
+        }
+    }
+    result
+        .body(axum::body::Body::from(
+            response.bytes().await.map_err(unavailable)?,
+        ))
+        .map_err(|_| ApiError::Upstream("invalid adapter response".into()))
 }
 
 async fn oauth_headers(mut response: Response) -> Response {
@@ -399,7 +464,10 @@ async fn consent(
     <p>The client may approve Git runners for five minutes at a time.</p>
     <form method="post"><button name="decision" value="allow">Allow</button>
     <button name="decision" value="deny">Deny</button></form></main>"#,
-        auth.repo
+        auth.repo.as_ref().map_or_else(
+            || "all repositories you can access on this forge".to_owned(),
+            ToString::to_string
+        )
     );
     Ok((
         [(
@@ -447,12 +515,15 @@ async fn approve(
     if write && !principal.rights.write {
         return Err(forbidden());
     }
-    let repo = state.tree.repo(&state.client, &auth.repo).await?;
+    let restriction = match &auth.repo {
+        Some(path) => Some((path.clone(), state.tree.repo(&state.client, path).await?.id)),
+        None => None,
+    };
     let code = random()?;
     let at = now(&state);
     let user = User {
         session,
-        repo_id: repo.id,
+        restriction,
         write,
         until: at + 1800000,
     };
@@ -526,14 +597,17 @@ async fn token(
             (user, Audience::Api)
         }
         DEVICE => {
-            if req.client_id.as_deref() != Some(RUNNER)
-                || req.resource != format!("{}/{}.git", origin(&state), auth.repo)
-            {
+            if req.client_id.as_deref() != Some(RUNNER) {
                 return Ok(error("invalid_target"));
             }
             let key = sha256_hex(&req.device_code.unwrap_or_default());
             let mut map = auth.live(at);
             match map.get(&key).map(|e| &e.grant) {
+                Some(Grant::Device { path, .. })
+                    if req.resource != format!("{}/{path}.git", origin(&state)) =>
+                {
+                    return Ok(error("invalid_target"));
+                }
                 Some(Grant::Device { approved: None, .. }) => {
                     return Ok(error("authorization_pending"));
                 }
@@ -550,7 +624,7 @@ async fn token(
         }
         _ => return Ok(error("unsupported_grant_type")),
     };
-    match bound(&state, &user).await {
+    match current(&state, &user.session).await {
         Ok(_) => {}
         Err(ApiError::Unauthorized | ApiError::Forbidden(_) | ApiError::NotFound(_)) => {
             return Ok(error("invalid_grant"));
@@ -571,8 +645,17 @@ async fn device(
     Form(req): Form<DeviceRequest>,
 ) -> Result<Response, ApiError> {
     let auth = server(&state)?;
+    let Some(path) = req
+        .resource
+        .strip_prefix(origin(&state))
+        .and_then(|s| s.strip_prefix('/'))
+        .and_then(|s| s.strip_suffix(".git"))
+        .and_then(|s| s.parse::<NodePath>().ok())
+    else {
+        return Ok(error("invalid_target"));
+    };
     if req.client_id != RUNNER
-        || req.resource != format!("{}/{}.git", origin(&state), auth.repo)
+        || auth.repo.as_ref().is_some_and(|allowed| allowed != &path)
         || !matches!(req.scope.as_str(), "repo:read" | "repo:read repo:write")
     {
         return Ok(error("invalid_scope"));
@@ -593,6 +676,7 @@ async fn device(
         &device,
         Grant::Device {
             pairing: sha256_hex(&pairing),
+            path,
             push: req.scope.contains(WRITE),
             approved: None,
         },
@@ -616,7 +700,15 @@ async fn api(
         .and_then(|s| s.strip_prefix("Bearer "))
         .ok_or(ApiError::Unauthorized)?;
     let user = server(state)?.access(secret, Audience::Api, now(state))?;
-    let (principal, repo) = bound(state, &user).await?;
+    let path = match headers.get("x-tartan-repository") {
+        Some(name) => name
+            .to_str()
+            .map_err(|_| invalid())?
+            .parse::<NodePath>()
+            .map_err(|_| invalid())?,
+        None => server(state)?.repo.clone().ok_or_else(invalid)?,
+    };
+    let (principal, repo) = bound(state, &user, &path).await?;
     Ok((user, principal, repo))
 }
 
@@ -649,7 +741,7 @@ async fn authorize_runner(
     headers: HeaderMap,
     Json(pair): Json<Pair>,
 ) -> Result<Response, ApiError> {
-    let (mut user, principal, _) = api(&state, &headers).await?;
+    let (mut user, principal, repo) = api(&state, &headers).await?;
     if pair.push && !principal.rights.write {
         return Err(forbidden());
     }
@@ -661,12 +753,20 @@ async fn authorize_runner(
         .find_map(|entry| match &mut entry.grant {
             Grant::Device {
                 pairing: key,
+                path,
                 push,
                 approved,
-            } if key == &pairing && *push == pair.push && approved.is_none() => Some(approved),
+            } if path == &repo.path
+                && key == &pairing
+                && *push == pair.push
+                && approved.is_none() =>
+            {
+                Some(approved)
+            }
             _ => None,
         })
         .ok_or_else(forbidden)?;
+    user.restriction = Some((repo.path, repo.id));
     user.write = pair.push;
     user.until = user.until.min(at + 300000);
     let until = user.until;

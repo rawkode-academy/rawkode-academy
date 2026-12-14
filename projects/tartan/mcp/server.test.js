@@ -17,6 +17,7 @@ async function fixture(t) {
 			assert.equal(fields.get("resource"), origin + "/-/oauth/api");
 			return res.end(JSON.stringify({ access_token: api }));
 		}
+		assert.equal(req.headers["x-tartan-repository"], repository);
 		calls.push([req.method, req.url]);
 		assert.ok(req.headers.authorization === "Bearer " + api);
 		if (node.redirect)
@@ -70,6 +71,7 @@ test("three tools, correct hints, fixed routes and no secrets in results", async
 	assert.deepEqual(clone.structuredContent.clone_argv, [
 		"tartan-runner",
 		"clone",
+		repository,
 	]);
 	assert.equal(
 		pull.structuredContent.api_url,

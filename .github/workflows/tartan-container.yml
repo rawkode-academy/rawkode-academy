@@ -226,6 +226,9 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
+      # flyctl restricts [[files]] to regular files inside the app directory.
+      - name: Stage the shared forge configuration for Fly
+        run: cp projects/tartan/gitops/forge.cue projects/tartan/deploy/fly/forge.cue
       - name: Read secrets from Infisical
         env:
           INFISICAL_MACHINE_IDENTITY_ID: ${{ vars.INFISICAL_MACHINE_IDENTITY_ID }}
