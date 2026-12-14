@@ -123,7 +123,7 @@ RUN useradd --system --uid 10001 --user-group --home-dir /var/lib/tartan --creat
 
 COPY --from=mcp /usr/local/bin/node /usr/local/bin/node
 COPY --from=mcp /app/node_modules /usr/share/tartan/mcp/node_modules
-COPY --from=mcp /app/package.json /app/server.js /usr/share/tartan/mcp/
+COPY --from=mcp --chmod=0644 /app/package.json /app/server.js /usr/share/tartan/mcp/
 COPY --from=tartan /out/ /usr/local/bin/
 COPY --from=walgit /out/ /usr/local/bin/
 COPY --from=rivet /out/ /usr/local/bin/
@@ -148,6 +148,8 @@ ENV HOME=/var/lib/tartan \
 	RUST_LOG=info
 
 USER tartan
+# Verify that the runtime user can load the adapter and its dependencies.
+RUN node --input-type=module -e 'import "/usr/share/tartan/mcp/server.js"'
 WORKDIR /var/lib/tartan
 VOLUME ["/var/lib/tartan"]
 EXPOSE 8080
