@@ -135,9 +135,14 @@ internal enum class Kind {
  * Finds the login, payment card, and identity fields of [structure].
  *
  * When [allowHidden] is `false` (all fill requests), invisible, zero-alpha,
- * `View.GONE`, `View.INVISIBLE`, tiny (under 8 px a side) and horizontally
- * off-screen views are excluded, so a page cannot collect fields it hides.
- * Fields below the fold stay, since the user can scroll to them.
+ * `View.GONE`, `View.INVISIBLE`, tiny (under 8 px a side), horizontally
+ * off-screen and above-the-page views are excluded, so a page cannot collect
+ * fields it hides. Fields below the fold stay, since the user can scroll to
+ * them. Identity fields are further limited to those within one window
+ * height of the focused field, so a page cannot gather identity details
+ * through inputs it keeps far from the one the user is filling (a page can
+ * still hide fields with stylesheet opacity or clipping, which the structure
+ * does not report, so the identity sheet also lists what it will fill).
  * [webDomain] and [webScheme] are accepted ONLY from verified trusted browsers
  * and rejected if conflicting origins appear across windows or nodes.
  */
@@ -157,6 +162,11 @@ fun parseLoginForm(
     val seenSchemes = LinkedHashSet<String>()
     var focusedManualId: AutofillId? = null
     var firstManualId: AutofillId? = null
+    // Unscrolled top of each kept field, and of the focused field with the
+    // height of its window, to keep identity fills near the focused field.
+    val documentTops = HashMap<AutofillId, Int>()
+    var focusedDocumentTop: Int? = null
+    var focusedWindowHeight = 0
 
     fun isHtmlHidden(node: AssistStructure.ViewNode): Boolean {
         val html = node.htmlInfo ?: return false
@@ -171,8 +181,19 @@ fun parseLoginForm(
         return false
     }
 
-    fun visit(node: AssistStructure.ViewNode, ancestorHidden: Boolean, parentLeft: Int, windowWidth: Int) {
+    fun visit(
+        node: AssistStructure.ViewNode,
+        ancestorHidden: Boolean,
+        parentLeft: Int,
+        parentDocumentTop: Int,
+        windowWidth: Int,
+        windowHeight: Int,
+    ) {
         val absoluteLeft = parentLeft + node.left
+        // Scrolling never moves content above its origin, so a field whose
+        // unscrolled position ends above the window (`top: -9999px`) cannot
+        // be reached by the user.
+        val documentTop = parentDocumentTop + node.top
         if (trustedBrowser && documentTitle == null) {
             val html = node.htmlInfo
             val candidate = when (html?.tag?.lowercase()) {
@@ -209,8 +230,13 @@ fun parseLoginForm(
             node.importantForAutofill != View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
         ) {
             val hasBounds = allowHidden ||
-                fieldIsVisibleOnScreen(absoluteLeft, node.width, node.height, windowWidth)
+                fieldIsVisibleOnScreen(absoluteLeft, documentTop, node.width, node.height, windowWidth)
             if (hasBounds) {
+                node.autofillId?.let { documentTops[it] = documentTop }
+                if (node.isFocused && focusedDocumentTop == null) {
+                    focusedDocumentTop = documentTop
+                    focusedWindowHeight = windowHeight
+                }
                 val kind = kindOf(node)
                 if (kind != Kind.NONE) {
                     ordered += node to kind
@@ -229,7 +255,14 @@ fun parseLoginForm(
             }
         }
         for (i in 0 until node.childCount) {
-            visit(node.getChildAt(i), selfHidden, absoluteLeft - node.scrollX, windowWidth)
+            visit(
+                node.getChildAt(i),
+                selfHidden,
+                absoluteLeft - node.scrollX,
+                documentTop,
+                windowWidth,
+                windowHeight,
+            )
         }
     }
 
@@ -238,7 +271,14 @@ fun parseLoginForm(
         if (trustedBrowser && structure.windowNodeCount == 1) {
             windowTitle = cleanPageTitle(window.title?.toString())
         }
-        visit(window.rootViewNode, ancestorHidden = false, parentLeft = 0, windowWidth = window.width)
+        visit(
+            window.rootViewNode,
+            ancestorHidden = false,
+            parentLeft = 0,
+            parentDocumentTop = 0,
+            windowWidth = window.width,
+            windowHeight = window.height,
+        )
     }
 
     val conflicting = trustedBrowser && (seenDomains.size > 1 || seenSchemes.size > 1)
@@ -258,6 +298,13 @@ fun parseLoginForm(
     fun idsOf(kind: Kind): List<AutofillId> =
         ordered.filter { it.second == kind }.mapNotNull { it.first.autofillId }
 
+    val focusedTop = focusedDocumentTop
+    fun nearFocus(id: AutofillId): Boolean =
+        allowHidden || focusedTop == null ||
+            fieldIsNearFocus(documentTops[id], focusedTop, focusedWindowHeight)
+
+    fun identityIdsOf(kind: Kind): List<AutofillId> = idsOf(kind).filter(::nearFocus)
+
     val cardFields = CardFields(
         holderIds = idsOf(Kind.CC_HOLDER),
         numberIds = idsOf(Kind.CC_NUMBER),
@@ -273,22 +320,23 @@ fun parseLoginForm(
                 (it.second == Kind.USERNAME && passwords.isEmpty() && isEmailNode(it.first))
         }
         .mapNotNull { it.first.autofillId }
+        .filter(::nearFocus)
 
     val identityFields = IdentityFields(
-        fullNameIds = idsOf(Kind.ID_FULL_NAME),
-        firstNameIds = idsOf(Kind.ID_FIRST_NAME),
-        lastNameIds = idsOf(Kind.ID_LAST_NAME),
+        fullNameIds = identityIdsOf(Kind.ID_FULL_NAME),
+        firstNameIds = identityIdsOf(Kind.ID_FIRST_NAME),
+        lastNameIds = identityIdsOf(Kind.ID_LAST_NAME),
         emailIds = emailIdentityIds,
-        phoneIds = idsOf(Kind.ID_PHONE),
-        streetIds = idsOf(Kind.ID_STREET),
-        cityIds = idsOf(Kind.ID_CITY),
-        regionIds = idsOf(Kind.ID_REGION),
-        postalCodeIds = idsOf(Kind.ID_POSTAL),
-        countryIds = idsOf(Kind.ID_COUNTRY),
-        birthDateIds = idsOf(Kind.ID_BDAY),
-        companyIds = idsOf(Kind.ID_COMPANY),
-        docNumberIds = idsOf(Kind.ID_DOC_NUMBER),
-        docExpiryIds = idsOf(Kind.ID_DOC_EXPIRY),
+        phoneIds = identityIdsOf(Kind.ID_PHONE),
+        streetIds = identityIdsOf(Kind.ID_STREET),
+        cityIds = identityIdsOf(Kind.ID_CITY),
+        regionIds = identityIdsOf(Kind.ID_REGION),
+        postalCodeIds = identityIdsOf(Kind.ID_POSTAL),
+        countryIds = identityIdsOf(Kind.ID_COUNTRY),
+        birthDateIds = identityIdsOf(Kind.ID_BDAY),
+        companyIds = identityIdsOf(Kind.ID_COMPANY),
+        docNumberIds = identityIdsOf(Kind.ID_DOC_NUMBER),
+        docExpiryIds = identityIdsOf(Kind.ID_DOC_EXPIRY),
     )
 
     // A standalone email can start a multi-step login. Keep checkout emails
@@ -337,16 +385,37 @@ fun parseLoginForm(
 }
 
 /**
- * Whether a field at [absoluteLeft] (window coordinates) of [width] by [height]
- * pixels can be seen: at least [MIN_FIELD_SIDE_PX] a side and not pushed out
- * of the window sideways (the `left: -9999px` trick). An unknown window width
- * (zero) skips the right-hand check.
+ * Whether a field at [absoluteLeft] (window coordinates) and [documentTop]
+ * (window coordinates, ignoring scrolling) of [width] by [height] pixels can
+ * be seen: at least [MIN_FIELD_SIDE_PX] a side, not pushed out of the window
+ * sideways (the `left: -9999px` trick) and not placed above the page, where
+ * no scrolling reaches it (`top: -9999px`). An unknown window width (zero)
+ * skips the right-hand check.
  */
-internal fun fieldIsVisibleOnScreen(absoluteLeft: Int, width: Int, height: Int, windowWidth: Int): Boolean {
+internal fun fieldIsVisibleOnScreen(
+    absoluteLeft: Int,
+    documentTop: Int,
+    width: Int,
+    height: Int,
+    windowWidth: Int,
+): Boolean {
     if (width < MIN_FIELD_SIDE_PX || height < MIN_FIELD_SIDE_PX) return false
     if (absoluteLeft + width <= 0) return false
     if (windowWidth > 0 && absoluteLeft >= windowWidth) return false
+    if (documentTop + height <= 0) return false
     return true
+}
+
+/**
+ * Whether a field whose unscrolled top is [fieldTop] lies within one window
+ * height ([windowHeight]) of the focused field at [focusedTop]. A field with
+ * no known position is dropped; an unknown window height (zero) keeps every
+ * field.
+ */
+internal fun fieldIsNearFocus(fieldTop: Int?, focusedTop: Int, windowHeight: Int): Boolean {
+    if (windowHeight <= 0) return true
+    if (fieldTop == null) return false
+    return kotlin.math.abs(fieldTop - focusedTop) <= windowHeight
 }
 
 internal fun includeEmailAsUsername(fields: List<Kind>): Boolean =

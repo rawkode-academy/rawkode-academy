@@ -455,7 +455,7 @@ class AutofillActivity : FragmentActivity() {
         }
     }
 
-    private fun handleIdentityDelivery(item: ItemDetail) {
+    private fun handleIdentityDelivery(item: ItemDetail, reviewed: Boolean = false) {
         if (!form.hasIdentity) {
             scaffold.setQuiet(false)
             scaffold.setError("No identity or address fields detected on this screen.")
@@ -503,8 +503,69 @@ class AutofillActivity : FragmentActivity() {
             scaffold.setError("${item.name} has no fields that match this form.")
             return
         }
+        // A page can hide inputs with stylesheet opacity or clipping, which
+        // the view structure does not report. Before the most sensitive
+        // details leave, show everything the page is about to receive.
+        val sensitiveDetails = (!bday.isNullOrBlank() && form.identity.birthDateIds.isNotEmpty()) ||
+            (!docNumber.isNullOrBlank() && form.identity.docNumberIds.isNotEmpty()) ||
+            (!docExpiry.isNullOrBlank() && form.identity.docExpiryIds.isNotEmpty())
+        if (!reviewed && sensitiveDetails) {
+            val received = listOfNotNull(
+                "full name".takeIf { !fullName.isNullOrBlank() && form.identity.fullNameIds.isNotEmpty() },
+                "first name".takeIf { !firstName.isNullOrBlank() && form.identity.firstNameIds.isNotEmpty() },
+                "last name".takeIf { !lastName.isNullOrBlank() && form.identity.lastNameIds.isNotEmpty() },
+                "email".takeIf { !email.isNullOrBlank() && form.identity.emailIds.isNotEmpty() },
+                "phone".takeIf { !phone.isNullOrBlank() && form.identity.phoneIds.isNotEmpty() },
+                "street".takeIf { !street.isNullOrBlank() && form.identity.streetIds.isNotEmpty() },
+                "city".takeIf { !city.isNullOrBlank() && form.identity.cityIds.isNotEmpty() },
+                "region".takeIf { !region.isNullOrBlank() && form.identity.regionIds.isNotEmpty() },
+                "postal code".takeIf { !postalCode.isNullOrBlank() && form.identity.postalCodeIds.isNotEmpty() },
+                "country".takeIf { !country.isNullOrBlank() && form.identity.countryIds.isNotEmpty() },
+                "birth date".takeIf { !bday.isNullOrBlank() && form.identity.birthDateIds.isNotEmpty() },
+                "company".takeIf { !company.isNullOrBlank() && form.identity.companyIds.isNotEmpty() },
+                "document number".takeIf { !docNumber.isNullOrBlank() && form.identity.docNumberIds.isNotEmpty() },
+                "document expiry".takeIf { !docExpiry.isNullOrBlank() && form.identity.docExpiryIds.isNotEmpty() },
+            )
+            showConfirmIdentityFill(item, received)
+            return
+        }
         val dataset = Suggestions(this, form, keyboard).filled(item.name, fullName ?: email, values)
         finishWithDataset(dataset)
+    }
+
+    private fun showConfirmIdentityFill(item: ItemDetail, received: List<String>) {
+        val colors = scaffold.colors
+        scaffold.setError(null)
+        scaffold.showContent { container ->
+            container.addView(titleText(this, colors, "Fill these details?"))
+            val box = infoCard(this, colors)
+            box.addView(
+                TextView(this).apply {
+                    text = "${targetDisplay.ifEmpty { "This page" }} will receive from \"${item.name}\": " +
+                        received.joinToString(", ") + ".\n\n" +
+                        "Pages can include fields you cannot see. Fill only if the page asks for all of these."
+                    setTextColor(colors.onSurface)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                },
+            )
+            container.addView(box)
+            container.addView(
+                primaryButton(this, colors, "Fill") {
+                    handleIdentityDelivery(item, reviewed = true)
+                },
+            )
+            container.addView(
+                outlinedButton(this, colors, "Back") {
+                    val allLogins = logins
+                    if (allLogins != null) {
+                        val matches = autofillMatches(allLogins, form.webDomain, form.webScheme, form.packageName, certs)
+                        showChooser(allLogins, matches, cards, identities)
+                    } else {
+                        finish()
+                    }
+                },
+            )
+        }
     }
 
     private fun addTargetBanner(container: LinearLayout) {

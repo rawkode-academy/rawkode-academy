@@ -21,13 +21,25 @@ class StructureTest {
     }
 
     @Test fun tinyAndOffScreenFieldsAreHidden() {
-        assertTrue(fieldIsVisibleOnScreen(absoluteLeft = 32, width = 600, height = 120, windowWidth = 1080))
+        assertTrue(fieldIsVisibleOnScreen(absoluteLeft = 32, documentTop = 400, width = 600, height = 120, windowWidth = 1080))
         // Below-the-fold fields only differ vertically, so they stay.
-        assertTrue(fieldIsVisibleOnScreen(absoluteLeft = 0, width = 600, height = 120, windowWidth = 0))
-        assertFalse(fieldIsVisibleOnScreen(absoluteLeft = 32, width = 1, height = 1, windowWidth = 1080))
-        assertFalse(fieldIsVisibleOnScreen(absoluteLeft = 32, width = 600, height = 4, windowWidth = 1080))
-        assertFalse(fieldIsVisibleOnScreen(absoluteLeft = -9999, width = 600, height = 120, windowWidth = 1080))
-        assertFalse(fieldIsVisibleOnScreen(absoluteLeft = 1080, width = 600, height = 120, windowWidth = 1080))
+        assertTrue(fieldIsVisibleOnScreen(absoluteLeft = 0, documentTop = 9999, width = 600, height = 120, windowWidth = 0))
+        assertFalse(fieldIsVisibleOnScreen(absoluteLeft = 32, documentTop = 400, width = 1, height = 1, windowWidth = 1080))
+        assertFalse(fieldIsVisibleOnScreen(absoluteLeft = 32, documentTop = 400, width = 600, height = 4, windowWidth = 1080))
+        assertFalse(fieldIsVisibleOnScreen(absoluteLeft = -9999, documentTop = 400, width = 600, height = 120, windowWidth = 1080))
+        assertFalse(fieldIsVisibleOnScreen(absoluteLeft = 1080, documentTop = 400, width = 600, height = 120, windowWidth = 1080))
+        // Above the page, where no scrolling reaches.
+        assertFalse(fieldIsVisibleOnScreen(absoluteLeft = 32, documentTop = -9999, width = 600, height = 120, windowWidth = 1080))
+        assertFalse(fieldIsVisibleOnScreen(absoluteLeft = 32, documentTop = -120, width = 600, height = 120, windowWidth = 1080))
+    }
+
+    @Test fun identityFieldsStayNearTheFocusedField() {
+        assertTrue(fieldIsNearFocus(fieldTop = 1400, focusedTop = 600, windowHeight = 2400))
+        assertTrue(fieldIsNearFocus(fieldTop = 0, focusedTop = 600, windowHeight = 2400))
+        assertFalse(fieldIsNearFocus(fieldTop = 99999, focusedTop = 600, windowHeight = 2400))
+        assertFalse(fieldIsNearFocus(fieldTop = null, focusedTop = 600, windowHeight = 2400))
+        // An unknown window height keeps every field.
+        assertTrue(fieldIsNearFocus(fieldTop = 99999, focusedTop = 600, windowHeight = 0))
     }
 
     @Test fun nativeAndWebContactHints() {
