@@ -680,6 +680,46 @@ fn onepux_rejects_zip_slip_symlinks_and_zip_bombs() {
 }
 
 #[test]
+fn onepux_multi_account_vault_names_drop_control_characters() {
+    let note = |uuid: &str| {
+        serde_json::json!({
+            "uuid": uuid,
+            "categoryUuid": "003",
+            "overview": { "title": "Note" },
+            "details": { "notesPlain": "hello" }
+        })
+    };
+    let export_data = serde_json::json!({
+        "accounts": [
+            {
+                "attrs": { "name": "\u{1b}[31mEvil\r\nCorp\u{0}", "accountName": "evil" },
+                "vaults": [{ "attrs": { "name": "Shared" }, "items": [note("a")] }]
+            },
+            {
+                "attrs": { "name": "\u{7}\u{1b}", "accountName": "Fallback\u{1b}" },
+                "vaults": [{ "attrs": { "name": "Team" }, "items": [note("b")] }]
+            }
+        ]
+    });
+    let mut zip_buf = Vec::new();
+    {
+        let mut w = ZipWriter::new(std::io::Cursor::new(&mut zip_buf));
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        w.start_file("export.data", opts).unwrap();
+        w.write_all(serde_json::to_string(&export_data).unwrap().as_bytes())
+            .unwrap();
+        w.finish().unwrap();
+    }
+
+    let batch = import_1pux(&zip_buf).unwrap();
+    let names: Vec<&str> = batch.vaults.iter().map(|v| v.name.as_str()).collect();
+    assert_eq!(names, ["[31mEvilCorp / Shared", "Fallback / Team"]);
+    for name in names {
+        assert!(!name.chars().any(char::is_control), "{name:?}");
+    }
+}
+
+#[test]
 fn onepassword_csv_import() {
     let op_csv = "\
 Title,Url,Username,Password,OTPAuth,Favorite,Archived,Tags,Notes,Vault,Type

@@ -409,12 +409,10 @@ pub fn import_1pux_with_limits(bytes: &[u8], limits: &ImportLimits) -> Result<Im
         ])
         .map_or_else(|| format!("account-{account_index}"), ToOwned::to_owned);
         let acct_prefix = if multi_account {
-            let label = if account.attrs.name.trim().is_empty() {
-                account.attrs.account_name.trim()
-            } else {
-                account.attrs.name.trim()
-            };
-            (!label.is_empty()).then_some(label.to_owned())
+            [&account.attrs.name, &account.attrs.account_name]
+                .into_iter()
+                .map(|label| strip_control_characters(label))
+                .find(|label| !label.is_empty())
         } else {
             None
         };
@@ -473,6 +471,16 @@ fn convert_pux_vault(
 
 fn first_nonempty<'a>(candidates: &[&'a String]) -> Option<&'a str> {
     candidates.iter().map(|s| s.trim()).find(|s| !s.is_empty())
+}
+
+/// Removes control characters from an untrusted label and trims it, as
+/// [`sanitize_vault_name`] does, but without its `Personal` fallback.
+fn strip_control_characters(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 /// Hex SHA-256 prefix of NUL-separated `parts`, used as a stable, non-secret
