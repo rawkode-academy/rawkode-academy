@@ -508,7 +508,84 @@ async fn secrets_started_before_a_lock_are_refused() {
                 .await
                 .map(|h| format!("{h:?}")),
         );
+
+        // Shamir: both directions carry a secret.
         client.set_release_hook(None);
+        client.unlock(key()).await.unwrap();
+        let split = client.shamir_split(SECRET.into(), 2, 3).await.unwrap();
+        let shares: Vec<String> = split.shares.iter().map(|s| s.encoded.clone()).collect();
+        lock_in_flight(&client);
+        refused(client.shamir_split(SECRET.into(), 2, 3).await.map(|s| {
+            format!(
+                "{:?}",
+                s.shares.iter().map(|s| &s.encoded).collect::<Vec<_>>()
+            )
+        }));
+        client.unlock(key()).await.unwrap();
+        refused(client.shamir_combine(shares).await.map(|s| s.secret));
+        client.set_release_hook(None);
+    }
+}
+
+#[tokio::test]
+async fn shamir_shares_split_and_combine_only_while_unlocked() {
+    let dir = tempfile::tempdir().unwrap();
+    enrolled(dir.path()).await;
+    for client in [
+        DernClient::with_session(home_of(&dir), app()).await,
+        DernClient::new(home_of(&dir)),
+    ] {
+        let locked =
+            |error: dern_mobile::DernError| assert_eq!(error.to_string(), "Dern is locked");
+        locked(client.shamir_split(SECRET.into(), 2, 3).await.unwrap_err());
+        locked(client.shamir_combine(vec![]).await.unwrap_err());
+
+        client.unlock(key()).await.unwrap();
+        let split = client
+            .shamir_split("pässwörd ✓".into(), 3, 5)
+            .await
+            .unwrap();
+        assert_eq!((split.threshold, split.total), (3, 5));
+        assert_eq!(split.commitment_hex.len(), 64);
+        assert_eq!(
+            split.shares.iter().map(|s| s.index).collect::<Vec<_>>(),
+            [1, 2, 3, 4, 5]
+        );
+        assert!(!format!("{split:?}").contains("dern-share:"));
+        let encoded: Vec<String> = split.shares.iter().map(|s| s.encoded.clone()).collect();
+
+        // Any three, with blank lines from a paste ignored; two are refused.
+        let recovered = client
+            .shamir_combine(vec![
+                encoded[4].clone(),
+                String::new(),
+                encoded[0].clone(),
+                format!("  {}\n", encoded[2]),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(recovered.secret, "pässwörd ✓");
+        assert_eq!((recovered.threshold, recovered.shares_used), (3, 3));
+        assert!(!format!("{recovered:?}").contains("pässwörd"));
+        assert!(client.shamir_combine(encoded[..2].to_vec()).await.is_err());
+        assert!(client.shamir_split(SECRET.into(), 2, 17).await.is_err());
+        assert!(client.shamir_split(SECRET.into(), 1, 3).await.is_err());
+
+        // Shares the Flutter app split in Dart.
+        let flutter: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../dern-core/tests/fixtures/flutter-shamir.json"
+        ))
+        .unwrap();
+        let first = &flutter[1];
+        let shares: Vec<String> = first["shares"].as_array().unwrap()[1..4]
+            .iter()
+            .map(|s| s.as_str().unwrap().to_owned())
+            .collect();
+        let recovered = client.shamir_combine(shares).await.unwrap();
+        assert_eq!(recovered.secret, first["secret"].as_str().unwrap());
+
+        client.lock().await;
+        locked(client.shamir_combine(encoded).await.unwrap_err());
     }
 }
 

@@ -61,8 +61,10 @@ mod import_export;
 mod items;
 mod outbox;
 mod passkeys;
+mod qr;
 mod reauth;
 mod session;
+mod shamir;
 mod sponsor;
 #[cfg(feature = "test-support")]
 pub mod test_support;
@@ -103,6 +105,7 @@ pub use outbox::{
     ConflictBranch, OutboxConflictEntry, OutboxFlushSummary, PendingWriteSummary,
     VaultConflictEntry,
 };
+pub use qr::{QrMatrix, qr_matrix};
 pub use reauth::{
     ReauthChallenge, ReauthProof, ReauthScope, ReauthTicket, passkey_user_verification_message,
 };
@@ -110,12 +113,14 @@ pub use session::{
     LockListener, LockReason, SessionConfiguration, SessionPolicy, SessionPolicyLimits,
     SessionProcess, SessionState, UnlockOrigin, session_policy_limits,
 };
+pub use shamir::{ShamirSecretInfo, ShamirShareInfo, ShamirSplitInfo};
 pub use sponsor::SponsorListener;
 pub use totp::{TotpCode, totp_now, validate_totp_secret};
 pub use vaults::{AccountCheck, MemberInfo, ShareInvite};
 pub use watchtower::{
     GeneratedSecretInfo, GeneratorHistoryInfo, GeneratorParams, GeneratorStrengthInfo,
-    WatchtowerFindingInfo, WatchtowerRelatedItem, WatchtowerReportInfo, WatchtowerSummaryInfo,
+    SshKeyAlgorithm, WatchtowerFindingInfo, WatchtowerRelatedItem, WatchtowerReportInfo,
+    WatchtowerSummaryInfo,
 };
 
 uniffi::setup_scaffolding!();

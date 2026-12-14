@@ -1414,6 +1414,7 @@ dependencies = [
  "hmac 0.12.1",
  "p256",
  "psl",
+ "qrcode",
  "rand 0.8.8",
  "reqwest",
  "rustix 1.1.6",

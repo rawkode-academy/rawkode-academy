@@ -1832,6 +1832,20 @@ public protocol DernClientProtocol: AnyObject, Sendable {
     func unlockFrom(protection: Protection, origin: UnlockOrigin) async throws  -> AccountInfo
     
     /**
+     * Recovers the secret from `shares` (`dern-share:...` texts, from this
+     * app, another Dern client or the Flutter app). Every share is checked:
+     * its digest, that all come from one split, that extra shares lie on
+     * the same polynomial and the salted commitment.
+     */
+    func shamirCombine(shares: [String]) async throws  -> ShamirSecretInfo
+    
+    /**
+     * Splits `secret` (UTF-8 text) into `total` shares, any `threshold` of
+     * which recover it (`2 <= threshold <= total <= 16`).
+     */
+    func shamirSplit(secret: String, threshold: UInt32, total: UInt32) async throws  -> ShamirSplitInfo
+    
+    /**
      * Adds a device to this account, vouched for by this phone, so no
      * recovery credential is needed. Uses `ticket` if the user scanned one from
      * the new device (`dern device join` shows one), or else shows a
@@ -1955,6 +1969,14 @@ public protocol DernClientProtocol: AnyObject, Sendable {
      * generator history.
      */
     func generateSecret(params: GeneratorParams, domain: String?, recordInHistory: Bool) async throws  -> GeneratedSecretInfo
+    
+    /**
+     * Generates an `OpenSSH` keypair of `algorithm`: the private key PEM as
+     * `value`, the public key line as `public_value` and its `SHA256:`
+     * fingerprint, recorded in generator history like
+     * [`Self::generate_secret`] (kind `sshKey`).
+     */
+    func generateSshKey(algorithm: SshKeyAlgorithm, comment: String, domain: String?, recordInHistory: Bool) async throws  -> GeneratedSecretInfo
     
     /**
      * Lists locally generated secrets from encrypted Turso history (newest
@@ -4510,6 +4532,48 @@ open func unlockFrom(protection: Protection, origin: UnlockOrigin)async throws  
 }
     
     /**
+     * Recovers the secret from `shares` (`dern-share:...` texts, from this
+     * app, another Dern client or the Flutter app). Every share is checked:
+     * its digest, that all come from one split, that extra shares lie on
+     * the same polynomial and the salted commitment.
+     */
+open func shamirCombine(shares: [String])async throws  -> ShamirSecretInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_shamir_combine(
+                        self.uniffiCloneHandle(),FfiConverterSequenceString.lower(shares)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeShamirSecretInfo_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Splits `secret` (UTF-8 text) into `total` shares, any `threshold` of
+     * which recover it (`2 <= threshold <= total <= 16`).
+     */
+open func shamirSplit(secret: String, threshold: UInt32, total: UInt32)async throws  -> ShamirSplitInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_shamir_split(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(secret),FfiConverterUInt32.lower(threshold),FfiConverterUInt32.lower(total)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeShamirSplitInfo_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
      * Adds a device to this account, vouched for by this phone, so no
      * recovery credential is needed. Uses `ticket` if the user scanned one from
      * the new device (`dern device join` shows one), or else shows a
@@ -4890,6 +4954,28 @@ open func generateSecret(params: GeneratorParams, domain: String?, recordInHisto
             rustFutureFunc: {
                 uniffi_dern_mobile_fn_method_dernclient_generate_secret(
                         self.uniffiCloneHandle(),FfiConverterTypeGeneratorParams_lower(params),FfiConverterOptionString.lower(domain),FfiConverterBool.lower(recordInHistory)
+                )
+            },
+            pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dern_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dern_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeGeneratedSecretInfo_lift,
+            errorHandler: FfiConverterTypeDernError_lift
+        )
+}
+    
+    /**
+     * Generates an `OpenSSH` keypair of `algorithm`: the private key PEM as
+     * `value`, the public key line as `public_value` and its `SHA256:`
+     * fingerprint, recorded in generator history like
+     * [`Self::generate_secret`] (kind `sshKey`).
+     */
+open func generateSshKey(algorithm: SshKeyAlgorithm, comment: String, domain: String?, recordInHistory: Bool)async throws  -> GeneratedSecretInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dern_mobile_fn_method_dernclient_generate_ssh_key(
+                        self.uniffiCloneHandle(),FfiConverterTypeSshKeyAlgorithm_lower(algorithm),FfiConverterString.lower(comment),FfiConverterOptionString.lower(domain),FfiConverterBool.lower(recordInHistory)
                 )
             },
             pollFunc: ffi_dern_mobile_rust_future_poll_rust_buffer,
@@ -12035,6 +12121,76 @@ public func FfiConverterTypePlannedImportVaultInfo_lift(_ buf: RustBuffer) throw
 
 
 /**
+ * A QR code: `width` rows of `width` modules, row by row, `true` for dark.
+ * Draw it with a quiet zone of at least four modules around it.
+ */
+public struct QrMatrix: Equatable, Hashable {
+    /**
+     * Modules per side.
+     */
+    public var width: UInt32
+    /**
+     * `width * width` modules, row by row; `true` is dark.
+     */
+    public var modules: [Bool]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Modules per side.
+         */width: UInt32, 
+        /**
+         * `width * width` modules, row by row; `true` is dark.
+         */modules: [Bool]) {
+        self.width = width
+        self.modules = modules
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension QrMatrix: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeQrMatrix: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> QrMatrix {
+        return
+            try QrMatrix(
+                width: FfiConverterUInt32.read(from: &buf), 
+                modules: FfiConverterSequenceBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: QrMatrix, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.width, into: &buf)
+        FfiConverterSequenceBool.write(value.modules, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeQrMatrix_lift(_ buf: RustBuffer) throws -> QrMatrix {
+    return try FfiConverterTypeQrMatrix.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeQrMatrix_lower(_ value: QrMatrix) -> RustBuffer {
+    return FfiConverterTypeQrMatrix.lower(value)
+}
+
+
+/**
  * A request for proof that the user is present.
  */
 public struct ReauthChallenge: Equatable, Hashable {
@@ -13497,6 +13653,247 @@ public func FfiConverterTypeSessionState_lift(_ buf: RustBuffer) throws -> Sessi
 #endif
 @Sendable public func FfiConverterTypeSessionState_lower(_ value: SessionState) -> RustBuffer {
     return FfiConverterTypeSessionState.lower(value)
+}
+
+
+/**
+ * A secret recovered from shares.
+ */
+public struct ShamirSecretInfo: Equatable, Hashable {
+    /**
+     * The secret. Show it masked until revealed and copy it sensitively.
+     */
+    public var secret: String
+    /**
+     * Shares the split needed.
+     */
+    public var threshold: UInt32
+    /**
+     * Shares given, every one of them checked against the others.
+     */
+    public var sharesUsed: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The secret. Show it masked until revealed and copy it sensitively.
+         */secret: String, 
+        /**
+         * Shares the split needed.
+         */threshold: UInt32, 
+        /**
+         * Shares given, every one of them checked against the others.
+         */sharesUsed: UInt32) {
+        self.secret = secret
+        self.threshold = threshold
+        self.sharesUsed = sharesUsed
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ShamirSecretInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeShamirSecretInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ShamirSecretInfo {
+        return
+            try ShamirSecretInfo(
+                secret: FfiConverterString.read(from: &buf), 
+                threshold: FfiConverterUInt32.read(from: &buf), 
+                sharesUsed: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ShamirSecretInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.secret, into: &buf)
+        FfiConverterUInt32.write(value.threshold, into: &buf)
+        FfiConverterUInt32.write(value.sharesUsed, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeShamirSecretInfo_lift(_ buf: RustBuffer) throws -> ShamirSecretInfo {
+    return try FfiConverterTypeShamirSecretInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeShamirSecretInfo_lower(_ value: ShamirSecretInfo) -> RustBuffer {
+    return FfiConverterTypeShamirSecretInfo.lower(value)
+}
+
+
+/**
+ * One share of a split, as the text a trusted contact keeps.
+ */
+public struct ShamirShareInfo: Equatable, Hashable {
+    /**
+     * One-based position of the share (`1..=total`).
+     */
+    public var index: UInt32
+    /**
+     * `dern-share:...`: the share itself, a secret. Copy it with sensitive
+     * copy and show it only as a QR code or on demand.
+     */
+    public var encoded: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * One-based position of the share (`1..=total`).
+         */index: UInt32, 
+        /**
+         * `dern-share:...`: the share itself, a secret. Copy it with sensitive
+         * copy and show it only as a QR code or on demand.
+         */encoded: String) {
+        self.index = index
+        self.encoded = encoded
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ShamirShareInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeShamirShareInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ShamirShareInfo {
+        return
+            try ShamirShareInfo(
+                index: FfiConverterUInt32.read(from: &buf), 
+                encoded: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ShamirShareInfo, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.index, into: &buf)
+        FfiConverterString.write(value.encoded, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeShamirShareInfo_lift(_ buf: RustBuffer) throws -> ShamirShareInfo {
+    return try FfiConverterTypeShamirShareInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeShamirShareInfo_lower(_ value: ShamirShareInfo) -> RustBuffer {
+    return FfiConverterTypeShamirShareInfo.lower(value)
+}
+
+
+/**
+ * The shares of one split.
+ */
+public struct ShamirSplitInfo: Equatable, Hashable {
+    /**
+     * Shares needed to recover the secret.
+     */
+    public var threshold: UInt32
+    /**
+     * Shares issued.
+     */
+    public var total: UInt32
+    /**
+     * Hex of the salted commitment every share of this split carries, to
+     * tell splits apart.
+     */
+    public var commitmentHex: String
+    /**
+     * The shares, in index order.
+     */
+    public var shares: [ShamirShareInfo]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Shares needed to recover the secret.
+         */threshold: UInt32, 
+        /**
+         * Shares issued.
+         */total: UInt32, 
+        /**
+         * Hex of the salted commitment every share of this split carries, to
+         * tell splits apart.
+         */commitmentHex: String, 
+        /**
+         * The shares, in index order.
+         */shares: [ShamirShareInfo]) {
+        self.threshold = threshold
+        self.total = total
+        self.commitmentHex = commitmentHex
+        self.shares = shares
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ShamirSplitInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeShamirSplitInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ShamirSplitInfo {
+        return
+            try ShamirSplitInfo(
+                threshold: FfiConverterUInt32.read(from: &buf), 
+                total: FfiConverterUInt32.read(from: &buf), 
+                commitmentHex: FfiConverterString.read(from: &buf), 
+                shares: FfiConverterSequenceTypeShamirShareInfo.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ShamirSplitInfo, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.threshold, into: &buf)
+        FfiConverterUInt32.write(value.total, into: &buf)
+        FfiConverterString.write(value.commitmentHex, into: &buf)
+        FfiConverterSequenceTypeShamirShareInfo.write(value.shares, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeShamirSplitInfo_lift(_ buf: RustBuffer) throws -> ShamirSplitInfo {
+    return try FfiConverterTypeShamirSplitInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeShamirSplitInfo_lower(_ value: ShamirSplitInfo) -> RustBuffer {
+    return FfiConverterTypeShamirSplitInfo.lower(value)
 }
 
 
@@ -16793,6 +17190,82 @@ public func FfiConverterTypeSessionProcess_lift(_ buf: RustBuffer) throws -> Ses
 
 
 /**
+ * The kind of `OpenSSH` keypair [`DernClient::generate_ssh_key`] makes.
+ */
+
+public enum SshKeyAlgorithm: Equatable, Hashable {
+    
+    /**
+     * `ssh-ed25519`.
+     */
+    case ed25519
+    /**
+     * `ssh-mldsa44-ed25519`: post-quantum hybrid, `ML-DSA-44` and
+     * `Ed25519` composite signatures, the format `dern-agent` signs with.
+     */
+    case mldsa44Ed25519
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension SshKeyAlgorithm: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSshKeyAlgorithm: FfiConverterRustBuffer {
+    typealias SwiftType = SshKeyAlgorithm
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SshKeyAlgorithm {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .ed25519
+        
+        case 2: return .mldsa44Ed25519
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: SshKeyAlgorithm, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .ed25519:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .mldsa44Ed25519:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSshKeyAlgorithm_lift(_ buf: RustBuffer) throws -> SshKeyAlgorithm {
+    return try FfiConverterTypeSshKeyAlgorithm.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSshKeyAlgorithm_lower(_ value: SshKeyAlgorithm) -> RustBuffer {
+    return FfiConverterTypeSshKeyAlgorithm.lower(value)
+}
+
+
+
+/**
  * How the stored keyring is sealed, so the app asks for the right thing.
  */
 
@@ -17325,6 +17798,31 @@ fileprivate struct FfiConverterSequenceInt64: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterInt64.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceBool: FfiConverterRustBuffer {
+    typealias SwiftType = [Bool]
+
+    public static func write(_ value: [Bool], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterBool.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [Bool] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [Bool]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterBool.read(from: &buf))
         }
         return seq
     }
@@ -18058,6 +18556,31 @@ fileprivate struct FfiConverterSequenceTypeServiceIdentifier: FfiConverterRustBu
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeShamirShareInfo: FfiConverterRustBuffer {
+    typealias SwiftType = [ShamirShareInfo]
+
+    public static func write(_ value: [ShamirShareInfo], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeShamirShareInfo.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ShamirShareInfo] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ShamirShareInfo]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeShamirShareInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeTotpEntry: FfiConverterRustBuffer {
     typealias SwiftType = [TotpEntry]
 
@@ -18415,6 +18938,18 @@ public func verifyAndroidAssetLinks(rpId: String, packageName: String, certSha25
         )
 }
 /**
+ * Encodes `text` (a pairing ticket or a Shamir share) as a QR code at the
+ * smallest version that holds it, with medium error correction.
+ */
+public func qrMatrix(text: String)throws  -> QrMatrix  {
+    return try  FfiConverterTypeQrMatrix_lift(try rustCallWithError(FfiConverterTypeDernError_lift) {
+        uniffiCallStatus in
+    uniffi_dern_mobile_fn_func_qr_matrix(
+        FfiConverterString.lower(text),uniffiCallStatus
+    )
+})
+}
+/**
  * The message a presence key signs to vouch for user verification in a
  * passkey ceremony: `"dern-passkey-uv-v1" || client_data_hash`. Sign these
  * bytes with the enrolled presence key, after a fresh biometric or
@@ -18504,6 +19039,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_func_verify_android_asset_links() != 4443) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_func_qr_matrix() != 12552) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_func_passkey_user_verification_message() != 37220) {
@@ -18875,6 +19413,12 @@ private let initializationResult: InitializationResult = {
     if (uniffi_dern_mobile_checksum_method_dernclient_unlock_from() != 3260) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dern_mobile_checksum_method_dernclient_shamir_combine() != 61334) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_shamir_split() != 3546) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dern_mobile_checksum_method_dernclient_add_device() != 34318) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -18930,6 +19474,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_generate_secret() != 32981) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dern_mobile_checksum_method_dernclient_generate_ssh_key() != 4930) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dern_mobile_checksum_method_dernclient_generator_history() != 52141) {

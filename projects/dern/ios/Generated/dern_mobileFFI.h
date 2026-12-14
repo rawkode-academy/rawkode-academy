@@ -994,6 +994,16 @@ uint64_t uniffi_dern_mobile_fn_method_dernclient_system_sleep(uint64_t ptr
 uint64_t uniffi_dern_mobile_fn_method_dernclient_unlock_from(uint64_t ptr, RustBuffer protection, RustBuffer origin
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_SHAMIR_COMBINE
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_SHAMIR_COMBINE
+uint64_t uniffi_dern_mobile_fn_method_dernclient_shamir_combine(uint64_t ptr, RustBuffer shares
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_SHAMIR_SPLIT
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_SHAMIR_SPLIT
+uint64_t uniffi_dern_mobile_fn_method_dernclient_shamir_split(uint64_t ptr, RustBuffer secret, uint32_t threshold, uint32_t total
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_ADD_DEVICE
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_ADD_DEVICE
 uint64_t uniffi_dern_mobile_fn_method_dernclient_add_device(uint64_t ptr, RustBuffer ticket, uint64_t listener
@@ -1087,6 +1097,11 @@ uint64_t uniffi_dern_mobile_fn_method_dernclient_dismiss_watchtower_alert(uint64
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_GENERATE_SECRET
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_GENERATE_SECRET
 uint64_t uniffi_dern_mobile_fn_method_dernclient_generate_secret(uint64_t ptr, RustBuffer params, RustBuffer domain, int8_t record_in_history
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_GENERATE_SSH_KEY
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_GENERATE_SSH_KEY
+uint64_t uniffi_dern_mobile_fn_method_dernclient_generate_ssh_key(uint64_t ptr, RustBuffer algorithm, RustBuffer comment, RustBuffer domain, int8_t record_in_history
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_METHOD_DERNCLIENT_GENERATOR_HISTORY
@@ -1294,6 +1309,11 @@ uint32_t uniffi_dern_mobile_fn_func_trusted_browsers_version(RustCallStatus *_No
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_VERIFY_ANDROID_ASSET_LINKS
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_VERIFY_ANDROID_ASSET_LINKS
 uint64_t uniffi_dern_mobile_fn_func_verify_android_asset_links(RustBuffer rp_id, RustBuffer package_name, RustBuffer cert_sha256s, int8_t require_all_signers
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_QR_MATRIX
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_QR_MATRIX
+RustBuffer uniffi_dern_mobile_fn_func_qr_matrix(RustBuffer text, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_FN_FUNC_PASSKEY_USER_VERIFICATION_MESSAGE
@@ -1628,6 +1648,12 @@ uint16_t uniffi_dern_mobile_checksum_func_trusted_browsers_version(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_VERIFY_ANDROID_ASSET_LINKS
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_VERIFY_ANDROID_ASSET_LINKS
 uint16_t uniffi_dern_mobile_checksum_func_verify_android_asset_links(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_QR_MATRIX
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_FUNC_QR_MATRIX
+uint16_t uniffi_dern_mobile_checksum_func_qr_matrix(void
     
 );
 #endif
@@ -2369,6 +2395,18 @@ uint16_t uniffi_dern_mobile_checksum_method_dernclient_unlock_from(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_SHAMIR_COMBINE
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_SHAMIR_COMBINE
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_shamir_combine(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_SHAMIR_SPLIT
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_SHAMIR_SPLIT
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_shamir_split(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_ADD_DEVICE
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_ADD_DEVICE
 uint16_t uniffi_dern_mobile_checksum_method_dernclient_add_device(void
@@ -2480,6 +2518,12 @@ uint16_t uniffi_dern_mobile_checksum_method_dernclient_dismiss_watchtower_alert(
 #ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_GENERATE_SECRET
 #define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_GENERATE_SECRET
 uint16_t uniffi_dern_mobile_checksum_method_dernclient_generate_secret(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_GENERATE_SSH_KEY
+#define UNIFFI_FFIDEF_UNIFFI_DERN_MOBILE_CHECKSUM_METHOD_DERNCLIENT_GENERATE_SSH_KEY
+uint16_t uniffi_dern_mobile_checksum_method_dernclient_generate_ssh_key(void
     
 );
 #endif

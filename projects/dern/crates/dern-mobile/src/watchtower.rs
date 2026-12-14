@@ -183,6 +183,16 @@ pub enum GeneratorParams {
     },
 }
 
+/// The kind of `OpenSSH` keypair [`DernClient::generate_ssh_key`] makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SshKeyAlgorithm {
+    /// `ssh-ed25519`.
+    Ed25519,
+    /// `ssh-mldsa44-ed25519`: post-quantum hybrid, `ML-DSA-44` and
+    /// `Ed25519` composite signatures, the format `dern-agent` signs with.
+    Mldsa44Ed25519,
+}
+
 /// Live entropy and strength metrics for a generated or typed secret.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct GeneratorStrengthInfo {
@@ -327,36 +337,26 @@ impl DernClient {
         record_in_history: bool,
     ) -> Result<GeneratedSecretInfo> {
         let req = to_generator_request(params)?;
-        if record_in_history && self.session.is_some() {
-            // A client that owns its session says so rather than silently
-            // leaving the value out of the history the user asked for.
-            let guard = self.unlocked_guard().await;
-            if guard.is_none() {
-                return Err(crate::locked());
-            }
-        }
-        let out = generate(&req)?;
-        if record_in_history {
-            let guard = self.unlocked_guard().await;
-            if let Some(unlocked) = guard.as_ref() {
-                let id = hex(&random::<16>());
-                let entry = GeneratorHistoryEntry::new(
-                    id,
-                    out.kind,
-                    Zeroizing::new(out.value.as_str().to_owned()),
-                    domain.filter(|d| !d.trim().is_empty()),
-                    SystemClock.now(),
-                );
-                unlocked.engine.trust().record_generated(&entry).await?;
-            }
-        }
-        Ok(GeneratedSecretInfo {
-            kind: out.kind.as_str().to_owned(),
-            value: out.value.as_str().to_owned(),
-            public_value: out.public_value.clone(),
-            fingerprint: out.fingerprint.clone(),
-            strength: map_strength(&out.strength),
-        })
+        self.generate(&req, domain, record_in_history).await
+    }
+
+    /// Generates an `OpenSSH` keypair of `algorithm`: the private key PEM as
+    /// `value`, the public key line as `public_value` and its `SHA256:`
+    /// fingerprint, recorded in generator history like
+    /// [`Self::generate_secret`] (kind `sshKey`).
+    pub async fn generate_ssh_key(
+        &self,
+        algorithm: SshKeyAlgorithm,
+        comment: String,
+        domain: Option<String>,
+        record_in_history: bool,
+    ) -> Result<GeneratedSecretInfo> {
+        let options = SshKeyOptions { comment };
+        let req = match algorithm {
+            SshKeyAlgorithm::Ed25519 => GeneratorRequest::SshKey(options),
+            SshKeyAlgorithm::Mldsa44Ed25519 => GeneratorRequest::SshMldsa44Ed25519(options),
+        };
+        self.generate(&req, domain, record_in_history).await
     }
 
     /// Evaluates Shannon and pattern-adjusted effective entropy bits for any
@@ -399,6 +399,47 @@ impl DernClient {
         let engine = self.engine().await?;
         engine.trust().clear_generated_history().await?;
         Ok(())
+    }
+}
+
+impl DernClient {
+    /// Runs `req`, recording the value in generator history when asked.
+    async fn generate(
+        &self,
+        req: &GeneratorRequest,
+        domain: Option<String>,
+        record_in_history: bool,
+    ) -> Result<GeneratedSecretInfo> {
+        if record_in_history && self.session.is_some() {
+            // A client that owns its session says so rather than silently
+            // leaving the value out of the history the user asked for.
+            let guard = self.unlocked_guard().await;
+            if guard.is_none() {
+                return Err(crate::locked());
+            }
+        }
+        let out = generate(req)?;
+        if record_in_history {
+            let guard = self.unlocked_guard().await;
+            if let Some(unlocked) = guard.as_ref() {
+                let id = hex(&random::<16>());
+                let entry = GeneratorHistoryEntry::new(
+                    id,
+                    out.kind,
+                    Zeroizing::new(out.value.as_str().to_owned()),
+                    domain.filter(|d| !d.trim().is_empty()),
+                    SystemClock.now(),
+                );
+                unlocked.engine.trust().record_generated(&entry).await?;
+            }
+        }
+        Ok(GeneratedSecretInfo {
+            kind: out.kind.as_str().to_owned(),
+            value: out.value.as_str().to_owned(),
+            public_value: out.public_value.clone(),
+            fingerprint: out.fingerprint.clone(),
+            strength: map_strength(&out.strength),
+        })
     }
 }
 
@@ -675,6 +716,57 @@ mod tests {
 
         let weak = client.measure_secret_strength("123456".into());
         assert_eq!(weak.level, "weak");
+    }
+
+    #[tokio::test]
+    async fn ssh_keys_are_generated_in_rust_for_both_algorithms() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = DernClient::new(dir.path().to_string_lossy().into_owned());
+
+        for (algorithm, key_type) in [
+            (SshKeyAlgorithm::Ed25519, "ssh-ed25519 "),
+            (SshKeyAlgorithm::Mldsa44Ed25519, "ssh-mldsa44-ed25519 "),
+        ] {
+            let key = client
+                .generate_ssh_key(algorithm, "phone@dern".into(), None, false)
+                .await
+                .unwrap();
+            assert_eq!(key.kind, "sshKey");
+            assert!(key.value.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
+            let public = key.public_value.as_deref().unwrap();
+            assert!(public.starts_with(key_type) && public.ends_with(" phone@dern"));
+            assert!(key.fingerprint.as_deref().unwrap().starts_with("SHA256:"));
+            assert_eq!(key.strength.level, "strong");
+        }
+
+        // The post-quantum public key carries 1312 + 32 key bytes.
+        let pqc = client
+            .generate_ssh_key(SshKeyAlgorithm::Mldsa44Ed25519, String::new(), None, false)
+            .await
+            .unwrap();
+        let blob = data_encoding::BASE64
+            .decode(
+                pqc.public_value
+                    .unwrap()
+                    .split(' ')
+                    .nth(1)
+                    .unwrap()
+                    .as_bytes(),
+            )
+            .unwrap();
+        assert_eq!(blob.len(), 4 + 19 + 4 + 1312 + 32);
+
+        assert!(
+            client
+                .generate_ssh_key(
+                    SshKeyAlgorithm::Mldsa44Ed25519,
+                    "two\nlines".into(),
+                    None,
+                    false
+                )
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
