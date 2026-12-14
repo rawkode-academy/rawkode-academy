@@ -954,6 +954,22 @@ fn format_yaml_block_scalar_value(
 }
 
 fn escape_basic_inner(val: &str, escape_newlines: bool) -> Zeroizing<String> {
+    escape_double_quoted_inner(val, escape_newlines, true)
+}
+
+/// Escapes `val` for a double-quoted .env value. Shells and dotenv parsers
+/// decode no `\u` escapes and break lines only on ASCII line breaks, so
+/// non-ASCII control characters and the Unicode line and paragraph
+/// separators stay as they are.
+fn escape_env_double_inner(val: &str) -> Zeroizing<String> {
+    escape_double_quoted_inner(val, true, false)
+}
+
+fn escape_double_quoted_inner(
+    val: &str,
+    escape_newlines: bool,
+    escape_unicode_breaks: bool,
+) -> Zeroizing<String> {
     use std::fmt::Write as _;
     let mut out = Zeroizing::new(String::with_capacity(val.len()));
     for ch in val.chars() {
@@ -965,7 +981,10 @@ fn escape_basic_inner(val: &str, escape_newlines: bool) -> Zeroizing<String> {
             '\t' if escape_newlines => out.push_str("\\t"),
             '\n' | '\t' => out.push(ch),
             '\r' => out.push_str("\\r"),
-            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => {
+            c if c.is_ascii_control()
+                || (escape_unicode_breaks
+                    && (c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))) =>
+            {
                 let _ = write!(out, "\\u{:04X}", c as u32);
             }
             c => out.push(c),
@@ -1070,6 +1089,12 @@ fn env_needs_quoting(val: &str) -> bool {
     }) || has_line_break_or_control(val)
 }
 
+/// Whether `val` holds an ASCII line break or control character, the only
+/// ones that shells and dotenv parsers treat as ending a line.
+fn env_has_line_break_or_control(val: &str) -> bool {
+    val.chars().any(|c| c.is_ascii_control())
+}
+
 /// Whether `val` cannot be written as it is inside an unquoted .env word
 /// that follows `previous`: whitespace and line breaks end the word, and
 /// quotes, escapes, comments, expansions and shell operators change it.
@@ -1091,9 +1116,13 @@ fn env_embedded_is_unsafe(val: &str, previous: Option<char>) -> bool {
 /// quotes, the only form in which shells and dotenv parsers expand nothing.
 fn quote_env_value(val: &str) -> Result<Zeroizing<String>> {
     if !env_has_expansion(val) {
-        return Ok(quote_double_escaped(val));
+        let mut quoted = Zeroizing::new(String::with_capacity(val.len() + 2));
+        quoted.push('"');
+        quoted.push_str(&escape_env_double_inner(val));
+        quoted.push('"');
+        return Ok(quoted);
     }
-    if val.contains('\'') || has_line_break_or_control(val) {
+    if val.contains('\'') || env_has_line_break_or_control(val) {
         bail!(
             "cannot inject secret containing `$` or a backtick together with `'` or a line break into a .env file"
         );
@@ -1134,7 +1163,7 @@ fn format_injected_value(
                         "cannot inject secret containing `$` or a backtick into double-quoted .env value; make the placeholder the whole value or use single quotes"
                     );
                 }
-                Ok(escape_basic_inner(val, true))
+                Ok(escape_env_double_inner(val))
             }
             QuoteState::Single => {
                 if val.contains('\'') {
@@ -1142,7 +1171,7 @@ fn format_injected_value(
                         "cannot inject secret containing `'` into single-quoted .env value; use double quotes"
                     );
                 }
-                if has_line_break_or_control(val) {
+                if env_has_line_break_or_control(val) {
                     bail!(
                         "cannot inject multiline/control secret into single-quoted .env value; use double quotes"
                     );
@@ -2333,8 +2362,9 @@ mod tests {
                 inject_one("URL=postgres://u:{{ x }}@db", value, InjectFormat::Env).is_err(),
                 "{value:?}"
             );
-            assert!(
+            assert_eq!(
                 inject_one("KEY='{{ x }}'", value, InjectFormat::Env).is_err(),
+                value.chars().any(|c| c.is_ascii_control()),
                 "{value:?}"
             );
             assert!(
@@ -2654,5 +2684,29 @@ mod tests {
                 "{value:?}"
             );
         }
+
+        // Non-ASCII control characters and Unicode line separators end no
+        // line in a .env file, so they are written as they are, and read back.
+        let unicode = "a\u{85}b\u{2028}c\u{2029}d\u{9f}e";
+        assert_eq!(
+            inject_one("PASS=\"{{ x }}\"", unicode, InjectFormat::Env).unwrap(),
+            unicode
+        );
+        for (template, value) in [
+            ("PASS={{ x }}", unicode.to_owned()),
+            ("PASS={{ x }}", format!("{unicode}$")),
+            ("PASS=\"{{ x }}\"", unicode.to_owned()),
+            ("PASS='{{ x }}'", unicode.to_owned()),
+        ] {
+            let rendered = inject_one(template, &value, InjectFormat::Env).unwrap();
+            let line = template.replace("{{ x }}", &rendered);
+            let parsed = parse_env_file_lines(&line).unwrap();
+            assert_eq!(parsed[0].1.as_str(), value, "{template:?}");
+        }
+        // Other formats still escape them.
+        assert_eq!(
+            inject_one("{\"a\": \"{{ x }}\"}", "\u{2028}", InjectFormat::Json).unwrap(),
+            "\\u2028"
+        );
     }
 }
